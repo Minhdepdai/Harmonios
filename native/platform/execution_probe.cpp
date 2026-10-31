@@ -1850,6 +1850,12 @@ extern "C" int HmProbeUiScene()
             "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
             callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
     }
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+    using MachInit = void (*)();
+    const auto machInit = dlsym ? reinterpret_cast<MachInit>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "mach_init")) : nullptr;
+    if (machInit) machInit();
     using RenderServerPort = uint32_t (*)(void *);
     const auto renderServerPort = reinterpret_cast<RenderServerPort>(
         GuestObjcRuntimeSymbol("_CARenderServerGetServerPort"));
