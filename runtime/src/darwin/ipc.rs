@@ -297,12 +297,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         && id == 3218
         && (44..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
+    let bootstrap_lookup = bootstrap != 0 && a[3] as u32 == bootstrap && id == 207
+        && (28..=256).contains(&request_size) && request_size.is_multiple_of(4);
     if !(matches!(
         request_size,
         24 | 36 | 40 | 48 | 52 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
     ) || (restartable && (36..=1060).contains(&request_size))
         || registry_path
-        || port_limits_rpc)
+        || port_limits_rpc
+        || bootstrap_lookup)
         || a[1] != 0x2_0000_0003
         || a[2] as u32 & 0x7fff_ffff != 0x1513
         || a[4] as u32 != 0
@@ -342,7 +345,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             && ((known_io_registry != 0 && remote == known_io_registry)
                 || (known_io_display != 0 && remote == known_io_display)))
         || (id == 2880 && known_io_main != 0 && remote == known_io_main)
-        || deferred_reclamation;
+        || deferred_reclamation
+        || bootstrap_lookup;
     if !valid_destination {
         return None;
     }
@@ -387,6 +391,32 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || word(&request, 20) != id
     {
         return Some(0x10000010);
+    }
+
+    if bootstrap_lookup {
+        let name_bytes = &request[24..request_size];
+        let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(name_bytes.len());
+        let name = std::str::from_utf8(&name_bytes[..end]).unwrap_or("");
+        let service = process.bootstrap_namespace.get_service_by_name(name);
+        let service_port = service.as_ref().and_then(|service| service.bootstrap_port(process));
+        let mut reply = [0u8; 72];
+        let success = service_port.is_some();
+        write_value(&mut reply, 0, if success { 0x8000_1200 } else { 0x1200 });
+        write_value(&mut reply, 4, if success { 52 } else { 36 });
+        write_value(&mut reply, 12, local);
+        write_value(&mut reply, 20, id + 100);
+        if success {
+            write_value(&mut reply, 24, 1);
+            write_value(&mut reply, 28, service_port.unwrap());
+            write_value(&mut reply, 36, 17 << 16);
+            reply[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+            write_value(&mut reply, 48, 0);
+        } else {
+            reply[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+            write_value(&mut reply, 32, 1100); // BOOTSTRAP_UNKNOWN_SERVICE
+        }
+        let length = if success { 52 } else { 36 };
+        return Some(unsafe { write(process.host_context, a[0], reply.as_ptr(), length) });
     }
 
     if deferred_reclamation {
@@ -1839,6 +1869,47 @@ mod tests {
         frame.arguments[3] = ((local as u64) << 32) | 0x103;
         frame.arguments[4] = 3409 << 32;
         frame
+    }
+
+    #[test]
+    fn mig_bootstrap_lookup_returns_the_core_animation_send_right() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let bootstrap = super::bootstrap_service(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        let name = b"com.apple.coreanimation.render-server\0";
+        let size = 152usize;
+        for (index, value) in [0x1513, size as u32, bootstrap, local, 0, 207]
+            .into_iter()
+            .enumerate()
+        {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..24 + name.len()].copy_from_slice(name);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                ((size as u64) << 32) | 0x1513,
+                ((local as u64) << 32) | u64::from(bootstrap),
+                207 << 32,
+                (local as u64) << 32,
+                4096,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), 52);
+        assert_eq!(word(&memory, 12), local);
+        assert_eq!(word(&memory, 20), 307);
+        assert_eq!(word(&memory, 24), 1);
+        assert_eq!(word(&memory, 48), 0);
+        assert!(process.ports.has_receive(word(&memory, 28)));
     }
 
     #[test]
