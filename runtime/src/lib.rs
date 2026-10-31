@@ -80,6 +80,7 @@ pub unsafe extern "C" fn hm_validate_aot_image(
     span: usize,
     entry_offset: *mut u64,
 ) -> i32 {
+    eprintln!("hm_validate_aot_image begin len={len} span={span}");
     if original.is_null() || mapped.is_null() || entry_offset.is_null() || len > 512 * 1024 * 1024 {
         return -1;
     }
@@ -87,6 +88,7 @@ pub unsafe extern "C" fn hm_validate_aot_image(
     let Ok(image) = macho::parse(bytes) else {
         return -2;
     };
+    eprintln!("hm_validate_aot_image parsed segments={}", image.segments.len());
     let Some(text) = image.segments.iter().find(|s| s.name == "__TEXT") else {
         return -3;
     };
@@ -109,6 +111,7 @@ pub unsafe extern "C" fn hm_validate_aot_image(
             std::slice::from_raw_parts(mapped.add(offset as usize), segment.file_size as usize);
         let file = image.slice_offset + segment.file_offset as usize;
         if contents != &bytes[file..file + segment.file_size as usize] {
+            eprintln!("hm_validate_aot_image mismatch segment={} offset={offset:#x} file_size={}", segment.name, segment.file_size);
             return -5;
         }
     }

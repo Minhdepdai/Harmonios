@@ -25,28 +25,28 @@ int main()
     assert(hash1 != hash3);
 
     // Test 3: Record test pixels
-    hm_frame_diagnostics_record(HM_FRAME_SOURCE_TEST_PIXELS, 100, 200, 400, 512, 12, sample1, sizeof(sample1));
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_TEST_PIXELS, 1, 1, 4, 8, 12, sample1, sizeof(sample1));
     assert(hm_frame_diagnostics_total_count() == 1);
     auto snapshot = hm_frame_diagnostics_snapshot(10);
     assert(snapshot.size() == 1);
     assert(snapshot[0].sequenceNumber == 1);
     assert(snapshot[0].source == HM_FRAME_SOURCE_TEST_PIXELS);
-    assert(snapshot[0].width == 100);
-    assert(snapshot[0].height == 200);
-    assert(snapshot[0].sourceStride == 400);
-    assert(snapshot[0].bufferStride == 512);
+    assert(snapshot[0].width == 1);
+    assert(snapshot[0].height == 1);
+    assert(snapshot[0].sourceStride == 4);
+    assert(snapshot[0].bufferStride == 8);
     assert(snapshot[0].pixelFormat == 12);
     assert(snapshot[0].contentHash == hash1);
 
     // Test 4: Record Apple transaction frame
-    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 540, 960, 2160, 2176, 12, sample3, sizeof(sample3));
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 1, 1, 4, 8, 12, sample3, sizeof(sample3));
     assert(hm_frame_diagnostics_total_count() == 2);
     snapshot = hm_frame_diagnostics_snapshot(10);
     assert(snapshot.size() == 2);
     assert(snapshot[1].sequenceNumber == 2);
     assert(snapshot[1].source == HM_FRAME_SOURCE_APPLE_TRANSACTION);
-    assert(snapshot[1].width == 540);
-    assert(snapshot[1].height == 960);
+    assert(snapshot[1].width == 1);
+    assert(snapshot[1].height == 1);
     assert(snapshot[1].contentHash == hash3);
 
     // Test 5: JSON serialization
@@ -54,7 +54,7 @@ int main()
     assert(json.find("\"totalFrames\":2") != std::string::npos);
     assert(json.find("\"source\":\"test-pixels\"") != std::string::npos);
     assert(json.find("\"source\":\"apple-transaction\"") != std::string::npos);
-    assert(json.find("\"width\":540") != std::string::npos);
+    assert(json.find("\"width\":1") != std::string::npos);
 
     // Test 6: Reset clears records
     hm_frame_diagnostics_reset();
@@ -73,6 +73,80 @@ int main()
     assert(snapshot[0].nonBlackPixels == 1);
     assert(snapshot[0].nonTransparentPixels == 2);
     assert(hm_frame_diagnostics_to_json().find("guest-layer-snapshot") != std::string::npos);
+    uint8_t differentPadding[sizeof(padded)];
+    std::memcpy(differentPadding, padded, sizeof(padded));
+    for (int index : {8, 9, 10, 11, 20, 21, 22, 23}) differentPadding[index] = 0xa5;
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, 2, 2, 12, 12,
+        20, differentPadding, sizeof(differentPadding));
+    snapshot = hm_frame_diagnostics_snapshot();
+    assert(snapshot[0].contentHash == snapshot[1].contentHash);
+    auto identicalVisibleProgress = hm_frame_diagnostics_progress_since(0);
+    assert(identicalVisibleProgress.validCount == 2);
+    assert(!identicalVisibleProgress.contentUpdated);
+    hm_frame_diagnostics_reset();
+
+    // Lifecycle progress requires visible Apple-owned pixels. Test pixels,
+    // transparent submissions and repeated identical frames are not enough.
+    const uint8_t red[] = {0, 0, 255, 255, 0, 0, 255, 255};
+    const uint8_t blue[] = {255, 0, 0, 255, 255, 0, 0, 255};
+    const uint8_t transparent[] = {0, 0, 0, 0, 0, 0, 0, 0};
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_TEST_PIXELS, 2, 1, 8, 8, 20, red, sizeof(red));
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 2, 1, 8, 8, 20,
+        transparent, sizeof(transparent));
+    auto progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 0);
+    assert(!progress.contentUpdated);
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 2, 1, 8, 8, 20, red, sizeof(red));
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 1);
+    assert(progress.firstSequence == 3 && progress.latestSequence == 3);
+    assert(!progress.contentUpdated);
+    assert(!progress.redToBlue);
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, 2, 1, 8, 8, 20, red, sizeof(red));
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 2);
+    assert(progress.secondSequence == 4);
+    assert(progress.firstHash == progress.secondHash);
+    assert(!progress.contentUpdated);
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 2, 1, 8, 8, 20, blue, sizeof(blue));
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 3);
+    assert(progress.firstSequence == 3 && progress.latestSequence == 5);
+    assert(progress.firstHash != progress.latestHash);
+    assert(progress.contentUpdated);
+    assert(progress.redToBlue);
+    snapshot = hm_frame_diagnostics_snapshot();
+    assert(snapshot[2].redPixels == 2 && snapshot[2].bluePixels == 0);
+    assert(snapshot[4].redPixels == 0 && snapshot[4].bluePixels == 2);
+    progress = hm_frame_diagnostics_progress_since(4);
+    assert(progress.validCount == 1);
+    assert(!progress.contentUpdated);
+    assert(!progress.redToBlue);
+    for (int index = 0; index < 40; ++index) {
+        hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 2, 1, 8, 8, 20,
+            blue, sizeof(blue));
+    }
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 43);
+    assert(progress.firstSequence == 3 && progress.secondSequence == 4);
+    assert(progress.redToBlue);
+    assert(hm_frame_diagnostics_snapshot().size() == 32);
+    hm_frame_diagnostics_reset();
+
+    // A few colored pixels in an otherwise transparent frame are not the
+    // minimal probe's full-page red-to-blue transition.
+    uint8_t sparseRed[16] {};
+    uint8_t sparseBlue[16] {};
+    sparseRed[2] = sparseRed[3] = 255;
+    sparseBlue[0] = sparseBlue[3] = 255;
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 4, 1, 16, 16, 20,
+        sparseRed, sizeof(sparseRed));
+    hm_frame_diagnostics_record(HM_FRAME_SOURCE_APPLE_TRANSACTION, 4, 1, 16, 16, 20,
+        sparseBlue, sizeof(sparseBlue));
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.validCount == 2);
+    assert(progress.contentUpdated);
+    assert(!progress.redToBlue);
     hm_frame_diagnostics_reset();
 
     std::cout << "Frame diagnostics: recording, provenance, hashing and JSON passed\n";

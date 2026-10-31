@@ -361,10 +361,15 @@ struct Index {
       this.gate += `\nDarwin boot stack: ${result.bootStackProbe.status}`;
       this.gate += `\nARM64e pointer rebasing: ${result.rebaseProbe.status}`;
       this.gate += `\nApple dyld: ${result.dyldBootstrap.status} (${result.dyldBootstrap.traps} transitions)`;
-      this.gate += verification.runtimeExecutionVerified ?
-        '\nRuntime execution: verified by native probe' : '\nRuntime execution: not verified';
+      this.gate += verification.appExecuted ?
+        '\nRuntime execution: original App code entered' :
+        verification.dyldEntered ? '\nRuntime execution: dyld only; App not entered' : '\nRuntime execution: not verified';
       this.dyldTraps = result.dyldBootstrap.traps;
-      this.status = report.appExecuted ? 'Launched' : 'Launch blocked';
+      this.status = verification.redToBlueVerified ? 'Red to blue verified' :
+        verification.contentUpdateVerified ? 'Content updated' :
+        verification.validFrameGenerated ? 'First valid frame' :
+        verification.sceneCreated ? 'Scene created' :
+        verification.appExecuted ? 'App entered' : 'Launch blocked';
 
       this.appendLog('system', `Execution finished: appExecuted=${verification.appExecuted}, dyldTraps=${result.dyldBootstrap.traps}`);
 
@@ -397,10 +402,17 @@ struct Index {
         summary += `Architecture: ${image.architecture}\nDependencies: ${image.dependencies.length} dynamic libraries\n`;
         summary += `Imported symbols: ${image.undefinedSymbols.length}\nEntry: 0x${image.entryFileOffset.toString(16)}\n`;
       }
-      summary += '\nRuntime verification: ';
-      summary += verification.runtimeExecutionVerified ? 'native probe observed Apple dyld' : 'not observed';
+      summary += `\nLifecycle stage: ${verification.lifecycleStage || 'not-entered'}`;
       summary += `\nApple dyld entered: ${verification.dyldEntered ? 'yes' : 'no'}`;
-      summary += `\nApp entry executed: ${verification.appExecuted ? 'yes' : 'no'}`;
+      summary += `\nOriginal App code executed: ${verification.appExecuted ? 'yes' : 'no'}`;
+      summary += `\nScene injection entered: ${verification.sceneInjectionEntered ? 'yes' : 'no'}`;
+      summary += `\nScene created: ${verification.sceneCreated ? 'yes' : 'no'}`;
+      summary += `\nWindow created: ${verification.windowCreated ? 'yes' : 'no'}`;
+      summary += `\nValid (non-black, non-transparent) frame: ${verification.validFrameGenerated ? 'yes' : 'no'}`;
+      summary += `\nSecond valid frame: ${verification.secondFrameVerified ? 'yes' : 'no'}`;
+      summary += `\nChanged frame content verified: ${verification.contentUpdateVerified ? 'yes' : 'no'}`;
+      summary += `\nRed-to-blue pixels verified: ${verification.redToBlueVerified ? 'yes' : 'no'}`;
+      summary += `\nDiagnostic watchdog timed out: ${verification.diagnosticTimedOut ? 'yes' : 'no'}`;
       summary += `\nRuntime status: ${verification.runtimeStatus || 'not run'}\n\n`;
       if (report.missingFiles && report.missingFiles.length > 0) {
         summary += `Missing iOS runtime libraries:\n${report.missingFiles.join('\n')}\n\n`;
@@ -428,9 +440,13 @@ struct Index {
         `"caRendererProbe":${result.caRendererProbe || "{}"},` +
         `"frameDiagnostics":${result.frameDiagnostics || "{}"}}`;
       this.write(this.reportPath, saved);
-      if (result.frameDiagnostics && !result.frameDiagnostics.includes('"totalFrames":0')) {
-        this.rendererStatus = 'CoreAnimation rendering active (first frame generated)';
-        this.appendLog('guest', 'CoreAnimation successfully rendered first frame');
+      if (verification.validFrameGenerated) {
+        this.rendererStatus = verification.contentUpdateVerified ?
+          'SwiftUI content update verified' : 'SwiftUI first valid frame generated';
+        this.appendLog('guest', verification.contentUpdateVerified ?
+          'Distinct valid guest frames confirm a content update' : 'A valid guest frame was generated');
+      } else {
+        this.rendererStatus = 'No valid guest frame';
       }
       for (let offset = 0; offset < saved.length; offset += 700) {
         hilog.info(0x484d, 'HarmoniosReport', '%{public}d %{public}s', offset, saved.substring(offset, offset + 700));

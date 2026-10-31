@@ -19,10 +19,15 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const INVALID_DATA: u32 = 0x10000002;
+const SEND_INVALID_DEST: u32 = 0x10000003;
 const SEND_TIMED_OUT: u32 = 0x10000004;
 const RCV_TOO_LARGE: u32 = 0x10004004;
 const RCV_INVALID_DATA: u32 = 0x10004008;
 const REPLY_CAPACITY: usize = 8;
+const LOCAL_MESSAGE_CAPACITY: usize = 8;
+const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
+const MAX_TRAILER_SIZE: usize = 68;
+const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZE;
 
 /// Zero-allocation bounded stack buffer for logging on the trap hot-path.
 struct FixedWriter<const N: usize> {
@@ -84,10 +89,32 @@ impl Default for PendingReply {
     }
 }
 
+// Ordinary local Mach messages (not XPC replies) have a separate FIFO. They
+// share the bounded transport claim and notification epoch so a sender on one
+// guest thread can wake a RunLoop receive on another without host allocation.
+#[derive(Clone, Copy)]
+struct LocalMessage {
+    bytes: [u8; LOCAL_MESSAGE_BYTES],
+    length: usize,
+    port: u32,
+}
+
+impl Default for LocalMessage {
+    fn default() -> Self {
+        Self {
+            bytes: [0; LOCAL_MESSAGE_BYTES],
+            length: 0,
+            port: 0,
+        }
+    }
+}
+
 struct Buffers {
     request: [u8; 4096],
     replies: [PendingReply; REPLY_CAPACITY],
     reply_count: usize,
+    local_messages: [LocalMessage; LOCAL_MESSAGE_CAPACITY],
+    local_message_count: usize,
     connections: [u32; 8],
 }
 
@@ -108,6 +135,8 @@ impl Default for State {
                 request: [0; 4096],
                 replies: [PendingReply::default(); REPLY_CAPACITY],
                 reply_count: 0,
+                local_messages: [LocalMessage::default(); LOCAL_MESSAGE_CAPACITY],
+                local_message_count: 0,
                 connections: [0; 8],
             }),
         }
@@ -165,6 +194,14 @@ impl Buffers {
         }
         self.reply_count -= 1;
         self.replies[self.reply_count] = PendingReply::default();
+    }
+
+    fn remove_local_message(&mut self, index: usize) {
+        for position in index..self.local_message_count - 1 {
+            self.local_messages[position] = self.local_messages[position + 1];
+        }
+        self.local_message_count -= 1;
+        self.local_messages[self.local_message_count] = LocalMessage::default();
     }
 }
 
@@ -515,32 +552,280 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
     result
 }
 
+pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
+    let direct = process.ports.has_receive(port);
+    let port_set = process.ports.has_port_set(port);
+    if !direct && !port_set {
+        return false;
+    }
+    process
+        .xpc
+        .with(|buffers| {
+            (0..buffers.local_message_count).any(|index| {
+                let member = buffers.local_messages[index].port;
+                (direct && member == port)
+                    || (port_set && process.ports.port_set_contains(port, member))
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Enqueue an ordinary send-only Mach message to a receive right owned by this
+/// process. Known XPC services are attempted by the caller first; this FIFO is
+/// for local producers such as libdispatch's main-queue RunLoop wakeup.
+pub(super) fn send_local(
+    process: &Process,
+    frame: &TrapFrame,
+    address: u64,
+    message_size: usize,
+) -> u32 {
+    let a = frame.arguments;
+    let port = a[3] as u32;
+    let Some(read) = process.copy_in else {
+        return INVALID_DATA;
+    };
+    if address == 0 || !(24..=LOCAL_MESSAGE_BODY_CAPACITY).contains(&message_size) {
+        return INVALID_DATA;
+    }
+    if !process.ports.has_receive(port)
+        || (a[4] as u32 != 0 && !process.ports.has_send(a[4] as u32))
+    {
+        return SEND_INVALID_DEST;
+    }
+    let result = process.xpc.with(|buffers| {
+        for index in (0..buffers.local_message_count).rev() {
+            if !process
+                .ports
+                .has_receive(buffers.local_messages[index].port)
+            {
+                buffers.remove_local_message(index);
+            }
+        }
+        if buffers.local_message_count == LOCAL_MESSAGE_CAPACITY {
+            return SEND_TIMED_OUT;
+        }
+        let slot = &mut buffers.local_messages[buffers.local_message_count];
+        slot.bytes.fill(0);
+        slot.length = message_size;
+        slot.port = port;
+        if unsafe {
+            read(
+                process.host_context,
+                address,
+                slot.bytes.as_mut_ptr(),
+                message_size,
+            )
+        } != 0
+        {
+            *slot = LocalMessage::default();
+            return INVALID_DATA;
+        }
+        if word(&slot.bytes, 4) != Some(message_size as u32)
+            || word(&slot.bytes, 8) != Some(port)
+            || word(&slot.bytes, 12) != Some((a[3] >> 32) as u32)
+            || word(&slot.bytes, 16) != Some(a[4] as u32)
+            || word(&slot.bytes, 20) != Some((a[4] >> 32) as u32)
+        {
+            *slot = LocalMessage::default();
+            return SEND_INVALID_DEST;
+        }
+        buffers.local_message_count += 1;
+        0
+    });
+    if result == Some(0) {
+        process.workqueue.machport_message_arrived(port);
+        process.workqueue.dispatch_manager_message_arrived();
+        process.xpc.notify();
+    }
+    // A nested/concurrent trap cannot safely alias the transport buffers. Do
+    // not turn that temporary inability to enqueue into a successful send.
+    result.unwrap_or(SEND_TIMED_OUT)
+}
+
+fn encode_trailer(
+    process: &Process,
+    bytes: &mut [u8],
+    length: usize,
+    trailer: usize,
+    sender: ReplySender,
+) {
+    bytes[length..length + trailer].fill(0);
+    put(bytes, length + 4, trailer as u32);
+    if trailer >= 20 {
+        let (uid, pid) = match sender {
+            ReplySender::LocalProcess => (501, process.pid),
+            ReplySender::Bootstrap => (0, 1),
+        };
+        put(bytes, length + 12, uid);
+        put(bytes, length + 16, uid);
+        if trailer >= 52 {
+            for (field, value) in [
+                u32::MAX,
+                uid,
+                uid,
+                uid,
+                uid,
+                pid,
+                100,
+                process.thread_id as u32,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(bytes, length + 20 + field * 4, value);
+            }
+        }
+    }
+}
+
+fn requested_trailer(options: u64) -> Option<usize> {
+    match (options >> 24) & 0xff {
+        0 => Some(8),
+        1 => Some(12),
+        2 => Some(20),
+        3 => Some(52),
+        4 => Some(60),
+        7 => Some(68),
+        _ => None,
+    }
+}
+
+struct ReceiveLayout {
+    address: u64,
+    capacity: usize,
+}
+
+fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveLayout> {
+    let a = frame.arguments;
+    if a[1] & 0x1_0000_0000 == 0 {
+        return (a[2] == 0).then_some(ReceiveLayout {
+            address: a[0],
+            capacity: a[6] as u32 as usize,
+        });
+    }
+    if a[2] >> 32 != 2 {
+        return None;
+    }
+    let read = process.copy_in?;
+    let mut vectors = [0u8; 48];
+    if unsafe {
+        read(
+            process.host_context,
+            a[0],
+            vectors.as_mut_ptr(),
+            vectors.len(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    // This vertical slice carries an ordinary message, not an XPC auxiliary
+    // activity vector. A nonempty auxiliary output remains explicitly outside
+    // the boundary instead of being silently discarded.
+    if word(&vectors, 40)? != 0 {
+        return None;
+    }
+    let data = u64::from_le_bytes(vectors[..8].try_into().ok()?);
+    let receive_address = u64::from_le_bytes(vectors[8..16].try_into().ok()?);
+    Some(ReceiveLayout {
+        // mach_msg_vector_t: data, rcv_addr, send_size, rcv_size.
+        // A distinct overwrite buffer takes precedence over the send buffer.
+        address: if receive_address != 0 {
+            receive_address
+        } else {
+            data
+        },
+        capacity: word(&vectors, 20)? as usize,
+    })
+}
+
+fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let a = frame.arguments;
+    let port = (a[5] >> 32) as u32;
+    let direct = process.ports.has_receive(port);
+    let port_set = process.ports.has_port_set(port);
+    if !direct && !port_set {
+        return None;
+    }
+    let layout = local_receive_layout(process, frame)?;
+    if layout.address == 0 {
+        return None;
+    }
+    let trailer = requested_trailer(a[1])?;
+    let write = process.copy_out?;
+    process.xpc.with(|buffers| {
+        let index = (0..buffers.local_message_count).find(|index| {
+            let member = buffers.local_messages[*index].port;
+            (direct && member == port)
+                || (port_set && process.ports.port_set_contains(port, member))
+        })?;
+        let message = &mut buffers.local_messages[index];
+        let length = message.length;
+        if layout.capacity < length + trailer {
+            return Some(RCV_TOO_LARGE);
+        }
+        encode_trailer(
+            process,
+            &mut message.bytes,
+            length,
+            trailer,
+            ReplySender::LocalProcess,
+        );
+        if unsafe {
+            write(
+                process.host_context,
+                layout.address,
+                message.bytes.as_ptr(),
+                length + trailer,
+            )
+        } != 0
+        {
+            return Some(RCV_INVALID_DATA);
+        }
+        buffers.remove_local_message(index);
+        Some(0)
+    })?
+}
+
+fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
+    if !vector {
+        if let Some(result) = receive_once(process, frame) {
+            return Some(result);
+        }
+    }
+    receive_local_once(process, frame)
+}
+
 pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     process.copy_out?;
     let a = frame.arguments;
+    let vector = a[1] & 0x1_0000_0000 != 0;
     if a[1] & 3 != 2
-        || a[1] & 0x1_0000_0000 != 0
-        || a[2] != 0
-        || !matches!((a[1] >> 24) & 0xff, 0 | 1 | 2 | 3 | 4 | 7)
+        || (!vector && a[2] != 0)
+        || (vector && a[2] >> 32 != 2)
+        || requested_trailer(a[1]).is_none()
     {
+        return None;
+    }
+    if vector && !local_receive_layout(process, frame).is_some_and(|layout| layout.address != 0) {
         return None;
     }
     let port = (a[5] >> 32) as u32;
     let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
-        return receive_once(process, frame);
+        return receive_ready(process, frame, vector);
     };
     if a[1] & 0x100 != 0 {
-        return receive_once(process, frame);
+        return receive_ready(process, frame, vector);
     }
     loop {
         let observed = *process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(result) = receive_once(process, frame) {
+        if let Some(result) = receive_ready(process, frame, vector) {
             return Some(result);
         }
         if process.stopping.load(Ordering::Acquire) {
             return Some(0x10004005);
         }
-        if !process.ports.has_receive(port) {
+        if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
             return Some(0x10004002);
         }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
@@ -548,8 +833,8 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
             continue;
         }
         // As with ulock, let another guest worker execute while the calling
-        // thread waits for a real reply. Never hold the notification mutex
-        // while reacquiring the guest execution gate.
+        // thread waits for a real reply or local message. Never hold the
+        // notification mutex while reacquiring the guest execution gate.
         unsafe {
             leave();
         }
@@ -574,48 +859,15 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let write = process.copy_out?;
     process.xpc.with(|buffers| {
         let index = (0..buffers.reply_count).find(|index| buffers.replies[*index].port == port)?;
-        let trailer = match (a[1] >> 24) & 0xff {
-            0 => 8,
-            1 => 12,
-            2 => 20,
-            3 => 52,
-            4 => 60,
-            7 => 68,
-            _ => return None,
-        };
+        let trailer = requested_trailer(a[1])?;
         let length = buffers.replies[index].length;
         if (a[6] as u32 as usize) < length + trailer {
             return Some(RCV_TOO_LARGE);
         }
         {
-            let (uid, pid) = match buffers.replies[index].sender {
-                ReplySender::LocalProcess => (501, process.pid),
-                ReplySender::Bootstrap => (0, 1),
-            };
+            let sender = buffers.replies[index].sender;
             let reply = &mut buffers.replies[index].bytes;
-            reply[length..length + trailer].fill(0);
-            put(reply, length + 4, trailer as u32);
-            if trailer >= 20 {
-                put(reply, length + 12, uid);
-                put(reply, length + 16, uid);
-            }
-            if trailer >= 52 {
-                for (field, value) in [
-                    u32::MAX,
-                    uid,
-                    uid,
-                    uid,
-                    uid,
-                    pid,
-                    100,
-                    process.thread_id as u32,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    put(reply, length + 20 + field * 4, value);
-                }
-            }
+            encode_trailer(process, reply, length, trailer, sender);
             if unsafe { write(process.host_context, a[0], reply.as_ptr(), length + trailer) } != 0 {
                 return Some(RCV_INVALID_DATA);
             }

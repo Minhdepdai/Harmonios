@@ -20,8 +20,19 @@ interface SysrootManifest {
   files: string[];
 }
 
+interface CompatReport {
+  appExecuted?: boolean;
+}
+
+interface FrameRecord {
+  source: string;
+  nonBlackPixels: number;
+  nonTransparentPixels: number;
+}
+
 interface FrameDiagnostics {
   totalFrames?: number;
+  recentFrames?: FrameRecord[];
 }
 
 @Entry
@@ -91,15 +102,17 @@ struct AppRunner {
     if (this.framePolling) return;
     this.framePolling = true;
     const runtime = this.ensureRuntime();
-    runtime.resetFrameDiagnostics();
     try {
       for (let attempt = 0; attempt < 480 && !this.frameVisible; ++attempt) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 500));
         try {
           const diagnostics = JSON.parse(runtime.getFrameDiagnostics()) as FrameDiagnostics;
-          if ((diagnostics.totalFrames ?? 0) > 0) {
+          const validFrame = diagnostics.recentFrames?.some((frame) =>
+            frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
+            (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
+          if (validFrame) {
             this.frameVisible = true;
-            this.rendererStatus = 'Connected';
+            this.rendererStatus = 'First valid guest frame';
           }
         } catch (_) {}
       }
@@ -226,6 +239,8 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
       const result = await this.ensureRuntime().runDiagnostics(directory, `${appDirectory}/${manifest.executable}`, sysrootDirectory);
+      const preflight = JSON.parse(result.compatReport) as CompatReport;
+      preflight.appExecuted = result.runtimeVerification.appExecuted;
       const reportPath = `${context.filesDir}/compat-report.json`;
       const saved = `{"timestamp":${Date.now()},` +
         `"target":${JSON.stringify(manifest)},"targetImage":${JSON.stringify(result.targetImage)},` +
@@ -234,6 +249,7 @@ struct AppRunner {
         `"rebaseProbe":${JSON.stringify(result.rebaseProbe)},` +
         `"dyldBootstrap":${JSON.stringify(result.dyldBootstrap)},` +
         `"runtimeVerification":${JSON.stringify(result.runtimeVerification)},` +
+        `"preflight":${JSON.stringify(preflight)},` +
         `"caRendererProbe":${result.caRendererProbe || "{}"},` +
         `"frameDiagnostics":${result.frameDiagnostics || "{}"}}`;
       try {

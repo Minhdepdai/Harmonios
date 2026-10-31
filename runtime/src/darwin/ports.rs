@@ -151,11 +151,20 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
         }
         MachTrap::TimerDestroy => return Some(process.ports.destroy(frame.arguments[0] as u32)),
-        MachTrap::TimerArm | MachTrap::TimerArmLeeway => {
+        MachTrap::TimerArm => {
             return Some(
                 process
                     .ports
                     .arm_timer(frame.arguments[0] as u32, frame.arguments[1]),
+            );
+        }
+        MachTrap::TimerArmLeeway => {
+            // mk_timer_arm_leeway(name, flags, expire_time, leeway): flags and
+            // leeway do not move the absolute deadline out of argument two.
+            return Some(
+                process
+                    .ports
+                    .arm_timer(frame.arguments[0] as u32, frame.arguments[2]),
             );
         }
         MachTrap::TimerCancel => {
@@ -557,6 +566,22 @@ mod tests {
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
         assert!(!process.ports.has_receive(timer));
+    }
+
+    #[test]
+    fn timer_arm_leeway_reads_the_deadline_from_argument_two() {
+        let process = Process::new(1, 0, 2);
+        let mut frame = trap_frame(MachTrap::TimerCreate, [0; 8]);
+        assert!(process.dispatch(&mut frame));
+        let timer = frame.result[0] as u32;
+        frame = trap_frame(
+            MachTrap::TimerArmLeeway,
+            [timer as u64, 1, TIMER_DEADLINE, 0x1234_5678, 0, 0, 0, 0],
+        );
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], code(KernReturn::Success));
+        assert_eq!(process.ports.timer_deadline(timer), Some(TIMER_DEADLINE));
+        assert_ne!(process.ports.timer_deadline(timer), Some(1));
     }
 
     #[test]

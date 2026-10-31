@@ -450,15 +450,17 @@ impl Space {
         0
     }
 
-    #[cfg(test)]
     pub fn port_set_contains(&self, port_set: u32, member: u32) -> bool {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;
+        let Some(words) = self.members.get(set_index) else {
+            return false;
+        };
+        let Some(word) = words.get(member_index / 64) else {
+            return false;
+        };
         self.has_port_set(port_set)
-            && self.members.get(set_index).is_some_and(|words| {
-                words[member_index / 64].load(Ordering::Acquire) & (1u64 << (member_index % 64))
-                    != 0
-            })
+            && word.load(Ordering::Acquire) & (1u64 << (member_index % 64)) != 0
     }
 
     pub fn has_receive(&self, name: u32) -> bool {

@@ -53,6 +53,8 @@ pub type VmRemap = unsafe extern "C" fn(
     u32,
 ) -> u32;
 pub type VmDeallocate = unsafe extern "C" fn(*const c_void, u64, u64) -> u32;
+pub type VmReallocate =
+    unsafe extern "C" fn(*const c_void, u64, u64, *mut u64, u64, u64, u32, u32) -> u32;
 pub type Open =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, u32, *mut i32) -> u32;
 pub type Close = unsafe extern "C" fn(*const c_void, i32) -> u32;
@@ -134,6 +136,7 @@ pub struct Process {
     pub(crate) aot_map_file: Option<AotMapFile>,
     pub(crate) fcntl: Option<Fcntl>,
     pub(crate) vm_deallocate: Option<VmDeallocate>,
+    pub(crate) vm_reallocate: Option<VmReallocate>,
     pub(crate) open: Option<Open>,
     pub(crate) close: Option<Close>,
     pub(crate) duplicate: Option<Duplicate>,
@@ -271,6 +274,7 @@ impl Process {
             aot_map_file: None,
             fcntl: None,
             vm_deallocate: None,
+            vm_reallocate: None,
             open: None,
             close: None,
             duplicate: None,
@@ -1522,6 +1526,17 @@ pub unsafe extern "C" fn hm_process_set_display(
     }
 }
 
+/// Return the current guest display scale used to convert surface pixels to
+/// UIKit points. A missing or invalid process configuration falls back to 1.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_display_scale(process: *const Process) -> f32 {
+    process
+        .as_ref()
+        .map(|process| process.display_scale)
+        .filter(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0)
+}
+
 /// # Safety
 /// Configure before guest execution. Clock callback is live and signal safe.
 #[no_mangle]
@@ -1593,6 +1608,20 @@ pub unsafe extern "C" fn hm_process_set_vm_deallocate(
 ) {
     if let Some(process) = process.as_mut() {
         process.vm_deallocate = callback;
+    }
+}
+
+/// Register content-preserving VM reallocation for the same live cache context.
+/// # Safety
+/// Configure before guest execution. The callback must leave the old mapping
+/// intact unless a replacement has been mapped and populated successfully.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_vm_reallocate(
+    process: *mut Process,
+    callback: Option<VmReallocate>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.vm_reallocate = callback;
     }
 }
 

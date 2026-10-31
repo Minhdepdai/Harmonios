@@ -2,8 +2,8 @@
 //!
 //! The dispatch manager's EVFILT_USER state is separate from workloop event
 //! snapshots. Native workers lease real registered events while the execution
-//! gate serializes guest/pager access. Ordinary file kqueues, Mach message
-//! event delivery and full ownership/QoS inheritance remain unsupported.
+//! gate serializes guest/pager access. Ordinary file kqueues, direct Mach
+//! message receipt and full ownership/QoS inheritance remain unsupported.
 
 use super::{threads, workloop_sync, CopyIn, CopyOut, Process, TrapFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -28,6 +28,7 @@ const EV_DISABLE: u16 = 0x0008;
 const EV_RECEIPT: u16 = 0x0040;
 const EV_ERROR: u16 = 0x4000;
 
+const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
 const EVFILT_MEMORYSTATUS: i16 = -14;
@@ -45,12 +46,37 @@ const IDENT_MASK: u64 = REDRIVE - 1;
 const KEVENT_QOS_SIZE: usize = 72;
 const MAX_CHANGES: i32 = 64;
 const MAX_EVENTS: i32 = 64;
+const MACHPORT_CAPACITY: usize = 32;
+
+struct MachportRegistration {
+    workloop: AtomicU64,
+    ident: AtomicU64,
+    flags: AtomicU32,
+    ready: AtomicBool,
+    event: [AtomicU64; 9],
+}
+
+impl Default for MachportRegistration {
+    fn default() -> Self {
+        Self {
+            workloop: AtomicU64::new(0),
+            ident: AtomicU64::new(0),
+            flags: AtomicU32::new(0),
+            ready: AtomicBool::new(false),
+            event: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct State {
     sync: workloop_sync::State,
     pub(super) workloop_requests: [AtomicU64; 32],
     workloop_events: [[AtomicU64; 9]; 32],
+    machports: [MachportRegistration; MACHPORT_CAPACITY],
+    machport_leases: [AtomicU64; MACHPORT_CAPACITY],
+    manager_event: [AtomicU64; 9],
+    manager_leased: AtomicBool,
     pub(super) present: AtomicBool,
     pub(super) enabled: AtomicBool,
     pub(super) pending: AtomicBool,
@@ -76,7 +102,7 @@ impl UserNote {
         let filter = i16::from_le_bytes(bytes[8..10].try_into().ok()?);
         if !matches!(
             filter,
-            EVFILT_MACHPORT | EVFILT_USER | EVFILT_MEMORYSTATUS | EVFILT_WORKLOOP
+            EVFILT_TIMER | EVFILT_MACHPORT | EVFILT_USER | EVFILT_MEMORYSTATUS | EVFILT_WORKLOOP
         ) {
             return None;
         }
@@ -100,6 +126,207 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 impl State {
+    pub(super) fn dispatch_manager_message_arrived(&self) {
+        if self.present.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire) {
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn next_manager(&self) -> bool {
+        self.present.load(Ordering::Acquire)
+            && self.enabled.load(Ordering::Acquire)
+            && self.pending.load(Ordering::Acquire)
+            && !self.manager_leased.load(Ordering::Acquire)
+    }
+
+    fn pop_manager(&self, output: *mut u8) -> bool {
+        if !self.next_manager()
+            || self
+                .manager_leased
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return false;
+        }
+        if !self.present.load(Ordering::Acquire)
+            || !self.enabled.load(Ordering::Acquire)
+            || !self.pending.load(Ordering::Acquire)
+        {
+            self.manager_leased.store(false, Ordering::Release);
+            return false;
+        }
+        let mut bytes = [0u8; KEVENT_QOS_SIZE];
+        for (i, word) in self.manager_event.iter().enumerate() {
+            write_u64(&mut bytes, i * 8, word.load(Ordering::Relaxed));
+        }
+        write_u64(&mut bytes, 0, self.ident.load(Ordering::Acquire));
+        bytes[8..10].copy_from_slice(&EVFILT_USER.to_le_bytes());
+        let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+            & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+        bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+        write_u64(&mut bytes, 16, self.udata.load(Ordering::Acquire));
+        let fflags = self.fflags.load(Ordering::Acquire) & !NOTE_FFCTRLMASK;
+        bytes[24..28].copy_from_slice(&fflags.to_le_bytes());
+        write_u64(&mut bytes, 32, self.data.load(Ordering::Acquire));
+        if self.clear.load(Ordering::Acquire) {
+            self.pending.store(false, Ordering::Release);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        true
+    }
+
+    fn finish_manager(&self) {
+        self.manager_leased.store(false, Ordering::Release);
+    }
+
+    fn apply_machport(
+        &self,
+        process: &Process,
+        workloop: u64,
+        note: UserNote,
+        event: &[u8; KEVENT_QOS_SIZE],
+    ) -> Result<(), u32> {
+        const CONTROL_FLAGS: u16 = EV_ADD
+            | EV_DELETE
+            | EV_ENABLE
+            | EV_DISABLE
+            | EV_RECEIPT
+            | 0x0010
+            | 0x0020
+            | 0x0080
+            | 0x0100
+            | 0x0200;
+        if note.flags & !CONTROL_FLAGS != 0 || note.flags & (EV_ADD | EV_DELETE) == 0 {
+            return Err(EINVAL);
+        }
+        if workloop == 0 || note.ident == 0 || note.ident > u32::MAX as u64 {
+            return Err(EINVAL);
+        }
+        let port = note.ident as u32;
+        if process.ports.is_reply(port) {
+            return Err(ENOTSUP);
+        }
+        if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
+            return Err(ENOENT);
+        }
+        let existing = self.machports.iter().position(|registration| {
+            registration.workloop.load(Ordering::Acquire) == workloop
+                && registration.ident.load(Ordering::Acquire) == note.ident
+        });
+        if note.flags & EV_DELETE != 0 {
+            let Some(index) = existing else {
+                return Err(ENOENT);
+            };
+            let registration = &self.machports[index];
+            registration.ready.store(false, Ordering::Release);
+            registration.flags.store(0, Ordering::Release);
+            registration.ident.store(0, Ordering::Release);
+            registration.workloop.store(0, Ordering::Release);
+            return Ok(());
+        }
+        let index = match existing.or_else(|| {
+            self.machports
+                .iter()
+                .position(|registration| registration.workloop.load(Ordering::Acquire) == 0)
+        }) {
+            Some(index) => index,
+            None => return Err(35),
+        };
+        let registration = &self.machports[index];
+        for (i, word) in registration.event.iter().enumerate() {
+            word.store(read_u64(event, i * 8), Ordering::Relaxed);
+        }
+        registration.ident.store(note.ident, Ordering::Relaxed);
+        registration
+            .flags
+            .store(note.flags as u32, Ordering::Relaxed);
+        registration.ready.store(
+            note.flags & EV_DISABLE == 0 && super::xpc::local_message_waiting(process, port),
+            Ordering::Release,
+        );
+        registration.workloop.store(workloop, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn machport_message_arrived(&self, port: u32) {
+        for registration in &self.machports {
+            if registration.workloop.load(Ordering::Acquire) != 0
+                && registration.ident.load(Ordering::Acquire) == port as u64
+                && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
+            {
+                registration.ready.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn machport_leased(&self, workloop: u64) -> bool {
+        self.workloop_requests.iter().any(|slot| {
+            let value = slot.load(Ordering::Acquire);
+            value & IDENT_MASK == workloop && value & LEASED != 0
+        }) || self
+            .machport_leases
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == workloop)
+    }
+
+    fn next_machport_workloop(&self) -> u64 {
+        for registration in &self.machports {
+            let workloop = registration.workloop.load(Ordering::Acquire);
+            if workloop != 0
+                && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
+                && registration.ready.load(Ordering::Acquire)
+                && !self.machport_leased(workloop)
+            {
+                return workloop;
+            }
+        }
+        0
+    }
+
+    fn pop_machport(&self, workloop: u64, output: *mut u8) -> bool {
+        if self.machport_leased(workloop) {
+            return false;
+        }
+        let Some(lease) = self
+            .machport_leases
+            .iter()
+            .position(|slot| slot.load(Ordering::Acquire) == 0)
+        else {
+            return false;
+        };
+        if self.machport_leases[lease]
+            .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        for registration in &self.machports {
+            if registration.workloop.load(Ordering::Acquire) != workloop
+                || registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) != 0
+                || !registration.ready.swap(false, Ordering::AcqRel)
+            {
+                continue;
+            }
+            let mut bytes = [0u8; KEVENT_QOS_SIZE];
+            for (i, word) in registration.event.iter().enumerate() {
+                write_u64(&mut bytes, i * 8, word.load(Ordering::Relaxed));
+            }
+            let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+            bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+            if u32::from_le_bytes(bytes[24..28].try_into().unwrap()) & 2 == 0 {
+                // Without direct-receive options, data names the actual member
+                // whose queue became ready (including a port-set member).
+                write_u64(&mut bytes, 32, registration.ident.load(Ordering::Acquire));
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+            self.machport_leases[lease].store(workloop, Ordering::Release);
+            return true;
+        }
+        self.machport_leases[lease].store(0, Ordering::Release);
+        false
+    }
+
     fn matches(&self, note: UserNote) -> bool {
         self.present.load(Ordering::Acquire) && self.ident.load(Ordering::Relaxed) == note.ident
     }
@@ -168,7 +395,7 @@ impl State {
             );
             return Ok(());
         }
-        if matches!(note.filter, EVFILT_MACHPORT | EVFILT_MEMORYSTATUS) {
+        if matches!(note.filter, EVFILT_MEMORYSTATUS | EVFILT_TIMER) {
             const CONTROL_FLAGS: u16 = EV_ADD
                 | EV_DELETE
                 | EV_ENABLE
@@ -182,11 +409,9 @@ impl State {
             if note.flags & !CONTROL_FLAGS != 0 || note.flags & (EV_ADD | EV_DELETE) == 0 {
                 return Err(EINVAL);
             }
-            // Memory-pressure and workloop knotes are control objects for
-            // framework event sources. This single-thread runtime cannot
-            // execute host worker threads or synthesize pressure callbacks,
-            // but registration and soft-delete receipts are valid and must
-            // not be reported as an unsupported syscall.
+            // Memory-pressure and timer knotes are control objects for framework
+            // event sources. Registration and soft-delete receipts are valid,
+            // but this boundary does not synthesize pressure or expiry events.
             return Ok(());
         }
         let present = self.matches(note);
@@ -209,6 +434,9 @@ impl State {
         }
 
         if !present {
+            for (i, word) in self.manager_event.iter().enumerate() {
+                word.store(read_u64(event, i * 8), Ordering::Relaxed);
+            }
             self.ident.store(note.ident, Ordering::Relaxed);
             self.udata.store(note.udata, Ordering::Relaxed);
             self.fflags.store(note.fflags, Ordering::Relaxed);
@@ -222,8 +450,12 @@ impl State {
             return Ok(());
         }
 
+        for (i, word) in self.manager_event.iter().enumerate() {
+            word.store(read_u64(event, i * 8), Ordering::Relaxed);
+        }
         self.udata.store(note.udata, Ordering::Relaxed);
         self.data.store(note.data, Ordering::Relaxed);
+        self.clear.store(flags & 0x0020 != 0, Ordering::Relaxed);
         let control = note.fflags & NOTE_FFCTRLMASK;
         let value = note.fflags & NOTE_FFLAGSMASK;
         let mut stored = self.fflags.load(Ordering::Relaxed);
@@ -370,6 +602,14 @@ fn dispatch_changes(
             }
         };
         let apply = || {
+            if note.filter == EVFILT_MACHPORT {
+                if !workloop {
+                    return Err(ENOTSUP);
+                }
+                return process
+                    .workqueue
+                    .apply_machport(process, frame.arguments[0], note, &event);
+            }
             let command = note.fflags & 0xf;
             if note.filter != EVFILT_WORKLOOP || !matches!(command, 4 | 8) {
                 return process.workqueue.apply_event(note, &event);
@@ -501,6 +741,11 @@ pub unsafe extern "C" fn hm_process_finish_workloop(process: *const Process, ide
     let Some(process) = process.as_ref() else {
         return;
     };
+    for slot in &process.workqueue.machport_leases {
+        if slot.load(Ordering::Acquire) == ident {
+            slot.store(0, Ordering::Release);
+        }
+    }
     for slot in &process.workqueue.workloop_requests {
         let value = slot.load(Ordering::Acquire);
         if value & IDENT_MASK == ident && value & LEASED != 0 {
@@ -509,6 +754,86 @@ pub unsafe extern "C" fn hm_process_finish_workloop(process: *const Process, ide
             return;
         }
     }
+}
+
+/// Return a ready, enabled dynamic workloop without consuming its readiness.
+/// Zero means no schedulable Machport workloop. Ordinary and Machport leases
+/// are both respected, so an idle workloop can be discovered without faking a
+/// userspace thread request.
+/// # Safety
+/// The process is live and native guest execution is serialized by its gate.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_next_machport_workloop(process: *const Process) -> u64 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    process.workqueue.next_machport_workloop()
+}
+
+/// Return whether the process dispatch manager has a deliverable pending event.
+/// This only peeks; pop consumes pending according to EV_CLEAR and leases the
+/// single event-manager upcall until `hm_process_finish_manager`.
+/// # Safety
+/// The process is live and native guest execution is serialized by its gate.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_next_manager_event(process: *const Process) -> bool {
+    let Some(process) = process.as_ref() else {
+        return false;
+    };
+    process.workqueue.next_manager()
+}
+
+/// Pop the actual dispatch-manager EVFILT_USER event. No EVFILT_WORKLOOP or
+/// direct-receive completion is synthesized. The event retains its registered
+/// identity, udata, stored fflags/data and QoS/ext layout.
+/// # Safety
+/// The process is live and output points to 72 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_pop_manager_event(
+    process: *const Process,
+    output: *mut u8,
+) -> bool {
+    let Some(process) = process.as_ref() else {
+        return false;
+    };
+    if output.is_null() {
+        return false;
+    }
+    process.workqueue.pop_manager(output)
+}
+
+/// Release the single dispatch-manager upcall lease after it parks.
+/// # Safety
+/// The process is live and native guest execution is serialized by its gate.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_finish_manager(process: *const Process) {
+    let Some(process) = process.as_ref() else {
+        return;
+    };
+    process.workqueue.finish_manager();
+}
+
+/// Pop one real EVFILT_MACHPORT readiness record and lease its workloop until
+/// `hm_process_finish_workloop`. The 72-byte event keeps its port/port-set ident.
+/// This is readiness,
+/// not a completed direct receive: fflags/ext message delivery remains the
+/// native upcall layer's responsibility and must not be inferred from this API.
+/// # Safety
+/// The process is live and output points to 72 writable bytes. Call only while
+/// holding the native guest execution gate for `workloop`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_pop_machport_event(
+    process: *const Process,
+    workloop: u64,
+    output: *mut u8,
+) -> bool {
+    let Some(process) = process.as_ref() else {
+        return false;
+    };
+    if output.is_null() || workloop == 0 {
+        return false;
+    }
+    process.workqueue.pop_machport(workloop, output)
 }
 
 #[cfg(test)]
@@ -598,6 +923,55 @@ mod tests {
             data: 0,
             udata: !7,
         }
+    }
+
+    fn register_manager(process: &Process, memory: &mut Memory, flags: u16, fflags: u32) {
+        let note = manager_note(flags, fflags);
+        write_event(memory, 0, note);
+        memory.0[12..16].copy_from_slice(&0x21ffu32.to_le_bytes());
+        let mut trap = frame(BASE, 1, BASE + 0x100, 1, 0x23);
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result, [0, 0]);
+    }
+
+    fn register_machport(
+        process: &Process,
+        memory: &mut Memory,
+        workloop: u64,
+        port: u32,
+        flags: u16,
+    ) -> TrapFrame {
+        let mut note = manager_note(flags, 0);
+        note.filter = EVFILT_MACHPORT;
+        note.ident = port as u64;
+        write_event(memory, 0, note);
+        let mut trap = frame(BASE, 1, BASE + 0x100, 1, 0x403);
+        trap.number = 375;
+        trap.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap));
+        trap
+    }
+
+    fn send_local_message(process: &Process, memory: &mut Memory, port: u32, id: u32) -> u32 {
+        for (index, value) in [0x13, 24, port, 0, 0, id].into_iter().enumerate() {
+            memory.0[0x200 + index * 4..0x200 + index * 4 + 4]
+                .copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                BASE + 0x200,
+                0x4_0000_0011,
+                (24 << 32) | 0x13,
+                port as u64,
+                (id as u64) << 32,
+                0,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        super::super::xpc::send_local(process, &frame, BASE + 0x200, 24)
     }
 
     #[test]
@@ -774,6 +1148,83 @@ mod tests {
     }
 
     #[test]
+    fn manager_send_local_produces_real_event_and_idle_delivery() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        register_manager(
+            &process,
+            &mut memory,
+            EV_ADD | EV_ENABLE,
+            NOTE_FFCOPY | 0x123,
+        );
+        unsafe {
+            assert!(!hm_process_next_manager_event(&process));
+        }
+        assert_eq!(send_local_message(&process, &mut memory, port, 90), 0);
+        unsafe {
+            assert!(hm_process_next_manager_event(&process));
+            assert!(hm_process_next_manager_event(&process));
+        }
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            assert!(!hm_process_next_manager_event(&process));
+        }
+        assert_eq!(read_u64(&event, 0), 1);
+        assert_eq!(
+            i16::from_le_bytes(event[8..10].try_into().unwrap()),
+            EVFILT_USER
+        );
+        assert_eq!(read_u64(&event, 16), !7);
+        assert_eq!(u32::from_le_bytes(event[24..28].try_into().unwrap()), 0x123);
+        assert_eq!(read_u64(&event, 32), 0);
+        assert_eq!(
+            u32::from_le_bytes(event[12..16].try_into().unwrap()),
+            0x21ff
+        );
+        unsafe {
+            hm_process_finish_manager(&process);
+            assert!(hm_process_next_manager_event(&process));
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            hm_process_finish_manager(&process);
+        }
+    }
+
+    #[test]
+    fn manager_clear_disable_and_delete_control_pending_and_delivery() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        register_manager(&process, &mut memory, EV_ADD | EV_ENABLE | 0x20, 0);
+        assert_eq!(send_local_message(&process, &mut memory, port, 91), 0);
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            assert!(!hm_process_next_manager_event(&process));
+            hm_process_finish_manager(&process);
+            assert!(!hm_process_next_manager_event(&process));
+        }
+        assert_eq!(send_local_message(&process, &mut memory, port, 92), 0);
+        register_manager(&process, &mut memory, EV_ADD | EV_DISABLE, 0);
+        unsafe {
+            assert!(!hm_process_next_manager_event(&process));
+            assert!(!hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+        }
+        register_manager(&process, &mut memory, EV_ADD | EV_ENABLE, 0);
+        unsafe {
+            assert!(hm_process_next_manager_event(&process));
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            hm_process_finish_manager(&process);
+        }
+        register_manager(&process, &mut memory, EV_DELETE, 0);
+        assert_eq!(send_local_message(&process, &mut memory, port, 93), 0);
+        unsafe {
+            assert!(!hm_process_next_manager_event(&process));
+        }
+    }
+
+    #[test]
     fn unknown_workloop_command_returns_an_error_receipt() {
         let mut memory = Memory(vec![0u8; 0x300]);
         let mut note = manager_note(EV_ADD | EV_ENABLE | 0x0100, 0);
@@ -796,7 +1247,7 @@ mod tests {
     }
 
     #[test]
-    fn machport_control_registration_returns_without_faking_events() {
+    fn machport_process_workqueue_registration_is_explicitly_unsupported() {
         let mut memory = Memory(vec![0u8; 0x300]);
         let mut note = manager_note(EV_ADD | EV_ENABLE | 0x0080 | 0x0100 | 0x0200, 0);
         note.filter = EVFILT_MACHPORT;
@@ -811,9 +1262,272 @@ mod tests {
             u64::from(KEVENT_FLAG_WORKQ | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS),
         );
         assert!(process.dispatch(&mut trap));
-        assert_eq!(trap.result, [0, 0]);
+        assert_eq!(trap.result, [1, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert_eq!(read_u64(&memory.0, 0x120), u64::from(ENOTSUP));
         assert!(!process.workqueue.present.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn machport_registration_and_matching_send_produce_real_readiness() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let first = process.ports.construct(0x10).unwrap();
+        let second = process.ports.construct(0x10).unwrap();
+        let workloop = 0x4000;
+        assert_eq!(
+            register_machport(&process, &mut memory, workloop, first, EV_ADD | EV_ENABLE).result,
+            [0, 0]
+        );
+        assert_eq!(
+            register_machport(&process, &mut memory, workloop, second, EV_ADD | EV_ENABLE).result,
+            [0, 0]
+        );
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+        assert_eq!(send_local_message(&process, &mut memory, first, 77), 0);
+        unsafe {
+            assert!(hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+        assert_eq!(read_u64(&event, 0), first as u64);
+        assert_eq!(
+            i16::from_le_bytes(event[8..10].try_into().unwrap()),
+            EVFILT_MACHPORT
+        );
+        assert_eq!(read_u64(&event, 16), !7);
+        assert_eq!(read_u64(&event, 32), first as u64);
+        unsafe {
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            hm_process_finish_workloop(&process, workloop);
+        }
+        assert_eq!(send_local_message(&process, &mut memory, second, 78), 0);
+        unsafe {
+            assert!(hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+        assert_eq!(read_u64(&event, 0), second as u64);
+    }
+
+    #[test]
+    fn next_machport_workloop_peeks_without_consuming_and_honors_lease() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x4000;
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        unsafe {
+            assert_eq!(hm_process_next_machport_workloop(&process), 0);
+        }
+        assert_eq!(send_local_message(&process, &mut memory, port, 82), 0);
+        unsafe {
+            assert_eq!(hm_process_next_machport_workloop(&process), workloop);
+            assert_eq!(hm_process_next_machport_workloop(&process), workloop);
+        }
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            assert_eq!(hm_process_next_machport_workloop(&process), 0);
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            hm_process_finish_workloop(&process, workloop);
+            assert_eq!(hm_process_next_machport_workloop(&process), 0);
+        }
+        assert_eq!(send_local_message(&process, &mut memory, port, 83), 0);
+        unsafe {
+            assert_eq!(hm_process_next_machport_workloop(&process), workloop);
+            assert!(hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            hm_process_finish_workloop(&process, workloop);
+        }
+    }
+
+    #[test]
+    fn machport_disable_enable_and_delete_control_readiness() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x4000;
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        assert_eq!(send_local_message(&process, &mut memory, port, 79), 0);
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_DISABLE);
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        unsafe {
+            assert!(hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            hm_process_finish_workloop(&process, workloop);
+        }
+        register_machport(&process, &mut memory, workloop, port, EV_DELETE);
+        assert_eq!(send_local_message(&process, &mut memory, port, 80), 0);
+        unsafe {
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+    }
+
+    #[test]
+    fn machport_capacity_and_invalid_rights_return_real_errors() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        for workloop in 1..=MACHPORT_CAPACITY as u64 {
+            assert_eq!(
+                register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE).result,
+                [0, 0]
+            );
+        }
+        let full = register_machport(
+            &process,
+            &mut memory,
+            0x100,
+            port,
+            EV_ADD | EV_ENABLE | EV_RECEIPT,
+        );
+        assert_eq!(full.result, [1, 0]);
+        assert_eq!(read_u64(&memory.0, 0x120), 35);
+        let invalid = register_machport(
+            &process,
+            &mut memory,
+            0x101,
+            0xdead,
+            EV_ADD | EV_ENABLE | EV_RECEIPT,
+        );
+        assert_eq!(invalid.result, [1, 0]);
+        assert_eq!(read_u64(&memory.0, 0x120), u64::from(ENOENT));
+    }
+
+    #[test]
+    fn full_local_queue_does_not_create_additional_machport_readiness() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x4000;
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        for id in 0..8 {
+            assert_eq!(send_local_message(&process, &mut memory, port, id), 0);
+            unsafe {
+                assert!(hm_process_pop_machport_event(
+                    &process,
+                    workloop,
+                    event.as_mut_ptr()
+                ));
+                hm_process_finish_workloop(&process, workloop);
+            }
+        }
+        assert_eq!(
+            send_local_message(&process, &mut memory, port, 8),
+            0x1000_0004
+        );
+        unsafe {
+            assert!(!hm_process_pop_machport_event(
+                &process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+        }
+    }
+
+    #[test]
+    fn machport_arrival_preserves_gate_balance_while_waking_local_receive() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        static ENTERED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn leave() {
+            LEFT.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        unsafe extern "C" fn enter() {
+            ENTERED.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        let mut memory = Box::new(Memory(vec![0u8; 0x400]));
+        let mut process = Box::new(process(&mut memory));
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x4000;
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        register_manager(&process, &mut memory, EV_ADD | EV_ENABLE, 0);
+        let process_address = (&*process as *const Process) as usize;
+        let receive = TrapFrame {
+            number: -47,
+            arguments: [
+                BASE + 0x300,
+                0x4_0700_020e,
+                0,
+                0,
+                0,
+                (port as u64) << 32,
+                128,
+                0,
+            ],
+            ..Default::default()
+        };
+        let receiver = std::thread::spawn(move || unsafe {
+            super::super::xpc::receive(&*(process_address as *const Process), &receive)
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while LEFT.load(AtomicOrdering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!receiver.is_finished());
+        assert_eq!(send_local_message(&process, &mut memory, port, 81), 0);
+        assert_eq!(receiver.join().unwrap(), Some(0));
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(hm_process_pop_machport_event(
+                &*process,
+                workloop,
+                event.as_mut_ptr()
+            ));
+            hm_process_finish_workloop(&*process, workloop);
+            assert!(hm_process_pop_manager_event(&*process, event.as_mut_ptr()));
+            hm_process_finish_manager(&*process);
+        }
+        assert_eq!(
+            LEFT.load(AtomicOrdering::SeqCst),
+            ENTERED.load(AtomicOrdering::SeqCst)
+        );
     }
 
     #[test]
@@ -835,6 +1549,28 @@ mod tests {
         assert_eq!(trap.result, [0, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
         assert!(!process.workqueue.present.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn timer_control_registration_returns_without_faking_expiry() {
+        let mut memory = Memory(vec![0u8; 0x300]);
+        let mut note = manager_note(EV_ADD | EV_ENABLE, 0);
+        note.filter = EVFILT_TIMER;
+        note.ident = 0x1234;
+        write_event(&mut memory, 0, note);
+        let process = process(&mut memory);
+        let mut trap = frame(
+            BASE,
+            1,
+            BASE + 0x100,
+            16,
+            u64::from(KEVENT_FLAG_WORKQ | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS),
+        );
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result, [0, 0]);
+        assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert!(!process.workqueue.present.load(Ordering::Relaxed));
+        assert!(!process.workqueue.pending.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -941,7 +1677,7 @@ mod tests {
     }
 
     #[test]
-    fn non_user_filters_and_data_buffers_stay_outside_the_boundary() {
+    fn timer_control_is_accepted_but_data_buffers_stay_outside_the_boundary() {
         let mut memory = Memory(vec![0u8; 0x300]);
         let mut note = manager_note(EV_ADD, 0);
         note.ident = 7;
@@ -956,7 +1692,7 @@ mod tests {
             u64::from(KEVENT_FLAG_WORKQ | KEVENT_FLAG_IMMEDIATE),
         );
         assert!(process.dispatch(&mut trap));
-        assert_eq!(trap.result, [ENOTSUP as u64, 0]);
+        assert_eq!(trap.result, [0, 0]);
 
         write_event(&mut memory, 0, manager_note(EV_ADD, 0));
         let mut trap = frame(

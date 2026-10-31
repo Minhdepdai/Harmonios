@@ -651,3 +651,48 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *, uint64_t address, uint6
     return 46;
 #endif
 }
+
+extern "C" uint32_t hm_guest_vm_reallocate(const void *context, uint64_t source,
+    uint64_t sourceSize, uint64_t *destination, uint64_t destinationSize,
+    uint64_t mask, uint32_t options, uint32_t flags)
+{
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    const auto *cache = static_cast<const HmCacheImage *>(context);
+    if (!destination) return 4;
+    if (options != 0 || (flags & 0x00ffffffU) != 1) return 46;
+    if (!sourceSize || !destinationSize || source % 0x4000 ||
+        sourceSize % 0x4000 || destinationSize % 0x4000 ||
+        sourceSize > (1ULL << 30) || destinationSize > (1ULL << 30)) return 4;
+    const auto sourceView = FindMapping(cache, source, sourceSize);
+    if (!sourceView.pages) return 1;
+    const size_t first = sourceView.offset / 0x4000;
+    const size_t pages = sourceSize / 0x4000;
+    const uint32_t protection = sourceView.pages[first] & 7;
+    if (!(protection & 1)) return 2;
+    for (size_t page = first; page < first + pages; ++page) {
+        if ((sourceView.pages[page] & 7) != protection) return 2;
+    }
+
+    uint64_t replacement = *destination;
+    if (const uint32_t error = hm_guest_vm_map(context, &replacement,
+        destinationSize, mask, flags, protection)) return error;
+    const auto discardReplacement = [&](uint32_t error) {
+        // Every failure before the old mapping is released leaves it intact.
+        hm_guest_vm_deallocate(context, replacement, destinationSize);
+        return error;
+    };
+    if (!(protection & 2) && mprotect(reinterpret_cast<void *>(replacement),
+        destinationSize, protection | 2)) return discardReplacement(2);
+    std::memcpy(reinterpret_cast<void *>(replacement), reinterpret_cast<const void *>(source),
+        static_cast<size_t>(std::min(sourceSize, destinationSize)));
+    if (!(protection & 2) && mprotect(reinterpret_cast<void *>(replacement),
+        destinationSize, protection)) return discardReplacement(2);
+    if (const uint32_t error = hm_guest_vm_deallocate(context, source, sourceSize)) {
+        return discardReplacement(error);
+    }
+    *destination = replacement;
+    return 0;
+#else
+    return 46;
+#endif
+}

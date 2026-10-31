@@ -45,3 +45,6 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
 extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address, uint64_t size,
     uint32_t protection, int32_t descriptor, uint64_t offset);
 extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address, uint64_t size);
+extern "C" uint32_t hm_guest_vm_reallocate(const void *context, uint64_t source,
+    uint64_t sourceSize, uint64_t *destination, uint64_t destinationSize,
+    uint64_t mask, uint32_t options, uint32_t flags);

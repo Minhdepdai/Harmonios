@@ -647,6 +647,18 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
                     writeln!(asm, ".word {VWT_ADDRESS_BRK:#x}").unwrap();
                     at = file + 4;
                 }
+                if i == 0 && role == "target" {
+                    let entry = m.entry_vm_address.unwrap() - base;
+                    // Observe only the exact prologue that native can replay
+                    // losslessly. Other entry instructions remain unchanged.
+                    if entry >= at && entry + 4 <= end && cache::u32le(&b, entry as usize)? == 0xa9bf7bfd {
+                        if entry > at {
+                            writeln!(asm, ".incbin \"{quoted}\", {at}, {}", entry - at).unwrap();
+                        }
+                        writeln!(asm, ".word 0xd43fffc0").unwrap();
+                        at = entry + 4;
+                    }
+                }
             }
             if at < end {
                 writeln!(asm, ".incbin \"{quoted}\", {at}, {}", end - at).unwrap()

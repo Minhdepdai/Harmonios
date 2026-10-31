@@ -33,6 +33,16 @@ struct HmFrameDiagnosticRecord {
     uint64_t timestampNs;
     uint64_t nonBlackPixels;
     uint64_t nonTransparentPixels;
+    uint64_t redPixels;
+    uint64_t bluePixels;
+};
+
+struct HmFrameProgress {
+    uint64_t validCount = 0;
+    uint64_t firstSequence = 0, secondSequence = 0, latestSequence = 0;
+    uint64_t firstHash = 0, secondHash = 0, latestHash = 0;
+    bool contentUpdated = false;
+    bool redToBlue = false;
 };
 
 #ifdef __cplusplus
@@ -60,6 +70,11 @@ uint64_t hm_frame_fnv1a_64(const uint8_t *data, size_t size);
 #ifdef __cplusplus
 // Returns the last N frame records (up to max_count).
 std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_count = 32);
+
+// Summarizes only visible frames produced by the original Apple pipeline.
+// Transparent frames, test pixels and repeated identical commits do not prove
+// an application first frame or a content update.
+HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence);
 
 // Formats the records as JSON string.
 std::string hm_frame_diagnostics_to_json(size_t max_count = 32);

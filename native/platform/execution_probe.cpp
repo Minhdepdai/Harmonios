@@ -44,6 +44,12 @@
 extern "C" int hm_enter_guest_stack(void *entry, void *stack, const void *header);
 extern "C" void hm_enter_workqueue_thread(void *, void *, void *, uint64_t, void *, void *, uint64_t, uint64_t);
 extern "C" int hm_enter_apple_dyld(void *entry, void *stack);
+extern "C" void hm_process_set_vm_reallocate(HmProcess *, decltype(&hm_guest_vm_reallocate));
+extern "C" uint64_t hm_process_next_machport_workloop(const HmProcess *);
+extern "C" bool hm_process_pop_machport_event(const HmProcess *, uint64_t, uint8_t *);
+extern "C" bool hm_process_next_manager_event(const HmProcess *);
+extern "C" bool hm_process_pop_manager_event(const HmProcess *, uint8_t *);
+extern "C" void hm_process_finish_manager(const HmProcess *);
 extern "C" void hm_scene_trampoline();
 extern "C" uint64_t hm_scene_probe_from_guest();
 extern "C" uint64_t hm_darwin_debug_port(void *, uint32_t);
@@ -133,7 +139,16 @@ thread_local uint64_t faultArguments[8] = {};
 thread_local uint64_t faultFrames[32] = {};
 thread_local size_t faultFrameCount = 0;
 thread_local uint64_t faultRegisters[12] = {};
-thread_local bool appCodeExecuted = false;
+// Application entry is a process-wide fact, not a property of whichever host
+// thread happened to observe the original App instruction first.
+std::atomic<bool> appCodeExecuted {false};
+std::atomic<uint64_t> appCodeTrapCount {0};
+std::atomic<uint64_t> appCodeWitnessPc {0};
+thread_local uint64_t sceneBlockingCandidates = 0;
+thread_local uint64_t sceneStackMatched = 0;
+thread_local uint64_t lastSceneCandidateLr = 0;
+thread_local uint64_t lastSceneCandidateFp = 0;
+thread_local bool lastSceneCandidateMatched = false;
 struct TrapRecord {
     uint64_t sequence;
     int64_t number;
@@ -396,9 +411,25 @@ bool InAppCode(uintptr_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     const auto base = reinterpret_cast<uintptr_t>(activeApp);
-    return base && address >= base && address - base < HM_TARGET_SPAN;
-#else
+    if (!base || address < base) return false;
+    const auto offset = address - base;
+    for (const auto &segment : HM_TARGET_SEGMENTS) {
+        if (segment.protection & 4 && offset >= segment.offset &&
+            offset - segment.offset < segment.size) return true;
+    }
+#endif
     return false;
+}
+
+void MarkAppCodeExecuted(uintptr_t address)
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    if (!InAppCode(address) || appCodeExecuted.exchange(true, std::memory_order_acq_rel)) return;
+    appCodeWitnessPc.store(address, std::memory_order_relaxed);
+    appCodeTrapCount.store(trapCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+        "AppCode first executed at pc=0x%{public}llx (traps=%{public}llu)",
+        (unsigned long long)address, (unsigned long long)appCodeTrapCount.load(std::memory_order_relaxed));
 #endif
 }
 
@@ -420,6 +451,52 @@ extern "C" void GuestWaitEnter() {
 }
 #endif
 
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+template<typename State>
+bool SceneIdleStackMatches(const State &state)
+{
+    auto inRunLoopIdle = [&](uint64_t signedAddress) {
+        constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
+        const auto address = hm_pac_strip_instruction(signedAddress) & pointerMask;
+        if (address < guestBegin + 4) return false;
+        const auto offset = address - guestBegin - 4;
+        for (size_t index = 0; index < HM_TARGET_SCENE_IDLE_RANGE_COUNT; ++index) {
+            const auto &range = HM_TARGET_SCENE_IDLE_RANGES[index];
+            if (offset >= range.begin && offset < range.end) return true;
+        }
+        return false;
+    };
+    if (inRunLoopIdle(state.regs[30])) return true;
+    if (sceneBlockingCandidates <= 5) {
+        const auto address = hm_pac_strip_instruction(state.regs[30]);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "RunLoop stack candidate lr=cache+0x%{public}llx",
+            address >= guestBegin + 4 ? (unsigned long long)(address - guestBegin - 4) : 0ULL);
+    }
+    constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
+    uint64_t fp = state.regs[29] & pointerMask;
+    for (size_t i = 0; i < 16; ++i) {
+        uint64_t record[2] {};
+        if (!fp || (fp & 15) ||
+            hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
+        const auto caller = hm_pac_strip_instruction(record[1]) & pointerMask;
+        if (sceneBlockingCandidates <= 5) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "RunLoop stack candidate frame=%{public}zu cache+0x%{public}llx", i,
+                caller >= guestBegin + 4 ? (unsigned long long)(caller - guestBegin - 4) : 0ULL);
+        }
+        // Never inject while an interrupted caller still owns os_unfair_lock.
+        const auto off = caller >= guestBegin + 4 ? caller - guestBegin - 4 : 0;
+        if (off >= 0xc37e3e8 && off <= 0xc37e450) return false;
+        if (inRunLoopIdle(record[1])) return true;
+        const auto next = hm_pac_strip_data(record[0]) & pointerMask;
+        if (next <= fp) break;
+        fp = next;
+    }
+    return false;
+}
+#endif
+
 bool DispatchDarwinTrap(int number, void *context)
 {
 #if defined(__aarch64__)
@@ -434,19 +511,13 @@ bool DispatchDarwinTrap(int number, void *context)
             activeProbe, proc, (unsigned long long)pc, instruction);
         return false;
     }
-    if (InAppCode(pc)) {
-        if (!appCodeExecuted) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
-                "AppCode first executed at pc=0x%{public}llx (traps=%{public}llu)",
-                (unsigned long long)pc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
-        }
-        appCodeExecuted = true;
-    }
+    MarkAppCodeExecuted(pc);
     const auto gBegin = guestBegin ? guestBegin : g_guestBegin;
     const auto gEnd = guestEnd ? guestEnd : g_guestEnd;
     const bool inCache = gBegin && pc >= gBegin && (gEnd ? pc <= gEnd - 4 : true);
     const bool inBootstrap = bootstrapBegin && pc >= bootstrapBegin && pc <= bootstrapEnd - 4;
-    if (!inCache && !inBootstrap) {
+    const bool inApp = InAppCode(pc);
+    if (!inCache && !inBootstrap && !inApp) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "DispatchDarwinTrap outside cache: pc=0x%{public}llx gBegin=0x%{public}llx gEnd=0x%{public}llx bBegin=0x%{public}llx bEnd=0x%{public}llx",
             (unsigned long long)pc, (unsigned long long)gBegin, (unsigned long long)gEnd,
@@ -460,6 +531,65 @@ bool DispatchDarwinTrap(int number, void *context)
         cancelledByScheduler = true;
         return false;
     }
+#if defined(HM_HAS_AOT_TARGET)
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x491407cULL) {
+        // UIApplicationMain is observed only: sharedApplication is still nil at
+        // this early point, so scene creation belongs at CFRunLoopRun below.
+        state.pc = pc + 4;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
+        // UIApplication and the original App entry now exist. Start scene
+        // delivery before the original continuous RunLoop begins.
+        if (!sceneBootstrapAttempted && appCodeExecuted) {
+            sceneBootstrapAttempted = true;
+            uiSnapshot.attempted = true;
+            uiSnapshot.stage = 90;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            state.pc = pc + 4;
+        }
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x2eaff690ULL) {
+        // The packer replaces dispatch_main's initial NOP. This is a stable
+        // lifecycle boundary: UIApplication exists, but the main queue has not
+        // started its long-running service loop yet.
+        if (!sceneBootstrapAttempted && appCodeExecuted) {
+            sceneBootstrapAttempted = true;
+            uiSnapshot.attempted = true;
+            uiSnapshot.stage = 90;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            state.pc = pc + 4;
+        }
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (activeApp && pc == reinterpret_cast<uintptr_t>(activeApp) + HM_TARGET_ENTRY_OFFSET) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "App entry trap: instruction=0x%{public}x sp=0x%{public}llx guest=%{public}p",
+            instruction, (unsigned long long)state.sp, activeGuest);
+    }
+    if (activeApp && pc == reinterpret_cast<uintptr_t>(activeApp) + HM_TARGET_ENTRY_OFFSET &&
+            instruction == 0xd43fffc0U) {
+        // Replay the exact audited prologue replaced by the packer:
+        // stp x29, x30, [sp, #-16]!. This is the real LC_MAIN witness, not an
+        // inference from an arbitrary App/ABI bridge trap.
+        MarkAppCodeExecuted(pc);
+        state.sp -= 16;
+        uint64_t saved[2] {state.regs[29], state.regs[30]};
+        if (!activeGuest) return false;
+        std::memcpy(reinterpret_cast<void *>(state.sp), saved, sizeof(saved));
+        state.pc += 4;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
     if ((instruction & 0xffe0001fU) == 0xd4400000U) {
         // Audited diagnostic HLT inserted by pack_cache. Record all argument
         // registers and stop without pretending to skip the original call.
@@ -507,13 +637,21 @@ bool DispatchDarwinTrap(int number, void *context)
         // Apply any real deferred changelist before retiring this upcall.
         if (frame.arguments[2]) {
             HmDarwinTrap changes {};
-            changes.number = 375;
-            changes.arguments[0] = workerWorkloop;
+            const bool workloopReturn = workerWorkloop != 0;
+            changes.number = workloopReturn ? 375 : 374;
+            changes.arguments[0] = workloopReturn ? workerWorkloop : ~0ULL;
             changes.arguments[1] = frame.arguments[1];
             changes.arguments[2] = frame.arguments[2];
-            changes.arguments[7] = 0x403;
+            changes.arguments[7] = workloopReturn ? 0x403 : 0x23;
             AuditKeventChanges(changes);
-            if (hm_darwin_dispatch(proc, &changes) != 0 || changes.result[0]) return false;
+            const int deferredResult = hm_darwin_dispatch(proc, &changes);
+            if (deferredResult != 0 || changes.result[0]) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "Deferred kevent failed: syscall=%{public}lld ident=0x%{public}llx dispatch=%{public}d result=0x%{public}llx flags=0x%{public}llx",
+                    (long long)changes.number, (unsigned long long)changes.arguments[0], deferredResult,
+                    (unsigned long long)changes.result[0], (unsigned long long)changes.arguments[7]);
+                return false;
+            }
         }
         RecordTrap(pc, state.regs[30], frame, true);
         workerParked = true;
@@ -570,6 +708,33 @@ bool DispatchDarwinTrap(int number, void *context)
             (unsigned long long)frame.arguments[5], (unsigned long long)frame.arguments[6],
             (unsigned long long)frame.arguments[7]);
     }
+#if defined(HM_HAS_AOT_TARGET)
+    // A valid local port-set receive can now block indefinitely. Before the
+    // first scene exists, turn only an audited RunLoop's initial blocking wait
+    // into a poll. A queued real message is still consumed; only an empty poll
+    // becomes the safe scene-delivery boundary below.
+    if (!guestWorker && !sceneBootstrapAttempted && activeGuest &&
+            frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
+            !(frame.arguments[1] & 0x100) &&
+            !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
+        ++sceneBlockingCandidates;
+        lastSceneCandidateLr = state.regs[30];
+        lastSceneCandidateFp = state.regs[29];
+        lastSceneCandidateMatched = SceneIdleStackMatches(state);
+        if (lastSceneCandidateMatched) ++sceneStackMatched;
+        if (sceneBlockingCandidates <= 5) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Blocking receive candidate: matched=%{public}d lr=0x%{public}llx fp=0x%{public}llx",
+                lastSceneCandidateMatched ? 1 : 0, (unsigned long long)lastSceneCandidateLr,
+                (unsigned long long)lastSceneCandidateFp);
+        }
+        if (lastSceneCandidateMatched) {
+            frame.arguments[1] |= 0x100;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Polling first blocking RunLoop wait for scene delivery");
+        }
+    }
+#endif
     const int dispatched = hm_darwin_dispatch(proc, &frame);
     static constexpr bool kLogMachMessages = false;
     if (kLogMachMessages && inspectingUiSnapshot && frame.number != -47 && frame.number < 0) {
@@ -631,7 +796,12 @@ bool DispatchDarwinTrap(int number, void *context)
                 threadRegistrationSize = size;
         }
     }
-    if (dispatched < 0) return false;
+    if (dispatched < 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "Darwin dispatch rejected: number=%{public}lld result=%{public}d pc=0x%{public}llx",
+            (long long)frame.number, dispatched, (unsigned long long)pc);
+        return false;
+    }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
     if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
         cancelledByScheduler = true;
@@ -696,42 +866,29 @@ bool DispatchDarwinTrap(int number, void *context)
         lastIdleTrapCount = trapCount.load(std::memory_order_relaxed);
         lastIdleGuestWorker = guestWorker;
         lastIdleAppCodeExecuted = appCodeExecuted;
+        if (!guestWorker && appCodeExecuted && idleMachReceiveCount <= 5) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "RunLoop idle candidate: lr=0x%{public}llx fp=0x%{public}llx traps=%{public}llu",
+                (unsigned long long)state.regs[30], (unsigned long long)state.regs[29],
+                (unsigned long long)lastIdleTrapCount);
+        }
     }
     bool safeSceneIdle = false;
 #if defined(HM_HAS_AOT_TARGET)
     if (!guestWorker && !sceneBootstrapAttempted && appCodeExecuted && idleMachReceive && activeGuest &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        auto inRunLoopIdle = [&](uint64_t signedAddress) {
-            constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
-            const auto address = hm_pac_strip_instruction(signedAddress) & pointerMask;
-            if (address < guestBegin + 4) return false;
-            const auto offset = address - guestBegin - 4;
-            // 0x6351e4..0x635bdc (__CFRunLoopRun), 0x636624..0x636954 (CFRunLoopRunSpecific), 0x644420..0x644790 (__CFRunLoopServiceMachPort)
-            return (offset >= 0x6351e4 && offset < 0x635bdc) ||
-                   (offset >= 0x636624 && offset < 0x636954) ||
-                   (offset >= 0x644420 && offset < 0x644790);
-        };
-        safeSceneIdle = inRunLoopIdle(state.regs[30]);
-        if (!safeSceneIdle) {
-            constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
-            uint64_t fp = state.regs[29] & pointerMask;
-            for (size_t i = 0; !safeSceneIdle && i < 16; ++i) {
-                uint64_t record[2] {};
-                if (!fp || (fp & 15) ||
-                    hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
-                const auto caller = hm_pac_strip_instruction(record[1]) & pointerMask;
-                // Exclude callers in os_unfair_lock ranges (libsystem_platform 0x73e8..0x7450)
-                const auto off = caller >= guestBegin + 4 ? caller - guestBegin - 4 : 0;
-                if (off >= 0xc37e3e8 && off <= 0xc37e450) {
-                    safeSceneIdle = false;
-                    break;
-                }
-                safeSceneIdle = inRunLoopIdle(record[1]);
-                const auto next = hm_pac_strip_data(record[0]) & pointerMask;
-                if (next <= fp) break;
-                fp = next;
-            }
-        }
+        safeSceneIdle = SceneIdleStackMatches(state);
+    }
+#endif
+#if defined(HM_HAS_AOT_TARGET)
+    // dispatch_main can remain busy servicing real manager events and never
+    // reach a CFRunLoop timeout. A successful main-thread workqueue return is
+    // a scheduler boundary, not an arbitrary UIKit call-stack guess.
+    if (!guestWorker && !sceneBootstrapAttempted && appCodeExecuted && activeGuest &&
+            frame.number == 368 && (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 ||
+                frame.arguments[0] == 0x100) && frame.result[0] == 0 &&
+            !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
+        safeSceneIdle = true;
     }
 #endif
     if (safeSceneIdle) {
@@ -751,6 +908,15 @@ bool DispatchDarwinTrap(int number, void *context)
         sceneResumePc = resumePc;
         state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
     } else {
+        // An empty timed receive is currently a polling boundary, not a host
+        // blocking sleep. Release the guest gate briefly so registered main /
+        // workloop callbacks cannot be starved by a tight CoreFoundation loop.
+        if (!guestWorker && idleMachReceive && guestStopping) {
+            GuestWaitLeave();
+            const timespec yield {0, 1000000};
+            nanosleep(&yield, nullptr);
+            GuestWaitEnter();
+        }
         state.pc = resumePc;
     }
     trapCount.fetch_add(1, std::memory_order_relaxed);
@@ -765,7 +931,7 @@ bool AdaptUnsignedObjcPointer(int number, void *context)
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     if (number != SIGILL || !context || !activeProbe || activeApp != hm_target_image || !activeGuest) return false;
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
-    if (InAppCode(state.pc)) appCodeExecuted = true;
+    MarkAppCodeExecuted(state.pc);
     if (state.pc < guestBegin || state.pc > guestEnd - 4) return false;
     const auto instruction = *reinterpret_cast<const uint32_t *>(state.pc);
     const auto operation = instruction & ~0x3ffU;
@@ -1108,7 +1274,7 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
         if (!valid || (raw & 7)) return false;
         uint8_t layout[88] {};
         if (hm_guest_copy_in(activeGuest, raw, layout, sizeof(layout))) return false;
-        appCodeExecuted = true;
+        MarkAppCodeExecuted(state.pc);
         const auto destination = site.operation & 31;
         state.regs[destination] = raw + 64;
         HmDarwinTrap trace {};
@@ -1250,7 +1416,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     const uint64_t returnAddress = record[1] & pointerMask;
                     const uint64_t nextFrame = record[0] & pointerMask;
                     if (!returnAddress) break;
-                    if (InAppCode(returnAddress)) appCodeExecuted = true;
+                    MarkAppCodeExecuted(returnAddress);
                     faultFrames[faultFrameCount++] = returnAddress;
                     if (nextFrame <= frame) break;
                     frame = nextFrame;
@@ -1388,7 +1554,8 @@ void DumpGuestConnectionClass(const char *name)
                 !std::strstr(selector, "ervice") && !std::strstr(selector, "ndpoint") &&
                 !std::strstr(selector, "nitialize") && !std::strstr(selector, "init") &&
                 !std::strstr(selector, "ontext") && !std::strstr(selector, "actory") &&
-                !std::strstr(selector, "shared")) continue;
+                !std::strstr(selector, "shared") && !std::strstr(selector, "ctiv") &&
+                !std::strstr(selector, "oreground")) continue;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosConnection",
                 "%{public}s %{public}s%{public}s cache+0x%{public}llx", name, meta ? "+" : "-", selector,
                 (unsigned long long)(hm_pac_strip_instruction(methodImp(methods[i])) - guestBegin));
@@ -1495,7 +1662,9 @@ void SceneDelegateWillConnectOnMain(void *context)
     implementation = reinterpret_cast<void *>(hm_pac_sign_pointer(
         hm_pac_strip_instruction(reinterpret_cast<uint64_t>(implementation)), 0, 0));
     using Method = void (*)(void *, void *, void *, void *, void *);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "SceneDelegateWillConnectOnMain entry");
     reinterpret_cast<Method>(implementation)(call->delegate, selector, call->scene, call->session, call->options);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "SceneDelegateWillConnectOnMain returned");
     if (call->done) call->done->store(true, std::memory_order_release);
     if (call->returnJump) siglongjmp(*call->returnJump, 1);
 #endif
@@ -1593,13 +1762,27 @@ extern "C" int HmProbeUiScene()
     const auto priorScene = uiSnapshot.uiScene;
     const auto priorSession = uiSnapshot.sceneSession;
     const auto priorConfig = uiSnapshot.sceneConfiguration;
+    const auto priorFailureStage = uiSnapshot.failureStage;
+    const auto priorFailurePc = uiSnapshot.faultPc;
     uiSnapshot = {};
+    uiSnapshot.failureStage = priorFailureStage;
+    uiSnapshot.faultPc = priorFailurePc;
     uiSnapshot.attempted = attempted;
     uiSnapshot.retryCount = priorRetry;
     uiSnapshot.uiScene = priorScene;
     uiSnapshot.sceneSession = priorSession;
     uiSnapshot.sceneConfiguration = priorConfig;
     uiSnapshot.stage = 1;
+    {
+        using Dlsym = void *(*)(void *, const char *);
+        const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+        using PthreadMain = int (*)();
+        const auto pthreadMain = dlsym ? reinterpret_cast<PthreadMain>(
+            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "pthread_main_np")) : nullptr;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
+            callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
+    }
     auto *applicationClass = getClass("UIApplication");
     if (!applicationClass) return 0;
     uiSnapshot.stage = 2;
@@ -1928,6 +2111,12 @@ extern "C" int HmProbeUiScene()
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "FBSScene class=%{public}p respondsPseudo=%{public}d pseudoResult=%{public}p spec=%{public}p uuid=%{public}p",
                     fbsClass, respondsPseudo ? 1 : 0, fbsScene, specification, uuid);
+                static bool sceneConnectionMethodsDumped = false;
+                if (!sceneConnectionMethodsDumped) {
+                    sceneConnectionMethodsDumped = true;
+                    DumpGuestConnectionClass("FBSScene");
+                    DumpGuestConnectionClass("UIWindowScene");
+                }
                 // Record the scene before any diagnostic-only probing below: a
                 // fault in the BackBoard introspection must not mask an FBSScene
                 // that was created successfully.
@@ -2147,18 +2336,65 @@ extern "C" int HmProbeUiScene()
                                 }
                                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                     "Scene delegate async dispatch completed=%{public}d", done.load() ? 1 : 0);
+                                using RunInMode = int (*)(void *, double, bool);
+                                const auto runInMode = dlsym ? reinterpret_cast<RunInMode>(
+                                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
+                                const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
+                                const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
+                                if (!done.load(std::memory_order_acquire) && runInMode && mode) {
+                                    runInMode(mode, 0.2, true);
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Scene delegate completion after RunLoop=%{public}d", done.load() ? 1 : 0);
+                                }
+                                if (!done.load(std::memory_order_acquire)) {
+                                    // The scene trampoline already runs on the main guest thread.
+                                    // If the nested dispatch_main probe did not deliver the block,
+                                    // complete the real lifecycle callback synchronously instead of
+                                    // leaving a HostingView with no connected content.
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                        "Invoking scene delegate directly on the main guest thread");
+                                    callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
+                                }
                             } else {
                                 callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
                             }
+                        }
+                        if (lookup(curDelegate, "sceneWillEnterForeground:")) {
+                            callObjects(curDelegate, "sceneWillEnterForeground:", scene);
+                        }
+                        if (lookup(curDelegate, "sceneDidBecomeActive:")) {
+                            callObjects(curDelegate, "sceneDidBecomeActive:", scene);
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling _finishSceneConnection");
                         uiSnapshot.stage = 29;
                         callObject(scene, "_finishSceneConnection");
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_finishSceneConnection done");
+                        // iOS 27's pseudo-scene activateWithCompletion path traps
+                        // before component initialization (failureStage 2901).
+                        // Keep normal scene/session activation instead of aborting
+                        // the remaining content setup at this optional call.
+                        uiSnapshot.failureStage = 0;
+                        uiSnapshot.failureStage = 2902;
                         if (lookup(scene, "_initializeSceneComponents")) callObject(scene, "_initializeSceneComponents");
+                        uiSnapshot.failureStage = 0;
+                        uiSnapshot.failureStage = 2903;
                         void *displayClient = callObject(scene, "_displayClientComponent");
+                        uiSnapshot.failureStage = 0;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "Scene display client component: %{public}p", displayClient);
+                        uiSnapshot.failureStage = 2904;
+                        if (session && lookup(application, "requestSceneSessionActivation:userActivity:options:errorHandler:")) {
+                            callObjects(application, "requestSceneSessionActivation:userActivity:options:errorHandler:",
+                                session, nullptr, nullptr, nullptr);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Requested UIKit session activation");
+                        } else if (session && lookup(application, "_requestSceneSessionActivation:userActivity:options:errorHandler:")) {
+                            callObjects(application, "_requestSceneSessionActivation:userActivity:options:errorHandler:",
+                                session, nullptr, nullptr, nullptr);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Requested UIKit session activation (private)");
+                        }
+                        uiSnapshot.failureStage = 0;
                         uiSnapshot.stage = 27;
                     }
                 }
@@ -2169,8 +2405,8 @@ extern "C" int HmProbeUiScene()
                 RestoreExceptionObserver();
                 if (cancelledByScheduler) siglongjmp(*prevProbe, 1);
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                    "FBSScene creation faulted at stage %{public}u, continuing without bailing out!",
-                    uiSnapshot.stage);
+                    "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx, continuing without bailing out!",
+                    uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc);
                 if (uiSnapshot.uiScene && uiSnapshot.stage == 28) {
                     void *scene = reinterpret_cast<void *>(uiSnapshot.uiScene);
                     sigjmp_buf finishJump;
@@ -2258,8 +2494,36 @@ extern "C" int HmProbeUiScene()
         void *rootViewController = callObject(window, "rootViewController");
         if (uiSnapshot.uiScene) callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
         void *windowScene = callObject(window, "windowScene");
+        if (windowScene) {
+            void *sceneContext = callObject(windowScene, "_context");
+            if (!sceneContext) sceneContext = callObject(windowScene, "context");
+            if (!sceneContext) {
+                void *localContext = callObject(getClass("CAContext"), "localContext");
+                if (localContext && lookup(windowScene, "_setContext:")) {
+                    callObjects(windowScene, "_setContext:", localContext);
+                } else if (localContext && lookup(windowScene, "setContext:")) {
+                    callObjects(windowScene, "setContext:", localContext);
+                }
+                sceneContext = callObject(windowScene, "_context");
+                if (!sceneContext) sceneContext = callObject(windowScene, "context");
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Window scene context after local attachment: %{public}p", sceneContext);
+        }
         rootViewController = callObject(window, "rootViewController");
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
+        if (rootView) {
+            void *viewWindow = callObject(rootView, "window");
+            void *superview = callObject(rootView, "superview");
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "HostingView attachment before add: window=%{public}p superview=%{public}p", viewWindow, superview);
+            if (!viewWindow || !superview) {
+                callObjects(window, "addSubview:", rootView);
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "HostingView attachment after add: window=%{public}p superview=%{public}p",
+                callObject(rootView, "window"), callObject(rootView, "superview"));
+        }
         void *layer = rootView ? callObject(rootView, "layer") : callObject(window, "layer");
         void *sublayers = layer ? callObject(layer, "sublayers") : nullptr;
         uiSnapshot.windowScene = reinterpret_cast<uint64_t>(windowScene);
@@ -2283,9 +2547,37 @@ extern "C" int HmProbeUiScene()
             }
             return result;
         };
+        auto writeRect = [&](void *object, const char *name, SceneRect rect) {
+            void *implementation = object ? lookup(object, name) : nullptr;
+            if (implementation) {
+                using Method = void (*)(void *, void *, double, double, double, double);
+                reinterpret_cast<Method>(implementation)(object, selector(name), rect.x, rect.y, rect.w, rect.h);
+            }
+        };
+        void *screen = windowScene ? callObject(windowScene, "screen") : nullptr;
+        if (!screen) screen = callObject(getClass("UIScreen"), "mainScreen");
+        auto assigned = readRect(screen, "bounds");
+        if (assigned.w <= 0 || assigned.h <= 0) {
+            uint32_t pixelWidth = 0, pixelHeight = 0;
+            if (hm_harmony_surface_get_geometry(&pixelWidth, &pixelHeight) && pixelWidth && pixelHeight) {
+                const float scale = hm_process_display_scale(activeProcess ? activeProcess : g_activeProcess);
+                assigned = {0, 0, pixelWidth / scale, pixelHeight / scale};
+            }
+        }
+        if (assigned.w > 0 && assigned.h > 0) {
+            writeRect(window, "setFrame:", assigned);
+            writeRect(window, "setBounds:", assigned);
+            writeRect(rootView, "setFrame:", assigned);
+            writeRect(rootView, "setBounds:", assigned);
+            writeRect(layer, "setFrame:", assigned);
+            writeRect(layer, "setBounds:", assigned);
+        }
         const auto windowBounds = readRect(window, "bounds");
         const auto viewBounds = readRect(rootView, "bounds");
         const auto viewFrame = readRect(rootView, "frame");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Assigned window geometry: %{public}f,%{public}f %{public}fx%{public}f",
+            assigned.x, assigned.y, assigned.w, assigned.h);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Window/view geometry: window=%{public}f,%{public}f %{public}fx%{public}f viewBounds=%{public}f,%{public}f %{public}fx%{public}f viewFrame=%{public}f,%{public}f %{public}fx%{public}f",
             windowBounds.x, windowBounds.y, windowBounds.w, windowBounds.h,
@@ -2308,6 +2600,62 @@ extern "C" int HmProbeUiScene()
             const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
             const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
             if (runInMode && mode) runInMode(mode, 0.2, true);
+        }
+        {
+            void *contents = layer ? callObject(layer, "contents") : nullptr;
+            void *layerBackground = layer ? callObject(layer, "backgroundColor") : nullptr;
+            void *viewBackground = rootView ? callObject(rootView, "backgroundColor") : nullptr;
+            void *layerDelegate = layer ? callObject(layer, "delegate") : nullptr;
+            void *subviews = rootView ? callObject(rootView, "subviews") : nullptr;
+            using ColorComponents = const double *(*)(void *);
+            using Dlsym = void *(*)(void *, const char *);
+            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+            const auto components = dlsym ? reinterpret_cast<ColorComponents>(
+                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetComponents")) : nullptr;
+            auto logColor = [&](const char *name, void *color) {
+                if (!color) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "%{public}s=(nil)", name);
+                    return;
+                }
+                const double *rgba = components ? components(color) : nullptr;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "%{public}s=%{public}p rgba=%{public}f,%{public}f,%{public}f,%{public}f",
+                    name, color, rgba ? rgba[0] : -1.0, rgba ? rgba[1] : -1.0,
+                    rgba ? rgba[2] : -1.0, rgba ? rgba[3] : -1.0);
+            };
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Root content: layerClass=%{public}s contents=%{public}p delegate=%{public}p subviews=%{public}lu hidden=%{public}lu",
+                layer ? getClassName(getObjectClass(layer)) : "null", contents, layerDelegate,
+                subviews ? callCount(subviews, "count") : 0, rootView ? callCount(rootView, "isHidden") : 0);
+            logColor("Root layer background", layerBackground);
+            logColor("Root view background", viewBackground);
+            static bool hostingMethodsDumped = false;
+            if (!hostingMethodsDumped) {
+                hostingMethodsDumped = true;
+                using CopyMethods = void **(*)(void *, unsigned *);
+                using MethodName = void *(*)(void *);
+                const auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
+                const auto methodName = reinterpret_cast<MethodName>(GuestObjcRuntimeSymbol("_method_getName"));
+                const auto freeMethods = reinterpret_cast<void (*)(void *)>(GuestObjcRuntimeSymbol("_free"));
+                for (void *target : {rootView, rootViewController}) {
+                    unsigned count = 0;
+                    auto **methods = target ? copyMethods(getObjectClass(target), &count) : nullptr;
+                    for (unsigned index = 0; methods && index < count && index < 2048; ++index) {
+                        const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(methods[index])));
+                        char name[192] {};
+                        for (size_t n = 0; n + 1 < sizeof(name); ++n) {
+                            if (hm_guest_copy_in(activeGuest, address + n,
+                                    reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
+                        }
+                        if (!std::strstr(name, "ppear") && !std::strstr(name, "pdate") &&
+                            !std::strstr(name, "ayout") && !std::strstr(name, "isplay") &&
+                            !std::strstr(name, "ontent") && !std::strstr(name, "ender")) continue;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Hosting selector: %{public}s", name);
+                    }
+                    if (methods) freeMethods(methods);
+                }
+            }
         }
         for (uint32_t index = 0; sublayers && index < std::min<uint32_t>(uiSnapshot.sublayerCount, 8); ++index) {
             void *sublayer = callObjects(sublayers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
@@ -2386,11 +2734,28 @@ extern "C" int HmProbeUiScene()
             callObject(rootViewController, "viewWillLayoutSubviews");
             callObject(rootViewController, "viewDidLayoutSubviews");
         }
+        {
+            // Let SwiftUI deliver the activation/update work queued by the real
+            // appear callbacks before inspecting or rendering the layer tree.
+            using Dlsym = void *(*)(void *, const char *);
+            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+            using RunInMode = int (*)(void *, double, bool);
+            const auto runInMode = dlsym ? reinterpret_cast<RunInMode>(
+                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
+            const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
+            const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
+            if (runInMode && mode) runInMode(mode, 1.0, true);
+        }
         if (rootView) {
             callObject(rootView, "setNeedsLayout");
             callObject(rootView, "layoutIfNeeded");
             callObject(rootView, "setNeedsDisplay");
-            callObject(rootView, "displayIfNeeded");
+        }
+        if (layer) {
+            callObject(layer, "setNeedsLayout");
+            callObject(layer, "layoutIfNeeded");
+            callObject(layer, "setNeedsDisplay");
+            callObject(layer, "displayIfNeeded");
         }
         callObject(getClass("CATransaction"), "flush");
         if (layer) {
@@ -2435,12 +2800,22 @@ extern "C" int HmProbeUiScene()
                         RestoreExceptionObserver();
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "Scene context for real render: %{public}p", sceneContext);
+                        bool visible = false;
                         if (realResult == 0) {
+                            for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
+                                if (pixels[index + 3] && (pixels[index] || pixels[index + 1] || pixels[index + 2])) {
+                                    visible = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (realResult == 0 && visible) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "real CARenderer/Metal layer render returned successfully");
+                                "real CARenderer/Metal layer render returned visible pixels");
                         } else {
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                                "real CARenderer failed: %{public}s; trying renderInContext", renderError);
+                                "real CARenderer result=%{public}d visible=%{public}d; trying renderInContext: %{public}s",
+                                realResult, visible ? 1 : 0, renderError);
                             callObjects(layer, "renderInContext:", ctx);
                         }
                         activeProbe = prevProbe;
@@ -2453,20 +2828,13 @@ extern "C" int HmProbeUiScene()
                             pres.success ? 1 : 0, pres.status ? pres.status : "null");
                     } else {
                         activeProbe = prevProbe;
-                        uiSnapshot.faulted = false;
-                        uiSnapshot.signal = 0;
-                        uiSnapshot.faultPc = uiSnapshot.faultAddress = 0;
                         releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "renderInContext caught signal, presenting partial snapshot anyway!");
-                        // A SwiftUI internal assert (e.g. an unresolved SF symbol
-                        // icon) aborts rendering mid-tree, but parts of the layer
-                        // may already be rasterized. Present whatever landed so
-                        // the frame pipeline and host display can be validated.
-                        auto pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "partial snapshot present: success=%{public}d status=%{public}s",
-                            pres.success ? 1 : 0, pres.status ? pres.status : "null");
+                        // A partial tree is diagnostic evidence of a render fault,
+                        // never a valid SwiftUI frame. Keep the original fault and
+                        // do not present/count the partially rasterized buffer.
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Layer rendering caught a signal; partial snapshot discarded");
                     }
                 } else if (colorSpace && releaseColorSpace) {
                     releaseColorSpace(colorSpace);
@@ -2552,12 +2920,11 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         siglongjmp(*previousProbe, 1);
     }
     const auto priorRetries = uiSnapshot.retryCount;
-    if ((!uiSnapshot.application || uiSnapshot.windowCount == 0) &&
-        !uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5) {
+    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5) {
         timespec now {};
         if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
             uiSnapshot.retryCount = priorRetries + 1;
-            sceneRetryAfterNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec + 100000000ULL;
+            sceneRetryAfterNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec + 1000000000ULL;
             sceneBootstrapAttempted = false;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Arming scene retry %{public}u: windowCount=%{public}llu",
@@ -2848,24 +3215,34 @@ struct GuestWorkers {
                 continue;
             }
             uint32_t priority = 0;
+            uint64_t workloop = 0;
             const bool workloopEvent = hm_process_pop_workloop_event(process, event);
-            if (!workloopEvent && !hm_process_pop_root_thread(process, &priority)) {
+            bool machportEvent = false;
+            if (workloopEvent) {
+                std::memcpy(&workloop, event, 8);
+            } else if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
+                // The dynamic workloop ID and the event's port/port-set ident
+                // are distinct. Never derive one from the other.
+                machportEvent = hm_process_pop_machport_event(process, ready, event);
+                if (machportEvent) workloop = ready;
+            }
+            const bool workloopUpcall = workloopEvent || machportEvent;
+            const bool managerEvent = !workloopUpcall && hm_process_next_manager_event(process) &&
+                hm_process_pop_manager_event(process, event);
+            const bool eventUpcall = workloopUpcall || managerEvent;
+            if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            uint64_t workloop = 0;
-            if (workloopEvent) {
-                std::memcpy(&workloop, event, 8);
-                std::memcpy(&priority, event + 12, 4);
-            }
+            if (eventUpcall) std::memcpy(&priority, event + 12, 4);
             worker.workloop = workerWorkloop = workloop;
             if (dq) {
                 // bsdthread_register's dispatchqueue_offset identifies the TSD
                 // slot used by libdispatch for current-queue identity.
                 std::memcpy(reinterpret_cast<void *>(self + tsd + dq), &workloop, sizeof(workloop));
             }
-            if (workloopEvent && keventCallCount < std::size(keventCalls)) {
+            if (eventUpcall && keventCallCount < std::size(keventCalls)) {
                 auto &record = keventCalls[keventCallCount++];
                 record = {};
                 record.workloop = workloop;
@@ -2873,8 +3250,8 @@ struct GuestWorkers {
                 std::memcpy(record.words, event, sizeof(event));
             }
             const uint32_t qosBits = (priority >> 8) & 0x3f;
-            const auto qos = qosBits ? __builtin_ffs(qosBits) : 0;
-            if (!qos) { worker.diagnostics = "invalid-workloop-priority"; Stop(); GuestWaitLeave(); break; }
+            const auto qos = managerEvent ? 0 : qosBits ? __builtin_ffs(qosBits) : 0;
+            if (!managerEvent && !qos) { worker.diagnostics = "invalid-workloop-priority"; Stop(); GuestWaitLeave(); break; }
             uint32_t port = 0;
             if (!attached) {
                 port = hm_process_attach_thread(process, id, self + tsd);
@@ -2895,11 +3272,12 @@ struct GuestWorkers {
             faultPc = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
             trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
             machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
-            const uint64_t flags = (workloopEvent ? (0x00400000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
+            const uint64_t flags = (workloopUpcall ? (0x00400000 | 0x00080000) :
+                managerEvent ? (0x00100000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
                 0x00004000 | qos | (initialized ? 0x00020000 : 0) |
                 ((priority & 0x80000000U) ? 0x00010000 : 0);
             ++worker.calls;
-            if (!workloopEvent) ++worker.rootCalls;
+            if (!eventUpcall) ++worker.rootCalls;
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Registered ARM64e C function pointers use IA/zero. Failed
@@ -2907,16 +3285,17 @@ struct GuestWorkers {
                 const auto authenticated = hm_pac_auth_function(entry);
                 hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated), eventList - 0x1008,
                     reinterpret_cast<void *>(self), port,
-                    reinterpret_cast<void *>(worker.allocation + Guard), workloopEvent ? eventList : nullptr,
-                    flags, workloopEvent ? 1 : 0);
+                    reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
+                    flags, eventUpcall ? 1 : 0);
                 worker.diagnostics = "pthread-entry-returned-unexpectedly";
             }
             activeProbe = nullptr;
             initialized = true;
             if (workerParked) {
                 ++worker.parks;
-                if (!workloopEvent) ++worker.rootParks;
+                if (!eventUpcall) ++worker.rootParks;
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                if (managerEvent) hm_process_finish_manager(process);
             } else {
                 worker.primaryFault = Stop();
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
@@ -2986,7 +3365,7 @@ struct GuestWorkers {
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
         timer = std::thread([this] {
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(240), [this] { return timerDone; })) {
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(30), [this] { return timerDone; })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
             }
@@ -3049,6 +3428,11 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     capturedX17 = false;
     capturedDiagnosticRegisters = false;
     appCodeExecuted = false;
+    appCodeTrapCount.store(0, std::memory_order_relaxed);
+    appCodeWitnessPc.store(0, std::memory_order_relaxed);
+    sceneBlockingCandidates = sceneStackMatched = 0;
+    lastSceneCandidateLr = lastSceneCandidateFp = 0;
+    lastSceneCandidateMatched = false;
     uiSnapshot = {};
     inspectingUiSnapshot = false;
     threadCallCount = threadRegistrationSize = 0;
@@ -3121,14 +3505,8 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
         result.status = value == expected ? "passed" : "wrong-result";
     } else {
         activeProbe = nullptr;
-        const auto frames = hm_frame_diagnostics_snapshot();
-        const bool freshAppleFrame = std::any_of(frames.begin(), frames.end(), [startingFrame](const auto &frame) {
-            return frame.sequenceNumber > startingFrame && frame.nonBlackPixels > 0 &&
-                (frame.source == HM_FRAME_SOURCE_APPLE_TRANSACTION ||
-                 frame.source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
-        });
-        if (cancelledByScheduler && freshAppleFrame) {
-            result.status = "rendered-first-frame";
+        if (cancelledByScheduler) {
+            result.status = "execution-cancelled";
             result.signal = 0;
             result.value = 0;
         } else {
@@ -3154,6 +3532,21 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     result.sceneStage = uiSnapshot.failureStage ? uiSnapshot.failureStage : uiSnapshot.stage;
     result.sceneSignal = uiSnapshot.signal;
     result.sceneFaulted = uiSnapshot.faulted;
+    result.sceneInjectionEntered = uiSnapshot.attempted;
+    result.sceneCreated = uiSnapshot.uiScene != 0 || uiSnapshot.windowScene != 0;
+    result.windowCreated = uiSnapshot.window != 0;
+    const auto frameProgress = hm_frame_diagnostics_progress_since(startingFrame);
+    result.validFrameCount = frameProgress.validCount;
+    result.validFrameGenerated = frameProgress.validCount != 0;
+    result.secondFrameVerified = frameProgress.secondSequence != 0;
+    result.contentUpdateVerified = frameProgress.contentUpdated;
+    result.redToBlueVerified = frameProgress.redToBlue;
+    result.firstValidFrameSequence = frameProgress.firstSequence;
+    result.secondValidFrameSequence = frameProgress.secondSequence;
+    result.latestValidFrameSequence = frameProgress.latestSequence;
+    result.firstValidFrameHash = frameProgress.firstHash;
+    result.secondValidFrameHash = frameProgress.secondHash;
+    result.latestValidFrameHash = frameProgress.latestHash;
     result.faultPc = faultPc;
     result.faultAddress = faultAddress;
     result.syscall = lastSyscall;
@@ -3161,8 +3554,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
 #if defined(__aarch64__)
     const bool diagnosticTimeout = cancelledByScheduler && workersStarted &&
         workers.timedOut.load(std::memory_order_acquire);
+    result.diagnosticTimedOut = diagnosticTimeout;
     if (diagnosticTimeout) {
-        if (result.status != "rendered-first-frame") result.status = "diagnostic-timeout";
+        // Terminal state and rendering milestones are independent facts.
+        result.status = "diagnostic-timeout";
         result.signal = 0;
         result.faultPc = result.faultAddress = 0;
     }
@@ -3378,7 +3773,14 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
             << " lastIdleTraps=" << std::dec << lastIdleTrapCount
             << " lastIdleWorker=" << (lastIdleGuestWorker ? 1 : 0)
             << " lastIdleAppCode=" << (lastIdleAppCodeExecuted ? 1 : 0)
-            << " sceneAttempted=" << (sceneBootstrapAttempted ? 1 : 0);
+            << " sceneAttempted=" << (sceneBootstrapAttempted ? 1 : 0)
+            << " appWitnessTraps=" << appCodeTrapCount.load(std::memory_order_relaxed)
+            << " appWitnessPC=0x" << std::hex << appCodeWitnessPc.load(std::memory_order_relaxed) << std::dec
+            << " sceneBlockingCandidates=" << sceneBlockingCandidates
+            << " sceneStackMatched=" << sceneStackMatched
+            << " lastSceneCandidateMatched=" << (lastSceneCandidateMatched ? 1 : 0)
+            << " lastSceneCandidateLR=0x" << std::hex << lastSceneCandidateLr
+            << " lastSceneCandidateFP=0x" << lastSceneCandidateFp;
         result.message += stop.str();
     }
 #endif
@@ -3426,12 +3828,14 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     static std::mutex cacheMutex;
     std::lock_guard<std::mutex> lock(cacheMutex);
     auto cache = hm_prepare_cache_image();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared");
     if (!cache.error.empty()) { result.status = cache.error; return result; }
     if (!cache.bootstrapBase) { result.status = "requires-standalone-dyld"; return result; }
     cache.sysroot = sysroot.c_str();
     const auto cacheData = hm_prepare_cache_data(cache);
     if (!cacheData.empty()) { result.status = cacheData; return result; }
     const auto dynamicData = hm_prepare_cache_dynamic_data(cache);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld dynamic data prepared");
     if (!dynamicData.empty()) { result.status = dynamicData; return result; }
     const auto commpage = hm_prepare_commpage();
     if (!commpage.empty()) { result.status = commpage; return result; }
@@ -3445,6 +3849,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
     const auto signature = hm_prepare_code_signature(cache);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
     if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
@@ -3463,6 +3868,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_clock(process, hm_guest_clock);
             hm_process_set_console(process, hm_guest_console);
             hm_process_set_vm_map(process, hm_guest_vm_map);
+            hm_process_set_vm_reallocate(process, hm_guest_vm_reallocate);
             hm_process_set_vm_remap(process, hm_objc_aot_remap);
             hm_process_set_map_file(process, hm_guest_map_file);
             hm_process_set_aot_map_file(process, hm_objc_aot_map_file);
@@ -3478,11 +3884,12 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             // App handoff remains a separate fact and must set appExecuted
             // at the real App entry call.
             result.dyldEntered = true;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Entering Apple dyld entry=0x%{public}llx", (unsigned long long)cache.entry);
             Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
             hm_process_destroy(process);
-            result.status = result.status == "rendered-first-frame" ? "rendered-first-frame" :
-                result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
+            result.status = result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
+                result.status == "execution-cancelled" ? "dyld-execution-cancelled" :
                 result.signal == SIGTRAP && static_cast<int32_t>(result.syscall) == 521 ? "dyld-aborted" :
                 result.signal == SIGTRAP && unsupportedDarwinCall ? "dyld-needs-darwin-call" :
                 result.signal ? "dyld-execution-fault" : "dyld-returned-unexpectedly";
@@ -3539,7 +3946,21 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     }
     detail << ". lazyDataPages=" << std::dec << hm_cache_data_pages();
     if (hm_cache_data_error()[0]) detail << ", dataPager=" << hm_cache_data_error();
-    detail << ". App startup is incomplete.";
+    if (result.redToBlueVerified) {
+        detail << ". Valid guest pixels verify a red-to-blue content update.";
+    } else if (result.contentUpdateVerified) {
+        detail << ". Distinct valid guest frames verify a content update.";
+    } else if (result.validFrameGenerated) {
+        detail << ". A valid guest frame was generated; a changed second frame is not verified.";
+    } else if (result.sceneCreated) {
+        detail << ". A guest scene exists; no valid guest frame was generated.";
+    } else if (result.appExecuted) {
+        detail << ". Original App code executed; scene creation is incomplete.";
+    } else if (result.dyldEntered) {
+        detail << ". Apple dyld was entered; original App code did not execute.";
+    } else {
+        detail << ". Apple dyld was not entered.";
+    }
     result.detail = detail.str();
     munmap(allocation, stackSize + 2 * guardSize);
 #else

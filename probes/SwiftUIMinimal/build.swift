@@ -23,9 +23,24 @@ func run(_ executable: String, _ arguments: [String], capture: Bool = false) thr
 let fileManager = FileManager.default
 let directory = URL(fileURLWithPath: #filePath).standardizedFileURL.deletingLastPathComponent()
 let artifacts = directory.appendingPathComponent("artifact", isDirectory: true)
+let variant = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "red"
+let variants = [
+    "red": ("SwiftUIHelloWorld.swift", "SwiftUIHelloWorld.ipa"),
+    "update": ("SwiftUIHelloWorldUpdate.swift", "SwiftUIHelloWorldUpdate.ipa"),
+    "appear-blue": ("SwiftUIAppearBlue.swift", "SwiftUIAppearBlue.ipa"),
+    "text": ("SwiftUIText.swift", "SwiftUIText.ipa"),
+    "runloop-stop": ("SwiftUIRunLoopStop.swift", "SwiftUIRunLoopStop.ipa")
+]
+guard let selected = variants[variant], CommandLine.arguments.count <= 2 else {
+    fputs("Usage: ./build.swift [red|update|appear-blue|text|runloop-stop]\n", stderr)
+    exit(2)
+}
 let temporary = fileManager.temporaryDirectory.appendingPathComponent("SwiftUIHelloWorld-\(UUID().uuidString)", isDirectory: true)
 let app = temporary.appendingPathComponent("Payload/SwiftUIHelloWorld.app", isDirectory: true)
-let ipa = artifacts.appendingPathComponent("SwiftUIHelloWorld-unsigned.ipa")
+let ipa = artifacts.appendingPathComponent(selected.1)
+let environment = ProcessInfo.processInfo.environment
+let profilePath = environment["PROVISIONING_PROFILE"] ?? NSHomeDirectory() + "/Library/Developer/Xcode/UserData/Provisioning Profiles/62c095c5-8e61-4208-a0a8-b799692976be.mobileprovision"
+let identity = environment["CODE_SIGN_IDENTITY"] ?? "F6DAB165255781A27F0377ACA75933AFAD6296F9"
 
 do {
     defer { try? fileManager.removeItem(at: temporary) }
@@ -33,8 +48,8 @@ do {
     try fileManager.createDirectory(at: artifacts, withIntermediateDirectories: true)
     let sdk = try run("/usr/bin/xcrun", ["--sdk", "iphoneos", "--show-sdk-path"], capture: true)
     try run("/usr/bin/xcrun", ["--sdk", "iphoneos", "swiftc", "-parse-as-library",
-        "-target", "arm64-apple-ios16.0", "-sdk", sdk,
-        directory.appendingPathComponent("SwiftUIHelloWorld.swift").path,
+        "-target", "arm64-apple-ios27.0", "-sdk", sdk,
+        directory.appendingPathComponent(selected.0).path,
         "-o", app.appendingPathComponent("SwiftUIHelloWorld").path])
     let info: [String: Any] = [
         "CFBundleExecutable": "SwiftUIHelloWorld",
@@ -43,18 +58,53 @@ do {
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
-        "MinimumOSVersion": "16.0",
+        "MinimumOSVersion": "27.0",
+        "DTSDKName": "iphoneos27.0",
+        "DTPlatformName": "iphoneos",
+        "DTPlatformVersion": "27.0",
+        "CFBundleSupportedPlatforms": ["iPhoneOS"],
         "LSRequiresIPhoneOS": true,
         "UIDeviceFamily": [1, 2],
+        "UIRequiredDeviceCapabilities": ["arm64"],
+        "UIApplicationSceneManifest": [
+            "UIApplicationSupportsMultipleScenes": false,
+            "UISceneConfigurations": [
+                "UIWindowSceneSessionRoleApplication": [
+                    [
+                        "UISceneConfigurationName": "Default Configuration",
+                        "UISceneDelegateClassName": "SwiftUI.AppSceneDelegate"
+                    ]
+                ]
+            ]
+        ] as [String: Any],
         "UILaunchScreen": [:] as [String: String]
     ]
     let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
     try plist.write(to: app.appendingPathComponent("Info.plist"))
-    let stagedIPA = temporary.appendingPathComponent("SwiftUIHelloWorld-unsigned.ipa")
-    try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", temporary.appendingPathComponent("Payload").path, stagedIPA.path])
+    let profile = URL(fileURLWithPath: profilePath)
+    let decoded = temporary.appendingPathComponent("profile.plist")
+    try run("/usr/bin/security", ["cms", "-D", "-i", profile.path, "-o", decoded.path])
+    let profileData = try Data(contentsOf: decoded)
+    guard let profileInfo = try PropertyListSerialization.propertyList(from: profileData, format: nil) as? [String: Any],
+          let expiration = profileInfo["ExpirationDate"] as? Date, expiration > Date(),
+          let profileEntitlements = profileInfo["Entitlements"] as? [String: Any],
+          let applicationID = profileEntitlements["application-identifier"] as? String,
+          let team = profileEntitlements["com.apple.developer.team-identifier"] as? String,
+          applicationID == "\(team).*" || applicationID == "\(team).com.example.SwiftUIHelloWorld",
+          profileEntitlements["get-task-allow"] as? Bool == true else {
+        throw NSError(domain: "Build", code: 1, userInfo: [NSLocalizedDescriptionKey: "Provisioning profile is expired or incompatible with the app."])
+    }
+    try fileManager.copyItem(at: profile, to: app.appendingPathComponent("embedded.mobileprovision"))
+    let entitlements: [String: Any] = ["application-identifier": "\(team).com.example.SwiftUIHelloWorld", "com.apple.developer.team-identifier": team, "get-task-allow": true]
+    let entitlementsURL = temporary.appendingPathComponent("entitlements.plist")
+    try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0).write(to: entitlementsURL)
+    try run("/usr/bin/codesign", ["--force", "--sign", identity, "--entitlements", entitlementsURL.path, "--timestamp=none", app.path])
+    try run("/usr/bin/codesign", ["--verify", "--strict", "--verbose=2", app.path])
+    let stagedIPA = temporary.appendingPathComponent("SwiftUIHelloWorld.ipa")
+    try run("/usr/bin/ditto", ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--keepParent", temporary.appendingPathComponent("Payload").path, stagedIPA.path])
     if fileManager.fileExists(atPath: ipa.path) { try fileManager.removeItem(at: ipa) }
     try fileManager.moveItem(at: stagedIPA, to: ipa)
-    print("Created \(ipa.path)")
+    print("Created \(ipa.path) (variant: \(variant))")
 } catch {
     fputs("Build failed: \(error.localizedDescription)\n", stderr)
     exit(1)

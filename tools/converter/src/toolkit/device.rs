@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -649,6 +649,96 @@ fn incomplete(d: &Device, out: &Path, records: &str) -> Result<()> {
         &j!({"processObservedAlive":!p.trim().is_empty()&&p.split_whitespace().all(|s|s.parse::<u64>().is_ok()),"screenshotError":shot.err()}),
     )
 }
+fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path) -> Result<()> {
+    let library = cache_output.join("libhm_ioscache.so");
+    let package_path = cache_output.join("package.json");
+    let audit_path = cache_output.join("libsystem-shim.json");
+    let mut package = json(&package_path)?;
+    let mut audit = json(&audit_path)?;
+    if audit["status"] != "svc-boundary-verified-wrapper-still-executed" {
+        return Err("incremental AOT patch requires a verified baseline audit".into());
+    }
+    let config = json(config)?;
+    let source = cache::load(&library)?;
+    let mut records = Vec::new();
+    for item in config["instructionPatches"].as_array().into_iter().flatten() {
+        let parse = |key: &str| -> Result<u64> {
+            u64::from_str_radix(string(item, key)?.trim_start_matches("0x"), 16)
+                .map_err(|e| e.to_string())
+        };
+        let offset = parse("offset")?;
+        let expected = parse("expected")? as u32;
+        let replacement = parse("replacement")? as u32;
+        let reason = string(item, "reason")?;
+        let (range_index, range_offset) = package["ranges"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .find_map(|(index, range)| {
+                let begin = range["offset"].as_u64()?;
+                let size = range["size"].as_u64()?;
+                (offset >= begin && offset + 4 <= begin + size).then_some((index, offset - begin))
+            })
+            .ok_or("incremental patch outside selected executable ranges")?;
+        let page_path = cache_output.join(format!("pages-{range_index:03}.bin"));
+        let mut page = read(&page_path)?;
+        let at = range_offset as usize;
+        let current = cache::u32le(&page, at)?;
+        if current != expected && current != replacement {
+            return Err(format!("incremental instruction source mismatch at {offset:#x}"));
+        }
+        if current == expected {
+            page[at..at + 4].copy_from_slice(&replacement.to_le_bytes());
+        }
+        let (_, _, elf_at) = cache::location(&source, source.preferred_base + offset, 4)?;
+        let mut elf = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&library)
+            .map_err(|e| e.to_string())?;
+        elf.seek(SeekFrom::Start(elf_at)).map_err(|e| e.to_string())?;
+        let mut word = [0u8; 4];
+        elf.read_exact(&mut word).map_err(|e| e.to_string())?;
+        let current = u32::from_le_bytes(word);
+        if current != expected && current != replacement {
+            return Err(format!("incremental ELF source mismatch at {offset:#x}"));
+        }
+        if current == expected {
+            elf.seek(SeekFrom::Start(elf_at)).map_err(|e| e.to_string())?;
+            elf.write_all(&replacement.to_le_bytes()).map_err(|e| e.to_string())?;
+        }
+        drop(elf);
+        write(&page_path, &page)?;
+        package["ranges"][range_index]["packedSha256"] = j!(file_hash(&page_path)?);
+        let patches = package["syscallPatches"]
+            .as_array_mut()
+            .ok_or("missing syscall patch list")?;
+        patches.retain(|patch| patch["offset"].as_u64() != Some(offset));
+        patches.push(j!({
+            "offset": offset,
+            "original": format!("{expected:#010x}"),
+            "replacement": format!("brk #{:#x}", (replacement >> 5) & 0xffff),
+            "reason": reason,
+        }));
+        records.push(j!({
+            "offset": format!("{offset:#x}"),
+            "original": format!("{expected:#010x}"),
+            "replacement": format!("{replacement:#010x}"),
+            "reason": reason,
+        }));
+    }
+    audit["incrementalPatches"] = Value::Array(records);
+    audit["fullSourceReaudit"] = j!(false);
+    write_json(&package_path, &package)?;
+    write_json(&audit_path, &audit)?;
+    if primary != library {
+        std::fs::copy(&library, primary).map_err(|e| e.to_string())?;
+    }
+    println!("==> verified incremental AOT patches; original full cache is unavailable");
+    Ok(())
+}
+
 pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
     validate_arguments(a)?;
     let duration = |key: &str, default: &str| -> Result<Duration> {
@@ -695,7 +785,13 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
     };
     if !collect_only {
         if !contains("--skip-build") {
-            let primary = r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e");
+            let original_cache = r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e");
+            let original_cache_available = original_cache.is_file();
+            let primary = if original_cache_available {
+                original_cache
+            } else {
+                r.join("ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so")
+            };
             // Only incidental extras live in a JSON file (extra pages, ranges and
             // instruction patches). The image set itself is derived from the App's
             // own LC_LOAD_DYLIB closure plus the runtime services UIKit opens.
@@ -709,13 +805,18 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             );
             let expected_mode = if pac_mode == pacstrip::PacMode::Strip { "strip" } else { "none" };
             let pac_stale = json(&cache_output.join("package.json"))
-                .map(|manifest| manifest["pacMode"] != expected_mode
+                .map(|manifest| contains("--force-cache-hsp")
+                    || manifest["pacMode"] != expected_mode
                     || manifest["pacTransformVersion"] != pacstrip::TRANSFORM_VERSION)
                 .unwrap_or(true);
             if pac_stale && contains("--no-repack-cache") {
                 return Err("packaged PAC transform is stale; rebuild without --no-repack-cache".into());
             }
             if contains("--repack-cache") || pac_stale || !library.is_file() {
+                if !original_cache_available {
+                    apply_incremental_patches(&primary, &cache_output, overrides.as_deref()
+                        .ok_or("incremental AOT patch requires cache-demand-overrides.json")?)?;
+                } else {
                 println!("==> derive cache demand from App dependencies (Rust)");
                 let demand = super::cache_pack::derive_demand(
                     &primary,
@@ -744,6 +845,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                     false,
                     pac_mode,
                 )?;
+                }
             }
             let data = &data_pack;
             if !data.is_file() || contains("--repack-cache-data") {
@@ -769,12 +871,14 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                 write(&output.join("clean.log"), logs)?;
             }
             if contains("--repack-cache") || pac_stale || !library.is_file() {
-                println!("==> audit Darwin syscall boundary (Rust)");
-                audit(
-                    &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
-                    &r.join("artifacts/ios27-aot/package.json"),
-                    &r.join("artifacts/ios27-aot"),
-                )?;
+                if original_cache_available {
+                    println!("==> audit Darwin syscall boundary (Rust)");
+                    audit(
+                        &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
+                        &r.join("artifacts/ios27-aot/package.json"),
+                        &r.join("artifacts/ios27-aot"),
+                    )?;
+                }
             }
             let source = r.join("artifacts/ios27-aot/libhm_ioscache.so");
             let target = r.join("ioscache/libs/arm64-v8a/libhm_ioscache.so");

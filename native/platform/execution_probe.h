@@ -20,6 +20,17 @@ struct HmProbeResult {
     uint32_t sceneStage = 0;
     int sceneSignal = 0;
     bool sceneFaulted = false;
+    bool sceneInjectionEntered = false;
+    bool sceneCreated = false;
+    bool windowCreated = false;
+    bool validFrameGenerated = false;
+    bool secondFrameVerified = false;
+    bool contentUpdateVerified = false;
+    bool redToBlueVerified = false;
+    bool diagnosticTimedOut = false;
+    uint64_t validFrameCount = 0;
+    uint64_t firstValidFrameSequence = 0, secondValidFrameSequence = 0, latestValidFrameSequence = 0;
+    uint64_t firstValidFrameHash = 0, secondValidFrameHash = 0, latestValidFrameHash = 0;
     int64_t syscall = 0;
     bool selfRebaseWitness = false;
     bool dyldEntered = false;

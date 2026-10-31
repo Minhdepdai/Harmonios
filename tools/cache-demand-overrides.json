@@ -72,6 +72,24 @@
       "expected": "0xd53bd04d",
       "replacement": "0xd280000d",
       "reason": "libdispatch CPU number from host TPIDR_EL0"
+    },
+    {
+      "offset": "0x2eaff690",
+      "expected": "0xd503201f",
+      "replacement": "0xd43fffc0",
+      "reason": "Create the initial SwiftUI scene before the original App enters dispatch_main"
+    },
+    {
+      "offset": "0x491407c",
+      "expected": "0xd503201f",
+      "replacement": "0xd43fffc0",
+      "reason": "Observe the original UIApplicationMain lifecycle boundary"
+    },
+    {
+      "offset": "0x6d8d68",
+      "expected": "0xd503201f",
+      "replacement": "0xd43fffc0",
+      "reason": "Create the initial SwiftUI scene after UIApplication is ready and before CFRunLoopRun"
     }
   ]
 }

@@ -9,6 +9,9 @@
 namespace {
 std::mutex diagnosticsMutex;
 std::deque<HmFrameDiagnosticRecord> recentRecords;
+// Lightweight metadata only (no pixels): lifecycle evidence must not lose the
+// first two valid frames when the bounded presentation ring advances.
+std::vector<HmFrameDiagnosticRecord> validFrameHistory;
 uint64_t totalFrameCount = 0;
 constexpr size_t MAX_RING_BUFFER = 64;
 
@@ -45,16 +48,32 @@ extern "C" void hm_frame_diagnostics_record(HmFrameSource source, uint32_t width
     uint32_t height, uint32_t source_stride, uint32_t buffer_stride,
     uint32_t pixel_format, const uint8_t *pixels, size_t size)
 {
-    const uint64_t hash = hm_frame_fnv1a_64(pixels, size);
-    uint64_t nonBlack = 0, nonTransparent = 0;
-    if (pixels && uint64_t(width) * 4 <= source_stride) {
+    constexpr uint64_t fnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t fnvPrime = 1099511628211ULL;
+    uint64_t hash = fnvOffset;
+    const auto visibleBytes = uint64_t(width) * 4;
+    uint64_t nonBlack = 0, nonTransparent = 0, red = 0, blue = 0;
+    if (pixels && visibleBytes <= source_stride) {
         for (uint32_t y = 0; y < height; ++y) {
             const auto row = uint64_t(y) * source_stride;
-            if (row > size || uint64_t(width) * 4 > size - row) break;
+            if (row > size || visibleBytes > size - row) break;
+            // Canonical content excludes row padding and trailing allocation
+            // bytes, which may change without any visible pixel update.
+            for (uint64_t byte = 0; byte < visibleBytes; ++byte) {
+                hash ^= static_cast<uint64_t>(pixels[row + byte]);
+                hash *= fnvPrime;
+            }
             for (uint32_t x = 0; x < width; ++x) {
                 const auto *p = pixels + row + uint64_t(x) * 4;
                 if (p[3]) ++nonTransparent;
                 if (p[3] && (p[0] || p[1] || p[2])) ++nonBlack;
+                // Frame buffers crossing this boundary are BGRA. Count only
+                // saturated pixels so a generic hash change is not mislabeled
+                // as the minimal probe's red-to-blue transition.
+                if (p[3] >= 128 && p[1] <= 63) {
+                    if (p[2] >= 192 && p[0] <= 63) ++red;
+                    if (p[0] >= 192 && p[2] <= 63) ++blue;
+                }
             }
         }
     }
@@ -75,12 +94,18 @@ extern "C" void hm_frame_diagnostics_record(HmFrameSource source, uint32_t width
         hash,
         timestampNs,
         nonBlack,
-        nonTransparent
+        nonTransparent,
+        red,
+        blue
     };
 
     recentRecords.push_back(record);
     while (recentRecords.size() > MAX_RING_BUFFER) {
         recentRecords.pop_front();
+    }
+    if (width && height && nonBlack && nonTransparent &&
+        (source == HM_FRAME_SOURCE_APPLE_TRANSACTION || source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) {
+        validFrameHistory.push_back(record);
     }
 }
 
@@ -88,6 +113,7 @@ extern "C" void hm_frame_diagnostics_reset(void)
 {
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
     recentRecords.clear();
+    validFrameHistory.clear();
     totalFrameCount = 0;
 }
 
@@ -107,6 +133,50 @@ std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_co
         recentRecords.size() - max_count : 0;
     result.assign(recentRecords.begin() + start, recentRecords.end());
     return result;
+}
+
+HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence)
+{
+    HmFrameProgress progress;
+    bool seenRed = false;
+    uint32_t redWidth = 0, redHeight = 0;
+    std::vector<HmFrameDiagnosticRecord> history;
+    {
+        std::lock_guard<std::mutex> lock(diagnosticsMutex);
+        history = validFrameHistory;
+    }
+    const auto solidColor = [](uint64_t color, const HmFrameDiagnosticRecord &frame) {
+        const uint64_t area = uint64_t(frame.width) * frame.height;
+        return frame.nonTransparentPixels * 2 >= area && color * 100 >= frame.nonTransparentPixels * 95;
+    };
+    for (const auto &frame : history) {
+        if (frame.sequenceNumber <= starting_sequence || !frame.width || !frame.height ||
+            !frame.nonBlackPixels || !frame.nonTransparentPixels ||
+            (frame.source != HM_FRAME_SOURCE_APPLE_TRANSACTION &&
+             frame.source != HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) continue;
+        if (solidColor(frame.redPixels, frame)) {
+            seenRed = true;
+            redWidth = frame.width;
+            redHeight = frame.height;
+        } else if (seenRed && frame.width == redWidth && frame.height == redHeight &&
+                solidColor(frame.bluePixels, frame)) {
+            progress.redToBlue = true;
+        }
+        if (!progress.validCount) {
+            progress.firstSequence = frame.sequenceNumber;
+            progress.firstHash = frame.contentHash;
+        } else {
+            if (progress.validCount == 1) {
+                progress.secondSequence = frame.sequenceNumber;
+                progress.secondHash = frame.contentHash;
+            }
+            if (frame.contentHash != progress.latestHash) progress.contentUpdated = true;
+        }
+        ++progress.validCount;
+        progress.latestSequence = frame.sequenceNumber;
+        progress.latestHash = frame.contentHash;
+    }
+    return progress;
 }
 
 std::string hm_frame_diagnostics_to_json(size_t max_count)
@@ -130,7 +200,9 @@ std::string hm_frame_diagnostics_to_json(size_t max_count)
            << "\"contentHash\":\"0x" << std::hex << std::setfill('0') << std::setw(16) << rec.contentHash << std::dec << "\","
            << "\"timestampNs\":" << rec.timestampNs << ","
            << "\"nonBlackPixels\":" << rec.nonBlackPixels << ","
-           << "\"nonTransparentPixels\":" << rec.nonTransparentPixels
+           << "\"nonTransparentPixels\":" << rec.nonTransparentPixels << ","
+           << "\"redPixels\":" << rec.redPixels << ","
+           << "\"bluePixels\":" << rec.bluePixels
            << "}";
     }
     ss << "]}";

@@ -11,7 +11,7 @@ impl MigSubsystem for VmSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 4811 | 4813)
+        matches!(id, 4811 | 4813 | 4829)
     }
 
     fn dispatch(
@@ -108,6 +108,43 @@ impl MigSubsystem for VmSubsystem {
                     MigEncoder::write_word(&mut reply, 44, current);
                     MigEncoder::write_word(&mut reply, 48, maximum);
                     52
+                } else {
+                    36
+                };
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size,
+                    complex: false,
+                })
+            }
+            4829 => {
+                if request.size != 80 || request.is_complex() || !request.has_ndr_at(24) {
+                    return None;
+                }
+                let Some(reallocate) = process.vm_reallocate else {
+                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                };
+                let source = request.quad(32)?;
+                let source_size = request.quad(40)?;
+                let mut destination = request.quad(48)?;
+                let error = unsafe {
+                    reallocate(
+                        process.host_context,
+                        source,
+                        source_size,
+                        &mut destination,
+                        request.quad(56)?,
+                        request.quad(64)?,
+                        request.word(72)?,
+                        request.word(76)?,
+                    )
+                };
+                let mut reply = [0u8; 72];
+                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_word(&mut reply, 32, error);
+                let size = if error == 0 {
+                    reply[36..44].copy_from_slice(&destination.to_le_bytes());
+                    44
                 } else {
                     36
                 };

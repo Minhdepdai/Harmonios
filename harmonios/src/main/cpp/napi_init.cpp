@@ -9,6 +9,7 @@
 #include <fstream>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <cmath>
@@ -23,6 +24,8 @@
 extern "C" int32_t hm_metal_probe_render_json(char *output, size_t outputLen);
 
 namespace {
+std::atomic<bool> diagnosticsRunning {false};
+
 struct DiagnosticsWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
@@ -89,6 +92,8 @@ napi_value ProbeObject(napi_env env, const HmProbeResult &probe)
     SetInt(env, scene, "stage", probe.sceneStage);
     SetInt(env, scene, "signal", probe.sceneSignal);
     SetBool(env, scene, "faulted", probe.sceneFaulted);
+    SetBool(env, scene, "created", probe.sceneCreated);
+    SetBool(env, scene, "windowCreated", probe.windowCreated);
     SetText(env, scene, "faultPc", std::to_string(probe.sceneFaultPc));
     SetText(env, scene, "window", std::to_string(probe.sceneWindow));
     SetText(env, scene, "rootViewController", std::to_string(probe.sceneRootController));
@@ -111,11 +116,48 @@ napi_value RuntimeVerificationObject(napi_env env, const DiagnosticsWork &state)
     napi_value value;
     napi_create_object(env, &value);
     const bool attempted = state.target.status == "mapped-awaiting-dyld" || !state.dyld.status.empty();
-    const bool verified = state.dyld.dyldEntered;
+    // The legacy aggregate requires a valid frame and a clean, non-timeout
+    // terminal state. Individual milestones remain visible after later faults.
+    const bool terminalFailure = state.dyld.sceneFaulted || state.dyld.signal != 0 ||
+        state.dyld.status == "dyld-execution-fault" || state.dyld.status == "dyld-aborted" ||
+        state.dyld.status == "dyld-needs-darwin-call" ||
+        state.dyld.status == "dyld-returned-unexpectedly" ||
+        state.dyld.status == "dyld-execution-cancelled" ||
+        state.dyld.status == "execution-fault" || state.dyld.status == "execution-cancelled";
     SetBool(env, value, "runtimeExecutionAttempted", attempted);
-    SetBool(env, value, "dyldEntered", verified);
-    SetBool(env, value, "runtimeExecutionVerified", verified);
+    SetBool(env, value, "dyldEntered", state.dyld.dyldEntered);
+    SetBool(env, value, "runtimeExecutionVerified",
+        state.dyld.validFrameGenerated && !state.dyld.diagnosticTimedOut && !terminalFailure);
     SetBool(env, value, "appExecuted", state.dyld.appExecuted);
+    SetBool(env, value, "sceneInjectionEntered", state.dyld.sceneInjectionEntered);
+    SetBool(env, value, "sceneCreated", state.dyld.sceneCreated);
+    SetBool(env, value, "windowCreated", state.dyld.windowCreated);
+    SetBool(env, value, "validFrameGenerated", state.dyld.validFrameGenerated);
+    SetBool(env, value, "secondFrameVerified", state.dyld.secondFrameVerified);
+    SetBool(env, value, "contentUpdateVerified", state.dyld.contentUpdateVerified);
+    SetBool(env, value, "redToBlueVerified", state.dyld.redToBlueVerified);
+    SetBool(env, value, "diagnosticTimedOut", state.dyld.diagnosticTimedOut);
+    SetCount(env, value, "validFrameCount", state.dyld.validFrameCount);
+    SetCount(env, value, "firstValidFrameSequence", state.dyld.firstValidFrameSequence);
+    SetCount(env, value, "secondValidFrameSequence", state.dyld.secondValidFrameSequence);
+    SetCount(env, value, "latestValidFrameSequence", state.dyld.latestValidFrameSequence);
+    SetText(env, value, "firstValidFrameHash", "0x" + [&] {
+        std::ostringstream text; text << std::hex << state.dyld.firstValidFrameHash; return text.str();
+    }());
+    SetText(env, value, "secondValidFrameHash", "0x" + [&] {
+        std::ostringstream text; text << std::hex << state.dyld.secondValidFrameHash; return text.str();
+    }());
+    SetText(env, value, "latestValidFrameHash", "0x" + [&] {
+        std::ostringstream text; text << std::hex << state.dyld.latestValidFrameHash; return text.str();
+    }());
+    const char *stage = state.dyld.redToBlueVerified ? "red-to-blue" :
+        state.dyld.contentUpdateVerified ? "content-updated" :
+        state.dyld.secondFrameVerified ? "second-frame" :
+        state.dyld.validFrameGenerated ? "valid-frame" :
+        state.dyld.sceneCreated ? "scene-created" :
+        state.dyld.appExecuted ? "app-entered" :
+        state.dyld.dyldEntered ? "dyld-entered" : "not-entered";
+    SetText(env, value, "lifecycleStage", stage);
     SetText(env, value, "targetImageStatus", state.target.status);
     SetText(env, value, "runtimeStatus", state.dyld.status);
     SetCount(env, value, "traps", state.dyld.traps);
@@ -127,28 +169,113 @@ napi_value RuntimeVerificationObject(napi_env env, const DiagnosticsWork &state)
     return value;
 }
 
+uint32_t ReadU32(const uint8_t *bytes)
+{
+    uint32_t value = 0;
+    std::memcpy(&value, bytes, sizeof(value));
+    return value;
+}
+
+uint64_t ReadU64(const uint8_t *bytes)
+{
+    uint64_t value = 0;
+    std::memcpy(&value, bytes, sizeof(value));
+    return value;
+}
+
+int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *mapped,
+    size_t span, uint64_t *entryOffset)
+{
+    if (original.size() < 32 || ReadU32(original.data()) != 0xfeedfacf ||
+        ReadU32(original.data() + 4) != 0x100000c || ReadU32(original.data() + 12) != 2) return -2;
+    const uint32_t commandCount = ReadU32(original.data() + 16);
+    const uint32_t commandBytes = ReadU32(original.data() + 20);
+    if (commandCount > commandBytes / 8 || 32ull + commandBytes > original.size()) return -2;
+    struct Segment { uint64_t vm, vmSize, file, fileSize; uint32_t protection; std::string name; };
+    std::vector<Segment> segments;
+    uint64_t textVm = 0, mainEntry = 0;
+    bool hasText = false, hasMain = false;
+    size_t position = 32;
+    const size_t end = 32 + commandBytes;
+    for (uint32_t index = 0; index < commandCount; ++index) {
+        if (position + 8 > end) return -2;
+        const auto *command = original.data() + position;
+        const uint32_t kind = ReadU32(command);
+        const uint32_t length = ReadU32(command + 4);
+        if (length < 8 || length % 8 || position + length > end) return -2;
+        if (kind == 0x19) {
+            if (length < 72) return -2;
+            Segment segment {ReadU64(command + 24), ReadU64(command + 32), ReadU64(command + 40),
+                ReadU64(command + 48), ReadU32(command + 60),
+                std::string(reinterpret_cast<const char *>(command + 8), 16)};
+            segment.name = segment.name.c_str();
+            if (segment.fileSize > segment.vmSize || segment.file + segment.fileSize > original.size()) return -5;
+            if (segment.name == "__TEXT" && !hasText) { textVm = segment.vm; hasText = true; }
+            segments.push_back(segment);
+        } else if (kind == 0x80000028) {
+            if (length < 24 || hasMain) return -6;
+            mainEntry = ReadU64(command + 8);
+            hasMain = true;
+        }
+        position += length;
+    }
+    if (position != end || !hasText) return -3;
+    for (const auto &segment : segments) {
+        if (!segment.protection || !segment.vmSize) continue;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+            "Target AOT compare: %{public}s fileSize=%{public}llu",
+            segment.name.c_str(), (unsigned long long)segment.fileSize);
+        if (segment.vm < textVm || segment.vm - textVm + segment.vmSize > span) return -4;
+        const size_t offset = static_cast<size_t>(segment.vm - textVm);
+        if (std::memcmp(mapped + offset, original.data() + segment.file, segment.fileSize) != 0) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+                "Target AOT byte mismatch: segment=%{public}s offset=0x%{public}zx fileSize=%{public}llu",
+                segment.name.c_str(), offset, (unsigned long long)segment.fileSize);
+            return -5;
+        }
+    }
+    if (!hasMain) return -6;
+    *entryOffset = mainEntry;
+    return 0;
+}
+
 void Execute(napi_env, void *data)
 {
     static std::mutex diagnosticsMutex;
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
     auto *state = static_cast<DiagnosticsWork *>(data);
+    struct RunningGuard {
+        ~RunningGuard() { diagnosticsRunning.store(false, std::memory_order_release); }
+    } runningGuard;
+    diagnosticsRunning.store(true, std::memory_order_release);
+    // Establish the run boundary under the same serialized diagnostics path;
+    // UI polling must never reset sequence numbers while this run is active.
+    hm_frame_diagnostics_reset();
     hm_clear_ca_renderer_last_report();
     state->packaged = hm_packaged_execution_probe();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Packaged probe: %{public}s", state->packaged.status.c_str());
     state->darwin = hm_darwin_execution_probe();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Darwin probe: %{public}s traps=%{public}llu", state->darwin.status.c_str(), (unsigned long long)state->darwin.traps);
     state->pac = hm_pac_execution_probe();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "PAC probe: %{public}s", state->pac.status.c_str());
     if (state->pac.status == "passed") state->rebase = hm_authenticated_rebase_probe();
     else state->rebase.status = "requires-pac-support";
     state->raw = hm_run_probe(state->directory + "/execution_probe.bin", false);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Raw probe: %{public}s", state->raw.status.c_str());
     state->macho = hm_run_probe(state->directory + "/return42.macho", true);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Mach-O probe: %{public}s", state->macho.status.c_str());
     state->target.mode = "mach-o-aot-image";
 #ifdef HM_HAS_AOT_TARGET
     state->bootStack = hm_boot_stack_execution_probe(hm_target_image);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Boot stack probe: %{public}s", state->bootStack.status.c_str());
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target data reset begin: %{public}s", state->executable.c_str());
     std::ifstream input(state->executable, std::ios::binary | std::ios::ate);
     if (input && input.tellg() > 0 && input.tellg() <= 512 * 1024 * 1024) {
         std::vector<uint8_t> original(static_cast<size_t>(input.tellg()));
         input.seekg(0);
         uint64_t entry = 0;
         if (input.read(reinterpret_cast<char *>(original.data()), original.size())) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target original bytes read: %{public}zu", original.size());
             auto *mapped = const_cast<uint8_t *>(hm_target_image);
             bool writable = true;
             // dyld can make __DATA_CONST read-only after binding. Restore only
@@ -163,7 +290,11 @@ void Execute(napi_env, void *data)
                     break;
                 }
             }
-            const int reset = writable ? hm_reset_app_data(original.data(), original.size(), mapped, HM_TARGET_SPAN) : -1;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target writable segments prepared: %{public}d", writable ? 1 : 0);
+            static bool targetDataUsed = false;
+            const bool resetRequired = targetDataUsed;
+            targetDataUsed = true;
+            const int reset = writable && resetRequired ? hm_reset_app_data(original.data(), original.size(), mapped, HM_TARGET_SPAN) : 0;
             OH_LOG_Print(LOG_APP, reset != 0 ? LOG_ERROR : LOG_INFO, 0x484d, "Harmonios",
                 "AppDataReset: executable=%{public}s bytes=%{public}zu span=%{public}llu reset=%{public}d",
                 state->executable.c_str(), original.size(), static_cast<unsigned long long>(HM_TARGET_SPAN), reset);
@@ -193,10 +324,20 @@ void Execute(napi_env, void *data)
                 std::memcpy(expectedImage.data() + site.fileOffset, &replacement, sizeof(replacement));
                 previousPc = site.pc;
             }
+            if (transformsValid && HM_TARGET_ENTRY_OFFSET <= original.size() - 4) {
+                uint32_t prologue = 0;
+                std::memcpy(&prologue, original.data() + HM_TARGET_ENTRY_OFFSET, sizeof(prologue));
+                if (prologue == 0xa9bf7bfd) {
+                    const uint32_t entryWitness = 0xd43fffc0;
+                    std::memcpy(expectedImage.data() + HM_TARGET_ENTRY_OFFSET, &entryWitness, sizeof(entryWitness));
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target AOT validation begin");
             // Validate every mapped byte, including each approved AOT bridge.
             // No executable page is changed at runtime.
-            const int code = reset == 0 && transformsValid ? hm_validate_aot_image(expectedImage.data(), expectedImage.size(),
+            const int code = reset == 0 && transformsValid ? ValidateTargetAotImage(expectedImage,
                 hm_target_image, HM_TARGET_SPAN, &entry) : reset != 0 ? reset : -5;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target AOT validation result: %{public}d", code);
             if (writable) {
                 state->target.status = reset != 0 ? "app-data-reset-failed" :
                     code == 0 ? "mapped-awaiting-dyld" : "layout-mismatch";
@@ -213,6 +354,7 @@ void Execute(napi_env, void *data)
     state->target.status = "not-packaged-for-this-architecture";
     state->bootStack.status = "not-packaged-for-this-architecture";
 #endif
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target inspect begin");
     char *report = hm_inspect_json(state->executable.c_str(), state->sysroot.c_str());
     state->report = report ? report : "{\"status\":\"runtime-error\",\"appExecuted\":false}";
     hm_string_free(report);
@@ -332,6 +474,9 @@ napi_value GetFrameDiagnostics(napi_env env, napi_callback_info)
 
 napi_value ResetFrameDiagnostics(napi_env env, napi_callback_info)
 {
+    if (diagnosticsRunning.load(std::memory_order_acquire)) {
+        return Text(env, "diagnostics-running");
+    }
     hm_frame_diagnostics_reset();
     return Text(env, "reset");
 }
