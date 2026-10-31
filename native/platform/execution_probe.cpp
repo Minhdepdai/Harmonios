@@ -2959,6 +2959,14 @@ extern "C" int HmProbeUiScene()
                                 sceneContext = callObject(contexts, "anyObject");
                             }
                         }
+                        if (!sceneContext) {
+                            void *options = callObject(getClass("NSDictionary"), "dictionary");
+                            sceneContext = callObjects(getClass("CAContext"), "remoteContextWithOptions:", options);
+                        }
+                        if (!sceneContext) {
+                            sceneContext = callObject(getClass("CAContext"), "localContext");
+                            if (sceneContext) callObjects(sceneContext, "setLayer:", layer);
+                        }
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
                             pixels.data(), pixels.size(), renderError, sizeof(renderError));
