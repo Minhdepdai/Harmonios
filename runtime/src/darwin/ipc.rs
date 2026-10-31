@@ -297,8 +297,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         && id == 3218
         && (44..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
-    let bootstrap_lookup = bootstrap != 0 && a[3] as u32 == bootstrap && id == 207
-        && (28..=256).contains(&request_size) && request_size.is_multiple_of(4);
+    let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
+        && id == 207 && (28..=256).contains(&request_size) && request_size.is_multiple_of(4);
     if !(matches!(
         request_size,
         24 | 36 | 40 | 48 | 52 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
@@ -1878,11 +1878,12 @@ mod tests {
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_in = Some(read_send_memory);
         process.copy_out = Some(write_send_memory);
-        let bootstrap = super::bootstrap_service(&process).unwrap();
+        super::bootstrap_service(&process).unwrap();
         let local = process.ports.construct(0x1000).unwrap();
+        assert!(process.ports.acquire_send(0x303));
         let name = b"com.apple.coreanimation.render-server\0";
         let size = 152usize;
-        for (index, value) in [0x1513, size as u32, bootstrap, local, 0, 207]
+        for (index, value) in [0x1513, size as u32, 0x303, local, 0, 207]
             .into_iter()
             .enumerate()
         {
@@ -1895,7 +1896,7 @@ mod tests {
                 0,
                 0x2_0000_0003,
                 ((size as u64) << 32) | 0x1513,
-                ((local as u64) << 32) | u64::from(bootstrap),
+                ((local as u64) << 32) | 0x303,
                 207 << 32,
                 (local as u64) << 32,
                 4096,

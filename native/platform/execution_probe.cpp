@@ -1849,6 +1849,11 @@ extern "C" int HmProbeUiScene()
             "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
             callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
     }
+    const uint32_t initialClientPort = hm_process_core_animation_port(activeProcess);
+    if (initialClientPort) {
+        callObjects(getClass("CAContext"), "setClientPort:",
+            reinterpret_cast<void *>(static_cast<uintptr_t>(initialClientPort)));
+    }
     auto *applicationClass = getClass("UIApplication");
     if (!applicationClass) return 0;
     uiSnapshot.stage = 2;
@@ -2449,6 +2454,9 @@ extern "C" int HmProbeUiScene()
                                 "Existing SwiftUI window detected; skipping duplicate willConnect");
                         }
                         if (!hasExistingWindow && curDelegate && respondsToSelector(getObjectClass(curDelegate), selector("scene:willConnectToSession:options:"))) {
+                            void *earlyContext = callObject(getClass("CAContext"), "localContext");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Early local CAContext before willConnect: %{public}p", earlyContext);
                             uiSnapshot.stage = 28;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Calling scene:willConnectToSession:options: on %{public}p", curDelegate);
@@ -2647,6 +2655,16 @@ extern "C" int HmProbeUiScene()
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Final window: %{public}p", window);
     if (window) {
         uiSnapshot.stage = 8;
+        void *windowContext = callObject(window, "_context");
+        if (!windowContext) windowContext = callObject(window, "context");
+        if (!windowContext) {
+            void *localContext = callObject(getClass("CAContext"), "localContext");
+            if (localContext && lookup(window, "_setContext:")) {
+                callObjects(window, "_setContext:", localContext);
+            } else if (localContext && lookup(window, "setContext:")) {
+                callObjects(window, "setContext:", localContext);
+            }
+        }
         void *rootViewController = callObject(window, "rootViewController");
         if (uiSnapshot.uiScene) callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
         void *windowScene = callObject(window, "windowScene");
@@ -2961,11 +2979,39 @@ extern "C" int HmProbeUiScene()
                             }
                         }
                         if (!sceneContext) {
+                            void *allContexts = callObject(getClass("CAContext"), "allContexts");
+                            const auto contextCount = allContexts ? callCount(allContexts, "count") : 0;
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "CAContext allContexts count=%{public}lu", contextCount);
+                            for (uint32_t index = 0; index < contextCount && !sceneContext; ++index) {
+                                void *candidate = callObjects(allContexts, "objectAtIndex:",
+                                    reinterpret_cast<void *>(static_cast<uintptr_t>(index)));
+                                if (candidate && callObject(candidate, "layer")) sceneContext = candidate;
+                            }
+                        }
+                        if (!sceneContext) {
                             const uint32_t clientPort = hm_process_core_animation_port(activeProcess);
                             if (clientPort) {
                                 callObjects(getClass("CAContext"), "setClientPort:",
                                     reinterpret_cast<void *>(static_cast<uintptr_t>(clientPort)));
                             }
+                            void *remoteImplementation = lookup(getClass("CAContext"), "remoteContextWithOptions:");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "remoteContextWithOptions implementation=cache+0x%{public}llx",
+                                remoteImplementation ? (unsigned long long)(hm_pac_strip_instruction(
+                                    reinterpret_cast<uint64_t>(remoteImplementation)) - guestBegin) : 0ULL);
+                            void *initRemoteImplementation = getImplementation(getClass("CAContext"),
+                                selector("initRemoteWithOptions:"));
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "initRemoteWithOptions implementation=cache+0x%{public}llx",
+                                initRemoteImplementation ? (unsigned long long)(hm_pac_strip_instruction(
+                                    reinterpret_cast<uint64_t>(initRemoteImplementation)) - guestBegin) : 0ULL);
+                            void *initImplementation = getImplementation(getClass("CAContext"),
+                                selector("initWithOptions:localContext:"));
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "initWithOptions:localContext implementation=cache+0x%{public}llx",
+                                initImplementation ? (unsigned long long)(hm_pac_strip_instruction(
+                                    reinterpret_cast<uint64_t>(initImplementation)) - guestBegin) : 0ULL);
                             void *options = callObject(getClass("NSDictionary"), "dictionary");
                             sceneContext = callObjects(getClass("CAContext"), "remoteContextWithOptions:", options);
                         }
