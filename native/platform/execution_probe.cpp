@@ -3227,8 +3227,9 @@ struct GuestWorkers {
                 if (machportEvent) workloop = ready;
             }
             const bool workloopUpcall = workloopEvent || machportEvent;
-            const bool managerEvent = !workloopUpcall && hm_process_next_manager_event(process) &&
-                hm_process_pop_manager_event(process, event);
+            // Keep the white-block baseline: manager delivery is held off while
+            // the original RunLoop-idle scene path is being validated.
+            const bool managerEvent = false;
             const bool eventUpcall = workloopUpcall || managerEvent;
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
