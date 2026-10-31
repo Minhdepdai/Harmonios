@@ -28,8 +28,8 @@ HAP。运行时保留 `DT_NEEDED: libhm_ioscache.so`：真机的模块命名空�
 两轮命令均为：
 
 ```sh
-python3 tools/run_device.py --skip-build --compressed-install \
-  --no-stage-cache-data --no-warm-up --timeout 90 --output artifacts/<run>
+harmonios run-device --skip-build \
+  --no-stage-cache-data --timeout 90 --output artifacts/<run>
 ```
 
 | 指标 | hsp-reuse-run | hsp-reuse-repeat |
@@ -52,7 +52,7 @@ python3 tools/run_device.py --skip-build --compressed-install \
 
 ## 复用和失效
 
-`tools/cache_hsp.py` 对共享包全部 ZIP 成员名称、长度和内容计算 SHA-256，
+Rust HSP 工具对共享包全部 ZIP 成员名称、长度和内容计算 SHA-256，
 单独保留 cache 库 SHA-256；外层签名块和 ZIP 时间戳不影响内容身份。
 本地只对设备号、inode、大小、mtime、ctime 均未改变的已校验 HSP 复用摘要。
 设备 stamp 在 HAP/HSP 安装成功后发布，并同时检查 Bundle Manager 中存在
@@ -62,7 +62,7 @@ stamp 位于应用可调试文件目录，不能代替系统签名校验。
 常规修改宿主/兼容层后运行：
 
 ```sh
-python3 tools/run_device.py --no-clean --compressed-install --output artifacts/<run>
+harmonios run-device --no-clean --output artifacts/<run>
 ```
 
 若共享包 app 版本或签名配置变化，需按系统的
@@ -72,14 +72,14 @@ Apple 原生库和资源只保存在被 Git 忽略的本地产物目录中。
 
 ## 完整增量构建与审计复用
 
-`artifacts/hsp-full-incremental/` 使用 `--no-clean --compressed-install`，实际
+`artifacts/hsp-full-incremental/` 使用 `--no-clean`，实际
 重建 HSP/HAP 后仍显示 `reuse installed cache HSP`，整个安装阶段为 4.224s。
 新 HSP 外层签名/归档大小变化了 1 字节，但全部成员的内容身份未变，因此无需
 重传；非执行 cache data 也显示 `reuse staged cache data`。
 
 完整流程还会审计 AOT 执行页，确认 Darwin SVC/线程指针读取均已转换。
 扫描本身需要遍历所有执行指令，原先即使输入未变也每轮重跑。
-`audit_libsystem_shim.py --reuse` 现在只复用成功的本地结果：
+Darwin 边界审计只复用成功的本地结果：
 
 - 输入身份涵盖原 cache 文件、执行页片段、package/layout，以及审计与 reader
   脚本；设备号、inode、大小、mtime、ctime 任一变化都失效。

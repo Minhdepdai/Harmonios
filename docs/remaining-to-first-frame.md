@@ -58,7 +58,7 @@
   不使用空事件冒充 workloop 交付；两种回调均复用原线程 TSD。
 - 普通 worker 首次进入未选入的 EmojiFoundation RX 页；已将这个原始映像
   纳入签名 cache ELF。随后取得 CoreEmoji 物理 bundle 缺失的真实断言。
-- 新增 `tools/stage_system_resources.py`，可暂存指定 Apple 资源并记录源系统版本、
+- 使用 `harmonios stage-system-resources` 暂存指定 Apple 资源并记录源系统版本、
   文件大小与 SHA-256；拒绝 Mach-O/ELF、符号链接和越界路径，不改资源字节。
   当前 CoreEmoji 的 16 个资源（982120 字节）来自本机 Apple iOS 27.0 Simulator
   24A434；设备 cache 仍为 iOS 27.0 24A437。此数据来源差异是已记录的临时限制，
@@ -245,4 +245,4 @@ scene 诊断位于 `native/platform/execution_probe.cpp`。
 本机证据：`artifacts/device-compat-report.json`、
 `artifacts/scene-bringup-evidence/workloop-requests.json`、
 `artifacts/build-workloop-changes.log`、`artifacts/run-workloop-changes-installed.log`。
-解码工具：`python3 tools/analyze_workqueue_report.py artifacts/device-compat-report.json`。
+解码工具：`harmonios analyze-workqueue-report artifacts/device-compat-report.json`。

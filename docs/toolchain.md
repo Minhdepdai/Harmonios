@@ -4,6 +4,9 @@
 `src/toolkit/` implements the host tools. CMake invokes the same CLI with Cargo;
 there is no Python subprocess in the native build or device-run path.
 
+当前 SwiftUI 探针、真机验收、恢复和缓存清理流程见
+[SwiftUI 工具链与可复现迭代流程](swiftui-iteration-workflow.md)。
+
 ```sh
 cargo install --path tools/converter --locked
 harmonios prepare-ipa '/path/to/App.ipa'
@@ -66,10 +69,9 @@ logs, process observations, and a screenshot when available.
 Large files sent to `/data/local/tmp` use 64 MiB streams, device-side assembly
 and a full SHA-256 check before publishing the completed transfer.
 
-The former Python files remain as regression references for the existing Python
-tests and historical command records. They are not called by the Rust CLI or
-CMake. Production use should invoke `harmonios`; no new behavior is added to the
-Python copies.
+Legacy Python tool and test scripts have been removed. Production build, device
+runs, renderer regression tests and native test drivers use the Rust CLI and
+Cargo integration tests.
 
 ## Conversion-time ABI plan
 

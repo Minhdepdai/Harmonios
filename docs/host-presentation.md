@@ -59,10 +59,10 @@ Every frame presented through `hm_harmony_surface_present_bgra` or `hm_harmony_s
 
 ---
 
-## 3. Acceptance Script: `tools/repeat_run_acceptance.py`
+## 3. Acceptance Command: `harmonios repeat-run-acceptance`
 
 ### 3.1 Purpose
-Runs cold-start repeat iterations (default: 3) against a connected HarmonyOS device using `tools/run_device.py`. It guarantees repeatability and checks:
+Runs cold-start repeat iterations (default: 3) against a connected HarmonyOS device using the Rust `harmonios run-device` implementation. It guarantees repeatability and checks:
 1. Cold-start independence: each run forces app termination (`aa force-stop`), clears logs, and launches cleanly.
 2. Complete reporting: validates `device-compat-report.json` and `harmonios-latest.jpeg` exist for every run.
 3. Fresh frame verification: verifies that the first presented frame in each run starts at sequence 1, confirming no stale process or window reuse across runs.
@@ -71,10 +71,10 @@ Runs cold-start repeat iterations (default: 3) against a connected HarmonyOS dev
 ### 3.2 Usage
 ```bash
 # Run 3 consecutive cold-start checks on the default device
-python3 tools/repeat_run_acceptance.py --runs 3
+harmonios repeat-run-acceptance --runs 3
 
 # Target a specific device serial and custom output directory
-python3 tools/repeat_run_acceptance.py --runs 5 --device <serial> --output artifacts/acceptance-test
+harmonios repeat-run-acceptance --runs 5 --device <serial> --output artifacts/acceptance-test
 ```
 
 ### 3.3 Acceptance Output

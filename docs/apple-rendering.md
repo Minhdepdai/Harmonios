@@ -170,7 +170,7 @@
   - `renderInContext:` (`0x1e05d6e58`) 由 `CoreGraphics` 的 CPU 栅格化管道驱动，直接把像素写入 `CGBitmapContextCreateWithData` 分配的普通内存缓冲区。
   - 产出的内存直接交付给 `native/graphics/harmony_surface.cpp` 提交至 ArkUI XComponent。
 - **前置必须补齐项**：
-  1. 将 `QuartzCore.framework`、`CoreGraphics.framework`、`CoreText.framework` 及其依赖段载入 `tools/pack_cache.py` 并补充进 `hello-world-cache-pages.json`。
+  1. 使用 Rust `harmonios pack-cache` 选择 `QuartzCore.framework`、`CoreGraphics.framework`、`CoreText.framework` 及其依赖段，不依赖旧 `hello-world-cache-pages.json`。
   2. 从 iOS 系统镜像中提取必要的英文字体（如 `SF-Pro.ttf` 或系统回退字体）并放入 sysroot 的 `/System/Library/Fonts/` 路径，并在 `files.rs` 中保证能够打开。
 
 ---

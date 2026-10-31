@@ -1,5 +1,7 @@
 # SwiftUIHelloWorld bring-up — 2026-10-25
 
+> 本文保留早期调查记录。文中旧 Python 工具名仅作历史证据引用；当前生产命令统一使用 `harmonios` 与 Cargo 测试，见 [SwiftUI 工具链与可复现迭代流程](swiftui-iteration-workflow.md)。
+
 ## 验证环境与结果
 
 真机为 MRT-AL10，aarch64，`OpenHarmony-7.0.0.105`，HongMeng Kernel 1.13.0。

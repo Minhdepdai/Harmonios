@@ -24,11 +24,7 @@ Harmonios-owned entry points so that Apple wrapper code no longer executes.
 
 ## Build gate
 
-`tools/run_device.py` runs:
-
-```text
-tools/audit_libsystem_shim.py
-```
+`harmonios run-device` runs the Rust `harmonios audit-libsystem-shim` gate:
 
 after AOT cache packaging and before the HAP build. The gate re-reads every
 selected executable source range and its final packed page. It fails if:

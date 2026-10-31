@@ -1,0 +1,53 @@
+use std::{fs, path::{Path, PathBuf}, process::Command};
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn compile_and_run(test_source: &str, implementation: &str, binary_name: &str, expected: &str) {
+    let root = workspace();
+    let temporary = std::env::temp_dir().join(format!("harmonios-{binary_name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&temporary);
+    fs::create_dir_all(&temporary).expect("create renderer test directory");
+    let binary = temporary.join(binary_name);
+    let compiler = Command::new("c++")
+        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+        .arg(root.join("native/graphics"))
+        .arg(root.join("tests").join(test_source))
+        .arg(root.join("native/graphics").join(implementation))
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("invoke C++ compiler");
+    assert!(compiler.status.success(), "C++ compilation failed: {}{}",
+        String::from_utf8_lossy(&compiler.stdout), String::from_utf8_lossy(&compiler.stderr));
+    let result = Command::new(&binary).output().expect("run native renderer test");
+    let _ = fs::remove_dir_all(&temporary);
+    assert!(result.status.success(), "renderer test failed: {}{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+}
+
+#[test]
+fn bgra_submission_copies_rows_with_destination_stride() {
+    compile_and_run(
+        "native_bgra_frame.cpp",
+        "bgra_frame.cpp",
+        "native-bgra-frame",
+        "BGRA frame: stride, bounds and row copies passed",
+    );
+}
+
+#[test]
+fn frame_diagnostics_provenance_and_hashing() {
+    compile_and_run(
+        "native_frame_diagnostics.cpp",
+        "frame_diagnostics.cpp",
+        "native-frame-diagnostics",
+        "Frame diagnostics: recording, provenance, hashing and JSON passed",
+    );
+}

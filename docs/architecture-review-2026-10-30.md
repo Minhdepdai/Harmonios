@@ -101,7 +101,7 @@ ArkUI 线程不得直接进入 guest UIKit。拒绝输入能止崩，但不能�
 
 目标是让多数问题在交叉编译前暴露。80%–90% 的普通迭代在 Mac 完成可作为流程目标，当前并未测得这个比例。
 
-本轮 Mac 实测基线：`cargo test --manifest-path runtime/Cargo.toml --lib` 为 148 passed、0 failed、1 ignored（该项要求本地未提交的设备捕获）；编译 5.79 秒，执行 0.33 秒。`python3 -m unittest discover -s tests -p test_renderer.py` 两项通过，耗时 3.569 秒。它们覆盖现有模块边界，不代表文字、输入或整个 App 已通过。
+本轮 Mac 实测基线：`cargo test --manifest-path runtime/Cargo.toml --lib` 为 148 passed、0 failed、1 ignored（该项要求本地未提交的设备捕获）；编译 5.79 秒，执行 0.33 秒。`cargo test --manifest-path tools/converter/Cargo.toml --test renderer` 两项通过（由 Python 测试迁移的同一组 native 用例）。它们覆盖现有模块边界，不代表文字、输入或整个 App 已通过。
 
 | 层次 | 在 Mac 上做什么 | 能证明什么 / 不能证明什么 |
 |---|---|---|
