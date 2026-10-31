@@ -1526,6 +1526,21 @@ pub unsafe extern "C" fn hm_process_set_display(
     }
 }
 
+/// Return the local CoreAnimation render-server port for explicit client binding.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -> u32 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    let Some(service) = process
+        .bootstrap_namespace
+        .get_service_by_name("com.apple.coreanimation.render-server")
+    else {
+        return 0;
+    };
+    service.bootstrap_port(process).unwrap_or(0)
+}
+
 /// Return the current guest display scale used to convert surface pixels to
 /// UIKit points. A missing or invalid process configuration falls back to 1.
 #[no_mangle]

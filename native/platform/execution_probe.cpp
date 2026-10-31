@@ -1696,6 +1696,7 @@ void InstallExceptionObserver()
 }
 #endif
 
+extern "C" uint32_t hm_process_core_animation_port(void *process);
 extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
     uint8_t *output, size_t outputSize, char *error, size_t errorSize);
 
@@ -2960,6 +2961,11 @@ extern "C" int HmProbeUiScene()
                             }
                         }
                         if (!sceneContext) {
+                            const uint32_t clientPort = hm_process_core_animation_port(activeProcess);
+                            if (clientPort) {
+                                callObjects(getClass("CAContext"), "setClientPort:",
+                                    reinterpret_cast<void *>(static_cast<uintptr_t>(clientPort)));
+                            }
                             void *options = callObject(getClass("NSDictionary"), "dictionary");
                             sceneContext = callObjects(getClass("CAContext"), "remoteContextWithOptions:", options);
                         }
@@ -2987,9 +2993,43 @@ extern "C" int HmProbeUiScene()
                                 "real CARenderer/Metal layer render returned visible pixels");
                         } else {
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                                "real CARenderer result=%{public}d visible=%{public}d; trying renderInContext: %{public}s",
-                                realResult, visible ? 1 : 0, renderError);
-                            callObjects(layer, "renderInContext:", ctx);
+                                "real CARenderer result=%{public}d visible=%{public}d; trying UIKit view hierarchy",
+                                realResult, visible ? 1 : 0);
+                            using BeginImage = void (*)(double, double, bool, double);
+                            using GetImage = void *(*)();
+                            using EndImage = void (*)();
+                            using DrawImage = void (*)(void *, double, double, double, double, void *);
+                            const auto begin = reinterpret_cast<BeginImage>(GuestObjcRuntimeSymbol(
+                                "_UIGraphicsBeginImageContextWithOptions"));
+                            const auto getImage = reinterpret_cast<GetImage>(GuestObjcRuntimeSymbol(
+                                "_UIGraphicsGetImageFromCurrentImageContext"));
+                            const auto end = reinterpret_cast<EndImage>(GuestObjcRuntimeSymbol("_UIGraphicsEndImageContext"));
+                            const auto drawImage = reinterpret_cast<DrawImage>(GuestObjcRuntimeSymbol("_CGContextDrawImage"));
+                            if (begin && getImage && end && drawImage) {
+                                begin(width, height, false, 0.0);
+                                const auto drawSelector = selector("drawViewHierarchyInRect:afterScreenUpdates:");
+                                const auto drawImplementation = lookup(rootView,
+                                    "drawViewHierarchyInRect:afterScreenUpdates:");
+                                using DrawHierarchy = bool (*)(void *, void *, double, double, double, double, bool);
+                                if (drawImplementation) {
+                                    reinterpret_cast<DrawHierarchy>(drawImplementation)(rootView, drawSelector,
+                                        0, 0, width, height, true);
+                                }
+                                void *image = getImage();
+                                void *cgImage = image ? callObject(image, "CGImage") : nullptr;
+                                if (cgImage) drawImage(ctx, 0, 0, width, height, cgImage);
+                                end();
+                                visible = false;
+                                for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
+                                    if (pixels[index + 3] && (pixels[index] || pixels[index + 1] || pixels[index + 2])) {
+                                        visible = true;
+                                        break;
+                                    }
+                                }
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "UIKit view hierarchy visible=%{public}d", visible ? 1 : 0);
+                            }
+                            if (!visible) callObjects(layer, "renderInContext:", ctx);
                         }
                         activeProbe = prevProbe;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "layer snapshot completed");
