@@ -1,6 +1,7 @@
 pub mod backboard_hid;
 pub mod bootstrap;
 pub mod cfprefsd;
+pub mod core_animation;
 pub mod notification_center;
 pub mod runningboard;
 pub mod system_service;
@@ -8,6 +9,7 @@ pub mod system_service;
 pub use backboard_hid::BackBoardHidService;
 pub use bootstrap::{BootstrapNamespace, ServiceName};
 pub use cfprefsd::CfprefsdService;
+pub use core_animation::CoreAnimationRenderService;
 pub use notification_center::NotificationCenterService;
 pub use runningboard::RunningBoardService;
 pub use system_service::{SystemService, XpcMessage};
@@ -20,6 +22,7 @@ pub fn default_bootstrap() -> BootstrapNamespace {
     bs.register_service(Arc::new(RunningBoardService));
     bs.register_service(Arc::new(CfprefsdService));
     bs.register_service(Arc::new(BackBoardHidService));
+    bs.register_service(Arc::new(CoreAnimationRenderService::default()));
     bs
 }
 
@@ -33,6 +36,7 @@ mod tests {
         assert!(bs.is_registered("com.apple.system.notification_center"));
         assert!(bs.is_registered("com.apple.runningboard"));
         assert!(bs.is_registered("com.apple.cfprefsd.daemon"));
+        assert!(bs.is_registered("com.apple.coreanimation.render-server"));
         assert!(!bs.is_registered("com.apple.unknown.service"));
     }
 }

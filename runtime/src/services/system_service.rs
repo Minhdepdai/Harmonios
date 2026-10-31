@@ -14,6 +14,14 @@ impl XpcMessage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachServiceResult {
+    /// The bounded transport accepted the request and has no reply to queue.
+    Accepted,
+    /// Queue this many bytes as the service's real reply message.
+    Reply(usize),
+}
+
 pub trait SystemService: Send + Sync + Debug {
     fn name(&self) -> &'static str;
 
@@ -31,6 +39,18 @@ pub trait SystemService: Send + Sync + Debug {
         _connections: &[u32],
     ) -> bool {
         false
+    }
+
+    /// Handle a complete Mach request before ordinary XPC validation. The
+    /// default leaves the existing unknown-service path unchanged.
+    fn handle_mach(
+        &self,
+        _request: &[u8],
+        _remote_dest: u32,
+        _process: &Process,
+        _reply_buf: &mut [u8; 512],
+    ) -> Option<MachServiceResult> {
+        None
     }
 
     /// Process the request and serialize a reply into `reply_buf`.

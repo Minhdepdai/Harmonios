@@ -11,6 +11,7 @@ use crate::services::CfprefsdService;
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
+use crate::services::system_service::MachServiceResult;
 use crate::xpc::{XpcDecoder, XpcEncoder};
 use std::cell::UnsafeCell;
 use std::io::Write;
@@ -391,7 +392,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return Some(0);
         }
         let reply_port = word(request, 12)?;
-        if !process.ports.has_receive(reply_port) {
+        if reply_port != 0 && !process.ports.has_receive(reply_port) {
             return None;
         }
         let payload = request.get(24..)?;
@@ -489,6 +490,25 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         }
 
         let remote_dest = frame.arguments[3] as u32;
+        for service in process.bootstrap_namespace.all_services() {
+            let mut temp_reply = [0u8; 512];
+            match service.handle_mach(request, remote_dest, process, &mut temp_reply) {
+                Some(MachServiceResult::Accepted) => return Some(0),
+                Some(MachServiceResult::Reply(reply_len)) => {
+                    if reply_len > temp_reply.len() {
+                        return Some(INVALID_DATA);
+                    }
+                    if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
+                        reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
+                        reply_len
+                    }) {
+                        return Some(SEND_TIMED_OUT);
+                    }
+                    return Some(0);
+                }
+                None => {}
+            }
+        }
         if id != 0x4000_0000 || word(request, 0)? & 0x8000_ffff != 0x1513 {
             return None;
         }
@@ -1117,6 +1137,36 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn core_animation_transport_accepts_async_and_rejects_unknown_sync() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.host_context = memory.as_mut_ptr().cast();
+        let service = process
+            .bootstrap_namespace
+            .get_service_by_name("com.apple.coreanimation.render-server")
+            .unwrap();
+        let remote = service.bootstrap_port(&process).unwrap();
+        let asynchronous = vector(&mut memory, remote, 0, 0x1234, 0x1513, &[]);
+        assert_eq!(super::super::ipc::message2(&process, &asynchronous), Some(0));
+        process.xpc.with(|buffers| {
+            assert_eq!(buffers.reply_count, 0);
+            assert_eq!(buffers.local_message_count, 0);
+        });
+
+        let reply_port = process.ports.construct(0x10).unwrap();
+        let synchronous = vector(&mut memory, remote, reply_port, 0x1234, 0x1513, &[]);
+        assert_eq!(super::super::ipc::message2(&process, &synchronous), Some(0));
+        process.xpc.with(|buffers| {
+            assert_eq!(buffers.reply_count, 1);
+            let reply = &buffers.replies[0];
+            assert_eq!(reply.port, reply_port);
+            assert_eq!(word(&reply.bytes, 20), Some(0x1234 + 100));
+            assert_eq!(word(&reply.bytes, 32), Some((-304i32) as u32));
+        });
     }
 
     #[test]
