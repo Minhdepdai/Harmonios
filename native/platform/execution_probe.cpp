@@ -31,6 +31,7 @@
 #include <condition_variable>
 #include <deque>
 #include <pthread.h>
+extern "C" uint32_t hm_process_core_animation_port(void *process);
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -1849,6 +1850,24 @@ extern "C" int HmProbeUiScene()
             "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
             callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
     }
+    using RenderServerPort = uint32_t (*)(void *);
+    const auto renderServerPort = reinterpret_cast<RenderServerPort>(
+        GuestObjcRuntimeSymbol("_CARenderServerGetServerPort"));
+    uint64_t taskSelfPointer = 0;
+    uint32_t taskSelf = 0;
+    if (activeGuest) {
+        hm_cache_data_fault(activeGuest, 0x1e016b080ULL);
+        hm_guest_copy_in(activeGuest, 0x1e016b080ULL, reinterpret_cast<uint8_t *>(&taskSelfPointer), 8);
+        taskSelfPointer = hm_pac_strip_data(taskSelfPointer);
+        if (taskSelfPointer) {
+            hm_cache_data_fault(activeGuest, taskSelfPointer);
+            hm_guest_copy_in(activeGuest, taskSelfPointer, reinterpret_cast<uint8_t *>(&taskSelf), 4);
+        }
+    }
+    const uint32_t serverPort = renderServerPort ? renderServerPort(nullptr) : 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "CARenderServerGetServerPort=0x%{public}x taskSelfPointer=0x%{public}llx taskSelf=0x%{public}x",
+        serverPort, (unsigned long long)taskSelfPointer, taskSelf);
     const uint32_t initialClientPort = hm_process_core_animation_port(activeProcess);
     if (initialClientPort) {
         callObjects(getClass("CAContext"), "setClientPort:",

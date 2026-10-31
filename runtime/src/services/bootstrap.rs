@@ -41,6 +41,13 @@ impl BootstrapNamespace {
         self.services.lock().unwrap().insert(name, service);
     }
 
+    pub fn register_service_alias(&self, alias: &str, service: Arc<dyn SystemService>) {
+        self.services
+            .lock()
+            .unwrap()
+            .insert(ServiceName::from(alias), service);
+    }
+
     pub fn bootstrap_register(&self, name: ServiceName, port: u32) {
         self.ports.lock().unwrap().insert(name, port);
     }

@@ -22,7 +22,9 @@ pub fn default_bootstrap() -> BootstrapNamespace {
     bs.register_service(Arc::new(RunningBoardService));
     bs.register_service(Arc::new(CfprefsdService));
     bs.register_service(Arc::new(BackBoardHidService));
-    bs.register_service(Arc::new(CoreAnimationRenderService::default()));
+    let core_animation = Arc::new(CoreAnimationRenderService::default());
+    bs.register_service(core_animation.clone());
+    bs.register_service_alias("com.apple.CARenderServer", core_animation);
     bs
 }
 
@@ -37,6 +39,7 @@ mod tests {
         assert!(bs.is_registered("com.apple.runningboard"));
         assert!(bs.is_registered("com.apple.cfprefsd.daemon"));
         assert!(bs.is_registered("com.apple.coreanimation.render-server"));
+        assert!(bs.is_registered("com.apple.CARenderServer"));
         assert!(!bs.is_registered("com.apple.unknown.service"));
     }
 }

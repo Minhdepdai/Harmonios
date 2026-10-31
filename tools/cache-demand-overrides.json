@@ -90,6 +90,12 @@
       "expected": "0xd503201f",
       "replacement": "0xd43fffc0",
       "reason": "Create the initial SwiftUI scene after UIApplication is ready and before CFRunLoopRun"
+    },
+    {
+      "offset": "0x43ff1e0",
+      "expected": "0xd43fffc0",
+      "replacement": "0xd503201f",
+      "reason": "Restore the original CARenderServerGetServerPort implementation"
     }
   ]
 }

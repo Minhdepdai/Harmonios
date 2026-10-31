@@ -509,7 +509,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 None => {}
             }
         }
-        if id != 0x4000_0000 || word(request, 0)? & 0x8000_ffff != 0x1513 {
+        if id != 0x4000_0000 && id != 207 || word(request, 0)? & 0x8000_ffff != 0x1513 {
             return None;
         }
 
@@ -1166,6 +1166,35 @@ mod tests {
             assert_eq!(reply.port, reply_port);
             assert_eq!(word(&reply.bytes, 20), Some(0x1234 + 100));
             assert_eq!(word(&reply.bytes, 32), Some((-304i32) as u32));
+        });
+    }
+
+    #[test]
+    fn xpc_bootstrap_lookup_207_resolves_the_render_server_alias() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.host_context = memory.as_mut_ptr().cast();
+        let reply_port = process.ports.construct(0x1000).unwrap();
+        let service = process
+            .bootstrap_namespace
+            .get_service_by_name("com.apple.CARenderServer")
+            .unwrap();
+        let service_port = service.bootstrap_port(&process).unwrap();
+        let mut payload = [0x4058_5043u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
+        payload.extend(dict(&[
+            ("name", text("com.apple.CARenderServer")),
+            ("flags", number(0)),
+        ]));
+        let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
+        let frame = vector(&mut memory, bootstrap, reply_port, 207, 0x1513, &payload);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+        process.xpc.with(|buffers| {
+            assert_eq!(buffers.reply_count, 1);
+            let reply = &buffers.replies[0];
+            assert_eq!(reply.port, reply_port);
+            assert_eq!(word(&reply.bytes, 28), Some(service_port));
+            assert_eq!(word(&reply.bytes, 36), Some(17 << 16));
         });
     }
 

@@ -75,6 +75,14 @@ impl SystemService for CoreAnimationRenderService {
             return Some(MachServiceResult::Accepted);
         }
 
+        if let Some(console) = process.console {
+            let mut storage = [0u8; 112];
+            let mut output = std::io::Cursor::new(&mut storage[..]);
+            if write!(output, "CoreAnimation sync Mach: id=0x{id:x} size={} -> MIG_BAD_ID\n", request.len()).is_ok() {
+                let length = output.position() as usize;
+                unsafe { console(process.host_context, 2, storage.as_ptr(), length); }
+            }
+        }
         // No render-server request IDs are implemented yet. Unknown synchronous
         // calls fail explicitly instead of receiving a blanket success reply.
         reply_buf.fill(0);
