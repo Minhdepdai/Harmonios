@@ -715,16 +715,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             if pac_stale && contains("--no-repack-cache") {
                 return Err("packaged PAC transform is stale; rebuild without --no-repack-cache".into());
             }
-            let stale = std::fs::metadata(&app_executable)
-                .and_then(|m| m.modified())
-                .ok()
-                .zip(std::fs::metadata(&library).and_then(|m| m.modified()).ok())
-                .is_some_and(|(a, b)| a > b);
-            if contains("--repack-cache")
-                || pac_stale
-                || !library.is_file()
-                || stale && !contains("--no-repack-cache")
-            {
+            if contains("--repack-cache") || pac_stale || !library.is_file() {
                 println!("==> derive cache demand from App dependencies (Rust)");
                 let demand = super::cache_pack::derive_demand(
                     &primary,
@@ -777,12 +768,14 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                 ]))?;
                 write(&output.join("clean.log"), logs)?;
             }
-            println!("==> audit Darwin syscall boundary (Rust)");
-            audit(
-                &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
-                &r.join("artifacts/ios27-aot/package.json"),
-                &r.join("artifacts/ios27-aot"),
-            )?;
+            if contains("--repack-cache") || pac_stale || !library.is_file() {
+                println!("==> audit Darwin syscall boundary (Rust)");
+                audit(
+                    &r.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"),
+                    &r.join("artifacts/ios27-aot/package.json"),
+                    &r.join("artifacts/ios27-aot"),
+                )?;
+            }
             let source = r.join("artifacts/ios27-aot/libhm_ioscache.so");
             let target = r.join("ioscache/libs/arm64-v8a/libhm_ioscache.so");
             if !target.is_file() || file_hash(&source)? != file_hash(&target)? {

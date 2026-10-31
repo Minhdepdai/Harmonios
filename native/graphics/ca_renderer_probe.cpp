@@ -3520,6 +3520,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         g_entries.currentMediaTime(), nullptr);
     Log("INFO", "real layer beginFrame completed");
     const CGRect bounds = CallRect(renderer, "bounds");
+    Log("INFO", "real layer update rect " + std::to_string(bounds.origin.x) + "," +
+        std::to_string(bounds.origin.y) + " " + std::to_string(bounds.size.width) + "x" +
+        std::to_string(bounds.size.height));
     if (!SetRect(renderer, "addUpdateRect:", bounds) || !CallVoid(renderer, "render") ||
         !CallVoid(renderer, "endFrame")) return fail("CARenderer frame sequence failed");
     Log("INFO", "real layer frame rendered");

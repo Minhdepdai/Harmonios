@@ -167,6 +167,13 @@ struct AppRunner {
             fs.closeSync(file);
           }
         }
+        const manifestPath = `${appDirectory}/manifest.json`;
+        const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
+        } finally {
+          fs.closeSync(manifestFile);
+        }
       }
       const sysrootDirectory = `${context.filesDir}/sysroot`;
       let packagedSysroot = true;
@@ -229,7 +236,7 @@ struct AppRunner {
         hilog.info(0x484d, 'HarmoniosReport', '%{public}d %{public}s', offset, saved.substring(offset, offset + 700));
       }
     } catch (e) {
-      hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s', String(e));
+      hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s', JSON.stringify(e));
     }
   }
 

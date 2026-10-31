@@ -2271,6 +2271,26 @@ extern "C" int HmProbeUiScene()
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Window details: rootVC=%{public}p rootView=%{public}p layer=%{public}p sublayers=%{public}lu is_attached=%{public}d",
             rootViewController, rootView, layer, uiSnapshot.sublayerCount, hm_harmony_surface_is_attached() ? 1 : 0);
+        struct SceneRect { double x, y, w, h; };
+        auto readRect = [&](void *object, const char *name) {
+            SceneRect result {};
+            if (object) {
+                void *implementation = lookup(object, name);
+                if (implementation) {
+                    using Method = SceneRect (*)(void *, void *);
+                    result = reinterpret_cast<Method>(implementation)(object, selector(name));
+                }
+            }
+            return result;
+        };
+        const auto windowBounds = readRect(window, "bounds");
+        const auto viewBounds = readRect(rootView, "bounds");
+        const auto viewFrame = readRect(rootView, "frame");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Window/view geometry: window=%{public}f,%{public}f %{public}fx%{public}f viewBounds=%{public}f,%{public}f %{public}fx%{public}f viewFrame=%{public}f,%{public}f %{public}fx%{public}f",
+            windowBounds.x, windowBounds.y, windowBounds.w, windowBounds.h,
+            viewBounds.x, viewBounds.y, viewBounds.w, viewBounds.h,
+            viewFrame.x, viewFrame.y, viewFrame.w, viewFrame.h);
         const char *rootVCName = rootViewController ? getClassName(getObjectClass(rootViewController)) : nullptr;
         const char *rootViewName = rootView ? getClassName(getObjectClass(rootView)) : nullptr;
         const char *windowSceneName = windowScene ? getClassName(getObjectClass(windowScene)) : nullptr;

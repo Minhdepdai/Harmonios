@@ -97,6 +97,9 @@ pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
         let Some(rel) = m.name().strip_prefix(&prefix) else {
             continue;
         };
+        if rel.split('/').any(|component| component.starts_with("._")) {
+            continue;
+        }
         let rel = rel.to_owned();
         let mut b = vec![];
         m.read_to_end(&mut b).map_err(|e| e.to_string())?;
