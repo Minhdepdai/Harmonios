@@ -2119,6 +2119,14 @@ extern "C" int HmProbeUiScene()
                             if (mainQueue) {
                                 uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
                                 if (hm_process_get_bsdthread_registration(activeProcess, &start, &entry, &tsd, &dq) && dq) {
+                                    uint64_t currentAt24 = 0, currentAtDq = 0;
+                                    std::memcpy(&currentAt24, reinterpret_cast<const void *>(hm_process_tsd_base(activeProcess) + 24), sizeof(currentAt24));
+                                    std::memcpy(&currentAtDq, reinterpret_cast<const void *>(hm_process_tsd_base(activeProcess) + dq), sizeof(currentAtDq));
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Dispatch queue identity: tsd=%{public}p dq=%{public}llu at24=%{public}p atDq=%{public}p main=%{public}p",
+                                        reinterpret_cast<void *>(hm_process_tsd_base(activeProcess)),
+                                        (unsigned long long)dq, reinterpret_cast<void *>(currentAt24),
+                                        reinterpret_cast<void *>(currentAtDq), mainQueue);
                                     std::memcpy(reinterpret_cast<void *>(hm_process_tsd_base(activeProcess) + dq), &mainQueue, sizeof(mainQueue));
                                 }
                             }
