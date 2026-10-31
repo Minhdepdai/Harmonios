@@ -232,6 +232,10 @@ struct UiSnapshot {
     uint64_t sceneConfiguration = 0;
     uint64_t sceneSpecification = 0;
     uint64_t fbsScene = 0;
+    uint64_t workspaceFuture = 0;
+    uint64_t workspaceResult = 0;
+    uint64_t workspaceFaultPc = 0;
+    bool sceneFromWorkspace = false;
     uint64_t connectionOptions = 0;
     uint64_t connectionContext = 0;
     uint64_t uiScene = 0;
@@ -1499,6 +1503,65 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
     return 0;
 }
 
+// Minimal Objective-C call bridge used by the workspace configuration block.
+// The block can be invoked after HmProbeUiScene's local lambdas have gone out
+// of scope, so it must not capture those lambdas or host-side C++ objects.
+void *CallGuestObject(void *receiver, const char *name, void *a0 = nullptr,
+    void *a1 = nullptr, void *a2 = nullptr, void *a3 = nullptr, void *a4 = nullptr)
+{
+    if (!receiver) return nullptr;
+    using RegisterSelector = void *(*)(const char *);
+    using GetObjectClass = void *(*)(void *);
+    using RespondsToSelector = bool (*)(void *, void *);
+    using GetImplementation = void *(*)(void *, void *);
+    const auto registerSelector = reinterpret_cast<RegisterSelector>(
+        hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_sel_registerName"), 0, 0));
+    const auto getObjectClass = reinterpret_cast<GetObjectClass>(
+        hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_object_getClass"), 0, 0));
+    const auto respondsToSelector = reinterpret_cast<RespondsToSelector>(
+        hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_respondsToSelector"), 0, 0));
+    const auto getImplementation = reinterpret_cast<GetImplementation>(
+        hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getMethodImplementation"), 0, 0));
+    if (!registerSelector || !getObjectClass || !respondsToSelector || !getImplementation) return nullptr;
+    void *methodSelector = reinterpret_cast<void *>(hm_pac_strip_data(
+        reinterpret_cast<uint64_t>(registerSelector(name))));
+    void *cls = getObjectClass(receiver);
+    if (!cls || !respondsToSelector(cls, methodSelector)) return nullptr;
+    void *implementation = getImplementation(cls, methodSelector);
+    if (!implementation) return nullptr;
+    implementation = reinterpret_cast<void *>(hm_pac_sign_pointer(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(implementation)), 0, 0));
+    using ObjectMethod = void *(*)(void *, void *, void *, void *, void *, void *, void *);
+    return reinterpret_cast<ObjectMethod>(implementation)(receiver, methodSelector, a0, a1, a2, a3, a4);
+}
+
+struct WorkspaceBlockDescriptor {
+    uintptr_t reserved;
+    uintptr_t size;
+};
+
+struct WorkspaceDefinitionBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(WorkspaceDefinitionBlock *, void *);
+    WorkspaceBlockDescriptor *descriptor;
+    void *identityClass;
+    void *uuid;
+    void *specification;
+};
+
+void WorkspaceDefinitionInvoke(WorkspaceDefinitionBlock *block, void *definition)
+{
+    if (!block || !definition) return;
+    void *identity = CallGuestObject(block->identityClass, "identityForIdentifier:", block->uuid);
+    CallGuestObject(definition, "setIdentity:", identity);
+    CallGuestObject(definition, "setSpecification:", block->specification);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Workspace definition block: definition=%{public}p identity=%{public}p specification=%{public}p",
+        definition, identity, block->specification);
+}
+
 std::atomic<uint64_t> appleHidDeliveryManager {0};
 bool IsLocalHidClient(void *token)
 {
@@ -1764,9 +1827,11 @@ extern "C" int HmProbeUiScene()
     const auto priorConfig = uiSnapshot.sceneConfiguration;
     const auto priorFailureStage = uiSnapshot.failureStage;
     const auto priorFailurePc = uiSnapshot.faultPc;
+    const auto priorWorkspaceFaultPc = uiSnapshot.workspaceFaultPc;
     uiSnapshot = {};
     uiSnapshot.failureStage = priorFailureStage;
     uiSnapshot.faultPc = priorFailurePc;
+    uiSnapshot.workspaceFaultPc = priorWorkspaceFaultPc;
     uiSnapshot.attempted = attempted;
     uiSnapshot.retryCount = priorRetry;
     uiSnapshot.uiScene = priorScene;
@@ -2077,40 +2142,130 @@ extern "C" int HmProbeUiScene()
                 uiSnapshot.sceneSpecification = reinterpret_cast<uint64_t>(specification);
                 uiSnapshot.stage = 21;
                 void *fbsClass = getClass("FBSScene");
-                // One-shot: dump the class-side method surface so a missing or
-                // renamed pseudoScene factory shows up in the device log.
-                static bool fbsMethodsDumped = false;
-                if (fbsClass && !fbsMethodsDumped) {
-                    fbsMethodsDumped = true;
-                    using CopyMethods = void **(*)(void *, uint32_t *);
-                    using MethodSel = void *(*)(void *);
-                    using SelName = const char *(*)(void *);
-                    auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
-                    auto methodSel = reinterpret_cast<MethodSel>(GuestObjcRuntimeSymbol("_method_getName"));
-                    auto selName = reinterpret_cast<SelName>(GuestObjcRuntimeSymbol("_sel_getName"));
-                    void *metaClass = getObjectClass(fbsClass);
-                    if (copyMethods && methodSel && selName && metaClass) {
-                        uint32_t count = 0;
-                        void **methods = copyMethods(metaClass, &count);
-                        std::string list;
-                        for (uint32_t i = 0; i < count && i < 640 && list.size() < 3000; ++i) {
-                            const char *name = selName(methodSel(methods[i]));
-                            if (!name) continue;
-                            if (std::strstr(name, "cene") || std::strstr(name, "seudo") || std::strstr(name, "eudo")) {
-                                list += name; list += ',';
+                void *fbsScene = nullptr;
+                auto isWorkspaceScene = [&](void *object) {
+                    return fbsClass && object && callObjects(object, "isKindOfClass:", fbsClass) != nullptr;
+                };
+                auto logWorkspaceType = [&](const char *name, void *object) {
+                    const char *type = object ? getClassName(getObjectClass(object)) : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Workspace %{public}s=%{public}p type=%{public}s", name, object, type ? type : "null");
+                };
+                const bool previousFaulted = uiSnapshot.faulted;
+                const int previousSignal = uiSnapshot.signal;
+                const auto previousFaultPc = uiSnapshot.faultPc;
+                const auto previousFaultAddress = uiSnapshot.faultAddress;
+                const auto previousFaultLr = uiSnapshot.faultLr;
+                sigjmp_buf workspaceJump;
+                auto *previousWorkspaceProbe = activeProbe;
+                if (sigsetjmp(workspaceJump, 1) == 0) {
+                    activeProbe = &workspaceJump;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace createScene begin");
+                    using Dlsym = void *(*)(void *, const char *);
+                    const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+                    void *service = callObject(getClass("FBSWorkspaceService"), "localService");
+                    void *identityClass = getClass("FBSSceneIdentity");
+                    void *stackBlockIsa = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+                        "_NSConcreteStackBlock") : nullptr;
+                    logWorkspaceType("service", service);
+                    if (service && identityClass && stackBlockIsa && specification && uuid) {
+                        WorkspaceBlockDescriptor descriptor {0, sizeof(WorkspaceDefinitionBlock)};
+                        WorkspaceDefinitionBlock block {};
+                        block.isa = stackBlockIsa;
+                        block.flags = 0;
+                        block.reserved = 0;
+                        block.invoke = WorkspaceDefinitionInvoke;
+                        block.descriptor = &descriptor;
+                        block.identityClass = identityClass;
+                        block.uuid = uuid;
+                        block.specification = specification;
+                        void *future = callObjects(service, "createScene:", &block);
+                        uiSnapshot.workspaceFuture = reinterpret_cast<uint64_t>(future);
+                        logWorkspaceType("future", future);
+                        void *candidate = future;
+                        const char *const resultSelectors[] = {"result", "value", "object", "scene"};
+                        for (size_t depth = 0; candidate && depth < 3 && !fbsScene; ++depth) {
+                            if (isWorkspaceScene(candidate)) {
+                                fbsScene = candidate;
+                                break;
                             }
+                            const char *selected = nullptr;
+                            for (const char *name : resultSelectors) {
+                                if (lookup(candidate, name)) { selected = name; break; }
+                            }
+                            if (!selected) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "Workspace result has no supported result/value/object/scene path");
+                                break;
+                            }
+                            candidate = callObject(candidate, selected);
+                            uiSnapshot.workspaceResult = reinterpret_cast<uint64_t>(candidate);
+                            logWorkspaceType(selected, candidate);
                         }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "FBSScene metaclass=%{public}p methods=%{public}u sceneSelectors: %{public}s",
-                            metaClass, count, list.c_str());
+                        if (!fbsScene && isWorkspaceScene(candidate)) fbsScene = candidate;
+                        uiSnapshot.sceneFromWorkspace = fbsScene != nullptr;
+                    } else {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Workspace prerequisites unavailable: service=%{public}p identityClass=%{public}p stackBlock=%{public}p spec=%{public}p uuid=%{public}p",
+                            service, identityClass, stackBlockIsa, specification, uuid);
                     }
+                    activeProbe = previousWorkspaceProbe;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Workspace createScene after: future=0x%{public}llx result=0x%{public}llx scene=%{public}p",
+                        (unsigned long long)uiSnapshot.workspaceFuture,
+                        (unsigned long long)uiSnapshot.workspaceResult, fbsScene);
+                } else {
+                    activeProbe = previousWorkspaceProbe;
+                    if (!uiSnapshot.workspaceFaultPc) uiSnapshot.workspaceFaultPc = uiSnapshot.faultPc;
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Workspace createScene fault pc=0x%{public}llx; entering pseudo fallback",
+                        (unsigned long long)uiSnapshot.workspaceFaultPc);
+                    fbsScene = nullptr;
+                    uiSnapshot.sceneFromWorkspace = false;
+                    uiSnapshot.faulted = previousFaulted;
+                    uiSnapshot.signal = previousSignal;
+                    uiSnapshot.faultPc = previousFaultPc;
+                    uiSnapshot.faultAddress = previousFaultAddress;
+                    uiSnapshot.faultLr = previousFaultLr;
+                    if (cancelledByScheduler) siglongjmp(*previousWorkspaceProbe, 1);
                 }
-                const bool respondsPseudo = fbsClass && lookup(fbsClass, "pseudoSceneWithIdentifier:specification:") != nullptr;
-                void *fbsScene = (specification && uuid) ? callObjects(fbsClass,
-                    "pseudoSceneWithIdentifier:specification:", uuid, specification) : nullptr;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "FBSScene class=%{public}p respondsPseudo=%{public}d pseudoResult=%{public}p spec=%{public}p uuid=%{public}p",
-                    fbsClass, respondsPseudo ? 1 : 0, fbsScene, specification, uuid);
+                if (!fbsScene) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace falling back to pseudoScene");
+                    // One-shot: dump the class-side method surface so a missing or
+                    // renamed pseudoScene factory shows up in the device log.
+                    static bool fbsMethodsDumped = false;
+                    if (fbsClass && !fbsMethodsDumped) {
+                        fbsMethodsDumped = true;
+                        using CopyMethods = void **(*)(void *, uint32_t *);
+                        using MethodSel = void *(*)(void *);
+                        using SelName = const char *(*)(void *);
+                        auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
+                        auto methodSel = reinterpret_cast<MethodSel>(GuestObjcRuntimeSymbol("_method_getName"));
+                        auto selName = reinterpret_cast<SelName>(GuestObjcRuntimeSymbol("_sel_getName"));
+                        void *metaClass = getObjectClass(fbsClass);
+                        if (copyMethods && methodSel && selName && metaClass) {
+                            uint32_t count = 0;
+                            void **methods = copyMethods(metaClass, &count);
+                            std::string list;
+                            for (uint32_t i = 0; i < count && i < 640 && list.size() < 3000; ++i) {
+                                const char *name = selName(methodSel(methods[i]));
+                                if (!name) continue;
+                                if (std::strstr(name, "cene") || std::strstr(name, "seudo") || std::strstr(name, "eudo")) {
+                                    list += name; list += ',';
+                                }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "FBSScene metaclass=%{public}p methods=%{public}u sceneSelectors: %{public}s",
+                                metaClass, count, list.c_str());
+                        }
+                    }
+                    const bool respondsPseudo = fbsClass && lookup(fbsClass, "pseudoSceneWithIdentifier:specification:") != nullptr;
+                    fbsScene = (specification && uuid) ? callObjects(fbsClass,
+                        "pseudoSceneWithIdentifier:specification:", uuid, specification) : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "FBSScene class=%{public}p respondsPseudo=%{public}d pseudoResult=%{public}p spec=%{public}p uuid=%{public}p",
+                        fbsClass, respondsPseudo ? 1 : 0, fbsScene, specification, uuid);
+                }
                 static bool sceneConnectionMethodsDumped = false;
                 if (!sceneConnectionMethodsDumped) {
                     sceneConnectionMethodsDumped = true;
@@ -2494,6 +2649,8 @@ extern "C" int HmProbeUiScene()
         void *rootViewController = callObject(window, "rootViewController");
         if (uiSnapshot.uiScene) callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
         void *windowScene = callObject(window, "windowScene");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "UIScene activationState=%{public}lu", windowScene ? callCount(windowScene, "activationState") : 0);
         if (windowScene) {
             void *sceneContext = callObject(windowScene, "_context");
             if (!sceneContext) sceneContext = callObject(windowScene, "context");
@@ -2794,6 +2951,14 @@ extern "C" int HmProbeUiScene()
                         char renderError[512] {};
                         void *sceneContext = windowScene ? callObject(windowScene, "_context") : nullptr;
                         if (!sceneContext && windowScene) sceneContext = callObject(windowScene, "context");
+                        void *fbsObject = reinterpret_cast<void *>(uiSnapshot.fbsScene);
+                        if (!sceneContext && fbsObject) sceneContext = callObject(fbsObject, "context");
+                        if (!sceneContext && fbsObject) {
+                            void *contexts = callObject(fbsObject, "contexts");
+                            if (contexts && callCount(contexts, "count")) {
+                                sceneContext = callObject(contexts, "anyObject");
+                            }
+                        }
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
                             pixels.data(), pixels.size(), renderError, sizeof(renderError));
@@ -3643,6 +3808,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
             << " sceneContextRequired=" << uiSnapshot.sceneContextRequired
             << " specification=0x" << std::hex << uiSnapshot.sceneSpecification
             << " fbsScene=0x" << uiSnapshot.fbsScene
+            << " workspaceScene=" << (uiSnapshot.sceneFromWorkspace ? 1 : 0)
+            << " workspaceFuture=0x" << uiSnapshot.workspaceFuture
+            << " workspaceResult=0x" << uiSnapshot.workspaceResult
+            << " workspaceFaultPc=0x" << uiSnapshot.workspaceFaultPc
             << " options=0x" << uiSnapshot.connectionOptions
             << " optionsContext=0x" << uiSnapshot.connectionContext
             << " uiScene=0x" << uiSnapshot.uiScene
