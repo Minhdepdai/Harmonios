@@ -471,14 +471,14 @@ struct Index {
           LoadingProgress()
             .width(16)
             .height(16)
-            .color($r('app.color.accent'))
+            .color($r('sys.color.ohos_id_color_emphasize'))
           Text('Probing')
             .fontSize(12)
             .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.accent'))
+            .fontColor($r('sys.color.ohos_id_color_emphasize'))
         }
         .padding({ left: 10, right: 12, top: 5, bottom: 5 })
-        .backgroundColor($r('app.color.accent_soft'))
+        .backgroundColor($r('sys.color.ohos_id_color_component_normal'))
         .borderRadius(14)
       } else {
         Row({ space: 4 }) {
@@ -568,10 +568,10 @@ struct Index {
                 Text('Open')
                   .fontSize(13)
                   .fontWeight(FontWeight.Medium)
-                  .fontColor(app.isRunnable ? $r('app.color.on_accent') : $r('app.color.text_tertiary'))
+                  .fontColor(app.isRunnable ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_tertiary'))
                   .padding({ left: 16, right: 16, top: 7, bottom: 7 })
               }
-              .backgroundColor(app.isRunnable ? $r('app.color.accent') : $r('app.color.inset_background'))
+              .backgroundColor(app.isRunnable ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
               .enabled(app.isRunnable)
               .onClick(() => {
                 if (app.isRunnable) {
@@ -611,20 +611,20 @@ struct Index {
             Row({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.plus'))
                 .fontSize(16)
-                .fontColor(['#FFFFFF'])
+                .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
               Text('Install IPA')
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
-                .fontColor('#FFFFFF')
+                .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
             }
             .width('100%')
             .height(50)
             .justifyContent(FlexAlign.Center)
           }
           .width('100%')
-          .backgroundColor('#0A84FF')
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
           .borderRadius(14)
-          .shadow({ radius: 8, color: '#330A84FF', offsetY: 3 })
+          .shadow({ radius: 8, color: '#33000000', offsetY: 3 })
           .onClick(() => {
             promptAction.showToast({
               message: 'Use Harmonios Converter to convert and install IPA packages',
@@ -652,10 +652,10 @@ struct Index {
           Row({ space: 4 }) {
             SymbolGlyph($r('sys.symbol.chevron_left'))
               .fontSize(18)
-              .fontColor([$r('app.color.accent')])
+              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
             Text($r('app.string.app_name'))
               .fontSize(16)
-              .fontColor($r('app.color.accent'))
+              .fontColor($r('sys.color.ohos_id_color_emphasize'))
           }
         }
         .backgroundColor(Color.Transparent)
@@ -705,7 +705,7 @@ struct Index {
             LoadingProgress()
               .width(28)
               .height(28)
-              .color($r('app.color.accent'))
+              .color($r('sys.color.ohos_id_color_emphasize'))
             Text('Waiting for CoreAnimation frame buffer mount...')
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))
@@ -745,11 +745,11 @@ struct Index {
             Text('All Logs')
               .fontSize(12)
               .fontWeight(this.logFilter === 'all' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.logFilter === 'all' ? $r('app.color.on_accent') : $r('app.color.text_secondary'))
+              .fontColor(this.logFilter === 'all' ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_secondary'))
           }
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
         }
-        .backgroundColor(this.logFilter === 'all' ? $r('app.color.accent') : $r('app.color.inset_background'))
+        .backgroundColor(this.logFilter === 'all' ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
         .onClick(() => this.logFilter = 'all')
 
         Button({ type: ButtonType.Capsule }) {
@@ -757,11 +757,11 @@ struct Index {
             Text('Guest Console')
               .fontSize(12)
               .fontWeight(this.logFilter === 'guest' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.logFilter === 'guest' ? $r('app.color.on_accent') : $r('app.color.text_secondary'))
+              .fontColor(this.logFilter === 'guest' ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_secondary'))
           }
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
         }
-        .backgroundColor(this.logFilter === 'guest' ? $r('app.color.accent') : $r('app.color.inset_background'))
+        .backgroundColor(this.logFilter === 'guest' ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
         .onClick(() => this.logFilter = 'guest')
 
         Button({ type: ButtonType.Capsule }) {
@@ -769,11 +769,11 @@ struct Index {
             Text('System Logs')
               .fontSize(12)
               .fontWeight(this.logFilter === 'system' ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(this.logFilter === 'system' ? $r('app.color.on_accent') : $r('app.color.text_secondary'))
+              .fontColor(this.logFilter === 'system' ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_secondary'))
           }
           .padding({ left: 12, right: 12, top: 6, bottom: 6 })
         }
-        .backgroundColor(this.logFilter === 'system' ? $r('app.color.accent') : $r('app.color.inset_background'))
+        .backgroundColor(this.logFilter === 'system' ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
         .onClick(() => this.logFilter = 'system')
       }
       .width('100%')
@@ -871,11 +871,11 @@ struct Index {
           Row({ space: 6 }) {
             SymbolGlyph($r('sys.symbol.arrow_clockwise'))
               .fontSize(14)
-              .fontColor([$r('app.color.on_accent')])
+              .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
             Text('Re-probe')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.on_accent'))
+              .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
           }
           .padding({ top: 9, bottom: 9 })
           .justifyContent(FlexAlign.Center)
@@ -883,7 +883,7 @@ struct Index {
         }
         .layoutWeight(1)
         .borderRadius(12)
-        .backgroundColor($r('app.color.accent'))
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
         .enabled(!this.busy)
         .onClick(() => this.run())
       }
@@ -1035,11 +1035,11 @@ struct Index {
     Column({ space: 3 }) {
       SymbolGlyph(symbol)
         .fontSize(22)
-        .fontColor([this.currentTabIndex === index ? $r('app.color.accent') : $r('app.color.text_secondary')])
+        .fontColor([this.currentTabIndex === index ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
       Text(title)
         .fontSize(10)
         .fontWeight(this.currentTabIndex === index ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.currentTabIndex === index ? $r('app.color.accent') : $r('app.color.text_secondary'))
+        .fontColor(this.currentTabIndex === index ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
     }
     .width('100%')
     .height('100%')
@@ -1071,11 +1071,11 @@ struct Index {
           Row({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.house_fill'))
               .fontSize(20)
-              .fontColor([this.currentTabIndex === 0 ? '#34C759' : $r('app.color.text_secondary')])
+              .fontColor([this.currentTabIndex === 0 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
             Text('Home')
               .fontSize(14)
               .fontWeight(this.currentTabIndex === 0 ? FontWeight.Bold : FontWeight.Normal)
-              .fontColor(this.currentTabIndex === 0 ? '#34C759' : $r('app.color.text_secondary'))
+              .fontColor(this.currentTabIndex === 0 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
           }
           .layoutWeight(1)
           .height('100%')
@@ -1093,11 +1093,11 @@ struct Index {
           Row({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.gearshape_fill'))
               .fontSize(20)
-              .fontColor([this.currentTabIndex === 1 ? '#34C759' : $r('app.color.text_secondary')])
+              .fontColor([this.currentTabIndex === 1 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
             Text('Settings')
               .fontSize(14)
               .fontWeight(this.currentTabIndex === 1 ? FontWeight.Bold : FontWeight.Normal)
-              .fontColor(this.currentTabIndex === 1 ? '#34C759' : $r('app.color.text_secondary'))
+              .fontColor(this.currentTabIndex === 1 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
           }
           .layoutWeight(1)
           .height('100%')

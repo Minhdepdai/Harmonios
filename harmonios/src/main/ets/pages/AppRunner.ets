@@ -148,6 +148,15 @@ struct AppRunner {
         )) as TargetManifest;
       }
 
+      const packagedManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
+      const packagedManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(packagedManifestBytes.buffer.slice(packagedManifestBytes.byteOffset,
+          packagedManifestBytes.byteOffset + packagedManifestBytes.byteLength))
+      )) as TargetManifest;
+      if (!manifest || manifest.sha256 !== packagedManifest.sha256) {
+        manifest = packagedManifest;
+        packagedTarget = true;
+      }
       const appDirectory = `${context.filesDir}/apps/${manifest.bundleDirectory}`;
       if (packagedTarget) {
         for (const relative of manifest.bundleFiles) {
@@ -289,23 +298,23 @@ struct AppRunner {
           LoadingProgress()
             .width(38)
             .height(38)
-            .color('#5856D6')
+            .color($r('sys.color.ohos_id_color_emphasize'))
           Text(`正在启动 ${this.appName}`)
             .fontSize(19)
             .fontWeight(FontWeight.Medium)
-            .fontColor('#1C1C1E')
+            .fontColor($r('sys.color.ohos_id_color_text_primary'))
           Text(this.rendererStatus)
             .fontSize(13)
-            .fontColor('#6E6E73')
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
         }
         .width('100%')
         .height('100%')
         .justifyContent(FlexAlign.Center)
-        .backgroundColor('#F2F2F7')
+        .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
       }
     }
     .width('100%')
     .height('100%')
-    .backgroundColor('#000000')
+    .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
   }
 }
