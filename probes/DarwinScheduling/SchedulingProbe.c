@@ -1,0 +1,230 @@
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MODE_MAIN_ASYNC 1
+#define MODE_DISPATCH_AFTER 2
+#define MODE_CF_TIMER 3
+#define MODE_KQUEUE 4
+
+#ifndef PROBE_MODE
+#define PROBE_MODE MODE_MAIN_ASYNC
+#endif
+
+typedef struct {
+    const char *mode;
+    int enqueued;
+    int entered;
+    int returned;
+    int indexes[8];
+    uint64_t timestamps[8];
+    bool callbackReentry;
+    bool inCallback;
+} ProbeState;
+
+static ProbeState state = {0};
+
+static uint64_t monotonicNs(void)
+{
+    struct timespec now = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
+}
+
+static void emit(const char *event, int index)
+{
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"%s\",\"event\":\"%s\",\"index\":%d,\"entered\":%d,\"returned\":%d,\"timestampNs\":%llu}\n",
+        state.mode, event, index, state.entered, state.returned,
+        (unsigned long long)monotonicNs());
+    fflush(stderr);
+}
+
+static void probe_callback(void *context)
+{
+    ProbeState *probe = context;
+    if (probe->inCallback) probe->callbackReentry = true;
+    probe->inCallback = true;
+    const int index = probe->entered;
+    if (index < 8) probe->timestamps[index] = monotonicNs();
+    ++probe->entered;
+    emit("callback-entry", index);
+    // Every callback returns normally. No longjmp, dispatch_main nesting, or
+    // private queue-state reset is used anywhere in this probe.
+    ++probe->returned;
+    emit("callback-return", index);
+    probe->inCallback = false;
+}
+
+static void finish_callback(void *context)
+{
+    ProbeState *probe = context;
+    probe_callback(context);
+    const bool fifo = probe->entered == probe->enqueued && probe->returned == probe->entered;
+    for (int i = 1; i < probe->entered; ++i) {
+        if (probe->timestamps[i] < probe->timestamps[i - 1]) {
+            emit("timing-order-failure", i);
+            _Exit(4);
+        }
+    }
+    emit(fifo && !probe->callbackReentry ? "pass" : "reentry-or-fifo-failure", -1);
+    exit(fifo && !probe->callbackReentry ? 0 : 5);
+}
+
+static void enqueue(dispatch_queue_t queue, ProbeState *probe, dispatch_function_t callback)
+{
+    const int index = probe->enqueued++;
+    emit("enqueue", index);
+    dispatch_async_f(queue, probe, callback);
+}
+
+static void *worker_main(void *context)
+{
+    ProbeState *probe = context;
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    for (int i = 0; i < 2; ++i) enqueue(mainQueue, probe, probe_callback);
+    enqueue(mainQueue, probe, finish_callback);
+    return NULL;
+}
+
+static int run_main_async(void)
+{
+    state.mode = "main-async";
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    for (int i = 0; i < 3; ++i) enqueue(mainQueue, &state, probe_callback);
+    pthread_t worker = {0};
+    if (pthread_create(&worker, NULL, worker_main, &state) != 0) {
+        emit("worker-create-failed", -1);
+        // Keep main→main delivery independent from worker creation support.
+        for (int i = 0; i < 2; ++i) enqueue(mainQueue, &state, probe_callback);
+        enqueue(mainQueue, &state, finish_callback);
+    }
+    emit("dispatch-main-entry", -1);
+    dispatch_main();
+    return 3;
+}
+
+static int run_dispatch_after(void)
+{
+    state.mode = "dispatch-after";
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    const int64_t delays[] = {100000000, 200000000, 300000000, 400000000};
+    for (int i = 0; i < 4; ++i) {
+        const int index = state.enqueued++;
+        emit("after-enqueue", index);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delays[i]), mainQueue,
+            &state, i == 3 ? finish_callback : probe_callback);
+    }
+    emit("dispatch-main-entry", -1);
+    dispatch_main();
+    return 3;
+}
+
+static void cf_timer_callback(CFRunLoopTimerRef timer, void *info)
+{
+    ProbeState *probe = info;
+    probe_callback(probe);
+    if (probe->entered == 3) {
+        CFRunLoopTimerInvalidate(timer);
+        emit("timer-invalidated", -1);
+        finish_callback(probe);
+    }
+}
+
+static int run_cf_timer(void)
+{
+    state.mode = "cf-timer";
+    const CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    CFRunLoopTimerContext context = {0, &state, NULL, NULL, NULL};
+    CFRunLoopTimerRef timer = CFRunLoopTimerCreate(kCFAllocatorDefault,
+        now + 0.1, 0.1, 0, 0, cf_timer_callback, &context);
+    CFRunLoopTimerContext cancelledContext = {0, &state, NULL, NULL, NULL};
+    CFRunLoopTimerRef cancelled = CFRunLoopTimerCreate(kCFAllocatorDefault,
+        now + 0.05, 0, 0, 0, cf_timer_callback, &cancelledContext);
+    if (!timer || !cancelled) {
+        emit("timer-create-failed", -1);
+        return 2;
+    }
+    state.enqueued = 4; // Three timer callbacks plus the final callback.
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, kCFRunLoopDefaultMode);
+    CFRunLoopAddTimer(CFRunLoopGetCurrent(), cancelled, kCFRunLoopDefaultMode);
+    CFRunLoopTimerInvalidate(cancelled);
+    emit("cancel-before-first-fire", -1);
+    CFRunLoopRun();
+    return 3;
+}
+
+static int wait_kqueue(int fd, struct kevent *event, int timeoutMs)
+{
+    struct timespec timeout = {timeoutMs / 1000, (timeoutMs % 1000) * 1000000};
+    return kevent(fd, NULL, 0, event, 1, &timeout);
+}
+
+static int run_kqueue(void)
+{
+    state.mode = "kqueue";
+    const int fd = kqueue();
+    if (fd < 0) {
+        emit("kqueue-create-failed", -1);
+        return 2;
+    }
+    struct kevent change = {0};
+    EV_SET(&change, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
+        0, 100, 0); // Default EVFILT_TIMER units are milliseconds.
+    if (kevent(fd, &change, 1, NULL, 0, NULL) != 0) {
+        emit("timer-register-failed", -1);
+        close(fd);
+        return 3;
+    }
+    struct kevent event = {0};
+    const int first = wait_kqueue(fd, &event, 2000);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"kqueue\",\"event\":\"first-expiry\",\"result\":%d,\"filter\":%d,\"data\":%lld,\"udata\":%llu}\n",
+        first, first > 0 ? event.filter : 0, first > 0 ? (long long)event.data : 0,
+        (unsigned long long)event.udata);
+    fflush(stderr);
+    const int second = wait_kqueue(fd, &event, 200);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"kqueue\",\"event\":\"one-shot-drain\",\"result\":%d}\n",
+        second);
+    fflush(stderr);
+    EV_SET(&change, 2, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0, 100, 0);
+    kevent(fd, &change, 1, NULL, 0, NULL);
+    EV_SET(&change, 2, EVFILT_TIMER, EV_DELETE, 0, 0, 0);
+    kevent(fd, &change, 1, NULL, 0, NULL);
+    const int deleted = wait_kqueue(fd, &event, 300);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"kqueue\",\"event\":\"deleted-timer\",\"result\":%d}\n",
+        deleted);
+    fflush(stderr);
+    close(fd);
+    return first == 1 && second == 0 && deleted == 0 ? 0 : 5;
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    memset(&state, 0, sizeof(state));
+#if PROBE_MODE == MODE_MAIN_ASYNC
+    return run_main_async();
+#elif PROBE_MODE == MODE_DISPATCH_AFTER
+    return run_dispatch_after();
+#elif PROBE_MODE == MODE_CF_TIMER
+    return run_cf_timer();
+#elif PROBE_MODE == MODE_KQUEUE
+    return run_kqueue();
+#else
+#error "Unsupported PROBE_MODE"
+#endif
+}
