@@ -3067,7 +3067,21 @@ extern "C" int HmProbeUiScene()
                                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                     "UIKit view hierarchy visible=%{public}d", visible ? 1 : 0);
                             }
-                            if (!visible) callObjects(layer, "renderInContext:", ctx);
+                            if (!visible) {
+                                double scaleX = 1, scaleY = 1;
+                                if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h,
+                                        &scaleX, &scaleY)) {
+                                    using ScaleContext = void (*)(void *, double, double);
+                                    const auto scale = reinterpret_cast<ScaleContext>(
+                                        hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
+                                    if (scale) {
+                                        scale(ctx, scaleX, scaleY);
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
+                                    }
+                                }
+                                callObjects(layer, "renderInContext:", ctx);
+                            }
                         }
                         if (convertSnapshot) {
                             const bool converted = hm_rgba_to_bgra_bottom_up(

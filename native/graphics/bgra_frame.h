@@ -14,3 +14,8 @@ bool hm_copy_bgra_frame(uint8_t *destination, size_t destination_size,
 // by OHNativeWindow. Channel swizzling and row order are changed, never content.
 bool hm_rgba_to_bgra_bottom_up(uint8_t *pixels, size_t size,
     uint32_t width, uint32_t height, uint32_t stride);
+
+// Computes point-to-pixel scale for a Quartz snapshot. Invalid or degenerate
+// geometry is rejected rather than silently falling back to a 1x image.
+bool hm_snapshot_scale(uint32_t surface_width, uint32_t surface_height,
+    double window_width, double window_height, double *scale_x, double *scale_y);

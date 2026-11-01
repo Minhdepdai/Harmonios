@@ -46,5 +46,11 @@ int main()
     assert(std::memcmp(odd, expectedOdd, sizeof(expectedOdd)) == 0);
     assert(!hm_rgba_to_bgra_bottom_up(nullptr, 0, 1, 1, 4));
     assert(!hm_rgba_to_bgra_bottom_up(odd, sizeof(odd) - 1, 1, 1, 4));
+    double scaleX = 0, scaleY = 0;
+    assert(hm_snapshot_scale(1272, 2860, 363.428558, 817.142883, &scaleX, &scaleY));
+    assert(scaleX > 3.499999 && scaleX < 3.500001);
+    assert(scaleY > 3.499999 && scaleY < 3.500001);
+    assert(!hm_snapshot_scale(1272, 2860, 0, 817.142883, &scaleX, &scaleY));
+    assert(!hm_snapshot_scale(1272, 2860, 363.428558, 817.142883, nullptr, &scaleY));
     std::cout << "BGRA frame: stride, bounds and row copies passed\n";
 }

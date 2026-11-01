@@ -137,3 +137,9 @@ A 的红色子层分量已证明为 `(1,0,0,1)`，但 Quartz 回退快照最初�
 - App 自身 `plainRedViewAdded`、scene/window 和子层 `(1,0,0,1)` 与最终 BGRA 像素形成闭环。
 
 这是 A 的真实首帧与连续帧里程碑，不是用测试像素或修改 App 颜色获得的成功。B/C 的 HostingView、红→蓝、Text/Gallery、触摸和安全区仍需继续验收。
+
+## 几何缩放里程碑：point 到 surface pixel（2026-11-01）
+
+A 随后暴露出快照只按 1× 输出、红色区域只有 320×480 pixel 的问题；Demo 源码未改。实际 window 为 `363.428558×817.142883` point，surface 为 `1272×2860` pixel，两个方向均为 3.5×。回退快照现在用 `hm_snapshot_scale` 校验几何，并通过公开 `CGContextScaleCTM` 导出将 point 正确映射到 surface pixel；真实 CARenderer/Metal 路径不做重复缩放。
+
+`guest-scale-export/A` 已取得 1 个有效帧，`redPixels=1881600`（1120×1680），真机截图显示正确的大尺寸红色区域和下方白色容器。连续帧与 B/C 仍需后续运行验证，不能把本轮单帧当作完整 A/B/C 验收。

@@ -3,6 +3,7 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#include <cmath>
 
 bool hm_copy_bgra_frame(uint8_t *destination, size_t destination_size,
     uint32_t destination_stride, const uint8_t *source, size_t source_size,
@@ -55,5 +56,19 @@ bool hm_rgba_to_bgra_bottom_up(uint8_t *pixels, size_t size,
         for (uint32_t x = 0; x < width; ++x)
             std::swap(middle[x * 4], middle[x * 4 + 2]);
     }
+    return true;
+}
+
+bool hm_snapshot_scale(uint32_t surface_width, uint32_t surface_height,
+    double window_width, double window_height, double *scale_x, double *scale_y)
+{
+    if (!scale_x || !scale_y || !surface_width || !surface_height ||
+        !std::isfinite(window_width) || !std::isfinite(window_height) ||
+        window_width <= 0 || window_height <= 0) return false;
+    const double x = static_cast<double>(surface_width) / window_width;
+    const double y = static_cast<double>(surface_height) / window_height;
+    if (!std::isfinite(x) || !std::isfinite(y) || x <= 0 || y <= 0) return false;
+    *scale_x = x;
+    *scale_y = y;
     return true;
 }
