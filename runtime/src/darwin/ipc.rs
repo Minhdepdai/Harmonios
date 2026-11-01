@@ -68,7 +68,7 @@ pub(crate) fn semaphore_service(process: &Process) -> Option<u32> {
     service_port(process, &process.semaphore_port)
 }
 
-fn write_value(reply: &mut [u8; 72], at: usize, value: u32) {
+fn write_value(reply: &mut [u8], at: usize, value: u32) {
     reply[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -309,7 +309,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || port_limits_rpc
         || bootstrap_lookup)
         || a[1] != 0x2_0000_0003
-        || a[2] as u32 & 0x7fff_ffff != 0x1513
+        || (a[2] as u32 & 0x7fff_ffff != 0x1513
+            && !(id == 3600 && a[2] as u32 & 0x7fff_ffff == 0x1511))
         || a[4] as u32 != 0
         || a[5] as u32 > 1
         || a[6] >> 32 != 0
@@ -337,9 +338,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3218 | 3405 | 3409 | 3410 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
+                3218 | 3405 | 3409 | 3410 | 3411 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
             )
-    ) || (id == 1000 && known_clock != 0 && remote == known_clock)
+    ) || (id == 3600 && process.thread_objects.contains(remote))
+        || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
         || (id == 2809 && known_io_main != 0 && remote == known_io_main)
         || (id == 2810 && known_io_registry != 0 && remote == known_io_registry)
@@ -461,6 +463,11 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
+        if id == 3411 && is_complex {
+            // The newly created thread was never delivered to the guest. Roll
+            // back its registry entry and send right instead of leaking it.
+            process.thread_objects.abandon(process, word(&reply, 28));
+        }
         Some(0x10004008)
     } else {
         Some(0)
@@ -611,6 +618,14 @@ mod tests {
         };
         std::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), size);
         0
+    }
+    unsafe extern "C" fn write_failure(
+        _context: *const c_void,
+        _address: u64,
+        _data: *const u8,
+        _size: usize,
+    ) -> u32 {
+        14
     }
     unsafe extern "C" fn read_send_memory(
         context: *const c_void,
@@ -2047,6 +2062,79 @@ mod tests {
         bad.arguments[6] = 35;
         assert_eq!(message2(&process, &bad), Some(0x10004004));
         assert_eq!(process.ports.modify_send_refs(debug, -1), 0);
+    }
+
+    #[test]
+    fn thread_create_and_terminate_manage_only_registered_thread_objects() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        let mut create = request(&mut memory, local, 8);
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+        memory[20..24].copy_from_slice(&3411u32.to_le_bytes());
+        create.arguments[2] = (24 << 32) | 0x1513;
+        create.arguments[3] = ((local as u64) << 32) | 0x103;
+        create.arguments[4] = 3411 << 32;
+        assert_eq!(message2(&process, &create), Some(0));
+        assert_eq!(word(&memory, 24), 1);
+        let thread = word(&memory, 28);
+        assert_eq!(word(&memory, 36), 17 << 16);
+        assert!(process.thread_objects.contains(thread));
+        assert!(process.ports.acquire_send(thread)); // One extra ref survives termination.
+        let mut terminate = request(&mut memory, local, 8);
+        memory[0..4].copy_from_slice(&0x1511u32.to_le_bytes()); // MOVE_SEND remote
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&thread.to_le_bytes());
+        memory[20..24].copy_from_slice(&3600u32.to_le_bytes());
+        terminate.arguments[2] = (24 << 32) | 0x1511;
+        terminate.arguments[3] = ((local as u64) << 32) | u64::from(thread);
+        terminate.arguments[4] = 3600 << 32;
+        terminate.arguments[6] = 35;
+        assert_eq!(message2(&process, &terminate), Some(0x10004004));
+        assert!(process.thread_objects.is_live(thread));
+        assert!(process.ports.has_send(thread));
+        terminate.arguments[6] = 128;
+        assert_eq!(message2(&process, &terminate), Some(0));
+        assert_eq!(word(&memory, 32), 0);
+        assert!(process.thread_objects.contains(thread));
+        assert!(!process.thread_objects.is_live(thread));
+        assert!(process.ports.has_send(thread));
+        terminate = request(&mut memory, local, 8);
+        memory[0..4].copy_from_slice(&0x1511u32.to_le_bytes());
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&thread.to_le_bytes());
+        memory[20..24].copy_from_slice(&3600u32.to_le_bytes());
+        terminate.arguments[2] = (24 << 32) | 0x1511;
+        terminate.arguments[3] = ((local as u64) << 32) | u64::from(thread);
+        terminate.arguments[4] = 3600 << 32;
+        assert_eq!(message2(&process, &terminate), Some(0));
+        assert_eq!(word(&memory, 32), 37);
+        assert_eq!(process.ports.deallocate(thread), 0);
+    }
+
+    #[test]
+    fn thread_create_copyout_failure_rolls_back_the_unpublished_object() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write_failure);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        let mut create = request(&mut memory, local, 8);
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+        memory[20..24].copy_from_slice(&3411u32.to_le_bytes());
+        create.arguments[2] = (24 << 32) | 0x1513;
+        create.arguments[3] = ((local as u64) << 32) | 0x103;
+        create.arguments[4] = 3411 << 32;
+        assert_eq!(message2(&process, &create), Some(0x10004008));
+        assert_eq!(process.thread_objects.count(), 0);
     }
 
     #[test]

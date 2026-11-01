@@ -743,6 +743,13 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #endif
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    if (dispatched && frame.number == -47) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "Unhandled MIG id=0x%{public}x size=%{public}llu options=0x%{public}llx",
+            static_cast<uint32_t>(frame.arguments[4] >> 32),
+            static_cast<unsigned long long>(frame.arguments[2] >> 32),
+            (unsigned long long)frame.arguments[1]);
+    }
     static constexpr bool kLogMachMessages = false;
     if (kLogMachMessages && inspectingUiSnapshot && frame.number != -47 && frame.number < 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

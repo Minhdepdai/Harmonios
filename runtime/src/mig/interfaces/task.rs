@@ -12,7 +12,7 @@ impl MigSubsystem for TaskSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3405 | 3409 | 3410 | 3418 | 8000 | 8001)
+        matches!(id, 3405 | 3409 | 3410 | 3411 | 3418 | 8000 | 8001)
     }
 
     fn dispatch(
@@ -60,6 +60,30 @@ impl MigSubsystem for TaskSubsystem {
                     bytes: reply,
                     size: REPLY_SIZE as usize,
                     complex: false,
+                })
+            }
+            3411 => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                if (a[6] as u32) < 40 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                // task.defs: thread_create returns a new thread send right with
+                // initially undefined execution state. It is not running until
+                // the caller supplies state and resumes it (or uses 3412).
+                let Some(thread) = process.thread_objects.create(process) else {
+                    return Some(MigReply::failure(6)); // KERN_RESOURCE_SHORTAGE
+                };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_word(&mut reply, 28, thread);
+                MigEncoder::write_word(&mut reply, 32, 0);
+                MigEncoder::write_word(&mut reply, 36, 17 << 16); // MOVE_SEND
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
                 })
             }
             3409 => {

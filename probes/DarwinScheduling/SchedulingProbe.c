@@ -1,5 +1,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <mach/vm_map.h>
+#include <mach/task.h>
+#include <mach/mach_init.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -12,10 +15,17 @@
 #include <time.h>
 #include <unistd.h>
 
+extern kern_return_t mach_vm_map(vm_task_entry_t, mach_vm_address_t *, mach_vm_size_t,
+    mach_vm_offset_t, int, mem_entry_name_port_t, memory_object_offset_t, boolean_t,
+    vm_prot_t, vm_prot_t, vm_inherit_t);
+extern kern_return_t thread_terminate(thread_act_t);
+
 #define MODE_MAIN_ASYNC 1
 #define MODE_DISPATCH_AFTER 2
 #define MODE_CF_TIMER 3
 #define MODE_KQUEUE 4
+#define MODE_VM_MAP 5
+#define MODE_THREAD_CREATE 6
 
 #ifndef PROBE_MODE
 #define PROBE_MODE MODE_MAIN_ASYNC
@@ -103,8 +113,12 @@ static int run_main_async(void)
     dispatch_queue_t mainQueue = dispatch_get_main_queue();
     for (int i = 0; i < 3; ++i) enqueue(mainQueue, &state, probe_callback);
     pthread_t worker = {0};
-    if (pthread_create(&worker, NULL, worker_main, &state) != 0) {
-        emit("worker-create-failed", -1);
+    const int workerError = pthread_create(&worker, NULL, worker_main, &state);
+    if (workerError != 0) {
+        fprintf(stderr,
+            "SCHEDULING_PROBE_JSON {\"mode\":\"main-async\",\"event\":\"worker-create-failed\",\"error\":%d,\"detail\":\"%s\"}\n",
+            workerError, strerror(workerError));
+        fflush(stderr);
         // Keep main→main delivery independent from worker creation support.
         for (int i = 0; i < 2; ++i) enqueue(mainQueue, &state, probe_callback);
         enqueue(mainQueue, &state, finish_callback);
@@ -211,6 +225,41 @@ static int run_kqueue(void)
     return first == 1 && second == 0 && deleted == 0 ? 0 : 5;
 }
 
+static int run_vm_map(void)
+{
+    state.mode = "vm-map";
+    mach_vm_address_t address = 0;
+    const mach_vm_size_t size = 0x10000;
+    const kern_return_t result = mach_vm_map(mach_task_self(), &address, size, 0,
+        VM_FLAGS_ANYWHERE, MACH_PORT_NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"vm-map\",\"event\":\"map-result\",\"result\":%d,\"address\":%llu}\n",
+        result, (unsigned long long)address);
+    fflush(stderr);
+    return result == KERN_SUCCESS ? 0 : 5;
+}
+
+static int run_thread_create(void)
+{
+    state.mode = "thread-create";
+    thread_act_t thread = THREAD_NULL;
+    const kern_return_t result = thread_create(mach_task_self(), &thread);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"thread-create\",\"event\":\"create-result\",\"result\":%d,\"thread\":%u}\n",
+        result, thread);
+    fflush(stderr);
+    if (result == KERN_SUCCESS) {
+        const kern_return_t terminated = thread_terminate(thread);
+        fprintf(stderr,
+            "SCHEDULING_PROBE_JSON {\"mode\":\"thread-create\",\"event\":\"terminate-result\",\"result\":%d}\n",
+            terminated);
+        fflush(stderr);
+        return terminated == KERN_SUCCESS ? 0 : 6;
+    }
+    return 5;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -224,6 +273,10 @@ int main(int argc, char **argv)
     return run_cf_timer();
 #elif PROBE_MODE == MODE_KQUEUE
     return run_kqueue();
+#elif PROBE_MODE == MODE_VM_MAP
+    return run_vm_map();
+#elif PROBE_MODE == MODE_THREAD_CREATE
+    return run_thread_create();
 #else
 #error "Unsupported PROBE_MODE"
 #endif

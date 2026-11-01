@@ -1,7 +1,79 @@
 //! Guest thread state follows the host thread without replacing host TLS.
 use super::Process;
 use std::cell::Cell;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+pub(crate) struct Objects {
+    ports: [AtomicU32; 32],
+}
+
+impl Default for Objects {
+    fn default() -> Self {
+        Self { ports: std::array::from_fn(|_| AtomicU32::new(0)) }
+    }
+}
+
+impl Objects {
+    const TERMINATED: u32 = 0x8000_0000;
+
+    pub(crate) fn create(&self, process: &Process) -> Option<u32> {
+        let port = process.ports.construct_send()?;
+        for slot in &self.ports {
+            if slot.compare_exchange(0, port, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Some(port);
+            }
+        }
+        process.ports.deallocate(port);
+        None
+    }
+
+    pub(crate) fn contains(&self, port: u32) -> bool {
+        port != 0 && self.ports.iter().any(|slot| {
+            slot.load(Ordering::Acquire) & !Self::TERMINATED == port
+        })
+    }
+
+    pub(crate) fn is_live(&self, port: u32) -> bool {
+        port != 0 && self.ports.iter().any(|slot| slot.load(Ordering::Acquire) == port)
+    }
+
+    pub(crate) fn abandon(&self, process: &Process, port: u32) {
+        for slot in &self.ports {
+            if slot.compare_exchange(port, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                process.ports.deallocate(port);
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.ports.iter().filter(|slot| slot.load(Ordering::Acquire) != 0).count()
+    }
+
+    pub(crate) fn terminate(&self, process: &Process, port: u32) -> u32 {
+        for slot in &self.ports {
+            if slot
+                .compare_exchange(port, port | Self::TERMINATED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // thread_act_consume_ref_t is MOVE_SEND: consume exactly one
+                // user ref. Extra copied refs keep the terminated object alive;
+                // the final consumed ref may release its name and registry slot.
+                let result = process.ports.deallocate(port);
+                if result != 0 {
+                    slot.store(port, Ordering::Release);
+                    return result;
+                }
+                if !process.ports.has_send(port) {
+                    slot.store(0, Ordering::Release);
+                }
+                return 0;
+            }
+        }
+        15 // KERN_INVALID_NAME
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Current {

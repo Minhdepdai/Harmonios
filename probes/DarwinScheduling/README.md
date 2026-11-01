@@ -15,6 +15,8 @@ Outputs under `artifacts/darwin-scheduling/device-ipa/`:
 - `SchedulingCFTimer.ipa`: a repeating `CFRunLoopTimer`, invalidation, and a separately cancelled timer.
 - `SchedulingKqueue.ipa`: bare `EVFILT_TIMER`, one-shot drain, reset and deletion.
 - `SchedulingTransaction.ipa`: an animation-free explicit `CATransaction`, separately recording `caTransactionCompletion` and `caTransactionCompletionAsync`.
+- `SchedulingVmMap.ipa`: a direct anonymous `mach_vm_map` request and its returned address.
+- `SchedulingThreadCreate.ipa`: MIG 3411 `thread_create` followed by MIG 3600 `thread_terminate`, validating the non-running thread resource and MOVE_SEND lifecycle without claiming guest execution.
 
 The signing inputs default to the existing local development identity/profile and can be overridden with `CODE_SIGN_IDENTITY` and `PROVISIONING_PROFILE`.
 
@@ -51,4 +53,8 @@ Use the corresponding app path, bundle ID and output directory for the other var
 - iPhone: `commit-before`, `commit-after`, `caTransactionCompletion`, `caTransactionCompletionAsync`, `pass`.
 - Harmony guest: the same ordered evidence and `pass` (`guest/transaction`). Completion entry and subsequent async entry are independently proven.
 
-No runtime, cache, SwiftUI demo, or Render Server protocol changes are part of this probe.
+## Current thread-resource result
+
+- Harmony guest: `thread_create` returns `result=0, thread=3331`, then `thread_terminate` returns `result=0` (`guest/thread-resource`).
+- This milestone covers a send-only, initially non-running thread object, registered-name validation, MOVE_SEND consumption, copied-right preservation, terminated-state replies and copyout rollback. It does **not** claim `thread_create_running`, `pthread_create`, dynamic guest execution, timer expiry or SwiftUI rendering.
+- P1/P2 did not require runtime changes. The thread-resource milestone changes only Darwin/MIG runtime and independent probe code; no SwiftUI demo or Render Server protocol is changed.
