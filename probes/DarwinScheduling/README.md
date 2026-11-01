@@ -14,6 +14,7 @@ Outputs under `artifacts/darwin-scheduling/device-ipa/`:
 - `SchedulingDispatchAfter.ipa`: four `dispatch_after_f` callbacks at increasing deadlines.
 - `SchedulingCFTimer.ipa`: a repeating `CFRunLoopTimer`, invalidation, and a separately cancelled timer.
 - `SchedulingKqueue.ipa`: bare `EVFILT_TIMER`, one-shot drain, reset and deletion.
+- `SchedulingTransaction.ipa`: an animation-free explicit `CATransaction`, separately recording `caTransactionCompletion` and `caTransactionCompletionAsync`.
 
 The signing inputs default to the existing local development identity/profile and can be overridden with `CODE_SIGN_IDENTITY` and `PROVISIONING_PROFILE`.
 
@@ -44,5 +45,10 @@ Use the corresponding app path, bundle ID and output directory for the other var
 - iPhone: all six main→main callbacks execute and return in FIFO order, ending in `pass`.
 - Harmony guest: the same six callbacks execute and return in FIFO order, ending in `pass` (`guest/main-async-2`). `pthread_create` fails separately and is not mislabeled as a main-queue delivery failure.
 - The final standalone-process `exit` is followed by the outer diagnostic timeout in the guest; the completed callback sequence, not timeout alone, determines P1.
+
+## Current P2 result
+
+- iPhone: `commit-before`, `commit-after`, `caTransactionCompletion`, `caTransactionCompletionAsync`, `pass`.
+- Harmony guest: the same ordered evidence and `pass` (`guest/transaction`). Completion entry and subsequent async entry are independently proven.
 
 No runtime, cache, SwiftUI demo, or Render Server protocol changes are part of this probe.

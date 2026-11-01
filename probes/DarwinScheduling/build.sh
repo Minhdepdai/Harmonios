@@ -11,8 +11,8 @@ IDENTITY=${CODE_SIGN_IDENTITY:-F6DAB165255781A27F0377ACA75933AFAD6296F9}
 PROFILE=${PROVISIONING_PROFILE:-$HOME/Library/Developer/Xcode/UserData/Provisioning\ Profiles/62c095c5-8e61-4208-a0a8-b799692976be.mobileprovision}
 
 case "$REQUEST" in
-  main-async|dispatch-after|cf-timer|kqueue|all) ;;
-  *) echo "Usage: $0 [main-async|dispatch-after|cf-timer|kqueue|all]" >&2; exit 2 ;;
+  main-async|dispatch-after|cf-timer|kqueue|transaction|all) ;;
+  *) echo "Usage: $0 [main-async|dispatch-after|cf-timer|kqueue|transaction|all]" >&2; exit 2 ;;
 esac
 
 build_one() {
@@ -22,6 +22,7 @@ build_one() {
     dispatch-after) mode=2; executable=SchedulingDispatchAfter ;;
     cf-timer) mode=3; executable=SchedulingCFTimer ;;
     kqueue) mode=4; executable=SchedulingKqueue ;;
+    transaction) mode=5; executable=SchedulingTransaction ;;
   esac
   bundle="org.harmonios.scheduling.${variant//-/.}"
   build_dir="$ARTIFACT_ROOT/build/$variant"
@@ -31,14 +32,23 @@ build_one() {
   rm -rf "$build_dir"
   mkdir -p "$app" "$signing_dir" "$ARTIFACT_ROOT/device-ipa"
 
-  xcrun --sdk iphoneos clang \
-    -target "$TARGET" \
-    -isysroot "$SDK_PATH" \
-    -fdata-sections -ffunction-sections \
-    -DPROBE_MODE="$mode" \
-    "$SCRIPT_DIR/SchedulingProbe.c" \
-    -framework CoreFoundation \
-    -o "$app/$executable"
+  if [[ "$variant" == transaction ]]; then
+    xcrun --sdk iphoneos swiftc \
+      -target "$TARGET" \
+      -sdk "$SDK_PATH" \
+      "$SCRIPT_DIR/TransactionProbe.swift" \
+      -framework QuartzCore -framework Foundation \
+      -o "$app/$executable"
+  else
+    xcrun --sdk iphoneos clang \
+      -target "$TARGET" \
+      -isysroot "$SDK_PATH" \
+      -fdata-sections -ffunction-sections \
+      -DPROBE_MODE="$mode" \
+      "$SCRIPT_DIR/SchedulingProbe.c" \
+      -framework CoreFoundation \
+      -o "$app/$executable"
+  fi
 
   cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -94,6 +104,6 @@ PLIST
 }
 
 case "$REQUEST" in
-  all) for variant in main-async dispatch-after cf-timer kqueue; do build_one "$variant"; done ;;
+  all) for variant in main-async dispatch-after cf-timer kqueue transaction; do build_one "$variant"; done ;;
   *) build_one "$REQUEST" ;;
 esac
