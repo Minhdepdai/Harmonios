@@ -9,3 +9,8 @@
 bool hm_copy_bgra_frame(uint8_t *destination, size_t destination_size,
     uint32_t destination_stride, const uint8_t *source, size_t source_size,
     uint32_t width, uint32_t height, uint32_t source_stride);
+
+// Converts a Quartz bottom-up RGBA snapshot to the top-left BGRA contract used
+// by OHNativeWindow. Channel swizzling and row order are changed, never content.
+bool hm_rgba_to_bgra_bottom_up(uint8_t *pixels, size_t size,
+    uint32_t width, uint32_t height, uint32_t stride);

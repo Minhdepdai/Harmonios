@@ -2,6 +2,7 @@
 #include "entry_prologue.h"
 #include "mach_receive.h"
 #include "harmony_surface.h"
+#include "bgra_frame.h"
 #include "frame_diagnostics.h"
 #include "harmonios.h"
 #include "cache_image.h"
@@ -2926,10 +2927,31 @@ extern "C" int HmProbeUiScene()
                 std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
                 void *colorSpace = createColorSpace ? createColorSpace() : nullptr;
                 void *ctx = (colorSpace && createBitmapCtx) ? createBitmapCtx(
-                    pixels.data(), width, height, 8, width * 4, colorSpace, 0x4002) : nullptr;
+                    pixels.data(), width, height, 8, width * 4, colorSpace, 0x2001) : nullptr;
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "BitmapCtx: cs=%{public}p ctx=%{public}p", colorSpace, ctx);
                 if (ctx) {
+                    static bool bitmapFormatProbeDone = false;
+                    if (!bitmapFormatProbeDone) {
+                        bitmapFormatProbeDone = true;
+                        using FillColor = void (*)(void *, double, double, double, double);
+                        using FillRect = void (*)(void *, double, double, double, double);
+                        const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
+                        const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                        for (uint32_t info : {0x2000U, 0x2001U, 0x2002U, 0x2003U, 0x4001U, 0x4002U}) {
+                            uint32_t probe[4] {};
+                            void *probeCtx = createBitmapCtx(probe, 2, 2, 8, 8, colorSpace, info);
+                            if (probeCtx && setFill && fillRect) {
+                                setFill(probeCtx, 1, 0, 0, 1);
+                                fillRect(probeCtx, 0, 0, 2, 2);
+                            }
+                            const auto *bytes = reinterpret_cast<const uint8_t *>(probe);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Bitmap format probe 0x%{public}x: ctx=%{public}p BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
+                                info, probeCtx, bytes[0], bytes[1], bytes[2], bytes[3]);
+                            if (probeCtx) releaseCtx(probeCtx);
+                        }
+                    }
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling renderInContext on layer %{public}p", layer);
                     sigjmp_buf renderJump;
                     auto *prevProbe = activeProbe;
@@ -3002,10 +3024,12 @@ extern "C" int HmProbeUiScene()
                                 }
                             }
                         }
+                        bool convertSnapshot = false;
                         if (realResult == 0 && visible) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "real CARenderer/Metal layer render returned visible pixels");
                         } else {
+                            convertSnapshot = true;
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                                 "real CARenderer result=%{public}d visible=%{public}d; trying UIKit view hierarchy",
                                 realResult, visible ? 1 : 0);
@@ -3045,8 +3069,22 @@ extern "C" int HmProbeUiScene()
                             }
                             if (!visible) callObjects(layer, "renderInContext:", ctx);
                         }
+                        if (convertSnapshot) {
+                            const bool converted = hm_rgba_to_bgra_bottom_up(
+                                pixels.data(), pixels.size(), width, height, width * 4);
+                            OH_LOG_Print(LOG_APP, converted ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Quartz RGBA to top-left BGRA conversion=%{public}d", converted ? 1 : 0);
+                        }
                         activeProbe = prevProbe;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "layer snapshot completed");
+                        for (uint32_t y : {0U, height / 4, height / 2, height * 3 / 4, height - 1}) {
+                            for (uint32_t x : {0U, width / 4, width / 2, width * 3 / 4}) {
+                                const size_t at = (static_cast<size_t>(y) * width + x) * 4;
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Snapshot pixel (%{public}u,%{public}u): BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
+                                    x, y, pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]);
+                            }
+                        }
                         releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
                         auto pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);

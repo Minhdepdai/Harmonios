@@ -125,3 +125,15 @@ C 的目标 SHA-256 为 `c43c8aed4220f6d7a4310c36f17b937d296faedd3d49ed74d757511
 C 的 manager 投递已降为 2 次，但 onAppear 后 continuation 和红色子层仍未形成；B 尚待本轮入口修复后的运行。A/B/C 完整验收与红→蓝、Text/Gallery、触摸和安全区目标继续保持 active。
 
 验证：Runtime 189 passed / 1 ignored；Converter 33 + 入口重放 1 + 原生渲染 2 + CLI 3 passed；`git diff --check` 通过。证据位于 `artifacts/swiftui-content-matrix/guest-entry/`、`guest-lifecycle/`、`guest-color/` 和 `guest-manager-*/`。
+
+## 渲染格式里程碑：A 的真实红色 UIView（2026-11-01）
+
+A 的红色子层分量已证明为 `(1,0,0,1)`，但 Quartz 回退快照最初被误当作 top-left BGRA，产生底部青色/蓝色块。新增 `hm_rgba_to_bgra_bottom_up` 在该回退路径上执行严格边界检查、R/B 通道交换和垂直翻转；真实 CARenderer/Metal 路径不做重复转换。原生测试覆盖红色、蓝色、奇数行和非法尺寸。
+
+`guest-convert/A` 真机结果：
+
+- 连续 5 个 `guest-layer-snapshot` 帧均为 `redPixels=153600`、`bluePixels=0`；
+- 真机截图显示顶部左侧 320×480 纯红 UIView，下方为白色容器；独立截图分析确认红色边界 `(0,0)–(319,479)`；
+- App 自身 `plainRedViewAdded`、scene/window 和子层 `(1,0,0,1)` 与最终 BGRA 像素形成闭环。
+
+这是 A 的真实首帧与连续帧里程碑，不是用测试像素或修改 App 颜色获得的成功。B/C 的 HostingView、红→蓝、Text/Gallery、触摸和安全区仍需继续验收。
