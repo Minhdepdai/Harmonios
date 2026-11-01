@@ -300,6 +300,13 @@ impl Space {
         Ok(self.timers[index].swap(0, Ordering::AcqRel))
     }
 
+    pub fn has_expired_timer(&self, now: u64) -> bool {
+        self.timers.iter().any(|deadline| {
+            let deadline = deadline.load(Ordering::Acquire);
+            deadline != 0 && deadline <= now
+        })
+    }
+
     pub fn timer_deadline(&self, name: u32) -> Option<u64> {
         if !self.is_timer(name) {
             return None;

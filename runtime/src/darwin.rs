@@ -102,6 +102,7 @@ pub struct Process {
     pub(crate) mach_thread_self_offset: AtomicU32,
     pub(crate) dispatchqueue_offset: AtomicU64,
     pub(crate) signal_mask: AtomicU32,
+    pub(crate) signal_pending: AtomicU32,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
     pub(crate) bootstrap_port: AtomicU32,
@@ -239,6 +240,7 @@ impl Process {
             mach_thread_self_offset: AtomicU32::new(0),
             dispatchqueue_offset: AtomicU64::new(0),
             signal_mask: AtomicU32::new(0),
+            signal_pending: AtomicU32::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
             identity_ports: [(-28, 0x103), (-27, 0x203), (-29, 0x303)],
@@ -693,7 +695,7 @@ impl Process {
                 return true;
             }
         }
-        if number == 48 {
+        if matches!(number, 329 | 48) {
             if let Some(error) = signals::mask(self, frame) {
                 frame.result = [error as u64, 0];
                 if error == 0 {
@@ -814,8 +816,16 @@ impl Process {
                 return true;
             }
         }
+        if number == 410 {
+            if let Some(error) = semwait::suspend(self, frame) {
+                frame.result = [error as u64, 0];
+                frame.nzcv |= CARRY;
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         if matches!(number, 334 | 423) {
-            if let Some(error) = semwait::semwait(frame) {
+            if let Some(error) = semwait::semwait(self, frame) {
                 frame.result = [error as u64, 0];
                 if error == 0 {
                     frame.nzcv &= !CARRY;

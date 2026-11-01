@@ -466,6 +466,10 @@ extern "C" void GuestWaitLeave() {
 extern "C" void GuestWaitEnter() {
     if (!guestGateHeld) { pthread_mutex_lock(&guestGate); guestGateHeld = true; }
 }
+struct DynamicGuestGateGuard {
+    DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitEnter(); }
+    ~DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitLeave(); }
+};
 #endif
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -528,6 +532,7 @@ bool DispatchDarwinTrap(int number, void *context)
             activeProbe, proc, (unsigned long long)pc, instruction);
         return false;
     }
+    DynamicGuestGateGuard dynamicGate;
     MarkAppCodeExecuted(pc);
     const auto gBegin = guestBegin ? guestBegin : g_guestBegin;
     const auto gEnd = guestEnd ? guestEnd : g_guestEnd;
@@ -3762,7 +3767,9 @@ struct GuestWorkers {
                 continue;
             }
             ++dynamicCalls;
-            const uint64_t initialTsd = start.slot & 0x80000000U ? start.state.x[0] : 0;
+            uint64_t ignoredStart = 0, ignoredEntry = 0, tsdOffset = 224, ignoredDispatchQueue = 0;
+            hm_process_get_bsdthread_registration(process, &ignoredStart, &ignoredEntry, &tsdOffset, &ignoredDispatchQueue);
+            const uint64_t initialTsd = start.slot & 0x80000000U ? start.state.x[0] + tsdOffset : 0;
             const uint32_t port = (start.slot & 0x7fffffffU) == slot ?
                 hm_process_attach_dynamic_thread(process, slot, initialTsd) : 0;
             if (!port || port != start.port) {
@@ -3791,19 +3798,16 @@ struct GuestWorkers {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Dynamic entry slot=%{public}u pc=0x%{public}llx sp=0x%{public}llx kport=0x%{public}x read=%{public}d",
                 slot, (unsigned long long)start.state.pc, (unsigned long long)start.state.sp, kport, kportRead);
-            uint64_t previousHostTsd = 0;
-            asm volatile("mrs %0, tpidr_el0" : "=r"(previousHostTsd));
-            asm volatile("msr tpidr_el0, %0" :: "r"(initialTsd));
             sigjmp_buf jump;
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
+                // Let the creator and other native workers run while this guest
+                // thread executes. Trap entry reacquires the same gate.
+                GuestWaitLeave();
                 hm_enter_guest_state(&start.state);
                 dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
             }
-            // Restore host TLS before any Rust finish/detach code reads its
-            // native thread-local state. The guest used initialTsd only during
-            // the dynamic execution interval.
-            asm volatile("msr tpidr_el0, %0" :: "r"(previousHostTsd));
+            GuestWaitEnter();
             activeProbe = nullptr;
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;

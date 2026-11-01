@@ -851,7 +851,13 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
     if output.is_null() {
         return false;
     }
+    if let Ok(now) = clock_now(process) {
+        if process.ports.has_expired_timer(now) {
+            super::semwait::notify_signal(process);
+        }
+    }
     if process.workqueue.pop_timer(process, output) {
+        super::semwait::notify_signal(process);
         return true;
     }
     for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {

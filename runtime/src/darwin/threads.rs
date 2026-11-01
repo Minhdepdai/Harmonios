@@ -2,6 +2,7 @@
 use super::{Process, TrapFrame};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -362,6 +363,11 @@ pub(super) fn bsd_create(process: &Process, frame: &TrapFrame) -> Result<u64, u3
     if !process.thread_objects.publish(port) {
         process.thread_objects.abandon(process, port);
         return Err(35);
+    }
+    if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
+        unsafe { leave() };
+        std::thread::sleep(Duration::from_millis(1));
+        unsafe { enter() };
     }
     Ok(u64::from(port))
 }

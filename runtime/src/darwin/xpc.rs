@@ -155,7 +155,7 @@ impl Drop for Claim<'_> {
 }
 
 impl State {
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         let mut epoch = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
         *epoch = epoch.wrapping_add(1);
         self.ready.notify_all();
