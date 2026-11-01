@@ -31,8 +31,8 @@ const EVFILT_TIMER: i16 = -7;
 const NOTE_SECONDS: u32 = 0x1;
 const NOTE_USECONDS: u32 = 0x2;
 const NOTE_NSECONDS: u32 = 0x4;
-const NOTE_ABSOLUTE: u32 = 0x8;
-const NOTE_MACHTIME: u32 = 0x100;
+pub(crate) const NOTE_ABSOLUTE: u32 = 0x8;
+pub(crate) const NOTE_MACHTIME: u32 = 0x100;
 const TIMER_FFLAGS: u32 =
     NOTE_SECONDS | NOTE_USECONDS | NOTE_NSECONDS | NOTE_MACHTIME | NOTE_ABSOLUTE;
 const EVENT_FLAGS: u16 =
@@ -252,6 +252,11 @@ impl State {
             }
             None => None,
         };
+        if (wait_deadline.is_none() || timeout_ns > 0)
+            && (process.wait_leave.is_none() || process.wait_enter.is_none())
+        {
+            return Some(Err(ENOTSUP));
+        }
         let mut stalled = 0u32;
         let mut previous_now = 0u64;
         loop {
@@ -302,9 +307,9 @@ impl State {
             }
             let next_timer = self.next_deadline(queue);
             if wait_deadline.is_none() && next_timer.is_none() {
-                // An unbounded wait with no wakeup source cannot be implemented
-                // by sleeping forever or by inventing an expiry.
-                return Some(Err(ENOTSUP));
+                // A source-less unbounded wait remains blocked until close or
+                // process stop. It is not a successful empty event and must not
+                // be converted into a fabricated timeout/expiry.
             }
             if timeout_ns == 0 && timeout.is_some() {
                 return Some(Ok(0));
@@ -495,7 +500,7 @@ fn event_flags(event: &[u8; KEVENT_SIZE as usize]) -> u16 {
     u16::from_le_bytes(event[10..12].try_into().unwrap())
 }
 
-fn scale_interval(data: i64, fflags: u32) -> Result<u64, u32> {
+pub(crate) fn scale_interval(data: i64, fflags: u32) -> Result<u64, u32> {
     if data < 0 {
         return Err(EINVAL);
     }
@@ -514,7 +519,7 @@ fn scale_interval(data: i64, fflags: u32) -> Result<u64, u32> {
     u64::try_from(value).map_err(|_| EINVAL)
 }
 
-fn next_repeating_deadline(previous: u64, interval: u64, now: u64) -> u64 {
+pub(crate) fn next_repeating_deadline(previous: u64, interval: u64, now: u64) -> u64 {
     if interval == 0 {
         return u64::MAX;
     }
@@ -534,7 +539,7 @@ fn next_repeating_deadline(previous: u64, interval: u64, now: u64) -> u64 {
     }
 }
 
-fn clock_now(process: &Process) -> Result<u64, u32> {
+pub(crate) fn clock_now(process: &Process) -> Result<u64, u32> {
     let clock = process.clock.ok_or(EIO)?;
     let mut value = 0u64;
     if unsafe { clock(process.host_context, 0, &mut value) } != 0 {
@@ -1060,14 +1065,25 @@ mod tests {
 
     #[test]
     fn unbounded_wait_without_source_or_hooks_is_explicitly_unsupported() {
-        let state = State::default();
+        let state = std::sync::Arc::new(State::default());
         let mut host = Host::default();
         let process_with_hooks = process(&mut host);
         let fd = state.create();
+        let closer = std::thread::spawn({
+            let state = state.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(10));
+                assert!(state.close(fd));
+            }
+        });
         assert_eq!(
             state.kevent(&process_with_hooks, &infinite_frame(fd, 0, 0, 4096, 1)),
-            Some(Err(ENOTSUP))
+            Some(Err(EBADF))
         );
+        closer.join().unwrap();
+        let state = State::default();
+        let process_with_hooks = process(&mut host);
+        let fd = state.create();
         put_timer(&mut host, 1024, &timer(8, EV_ADD | EV_ENABLE, 0, 5, 0));
         assert_eq!(
             state.kevent(&process_with_hooks, &frame(fd, 1024, 1, 4096, 1, 0)),

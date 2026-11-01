@@ -5,6 +5,9 @@
 //! gate serializes guest/pager access. Ordinary file kqueues, direct Mach
 //! message receipt and full ownership/QoS inheritance remain unsupported.
 
+use super::ordinary_kqueue::{
+    clock_now, next_repeating_deadline, scale_interval, NOTE_ABSOLUTE, NOTE_MACHTIME,
+};
 use super::{threads, workloop_sync, CopyIn, CopyOut, Process, TrapFrame};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -26,6 +29,7 @@ const EV_DELETE: u16 = 0x0002;
 const EV_ENABLE: u16 = 0x0004;
 const EV_DISABLE: u16 = 0x0008;
 const EV_RECEIPT: u16 = 0x0040;
+const EV_ONESHOT: u16 = 0x0010;
 const EV_ERROR: u16 = 0x4000;
 
 const EVFILT_TIMER: i16 = -7;
@@ -40,6 +44,10 @@ const NOTE_FFCOPY: u32 = 0xc000_0000;
 const NOTE_FFCTRLMASK: u32 = 0xc000_0000;
 const NOTE_FFLAGSMASK: u32 = 0x00ff_ffff;
 
+const TIMER_USED: u32 = 1;
+const TIMER_ENABLED: u32 = 2;
+const TIMER_ONESHOT: u32 = 4;
+
 const LEASED: u64 = 1 << 63;
 const REDRIVE: u64 = 1 << 62;
 const IDENT_MASK: u64 = REDRIVE - 1;
@@ -47,6 +55,30 @@ const KEVENT_QOS_SIZE: usize = 72;
 const MAX_CHANGES: i32 = 64;
 const MAX_EVENTS: i32 = 64;
 const MACHPORT_CAPACITY: usize = 32;
+
+struct WorkTimer {
+    state: AtomicU32,
+    ident: AtomicU64,
+    flags: AtomicU32,
+    fflags: AtomicU32,
+    interval_ns: AtomicU64,
+    deadline_ns: AtomicU64,
+    raw: [AtomicU64; 9],
+}
+
+impl Default for WorkTimer {
+    fn default() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            ident: AtomicU64::new(0),
+            flags: AtomicU32::new(0),
+            fflags: AtomicU32::new(0),
+            interval_ns: AtomicU64::new(0),
+            deadline_ns: AtomicU64::new(0),
+            raw: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
 
 struct MachportRegistration {
     workloop: AtomicU64,
@@ -75,6 +107,7 @@ pub struct State {
     workloop_events: [[AtomicU64; 9]; 32],
     machports: [MachportRegistration; MACHPORT_CAPACITY],
     machport_leases: [AtomicU64; MACHPORT_CAPACITY],
+    timers: [WorkTimer; 16],
     manager_event: [AtomicU64; 9],
     manager_leased: AtomicBool,
     pub(super) present: AtomicBool,
@@ -136,6 +169,107 @@ impl State {
         if queue_drained {
             self.pending.store(false, Ordering::Release);
         }
+    }
+
+    fn apply_timer(&self, process: &Process, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
+        let note = UserNote::from_bytes(event).ok_or(ENOTSUP)?;
+        if note.fflags & NOTE_ABSOLUTE != 0 && note.fflags & NOTE_MACHTIME == 0 {
+            return Err(ENOTSUP);
+        }
+        let existing = self.timers.iter().position(|timer| {
+            timer.state.load(Ordering::Acquire) & TIMER_USED != 0
+                && timer.ident.load(Ordering::Acquire) == note.ident
+        });
+        let Some(index) = existing.or_else(|| {
+            (note.flags & EV_ADD != 0)
+                .then(|| {
+                    self.timers
+                        .iter()
+                        .position(|timer| timer.state.load(Ordering::Acquire) & TIMER_USED == 0)
+                })
+                .flatten()
+        }) else {
+            return Err(if note.flags & EV_ADD != 0 && note.flags & EV_DELETE == 0 {
+                28
+            } else {
+                ENOENT
+            });
+        };
+        let timer = &self.timers[index];
+        if note.flags & EV_DELETE != 0 {
+            timer.state.store(0, Ordering::Release);
+            return Ok(());
+        }
+        if note.flags & EV_ADD != 0 && note.data > i64::MAX as u64 {
+            return Err(EINVAL);
+        }
+        let interval = scale_interval(note.data as i64, note.fflags)?;
+        let now = clock_now(process)?;
+        let deadline = if note.fflags & NOTE_ABSOLUTE != 0 {
+            interval
+        } else if note.flags & EV_ADD != 0 {
+            now.checked_add(interval).ok_or(EINVAL)?
+        } else {
+            timer.deadline_ns.load(Ordering::Acquire)
+        };
+        timer.ident.store(note.ident, Ordering::Relaxed);
+        timer.flags.store(u32::from(note.flags), Ordering::Relaxed);
+        timer.fflags.store(note.fflags, Ordering::Relaxed);
+        timer.interval_ns.store(interval, Ordering::Relaxed);
+        timer.deadline_ns.store(deadline, Ordering::Relaxed);
+        for (index, word) in timer.raw.iter().enumerate() {
+            word.store(read_u64(event, index * 8), Ordering::Relaxed);
+        }
+        let mut state = TIMER_USED;
+        if note.flags & EV_DISABLE == 0 {
+            state |= TIMER_ENABLED;
+        }
+        if note.flags & EV_ONESHOT != 0 || note.fflags & NOTE_ABSOLUTE != 0 {
+            state |= TIMER_ONESHOT;
+        }
+        timer.state.store(state, Ordering::Release);
+        Ok(())
+    }
+
+    fn pop_timer(&self, process: &Process, output: *mut u8) -> bool {
+        let Ok(now) = clock_now(process) else {
+            return false;
+        };
+        for timer in &self.timers {
+            let state = timer.state.load(Ordering::Acquire);
+            if state & (TIMER_USED | TIMER_ENABLED) != TIMER_USED | TIMER_ENABLED {
+                continue;
+            }
+            let deadline = timer.deadline_ns.load(Ordering::Acquire);
+            if deadline > now {
+                continue;
+            }
+            let interval = timer.interval_ns.load(Ordering::Acquire);
+            let expirations = if interval == 0 {
+                1
+            } else {
+                (now - deadline) / interval + 1
+            };
+            let mut bytes = [0u8; KEVENT_QOS_SIZE];
+            for (index, word) in timer.raw.iter().enumerate() {
+                write_u64(&mut bytes, index * 8, word.load(Ordering::Relaxed));
+            }
+            write_u64(&mut bytes, 32, expirations);
+            let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                & !(EV_ADD | EV_DELETE | EV_RECEIPT);
+            bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+            if state & TIMER_ONESHOT != 0 {
+                timer.state.store(0, Ordering::Release);
+            } else {
+                timer.deadline_ns.store(
+                    next_repeating_deadline(deadline, interval, now),
+                    Ordering::Release,
+                );
+            }
+            return true;
+        }
+        false
     }
 
     fn next_manager(&self) -> bool {
@@ -620,6 +754,9 @@ fn dispatch_changes(
                     .workqueue
                     .apply_machport(process, frame.arguments[0], note, &event);
             }
+            if note.filter == EVFILT_TIMER {
+                return process.workqueue.apply_timer(process, &event);
+            }
             let command = note.fflags & 0xf;
             if note.filter != EVFILT_WORKLOOP || !matches!(command, 4 | 8) {
                 return process.workqueue.apply_event(note, &event);
@@ -713,6 +850,9 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
     };
     if output.is_null() {
         return false;
+    }
+    if process.workqueue.pop_timer(process, output) {
+        return true;
     }
     for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {
         let ident = slot.load(Ordering::Acquire);
@@ -1571,13 +1711,18 @@ mod tests {
     }
 
     #[test]
-    fn timer_control_registration_returns_without_faking_expiry() {
+    fn timer_control_registration_delivers_real_expiry_once() {
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            unsafe { *output = 1_000 };
+            0
+        }
         let mut memory = Memory(vec![0u8; 0x300]);
         let mut note = manager_note(EV_ADD | EV_ENABLE, 0);
         note.filter = EVFILT_TIMER;
         note.ident = 0x1234;
         write_event(&mut memory, 0, note);
-        let process = process(&mut memory);
+        let mut process = process(&mut memory);
+        process.clock = Some(clock);
         let mut trap = frame(
             BASE,
             1,
@@ -1588,8 +1733,14 @@ mod tests {
         assert!(process.dispatch(&mut trap));
         assert_eq!(trap.result, [0, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
-        assert!(!process.workqueue.present.load(Ordering::Relaxed));
-        assert!(!process.workqueue.pending.load(Ordering::Relaxed));
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        assert!(unsafe { hm_process_pop_workloop_event(&process, event.as_mut_ptr()) });
+        assert_eq!(
+            i16::from_le_bytes(event[8..10].try_into().unwrap()),
+            EVFILT_TIMER
+        );
+        assert_eq!(read_u64(&event, 32), 1);
+        assert!(!unsafe { hm_process_pop_workloop_event(&process, event.as_mut_ptr()) });
     }
 
     #[test]
@@ -1697,12 +1848,17 @@ mod tests {
 
     #[test]
     fn timer_control_is_accepted_but_data_buffers_stay_outside_the_boundary() {
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            unsafe { *output = 1_000 };
+            0
+        }
         let mut memory = Memory(vec![0u8; 0x300]);
         let mut note = manager_note(EV_ADD, 0);
         note.ident = 7;
         write_event(&mut memory, 0, note);
         memory.0[8..10].copy_from_slice(&(-7i16).to_le_bytes());
-        let process = process(&mut memory);
+        let mut process = process(&mut memory);
+        process.clock = Some(clock);
         let mut trap = frame(
             BASE,
             1,

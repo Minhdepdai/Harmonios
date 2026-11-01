@@ -810,8 +810,38 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     })?
 }
 
+fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let a = frame.arguments;
+    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 {
+        return None;
+    }
+    let port = (a[5] >> 32) as u32;
+    let deadline = process.ports.timer_deadline(port)?;
+    let clock = process.clock?;
+    let mut now = 0u64;
+    if unsafe { clock(process.host_context, 0, &mut now) } != 0 || now < deadline {
+        return None;
+    }
+    if (a[6] as u32) < 48 {
+        return Some(RCV_TOO_LARGE);
+    }
+    let write = process.copy_out?;
+    let mut message = [0u8; 48];
+    for (index, value) in [0x1513, 48, port, 0, 0, 0].into_iter().enumerate() {
+        message[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    if unsafe { write(process.host_context, a[0], message.as_ptr(), message.len()) } != 0 {
+        return Some(RCV_INVALID_DATA);
+    }
+    process.ports.cancel_timer(port).ok()?;
+    Some(0)
+}
+
 fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
     if !vector {
+        if let Some(result) = receive_timer_once(process, frame) {
+            return Some(result);
+        }
         if let Some(result) = receive_once(process, frame) {
             return Some(result);
         }
@@ -904,6 +934,7 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 mod tests {
     use super::*;
     use std::ffi::c_void;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn untimed_receive_waits_for_a_reply_and_cancels_with_balanced_gate_hooks() {
@@ -969,6 +1000,42 @@ mod tests {
         process.xpc.notify();
         assert_eq!(receiver.join().unwrap(), Some(0x10004005));
         assert_eq!(LEFT.load(Ordering::SeqCst), ENTERED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn mach_timer_expiry_is_delivered_once_and_disarmed_only_after_copyout() {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            unsafe { *output = NOW.load(Ordering::SeqCst) };
+            0
+        }
+        let mut memory = Box::new([0u8; 8192]);
+        let mut process = Box::new(Process::new(42, 1, 99));
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write);
+        process.clock = Some(clock);
+        let timer = process.ports.construct_timer().unwrap();
+        process.ports.arm_timer(timer, 100);
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [4096, 2, 0, 0, 0, u64::from(timer) << 32, 512, 0],
+            ..Default::default()
+        };
+        NOW.store(99, Ordering::SeqCst);
+        assert_eq!(receive_timer_once(&process, &frame), None);
+        NOW.store(100, Ordering::SeqCst);
+        assert_eq!(receive_timer_once(&process, &frame), Some(0));
+        assert_eq!(word(&memory[4096..], 0), Some(0x1513));
+        assert_eq!(word(&memory[4096..], 4), Some(48));
+        assert_eq!(word(&memory[4096..], 8), Some(timer));
+        assert_eq!(word(&memory[4096..], 12), Some(0));
+        assert_eq!(word(&memory[4096..], 20), Some(0));
+        assert_eq!(process.ports.timer_deadline(timer), None);
+        assert_eq!(receive_timer_once(&process, &frame), None);
+        process.ports.arm_timer(timer, 100);
+        frame.arguments[6] = 47;
+        assert_eq!(receive_timer_once(&process, &frame), Some(RCV_TOO_LARGE));
+        assert_eq!(process.ports.timer_deadline(timer), Some(100));
     }
 
     fn number(n: u64) -> Vec<u8> {
