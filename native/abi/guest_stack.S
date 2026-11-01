@@ -136,4 +136,79 @@ hm_enter_workqueue_thread:
     ret
 .size hm_enter_workqueue_thread, .-hm_enter_workqueue_thread
 
+.p2align 2
+.global hm_enter_guest_state
+.hidden hm_enter_guest_state
+.type hm_enter_guest_state,%function
+// void hm_enter_guest_state(const HmDynamicThreadState *state)
+// Enter a validated raw ARM_THREAD_STATE64 without retaining host state in
+// guest registers. This entry does not return: faults and thread exit leave
+// through the C++ signal guard, which restores the native runner context.
+hm_enter_guest_state:
+    mov x16, x0
+
+    // ARM_THREAD_STATE64 does not carry SIMD state. Start with a defined
+    // empty vector/FPS environment instead of leaking the host runner's.
+    movi v0.16b, #0
+    movi v1.16b, #0
+    movi v2.16b, #0
+    movi v3.16b, #0
+    movi v4.16b, #0
+    movi v5.16b, #0
+    movi v6.16b, #0
+    movi v7.16b, #0
+    movi v8.16b, #0
+    movi v9.16b, #0
+    movi v10.16b, #0
+    movi v11.16b, #0
+    movi v12.16b, #0
+    movi v13.16b, #0
+    movi v14.16b, #0
+    movi v15.16b, #0
+    movi v16.16b, #0
+    movi v17.16b, #0
+    movi v18.16b, #0
+    movi v19.16b, #0
+    movi v20.16b, #0
+    movi v21.16b, #0
+    movi v22.16b, #0
+    movi v23.16b, #0
+    movi v24.16b, #0
+    movi v25.16b, #0
+    movi v26.16b, #0
+    movi v27.16b, #0
+    movi v28.16b, #0
+    movi v29.16b, #0
+    movi v30.16b, #0
+    movi v31.16b, #0
+    mov x9, #0
+    msr fpcr, x9
+    msr fpsr, x9
+
+    ldr w9, [x16, #264]  // cpsr; only user-visible NZCV is restorable here
+    msr nzcv, x9
+    ldr x17, [x16, #256] // validated raw pc
+    ldr x9, [x16, #248]
+    mov sp, x9
+
+    ldp x0, x1, [x16, #0]
+    ldp x2, x3, [x16, #16]
+    ldp x4, x5, [x16, #32]
+    ldp x6, x7, [x16, #48]
+    ldp x8, x9, [x16, #64]
+    ldp x10, x11, [x16, #80]
+    ldp x12, x13, [x16, #96]
+    ldp x14, x15, [x16, #112]
+    ldp x18, x19, [x16, #144]
+    ldp x20, x21, [x16, #160]
+    ldp x22, x23, [x16, #176]
+    ldp x24, x25, [x16, #192]
+    ldp x26, x27, [x16, #208]
+    ldp x28, x29, [x16, #224]
+    ldr x30, [x16, #240]
+    mov x9, x17
+    ldp x16, x17, [x16, #128]
+    br x9
+.size hm_enter_guest_state, .-hm_enter_guest_state
+
 .section .note.GNU-stack,"",%progbits

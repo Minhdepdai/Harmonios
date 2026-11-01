@@ -1,25 +1,76 @@
 //! Guest thread state follows the host thread without replacing host TLS.
-use super::Process;
-use std::cell::Cell;
+use super::{Process, TrapFrame};
+use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DynamicThreadState {
+    pub x: [u64; 29],
+    pub fp: u64,
+    pub lr: u64,
+    pub sp: u64,
+    pub pc: u64,
+    pub cpsr: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DynamicThreadStart {
+    pub id: u64,
+    pub port: u32,
+    pub slot: u32,
+    pub state: DynamicThreadState,
+}
+
+pub const BSD_THREAD_SLOT: u32 = 0x8000_0000;
+
+struct StartSlot(UnsafeCell<DynamicThreadStart>);
+unsafe impl Sync for StartSlot {}
 
 pub(crate) struct Objects {
     ports: [AtomicU32; 32],
+    records: [StartSlot; 32],
 }
 
 impl Default for Objects {
     fn default() -> Self {
-        Self { ports: std::array::from_fn(|_| AtomicU32::new(0)) }
+        Self {
+            ports: std::array::from_fn(|_| AtomicU32::new(0)),
+            records: std::array::from_fn(|_| {
+                StartSlot(UnsafeCell::new(DynamicThreadStart::default()))
+            }),
+        }
     }
 }
 
 impl Objects {
     const TERMINATED: u32 = 0x8000_0000;
+    const QUEUED: u32 = 0x4000_0000;
+    const RUNNING: u32 = 0x2000_0000;
+    const INITIALIZING: u32 = 0x1000_0000;
+    const ATTACHED: u32 = 0x0800_0000;
+    const SELF_REF: u32 = 0x0400_0000;
+    const FLAGS: u32 = Self::TERMINATED
+        | Self::QUEUED
+        | Self::RUNNING
+        | Self::INITIALIZING
+        | Self::ATTACHED
+        | Self::SELF_REF;
+    const EXECUTING: u32 = Self::QUEUED | Self::RUNNING | Self::ATTACHED;
+
+    fn name(value: u32) -> u32 {
+        value & !Self::FLAGS
+    }
 
     pub(crate) fn create(&self, process: &Process) -> Option<u32> {
         let port = process.ports.construct_send()?;
         for slot in &self.ports {
-            if slot.compare_exchange(0, port, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            if slot
+                .compare_exchange(0, port, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
                 return Some(port);
             }
         }
@@ -27,19 +78,102 @@ impl Objects {
         None
     }
 
-    pub(crate) fn contains(&self, port: u32) -> bool {
-        port != 0 && self.ports.iter().any(|slot| {
-            slot.load(Ordering::Acquire) & !Self::TERMINATED == port
+    pub(crate) fn create_running(
+        &self,
+        process: &Process,
+        state: DynamicThreadState,
+    ) -> Option<u32> {
+        self.create_running_kind(process, state, false)
+    }
+
+    fn create_running_kind(
+        &self,
+        process: &Process,
+        state: DynamicThreadState,
+        bsd: bool,
+    ) -> Option<u32> {
+        let port = process.ports.construct_send()?;
+        if !process.ports.acquire_send(port) {
+            process.ports.deallocate(port);
+            return None;
+        }
+        for (index, slot) in self.ports.iter().enumerate() {
+            if slot
+                .compare_exchange(
+                    0,
+                    port | Self::INITIALIZING | Self::SELF_REF,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                let mut state = state;
+                let id = process.thread_id + index as u64 + 1;
+                let slot_id = if bsd {
+                    state.x[1] = u64::from(port); // _pthread_start kport
+                    index as u32 | BSD_THREAD_SLOT
+                } else {
+                    index as u32
+                };
+                let record = DynamicThreadStart {
+                    id,
+                    port,
+                    slot: slot_id,
+                    state,
+                };
+                unsafe { *self.records[index].0.get() = record };
+                return Some(port);
+            }
+        }
+        process.ports.deallocate(port); // self ref
+        process.ports.deallocate(port); // caller ref
+        None
+    }
+
+    pub(crate) fn publish(&self, port: u32) -> bool {
+        self.ports.iter().any(|slot| {
+            slot.compare_exchange(
+                port | Self::INITIALIZING | Self::SELF_REF,
+                port | Self::QUEUED | Self::SELF_REF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
         })
     }
 
+    pub(crate) fn contains(&self, port: u32) -> bool {
+        port != 0
+            && self
+                .ports
+                .iter()
+                .any(|slot| Self::name(slot.load(Ordering::Acquire)) == port)
+    }
+
     pub(crate) fn is_live(&self, port: u32) -> bool {
-        port != 0 && self.ports.iter().any(|slot| slot.load(Ordering::Acquire) == port)
+        port != 0
+            && self.ports.iter().any(|slot| {
+                let value = slot.load(Ordering::Acquire);
+                Self::name(value) == port && value & Self::TERMINATED == 0
+            })
     }
 
     pub(crate) fn abandon(&self, process: &Process, port: u32) {
         for slot in &self.ports {
-            if slot.compare_exchange(port, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            let value = slot.load(Ordering::Acquire);
+            if Self::name(value) != port
+                || value & Self::TERMINATED != 0
+                || value & Self::EXECUTING != 0
+            {
+                continue;
+            }
+            if slot
+                .compare_exchange(value, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if value & Self::SELF_REF != 0 {
+                    process.ports.deallocate(port);
+                }
                 process.ports.deallocate(port);
                 return;
             }
@@ -48,21 +182,36 @@ impl Objects {
 
     #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
-        self.ports.iter().filter(|slot| slot.load(Ordering::Acquire) != 0).count()
+        self.ports
+            .iter()
+            .filter(|slot| slot.load(Ordering::Acquire) != 0)
+            .count()
     }
 
     pub(crate) fn terminate(&self, process: &Process, port: u32) -> u32 {
         for slot in &self.ports {
+            let value = slot.load(Ordering::Acquire);
+            if Self::name(value) != port {
+                continue;
+            }
+            if value & Self::TERMINATED != 0 {
+                return 37; // KERN_TERMINATED
+            }
+            if value & Self::EXECUTING != 0 {
+                return 46; // Running cancellation needs a real runner stop path.
+            }
             if slot
-                .compare_exchange(port, port | Self::TERMINATED, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(
+                    value,
+                    port | Self::TERMINATED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                // thread_act_consume_ref_t is MOVE_SEND: consume exactly one
-                // user ref. Extra copied refs keep the terminated object alive;
-                // the final consumed ref may release its name and registry slot.
                 let result = process.ports.deallocate(port);
                 if result != 0 {
-                    slot.store(port, Ordering::Release);
+                    slot.store(value, Ordering::Release);
                     return result;
                 }
                 if !process.ports.has_send(port) {
@@ -73,6 +222,180 @@ impl Objects {
         }
         15 // KERN_INVALID_NAME
     }
+
+    fn pop(&self, index: usize, out: *mut DynamicThreadStart) -> bool {
+        let Some(slot) = self.ports.get(index) else {
+            return false;
+        };
+        let Some(record) = self.records.get(index) else {
+            return false;
+        };
+        let port = Self::name(slot.load(Ordering::Acquire));
+        if port == 0 || out.is_null() {
+            return false;
+        }
+        if slot
+            .compare_exchange(
+                port | Self::QUEUED | Self::SELF_REF,
+                port | Self::RUNNING | Self::SELF_REF,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        unsafe { out.copy_from(record.0.get(), 1) };
+        true
+    }
+
+    fn attach(&self, process: &Process, index: usize, tsd: u64) -> u32 {
+        let Some(slot) = self.ports.get(index) else {
+            return 0;
+        };
+        let Some(record) = self.records.get(index) else {
+            return 0;
+        };
+        if CURRENT.get().owner != 0 {
+            return 0;
+        }
+        let value = slot.load(Ordering::Acquire);
+        let port = Self::name(value);
+        if value != port | Self::RUNNING | Self::SELF_REF {
+            return 0;
+        }
+        let record = unsafe { &*record.0.get() };
+        CURRENT.set(Current {
+            owner: process as *const Process as usize,
+            id: record.id,
+            port,
+            tsd,
+            reply: 0,
+            mask: 0,
+        });
+        slot.store(port | Self::ATTACHED | Self::SELF_REF, Ordering::Release);
+        port
+    }
+
+    fn finish(&self, process: &Process, index: usize) {
+        let Some(slot) = self.ports.get(index) else {
+            return;
+        };
+        let value = slot.load(Ordering::Acquire);
+        let port = Self::name(value);
+        if port == 0 || value & (Self::RUNNING | Self::ATTACHED) == 0 {
+            return;
+        }
+        if let Some(mut current) = get(process) {
+            if current.port == port {
+                if current.reply != 0 {
+                    process.ports.discard_unpublished(current.reply);
+                }
+                current = Current::default();
+                CURRENT.set(current);
+            }
+        }
+        slot.store(port | Self::TERMINATED, Ordering::Release);
+        if value & Self::SELF_REF != 0 {
+            process.ports.deallocate(port);
+        }
+        if !process.ports.has_send(port) {
+            slot.store(0, Ordering::Release);
+        }
+    }
+}
+
+pub(super) fn bsd_create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    const PTHREAD_START_TSD_BASE_SET: u64 = 0x1000_0000;
+    let a = frame.arguments;
+    let pc = process.thread_start.load(Ordering::Acquire);
+    if pc == 0 {
+        return Err(78); // No bsdthread_register thread_start routine.
+    }
+    let mut state = DynamicThreadState {
+        sp: a[2],
+        pc,
+        ..DynamicThreadState::default()
+    };
+    state.x[0] = a[3]; // pthread self / TSD base
+    state.x[2] = a[0]; // user function
+    state.x[3] = a[1]; // user function argument
+    state.x[4] = a[2]; // user stack (unused by _pthread_start)
+    state.x[5] = a[4] | PTHREAD_START_TSD_BASE_SET;
+    let Some(validate) = process.validate_dynamic_thread else {
+        return Err(78);
+    };
+    let error = unsafe { validate(process.host_context, state.pc, state.sp, state.flags) };
+    if error != 0 {
+        return Err(error);
+    }
+    let Some(port) = process
+        .thread_objects
+        .create_running_kind(process, state, true)
+    else {
+        return Err(35); // EAGAIN: no object, runner slot or send right.
+    };
+    let offset = process
+        .tsd_offset
+        .load(Ordering::Acquire)
+        .checked_add(u64::from(
+            process.mach_thread_self_offset.load(Ordering::Acquire),
+        ))
+        .ok_or(22u32)?;
+    let Some(write) = process.copy_out else {
+        process.thread_objects.abandon(process, port);
+        return Err(14);
+    };
+    if offset > u64::from(process.pthread_size.load(Ordering::Acquire)).saturating_sub(4)
+        || unsafe {
+            write(
+                process.host_context,
+                a[3].checked_add(offset).ok_or(22u32)?,
+                port.to_le_bytes().as_ptr(),
+                4,
+            )
+        } != 0
+    {
+        process.thread_objects.abandon(process, port);
+        return Err(14);
+    }
+    if !process.thread_objects.publish(port) {
+        process.thread_objects.abandon(process, port);
+        return Err(35);
+    }
+    Ok(u64::from(port))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_pop_dynamic_thread(
+    process: *const Process,
+    slot: u32,
+    out: *mut DynamicThreadStart,
+) -> bool {
+    let Some(process) = process.as_ref() else {
+        return false;
+    };
+    process.thread_objects.pop(slot as usize, out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_attach_dynamic_thread(
+    process: *const Process,
+    slot: u32,
+    tsd: u64,
+) -> u32 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    process.thread_objects.attach(process, slot as usize, tsd)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_finish_dynamic_thread(process: *const Process, slot: u32) {
+    let Some(process) = process.as_ref() else {
+        return;
+    };
+    process.thread_objects.finish(process, slot as usize);
 }
 
 #[derive(Clone, Copy, Default)]
@@ -182,5 +505,75 @@ pub unsafe extern "C" fn hm_process_detach_thread(process: *const Process) {
             process.ports.discard_unpublished(state.reply);
         }
         CURRENT.set(Current::default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn accept_bsd_state(
+        _context: *const std::ffi::c_void,
+        pc: u64,
+        sp: u64,
+        flags: u32,
+    ) -> u32 {
+        if pc == 0x2000 && sp == 0x8000 && flags == 0 {
+            0
+        } else {
+            4
+        }
+    }
+
+    unsafe extern "C" fn write_memory(
+        _context: *const std::ffi::c_void,
+        address: u64,
+        data: *const u8,
+        size: usize,
+    ) -> u32 {
+        std::ptr::copy_nonoverlapping(data, address as *mut u8, size);
+        0
+    }
+
+    #[test]
+    fn bsdthread_create_uses_the_pthread_start_abi_and_finishes() {
+        let mut process = Process::new(1, 0, 2);
+        process.thread_start.store(0x2000, Ordering::Release);
+        process.validate_dynamic_thread = Some(accept_bsd_state);
+        process.tsd_offset.store(224, Ordering::Release);
+        process.mach_thread_self_offset.store(24, Ordering::Release);
+        process.pthread_size.store(16384, Ordering::Release);
+        process.copy_out = Some(write_memory);
+        let mut memory = [0u8; 16384];
+        let pthread = memory.as_mut_ptr() as u64;
+        let frame = TrapFrame {
+            number: 360,
+            arguments: [0x1000, 0x1234, 0x8000, pthread, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        let port = bsd_create(&process, &frame).unwrap() as u32;
+        let mut start = DynamicThreadStart::default();
+        assert!(unsafe { hm_process_pop_dynamic_thread(&process, 0, &mut start) });
+        assert_eq!(start.slot & BSD_THREAD_SLOT, BSD_THREAD_SLOT);
+        assert_eq!(start.id & (1 << 63), 0);
+        assert_eq!(start.state.pc, 0x2000);
+        assert_eq!(start.state.sp, 0x8000);
+        assert_eq!(start.state.x[0], pthread);
+        assert_eq!(start.state.x[1], u64::from(port));
+        assert_eq!(
+            u32::from_le_bytes(memory[248..252].try_into().unwrap()),
+            port
+        );
+        assert_eq!(start.state.x[2], 0x1000);
+        assert_eq!(start.state.x[3], 0x1234);
+        assert_eq!(start.state.x[5], 0x1000_0000);
+        assert_eq!(
+            unsafe { hm_process_attach_dynamic_thread(&process, 0, start.state.x[0]) },
+            port
+        );
+        assert_eq!(tsd(&process), pthread);
+        unsafe { hm_process_finish_dynamic_thread(&process, 0) };
+        assert!(!process.thread_objects.is_live(port));
+        assert_eq!(process.ports.deallocate(port), 0);
     }
 }

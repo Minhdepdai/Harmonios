@@ -1,5 +1,5 @@
 use crate::darwin::ipc::{bootstrap_service, semaphore_service};
-use crate::darwin::{Process, TrapFrame};
+use crate::darwin::{DynamicThreadState, Process, TrapFrame};
 use crate::mig::encoder::MigEncoder;
 use crate::mig::message::{MachMessage, MigReply, MACH_RCV_TOO_LARGE, MACH_SEND_INVALID_DEST, NDR};
 use crate::mig::registry::MigSubsystem;
@@ -12,7 +12,7 @@ impl MigSubsystem for TaskSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3405 | 3409 | 3410 | 3411 | 3418 | 8000 | 8001)
+        matches!(id, 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 8000 | 8001)
     }
 
     fn dispatch(
@@ -75,6 +75,51 @@ impl MigSubsystem for TaskSubsystem {
                 let Some(thread) = process.thread_objects.create(process) else {
                     return Some(MigReply::failure(6)); // KERN_RESOURCE_SHORTAGE
                 };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_word(&mut reply, 28, thread);
+                MigEncoder::write_word(&mut reply, 32, 0);
+                MigEncoder::write_word(&mut reply, 36, 17 << 16); // MOVE_SEND
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
+            }
+            3412 => {
+                if request.size != 312
+                    || request.is_complex()
+                    || !request.has_ndr_at(24)
+                    || request.word(32)? != 6
+                    || request.word(36)? != 68
+                {
+                    return None;
+                }
+                if (a[6] as u32) < 40 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                let mut state = DynamicThreadState::default();
+                for (index, value) in state.x.iter_mut().enumerate() {
+                    *value = request.quad(40 + index * 8)?;
+                }
+                state.fp = request.quad(272)?;
+                state.lr = request.quad(280)?;
+                state.sp = request.quad(288)?;
+                state.pc = request.quad(296)?;
+                state.cpsr = request.word(304)?;
+                state.flags = request.word(308)?;
+                let Some(validate) = process.validate_dynamic_thread else {
+                    return Some(MigReply::failure(46)); // No native dynamic runner.
+                };
+                let error =
+                    unsafe { validate(process.host_context, state.pc, state.sp, state.flags) };
+                if error != 0 {
+                    return Some(MigReply::failure(error));
+                }
+                let Some(thread) = process.thread_objects.create_running(process, state) else {
+                    return Some(MigReply::failure(6)); // KERN_RESOURCE_SHORTAGE
+                };
+                // ipc.rs publishes QUEUED only after the reply is copied out.
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_word(&mut reply, 28, thread);

@@ -301,13 +301,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         && id == 207
         && (28..=256).contains(&request_size)
         && request_size.is_multiple_of(4);
+    let thread_running = a[3] as u32 == 0x103 && id == 3412 && request_size == 312;
     if !(matches!(
         request_size,
         24 | 36 | 40 | 48 | 52 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
     ) || (restartable && (36..=1060).contains(&request_size))
         || registry_path
         || port_limits_rpc
-        || bootstrap_lookup)
+        || bootstrap_lookup
+        || thread_running)
         || a[1] != 0x2_0000_0003
         || (a[2] as u32 & 0x7fff_ffff != 0x1513
             && !(id == 3600 && a[2] as u32 & 0x7fff_ffff == 0x1511))
@@ -338,7 +340,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3218 | 3405 | 3409 | 3410 | 3411 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
+                3218 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
@@ -463,13 +465,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
-        if id == 3411 && is_complex {
+        if matches!(id, 3411 | 3412) && is_complex {
             // The newly created thread was never delivered to the guest. Roll
             // back its registry entry and send right instead of leaking it.
             process.thread_objects.abandon(process, word(&reply, 28));
         }
         Some(0x10004008)
     } else {
+        if id == 3412 && is_complex && !process.thread_objects.publish(word(&reply, 28)) {
+            return Some(0x10000010);
+        }
         Some(0)
     }
 }
@@ -2134,6 +2139,117 @@ mod tests {
         create.arguments[3] = ((local as u64) << 32) | 0x103;
         create.arguments[4] = 3411 << 32;
         assert_eq!(message2(&process, &create), Some(0x10004008));
+        assert_eq!(process.thread_objects.count(), 0);
+    }
+
+    fn thread_running_request(
+        memory: &mut [u8; 4096],
+        local: u32,
+        pc: u64,
+        sp: u64,
+        flags: u32,
+    ) -> TrapFrame {
+        memory.fill(0);
+        for (index, value) in [0x1513, 312, 0x103, local, 0, 3412].into_iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        memory[32..36].copy_from_slice(&6u32.to_le_bytes());
+        memory[36..40].copy_from_slice(&68u32.to_le_bytes());
+        memory[288..296].copy_from_slice(&sp.to_le_bytes());
+        memory[296..304].copy_from_slice(&pc.to_le_bytes());
+        memory[308..312].copy_from_slice(&flags.to_le_bytes());
+        TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (312 << 32) | 0x1513,
+                ((local as u64) << 32) | 0x103,
+                3412 << 32,
+                (local as u64) << 32,
+                512,
+                0,
+            ],
+            ..Default::default()
+        }
+    }
+
+    unsafe extern "C" fn accept_dynamic_state(
+        _context: *const c_void,
+        pc: u64,
+        sp: u64,
+        flags: u32,
+    ) -> u32 {
+        if pc == 0x1000 && sp == 0x8000 && flags == 1 {
+            0
+        } else {
+            22
+        }
+    }
+
+    #[test]
+    fn thread_create_running_queues_attaches_and_finishes_a_real_start_record() {
+        assert_eq!(
+            std::mem::size_of::<crate::darwin::DynamicThreadState>(),
+            272
+        );
+        assert_eq!(
+            std::mem::size_of::<crate::darwin::DynamicThreadStart>(),
+            288
+        );
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        process.validate_dynamic_thread = Some(accept_dynamic_state);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        let frame = thread_running_request(&mut memory, local, 0x1000, 0x8000, 1);
+        assert_eq!(message2(&process, &frame), Some(0));
+        let thread = word(&memory, 28);
+        assert!(process.thread_objects.contains(thread));
+        let mut start = crate::darwin::DynamicThreadStart::default();
+        assert!(unsafe {
+            crate::darwin::threads::hm_process_pop_dynamic_thread(&process, 0, &mut start)
+        });
+        assert_eq!(start.port, thread);
+        assert_eq!(start.state.pc, 0x1000);
+        assert_eq!(start.state.sp, 0x8000);
+        assert!(!unsafe {
+            crate::darwin::threads::hm_process_pop_dynamic_thread(&process, 0, &mut start)
+        });
+        assert_eq!(process.thread_objects.terminate(&process, thread), 46);
+        assert_eq!(
+            unsafe {
+                crate::darwin::threads::hm_process_attach_dynamic_thread(&process, 0, 0x5000)
+            },
+            thread
+        );
+        unsafe { crate::darwin::threads::hm_process_finish_dynamic_thread(&process, 0) };
+        assert!(!process.thread_objects.is_live(thread));
+        assert!(process.ports.has_send(thread)); // caller right; self ref was dropped
+        assert_eq!(process.ports.deallocate(thread), 0);
+    }
+
+    #[test]
+    fn thread_create_running_requires_validation_and_rolls_back_copyout_failure() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        let frame = thread_running_request(&mut memory, local, 0x1000, 0x8000, 1);
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 32), 46);
+        assert_eq!(process.thread_objects.count(), 0);
+        process.validate_dynamic_thread = Some(accept_dynamic_state);
+        process.copy_out = Some(write_failure);
+        let frame = thread_running_request(&mut memory, local, 0x1000, 0x8000, 1);
+        assert_eq!(message2(&process, &frame), Some(0x10004008));
         assert_eq!(process.thread_objects.count(), 0);
     }
 

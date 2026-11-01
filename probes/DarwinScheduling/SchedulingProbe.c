@@ -19,6 +19,19 @@ extern kern_return_t mach_vm_map(vm_task_entry_t, mach_vm_address_t *, mach_vm_s
     mach_vm_offset_t, int, mem_entry_name_port_t, memory_object_offset_t, boolean_t,
     vm_prot_t, vm_prot_t, vm_inherit_t);
 extern kern_return_t thread_terminate(thread_act_t);
+extern mach_port_t mach_reply_port(void);
+extern kern_return_t thread_create_running(task_t, thread_state_flavor_t,
+    thread_state_t, mach_msg_type_number_t, thread_act_t *);
+
+typedef struct {
+    uint64_t x[29];
+    uint64_t fp;
+    uint64_t lr;
+    uint64_t sp;
+    uint64_t pc;
+    uint32_t cpsr;
+    uint32_t flags;
+} ProbeDynamicState;
 
 #define MODE_MAIN_ASYNC 1
 #define MODE_DISPATCH_AFTER 2
@@ -26,6 +39,7 @@ extern kern_return_t thread_terminate(thread_act_t);
 #define MODE_KQUEUE 4
 #define MODE_VM_MAP 5
 #define MODE_THREAD_CREATE 6
+#define MODE_THREAD_RUNNING 7
 
 #ifndef PROBE_MODE
 #define PROBE_MODE MODE_MAIN_ASYNC
@@ -43,6 +57,7 @@ typedef struct {
 } ProbeState;
 
 static ProbeState state = {0};
+static atomic_int workerDone = 0;
 
 static uint64_t monotonicNs(void)
 {
@@ -93,8 +108,7 @@ static void finish_callback(void *context)
 
 static void enqueue(dispatch_queue_t queue, ProbeState *probe, dispatch_function_t callback)
 {
-    const int index = probe->enqueued++;
-    emit("enqueue", index);
+    ++probe->enqueued;
     dispatch_async_f(queue, probe, callback);
 }
 
@@ -104,6 +118,7 @@ static void *worker_main(void *context)
     dispatch_queue_t mainQueue = dispatch_get_main_queue();
     for (int i = 0; i < 2; ++i) enqueue(mainQueue, probe, probe_callback);
     enqueue(mainQueue, probe, finish_callback);
+    atomic_store_explicit(&workerDone, 1, memory_order_release);
     return NULL;
 }
 
@@ -123,6 +138,21 @@ static int run_main_async(void)
         for (int i = 0; i < 2; ++i) enqueue(mainQueue, &state, probe_callback);
         enqueue(mainQueue, &state, finish_callback);
     }
+    // Let a real worker start and enqueue before dispatch_main can block the
+    // initial thread. Zero-time polls avoid depending on CF timer expiry.
+    const mach_port_t reply = mach_reply_port();
+    for (int poll = 0; poll < 10000 && !atomic_load_explicit(&workerDone, memory_order_acquire); ++poll) {
+        mach_msg_header_t message = {0};
+        message.msgh_local_port = reply;
+        message.msgh_size = sizeof(message);
+        (void)mach_msg(&message, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+            sizeof(message), reply, 0, MACH_PORT_NULL);
+    }
+    if (!atomic_load_explicit(&workerDone, memory_order_acquire)) {
+        emit("worker-start-timeout", -1);
+        return 4;
+    }
+    emit("worker-ready", -1);
     emit("dispatch-main-entry", -1);
     dispatch_main();
     return 3;
@@ -260,11 +290,57 @@ static int run_thread_create(void)
     return 5;
 }
 
+__attribute__((used)) static char runningMessage[] =
+    "SCHEDULING_PROBE_JSON {\"mode\":\"thread-running\",\"event\":\"guest-entry\"}\n";
+
+__attribute__((naked, noreturn)) static void running_entry(void)
+{
+    __asm__(
+        "mov x0, #2\n"
+        "adrp x1, _runningMessage@PAGE\n"
+        "add x1, x1, _runningMessage@PAGEOFF\n"
+        "mov x2, #70\n"
+        "mov x16, #4\n"
+        "svc #0x80\n"
+        "brk #0\n"
+    );
+}
+
+static int run_thread_running(void)
+{
+    state.mode = "thread-running";
+    mach_vm_address_t stack = 0;
+    const mach_vm_size_t stackSize = 1024 * 1024;
+    const kern_return_t mapped = mach_vm_map(mach_task_self(), &stack, stackSize, 0,
+        VM_FLAGS_ANYWHERE, MACH_PORT_NULL, 0, 0,
+        VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"thread-running\",\"event\":\"stack-map\",\"result\":%d,\"address\":%llu}\n",
+        mapped, (unsigned long long)stack);
+    fflush(stderr);
+    if (mapped != KERN_SUCCESS) return 4;
+    ProbeDynamicState initial = {0};
+    initial.sp = (stack + stackSize) & ~0xfULL;
+    initial.pc = (uint64_t)running_entry;
+    initial.flags = 1; // NO_PTRAUTH: raw cache PC/SP representation.
+    thread_act_t thread = THREAD_NULL;
+    const kern_return_t created = thread_create_running(mach_task_self(), 6,
+        (thread_state_t)&initial, 68, &thread);
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"thread-running\",\"event\":\"create-result\",\"result\":%d,\"thread\":%u}\n",
+        created, thread);
+    fflush(stderr);
+    if (created != KERN_SUCCESS) return 5;
+    CFRunLoopRun();
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
     memset(&state, 0, sizeof(state));
+    atomic_store_explicit(&workerDone, 0, memory_order_relaxed);
 #if PROBE_MODE == MODE_MAIN_ASYNC
     return run_main_async();
 #elif PROBE_MODE == MODE_DISPATCH_AFTER
@@ -277,6 +353,8 @@ int main(int argc, char **argv)
     return run_vm_map();
 #elif PROBE_MODE == MODE_THREAD_CREATE
     return run_thread_create();
+#elif PROBE_MODE == MODE_THREAD_RUNNING
+    return run_thread_running();
 #else
 #error "Unsupported PROBE_MODE"
 #endif

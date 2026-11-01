@@ -23,6 +23,7 @@ mod signals;
 mod sysctl;
 mod threads;
 mod time;
+pub use threads::{DynamicThreadStart, DynamicThreadState};
 mod ulock;
 mod workloop_sync;
 mod workqueue;
@@ -68,6 +69,7 @@ pub type FileStat =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, *mut u8, usize) -> u32;
 pub type CodeSignatureBlob = unsafe extern "C" fn(*const c_void, u32, u64, u64) -> u32;
 pub type ResolveFileId = unsafe extern "C" fn(*const c_void, u64, u64, *mut u8, *mut usize) -> u32;
+pub type ValidateDynamicThread = unsafe extern "C" fn(*const c_void, u64, u64, u32) -> u32;
 
 const CARRY: u64 = 1 << 29;
 const DARWIN_ENOSYS: u64 = 78;
@@ -120,6 +122,7 @@ pub struct Process {
     pub(crate) workqueue: kevent::State,
     pub(crate) root_threads: workqueue::State,
     pub(crate) thread_objects: threads::Objects,
+    pub(crate) validate_dynamic_thread: Option<ValidateDynamicThread>,
     pub(crate) vm_protect: Option<VmProtect>,
     pub(crate) get_entropy: Option<GetEntropy>,
     pub(crate) copy_out: Option<CopyOut>,
@@ -257,6 +260,7 @@ impl Process {
             workqueue: kevent::State::default(),
             root_threads: workqueue::State::default(),
             thread_objects: threads::Objects::default(),
+            validate_dynamic_thread: None,
             vm_protect: None,
             get_entropy: None,
             copy_out: None,
@@ -1184,6 +1188,20 @@ impl Process {
                 return true;
             }
         }
+        if number == 360 {
+            match threads::bsd_create(self, frame) {
+                Ok(port) => {
+                    frame.result = [port, 0];
+                    frame.nzcv &= !CARRY;
+                }
+                Err(error) => {
+                    frame.result = [u64::from(error), 0];
+                    frame.nzcv |= CARRY;
+                }
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if number == 368 {
             const WQOPS_THREAD_RETURN: u64 = 0x4;
             const WQOPS_THREAD_KEVENT_RETURN: u64 = 0x40;
@@ -1564,6 +1582,18 @@ pub unsafe extern "C" fn hm_process_set_clock(process: *mut Process, callback: O
 }
 
 /// # Safety
+/// Configure before guest execution. The callback validates an initial ARM64
+/// PC/SP/PAC representation without starting or joining a host thread.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_dynamic_thread_validator(
+    process: *mut Process,
+    callback: Option<ValidateDynamicThread>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.validate_dynamic_thread = callback;
+    }
+}
+
 /// Configure before guest execution. Callback validates guest pointers and
 /// owns every mapping it creates until this guest attempt is discarded.
 #[no_mangle]

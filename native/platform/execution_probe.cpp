@@ -46,6 +46,7 @@ extern "C" uint32_t hm_process_core_animation_port(void *process);
 #endif
 extern "C" int hm_enter_guest_stack(void *entry, void *stack, const void *header);
 extern "C" void hm_enter_workqueue_thread(void *, void *, void *, uint64_t, void *, void *, uint64_t, uint64_t);
+extern "C" void hm_enter_guest_state(const HmDynamicThreadState *state);
 extern "C" int hm_enter_apple_dyld(void *entry, void *stack);
 extern "C" void hm_process_set_vm_reallocate(HmProcess *, decltype(&hm_guest_vm_reallocate));
 extern "C" uint64_t hm_process_next_machport_workloop(const HmProcess *);
@@ -71,6 +72,10 @@ static uint64_t hm_pac_auth_function(uint64_t pointer)
     return hm_guest_pac_is_stripped() ? hm_pac_strip_instruction(pointer) : hm_hardware_pac_auth_function(pointer);
 }
 #endif
+
+static_assert(sizeof(HmDynamicThreadState) == 272, "ARM_THREAD_STATE64 ABI");
+static_assert(sizeof(HmDynamicThreadStart) == 288, "dynamic thread start ABI");
+static_assert(offsetof(HmDynamicThreadStart, state) == 16, "dynamic thread state offset");
 
 namespace {
 void ConfigureHostDisplay(HmProcess *process)
@@ -449,6 +454,9 @@ void MarkAppCodeExecuted(uintptr_t address)
 pthread_mutex_t guestGate = PTHREAD_MUTEX_INITIALIZER;
 thread_local bool guestGateHeld = false;
 thread_local bool guestWorker = false;
+thread_local bool dynamicGuest = false;
+thread_local bool dynamicNormalExit = false;
+thread_local uint32_t dynamicSyscallLogCount = 0;
 thread_local bool workerParked = false;
 thread_local uint64_t workerWorkloop = 0;
 thread_local std::atomic<bool> *guestStopping = nullptr;
@@ -638,7 +646,7 @@ bool DispatchDarwinTrap(int number, void *context)
     else lastSyscall = frame.number;
     for (size_t i = 0; i < 8; ++i) frame.arguments[i] = state.regs[i];
     uint64_t indirect = 0;
-    if (guestWorker && frame.number == 368 &&
+    if (guestWorker && !dynamicGuest && frame.number == 368 &&
         (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 || frame.arguments[0] == 0x100)) {
         // Kernel return parks a worker; it must never return to libpthread.
         // Apply any real deferred changelist before retiring this upcall.
@@ -742,7 +750,39 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
 #endif
+    if (frame.number == 360) {
+        uint32_t layout[2] {};
+        if (hm_process_pthread_layout(proc, layout)) {
+            uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
+            hm_process_get_bsdthread_registration(proc, &start, &entry, &tsd, &dq);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "BSD thread create layout size=%{public}u machSelfOffset=%{public}u tsd=%{public}llu dq=%{public}llu",
+                layout[0], layout[1], (unsigned long long)tsd, (unsigned long long)dq);
+        }
+    }
+    if (dynamicGuest && frame.number == 361) {
+        // __bsdthread_terminate never returns on success. Leave through the
+        // dynamic runner's guarded exit and let finish/detach reclaim it.
+        dynamicNormalExit = true;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Dynamic normal bsdthread exit");
+        if (activeProbe) siglongjmp(*activeProbe, 1);
+        return false;
+    }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    if (dynamicGuest && dynamicSyscallLogCount < 64) {
+        ++dynamicSyscallLogCount;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Dynamic syscall number=%{public}lld id=0x%{public}x a0=0x%{public}llx a1=0x%{public}llx result=0x%{public}llx dispatched=%{public}d",
+            (long long)frame.number, frame.number == -47 ? static_cast<uint32_t>(frame.arguments[4] >> 32) : 0,
+            (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
+            (unsigned long long)frame.result[0], dispatched);
+    }
+    if (dynamicGuest && frame.number == 4) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Dynamic write fd=%{public}d size=%{public}llu result=%{public}lld dispatched=%{public}d",
+            static_cast<int>(frame.arguments[0]), (unsigned long long)frame.arguments[2],
+            (long long)frame.result[0], dispatched);
+    }
     if (dispatched && frame.number == -47) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
             "Unhandled MIG id=0x%{public}x size=%{public}llu options=0x%{public}llx",
@@ -3451,6 +3491,59 @@ extern "C" uint32_t hm_mach_port_deallocate(HMRuntimeContext *ctx, uint32_t targ
 }
 
 #if defined(__aarch64__)
+uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t sp, uint32_t flags)
+{
+    constexpr uint32_t NoPtrauth = 1, IbSignedLr = 2;
+    constexpr uint32_t NotSupported = 46, InvalidArgument = 4;
+    const auto *cache = static_cast<const HmCacheImage *>(context);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Dynamic state candidate pc=0x%{public}llx sp=0x%{public}llx flags=0x%{public}x cache=%{public}p app=%{public}d",
+        (unsigned long long)pc, (unsigned long long)sp, flags, cache, cache && InAppCode(pc) ? 1 : 0);
+    if (!cache) return InvalidArgument;
+    // Signed thread-state and IB-signed-LR conversion is a separate boundary.
+    // Raw pointers are also valid in the cache's globally stripped PAC mode.
+    if ((flags & ~(NoPtrauth | IbSignedLr)) || (flags & IbSignedLr) ||
+        (!(flags & NoPtrauth) && !hm_guest_pac_is_stripped())) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Dynamic state rejected: PAC form");
+        return NotSupported;
+    }
+    if ((pc & 3) || (sp & 15) || sp < 16 || (pc >> 48) || (sp >> 48)) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Dynamic state rejected: alignment/address");
+        return InvalidArgument;
+    }
+    const auto inRange = [](const uint8_t *base, size_t span, uint64_t address) {
+        const auto start = reinterpret_cast<uintptr_t>(base);
+        return start && address >= start && address - start <= span && span - (address - start) >= 4;
+    };
+    // These are the same cache/bootstrap execution envelopes admitted by the
+    // trap handler. AOT code has a narrower executable-segment check.
+    const bool appCode = InAppCode(pc);
+    if (!inRange(cache->base, cache->span, pc) &&
+        !inRange(cache->bootstrapBase, cache->bootstrapSpan, pc) && !appCode) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Dynamic state rejected: PC outside executable envelopes");
+        return InvalidArgument;
+    }
+    // AOT executable segments are validated by InAppCode's own metadata. The
+    // cache/bootstrap envelopes additionally prove their bytes are readable.
+    if (!appCode) {
+        uint8_t instruction[4] {};
+        if (hm_guest_copy_in(cache, pc, instruction, sizeof(instruction))) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Dynamic state rejected: PC unreadable");
+            return InvalidArgument;
+        }
+    }
+    // The gate serializes guest memory access. A same-byte round trip verifies
+    // writable stack metadata without changing the guest's initial stack.
+    uint8_t stack[16] {};
+    if (hm_guest_copy_in(cache, sp - sizeof(stack), stack, sizeof(stack)) ||
+        hm_guest_copy_out(cache, sp - sizeof(stack), stack, sizeof(stack))) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Dynamic state rejected: SP not writable");
+        return InvalidArgument;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Dynamic state accepted");
+    return 0;
+}
+
 std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
 struct GuestWorkers {
     struct Worker {
@@ -3462,6 +3555,11 @@ struct GuestWorkers {
         std::string diagnostics;
         std::thread host;
     } workers[4];
+    static constexpr uint32_t DynamicSlots = 32;
+    std::thread dynamicHost;
+    uint64_t dynamicCalls = 0;
+    bool dynamicPrimaryFault = false;
+    std::string dynamicDiagnostics;
     HmProcess *process;
     const HmCacheImage *cache;
     const uint8_t *app;
@@ -3644,6 +3742,87 @@ struct GuestWorkers {
         if (attached) hm_process_detach_thread(process);
         guestWorker = false; guestStopping = nullptr; activeGuest = nullptr; activeProcess = nullptr;
     }
+    void RunDynamic() {
+        activeProcess = process; activeGuest = cache; activeApp = app;
+        guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
+        bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
+        bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
+        guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
+        while (!stopping.load(std::memory_order_acquire)) {
+            GuestWaitEnter();
+            if (stopping.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
+            HmDynamicThreadStart start {};
+            uint32_t slot = 0;
+            for (; slot < DynamicSlots; ++slot) {
+                if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
+            }
+            if (slot == DynamicSlots) {
+                GuestWaitLeave();
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+            ++dynamicCalls;
+            const uint64_t initialTsd = start.slot & 0x80000000U ? start.state.x[0] : 0;
+            const uint32_t port = (start.slot & 0x7fffffffU) == slot ?
+                hm_process_attach_dynamic_thread(process, slot, initialTsd) : 0;
+            if (!port || port != start.port) {
+                std::ostringstream detail;
+                detail << "dynamic-thread-attachment-failed id=0x" << std::hex << start.id
+                    << " slot=" << std::dec << slot << " expectedPort=0x" << std::hex << start.port
+                    << " attachedPort=" << port;
+                dynamicDiagnostics = detail.str();
+                dynamicPrimaryFault = Stop();
+                // Finish owns object-aware detach/TLS cleanup even when attach
+                // failed, and consumes the runner's reference exactly once.
+                hm_process_finish_dynamic_thread(process, slot);
+                GuestWaitLeave();
+                continue;
+            }
+
+            workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
+            dynamicNormalExit = false;
+            dynamicSyscallLogCount = 0;
+            faultPc = faultAddress = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
+            trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
+            machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
+            uint32_t kport = 0;
+            const int kportRead = start.slot & 0x80000000U ?
+                hm_guest_copy_in(cache, start.state.x[0] + 248, reinterpret_cast<uint8_t *>(&kport), sizeof(kport)) : 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Dynamic entry slot=%{public}u pc=0x%{public}llx sp=0x%{public}llx kport=0x%{public}x read=%{public}d",
+                slot, (unsigned long long)start.state.pc, (unsigned long long)start.state.sp, kport, kportRead);
+            uint64_t previousHostTsd = 0;
+            asm volatile("mrs %0, tpidr_el0" : "=r"(previousHostTsd));
+            asm volatile("msr tpidr_el0, %0" :: "r"(initialTsd));
+            sigjmp_buf jump;
+            if (sigsetjmp(jump, 1) == 0) {
+                activeProbe = &jump;
+                hm_enter_guest_state(&start.state);
+                dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
+            }
+            // Restore host TLS before any Rust finish/detach code reads its
+            // native thread-local state. The guest used initialTsd only during
+            // the dynamic execution interval.
+            asm volatile("msr tpidr_el0, %0" :: "r"(previousHostTsd));
+            activeProbe = nullptr;
+            const bool normalExit = dynamicNormalExit;
+            dynamicNormalExit = false;
+            if (!normalExit && !stopping.load(std::memory_order_acquire)) {
+                dynamicPrimaryFault = Stop();
+                if (dynamicDiagnostics.empty()) {
+                    std::ostringstream detail;
+                    detail << "dynamic-guest-exit-fault signal=" << caughtSignal
+                        << " syscall=" << lastSyscall << " pc=0x" << std::hex << faultPc;
+                    dynamicDiagnostics = detail.str();
+                }
+            }
+            hm_process_finish_dynamic_thread(process, slot);
+            GuestWaitLeave();
+        }
+        activeProbe = nullptr;
+        dynamicGuest = false; guestWorker = false; guestStopping = nullptr;
+        activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr;
+    }
     bool Start() {
         hm_process_set_wait_hooks(process, GuestWaitLeave, GuestWaitEnter);
         // All mappings are registered before concurrent host threads exist.
@@ -3655,10 +3834,12 @@ struct GuestWorkers {
                 return false;
             }
         }
+        hm_process_set_dynamic_thread_validator(process, ValidateDynamicThreadState);
         GuestWaitEnter(); // Main guest owns the initial execution timeslice.
         guestStopping = &stopping;
         for (size_t i = 0; i < std::size(workers); ++i)
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
+        dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
             std::unique_lock<std::mutex> lock(timerMutex);
             if (!timerCondition.wait_for(lock, std::chrono::seconds(30), [this] { return timerDone; })) {
@@ -3674,6 +3855,8 @@ struct GuestWorkers {
         timerCondition.notify_all();
         GuestWaitLeave();
         for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
+        if (dynamicHost.joinable()) dynamicHost.join();
+        hm_process_set_dynamic_thread_validator(process, nullptr);
         if (timer.joinable()) timer.join();
         guestStopping = nullptr;
         std::ostringstream out;
@@ -3685,6 +3868,8 @@ struct GuestWorkers {
                 << " rootParks=" << worker.rootParks << " address=0x" << std::hex << worker.address
                 << std::dec << " primaryFault=" << worker.primaryFault << ' ' << worker.diagnostics << ']';
         }
+        out << " dynamic [calls=" << dynamicCalls << " primaryFault=" << dynamicPrimaryFault
+            << ' ' << dynamicDiagnostics << ']';
         return out.str();
     }
 };

@@ -25,6 +25,7 @@ enum MachTrap {
     PortGetAttributes = -40,
     PortDestruct = -25,
     PortAllocate = -16,
+    PortModRefs = -19,
     PortInsertRight = -21,
     PortInsertMember = -22,
     PortExtractMember = -23,
@@ -44,6 +45,7 @@ impl MachTrap {
             -40 => Self::PortGetAttributes,
             -25 => Self::PortDestruct,
             -16 => Self::PortAllocate,
+            -19 => Self::PortModRefs,
             -21 => Self::PortInsertRight,
             -22 => Self::PortInsertMember,
             -23 => Self::PortExtractMember,
@@ -147,6 +149,16 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let trap = MachTrap::from_raw(frame.number)?;
 
     match trap {
+        MachTrap::PortModRefs => {
+            if frame.arguments[0] != u64::from(SELF_TASK_PORT) || frame.arguments[2] != 1 {
+                return None; // Only MACH_PORT_RIGHT_SEND is modeled here.
+            }
+            return Some(
+                process
+                    .ports
+                    .modify_send_refs(frame.arguments[1] as u32, frame.arguments[3] as i32),
+            );
+        }
         MachTrap::TimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
         }
@@ -522,6 +534,36 @@ mod tests {
         );
         assert_eq!(process.ports.modify_send_refs(name, -2), 0);
         assert_eq!(process.ports.port_type(name), Ok(MACH_PORT_TYPE_RECEIVE));
+    }
+
+    #[test]
+    fn mach_port_mod_refs_updates_only_checked_send_rights() {
+        let process = Process::new(1, 0, 2);
+        let name = process.ports.construct_send().unwrap();
+        assert!(process.ports.acquire_send(name));
+        let mut frame = trap_frame(
+            MachTrap::PortModRefs,
+            [
+                SELF_TASK_PORT as u64,
+                name as u64,
+                1,
+                (-1i64) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert!(process.ports.has_send(name));
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert!(!process.ports.has_send(name));
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 15);
+        frame.arguments[2] = 2;
+        assert!(!process.dispatch(&mut frame));
     }
 
     #[test]

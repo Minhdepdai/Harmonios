@@ -17,6 +17,7 @@ Outputs under `artifacts/darwin-scheduling/device-ipa/`:
 - `SchedulingTransaction.ipa`: an animation-free explicit `CATransaction`, separately recording `caTransactionCompletion` and `caTransactionCompletionAsync`.
 - `SchedulingVmMap.ipa`: a direct anonymous `mach_vm_map` request and its returned address.
 - `SchedulingThreadCreate.ipa`: MIG 3411 `thread_create` followed by MIG 3600 `thread_terminate`, validating the non-running thread resource and MOVE_SEND lifecycle without claiming guest execution.
+- `SchedulingThreadRunning.ipa`: MIG 3412 with a validated ARM64 entry and a guarded fault after entry, used to verify native dynamic-thread entry and cleanup without claiming normal pthread return.
 
 The signing inputs default to the existing local development identity/profile and can be overridden with `CODE_SIGN_IDENTITY` and `PROVISIONING_PROFILE`.
 
@@ -57,4 +58,9 @@ Use the corresponding app path, bundle ID and output directory for the other var
 
 - Harmony guest: `thread_create` returns `result=0, thread=3331`, then `thread_terminate` returns `result=0` (`guest/thread-resource`).
 - This milestone covers a send-only, initially non-running thread object, registered-name validation, MOVE_SEND consumption, copied-right preservation, terminated-state replies and copyout rollback. It does **not** claim `thread_create_running`, `pthread_create`, dynamic guest execution, timer expiry or SwiftUI rendering.
-- P1/P2 did not require runtime changes. The thread-resource milestone changes only Darwin/MIG runtime and independent probe code; no SwiftUI demo or Render Server protocol is changed.
+## Current dynamic-thread result and boundary
+
+- MIG 3412 accepts a validated ARM64 state, publishes a real start record, and the native runner consumes it. `guest/thread-running-raw-data` records `Dynamic entry pc=...1e0` and a guarded exit at `...1f8`.
+- BSD 360 now constructs the `_pthread_start` state, initializes the actual kport byte offset (`tsd_offset + machSelfOffset`), and restores guest `tpidr_el0` around execution. The actual worker reaches libdispatch but stops at `Voucher resurrection`; worker→main delivery is not accepted yet.
+- This milestone does not claim complete `pthread_create`, normal worker exit, dispatch_after_f, or SwiftUI rendering. Voucher lifecycle remains an explicit blocker.
+- P1/P2 did not require runtime changes. These milestones change only Darwin/MIG runtime and independent probe code; no SwiftUI demo or Render Server protocol is changed.
