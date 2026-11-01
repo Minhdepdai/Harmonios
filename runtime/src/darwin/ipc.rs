@@ -298,7 +298,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         && (44..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
     let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
-        && id == 207 && (28..=256).contains(&request_size) && request_size.is_multiple_of(4);
+        && id == 207
+        && (28..=256).contains(&request_size)
+        && request_size.is_multiple_of(4);
     if !(matches!(
         request_size,
         24 | 36 | 40 | 48 | 52 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
@@ -395,10 +397,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
     if bootstrap_lookup {
         let name_bytes = &request[24..request_size];
-        let end = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(name_bytes.len());
+        let end = name_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(name_bytes.len());
         let name = std::str::from_utf8(&name_bytes[..end]).unwrap_or("");
         let service = process.bootstrap_namespace.get_service_by_name(name);
-        let service_port = service.as_ref().and_then(|service| service.bootstrap_port(process));
+        let service_port = service
+            .as_ref()
+            .and_then(|service| service.bootstrap_port(process));
         let mut reply = [0u8; 72];
         let success = service_port.is_some();
         write_value(&mut reply, 0, if success { 0x8000_1200 } else { 0x1200 });
@@ -812,9 +819,27 @@ mod tests {
         process.copy_in = Some(read_send_memory);
         process.copy_out = Some(write_send_memory);
         let port = process.ports.construct(0x10).unwrap();
+        process
+            .workqueue
+            .present
+            .store(true, std::sync::atomic::Ordering::Release);
+        process
+            .workqueue
+            .enabled
+            .store(true, std::sync::atomic::Ordering::Release);
         write_main_queue_message(&mut memory, 256, port, 78);
         let expected = memory[256..280].to_vec();
+        unsafe {
+            assert!(!crate::darwin::kevent::hm_process_next_manager_event(
+                &process
+            ))
+        };
         assert_eq!(message2(&process, &main_queue_send(256, port, 78)), Some(0));
+        unsafe {
+            assert!(crate::darwin::kevent::hm_process_next_manager_event(
+                &process
+            ))
+        };
         let mut receive = TrapFrame {
             number: -47,
             arguments: [1024, 0x4_0000_0102, 0, 0, 0, u64::from(port) << 32, 24, 0],
@@ -823,6 +848,11 @@ mod tests {
         assert_eq!(message2(&process, &receive), Some(0x1000_4004));
         receive.arguments[6] = 128;
         assert_eq!(message2(&process, &receive), Some(0));
+        unsafe {
+            assert!(!crate::darwin::kevent::hm_process_next_manager_event(
+                &process
+            ))
+        };
         assert_eq!(&memory[1024..1048], expected.as_slice());
         assert_eq!(word(&memory[1024..], 4 + 24), 8);
         assert_eq!(message2(&process, &receive), Some(0x1000_4003));

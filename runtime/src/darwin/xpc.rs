@@ -5,13 +5,13 @@
 use super::{Process, TrapFrame};
 #[cfg(test)]
 use crate::services::runningboard::RbsRequestKind;
+use crate::services::system_service::MachServiceResult;
 #[cfg(test)]
 use crate::services::CfprefsdService;
 #[cfg(test)]
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
-use crate::services::system_service::MachServiceResult;
 use crate::xpc::{XpcDecoder, XpcEncoder};
 use std::cell::UnsafeCell;
 use std::io::Write;
@@ -803,6 +803,9 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(RCV_INVALID_DATA);
         }
         buffers.remove_local_message(index);
+        process
+            .workqueue
+            .dispatch_manager_message_consumed(buffers.local_message_count == 0);
         Some(0)
     })?
 }
@@ -1151,7 +1154,10 @@ mod tests {
             .unwrap();
         let remote = service.bootstrap_port(&process).unwrap();
         let asynchronous = vector(&mut memory, remote, 0, 0x1234, 0x1513, &[]);
-        assert_eq!(super::super::ipc::message2(&process, &asynchronous), Some(0));
+        assert_eq!(
+            super::super::ipc::message2(&process, &asynchronous),
+            Some(0)
+        );
         process.xpc.with(|buffers| {
             assert_eq!(buffers.reply_count, 0);
             assert_eq!(buffers.local_message_count, 0);

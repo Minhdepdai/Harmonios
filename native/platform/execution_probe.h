@@ -34,6 +34,8 @@ struct HmProbeResult {
     int64_t syscall = 0;
     bool selfRebaseWitness = false;
     bool dyldEntered = false;
+    uint64_t entryWitnessTrapCount = 0;
+    bool entryWitnessExecuted = false;
     // Set only after observing execution in the original App image, never by
     // static AOT validation or by entering Apple dyld.
     bool appExecuted = false;

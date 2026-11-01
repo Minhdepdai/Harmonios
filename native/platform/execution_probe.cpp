@@ -1,4 +1,5 @@
 #include "execution_probe.h"
+#include "entry_prologue.h"
 #include "mach_receive.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -143,8 +144,10 @@ thread_local uint64_t faultRegisters[12] = {};
 // Application entry is a process-wide fact, not a property of whichever host
 // thread happened to observe the original App instruction first.
 std::atomic<bool> appCodeExecuted {false};
+std::atomic<bool> applicationEstablished {false};
 std::atomic<uint64_t> appCodeTrapCount {0};
 std::atomic<uint64_t> appCodeWitnessPc {0};
+std::atomic<uint64_t> entryWitnessTrapCount {0};
 thread_local uint64_t sceneBlockingCandidates = 0;
 thread_local uint64_t sceneStackMatched = 0;
 thread_local uint64_t lastSceneCandidateLr = 0;
@@ -581,15 +584,13 @@ bool DispatchDarwinTrap(int number, void *context)
             instruction, (unsigned long long)state.sp, activeGuest);
     }
     if (activeApp && pc == reinterpret_cast<uintptr_t>(activeApp) + HM_TARGET_ENTRY_OFFSET &&
-            instruction == 0xd43fffc0U) {
-        // Replay the exact audited prologue replaced by the packer:
-        // stp x29, x30, [sp, #-16]!. This is the real LC_MAIN witness, not an
-        // inference from an arbitrary App/ABI bridge trap.
+            instruction == HM_TARGET_ENTRY_WITNESS_INSTRUCTION && HM_TARGET_ENTRY_WITNESS_INSTALLED) {
+        // Replay the exact audited LC_MAIN prologue selected by the converter.
+        // This is not an inference from an arbitrary App/ABI bridge trap.
+        if (!activeGuest || !HmReplayEntryPrologue(HM_TARGET_ENTRY_REPLAY_KIND,
+                state.sp, state.regs, std::size(state.regs))) return false;
+        entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        state.sp -= 16;
-        uint64_t saved[2] {state.regs[29], state.regs[30]};
-        if (!activeGuest) return false;
-        std::memcpy(reinterpret_cast<void *>(state.sp), saved, sizeof(saved));
         state.pc += 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -1893,6 +1894,7 @@ extern "C" int HmProbeUiScene()
         applicationClass, sharedSelector);
     uiSnapshot.application = reinterpret_cast<uint64_t>(application);
     if (!application) return 0;
+    applicationEstablished.store(true, std::memory_order_release);
     const char *const applicationSelectors[] = {
         "_createSceneForSession:",
         "_createSceneForSession:withTransitionContext:",
@@ -2485,68 +2487,13 @@ extern "C" int HmProbeUiScene()
                             uiSnapshot.stage = 28;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Calling scene:willConnectToSession:options: on %{public}p", curDelegate);
-                            using AsyncF = void (*)(void *, void *, void (*)(void *));
-                            using Dlsym = void *(*)(void *, const char *);
-                            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
-                            void *mainQueue = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_dispatch_main_q") : nullptr;
-                            const auto asyncF = dlsym ? reinterpret_cast<AsyncF>(
-                                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "dispatch_async_f")) : nullptr;
-                            std::atomic<bool> done {false};
-                            sigjmp_buf mainJump;
-                            SceneDelegateCall call {curDelegate, scene, session, options, &done, &mainJump};
-                            if (mainQueue) {
-                                uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
-                                if (hm_process_get_bsdthread_registration(activeProcess, &start, &entry, &tsd, &dq) && dq) {
-                                    uint64_t currentAt24 = 0, currentAtDq = 0;
-                                    std::memcpy(&currentAt24, reinterpret_cast<const void *>(hm_process_tsd_base(activeProcess) + 24), sizeof(currentAt24));
-                                    std::memcpy(&currentAtDq, reinterpret_cast<const void *>(hm_process_tsd_base(activeProcess) + dq), sizeof(currentAtDq));
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                        "Dispatch queue identity: tsd=%{public}p dq=%{public}llu at24=%{public}p atDq=%{public}p main=%{public}p",
-                                        reinterpret_cast<void *>(hm_process_tsd_base(activeProcess)),
-                                        (unsigned long long)dq, reinterpret_cast<void *>(currentAt24),
-                                        reinterpret_cast<void *>(currentAtDq), mainQueue);
-                                    std::memcpy(reinterpret_cast<void *>(hm_process_tsd_base(activeProcess) + dq), &mainQueue, sizeof(mainQueue));
-                                }
-                            }
+                            // HmProbeUiScene already runs on the main guest thread.
+                            // Do not nest dispatch_main/CFRunLoop or invoke the
+                            // same lifecycle callback a second time through a
+                            // fallback. A single direct callback is sufficient.
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "Scene delegate dispatch: mainQueue=%{public}p asyncF=%{public}p", mainQueue, asyncF);
-                            if (mainQueue && asyncF) {
-                                auto *previousMainProbe = activeProbe;
-                                if (sigsetjmp(mainJump, 1) == 0) {
-                                    activeProbe = &mainJump;
-                                    asyncF(mainQueue, &call, SceneDelegateWillConnectOnMain);
-                                    using DispatchMain = void (*)();
-                                    const auto dispatchMain = dlsym ? reinterpret_cast<DispatchMain>(
-                                        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "dispatch_main")) : nullptr;
-                                    if (dispatchMain) dispatchMain();
-                                    activeProbe = previousMainProbe;
-                                } else {
-                                    activeProbe = previousMainProbe;
-                                }
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                    "Scene delegate async dispatch completed=%{public}d", done.load() ? 1 : 0);
-                                using RunInMode = int (*)(void *, double, bool);
-                                const auto runInMode = dlsym ? reinterpret_cast<RunInMode>(
-                                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
-                                const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
-                                const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
-                                if (!done.load(std::memory_order_acquire) && runInMode && mode) {
-                                    runInMode(mode, 0.2, true);
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                        "Scene delegate completion after RunLoop=%{public}d", done.load() ? 1 : 0);
-                                }
-                                if (!done.load(std::memory_order_acquire)) {
-                                    // The scene trampoline already runs on the main guest thread.
-                                    // If the nested dispatch_main probe did not deliver the block,
-                                    // complete the real lifecycle callback synchronously instead of
-                                    // leaving a HostingView with no connected content.
-                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                                        "Invoking scene delegate directly on the main guest thread");
-                                    callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
-                                }
-                            } else {
-                                callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
-                            }
+                                "Invoking scene delegate directly on the main guest thread");
+                            callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
                         }
                         if (lookup(curDelegate, "sceneWillEnterForeground:")) {
                             callObjects(curDelegate, "sceneWillEnterForeground:", scene);
@@ -2791,16 +2738,10 @@ extern "C" int HmProbeUiScene()
             "Window classes: rootVC=%{public}s rootView=%{public}s windowScene=%{public}s hidden=%{public}lu",
             rootVCName ? rootVCName : "null", rootViewName ? rootViewName : "null",
             windowSceneName ? windowSceneName : "null", window ? callCount(window, "isHidden") : 0);
-        if (window && lookup(window, "makeKeyAndVisible")) callObject(window, "makeKeyAndVisible");
-        {
-            using Dlsym = void *(*)(void *, const char *);
-            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
-            using RunInMode = int (*)(void *, double, bool);
-            const auto runInMode = dlsym ? reinterpret_cast<RunInMode>(
-                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
-            const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
-            const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
-            if (runInMode && mode) runInMode(mode, 0.2, true);
+        if (window && callCount(window, "isHidden") && lookup(window, "makeKeyAndVisible")) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Making hidden window key and visible (single attempt)");
+            callObject(window, "makeKeyAndVisible");
         }
         {
             void *contents = layer ? callObject(layer, "contents") : nullptr;
@@ -2867,6 +2808,23 @@ extern "C" int HmProbeUiScene()
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Layer[%{public}u]: class=%{public}s contents=%{public}p background=%{public}p",
                 index, name ? name : "null", contents, background);
+            if (background) {
+                using Dlsym = void *(*)(void *, const char *);
+                using ColorComponents = const double *(*)(void *);
+                using ColorComponentCount = size_t (*)(void *);
+                const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+                const auto components = dlsym ? reinterpret_cast<ColorComponents>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetComponents")) : nullptr;
+                const auto componentCount = dlsym ? reinterpret_cast<ColorComponentCount>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetNumberOfComponents")) : nullptr;
+                const double *rgba = components ? components(background) : nullptr;
+                const size_t count = componentCount ? componentCount(background) : 0;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Layer[%{public}u] background components: count=%{public}zu rgba=%{public}f,%{public}f,%{public}f,%{public}f",
+                    index, count,
+                    rgba && count >= 2 ? rgba[0] : -1.0, rgba && count >= 2 ? rgba[1] : -1.0,
+                    rgba && count >= 4 ? rgba[2] : -1.0, rgba && count >= 4 ? rgba[3] : -1.0);
+            }
         }
         // Probe SF symbol resolution directly: is UIImage systemImageNamed
         // functional in this guest at all?
@@ -2929,24 +2887,9 @@ extern "C" int HmProbeUiScene()
                 uiImg, cgImg);
         }
         uiSnapshot.stage = 9;
-        if (rootViewController) {
-            callObjects(rootViewController, "viewWillAppear:", reinterpret_cast<void *>(0));
-            callObjects(rootViewController, "viewDidAppear:", reinterpret_cast<void *>(0));
-            callObject(rootViewController, "viewWillLayoutSubviews");
-            callObject(rootViewController, "viewDidLayoutSubviews");
-        }
-        {
-            // Let SwiftUI deliver the activation/update work queued by the real
-            // appear callbacks before inspecting or rendering the layer tree.
-            using Dlsym = void *(*)(void *, const char *);
-            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
-            using RunInMode = int (*)(void *, double, bool);
-            const auto runInMode = dlsym ? reinterpret_cast<RunInMode>(
-                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
-            const auto modeAddress = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "kCFRunLoopDefaultMode") : nullptr;
-            const auto mode = modeAddress ? *reinterpret_cast<void **>(modeAddress) : nullptr;
-            if (runInMode && mode) runInMode(mode, 1.0, true);
-        }
+        // Appearance and update delivery belong to the original scene/main
+        // queue. Do not forward appearance twice or nest another RunLoop here;
+        // later scene retries inspect the tree produced by normal scheduling.
         if (rootView) {
             callObject(rootView, "setNeedsLayout");
             callObject(rootView, "layoutIfNeeded");
@@ -3511,9 +3454,18 @@ struct GuestWorkers {
                 if (machportEvent) workloop = ready;
             }
             const bool workloopUpcall = workloopEvent || machportEvent;
-            // Keep the white-block baseline: manager delivery is held off while
-            // the original RunLoop-idle scene path is being validated.
-            const bool managerEvent = false;
+            // Do not let a level-triggered manager event starve early dyld /
+            // UIApplication startup. Once the application exists and ordinary
+            // workloop/Machport delivery fails, service the real registered
+            // manager event before root queues; complete its lease after park.
+            const bool managerEvent = applicationEstablished.load(std::memory_order_acquire) &&
+                !workloopUpcall && hm_process_next_manager_event(process) &&
+                hm_process_pop_manager_event(process, event);
+            if (managerEvent) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Dispatch manager delivery: worker=%{public}llu call=%{public}llu",
+                    (unsigned long long)id, (unsigned long long)(worker.calls + 1));
+            }
             const bool eventUpcall = workloopUpcall || managerEvent;
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
@@ -3713,8 +3665,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     capturedX17 = false;
     capturedDiagnosticRegisters = false;
     appCodeExecuted = false;
+    applicationEstablished.store(false, std::memory_order_relaxed);
     appCodeTrapCount.store(0, std::memory_order_relaxed);
     appCodeWitnessPc.store(0, std::memory_order_relaxed);
+    entryWitnessTrapCount.store(0, std::memory_order_relaxed);
     sceneBlockingCandidates = sceneStackMatched = 0;
     lastSceneCandidateLr = lastSceneCandidateFp = 0;
     lastSceneCandidateMatched = false;
@@ -3836,6 +3790,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     result.faultAddress = faultAddress;
     result.syscall = lastSyscall;
     result.appExecuted = appCodeExecuted;
+#if defined(HM_HAS_AOT_TARGET)
+    result.entryWitnessTrapCount = entryWitnessTrapCount.load(std::memory_order_relaxed);
+    result.entryWitnessExecuted = result.entryWitnessTrapCount != 0;
+#endif
 #if defined(__aarch64__)
     const bool diagnosticTimeout = cancelledByScheduler && workersStarted &&
         workers.timedOut.load(std::memory_order_acquire);

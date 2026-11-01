@@ -1,6 +1,7 @@
 #include "napi/native_api.h"
 #include "harmonios.h"
 #include "execution_probe.h"
+#include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
 #include <hilog/log.h>
@@ -107,7 +108,27 @@ napi_value ProbeObject(napi_env env, const HmProbeResult &probe)
     SetText(env, value, "unsupportedCalls", probe.unsupportedCalls);
     SetBool(env, value, "selfRebaseWitness", probe.selfRebaseWitness);
     SetBool(env, value, "dyldEntered", probe.dyldEntered);
+    SetCount(env, value, "entryWitnessTrapCount", probe.entryWitnessTrapCount);
+    SetBool(env, value, "entryWitnessExecuted", probe.entryWitnessExecuted);
     SetBool(env, value, "appExecuted", probe.appExecuted);
+    return value;
+}
+
+napi_value TargetImageObject(napi_env env, const HmProbeResult &probe)
+{
+    napi_value value = ProbeObject(env, probe);
+#if defined(HM_HAS_AOT_TARGET)
+    const auto instructionText = [](uint32_t instruction) {
+        std::ostringstream text;
+        text << "0x" << std::hex << instruction;
+        return text.str();
+    };
+    SetCount(env, value, "entryOffset", HM_TARGET_ENTRY_OFFSET);
+    SetText(env, value, "entryOriginalWord", instructionText(HM_TARGET_ENTRY_ORIGINAL_WORD));
+    SetCount(env, value, "entryReplayKind", HM_TARGET_ENTRY_REPLAY_KIND);
+    SetBool(env, value, "entryWitnessInstalled", HM_TARGET_ENTRY_WITNESS_INSTALLED != 0);
+    SetText(env, value, "entryWitnessInstruction", instructionText(HM_TARGET_ENTRY_WITNESS_INSTRUCTION));
+#endif
     return value;
 }
 
@@ -129,6 +150,8 @@ napi_value RuntimeVerificationObject(napi_env env, const DiagnosticsWork &state)
     SetBool(env, value, "runtimeExecutionVerified",
         state.dyld.validFrameGenerated && !state.dyld.diagnosticTimedOut && !terminalFailure);
     SetBool(env, value, "appExecuted", state.dyld.appExecuted);
+    SetCount(env, value, "entryWitnessTrapCount", state.dyld.entryWitnessTrapCount);
+    SetBool(env, value, "entryWitnessExecuted", state.dyld.entryWitnessExecuted);
     SetBool(env, value, "sceneInjectionEntered", state.dyld.sceneInjectionEntered);
     SetBool(env, value, "sceneCreated", state.dyld.sceneCreated);
     SetBool(env, value, "windowCreated", state.dyld.windowCreated);
@@ -327,9 +350,16 @@ void Execute(napi_env, void *data)
             if (transformsValid && HM_TARGET_ENTRY_OFFSET <= original.size() - 4) {
                 uint32_t prologue = 0;
                 std::memcpy(&prologue, original.data() + HM_TARGET_ENTRY_OFFSET, sizeof(prologue));
-                if (prologue == 0xa9bf7bfd) {
-                    const uint32_t entryWitness = 0xd43fffc0;
-                    std::memcpy(expectedImage.data() + HM_TARGET_ENTRY_OFFSET, &entryWitness, sizeof(entryWitness));
+                if (prologue != HM_TARGET_ENTRY_ORIGINAL_WORD ||
+                    HM_TARGET_ENTRY_REPLAY_KIND != HmEntryReplayKindForInstruction(prologue)) {
+                    transformsValid = false;
+                } else if (HM_TARGET_ENTRY_WITNESS_INSTALLED) {
+                    if (!HmEntryPrologueSupported(prologue)) {
+                        transformsValid = false;
+                    } else {
+                        const uint32_t entryWitness = HM_TARGET_ENTRY_WITNESS_INSTRUCTION;
+                        std::memcpy(expectedImage.data() + HM_TARGET_ENTRY_OFFSET, &entryWitness, sizeof(entryWitness));
+                    }
                 }
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target AOT validation begin");
@@ -385,7 +415,7 @@ void Complete(napi_env env, napi_status status, void *data)
         napi_set_named_property(env, result, "rawProbe", ProbeObject(env, state->raw));
         napi_set_named_property(env, result, "machoProbe", ProbeObject(env, state->macho));
         napi_set_named_property(env, result, "packagedProbe", ProbeObject(env, state->packaged));
-        napi_set_named_property(env, result, "targetImage", ProbeObject(env, state->target));
+        napi_set_named_property(env, result, "targetImage", TargetImageObject(env, state->target));
         napi_set_named_property(env, result, "darwinProbe", ProbeObject(env, state->darwin));
         napi_set_named_property(env, result, "pacProbe", ProbeObject(env, state->pac));
         napi_set_named_property(env, result, "bootStackProbe", ProbeObject(env, state->bootStack));

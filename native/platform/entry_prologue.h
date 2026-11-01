@@ -1,0 +1,48 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+// LC_MAIN entry instructions for which Harmonios has an exact native replay.
+// Any other prologue must remain uninstrumented rather than being guessed.
+constexpr uint32_t HM_ENTRY_PROLOGUE_STP_X29_X30_16 = 0xa9bf7bfdU;
+constexpr uint32_t HM_ENTRY_PROLOGUE_STP_X20_X19_32 = 0xa9be4ff4U;
+
+enum HmEntryReplayKind : uint32_t {
+    HM_ENTRY_REPLAY_NONE = 0,
+    HM_ENTRY_REPLAY_STP_X29_X30_16 = 1,
+    HM_ENTRY_REPLAY_STP_X20_X19_32 = 2,
+};
+
+constexpr uint32_t HmEntryReplayKindForInstruction(uint32_t instruction)
+{
+    return instruction == HM_ENTRY_PROLOGUE_STP_X29_X30_16 ? HM_ENTRY_REPLAY_STP_X29_X30_16 :
+        instruction == HM_ENTRY_PROLOGUE_STP_X20_X19_32 ? HM_ENTRY_REPLAY_STP_X20_X19_32 :
+        HM_ENTRY_REPLAY_NONE;
+}
+
+constexpr bool HmEntryPrologueSupported(uint32_t instruction)
+{
+    return HmEntryReplayKindForInstruction(instruction) != HM_ENTRY_REPLAY_NONE;
+}
+
+inline bool HmReplayEntryPrologue(uint32_t kind, uint64_t &stackPointer,
+    uint64_t *registers, size_t registerCount)
+{
+    if (!registers || registerCount < 30) return false;
+    uint64_t saved[2];
+    if (kind == HM_ENTRY_REPLAY_STP_X29_X30_16) {
+        stackPointer -= 16;
+        saved[0] = registers[29];
+        saved[1] = registers[30];
+    } else if (kind == HM_ENTRY_REPLAY_STP_X20_X19_32) {
+        stackPointer -= 32;
+        saved[0] = registers[20];
+        saved[1] = registers[19];
+    } else {
+        return false;
+    }
+    std::memcpy(reinterpret_cast<void *>(stackPointer), saved, sizeof(saved));
+    return true;
+}

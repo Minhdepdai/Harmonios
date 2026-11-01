@@ -132,6 +132,12 @@ impl State {
         }
     }
 
+    pub(super) fn dispatch_manager_message_consumed(&self, queue_drained: bool) {
+        if queue_drained {
+            self.pending.store(false, Ordering::Release);
+        }
+    }
+
     fn next_manager(&self) -> bool {
         self.present.load(Ordering::Acquire)
             && self.enabled.load(Ordering::Acquire)
@@ -176,6 +182,10 @@ impl State {
     }
 
     fn finish_manager(&self) {
+        // One manager upcall consumes the current user-event notification. Keep
+        // the lease until the worker has parked, then clear pending so the next
+        // upcall requires a new message/trigger rather than spinning forever.
+        self.pending.store(false, Ordering::Release);
         self.manager_leased.store(false, Ordering::Release);
     }
 
@@ -1185,9 +1195,16 @@ mod tests {
         );
         unsafe {
             hm_process_finish_manager(&process);
-            assert!(hm_process_next_manager_event(&process));
+            assert!(!hm_process_next_manager_event(&process));
+            process.workqueue.dispatch_manager_message_arrived();
             assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
             hm_process_finish_manager(&process);
+            process.workqueue.dispatch_manager_message_arrived();
+            assert!(hm_process_next_manager_event(&process));
+            process.workqueue.dispatch_manager_message_consumed(true);
+            assert!(!hm_process_next_manager_event(&process));
+            process.workqueue.dispatch_manager_message_arrived();
+            assert!(hm_process_next_manager_event(&process));
         }
     }
 
@@ -1521,8 +1538,10 @@ mod tests {
                 event.as_mut_ptr()
             ));
             hm_process_finish_workloop(&*process, workloop);
-            assert!(hm_process_pop_manager_event(&*process, event.as_mut_ptr()));
-            hm_process_finish_manager(&*process);
+            // The successful local receive consumed the message and its manager
+            // notification; there is no second event left to deliver.
+            assert!(!hm_process_next_manager_event(&*process));
+            assert!(!hm_process_pop_manager_event(&*process, event.as_mut_ptr()));
         }
         assert_eq!(
             LEFT.load(AtomicOrdering::SeqCst),

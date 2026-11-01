@@ -111,3 +111,17 @@ C 的目标 SHA-256 为 `c43c8aed4220f6d7a4310c36f17b937d296faedd3d49ed74d757511
 1. A/B：为第二种真实 `_main` 序言增加严格、可重放的转换/入口见证，并在报告中显式记录 `entryOffset`、原指令和 `entryWitnessInstalled`。先要求入口见证在时间上早于 `applicationDidFinishLaunching`，再检查 `HmProbeUiScene` / `AppStatus` 和 sceneWillConnect；未满足前不扩展 scene/CA 协议。
 2. C：独立检查 onAppear 后的主队列 continuation、key/scene activation、布局更新和 `_SwiftUILayerDelegate` 子层形成。红色子层出现后再评价本地提取/Render Server。
 3. 本轮交付是分歧点，不是红色首帧承诺。红→蓝、Text/Gallery、触摸和安全区仍未进入验收。
+
+## 后续里程碑：入口、调度与生命周期（2026-11-01）
+
+针对上述分歧完成了下一轮实现与真机验证：
+
+- 转换器、加载 shadow-image 校验和原生重放现在共享 `ENTRY_ORIGINAL_WORD / REPLAY_KIND / WITNESS_INSTALLED / WITNESS_INSTRUCTION` 合约，支持 `0xa9bf7bfd` 与 `0xa9be4ff4` 两种精确序言。`targetImage.entryWitnessInstalled` 是静态转换事实，`dyldBootstrap.entryWitnessExecuted/TrapCount` 只记录真实执行，不再与晚期 `appExecuted` 混淆。原生测试覆盖两种序言的 SP、寄存器顺序、栈字节和未知指令拒绝。
+- dispatch-manager 启动门控使用跨线程 `applicationEstablished` 见证；一次 upcall 完成并 park 后清除 pending，新消息到达时重新置位。真实本地消息 copyout/移除也会解除 pending，消除了此前 100,280 / 108,871 / 19,829 次重复投递。相关 runtime 测试同步覆盖新语义。
+- scene 探针不再嵌套 `dispatch_main` / `CFRunLoopRunInMode`，不再重复调用 appearance，也不再对已经 visible 的 window 重复 `makeKeyAndVisible`。A 的 `_dispatch_once` 递归锁重入被消除。
+
+真机 A 现已取得 `entryWitnessTrapCount=1`、`sceneWillConnect`、真实 window 和 5 个连续 `guest-layer-snapshot` 帧。其子层颜色分量明确为 `(1,0,0,1)`，因此 UIKit 红色对象已经存在；但当前输出为白色容器加青色内容块，**A 仍未通过颜色或几何验收**。下一步是渲染接入，而不是继续调整 App 的颜色。
+
+C 的 manager 投递已降为 2 次，但 onAppear 后 continuation 和红色子层仍未形成；B 尚待本轮入口修复后的运行。A/B/C 完整验收与红→蓝、Text/Gallery、触摸和安全区目标继续保持 active。
+
+验证：Runtime 189 passed / 1 ignored；Converter 33 + 入口重放 1 + 原生渲染 2 + CLI 3 passed；`git diff --check` 通过。证据位于 `artifacts/swiftui-content-matrix/guest-entry/`、`guest-lifecycle/`、`guest-color/` 和 `guest-manager-*/`。
