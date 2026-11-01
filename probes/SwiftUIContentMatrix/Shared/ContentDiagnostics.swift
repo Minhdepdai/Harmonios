@@ -93,8 +93,11 @@ final class ContentDiagnostics: NSObject {
 
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
+                // Callback entry and a subsequently queued main.async entry are
+                // different evidence gates; do not conflate their absence.
+                self?.record("caTransactionCompletion")
                 DispatchQueue.main.async {
-                    self?.record("caTransactionCompletion")
+                    self?.record("caTransactionCompletionAsync")
                 }
             }
             CATransaction.commit()
