@@ -14,6 +14,7 @@ mod iokit;
 pub(crate) mod ipc;
 mod kevent;
 mod memory;
+mod ordinary_kqueue;
 mod ports;
 mod proc_info;
 mod restartable;
@@ -120,6 +121,7 @@ pub struct Process {
     pub(crate) mig: crate::mig::MigRegistry,
     pub(crate) bootstrap_namespace: crate::services::BootstrapNamespace,
     pub(crate) workqueue: kevent::State,
+    pub(crate) ordinary_kqueue: ordinary_kqueue::State,
     pub(crate) root_threads: workqueue::State,
     pub(crate) thread_objects: threads::Objects,
     pub(crate) validate_dynamic_thread: Option<ValidateDynamicThread>,
@@ -258,6 +260,7 @@ impl Process {
             mig: crate::mig::default_registry(),
             bootstrap_namespace: crate::services::default_bootstrap(),
             workqueue: kevent::State::default(),
+            ordinary_kqueue: ordinary_kqueue::State::default(),
             root_threads: workqueue::State::default(),
             thread_objects: threads::Objects::default(),
             validate_dynamic_thread: None,
@@ -1187,6 +1190,40 @@ impl Process {
                 self.handled.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
+        }
+        if number == 362 {
+            let fd = self.ordinary_kqueue.create();
+            frame.result = [u64::from(fd), 0];
+            if fd == 0 {
+                frame.result = [35, 0];
+                frame.nzcv |= CARRY;
+            } else {
+                frame.nzcv &= !CARRY;
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == 363 {
+            if let Some(result) = self.ordinary_kqueue.kevent(self, frame) {
+                match result {
+                    Ok(count) => {
+                        frame.result = [count, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [u64::from(error), 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if number == 6 && self.ordinary_kqueue.close(frame.arguments[0] as u32) {
+            frame.result = [0, 0];
+            frame.nzcv &= !CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         if number == 360 {
             match threads::bsd_create(self, frame) {

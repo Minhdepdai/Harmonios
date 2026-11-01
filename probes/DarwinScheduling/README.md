@@ -54,6 +54,12 @@ Use the corresponding app path, bundle ID and output directory for the other var
 - iPhone: `commit-before`, `commit-after`, `caTransactionCompletion`, `caTransactionCompletionAsync`, `pass`.
 - Harmony guest: the same ordered evidence and `pass` (`guest/transaction`). Completion entry and subsequent async entry are independently proven.
 
+## Current P3 result
+
+- iPhone native: bare `EVFILT_TIMER` returns one expiry (`filter=-7, data=1`), then one-shot drain and deletion return zero.
+- Harmony guest with the new ordinary kqueue core: `guest/kqueue-new-core-3` produces the same sequence. `kqueue()` and 32-byte `kevent` syscall 363 are implemented; 369/kevent64 is not claimed.
+- Other filters, calendar absolute deadlines and the final Harmony reactor/backend remain separate work. The core uses real process-clock deadlines and balanced gate hooks, not fabricated expiry.
+
 ## Current thread-resource result
 
 - Harmony guest: `thread_create` returns `result=0, thread=3331`, then `thread_terminate` returns `result=0` (`guest/thread-resource`).

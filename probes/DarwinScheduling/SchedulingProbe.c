@@ -1,5 +1,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <mach/vm_map.h>
 #include <mach/task.h>
 #include <mach/mach_init.h>
@@ -226,7 +227,11 @@ static int run_kqueue(void)
     EV_SET(&change, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE | EV_ONESHOT,
         0, 100, 0); // Default EVFILT_TIMER units are milliseconds.
     if (kevent(fd, &change, 1, NULL, 0, NULL) != 0) {
-        emit("timer-register-failed", -1);
+        const int error = errno;
+        fprintf(stderr,
+            "SCHEDULING_PROBE_JSON {\"mode\":\"kqueue\",\"event\":\"timer-register-failed\",\"error\":%d,\"detail\":\"%s\"}\n",
+            error, strerror(error));
+        fflush(stderr);
         close(fd);
         return 3;
     }
