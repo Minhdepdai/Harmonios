@@ -344,12 +344,13 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             if sent != 0 {
                 return Some(sent);
             }
-            // A synchronous local RPC has its reply queued during send above, so
-            // a single non-blocking drain returns it. An async send (a service
-            // returning Accepted with no reply) must NOT block here: the caller
-            // did not nominate a reply port, and blocking hangs guest startup
-            // (Content Matrix A stalled for 45s on one such trap). Return the
-            // reply when present, else report plain send success.
+            // A combined send-and-receive must block until its reply or a queued
+            // message is delivered: the guest's workqueue/dispatch coordination
+            // and general receives depend on this blocking wait (Content Matrix
+            // B asserted in the workqueue manager when this was made
+            // non-blocking; A's general receive needs it too). The blocking
+            // receive waits until a reply or queued message arrives, matching the
+            // synchronous semantics the guest expects.
             let mut receive = TrapFrame {
                 number: frame.number,
                 arguments: frame.arguments,
@@ -357,8 +358,13 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             };
             receive.arguments[1] &= !MACH_SEND_MSG;
             receive.arguments[2] = 0;
-            let vector = receive.arguments[1] & 0x1_0000_0000 != 0;
-            return Some(super::xpc::receive_ready(process, &receive, vector).unwrap_or(0));
+            return super::xpc::receive(process, &receive).or(Some(
+                if process.ports.has_receive((a[5] >> 32) as u32) {
+                    0x1000_4003
+                } else {
+                    0x1000_4002
+                },
+            ));
         }
         return Some(0);
     }
