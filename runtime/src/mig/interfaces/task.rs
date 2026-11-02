@@ -158,6 +158,14 @@ impl MigSubsystem for TaskSubsystem {
                             .load(std::sync::atomic::Ordering::Acquire);
                         (port != 0 && process.ports.has_send(port)).then_some(port)
                     }
+                    // The CoreAnimation render server is a task special port on
+                    // iOS (index in a QuartzCore global). Serve our local
+                    // transport stub so the guest can connect and emit
+                    // DisplayLists for the custom Metal shell to render.
+                    9 => process
+                        .bootstrap_namespace
+                        .get_service_by_name("com.apple.coreanimation.render-server")
+                        .and_then(|svc| svc.bootstrap_port(process)),
                     _ => return None,
                 };
                 if (a[6] as u32) < 40 {
