@@ -258,6 +258,7 @@ struct UiSnapshot {
 thread_local UiSnapshot uiSnapshot;
 std::atomic<bool> caRendererProbeAttempted {false};
 thread_local bool inspectingUiSnapshot = false;
+thread_local bool appearanceForwarded = false;
 thread_local uint64_t faultVolatile[11] = {};
 thread_local uint8_t faultX17Bytes[32] = {};
 thread_local bool capturedX17 = false;
@@ -564,7 +565,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
-        if (!sceneBootstrapAttempted && appCodeExecuted) {
+        if (!sceneBootstrapAttempted && appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -2791,10 +2792,10 @@ extern "C" int HmProbeUiScene()
             "Window classes: rootVC=%{public}s rootView=%{public}s windowScene=%{public}s hidden=%{public}lu",
             rootVCName ? rootVCName : "null", rootViewName ? rootViewName : "null",
             windowSceneName ? windowSceneName : "null", window ? callCount(window, "isHidden") : 0);
-        if (window && callCount(window, "isHidden") && lookup(window, "makeKeyAndVisible")) {
+        if (window && !callCount(window, "isKeyWindow") && lookup(window, "makeKeyWindow")) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Making hidden window key and visible (single attempt)");
-            callObject(window, "makeKeyAndVisible");
+                "Making visible window key (single attempt)");
+            callObject(window, "makeKeyWindow");
         }
         {
             void *contents = layer ? callObject(layer, "contents") : nullptr;
@@ -2940,6 +2941,10 @@ extern "C" int HmProbeUiScene()
                 uiImg, cgImg);
         }
         uiSnapshot.stage = 9;
+        if (!appearanceForwarded && rootViewController) {
+            appearanceForwarded = true;
+            callObjects(rootViewController, "viewDidAppear:", reinterpret_cast<void *>(0));
+        }
         // Appearance and update delivery belong to the original scene/main
         // queue. Do not forward appearance twice or nest another RunLoop here;
         // later scene retries inspect the tree produced by normal scheduling.
@@ -3928,6 +3933,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     lastSceneCandidateMatched = false;
     uiSnapshot = {};
     inspectingUiSnapshot = false;
+    appearanceForwarded = false;
     threadCallCount = threadRegistrationSize = 0;
     keventCallCount = keventCallDropped = 0;
     std::fill(std::begin(keventCalls), std::end(keventCalls), KeventCallAudit {});

@@ -11,8 +11,8 @@ IDENTITY=${CODE_SIGN_IDENTITY:-F6DAB165255781A27F0377ACA75933AFAD6296F9}
 PROFILE=${PROVISIONING_PROFILE:-$HOME/Library/Developer/Xcode/UserData/Provisioning\ Profiles/62c095c5-8e61-4208-a0a8-b799692976be.mobileprovision}
 
 case "$REQUEST" in
-  main-async|dispatch-after|cf-timer|kqueue|transaction|vm-map|thread-create|thread-running|requeue|all) ;;
-  *) echo "Usage: $0 [main-async|dispatch-after|cf-timer|kqueue|transaction|vm-map|thread-create|thread-running|requeue|all]" >&2; exit 2 ;;
+  main-async|dispatch-after|cf-timer|kqueue|transaction|vm-map|thread-create|thread-running|requeue|cf-requeue|all) ;;
+  *) echo "Usage: $0 [main-async|dispatch-after|cf-timer|kqueue|transaction|vm-map|thread-create|thread-running|requeue|cf-requeue|all]" >&2; exit 2 ;;
 esac
 
 build_one() {
@@ -27,6 +27,7 @@ build_one() {
     thread-create) mode=6; executable=SchedulingThreadCreate ;;
     thread-running) mode=7; executable=SchedulingThreadRunning ;;
     requeue) mode=8; executable=SchedulingRequeue ;;
+    cf-requeue) mode=9; executable=SchedulingCFRequeue ;;
   esac
   bundle="org.harmonios.scheduling.${variant//-/.}"
   build_dir="$ARTIFACT_ROOT/build/$variant"
@@ -108,6 +109,6 @@ PLIST
 }
 
 case "$REQUEST" in
-  all) for variant in main-async dispatch-after cf-timer kqueue transaction vm-map thread-create thread-running requeue; do build_one "$variant"; done ;;
+  all) for variant in main-async dispatch-after cf-timer kqueue transaction vm-map thread-create thread-running requeue cf-requeue; do build_one "$variant"; done ;;
   *) build_one "$REQUEST" ;;
 esac

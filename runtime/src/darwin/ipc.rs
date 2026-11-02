@@ -180,6 +180,81 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
     ))
 }
 
+/// Handle the legacy `mach_msg` (-31) ABI used by CFRunLoop/libdispatch.
+/// Send-only wakeups enter the same local FIFO as mach_msg2, while receives are
+/// translated to the existing -47 layout without changing their destination.
+pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let a = frame.arguments;
+    if a[1] & MACH_SEND_MSG != 0 {
+        let message_size = a[2] as usize;
+        if message_size < 24 {
+            return Some(0x1000_0002);
+        }
+        let Some(read) = process.copy_in else {
+            return Some(0x1000_0002);
+        };
+        let mut header = [0u8; 24];
+        if unsafe {
+            read(
+                process.host_context,
+                a[0],
+                header.as_mut_ptr(),
+                header.len(),
+            )
+        } != 0
+        {
+            return Some(0x1000_0002);
+        }
+        let mut send_frame = TrapFrame {
+            number: frame.number,
+            arguments: frame.arguments,
+            ..Default::default()
+        };
+        send_frame.arguments[2] = ((message_size as u64) << 32) | u64::from(word(&header, 0));
+        send_frame.arguments[3] = u64::from(word(&header, 8));
+        send_frame.arguments[4] = u64::from(word(&header, 16));
+        let sent = super::xpc::send(process, &send_frame, a[0], message_size);
+        if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
+            return sent;
+        }
+        let local = super::xpc::send_local(process, &send_frame, a[0], message_size);
+        if local != 0 {
+            return Some(local);
+        }
+        if a[1] & MACH_RCV_MSG == 0 {
+            return Some(0);
+        }
+    }
+    if a[1] & MACH_RCV_MSG != 0 {
+        let mut receive = TrapFrame {
+            number: -47,
+            arguments: frame.arguments,
+            ..Default::default()
+        };
+        receive.arguments[1] &= !MACH_SEND_MSG;
+        receive.arguments[2] = 0;
+        receive.arguments[4] = a[5];
+        receive.arguments[5] = a[4] << 32;
+        receive.arguments[6] = a[3];
+        let result = super::xpc::receive(process, &receive);
+        if result.is_some() {
+            return result;
+        }
+        let receive_name = a[4] as u32;
+        return Some(
+            if receive_name != 0
+                && (process.ports.has_receive(receive_name)
+                    || process.ports.has_port_set(receive_name))
+            {
+                0x1000_4003
+            } else {
+                0x1000_4002
+            },
+        );
+    }
+    None
+}
+
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     if let Some(result) = super::xpc::receive(process, frame) {
@@ -829,6 +904,32 @@ mod tests {
             arguments: [0, options, 2 << 32, 0, 0, u64::from(port) << 32, 2, 0],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn legacy_main_queue_wakeup_uses_the_same_local_fifo() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let port = process.ports.construct(0x10).unwrap();
+        write_main_queue_message(&mut memory, 256, port, 0);
+        let expected = memory[256..280].to_vec();
+        let send = TrapFrame {
+            number: -31,
+            arguments: [256, 0x11, 24, 0, 0, u64::from(port), 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(message(&process, &send), Some(0));
+        let receive = TrapFrame {
+            number: -31,
+            arguments: [1024, 0x102, 0, 128, u64::from(port), 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(message(&process, &receive), Some(0));
+        assert_eq!(&memory[1024..1048], expected.as_slice());
+        assert_eq!(message(&process, &receive), Some(0x1000_4003));
     }
 
     #[test]

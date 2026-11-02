@@ -518,6 +518,14 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if number == -31 {
+            if let Some(result) = ipc::message(self, frame) {
+                frame.result = [result as u64, 0];
+                frame.nzcv &= !CARRY;
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         if number == -47 {
             if let Some(result) = ipc::message2(self, frame) {
                 frame.result = [result as u64, 0];

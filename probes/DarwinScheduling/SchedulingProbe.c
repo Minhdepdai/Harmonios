@@ -23,6 +23,7 @@ extern kern_return_t thread_terminate(thread_act_t);
 extern mach_port_t mach_reply_port(void);
 extern kern_return_t thread_create_running(task_t, thread_state_flavor_t,
     thread_state_t, mach_msg_type_number_t, thread_act_t *);
+extern pthread_t pthread_main_thread_np(void);
 
 typedef struct {
     uint64_t x[29];
@@ -42,6 +43,7 @@ typedef struct {
 #define MODE_THREAD_CREATE 6
 #define MODE_THREAD_RUNNING 7
 #define MODE_REQUEUE 8
+#define MODE_CF_REQUEUE 9
 
 #ifndef PROBE_MODE
 #define PROBE_MODE MODE_MAIN_ASYNC
@@ -266,6 +268,53 @@ static int run_requeue(void)
     return 3;
 }
 
+static void cf_requeue_waiting(CFRunLoopObserverRef observer, CFRunLoopActivity activity, void *info)
+{
+    (void)observer;
+    (void)activity;
+    (void)info;
+    emit("before-waiting", -1);
+}
+
+static int run_cf_requeue(void)
+{
+    state.mode = "cf-requeue";
+    atomic_store_explicit(&firstBatchDone, 0, memory_order_relaxed);
+    // Authoritative pthread identity check for CF runloop ownership.
+    pthread_t self = pthread_self();
+    pthread_t mainTh = pthread_main_thread_np();
+    CFRunLoopRef mainLoop = CFRunLoopGetMain();
+    CFRunLoopRef currentLoop = CFRunLoopGetCurrent();
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"cf-requeue\",\"event\":\"pthread-ids\",\"self\":%llu,\"main\":%llu,\"pthreadEqual\":%d,\"mainLoop\":%llu,\"currentLoop\":%llu,\"runloopEqual\":%d}\n",
+        (unsigned long long)(uintptr_t)self, (unsigned long long)(uintptr_t)mainTh,
+        pthread_equal(self, mainTh) ? 1 : 0,
+        (unsigned long long)(uintptr_t)mainLoop, (unsigned long long)(uintptr_t)currentLoop,
+        mainLoop == currentLoop ? 1 : 0);
+    fflush(stderr);
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    enqueue_task(mainQueue, 10, task_callback);
+    enqueue_task(mainQueue, 11, task_callback);
+    enqueue_task(mainQueue, 100, first_batch_callback);
+    pthread_t worker = {0};
+    const int workerError = pthread_create(&worker, NULL, requeue_worker_main, NULL);
+    if (workerError != 0) {
+        emit("worker-create-failed", -1);
+        return 2;
+    }
+    CFRunLoopObserverRef observer = CFRunLoopObserverCreate(kCFAllocatorDefault,
+        kCFRunLoopBeforeWaiting, true, 0, cf_requeue_waiting, NULL);
+    if (!observer) {
+        emit("observer-create-failed", -1);
+        return 2;
+    }
+    CFRunLoopAddObserver(CFRunLoopGetCurrent(), observer, kCFRunLoopDefaultMode);
+    CFRelease(observer);
+    emit("cf-runloop-entry", -1);
+    CFRunLoopRun();
+    return 3;
+}
+
 static int run_dispatch_after(void)
 {
     state.mode = "dispatch-after";
@@ -471,6 +520,8 @@ int main(int argc, char **argv)
     return run_thread_running();
 #elif PROBE_MODE == MODE_REQUEUE
     return run_requeue();
+#elif PROBE_MODE == MODE_CF_REQUEUE
+    return run_cf_requeue();
 #else
 #error "Unsupported PROBE_MODE"
 #endif
