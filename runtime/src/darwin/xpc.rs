@@ -675,7 +675,10 @@ pub(super) fn send_local(
             *slot = LocalMessage::default();
             return INVALID_DATA;
         }
-        if word(&slot.bytes, 4) != Some(message_size as u32) || word(&slot.bytes, 8) != Some(port) {
+        // Validate the destination port only. The header's msgh_size field may be
+        // 0 for mach_msg2 messages (the real length comes from the trap's a[2]),
+        // so comparing it against message_size would wrongly reject valid sends.
+        if word(&slot.bytes, 8) != Some(port) {
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
         }

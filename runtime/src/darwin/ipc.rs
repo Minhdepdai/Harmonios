@@ -321,11 +321,23 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(0x1000_0002);
         }
         let remote = word(&header, 8);
-        if !process.ports.has_send(remote) {
+        // The message header's own msgh_size (offset 4) is authoritative; a[2]'s
+        // size packing varies between legacy and mach_msg2 callers.
+        let msg_size = word(&header, 4) as usize;
+        let body_size = if (24..=4096).contains(&msg_size) {
+            msg_size
+        } else {
+            request_size
+        };
+        // XNU lets a task send to its own receive right (the runloop poke sends
+        // a COPY_SEND message to the main queue port that the task itself owns).
+        // Accept a local receive destination even without an explicit send ref.
+        let dest_ok = process.ports.has_send(remote) || process.ports.has_receive(remote);
+        if !dest_ok {
             return Some(0x1000_0003); // MACH_SEND_INVALID_DEST
         }
         if a[1] & MACH_RCV_MSG == 0 && process.ports.has_receive(remote) {
-            return Some(super::xpc::send_local(process, frame, a[0], request_size));
+            return Some(super::xpc::send_local(process, frame, a[0], body_size));
         }
         if a[1] & MACH_RCV_MSG != 0 {
             let sent = super::xpc::send(process, frame, a[0], request_size).unwrap_or(0x1000_0003);
