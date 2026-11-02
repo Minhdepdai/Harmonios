@@ -814,6 +814,11 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         })?;
         let message = &mut buffers.local_messages[index];
         let length = message.length;
+        // Mach delivery names the receiving port in msgh_local_port. CF's runloop
+        // reads it back as livePort to recognise the main-queue dispatch wake;
+        // without this it stays the sender's (NULL) reply port and the wake is
+        // never serviced.
+        message.bytes[12..16].copy_from_slice(&message.port.to_le_bytes());
         if layout.capacity < length + trailer {
             return Some(RCV_TOO_LARGE);
         }
