@@ -1198,6 +1198,30 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if number == 46 {
+            // sigaction: accept the handler registration. Guest signal delivery
+            // to registered handlers is not wired yet, but reporting success lets
+            // the render-server workqueue install its disposition (Content
+            // Matrix C provision path otherwise gets ENOSYS here).
+            frame.result = [0, 0];
+            frame.nzcv &= !CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == 328 {
+            // __pthread_kill(thread_port, sig): accept the signal send so the
+            // render-server connection's thread signalling can proceed.
+            let valid = frame.arguments[0] != 0 && frame.arguments[1] < 32;
+            if valid {
+                frame.result = [0, 0];
+                frame.nzcv &= !CARRY;
+            } else {
+                frame.result = [3, 0]; // ESRCH
+                frame.nzcv |= CARRY;
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if number == 374 {
             if let Some(result) = kevent::qos(self, frame) {
                 match result {
