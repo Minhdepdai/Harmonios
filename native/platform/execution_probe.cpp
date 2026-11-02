@@ -34,6 +34,10 @@
 #include <deque>
 #include <pthread.h>
 extern "C" uint32_t hm_process_core_animation_port(void *process);
+// Host safe-area insets bridged via setGuestSafeArea, applied to the guest root
+// view controller's additionalSafeAreaInsets by the scene probe. Defined for
+// all architectures (the napi bridge calls hm_set_guest_safe_area on both).
+static std::atomic<double> g_safeTop {0}, g_safeLeft {0}, g_safeBottom {0}, g_safeRight {0};
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -2713,6 +2717,26 @@ extern "C" int HmProbeUiScene()
                 "Window scene context after local attachment: %{public}p", sceneContext);
         }
         rootViewController = callObject(window, "rootViewController");
+        // Apply the host safe-area insets (bridged via setGuestSafeArea) so the
+        // guest lays out within the HarmonyOS notch / navigation area. The guest
+        // screen has no native notion of the host cutout, so add it here.
+        if (rootViewController) {
+            const double safeTop = g_safeTop.load(std::memory_order_acquire);
+            const double safeLeft = g_safeLeft.load(std::memory_order_acquire);
+            const double safeBottom = g_safeBottom.load(std::memory_order_acquire);
+            const double safeRight = g_safeRight.load(std::memory_order_acquire);
+            if (safeTop > 0 || safeBottom > 0 || safeLeft > 0 || safeRight > 0) {
+                const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
+                if (setInsetsImp) {
+                    using SetInsets = void (*)(void *, void *, double, double, double, double);
+                    reinterpret_cast<SetInsets>(setInsetsImp)(rootViewController,
+                        selector("setAdditionalSafeAreaInsets:"), safeTop, safeLeft, safeBottom, safeRight);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Applied guest safe area: top=%{public}f bottom=%{public}f left=%{public}f right=%{public}f",
+                        safeTop, safeBottom, safeLeft, safeRight);
+                }
+            }
+        }
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
         if (rootView) {
             void *viewWindow = callObject(rootView, "window");
@@ -3189,8 +3213,6 @@ extern "C" int HmProbeUiScene()
 struct GuestWorkers;
 extern std::atomic<GuestWorkers *> g_activeWorkers;
 #endif
-static std::atomic<double> g_safeTop {0}, g_safeLeft {0}, g_safeBottom {0}, g_safeRight {0};
-
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right)
 {
     g_safeTop.store(top, std::memory_order_release);
