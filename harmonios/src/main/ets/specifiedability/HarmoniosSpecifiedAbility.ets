@@ -1,6 +1,6 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { display, window } from '@kit.ArkUI';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSpecified';
@@ -9,6 +9,17 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
 
+  // px -> vp without relying on window.getUIContext(), which can be unavailable
+  // while the host window is in an abnormal state during guest bring-up.
+  private pxToVp(px: number): number {
+    try {
+      const d = display.getDefaultDisplaySync();
+      return (px * 160) / d.densityDPI;
+    } catch (_) {
+      return px / 3;
+    }
+  }
+
   private updateSafeArea(): void {
     const mainWindow = this.mainWindow;
     if (!mainWindow) return;
@@ -16,11 +27,16 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
       const system = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const cutout = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const navigation = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const ui = mainWindow.getUIContext();
-      AppStorage.setOrCreate('safeTop', ui.px2vp(Math.max(system.topRect.height, cutout.topRect.height)));
-      AppStorage.setOrCreate('safeLeft', ui.px2vp(Math.max(system.leftRect.width, cutout.leftRect.width, navigation.leftRect.width)));
-      AppStorage.setOrCreate('safeBottom', ui.px2vp(Math.max(system.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height)));
-      AppStorage.setOrCreate('safeRight', ui.px2vp(Math.max(system.rightRect.width, cutout.rightRect.width, navigation.rightRect.width)));
+      const topPx = Math.max(system.topRect.height, cutout.topRect.height);
+      const leftPx = Math.max(system.leftRect.width, cutout.leftRect.width, navigation.leftRect.width);
+      const bottomPx = Math.max(system.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height);
+      const rightPx = Math.max(system.rightRect.width, cutout.rightRect.width, navigation.rightRect.width);
+      AppStorage.setOrCreate('safeTop', this.pxToVp(topPx));
+      AppStorage.setOrCreate('safeLeft', this.pxToVp(leftPx));
+      AppStorage.setOrCreate('safeBottom', this.pxToVp(bottomPx));
+      AppStorage.setOrCreate('safeRight', this.pxToVp(rightPx));
+      hilog.info(DOMAIN, TAG, 'Safe area updated px: top=%{public}d bottom=%{public}d left=%{public}d right=%{public}d',
+        topPx, bottomPx, leftPx, rightPx);
     } catch (error) {
       hilog.error(DOMAIN, TAG, 'Safe area update failed: %{public}s', String(error));
     }
