@@ -39,7 +39,7 @@ interface FrameDiagnostics {
 @Component
 struct AppRunner {
   @StorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
-  @State appName: string = 'SwiftUIHelloWorld';
+  @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
   @State rendererStatus: string = 'Connecting';
   @State isRunning: boolean = true;
