@@ -302,7 +302,25 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         if request_size < 24 {
             return None;
         }
-        let remote = a[3] as u32;
+        // mach_msg2 packs the receive name (or 0 for send-only) in a[3]; the
+        // actual destination lives in the message header. Read it there so the
+        // check works for both send-only and combined traps.
+        let Some(read) = process.copy_in else {
+            return Some(0x1000_0002);
+        };
+        let mut header = [0u8; 24];
+        if unsafe {
+            read(
+                process.host_context,
+                a[0],
+                header.as_mut_ptr(),
+                header.len(),
+            )
+        } != 0
+        {
+            return Some(0x1000_0002);
+        }
+        let remote = word(&header, 8);
         if !process.ports.has_send(remote) {
             return Some(0x1000_0003); // MACH_SEND_INVALID_DEST
         }
@@ -982,8 +1000,10 @@ mod tests {
         assert_eq!(&memory[1024..1048], expected.as_slice());
         assert_eq!(word(&memory[1024..], 4 + 24), 8);
         assert_eq!(message2(&process, &receive), Some(0x1000_4003));
-        let mut invalid = main_queue_send(256, port, 78);
-        invalid.arguments[3] = 0x2204;
+        // Corrupt the message header's remote port; the destination now comes
+        // from the header, so this must be rejected as an invalid destination.
+        memory[256 + 8..256 + 12].copy_from_slice(&0x2204u32.to_le_bytes());
+        let invalid = main_queue_send(256, port, 78);
         assert_eq!(message2(&process, &invalid), Some(0x1000_0003));
     }
 
