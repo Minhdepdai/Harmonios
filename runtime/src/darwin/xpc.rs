@@ -161,6 +161,27 @@ impl State {
         self.ready.notify_all();
     }
 
+    pub(super) fn notification_epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn wait_for_notification(&self, observed: u64, timeout: Option<Duration>) -> u64 {
+        let epoch = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
+        if *epoch != observed {
+            return *epoch;
+        }
+        let epoch = match timeout {
+            Some(duration) => {
+                self.ready
+                    .wait_timeout(epoch, duration)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => self.ready.wait(epoch).unwrap_or_else(|e| e.into_inner()),
+        };
+        *epoch
+    }
+
     fn with<T>(&self, operation: impl FnOnce(&mut Buffers) -> T) -> Option<T> {
         self.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)

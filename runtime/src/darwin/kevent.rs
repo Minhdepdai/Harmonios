@@ -110,6 +110,8 @@ pub struct State {
     timers: [WorkTimer; 16],
     manager_event: [AtomicU64; 9],
     manager_leased: AtomicBool,
+    manager_epoch: AtomicU64,
+    manager_lease_epoch: AtomicU64,
     pub(super) present: AtomicBool,
     pub(super) enabled: AtomicBool,
     pub(super) pending: AtomicBool,
@@ -159,9 +161,14 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 impl State {
+    fn signal_manager(&self) {
+        self.manager_epoch.fetch_add(1, Ordering::AcqRel);
+        self.pending.store(true, Ordering::Release);
+    }
+
     pub(super) fn dispatch_manager_message_arrived(&self) {
         if self.present.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire) {
-            self.pending.store(true, Ordering::Release);
+            self.signal_manager();
         }
     }
 
@@ -280,6 +287,7 @@ impl State {
     }
 
     fn pop_manager(&self, output: *mut u8) -> bool {
+        let lease_epoch = self.manager_epoch.load(Ordering::Acquire);
         if !self.next_manager()
             || self
                 .manager_leased
@@ -295,6 +303,8 @@ impl State {
             self.manager_leased.store(false, Ordering::Release);
             return false;
         }
+        self.manager_lease_epoch
+            .store(lease_epoch, Ordering::Release);
         let mut bytes = [0u8; KEVENT_QOS_SIZE];
         for (i, word) in self.manager_event.iter().enumerate() {
             write_u64(&mut bytes, i * 8, word.load(Ordering::Relaxed));
@@ -316,10 +326,11 @@ impl State {
     }
 
     fn finish_manager(&self) {
-        // One manager upcall consumes the current user-event notification. Keep
-        // the lease until the worker has parked, then clear pending so the next
-        // upcall requires a new message/trigger rather than spinning forever.
-        self.pending.store(false, Ordering::Release);
+        // A trigger published while this upcall was leased belongs to the next
+        // drain. Clear only the generation consumed by this upcall.
+        let redrive = self.manager_epoch.load(Ordering::Acquire)
+            != self.manager_lease_epoch.load(Ordering::Acquire);
+        self.pending.store(redrive, Ordering::Release);
         self.manager_leased.store(false, Ordering::Release);
     }
 
@@ -588,8 +599,10 @@ impl State {
             self.clear.store(flags & 0x0020 != 0, Ordering::Relaxed);
             self.enabled
                 .store(flags & EV_DISABLE == 0, Ordering::Release);
-            self.pending
-                .store(note.fflags & NOTE_TRIGGER != 0, Ordering::Release);
+            self.pending.store(false, Ordering::Release);
+            if note.fflags & NOTE_TRIGGER != 0 {
+                self.signal_manager();
+            }
             self.present.store(true, Ordering::Release);
             return Ok(());
         }
@@ -611,7 +624,7 @@ impl State {
         }
         self.fflags.store(stored, Ordering::Relaxed);
         if note.fflags & NOTE_TRIGGER != 0 {
-            self.pending.store(true, Ordering::Release);
+            self.signal_manager();
         }
         if flags & EV_ENABLE != 0 {
             self.enabled.store(true, Ordering::Release);
@@ -857,7 +870,6 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
         }
     }
     if process.workqueue.pop_timer(process, output) {
-        super::semwait::notify_signal(process);
         return true;
     }
     for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {
@@ -1351,6 +1363,25 @@ mod tests {
             assert!(!hm_process_next_manager_event(&process));
             process.workqueue.dispatch_manager_message_arrived();
             assert!(hm_process_next_manager_event(&process));
+        }
+    }
+
+    #[test]
+    fn manager_trigger_during_lease_is_redriven_after_park() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        register_manager(&process, &mut memory, EV_ADD | EV_ENABLE, 0);
+        assert_eq!(send_local_message(&process, &mut memory, port, 94), 0);
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            process.workqueue.dispatch_manager_message_arrived();
+            hm_process_finish_manager(&process);
+            assert!(hm_process_next_manager_event(&process));
+            assert!(hm_process_pop_manager_event(&process, event.as_mut_ptr()));
+            hm_process_finish_manager(&process);
+            assert!(!hm_process_next_manager_event(&process));
         }
     }
 

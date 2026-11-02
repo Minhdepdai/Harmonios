@@ -1,29 +1,49 @@
-//! Darwin semaphore waits in the current single-guest-thread model.
+//! Darwin semaphore waits backed by real timer/signal notification.
 //!
-//! A timed wait cannot observe a signal from another guest thread because no
-//! such thread can execute while the only guest thread is blocked. Returning
-//! the kernel's real timeout result lets libpthread take its normal timed-wait
-//! path. Untimed waits remain unsupported rather than pretending to block.
+//! The native gate is released while the host condition variable waits, so
+//! worker threads can register and publish expirations. No timer is fabricated:
+//! an infinite wait resumes only for a real notification, process stop, or a
+//! finite Darwin deadline.
 
-use super::{Process, TrapFrame};
+use super::{ordinary_kqueue::clock_now, Process, TrapFrame};
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+const EINTR: u32 = 4;
 const EINVAL: u32 = 22;
 const ETIMEDOUT: u32 = 60;
 
-/// Coalesce timer-originated signals and wake native receive waiters.
+fn post(pending: &std::sync::atomic::AtomicU32) {
+    let _ = pending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+        (value == 0).then_some(1)
+    });
+}
+
+/// Coalesce timer-originated signals and wake native receive waiters. The
+/// signal-thread and main-event waiters have independent slots so one cannot
+/// consume the other's notification.
 pub(super) fn notify_signal(process: &Process) {
-    let _ = process
-        .signal_pending
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
-            (pending == 0).then_some(1)
-        });
+    post(&process.signal_pending);
+    post(&process.event_pending);
     process.xpc.notify();
 }
 
 pub(super) fn consume_signal(process: &Process) -> bool {
     process
         .signal_pending
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            if pending == 0 {
+                None
+            } else {
+                Some(pending - 1)
+            }
+        })
+        .is_ok()
+}
+
+fn consume_event(process: &Process) -> bool {
+    process
+        .event_pending
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
             if pending == 0 {
                 None
@@ -49,24 +69,60 @@ pub(super) fn semwait(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if !matches!(relative, 0 | 1) || nanoseconds >= 1_000_000_000 {
         return Some(EINVAL);
     }
-    // An untimed wait has no observable completion in the single-threaded
-    // compatibility model. Leave it on the existing ENOSYS path.
-    if timeout == 0 {
-        return None;
-    }
-    if timeout != 1 || seconds > i64::MAX as u64 {
+    if timeout > 1 || seconds > i64::MAX as u64 {
         return Some(EINVAL);
     }
-    // Do not sleep in the trap/signal handler. A single gate handoff lets a
-    // dynamic signal thread service its pending trap before libdispatch retries.
-    if let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) {
-        unsafe { leave() };
-        for _ in 0..1024 {
-            std::thread::yield_now();
+    let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
+        return (timeout == 1).then_some(ETIMEDOUT);
+    };
+    let now = match clock_now(process) {
+        Ok(value) => value,
+        Err(error) => return Some(error),
+    };
+    let duration = match seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanoseconds))
+    {
+        Some(value) => value,
+        None => return Some(EINVAL),
+    };
+    let deadline = if timeout == 0 {
+        None
+    } else if relative == 1 {
+        Some(now.checked_add(duration).unwrap_or(u64::MAX))
+    } else {
+        Some(duration)
+    };
+    loop {
+        if consume_event(process)
+            || consume_signal(process)
+            || process.stopping.load(Ordering::Acquire)
+        {
+            return Some(EINTR);
         }
+        let observed = process.xpc.notification_epoch();
+        if consume_event(process)
+            || consume_signal(process)
+            || process.stopping.load(Ordering::Acquire)
+        {
+            return Some(EINTR);
+        }
+        let remaining = if let Some(deadline) = deadline {
+            let now = match clock_now(process) {
+                Ok(value) => value,
+                Err(error) => return Some(error),
+            };
+            if now >= deadline {
+                return Some(ETIMEDOUT);
+            }
+            Some(Duration::from_nanos(deadline - now))
+        } else {
+            None
+        };
+        unsafe { leave() };
+        process.xpc.wait_for_notification(observed, remaining);
         unsafe { enter() };
     }
-    Some(ETIMEDOUT)
 }
 
 #[cfg(test)]
@@ -90,6 +146,42 @@ mod tests {
         assert_eq!(process.signal_pending.load(Ordering::Acquire), 1);
         assert_eq!(suspend(&process, &frame), Some(4));
         assert_eq!(process.signal_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn untimed_wait_wakes_for_a_real_timer_notification() {
+        unsafe extern "C" fn leave() {}
+        unsafe extern "C" fn enter() {}
+        unsafe extern "C" fn clock(_: *const std::ffi::c_void, _: u32, value: *mut u64) -> u32 {
+            *value = 1;
+            0
+        }
+        let mut process = Process::new(1, 0, 2);
+        process.clock = Some(clock);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        std::thread::scope(|scope| {
+            let address = &process as *const Process as usize;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(2));
+                unsafe { notify_signal(&*(address as *const Process)) };
+            });
+            assert_eq!(semwait(&process, &frame(0, 1, 0, 0)), Some(EINTR));
+        });
+        assert_eq!(process.event_pending.load(Ordering::Acquire), 0);
+        assert_eq!(process.signal_pending.load(Ordering::Acquire), 1);
+        assert_eq!(suspend(&process, &frame(0, 1, 0, 0)), Some(EINTR));
+        assert_eq!(process.signal_pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn timer_notification_has_independent_waiters() {
+        let process = Process::new(1, 0, 2);
+        notify_signal(&process);
+        assert_eq!(suspend(&process, &frame(0, 1, 0, 0)), Some(EINTR));
+        assert_eq!(process.event_pending.load(Ordering::Acquire), 1);
+        assert_eq!(process.signal_pending.load(Ordering::Acquire), 0);
+        assert!(consume_event(&process));
     }
 
     #[test]

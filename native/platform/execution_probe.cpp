@@ -580,7 +580,7 @@ bool DispatchDarwinTrap(int number, void *context)
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
-        if (!sceneBootstrapAttempted && appCodeExecuted) {
+        if (!sceneBootstrapAttempted && appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -3605,15 +3605,20 @@ struct GuestWorkers {
             }
             uint32_t priority = 0;
             uint64_t workloop = 0;
-            const bool workloopEvent = hm_process_pop_workloop_event(process, event);
+            const bool poppedEvent = hm_process_pop_workloop_event(process, event);
+            int16_t eventFilter = 0;
+            if (poppedEvent) std::memcpy(&eventFilter, event + 8, 2);
+            const bool timerEvent = poppedEvent && eventFilter == -7;
+            const bool workloopEvent = poppedEvent && !timerEvent;
+            if (poppedEvent && workloopEvent) std::memcpy(&workloop, event, 8);
             bool machportEvent = false;
-            if (workloopEvent) {
-                std::memcpy(&workloop, event, 8);
-            } else if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
-                // The dynamic workloop ID and the event's port/port-set ident
-                // are distinct. Never derive one from the other.
-                machportEvent = hm_process_pop_machport_event(process, ready, event);
-                if (machportEvent) workloop = ready;
+            if (!poppedEvent) {
+                if (const uint64_t ready = hm_process_next_machport_workloop(process)) {
+                    // The dynamic workloop ID and the event's port/port-set ident
+                    // are distinct. Never derive one from the other.
+                    machportEvent = hm_process_pop_machport_event(process, ready, event);
+                    if (machportEvent) workloop = ready;
+                }
             }
             const bool workloopUpcall = workloopEvent || machportEvent;
             // Do not let a level-triggered manager event starve early dyld /
@@ -3621,14 +3626,15 @@ struct GuestWorkers {
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
             const bool managerEvent = (applicationEstablished.load(std::memory_order_acquire) || HM_TARGET_ENTRY_OFFSET == 16384) &&
-                !workloopUpcall && hm_process_next_manager_event(process) &&
+                !workloopUpcall && !timerEvent && hm_process_next_manager_event(process) &&
                 hm_process_pop_manager_event(process, event);
+            const bool anonymousEvent = timerEvent || managerEvent;
             if (managerEvent) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "Dispatch manager delivery: worker=%{public}llu call=%{public}llu",
                     (unsigned long long)id, (unsigned long long)(worker.calls + 1));
             }
-            const bool eventUpcall = workloopUpcall || managerEvent;
+            const bool eventUpcall = workloopUpcall || anonymousEvent;
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
                 GuestWaitLeave();
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
@@ -3649,8 +3655,8 @@ struct GuestWorkers {
                 std::memcpy(record.words, event, sizeof(event));
             }
             const uint32_t qosBits = (priority >> 8) & 0x3f;
-            const auto qos = managerEvent ? 0 : qosBits ? __builtin_ffs(qosBits) : 0;
-            if (!managerEvent && !qos) { worker.diagnostics = "invalid-workloop-priority"; Stop(); GuestWaitLeave(); break; }
+            const auto qos = anonymousEvent ? 0 : qosBits ? __builtin_ffs(qosBits) : 0;
+            if (!anonymousEvent && !qos) { worker.diagnostics = "invalid-workloop-priority"; Stop(); GuestWaitLeave(); break; }
             uint32_t port = 0;
             if (!attached) {
                 port = hm_process_attach_thread(process, id, self + tsd);
@@ -3672,7 +3678,7 @@ struct GuestWorkers {
             trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
             machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
             const uint64_t flags = (workloopUpcall ? (0x00400000 | 0x00080000) :
-                managerEvent ? (0x00100000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
+                anonymousEvent ? (0x00100000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
                 0x00004000 | qos | (initialized ? 0x00020000 : 0) |
                 ((priority & 0x80000000U) ? 0x00010000 : 0);
             ++worker.calls;
