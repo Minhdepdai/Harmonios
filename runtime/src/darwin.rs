@@ -1620,6 +1620,17 @@ pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -
     service.bootstrap_port(process).unwrap_or(0)
 }
 
+/// Bitmap of task special-port indices the guest has requested via
+/// task_get_special_port (bit N set = index N requested). Used to identify the
+/// CoreAnimation render-server special-port index for future render-server work.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_task_special_port_requests(process: *const Process) -> u64 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    process.task_special_port_requests.load(Ordering::Acquire)
+}
+
 /// Return the current guest display scale used to convert surface pixels to
 /// UIKit points. A missing or invalid process configuration falls back to 1.
 #[no_mangle]
