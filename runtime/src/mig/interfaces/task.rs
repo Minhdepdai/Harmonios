@@ -142,6 +142,14 @@ impl MigSubsystem for TaskSubsystem {
                 } else {
                     return None;
                 };
+                // Record every requested special-port index so the render server's
+                // which_port can be identified from the device report (render
+                // server = the non-4/10 index CARenderServerGetServerPort asks for).
+                if which_port < 64 {
+                    process
+                        .task_special_port_requests
+                        .fetch_or(1u64 << which_port, std::sync::atomic::Ordering::Acquire);
+                }
                 let service = match which_port {
                     4 => bootstrap_service(process),
                     10 => {
