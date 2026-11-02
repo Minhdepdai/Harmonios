@@ -269,7 +269,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if let Some(result) = send_vector(process, frame) {
         return Some(result);
     }
-    let request_size = (a[2] >> 32) as usize;
+    // mach_msg2 packs send_size (low 32) and rcv_size (high 32) into a[2].
+    // Some legacy callers place the size in the high half instead; accept the
+    // first plausible value so both ABIs reach the local FIFO.
+    let hi = (a[2] >> 32) as usize;
+    let lo = (a[2] & 0xffff_ffff) as usize;
+    let request_size = if (24..=4096).contains(&hi) { hi } else { lo };
     // libdispatch uses the mach_msg2 message-queue fast path for local
     // send-only notifications. Compatibility services keep their handlers;
     // process-owned receive destinations use the real local FIFO below.

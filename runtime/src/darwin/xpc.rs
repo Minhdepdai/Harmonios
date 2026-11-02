@@ -616,21 +616,35 @@ pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
 /// for local producers such as libdispatch's main-queue RunLoop wakeup.
 pub(super) fn send_local(
     process: &Process,
-    frame: &TrapFrame,
+    _frame: &TrapFrame,
     address: u64,
     message_size: usize,
 ) -> u32 {
-    let a = frame.arguments;
-    let port = a[3] as u32;
     let Some(read) = process.copy_in else {
         return INVALID_DATA;
     };
     if address == 0 || !(24..=LOCAL_MESSAGE_BODY_CAPACITY).contains(&message_size) {
         return INVALID_DATA;
     }
-    if !process.ports.has_receive(port)
-        || (a[4] as u32 != 0 && !process.ports.has_send(a[4] as u32))
+    // Read the message header first so the destination port comes from the
+    // message itself, not from trap-specific register semantics (mach_msg vs
+    // mach_msg2 disagree on which argument carries the remote port).
+    let mut header = [0u8; 24];
+    if unsafe {
+        read(
+            process.host_context,
+            address,
+            header.as_mut_ptr(),
+            header.len(),
+        )
+    } != 0
     {
+        return INVALID_DATA;
+    }
+    let Some(port) = word(&header, 8) else {
+        return INVALID_DATA;
+    };
+    if !process.ports.has_receive(port) {
         return SEND_INVALID_DEST;
     }
     let result = process.xpc.with(|buffers| {
@@ -661,12 +675,7 @@ pub(super) fn send_local(
             *slot = LocalMessage::default();
             return INVALID_DATA;
         }
-        if word(&slot.bytes, 4) != Some(message_size as u32)
-            || word(&slot.bytes, 8) != Some(port)
-            || word(&slot.bytes, 12) != Some((a[3] >> 32) as u32)
-            || word(&slot.bytes, 16) != Some(a[4] as u32)
-            || word(&slot.bytes, 20) != Some((a[4] >> 32) as u32)
-        {
+        if word(&slot.bytes, 4) != Some(message_size as u32) || word(&slot.bytes, 8) != Some(port) {
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
         }
