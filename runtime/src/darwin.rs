@@ -1181,6 +1181,23 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if number == 478 && frame.arguments[0] == 0x1000 {
+            // __bsdthread_ctl(BSDTHREAD_CTL_WORKQ_ALLOW_KILL): toggles whether
+            // the workqueue may be killed under memory pressure. There is no
+            // real memory-pressure kill here, so accept and report success;
+            // without this the render-server workqueue path gets ENOSYS and
+            // the libsystem workqueue manager asserts (Content Matrix C).
+            let invalid = frame.arguments[2] != 0 || frame.arguments[3] != 0;
+            if invalid {
+                frame.result = [22, 0]; // EINVAL
+                frame.nzcv |= CARRY;
+            } else {
+                frame.result = [0, 0];
+                frame.nzcv &= !CARRY;
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if number == 374 {
             if let Some(result) = kevent::qos(self, frame) {
                 match result {
