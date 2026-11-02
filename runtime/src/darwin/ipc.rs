@@ -950,7 +950,8 @@ mod tests {
         process.copy_out = Some(write_send_memory);
         let port = process.ports.construct(0x10).unwrap();
         write_main_queue_message(&mut memory, 256, port, 0);
-        let expected = memory[256..280].to_vec();
+        let mut expected = memory[256..280].to_vec();
+        expected[12..16].copy_from_slice(&port.to_le_bytes());
         let send = TrapFrame {
             number: -31,
             arguments: [256, 0x11, 24, 0, 0, u64::from(port), 0, 0],
@@ -984,7 +985,8 @@ mod tests {
             .enabled
             .store(true, std::sync::atomic::Ordering::Release);
         write_main_queue_message(&mut memory, 256, port, 78);
-        let expected = memory[256..280].to_vec();
+        let mut expected = memory[256..280].to_vec();
+        expected[12..16].copy_from_slice(&port.to_le_bytes());
         unsafe {
             assert!(!crate::darwin::kevent::hm_process_next_manager_event(
                 &process
@@ -1028,7 +1030,8 @@ mod tests {
         process.copy_out = Some(write_send_memory);
         let port = process.ports.construct(0x10).unwrap();
         write_main_queue_message(&mut memory, 512, port, 79);
-        let expected = memory[512..536].to_vec();
+        let mut expected = memory[512..536].to_vec();
+        expected[12..16].copy_from_slice(&port.to_le_bytes());
         memory[..48].fill(0);
         memory[..8].copy_from_slice(&512u64.to_le_bytes());
         memory[16..20].copy_from_slice(&24u32.to_le_bytes());
@@ -1069,7 +1072,8 @@ mod tests {
         process.copy_out = Some(write_send_memory);
         let port = process.ports.construct(0x10).unwrap();
         write_main_queue_message(&mut memory, 512, port, 80);
-        let expected = memory[512..536].to_vec();
+        let mut expected = memory[512..536].to_vec();
+        expected[12..16].copy_from_slice(&port.to_le_bytes());
         assert_eq!(message2(&process, &main_queue_send(512, port, 80)), Some(0));
         let receive = main_queue_vector_receive(&mut memory, 2048, port, 0x5_0700_0806);
         memory[8..16].copy_from_slice(&3072u64.to_le_bytes());
@@ -1191,7 +1195,8 @@ mod tests {
         assert_eq!(message2(&process, &invalid), Some(0x1000_4002));
 
         write_main_queue_message(&mut memory, 256, member, 201);
-        let expected = memory[256..280].to_vec();
+        let mut expected = memory[256..280].to_vec();
+        expected[12..16].copy_from_slice(&member.to_le_bytes());
         assert_eq!(
             message2(&process, &main_queue_send(256, member, 201)),
             Some(0)
@@ -1235,7 +1240,8 @@ mod tests {
         let port_set = process.ports.allocate_port_set().unwrap();
         assert_eq!(process.ports.insert_member(member, port_set), 0);
         write_main_queue_message(&mut memory, 512, member, 203);
-        let expected = memory[512..536].to_vec();
+        let mut expected = memory[512..536].to_vec();
+        expected[12..16].copy_from_slice(&member.to_le_bytes());
         assert_eq!(
             message2(&process, &main_queue_send(512, member, 203)),
             Some(0)
