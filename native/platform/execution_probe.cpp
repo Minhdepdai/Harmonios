@@ -713,7 +713,7 @@ bool DispatchDarwinTrap(int number, void *context)
     std::copy(std::begin(frame.arguments), std::end(frame.arguments), dispatchingArguments);
     // Read change lists before dispatch: ERROR_EVENTS may reuse the same
     // buffer for receipts and overwrite the original request.
-    if (frame.number == 374 || frame.number == 375) AuditKeventChanges(frame);
+    if (frame.number == 369 || frame.number == 374 || frame.number == 375) AuditKeventChanges(frame);
     if (frame.number == -47 && (frame.arguments[4] >> 32) == 2881) {
         const uint32_t remote = static_cast<uint32_t>(frame.arguments[3]);
         const uint64_t debug = hm_darwin_debug_port(proc, remote);
@@ -1896,7 +1896,7 @@ extern "C" int HmProbeUiScene()
     uiSnapshot.stage = 1;
     {
         using Dlsym = void *(*)(void *, const char *);
-        const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
         using PthreadMain = int (*)();
         const auto pthreadMain = dlsym ? reinterpret_cast<PthreadMain>(
             dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "pthread_main_np")) : nullptr;
@@ -1905,7 +1905,7 @@ extern "C" int HmProbeUiScene()
             callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
     }
     using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
     using MachInit = void (*)();
     const auto machInit = dlsym ? reinterpret_cast<MachInit>(
         dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "mach_init")) : nullptr;
@@ -2248,7 +2248,7 @@ extern "C" int HmProbeUiScene()
                     activeProbe = &workspaceJump;
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace createScene begin");
                     using Dlsym = void *(*)(void *, const char *);
-                    const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+                    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
                     void *service = callObject(getClass("FBSWorkspaceService"), "localService");
                     void *identityClass = getClass("FBSSceneIdentity");
                     void *stackBlockIsa = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
@@ -2804,7 +2804,7 @@ extern "C" int HmProbeUiScene()
             void *subviews = rootView ? callObject(rootView, "subviews") : nullptr;
             using ColorComponents = const double *(*)(void *);
             using Dlsym = void *(*)(void *, const char *);
-            const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+            const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
             const auto components = dlsym ? reinterpret_cast<ColorComponents>(
                 dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetComponents")) : nullptr;
             auto logColor = [&](const char *name, void *color) {
@@ -2865,7 +2865,7 @@ extern "C" int HmProbeUiScene()
                 using Dlsym = void *(*)(void *, const char *);
                 using ColorComponents = const double *(*)(void *);
                 using ColorComponentCount = size_t (*)(void *);
-                const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+                const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
                 const auto components = dlsym ? reinterpret_cast<ColorComponents>(
                     dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetComponents")) : nullptr;
                 const auto componentCount = dlsym ? reinterpret_cast<ColorComponentCount>(
@@ -3620,7 +3620,7 @@ struct GuestWorkers {
             // UIApplication startup. Once the application exists and ordinary
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
-            const bool managerEvent = applicationEstablished.load(std::memory_order_acquire) &&
+            const bool managerEvent = (applicationEstablished.load(std::memory_order_acquire) || HM_TARGET_ENTRY_OFFSET == 16384) &&
                 !workloopUpcall && hm_process_next_manager_event(process) &&
                 hm_process_pop_manager_event(process, event);
             if (managerEvent) {
