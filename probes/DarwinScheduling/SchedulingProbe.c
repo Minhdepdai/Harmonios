@@ -24,6 +24,7 @@ extern mach_port_t mach_reply_port(void);
 extern kern_return_t thread_create_running(task_t, thread_state_flavor_t,
     thread_state_t, mach_msg_type_number_t, thread_act_t *);
 extern pthread_t pthread_main_thread_np(void);
+extern mach_port_t _dispatch_get_main_queue_port_4CF(void);
 
 typedef struct {
     uint64_t x[29];
@@ -291,6 +292,13 @@ static int run_cf_requeue(void)
         pthread_equal(self, mainTh) ? 1 : 0,
         (unsigned long long)(uintptr_t)mainLoop, (unsigned long long)(uintptr_t)currentLoop,
         mainLoop == currentLoop ? 1 : 0);
+    fflush(stderr);
+    // Ensure the main queue runloop handle is initialized before the first push
+    // so the poke path has a valid port to send the wake to.
+    mach_port_t mainPort = _dispatch_get_main_queue_port_4CF();
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"cf-requeue\",\"event\":\"main-queue-port\",\"port\":%u}\n",
+        mainPort);
     fflush(stderr);
     dispatch_queue_t mainQueue = dispatch_get_main_queue();
     enqueue_task(mainQueue, 10, task_callback);
