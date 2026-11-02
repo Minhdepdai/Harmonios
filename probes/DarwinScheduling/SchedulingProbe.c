@@ -41,6 +41,7 @@ typedef struct {
 #define MODE_VM_MAP 5
 #define MODE_THREAD_CREATE 6
 #define MODE_THREAD_RUNNING 7
+#define MODE_REQUEUE 8
 
 #ifndef PROBE_MODE
 #define PROBE_MODE MODE_MAIN_ASYNC
@@ -159,16 +160,124 @@ static int run_main_async(void)
     return 3;
 }
 
+typedef struct {
+    ProbeState *probe;
+    int id;
+} ProbeTask;
+
+static ProbeTask tasks[8];
+static atomic_int firstBatchDone;
+
+static void emit_task(const char *event, const ProbeTask *task)
+{
+    const ProbeState *probe = task->probe;
+    fprintf(stderr,
+        "SCHEDULING_PROBE_JSON {\"mode\":\"%s\",\"event\":\"%s\",\"taskId\":%d,\"thread\":%llu,\"entered\":%d,\"returned\":%d,\"timestampNs\":%llu}\n",
+        probe->mode, event, task->id, (unsigned long long)(uintptr_t)pthread_self(),
+        probe->entered, probe->returned, (unsigned long long)monotonicNs());
+    fflush(stderr);
+}
+
+static void task_callback(void *context)
+{
+    ProbeTask *task = context;
+    ProbeState *probe = task->probe;
+    if (probe->inCallback) probe->callbackReentry = true;
+    probe->inCallback = true;
+    const int index = probe->entered;
+    if (index < 8) {
+        probe->indexes[index] = task->id;
+        probe->timestamps[index] = monotonicNs();
+    }
+    ++probe->entered;
+    emit_task("callback-entry", task);
+    ++probe->returned;
+    emit_task("callback-return", task);
+    probe->inCallback = false;
+}
+
+static void task_finish_callback(void *context)
+{
+    ProbeTask *task = context;
+    ProbeState *probe = task->probe;
+    task_callback(context);
+    bool fifo = probe->entered == probe->enqueued && probe->returned == probe->entered;
+    for (int i = 1; i < probe->entered; ++i) {
+        if (probe->indexes[i] <= probe->indexes[i - 1] || probe->timestamps[i] < probe->timestamps[i - 1]) {
+            fifo = false;
+        }
+    }
+    emit_task(fifo && !probe->callbackReentry ? "pass" : "reentry-or-fifo-failure", task);
+    exit(fifo && !probe->callbackReentry ? 0 : 5);
+}
+
+static void enqueue_task(dispatch_queue_t queue, int id, dispatch_function_t callback)
+{
+    ProbeTask *task = &tasks[state.enqueued];
+    task->probe = &state;
+    task->id = id;
+    ++state.enqueued;
+    dispatch_async_f(queue, task, callback);
+}
+
+static void first_batch_callback(void *context)
+{
+    ProbeTask *task = context;
+    task_callback(context);
+    emit_task("first-batch-complete", task);
+    atomic_store_explicit(&firstBatchDone, 1, memory_order_release);
+}
+
+static void *requeue_worker_main(void *context)
+{
+    (void)context;
+    const mach_port_t reply = mach_reply_port();
+    for (int poll = 0; poll < 100000 && !atomic_load_explicit(&firstBatchDone, memory_order_acquire); ++poll) {
+        mach_msg_header_t message = {0};
+        message.msgh_local_port = reply;
+        message.msgh_size = sizeof(message);
+        (void)mach_msg(&message, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0,
+            sizeof(message), reply, 0, MACH_PORT_NULL);
+    }
+    if (!atomic_load_explicit(&firstBatchDone, memory_order_acquire)) return NULL;
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    enqueue_task(mainQueue, 200, task_callback);
+    enqueue_task(mainQueue, 201, task_callback);
+    enqueue_task(mainQueue, 202, task_finish_callback);
+    return NULL;
+}
+
+static int run_requeue(void)
+{
+    state.mode = "requeue";
+    atomic_store_explicit(&firstBatchDone, 0, memory_order_relaxed);
+    dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    enqueue_task(mainQueue, 10, task_callback);
+    enqueue_task(mainQueue, 11, task_callback);
+    enqueue_task(mainQueue, 100, first_batch_callback);
+    pthread_t worker = {0};
+    const int workerError = pthread_create(&worker, NULL, requeue_worker_main, NULL);
+    if (workerError != 0) {
+        emit("worker-create-failed", -1);
+        return 2;
+    }
+    emit("dispatch-main-entry", -1);
+    dispatch_main();
+    return 3;
+}
+
 static int run_dispatch_after(void)
 {
     state.mode = "dispatch-after";
     dispatch_queue_t mainQueue = dispatch_get_main_queue();
     const int64_t delays[] = {100000000, 200000000, 300000000, 400000000};
     for (int i = 0; i < 4; ++i) {
-        const int index = state.enqueued++;
-        emit("after-enqueue", index);
+        tasks[i].probe = &state;
+        tasks[i].id = i;
+        ++state.enqueued;
+        emit_task("after-enqueue", &tasks[i]);
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, delays[i]), mainQueue,
-            &state, i == 3 ? finish_callback : probe_callback);
+            &tasks[i], i == 3 ? task_finish_callback : task_callback);
     }
     emit("dispatch-main-entry", -1);
     dispatch_main();
@@ -360,6 +469,8 @@ int main(int argc, char **argv)
     return run_thread_create();
 #elif PROBE_MODE == MODE_THREAD_RUNNING
     return run_thread_running();
+#elif PROBE_MODE == MODE_REQUEUE
+    return run_requeue();
 #else
 #error "Unsupported PROBE_MODE"
 #endif
