@@ -4,6 +4,7 @@
 #include <mach/vm_map.h>
 #include <mach/task.h>
 #include <mach/mach_init.h>
+#include <mach/message.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -223,6 +224,12 @@ static void enqueue_task(dispatch_queue_t queue, int id, dispatch_function_t cal
     dispatch_async_f(queue, task, callback);
 }
 
+static void global_init_callback(void *context)
+{
+    (void)context;
+    emit("global-init-fired", -1);
+}
+
 static void first_batch_callback(void *context)
 {
     ProbeTask *task = context;
@@ -301,6 +308,8 @@ static int run_cf_requeue(void)
         mainPort);
     fflush(stderr);
     dispatch_queue_t mainQueue = dispatch_get_main_queue();
+    // Clean requeue: first batch now, worker submits the second batch after the
+    // main thread sleeps, all via the real dispatch_async_f main-queue path.
     enqueue_task(mainQueue, 10, task_callback);
     enqueue_task(mainQueue, 11, task_callback);
     enqueue_task(mainQueue, 100, first_batch_callback);
