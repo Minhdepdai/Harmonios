@@ -875,7 +875,7 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     Some(0)
 }
 
-fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
+pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
     if !vector {
         if let Some(result) = receive_timer_once(process, frame) {
             return Some(result);
