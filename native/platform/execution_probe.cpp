@@ -523,6 +523,44 @@ bool SceneIdleStackMatches(const State &state)
 }
 #endif
 
+uint64_t GuestObjcRuntimeSymbol(const char *name);
+// One-time: point CARenderServerGetServerPort's QuartzCore global at special
+// port index 9 (served by task_get_special_port -> our render-server stub) so
+// the guest can connect and emit DisplayLists. The cache is slid, so decode the
+// global's runtime address from the PC-relative adrp inside the function.
+static void EnsureRenderServerPort(const HmCacheImage *guest) {
+    static bool attempted = false;
+    if (attempted || !guest) return;
+    attempted = true;
+    // CARenderServerGetServerPort is a QuartzCore function (not in the ObjC
+    // runtime symbol table), so resolve it by its cache offset from the base.
+    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    if (!base) return;
+    const uint64_t fn = base + 0x43ff1e0ULL;
+    uint64_t globalAddr = 0;
+    for (uint32_t off = 0; off < 0x120 && !globalAddr; off += 4) {
+        uint32_t insn = 0;
+        if (hm_guest_copy_in(guest, fn + off, reinterpret_cast<uint8_t *>(&insn), 4)) continue;
+        if ((insn & 0x9F000000u) == 0x90000000u && (insn & 0x1Fu) == 23u) { // adrp x23
+            const uint64_t adrpPc = fn + off;
+            int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
+            imm |= (insn >> 29) & 0x3;
+            if (imm & (1LL << 20)) imm -= (1LL << 21);
+            const uint64_t page = (adrpPc & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12);
+            globalAddr = page + 0x65c; // [x23, #1628]
+        }
+    }
+    if (!globalAddr) return;
+    hm_cache_data_fault(guest, globalAddr);
+    const uint32_t idx = 9;
+    hm_guest_copy_out(guest, globalAddr, reinterpret_cast<const uint8_t *>(&idx), 4);
+    uint32_t readBack = 0;
+    hm_guest_copy_in(guest, globalAddr, reinterpret_cast<uint8_t *>(&readBack), 4);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Render-server global @0x%{public}llx -> 9 (readback 0x%{public}x)",
+        (unsigned long long)globalAddr, readBack);
+}
+
 bool DispatchDarwinTrap(int number, void *context)
 {
 #if defined(__aarch64__)
@@ -531,6 +569,12 @@ bool DispatchDarwinTrap(int number, void *context)
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+    // Render-server port provision is DISABLED: writing the QuartzCore global
+    // succeeds (EnsureRenderServerPort's adrp-decode is verified, readback=9) but
+    // the guest then faults — the write lands before CA init and corrupts an
+    // adjacent field / is read too early. Re-enable once the exact global layout
+    // and CA connection moment are confirmed.
+    // if (activeGuest) EnsureRenderServerPort(activeGuest);
     if (!activeProbe || !proc) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "DispatchDarwinTrap unhandled: activeProbe=%{public}p proc=%{public}p pc=0x%{public}llx insn=0x%{public}x",
