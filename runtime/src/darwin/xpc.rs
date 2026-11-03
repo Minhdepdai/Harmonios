@@ -431,19 +431,32 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             if size != 52 || word(request, 0)? & 0x8000_ffff != 0x8000_0013 {
                 return None;
             }
-            // Wire truth (captured 52B): descriptor 1 = MOVE_RECEIVE port at
-            // word 28 (disp byte 37 = 16); descriptor 2 at word 40 is the
-            // fileport-ish auxiliary (disp byte 49). Accept structurally.
+            // Descriptor layout per XNU osfmk/mach/message.h (LP64 userspace
+            // keeps pad1, so a port descriptor is 12 bytes):
+            //   name u32 @+0, pad1 u32 @+4, pad2 u16 @+8, disposition u8 @+10,
+            //   type u8 @+11. With count==2 and 24 bytes of descriptor space,
+            //   both descriptors are 12-byte slots. disposition 20 =
+            //   MACH_MSG_TYPE_MAKE_SEND (a port-RIGHT transfer, NOT a fileport).
             let receive = word(request, 28)?;
             let aux = word(request, 40)?;
-            let disp1 = u32::from(*request.get(37).unwrap_or(&0));
-            let disp2 = u32::from(*request.get(49).unwrap_or(&0));
+            let tail1 = word(request, 36)?;
+            let tail2 = word(request, 48)?;
+            let disp1 = tail1 >> 16 & 0xff; // byte 38
+            let type1 = tail1 >> 24 & 0xff; // byte 39
+            let disp2 = tail2 >> 16 & 0xff; // byte 50
+            let type2 = tail2 >> 24 & 0xff; // byte 51
             if let Some(console) = process.console {
-                let mut writer = FixedWriter::<128>::new();
+                let mut writer = FixedWriter::<160>::new();
                 let _ = writeln!(
                     writer,
-                    "pipe reg parsed: recv=0x{:x} aux=0x{:x} disp1={} disp2={}",
-                    receive, aux, disp1, disp2
+                    "pipe reg parsed: d1 name=0x{:x} pad2=0x{:x} disp={} type={} | d2 name=0x{:x} disp={} type={}",
+                    receive,
+                    tail1 & 0xffff,
+                    disp1,
+                    type1,
+                    aux,
+                    disp2,
+                    type2
                 );
                 unsafe {
                     console(
@@ -453,6 +466,27 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                         writer.as_bytes().len(),
                     );
                 }
+            }
+            // Only the proven port-descriptor shape is accepted; anything else
+            // is an explicit protocol error, not a silent drop.
+            if type1 != 0 || type2 != 0 {
+                if let Some(console) = process.console {
+                    let mut writer = FixedWriter::<96>::new();
+                    let _ = writeln!(
+                        writer,
+                        "pipe reg REJECTED: non-port descriptor type {}/{}",
+                        type1, type2
+                    );
+                    unsafe {
+                        console(
+                            process.host_context,
+                            2,
+                            writer.as_bytes().as_ptr(),
+                            writer.as_bytes().len(),
+                        );
+                    }
+                }
+                return None;
             }
             if !process.ports.has_receive(receive) {
                 return None;
@@ -464,16 +498,22 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 return Some(0);
             };
             *slot = receive;
-            // Establish the pipe. Real launchd answers the just-transferred
-            // receive right with the pipe endpoint (a send right); until the
-            // client receives it, its connection keeps a token in the send
-            // field and every modern lookup fails locally with EPIPE(32).
-            if buffers.pipe_port == 0 {
+            // Establish the pipe. Descriptor semantics (wire-verified):
+            //   d1 = MOVE_RECEIVE(16) of `receive` (0x2503) - the launchd-side
+            //        request port: the client SENDS pipe requests here.
+            //   d2 = MAKE_SEND(20) of `client_recv` (0x2403) - the client's
+            //        receive port: launchd SENDS the pipe endpoint here.
+            // Until the client receives the endpoint, its connection keeps a
+            // token in the send field and every modern lookup fails locally
+            // with EPIPE(32). The first experiment queued the endpoint to d1;
+            // the delivery witness proved the guest never receives there.
+            let client_recv = aux;
+            if buffers.pipe_port == 0 && process.ports.has_receive(client_recv) {
                 if let Ok(pipe) = process.ports.construct(0x10) {
                     let mut msg = [0u8; 44];
                     put(&mut msg, 0, 0x8000_1200);
                     put(&mut msg, 4, 44);
-                    put(&mut msg, 8, receive);
+                    put(&mut msg, 8, client_recv);
                     put(&mut msg, 20, 0x7730_3074);
                     put(&mut msg, 24, 1); // one port descriptor
                     put(&mut msg, 28, pipe);
@@ -482,15 +522,15 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                         let m = &mut buffers.local_messages[buffers.local_message_count];
                         m.bytes[..44].copy_from_slice(&msg);
                         m.length = 44;
-                        m.port = receive;
+                        m.port = client_recv;
                         buffers.local_message_count += 1;
                         buffers.pipe_port = pipe;
                         if let Some(console) = process.console {
                             let mut writer = FixedWriter::<96>::new();
                             let _ = writeln!(
                                 writer,
-                                "pipe established: endpoint=0x{:x} -> recv=0x{:x}",
-                                pipe, receive
+                                "pipe established: endpoint=0x{:x} -> client_recv=0x{:x}",
+                                pipe, client_recv
                             );
                             unsafe {
                                 console(
@@ -910,7 +950,7 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let length = message.length;
         // Witness: deliveries to the launchd-pipe registration port show
         // whether the guest actually picks up the queued pipe endpoint.
-        if buffers.connections.contains(&message.port) && message.length == 44 {
+        if message.length == 44 && word(&message.bytes, 20) == Some(0x7730_3074) {
             if let Some(console) = process.console {
                 let mut writer = FixedWriter::<96>::new();
                 let _ = writeln!(
@@ -1086,6 +1126,45 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sanitized protocol test for the launchd pipe registration, built from
+    /// the on-device wire capture (52 bytes, remote=0x1403, id "w00t").
+    /// Locks the raw descriptor tail words so any future capture drift fails
+    /// here instead of being mis-decoded. NOTE: under the XNU message.h
+    /// layout (LP64 userspace port descriptor = 12 bytes: name, pad1,
+    /// pad2:16, disposition@+10, type@+11): descriptor 1 =
+    /// MOVE_RECEIVE(disposition 16) of the launchd-side request port,
+    /// descriptor 2 = MAKE_SEND(disposition 20) of the client's receive
+    /// port. Both are plain PORT type - no fileport anywhere. Earlier
+    /// "fileport" and "unknown type 3" readings were hex-transcription
+    /// errors, corrected by programmatic decode of the capture.
+    #[test]
+    fn pipe_registration_wire_capture_decode() {
+        let msg = hex(concat!(
+            "13001380340000000314000000000000030f00007430307702000000",
+            "032500000000000000001000032400000000000000001400"
+        ));
+        assert_eq!(msg.len(), 52);
+        assert_eq!(word(&msg, 4), Some(52)); // msgh_size
+        assert_eq!(word(&msg, 8), Some(0x1403)); // remote
+        assert_eq!(word(&msg, 12), Some(0)); // msgh_local (fire-and-forget)
+        assert_eq!(word(&msg, 20), Some(0x7730_3074)); // "w00t"
+        assert_eq!(word(&msg, 24), Some(2)); // descriptor count
+        // Descriptor 1 @28 (12-byte slot, XNU message.h LP64 layout:
+        // name u32, pad1 u32, pad2 u16 @+8, disposition u8 @+10, type u8 @+11).
+        assert_eq!(word(&msg, 28), Some(0x2503)); // name
+        let tail1 = word(&msg, 36).unwrap();
+        assert_eq!(tail1, 0x0010_0000);
+        assert_eq!(tail1 >> 16 & 0xff, 16); // disposition byte 38 = MOVE_RECEIVE
+        assert_eq!(tail1 >> 24 & 0xff, 0x00); // type byte 39 = PORT
+        // Descriptor 2 @40: MOVE_SEND of the client's receive port.
+        assert_eq!(word(&msg, 40), Some(0x2403)); // name
+        let tail2 = word(&msg, 48).unwrap();
+        assert_eq!(tail2, 0x0014_0000);
+        assert_eq!(tail2 >> 16 & 0xff, 20); // disposition byte 50 = MAKE_SEND
+        assert_eq!(tail2 >> 24 & 0xff, 0x00); // type byte 51 = PORT
+    }
+
     use std::ffi::c_void;
     use std::sync::atomic::AtomicU64;
 
@@ -1444,6 +1523,16 @@ mod tests {
         }
         let frame = vector(&mut memory, listener, 0, 0x7730_3074, 0x8000_0013, &checkin);
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+        // The accepted registration queues the pipe endpoint (44B, id
+        // "w00t") to the client's receive port (descriptor 2 target); drain
+        // and verify it so the rest of the sequence sees an empty queue.
+        let drain_frame = TrapFrame {
+            number: -47,
+            arguments: [4096, 0x4_0700_420e, 0, 0, 0, u64::from(client) << 32, 1024, 0],
+            ..Default::default()
+        };
+        assert_eq!(super::super::ipc::message2(&process, &drain_frame), Some(0));
+        assert_eq!(word(&memory[4096..], 20), Some(0x7730_3074));
         let frame = vector(&mut memory, peer, reply, 0x4000_0000, 0x1513, &batch(1));
         memory[24..32].copy_from_slice(&6000u64.to_le_bytes());
         put(&mut memory, 40, 40);
