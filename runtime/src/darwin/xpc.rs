@@ -31,9 +31,26 @@ const MAX_TRAILER_SIZE: usize = 68;
 const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZE;
 
 /// Zero-allocation bounded stack buffer for logging on the trap hot-path.
-struct FixedWriter<const N: usize> {
+pub(crate) struct FixedWriter<const N: usize> {
     buf: [u8; N],
     len: usize,
+}
+
+/// One-line guest-stderr diagnostic used by trap-path witnesses.
+pub(crate) fn console_line(process: &Process, line: std::fmt::Arguments<'_>) {
+    if let Some(console) = process.console {
+        let mut writer = FixedWriter::<256>::new();
+        let _ = std::io::Write::write_fmt(&mut writer, line);
+        let _ = std::io::Write::write_all(&mut writer, b"\n");
+        unsafe {
+            console(
+                process.host_context,
+                2,
+                writer.as_bytes().as_ptr(),
+                writer.as_bytes().len(),
+            );
+        }
+    }
 }
 
 impl<const N: usize> FixedWriter<N> {

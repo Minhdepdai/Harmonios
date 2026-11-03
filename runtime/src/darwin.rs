@@ -28,7 +28,7 @@ pub use threads::{DynamicThreadStart, DynamicThreadState};
 mod ulock;
 mod workloop_sync;
 mod workqueue;
-mod xpc;
+pub(crate) mod xpc;
 
 pub type VmProtect = unsafe extern "C" fn(*const c_void, u64, u64, u32, u32) -> u32;
 pub type GetEntropy = unsafe extern "C" fn(*const c_void, u64, u64) -> u32;
@@ -1647,6 +1647,17 @@ pub unsafe extern "C" fn hm_process_set_display(
 }
 
 /// Return the local CoreAnimation render-server port for explicit client binding.
+/// Return the task's bootstrap port name. libxpc caches it in its per-task
+/// object; CARenderServerGetServerPort requires a live (non-null, non-dead)
+/// value in that slot before it will look up "com.apple.CARenderServer".
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_bootstrap_port(process: *mut Process) -> u32 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    ipc::bootstrap_service(process).unwrap_or(0)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -> u32 {
     let Some(process) = process.as_ref() else {
