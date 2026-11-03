@@ -131,42 +131,71 @@ struct AppRunner {
       let manifest: TargetManifest | undefined = undefined;
       let packagedTarget = false;
 
+      const packagedManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
+      const packagedManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(packagedManifestBytes.buffer.slice(packagedManifestBytes.byteOffset,
+          packagedManifestBytes.byteOffset + packagedManifestBytes.byteLength))
+      )) as TargetManifest;
+
       const appsDir = `${context.filesDir}/apps`;
       if (fs.accessSync(appsDir)) {
+        // Highest priority: the guest-only install marker names exactly one
+        // pushed bundle; it wins even among many filesDir/apps entries.
+        const markerPath = `${appsDir}/.guest-only-current`;
+        if (fs.accessSync(markerPath)) {
+          try {
+            const marked = fs.readTextSync(markerPath).trim();
+            const markedManifestPath = `${appsDir}/${marked}/manifest.json`;
+            if (marked && fs.accessSync(markedManifestPath)) {
+              manifest = JSON.parse(fs.readTextSync(markedManifestPath)) as TargetManifest;
+              if (!manifest.bundleDirectory) {
+                manifest.bundleDirectory = marked;
+              }
+            } else {
+              fs.unlinkSync(markerPath);
+            }
+          } catch (_) {}
+        }
+      }
+      if (!manifest && fs.accessSync(appsDir)) {
         const entries = fs.listFileSync(appsDir);
+        let pushedCount = 0;
+        let pushedGuest: TargetManifest | undefined = undefined;
         for (const entry of entries) {
           const manifestPath = `${appsDir}/${entry}/manifest.json`;
           if (fs.accessSync(manifestPath)) {
             try {
               const content = fs.readTextSync(manifestPath);
               const extra = JSON.parse(content) as TargetManifest;
+              if (!extra.bundleDirectory) {
+                extra.bundleDirectory = entry;
+              }
               if (extra.bundleId === this.bundleId || entry === `${this.appName}.app` || extra.name === this.appName) {
                 manifest = extra;
-                if (!manifest.bundleDirectory) {
-                  manifest.bundleDirectory = entry;
-                }
                 break;
+              }
+              // The packaged target also lands in filesDir on first launch;
+              // only bundles that differ from it count as pushed guests.
+              if (extra.sha256 !== packagedManifest.sha256) {
+                pushedCount += 1;
+                pushedGuest = extra;
               }
             } catch (_) {}
           }
         }
+        // Bare `aa start` launches carry no Want parameters, so the id match
+        // above fails; a single pushed guest (guest-only install) then
+        // unambiguously identifies what to run. Zero or many fall through to
+        // the packaged target.
+        if (!manifest && pushedCount === 1) {
+          manifest = pushedGuest;
+        }
       }
 
+      // A guest pushed into filesDir/apps (fast guest-only install, see
+      // `harmonios install --guest-only`) always wins; only fresh installs
+      // with no pushed guest fall back to the packaged target.
       if (!manifest) {
-        packagedTarget = true;
-        const targetManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
-        manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
-          new Uint8Array(targetManifestBytes.buffer.slice(targetManifestBytes.byteOffset,
-            targetManifestBytes.byteOffset + targetManifestBytes.byteLength))
-        )) as TargetManifest;
-      }
-
-      const packagedManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
-      const packagedManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
-        new Uint8Array(packagedManifestBytes.buffer.slice(packagedManifestBytes.byteOffset,
-          packagedManifestBytes.byteOffset + packagedManifestBytes.byteLength))
-      )) as TargetManifest;
-      if (!manifest || manifest.sha256 !== packagedManifest.sha256) {
         manifest = packagedManifest;
         packagedTarget = true;
       }

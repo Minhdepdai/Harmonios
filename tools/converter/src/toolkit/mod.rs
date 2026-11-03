@@ -345,12 +345,23 @@ pub(crate) fn pack_target(input: &Path, out: &Path) -> Result<()> {
 }
 
 pub(crate) fn install_ipa(
-    ipa: &Path,
+    input: &Path,
     device: Option<&str>,
     bundle: Option<&str>,
     no_launch: bool,
+    guest_only: bool,
 ) -> Result<()> {
-    fixtures::prepare_ipa(Some(ipa))?;
+    if input.is_dir() {
+        fixtures::prepare_app(input)?;
+    } else {
+        fixtures::prepare_ipa(Some(input))?;
+    }
+    if guest_only {
+        // Fast path: the host stays untouched. Push the staged bundle into the
+        // app sandbox (filesDir/apps); AppRunner prefers it over the packaged
+        // target. Requires the host to have been fully installed once.
+        return device::push_guest(device, bundle.unwrap_or("fun.oboard.hamintosh"));
+    }
     let mut args = vec![
         "--output".into(),
         root()

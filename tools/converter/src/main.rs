@@ -16,7 +16,7 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa> [--device <id>] [--bundle <name>] [--no-launch]
+    harmonios install <App.ipa|App.app> [--device <id>] [--bundle <name>] [--no-launch] [--guest-only]
     harmonios convert <App.ipa> [--out <output_dir>]
     harmonios inspect <App.ipa>
     harmonios list [--device <id>]
@@ -56,6 +56,7 @@ Usage:
 
 Examples:
     harmonios install /path/to/MyCoolApp.ipa
+    harmonios install /path/to/MyCoolApp.app
     harmonios inspect /path/to/MyCoolApp.ipa
     harmonios convert /path/to/MyCoolApp.ipa --out ./dist
     harmonios list
@@ -109,12 +110,13 @@ fn cmd_convert(ipa_path: &Path, out_dir: Option<PathBuf>) -> Result<(), String> 
 }
 
 fn cmd_install(
-    ipa_path: &Path,
+    input_path: &Path,
     device_opt: Option<&str>,
     bundle_opt: Option<&str>,
     no_launch: bool,
+    guest_only: bool,
 ) -> Result<(), String> {
-    toolkit::install_ipa(ipa_path, device_opt, bundle_opt, no_launch)
+    toolkit::install_ipa(input_path, device_opt, bundle_opt, no_launch, guest_only)
 }
 
 fn cmd_list(device_opt: Option<&str>) -> Result<(), String> {
@@ -185,13 +187,14 @@ fn main() {
         }
         "install" => {
             if args.len() < 3 {
-                eprintln!("Error: install requires an IPA path");
+                eprintln!("Error: install requires an App.ipa or App.app path");
                 std::process::exit(1);
             }
-            let ipa_path = Path::new(&args[2]);
+            let input_path = Path::new(&args[2]);
             let mut device_opt = None;
             let mut bundle_opt = None;
             let mut no_launch = false;
+            let mut guest_only = false;
 
             let mut idx = 3;
             while idx < args.len() {
@@ -204,11 +207,14 @@ fn main() {
                 } else if args[idx] == "--no-launch" {
                     no_launch = true;
                     idx += 1;
+                } else if args[idx] == "--guest-only" {
+                    guest_only = true;
+                    idx += 1;
                 } else {
                     idx += 1;
                 }
             }
-            cmd_install(ipa_path, device_opt, bundle_opt, no_launch)
+            cmd_install(input_path, device_opt, bundle_opt, no_launch, guest_only)
         }
         "list" => {
             let mut device_opt = None;

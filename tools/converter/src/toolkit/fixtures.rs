@@ -1,5 +1,11 @@
 use super::{hash, read, root, run, write, write_json, Result};
-use std::{collections::BTreeSet, fmt::Write as _, io::Read, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    io::Read,
+    path::{Path, PathBuf},
+    process::Command,
+};
 const CODE: &[u8] = &[0x40, 5, 0x80, 0x52, 0xc0, 3, 0x5f, 0xd6];
 fn u32s(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -25,17 +31,33 @@ pub fn probe(code: &[u8]) -> Vec<u8> {
     b.extend(code);
     b
 }
-pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
+fn write_probe_fixtures() -> Result<()> {
     let raw = root().join("harmonios/src/main/resources/rawfile");
     write(&raw.join("probes/execution_probe.bin"), CODE)?;
     write(&raw.join("probes/return42.macho"), probe(CODE))?;
     write(&root().join("tests/fixtures/return42.macho"), probe(CODE))?;
-    let Some(ipa) = ipa else { return Ok(()) };
-    let file = std::fs::File::open(ipa).map_err(|e| e.to_string())?;
-    let mut z = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    Ok(())
+}
+/// A virtual archive member: either an entry of the source IPA zip or a file
+/// of the source .app directory, named with the same `Payload/<App>.app/...`
+/// layout so both inputs share validation and staging.
+struct Member {
+    name: String,
+    dir: bool,
+    zip: Option<usize>,
+    file: Option<PathBuf>,
+}
+const STAGING_LIMIT: u64 = 512 * 1024 * 1024;
+fn is_top_level_info_plist(name: &str) -> bool {
+    name.starts_with("Payload/")
+        && name.ends_with(".app/Info.plist")
+        && name.matches('/').count() == 2
+}
+fn collect_zip_members(z: &mut zip::ZipArchive<std::fs::File>) -> Result<(Vec<Member>, String)> {
     let mut names = BTreeSet::new();
     let mut total = 0u64;
     let mut info = None;
+    let mut members = vec![];
     for i in 0..z.len() {
         let m = z.by_index(i).map_err(|e| e.to_string())?;
         let n = m.name();
@@ -47,25 +69,130 @@ pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
             return Err(format!("unsafe/duplicate IPA member: {n}"));
         }
         total = total.checked_add(m.size()).ok_or("IPA size overflow")?;
-        if total > 512 * 1024 * 1024 {
+        if total > STAGING_LIMIT {
             return Err("IPA exceeds staging limit".into());
         }
-        if n.starts_with("Payload/")
-            && n.ends_with(".app/Info.plist")
-            && n.matches('/').count() == 2
-        {
+        if is_top_level_info_plist(n) {
             if info.is_some() {
                 return Err("multiple top-level apps".into());
             }
             info = Some(n.to_owned())
         }
+        members.push(Member {
+            name: n.to_owned(),
+            dir: m.is_dir(),
+            zip: Some(i),
+            file: None,
+        });
     }
     let info = info.ok_or("missing top-level App Info.plist")?;
-    let mut data = vec![];
-    z.by_name(&info)
+    Ok((members, info))
+}
+fn collect_app_members(app: &Path) -> Result<(Vec<Member>, String)> {
+    if !app.is_dir() {
+        return Err(format!("app bundle is not a directory: {:?}", app));
+    }
+    let bundle_dir = app
+        .file_name()
+        .ok_or("invalid app bundle name")?
+        .to_string_lossy()
+        .into_owned();
+    let mut names = BTreeSet::new();
+    let mut total = 0u64;
+    let mut info = None;
+    let mut members = vec![];
+    collect_dir_members(
+        app,
+        Path::new(""),
+        &bundle_dir,
+        &mut names,
+        &mut total,
+        &mut info,
+        &mut members,
+    )?;
+    let info = info.ok_or("missing top-level App Info.plist")?;
+    Ok((members, info))
+}
+fn collect_dir_members(
+    dir: &Path,
+    rel: &Path,
+    bundle_dir: &str,
+    names: &mut BTreeSet<String>,
+    total: &mut u64,
+    info: &mut Option<String>,
+    members: &mut Vec<Member>,
+) -> Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
         .map_err(|e| e.to_string())?
-        .read_to_end(&mut data)
+        .collect::<std::result::Result<_, _>>()
         .map_err(|e| e.to_string())?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel_child = if rel.as_os_str().is_empty() {
+            Path::new(&name).to_path_buf()
+        } else {
+            rel.join(&name)
+        };
+        if rel_child
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with("._"))
+        {
+            continue;
+        }
+        let vname = format!("Payload/{bundle_dir}/{}", rel_child.to_string_lossy());
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("unsafe/duplicate app member: {vname}"));
+        }
+        if meta.is_dir() {
+            collect_dir_members(&path, &rel_child, bundle_dir, names, total, info, members)?;
+            continue;
+        }
+        if !names.insert(vname.clone()) {
+            return Err(format!("unsafe/duplicate app member: {vname}"));
+        }
+        *total = total.checked_add(meta.len()).ok_or("app size overflow")?;
+        if *total > STAGING_LIMIT {
+            return Err("app exceeds staging limit".into());
+        }
+        if is_top_level_info_plist(&vname) {
+            if info.is_some() {
+                return Err("multiple top-level apps".into());
+            }
+            *info = Some(vname.clone());
+        }
+        members.push(Member {
+            name: vname,
+            dir: false,
+            zip: None,
+            file: Some(path),
+        });
+    }
+    Ok(())
+}
+fn read_zip_member(z: &mut zip::ZipArchive<std::fs::File>, m: &Member) -> Result<Vec<u8>> {
+    let mut b = vec![];
+    z.by_index(m.zip.ok_or("member missing zip source")?)
+        .map_err(|e| e.to_string())?
+        .read_to_end(&mut b)
+        .map_err(|e| e.to_string())?;
+    Ok(b)
+}
+fn stage_bundle(
+    members: &[Member],
+    info: &str,
+    source: &Path,
+    dest_root: &Path,
+    mut read_member: impl FnMut(&Member) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let raw = dest_root.join("harmonios/src/main/resources/rawfile");
+    let info_member = members
+        .iter()
+        .find(|m| m.name == info)
+        .ok_or("missing top-level App Info.plist")?;
+    let data = read_member(info_member)?;
     let p = plist::Value::from_reader(std::io::Cursor::new(data)).map_err(|e| e.to_string())?;
     let dict = p.as_dictionary().ok_or("Info.plist is not dictionary")?;
     let get = |k: &str| dict.get(k).and_then(plist::Value::as_string);
@@ -79,7 +206,7 @@ pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
     }
     let bundle = info.strip_suffix("/Info.plist").unwrap();
     let dir = Path::new(bundle).file_name().ok_or("invalid bundle")?;
-    let imported = root().join("artifacts/imported").join(dir);
+    let imported = dest_root.join("artifacts/imported").join(dir);
     let target = raw.join("target");
     let staged = target.join("bundle");
     for d in [&imported, &staged] {
@@ -89,20 +216,18 @@ pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
     }
     let prefix = format!("{bundle}/");
     let mut files = vec![];
-    for i in 0..z.len() {
-        let mut m = z.by_index(i).map_err(|e| e.to_string())?;
-        if m.is_dir() {
+    for m in members {
+        if m.dir {
             continue;
         }
-        let Some(rel) = m.name().strip_prefix(&prefix) else {
+        let Some(rel) = m.name.strip_prefix(&prefix) else {
             continue;
         };
         if rel.split('/').any(|component| component.starts_with("._")) {
             continue;
         }
         let rel = rel.to_owned();
-        let mut b = vec![];
-        m.read_to_end(&mut b).map_err(|e| e.to_string())?;
+        let b = read_member(m)?;
         write(&imported.join(&rel), &b)?;
         write(&staged.join(&rel), &b)?;
         files.push(rel)
@@ -110,9 +235,70 @@ pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
     files.sort();
     let binary = read(&imported.join(exe))?;
     write(&target.join("executable"), &binary)?;
-    let manifest = serde_json::json!({"name":get("CFBundleDisplayName").or_else(||get("CFBundleName")).unwrap_or(exe),"bundleId":get("CFBundleIdentifier").ok_or("missing bundle ID")?,"executable":exe,"version":get("CFBundleShortVersionString").unwrap_or("unknown"),"minimumOS":get("MinimumOSVersion").unwrap_or("unknown"),"sdk":get("DTSDKName").unwrap_or("unknown"),"sha256":hash(&binary),"sourceIPA":ipa.canonicalize().map_err(|e|e.to_string())?,"bundleDirectory":dir.to_string_lossy(),"bundleFiles":files});
+    let manifest = serde_json::json!({"name":get("CFBundleDisplayName").or_else(||get("CFBundleName")).unwrap_or(exe),"bundleId":get("CFBundleIdentifier").ok_or("missing bundle ID")?,"executable":exe,"version":get("CFBundleShortVersionString").unwrap_or("unknown"),"minimumOS":get("MinimumOSVersion").unwrap_or("unknown"),"sdk":get("DTSDKName").unwrap_or("unknown"),"sha256":hash(&binary),"sourceIPA":source.canonicalize().map_err(|e|e.to_string())?,"bundleDirectory":dir.to_string_lossy(),"bundleFiles":files});
     write_json(&target.join("manifest.json"), &manifest)?;
     println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
+    Ok(())
+}
+fn stage_ipa_at(ipa: &Path, dest_root: &Path) -> Result<()> {
+    let file = std::fs::File::open(ipa).map_err(|e| e.to_string())?;
+    let mut z = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let (members, info) = collect_zip_members(&mut z)?;
+    stage_bundle(&members, &info, ipa, dest_root, |m| read_zip_member(&mut z, m))
+}
+fn stage_app_at(app: &Path, dest_root: &Path) -> Result<()> {
+    let (members, info) = collect_app_members(app)?;
+    stage_bundle(&members, &info, app, dest_root, |m| {
+        std::fs::read(m.file.as_ref().ok_or("member missing file source")?)
+            .map_err(|e| e.to_string())
+    })
+}
+pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
+    write_probe_fixtures()?;
+    let Some(ipa) = ipa else { return Ok(()) };
+    stage_ipa_at(ipa, &root())
+}
+pub fn prepare_app(app: &Path) -> Result<()> {
+    if std::env::var_os("HM_PREPARE_DEBUG").is_some() {
+        eprintln!("[prepare_app] input={:?} root={:?}", app, root());
+    }
+    write_probe_fixtures().map_err(|e| format!("write_probe_fixtures: {e}"))?;
+    // stage_bundle wipes artifacts/imported/<App>.app before writing. When the
+    // input bundle IS that staged copy (guest-only reinstall), snapshot it to a
+    // temp dir first so the member reads below still have a source.
+    let canonical = app.canonicalize().map_err(|e| e.to_string())?;
+    let imported = root().join("artifacts/imported");
+    if canonical.starts_with(&imported) {
+        // Keep the original <Name>.app directory name: member naming and the
+        // manifest's bundleDirectory derive from it.
+        let file_name = canonical
+            .file_name()
+            .ok_or("invalid bundle")?
+            .to_owned();
+        let temp = std::env::temp_dir()
+            .join(format!("harmonios-app-snapshot-{}", std::process::id()))
+            .join(file_name);
+        let _ = std::fs::remove_dir_all(&temp);
+        let result = copy_dir(&canonical, &temp)
+            .and_then(|_| stage_app_at(&temp, &root()));
+        let _ = std::fs::remove_dir_all(&temp);
+        result
+    } else {
+        stage_app_at(app, &root())
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(from).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let target = to.join(path.file_name().ok_or("invalid bundle member")?);
+        if path.is_dir() {
+            copy_dir(&path, &target)?;
+        } else {
+            std::fs::copy(&path, &target).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
 }
 pub fn pack_probe(input: &Path, out: &Path) -> Result<()> {
@@ -273,4 +459,126 @@ pub fn bootstrap(out: &Path, clang: &str, objcopy: &str) -> Result<()> {
     b.extend(payload);
     b[..header.len()].copy_from_slice(&header);
     write(&out.join("bootstrap.macho"), b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    const INFO_PLIST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>Test</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.example.test</string>
+    <key>CFBundleName</key>
+    <string>Test</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+</dict>
+</plist>
+"#;
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "harmonios-fixtures-{}-{}-{:?}",
+            tag,
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn fixture_app(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let app = dir.join("Test.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Info.plist"), INFO_PLIST).unwrap();
+        let exe = vec![0xcf, 0xfa, 0xed, 0xfe, 7, 7, 7, 7];
+        std::fs::write(app.join("Test"), &exe).unwrap();
+        std::fs::write(app.join("resource.bin"), b"owned fixture bytes").unwrap();
+        (app, exe)
+    }
+    fn fixture_ipa(dir: &Path, exe: &[u8]) -> PathBuf {
+        let ipa = dir.join("Test.ipa");
+        let file = std::fs::File::create(&ipa).unwrap();
+        let mut z = zip::ZipWriter::new(file);
+        let opts = zip::write::FileOptions::default();
+        z.add_directory("Payload/Test.app/", opts).unwrap();
+        for (name, bytes) in [
+            ("Payload/Test.app/Info.plist", INFO_PLIST.as_bytes()),
+            ("Payload/Test.app/Test", exe),
+            ("Payload/Test.app/resource.bin", &b"owned fixture bytes"[..]),
+        ] {
+            z.start_file(name, opts).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap();
+        ipa
+    }
+    #[test]
+    fn app_bundle_stages_same_layout_as_equivalent_ipa() {
+        let work = temp_dir("app-vs-ipa");
+        let (app, exe) = fixture_app(&work);
+        let ipa = fixture_ipa(&work, &exe);
+        let app_dest = work.join("app-dest");
+        let ipa_dest = work.join("ipa-dest");
+        stage_app_at(&app, &app_dest).unwrap();
+        stage_ipa_at(&ipa, &ipa_dest).unwrap();
+        for rel in [
+            "artifacts/imported/Test.app/Info.plist",
+            "artifacts/imported/Test.app/Test",
+            "artifacts/imported/Test.app/resource.bin",
+            "harmonios/src/main/resources/rawfile/target/bundle/Info.plist",
+            "harmonios/src/main/resources/rawfile/target/bundle/Test",
+            "harmonios/src/main/resources/rawfile/target/bundle/resource.bin",
+            "harmonios/src/main/resources/rawfile/target/executable",
+        ] {
+            assert_eq!(
+                read(&app_dest.join(rel)).unwrap(),
+                read(&ipa_dest.join(rel)).unwrap(),
+                "staged bytes diverge at {rel}"
+            );
+        }
+        let mut app_manifest: serde_json::Value = serde_json::from_slice(
+            &read(&app_dest.join("harmonios/src/main/resources/rawfile/target/manifest.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut ipa_manifest: serde_json::Value = serde_json::from_slice(
+            &read(&ipa_dest.join("harmonios/src/main/resources/rawfile/target/manifest.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        // The recorded source path necessarily differs between the two inputs.
+        for manifest in [&mut app_manifest, &mut ipa_manifest] {
+            manifest.as_object_mut().unwrap().remove("sourceIPA");
+        }
+        assert_eq!(app_manifest, ipa_manifest);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    #[test]
+    fn app_bundle_rejects_missing_info_plist() {
+        let work = temp_dir("missing-plist");
+        let app = work.join("Test.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Test"), b"binary").unwrap();
+        let err = stage_app_at(&app, &work.join("dest")).unwrap_err();
+        assert_eq!(err, "missing top-level App Info.plist");
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    #[test]
+    #[cfg(unix)]
+    fn app_bundle_rejects_symlink_members() {
+        let work = temp_dir("symlink");
+        let (app, _) = fixture_app(&work);
+        std::os::unix::fs::symlink("Test", app.join("linked-binary")).unwrap();
+        let err = stage_app_at(&app, &work.join("dest")).unwrap_err();
+        assert!(
+            err.starts_with("unsafe/duplicate app member:"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }
