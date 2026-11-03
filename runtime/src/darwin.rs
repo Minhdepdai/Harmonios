@@ -1658,6 +1658,16 @@ pub unsafe extern "C" fn hm_process_bootstrap_port(process: *mut Process) -> u32
     ipc::bootstrap_service(process).unwrap_or(0)
 }
 
+/// Bit 0 = the name has a send right, bit 1 = a receive right in this
+/// process's port table. Diagnostic for the libxpc lookup-connection study.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_port_rights(process: *mut Process, name: u32) -> u32 {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    u32::from(process.ports.has_send(name)) | (u32::from(process.ports.has_receive(name)) << 1)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -> u32 {
     let Some(process) = process.as_ref() else {

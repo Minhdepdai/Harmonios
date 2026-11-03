@@ -525,12 +525,14 @@ bool SceneIdleStackMatches(const State &state)
 
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 extern "C" uint32_t hm_process_bootstrap_port(HmProcess *process);
+extern "C" uint32_t hm_process_port_rights(HmProcess *process, uint32_t name);
 static uint64_t g_rsBootstrapSlot = 0;  // *(u32*) here must be a live bootstrap port
 static uint64_t g_rsEarlyByte = 0;      // byte[0x1e7021000+140] gate
 static uint64_t g_rsEarlyGlobal = 0;    // [0x1e3fd8000+0xAF8] early-return global
 static uint64_t g_rs3544 = 0;           // [0x1e7024000+3544] side-path global
 static uint64_t g_rsBssFlag = 0;        // byte[0x1e3fdb000+2416] branch flag
 static uint64_t g_rsLookUpFn = 0;       // runtime addr of bootstrap_look_up wrapper
+static uint64_t g_libxpcPage = 0;       // runtime page of the 0x1e016b000 libxpc data region
 // One-time: write the local CoreAnimation render-server PORT NAME into the
 // QuartzCore global that CARenderServerGetServerPort reads ([x23, #0x65c]).
 // Witness evidence (device hilog) proved the global holds a port NAME, not a
@@ -604,6 +606,7 @@ static void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             // so CA silently returns 0 after the mach_port_type gate. Chase and
             // fill it idempotently (below, every trap) once discovered.
             if (p128) g_rsBootstrapSlot = p128;
+            g_libxpcPage = page;  // 0x1e016b000 region: task object + connection root
             break;
         }
     }
@@ -2113,6 +2116,36 @@ extern "C" int HmProbeUiScene()
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "RS gates@call: earlyB=%{public}u earlyG=0x%{public}x g3544=0x%{public}x bssB=0x%{public}x slot=0x%{public}x",
         earlyB, earlyG, g3544v, bssB, slotV);
+    // libxpc lookup-connection witness: the send path (0x18059dae8) reads
+    // x25=[0x1e016b000+120], x24=[x25+24] (connection object), sends to
+    // [x24+24]. If that port is dead in our namespace the send fails with
+    // EPIPE(32) -> every bootstrap_look_up fails without a mach send.
+    if (activeGuest && g_libxpcPage) {
+        uint64_t root = 0;
+        if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120,
+                reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+            uint64_t conn = 0;
+            if (hm_guest_copy_in(activeGuest, root + 24,
+                    reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
+                uint8_t c0 = 0, c4 = 0;
+                uint32_t sendPort = 0;
+                hm_guest_copy_in(activeGuest, conn, &c0, 1);
+                hm_guest_copy_in(activeGuest, conn + 4, &c4, 1);
+                hm_guest_copy_in(activeGuest, conn + 24,
+                    reinterpret_cast<uint8_t *>(&sendPort), 4);
+                const uint32_t rights = sendPort
+                    ? hm_process_port_rights(activeProcess, sendPort) : 0;
+                // Dump the first 64 bytes of the connection object to classify
+                // the sendPort value (mach port vs fileport vs token).
+                uint32_t words[16] = {};
+                hm_guest_copy_in(activeGuest, conn, reinterpret_cast<uint8_t *>(words), 64);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u sendPort=0x%{public}x rights=%{public}u w4=0x%{public}x w8=0x%{public}x w12=0x%{public}x w16=0x%{public}x w20=0x%{public}x w28=0x%{public}x",
+                    (unsigned long long)conn, c0, c4, sendPort, rights,
+                    words[4], words[8], words[12], words[16], words[20], words[28]);
+            }
+        }
+    }
     // Diagnostic: call bootstrap_look_up("com.apple.CARenderServer") directly
     // through the same libxpc path CA uses. Distinguishes "libxpc lookup
     // mechanism broken" from "CA's call context differs".

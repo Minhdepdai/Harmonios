@@ -406,6 +406,24 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             }
         }
         if id == 0x7730_3074 {
+            // Ground-truth dump of the pipe-registration message (full wire
+            // bytes) before validation, for the native reference capture.
+            if let Some(console) = process.console {
+                let mut writer = FixedWriter::<192>::new();
+                let _ = write!(writer, "pipe reg msg:");
+                for byte in request.iter().take(52) {
+                    let _ = write!(writer, "{:02x}", byte);
+                }
+                let _ = writeln!(writer);
+                unsafe {
+                    console(
+                        process.host_context,
+                        2,
+                        writer.as_bytes().as_ptr(),
+                        writer.as_bytes().len(),
+                    );
+                }
+            }
             if size != 52
                 || word(request, 0)? & 0x8000_ffff != 0x8000_0013
                 || word(request, 12)? != 0

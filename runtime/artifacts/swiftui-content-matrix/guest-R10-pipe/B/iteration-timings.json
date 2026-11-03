@@ -1,0 +1,14 @@
+{
+  "bmInstallSeconds": 1.41282475,
+  "cacheHsp": "reuse",
+  "hapTransferSeconds": 46.612984041,
+  "identity": {
+    "bundle": "fun.oboard.hamintosh",
+    "cacheBytes": 2479823320,
+    "cacheSHA256": "d729ed6638bc6af76d590a1c6ce0ef7687b65f83ccb63c3d6625026bcf1d0239",
+    "module": "ioscache",
+    "ready": true,
+    "sha256": "f31056e97a895366ae562efbc6d6d78822c8cfeb2954016fe23432ae24e75b92"
+  },
+  "installSeconds": 48.535100542
+}
