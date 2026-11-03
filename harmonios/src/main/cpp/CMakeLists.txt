@@ -42,7 +42,25 @@ add_library(harmonios_runtime STATIC IMPORTED)
 set_target_properties(harmonios_runtime PROPERTIES IMPORTED_LOCATION "${HM_RUST_LIBRARY}")
 add_dependencies(harmonios_runtime harmonios_rust_build)
 
-set(HM_NATIVE_SOURCES napi_init.cpp "${HM_ROOT}/native/platform/execution_probe.cpp"
+set(HM_EXECUTION_PROBE_SOURCES
+    "${HM_ROOT}/native/platform/execution_probe.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/audit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/darwin_dispatch.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/execute.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/input.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/render_server.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/result.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/scene.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/scene_guard.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/scene_render.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/scene_runtime.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/signal.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/state.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/syscall.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/workers.cpp"
+)
+
+set(HM_NATIVE_SOURCES napi_init.cpp ${HM_EXECUTION_PROBE_SOURCES}
     "${HM_ROOT}/native/platform/cache_image.cpp" "${HM_ROOT}/native/platform/code_signature.cpp" "${HM_ROOT}/native/platform/guest_files.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp" "${HM_ROOT}/native/platform/data_pager.cpp" "${HM_ROOT}/native/graphics/bgra_frame.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"

@@ -1,0 +1,184 @@
+#include "internal.h"
+
+namespace hm::probe {
+
+extern "C" uint64_t hm_scene_probe_from_guest()
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    auto *previousProbe = activeProbe;
+    const bool previousInspecting = inspectingUiSnapshot;
+    const auto previousSignal = caughtSignal;
+    const auto startingTraps = trapCount.load(std::memory_order_relaxed);
+    sigjmp_buf sceneJump;
+    if (sigsetjmp(sceneJump, 1) == 0) {
+        activeProbe = &sceneJump;
+        inspectingUiSnapshot = true;
+        HmProbeUiScene();
+    } else {
+        RestoreExceptionObserver();
+        uiSnapshot.faulted = !cancelledByScheduler;
+        if (cancelledByScheduler) {
+            uiSnapshot.signal = 0;
+            uiSnapshot.faultPc = uiSnapshot.faultAddress = 0;
+        }
+    }
+    uiSnapshot.traps = trapCount.load(std::memory_order_relaxed) - startingTraps;
+    activeProbe = previousProbe;
+    inspectingUiSnapshot = previousInspecting;
+    caughtSignal = previousSignal;
+    if (previousProbe && (uiSnapshot.faulted || cancelledByScheduler)) {
+        caughtSignal = uiSnapshot.signal;
+        faultPc = uiSnapshot.faultPc;
+        faultAddress = uiSnapshot.faultAddress;
+        faultLr = uiSnapshot.faultLr;
+        std::copy(std::begin(uiSnapshot.faultArguments), std::end(uiSnapshot.faultArguments), faultArguments);
+        siglongjmp(*previousProbe, 1);
+    }
+    const auto priorRetries = uiSnapshot.retryCount;
+    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5) {
+        timespec now {};
+        if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
+            uiSnapshot.retryCount = priorRetries + 1;
+            sceneRetryAfterNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec + 1000000000ULL;
+            sceneBootstrapAttempted = false;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Arming scene retry %{public}u: windowCount=%{public}llu",
+                uiSnapshot.retryCount, (unsigned long long)uiSnapshot.windowCount);
+        }
+    }
+#endif
+    return sceneResumePc;
+}
+
+extern "C" int hm_safe_probe_ui_scene()
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    sigjmp_buf probeJump;
+    if (sigsetjmp(probeJump, 1) == 0) {
+        auto *prev = activeProbe;
+        activeProbe = &probeJump;
+        int res = HmProbeUiScene();
+        activeProbe = prev;
+        return res;
+    }
+    return 0;
+#else
+    return 0;
+#endif
+}
+
+extern "C" int hm_ca_renderer_probe(char *json, size_t len);
+extern "C" int hm_ca_renderer_probe_scene1(char *json, size_t len);
+extern "C" int hm_ca_renderer_probe_scene2(char *json, size_t len);
+extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len);
+
+std::mutex caRendererReportMutex;
+std::string caRendererLastReport;
+
+extern "C" int hm_ca_renderer_last_report(char *json, size_t len)
+{
+    if (!json || len < 2) return 1;
+    std::lock_guard<std::mutex> lock(caRendererReportMutex);
+    if (caRendererLastReport.size() >= len) return 1;
+    std::memcpy(json, caRendererLastReport.c_str(), caRendererLastReport.size() + 1);
+    return 0;
+}
+
+extern "C" void hm_clear_ca_renderer_last_report()
+{
+    std::lock_guard<std::mutex> lock(caRendererReportMutex);
+    caRendererLastReport.clear();
+    caRendererProbeAttempted.store(false, std::memory_order_release);
+}
+
+void StoreCaRendererReport(const char *json)
+{
+    std::lock_guard<std::mutex> lock(caRendererReportMutex);
+    caRendererLastReport = json ? json : "";
+}
+
+int SafeCaRendererProbe(char *json, size_t len, int scene)
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    sigjmp_buf probeJump;
+    auto *prev = activeProbe;
+    auto *previousStopping = guestStopping;
+    if (sigsetjmp(probeJump, 1) == 0) {
+        activeProbe = &probeJump;
+        // The independent offscreen CA probe runs after the original App run
+        // has stopped. Its own Darwin/TSD traps must not inherit that stop gate.
+        guestStopping = nullptr;
+        if (scene == 3) {
+            setenv("HM_CA_PROBE_DUMP_PATH", "/data/storage/el2/base/haps/harmonios/files/ca-scene3.bgra", 1);
+        }
+        const int result = scene == 3 ? hm_ca_renderer_probe_scene3(json, len) :
+            scene == 2 ? hm_ca_renderer_probe_scene2(json, len) :
+            scene == 1 ? hm_ca_renderer_probe_scene1(json, len) : hm_ca_renderer_probe(json, len);
+        guestStopping = previousStopping;
+        activeProbe = prev;
+        StoreCaRendererReport(json);
+        return result;
+    }
+    guestStopping = previousStopping;
+    activeProbe = prev;
+    if (uiSnapshot.machSendRequestSize) {
+        std::ostringstream dump;
+        dump << std::hex;
+        const size_t bytes = std::min<size_t>(uiSnapshot.machSendRequestSize, 128);
+        for (size_t index = 0; index < bytes; ++index) {
+            dump << "0123456789abcdef"[uiSnapshot.machSendRequest[index] >> 4]
+                 << "0123456789abcdef"[uiSnapshot.machSendRequest[index] & 15];
+        }
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "unhandled Mach request size=%{public}u bytes=%{public}s",
+            uiSnapshot.machSendRequestSize, dump.str().c_str());
+    }
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+        "exception name=%{public}s reason=%{public}s abort=%{public}s",
+        uiSnapshot.exceptionName, uiSnapshot.exceptionReason, uiSnapshot.abortReason);
+    for (size_t index = 0; index < uiSnapshot.faultFrameCount; ++index) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosCARenderer",
+            "abort frame %{public}u = 0x%{public}llx", (unsigned)index,
+            (unsigned long long)uiSnapshot.faultFrames[index]);
+    }
+    if (json && len > 1) {
+        uint32_t machMessageId = 0;
+        if (uiSnapshot.machSendRequestSize >= 24) {
+            std::memcpy(&machMessageId, uiSnapshot.machSendRequest + 20, sizeof(machMessageId));
+        }
+        std::snprintf(json, len,
+            "{\"success\":false,\"scene\":%d,\"stage\":\"guest-signal\","
+            "\"error\":\"CARenderer probe caught a guest signal\",\"signal\":%d,"
+            "\"faultPc\":\"%llu\",\"machMessageId\":%u}",
+            scene, uiSnapshot.signal, static_cast<unsigned long long>(uiSnapshot.faultPc), machMessageId);
+    }
+    StoreCaRendererReport(json);
+    return 1;
+#else
+    if (json && len > 1) std::snprintf(json, len, "{\"success\":false,\"error\":\"unsupported host\"}");
+    StoreCaRendererReport(json);
+    return 1;
+#endif
+}
+
+extern "C" int hm_safe_ca_renderer_probe(char *json, size_t len)
+{
+    return SafeCaRendererProbe(json, len, 0);
+}
+
+extern "C" int hm_safe_ca_renderer_probe_scene1(char *json, size_t len)
+{
+    return SafeCaRendererProbe(json, len, 1);
+}
+
+extern "C" int hm_safe_ca_renderer_probe_scene2(char *json, size_t len)
+{
+    return SafeCaRendererProbe(json, len, 2);
+}
+
+extern "C" int hm_safe_ca_renderer_probe_scene3(char *json, size_t len)
+{
+    return SafeCaRendererProbe(json, len, 3);
+}
+
+} // namespace hm::probe

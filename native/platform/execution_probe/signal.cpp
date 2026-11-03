@@ -1,0 +1,556 @@
+#include "internal.h"
+#if defined(__aarch64__)
+#ifdef HM_HAS_AOT_TARGET
+#include "packed_target.h"
+#endif
+#endif
+
+namespace hm::probe {
+
+bool AdaptUnsignedObjcPointer(int number, void *context)
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    if (number != SIGILL || !context || !activeProbe || activeApp != hm_target_image || !activeGuest) return false;
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    MarkAppCodeExecuted(state.pc);
+    if (state.pc < guestBegin || state.pc > guestEnd - 4) return false;
+    const auto instruction = *reinterpret_cast<const uint32_t *>(state.pc);
+    const auto operation = instruction & ~0x3ffU;
+    constexpr uint32_t autib = 0xdac11400U;
+    constexpr uint32_t autda = 0xdac11800U;
+    constexpr uint32_t autia = 0xd73f0800U;
+    if (operation != autib && operation != autda && (instruction & ~0x1fU) != autia) return false;
+    const auto valueReg = instruction & 31;
+    const auto modifierReg = (instruction >> 5) & 31;
+    if (valueReg == 31) return false;
+    const auto base = reinterpret_cast<uintptr_t>(activeApp);
+    if ((instruction & ~0x1fU) == autia) {
+        // autia xN: authenticate instruction address with key A (modifier 0)
+        const auto raw = state.regs[valueReg] & 0x0000ffffffffffffULL;
+        state.regs[valueReg] = hm_pac_sign_pointer(raw, 0, 0);
+        state.pc += 4;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (operation == autib) {
+        // libunwind stores a procedure pointer and its address discriminator
+        // as adjacent 64-bit values in the guest exception frame. The original
+        // ARM64 App writes that pointer without a PAC; ARM64e libunwind then
+        // reads it here and authenticates it with the IB key. Adapt only a
+        // live guest stack slot whose stored value is the pointer being
+        // authenticated, and only for an audited App/cache code address.
+        const auto value = state.regs[valueReg];
+        const auto modifier = state.regs[modifierReg];
+        const auto stackBase = reinterpret_cast<uintptr_t>(activeGuest->stack);
+        const auto stackEnd = stackBase + activeGuest->stackSize;
+        const bool valueInCache = value >= guestBegin && value < guestEnd;
+        const bool valueInApp = value >= base && value - base < HM_TARGET_SPAN;
+        if ((modifier & 7) != 0 || !stackBase || modifier < stackBase + 8 ||
+            modifier > stackEnd || (value & 3) != 0 || (!valueInCache && !valueInApp)) {
+            return false;
+        }
+        uint64_t current = 0;
+        if (hm_guest_copy_in(activeGuest, modifier - 8,
+                reinterpret_cast<uint8_t *>(&current), sizeof(current)) || current != value) {
+            return false;
+        }
+        const auto signedValue = hm_pac_sign_pointer(value, modifier, 1);
+        state.regs[valueReg] = signedValue;
+        HmDarwinTrap trace {};
+        trace.number = -1006;
+        trace.arguments[0] = modifier - 8;
+        trace.arguments[1] = value;
+        trace.arguments[2] = modifier;
+        trace.result[0] = signedValue;
+        RecordTrap(state.pc, state.regs[30], trace, true);
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (state.pc == guestBegin + 0x1ce6ca8 && operation == autda) {
+        state.pc = guestBegin + 0x1ce6cc0;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (state.pc == guestBegin + 0x1ce6cd8 && operation == autda) {
+        state.pc = guestBegin + 0x1ce6cf0;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (state.pc == guestBegin + 0x1cb76b0 && operation == autda) {
+        state.pc = guestBegin + 0x1cb76c8;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // ARM64 associated-conformance tail thunks pass an unsigned opaque
+    // descriptor to the ARM64e SwiftCore entry. Both the descriptor and the
+    // thunk come from the immutable App bytes audited by the packager. Limit
+    // conversion to the observed SwiftCore caller and its original AUTDA;
+    // never authenticate an arbitrary stack/cache pointer on the App's behalf.
+    if (state.pc == guestBegin + 0x1d72454 &&
+        state.regs[modifierReg] == 0xbdd1 &&
+        state.regs[30] == guestBegin + 0x1d3a5b0 &&
+        std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0) {
+        for (size_t i = 0; i < HM_TARGET_SWIFT_OPAQUE_COUNT; ++i) {
+            const auto &record = HM_TARGET_SWIFT_OPAQUE[i];
+            if (state.regs[valueReg] != base + record.offset || state.regs[9] != base + record.accessor) continue;
+            uint64_t header;
+            std::memcpy(&header, reinterpret_cast<const void *>(base + record.offset), sizeof(header));
+            if (header != record.header) continue;
+            const auto signedValue = hm_pac_sign_pointer(base + record.offset, 0xbdd1, 2);
+            state.regs[valueReg] = signedValue;
+            HmDarwinTrap trace {};
+            trace.number = -1004;
+            trace.arguments[0] = base + record.offset;
+            trace.arguments[1] = base + record.accessor;
+            trace.arguments[2] = record.header;
+            trace.result[0] = signedValue;
+            RecordTrap(state.pc, state.regs[30], trace, true);
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    for (size_t i = 0; i < HM_TARGET_OBJC_POINTER_COUNT; ++i) {
+        const auto &record = HM_TARGET_OBJC_POINTERS[i];
+        if (record.cacheTarget && std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) continue;
+        const auto slot = base + record.slot;
+        const auto expected = (record.cacheTarget ? reinterpret_cast<uintptr_t>(activeGuest->base) : base) + record.target;
+        const auto modifier = (slot & 0x0000ffffffffffffULL) | (record.diversity << 48);
+        uint64_t current; std::memcpy(&current, reinterpret_cast<const void *>(slot), 8);
+        if (current != expected || state.regs[valueReg] != expected || state.regs[modifierReg] != modifier) continue;
+        // The original ARM64 App contains an unsigned rebase or class bind.
+        // Adapt exactly its audited field to the ARM64e runtime contract;
+        // retain AUTDA itself and retry it with a correctly signed pointer.
+        const auto signedValue = hm_pac_sign_pointer(expected, modifier, 2);
+        std::memcpy(reinterpret_cast<void *>(slot), &signedValue, 8);
+        state.regs[valueReg] = signedValue;
+        HmDarwinTrap recordTrace {};
+        recordTrace.number = -1001;
+        recordTrace.arguments[0] = slot;
+        recordTrace.arguments[1] = expected;
+        recordTrace.result[0] = signedValue;
+        RecordTrap(state.pc, state.regs[30], recordTrace, true);
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    // An ARM64 Swift app calls an ARM64e Swift runtime with unsigned
+    // conformance descriptors. Apple's runtime authenticates this one
+    // argument at swift_getWitnessTable. Bind the adaptation to that exact
+    // cache instruction, diversity, and the audited target image bounds.
+    constexpr uint64_t swiftWitnessAuthOffset = 0x1cb76b0;
+    constexpr uint64_t swiftWitnessDiversity = 0xc6eb;
+    const auto value = state.regs[valueReg];
+    if (state.pc == guestBegin + swiftWitnessAuthOffset &&
+        state.regs[modifierReg] == swiftWitnessDiversity &&
+        std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0) {
+        for (size_t i = 0; i < HM_TARGET_SWIFT_WITNESS_COUNT; ++i) {
+            const auto &record = HM_TARGET_SWIFT_WITNESSES[i];
+            if (state.regs[30] != base + record.caller || value != guestBegin + record.target) continue;
+            uint64_t current;
+            std::memcpy(&current, reinterpret_cast<const void *>(base + record.slot), sizeof(current));
+            if (current != value) continue;
+            const auto signedValue = hm_pac_sign_pointer(value, swiftWitnessDiversity, 2);
+            state.regs[valueReg] = signedValue;
+            HmDarwinTrap trace {};
+            trace.number = -1005;
+            trace.arguments[0] = base + record.slot;
+            trace.arguments[1] = value;
+            trace.arguments[2] = base + record.caller;
+            trace.result[0] = signedValue;
+            RecordTrap(state.pc, state.regs[30], trace, true);
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    if (state.pc == guestBegin + swiftWitnessAuthOffset &&
+        state.regs[modifierReg] == swiftWitnessDiversity && InAppCode(state.regs[30]) &&
+        std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0) {
+        // __swift5_proto uses 32-bit relative references: a valid conformance
+        // may be aligned to four bytes. Whitelist its immutable descriptor
+        // instead of rejecting it for not being pointer-aligned.
+        for (size_t i = 0; i < HM_TARGET_SWIFT_LOCAL_CONFORMANCE_COUNT; ++i) {
+            const auto &record = HM_TARGET_SWIFT_LOCAL_CONFORMANCES[i];
+            if (value != base + record.offset) continue;
+            uint64_t header[2];
+            std::memcpy(header, activeApp + record.offset, sizeof(header));
+            if (header[0] != record.first || header[1] != record.second) return false;
+            const auto signedValue = hm_pac_sign_pointer(value, swiftWitnessDiversity, 2);
+            state.regs[valueReg] = signedValue;
+            HmDarwinTrap recordTrace {};
+            recordTrace.number = -1002;
+            if (inspectingUiSnapshot) ++uiSnapshot.localConformanceAdaptations;
+            recordTrace.arguments[0] = value;
+            recordTrace.arguments[1] = signedValue;
+            recordTrace.result[0] = swiftWitnessDiversity;
+            RecordTrap(state.pc, state.regs[30], recordTrace, true);
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    // ARM64 relative-indirect protocol references resolve through unsigned
+    // GOT imports. The converter records each slot and its exact cache export;
+    // never infer metadata ownership from a previous App's data addresses.
+    bool abiDataAuthSite = false;
+    if (std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0) {
+        for (size_t i = 0; i < HM_TARGET_SWIFT_ABI_AUTH_SITE_COUNT; ++i) {
+            const auto &site = HM_TARGET_SWIFT_ABI_AUTH_SITES[i];
+            if (state.pc != guestBegin + site.pc) continue;
+            uint64_t words[2] {};
+            std::memcpy(words, reinterpret_cast<const void *>(state.pc - 12), sizeof(words));
+            abiDataAuthSite = words[0] == site.first && words[1] == site.second;
+            break;
+        }
+    }
+    if (abiDataAuthSite) {
+        if (state.regs[modifierReg] == 0xae86) {
+            for (size_t i = 0; i < HM_TARGET_SWIFT_LOCAL_TYPE_COUNT; ++i) {
+                const auto &record = HM_TARGET_SWIFT_LOCAL_TYPES[i];
+                const auto expected = base + record.offset;
+                if (state.regs[valueReg] != expected) continue;
+                uint64_t header[2] {};
+                std::memcpy(header, reinterpret_cast<const void *>(expected), sizeof(header));
+                if (header[0] != record.first || header[1] != record.second) return false;
+                const auto signedValue = hm_pac_sign_pointer(expected, 0xae86, 2);
+                state.regs[valueReg] = signedValue;
+                HmDarwinTrap trace {};
+                trace.number = -1003;
+                trace.arguments[0] = expected;
+                trace.arguments[1] = expected;
+                trace.arguments[2] = 0xae86;
+                trace.arguments[3] = 1;
+                trace.result[0] = signedValue;
+                RecordTrap(state.pc, state.regs[30], trace, true);
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        for (size_t i = 0; i < HM_TARGET_SWIFT_ABI_REFERENCE_COUNT; ++i) {
+            const auto &record = HM_TARGET_SWIFT_ABI_REFERENCES[i];
+            const auto slot = base + record.slot;
+            const auto expected = (record.cacheTarget == 1 ? guestBegin : base) + record.target;
+            const auto modifier = (slot & 0x0000ffffffffffffULL) | (record.diversity << 48);
+            if (state.regs[valueReg] != expected || state.regs[modifierReg] != modifier) continue;
+            uint64_t current = 0;
+            std::memcpy(&current, reinterpret_cast<const void *>(slot), sizeof(current));
+            if (current != expected) return false;
+            if (record.cacheTarget == 0) {
+                uint64_t header[2] {};
+                std::memcpy(header, reinterpret_cast<const void *>(expected), sizeof(header));
+                if (header[0] != record.first || header[1] != record.second) return false;
+            } else if (record.cacheTarget == 2) {
+                uint64_t metadata[2] {};
+                std::memcpy(metadata, reinterpret_cast<const void *>(slot + 8), sizeof(metadata));
+                if (metadata[0] != record.first || metadata[1] != base + record.second) return false;
+            }
+            const auto signedValue = hm_pac_sign_pointer(expected, modifier, 2);
+            state.regs[valueReg] = signedValue;
+            HmDarwinTrap trace {};
+            trace.number = -1003;
+            trace.arguments[0] = slot;
+            trace.arguments[1] = expected;
+            trace.arguments[2] = modifier;
+            trace.result[0] = signedValue;
+            RecordTrap(state.pc, state.regs[30], trace, true);
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+bool AdaptSignedSwiftValueWitness(int number, siginfo_t *info, void *context)
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    if (number != SIGSEGV || !info || !context || !activeProbe || !activeGuest ||
+        activeApp != hm_target_image) return false;
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const auto base = reinterpret_cast<uintptr_t>(activeApp);
+    if (!InAppCode(state.pc) ||
+        std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) return false;
+    for (size_t i = 0; i < HM_TARGET_SWIFT_VALUE_WITNESS_LOAD_COUNT; ++i) {
+        const auto &record = HM_TARGET_SWIFT_VALUE_WITNESS_LOADS[i];
+        if (state.pc != base + record.pc) continue;
+        // The packager bounded this pair to the immutable App __text. App
+        // code is outside the cache/heap address space accepted by copy_in.
+        if (record.pc < 4 || record.pc > HM_TARGET_SPAN - 4) return false;
+        uint32_t instructions[2];
+        std::memcpy(instructions, activeApp + record.pc - 4, sizeof(instructions));
+        if (instructions[0] != record.metadataLoad || instructions[1] != record.layoutLoad) return false;
+        const auto tableRegister = record.metadataLoad & 31;
+        const auto metadataRegister = (record.metadataLoad >> 5) & 31;
+        const auto metadata = state.regs[metadataRegister];
+        if ((metadata & 7) || metadata < 8) return false;
+        uint64_t stored = 0;
+        const auto slot = metadata - 8;
+        if (hm_guest_copy_in(activeGuest, slot, reinterpret_cast<uint8_t *>(&stored), 8) ||
+            stored != state.regs[tableRegister]) return false;
+        const auto raw = hm_pac_strip_data(stored);
+        const auto field = ((record.layoutLoad >> 10) & 0xfff) * 8;
+        if (raw == stored || (raw & 7) ||
+            reinterpret_cast<uintptr_t>(info->si_addr) != stored + field) return false;
+        // Validate the original DA signature. Never modify Apple metadata or
+        // turn an invalid pointer into an accepted one by simply stripping it.
+        const auto modifier = (slot & 0x0000ffffffffffffULL) | (uint64_t(0x2e3f) << 48);
+        const auto expected = hm_pac_sign_pointer(raw, modifier, 2);
+        if (inspectingUiSnapshot) {
+            uiSnapshot.valueWitnessStored = stored;
+            uiSnapshot.valueWitnessExpected = expected;
+        }
+        if (expected != stored) return false;
+        uint8_t layout[88];
+        if (hm_guest_copy_in(activeGuest, raw, layout, sizeof(layout))) return false;
+        state.regs[tableRegister] = raw;
+        if (inspectingUiSnapshot) ++uiSnapshot.valueWitnessAdaptations;
+        HmDarwinTrap trace {};
+        trace.number = -1007;
+        trace.arguments[0] = slot;
+        trace.arguments[1] = stored;
+        trace.arguments[2] = modifier;
+        trace.result[0] = raw;
+        RecordTrap(state.pc, state.regs[30], trace, true);
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool DispatchSwiftValueWitnessAddress(int number, void *context)
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    if (number != SIGTRAP || !context || !activeProbe || !activeGuest || activeApp != hm_target_image) return false;
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const auto base = reinterpret_cast<uintptr_t>(activeApp);
+    if (!InAppCode(state.pc) || std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) return false;
+    if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
+        cancelledByScheduler = true;
+        return false;
+    }
+    for (size_t i = 0; i < HM_TARGET_SWIFT_VWT_ADDRESS_SITE_COUNT; ++i) {
+        const auto &site = HM_TARGET_SWIFT_VWT_ADDRESS_SITES[i];
+        if (state.pc != base + site.pc) continue;
+        uint32_t words[2] {};
+        std::memcpy(words, activeApp + site.pc - 4, sizeof(words));
+        if (words[0] != site.metadataLoad || words[1] != HM_TARGET_SWIFT_VWT_ADDRESS_BRK) return false;
+        const auto tableRegister = site.metadataLoad & 31;
+        const auto metadataRegister = (site.metadataLoad >> 5) & 31;
+        const auto metadata = state.regs[metadataRegister];
+        if (metadata < 8 || (metadata & 7)) return false;
+        const auto slot = metadata - 8;
+        uint64_t stored = 0;
+        if (hm_guest_copy_in(activeGuest, slot, reinterpret_cast<uint8_t *>(&stored), sizeof(stored)) ||
+            stored != state.regs[tableRegister]) return false;
+        const auto raw = hm_pac_strip_data(stored);
+        const auto modifier = (slot & 0x0000ffffffffffffULL) | (uint64_t(0x2e3f) << 48);
+        bool valid = hm_pac_sign_pointer(raw, modifier, 2) == stored;
+        if (!valid && raw == stored) {
+            for (size_t j = 0; j < HM_TARGET_SWIFT_ABI_REFERENCE_COUNT; ++j) {
+                const auto &reference = HM_TARGET_SWIFT_ABI_REFERENCES[j];
+                const auto expected = (reference.cacheTarget == 1 ? guestBegin : base) + reference.target;
+                if (reference.diversity == 0x2e3f && slot == base + reference.slot && raw == expected) {
+                    valid = true; break;
+                }
+            }
+        }
+        if (!valid || (raw & 7)) return false;
+        uint8_t layout[88] {};
+        if (hm_guest_copy_in(activeGuest, raw, layout, sizeof(layout))) return false;
+        MarkAppCodeExecuted(state.pc);
+        const auto destination = site.operation & 31;
+        state.regs[destination] = raw + 64;
+        HmDarwinTrap trace {};
+        trace.number = -1008;
+        trace.arguments[0] = slot;
+        trace.arguments[1] = stored;
+        trace.arguments[2] = modifier;
+        trace.arguments[3] = site.operation;
+        trace.result[0] = raw + 64;
+        RecordTrap(state.pc, state.regs[30], trace, true);
+        state.pc += 4;
+        swiftVwtAddressBridges.fetch_add(1, std::memory_order_relaxed);
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+#endif
+    return false;
+}
+
+void ProbeSignal(int number, siginfo_t *info, void *context)
+{
+    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
+        const auto savedErrno = errno;
+        const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
+        errno = savedErrno;
+        if (loaded) return;
+    }
+    if (DispatchSwiftValueWitnessAddress(number, context)) return;
+    if (AdaptSignedSwiftValueWitness(number, info, context)) return;
+    if (AdaptUnsignedObjcPointer(number, context)) return;
+    if (DispatchDarwinTrap(number, context)) return;
+    if (activeProbe) {
+        if (inspectingUiSnapshot) {
+            uiSnapshot.signal = number;
+            uiSnapshot.faultAddress = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+#if defined(__aarch64__)
+            if (context) {
+                const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "ProbeSignal: signo=%{public}d, pc=0x%{public}llx, lr=0x%{public}llx, insn=0x%{public}08x",
+                    number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                    *reinterpret_cast<const uint32_t *>(state.pc));
+                uiSnapshot.faultPc = state.pc;
+                uiSnapshot.faultLr = state.regs[30];
+                std::copy(std::begin(state.regs), std::end(state.regs), uiSnapshot.faultRegisters);
+                if (state.regs[29] >= sizeof(uiSnapshot.faultFrameBytes)) {
+                    uiSnapshot.capturedFrameBytes = !hm_guest_copy_in(activeGuest,
+                        state.regs[29] - sizeof(uiSnapshot.faultFrameBytes),
+                        uiSnapshot.faultFrameBytes, sizeof(uiSnapshot.faultFrameBytes));
+                }
+                if (uiSnapshot.capturedFrameBytes) {
+                    static constexpr char hex[] = "0123456789abcdef";
+                    char encoded[sizeof(uiSnapshot.faultFrameBytes) * 2 + 1] {};
+                    for (size_t i = 0; i < sizeof(uiSnapshot.faultFrameBytes); ++i) {
+                        encoded[i * 2] = hex[uiSnapshot.faultFrameBytes[i] >> 4];
+                        encoded[i * 2 + 1] = hex[uiSnapshot.faultFrameBytes[i] & 15];
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                        "Scene fault context: x24=0x%{public}llx x25=0x%{public}llx fp=0x%{public}llx frameBeforeFP=%{public}s",
+                        (unsigned long long)state.regs[24], (unsigned long long)state.regs[25],
+                        (unsigned long long)state.regs[29], encoded);
+                }
+                if (static_cast<int32_t>(state.regs[16]) == 521 && activeGuest) {
+                    for (size_t i = 0; i + 1 < sizeof(uiSnapshot.abortReason); ++i) {
+                        char byte = 0;
+                        if (hm_guest_copy_in(activeGuest, state.regs[4] + i,
+                                reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
+                        uiSnapshot.abortReason[i] = byte >= 32 && byte < 127 ? byte : '?';
+                    }
+                }
+                for (size_t i = 0; i < 8; ++i) uiSnapshot.faultArguments[i] = state.regs[i];
+                uint64_t frame = state.regs[29];
+                while (uiSnapshot.faultFrameCount < std::size(uiSnapshot.faultFrames)) {
+                    uint64_t record[2];
+                    if ((frame & 15) || !activeGuest || hm_guest_copy_in(activeGuest, frame,
+                            reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
+                    const auto next = hm_pac_strip_data(record[0]);
+                    uiSnapshot.faultFrames[uiSnapshot.faultFrameCount++] =
+                        hm_pac_strip_instruction(record[1]);
+                    if (next <= frame) break;
+                    frame = next;
+                }
+            }
+#endif
+            siglongjmp(*activeProbe, 1);
+        }
+        caughtSignal = number;
+#if defined(__aarch64__)
+        if (context) {
+            const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+            dispatchFaultCall = dispatchingCall;
+            for (size_t i = 0; i < 8; ++i) dispatchFaultArguments[i] = dispatchingArguments[i];
+            std::memset(dispatchFaultPath, 0, sizeof(dispatchFaultPath));
+            if (dispatchFaultCall && activeGuest && dispatchingArguments[0]) {
+                for (size_t i = 0; i + 1 < sizeof(dispatchFaultPath); ++i) {
+                    char byte = 0;
+                    if (hm_guest_copy_in(activeGuest, dispatchingArguments[0] + i,
+                        reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
+                    dispatchFaultPath[i] = byte >= 32 && byte < 127 ? byte : '?';
+                }
+            }
+            faultPc = state.pc;
+            faultLr = state.regs[30];
+            faultSp = state.sp;
+            capturedFaultStack = activeGuest && !hm_guest_copy_in(activeGuest, faultSp,
+                faultStackBytes, sizeof(faultStackBytes));
+            capturedFaultPc = activeGuest && !hm_guest_copy_in(activeGuest, faultPc,
+                faultPcBytes, sizeof(faultPcBytes));
+            lastSyscall = static_cast<int64_t>(state.regs[16]);
+            for (size_t i = 0; i < 8; ++i) faultArguments[i] = state.regs[i];
+            for (size_t i = 0; i < std::size(faultRegisters); ++i) faultRegisters[i] = state.regs[19 + i];
+            for (size_t i = 0; i < 11; ++i) faultVolatile[i] = state.regs[8 + i];
+            capturedX17 = activeGuest && !hm_guest_copy_in(activeGuest, state.regs[17],
+                faultX17Bytes, sizeof(faultX17Bytes));
+            faultFrameCount = 0;
+            std::memset(faultString, 0, sizeof(faultString));
+            std::memset(faultFormat, 0, sizeof(faultFormat));
+            if (activeGuest) {
+                for (size_t i = 0; i + 1 < sizeof(faultString); ++i) {
+                    char byte = 0;
+                    if (hm_guest_copy_in(activeGuest, state.regs[20] + i,
+                        reinterpret_cast<uint8_t *>(&byte), 1)) break;
+                    if (!byte) break;
+                    faultString[i] = byte >= 32 && byte < 127 ? byte : '?';
+                }
+                for (size_t i = 0; i + 1 < sizeof(faultFormat); ++i) {
+                    char byte = 0;
+                    if (hm_guest_copy_in(activeGuest, state.regs[2] + i,
+                        reinterpret_cast<uint8_t *>(&byte), 1)) break;
+                    if (!byte) break;
+                    faultFormat[i] = byte >= 32 && byte < 127 ? byte : '?';
+                }
+                uint64_t frame = state.regs[29];
+                for (size_t i = 0; i < sizeof(faultFrames) / sizeof(faultFrames[0]); ++i) {
+                    uint64_t record[2];
+                    if (frame & 15 || hm_guest_copy_in(activeGuest, frame,
+                        reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
+                    constexpr uint64_t pointerMask = 0x0000ffffffffffffULL;
+                    const uint64_t returnAddress = record[1] & pointerMask;
+                    const uint64_t nextFrame = record[0] & pointerMask;
+                    if (!returnAddress) break;
+                    MarkAppCodeExecuted(returnAddress);
+                    faultFrames[faultFrameCount++] = returnAddress;
+                    if (nextFrame <= frame) break;
+                    frame = nextFrame;
+                }
+            }
+            if (activeGuest && unsupportedDarwinCall) {
+                if (static_cast<int32_t>(lastSyscall) == -47) {
+                    const auto size = state.regs[2] >> 32;
+                    if (size >= 24 && size <= sizeof(machRequest) &&
+                        !hm_guest_copy_in(activeGuest, state.regs[0], machRequest, size))
+                        machRequestSize = size;
+                }
+                if (static_cast<int32_t>(lastSyscall) == -24)
+                    capturedPortOptions = !hm_guest_copy_in(activeGuest, state.regs[1],
+                        reinterpret_cast<uint8_t *>(portOptions), sizeof(portOptions));
+                uint64_t path = static_cast<int32_t>(lastSyscall) == 5 ? state.regs[0] : 0;
+                if (static_cast<int32_t>(lastSyscall) == 463) path = state.regs[1];
+                if (static_cast<int32_t>(lastSyscall) == 521) path = state.regs[4];
+                size_t limit = sizeof(requestedPath) - 1;
+                uint32_t mib[2] {};
+                if (static_cast<int32_t>(lastSyscall) == 202 && state.regs[1] == 2 &&
+                    !hm_guest_copy_in(activeGuest, state.regs[0], reinterpret_cast<uint8_t *>(mib), sizeof(mib)) &&
+                    mib[0] == 0 && mib[1] == 3) {
+                    path = state.regs[4];
+                    if (state.regs[5] < limit) limit = state.regs[5];
+                }
+                for (size_t i = 0; path && i < limit; ++i) {
+                    if (hm_guest_copy_in(activeGuest, path + i,
+                        reinterpret_cast<uint8_t *>(requestedPath + i), 1)) {
+                        requestedPath[0] = 0; break;
+                    }
+                    if (!requestedPath[i]) break;
+                }
+            }
+        }
+        faultAddress = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+#endif
+        siglongjmp(*activeProbe, 1);
+    }
+    for (size_t i = 0; i < signalCount; ++i) {
+        if (signals[i] != number) continue;
+        const auto &previous = previousActions[i];
+        if (previous.sa_handler == SIG_IGN) return;
+        if (previous.sa_handler == SIG_DFL) {
+            sigaction(number, &previous, nullptr);
+            raise(number);
+        } else if (previous.sa_flags & SA_SIGINFO) {
+            previous.sa_sigaction(number, info, context);
+        } else {
+            previous.sa_handler(number);
+        }
+        return;
+    }
+}
+
+} // namespace hm::probe

@@ -1,0 +1,970 @@
+#include "scene.h"
+#include "harmony_surface.h"
+#include "render_server.h"
+
+extern "C" unsigned hm_iokit_rejected_tokens(unsigned char *, unsigned);
+
+namespace hm::probe {
+
+// Experimental scene bring-up after the original App run has stopped. This
+// may invoke lifecycle callbacks; it never establishes a rendered-frame claim.
+extern "C" int HmProbeUiScene()
+{
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    struct GuestStoppingGuard {
+        std::atomic<bool> *previous;
+        ~GuestStoppingGuard() { guestStopping = previous; }
+    } stoppingGuard {guestStopping};
+    // This independent post-run scene probe must not inherit the original App
+    // run's stop gate. Other worker threads retain their own stop state.
+    guestStopping = nullptr;
+    const auto *guest = activeGuest ? activeGuest : g_activeGuest;
+    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "HmProbeUiScene: guest=%{public}p base=%{public}p",
+        guest, reinterpret_cast<void*>(base));
+    if (!guest) return 0;
+return GuestSceneCalls{}.Probe(guest, base);
+#else
+    return 0;
+#endif
+}
+
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
+{
+    static constexpr bool kRunOffscreenProbeDuringWindowBringup = false;
+    if (kRunOffscreenProbeDuringWindowBringup && !caRendererProbeAttempted.exchange(true, std::memory_order_acq_rel)) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "probe thread isMain=%{public}llu", callCount(getClass("NSThread"), "isMainThread"));
+        std::vector<char> caProbeJson(16384, 0);
+        hm_safe_ca_renderer_probe_scene3(caProbeJson.data(), caProbeJson.size());
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+            "probe result: %{public}s", caProbeJson.data());
+    }
+    const bool attempted = uiSnapshot.attempted;
+    const auto priorRetry = uiSnapshot.retryCount;
+    const auto priorScene = uiSnapshot.uiScene;
+    const auto priorSession = uiSnapshot.sceneSession;
+    const auto priorConfig = uiSnapshot.sceneConfiguration;
+    const auto priorFailureStage = uiSnapshot.failureStage;
+    const auto priorFailurePc = uiSnapshot.faultPc;
+    const auto priorWorkspaceFaultPc = uiSnapshot.workspaceFaultPc;
+    uiSnapshot = {};
+    uiSnapshot.failureStage = priorFailureStage;
+    uiSnapshot.faultPc = priorFailurePc;
+    uiSnapshot.workspaceFaultPc = priorWorkspaceFaultPc;
+    uiSnapshot.attempted = attempted;
+    uiSnapshot.retryCount = priorRetry;
+    uiSnapshot.uiScene = priorScene;
+    uiSnapshot.sceneSession = priorSession;
+    uiSnapshot.sceneConfiguration = priorConfig;
+    uiSnapshot.stage = 1;
+    {
+        using Dlsym = void *(*)(void *, const char *);
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+        using PthreadMain = int (*)();
+        const auto pthreadMain = dlsym ? reinterpret_cast<PthreadMain>(
+            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "pthread_main_np")) : nullptr;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
+            callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
+    }
+    {
+        void *dlClass = getClass("CADisplayLink");
+        if (dlClass) {
+            void *addToRunLoop = getImplementation(dlClass, selector("addToRunLoop:forMode:"));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "CADisplayLink addToRunLoop:forMode: impl=cache+0x%{public}llx",
+                addToRunLoop ? (unsigned long long)(hm_pac_strip_instruction(
+                    reinterpret_cast<uint64_t>(addToRunLoop)) - guestBegin) : 0ULL);
+        }
+    }
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    using MachInit = void (*)();
+    const auto machInit = dlsym ? reinterpret_cast<MachInit>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "mach_init")) : nullptr;
+    if (machInit) machInit();
+    using RenderServerPort = uint32_t (*)(void *);
+    const auto renderServerPort = reinterpret_cast<RenderServerPort>(
+        GuestObjcRuntimeSymbol("_CARenderServerGetServerPort"));
+    uint64_t taskSelfPointer = 0;
+    uint32_t taskSelf = 0;
+    if (activeGuest) {
+        hm_cache_data_fault(activeGuest, 0x1e016b080ULL);
+        hm_guest_copy_in(activeGuest, 0x1e016b080ULL, reinterpret_cast<uint8_t *>(&taskSelfPointer), 8);
+        taskSelfPointer = hm_pac_strip_data(taskSelfPointer);
+        if (taskSelfPointer) {
+            hm_cache_data_fault(activeGuest, taskSelfPointer);
+            hm_guest_copy_in(activeGuest, taskSelfPointer, reinterpret_cast<uint8_t *>(&taskSelf), 4);
+        }
+    }
+    // Call-time gate witness: read every gate CARenderServerGetServerPort
+    // consults, immediately around the direct call.
+    uint8_t earlyB = 0xee, bssB = 0xee;
+    uint32_t earlyG = 0xeeeeeeee, g3544v = 0xeeeeeeee, slotV = 0xeeeeeeee;
+    if (activeGuest) {
+        if (g_rsEarlyByte) hm_guest_copy_in(activeGuest, g_rsEarlyByte, &earlyB, 1);
+        if (g_rsBssFlag) hm_guest_copy_in(activeGuest, g_rsBssFlag, &bssB, 1);
+        if (g_rsEarlyGlobal) hm_guest_copy_in(activeGuest, g_rsEarlyGlobal,
+            reinterpret_cast<uint8_t *>(&earlyG), 4);
+        if (g_rs3544) hm_guest_copy_in(activeGuest, g_rs3544,
+            reinterpret_cast<uint8_t *>(&g3544v), 4);
+        if (g_rsBootstrapSlot) hm_guest_copy_in(activeGuest, g_rsBootstrapSlot,
+            reinterpret_cast<uint8_t *>(&slotV), 4);
+    }
+    const uint32_t serverPort = renderServerPort ? renderServerPort(nullptr) : 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "CARenderServerGetServerPort=0x%{public}x taskSelfPointer=0x%{public}llx taskSelf=0x%{public}x",
+        serverPort, (unsigned long long)taskSelfPointer, taskSelf);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "RS gates@call: earlyB=%{public}u earlyG=0x%{public}x g3544=0x%{public}x bssB=0x%{public}x slot=0x%{public}x",
+        earlyB, earlyG, g3544v, bssB, slotV);
+    // libxpc lookup-connection witness: the send path (0x18059dae8) reads
+    // x25=[0x1e016b000+120], x24=[x25+24] (connection object), sends to
+    // [x24+24] (full 64-bit struct pointer to xpc_pipe).
+    if (activeGuest && g_libxpcPage) {
+        uint64_t root = 0;
+        if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120,
+                reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+            uint64_t conn = 0;
+            if (hm_guest_copy_in(activeGuest, root + 24,
+                    reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
+                uint8_t c0 = 0, c4 = 0;
+                uint64_t connSend = 0;
+                hm_guest_copy_in(activeGuest, conn, &c0, 1);
+                hm_guest_copy_in(activeGuest, conn + 4, &c4, 1);
+                hm_guest_copy_in(activeGuest, conn + 24,
+                    reinterpret_cast<uint8_t *>(&connSend), 8);
+                const uint64_t connSendStripped = hm_pac_strip_data(connSend);
+
+                uint32_t connWords[16] = {};
+                hm_guest_copy_in(activeGuest, conn, reinterpret_cast<uint8_t *>(connWords), 64);
+
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u connSend=0x%{public}llx stripped=0x%{public}llx",
+                    (unsigned long long)conn, c0, c4,
+                    (unsigned long long)connSend, (unsigned long long)connSendStripped);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "libxpc conn words: [0..7]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x} [8..15]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
+                    connWords[0], connWords[1], connWords[2], connWords[3],
+                    connWords[4], connWords[5], connWords[6], connWords[7],
+                    connWords[8], connWords[9], connWords[10], connWords[11],
+                    connWords[12], connWords[13], connWords[14], connWords[15]);
+
+                uint32_t sendWords[16] = {};
+                const bool sendOk = connSendStripped &&
+                    hm_guest_copy_in(activeGuest, connSendStripped,
+                        reinterpret_cast<uint8_t *>(sendWords), 64) == 0;
+                if (connSendStripped) {
+                    const uint32_t r32 = (sendOk && sendWords[8]) ? hm_process_port_rights(activeProcess, sendWords[8]) : 0;
+                    const uint32_t r36 = (sendOk && sendWords[9]) ? hm_process_port_rights(activeProcess, sendWords[9]) : 0;
+                    const uint32_t r40 = (sendOk && sendWords[10]) ? hm_process_port_rights(activeProcess, sendWords[10]) : 0;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "connSend obj 0x%{public}llx: %s w28(state)=%{public}u w32(p0)=0x%{public}x(r=%{public}u) w36(p1)=0x%{public}x(r=%{public}u) w40(p2)=0x%{public}x(r=%{public}u) w48(flags)=0x%{public}x",
+                        (unsigned long long)connSendStripped, sendOk ? "mapped" : "UNMAPPED",
+                        sendWords[7], sendWords[8], r32, sendWords[9], r36, sendWords[10], r40, sendWords[12]);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "connSend words: [0..7]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x} [8..15]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
+                        sendWords[0], sendWords[1], sendWords[2], sendWords[3],
+                        sendWords[4], sendWords[5], sendWords[6], sendWords[7],
+                        sendWords[8], sendWords[9], sendWords[10], sendWords[11],
+                        sendWords[12], sendWords[13], sendWords[14], sendWords[15]);
+                    if (sendWords[7] == 2) {
+                        const uint32_t one = 1;
+                        hm_guest_copy_out(activeGuest, connSendStripped + 28, reinterpret_cast<const uint8_t *>(&one), 4);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Resetting connSend 0x%{public}llx state from 2 to 1 for bootstrap lookup test",
+                            (unsigned long long)connSendStripped);
+                    }
+                }
+            }
+        }
+    }
+    // Diagnostic: call bootstrap_look_up("com.apple.CARenderServer") directly
+    // through the same libxpc path CA uses. Distinguishes "libxpc lookup
+    // mechanism broken" from "CA's call context differs".
+    {
+        using BootstrapLookUp = uint32_t (*)(uint32_t, const char *, uint32_t *);
+        const auto lookUp = reinterpret_cast<BootstrapLookUp>(g_rsLookUpFn);
+        uint32_t outPort = 0;
+        const uint32_t lu = lookUp && slotV != 0xeeeeeeee && slotV != 0
+            ? lookUp(slotV, "com.apple.CARenderServer", &outPort) : 0xdead;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "bootstrap_look_up(CARenderServer)=%{public}x out=0x%{public}x (fn=0x%{public}llx)",
+            lu, outPort, (unsigned long long)g_rsLookUpFn);
+        if (activeGuest && g_libxpcPage) {
+            uint64_t root = 0;
+            if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120, reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+                uint64_t conn = 0;
+                if (hm_guest_copy_in(activeGuest, root + 24, reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
+                    uint64_t connSend = 0;
+                    hm_guest_copy_in(activeGuest, conn + 24, reinterpret_cast<uint8_t *>(&connSend), 8);
+                    const uint64_t stripped = hm_pac_strip_data(connSend);
+                    uint32_t sendWordsAfter[16] = {};
+                    if (stripped && hm_guest_copy_in(activeGuest, stripped, reinterpret_cast<uint8_t *>(sendWordsAfter), 64) == 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "connSend post-lookup: w28(state)=%{public}u w32=0x%{public}x w36=0x%{public}x w40=0x%{public}x w48=0x%{public}x",
+                            sendWordsAfter[7], sendWordsAfter[8], sendWordsAfter[9], sendWordsAfter[10], sendWordsAfter[12]);
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t initialClientPort = hm_process_core_animation_port(activeProcess);
+    if (initialClientPort) {
+        callObjects(getClass("CAContext"), "setClientPort:",
+            reinterpret_cast<void *>(static_cast<uintptr_t>(initialClientPort)));
+    }
+    auto *applicationClass = getClass("UIApplication");
+    if (!applicationClass) return 0;
+    uiSnapshot.stage = 2;
+    const auto sharedSelector = selector("sharedApplication");
+    uiSnapshot.stage = 3;
+    const auto sharedImplementation = getImplementation(
+        getObjectClass(applicationClass), sharedSelector);
+    if (!sharedImplementation) return 0;
+    uiSnapshot.stage = 4;
+    auto *application = reinterpret_cast<UnaryMethod>(
+        hm_pac_sign_pointer(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sharedImplementation)), 0, 0))(
+        applicationClass, sharedSelector);
+    uiSnapshot.application = reinterpret_cast<uint64_t>(application);
+    if (!application) return 0;
+    applicationEstablished.store(true, std::memory_order_release);
+    const char *const applicationSelectors[] = {
+        "_createSceneForSession:",
+        "_createSceneForSession:withTransitionContext:",
+        "_requestSceneSessionActivation:userActivity:options:errorHandler:",
+        "requestSceneSessionActivation:userActivity:options:errorHandler:",
+        "_sceneForSession:",
+        "_supportsSceneLifecycle",
+        "_isSceneLifecycleSupported",
+    };
+    const auto applicationClassObject = getObjectClass(application);
+    for (uint32_t index = 0; index < 7; ++index) {
+        if (respondsToSelector(applicationClassObject,
+                selector(applicationSelectors[index]))) {
+            uiSnapshot.applicationSelectorMask |= 1U << index;
+        }
+    }
+    void *delegate = callObject(application, "delegate");
+    uiSnapshot.delegate = reinterpret_cast<uint64_t>(delegate);
+    if (delegate) {
+        const auto delegateClass = getObjectClass(delegate);
+        const char *const delegateSelectors[] = {
+            "scene:willConnectToSession:options:",
+            "application:configurationForConnectingSceneSession:options:",
+            "_scene:willConnectToSession:options:",
+        };
+        for (uint32_t index = 0; index < 3; ++index) {
+            if (respondsToSelector(delegateClass, selector(delegateSelectors[index]))) {
+                uiSnapshot.delegateSelectorMask |= 1U << index;
+            }
+        }
+    }
+    uiSnapshot.stage = 5;
+    void *windows = callObject(application, "windows");
+    void *keyWindow = callObject(application, "keyWindow");
+    void *connectedScenes = callObject(application, "connectedScenes");
+    void *openSessions = callObject(application, "openSessions");
+    const auto sceneCount = connectedScenes ? callCount(connectedScenes, "count") : 0;
+    const auto sessionCount = openSessions ? callCount(openSessions, "count") : 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "AppStatus: keyWin=%{public}p scenes=%{public}p (cnt=%{public}lu) sessions=%{public}p (cnt=%{public}lu)",
+        keyWindow, connectedScenes, sceneCount, openSessions, sessionCount);
+    if ((!windows || callCount(windows, "count") == 0) && connectedScenes && sceneCount > 0) {
+        void *firstScene = callObject(connectedScenes, "anyObject");
+        if (firstScene) {
+            uiSnapshot.uiScene = reinterpret_cast<uint64_t>(firstScene);
+            windows = callObject(firstScene, "windows");
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Found scene from connectedScenes: %{public}p windows=%{public}p (count=%{public}lu)",
+                firstScene, windows, windows ? callCount(windows, "count") : 0);
+        }
+    }
+    uiSnapshot.stage = 6;
+    uiSnapshot.windows = reinterpret_cast<uint64_t>(windows);
+    uiSnapshot.windowCount = windows ? callCount(windows, "count") : 0;
+    uiSnapshot.inspected = true;
+    if (uiSnapshot.windowCount == 0 && uiSnapshot.uiScene == 0) {
+        // UIKit may initialize BackBoard HID while the scene configuration is
+        // updated, before the original stage-20 scene factory. Establish the
+        // local HID server first so that path does not hit the bootstrap assert.
+        if (hm_guest_pac_is_stripped() && !uiSnapshot.appleHidServerActivated) {
+            sigjmp_buf earlyHidJump;
+            auto *prevHidProbe = activeProbe;
+            if (sigsetjmp(earlyHidJump, 1) == 0) {
+                activeProbe = &earlyHidJump;
+                uiSnapshot.appleHidServerAttempted = true;
+                using Dlopen = void *(*)(const char *, int);
+                auto guestDlopen = reinterpret_cast<Dlopen>(GuestObjcRuntimeSymbol("_dlopen"));
+                const auto framework = "/System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework/BackBoardHIDEventFoundation";
+                void *path = callObjects(getClass("NSString"), "stringWithUTF8String:",
+                    const_cast<char *>(framework));
+                if (guestDlopen && path) guestDlopen(reinterpret_cast<const char *>(callObject(path, "UTF8String")), 2);
+                void *manager = callObject(callObject(getClass("BKHIDEventDeliveryManager"), "alloc"), "init");
+                using AllocateClass = void *(*)(void *, const char *, size_t);
+                using RegisterClass = void (*)(void *);
+                using AddMethod = bool (*)(void *, void *, void *, const char *);
+                void *adapterClass = getClass("HarmoniosHIDLocalClientProvider");
+                if (!adapterClass) {
+                    adapterClass = reinterpret_cast<AllocateClass>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"))(
+                        getClass("NSObject"), "HarmoniosHIDLocalClientProvider", 0);
+                    const auto addMethod = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+                    if (adapterClass && addMethod(adapterClass, selector("deliveryManagerForAuditToken:"),
+                            reinterpret_cast<void *>(AppleHidManagerForClient), "@24@0:8@16") &&
+                        addMethod(adapterClass, selector("permittedRuleChangeMaskForAuditToken:"),
+                            reinterpret_cast<void *>(AppleHidPermittedRules), "Q24@0:8@16")) {
+                        reinterpret_cast<RegisterClass>(GuestObjcRuntimeSymbol("_objc_registerClassPair"))(adapterClass);
+                    } else { adapterClass = nullptr; }
+                }
+                void *serverClass = getClass("BKHIDEventDeliveryManagerServer");
+                if (serverClass && manager && adapterClass) {
+                    appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
+                    void *adapter = callObject(callObject(adapterClass, "alloc"), "init");
+                    void *server = callObjects(callObject(serverClass, "alloc"),
+                        "initWithDeliveryManagerProvider:ruleChangeAuthority:", adapter, adapter);
+                    uiSnapshot.appleHidServer = reinterpret_cast<uint64_t>(server);
+                    if (server && lookup(server, "activate")) {
+                        callObject(server, "activate");
+                        uiSnapshot.appleHidServerActivated = true;
+                    }
+                }
+                activeProbe = prevHidProbe;
+            } else {
+                activeProbe = prevHidProbe;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "Early Apple HID setup trap tolerated; scene configuration continues");
+            }
+        }
+        uiSnapshot.stage = 10;
+        uiSnapshot.sceneRequested = true;
+        void *session = nullptr;
+        void *configuration = nullptr;
+        if (openSessions && sessionCount > 0) {
+            session = callObject(openSessions, "anyObject");
+            if (session) {
+                configuration = callObject(session, "configuration");
+                void *existingScene = callObject(session, "scene");
+                if (existingScene) uiSnapshot.uiScene = reinterpret_cast<uint64_t>(existingScene);
+            }
+        }
+        void *sessionClass = getClass("UISceneSession");
+        void *uuidClass = getClass("NSUUID");
+        void *stringClass = getClass("NSString");
+        void *uuidObject = uuidClass ? callObject(uuidClass, "UUID") : nullptr;
+        void *uuid = uuidObject ? callObject(uuidObject, "UUIDString") : nullptr;
+        const auto stringWithUTF8 = selector("stringWithUTF8String:");
+        const auto stringImplementation = stringClass ? lookup(stringClass, "stringWithUTF8String:") : nullptr;
+        using StringWithUTF8 = void *(*)(void *, void *, const char *);
+        void *configurationName = stringImplementation ?
+            reinterpret_cast<StringWithUTF8>(stringImplementation)(
+                stringClass, stringWithUTF8, "Default Configuration") : nullptr;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "SceneSession prerequisites: sessionClass=%{public}p uuid=%{public}p configurationName=%{public}p",
+            sessionClass, uuid, configurationName);
+
+        if (!session && sessionClass && uuid && configurationName) {
+            void *role = callObjects(stringClass, "stringWithUTF8String:",
+                const_cast<char *>("UIWindowSceneSessionRoleApplication"));
+            void *sessionAllocation = callObject(sessionClass, "alloc");
+            const char *initSessionName = "_initWithPersistentIdentifier:sessionRole:configurationName:";
+            const auto initSessionSelector = selector(initSessionName);
+            const auto initSessionImplementation = sessionAllocation ?
+                lookup(sessionAllocation, initSessionName) : nullptr;
+            using InitSession = void *(*)(void *, void *, void *, void *, void *);
+            session = (initSessionImplementation && uuid && role && configurationName) ?
+                reinterpret_cast<InitSession>(initSessionImplementation)(
+                    sessionAllocation, initSessionSelector, uuid,
+                    role, configurationName) : nullptr;
+            uiSnapshot.sceneSession = reinterpret_cast<uint64_t>(session);
+            uiSnapshot.stage = 11;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "SceneSession: role=%{public}p session=%{public}p", role, session);
+            if (session) {
+                void *configurationClass = getClass("UISceneConfiguration");
+                configuration = configurationClass ? callObjects(configurationClass,
+                    "configurationWithName:sessionRole:", configurationName, role) : nullptr;
+                uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(configuration);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "SceneConfiguration: session=%{public}p configuration=%{public}p", session, configuration);
+                if (configuration) {
+                    const char *updateName = "_updateConfiguration:";
+                    const auto updateSelector = selector(updateName);
+                    const auto updateImplementation = lookup(session, updateName);
+                    using UpdateConfiguration = void (*)(void *, void *, void *);
+                    if (updateImplementation) {
+                        reinterpret_cast<UpdateConfiguration>(updateImplementation)(
+                            session, updateSelector, configuration);
+                    }
+                }
+            }
+        } else if (session) {
+            uiSnapshot.sceneSession = reinterpret_cast<uint64_t>(session);
+            uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(configuration);
+        }
+
+        delegate = callObject(application, "delegate");
+        if (delegate && session && uiSnapshot.sceneConfiguration) {
+            if (respondsToSelector(getObjectClass(delegate), selector("application:configurationForConnectingSceneSession:options:"))) {
+                void *delegateConfig = callObjects(delegate,
+                    "application:configurationForConnectingSceneSession:options:",
+                    application, session, reinterpret_cast<void *>(uiSnapshot.connectionOptions));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "AppDelegate configurationForConnecting returned: %{public}p", delegateConfig);
+                if (delegateConfig) {
+                    // UIKit's factory reads session.configuration. Keep the
+                    // session in sync with the App delegate's chosen SwiftUI
+                    // configuration before creating or connecting its scene.
+                    configuration = delegateConfig;
+                    uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(delegateConfig);
+                    const auto updateSelector = selector("_updateConfiguration:");
+                    const auto updateImplementation = lookup(session, "_updateConfiguration:");
+                    if (updateImplementation) {
+                        using UpdateConfiguration = void (*)(void *, void *, void *);
+                        reinterpret_cast<UpdateConfiguration>(updateImplementation)(session, updateSelector, delegateConfig);
+                    }
+                    void *delClass = callObject(delegateConfig, "delegateClass");
+                    void *scClass = callObject(delegateConfig, "sceneClass");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "  delegateConfig sceneClass=%{public}p delegateClass=%{public}p", scClass, delClass);
+                }
+            }
+        }
+        uiSnapshot.stage = 12;
+        uiSnapshot.sceneContextRequired = true;
+        if (session && uiSnapshot.sceneConfiguration) {
+            uiSnapshot.stage = 20;
+            sigjmp_buf fbsJump;
+            auto *prevProbe = activeProbe;
+            if (sigsetjmp(fbsJump, 1) == 0) {
+                activeProbe = &fbsJump;
+                if (hm_guest_pac_is_stripped()) {
+                    uiSnapshot.stage = 25;
+                    uiSnapshot.appleHidServerAttempted = true;
+                    // BackBoard HID bootstrap can assert off the main queue
+                    // (BRK #0). Guard it independently of scene creation and
+                    // stop retrying once an attempt has faulted.
+                    static bool appleHidSetupFaulted = false;
+                    if (!appleHidSetupFaulted && !uiSnapshot.appleHidServerActivated) {
+                        sigjmp_buf hidSetupJump;
+                        auto *prevHidProbe = activeProbe;
+                        if (sigsetjmp(hidSetupJump, 1) == 0) {
+                            activeProbe = &hidSetupJump;
+                            using Dlopen = void *(*)(const char *, int);
+                            auto guestDlopen = reinterpret_cast<Dlopen>(GuestObjcRuntimeSymbol("_dlopen"));
+                            const auto framework = "/System/Library/PrivateFrameworks/BackBoardHIDEventFoundation.framework/BackBoardHIDEventFoundation";
+                            void *path = callObjects(getClass("NSString"), "stringWithUTF8String:",
+                                const_cast<char *>(framework));
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Apple HID: dlopen framework");
+                            if (guestDlopen && path) guestDlopen(reinterpret_cast<const char *>(callObject(path, "UTF8String")), 2);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Apple HID: framework dlopen returned");
+                            void *serverClass = getClass("BKHIDEventDeliveryManagerServer");
+                            void *manager = callObject(callObject(getClass("BKHIDEventDeliveryManager"), "alloc"), "init");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Apple HID: manager=%{public}p serverClass=%{public}p", manager, serverClass);
+                            using AllocateClass = void *(*)(void *, const char *, size_t);
+                            using RegisterClass = void (*)(void *);
+                            using AddMethod = bool (*)(void *, void *, void *, const char *);
+                            void *adapterClass = getClass("HarmoniosHIDLocalClientProvider");
+                            if (!adapterClass) {
+                                adapterClass = reinterpret_cast<AllocateClass>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"))(
+                                    getClass("NSObject"), "HarmoniosHIDLocalClientProvider", 0);
+                                const auto addMethod = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+                                if (adapterClass && addMethod(adapterClass, selector("deliveryManagerForAuditToken:"),
+                                        reinterpret_cast<void *>(AppleHidManagerForClient), "@24@0:8@16") &&
+                                    addMethod(adapterClass, selector("permittedRuleChangeMaskForAuditToken:"),
+                                        reinterpret_cast<void *>(AppleHidPermittedRules), "Q24@0:8@16")) {
+                                    reinterpret_cast<RegisterClass>(GuestObjcRuntimeSymbol("_objc_registerClassPair"))(adapterClass);
+                                } else { adapterClass = nullptr; }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Apple HID: adapter class=%{public}p", adapterClass);
+                            if (serverClass && manager && adapterClass) {
+                                appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
+                                void *adapter = callObject(callObject(adapterClass, "alloc"), "init");
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Apple HID: server init");
+                                void *server = callObjects(callObject(serverClass, "alloc"),
+                                    "initWithDeliveryManagerProvider:ruleChangeAuthority:", adapter, adapter);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Apple HID: server=%{public}p, activating", server);
+                                uiSnapshot.appleHidServer = reinterpret_cast<uint64_t>(server);
+                                if (server && lookup(server, "activate")) {
+                                    callObject(server, "activate");
+                                    uiSnapshot.appleHidServerActivated = true;
+                                }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Apple HID server=%{public}p activateReturned=%{public}d", reinterpret_cast<void *>(uiSnapshot.appleHidServer), uiSnapshot.appleHidServerActivated);
+                            activeProbe = prevHidProbe;
+                        } else {
+                            activeProbe = prevHidProbe;
+                            appleHidSetupFaulted = true;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Apple HID setup trap tolerated; scene creation continues (server=%{public}p)",
+                                reinterpret_cast<void *>(uiSnapshot.appleHidServer));
+                        }
+                    }
+                }
+                uiSnapshot.stage = 20;
+                void *specification = callObject(getClass("UIApplicationSceneSpecification"), "specification");
+                uiSnapshot.sceneSpecification = reinterpret_cast<uint64_t>(specification);
+                uiSnapshot.stage = 21;
+                void *fbsClass = getClass("FBSScene");
+                void *fbsScene = nullptr;
+                auto isWorkspaceScene = [&](void *object) {
+                    return fbsClass && object && callObjects(object, "isKindOfClass:", fbsClass) != nullptr;
+                };
+                auto logWorkspaceType = [&](const char *name, void *object) {
+                    const char *type = object ? getClassName(getObjectClass(object)) : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Workspace %{public}s=%{public}p type=%{public}s", name, object, type ? type : "null");
+                };
+                const bool previousFaulted = uiSnapshot.faulted;
+                const int previousSignal = uiSnapshot.signal;
+                const auto previousFaultPc = uiSnapshot.faultPc;
+                const auto previousFaultAddress = uiSnapshot.faultAddress;
+                const auto previousFaultLr = uiSnapshot.faultLr;
+                sigjmp_buf workspaceJump;
+                auto *previousWorkspaceProbe = activeProbe;
+                if (sigsetjmp(workspaceJump, 1) == 0) {
+                    activeProbe = &workspaceJump;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace createScene begin");
+                    using Dlsym = void *(*)(void *, const char *);
+                    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                    void *service = callObject(getClass("FBSWorkspaceService"), "localService");
+                    void *identityClass = getClass("FBSSceneIdentity");
+                    void *stackBlockIsa = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+                        "_NSConcreteStackBlock") : nullptr;
+                    logWorkspaceType("service", service);
+                    if (service && identityClass && stackBlockIsa && specification && uuid) {
+                        WorkspaceBlockDescriptor descriptor {0, sizeof(WorkspaceDefinitionBlock)};
+                        WorkspaceDefinitionBlock block {};
+                        block.isa = stackBlockIsa;
+                        block.flags = 0;
+                        block.reserved = 0;
+                        block.invoke = WorkspaceDefinitionInvoke;
+                        block.descriptor = &descriptor;
+                        block.identityClass = identityClass;
+                        block.uuid = uuid;
+                        block.specification = specification;
+                        void *future = callObjects(service, "createScene:", &block);
+                        uiSnapshot.workspaceFuture = reinterpret_cast<uint64_t>(future);
+                        logWorkspaceType("future", future);
+                        void *candidate = future;
+                        const char *const resultSelectors[] = {"result", "value", "object", "scene"};
+                        for (size_t depth = 0; candidate && depth < 3 && !fbsScene; ++depth) {
+                            if (isWorkspaceScene(candidate)) {
+                                fbsScene = candidate;
+                                break;
+                            }
+                            const char *selected = nullptr;
+                            for (const char *name : resultSelectors) {
+                                if (lookup(candidate, name)) { selected = name; break; }
+                            }
+                            if (!selected) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "Workspace result has no supported result/value/object/scene path");
+                                break;
+                            }
+                            candidate = callObject(candidate, selected);
+                            uiSnapshot.workspaceResult = reinterpret_cast<uint64_t>(candidate);
+                            logWorkspaceType(selected, candidate);
+                        }
+                        if (!fbsScene && isWorkspaceScene(candidate)) fbsScene = candidate;
+                        uiSnapshot.sceneFromWorkspace = fbsScene != nullptr;
+                    } else {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Workspace prerequisites unavailable: service=%{public}p identityClass=%{public}p stackBlock=%{public}p spec=%{public}p uuid=%{public}p",
+                            service, identityClass, stackBlockIsa, specification, uuid);
+                    }
+                    activeProbe = previousWorkspaceProbe;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Workspace createScene after: future=0x%{public}llx result=0x%{public}llx scene=%{public}p",
+                        (unsigned long long)uiSnapshot.workspaceFuture,
+                        (unsigned long long)uiSnapshot.workspaceResult, fbsScene);
+                } else {
+                    activeProbe = previousWorkspaceProbe;
+                    if (!uiSnapshot.workspaceFaultPc) uiSnapshot.workspaceFaultPc = uiSnapshot.faultPc;
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Workspace createScene fault pc=0x%{public}llx; entering pseudo fallback",
+                        (unsigned long long)uiSnapshot.workspaceFaultPc);
+                    fbsScene = nullptr;
+                    uiSnapshot.sceneFromWorkspace = false;
+                    uiSnapshot.faulted = previousFaulted;
+                    uiSnapshot.signal = previousSignal;
+                    uiSnapshot.faultPc = previousFaultPc;
+                    uiSnapshot.faultAddress = previousFaultAddress;
+                    uiSnapshot.faultLr = previousFaultLr;
+                    if (cancelledByScheduler) siglongjmp(*previousWorkspaceProbe, 1);
+                }
+                if (!fbsScene) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace falling back to pseudoScene");
+                    // One-shot: dump the class-side method surface so a missing or
+                    // renamed pseudoScene factory shows up in the device log.
+                    static bool fbsMethodsDumped = false;
+                    if (fbsClass && !fbsMethodsDumped) {
+                        fbsMethodsDumped = true;
+                        using CopyMethods = void **(*)(void *, uint32_t *);
+                        using MethodSel = void *(*)(void *);
+                        using SelName = const char *(*)(void *);
+                        auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
+                        auto methodSel = reinterpret_cast<MethodSel>(GuestObjcRuntimeSymbol("_method_getName"));
+                        auto selName = reinterpret_cast<SelName>(GuestObjcRuntimeSymbol("_sel_getName"));
+                        void *metaClass = getObjectClass(fbsClass);
+                        if (copyMethods && methodSel && selName && metaClass) {
+                            uint32_t count = 0;
+                            void **methods = copyMethods(metaClass, &count);
+                            std::string list;
+                            for (uint32_t i = 0; i < count && i < 640 && list.size() < 3000; ++i) {
+                                const char *name = selName(methodSel(methods[i]));
+                                if (!name) continue;
+                                if (std::strstr(name, "cene") || std::strstr(name, "seudo") || std::strstr(name, "eudo")) {
+                                    list += name; list += ',';
+                                }
+                            }
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "FBSScene metaclass=%{public}p methods=%{public}u sceneSelectors: %{public}s",
+                                metaClass, count, list.c_str());
+                        }
+                    }
+                    const bool respondsPseudo = fbsClass && lookup(fbsClass, "pseudoSceneWithIdentifier:specification:") != nullptr;
+                    fbsScene = (specification && uuid) ? callObjects(fbsClass,
+                        "pseudoSceneWithIdentifier:specification:", uuid, specification) : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "FBSScene class=%{public}p respondsPseudo=%{public}d pseudoResult=%{public}p spec=%{public}p uuid=%{public}p",
+                        fbsClass, respondsPseudo ? 1 : 0, fbsScene, specification, uuid);
+                }
+                static bool sceneConnectionMethodsDumped = false;
+                if (!sceneConnectionMethodsDumped) {
+                    sceneConnectionMethodsDumped = true;
+                    DumpGuestConnectionClass("FBSScene");
+                    DumpGuestConnectionClass("UIWindowScene");
+                }
+                // Record the scene before any diagnostic-only probing below: a
+                // fault in the BackBoard introspection must not mask an FBSScene
+                // that was created successfully.
+                uiSnapshot.fbsScene = reinterpret_cast<uint64_t>(fbsScene);
+                void *bksDeliveryClass = getClass("BKSHIDEventDeliveryManager");
+                void *bkhServerClass = getClass("BKHIDEventDeliveryManagerServer");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Classes: BKSHIDEventDeliveryManager=%{public}p BKHIDEventDeliveryManagerServer=%{public}p",
+                    bksDeliveryClass, bkhServerClass);
+                // +[BKSHIDEventDeliveryManager sharedInstance] asserts (BRK #0)
+                // off the main queue on iOS 27. Probe it exactly once under its
+                // own signal guard, then leave scene creation undisturbed.
+                static bool bksDeliveryProbeFaulted = false;
+                void *bksDelivery = nullptr;
+                if (bksDeliveryClass && !bksDeliveryProbeFaulted) {
+                    sigjmp_buf hidJump;
+                    auto *prevHidProbe = activeProbe;
+                    if (sigsetjmp(hidJump, 1) == 0) {
+                        activeProbe = &hidJump;
+                        bksDelivery = callObject(bksDeliveryClass, "sharedInstance");
+                        activeProbe = prevHidProbe;
+                    } else {
+                        activeProbe = prevHidProbe;
+                        bksDeliveryProbeFaulted = true;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "BKSHIDEventDeliveryManager sharedInstance trap tolerated; scene creation continues");
+                    }
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "BKSHIDEventDeliveryManager sharedInstance=%{public}p", bksDelivery);
+                if (fbsScene) {
+                    uint32_t surfW = 390, surfH = 844;
+                    hm_harmony_surface_get_geometry(&surfW, &surfH);
+                    void *settingsClass = getClass("FBSMutableSceneSettings");
+                    void *settings = settingsClass ? callObject(settingsClass, "settings") : nullptr;
+                    if (!settings && settingsClass) settings = callObject(callObject(settingsClass, "alloc"), "init");
+                    if (settings) {
+                        const char *setFrameName = "setFrame:";
+                        const auto setFrameSelector = selector(setFrameName);
+                        const auto setFrameImpl = lookup(settings, setFrameName);
+                        using SetFrame = void (*)(void *, void *, double, double, double, double);
+                        if (setFrameImpl) {
+                            reinterpret_cast<SetFrame>(setFrameImpl)(settings, setFrameSelector, 0.0, 0.0, static_cast<double>(surfW), static_cast<double>(surfH));
+                        }
+                        callObjects(settings, "setInterfaceOrientation:", reinterpret_cast<void *>(1));
+                        if (respondsToSelector(getObjectClass(fbsScene), selector("_applySettings:"))) {
+                            callObjects(fbsScene, "_applySettings:", settings);
+                        } else if (respondsToSelector(getObjectClass(fbsScene), selector("applySettings:"))) {
+                            callObjects(fbsScene, "applySettings:", settings);
+                        } else if (respondsToSelector(getObjectClass(fbsScene), selector("setSettings:"))) {
+                            callObjects(fbsScene, "setSettings:", settings);
+                        }
+                    }
+                    void *checkSettings = callObject(fbsScene, "settings");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "fbsScene settings check: %{public}p", checkSettings);
+                    void *transitionClass = callObject(specification, "transitionContextClass");
+                    void *transition = transitionClass ? callObject(transitionClass, "new") : nullptr;
+                    void *actions = callObject(getClass("NSSet"), "set");
+                    void *uiSceneClass = getClass("UIScene");
+                    uiSnapshot.stage = 23;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "ConnectionContext begin: specification=%{public}p transition=%{public}p actions=%{public}p session=%{public}p",
+                        specification, transition, actions, session);
+                    void *context = callObjects(uiSceneClass,
+                        "_connectionOptionsForScene:withSpecification:transitionContext:actions:sceneSession:",
+                        fbsScene, specification, transition, actions, session);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "ConnectionContext returned: %{public}p", context);
+                    uiSnapshot.connectionContext = reinterpret_cast<uint64_t>(context);
+                    void *optionsAllocation = context ? callObject(getClass("UISceneConnectionOptions"), "alloc") : nullptr;
+                    const char *initName = nullptr;
+                    void *initImplementation = nullptr;
+                    if (optionsAllocation) {
+                        const char *candidates[] = {
+                            "initWithContext:scene:specification:",
+                            "_initWithContext:scene:specification:",
+                            "initWithContext:fbsScene:specification:",
+                            "_initWithContext:fbsScene:specification:",
+                        };
+                        for (const char *candidate : candidates) {
+                            if ((initImplementation = lookup(optionsAllocation, candidate))) {
+                                initName = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    void *options = (optionsAllocation && initName) ? callObjects(optionsAllocation,
+                        initName, context, fbsScene, specification) : nullptr;
+                    if (!options && optionsAllocation) {
+                        options = callObject(optionsAllocation, "init");
+                        if (options) {
+                            void *sceneKey = callObjects(getClass("NSString"), "stringWithUTF8String:",
+                                const_cast<char *>("fbsScene"));
+                            void *specificationKey = callObjects(getClass("NSString"), "stringWithUTF8String:",
+                                const_cast<char *>("specification"));
+                            callObjects(options, "setValue:forKey:", fbsScene, sceneKey);
+                            callObjects(options, "setValue:forKey:", specification, specificationKey);
+                            const char *optionKeys[] = {"definitionPayloadStorage", "connectionValues", "launchOptionsDictionary"};
+                            for (const char *key : optionKeys) {
+                                void *keyString = callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>(key));
+                                void *value = callObjects(context, "valueForKey:", keyString);
+                                if (value) callObjects(options, "setValue:forKey:", value, keyString);
+                            }
+                        }
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "ConnectionOptions: context=%{public}p init=%{public}s options=%{public}p",
+                        context, initName ? initName : "unresolved", options);
+                    uiSnapshot.connectionOptions = reinterpret_cast<uint64_t>(options);
+                    uiSnapshot.stage = 24;
+                    InstallExceptionObserver();
+                    void *scene = nullptr;
+                    if (uiSnapshot.sceneConfiguration) {
+                        void *targetSceneClass = callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "sceneClass");
+                        if (!targetSceneClass) targetSceneClass = getClass("UIWindowScene");
+                        if (targetSceneClass) {
+                            void *sceneAlloc = callObject(targetSceneClass, "alloc");
+                            const char *initSessionName = "initWithSession:connectionOptions:";
+                            const auto initSessionSelector = selector(initSessionName);
+                            const auto initSessionImpl = lookup(sceneAlloc, initSessionName);
+                            using InitSessionOptions = void *(*)(void *, void *, void *, void *);
+                            if (initSessionImpl) {
+                                scene = reinterpret_cast<InitSessionOptions>(initSessionImpl)(
+                                    sceneAlloc, initSessionSelector, session, options);
+                            }
+                        }
+                    }
+                    if (!scene) {
+                        using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
+                        const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
+                        const auto createSelector = selector(createName);
+                        const auto createImplementation = lookup(uiSceneClass, createName);
+                        scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
+                            uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
+                    }
+                    if (scene && fbsScene) {
+                        callObjects(scene, "_setFBSScene:", fbsScene);
+                    }
+                    uiSnapshot.uiScene = reinterpret_cast<uint64_t>(scene);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "SceneProbe: session=%{public}p config=%{public}p scene=%{public}p",
+                        session, reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), scene);
+                    uiSnapshot.stage = 25;
+                    if (scene) {
+                        uiSnapshot.sceneContextRequired = false;
+                        void *sceneDelegate = callObject(scene, "delegate");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Initial sceneDelegate: %{public}p", sceneDelegate);
+                        if (!sceneDelegate && uiSnapshot.sceneConfiguration) {
+                            void *delegateClass = callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "delegateClass");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "delegateClass: %{public}p (%{public}s)", delegateClass,
+                                (delegateClass && getClassName) ? getClassName(delegateClass) : "null");
+                            if (delegateClass) {
+                                void *delegateAlloc = callObject(delegateClass, "alloc");
+                                sceneDelegate = delegateAlloc ? callObject(delegateAlloc, "init") : nullptr;
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Created sceneDelegate: %{public}p", sceneDelegate);
+                                if (sceneDelegate) {
+                                    callObjects(scene, "setDelegate:", sceneDelegate);
+                                }
+                            }
+                        }
+                        uiSnapshot.sceneDelegate = reinterpret_cast<uint64_t>(callObject(scene, "delegate"));
+                        void *curDelegate = reinterpret_cast<void *>(uiSnapshot.sceneDelegate);
+                        void *existingWindows = callObject(scene, "windows");
+                        bool hasExistingWindow = existingWindows && callCount(existingWindows, "count") > 0;
+                        if (!hasExistingWindow) {
+                            existingWindows = callObject(application, "windows");
+                            hasExistingWindow = existingWindows && callCount(existingWindows, "count") > 0;
+                        }
+                        if (hasExistingWindow) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Existing SwiftUI window detected; skipping duplicate willConnect");
+                        }
+                        if (!hasExistingWindow && curDelegate && respondsToSelector(getObjectClass(curDelegate), selector("scene:willConnectToSession:options:"))) {
+                            void *earlyContext = callObject(getClass("CAContext"), "localContext");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Early local CAContext before willConnect: %{public}p", earlyContext);
+                            uiSnapshot.stage = 28;
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Calling scene:willConnectToSession:options: on %{public}p", curDelegate);
+                            // HmProbeUiScene already runs on the main guest thread.
+                            // Do not nest dispatch_main/CFRunLoop or invoke the
+                            // same lifecycle callback a second time through a
+                            // fallback. A single direct callback is sufficient.
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Invoking scene delegate directly on the main guest thread");
+                            callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
+                        }
+                        if (lookup(curDelegate, "sceneWillEnterForeground:")) {
+                            callObjects(curDelegate, "sceneWillEnterForeground:", scene);
+                        }
+                        if (lookup(curDelegate, "sceneDidBecomeActive:")) {
+                            callObjects(curDelegate, "sceneDidBecomeActive:", scene);
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling _finishSceneConnection");
+                        uiSnapshot.stage = 29;
+                        callObject(scene, "_finishSceneConnection");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_finishSceneConnection done");
+                        // iOS 27's pseudo-scene activateWithCompletion path traps
+                        // before component initialization (failureStage 2901).
+                        // Keep normal scene/session activation instead of aborting
+                        // the remaining content setup at this optional call.
+                        uiSnapshot.failureStage = 0;
+                        uiSnapshot.failureStage = 2902;
+                        if (lookup(scene, "_initializeSceneComponents")) callObject(scene, "_initializeSceneComponents");
+                        uiSnapshot.failureStage = 0;
+                        uiSnapshot.failureStage = 2903;
+                        void *displayClient = callObject(scene, "_displayClientComponent");
+                        uiSnapshot.failureStage = 0;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Scene display client component: %{public}p", displayClient);
+                        uiSnapshot.failureStage = 2904;
+                        if (session && lookup(application, "requestSceneSessionActivation:userActivity:options:errorHandler:")) {
+                            callObjects(application, "requestSceneSessionActivation:userActivity:options:errorHandler:",
+                                session, nullptr, nullptr, nullptr);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Requested UIKit session activation");
+                        } else if (session && lookup(application, "_requestSceneSessionActivation:userActivity:options:errorHandler:")) {
+                            callObjects(application, "_requestSceneSessionActivation:userActivity:options:errorHandler:",
+                                session, nullptr, nullptr, nullptr);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Requested UIKit session activation (private)");
+                        }
+                        uiSnapshot.failureStage = 0;
+                        uiSnapshot.stage = 27;
+                    }
+                }
+                RestoreExceptionObserver();
+                activeProbe = prevProbe;
+            } else {
+                activeProbe = prevProbe;
+                RestoreExceptionObserver();
+                if (cancelledByScheduler) siglongjmp(*prevProbe, 1);
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx, continuing without bailing out!",
+                    uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc);
+                if (uiSnapshot.uiScene && uiSnapshot.stage == 28) {
+                    void *scene = reinterpret_cast<void *>(uiSnapshot.uiScene);
+                    sigjmp_buf finishJump;
+                    auto *prevFinishProbe = activeProbe;
+                    if (sigsetjmp(finishJump, 1) == 0) {
+                        activeProbe = &finishJump;
+                        if (lookup(scene, "_finishSceneConnection")) callObject(scene, "_finishSceneConnection");
+                        if (lookup(scene, "_initializeSceneComponents")) callObject(scene, "_initializeSceneComponents");
+                        void *displayClient = callObject(scene, "_displayClientComponent");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Scene display client component: %{public}p", displayClient);
+                        activeProbe = prevFinishProbe;
+                    } else {
+                        activeProbe = prevFinishProbe;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "_finishSceneConnection also faulted; keeping the partial scene evidence");
+                    }
+                }
+            }
+        }
+    }
+    windows = callObject(application, "windows");
+    if ((!windows || callCount(windows, "count") == 0) && uiSnapshot.uiScene) {
+        windows = callObject(reinterpret_cast<void *>(uiSnapshot.uiScene), "windows");
+    }
+    uiSnapshot.windows = reinterpret_cast<uint64_t>(windows);
+    uiSnapshot.windowCount = windows ? callCount(windows, "count") : 0;
+    uiSnapshot.stage = 7;
+    void *window = windows ? callObject(windows, "firstObject") : nullptr;
+    if (!window && uiSnapshot.uiScene) {
+        void *sceneWindows = callObject(reinterpret_cast<void *>(uiSnapshot.uiScene), "windows");
+        window = sceneWindows ? callObject(sceneWindows, "firstObject") : nullptr;
+    }
+    delegate = callObject(application, "delegate");
+    void *delegateWindow = delegate ? callObject(delegate, "window") : nullptr;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Delegate check: class=%{public}s window=%{public}p",
+        (delegate && getClassName) ? getClassName(getObjectClass(delegate)) : "null",
+        delegateWindow);
+    if (delegate && copyIvarList && ivarGetName && ivarGetOffset) {
+        unsigned int ivarCount = 0;
+        void **ivars = copyIvarList(getObjectClass(delegate), &ivarCount);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Delegate ivars count: %{public}u", ivarCount);
+        if (ivars) {
+            for (unsigned int i = 0; i < ivarCount; ++i) {
+                const char *name = ivarGetName(ivars[i]);
+                ptrdiff_t offset = ivarGetOffset(ivars[i]);
+                void *val = nullptr;
+                std::memcpy(&val, reinterpret_cast<const char *>(delegate) + offset, sizeof(val));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "  ivar[%{public}u]: %{public}s off=%{public}td val=%{public}p",
+                    i, name ? name : "null", offset, val);
+            }
+        }
+    }
+    if (!window && delegateWindow) window = delegateWindow;
+
+    if (uiSnapshot.uiScene) {
+        void *sceneObj = reinterpret_cast<void *>(uiSnapshot.uiScene);
+        void *sceneDel = callObject(sceneObj, "delegate");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "uiScene %{public}p delegate=%{public}p (class=%{public}s)",
+            sceneObj, sceneDel, (sceneDel && getClassName) ? getClassName(getObjectClass(sceneDel)) : "null");
+        if (sceneDel && copyIvarList && ivarGetName && ivarGetOffset) {
+            unsigned int delIvarCount = 0;
+            void **delIvars = copyIvarList(getObjectClass(sceneDel), &delIvarCount);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "AppSceneDelegate ivars count: %{public}u", delIvarCount);
+            if (delIvars) {
+                for (unsigned int i = 0; i < delIvarCount; ++i) {
+                    const char *name = ivarGetName(delIvars[i]);
+                    ptrdiff_t offset = ivarGetOffset(delIvars[i]);
+                    void *val = nullptr;
+                    std::memcpy(&val, reinterpret_cast<const char *>(sceneDel) + offset, sizeof(val));
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "  sceneDel ivar[%{public}u]: %{public}s off=%{public}td val=%{public}p",
+                        i, name ? name : "null", offset, val);
+                }
+            }
+        }
+    }
+    uiSnapshot.window = reinterpret_cast<uint64_t>(window);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Final window: %{public}p", window);
+    InspectWindow(window, application, guest, base);
+    uiSnapshot.inspected = true;
+    return 1;
+}
+#endif
+
+} // namespace hm::probe
