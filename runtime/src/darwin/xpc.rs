@@ -54,14 +54,14 @@ pub(crate) fn console_line(process: &Process, line: std::fmt::Arguments<'_>) {
 }
 
 impl<const N: usize> FixedWriter<N> {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             buf: [0; N],
             len: 0,
         }
     }
 
-    fn as_bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 }
@@ -367,6 +367,10 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 "xpc send: id=0x{:x} size={} remote=0x{:x}",
                 id, size, frame.arguments[3] as u32
             );
+            let _ = write!(writer, " hex:");
+            for byte in request.iter().take(size.min(64)) {
+                let _ = write!(writer, "{:02x}", byte);
+            }
             if size >= 40 {
                 let payload = &request[24..];
                 if word(payload, 0) == Some(0x4058_5043) {
@@ -1571,7 +1575,7 @@ mod tests {
         let output = &memory[4096..];
         let size = word(output, 4).unwrap() as usize;
         assert_eq!(word(output, 12), Some(reply));
-        assert_eq!(word(output, 20), Some(0x2000_0000));
+        assert_eq!(word(output, 20), Some(0x3000_0000));
         assert_eq!(word(output, size + 4), Some(68));
         assert_eq!(word(output, size + 40), Some(42)); // peer is this local process
         let mut at = 32;
@@ -1607,8 +1611,9 @@ mod tests {
         let length = bootstrap_service_reply(&mut reply, 0x1234, 0xb03, 77, 99);
         assert_eq!(word(&reply, 0), Some(0x8000_1200));
         assert_eq!(word(&reply, 4), Some(length as u32));
+        assert_eq!(word(&reply, 8), Some(0));
         assert_eq!(word(&reply, 12), Some(0x1234));
-        assert_eq!(word(&reply, 20), Some(0x2000_0000));
+        assert_eq!(word(&reply, 20), Some(0x3000_0000));
         let mut cursor = 48;
         let root = value(&reply, &mut cursor, 0, &mut 256).unwrap();
         let port = dictionary_get(root, b"port").unwrap();
@@ -1669,7 +1674,7 @@ mod tests {
         assert!(reply_len > 44);
         assert_eq!(word(&reply_buf, 0), Some(0x1200));
         assert_eq!(word(&reply_buf, 12), Some(0x1234));
-        assert_eq!(word(&reply_buf, 20), Some(0x2000_0000));
+        assert_eq!(word(&reply_buf, 20), Some(0x3000_0000));
         assert_eq!(word(&reply_buf, 24), Some(0x4058_5043));
         let mut cursor = 32;
         let root = value(&reply_buf, &mut cursor, 0, &mut 256).unwrap();

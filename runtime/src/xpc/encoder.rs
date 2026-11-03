@@ -38,7 +38,7 @@ impl<'a> XpcReplyBuilder<'a> {
         buf.fill(0);
         XpcEncoder::put_word(buf, 0, 0x1200);
         XpcEncoder::put_word(buf, 12, reply_port);
-        XpcEncoder::put_word(buf, 20, 0x2000_0000);
+        XpcEncoder::put_word(buf, 20, 0x3000_0000);
         XpcEncoder::put_word(buf, 24, XPC_MAGIC);
         XpcEncoder::put_word(buf, 28, XPC_VERSION);
         XpcEncoder::put_word(buf, 32, XPC_TYPE_DICTIONARY);
@@ -62,8 +62,9 @@ impl<'a> XpcReplyBuilder<'a> {
         }
         buf.fill(0);
         XpcEncoder::put_word(buf, 0, 0x8000_1200);
+        XpcEncoder::put_word(buf, 8, 0);
         XpcEncoder::put_word(buf, 12, reply_port);
-        XpcEncoder::put_word(buf, 20, 0x2000_0000);
+        XpcEncoder::put_word(buf, 20, 0x3000_0000);
         XpcEncoder::put_word(buf, 24, 1); // 1 descriptor
         XpcEncoder::put_word(buf, 28, service_port);
         XpcEncoder::put_word(buf, 32, 0);

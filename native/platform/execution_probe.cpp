@@ -533,6 +533,7 @@ static uint64_t g_rs3544 = 0;           // [0x1e7024000+3544] side-path global
 static uint64_t g_rsBssFlag = 0;        // byte[0x1e3fdb000+2416] branch flag
 static uint64_t g_rsLookUpFn = 0;       // runtime addr of bootstrap_look_up wrapper
 static uint64_t g_libxpcPage = 0;       // runtime page of the 0x1e016b000 libxpc data region
+static uint64_t g_libxpcInnerSend = 0;  // runtime addr of 0x1805d4e8c inner send
 // One-time: write the local CoreAnimation render-server PORT NAME into the
 // QuartzCore global that CARenderServerGetServerPort reads ([x23, #0x65c]).
 // Witness evidence (device hilog) proved the global holds a port NAME, not a
@@ -626,6 +627,7 @@ static void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
     {
         const uint64_t earlyFn = base + (0x1845c4c8cULL - 0x180000000ULL);
         g_rsLookUpFn = base + (0x1805c1458ULL - 0x180000000ULL); // bootstrap_look_up wrapper
+        g_libxpcInnerSend = base + (0x1805d4e8cULL - 0x180000000ULL); // inner send
         uint32_t insn = 0;
         if (hm_guest_copy_in(guest, fn + (0x1843ff224ULL - 0x1843ff1e0ULL),
                 reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
@@ -2171,8 +2173,7 @@ extern "C" int HmProbeUiScene()
         earlyB, earlyG, g3544v, bssB, slotV);
     // libxpc lookup-connection witness: the send path (0x18059dae8) reads
     // x25=[0x1e016b000+120], x24=[x25+24] (connection object), sends to
-    // [x24+24]. If that port is dead in our namespace the send fails with
-    // EPIPE(32) -> every bootstrap_look_up fails without a mach send.
+    // [x24+24] (full 64-bit struct pointer to xpc_pipe).
     if (activeGuest && g_libxpcPage) {
         uint64_t root = 0;
         if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120,
@@ -2181,38 +2182,53 @@ extern "C" int HmProbeUiScene()
             if (hm_guest_copy_in(activeGuest, root + 24,
                     reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
                 uint8_t c0 = 0, c4 = 0;
-                uint32_t sendPort = 0;
+                uint64_t connSend = 0;
                 hm_guest_copy_in(activeGuest, conn, &c0, 1);
                 hm_guest_copy_in(activeGuest, conn + 4, &c4, 1);
                 hm_guest_copy_in(activeGuest, conn + 24,
-                    reinterpret_cast<uint8_t *>(&sendPort), 4);
-                const uint32_t rights = sendPort
-                    ? hm_process_port_rights(activeProcess, sendPort) : 0;
-                // Dump the first 64 bytes of the connection object to classify
-                // the sendPort value (mach port vs fileport vs token).
-                uint32_t words[16] = {};
-                hm_guest_copy_in(activeGuest, conn, reinterpret_cast<uint8_t *>(words), 64);
-                // The inner send (0x1805d4e8c) dereferences the send field as
-                // a STRUCT POINTER (reads [x0+28]). Read the pointed-to
-                // memory to classify the token: valid xpc_pipe object
-                // (vtable in 0x1805/0x180c region) vs unmapped garbage.
-                uint32_t tokWords[8] = {};
-                const bool tokOk = sendPort &&
-                    hm_guest_copy_in(activeGuest, sendPort,
-                        reinterpret_cast<uint8_t *>(tokWords), 32) == 0;
-                if (sendPort) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "token as ptr 0x%{public}x: %s w0=0x%{public}x w4=0x%{public}x w8=0x%{public}x w12=0x%{public}x w28=0x%{public}x",
-                        sendPort, tokOk ? "mapped" : "UNMAPPED",
-                        tokOk ? tokWords[0] : 0, tokOk ? tokWords[4] : 0,
-                        tokOk ? tokWords[8 % 8] : 0, tokOk ? tokWords[3] : 0, 0);
-                }
+                    reinterpret_cast<uint8_t *>(&connSend), 8);
+                const uint64_t connSendStripped = hm_pac_strip_data(connSend);
+
+                uint32_t connWords[16] = {};
+                hm_guest_copy_in(activeGuest, conn, reinterpret_cast<uint8_t *>(connWords), 64);
+
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u sendPort=0x%{public}x rights=%{public}u w={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
-                    (unsigned long long)conn, c0, c4, sendPort, rights,
-                    words[0], words[1], words[2], words[3], words[4], words[5],
-                    words[6], words[7], words[8], words[9], words[10], words[11],
-                    words[12], words[13], words[14], words[15]);
+                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u connSend=0x%{public}llx stripped=0x%{public}llx",
+                    (unsigned long long)conn, c0, c4,
+                    (unsigned long long)connSend, (unsigned long long)connSendStripped);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "libxpc conn words: [0..7]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x} [8..15]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
+                    connWords[0], connWords[1], connWords[2], connWords[3],
+                    connWords[4], connWords[5], connWords[6], connWords[7],
+                    connWords[8], connWords[9], connWords[10], connWords[11],
+                    connWords[12], connWords[13], connWords[14], connWords[15]);
+
+                uint32_t sendWords[16] = {};
+                const bool sendOk = connSendStripped &&
+                    hm_guest_copy_in(activeGuest, connSendStripped,
+                        reinterpret_cast<uint8_t *>(sendWords), 64) == 0;
+                if (connSendStripped) {
+                    const uint32_t r32 = (sendOk && sendWords[8]) ? hm_process_port_rights(activeProcess, sendWords[8]) : 0;
+                    const uint32_t r36 = (sendOk && sendWords[9]) ? hm_process_port_rights(activeProcess, sendWords[9]) : 0;
+                    const uint32_t r40 = (sendOk && sendWords[10]) ? hm_process_port_rights(activeProcess, sendWords[10]) : 0;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "connSend obj 0x%{public}llx: %s w28(state)=%{public}u w32(p0)=0x%{public}x(r=%{public}u) w36(p1)=0x%{public}x(r=%{public}u) w40(p2)=0x%{public}x(r=%{public}u) w48(flags)=0x%{public}x",
+                        (unsigned long long)connSendStripped, sendOk ? "mapped" : "UNMAPPED",
+                        sendWords[7], sendWords[8], r32, sendWords[9], r36, sendWords[10], r40, sendWords[12]);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "connSend words: [0..7]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x} [8..15]={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
+                        sendWords[0], sendWords[1], sendWords[2], sendWords[3],
+                        sendWords[4], sendWords[5], sendWords[6], sendWords[7],
+                        sendWords[8], sendWords[9], sendWords[10], sendWords[11],
+                        sendWords[12], sendWords[13], sendWords[14], sendWords[15]);
+                    if (sendWords[7] == 2) {
+                        const uint32_t one = 1;
+                        hm_guest_copy_out(activeGuest, connSendStripped + 28, reinterpret_cast<const uint8_t *>(&one), 4);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Resetting connSend 0x%{public}llx state from 2 to 1 for bootstrap lookup test",
+                            (unsigned long long)connSendStripped);
+                    }
+                }
             }
         }
     }
@@ -2228,6 +2244,23 @@ extern "C" int HmProbeUiScene()
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "bootstrap_look_up(CARenderServer)=%{public}x out=0x%{public}x (fn=0x%{public}llx)",
             lu, outPort, (unsigned long long)g_rsLookUpFn);
+        if (activeGuest && g_libxpcPage) {
+            uint64_t root = 0;
+            if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120, reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+                uint64_t conn = 0;
+                if (hm_guest_copy_in(activeGuest, root + 24, reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
+                    uint64_t connSend = 0;
+                    hm_guest_copy_in(activeGuest, conn + 24, reinterpret_cast<uint8_t *>(&connSend), 8);
+                    const uint64_t stripped = hm_pac_strip_data(connSend);
+                    uint32_t sendWordsAfter[16] = {};
+                    if (stripped && hm_guest_copy_in(activeGuest, stripped, reinterpret_cast<uint8_t *>(sendWordsAfter), 64) == 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "connSend post-lookup: w28(state)=%{public}u w32=0x%{public}x w36=0x%{public}x w40=0x%{public}x w48=0x%{public}x",
+                            sendWordsAfter[7], sendWordsAfter[8], sendWordsAfter[9], sendWordsAfter[10], sendWordsAfter[12]);
+                    }
+                }
+            }
+        }
     }
     const uint32_t initialClientPort = hm_process_core_animation_port(activeProcess);
     if (initialClientPort) {

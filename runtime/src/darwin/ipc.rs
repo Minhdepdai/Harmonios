@@ -1,5 +1,6 @@
 //! Synchronous messages to compatibility-kernel objects. This is not a daemon
 //! registry: unknown RPCs remain unsupported until their object semantics exist.
+use std::io::Write;
 use super::{Process, TrapFrame};
 
 #[cfg(test)]
@@ -358,7 +359,25 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             };
             receive.arguments[1] &= !MACH_SEND_MSG;
             receive.arguments[2] = 0;
-            return super::xpc::receive(process, &receive).or(Some(
+            let rcv = super::xpc::receive(process, &receive);
+            if let Some(console) = process.console {
+                let mut writer = super::xpc::FixedWriter::<128>::new();
+                let _ = writeln!(
+                    writer,
+                    "xpc combined rcv on 0x{:x} -> {:?}",
+                    (a[5] >> 32) as u32,
+                    rcv
+                );
+                unsafe {
+                    console(
+                        process.host_context,
+                        2,
+                        writer.as_bytes().as_ptr(),
+                        writer.as_bytes().len(),
+                    );
+                }
+            }
+            return rcv.or(Some(
                 if process.ports.has_receive((a[5] >> 32) as u32) {
                     0x1000_4003
                 } else {
@@ -1383,7 +1402,7 @@ mod tests {
         let result = &memory[message_address..];
         let size = word(result, 4) as usize;
         assert_eq!(word(result, 12), reply);
-        assert_eq!(word(result, 20), 0x2000_0000);
+        assert_eq!(word(result, 20), 0x3000_0000);
         assert_eq!(word(result, 24), 1); // complex Mach body, one descriptor
         assert!(process.ports.has_send(word(result, 28)));
         assert_eq!(word(result, 36), 17 << 16);
