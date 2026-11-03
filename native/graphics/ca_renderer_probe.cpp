@@ -3513,6 +3513,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         !SetRect(renderer, "setBounds:", {{0, 0}, {static_cast<double>(targetWidth), static_cast<double>(targetHeight)}}))
         return fail("could not attach the real root layer to CARenderer");
     Log("INFO", "real layer attached to CARenderer");
+    CallVoid(GetClass("CATransaction"), "flush");
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);

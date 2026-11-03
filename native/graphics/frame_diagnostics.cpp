@@ -67,12 +67,11 @@ extern "C" void hm_frame_diagnostics_record(HmFrameSource source, uint32_t width
                 const auto *p = pixels + row + uint64_t(x) * 4;
                 if (p[3]) ++nonTransparent;
                 if (p[3] && (p[0] || p[1] || p[2])) ++nonBlack;
-                // Frame buffers crossing this boundary are BGRA. Count only
-                // saturated pixels so a generic hash change is not mislabeled
-                // as the minimal probe's red-to-blue transition.
-                if (p[3] >= 128 && p[1] <= 63) {
-                    if (p[2] >= 192 && p[0] <= 63) ++red;
-                    if (p[0] >= 192 && p[2] <= 63) ++blue;
+                // Frame buffers crossing this boundary are BGRA. Count red-dominant
+                // pixels (matching analyze_screenshot.py, including native SwiftUI Color.red RGBA(255,66,70)).
+                if (p[3] >= 128) {
+                    if (p[2] >= 192 && p[1] <= 100 && p[0] <= 100) ++red;
+                    if (p[0] >= 192 && p[1] <= 63 && p[2] <= 63) ++blue;
                 }
             }
         }

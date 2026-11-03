@@ -376,12 +376,19 @@ void AuditKeventChanges(const HmDarwinTrap &frame)
     }
 }
 
+static std::atomic<bool> g_swiftUIRedLayerReady {false};
+
 extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes, size_t size)
 {
     auto *output = inspectingUiSnapshot ? uiSnapshot.console : guestConsole;
     const size_t capacity = inspectingUiSnapshot ? sizeof(uiSnapshot.console) : sizeof(guestConsole);
     auto &used = inspectingUiSnapshot ? uiSnapshot.consoleSize : guestConsoleSize;
     if (!bytes || !size) return;
+    if (memmem(bytes, size, "containerViewDrawRect", 21) != nullptr) {
+        g_swiftUIRedLayerReady.store(true, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Observed containerViewDrawRect in console! SwiftUI layout complete! Arming immediate scene snapshot!");
+    }
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
         "guest %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
         static_cast<int>(size), reinterpret_cast<const char *>(bytes));
@@ -489,6 +496,13 @@ bool SceneIdleStackMatches(const State &state)
         for (size_t index = 0; index < HM_TARGET_SCENE_IDLE_RANGE_COUNT; ++index) {
             const auto &range = HM_TARGET_SCENE_IDLE_RANGES[index];
             if (offset >= range.begin && offset < range.end) return true;
+        }
+        // For retries: match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
+        if (uiSnapshot.retryCount > 0) {
+            if ((offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
+                (offset >= 0x2eaf0000ULL && offset <= 0x2eb20000ULL)) {
+                return true;
+            }
         }
         return false;
     };
@@ -1159,17 +1173,22 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     bool safeSceneIdle = false;
+    const bool swiftUIReady = g_swiftUIRedLayerReady.load(std::memory_order_acquire);
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && !sceneBootstrapAttempted && appCodeExecuted && idleMachReceive && activeGuest &&
+    if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted && activeGuest &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        safeSceneIdle = SceneIdleStackMatches(state);
+        if (!sceneBootstrapAttempted && idleMachReceive) {
+            safeSceneIdle = SceneIdleStackMatches(state);
+        } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive) {
+            safeSceneIdle = true;
+        }
     }
 #endif
 #if defined(HM_HAS_AOT_TARGET)
     // dispatch_main can remain busy servicing real manager events and never
     // reach a CFRunLoop timeout. A successful main-thread workqueue return is
     // a scheduler boundary, not an arbitrary UIKit call-stack guess.
-    if (!guestWorker && !sceneBootstrapAttempted && appCodeExecuted && activeGuest &&
+    if (!guestWorker && !inspectingUiSnapshot && !sceneBootstrapAttempted && appCodeExecuted && activeGuest &&
             frame.number == 368 && (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 ||
                 frame.arguments[0] == 0x100) && frame.result[0] == 0 &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
@@ -1178,12 +1197,13 @@ bool DispatchDarwinTrap(int number, void *context)
 #endif
     if (safeSceneIdle) {
         timespec now {};
-        if (sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
+        if (!swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
                 uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec < sceneRetryAfterNs) {
             state.pc = resumePc;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
+        g_swiftUIRedLayerReady.store(false, std::memory_order_release);
         // Deliver the initial scene from the same main-thread guest context that
         // is already waiting for FrontBoard. The trampoline preserves every
         // interrupted register and resumes after the completed Mach receive.
@@ -2129,6 +2149,16 @@ extern "C" int HmProbeUiScene()
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Scene thread identity: NSThread.main=%{public}lu pthread_main_np=%{public}d",
             callCount(getClass("NSThread"), "isMainThread"), pthreadMain ? pthreadMain() : -1);
+    }
+    {
+        void *dlClass = getClass("CADisplayLink");
+        if (dlClass) {
+            void *addToRunLoop = getImplementation(dlClass, selector("addToRunLoop:forMode:"));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "CADisplayLink addToRunLoop:forMode: impl=cache+0x%{public}llx",
+                addToRunLoop ? (unsigned long long)(hm_pac_strip_instruction(
+                    reinterpret_cast<uint64_t>(addToRunLoop)) - guestBegin) : 0ULL);
+        }
     }
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -3186,9 +3216,27 @@ extern "C" int HmProbeUiScene()
                 const auto copyMethods = reinterpret_cast<CopyMethods>(GuestObjcRuntimeSymbol("_class_copyMethodList"));
                 const auto methodName = reinterpret_cast<MethodName>(GuestObjcRuntimeSymbol("_method_getName"));
                 const auto freeMethods = reinterpret_cast<void (*)(void *)>(GuestObjcRuntimeSymbol("_free"));
-                for (void *target : {rootView, rootViewController}) {
+                void *hostingView = nullptr;
+                void *hostingVC = nullptr;
+                if (rootView) {
+                    void *subs = callObject(rootView, "subviews");
+                    if (subs && callCount(subs, "count") > 0) {
+                        hostingView = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
+                    }
+                }
+                if (rootViewController) {
+                    void *kids = callObject(rootViewController, "childViewControllers");
+                    if (kids && callCount(kids, "count") > 0) {
+                        hostingVC = callObjects(kids, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
+                    }
+                }
+                for (void *target : {rootView, rootViewController, hostingView, hostingVC}) {
+                    if (!target) continue;
+                    const char *targetClass = getClassName(getObjectClass(target));
                     unsigned count = 0;
-                    auto **methods = target ? copyMethods(getObjectClass(target), &count) : nullptr;
+                    auto **methods = copyMethods(getObjectClass(target), &count);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Methods for %{public}s (%{public}p) total=%{public}u:", targetClass ? targetClass : "null", target, count);
                     for (unsigned index = 0; methods && index < count && index < 2048; ++index) {
                         const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(methods[index])));
                         char name[192] {};
@@ -3196,13 +3244,111 @@ extern "C" int HmProbeUiScene()
                             if (hm_guest_copy_in(activeGuest, address + n,
                                     reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
                         }
-                        if (!std::strstr(name, "ppear") && !std::strstr(name, "pdate") &&
-                            !std::strstr(name, "ayout") && !std::strstr(name, "isplay") &&
-                            !std::strstr(name, "ontent") && !std::strstr(name, "ender")) continue;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "Hosting selector: %{public}s", name);
+                            "  [%{public}s] #%{public}u: %{public}s", targetClass ? targetClass : "", index, name);
                     }
                     if (methods) freeMethods(methods);
+                }
+                using CopyIvars = void **(*)(void *, unsigned *);
+                using IvarName = const char *(*)(void *);
+                using IvarOffset = ptrdiff_t (*)(void *);
+                auto copyIvars = reinterpret_cast<CopyIvars>(GuestObjcRuntimeSymbol("_class_copyIvarList"));
+                auto ivarName = reinterpret_cast<IvarName>(GuestObjcRuntimeSymbol("_ivar_getName"));
+                auto ivarOffset = reinterpret_cast<IvarOffset>(GuestObjcRuntimeSymbol("_ivar_getOffset"));
+                for (void *target : {hostingView, hostingVC}) {
+                    if (!target || !copyIvars || !ivarName || !ivarOffset) continue;
+                    const char *targetClass = getClassName(getObjectClass(target));
+                    unsigned count = 0;
+                    auto **ivars = copyIvars(getObjectClass(target), &count);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Ivars for %{public}s (%{public}p) count=%{public}u:", targetClass ? targetClass : "", target, count);
+                    for (unsigned i = 0; ivars && i < count; ++i) {
+                        const char *n = ivarName(ivars[i]);
+                        ptrdiff_t off = ivarOffset(ivars[i]);
+                        uint64_t val = 0;
+                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(target) + off, reinterpret_cast<uint8_t *>(&val), 8);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "  ivar[%{public}u]: %{public}s off=%{public}td val=0x%{public}llx", i, n ? n : "", off, (unsigned long long)val);
+                    }
+                    if (ivars) freeMethods(ivars);
+                }
+                if (hostingView) {
+                    uint64_t rootVal = 0;
+                    hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(hostingView) + 416, reinterpret_cast<uint8_t *>(&rootVal), 8);
+                    void *rootObj = reinterpret_cast<void *>(rootVal);
+                    if (rootObj) {
+                        const char *rc = getClassName(getObjectClass(rootObj));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "hostingView._rootView class=%{public}s (%{public}p)", rc ? rc : "", rootObj);
+                    }
+                    uint64_t baseVal = 0;
+                    hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(hostingView) + 456, reinterpret_cast<uint8_t *>(&baseVal), 8);
+                    void *baseObj = reinterpret_cast<void *>(baseVal);
+                    if (baseObj) {
+                        const char *baseClass = getClassName(getObjectClass(baseObj));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "hostingView._base class=%{public}s (%{public}p)", baseClass ? baseClass : "", baseObj);
+                        if (copyIvars && ivarName && ivarOffset) {
+                            unsigned count = 0;
+                            auto **baseIvars = copyIvars(getObjectClass(baseObj), &count);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Ivars for _base count=%{public}u:", count);
+                            for (unsigned i = 0; baseIvars && i < count; ++i) {
+                                const char *n = ivarName(baseIvars[i]);
+                                ptrdiff_t off = ivarOffset(baseIvars[i]);
+                                uint64_t val = 0;
+                                hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + off, reinterpret_cast<uint8_t *>(&val), 8);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  _base ivar[%{public}u]: %{public}s off=%{public}td val=0x%{public}llx", i, n ? n : "", off, (unsigned long long)val);
+                            }
+                            if (baseIvars) freeMethods(baseIvars);
+                        }
+                        if (copyMethods && methodName) {
+                            unsigned count = 0;
+                            auto **baseMethods = copyMethods(getObjectClass(baseObj), &count);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Methods for _base (%{public}s) count=%{public}u:", baseClass ? baseClass : "", count);
+                            for (unsigned i = 0; baseMethods && i < count; ++i) {
+                                const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(baseMethods[i])));
+                                char name[128] {};
+                                for (size_t n = 0; n + 1 < sizeof(name); ++n) {
+                                    if (hm_guest_copy_in(activeGuest, address + n, reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
+                                }
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  _base method[%{public}u]: %{public}s", i, name);
+                            }
+                            if (baseMethods) freeMethods(baseMethods);
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Invoking sceneWillEnterForeground and sceneDidActivate on _base");
+                        callObject(baseObj, "sceneWillEnterForeground");
+                        callObject(baseObj, "sceneDidActivate");
+                        callObject(baseObj, "sceneDidBecomeKey");
+
+                        uint64_t vgVal = 0;
+                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + 64, reinterpret_cast<uint8_t *>(&vgVal), 8);
+                        void *vgObj = reinterpret_cast<void *>(vgVal);
+                        if (vgObj) {
+                            const char *vgClass = getClassName(getObjectClass(vgObj));
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "viewGraph class=%{public}s (%{public}p)", vgClass ? vgClass : "", vgObj);
+                            if (copyMethods && methodName) {
+                                unsigned count = 0;
+                                auto **vgMethods = copyMethods(getObjectClass(vgObj), &count);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Methods for viewGraph (%{public}s) count=%{public}u:", vgClass ? vgClass : "", count);
+                                for (unsigned i = 0; vgMethods && i < count; ++i) {
+                                    const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(vgMethods[i])));
+                                    char name[128] {};
+                                    for (size_t n = 0; n + 1 < sizeof(name); ++n) {
+                                        if (hm_guest_copy_in(activeGuest, address + n, reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
+                                    }
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  viewGraph method[%{public}u]: %{public}s", i, name);
+                                }
+                                if (vgMethods) freeMethods(vgMethods);
+                            }
+                        }
+                    }
+                }
+                void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_SwiftUILayerDelegate class=%{public}p", swiftUIDelClass);
+                if (swiftUIDelClass) {
+                    using SuperclassFn = void *(*)(void *);
+                    auto superclassFn = reinterpret_cast<SuperclassFn>(GuestObjcRuntimeSymbol("_class_getSuperclass"));
+                    void *sup = superclassFn ? superclassFn(swiftUIDelClass) : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_SwiftUILayerDelegate superclass=%{public}s (%{public}p)",
+                        sup ? getClassName(sup) : "nil", sup);
                 }
             }
         }
@@ -3232,6 +3378,45 @@ extern "C" int HmProbeUiScene()
                     rgba && count >= 2 ? rgba[0] : -1.0, rgba && count >= 2 ? rgba[1] : -1.0,
                     rgba && count >= 4 ? rgba[2] : -1.0, rgba && count >= 4 ? rgba[3] : -1.0);
             }
+        }
+        // Recursive inspection of the layer tree starting from window.layer
+        std::function<void(void *, int)> dumpLayers = [&](void *curLayer, int depth) {
+            if (!curLayer || depth > 6) return;
+            const char *className = getClassName(getObjectClass(curLayer));
+            void *delegate = callObject(curLayer, "delegate");
+            const char *delName = delegate ? getClassName(getObjectClass(delegate)) : "nil";
+            void *bg = callObject(curLayer, "backgroundColor");
+            double r = -1, g = -1, b = -1, a = -1;
+            if (bg) {
+                using Dlsym = void *(*)(void *, const char *);
+                using ColorComponents = const double *(*)(void *);
+                using ColorComponentCount = size_t (*)(void *);
+                const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                const auto components = dlsym ? reinterpret_cast<ColorComponents>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetComponents")) : nullptr;
+                const auto componentCount = dlsym ? reinterpret_cast<ColorComponentCount>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGColorGetNumberOfComponents")) : nullptr;
+                const double *rgba = components ? components(bg) : nullptr;
+                const size_t count = componentCount ? componentCount(bg) : 0;
+                if (rgba && count >= 2) { r = rgba[0]; g = rgba[1]; }
+                if (rgba && count >= 4) { b = rgba[2]; a = rgba[3]; }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s rgba=(%{public}.2f,%{public}.2f,%{public}.2f,%{public}.2f)",
+                depth, curLayer, className ? className : "null", delName, r, g, b, a);
+            void *subs = callObject(curLayer, "sublayers");
+            if (subs) {
+                size_t c = callCount(subs, "count");
+                for (size_t i = 0; i < c && i < 10; ++i) {
+                    void *sub = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    dumpLayers(sub, depth + 1);
+                }
+            }
+        };
+        void *winLayer = window ? callObject(window, "layer") : nullptr;
+        if (winLayer) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== Dumping Window Layer Tree ===");
+            dumpLayers(winLayer, 0);
         }
         // Probe SF symbol resolution directly: is UIImage systemImageNamed
         // functional in this guest at all?
@@ -3296,7 +3481,24 @@ extern "C" int HmProbeUiScene()
         uiSnapshot.stage = 9;
         if (!appearanceForwarded && rootViewController) {
             appearanceForwarded = true;
+            callObjects(rootViewController, "viewWillAppear:", reinterpret_cast<void *>(0));
             callObjects(rootViewController, "viewDidAppear:", reinterpret_cast<void *>(0));
+            void *children = callObject(rootViewController, "childViewControllers");
+            if (children) {
+                size_t childCount = callCount(children, "count");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Forwarding appearance to %{public}zu child view controllers", childCount);
+                for (size_t i = 0; i < childCount; ++i) {
+                    void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (child) {
+                        const char *childClass = getClassName(getObjectClass(child));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Calling viewWillAppear/viewDidAppear on child[%{public}zu]: %{public}s", i, childClass ? childClass : "");
+                        callObjects(child, "viewWillAppear:", reinterpret_cast<void *>(0));
+                        callObjects(child, "viewDidAppear:", reinterpret_cast<void *>(0));
+                    }
+                }
+            }
         }
         // Appearance and update delivery belong to the original scene/main
         // queue. Do not forward appearance twice or nest another RunLoop here;
@@ -3305,6 +3507,25 @@ extern "C" int HmProbeUiScene()
             callObject(rootView, "setNeedsLayout");
             callObject(rootView, "layoutIfNeeded");
             callObject(rootView, "setNeedsDisplay");
+            void *subviews = callObject(rootView, "subviews");
+            if (subviews) {
+                size_t subCount = callCount(subviews, "count");
+                for (size_t i = 0; i < subCount; ++i) {
+                    void *sv = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (sv) {
+                        callObject(sv, "setNeedsLayout");
+                        callObject(sv, "layoutIfNeeded");
+                        callObject(sv, "setNeedsDisplay");
+                        void *svLayer = callObject(sv, "layer");
+                        if (svLayer) {
+                            callObject(svLayer, "setNeedsLayout");
+                            callObject(svLayer, "layoutIfNeeded");
+                            callObject(svLayer, "setNeedsDisplay");
+                            callObject(svLayer, "displayIfNeeded");
+                        }
+                    }
+                }
+            }
         }
         if (layer) {
             callObject(layer, "setNeedsLayout");
@@ -3419,10 +3640,29 @@ extern "C" int HmProbeUiScene()
                             sceneContext = callObject(getClass("CAContext"), "localContext");
                             if (sceneContext) callObjects(sceneContext, "setLayer:", layer);
                         }
+                        if (layer) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== RootView Layer Tree immediately before CARenderer ===");
+                            dumpLayers(layer, 0);
+                        }
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
                             pixels.data(), pixels.size(), renderError, sizeof(renderError));
                         RestoreExceptionObserver();
+                        const size_t centerIdx = (static_cast<size_t>(240) * width + 160) * 4;
+                        if (centerIdx + 3 < pixels.size()) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Center pixel (160, 240) BGRA=%{public}u,%{public}u,%{public}u,%{public}u",
+                                pixels[centerIdx], pixels[centerIdx + 1], pixels[centerIdx + 2], pixels[centerIdx + 3]);
+                        }
+                        uint64_t redDomCount = 0;
+                        for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                            if (pixels[i + 3] >= 200 && pixels[i + 2] >= 200 && pixels[i + 1] <= 120 && pixels[i] <= 120) {
+                                redDomCount++;
+                            }
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "CARenderer red-dominant pixels count: %{public}llu",
+                            (unsigned long long)redDomCount);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "Scene context for real render: %{public}p", sceneContext);
                         bool visible = false;
@@ -4297,6 +4537,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     cancelledByScheduler = false;
     directCallCount.store(0, std::memory_order_relaxed);
     swiftVwtAddressBridges.store(0, std::memory_order_relaxed);
+    g_swiftUIRedLayerReady.store(false, std::memory_order_relaxed);
     sceneBootstrapAttempted = false;
     sceneRetryAfterNs = 0;
     sceneResumePc = 0;
