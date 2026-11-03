@@ -526,6 +526,11 @@ bool SceneIdleStackMatches(const State &state)
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 extern "C" uint32_t hm_process_bootstrap_port(HmProcess *process);
 static uint64_t g_rsBootstrapSlot = 0;  // *(u32*) here must be a live bootstrap port
+static uint64_t g_rsEarlyByte = 0;      // byte[0x1e7021000+140] gate
+static uint64_t g_rsEarlyGlobal = 0;    // [0x1e3fd8000+0xAF8] early-return global
+static uint64_t g_rs3544 = 0;           // [0x1e7024000+3544] side-path global
+static uint64_t g_rsBssFlag = 0;        // byte[0x1e3fdb000+2416] branch flag
+static uint64_t g_rsLookUpFn = 0;       // runtime addr of bootstrap_look_up wrapper
 // One-time: write the local CoreAnimation render-server PORT NAME into the
 // QuartzCore global that CARenderServerGetServerPort reads ([x23, #0x65c]).
 // Witness evidence (device hilog) proved the global holds a port NAME, not a
@@ -601,6 +606,56 @@ static void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             if (p128) g_rsBootstrapSlot = p128;
             break;
         }
+    }
+    // Decode the remaining gate addresses for call-time witnessing:
+    //   g_rsEarlyByte  = byte[0x1e7021000+140]  (1 -> return [0x1e3fd8000+0xAF8])
+    //   g_rsEarlyGlobal= [0x1e3fd8000+0xAF8]    (adrp x21 inside 0x1845c4c8c)
+    //   g_rs3544       = [0x1e7024000+3544]     (!= -1 -> log-and-continue side)
+    //   g_rsBssFlag    = byte[0x1e3fdb000+2416] (1 -> alternate branch)
+    {
+        const uint64_t earlyFn = base + (0x1845c4c8cULL - 0x180000000ULL);
+        g_rsLookUpFn = base + (0x1805c1458ULL - 0x180000000ULL); // bootstrap_look_up wrapper
+        uint32_t insn = 0;
+        if (hm_guest_copy_in(guest, fn + (0x1843ff224ULL - 0x1843ff1e0ULL),
+                reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
+            (insn & 0x9F000000u) == 0x90000000u && (insn & 0x1Fu) == 8u) {
+            int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
+            imm |= (insn >> 29) & 0x3;
+            if (imm & (1LL << 20)) imm -= (1LL << 21);
+            g_rsEarlyByte = ((fn + 0x44) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 140;
+        }
+        if (hm_guest_copy_in(guest, earlyFn + (0x1845c4cb4ULL - 0x1845c4c8cULL),
+                reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
+            (insn & 0x9F000000u) == 0x90000000u && (insn & 0x1Fu) == 21u) {
+            int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
+            imm |= (insn >> 29) & 0x3;
+            if (imm & (1LL << 20)) imm -= (1LL << 21);
+            g_rsEarlyGlobal = ((earlyFn + 0x28) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2808;
+        }
+        if (hm_guest_copy_in(guest, fn + (0x1843ff308ULL - 0x1843ff1e0ULL),
+                reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
+            (insn & 0x9F000000u) == 0x90000000u && (insn & 0x1Fu) == 8u) {
+            int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
+            imm |= (insn >> 29) & 0x3;
+            if (imm & (1LL << 20)) imm -= (1LL << 21);
+            g_rs3544 = ((fn + 0x128) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 3544;
+        }
+        if (hm_guest_copy_in(guest, fn + (0x1843ff318ULL - 0x1843ff1e0ULL),
+                reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
+            (insn & 0x9F000000u) == 0x90000000u && (insn & 0x1Fu) == 8u) {
+            int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
+            imm |= (insn >> 29) & 0x3;
+            if (imm & (1LL << 20)) imm -= (1LL << 21);
+            g_rsBssFlag = ((fn + 0x138) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2416;
+        }
+        uint8_t b = 0; uint32_t w = 0;
+        hm_guest_copy_in(guest, g_rsEarlyByte, &b, 1);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "RS gates: earlyByte@0x%{public}llx=%{public}u earlyGlobal@0x%{public}llx g3544@0x%{public}llx bssFlag@0x%{public}llx",
+            (unsigned long long)g_rsEarlyByte, b,
+            (unsigned long long)g_rsEarlyGlobal, (unsigned long long)g_rs3544,
+            (unsigned long long)g_rsBssFlag);
+        (void)w;
     }
     // Every trap (idempotent): keep the libxpc bootstrap-port slot live. CA
     // reads *(u32*)g_rsBootstrapSlot and requires a non-null, non-dead port name
@@ -2036,6 +2091,40 @@ extern "C" int HmProbeUiScene()
             hm_cache_data_fault(activeGuest, taskSelfPointer);
             hm_guest_copy_in(activeGuest, taskSelfPointer, reinterpret_cast<uint8_t *>(&taskSelf), 4);
         }
+    }
+    // Call-time gate witness: read every gate CARenderServerGetServerPort
+    // consults, immediately around the direct call.
+    uint8_t earlyB = 0xee, bssB = 0xee;
+    uint32_t earlyG = 0xeeeeeeee, g3544v = 0xeeeeeeee, slotV = 0xeeeeeeee;
+    if (activeGuest) {
+        if (g_rsEarlyByte) hm_guest_copy_in(activeGuest, g_rsEarlyByte, &earlyB, 1);
+        if (g_rsBssFlag) hm_guest_copy_in(activeGuest, g_rsBssFlag, &bssB, 1);
+        if (g_rsEarlyGlobal) hm_guest_copy_in(activeGuest, g_rsEarlyGlobal,
+            reinterpret_cast<uint8_t *>(&earlyG), 4);
+        if (g_rs3544) hm_guest_copy_in(activeGuest, g_rs3544,
+            reinterpret_cast<uint8_t *>(&g3544v), 4);
+        if (g_rsBootstrapSlot) hm_guest_copy_in(activeGuest, g_rsBootstrapSlot,
+            reinterpret_cast<uint8_t *>(&slotV), 4);
+    }
+    const uint32_t serverPort = renderServerPort ? renderServerPort(nullptr) : 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "CARenderServerGetServerPort=0x%{public}x taskSelfPointer=0x%{public}llx taskSelf=0x%{public}x",
+        serverPort, (unsigned long long)taskSelfPointer, taskSelf);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "RS gates@call: earlyB=%{public}u earlyG=0x%{public}x g3544=0x%{public}x bssB=0x%{public}x slot=0x%{public}x",
+        earlyB, earlyG, g3544v, bssB, slotV);
+    // Diagnostic: call bootstrap_look_up("com.apple.CARenderServer") directly
+    // through the same libxpc path CA uses. Distinguishes "libxpc lookup
+    // mechanism broken" from "CA's call context differs".
+    {
+        using BootstrapLookUp = uint32_t (*)(uint32_t, const char *, uint32_t *);
+        const auto lookUp = reinterpret_cast<BootstrapLookUp>(g_rsLookUpFn);
+        uint32_t outPort = 0;
+        const uint32_t lu = lookUp && slotV != 0xeeeeeeee && slotV != 0
+            ? lookUp(slotV, "com.apple.CARenderServer", &outPort) : 0xdead;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "bootstrap_look_up(CARenderServer)=%{public}x out=0x%{public}x (fn=0x%{public}llx)",
+            lu, outPort, (unsigned long long)g_rsLookUpFn);
     }
     const uint32_t initialClientPort = hm_process_core_animation_port(activeProcess);
     if (initialClientPort) {
