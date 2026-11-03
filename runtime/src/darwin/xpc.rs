@@ -134,6 +134,9 @@ struct Buffers {
     local_messages: [LocalMessage; LOCAL_MESSAGE_CAPACITY],
     local_message_count: usize,
     connections: [u32; 8],
+    /// The launchd-pipe endpoint handed to the guest after the "w00t"
+    /// registration. Modern (launchd-managed) bootstrap lookups arrive here.
+    pipe_port: u32,
 }
 
 pub(crate) struct State {
@@ -156,6 +159,7 @@ impl Default for State {
                 local_messages: [LocalMessage::default(); LOCAL_MESSAGE_CAPACITY],
                 local_message_count: 0,
                 connections: [0; 8],
+                pipe_port: 0,
             }),
         }
     }
@@ -424,27 +428,82 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     );
                 }
             }
-            if size != 52
-                || word(request, 0)? & 0x8000_ffff != 0x8000_0013
-                || word(request, 12)? != 0
-                || word(request, 24)? != 2
-                || word(request, 32)? != 0
-                || word(request, 36)? != 16 << 16
-                || word(request, 44)? != 0
-                || word(request, 48)? != 20 << 16
-            {
+            if size != 52 || word(request, 0)? & 0x8000_ffff != 0x8000_0013 {
                 return None;
             }
+            // Wire truth (captured 52B): descriptor 1 = MOVE_RECEIVE port at
+            // word 28 (disp byte 37 = 16); descriptor 2 at word 40 is the
+            // fileport-ish auxiliary (disp byte 49). Accept structurally.
             let receive = word(request, 28)?;
-            let send = word(request, 40)?;
-            if !process.ports.has_receive(receive) || !process.ports.has_receive(send) {
+            let aux = word(request, 40)?;
+            let disp1 = u32::from(*request.get(37).unwrap_or(&0));
+            let disp2 = u32::from(*request.get(49).unwrap_or(&0));
+            if let Some(console) = process.console {
+                let mut writer = FixedWriter::<128>::new();
+                let _ = writeln!(
+                    writer,
+                    "pipe reg parsed: recv=0x{:x} aux=0x{:x} disp1={} disp2={}",
+                    receive, aux, disp1, disp2
+                );
+                unsafe {
+                    console(
+                        process.host_context,
+                        2,
+                        writer.as_bytes().as_ptr(),
+                        writer.as_bytes().len(),
+                    );
+                }
+            }
+            if !process.ports.has_receive(receive) {
                 return None;
             }
             if buffers.connections.contains(&receive) {
                 return Some(0);
             }
-            let slot = buffers.connections.iter_mut().find(|slot| **slot == 0)?;
+            let Some(slot) = buffers.connections.iter_mut().find(|slot| **slot == 0) else {
+                return Some(0);
+            };
             *slot = receive;
+            // Establish the pipe. Real launchd answers the just-transferred
+            // receive right with the pipe endpoint (a send right); until the
+            // client receives it, its connection keeps a token in the send
+            // field and every modern lookup fails locally with EPIPE(32).
+            if buffers.pipe_port == 0 {
+                if let Ok(pipe) = process.ports.construct(0x10) {
+                    let mut msg = [0u8; 44];
+                    put(&mut msg, 0, 0x8000_1200);
+                    put(&mut msg, 4, 44);
+                    put(&mut msg, 8, receive);
+                    put(&mut msg, 20, 0x7730_3074);
+                    put(&mut msg, 24, 1); // one port descriptor
+                    put(&mut msg, 28, pipe);
+                    put(&mut msg, 36, 17 << 16); // MOVE_SEND
+                    if buffers.local_message_count < LOCAL_MESSAGE_CAPACITY {
+                        let m = &mut buffers.local_messages[buffers.local_message_count];
+                        m.bytes[..44].copy_from_slice(&msg);
+                        m.length = 44;
+                        m.port = receive;
+                        buffers.local_message_count += 1;
+                        buffers.pipe_port = pipe;
+                        if let Some(console) = process.console {
+                            let mut writer = FixedWriter::<96>::new();
+                            let _ = writeln!(
+                                writer,
+                                "pipe established: endpoint=0x{:x} -> recv=0x{:x}",
+                                pipe, receive
+                            );
+                            unsafe {
+                                console(
+                                    process.host_context,
+                                    2,
+                                    writer.as_bytes().as_ptr(),
+                                    writer.as_bytes().len(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             return Some(0);
         }
         let reply_port = word(request, 12)?;
@@ -849,6 +908,27 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         })?;
         let message = &mut buffers.local_messages[index];
         let length = message.length;
+        // Witness: deliveries to the launchd-pipe registration port show
+        // whether the guest actually picks up the queued pipe endpoint.
+        if buffers.connections.contains(&message.port) && message.length == 44 {
+            if let Some(console) = process.console {
+                let mut writer = FixedWriter::<96>::new();
+                let _ = writeln!(
+                    writer,
+                    "pipe endpoint delivered: recv=0x{:x} id=0x{:x}",
+                    message.port,
+                    word(&message.bytes, 20).unwrap_or(0)
+                );
+                unsafe {
+                    console(
+                        process.host_context,
+                        2,
+                        writer.as_bytes().as_ptr(),
+                        writer.as_bytes().len(),
+                    );
+                }
+            }
+        }
         // Mach delivery names the receiving port in msgh_local_port. CF's runloop
         // reads it back as livePort to recognise the main-queue dispatch wake;
         // without this it stays the sender's (NULL) reply port and the wake is
