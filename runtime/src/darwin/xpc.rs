@@ -824,18 +824,6 @@ pub(super) fn send_local(
         0
     });
     if result == Some(0) {
-        if let Some(console) = process.console {
-            let mut writer = FixedWriter::<128>::new();
-            let _ = writeln!(writer, "send_local port=0x{:x} len={}", port, message_size);
-            unsafe {
-                console(
-                    process.host_context,
-                    2,
-                    writer.as_bytes().as_ptr(),
-                    writer.as_bytes().len(),
-                );
-            }
-        }
         process.workqueue.machport_message_arrived(port);
         process.workqueue.dispatch_manager_message_arrived();
         process.xpc.notify();

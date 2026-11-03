@@ -3317,28 +3317,6 @@ extern "C" int HmProbeUiScene()
                         callObject(baseObj, "sceneWillEnterForeground");
                         callObject(baseObj, "sceneDidActivate");
                         callObject(baseObj, "sceneDidBecomeKey");
-
-                        uint64_t vgVal = 0;
-                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + 64, reinterpret_cast<uint8_t *>(&vgVal), 8);
-                        void *vgObj = reinterpret_cast<void *>(vgVal);
-                        if (vgObj) {
-                            const char *vgClass = getClassName(getObjectClass(vgObj));
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "viewGraph class=%{public}s (%{public}p)", vgClass ? vgClass : "", vgObj);
-                            if (copyMethods && methodName) {
-                                unsigned count = 0;
-                                auto **vgMethods = copyMethods(getObjectClass(vgObj), &count);
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Methods for viewGraph (%{public}s) count=%{public}u:", vgClass ? vgClass : "", count);
-                                for (unsigned i = 0; vgMethods && i < count; ++i) {
-                                    const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(vgMethods[i])));
-                                    char name[128] {};
-                                    for (size_t n = 0; n + 1 < sizeof(name); ++n) {
-                                        if (hm_guest_copy_in(activeGuest, address + n, reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
-                                    }
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  viewGraph method[%{public}u]: %{public}s", i, name);
-                                }
-                                if (vgMethods) freeMethods(vgMethods);
-                            }
-                        }
                     }
                 }
                 void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
@@ -3534,6 +3512,32 @@ extern "C" int HmProbeUiScene()
             callObject(layer, "displayIfNeeded");
         }
         callObject(getClass("CATransaction"), "flush");
+        // Snapshot-session experiment: drive SwiftUI's synchronous snapshot
+        // render (the same path UIKit uses for drawViewHierarchy) to force
+        // the _SwiftUILayerDelegate content layer to mount without waiting
+        // for a CADisplayLink tick that never arrives in this guest.
+        if (rootView) {
+            void *subviews = callObject(rootView, "subviews");
+            void *hostingView = (subviews && callCount(subviews, "count") > 0)
+                ? callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0)) : nullptr;
+            uint64_t baseVal = 0;
+            if (hostingView && hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(hostingView) + 456,
+                    reinterpret_cast<uint8_t *>(&baseVal), 8) == 0 && baseVal) {
+                void *baseObj = reinterpret_cast<void *>(baseVal);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Snapshot session experiment: willBeginSnapshotSession on _base=%{public}p", baseObj);
+                callObject(baseObj, "willBeginSnapshotSession");
+                callObject(hostingView, "setNeedsLayout");
+                callObject(hostingView, "layoutIfNeeded");
+                callObject(getClass("CATransaction"), "flush");
+                if (layer) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "=== Layer Tree after willBeginSnapshotSession ===");
+                    dumpLayers(layer, 0);
+                }
+                callObject(baseObj, "didEndSnapshotSession");
+            }
+        }
         if (layer) {
             uint32_t width = 0;
             uint32_t height = 0;
