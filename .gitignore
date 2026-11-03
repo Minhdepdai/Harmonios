@@ -71,3 +71,5 @@ Thumbs.db
 .clang-format
 .clang-tidy
 /external_refs/
+runtime/artifacts/
+artifacts/
