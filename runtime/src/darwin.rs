@@ -1208,6 +1208,18 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if matches!(number, 430 | 431) {
+            // fileport_makeport(430, fd, &port) / fileport_makefd(431, port).
+            // Unimplemented today; witness every call (the launchd pipe may
+            // depend on them) and report ENOSYS exactly as before.
+            xpc::console_line(
+                self,
+                format_args!(
+                    "fileport syscall {}: arg0=0x{:x} arg1=0x{:x}",
+                    number, frame.arguments[0], frame.arguments[1]
+                ),
+            );
+        }
         if number == 328 {
             // __pthread_kill(thread_port, sig): accept the signal send so the
             // render-server connection's thread signalling can proceed.

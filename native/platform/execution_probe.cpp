@@ -542,6 +542,14 @@ static uint64_t g_libxpcPage = 0;       // runtime page of the 0x1e016b000 libxp
 // here hm_process_core_animation_port creates/serves the local stub instead.
 static void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
     static bool attempted = false;
+    {
+        static unsigned ensureCalls = 0;
+        if (++ensureCalls == 1 || ensureCalls == 100 || ensureCalls == 10000) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "EnsureRenderServerPort call #%u page=0x%{public}llx",
+                ensureCalls, (unsigned long long)g_libxpcPage);
+        }
+    }
     if (attempted || !guest) return;
     attempted = true;
     // CARenderServerGetServerPort is a QuartzCore function (not in the ObjC
@@ -659,6 +667,51 @@ static void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             (unsigned long long)g_rsEarlyGlobal, (unsigned long long)g_rs3544,
             (unsigned long long)g_rsBssFlag);
         (void)w;
+    }
+    // Token write witness: poll the libxpc connection send field [conn+24]
+    // and log the trap index whenever it changes. This locates the libxpc
+    // init moment that writes the XNU-style token (low half constant 0x5260,
+    // high half varies per run; not one of our 0xNN03 names, not a fileport).
+    if (g_libxpcPage) {
+        static uint64_t watchTraps = 0;
+        static uint32_t lastToken = 0;
+        static bool watchInit = false;
+        watchTraps++;
+        const bool dense = watchTraps < 4096;  // writes happen early; poll densely first
+        if ((dense && watchTraps % 32 == 0) || watchTraps % 4096 == 0) {
+            static bool watchArmed = false;
+            if (!watchArmed) {
+                watchArmed = true;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "token watch alive: page=0x%{public}llx trap=%{public}llu",
+                    (unsigned long long)g_libxpcPage, (unsigned long long)watchTraps);
+            }
+            hm_cache_data_fault(guest, g_libxpcPage + 120);
+            uint64_t root = 0;
+            if (hm_guest_copy_in(guest, g_libxpcPage + 120,
+                    reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+                uint64_t conn = 0;
+                if (hm_guest_copy_in(guest, root + 24,
+                        reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
+                    uint32_t token = 0;
+                    if (hm_guest_copy_in(guest, conn + 24,
+                            reinterpret_cast<uint8_t *>(&token), 4) == 0) {
+                        if (!watchInit) {
+                            watchInit = true;
+                            lastToken = token;
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "token watch: first token=0x%{public}x at trap %{public}llu conn=0x%{public}llx",
+                                token, (unsigned long long)watchTraps, (unsigned long long)conn);
+                        } else if (token != lastToken) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "token watch: 0x%{public}x -> 0x%{public}x at trap %{public}llu",
+                                lastToken, token, (unsigned long long)watchTraps);
+                            lastToken = token;
+                        }
+                    }
+                }
+            }
+        }
     }
     // Every trap (idempotent): keep the libxpc bootstrap-port slot live. CA
     // reads *(u32*)g_rsBootstrapSlot and requires a non-null, non-dead port name
@@ -2139,10 +2192,27 @@ extern "C" int HmProbeUiScene()
                 // the sendPort value (mach port vs fileport vs token).
                 uint32_t words[16] = {};
                 hm_guest_copy_in(activeGuest, conn, reinterpret_cast<uint8_t *>(words), 64);
+                // The inner send (0x1805d4e8c) dereferences the send field as
+                // a STRUCT POINTER (reads [x0+28]). Read the pointed-to
+                // memory to classify the token: valid xpc_pipe object
+                // (vtable in 0x1805/0x180c region) vs unmapped garbage.
+                uint32_t tokWords[8] = {};
+                const bool tokOk = sendPort &&
+                    hm_guest_copy_in(activeGuest, sendPort,
+                        reinterpret_cast<uint8_t *>(tokWords), 32) == 0;
+                if (sendPort) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "token as ptr 0x%{public}x: %s w0=0x%{public}x w4=0x%{public}x w8=0x%{public}x w12=0x%{public}x w28=0x%{public}x",
+                        sendPort, tokOk ? "mapped" : "UNMAPPED",
+                        tokOk ? tokWords[0] : 0, tokOk ? tokWords[4] : 0,
+                        tokOk ? tokWords[8 % 8] : 0, tokOk ? tokWords[3] : 0, 0);
+                }
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u sendPort=0x%{public}x rights=%{public}u w4=0x%{public}x w8=0x%{public}x w12=0x%{public}x w16=0x%{public}x w20=0x%{public}x w28=0x%{public}x",
+                    "libxpc conn: obj=0x%{public}llx c0=%{public}u c4=%{public}u sendPort=0x%{public}x rights=%{public}u w={0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x,0x%{public}x}",
                     (unsigned long long)conn, c0, c4, sendPort, rights,
-                    words[4], words[8], words[12], words[16], words[20], words[28]);
+                    words[0], words[1], words[2], words[3], words[4], words[5],
+                    words[6], words[7], words[8], words[9], words[10], words[11],
+                    words[12], words[13], words[14], words[15]);
             }
         }
     }
