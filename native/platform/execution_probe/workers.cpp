@@ -67,6 +67,7 @@ GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a
 
 bool GuestWorkers::Stop() {
         const bool first = !stopping.exchange(true, std::memory_order_acq_rel);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "GuestWorkers::Stop() called! first=%{public}d", first ? 1 : 0);
         hm_process_stop_threads(process);
         return first;
     }
@@ -197,6 +198,18 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 worker.primaryFault = Stop();
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
+                if (lastSyscall == 521 && activeGuest && faultArguments[4]) {
+                    char abortReason[128] {};
+                    for (size_t i = 0; i + 1 < sizeof(abortReason); ++i) {
+                        char byte = 0;
+                        if (hm_guest_copy_in(activeGuest, faultArguments[4] + i,
+                                reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
+                        abortReason[i] = byte >= 32 && byte < 127 ? byte : '?';
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                        "Workqueue abort_with_payload: reason='%{public}s' code=0x%{public}llx",
+                        abortReason, (unsigned long long)faultArguments[1]);
+                }
                 std::ostringstream detail;
                 detail << "args" << std::hex;
                 for (auto value : faultArguments) detail << " 0x" << value;
@@ -355,7 +368,7 @@ bool GuestWorkers::Start() {
         dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(30), [this] { return timerDone; })) {
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(180), [this] { return timerDone; })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
             }

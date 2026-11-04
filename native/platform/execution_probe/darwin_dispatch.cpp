@@ -218,6 +218,17 @@ bool DispatchDarwinTrap(int number, void *context)
         RecordTrap(pc, state.regs[30], record, true);
         state.pc = state.pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
+#if defined(HM_HAS_AOT_TARGET)
+        if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
+                g_establishedWindow.load(std::memory_order_acquire) &&
+                g_guestTouchPending.load(std::memory_order_acquire)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
+                (unsigned long long)state.pc);
+            sceneResumePc = state.pc;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        }
+#endif
         return true;
     }
     if (instruction == 0xd4360020) {
@@ -225,6 +236,17 @@ bool DispatchDarwinTrap(int number, void *context)
         // Recover from redundant lock aborts in interrupted guest threads by returning to caller.
         state.pc = state.regs[30];
         trapCount.fetch_add(1, std::memory_order_relaxed);
+#if defined(HM_HAS_AOT_TARGET)
+        if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
+                g_establishedWindow.load(std::memory_order_acquire) &&
+                g_guestTouchPending.load(std::memory_order_acquire)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Lock trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
+                (unsigned long long)state.pc);
+            sceneResumePc = state.pc;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        }
+#endif
         return true;
     }
     if (instruction != 0xd42909a0) return false;
@@ -313,28 +335,33 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #if defined(HM_HAS_AOT_TARGET)
     // A valid local port-set receive can now block indefinitely. Before the
-    // first scene exists, turn only an audited RunLoop's initial blocking wait
+    // first scene exists (or when a guest touch is pending), turn only an audited RunLoop's initial blocking wait
     // into a poll. A queued real message is still consumed; only an empty poll
     // becomes the safe scene-delivery boundary below.
-    if (!guestWorker && !sceneBootstrapAttempted && activeGuest &&
+    const bool touchPendingWait = g_guestTouchPending.load(std::memory_order_acquire);
+    if (!guestWorker && (!sceneBootstrapAttempted || touchPendingWait) && activeGuest &&
             frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
             !(frame.arguments[1] & 0x100) &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
-        ++sceneBlockingCandidates;
-        lastSceneCandidateLr = state.regs[30];
-        lastSceneCandidateFp = state.regs[29];
-        lastSceneCandidateMatched = SceneIdleStackMatches(state);
-        if (lastSceneCandidateMatched) ++sceneStackMatched;
-        if (sceneBlockingCandidates <= 5) {
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Blocking receive candidate: matched=%{public}d lr=0x%{public}llx fp=0x%{public}llx",
-                lastSceneCandidateMatched ? 1 : 0, (unsigned long long)lastSceneCandidateLr,
-                (unsigned long long)lastSceneCandidateFp);
-        }
-        if (lastSceneCandidateMatched) {
+        if (touchPendingWait) {
             frame.arguments[1] |= 0x100;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Polling first blocking RunLoop wait for scene delivery");
+        } else {
+            ++sceneBlockingCandidates;
+            lastSceneCandidateLr = state.regs[30];
+            lastSceneCandidateFp = state.regs[29];
+            lastSceneCandidateMatched = SceneIdleStackMatches(state);
+            if (lastSceneCandidateMatched) ++sceneStackMatched;
+            if (sceneBlockingCandidates <= 5) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Blocking receive candidate: matched=%{public}d lr=0x%{public}llx fp=0x%{public}llx",
+                    lastSceneCandidateMatched ? 1 : 0, (unsigned long long)lastSceneCandidateLr,
+                    (unsigned long long)lastSceneCandidateFp);
+            }
+            if (lastSceneCandidateMatched) {
+                frame.arguments[1] |= 0x100;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Polling first blocking RunLoop wait for scene delivery");
+            }
         }
     }
 #endif
@@ -532,6 +559,11 @@ bool DispatchDarwinTrap(int number, void *context)
             safeSceneIdle = SceneIdleStackMatches(state);
         } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive) {
             safeSceneIdle = true;
+        } else if (g_establishedWindow.load(std::memory_order_acquire) && g_guestTouchPending.load(std::memory_order_acquire)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Syscall trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
+                (unsigned long long)state.pc);
+            safeSceneIdle = true;
         }
     }
 #endif
@@ -547,8 +579,9 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #endif
     if (safeSceneIdle) {
+        const bool touchPending = g_guestTouchPending.load(std::memory_order_acquire);
         timespec now {};
-        if (!swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
+        if (!touchPending && !swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
                 uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec < sceneRetryAfterNs) {
             state.pc = resumePc;
             trapCount.fetch_add(1, std::memory_order_relaxed);

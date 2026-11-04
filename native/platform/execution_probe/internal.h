@@ -27,6 +27,7 @@
 #include <deque>
 #include <pthread.h>
 extern "C" uint32_t hm_process_core_animation_port(void *process);
+extern "C" void hm_process_set_touch_pending(HmProcess *, bool);
 
 #if defined(__aarch64__)
 extern "C" int hm_enter_guest_stack(void *entry, void *stack, const void *header);
@@ -241,6 +242,10 @@ extern std::atomic<uint64_t> guestConsoleMirrors;
 extern std::atomic<uint64_t> probeConsoleMirrors;
 extern std::atomic<bool> guestSurfaceGeometryChanged;
 extern std::atomic<double> hostSurfacePixelRatio;
+extern std::atomic<bool> g_guestTouchPending;
+extern std::atomic<uint64_t> g_establishedWindow;
+bool HasPendingGuestTouch();
+bool PopGuestTouch(int32_t &type, double &x, double &y);
 extern std::atomic<bool> caRendererProbeAttempted;
 extern thread_local bool inspectingUiSnapshot;
 extern thread_local bool appearanceForwarded;

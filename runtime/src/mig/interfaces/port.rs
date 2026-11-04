@@ -11,7 +11,7 @@ impl MigSubsystem for PortSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        id == 3218
+        matches!(id, 3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232)
     }
 
     fn dispatch(
@@ -24,7 +24,28 @@ impl MigSubsystem for PortSubsystem {
             return None;
         }
         let a = frame.arguments;
-        if request.id == 3218 {
+        if request.id == 3201 {
+            if request.size < 36 || !request.has_ndr_at(24) || request.is_complex() {
+                return None;
+            }
+            if (a[6] as u32) < 40 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
+            let port_name = request.word(32)?;
+            let (ret_code, ptype) = match process.ports.port_type(port_name) {
+                Ok(t) => (0, t),
+                Err(err) => (err, 0),
+            };
+            let mut reply = [0u8; 72];
+            reply[24..32].copy_from_slice(&NDR);
+            MigEncoder::write_word(&mut reply, 32, ret_code);
+            MigEncoder::write_word(&mut reply, 36, ptype);
+            Some(MigReply::Buffer {
+                bytes: reply,
+                size: 40,
+                complex: false,
+            })
+        } else if request.id == 3218 {
             if request.size < 44 || !request.has_ndr_at(24) || request.is_complex() {
                 return None;
             }
@@ -49,6 +70,79 @@ impl MigSubsystem for PortSubsystem {
             let mut reply = [0u8; 72];
             reply[24..32].copy_from_slice(&NDR);
             MigEncoder::write_word(&mut reply, 32, error);
+            Some(MigReply::Buffer {
+                bytes: reply,
+                size: 36,
+                complex: false,
+            })
+        } else if request.id == 3228 {
+            if request.size < 36 || !request.has_ndr_at(24) || request.is_complex() {
+                return None;
+            }
+            if (a[6] as u32) < 44 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
+            let port_name = request.word(32)?;
+            let (ret_code, ctx) = match process.ports.get_context(port_name) {
+                Ok(ctx) => (0, ctx),
+                Err(err) => (err, 0),
+            };
+            let mut reply = [0u8; 72];
+            reply[24..32].copy_from_slice(&NDR);
+            MigEncoder::write_word(&mut reply, 32, ret_code);
+            reply[36..44].copy_from_slice(&ctx.to_le_bytes());
+            Some(MigReply::Buffer {
+                bytes: reply,
+                size: 44,
+                complex: false,
+            })
+        } else if request.id == 3229 {
+            if request.size < 48 || !request.has_ndr_at(24) || request.is_complex() {
+                return None;
+            }
+            if (a[6] as u32) < 36 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
+            let port_name = request.word(32)?;
+            let ctx = request.quad(40)?;
+            let ret_code = process.ports.set_context(port_name, ctx);
+            let mut reply = [0u8; 72];
+            reply[24..32].copy_from_slice(&NDR);
+            MigEncoder::write_word(&mut reply, 32, ret_code);
+            Some(MigReply::Buffer {
+                bytes: reply,
+                size: 36,
+                complex: false,
+            })
+        } else if request.id == 3232 {
+            if request.size < 48 || !request.has_ndr_at(24) || request.is_complex() {
+                return None;
+            }
+            if (a[6] as u32) < 36 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
+            let port_name = request.word(32)?;
+            let delta = request.word(36)? as i32;
+            let guard = request.quad(40)?;
+            let ret_code = process.ports.destruct(port_name, delta, guard);
+            let mut reply = [0u8; 72];
+            reply[24..32].copy_from_slice(&NDR);
+            MigEncoder::write_word(&mut reply, 32, ret_code);
+            Some(MigReply::Buffer {
+                bytes: reply,
+                size: 36,
+                complex: false,
+            })
+        } else if matches!(request.id, 3205 | 3206 | 3214 | 3231) {
+            if request.size < 36 || !request.has_ndr_at(24) || request.is_complex() {
+                return None;
+            }
+            if (a[6] as u32) < 36 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
+            let mut reply = [0u8; 72];
+            reply[24..32].copy_from_slice(&NDR);
+            MigEncoder::write_word(&mut reply, 32, 0); // KERN_SUCCESS
             Some(MigReply::Buffer {
                 bytes: reply,
                 size: 36,

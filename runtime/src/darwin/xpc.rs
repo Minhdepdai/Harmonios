@@ -142,8 +142,8 @@ struct Buffers {
 pub(crate) struct State {
     busy: AtomicBool,
     buffers: UnsafeCell<Buffers>,
-    ready: Condvar,
-    epoch: Mutex<u64>,
+    pub(crate) ready: Condvar,
+    pub(crate) epoch: Mutex<u64>,
 }
 
 impl Default for State {
@@ -590,6 +590,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 }) {
                     return Some(SEND_TIMED_OUT);
                 }
+                process.workqueue.machport_message_arrived(reply_port);
+                process.workqueue.dispatch_manager_message_arrived();
+                process.xpc.notify();
                 return Some(0);
             }
             let matched_service = process.bootstrap_namespace.get_service_by_name(name_str);
@@ -629,6 +632,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     }) {
                         return Some(SEND_TIMED_OUT);
                     }
+                    process.workqueue.machport_message_arrived(reply_port);
+                    process.workqueue.dispatch_manager_message_arrived();
+                    process.xpc.notify();
                     if let Some(console) = process.console {
                         let mut writer = FixedWriter::<128>::new();
                         let _ =
@@ -663,6 +669,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     }) {
                         return Some(SEND_TIMED_OUT);
                     }
+                    process.workqueue.machport_message_arrived(reply_port);
+                    process.workqueue.dispatch_manager_message_arrived();
+                    process.xpc.notify();
                     return Some(0);
                 }
                 None => {}
@@ -684,6 +693,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 }) {
                     return Some(SEND_TIMED_OUT);
                 }
+                process.workqueue.machport_message_arrived(reply_port);
+                process.workqueue.dispatch_manager_message_arrived();
+                process.xpc.notify();
                 if let Some(console) = process.console {
                     let mut writer = FixedWriter::<128>::new();
                     let _ = writeln!(writer, "local XPC: {} request -> reply", service.name());
@@ -721,6 +733,18 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     );
                 }
             }
+        }
+
+        if reply_port != 0 {
+            if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
+                XpcEncoder::build_connection_invalid_reply(reply, reply_port)
+            }) {
+                return Some(SEND_TIMED_OUT);
+            }
+            process.workqueue.machport_message_arrived(reply_port);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+            return Some(0);
         }
 
         None
@@ -1074,6 +1098,9 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         if process.stopping.load(Ordering::Acquire) {
             return Some(0x10004005);
+        }
+        if process.touch_pending.load(Ordering::Acquire) {
+            return Some(0x10004003);
         }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
             return Some(0x10004002);

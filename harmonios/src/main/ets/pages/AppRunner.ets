@@ -381,8 +381,8 @@ struct AppRunner {
               (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches[0] : null;
             if (touch) {
               const handled = this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
-              hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}f y=%{public}f handled=%{public}d',
-                event.type, touch.x, touch.y, handled ? 1 : 0);
+              hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
+                event.type, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
             }
           }
         })

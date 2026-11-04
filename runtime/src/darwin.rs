@@ -104,6 +104,7 @@ pub struct Process {
     pub(crate) signal_mask: AtomicU32,
     pub(crate) signal_pending: AtomicU32,
     pub(crate) event_pending: AtomicU32,
+    pub(crate) touch_pending: std::sync::atomic::AtomicBool,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
     pub(crate) bootstrap_port: AtomicU32,
@@ -244,6 +245,7 @@ impl Process {
             signal_mask: AtomicU32::new(0),
             signal_pending: AtomicU32::new(0),
             event_pending: AtomicU32::new(0),
+            touch_pending: std::sync::atomic::AtomicBool::new(false),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
             identity_ports: [(-28, 0x103), (-27, 0x203), (-29, 0x303)],
@@ -1654,6 +1656,19 @@ pub unsafe extern "C" fn hm_process_set_display(
             process.display_height = height;
             process.display_scale = scale;
             process.display_native_scale = native_scale;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pending: bool) {
+    if let Some(process) = process.as_mut() {
+        process.touch_pending.store(pending, Ordering::Release);
+        if pending {
+            if let Ok(mut epoch) = process.xpc.epoch.lock() {
+                *epoch = epoch.wrapping_add(1);
+            }
+            process.xpc.ready.notify_all();
         }
     }
 }

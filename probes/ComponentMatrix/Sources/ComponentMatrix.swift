@@ -93,7 +93,10 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
             let label = UILabel(); label.text = "Hello UIKit\n鸿蒙"; label.numberOfLines = 2
             label.font = .systemFont(ofSize: 32); label.textColor = .black; component = label
         case "image":
-            let image = UIImageView(image: UIImage(named: "fixture.png")); image.contentMode = .scaleToFill; component = image
+            let bundle = Bundle.main
+            let path = bundle.path(forResource: "fixture", ofType: "png") ?? (bundle.bundlePath + "/fixture.png")
+            let img = UIImage(contentsOfFile: path) ?? UIImage(named: "fixture.png")
+            let image = UIImageView(image: img); image.contentMode = .scaleToFill; component = image
         case "shape":
             let v = UIView(); v.backgroundColor = .green; v.layer.cornerRadius = 36; component = v
         case "gradient":
@@ -204,7 +207,14 @@ private func makeSwiftFixture() -> UIViewController {
     switch Evidence.caseID {
     case "swiftui.color": return hosting(Color.red)
     case "swiftui.text": return hosting(Text("Hello SwiftUI\n鸿蒙").font(.system(size: 32)).foregroundStyle(.black))
-    case "swiftui.image": return hosting(Image("fixture").resizable().interpolation(.none))
+    case "swiftui.image":
+        let bundle = Bundle.main
+        let path = bundle.path(forResource: "fixture", ofType: "png") ?? (bundle.bundlePath + "/fixture.png")
+        if let uiImg = UIImage(contentsOfFile: path) {
+            return hosting(Image(uiImage: uiImg).resizable().interpolation(.none))
+        } else {
+            return hosting(Image("fixture").resizable().interpolation(.none))
+        }
     case "swiftui.shape": return hosting(RoundedRectangle(cornerRadius: 36).fill(.green))
     case "swiftui.gradient": return hosting(LinearGradient(colors: [.red, .blue], startPoint: .leading, endPoint: .trailing))
     case "swiftui.button": return hosting(ButtonFixture())

@@ -5,9 +5,228 @@
 
 namespace hm::probe {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, const HmCacheImage *, uint64_t)
+{
+    if (!window || !application) return;
+
+    using SetLocFn = void (*)(void *, void *, double, double, bool);
+    using SetPhaseFn = void (*)(void *, void *, long long);
+    using SetTapFn = void (*)(void *, void *, unsigned long long);
+    using SetTsFn = void (*)(void *, void *, double);
+    using SetFirstFn = void (*)(void *, void *, bool);
+    using HitTestFn = void *(*)(void *, void *, double, double, void *);
+    using AddTouchFn = void (*)(void *, void *, void *, bool);
+    using Dlsym = void *(*)(void *, const char *);
+
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+
+    using IOHIDEventCreateDigitizerEventFn = void *(*)(void *, uint64_t,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        double, double, double, double, double, bool, bool, uint32_t);
+    using IOHIDEventCreateDigitizerFingerEventWithQualityFn = void *(*)(void *,
+        uint64_t, uint32_t, uint32_t, uint32_t,
+        double, double, double, double, double,
+        double, double, double, double, double,
+        double, double, uint32_t);
+    using IOHIDEventSetIntegerValueFn = void (*)(void *, uint32_t, int);
+    using IOHIDEventAppendEventFn = void (*)(void *, void *);
+    using CFReleaseFn = void (*)(const void *);
+    using MachAbsTime = uint64_t (*)();
+
+    const auto createDigitizer = dlsym ? reinterpret_cast<IOHIDEventCreateDigitizerEventFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventCreateDigitizerEvent")) : nullptr;
+    const auto createFinger = dlsym ? reinterpret_cast<IOHIDEventCreateDigitizerFingerEventWithQualityFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventCreateDigitizerFingerEventWithQuality")) : nullptr;
+    const auto setInteger = dlsym ? reinterpret_cast<IOHIDEventSetIntegerValueFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventSetIntegerValue")) : nullptr;
+    const auto appendEvent = dlsym ? reinterpret_cast<IOHIDEventAppendEventFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventAppendEvent")) : nullptr;
+    const auto cfRelease = dlsym ? reinterpret_cast<CFReleaseFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
+    const auto machAbs = dlsym ? reinterpret_cast<MachAbsTime>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "mach_absolute_time")) : nullptr;
+
+    void *touchClass = getClass("UITouch");
+    if (!touchClass) return;
+
+    static void *persistentTouch = nullptr;
+
+    int32_t type = 0;
+    double touchX = 0, touchY = 0;
+    while (PopGuestTouch(type, touchX, touchY)) {
+        long long phase = 0;
+        switch (type) {
+            case 0: phase = 0; break; // Began
+            case 2: phase = 1; break; // Moved
+            case 1: phase = 3; break; // Ended
+            case 3: phase = 4; break; // Cancelled
+            default: continue;
+        }
+
+        sigjmp_buf touchJump;
+        auto *prevProbe = activeProbe;
+        if (sigsetjmp(touchJump, 1) != 0) {
+            activeProbe = prevProbe;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosTouch", "Touch event dispatch caught a signal; recovering");
+            continue;
+        }
+        activeProbe = &touchJump;
+
+        void *touch = persistentTouch;
+        if (phase == 0 || !touch) {
+            void *allocTouch = callObject(touchClass, "alloc");
+            touch = allocTouch ? callObject(allocTouch, "init") : nullptr;
+            persistentTouch = touch;
+        }
+        if (!touch) {
+            activeProbe = prevProbe;
+            continue;
+        }
+
+        callObjects(touch, "setWindow:", window);
+
+        void *setLocImp = lookup(touch, "_setLocationInWindow:resetPrevious:");
+        if (setLocImp) {
+            reinterpret_cast<SetLocFn>(setLocImp)(touch, selector("_setLocationInWindow:resetPrevious:"), touchX, touchY, (phase == 0));
+        }
+
+        void *event = callObject(application, "_touchesEvent");
+        if (!event) event = callObjects(application, "_touchesEventForWindow:", window);
+        if (!event) {
+            void *evtClass = getClass("UITouchesEvent");
+            if (!evtClass) evtClass = getClass("UIEvent");
+            if (evtClass) {
+                void *allocEvt = callObject(evtClass, "alloc");
+                event = lookup(allocEvt, "_init") ? callObject(allocEvt, "_init") : callObject(allocEvt, "init");
+            }
+        }
+
+        void *hitTestImp = lookup(window, "hitTest:withEvent:");
+        void *targetView = nullptr;
+        if (hitTestImp) {
+            targetView = reinterpret_cast<HitTestFn>(hitTestImp)(window, selector("hitTest:withEvent:"), touchX, touchY, event);
+        }
+        if (!targetView) {
+            void *rvc = callObject(window, "rootViewController");
+            targetView = rvc ? callObject(rvc, "view") : window;
+        }
+        callObjects(touch, "setView:", targetView);
+
+        void *setPhaseImp = lookup(touch, "setPhase:");
+        if (setPhaseImp) {
+            reinterpret_cast<SetPhaseFn>(setPhaseImp)(touch, selector("setPhase:"), phase);
+        }
+
+        void *setTapImp = lookup(touch, "setTapCount:");
+        if (setTapImp) {
+            reinterpret_cast<SetTapFn>(setTapImp)(touch, selector("setTapCount:"), 1ULL);
+        }
+
+        timespec nowTs {};
+        double nowSec = 0.0;
+        if (!clock_gettime(CLOCK_MONOTONIC, &nowTs)) {
+            nowSec = nowTs.tv_sec + nowTs.tv_nsec * 1e-9;
+        }
+        void *setTsImp = lookup(touch, "setTimestamp:");
+        if (setTsImp) {
+            reinterpret_cast<SetTsFn>(setTsImp)(touch, selector("setTimestamp:"), nowSec);
+        }
+
+        if (phase == 0 && lookup(touch, "_setIsFirstTouchForView:")) {
+            reinterpret_cast<SetFirstFn>(lookup(touch, "_setIsFirstTouchForView:"))(touch, selector("_setIsFirstTouchForView:"), true);
+        }
+
+        void *handEvent = nullptr;
+        if (createDigitizer && createFinger && setInteger && appendEvent && machAbs) {
+            const uint64_t mTime = machAbs();
+            handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, false, true, 0);
+            if (handEvent) {
+                setInteger(handEvent, 0xb0019, 1);
+                const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
+                const double isTouching = (phase == 3 || phase == 4) ? 0.0 : 1.0;
+                void *finger = createFinger(nullptr, mTime, 1, 2, mask, touchX, touchY, 0.0, 0.0, 0.0,
+                    5.0, 5.0, 1.0, 1.0, 1.0, isTouching, isTouching, 0);
+                if (finger) {
+                    setInteger(finger, 0xb0019, 1);
+                    appendEvent(handEvent, finger);
+                    if (cfRelease) cfRelease(finger);
+                }
+                if (lookup(touch, "_setHidEvent:")) {
+                    callObjects(touch, "_setHidEvent:", handEvent);
+                }
+                if (event && lookup(event, "_setHIDEvent:")) {
+                    callObjects(event, "_setHIDEvent:", handEvent);
+                }
+            }
+        }
+
+        if (event) {
+            callObject(event, "_clearTouches");
+            void *addTouchImp = lookup(event, "_addTouch:forDelayedDelivery:");
+            if (addTouchImp) {
+                reinterpret_cast<AddTouchFn>(addTouchImp)(event, selector("_addTouch:forDelayedDelivery:"), touch, false);
+            } else {
+                callObjects(event, "_addTouch:", touch);
+            }
+
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
+                type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
+
+            callObjects(application, "sendEvent:", event);
+            callObjects(window, "sendEvent:", event);
+        }
+
+        if (handEvent) {
+            void *enqueueImp = lookup(application, "_enqueueHIDEvent:");
+            if (enqueueImp) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Calling [UIApplication _enqueueHIDEvent:]");
+                callObjects(application, "_enqueueHIDEvent:", handEvent);
+            }
+        }
+
+        if (handEvent && cfRelease) {
+            cfRelease(handEvent);
+        }
+
+        if (phase == 3 || phase == 4) {
+            persistentTouch = nullptr;
+        }
+
+        activeProbe = prevProbe;
+    }
+}
+
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
     if (window) {
+        void *runLoopClass = getClass("NSRunLoop");
+        void *machPortClass = getClass("NSMachPort");
+        if (runLoopClass && machPortClass) {
+            void *runLoop = callObject(runLoopClass, "currentRunLoop");
+            void *port = callObject(machPortClass, "port");
+            if (runLoop && port) {
+                using Dlsym = void *(*)(void *, const char *);
+                const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+                void *nsDefMode = nullptr;
+                void *nsComMode = nullptr;
+                if (dlsym) {
+                    auto *defPtr = reinterpret_cast<void **>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "NSDefaultRunLoopMode"));
+                    if (defPtr) nsDefMode = *defPtr;
+                    auto *comPtr = reinterpret_cast<void **>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "NSRunLoopCommonModes"));
+                    if (comPtr) nsComMode = *comPtr;
+                }
+                if (!nsDefMode) nsDefMode = callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("kCFRunLoopDefaultMode"));
+                if (!nsComMode) nsComMode = callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("kCFRunLoopCommonModes"));
+                callObjects(runLoop, "addPort:forMode:", port, nsDefMode);
+                callObjects(runLoop, "addPort:forMode:", port, nsComMode);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Added NSMachPort %{public}p to NSRunLoop %{public}p to keep runloop active", port, runLoop);
+            }
+        }
+
+        if (application && HasPendingGuestTouch()) {
+            DispatchPendingTouches(window, application, guest, base);
+        }
         uiSnapshot.stage = 8;
         void *windowContext = callObject(window, "_context");
         if (!windowContext) windowContext = callObject(window, "context");

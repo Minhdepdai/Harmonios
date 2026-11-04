@@ -35,7 +35,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         siglongjmp(*previousProbe, 1);
     }
     const auto priorRetries = uiSnapshot.retryCount;
-    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5) {
+    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5 && !g_establishedWindow.load(std::memory_order_relaxed)) {
         timespec now {};
         if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
             uiSnapshot.retryCount = priorRetries + 1;

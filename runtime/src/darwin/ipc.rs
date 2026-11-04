@@ -409,8 +409,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let port_limits_rpc = a[3] as u32 == 0x103
-        && id == 3218
-        && (44..=112).contains(&request_size)
+        && matches!(id, 3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232)
+        && (36..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
     let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
         && id == 207
@@ -455,7 +455,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3218 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
+                3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 1000 && known_clock != 0 && remote == known_clock)

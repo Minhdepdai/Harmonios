@@ -63,6 +63,11 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     directCallCount.store(0, std::memory_order_relaxed);
     swiftVwtAddressBridges.store(0, std::memory_order_relaxed);
     g_swiftUIRedLayerReady.store(false, std::memory_order_relaxed);
+    g_guestTouchPending.store(false, std::memory_order_relaxed);
+    g_establishedWindow.store(0, std::memory_order_relaxed);
+#if defined(__aarch64__)
+    guestStopping = nullptr;
+#endif
     sceneBootstrapAttempted = false;
     sceneRetryAfterNs = 0;
     sceneResumePc = 0;
@@ -84,6 +89,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     activeApp = static_cast<const uint8_t *>(appHeader);
     std::memset(requestedPath, 0, sizeof(requestedPath));
     activeProcess = process;
+    g_activeProcess = process;
     guestBegin = reinterpret_cast<uintptr_t>(entry);
     guestEnd = guestBegin + codeSize;
     bootstrapBegin = bootstrapEnd = 0;
@@ -101,7 +107,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     if (workersStarted) g_activeWorkers.store(&workers, std::memory_order_release);
     if (cache && process && !workersStarted) {
         result.status = "worker-setup-failed";
-        activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr;
+        activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr; g_activeProcess = nullptr;
         for (size_t i = 0; i < signalCount; ++i) sigaction(signals[i], &previousActions[i], nullptr);
         return false;
     }
@@ -142,7 +148,11 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     CollectProbeResult(result, startingFrame, false, "");
 #endif
     stopUnknownSyscall = false;
+#if defined(__aarch64__)
+    guestStopping = nullptr;
+#endif
     activeProcess = nullptr;
+    g_activeProcess = nullptr;
     guestBegin = guestEnd = 0;
     bootstrapBegin = bootstrapEnd = 0;
     for (size_t i = 0; i < signalCount; ++i) sigaction(signals[i], &previousActions[i], nullptr);

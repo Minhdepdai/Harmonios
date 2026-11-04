@@ -49,6 +49,20 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     const auto priorFailureStage = uiSnapshot.failureStage;
     const auto priorFailurePc = uiSnapshot.faultPc;
     const auto priorWorkspaceFaultPc = uiSnapshot.workspaceFaultPc;
+    const auto priorWindow = uiSnapshot.window;
+    const auto established = g_establishedWindow.load(std::memory_order_acquire) ?
+        g_establishedWindow.load(std::memory_order_acquire) : priorWindow;
+    if (established && HasPendingGuestTouch()) {
+        void *existingWindow = reinterpret_cast<void *>(established);
+        void *application = callObject(getClass("UIApplication"), "sharedApplication");
+        if (existingWindow && application) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Fast-path: dispatching pending touches to established window=%{public}p", existingWindow);
+            DispatchPendingTouches(existingWindow, application, guest, base);
+            InspectWindow(existingWindow, application, guest, base);
+            return 1;
+        }
+    }
     uiSnapshot = {};
     uiSnapshot.failureStage = priorFailureStage;
     uiSnapshot.faultPc = priorFailurePc;
@@ -960,6 +974,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         }
     }
     uiSnapshot.window = reinterpret_cast<uint64_t>(window);
+    if (window) g_establishedWindow.store(reinterpret_cast<uint64_t>(window), std::memory_order_release);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Final window: %{public}p", window);
     InspectWindow(window, application, guest, base);
     uiSnapshot.inspected = true;

@@ -16,7 +16,7 @@ from Tools.analyze import features, changed_fraction, component_box
 from Tools.capture import capture_readiness
 
 HOST = "fun.oboard.hamintosh"
-TAGS = "HarmoniosProbe,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner"
+TAGS = "HarmoniosProbe,HarmoniosTouch,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner,HarmoniosSignal,Harmonios"
 INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation"}
 
 
@@ -77,7 +77,13 @@ class Runner:
         self.binary = None
 
     def h(self, *args, **kwargs):
-        return command(self.hdc + list(args), **kwargs)
+        try:
+            return command(self.hdc + list(args), **kwargs)
+        except Exception as e:
+            if "Device not found" in str(e) or "timed out" in str(e):
+                subprocess.run(["hdc", "tconn", self.device], timeout=10)
+                return command(self.hdc + list(args), **kwargs)
+            raise
 
     def shot(self, output, gate):
         if gate.get("ready") is not True:
@@ -132,7 +138,7 @@ class Runner:
             result["startedDeviceMillis"] = start_ms
             command(self.cli + ["run", result["bundleId"], "--fast", "--device", self.device,
                     "--output", out / "launch"], out / "launch.log", timeout=90)
-            frame_marker = f"First valid guest frame visible for {result['bundleId']}"
+            frame_marker = "First valid guest frame visible"
             deadline = time.monotonic() + self.timeout
             logs, events = "", []
             report_check = time.monotonic() + 15

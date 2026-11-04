@@ -386,6 +386,19 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (DispatchSwiftValueWitnessAddress(number, context)) return;
     if (AdaptSignedSwiftValueWitness(number, info, context)) return;
     if (AdaptUnsignedObjcPointer(number, context)) return;
+#if defined(__aarch64__)
+    if (number == SIGSEGV && context && activeGuest) {
+        auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+        const auto gBase = guestBegin ? guestBegin : g_guestBegin;
+        if (gBase && state.pc == gBase + 0x5b4584ULL && state.regs[1] == 0) {
+            // libxpc reply handler block without reply dictionary (x1 == NULL).
+            // Skip the invocation and jump straight to the function epilogue at 0x5b46d0.
+            state.pc = gBase + 0x5b46d0ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     if (DispatchDarwinTrap(number, context)) return;
     if (activeProbe) {
         if (inspectingUiSnapshot) {

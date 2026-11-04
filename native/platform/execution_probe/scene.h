@@ -103,6 +103,7 @@ struct GuestSceneCalls {
 
     int Probe(const HmCacheImage *guest, uint64_t base);
     void InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base);
+    void DispatchPendingTouches(void *window, void *application, const HmCacheImage *guest, uint64_t base);
 };
 } // namespace hm::probe
 #endif

@@ -17,6 +17,7 @@ const CAPACITY: usize = 256;
 pub struct Space {
     slots: [AtomicU64; CAPACITY],
     guards: [AtomicU64; CAPACITY],
+    contexts: [AtomicU64; CAPACITY],
     notifications: [AtomicU64; CAPACITY],
     members: [[AtomicU64; 4]; CAPACITY],
     timers: [AtomicU64; CAPACITY],
@@ -29,6 +30,7 @@ impl Default for Space {
         let space = Self {
             slots: std::array::from_fn(|_| AtomicU64::new(0)),
             guards: std::array::from_fn(|_| AtomicU64::new(0)),
+            contexts: std::array::from_fn(|_| AtomicU64::new(0)),
             notifications: std::array::from_fn(|_| AtomicU64::new(0)),
             members: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             timers: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -134,6 +136,29 @@ impl Space {
         } else {
             19
         }
+    }
+
+    pub fn set_context(&self, name: u32, context: u64) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return 17; // KERN_INVALID_RIGHT
+        }
+        let index = (name >> 8) as usize - 1;
+        self.contexts[index].store(context, Ordering::Release);
+        0
+    }
+
+    pub fn get_context(&self, name: u32) -> Result<u64, u32> {
+        if let Err(error) = self.port_type(name) {
+            return Err(error);
+        }
+        if !self.has_receive(name) {
+            return Err(17); // KERN_INVALID_RIGHT
+        }
+        let index = (name >> 8) as usize - 1;
+        Ok(self.contexts[index].load(Ordering::Acquire))
     }
 
     pub fn set_guard(&self, name: u32, context: u64) -> bool {
@@ -353,6 +378,7 @@ impl Space {
             match slot.compare_exchange_weak(old, new, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.guards[index].store(0, Ordering::Release);
+                    self.contexts[index].store(0, Ordering::Release);
                     self.timers[index].store(0, Ordering::Release);
                     self.members[index]
                         .iter()
@@ -385,6 +411,7 @@ impl Space {
             match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     self.guards[index].store(0, Ordering::Release);
+                    self.contexts[index].store(0, Ordering::Release);
                     self.notifications[index].store(0, Ordering::Release);
                     self.timers[index].store(0, Ordering::Release);
                     self.members[index]
