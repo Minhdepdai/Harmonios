@@ -640,7 +640,11 @@ mod tests {
     use super::*;
     use std::ffi::c_void;
 
-    static mut CURRENT_HOST: *mut Host = std::ptr::null_mut();
+    std::thread_local! {
+        static CURRENT_HOST: std::cell::Cell<*mut Host> = const {
+            std::cell::Cell::new(std::ptr::null_mut())
+        };
+    }
 
     struct Host {
         memory: [u8; 16384],
@@ -716,15 +720,15 @@ mod tests {
     }
 
     unsafe extern "C" fn leave() {
-        (*CURRENT_HOST).leaves += 1;
+        CURRENT_HOST.with(|host| (*host.get()).leaves += 1);
     }
 
     unsafe extern "C" fn enter() {
-        (*CURRENT_HOST).enters += 1;
+        CURRENT_HOST.with(|host| (*host.get()).enters += 1);
     }
 
     fn process(host: &mut Host) -> Process {
-        unsafe { CURRENT_HOST = host };
+        CURRENT_HOST.with(|current| current.set(host));
         put_timeout(host, 2048, 0, 0);
         let mut process = Process::new(1, 0, 2);
         process.host_context = (host as *mut Host).cast();
@@ -1266,6 +1270,7 @@ mod tests {
         let address = (&*process as *const Process) as usize;
         let worker_state = state.clone();
         let worker = std::thread::spawn(move || unsafe {
+            CURRENT_HOST.with(|current| current.set((*(address as *const Process)).host_context as *mut Host));
             worker_state.kevent(
                 &*(address as *const Process),
                 &infinite_frame(fd, 0, 0, 4096, 1),
