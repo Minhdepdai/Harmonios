@@ -22,6 +22,33 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         void *rootViewController = callObject(window, "rootViewController");
         if (uiSnapshot.uiScene) callObjects(window, "setWindowScene:", reinterpret_cast<void *>(uiSnapshot.uiScene));
         void *windowScene = callObject(window, "windowScene");
+        if (windowScene) {
+            void *lifecycleMonitor = callObject(windowScene, "_lifecycleMonitor");
+            if (lifecycleMonitor) {
+                // Set _connected = 1 (byte at offset 25)
+                uint8_t one = 1;
+                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 25, &one, 1);
+                // Set _transitioning = 1 (byte at offset 24)
+                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 24, &one, 1);
+                // Set _transitionState = [NSNumber numberWithInteger:0] (pointer at offset 16)
+                void *num0 = callObjects(getClass("NSNumber"), "numberWithInteger:", reinterpret_cast<void *>(0));
+                uint64_t numVal = reinterpret_cast<uint64_t>(num0);
+                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(lifecycleMonitor) + 16, reinterpret_cast<uint8_t *>(&numVal), 8);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Set lifecycleMonitor transitioning to state 0 with num0=%{public}p", num0);
+            }
+            // Fast-path: activate CFPreferences global flag to eliminate 13,000 XPC retries
+            uint8_t one = 1;
+            hm_guest_copy_out(activeGuest, guestBegin + 0x63f262f8ULL, &one, 1);
+
+            // Connect localContext to window and window.layer:
+            void *localContext = callObject(getClass("CAContext"), "localContext");
+            void *winLayer = callObject(window, "layer");
+            if (localContext && winLayer) {
+                callObjects(localContext, "setLayer:", winLayer);
+                uint64_t ctxVal = reinterpret_cast<uint64_t>(localContext);
+                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(window) + 472, reinterpret_cast<uint8_t *>(&ctxVal), 8);
+            }
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "UIScene activationState=%{public}lu", windowScene ? callCount(windowScene, "activationState") : 0);
         if (windowScene) {
@@ -282,6 +309,21 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         callObject(baseObj, "sceneWillEnterForeground");
                         callObject(baseObj, "sceneDidActivate");
                         callObject(baseObj, "sceneDidBecomeKey");
+                        if (lookup(baseObj, "windowDidMoveToSceneWithNotification:")) {
+                            callObjects(baseObj, "windowDidMoveToSceneWithNotification:", nullptr);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Called windowDidMoveToSceneWithNotification on _base");
+                        }
+                        // Test invoking renderForPreferences(updateDisplayList: true) on _base:
+                        using RenderPrefsFn = void (*)(bool, void *);
+                        const auto renderPrefs = reinterpret_cast<RenderPrefsFn>(guestBegin + 0x4bfed70ULL);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "renderForPreferences fn=%{public}p", renderPrefs);
+                        if (renderPrefs) {
+                            renderPrefs(true, baseObj);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "renderForPreferences returned");
+                        }
+                        uint64_t postBaseAct = 0;
+                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + 168, reinterpret_cast<uint8_t *>(&postBaseAct), 8);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Post-move _base _sceneActivationState: 0x%{public}llx", (unsigned long long)postBaseAct);
                     }
                 }
                 void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
