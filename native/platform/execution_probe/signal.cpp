@@ -397,6 +397,17 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL)) {
+            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain.
+            // On PAC-stripped / compatibility execution, if the masked pointer in x2 or x17 is not a valid address,
+            // return gracefully from objc_release / objc_retain.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "objc retain/release invalid class pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+            state.pc = state.regs[30];
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
 #endif
     if (DispatchDarwinTrap(number, context)) return;
@@ -553,6 +564,15 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     for (size_t i = 0; i < signalCount; ++i) {
         if (signals[i] != number) continue;
         const auto &previous = previousActions[i];
+#if defined(__aarch64__)
+        if (context) {
+            const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "ProbeSignal forwarding to previous: signo=%{public}d pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x activeProbe=%{public}p",
+                number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                *reinterpret_cast<const uint32_t *>(state.pc), activeProbe);
+        }
+#endif
         if (previous.sa_handler == SIG_IGN) return;
         if (previous.sa_handler == SIG_DFL) {
             sigaction(number, &previous, nullptr);

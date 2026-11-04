@@ -5,6 +5,7 @@ uint64_t GuestObjcRuntimeSymbol(const char *name);
 extern "C" uint32_t hm_process_bootstrap_port(HmProcess *process);
 extern "C" uint32_t hm_process_port_rights(HmProcess *process, uint32_t name);
 uint64_t g_rsBootstrapSlot = 0;  // *(u32*) here must be a live bootstrap port
+uint64_t g_rsTaskPortSlot = 0;   // *(u32*) here must be mach_task_self (0x103)
 uint64_t g_rsEarlyByte = 0;      // byte[0x1e7021000+140] gate
 uint64_t g_rsEarlyGlobal = 0;    // [0x1e3fd8000+0xAF8] early-return global
 uint64_t g_rs3544 = 0;           // [0x1e7024000+3544] side-path global
@@ -93,6 +94,7 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             // so CA silently returns 0 after the mach_port_type gate. Chase and
             // fill it idempotently (below, every trap) once discovered.
             if (p128) g_rsBootstrapSlot = p128;
+            if (p200) g_rsTaskPortSlot = p200;
             g_libxpcPage = page;  // 0x1e016b000 region: task object + connection root
             break;
         }
@@ -213,6 +215,23 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
                         "RS bootstrap slot 0x%{public}llx filled with port 0x%{public}x",
                         (unsigned long long)g_rsBootstrapSlot, bootstrap);
                 }
+            }
+        }
+    }
+    if (g_rsTaskPortSlot) {
+        uint32_t current = 0;
+        if (hm_guest_copy_in(guest, g_rsTaskPortSlot,
+                reinterpret_cast<uint8_t *>(&current), 4) == 0 &&
+            (current == 0 || current == 0xffffffffu)) {
+            const uint32_t taskSelf = 0x103;
+            hm_guest_copy_out(guest, g_rsTaskPortSlot,
+                reinterpret_cast<const uint8_t *>(&taskSelf), 4);
+            static bool loggedTask = false;
+            if (!loggedTask) {
+                loggedTask = true;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "RS task port slot 0x%{public}llx filled with mach_task_self (0x103)",
+                    (unsigned long long)g_rsTaskPortSlot);
             }
         }
     }

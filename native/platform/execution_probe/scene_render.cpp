@@ -177,14 +177,6 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             callObjects(window, "sendEvent:", event);
         }
 
-        if (handEvent) {
-            void *enqueueImp = lookup(application, "_enqueueHIDEvent:");
-            if (enqueueImp) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Calling [UIApplication _enqueueHIDEvent:]");
-                callObjects(application, "_enqueueHIDEvent:", handEvent);
-            }
-        }
-
         if (handEvent && cfRelease) {
             cfRelease(handEvent);
         }
@@ -441,99 +433,11 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         hostingVC = callObjects(kids, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
                     }
                 }
-                for (void *target : {rootView, rootViewController, hostingView, hostingVC}) {
-                    if (!target) continue;
-                    const char *targetClass = getClassName(getObjectClass(target));
-                    unsigned count = 0;
-                    auto **methods = copyMethods(getObjectClass(target), &count);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "Methods for %{public}s (%{public}p) total=%{public}u:", targetClass ? targetClass : "null", target, count);
-                    for (unsigned index = 0; methods && index < count && index < 2048; ++index) {
-                        const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(methods[index])));
-                        char name[192] {};
-                        for (size_t n = 0; n + 1 < sizeof(name); ++n) {
-                            if (hm_guest_copy_in(activeGuest, address + n,
-                                    reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
-                        }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "  [%{public}s] #%{public}u: %{public}s", targetClass ? targetClass : "", index, name);
-                    }
-                    if (methods) freeMethods(methods);
-                }
-                using CopyIvars = void **(*)(void *, unsigned *);
-                using IvarName = const char *(*)(void *);
-                using IvarOffset = ptrdiff_t (*)(void *);
-                auto copyIvars = reinterpret_cast<CopyIvars>(GuestObjcRuntimeSymbol("_class_copyIvarList"));
-                auto ivarName = reinterpret_cast<IvarName>(GuestObjcRuntimeSymbol("_ivar_getName"));
-                auto ivarOffset = reinterpret_cast<IvarOffset>(GuestObjcRuntimeSymbol("_ivar_getOffset"));
-                for (void *target : {hostingView, hostingVC}) {
-                    if (!target || !copyIvars || !ivarName || !ivarOffset) continue;
-                    const char *targetClass = getClassName(getObjectClass(target));
-                    unsigned count = 0;
-                    auto **ivars = copyIvars(getObjectClass(target), &count);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "Ivars for %{public}s (%{public}p) count=%{public}u:", targetClass ? targetClass : "", target, count);
-                    for (unsigned i = 0; ivars && i < count; ++i) {
-                        const char *n = ivarName(ivars[i]);
-                        ptrdiff_t off = ivarOffset(ivars[i]);
-                        uint64_t val = 0;
-                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(target) + off, reinterpret_cast<uint8_t *>(&val), 8);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "  ivar[%{public}u]: %{public}s off=%{public}td val=0x%{public}llx", i, n ? n : "", off, (unsigned long long)val);
-                    }
-                    if (ivars) freeMethods(ivars);
-                }
-                if (hostingView) {
-                    uint64_t rootVal = 0;
-                    hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(hostingView) + 416, reinterpret_cast<uint8_t *>(&rootVal), 8);
-                    void *rootObj = reinterpret_cast<void *>(rootVal);
-                    if (rootObj) {
-                        const char *rc = getClassName(getObjectClass(rootObj));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "hostingView._rootView class=%{public}s (%{public}p)", rc ? rc : "", rootObj);
-                    }
-                    uint64_t baseVal = 0;
-                    hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(hostingView) + 456, reinterpret_cast<uint8_t *>(&baseVal), 8);
-                    void *baseObj = reinterpret_cast<void *>(baseVal);
-                    if (baseObj) {
-                        const char *baseClass = getClassName(getObjectClass(baseObj));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "hostingView._base class=%{public}s (%{public}p)", baseClass ? baseClass : "", baseObj);
-                        if (copyIvars && ivarName && ivarOffset) {
-                            unsigned count = 0;
-                            auto **baseIvars = copyIvars(getObjectClass(baseObj), &count);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Ivars for _base count=%{public}u:", count);
-                            for (unsigned i = 0; baseIvars && i < count; ++i) {
-                                const char *n = ivarName(baseIvars[i]);
-                                ptrdiff_t off = ivarOffset(baseIvars[i]);
-                                uint64_t val = 0;
-                                hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + off, reinterpret_cast<uint8_t *>(&val), 8);
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  _base ivar[%{public}u]: %{public}s off=%{public}td val=0x%{public}llx", i, n ? n : "", off, (unsigned long long)val);
-                            }
-                            if (baseIvars) freeMethods(baseIvars);
-                        }
-                        if (copyMethods && methodName) {
-                            unsigned count = 0;
-                            auto **baseMethods = copyMethods(getObjectClass(baseObj), &count);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Methods for _base (%{public}s) count=%{public}u:", baseClass ? baseClass : "", count);
-                            for (unsigned i = 0; baseMethods && i < count; ++i) {
-                                const auto address = hm_pac_strip_data(reinterpret_cast<uint64_t>(methodName(baseMethods[i])));
-                                char name[128] {};
-                                for (size_t n = 0; n + 1 < sizeof(name); ++n) {
-                                    if (hm_guest_copy_in(activeGuest, address + n, reinterpret_cast<uint8_t *>(name + n), 1) || !name[n]) break;
-                                }
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  _base method[%{public}u]: %{public}s", i, name);
-                            }
-                            if (baseMethods) freeMethods(baseMethods);
-                        }
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Invoking sceneWillEnterForeground and sceneDidActivate on _base");
-                        callObject(baseObj, "sceneWillEnterForeground");
-                        callObject(baseObj, "sceneDidActivate");
-                        callObject(baseObj, "sceneDidBecomeKey");
-                        if (lookup(baseObj, "windowDidMoveToSceneWithNotification:")) {
-                            callObjects(baseObj, "windowDidMoveToSceneWithNotification:", nullptr);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Called windowDidMoveToSceneWithNotification on _base");
-                        }
-                    }
-                }
+                (void)copyMethods;
+                (void)methodName;
+                (void)freeMethods;
+                (void)hostingView;
+                (void)hostingVC;
                 void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_SwiftUILayerDelegate class=%{public}p", swiftUIDelClass);
                 if (swiftUIDelClass) {
@@ -594,9 +498,11 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 if (rgba && count >= 2) { r = rgba[0]; g = rgba[1]; }
                 if (rgba && count >= 4) { b = rgba[2]; a = rgba[3]; }
             }
+            void *contents = callObject(curLayer, "contents");
+            const char *contentsClass = contents ? getClassName(getObjectClass(contents)) : "nil";
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s rgba=(%{public}.2f,%{public}.2f,%{public}.2f,%{public}.2f)",
-                depth, curLayer, className ? className : "null", delName, r, g, b, a);
+                "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s contents=%{public}p (%{public}s) rgba=(%{public}.2f,%{public}.2f,%{public}.2f,%{public}.2f)",
+                depth, curLayer, className ? className : "null", delName, contents, contentsClass, r, g, b, a);
             void *subs = callObject(curLayer, "sublayers");
             if (subs) {
                 size_t c = callCount(subs, "count");

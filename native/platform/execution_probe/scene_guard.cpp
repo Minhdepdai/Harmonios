@@ -39,7 +39,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         timespec now {};
         if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
             uiSnapshot.retryCount = priorRetries + 1;
-            sceneRetryAfterNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec + 1000000000ULL;
+            sceneRetryAfterNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec + 50000000ULL;
             sceneBootstrapAttempted = false;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Arming scene retry %{public}u: windowCount=%{public}llu",

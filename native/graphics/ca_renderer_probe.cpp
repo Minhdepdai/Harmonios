@@ -201,6 +201,7 @@ namespace {
 
 constexpr uint64_t kWidth = 256;
 constexpr uint64_t kHeight = 256;
+constexpr uint64_t kA8Unorm = 1;
 constexpr uint64_t kRGBA8Unorm = 10;
 constexpr uint64_t kBGRA8Unorm = 80;
 constexpr uint64_t kRGBA16Unorm = 70;
@@ -1186,11 +1187,11 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
         " mipmaps=" + std::to_string(mipmaps) + " arrayLength=" + std::to_string(arrayLength) +
         " samples=" + std::to_string(samples));
     if ((pixelFormat != kBGRA8Unorm && pixelFormat != kRGBA8Unorm &&
-            pixelFormat != kRGBA16Unorm && pixelFormat != kBGRA10XR) ||
+            pixelFormat != kRGBA16Unorm && pixelFormat != kBGRA10XR && pixelFormat != kA8Unorm) ||
         textureType != kTextureType2D || depth != 1 || mipmaps != 1 ||
         arrayLength != 1 || samples != 1) {
         NoteUnimplemented(self, Selector("newTextureWithDescriptor:"));
-        t_facadeError = "only single-level, single-slice 2D RGBA8/RGBA16/BGRA8/BGRA10_XR textures are implemented";
+        t_facadeError = "only single-level, single-slice 2D A8/RGBA8/RGBA16/BGRA8/BGRA10_XR textures are implemented";
         return nullptr;
     }
     Log("INFO", "DeviceNewTexture: before width getter");
@@ -1855,8 +1856,8 @@ bool ReadbackLength(void *self, size_t &result, uint64_t bytesPerRow,
 {
     HmMetalTextureInfo info {};
     if (!GetTextureInfo(self, info)) return false;
-    const uint64_t texelSize = info.pixel_format == kBGRA10XR ||
-        info.pixel_format == kRGBA16Unorm ? 8 : 4;
+    const uint64_t texelSize = info.pixel_format == kA8Unorm ? 1 :
+        (info.pixel_format == kBGRA10XR || info.pixel_format == kRGBA16Unorm ? 8 : 4);
     if (region.size.width > std::numeric_limits<uint64_t>::max() / texelSize) return false;
     const uint64_t packedRow = region.size.width * texelSize;
     auto checked = [](uint64_t a, uint64_t b, uint64_t &out) {
@@ -1883,9 +1884,29 @@ bool ReadbackLength(void *self, size_t &result, uint64_t bytesPerRow,
     return true;
 }
 
+#if !defined(__APPLE__)
+extern "C" bool hm_graphics_wait_leave();
+extern "C" void hm_graphics_wait_enter();
+#endif
+
+struct GraphicsWaitScope {
+    bool released = false;
+    GraphicsWaitScope() {
+#if !defined(__APPLE__)
+        released = hm_graphics_wait_leave();
+#endif
+    }
+    ~GraphicsWaitScope() {
+#if !defined(__APPLE__)
+        if (released) hm_graphics_wait_enter();
+#endif
+    }
+};
+
 void TextureGetBytesSlice(void *self, void *, void *bytes, uint64_t bytesPerRow,
     uint64_t bytesPerImage, MTLRegion region, uint64_t level, uint64_t slice)
 {
+    GraphicsWaitScope wait;
     size_t outputLength = 0;
     if (!bytes || !ReadbackLength(self, outputLength, bytesPerRow, bytesPerImage, region)) {
         t_facadeError = "invalid texture readback range";
@@ -1912,6 +1933,7 @@ void TextureGetBytes(void *self, void *, void *bytes, uint64_t bytesPerRow,
 void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t level,
     uint64_t slice, const void *bytes, uint64_t bytesPerRow, uint64_t bytesPerImage)
 {
+    GraphicsWaitScope wait;
     size_t bytesLength = 0;
     if (!bytes || !ReadbackLength(self, bytesLength, bytesPerRow, bytesPerImage, region)) {
         t_facadeError = "invalid texture upload range";
@@ -1964,25 +1986,6 @@ void *CommandBufferDevice(void *self, void *)
     return g_defaultDevice ? g_defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_command_buffer_device(Handle(self))));
 }
-
-#if !defined(__APPLE__)
-extern "C" bool hm_graphics_wait_leave();
-extern "C" void hm_graphics_wait_enter();
-#endif
-
-struct GraphicsWaitScope {
-    bool released = false;
-    GraphicsWaitScope() {
-#if !defined(__APPLE__)
-        released = hm_graphics_wait_leave();
-#endif
-    }
-    ~GraphicsWaitScope() {
-#if !defined(__APPLE__)
-        if (released) hm_graphics_wait_enter();
-#endif
-    }
-};
 
 void CommandBufferCommit(void *self, void *)
 {
@@ -3609,17 +3612,11 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (!fence) return fail("could not create the layer completion fence");
     fence = CallObject(fence, "retain");
     cleanup.own(fence);
-    {
-        // Keep the gate released across the complete native fence sequence.
-        // Reacquiring between commit and wait can let a guest completion worker
-        // own the gate while it waits for this same render operation.
-        GraphicsWaitScope wait;
-        if (!CallVoid(fence, "commit") || !CallVoid(fence, "waitUntilCompleted"))
-            return fail("layer fence commit/wait failed");
-        if (CallUint(fence, "status") != kCompleted) return fail("layer fence did not complete");
-    }
+    GraphicsWaitScope wait;
+    if (!CallVoid(fence, "commit") || !CallVoid(fence, "waitUntilCompleted"))
+        return fail("layer fence commit/wait failed");
+    if (CallUint(fence, "status") != kCompleted) return fail("layer fence did not complete");
     Log("INFO", "real layer fence completed");
-    usleep(200000);
     MTLRegion region {{0, 0, 0}, {targetWidth, targetHeight, 1}};
     void *getBytes = Lookup(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
     if (!getBytes) return fail("layer texture readback is unavailable");
