@@ -755,8 +755,8 @@ impl Process {
                 return true;
             }
         }
-        if number == 33 {
-            if let Some(error) = files::access(self, frame) {
+        if matches!(number, 33 | 466) {
+            if let Some(error) = files::access(self, frame, number) {
                 frame.result = [error as u64, 0];
                 if error == 0 {
                     frame.nzcv &= !CARRY;

@@ -144,16 +144,35 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     Some(if error == 0 { 0 } else { EFAULT })
 }
 
-pub(super) fn access(process: &Process, frame: &TrapFrame) -> Option<u32> {
+pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
     let callback = process.file_stat?;
-    let mode = frame.arguments[1];
+    let (address, mode) = match number {
+        33 => (frame.arguments[0], frame.arguments[1]),
+        466 => {
+            // Darwin AT_EACCESS | AT_SYMLINK_NOFOLLOW. The confined mount
+            // already checks host effective credentials and rejects symlinks.
+            if frame.arguments[3] & !0x30 != 0 {
+                return Some(EINVAL);
+            }
+            (frame.arguments[1], frame.arguments[2])
+        }
+        _ => return None,
+    };
     if mode & !7 != 0 {
         return Some(EINVAL);
     }
     let mut path = [0u8; MAX_PATH];
-    let size = match read_path(process, frame.arguments[0], &mut path) {
+    let size = match read_path(process, address, &mut path) {
         Ok(size) => size,
         Err(error) => return Some(error),
+    };
+    let (path, size) = if number == 466 {
+        match fstatat_path(process, frame.arguments[0] as i32, &path[..size]) {
+            Ok(resolved) => resolved,
+            Err(error) => return Some(error),
+        }
+    } else {
+        (path, size)
     };
     let mut metadata = [0u8; STAT64_SIZE];
     let error = unsafe {
@@ -859,5 +878,65 @@ mod tests {
         host.error = 13;
         assert_eq!(stat(&process, &frame, 339), Some(13));
         assert!(host.output.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn faccessat_accepts_foundation_flags_and_ignores_fd_for_absolute_paths() {
+        let mut host = host(b"/System/Library/Colors.car");
+        let process = process(&mut host);
+        for fd in [AT_FDCWD as u64, 999] {
+            let mut call = frame(466, [fd, 0x100, 0, 0x30, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut call));
+            assert_eq!(call.result[0], 0);
+            assert_eq!(call.nzcv & super::super::CARRY, 0);
+        }
+        assert_eq!(host.calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn faccessat_resolves_registered_paths_and_preserves_read_only_policy() {
+        let mut host = host(b"Colors.car");
+        let expected = b"/System/Library/Colors.car";
+        host.expected[..expected.len()].copy_from_slice(expected);
+        host.expected_size = expected.len();
+        let process = process(&mut host);
+        assert_eq!(process.files.insert_path(33, b"/System/Library"), Some(3));
+        for (mode, error) in [(0, 0), (4, 0), (2, 13)] {
+            let mut call = frame(466, [3, 0x100, mode, 0x30, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut call));
+            assert_eq!(call.result[0], error);
+            assert_eq!(call.nzcv & super::super::CARRY != 0, error != 0);
+        }
+        assert_eq!(host.calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn faccessat_rejects_bad_descriptors_flags_modes_and_guest_pointers() {
+        let mut host = host(b"Colors.car");
+        let process = process(&mut host);
+        for (args, error) in [
+            ([99, 0x100, 0, 0, 0, 0, 0, 0], EBADF),
+            ([AT_FDCWD as u64, 0x100, 0, 0x40, 0, 0, 0, 0], EINVAL),
+            ([AT_FDCWD as u64, 0x100, 8, 0, 0, 0, 0, 0], EINVAL),
+            ([AT_FDCWD as u64, 0, 0, 0, 0, 0, 0, 0], EFAULT),
+        ] {
+            let mut call = frame(466, args);
+            assert!(process.dispatch(&mut call));
+            assert_eq!(call.result[0], error as u64);
+            assert_ne!(call.nzcv & super::super::CARRY, 0);
+        }
+        assert_eq!(host.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn faccessat_propagates_host_lookup_errors() {
+        let mut host = host(b"/missing.car");
+        host.error = ENOENT;
+        let process = process(&mut host);
+        let mut call = frame(466, [AT_FDCWD as u64, 0x100, 0, 0x30, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut call));
+        assert_eq!(call.result[0], ENOENT as u64);
+        assert_ne!(call.nzcv & super::super::CARRY, 0);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 1);
     }
 }
