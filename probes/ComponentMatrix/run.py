@@ -126,13 +126,14 @@ class Runner:
             result["startedDeviceMillis"] = start_ms
             command(self.cli + ["run", result["bundleId"], "--fast", "--device", self.device,
                     "--output", out / "launch"], out / "launch.log", timeout=90)
+            frame_marker = f"First valid guest frame visible for {result['bundleId']}"
             deadline = time.monotonic() + self.timeout
             logs, events = "", []
             report_check = time.monotonic() + 15
             while time.monotonic() < deadline:
                 logs = self.h("shell", "hilog", "-x", "-T", TAGS)
                 events = events_from(logs, case)
-                if any(e["event"] == "target" and e.get("name") == "primary" for e in events) and "First valid guest frame visible" in logs:
+                if any(e["event"] == "target" and e.get("name") == "primary" for e in events) and frame_marker in logs:
                     break
                 if time.monotonic() >= report_check:
                     report_check = time.monotonic() + 5
@@ -159,16 +160,16 @@ class Runner:
             # The final report can precede ArkUI's 500 ms visibility poll.
             # Give the host a bounded grace period, then refresh both evidence
             # and screenshot instead of classifying the preceding log snapshot.
-            if "First valid guest frame visible" not in logs:
+            if frame_marker not in logs:
                 grace = time.monotonic() + 3
                 while time.monotonic() < grace:
                     logs = self.h("shell", "hilog", "-x", "-T", TAGS)
-                    if "First valid guest frame visible" in logs: break
+                    if frame_marker in logs: break
                     time.sleep(.25)
                 events = events_from(logs, case)
                 (out / "before.log").write_text(logs)
                 write(out / "events-before.json", events)
-            visible = "First valid guest frame visible" in logs
+            visible = frame_marker in logs
             result["hostFrameVisible"] = visible
             before_gate = capture_readiness(case, events, visible)
             result["captureGate"] = {"before":before_gate}
@@ -203,7 +204,7 @@ class Runner:
                     (out / "after.log").write_text(after_logs)
                     after_events = events_from(after_logs, case)
                     write(out / "events-after.json", after_events)
-                    after_gate = capture_readiness(case, after_events, "First valid guest frame visible" in after_logs)
+                    after_gate = capture_readiness(case, after_events, frame_marker in after_logs)
                     result["captureGate"]["after"] = after_gate
                     after_captured = self.shot(out / "after.jpeg", after_gate)
                     callbacks_before = max((e.get("callbacks", 0) for e in events), default=0)

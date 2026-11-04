@@ -74,8 +74,9 @@ The runner also checks the case identifier reported by the executable itself.
 
 Host selection/builds are serial. A completed or interrupted batch stops its
 shared test host in teardown. Guest-only transfers verify the fixture PNG
-SHA-256 in the sandbox before image interpretation. The runner waits for both component geometry
-and the host's **valid guest frame visible** marker, or an actual final report.
+SHA-256 in the sandbox before image interpretation. The runner waits for both
+component geometry and the host's **valid guest frame visible for BUNDLE_ID**
+marker, or an actual final report.
 A GPU fence alone is insufficient: it can complete with an empty texture while
 the host still displays its loading overlay. Screenshot transport is gated on
 matching guest launch/presentation events, valid component/window geometry and

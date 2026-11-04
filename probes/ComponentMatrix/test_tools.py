@@ -161,6 +161,8 @@ class CaptureReadinessTests(unittest.TestCase):
                  "nonBlackPixels":500,"nonTransparentPixels":500}]}}}
         self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])
         raw["hostFrameVisible"] = True
+        self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])
+        raw["captureGate"] = {"before":{"ready":True}}
         self.assertTrue(stored_capture_readiness(raw,self.events())["ready"])
         raw["runtime"]["frameDiagnostics"]["recentFrames"][0]["source"] = "host-placeholder"
         self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])

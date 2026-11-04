@@ -47,7 +47,11 @@ def stored_capture_readiness(raw, events):
         gate["reasons"].append("matching guest report not confirmed")
     if not valid_guest_frame(raw.get("runtime")):
         gate["reasons"].append("valid guest frame missing from report")
-    if raw.get("captureGate", {}).get("before", {}).get("ready") is False:
-        gate["reasons"].append("live screenshot gate rejected capture")
+    recorded_gate = raw.get("captureGate", {}).get("before", {}).get("ready")
+    if recorded_gate is not True:
+        gate["reasons"].append(
+            "live screenshot gate rejected capture" if recorded_gate is False
+            else "capture predates strict guest readiness gate"
+        )
     gate["ready"] = not gate["reasons"]
     return gate

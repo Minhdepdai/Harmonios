@@ -24,8 +24,9 @@ failed deployment is recorded with `installed=false` so it can be retried.
 `run BUNDLE_ID` selects the cached App, incrementally rebuilds/signs/installs the
 host and launches `HarmoniosSpecifiedAbility`, then returns immediately.
 `debug BUNDLE_ID` follows the same path and waits for the diagnostic report,
-saving a screenshot and frame statistics. Normal device runs reuse an identical
-cache HSP instead of transferring it again. All three commands accept
+saving frame statistics and a screenshot only after the report confirms that
+the selected guest executed and produced a valid guest frame. Normal device
+runs reuse an identical cache HSP instead of transferring it again. All three commands accept
 `--device ID`, `--bundle HOST_BUNDLE`, `--output DIR` and `--timeout SECONDS`.
 The positional bundle ID is the **guest** CFBundleIdentifier; `--bundle` selects
 the Harmony host (default `fun.oboard.hamintosh`). Explicit guest selection wins

@@ -130,7 +130,10 @@ struct AppRunner {
           if (validFrame) {
             this.frameVisible = true;
             this.rendererStatus = 'First valid guest frame';
-            hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible');
+            // Scope the marker to the selected guest.  The component matrix
+            // reads the global host log, so an unqualified marker from a
+            // previous launch must never authorize a screenshot for this one.
+            hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
           }
         } catch (_) {}
       }
