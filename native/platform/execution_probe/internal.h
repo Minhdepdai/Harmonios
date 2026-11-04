@@ -238,6 +238,7 @@ extern thread_local size_t keventCallCount;
 extern thread_local size_t keventCallDropped;
 extern thread_local UiSnapshot uiSnapshot;
 extern std::atomic<uint64_t> guestConsoleMirrors;
+extern std::atomic<uint64_t> probeConsoleMirrors;
 extern std::atomic<bool> guestSurfaceGeometryChanged;
 extern std::atomic<double> hostSurfacePixelRatio;
 extern std::atomic<bool> caRendererProbeAttempted;

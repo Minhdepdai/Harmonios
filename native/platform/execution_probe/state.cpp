@@ -25,6 +25,7 @@ thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;
 thread_local uint64_t sceneResumePc = 0;
 std::atomic<uint64_t> guestConsoleMirrors {0};
+std::atomic<uint64_t> probeConsoleMirrors {0};
 std::atomic<bool> guestSurfaceGeometryChanged {false};
 std::atomic<double> hostSurfacePixelRatio {1};
 thread_local uint64_t idleMachReceiveCount = 0;

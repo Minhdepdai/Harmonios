@@ -85,6 +85,15 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     // Keep the complete existing recent-console capture below. Mirroring every
     // write into HiLog can produce tens of thousands of entries per second,
     // exhaust its process quota, and obscure the scene diagnostics themselves.
+    // A bounded structured probe channel survives the startup-console cap.
+    // This is diagnostic transport only; it does not schedule or render views.
+    constexpr char probePrefix[] = "[HarmoniosProbe] ";
+    if (size <= 2048 && size >= sizeof(probePrefix) - 1 &&
+            !std::memcmp(bytes, probePrefix, sizeof(probePrefix) - 1) &&
+            probeConsoleMirrors.fetch_add(1, std::memory_order_relaxed) < 128) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosProbe",
+            "%{public}.*s", static_cast<int>(size), reinterpret_cast<const char *>(bytes));
+    }
     const auto mirror = guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
     if (mirror < 256) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
