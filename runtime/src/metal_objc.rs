@@ -914,6 +914,16 @@ pub unsafe extern "C" fn hm_metal_objc_library_new_function_descriptor(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_function_type(function: u64) -> u64 {
+    protect(0, || {
+        let kind = unsafe { handle_ref::<Function>(function, "function")? }
+            .function_type()
+            .map_err(|e| e.to_string())?;
+        Ok(kind.as_raw() as u64)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_function_name(
     function: u64,
     output: *mut c_char,

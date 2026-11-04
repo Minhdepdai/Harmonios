@@ -154,6 +154,7 @@ uint64_t hm_metal_objc_library_new_function_descriptor(uint64_t library, const c
     uint64_t options, uint64_t has_constant_values, const HmMetalFunctionConstantValue *constants,
     uint64_t constant_count);
 int32_t hm_metal_objc_function_name(uint64_t function, char *output, size_t output_len);
+uint64_t hm_metal_objc_function_type(uint64_t function);
 struct HmMetalFunctionConstantInfo { uint64_t index, data_type; };
 uint64_t hm_metal_objc_function_constant_count(uint64_t function);
 int32_t hm_metal_objc_function_constant_info(uint64_t function, uint64_t ordinal,
@@ -792,6 +793,7 @@ void *SamplerLabel(void *, void *);
 void *LibraryNewFunction(void *self, void *, void *name);
 void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *archive, void **error);
 void *FunctionName(void *self, void *);
+uint64_t FunctionType(void *self, void *);
 void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive,
     void *cache, void **error);
 void *PipelineDevice(void *, void *);
@@ -996,6 +998,7 @@ bool EnsureFacades()
     };
     const MethodSpec functionMethods[] = {
         {"name", reinterpret_cast<void *>(&FunctionName), "@16@0:8"},
+        {"functionType", reinterpret_cast<void *>(&FunctionType), "Q16@0:8"},
         {"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:",
             reinterpret_cast<void *>(&FunctionNewSpecialized), "@48@0:8@16@24@32^@40"},
     };
@@ -1486,6 +1489,11 @@ void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *a
     void *specialized = FunctionNewSpecialized(base, nullptr, descriptor, archive, nullptr, error);
     CallVoid(base, "release");
     return specialized;
+}
+
+uint64_t FunctionType(void *self, void *)
+{
+    return hm_metal_objc_function_type(Handle(self));
 }
 
 void *FunctionName(void *self, void *)
