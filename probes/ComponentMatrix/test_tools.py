@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 from PIL import Image, ImageDraw
 
-from run import events_from, report_is_current, Runner
+from run import events_from, report_is_current, touch_status, Runner
 from build import fixture_png
 from Tools.analyze import component_box, features, changed_fraction
 from Tools.capture import capture_readiness, stored_capture_readiness
@@ -166,6 +166,12 @@ class CaptureReadinessTests(unittest.TestCase):
         self.assertTrue(stored_capture_readiness(raw,self.events())["ready"])
         raw["runtime"]["frameDiagnostics"]["recentFrames"][0]["source"] = "host-placeholder"
         self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])
+
+    def test_runtime_exit_overrides_touch_callback_interpretation(self):
+        self.assertEqual(touch_status(False, []), "blocked-no-component-callback")
+        self.assertEqual(touch_status(True, []), "callback-observed")
+        self.assertEqual(touch_status(True, ["g_activeProcess=(nil)"]),
+                         "blocked-guest-runtime-ended")
 
 
 if __name__ == "__main__":

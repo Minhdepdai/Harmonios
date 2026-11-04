@@ -57,6 +57,12 @@ def report_is_current(report, bundle, start_ms):
     return report.get("target", {}).get("bundleId") == bundle and report.get("timestamp", 0) >= start_ms
 
 
+def touch_status(callback, host_events):
+    if any("g_activeProcess=(nil)" in line for line in host_events):
+        return "blocked-guest-runtime-ended"
+    return "callback-observed" if callback else "blocked-no-component-callback"
+
+
 class Runner:
     def __init__(self, device, output, timeout):
         self.device, self.output, self.timeout = device, output, timeout
@@ -220,11 +226,12 @@ class Runner:
                     before_sequence = max((e.get("sequence", 0) for e in events), default=0)
                     delivered = [e for e in after_events if e.get("sequence", 0) > before_sequence and e.get("event") == expected_event]
                     callback = callbacks_after > callbacks_before and bool(delivered)
-                    result["touch"] = {"status": "callback-observed" if callback else "blocked-no-component-callback",
+                    runtime_ended = any("g_activeProcess=(nil)" in line for line in host_events)
+                    result["touch"] = {"status": touch_status(callback, host_events),
                         "input": action, "expectedCallback": expected_event, "deliveredCallbacks": delivered, "callbackBefore": callbacks_before, "callbackAfter": callbacks_after,
                         "stateIndicatorChangedFraction": changed, "stateIndicatorROI": roi, "hostEventLog": host_events,
                         "postTouchUpdate": "observed" if callback and changed is not None and changed > .01 else "unverified",
-                        "sharedRuntimeFinding": "guestTouchQueue currently has enqueue/clear only; no UIKit consumer"}
+                        "sharedRuntimeFinding": "guest execution had ended before Harmony touch ingress" if runtime_ended else "guestTouchQueue currently has enqueue/clear only; no UIKit consumer"}
             else:
                 result["touch"] = {"status": "not-applicable", "reason": "static rendering fixture"}
             result["render"] = features(case, out / "before.jpeg", events, self.ocr) if captured else {

@@ -239,6 +239,11 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     detail << ']';
                 }
                 worker.diagnostics += detail.str();
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx",
+                    (unsigned long long)id, worker.primaryFault ? 1 : 0, worker.signal,
+                    (long long)worker.syscall, (unsigned long long)worker.pc,
+                    (unsigned long long)worker.lr, (unsigned long long)worker.address);
             }
             GuestWaitLeave();
         }
@@ -318,6 +323,10 @@ void GuestWorkers::RunDynamic() {
                         << " syscall=" << lastSyscall << " pc=0x" << std::hex << faultPc;
                     dynamicDiagnostics = detail.str();
                 }
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                    "Dynamic worker exit: slot=%{public}u first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
+                    slot, dynamicPrimaryFault ? 1 : 0, caughtSignal,
+                    (long long)lastSyscall, (unsigned long long)faultPc);
             }
             hm_process_finish_dynamic_thread(process, slot);
             GuestWaitLeave();
