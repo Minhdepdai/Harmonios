@@ -221,8 +221,7 @@ bool DispatchDarwinTrap(int number, void *context)
 #if defined(HM_HAS_AOT_TARGET)
         if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
                 g_establishedWindow.load(std::memory_order_acquire) &&
-                g_guestTouchPending.load(std::memory_order_acquire) &&
-                SceneIdleStackMatches(state)) {
+                g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -240,8 +239,7 @@ bool DispatchDarwinTrap(int number, void *context)
 #if defined(HM_HAS_AOT_TARGET)
         if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
                 g_establishedWindow.load(std::memory_order_acquire) &&
-                g_guestTouchPending.load(std::memory_order_acquire) &&
-                SceneIdleStackMatches(state)) {
+                g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Lock trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);

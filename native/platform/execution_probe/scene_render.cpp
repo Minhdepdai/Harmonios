@@ -175,6 +175,34 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
             callObjects(application, "sendEvent:", event);
             callObjects(window, "sendEvent:", event);
+
+            void *touchSet = callObjects(getClass("NSSet"), "setWithObject:", touch);
+            if (targetView && touchSet) {
+                if (phase == 0 && lookup(targetView, "touchesBegan:withEvent:")) {
+                    callObjects(targetView, "touchesBegan:withEvent:", touchSet, event);
+                } else if (phase == 1 && lookup(targetView, "touchesMoved:withEvent:")) {
+                    callObjects(targetView, "touchesMoved:withEvent:", touchSet, event);
+                } else if ((phase == 3 || phase == 4) && lookup(targetView, "touchesEnded:withEvent:")) {
+                    callObjects(targetView, "touchesEnded:withEvent:", touchSet, event);
+                }
+
+                void *gestures = callObject(targetView, "gestureRecognizers");
+                if (gestures) {
+                    size_t count = callCount(gestures, "count");
+                    for (size_t g = 0; g < count; ++g) {
+                        void *gr = callObjects(gestures, "objectAtIndexedSubscript:", reinterpret_cast<void *>(g));
+                        if (gr) {
+                            if (phase == 0 && lookup(gr, "touchesBegan:withEvent:")) {
+                                callObjects(gr, "touchesBegan:withEvent:", touchSet, event);
+                            } else if (phase == 1 && lookup(gr, "touchesMoved:withEvent:")) {
+                                callObjects(gr, "touchesMoved:withEvent:", touchSet, event);
+                            } else if ((phase == 3 || phase == 4) && lookup(gr, "touchesEnded:withEvent:")) {
+                                callObjects(gr, "touchesEnded:withEvent:", touchSet, event);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         if (handEvent && cfRelease) {
@@ -191,6 +219,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
+    if (window && application && HasPendingGuestTouch()) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
+        DispatchPendingTouches(window, application, guest, base);
+    }
     if (window) {
         void *runLoopClass = getClass("NSRunLoop");
         void *machPortClass = getClass("NSMachPort");
@@ -344,6 +376,26 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         };
         void *screen = windowScene ? callObject(windowScene, "screen") : nullptr;
         if (!screen) screen = callObject(getClass("UIScreen"), "mainScreen");
+        if (screen && !callObject(screen, "displayConfiguration")) {
+            void *fbsConfigClass = getClass("FBSDisplayConfiguration");
+            void *caDisplayClass = getClass("CADisplay");
+            void *dispConfig = nullptr;
+            if (fbsConfigClass && caDisplayClass) {
+                void *mainCADisplay = callObject(caDisplayClass, "mainDisplay");
+                if (mainCADisplay) {
+                    void *allocCfg = callObject(fbsConfigClass, "alloc");
+                    if (allocCfg && lookup(allocCfg, "initWithCADisplay:isMainDisplay:")) {
+                        dispConfig = callObjects(allocCfg, "initWithCADisplay:isMainDisplay:", mainCADisplay, reinterpret_cast<void *>(1));
+                    } else if (allocCfg && lookup(allocCfg, "initWithCADisplay:")) {
+                        dispConfig = callObjects(allocCfg, "initWithCADisplay:", mainCADisplay);
+                    }
+                }
+            }
+            if (dispConfig && lookup(screen, "setDisplayConfiguration:")) {
+                callObjects(screen, "setDisplayConfiguration:", dispConfig);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Populated [UIScreen setDisplayConfiguration:] with %{public}p", dispConfig);
+            }
+        }
         auto assigned = readRect(screen, "bounds");
         {
             uint32_t pixelWidth = 0, pixelHeight = 0;

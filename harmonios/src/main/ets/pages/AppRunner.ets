@@ -119,23 +119,18 @@ struct AppRunner {
     if (this.framePolling) return;
     this.framePolling = true;
     const runtime = this.ensureRuntime();
-    let lastFrameCount = 0;
     try {
-      for (let attempt = 0; attempt < 480; ++attempt) {
+      for (let attempt = 0; attempt < 2000 && !this.frameVisible; ++attempt) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 50));
         try {
           const diagnostics = JSON.parse(runtime.getFrameDiagnostics()) as FrameDiagnostics;
-          const currentCount = diagnostics.totalFrames ?? diagnostics.recentFrames?.length ?? 0;
-          if (currentCount > lastFrameCount) {
-            lastFrameCount = currentCount;
-            const validFrame = diagnostics.recentFrames?.some((frame) =>
-              frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
-              (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
-            if (validFrame) {
-              this.frameVisible = true;
-              this.rendererStatus = `Guest frame ${currentCount}`;
-              hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s (frame %{public}d)', this.bundleId, currentCount);
-            }
+          const validFrame = diagnostics.recentFrames?.some((frame) =>
+            frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
+            (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
+          if (validFrame) {
+            this.frameVisible = true;
+            this.rendererStatus = 'First valid guest frame';
+            hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
           }
         } catch (_) {}
       }

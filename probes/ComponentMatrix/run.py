@@ -211,7 +211,7 @@ class Runner:
                     self.h("shell", "uitest", "uiInput", *action, log=out / "input.log")
                     if name == "textfield":
                         self.h("shell", "uitest", "uiInput", "text", "Probe123", log=out / "text-input.log")
-                    time.sleep(2)
+                    time.sleep(4)
                     after_logs = self.h("shell", "hilog", "-x", "-T", TAGS)
                     (out / "after.log").write_text(after_logs)
                     after_events = events_from(after_logs, case)

@@ -195,7 +195,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
-                worker.primaryFault = Stop();
+                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                    worker.primaryFault = Stop();
+                }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
                 if (lastSyscall == 521 && activeGuest && faultArguments[4]) {
@@ -329,7 +331,9 @@ void GuestWorkers::RunDynamic() {
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
-                dynamicPrimaryFault = Stop();
+                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                    dynamicPrimaryFault = Stop();
+                }
                 if (dynamicDiagnostics.empty()) {
                     std::ostringstream detail;
                     detail << "dynamic-guest-exit-fault signal=" << caughtSignal
