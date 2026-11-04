@@ -274,7 +274,9 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             a.retain(|v| v != "--no-launch");
             a.extend(["--skip-build".into(), "--skip-install".into()]);
             device::execute(&a, false)?;
-            verify_report_target(&json(&out.join("device-compat-report.json"))?, id)?;
+            let report = json(&out.join("device-compat-report.json"))?;
+            verify_report_target(&report, id)?;
+            verify_report_fault(&report)?;
         }
         println!("==> installed {id}; start with: harmonios run {id}");
         return Ok(());
@@ -316,21 +318,23 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             .or_else(|| entry["latestOutput"].as_str())
             .ok_or("no previous debug output")?;
         let report = Path::new(out).join("device-compat-report.json");
-        if action == "frames" {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json(&report)?["frameDiagnostics"]).unwrap()
-            );
-            return Ok(());
-        }
-        if action == "report" {
-            println!("{}", serde_json::to_string_pretty(&json(&report)?).unwrap());
-            return Ok(());
-        }
-        return super::dispatch(vec![
-            "analyze-device-fault".into(),
-            report.to_string_lossy().into_owned(),
-        ]);
+        let data = json(&report)?;
+        verify_report_target(&data, input)?;
+        let result = match action {
+            "frames" => data["frameDiagnostics"].clone(),
+            "report" => data,
+            _ => match super::reports::fault(&report) {
+                Ok(v) => v,
+                Err(error) => j!({"symbolicationAvailable":false,"symbolicationError":error,
+                    "target":data["target"]["bundleId"],"status":data["dyldBootstrap"]["status"],
+                    "signal":data["dyldBootstrap"]["signal"],"faultPc":data["dyldBootstrap"]["faultPc"],
+                    "faultAddress":data["dyldBootstrap"]["faultAddress"],
+                    "scene":data["dyldBootstrap"]["scene"],"detail":data["dyldBootstrap"]["detail"],
+                    "frameDiagnostics":data["frameDiagnostics"]}),
+            },
+        };
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        return Ok(());
     }
     let out = output_dir(&o, input)?;
     let mut a = o.device_args(&out);
@@ -362,6 +366,7 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     if command == "debug" {
         let report = json(&out.join("device-compat-report.json"))?;
         verify_report_target(&report, input)?;
+        verify_report_fault(&report)?;
     }
     Ok(())
 }
@@ -376,11 +381,32 @@ fn verify_report_target(report: &Value, expected: &str) -> Result<()> {
     Ok(())
 }
 
+fn verify_report_fault(report: &Value) -> Result<()> {
+    let bootstrap = &report["dyldBootstrap"];
+    if bootstrap["signal"].as_u64().is_some_and(|s| s != 0) || bootstrap["scene"]["faulted"] == true
+    {
+        return Err(format!(
+            "guest fault captured: status={}, signal={}; evidence retained",
+            bootstrap["status"], bootstrap["signal"]
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     fn options(s: &[&str]) -> Result<Options> {
         Options::parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn captured_guest_fault_is_not_a_success_exit() {
+        assert!(verify_report_fault(&j!({"dyldBootstrap":{"signal":5}})).is_err());
+        assert!(
+            verify_report_fault(&j!({"dyldBootstrap":{"signal":0,"scene":{"faulted":true}}}))
+                .is_err()
+        );
+        assert!(verify_report_fault(&j!({"dyldBootstrap":{"signal":0}})).is_ok());
     }
     #[test]
     fn report_must_belong_to_requested_app() {

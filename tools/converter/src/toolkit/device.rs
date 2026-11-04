@@ -1057,6 +1057,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         {
             if let Ok(v) = json(&disk) {
                 if (collect_only || v["timestamp"].as_u64().is_some_and(|n| n >= time))
+                    && report_matches_guest(&v, option(a, "--guest-id"))
                     && v["dyldBootstrap"]["status"]
                         .as_str()
                         .is_some_and(|s| !s.is_empty())
@@ -1068,7 +1069,8 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         if found.is_none() {
             records = d.try_call(&["shell", "hilog", "-x", "-T", "HarmoniosReport"]);
             found = decode(&records)
-                .filter(|v| collect_only || v["timestamp"].as_u64().is_some_and(|n| n >= time));
+                .filter(|v| collect_only || v["timestamp"].as_u64().is_some_and(|n| n >= time))
+                .filter(|v| report_matches_guest(v, option(a, "--guest-id")));
         }
         if let Some(v) = found {
             write_json(&report, &v)?;
@@ -1132,6 +1134,10 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
     Ok(())
 }
 
+fn report_matches_guest(report: &Value, guest: Option<&str>) -> bool {
+    guest.is_none_or(|id| report["target"]["bundleId"] == id)
+}
+
 fn validate_arguments(args: &[String]) -> Result<()> {
     let mut i = 0;
     while i < args.len() {
@@ -1187,6 +1193,14 @@ fn validate_arguments(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn collection_ignores_reports_from_other_guests() {
+        let report = j!({"target":{"bundleId":"org.example.b"}});
+        assert!(report_matches_guest(&report, Some("org.example.b")));
+        assert!(!report_matches_guest(&report, Some("org.example.c")));
+        assert!(!report_matches_guest(&j!({}), Some("org.example.c")));
+        assert!(report_matches_guest(&report, None));
+    }
     #[test]
     fn pac_audit_requires_complete_source_code_word_and_ldra_permission() {
         let code = [(0x100, 0x110, false), (0x200, 0x210, true)];

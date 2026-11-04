@@ -38,6 +38,38 @@ native iPhone reference used a different build (24A446), palette and safe area.
 Literal cross-build pixel identity is **not** established. Touch, text,
 subsequent state updates, Gallery and full performance remain separate work.
 
+CLI acceptance also exercised A. Its first run stopped at the GPU completion
+fence; keeping the gate released across the whole commit/wait pair restores
+1,881,600 red pixels at 1272×2860 (`artifacts/cli-acceptance-a-fence/`). That
+run later reports signal 5 / `dyld-needs-darwin-call`, so it establishes a red
+first frame, not a stable A lifecycle. The CLI retains this distinction.
+
+Final B recheck through the installed CLI (`artifacts/cli-debug-b/`) after the
+continuous-fence change again records signal 0, 1,693,440 red pixels and hash
+`0x0b7f57646daacf25`. All four final Mac size/scale cases pass. The B display
+matches the original demo geometry using the host safe area and palette; the
+cross-build native-reference differences described above remain explicit.
+
+## ContentMatrix C follow-up
+
+Using the installed app-oriented CLI:
+
+```sh
+harmonios install artifacts/swiftui-content-matrix/native/build/C/ContentMatrixC.app --device 10.0.0.140:37269
+harmonios run org.harmonios.contentmatrix.c --fast --device 10.0.0.140:37269
+harmonios debug org.harmonios.contentmatrix.c collect --device 10.0.0.140:37269 --output artifacts/cli-debug-c
+```
+
+The original C executable SHA-256 is
+`c43c8aed4220f6d7a4310c36f17b937d296faedd3d49ed74d75751138aad9d29`.
+The report identifies `org.harmonios.contentmatrix.c`; its full 1272×2860
+texture is opaque (3,637,920 pixels), with 3,293,110 red pixels and FNV-1a
+`0x2d0d4d5a3a7ec269`. The screenshot shows full-window red content between
+host safe areas. Main signal is 0 and status is `dyld-diagnostic-timeout`.
+The scene record has `faulted=false` with a recorded signal 5; it is retained
+in the evidence, not discarded. C's first rendered frame is established;
+continued frames, input and complete native lifecycle are not established.
+
 The sections below retain the investigation history, including failed and
 invalid staging experiments; their intermediate negative results are superseded
 by the accepted evidence above.

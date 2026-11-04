@@ -20,6 +20,7 @@ Usage:
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
     harmonios apps
+    debug also supports: frames, threads, memory, crashes (see harmonios debug --help)
 
     run/debug options: --device ID --bundle HOST_ID --output DIR --timeout SECONDS
                        --fast (reuse current host) --rebuild (full incremental deployment)

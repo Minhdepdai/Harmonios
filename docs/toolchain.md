@@ -56,6 +56,10 @@ harmonios debug org.example.App stop        # stop the shared Harmony host
 
 Output defaults to `artifacts/debug/BUNDLE_ID/TIMESTAMP-PID/`. `report`, `frames`
 and `analyze` work offline; use `--output DIR` to select an older evidence folder.
+Fault analysis falls back to the report's raw registers/status/frame evidence
+when the original cache needed for symbolication is unavailable, and explicitly
+records the symbolication error. Captured guest signals or scene faults make
+`debug` return a nonzero exit code after saving the report.
 Other diagnostics address the shared host and do not assert that the requested
 guest is currently active. The default debug output and incomplete-run evidence
 are preserved even when collection times out. A report containing a runtime
@@ -65,6 +69,26 @@ inspect its status, signal and actual frame pixels.
 `convert` produces audited AOT source artifacts; those sources still require
 compilation and HAP signing before execution. Advanced `run-device` and
 `collect-device` remain available for low-level automation.
+
+## App command validation (2026-11-04)
+
+The installed CLI was exercised on Harmony device `10.0.0.140:37269`:
+
+- B `.ipa` installation stops without launching and reuses the installed cache
+  HSP; `debug B --fast` produces the same real red-frame hash as the clean run.
+- C `.app` installation, `run C --fast`, then `debug C collect` produce a
+  report for C and a verified JPEG screenshot, without a second launch.
+- `status`, `threads`, `memory`, `crashes`, `logs`, `screenshot`, local `frames`,
+  `report` and fallback `analyze` were exercised. Read-only commands remain
+  available while an app build/run holds the selection lock.
+- Report collection waits past reports belonging to other guests. Missing
+  arguments, conflicting options, unsafe IDs and captured faults have focused
+  regression coverage. Screenshots reject stale/missing/incomplete JPEG files.
+
+The converter suite passes 48 tests; an additional focused collection-filter
+regression passes after that run. Four Mac renderer window/scale cases pass.
+These checks establish tooling behavior and first-frame evidence, not full
+SwiftUI lifecycle, touch, subsequent frames or performance acceptance.
 
 ## Commands
 
