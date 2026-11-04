@@ -660,10 +660,10 @@ fn incomplete(d: &Device, out: &Path, records: &str) -> Result<()> {
             d.try_call(&args),
         )?
     }
-    let shot = screenshot(d, out);
     write_json(
         &out.join("incomplete-run.json"),
-        &j!({"processObservedAlive":!p.trim().is_empty()&&p.split_whitespace().all(|s|s.parse::<u64>().is_ok()),"screenshotError":shot.err()}),
+        &j!({"processObservedAlive":!p.trim().is_empty()&&p.split_whitespace().all(|s|s.parse::<u64>().is_ok()),
+            "screenshotCaptured":false,"screenshotSkipped":"guest display readiness is not confirmed"}),
     )
 }
 fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path) -> Result<()> {
@@ -1075,7 +1075,12 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         if let Some(v) = found {
             write_json(&report, &v)?;
             write(&output.join("report-device.log"), &records)?;
-            screenshot(&d, &output)?;
+            let capture = !contains("--no-screenshot") && report_has_guest_frame(&v);
+            if capture { screenshot(&d, &output)?; }
+            write_json(&output.join("screenshot-state.json"), &j!({
+                "captured":capture,
+                "reason":if contains("--no-screenshot") { "disabled by caller" } else if !capture { "guest has not executed and produced a valid frame" } else { "valid guest frame" }
+            }))?;
             println!("{}",serde_json::to_string_pretty(&j!({"report":report,"status":v["dyldBootstrap"]["status"],"traps":v["dyldBootstrap"]["traps"],"signal":v["dyldBootstrap"]["signal"],"appExecuted":v["preflight"]["appExecuted"],"detail":v["dyldBootstrap"]["detail"],"frameDiagnostics":v["frameDiagnostics"]})).unwrap());
             return Ok(());
         }
@@ -1134,6 +1139,15 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
     Ok(())
 }
 
+fn report_has_guest_frame(report: &Value) -> bool {
+    let executed = report["dyldBootstrap"]["appExecuted"] == true || report["preflight"]["appExecuted"] == true;
+    executed && report["frameDiagnostics"]["recentFrames"].as_array().is_some_and(|frames| frames.iter().any(|f| {
+        matches!(f["source"].as_str(), Some("apple-transaction" | "guest-layer-snapshot"))
+            && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
+            && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
+    }))
+}
+
 fn report_matches_guest(report: &Value, guest: Option<&str>) -> bool {
     guest.is_none_or(|id| report["target"]["bundleId"] == id)
 }
@@ -1166,6 +1180,7 @@ fn validate_arguments(args: &[String]) -> Result<()> {
             key,
             "--skip-build"
                 | "--launch-only"
+                | "--no-screenshot"
                 | "--skip-install"
                 | "--no-launch"
                 | "--build-only"
@@ -1193,6 +1208,19 @@ fn validate_arguments(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_screenshot_requires_executed_guest_and_real_pixels() {
+        let mut report = j!({"dyldBootstrap":{"appExecuted":false},
+            "frameDiagnostics":{"recentFrames":[{"source":"guest-layer-snapshot","nonBlackPixels":20,"nonTransparentPixels":20}]}});
+        assert!(!report_has_guest_frame(&report));
+        report["dyldBootstrap"]["appExecuted"] = j!(true);
+        assert!(report_has_guest_frame(&report));
+        report["frameDiagnostics"]["recentFrames"][0]["nonBlackPixels"] = j!(0);
+        assert!(!report_has_guest_frame(&report));
+        report["frameDiagnostics"]["recentFrames"][0]["nonBlackPixels"] = j!(20);
+        report["frameDiagnostics"]["recentFrames"][0]["source"] = j!("host-placeholder");
+        assert!(!report_has_guest_frame(&report));
+    }
     #[test]
     fn collection_ignores_reports_from_other_guests() {
         let report = j!({"target":{"bundleId":"org.example.b"}});

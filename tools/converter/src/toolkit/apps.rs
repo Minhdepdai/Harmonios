@@ -8,7 +8,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch] [--guest-only]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS\n         --fast: explicitly reuse the currently staged/signed host\n         --rebuild: prepare, incrementally build, sign and install (default)\n         --no-launch: install only (default); --launch: install and collect a run\n\nDebug defaults to run, saving the report, screenshot and timeout evidence.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch] [--guest-only]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: explicitly reuse the currently staged/signed host\n         --rebuild: prepare, incrementally build, sign and install (default)\n         --no-launch: install only (default); --launch: install and collect a run\n\nDebug defaults to run, saving the report, screenshot and timeout evidence.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -21,6 +21,7 @@ struct Options {
     launch: bool,
     no_launch: bool,
     guest_only: bool,
+    no_screenshot: bool,
 }
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
@@ -57,6 +58,7 @@ impl Options {
                 "--launch" => o.launch = true,
                 "--no-launch" => o.no_launch = true,
                 "--guest-only" => o.guest_only = true,
+                "--no-screenshot" => o.no_screenshot = true,
                 _ => return Err(format!("unknown option: {key}\n{HELP}")),
             }
             i += 1;
@@ -84,6 +86,9 @@ impl Options {
             if let Some(v) = value {
                 a.extend([key.into(), v.clone()]);
             }
+        }
+        if self.no_screenshot {
+            a.push("--no-screenshot".into());
         }
         a
     }
@@ -398,6 +403,14 @@ mod tests {
     use super::*;
     fn options(s: &[&str]) -> Result<Options> {
         Options::parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn forwards_screenshot_suppression_to_device_collection() {
+        let options = options(&["--no-screenshot"]).unwrap();
+        assert!(options
+            .device_args(Path::new("evidence"))
+            .iter()
+            .any(|a| a == "--no-screenshot"));
     }
     #[test]
     fn captured_guest_fault_is_not_a_success_exit() {

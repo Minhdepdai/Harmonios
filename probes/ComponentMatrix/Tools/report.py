@@ -14,6 +14,11 @@ from build import ROOT
 from Tools.analyze import component_box
 
 
+def contact_sheet_entries(results, batch):
+    return [r for r in results if r.get("captureGate", {}).get("ready") is True
+            and (batch / r["caseId"] / "before.jpeg").exists()]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path)
@@ -29,9 +34,9 @@ def main():
         f"Device executable SHA-256: `{builds['builds'][0]['executableSha256']}`.",
         f"Source SHA-256: `{builds['sourceSha256']}`. SDK: `{builds['sdkVersion']}`.", "",
         "Verdicts below come from bound screenshot/ROI evidence. Raw live results are",
-        "preserved separately; the visibility-log polling race does not erase red pixels",
-        "that are actually present in the saved screenshot. Offline analysis never",
-        "promotes a touch or post-touch-update verdict.", "",
+        "preserved separately. Screenshots without confirmed guest launch, component",
+        "presentation, geometry and visible guest frame are excluded from analysis",
+        "and the contact sheet. Offline image pixels never override readiness.", "",
         "| Case | Component pixel features | Touch | Post-touch update | Main signal |",
         "| --- | --- | --- | --- | --- |"]
     for r in results:
@@ -68,16 +73,18 @@ def main():
     else:
         print("\n".join(text))
     # Contact sheet is a review aid only. Original full-resolution JPEGs remain.
+    eligible = contact_sheet_entries(results, batch)
     columns, tile_w, tile_h = 4, 320, 230
-    sheet = Image.new("RGB", (columns*tile_w, ((len(results)+columns-1)//columns)*tile_h), "#dddddd")
+    sheet = Image.new("RGB", (columns*tile_w, max(1, (len(eligible)+columns-1)//columns)*tile_h), "#dddddd")
     draw = ImageDraw.Draw(sheet)
-    for index, r in enumerate(results):
+    if not eligible:
+        draw.text((12, 12), "No display-ready guest captures. See status table and logs.", fill="black")
+    for index, r in enumerate(eligible):
         x, y = (index % columns)*tile_w, (index // columns)*tile_h
         draw.text((x+8, y+6), r["caseId"], fill="black")
         draw.text((x+8, y+22), r["render"]["status"], fill="black")
         directory = batch / r["caseId"]
         image_path = directory / "before.jpeg"
-        if not image_path.exists(): image_path = directory / "failure.jpeg"
         if image_path.exists():
             image = Image.open(image_path).convert("RGB")
             events_path = directory / "events-before.json"

@@ -8,6 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build import ROOT
 from Tools.analyze import features
+from Tools.capture import stored_capture_readiness
 
 
 def main():
@@ -22,18 +23,15 @@ def main():
         directory = batch / case
         events_path, image = directory / "events-before.json", directory / "before.jpeg"
         if not events_path.exists() or not image.exists():
-            analysis.append({"caseId":case, "render":{"status":"not-tested","reason":raw.get("error")}, "raw":raw})
+            analysis.append({"caseId":case, "render":{"status":"not-tested","reason":raw.get("error") or raw.get("render", {}).get("reason") or "no permitted screenshot"}, "raw":raw})
             continue
         events = json.loads(events_path.read_text())
-        valid_case = bool(events) and all(e.get("caseId") == case for e in events)
-        frames = raw.get("runtime", {}).get("frameDiagnostics", {}).get("recentFrames", [])
-        valid_frame = any(f.get("nonBlackPixels",0) > 0 and f.get("nonTransparentPixels",0) > 0 for f in frames)
-        bound = valid_case and raw.get("reportMatchesCase") is True
-        observed = features(case, image, events, ROOT / "artifacts/component-matrix/ocr") if bound and valid_frame else {
-            "status":"not-rendered" if bound else "unverified", "reason":"no bound valid guest frame"}
-        entry = {"caseId":case, "render":observed, "touch":raw.get("touch"),
+        capture = stored_capture_readiness(raw, events)
+        observed = features(case, image, events, ROOT / "artifacts/component-matrix/ocr") if capture["ready"] else {
+            "status":"not-tested", "reason":"screenshot excluded: guest/display readiness not confirmed"}
+        entry = {"caseId":case, "render":observed, "captureGate":capture, "touch":raw.get("touch"),
                  "runtime":raw.get("runtime"), "rawVisibilityMarkerObserved":raw.get("hostFrameVisible"),
-                 "rawRenderVerdict":raw.get("render"), "evidenceBound":bound,
+                 "rawRenderVerdict":raw.get("render"), "evidenceBound":raw.get("reportMatchesCase") is True,
                  "scope":"Offline screenshot features only. No touch verdict is promoted; raw result.json is unchanged."}
         (directory / "analysis.json").write_text(json.dumps(entry,indent=2,ensure_ascii=False) + "\n")
         analysis.append(entry)

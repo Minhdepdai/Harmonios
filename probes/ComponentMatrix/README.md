@@ -77,7 +77,11 @@ shared test host in teardown. Guest-only transfers verify the fixture PNG
 SHA-256 in the sandbox before image interpretation. The runner waits for both component geometry
 and the host's **valid guest frame visible** marker, or an actual final report.
 A GPU fence alone is insufficient: it can complete with an empty texture while
-the host still displays its loading overlay. A missing visible frame blocks
+the host still displays its loading overlay. Screenshot transport is gated on
+matching guest launch/presentation events, valid component/window geometry and
+the host display-ready marker. If any gate fails, only logs/status are kept;
+no before/after/failure screenshot is requested. Collection always passes
+`--no-screenshot` so the underlying CLI cannot capture a startup screen either. A missing visible frame blocks
 touch rather than interpreting taps on that overlay as guest interaction.
 Screen pixels are mapped from recorded guest window/target geometry; no phone
 resolution or 3.5× constant is embedded in the runner. Current device runs assume
@@ -97,8 +101,10 @@ without OCR; it does not diagnose whether glyph generation or compositing failed
 
 ## Evidence and verdicts
 
-Each case stores install/launch logs, `before.jpeg`, optional `after.jpeg`, probe
-events, input command output, runtime report and `result.json`. `summary.json`
+Each case stores install/launch logs, probe events, runtime status and
+`result.json`. Only ready cases store `before.jpeg` and optional `after.jpeg`;
+unready/error cases keep logs and status without a screenshot. Input command
+output is retained when an interaction can actually be exercised. `summary.json`
 is updated after every case and explicitly lists remaining cases. Source and
 build-manifest snapshots are retained with each batch.
 
@@ -135,9 +141,10 @@ the raw `result.json` verdicts:
 python3 probes/ComponentMatrix/Tools/reprocess.py artifacts/component-matrix/guest-v2
 ```
 
-This emits separate `analysis.json` / `analysis-summary.json` files. It can
-recognize valid component pixels when the first host visibility-log poll raced
-the final report. It never promotes a touch verdict or fabricates a callback.
+This emits separate `analysis.json` / `analysis-summary.json` files. It requires
+stored launch, presentation, geometry, report and display-ready evidence before
+using a historical screenshot. Image pixels cannot override missing readiness.
+It never promotes a touch verdict or fabricates a callback.
 The live runner now includes a bounded visibility-poll grace period and checks
 report freshness in addition to bundle identity.
 
@@ -148,8 +155,10 @@ python3 probes/ComponentMatrix/Tools/report.py artifacts/component-matrix/guest-
   --markdown probes/ComponentMatrix/RESULTS.md
 ```
 
-The contact sheet is a visual review aid; original full-resolution screenshots
-remain unchanged. The component ROI is shown when geometry is known; a full host
-screenshot is shown when it is not. See [RESULTS.md](RESULTS.md) for the first
-complete Harmony batch. Nine Mac-side evidence-tool regression tests and both
+The contact sheet includes only confirmed display-ready guest captures. It
+never falls back to startup/failure screenshots. Existing historical screenshots
+remain outside the sheet if launch/display readiness was not confirmed. A
+started guest with blank text/image content still retains its real screenshot
+as a rendering defect; a guest that never becomes ready retains logs only. See [RESULTS.md](RESULTS.md) for the first
+complete Harmony batch. Fourteen Mac-side evidence-tool regression tests and both
 platform compilations pass; the device matrix itself has failures/blockers.

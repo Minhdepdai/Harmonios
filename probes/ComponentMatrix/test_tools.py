@@ -3,11 +3,14 @@ from pathlib import Path
 import tempfile
 import io
 import unittest
+from unittest.mock import Mock
 from PIL import Image, ImageDraw
 
-from run import events_from, report_is_current
+from run import events_from, report_is_current, Runner
 from build import fixture_png
 from Tools.analyze import component_box, features, changed_fraction
+from Tools.capture import capture_readiness, stored_capture_readiness
+from Tools.report import contact_sheet_entries
 
 
 class EvidenceTests(unittest.TestCase):
@@ -100,6 +103,67 @@ class EvidenceTests(unittest.TestCase):
             image.save(second)
             self.assertEqual(changed_fraction(first, second, [0, 0, 50, 50]), 0)
             self.assertGreater(changed_fraction(first, second, [50, 50, 100, 100]), .5)
+
+
+class CaptureReadinessTests(unittest.TestCase):
+    def events(self, case="uikit.color"):
+        return [{"caseId":case,"event":"applicationDidFinishLaunching"},
+                {"caseId":case,"event":"viewDidAppear"},
+                {"caseId":case,"event":"geometry","window":[100,200]},
+                {"caseId":case,"event":"target","name":"primary","rect":[10,20,40,50]}]
+
+    def test_display_marker_alone_is_not_guest_start(self):
+        self.assertFalse(capture_readiness("uikit.color", [], True)["ready"])
+        self.assertFalse(capture_readiness("uikit.color", self.events("other.case"), True)["ready"])
+        self.assertFalse(capture_readiness("uikit.color", self.events()[1:], True)["ready"])
+        self.assertFalse(capture_readiness("uikit.color", self.events(), False)["ready"])
+        self.assertTrue(capture_readiness("uikit.color", self.events(), True)["ready"])
+
+    def test_rejected_gate_never_calls_screenshot_transport(self):
+        runner = Runner.__new__(Runner)
+        runner.h = Mock(side_effect=AssertionError("must not call HDC"))
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "before.jpeg"
+            self.assertFalse(runner.shot(image, {"ready":False}))
+            self.assertFalse(image.exists())
+        runner.h.assert_not_called()
+
+    def test_failure_branch_keeps_logs_without_screenshot(self):
+        runner = Runner.__new__(Runner)
+        runner.builds = {"uikit.color":{"bundleId":"org.example.test"}}
+        runner.install = Mock(side_effect=RuntimeError("guest failed to start"))
+        runner.h = Mock(return_value="startup failed")
+        runner.shot = Mock(side_effect=AssertionError("must not capture startup failure"))
+        with tempfile.TemporaryDirectory() as directory:
+            runner.output = Path(directory)
+            result = runner.run_one("uikit.color", False)
+            self.assertIn("guest failed", result["error"])
+            self.assertTrue((runner.output / "uikit.color/failure.log").exists())
+            self.assertFalse(list(runner.output.rglob("*.jpeg")))
+        runner.shot.assert_not_called()
+
+    def test_contact_sheet_excludes_loading_and_failure_fallbacks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = [{"caseId":"loading","captureGate":{"ready":False}},
+                    {"caseId":"ready","captureGate":{"ready":True}},
+                    {"caseId":"failure","captureGate":{"ready":True}}]
+            for row in rows:
+                (root / row["caseId"]).mkdir()
+            (root / "loading/before.jpeg").write_bytes(b"startup screen")
+            (root / "ready/before.jpeg").write_bytes(b"guest frame")
+            (root / "failure/failure.jpeg").write_bytes(b"startup failure screen")
+            self.assertEqual(contact_sheet_entries(rows,root),[rows[1]])
+
+    def test_old_loading_image_cannot_certify_its_own_readiness(self):
+        raw = {"caseId":"uikit.color","hostFrameVisible":False,"reportMatchesCase":True,
+               "runtime":{"frameDiagnostics":{"recentFrames":[{"source":"guest-layer-snapshot",
+                 "nonBlackPixels":500,"nonTransparentPixels":500}]}}}
+        self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])
+        raw["hostFrameVisible"] = True
+        self.assertTrue(stored_capture_readiness(raw,self.events())["ready"])
+        raw["runtime"]["frameDiagnostics"]["recentFrames"][0]["source"] = "host-placeholder"
+        self.assertFalse(stored_capture_readiness(raw,self.events())["ready"])
 
 
 if __name__ == "__main__":

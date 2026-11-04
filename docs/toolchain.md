@@ -134,7 +134,8 @@ Device runs support `--skip-build`, `--skip-install`, `--no-launch`, `--clean`,
 `--repack-cache-data`, `--no-stage-cache-data`, `--bundle`, `--ability`, and
 `--timeout`. `--clean` is explicit; normal runs use incremental builds.
 An advisory workspace lock serializes Rust device runs. Incomplete runs preserve
-logs, process observations, and a screenshot when available.
+logs and process observations; screenshot capture is skipped without confirmed
+guest frame evidence.
 `--no-compress-transfer` disables HDC compression for transport diagnostics.
 Large files sent to `/data/local/tmp` use 64 MiB streams, device-side assembly
 and a full SHA-256 check before publishing the completed transfer.
@@ -233,3 +234,10 @@ Checks are recorded in `artifacts/gallery-ipc-runtime-tests.log`,
 Native tests cover frame transparency/padding and RPC-versus-idle receive routing.
 
 For device logs, pass the cache base from the same process to `cache-address` as `--runtime-base`. Function starts are boundaries, not symbol names; an address outside any image has no image field. `cache-objc-class` accepts a preferred cache address of a class-reference slot and reads version-5 slide chains; it is intended for cache class references with read-only class metadata.
+
+Automatic diagnostic screenshots require an executed guest and a valid guest
+frame. Incomplete runs preserve logs/process state without taking a startup
+screenshot. `--no-screenshot` disables automatic capture for `run-device`,
+`collect-device`, and app-oriented install/run/debug workflows; component
+probes use it because they apply their own stricter presentation/display gate.
+Explicit `debug BUNDLE screenshot` remains a manual screen-capture command.

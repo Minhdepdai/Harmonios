@@ -7,38 +7,38 @@ Device executable SHA-256: `06a6332d2833aaafd6224ccb23e3560b4c0e46d7783dbbe33199
 Source SHA-256: `ada66638aed0a68ff7353a0ebdaba1b08a1a40cbb5cf08c5dd842e1536e01396`. SDK: `27.0`.
 
 Verdicts below come from bound screenshot/ROI evidence. Raw live results are
-preserved separately; the visibility-log polling race does not erase red pixels
-that are actually present in the saved screenshot. Offline analysis never
-promotes a touch or post-touch-update verdict.
+preserved separately. Screenshots without confirmed guest launch, component
+presentation, geometry and visible guest frame are excluded from analysis
+and the contact sheet. Offline image pixels never override readiness.
 
 | Case | Component pixel features | Touch | Post-touch update | Main signal |
 | --- | --- | --- | --- | --- |
 | `uikit.color` | feature-check-pass | not-applicable | — | 0 |
-| `swiftui.color` | feature-check-pass | not-applicable | — | 0 |
+| `swiftui.color` | not-tested | not-applicable | — | 0 |
 | `uikit.button` | feature-check-fail | blocked-no-component-callback | unverified | 0 |
-| `swiftui.button` | not-rendered | blocked | — | 11 |
+| `swiftui.button` | not-tested | blocked | — | 11 |
 | `uikit.text` | feature-check-fail | not-applicable | — | 0 |
 | `swiftui.text` | feature-check-fail | not-applicable | — | 0 |
 | `uikit.image` | feature-check-fail | not-applicable | — | 0 |
 | `swiftui.image` | feature-check-fail | not-applicable | — | 0 |
 | `uikit.shape` | feature-check-pass | not-applicable | — | 0 |
-| `swiftui.shape` | not-rendered | not-applicable | — | 11 |
+| `swiftui.shape` | not-tested | not-applicable | — | 11 |
 | `uikit.gradient` | feature-check-pass | not-applicable | — | 0 |
-| `swiftui.gradient` | not-rendered | not-applicable | — | 11 |
-| `uikit.switch` | unverified | blocked | — | — |
-| `swiftui.toggle` | not-rendered | blocked | — | 11 |
-| `uikit.slider` | not-rendered | blocked | — | 5 |
-| `swiftui.slider` | not-rendered | blocked | — | 11 |
+| `swiftui.gradient` | not-tested | not-applicable | — | 11 |
+| `uikit.switch` | not-tested | blocked | — | — |
+| `swiftui.toggle` | not-tested | blocked | — | 11 |
+| `uikit.slider` | not-tested | blocked | — | 5 |
+| `swiftui.slider` | not-tested | blocked | — | 11 |
 | `uikit.textfield` | feature-check-fail | blocked-no-component-callback | unverified | 0 |
-| `swiftui.textfield` | not-rendered | blocked | — | 11 |
+| `swiftui.textfield` | not-tested | blocked | — | 11 |
 | `uikit.scroll` | feature-check-pass | blocked-no-component-callback | unverified | 0 |
-| `swiftui.scroll` | not-rendered | blocked | — | 11 |
+| `swiftui.scroll` | not-tested | blocked | — | 11 |
 | `uikit.table` | feature-check-fail | blocked-no-component-callback | unverified | 0 |
-| `swiftui.list` | not-rendered | blocked | — | 11 |
+| `swiftui.list` | not-tested | blocked | — | 11 |
 | `uikit.navigation` | feature-check-fail | blocked-no-component-callback | unverified | 0 |
-| `swiftui.navigation` | not-rendered | blocked | — | 11 |
+| `swiftui.navigation` | not-tested | blocked | — | 11 |
 
-Render feature counts: feature-check-fail=8, feature-check-pass=5, not-rendered=10, unverified=1.
+Render feature counts: feature-check-fail=8, feature-check-pass=4, not-tested=12.
 
 Remaining/unrun cases: 0.
 
@@ -108,7 +108,32 @@ Initial full-install HSP identity evidence is retained under the first case's
    registers and image-relative PCs, without converting observations into fixed
    addresses or silently weakening the component fixtures.
 
-Validation: both device and Simulator targets compile; nine Mac evidence-tool
+Validation: both device and Simulator targets compile; fourteen Mac evidence-tool
 checks pass. Native Simulator execution and full native visual parity are not
 claimed. The device batch exits nonzero because the component matrix has real
 failures and blockers.
+
+## Screenshot readiness correction
+
+The original batch took some screenshots before the guest presentation/display
+was ready. Those images are not component evidence and are now excluded from
+analysis and the contact sheet. In particular the historical first SwiftUI Color
+capture lacks the visibility confirmation; its separately confirmed repeat is
+retained above rather than silently promoting that historical capture.
+
+The live probe now requires matching guest-launch and appearance events, valid
+component/window geometry and the host display-ready marker before requesting a
+screenshot. Failure paths save logs only; `debug collect --no-screenshot` prevents
+a second capture path. A missing-ready case is `not-tested`, not a component
+pixel failure. Blank content in an actually started/rendered guest remains a
+valid rendering-defect screenshot.
+
+Device verification at `artifacts/component-matrix/capture-ready/` confirms:
+
+- UIKit Color became ready and produced exactly one `before.jpeg`; the CLI
+  collector recorded screenshot suppression and produced no duplicate image.
+- SwiftUI Shape did not become ready, was marked `not-tested`, and produced
+  zero JPEGs, including failure and collector paths.
+
+The original raw records remain unchanged for audit; new analysis and the
+regenerated contact sheet apply the readiness filter.

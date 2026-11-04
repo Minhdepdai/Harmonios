@@ -13,6 +13,7 @@ import time
 
 from build import CASES, ROOT, digest
 from Tools.analyze import features, changed_fraction, component_box
+from Tools.capture import capture_readiness
 
 HOST = "fun.oboard.hamintosh"
 TAGS = "HarmoniosProbe,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner"
@@ -72,7 +73,9 @@ class Runner:
     def h(self, *args, **kwargs):
         return command(self.hdc + list(args), **kwargs)
 
-    def shot(self, output):
+    def shot(self, output, gate):
+        if gate.get("ready") is not True:
+            return False
         remote = f"/data/local/tmp/component-matrix-{output.stem}.jpeg"
         self.h("shell", "snapshot_display", "-f", remote)
         if output.exists(): output.unlink()
@@ -81,6 +84,7 @@ class Runner:
         if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
             raise RuntimeError("invalid JPEG capture")
         self.h("shell", "rm", "-f", remote)
+        return True
 
     def install(self, case, reuse):
         build = self.builds[case]
@@ -109,6 +113,10 @@ class Runner:
     def run_one(self, case, reuse):
         out = self.output / case
         out.mkdir(parents=True, exist_ok=True)
+        # Clear owned capture slots on rerun so a skipped capture cannot expose
+        # an image left by the previous run in this output directory.
+        for name in ("before.jpeg", "after.jpeg", "failure.jpeg", "report/harmonios-latest.jpeg"):
+            (out / name).unlink(missing_ok=True)
         result = {"caseId": case, "bundleId": self.builds[case]["bundleId"], "render": {"status": "not-tested"},
                   "touch": {"status": "not-tested"}, "completed": False}
         write(out / "result.json", result)
@@ -160,14 +168,18 @@ class Runner:
                 events = events_from(logs, case)
                 (out / "before.log").write_text(logs)
                 write(out / "events-before.json", events)
-            self.shot(out / "before.jpeg")
             visible = "First valid guest frame visible" in logs
             result["hostFrameVisible"] = visible
+            before_gate = capture_readiness(case, events, visible)
+            result["captureGate"] = {"before":before_gate}
+            captured = self.shot(out / "before.jpeg", before_gate)
+            if not captured:
+                result["render"] = {"status":"not-tested", "reason":"guest/display not ready; screenshot skipped"}
             name = case.split(".")[-1]
             if name in INTERACTIVE:
                 target = next((e for e in reversed(events) if e["event"] == "target" and e.get("name") == "primary"), None)
                 geometry = next((e for e in reversed(events) if e["event"] == "geometry"), None)
-                if not visible or not target or not geometry:
+                if not captured or not target or not geometry:
                     result["touch"] = {"status": "blocked", "reason": "no visible guest frame or missing target/window geometry"}
                 else:
                     from PIL import Image
@@ -191,14 +203,16 @@ class Runner:
                     (out / "after.log").write_text(after_logs)
                     after_events = events_from(after_logs, case)
                     write(out / "events-after.json", after_events)
-                    self.shot(out / "after.jpeg")
+                    after_gate = capture_readiness(case, after_events, "First valid guest frame visible" in after_logs)
+                    result["captureGate"]["after"] = after_gate
+                    after_captured = self.shot(out / "after.jpeg", after_gate)
                     callbacks_before = max((e.get("callbacks", 0) for e in events), default=0)
                     callbacks_after = max((e.get("callbacks", 0) for e in after_events), default=0)
                     host_events = [line for line in after_logs.splitlines() if "Touch event:" in line or "dispatchTouchEvent" in line or "ontouch:" in line.lower()]
                     # Pixel changes alone can be an unrelated first-frame arrival.
                     # Both a genuine component callback and changed content are required.
                     roi = component_box(events, size, "state")
-                    changed = changed_fraction(out / "before.jpeg", out / "after.jpeg", roi) if roi else None
+                    changed = changed_fraction(out / "before.jpeg", out / "after.jpeg", roi) if roi and after_captured else None
                     expected_event = {"button":"buttonAction", "switch":"valueChanged", "toggle":"valueChanged",
                         "slider":"valueChanged", "textfield":"textChanged", "scroll":"didScroll",
                         "table":"rowSelected", "list":"rowSelected", "navigation":"navigationArrived"}[name]
@@ -212,13 +226,13 @@ class Runner:
                         "sharedRuntimeFinding": "guestTouchQueue currently has enqueue/clear only; no UIKit consumer"}
             else:
                 result["touch"] = {"status": "not-applicable", "reason": "static rendering fixture"}
-            result["render"] = features(case, out / "before.jpeg", events, self.ocr) if visible else {
-                "status":"not-rendered", "reason":"host did not expose a valid guest frame"}
+            result["render"] = features(case, out / "before.jpeg", events, self.ocr) if captured else {
+                "status":"not-tested", "reason":"guest/display not ready; screenshot skipped"}
             # Collection can diagnose crashes; a nonzero result still leaves artifacts.
             report_path = out / "report/device-compat-report.json"
             if report_path.exists(): report_path.unlink()
             process = subprocess.run(self.cli + ["debug", result["bundleId"], "collect", "--device", self.device,
-                "--output", str(out / "report"), "--timeout", "15"], capture_output=True, text=True, timeout=90)
+                "--output", str(out / "report"), "--timeout", "15", "--no-screenshot"], capture_output=True, text=True, timeout=90)
             (out / "collect.log").write_text(process.stdout + process.stderr)
             result["collectionExitCode"] = process.returncode
             report_path = out / "report/device-compat-report.json"
@@ -235,7 +249,7 @@ class Runner:
             result["error"] = str(error)
             try:
                 (out / "failure.log").write_text(self.h("shell", "hilog", "-x", "-T", TAGS))
-                self.shot(out / "failure.jpeg")
+                result["failureScreenshotSkipped"] = "failure diagnostics contain logs only"
             except Exception as diagnostic_error:
                 result["diagnosticError"] = str(diagnostic_error)
         write(out / "result.json", result)
