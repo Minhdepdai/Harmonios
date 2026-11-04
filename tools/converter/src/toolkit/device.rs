@@ -963,12 +963,21 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             }
             let source = r.join("artifacts/ios27-aot/libhm_ioscache.so");
             let target = r.join("ioscache/libs/arm64-v8a/libhm_ioscache.so");
-            if !target.is_file() || file_hash(&source)? != file_hash(&target)? {
+            let copy_needed = !target.is_file() || file_hash(&source)? != file_hash(&target)?;
+            if copy_needed {
                 std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
                 std::fs::copy(&source, &target).map_err(|e| e.to_string())?;
             }
-            for (task, module) in [("assembleHsp", "ioscache"), ("assembleHap", "harmonios")] {
+            let hsp_signed = r.join("ioscache/build/default/outputs/default/ioscache-default-signed.hsp");
+            let build_hsp = copy_needed || !hsp_signed.is_file() || contains("--repack-cache") || pac_stale;
+            let tasks: &[(&str, &str)] = if build_hsp {
+                &[("assembleHsp", "ioscache"), ("assembleHap", "harmonios")]
+            } else {
+                &[("assembleHap", "harmonios")]
+            };
+            for &(task, module) in tasks {
                 println!("==> hvigor {task}");
+                let module_arg = format!("module={module}@default");
                 let o = run(Command::new(
                     "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw",
                 )
@@ -982,7 +991,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                     "-p",
                     "product=default",
                     "-p",
-                    &format!("module={module}@default"),
+                    &module_arg,
                     "--no-daemon",
                 ]))?;
                 write(&output.join(format!("{task}.log")), o)?
