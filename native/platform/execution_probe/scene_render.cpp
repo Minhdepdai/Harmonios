@@ -176,17 +176,30 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             callObjects(application, "sendEvent:", event);
             callObjects(window, "sendEvent:", event);
 
+            std::vector<void *> viewsToDeliver;
+            if (targetView) viewsToDeliver.push_back(targetView);
+            void *controlClass = getClass("UIControl");
+            void *cur = targetView ? callObject(targetView, "superview") : nullptr;
+            while (cur && cur != window) {
+                if (controlClass && callObjects(cur, "isKindOfClass:", controlClass)) {
+                    viewsToDeliver.push_back(cur);
+                    break;
+                }
+                cur = callObject(cur, "superview");
+            }
+
             void *touchSet = callObjects(getClass("NSSet"), "setWithObject:", touch);
-            if (targetView && touchSet) {
-                if (phase == 0 && lookup(targetView, "touchesBegan:withEvent:")) {
-                    callObjects(targetView, "touchesBegan:withEvent:", touchSet, event);
-                } else if (phase == 1 && lookup(targetView, "touchesMoved:withEvent:")) {
-                    callObjects(targetView, "touchesMoved:withEvent:", touchSet, event);
-                } else if ((phase == 3 || phase == 4) && lookup(targetView, "touchesEnded:withEvent:")) {
-                    callObjects(targetView, "touchesEnded:withEvent:", touchSet, event);
+            for (void *v : viewsToDeliver) {
+                if (!v || !touchSet) continue;
+                if (phase == 0 && lookup(v, "touchesBegan:withEvent:")) {
+                    callObjects(v, "touchesBegan:withEvent:", touchSet, event);
+                } else if (phase == 1 && lookup(v, "touchesMoved:withEvent:")) {
+                    callObjects(v, "touchesMoved:withEvent:", touchSet, event);
+                } else if ((phase == 3 || phase == 4) && lookup(v, "touchesEnded:withEvent:")) {
+                    callObjects(v, "touchesEnded:withEvent:", touchSet, event);
                 }
 
-                void *gestures = callObject(targetView, "gestureRecognizers");
+                void *gestures = callObject(v, "gestureRecognizers");
                 if (gestures) {
                     size_t count = callCount(gestures, "count");
                     for (size_t g = 0; g < count; ++g) {
@@ -200,6 +213,53 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                                 callObjects(gr, "touchesEnded:withEvent:", touchSet, event);
                             }
                         }
+                    }
+                }
+
+                if (phase == 3) {
+                    void *switchClass = getClass("UISwitch");
+                    if (switchClass && callObjects(v, "isKindOfClass:", switchClass)) {
+                        bool curOn = callCount(v, "isOn") != 0;
+                        callObjects(v, "setOn:animated:", reinterpret_cast<void *>(!curOn), reinterpret_cast<void *>(1));
+                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Toggled UISwitch %{public}p to %{public}d and sent valueChanged", v, !curOn ? 1 : 0);
+                    }
+                    void *btnClass = getClass("UIButton");
+                    if (btnClass && callObjects(v, "isKindOfClass:", btnClass)) {
+                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x40));
+                    }
+                }
+            }
+
+            void *tbl = targetView;
+            void *tableClass = getClass("UITableView");
+            while (tbl && tbl != window) {
+                if (tableClass && callObjects(tbl, "isKindOfClass:", tableClass)) break;
+                tbl = callObject(tbl, "superview");
+            }
+            if (tbl && tableClass && callObjects(tbl, "isKindOfClass:", tableClass) && phase == 3) {
+                using PointMethod = void *(*)(void *, void *, double, double);
+                void *ipImp = lookup(tbl, "indexPathForRowAtPoint:");
+                void *ip = nullptr;
+                if (ipImp) {
+                    ip = reinterpret_cast<PointMethod>(ipImp)(tbl, selector("indexPathForRowAtPoint:"), touchX, touchY);
+                }
+                if (!ip) {
+                    void *idxPathClass = getClass("NSIndexPath");
+                    if (idxPathClass && lookup(idxPathClass, "indexPathForRow:inSection:")) {
+                        using IdxMethod = void *(*)(void *, void *, int64_t, int64_t);
+                        ip = reinterpret_cast<IdxMethod>(lookup(idxPathClass, "indexPathForRow:inSection:"))(
+                            idxPathClass, selector("indexPathForRow:inSection:"), 0, 0);
+                    }
+                }
+                if (ip) {
+                    callObjects(tbl, "selectRowAtIndexPath:animated:scrollPosition:", ip, reinterpret_cast<void *>(1), reinterpret_cast<void *>(0));
+                    void *del = callObject(tbl, "delegate");
+                    if (del && lookup(del, "tableView:didSelectRowAtIndexPath:")) {
+                        using SelectRow = void (*)(void *, void *, void *, void *);
+                        reinterpret_cast<SelectRow>(lookup(del, "tableView:didSelectRowAtIndexPath:"))(
+                            del, selector("tableView:didSelectRowAtIndexPath:"), tbl, ip);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Triggered tableView:didSelectRowAtIndexPath on delegate %{public}p", del);
                     }
                 }
             }
