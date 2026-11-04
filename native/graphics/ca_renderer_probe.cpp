@@ -9,8 +9,10 @@
 // no private method signature is guessed.
 
 #include <algorithm>
+#include "ca_layer_renderer.h"
 #include <array>
 #include <cinttypes>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -654,6 +656,10 @@ std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalSamplerState"
 }};
 
+struct RenderGeometry {
+    double scaleX = 1, scaleY = 1;
+    uint32_t width = 0, height = 0;
+};
 struct HandleEntry {
     FacadeKind kind;
     uint64_t handle;
@@ -661,6 +667,7 @@ struct HandleEntry {
     void *label = nullptr;
     void *parent = nullptr;
     std::vector<uint32_t> responsibleTaskIds {};
+    RenderGeometry geometry {};
 };
 std::mutex g_handleMutex;
 std::unordered_map<void *, HandleEntry> g_handles;
@@ -1958,15 +1965,38 @@ void *CommandBufferDevice(void *self, void *)
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_command_buffer_device(Handle(self))));
 }
 
+#if !defined(__APPLE__)
+extern "C" bool hm_graphics_wait_leave();
+extern "C" void hm_graphics_wait_enter();
+#endif
+
+struct GraphicsWaitScope {
+    bool released = false;
+    GraphicsWaitScope() {
+#if !defined(__APPLE__)
+        released = hm_graphics_wait_leave();
+#endif
+    }
+    ~GraphicsWaitScope() {
+#if !defined(__APPLE__)
+        if (released) hm_graphics_wait_enter();
+#endif
+    }
+};
+
 void CommandBufferCommit(void *self, void *)
 {
-    if (hm_metal_objc_command_buffer_commit(Handle(self)) != 0)
+    const auto handle = Handle(self);
+    GraphicsWaitScope wait;
+    if (hm_metal_objc_command_buffer_commit(handle) != 0)
         Log("ERROR", "command buffer commit: " + BridgeError());
 }
 
 void CommandBufferWait(void *self, void *)
 {
-    if (hm_metal_objc_command_buffer_wait(Handle(self), 60000) != 0)
+    const auto handle = Handle(self);
+    GraphicsWaitScope wait;
+    if (hm_metal_objc_command_buffer_wait(handle, 60000) != 0)
         Log("ERROR", "command buffer wait: " + BridgeError());
 }
 
@@ -2075,7 +2105,12 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         return nullptr;
     }
     Log("INFO", "real renderCommandEncoderWithDescriptor opened");
-    return Autorelease(MakeFacade(FacadeKind::RenderEncoder, encoder, self));
+    void *facade = MakeFacade(FacadeKind::RenderEncoder, encoder, self);
+    if (facade) {
+        std::lock_guard<std::mutex> lock(g_handleMutex);
+        g_handles.at(facade).geometry = g_handles.at(texture).geometry;
+    }
+    return Autorelease(facade);
 }
 
 void EncoderSetLabel(void *self, void *, void *label)
@@ -2108,6 +2143,18 @@ void *EncoderLabel(void *self, void *)
 
 void EncoderSetViewport(void *self, void *, MTLViewport viewport)
 {
+    RenderGeometry geometry;
+    {
+        std::lock_guard<std::mutex> lock(g_handleMutex);
+        auto found = g_handles.find(self);
+        if (found != g_handles.end()) geometry = found->second.geometry;
+    }
+    // Only the final app-window target carries this mapping. Intermediate
+    // render textures and ordinary Metal command encoders keep pixel units.
+    viewport.originX *= geometry.scaleX;
+    viewport.originY *= geometry.scaleY;
+    viewport.width *= geometry.scaleX;
+    viewport.height *= geometry.scaleY;
     std::ostringstream debug;
     debug << "encoder setViewport " << viewport.originX << ',' << viewport.originY << ' '
           << viewport.width << 'x' << viewport.height << " depth " << viewport.znear << ".." << viewport.zfar;
@@ -2121,6 +2168,22 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
 
 void EncoderSetScissor(void *self, void *, MTLScissorRect rect)
 {
+    RenderGeometry geometry;
+    {
+        std::lock_guard<std::mutex> lock(g_handleMutex);
+        auto found = g_handles.find(self);
+        if (found != g_handles.end()) geometry = found->second.geometry;
+    }
+    if (geometry.width && geometry.height) {
+        const auto clip = [](double value, uint32_t extent) {
+            return std::max(0.0, std::min(value, static_cast<double>(extent)));
+        };
+        const double x = clip(std::floor(rect.x * geometry.scaleX), geometry.width);
+        const double y = clip(std::floor(rect.y * geometry.scaleY), geometry.height);
+        const double right = clip(std::ceil((double(rect.x) + rect.width) * geometry.scaleX), geometry.width);
+        const double bottom = clip(std::ceil((double(rect.y) + rect.height) * geometry.scaleY), geometry.height);
+        rect = {uint64_t(x), uint64_t(y), uint64_t(std::max(0.0, right - x)), uint64_t(std::max(0.0, bottom - y))};
+    }
     if (hm_metal_objc_encoder_set_scissor(Handle(self), rect.x, rect.y, rect.width, rect.height) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setScissorRect: " + t_facadeError);
@@ -3464,7 +3527,7 @@ int WriteResult(char *json, size_t len, const ProbeReport &report)
 } // namespace
 
 extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
-    uint8_t *output, size_t outputSize, char *error, size_t errorSize)
+    double logicalWidth, double logicalHeight, uint8_t *output, size_t outputSize, char *error, size_t errorSize)
 {
     auto fail = [&](const std::string &message) {
         if (error && errorSize) {
@@ -3475,7 +3538,10 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         Log("ERROR", "real layer render: " + message);
         return 1;
     };
-    if (!rootLayer || !output || !width || !height || outputSize < static_cast<size_t>(width) * height * 4)
+    if (!rootLayer || !output || !width || !height || !std::isfinite(logicalWidth) ||
+            !std::isfinite(logicalHeight) || logicalWidth <= 0 || logicalHeight <= 0 ||
+            !std::isfinite(width / logicalWidth) || !std::isfinite(height / logicalHeight) ||
+            outputSize < static_cast<size_t>(width) * height * 4)
         return fail("invalid layer render arguments");
     const uint32_t targetWidth = width;
     const uint32_t targetHeight = height;
@@ -3497,6 +3563,11 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     void *texture = textureHandle ? MakeFacade(FacadeKind::Texture, textureHandle, descriptor) : nullptr;
     if (!texture || Kind(texture) != FacadeKind::Texture)
         return fail("could not create the real layer target texture");
+    {
+        std::lock_guard<std::mutex> lock(g_handleMutex);
+        g_handles.at(texture).geometry = {
+            width / logicalWidth, height / logicalHeight, width, height};
+    }
     cleanup.own(texture);
     void *queue = CallObject(g_defaultDevice, "newCommandQueue");
     if (!queue || Kind(queue) != FacadeKind::Queue) return fail("could not create the real command queue");
@@ -3518,7 +3589,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (localContext) CallVoidObjects(renderer, "setContext:", localContext);
     Log("INFO", "real layer context selected=" + std::to_string(layerContext != nullptr));
     if (!CallVoidObjects(renderer, "setLayer:", root) ||
-        !SetRect(renderer, "setBounds:", {{0, 0}, {static_cast<double>(targetWidth), static_cast<double>(targetHeight)}}))
+        !SetRect(renderer, "setBounds:", {{0, 0}, {logicalWidth, logicalHeight}}))
         return fail("could not attach the real root layer to CARenderer");
     Log("INFO", "real layer attached to CARenderer");
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
@@ -3538,9 +3609,15 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (!fence) return fail("could not create the layer completion fence");
     fence = CallObject(fence, "retain");
     cleanup.own(fence);
-    if (!CallVoid(fence, "commit") || !CallVoid(fence, "waitUntilCompleted"))
-        return fail("layer fence commit/wait failed");
-    if (CallUint(fence, "status") != kCompleted) return fail("layer fence did not complete");
+    {
+        // Keep the gate released across the complete native fence sequence.
+        // Reacquiring between commit and wait can let a guest completion worker
+        // own the gate while it waits for this same render operation.
+        GraphicsWaitScope wait;
+        if (!CallVoid(fence, "commit") || !CallVoid(fence, "waitUntilCompleted"))
+            return fail("layer fence commit/wait failed");
+        if (CallUint(fence, "status") != kCompleted) return fail("layer fence did not complete");
+    }
     Log("INFO", "real layer fence completed");
     usleep(200000);
     MTLRegion region {{0, 0, 0}, {targetWidth, targetHeight, 1}};

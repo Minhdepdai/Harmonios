@@ -458,18 +458,22 @@ napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result
 
 napi_value AttachRenderSurface(napi_env env, napi_callback_info info)
 {
-    size_t argc = 3;
-    napi_value args[3] {};
+    size_t argc = 4;
+    napi_value args[4] {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string surfaceId;
     uint32_t width = 0, height = 0;
-    if (argc != 3 || !ReadString(env, args[0], surfaceId) ||
+    double pixelRatio = 1;
+    if (argc < 3 || !ReadString(env, args[0], surfaceId) ||
         napi_get_value_uint32(env, args[1], &width) != napi_ok ||
-        napi_get_value_uint32(env, args[2], &height) != napi_ok) {
-        napi_throw_type_error(env, nullptr, "Expected surface id, width and height");
+        napi_get_value_uint32(env, args[2], &height) != napi_ok ||
+        (argc == 4 && napi_get_value_double(env, args[3], &pixelRatio) != napi_ok) ||
+        !std::isfinite(pixelRatio) || pixelRatio <= 0) {
+        napi_throw_type_error(env, nullptr, "Expected surface id, pixel width/height and optional pixel ratio");
         return nullptr;
     }
     auto result = hm_harmony_surface_attach(surfaceId.c_str(), width, height);
+    if (result.success) hm_guest_surface_geometry_changed(pixelRatio);
     return RenderSurfaceObject(env, result);
 }
 

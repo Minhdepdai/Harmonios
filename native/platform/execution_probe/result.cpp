@@ -254,6 +254,8 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
             frames << " [0x" << std::hex << faultFrames[i] << ']';
         result.message += frames.str();
     }
+    result.message += " guestConsoleWrites=" + std::to_string(
+        guestConsoleMirrors.load(std::memory_order_relaxed));
     activeGuest = nullptr;
     activeApp = nullptr;
 #if defined(__aarch64__)

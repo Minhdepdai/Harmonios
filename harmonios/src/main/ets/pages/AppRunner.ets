@@ -6,6 +6,19 @@ import { uiMaterial } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
+class GuestSurfaceController extends XComponentController {
+  private resized: () => void;
+
+  constructor(resized: () => void) {
+    super();
+    this.resized = resized;
+  }
+
+  onSurfaceChanged(_surfaceId: string, _rect: SurfaceRect): void {
+    this.resized();
+  }
+}
+
 interface TargetManifest {
   name: string;
   bundleId: string;
@@ -50,7 +63,11 @@ struct AppRunner {
   @StorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
   @StorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
 
-  private renderController: XComponentController = new XComponentController();
+  private renderController: GuestSurfaceController = new GuestSurfaceController(() => this.attachRenderSurface());
+  private surfaceReady: boolean = false;
+  private surfaceId: string = '';
+  private surfaceWidth: number = 0;
+  private surfaceHeight: number = 0;
   private runtime?: RuntimeExports;
   private safeAreaChanged(): void {
     this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
@@ -137,8 +154,14 @@ struct AppRunner {
           packagedManifestBytes.byteOffset + packagedManifestBytes.byteLength))
       )) as TargetManifest;
 
+      // An explicit CLI selection wins over remembered guest-only installs.
+      const explicitlySelected = this.currentWant?.parameters?.bundleId ? String(this.currentWant.parameters.bundleId) : '';
+      if (explicitlySelected === packagedManifest.bundleId) {
+        manifest = packagedManifest;
+        packagedTarget = true;
+      }
       const appsDir = `${context.filesDir}/apps`;
-      if (fs.accessSync(appsDir)) {
+      if (!manifest && !explicitlySelected && fs.accessSync(appsDir)) {
         // Highest priority: the guest-only install marker names exactly one
         // pushed bundle; it wins even among many filesDir/apps entries.
         const markerPath = `${appsDir}/.guest-only-current`;
@@ -187,7 +210,7 @@ struct AppRunner {
         // above fails; a single pushed guest (guest-only install) then
         // unambiguously identifies what to run. Zero or many fall through to
         // the packaged target.
-        if (!manifest && pushedCount === 1) {
+        if (!manifest && !explicitlySelected && pushedCount === 1) {
           manifest = pushedGuest;
         }
       }
@@ -195,6 +218,9 @@ struct AppRunner {
       // A guest pushed into filesDir/apps (fast guest-only install, see
       // `harmonios install --guest-only`) always wins; only fresh installs
       // with no pushed guest fall back to the packaged target.
+      if (!manifest && explicitlySelected && explicitlySelected !== packagedManifest.bundleId) {
+        throw new Error(`Selected guest is not installed: ${explicitlySelected}`);
+      }
       if (!manifest) {
         manifest = packagedManifest;
         packagedTarget = true;
@@ -295,11 +321,22 @@ struct AppRunner {
   }
 
   private attachRenderSurface(): void {
+    if (!this.surfaceReady) return;
     try {
       const surfaceId = this.renderController.getXComponentSurfaceId();
-      const result = this.ensureRuntime().attachRenderSurface(surfaceId, 1272, 2860);
+      const rect = this.renderController.getXComponentSurfaceRect();
+      const width = Math.round(rect.surfaceWidth);
+      const height = Math.round(rect.surfaceHeight);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      if (surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
+      const result = this.ensureRuntime().attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
       this.rendererStatus = result.success ? 'Preparing guest' : `Failed: ${result.status}`;
-      hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (1272 x 2860)', result.status);
+      hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
+      if (result.success) {
+        this.surfaceId = surfaceId;
+        this.surfaceWidth = width;
+        this.surfaceHeight = height;
+      }
       if (result.success && !this.launchStarted) {
         this.launchStarted = true;
         this.ensureRuntime().setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
@@ -312,6 +349,10 @@ struct AppRunner {
   }
 
   private detachRenderSurface(): void {
+    this.surfaceReady = false;
+    this.surfaceId = '';
+    this.surfaceWidth = 0;
+    this.surfaceHeight = 0;
     try {
       this.ensureRuntime().detachRenderSurface();
     } catch (_) {}
@@ -325,7 +366,10 @@ struct AppRunner {
       })
         .width('100%')
         .height('100%')
-        .onLoad(() => this.attachRenderSurface())
+        .onLoad(() => {
+          this.surfaceReady = true;
+          this.attachRenderSurface();
+        })
         .onDestroy(() => this.detachRenderSurface())
         .onTouch((event: TouchEvent) => {
           if (event) {

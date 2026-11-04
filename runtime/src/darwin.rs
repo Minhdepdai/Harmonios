@@ -275,12 +275,12 @@ impl Process {
             copy_out: None,
             copy_in: None,
             shared_region_base: 0,
-            // Current MRT-AL10 fallback: 1272x2860 at density 3.5. Native
-            // replaces these values when the display-manager API is present.
-            display_width: 1272,
-            display_height: 2860,
-            display_scale: 3.5,
-            display_native_scale: 3.5,
+            // Host display configuration supplies screen dimensions. Do not
+            // impersonate a particular phone when no display was configured.
+            display_width: 0,
+            display_height: 0,
+            display_scale: 1.0,
+            display_native_scale: 1.0,
             clock: None,
             console: None,
             vm_map: None,

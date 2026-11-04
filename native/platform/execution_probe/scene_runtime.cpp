@@ -211,8 +211,6 @@ void InstallExceptionObserver()
 #endif
 
 extern "C" uint32_t hm_process_core_animation_port(void *process);
-extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
-    uint8_t *output, size_t outputSize, char *error, size_t errorSize);
 
 void SceneDelegateWillConnectOnMain(void *context)
 {

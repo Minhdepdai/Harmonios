@@ -1,7 +1,6 @@
 #include "internal.h"
 
 namespace hm::probe {
-
 void AuditXpcServiceNames(const HmDarwinTrap &frame, bool dispatched)
 {
     if (frame.number != -47 || !(frame.arguments[1] & 1)) return;
@@ -83,9 +82,18 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Observed containerViewDrawRect in console! SwiftUI layout complete! Arming immediate scene snapshot!");
     }
-    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-        "guest %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
-        static_cast<int>(size), reinterpret_cast<const char *>(bytes));
+    // Keep the complete existing recent-console capture below. Mirroring every
+    // write into HiLog can produce tens of thousands of entries per second,
+    // exhaust its process quota, and obscure the scene diagnostics themselves.
+    const auto mirror = guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
+    if (mirror < 256) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+            "guest %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
+            static_cast<int>(size), reinterpret_cast<const char *>(bytes));
+    } else if (mirror == 256) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+            "Console mirror limit reached; recent bytes remain in the final report");
+    }
     const char prefix[] = "[guest stderr] ";
     const size_t prefixSize = fd == 2 ? sizeof(prefix) - 1 : 0;
     const size_t keep = std::min(size, capacity - 1 - prefixSize);

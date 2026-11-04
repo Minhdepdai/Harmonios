@@ -59,3 +59,17 @@ fn cache_debug_resolves_device_pc_and_objc_class_when_fixture_available() {
         .output().unwrap();
     assert!(!invalid.status.success());
 }
+
+#[test]
+fn app_frontends_show_help_and_reject_bad_options() {
+    let cli = env!("CARGO_BIN_EXE_harmonios");
+    for command in ["install", "run", "debug"] {
+        let output = std::process::Command::new(cli).args([command, "--help"]).output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("bundle-id"));
+    }
+    for args in [vec!["run", "../bad"], vec!["debug", "org.example.app", "--timeout", "NaN"], vec!["install", "missing.ipa", "--typo"], vec!["debug", "org.example.app", "wrong-action"]] {
+        let output = std::process::Command::new(cli).args(args).output().unwrap();
+        assert!(!output.status.success());
+    }
+}

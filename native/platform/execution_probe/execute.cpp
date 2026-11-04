@@ -46,6 +46,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     lastSceneCandidateLr = lastSceneCandidateFp = 0;
     lastSceneCandidateMatched = false;
     uiSnapshot = {};
+    guestConsoleMirrors.store(0, std::memory_order_relaxed);
     inspectingUiSnapshot = false;
     appearanceForwarded = false;
     threadCallCount = threadRegistrationSize = 0;

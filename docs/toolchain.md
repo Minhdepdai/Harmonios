@@ -9,16 +9,62 @@ there is no Python subprocess in the native build or device-run path.
 
 ```sh
 cargo install --path tools/converter --locked
-harmonios prepare-ipa '/path/to/App.ipa'
-harmonios run-device --no-clean --output artifacts/my-run
+harmonios install '/path/to/App.ipa'       # .app directories also supported
+harmonios run org.example.App
+harmonios debug org.example.App
 ```
 
-`harmonios install App.ipa` prepares the selected IPA, rebuilds and signs the
-HAP with that actual target, installs the HAP/HSP, and collects a device run.
-`--no-launch` stops after installation. Merely copying another executable into
-the sandbox cannot change the code already embedded in the signed HAP.
+`install` prepares, incrementally builds, signs and installs the actual native
+App target. It now stops after installation by default; `--launch` also launches
+and collects a run. `--no-launch` remains accepted. Local imported copies and
+bundle identifiers are recorded under `artifacts/cli/`; `harmonios apps` lists
+these records. They are workspace registrations, not a device inventory. A
+failed deployment is recorded with `installed=false` so it can be retried.
+
+`run BUNDLE_ID` selects the cached App, incrementally rebuilds/signs/installs the
+host and launches `HarmoniosSpecifiedAbility`, then returns immediately.
+`debug BUNDLE_ID` follows the same path and waits for the diagnostic report,
+saving a screenshot and frame statistics. Normal device runs reuse an identical
+cache HSP instead of transferring it again. All three commands accept
+`--device ID`, `--bundle HOST_BUNDLE`, `--output DIR` and `--timeout SECONDS`.
+The positional bundle ID is the **guest** CFBundleIdentifier; `--bundle` selects
+the Harmony host (default `fun.oboard.hamintosh`). Explicit guest selection wins
+over old guest-only markers.
+
+For repeated runs on the **same device with the same signed host**, use
+`harmonios run org.example.App --fast` or `harmonios debug org.example.App --fast`.
+This explicitly skips building and installing. It checks the locally staged
+App identity but cannot detect a separately replaced host installation. Omit
+`--fast` after changing native code, devices, or host installations.
+`--rebuild` explicitly selects the normal incremental deployment path.
+`install --guest-only` retains the advanced sandbox transfer path and requires
+an already compatible host; it does not rebuild the signed native App code.
+
+```sh
+harmonios debug org.example.App collect     # collect without restarting
+harmonios debug org.example.App logs        # snapshot runtime HiLog
+harmonios debug org.example.App status      # host PID; not a rendering verdict
+harmonios debug org.example.App threads     # thread/block-channel information
+harmonios debug org.example.App memory      # host memory usage
+harmonios debug org.example.App crashes     # latest three host crash records
+harmonios debug org.example.App screenshot
+harmonios debug org.example.App frames      # latest local frame diagnostics
+harmonios debug org.example.App report      # latest local full report
+harmonios debug org.example.App analyze     # existing fault analysis
+harmonios debug org.example.App stop        # stop the shared Harmony host
+```
+
+Output defaults to `artifacts/debug/BUNDLE_ID/TIMESTAMP-PID/`. `report`, `frames`
+and `analyze` work offline; use `--output DIR` to select an older evidence folder.
+Other diagnostics address the shared host and do not assert that the requested
+guest is currently active. The default debug output and incomplete-run evidence
+are preserved even when collection times out. A report containing a runtime
+fault or diagnostic timeout is evidence, not an assertion that the App passed;
+inspect its status, signal and actual frame pixels.
+
 `convert` produces audited AOT source artifacts; those sources still require
-compilation and HAP signing before execution.
+compilation and HAP signing before execution. Advanced `run-device` and
+`collect-device` remain available for low-level automation.
 
 ## Commands
 

@@ -73,7 +73,7 @@ export interface RenderSurfaceResult {
 
 export interface RuntimeExports {
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
-  attachRenderSurface: (id: string, width: number, height: number) => RenderSurfaceResult;
+  attachRenderSurface: (id: string, width: number, height: number, pixelRatio?: number) => RenderSurfaceResult;
   detachRenderSurface: () => RenderSurfaceResult;
   setGuestSafeArea: (top: number, left: number, bottom: number, right: number) => void;
   dispatchTouchEvent: (type: number, x: number, y: number) => boolean;

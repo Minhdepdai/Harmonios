@@ -55,6 +55,7 @@ extern "C" int HmProbeUiScene();
 extern "C" int hm_safe_probe_ui_scene();
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right);
 extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y);
+extern "C" void hm_guest_surface_geometry_changed(double pixelRatio);
 extern "C" void hm_cancel_execution_probe();
 uint64_t HmGuestObjcRuntimeSymbol(const char *name);
 extern "C" int hm_safe_ca_renderer_probe(char *json, size_t len);

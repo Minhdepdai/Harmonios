@@ -26,6 +26,29 @@ Signing uses the existing local Apple Development identity and wildcard provisio
 
 ## Reproduce the physical-device matrix
 
+For Harmony guest runs, package the CoreUI color resources from an installed
+iOS 27 runtime before building the HAP:
+
+```sh
+python3 probes/SwiftUIContentMatrix/stage_coreui.py /path/to/RuntimeRoot
+```
+
+This copies CoreUI's metadata and iOS color catalogs into the ignored generated
+sysroot resources, merges its manifest, and records source build and SHA-256
+values. It copies no Apple executable. The HAP deploys these files through the
+App sandbox. Simulator resources are useful for diagnosis; record their build
+and do not claim an exact physical-device palette match from a different build.
+
+The Mac renderer density/resize check is independent of iOS deployment:
+
+```sh
+bash tests/run_ca_layer_scale_mac.sh
+```
+
+It checks 1×, 2×, 3.5× and changing window dimensions without changing the
+original layer tree. A/B deliberately keep their 320×480 point content view;
+that view should not be stretched to fill the guest window.
+
 From the repository root:
 
 ```sh

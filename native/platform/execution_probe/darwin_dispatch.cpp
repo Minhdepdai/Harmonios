@@ -516,6 +516,14 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     bool safeSceneIdle = false;
+    if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted && uiSnapshot.window &&
+            guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
+        // Coalesce host resize notifications; mutate UIKit only when the
+        // original guest main thread next reaches the audited scene boundary.
+        sceneBootstrapAttempted = false;
+        sceneRetryAfterNs = 0;
+        uiSnapshot.retryCount = 0;
+    }
     const bool swiftUIReady = g_swiftUIRedLayerReady.load(std::memory_order_acquire);
 #if defined(HM_HAS_AOT_TARGET)
     if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted && activeGuest &&

@@ -72,7 +72,7 @@ export interface RenderSurfaceResult {
 export const runDiagnostics: (probeDirectory: string, executablePath: string,
   sysrootPath: string) => Promise<DiagnosticsResult>;
 export const attachRenderSurface: (surfaceId: string, width: number,
-  height: number) => RenderSurfaceResult;
+  height: number, pixelRatio?: number) => RenderSurfaceResult;
 export const detachRenderSurface: () => RenderSurfaceResult;
 export const getRenderSurfaceStatus: () => RenderSurfaceResult;
 export const presentTestPattern: (patternId?: number) => RenderSurfaceResult;

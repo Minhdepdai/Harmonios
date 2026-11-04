@@ -1,9 +1,9 @@
 #include "scene.h"
 #include "harmony_surface.h"
 #include "bgra_frame.h"
+#include "ca_layer_renderer.h"
 
 namespace hm::probe {
-extern "C" int hm_ca_renderer_render_layer(void *, void *, uint32_t, uint32_t, uint8_t *, size_t, char *, size_t);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
@@ -134,11 +134,11 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         void *screen = windowScene ? callObject(windowScene, "screen") : nullptr;
         if (!screen) screen = callObject(getClass("UIScreen"), "mainScreen");
         auto assigned = readRect(screen, "bounds");
-        if (assigned.w <= 0 || assigned.h <= 0) {
+        {
             uint32_t pixelWidth = 0, pixelHeight = 0;
             if (hm_harmony_surface_get_geometry(&pixelWidth, &pixelHeight) && pixelWidth && pixelHeight) {
                 const float scale = hm_process_display_scale(activeProcess ? activeProcess : g_activeProcess);
-                assigned = {0, 0, pixelWidth / scale, pixelHeight / scale};
+                if (scale > 0) assigned = {0, 0, pixelWidth / scale, pixelHeight / scale};
             }
         }
         if (assigned.w > 0 && assigned.h > 0) {
@@ -313,17 +313,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             callObjects(baseObj, "windowDidMoveToSceneWithNotification:", nullptr);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Called windowDidMoveToSceneWithNotification on _base");
                         }
-                        // Test invoking renderForPreferences(updateDisplayList: true) on _base:
-                        using RenderPrefsFn = void (*)(bool, void *);
-                        const auto renderPrefs = reinterpret_cast<RenderPrefsFn>(guestBegin + 0x4bfed70ULL);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "renderForPreferences fn=%{public}p", renderPrefs);
-                        if (renderPrefs) {
-                            renderPrefs(true, baseObj);
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "renderForPreferences returned");
-                        }
-                        uint64_t postBaseAct = 0;
-                        hm_guest_copy_in(activeGuest, reinterpret_cast<uint64_t>(baseObj) + 168, reinterpret_cast<uint8_t *>(&postBaseAct), 8);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Post-move _base _sceneActivationState: 0x%{public}llx", (unsigned long long)postBaseAct);
                     }
                 }
                 void *swiftUIDelClass = getClass("_SwiftUILayerDelegate");
@@ -631,7 +620,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         }
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
-                            pixels.data(), pixels.size(), renderError, sizeof(renderError));
+                            windowBounds.w, windowBounds.h, pixels.data(), pixels.size(), renderError, sizeof(renderError));
                         RestoreExceptionObserver();
                         const size_t centerIdx = (static_cast<size_t>(240) * width + 160) * 4;
                         if (centerIdx + 3 < pixels.size()) {

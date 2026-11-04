@@ -16,7 +16,16 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa|App.app> [--device <id>] [--bundle <name>] [--no-launch] [--guest-only]
+    harmonios install <App.ipa|App.app> [--device <id>] [--launch] [--guest-only]
+    harmonios run <bundle-id> [--device <id>] [--fast]
+    harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
+    harmonios apps
+
+    run/debug options: --device ID --bundle HOST_ID --output DIR --timeout SECONDS
+                       --fast (reuse current host) --rebuild (full incremental deployment)
+    debug defaults to run + report + screenshot; debug report/analyze work offline.
+
+Advanced commands:
     harmonios convert <App.ipa> [--out <output_dir>]
     harmonios inspect <App.ipa>
     harmonios list [--device <id>]
@@ -109,16 +118,6 @@ fn cmd_convert(ipa_path: &Path, out_dir: Option<PathBuf>) -> Result<(), String> 
     Ok(())
 }
 
-fn cmd_install(
-    input_path: &Path,
-    device_opt: Option<&str>,
-    bundle_opt: Option<&str>,
-    no_launch: bool,
-    guest_only: bool,
-) -> Result<(), String> {
-    toolkit::install_ipa(input_path, device_opt, bundle_opt, no_launch, guest_only)
-}
-
 fn cmd_list(device_opt: Option<&str>) -> Result<(), String> {
     let device_mgr = DeviceManager::new()?;
     let device = device_mgr.resolve_device(device_opt)?;
@@ -185,37 +184,7 @@ fn main() {
             }
             cmd_convert(Path::new(&args[2]), out)
         }
-        "install" => {
-            if args.len() < 3 {
-                eprintln!("Error: install requires an App.ipa or App.app path");
-                std::process::exit(1);
-            }
-            let input_path = Path::new(&args[2]);
-            let mut device_opt = None;
-            let mut bundle_opt = None;
-            let mut no_launch = false;
-            let mut guest_only = false;
-
-            let mut idx = 3;
-            while idx < args.len() {
-                if args[idx] == "--device" && idx + 1 < args.len() {
-                    device_opt = Some(args[idx + 1].as_str());
-                    idx += 2;
-                } else if args[idx] == "--bundle" && idx + 1 < args.len() {
-                    bundle_opt = Some(args[idx + 1].as_str());
-                    idx += 2;
-                } else if args[idx] == "--no-launch" {
-                    no_launch = true;
-                    idx += 1;
-                } else if args[idx] == "--guest-only" {
-                    guest_only = true;
-                    idx += 1;
-                } else {
-                    idx += 1;
-                }
-            }
-            cmd_install(input_path, device_opt, bundle_opt, no_launch, guest_only)
-        }
+        "install" | "run" | "debug" | "apps" => toolkit::app_command(&args[1..]),
         "list" => {
             let mut device_opt = None;
             if args.len() >= 4 && args[2] == "--device" {

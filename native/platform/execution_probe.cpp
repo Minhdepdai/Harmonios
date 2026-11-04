@@ -10,6 +10,7 @@
 #endif
 #include "code_signature.h"
 #include "guest_files.h"
+#include "harmony_surface.h"
 #include "objc_aot.h"
 #include <window_manager/oh_display_manager.h>
 
@@ -18,6 +19,11 @@ using namespace hm::probe;
 namespace hm::probe {
 void ConfigureHostDisplay(HmProcess *process)
 {
+    uint32_t surfaceWidth = 0, surfaceHeight = 0;
+    if (hm_harmony_surface_get_geometry(&surfaceWidth, &surfaceHeight)) {
+        const float scale = static_cast<float>(hostSurfacePixelRatio.load(std::memory_order_acquire));
+        hm_process_set_display(process, surfaceWidth, surfaceHeight, scale, scale);
+    }
     // This API is present in the SDK but not in every device system image.
     // Keep it optional so a missing display service cannot prevent the native
     // compatibility module itself from loading.

@@ -15,6 +15,28 @@ extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, d
     g_safeBottom.store(bottom, std::memory_order_release);
     g_safeRight.store(right, std::memory_order_release);
 }
+extern "C" void hm_guest_surface_geometry_changed(double pixelRatio)
+{
+    if (std::isfinite(pixelRatio) && pixelRatio > 0)
+        hostSurfacePixelRatio.store(pixelRatio, std::memory_order_release);
+    guestSurfaceGeometryChanged.store(true, std::memory_order_release);
+}
+extern "C" bool hm_graphics_wait_leave()
+{
+#if defined(__aarch64__)
+    const bool held = guestGateHeld;
+    if (held) GuestWaitLeave();
+    return held;
+#else
+    return false;
+#endif
+}
+extern "C" void hm_graphics_wait_enter()
+{
+#if defined(__aarch64__)
+    GuestWaitEnter();
+#endif
+}
 extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
 {
     if (type < 0 || type > 3 || !std::isfinite(x) || !std::isfinite(y)) return false;

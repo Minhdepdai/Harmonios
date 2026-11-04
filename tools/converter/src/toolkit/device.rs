@@ -273,7 +273,11 @@ impl Device<'_> {
         } else {
             30
         };
-        bounded_command(&mut self.command(args), Duration::from_secs(timeout))
+        let text = bounded_command(&mut self.command(args), Duration::from_secs(timeout))?;
+        if text.contains("[Fail]") || text.contains("Permission denied") {
+            return Err(format!("HDC rejected {args:?}: {text}"));
+        }
+        Ok(text)
     }
     fn try_call(&self, args: &[&str]) -> String {
         self.call(args).unwrap_or_else(|e| e)
@@ -628,16 +632,19 @@ fn decode(records: &str) -> Option<Value> {
     serde_json::from_str(&s).ok()
 }
 fn screenshot(d: &Device, out: &Path) -> Result<()> {
-    let remote = "/data/local/tmp/harmonios-latest.jpeg";
-    d.call(&["shell", "snapshot_display", "-f", remote])?;
-    d.call(&[
-        "file",
-        "recv",
-        remote,
-        &out.join("harmonios-latest.jpeg").to_string_lossy(),
-    ])?;
+    let remote = format!("/data/local/tmp/harmonios-shot-{}.jpeg", std::process::id());
+    let local = out.join("harmonios-latest.jpeg");
+    if local.exists() { std::fs::remove_file(&local).map_err(|e| e.to_string())?; }
+    d.call(&["shell", "snapshot_display", "-f", &remote])?;
+    d.call(&["file", "recv", &remote, &local.to_string_lossy()])?;
+    let bytes = read(&local)?;
+    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(format!("incomplete JPEG screenshot: {}", local.display()));
+    }
+    d.try_call(&["shell", "rm", "-f", &remote]);
     Ok(())
 }
+
 fn incomplete(d: &Device, out: &Path, records: &str) -> Result<()> {
     write(&out.join("report-device-incomplete.log"), records)?;
     let p = d.try_call(&["shell", "pidof", d.bundle]);
@@ -1027,8 +1034,14 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         });
     if !collect_only {
         let ability = option(a, "--ability").unwrap_or("HarmoniosAbility");
-        let t = d.call(&["shell", "aa", "start", "-a", ability, "-b", d.bundle])?;
+        let mut launch_args = vec!["shell", "aa", "start", "-a", ability, "-b", d.bundle];
+        if let Some(guest) = option(a, "--guest-id") { launch_args.extend(["--ps", "bundleId", guest]); }
+        let t = d.call(&launch_args)?;
         launch_result(t)?;
+        if contains("--launch-only") {
+            println!("==> application launched; use harmonios debug <bundle-id> collect to capture evidence");
+            return Ok(());
+        }
     }
     let deadline = Instant::now() + timeout;
     let report = output.join("device-compat-report.json");
@@ -1075,6 +1088,50 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
     }
 }
 
+/// Read-only diagnostics (and an explicit stop action) do not rebuild/relaunch.
+pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: &Path) -> Result<()> {
+    let d = Device { id: option(args, "--device"),
+        bundle: option(args, "--bundle").unwrap_or("fun.oboard.hamintosh"),
+        compress_transfer: true };
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    match action {
+        "status" => {
+            let pid = d.call(&["shell", "pidof", d.bundle])?;
+            let v = j!({"requestedGuest":guest,"hostBundle":d.bundle,
+                "hostPids":pid.split_whitespace().filter_map(|p| p.parse::<u64>().ok()).collect::<Vec<_>>(),
+                "note":"Host process presence does not prove guest rendering success"});
+            write_json(&out.join("status.json"), &v)?;
+            println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        }
+        "logs" => {
+            let text = d.call(&["shell", "hilog", "-x", "-T", "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,AppRunner"])?;
+            write(&out.join("runtime.log"), &text)?;
+            println!("{text}");
+        }
+        "threads" | "memory" => {
+            let pid = d.call(&["shell", "pidof", d.bundle])?;
+            let pid = pid.split_whitespace().next().filter(|p| p.parse::<u64>().is_ok())
+                .ok_or("host is not running")?;
+            let args = if action == "threads" {
+                vec!["shell", "hidumper", "-p", pid, "--thread", "-v"]
+            } else { vec!["shell", "hidumper", "--mem", pid] };
+            let text = d.call(&args)?;
+            write(&out.join(format!("{action}.log")), &text)?;
+            println!("{text}");
+        }
+        "crashes" => {
+            let text = d.call(&["shell", "hidumper", "-e", "--print", d.bundle, "-n", "3"])?;
+            write(&out.join("crashes.log"), &text)?;
+            println!("{text}");
+        }
+        "screenshot" => { screenshot(&d, out)?; }
+        "stop" => { println!("{}", d.call(&["shell", "aa", "force-stop", d.bundle])?); }
+        _ => return Err(format!("unsupported diagnostic: {action}")),
+    }
+    println!("==> evidence: {}", out.display());
+    Ok(())
+}
+
 fn validate_arguments(args: &[String]) -> Result<()> {
     let mut i = 0;
     while i < args.len() {
@@ -1082,6 +1139,7 @@ fn validate_arguments(args: &[String]) -> Result<()> {
         if matches!(
             key,
             "--device"
+                | "--guest-id"
                 | "--bundle"
                 | "--ability"
                 | "--output"
@@ -1101,6 +1159,7 @@ fn validate_arguments(args: &[String]) -> Result<()> {
         } else if matches!(
             key,
             "--skip-build"
+                | "--launch-only"
                 | "--skip-install"
                 | "--no-launch"
                 | "--build-only"

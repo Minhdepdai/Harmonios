@@ -74,6 +74,7 @@ extern "C" int hm_ca_renderer_probe_scene1(char *json, size_t len);
 extern "C" int hm_ca_renderer_probe_scene2(char *json, size_t len);
 extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len);
 
+#ifndef HM_CA_HOST_NO_MAIN
 int main(int argc, char **argv)
 {
     const bool validScene = argc == 1 || (argc == 2 &&
@@ -92,3 +93,4 @@ int main(int argc, char **argv)
     std::fprintf(stdout, "%s\n", report.data());
     return result;
 }
+#endif
