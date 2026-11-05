@@ -57,12 +57,10 @@ bool SceneIdleStackMatches(const State &state)
             const auto &range = HM_TARGET_SCENE_IDLE_RANGES[index];
             if (offset >= range.begin && offset < range.end) return true;
         }
-        // For retries: match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
-        if (uiSnapshot.retryCount > 0) {
-            if ((offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
-                (offset >= 0x2eaf0000ULL && offset <= 0x2eb20000ULL)) {
-                return true;
-            }
+        // Match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
+        if ((offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
+            (offset >= 0x2eaf0000ULL && offset <= 0x2eb20000ULL)) {
+            return true;
         }
         return false;
     };
@@ -359,8 +357,10 @@ bool DispatchDarwinTrap(int number, void *context)
             }
             if (lastSceneCandidateMatched) {
                 frame.arguments[1] |= 0x100;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Polling first blocking RunLoop wait for scene delivery");
+                if (sceneBlockingCandidates <= 3) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Polling first blocking RunLoop wait for scene delivery");
+                }
             }
         }
     }

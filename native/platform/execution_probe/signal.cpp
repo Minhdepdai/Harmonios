@@ -478,11 +478,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x7f78a08ULL) {
-            // abort() called: recover by returning to lr
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
-                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
-            state.pc = state.regs[30];
+            // abort() called: recover past brk #0x1
+            static uint32_t abortLogCount = 0;
+            if (abortLogCount++ < 10) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
+                    (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+            }
+            state.pc += 4;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
