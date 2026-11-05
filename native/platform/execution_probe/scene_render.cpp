@@ -376,8 +376,12 @@ static void RegisterSystemFonts(uint64_t base) {
                     void *gf = cgFontCreate(prov);
                     if (gf) {
                         ok = ctRegGF(gf, &err);
+                        using CFErrorGetCodeFn = int64_t (*)(void *);
+                        const auto cfErrCode = dlsym ? reinterpret_cast<CFErrorGetCodeFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFErrorGetCode")) : nullptr;
+                        int64_t ecode = (err && cfErrCode) ? cfErrCode(err) : 0;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "CTFontManagerRegisterGraphicsFont(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
+                            "CTFontManagerRegisterGraphicsFont(%{public}s): ok=%{public}d code=%{public}lld",
+                            path, ok ? 1 : 0, (long long)ecode);
                         if (cfRelease) cfRelease(gf);
                     }
                     if (cfRelease) cfRelease(prov);
@@ -916,6 +920,22 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         // Appearance and update delivery belong to the original scene/main
         // queue. Do not forward appearance twice or nest another RunLoop here;
         // later scene retries inspect the tree produced by normal scheduling.
+        {
+            void *bundle = callObject(getClass("NSBundle"), "mainBundle");
+            void *bpath = bundle ? callObject(bundle, "bundlePath") : nullptr;
+            const char *bstr = bpath ? reinterpret_cast<const char *>(callObject(bpath, "UTF8String")) : "null";
+            void *rpath = bundle ? callObjects(bundle, "pathForResource:ofType:",
+                callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("fixture")),
+                callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("png"))) : nullptr;
+            const char *rstr = rpath ? reinterpret_cast<const char *>(callObject(rpath, "UTF8String")) : "null";
+            void *data = rpath ? callObjects(getClass("NSData"), "dataWithContentsOfFile:", rpath) : nullptr;
+            size_t dlen = data ? callCount(data, "length") : 0;
+            void *uiImg = rpath ? callObjects(getClass("UIImage"), "imageWithContentsOfFile:", rpath) : nullptr;
+            void *cgImg = uiImg ? callObject(uiImg, "CGImage") : nullptr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Bundle.main: bundlePath='%{public}s' resourcePath='%{public}s' data=%{public}p dlen=%{public}zu uiImg=%{public}p cgImg=%{public}p",
+                bstr, rstr, data, dlen, uiImg, cgImg);
+        }
         if (rootView) {
             void *viewBg = callObject(rootView, "backgroundColor");
             void *rootLayer = callObject(rootView, "layer");

@@ -411,13 +411,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL)) {
-            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain.
-            // On PAC-stripped / compatibility execution, if the masked pointer in x2 or x17 is not a valid address,
-            // return gracefully from objc_release / objc_retain.
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL)) {
+            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend.
+            // On PAC-stripped / compatibility execution, if the masked pointer in x2, x17 or x13 is not a valid address,
+            // return gracefully.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "objc retain/release invalid class pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
+                "objc retain/release/msgSend invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+            state.regs[0] = 0;
             state.pc = state.regs[30];
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
