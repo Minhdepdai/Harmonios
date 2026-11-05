@@ -17,7 +17,7 @@ from Tools.capture import capture_readiness
 
 HOST = "fun.oboard.hamintosh"
 TAGS = "HarmoniosProbe,HarmoniosTouch,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner,HarmoniosSignal,Harmonios"
-INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation", "counter"}
+INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation", "counter", "weather"}
 
 
 def write(path, value):
@@ -230,7 +230,7 @@ class Runner:
                     expected_event = {"button":"buttonAction", "switch":"valueChanged", "toggle":"valueChanged",
                         "slider":"valueChanged", "textfield":"textChanged", "scroll":"didScroll",
                         "table":"rowSelected", "list":"rowSelected", "navigation":"navigationArrived",
-                        "counter":"counterIncremented"}[name]
+                        "counter":"counterIncremented", "weather":"weatherFetched"}[name]
                     before_sequence = max((e.get("sequence", 0) for e in events), default=0)
                     delivered = [e for e in after_events if e.get("sequence", 0) > before_sequence and e.get("event") == expected_event]
                     callback = callbacks_after > callbacks_before and bool(delivered)

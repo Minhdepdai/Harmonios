@@ -13,7 +13,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = Path(__file__).resolve().parent
-COMMON = ["color", "text", "image", "shape", "gradient", "button", "slider", "textfield", "scroll", "navigation", "counter"]
+COMMON = ["color", "text", "image", "shape", "gradient", "button", "slider", "textfield", "scroll", "navigation", "counter", "weather"]
 CASES = [f"{framework}.{case}" for framework in ("uikit", "swiftui")
          for case in COMMON + (["switch", "table"] if framework == "uikit" else ["toggle", "list"])]
 

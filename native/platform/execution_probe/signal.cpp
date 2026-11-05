@@ -378,9 +378,9 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
 #if defined(__aarch64__)
-    if (context && (number == SIGSEGV || number == SIGBUS)) {
-        static unsigned faultLogCount = 0;
-        if (faultLogCount++ < 50) {
+    if (context && (number == SIGSEGV || number == SIGBUS || number == SIGTRAP)) {
+        static unsigned sigLogCount = 0;
+        if (sigLogCount++ < 50) {
             auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
             uint32_t insn = 0;
             if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
@@ -411,22 +411,17 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        // ----------------------------------------------------------------------
-        // Signal Fault Recovery Rules for ARM64e PAC / Tagged ISA
-        // ----------------------------------------------------------------------
-        // In PAC-stripped mode or on unhandled async callbacks, specific Darwin
-        // framework epilogues / functions can fault on NULL object dereference
-        // or unmapped side tables. Each pattern here recovers cleanly by jumping
-        // to the documented function epilogue / return address.
-
         if (gBase && (state.pc == gBase + 0x41b35cULL || state.pc == gBase + 0x41b34cULL)) {
-            // libobjc casal sideTable loop recovery -> jump to success path
+            // ARM64e pointer-authenticated or tagged isa dereference in objc casal sideTable loop.
+            // Jump cleanly to success path at 0x41b368!
             state.pc = gBase + 0x41b368ULL;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x8000820ULL || state.pc == gBase + 0x40f4a0ULL)) {
-            // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
+            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend / object_getClass.
+            // On PAC-stripped / compatibility execution, if the masked pointer in x2, x17 or x13 is not a valid address,
+            // return gracefully.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
@@ -436,7 +431,8 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.regs[30] == gBase + 0x78d37c0ULL) {
-            // ImageIO RawCamera plugin function pointer recovery -> return NULL
+            // ImageIO dlopened RawCamera plugin initialization function pointer fault.
+            // Return NULL to caller to skip unsupported camera raw plugins gracefully.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "ImageIO RawCamera plugin function pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
@@ -446,7 +442,8 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x1f13cdf0ULL) {
-            // UIKit view state/animation update nil object dereference -> jump to epilogue
+            // UIKit view state/animation update nil object dereference (ldr x24, [x22, #80] where x22 is NULL).
+            // Jump cleanly to epilogue at 0x19f13d2c4 to restore registers, free frame, and return!
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "UIKit view animation nil state recovered, jumped to epilogue pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -455,7 +452,8 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x43ec808ULL) {
-            // QuartzCore render_layer nil pointer dereference -> jump to function exit (returns 0)
+            // QuartzCore render_layer nil pointer dereference (ldr x9, [x8, #16] where x8 is NULL).
+            // Jump cleanly to function exit at 0x43ec7c8 (returns 0).
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "QuartzCore render_layer nil dereference recovered, jumped to exit pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -477,26 +475,15 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc >= gBase + 0x7f78a00ULL && state.pc <= gBase + 0x7f78a50ULL)) {
-            // abort() called: cleanly unwind frame to caller
-            uint64_t fp = state.regs[29];
-            uint64_t callerRecord[2] = {0};
-            if (fp && !(fp & 15) && activeGuest && !hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(callerRecord), sizeof(callerRecord))) {
-                const auto nextFp = hm_pac_strip_data(callerRecord[0]);
-                const auto callerPc = hm_pac_strip_instruction(callerRecord[1]);
-                static uint32_t abortLogCount = 0;
-                if (abortLogCount++ < 10) {
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                        "abort() cleanly returned to caller: callerPc=0x%{public}llx nextFp=0x%{public}llx",
-                        (unsigned long long)callerPc, (unsigned long long)nextFp);
-                }
-                state.regs[29] = nextFp;
-                state.pc = callerPc;
-                state.regs[0] = 0;
-                trapCount.fetch_add(1, std::memory_order_relaxed);
-                return;
+        if (gBase && state.pc == gBase + 0x7f78a08ULL) {
+            // abort() called: recover by returning to lr
+            static uint32_t abortLogCount = 0;
+            if (abortLogCount++ < 10) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
+                    (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
             }
-            state.pc += 4;
+            state.pc = state.regs[30];
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -509,27 +496,6 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     }
 #endif
     if (DispatchDarwinTrap(number, context)) return;
-#if defined(__aarch64__)
-    if (number == SIGTRAP && context) {
-        auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
-        const auto gBase = guestBegin ? guestBegin : g_guestBegin;
-        uint32_t insn = 0;
-        if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
-        static uint32_t unhandledTrapCount = 0;
-        if (unhandledTrapCount++ < 20) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSignal",
-                "UNHANDLED SIGTRAP! pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x off=0x%{public}llx",
-                (unsigned long long)state.pc, (unsigned long long)state.regs[30], insn,
-                (unsigned long long)(gBase ? state.pc - gBase : 0));
-        }
-        if (!activeProbe) {
-            // No speculative probe active: advance past assertion/breakpoint to prevent infinite loop!
-            state.pc += 4;
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-    }
-#endif
     if (activeProbe) {
         if (inspectingUiSnapshot) {
             uiSnapshot.signal = number;

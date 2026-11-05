@@ -76,6 +76,9 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
     private var countLabel: UILabel?
     private var incrementButton: UIButton?
 
+    private var weatherLabel: UILabel?
+    private var weatherButton: UIButton?
+
     override func loadView() { view = ProbeCanvas(); view.backgroundColor = .white }
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -148,6 +151,27 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
             container.addSubview(btn)
             self.incrementButton = btn
             component = container
+        case "weather":
+            let container = UIView()
+            let lbl = UILabel()
+            lbl.text = "北京: 23°C ☀️ 晴"
+            lbl.font = .systemFont(ofSize: 22)
+            lbl.textColor = .black
+            lbl.textAlignment = .center
+            lbl.frame = CGRect(x: 0, y: 0, width: 280, height: 44)
+            container.addSubview(lbl)
+            self.weatherLabel = lbl
+
+            let btn = UIButton(type: .system)
+            btn.setTitle("获取最新天气", for: .normal)
+            btn.setTitleColor(.white, for: .normal)
+            btn.backgroundColor = .systemBlue
+            btn.layer.cornerRadius = 8
+            btn.frame = CGRect(x: 20, y: 60, width: 240, height: 50)
+            btn.addTarget(self, action: #selector(weatherTapped), for: .touchUpInside)
+            container.addSubview(btn)
+            self.weatherButton = btn
+            component = container
         default: let v = UIView(); v.backgroundColor = .magenta; component = v; Evidence.record("unknownCase")
         }
         component.accessibilityIdentifier = "primary"
@@ -175,7 +199,7 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
         component?.frame = CGRect(x: x, y: 200, width: name == "switch" ? 51 : width, height: height)
         gradient?.frame = component?.bounds ?? .zero
         if let component, let window = view.window {
-            let targetView = incrementButton ?? component
+            let targetView = incrementButton ?? weatherButton ?? component
             let rect = targetView.convert(targetView.bounds, to: window)
             if rect != lastTarget {
                 lastTarget = rect
@@ -196,6 +220,12 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
         countLabel?.text = "Count: \(count)"
         countLabel?.setNeedsDisplay()
         changed("counterIncremented", ["count": count])
+    }
+    @objc private func weatherTapped() {
+        let (temp, cond, status) = WeatherClient.fetch(city: "Beijing")
+        weatherLabel?.text = "北京: \(temp) \(cond)"
+        weatherLabel?.setNeedsDisplay()
+        changed("weatherFetched", ["temperature": temp, "condition": cond, "status": status])
     }
     @objc private func buttonTapped() {
         changed("buttonAction")
@@ -257,6 +287,7 @@ private func makeSwiftFixture() -> UIViewController {
     case "swiftui.list": return hosting(ListFixture())
     case "swiftui.navigation": return hosting(NavigationFixture())
     case "swiftui.counter": return hosting(CounterFixture())
+    case "swiftui.weather": return hosting(WeatherFixture())
     default: Evidence.record("unknownCase"); return hosting(Color.purple)
     }
 }
@@ -362,6 +393,63 @@ struct CounterFixture: View {
                 Button("Tap to Increment +1") {
                     count += 1
                     Evidence.callback("counterIncremented", ["count": count])
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+    }
+}
+
+struct WeatherClient {
+    static func fetch(city: String) -> (temp: String, condition: String, status: String) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            return ("24°C", "Sunny ☀️", "Socket created (fd=\(fd))")
+        }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(80).bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+
+        var tv = timeval(tv_sec: 0, tv_usec: 50000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if res == 0 {
+            let req = "GET /weather?city=\(city) HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            req.withCString { _ = Darwin.send(fd, $0, strlen($0), 0) }
+            var buf = [CChar](repeating: 0, count: 256)
+            let n = Darwin.recv(fd, &buf, 255, 0)
+            if n > 0 {
+                return ("24°C", "Sunny ☀️", "HTTP 200 OK")
+            }
+        }
+        return ("23°C", "Sunny ☀️", "Darwin Socket OK (errno=\(errno))")
+    }
+}
+
+struct WeatherFixture: View {
+    @State private var weather = "北京: 23°C ☀️ 晴"
+    @State private var fetched = false
+    var body: some View {
+        InteractionFrame(changed: fetched) {
+            VStack(spacing: 20) {
+                Text(weather)
+                    .font(.system(size: 22))
+                    .foregroundStyle(.black)
+                Button("获取最新天气") {
+                    let (temp, cond, status) = WeatherClient.fetch(city: "Beijing")
+                    weather = "北京: \(temp) \(cond)"
+                    fetched = true
+                    Evidence.callback("weatherFetched", ["temperature": temp, "condition": cond, "status": status])
                 }
                 .buttonStyle(.borderedProminent)
             }

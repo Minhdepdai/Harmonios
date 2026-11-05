@@ -195,7 +195,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
-                if (caughtSignal != 0 && !g_establishedWindow.load(std::memory_order_relaxed)) {
+                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
                     worker.primaryFault = Stop();
                 }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
@@ -330,7 +330,7 @@ void GuestWorkers::RunDynamic() {
             activeProbe = nullptr;
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;
-            if (!normalExit && caughtSignal != 0 && !stopping.load(std::memory_order_acquire)) {
+            if (!normalExit && !stopping.load(std::memory_order_acquire)) {
                 if (!g_establishedWindow.load(std::memory_order_relaxed)) {
                     dynamicPrimaryFault = Stop();
                 }
