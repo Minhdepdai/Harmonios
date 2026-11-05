@@ -971,14 +971,6 @@ impl Process {
                 return true;
             }
         }
-        if number == 75 {
-            // SYS_madvise: addr, len, advice
-            // Memory advice hints succeed as a no-op on the host sandbox.
-            frame.result = [0, 0];
-            frame.nzcv &= !CARRY;
-            self.handled.fetch_add(1, Ordering::Relaxed);
-            return true;
-        }
         // HarmonyOS has no XNU MAC policy module. Emulate only the container
         // discovery operations that Apple's libsystem needs during dyld
         // initialization; every other sandbox operation keeps ENOSYS.

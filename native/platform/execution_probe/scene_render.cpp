@@ -497,11 +497,6 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
     const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
 
-    using CFPreferencesCopyAppValueFn = void *(*)(void *, void *);
-    const auto cfPrefCopyApp = dlsym ? reinterpret_cast<CFPreferencesCopyAppValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesCopyAppValue")) : nullptr;
-    using CFLocaleCopyPreferredLanguagesFn = void *(*)();
-    const auto cfLocaleCopyPrefLangs = dlsym ? reinterpret_cast<CFLocaleCopyPreferredLanguagesFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFLocaleCopyPreferredLanguages")) : nullptr;
-
     if (cfArrayCreate && cfStringCreate) {
         void *zh = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
         void *en = cfStringCreate(nullptr, "en", 0x08000100);
@@ -546,19 +541,16 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
                 cfPrefGlobalSync(kCFPreferencesCurrentApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
                 if (bundleIdStr) cfPrefGlobalSync(bundleIdStr, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
             }
-
-            void *readAppVal = cfPrefCopyApp ? cfPrefCopyApp(key, kCFPreferencesCurrentApp) : nullptr;
-            void *readLocaleLangs = cfLocaleCopyPrefLangs ? cfLocaleCopyPrefLangs() : nullptr;
-            size_t c1 = readAppVal ? GuestSceneCalls().callCount(readAppVal, "count") : 0;
-            size_t c2 = readLocaleLangs ? GuestSceneCalls().callCount(readLocaleLangs, "count") : 0;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "CFPreferences verification: readAppVal count=%{public}zu readLocaleLangs count=%{public}zu", c1, c2);
-            if (c2 > 0) {
-                void *first = GuestSceneCalls().callObjects(readLocaleLangs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
-                const char *fst = first ? reinterpret_cast<const char *>(GuestSceneCalls().callObject(first, "UTF8String")) : "null";
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CFLocaleCopyPreferredLanguages[0]: %{public}s", fst);
-            }
         }
+        if (zh && cfRelease) cfRelease(zh);
+        if (en && cfRelease) cfRelease(en);
+        if (langsList && cfRelease) cfRelease(langsList);
+        if (key && cfRelease) cfRelease(key);
+        if (kCFPreferencesCurrentApp && cfRelease) cfRelease(kCFPreferencesCurrentApp);
+        if (kCFPreferencesAnyApp && cfRelease) cfRelease(kCFPreferencesAnyApp);
+        if (kCFPreferencesCurrentUser && cfRelease) cfRelease(kCFPreferencesCurrentUser);
+        if (kCFPreferencesAnyUser && cfRelease) cfRelease(kCFPreferencesAnyUser);
+        if (kCFPreferencesAnyHost && cfRelease) cfRelease(kCFPreferencesAnyHost);
     }
 
     using GSFontInitFn = void (*)();
@@ -1137,27 +1129,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         callObjects(child, "viewWillAppear:", reinterpret_cast<void *>(0));
                         callObjects(child, "viewDidAppear:", reinterpret_cast<void *>(0));
                     }
-                }
-            }
-            // Pump the CoreFoundation RunLoop for 0.05s so that SwiftUI onAppear blocks
-            // and hosting controller layer hierarchy updates complete layout and sublayer attachment!
-            using CFRunLoopRunInModeFn = int32_t (*)(void *, double, bool);
-            using CFStringCreate = void *(*)(void *, const char *, uint32_t);
-            using CFReleaseFn = void (*)(const void *);
-            using Dlsym = void *(*)(void *, const char *);
-            const auto dlsymLocal = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
-            const auto cfStringCreate = dlsymLocal ? reinterpret_cast<CFStringCreate>(
-                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString")) : nullptr;
-            const auto cfRelease = dlsymLocal ? reinterpret_cast<CFReleaseFn>(
-                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
-            const auto cfRunLoopRunInMode = dlsymLocal ? reinterpret_cast<CFRunLoopRunInModeFn>(
-                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
-            if (cfRunLoopRunInMode && cfStringCreate) {
-                void *defMode = cfStringCreate(nullptr, "kCFRunLoopDefaultMode", 0x08000100);
-                if (defMode) {
-                    cfRunLoopRunInMode(defMode, 0.05, false);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Pumped CFRunLoopRunInMode for 0.05s");
-                    if (cfRelease) cfRelease(defMode);
                 }
             }
         }
