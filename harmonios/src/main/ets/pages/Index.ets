@@ -2,6 +2,8 @@ import { common, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { productViewManager } from '@kit.AppGalleryKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { promptAction, SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports, ProbeResult } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
@@ -70,6 +72,7 @@ struct Index {
   @State currentTabIndex: number = 0;
   @State activeAppRunning: boolean = false;
   @State appsList: AppItem[] = [];
+  @State shortcutBusyId: string = '';
 
   // Real-time / aggregated logs extracted from dyld bootstrap & guest console
   @State guestLogs: string[] = [];
@@ -248,6 +251,100 @@ struct Index {
   private async copyResource(context: common.UIAbilityContext, resource: string, path: string): Promise<void> {
     const bytes = await context.resourceManager.getRawFileContent(resource);
     this.write(path, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+  }
+
+  private shortcutIdFor(app: AppItem): string {
+    // Stable, short IDs survive process restarts without exceeding the 63-byte limit.
+    let hash = 2166136261;
+    for (let index = 0; index < app.id.length; ++index) {
+      hash = Math.imul(hash ^ app.id.charCodeAt(index), 16777619);
+    }
+    return `guest_${(hash >>> 0).toString(16)}`;
+  }
+
+  private async resolveShortcutIcon(app: AppItem, context: common.UIAbilityContext): Promise<string> {
+    if (typeof app.icon === 'string' && app.icon.startsWith('file://')) {
+      const path = app.icon.substring('file://'.length);
+      const lowerPath = path.toLowerCase();
+      const supportedFormat = lowerPath.endsWith('.png') || lowerPath.endsWith('.webp');
+      if (fs.accessSync(path) && supportedFormat && fs.statSync(path).size <= 100 * 1024) {
+        return path;
+      }
+    }
+
+    const directory = `${context.filesDir}/shortcut-icons`;
+    if (!fs.accessSync(directory)) {
+      fs.mkdirSync(directory, true);
+    }
+    const fallbackPath = `${directory}/default.png`;
+    if (!fs.accessSync(fallbackPath)) {
+      const bytes = await context.resourceManager.getMediaContent($r('app.media.startIcon').id);
+      this.write(fallbackPath, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    }
+    return fallbackPath;
+  }
+
+  private shortcutErrorMessage(appName: string, code: number): string {
+    if (code === 1006620003) {
+      return `${appName} is already on the Home screen`;
+    }
+    if (code === 1006620004) {
+      return 'Home screen shortcut limit reached (maximum 2)';
+    }
+    if (code === 1006620007) {
+      return 'Add to Home screen canceled';
+    }
+    return `Unable to add ${appName} to the Home screen (${code})`;
+  }
+
+  private async addAppToHomeScreen(app: AppItem): Promise<void> {
+    if (this.shortcutBusyId) {
+      return;
+    }
+    this.shortcutBusyId = app.id;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const iconPath = await this.resolveShortcutIcon(app, context);
+      const shortcutId = this.shortcutIdFor(app);
+      const want: Want = {
+        bundleName: 'fun.oboard.hamintosh',
+        moduleName: 'harmonios',
+        abilityName: 'HarmoniosSpecifiedAbility',
+        parameters: {
+          'bundleId': app.bundleId,
+          'appName': app.name
+        }
+      };
+      const result = await productViewManager.checkPinShortcutPermitted(
+        context, shortcutId, want, app.name, iconPath, '');
+      const tid = result.tid;
+      if (result.code !== 0 || !tid) {
+        this.getUIContext().getPromptAction().showToast({
+          message: this.shortcutErrorMessage(app.name, result.code),
+          duration: 2500
+        });
+        return;
+      }
+      await productViewManager.requestNewPinShortcut(context, tid);
+      hilog.info(0x484d, 'Harmonios', 'Home screen shortcut added: %{public}s (%{public}s)', app.name, shortcutId);
+      this.getUIContext().getPromptAction().showToast({
+        message: `Added ${app.name} to the Home screen`,
+        duration: 2500
+      });
+    } catch (error) {
+      const err = error as BusinessError;
+      const code = err.code || -1;
+      if (code !== 1006620007) {
+        hilog.error(0x484d, 'Harmonios', 'Add Home screen shortcut failed: %{public}d %{public}s',
+          code, err.message || String(error));
+      }
+      this.getUIContext().getPromptAction().showToast({
+        message: this.shortcutErrorMessage(app.name, code),
+        duration: 2500
+      });
+    } finally {
+      this.shortcutBusyId = '';
+    }
   }
 
   private probeText(title: string, value: ProbeResult): string {
@@ -586,6 +683,30 @@ struct Index {
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
+
+              Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                Row({ space: 4 }) {
+                  if (this.shortcutBusyId === app.id) {
+                    LoadingProgress()
+                      .width(14)
+                      .height(14)
+                      .color($r('sys.color.ohos_id_color_emphasize'))
+                  } else {
+                    SymbolGlyph($r('sys.symbol.house'))
+                      .fontSize(14)
+                      .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                    Text('Home')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                  }
+                }
+                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+              }
+              .backgroundColor($r('app.color.inset_background'))
+              .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
+              .accessibilityText(`Add ${app.name} to Home screen`)
+              .onClick(() => this.addAppToHomeScreen(app))
 
               Button({ type: ButtonType.Capsule, stateEffect: true }) {
                 Text('Open')
