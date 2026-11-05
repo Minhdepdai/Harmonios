@@ -72,6 +72,10 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
     private var gradient: CAGradientLayer?
     private var lastTarget = CGRect.null
 
+    private var count = 0
+    private var countLabel: UILabel?
+    private var incrementButton: UIButton?
+
     override func loadView() { view = ProbeCanvas(); view.backgroundColor = .white }
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -123,6 +127,27 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
             scroll.contentSize = CGSize(width: 280, height: 800); component = scroll
         case "table":
             let table = UITableView(frame: .zero, style: .plain); table.dataSource = self; table.delegate = self; component = table
+        case "counter":
+            let container = UIView()
+            let lbl = UILabel()
+            lbl.text = "Count: 0"
+            lbl.font = .systemFont(ofSize: 28)
+            lbl.textColor = .black
+            lbl.textAlignment = .center
+            lbl.frame = CGRect(x: 0, y: 0, width: 280, height: 50)
+            container.addSubview(lbl)
+            self.countLabel = lbl
+
+            let btn = UIButton(type: .system)
+            btn.setTitle("Tap to Increment +1", for: .normal)
+            btn.setTitleColor(.white, for: .normal)
+            btn.backgroundColor = .systemBlue
+            btn.layer.cornerRadius = 8
+            btn.frame = CGRect(x: 20, y: 70, width: 240, height: 50)
+            btn.addTarget(self, action: #selector(counterTapped), for: .touchUpInside)
+            container.addSubview(btn)
+            self.incrementButton = btn
+            component = container
         default: let v = UIView(); v.backgroundColor = .magenta; component = v; Evidence.record("unknownCase")
         }
         component.accessibilityIdentifier = "primary"
@@ -150,7 +175,8 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
         component?.frame = CGRect(x: x, y: 200, width: name == "switch" ? 51 : width, height: height)
         gradient?.frame = component?.bounds ?? .zero
         if let component, let window = view.window {
-            let rect = component.convert(component.bounds, to: window)
+            let targetView = incrementButton ?? component
+            let rect = targetView.convert(targetView.bounds, to: window)
             if rect != lastTarget {
                 lastTarget = rect
                 Evidence.target(rect)
@@ -164,6 +190,12 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
     override func viewDidAppear(_ animated: Bool) { super.viewDidAppear(animated); Evidence.record("viewDidAppear") }
     private func changed(_ name: String, _ values: [String: Any] = [:]) {
         indicator.backgroundColor = .blue; Evidence.callback(name, values)
+    }
+    @objc private func counterTapped() {
+        count += 1
+        countLabel?.text = "Count: \(count)"
+        countLabel?.setNeedsDisplay()
+        changed("counterIncremented", ["count": count])
     }
     @objc private func buttonTapped() {
         changed("buttonAction")

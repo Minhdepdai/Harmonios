@@ -13,7 +13,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 PROBE = Path(__file__).resolve().parent
-COMMON = ["color", "text", "image", "shape", "gradient", "button", "slider", "textfield", "scroll", "navigation"]
+COMMON = ["color", "text", "image", "shape", "gradient", "button", "slider", "textfield", "scroll", "navigation", "counter"]
 CASES = [f"{framework}.{case}" for framework in ("uikit", "swiftui")
          for case in COMMON + (["switch", "table"] if framework == "uikit" else ["toggle", "list"])]
 
@@ -58,7 +58,9 @@ def main():
     binary_hash = digest(executable)
     builds = []
     for case in cases:
-        app = output / case / "ComponentMatrix.app"
+        bundle_name = case.replace(".", "-")
+        app_dir_name = f"{bundle_name}.app"
+        app = output / case / app_dir_name
         if app.exists():
             shutil.rmtree(app)
         app.mkdir(parents=True)
@@ -67,9 +69,12 @@ def main():
         bundle = "org.harmonios.components." + case
         info = {
             "CFBundleExecutable": "ComponentMatrix", "CFBundleIdentifier": bundle,
-            "CFBundleName": "ComponentMatrix", "CFBundlePackageType": "APPL",
+            "CFBundleName": bundle_name, "CFBundleDisplayName": bundle_name,
+            "CFBundlePackageType": "APPL",
             "CFBundleShortVersionString": "1.0", "CFBundleVersion": "1", "CFBundleInfoDictionaryVersion": "6.0",
-            "CFBundleDevelopmentRegion": "en", "ProbeCase": case,
+            "CFBundleDevelopmentRegion": "zh-Hans",
+            "CFBundleLocalizations": ["zh-Hans", "en"],
+            "ProbeCase": case,
             "MinimumOSVersion": "27.0", "LSRequiresIPhoneOS": True, "UIDeviceFamily": [1, 2],
             "DTPlatformName": sdk, "DTSDKName": sdk + sdk_version,
             "CFBundleSupportedPlatforms": ["iPhoneOS" if args.platform == "device" else "iPhoneSimulator"],

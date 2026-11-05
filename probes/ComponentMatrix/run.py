@@ -17,7 +17,7 @@ from Tools.capture import capture_readiness
 
 HOST = "fun.oboard.hamintosh"
 TAGS = "HarmoniosProbe,HarmoniosTouch,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner,HarmoniosSignal,Harmonios"
-INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation"}
+INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation", "counter"}
 
 
 def write(path, value):
@@ -110,7 +110,8 @@ class Runner:
         command(self.cli + ["install", build["app"], "--device", self.device, "--output", self.output / case / "install"]
                 + (["--guest-only"] if reuse else []), self.output / case / "install.log", timeout=900)
         asset = Path(build["app"]) / "fixture.png"
-        remote = "data/storage/el2/base/haps/harmonios/files/apps/ComponentMatrix.app/fixture.png"
+        app_dir = Path(build["app"]).name
+        remote = f"data/storage/el2/base/haps/harmonios/files/apps/{app_dir}/fixture.png"
         # Full installs stage packaged resources on launch; guest-only installs
         # already copied them. Verify the latter before interpreting image loss.
         if reuse:
@@ -228,7 +229,8 @@ class Runner:
                     changed = changed_fraction(out / "before.jpeg", out / "after.jpeg", roi) if roi and after_captured else None
                     expected_event = {"button":"buttonAction", "switch":"valueChanged", "toggle":"valueChanged",
                         "slider":"valueChanged", "textfield":"textChanged", "scroll":"didScroll",
-                        "table":"rowSelected", "list":"rowSelected", "navigation":"navigationArrived"}[name]
+                        "table":"rowSelected", "list":"rowSelected", "navigation":"navigationArrived",
+                        "counter":"counterIncremented"}[name]
                     before_sequence = max((e.get("sequence", 0) for e in events), default=0)
                     delivered = [e for e in after_events if e.get("sequence", 0) > before_sequence and e.get("event") == expected_event]
                     callback = callbacks_after > callbacks_before and bool(delivered)

@@ -411,6 +411,13 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && (state.pc == gBase + 0x41b35cULL || state.pc == gBase + 0x41b34cULL)) {
+            // ARM64e pointer-authenticated or tagged isa dereference in objc casal sideTable loop.
+            // Jump cleanly to success path at 0x41b368!
+            state.pc = gBase + 0x41b368ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
             // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend / object_getClass.
             // On PAC-stripped / compatibility execution, if the masked pointer in x2, x17 or x13 is not a valid address,
@@ -444,6 +451,16 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && state.pc == gBase + 0x43ec808ULL) {
+            // QuartzCore render_layer nil pointer dereference (ldr x9, [x8, #16] where x8 is NULL).
+            // Jump cleanly to function exit at 0x43ec7c8 (returns 0).
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "QuartzCore render_layer nil dereference recovered, jumped to exit pc=0x%{public}llx",
+                (unsigned long long)state.pc);
+            state.pc = gBase + 0x43ec7c8ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
@@ -464,6 +481,12 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
             state.pc = state.regs[30];
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && (state.pc == gBase + 0x1a251610ULL || state.pc == gBase + 0x1a24c6ccULL)) {
+            // Restore bypassed NOP at CTFontDescriptorCreateForUIType or CTFontCreateWithFontDescriptor
+            state.pc += 4;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }

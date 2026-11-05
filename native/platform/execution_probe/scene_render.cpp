@@ -359,6 +359,25 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
     return nullptr;
 }
 
+static void *(*g_orig_preferredLanguages)(void *, void *) = nullptr;
+static void *(*g_orig_preferredLanguagesForCurrentUser)(void *, void *, bool) = nullptr;
+
+static void *Hooked_preferredLanguages(void *self, void *_cmd) {
+    void *arrClass = GuestSceneCalls().getClass("NSArray");
+    void *strClass = GuestSceneCalls().getClass("NSString");
+    if (arrClass && strClass) {
+        void *zh = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("zh-Hans"));
+        void *en = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("en"));
+        return GuestSceneCalls().callObjects(arrClass, "arrayWithObjects:", zh, en, nullptr);
+    }
+    if (g_orig_preferredLanguages) return g_orig_preferredLanguages(self, _cmd);
+    return nullptr;
+}
+
+static void *Hooked_preferredLanguagesForCurrentUser(void *self, void *_cmd, bool flag) {
+    return Hooked_preferredLanguages(self, _cmd);
+}
+
 static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, double weight) {
     return Hooked_systemFontOfSize(self, _cmd, size);
 }
@@ -400,6 +419,23 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
             g_orig_systemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
                 methodSetImp(m2, reinterpret_cast<void *>(&Hooked_systemFontOfSizeWeight)));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:weight:] -> Hooked_systemFontOfSizeWeight (orig=%{public}p)", g_orig_systemFontOfSizeWeight);
+        }
+
+        void *localeClass = getClass("NSLocale");
+        void *localeMetaClass = localeClass ? getObjectClass(localeClass) : nullptr;
+        if (localeMetaClass) {
+            void *mPref = classGetInstanceMethod(localeMetaClass, selector("preferredLanguages"));
+            if (mPref) {
+                g_orig_preferredLanguages = reinterpret_cast<void *(*)(void *, void *)>(
+                    methodSetImp(mPref, reinterpret_cast<void *>(&Hooked_preferredLanguages)));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [NSLocale preferredLanguages] -> Hooked_preferredLanguages");
+            }
+            void *mPrefUser = classGetInstanceMethod(localeMetaClass, selector("_preferredLanguagesForCurrentUser:"));
+            if (mPrefUser) {
+                g_orig_preferredLanguagesForCurrentUser = reinterpret_cast<void *(*)(void *, void *, bool)>(
+                    methodSetImp(mPrefUser, reinterpret_cast<void *>(&Hooked_preferredLanguagesForCurrentUser)));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [NSLocale _preferredLanguagesForCurrentUser:] -> Hooked_preferredLanguagesForCurrentUser");
+            }
         }
     }
 
@@ -450,14 +486,23 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     }
 
     // Set AppleLanguages in CoreFoundation preferences directly!
+    using CFPreferencesSetValueFn = void (*)(void *, void *, void *, void *, void *);
     using CFPreferencesSetAppValueFn = void (*)(void *, void *, void *);
     using CFPreferencesAppSynchronizeFn = bool (*)(void *);
+    using CFPreferencesSynchronizeFn = bool (*)(void *, void *, void *);
+    const auto cfPrefSetValue = dlsym ? reinterpret_cast<CFPreferencesSetValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesSetValue")) : nullptr;
     const auto cfPrefSet = dlsym ? reinterpret_cast<CFPreferencesSetAppValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesSetAppValue")) : nullptr;
     const auto cfPrefSync = dlsym ? reinterpret_cast<CFPreferencesAppSynchronizeFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesAppSynchronize")) : nullptr;
+    const auto cfPrefGlobalSync = dlsym ? reinterpret_cast<CFPreferencesSynchronizeFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesSynchronize")) : nullptr;
     using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
     const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
 
-    if (cfPrefSet && cfPrefSync && cfArrayCreate && cfStringCreate) {
+    using CFPreferencesCopyAppValueFn = void *(*)(void *, void *);
+    const auto cfPrefCopyApp = dlsym ? reinterpret_cast<CFPreferencesCopyAppValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesCopyAppValue")) : nullptr;
+    using CFLocaleCopyPreferredLanguagesFn = void *(*)();
+    const auto cfLocaleCopyPrefLangs = dlsym ? reinterpret_cast<CFLocaleCopyPreferredLanguagesFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFLocaleCopyPreferredLanguages")) : nullptr;
+
+    if (cfArrayCreate && cfStringCreate) {
         void *zh = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
         void *en = cfStringCreate(nullptr, "en", 0x08000100);
         const void *langsArr[] = { zh, en };
@@ -465,13 +510,54 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         void *key = cfStringCreate(nullptr, "AppleLanguages", 0x08000100);
         void *kCFPreferencesCurrentApp = cfStringCreate(nullptr, "kCFPreferencesCurrentApplication", 0x08000100);
         void *kCFPreferencesAnyApp = cfStringCreate(nullptr, "kCFPreferencesAnyApplication", 0x08000100);
+        void *kCFPreferencesCurrentUser = cfStringCreate(nullptr, "kCFPreferencesCurrentUser", 0x08000100);
+        void *kCFPreferencesAnyUser = cfStringCreate(nullptr, "kCFPreferencesAnyUser", 0x08000100);
+        void *kCFPreferencesAnyHost = cfStringCreate(nullptr, "kCFPreferencesAnyHost", 0x08000100);
+
+        void *bundleIdStr = nullptr;
+        void *mainBundle = GuestSceneCalls().callObject(GuestSceneCalls().getClass("NSBundle"), "mainBundle");
+        if (mainBundle) {
+            bundleIdStr = GuestSceneCalls().callObject(mainBundle, "bundleIdentifier");
+        }
 
         if (key && langsList) {
-            cfPrefSet(key, langsList, kCFPreferencesCurrentApp);
-            cfPrefSet(key, langsList, kCFPreferencesAnyApp);
-            cfPrefSync(kCFPreferencesCurrentApp);
-            cfPrefSync(kCFPreferencesAnyApp);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Set AppleLanguages in CFPreferences successfully!");
+            if (cfPrefSet) {
+                cfPrefSet(key, langsList, kCFPreferencesCurrentApp);
+                cfPrefSet(key, langsList, kCFPreferencesAnyApp);
+                if (bundleIdStr) cfPrefSet(key, langsList, bundleIdStr);
+            }
+            if (cfPrefSetValue) {
+                cfPrefSetValue(key, langsList, kCFPreferencesAnyApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                cfPrefSetValue(key, langsList, kCFPreferencesCurrentApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                cfPrefSetValue(key, langsList, kCFPreferencesAnyApp, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+                cfPrefSetValue(key, langsList, kCFPreferencesCurrentApp, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+                if (bundleIdStr) {
+                    cfPrefSetValue(key, langsList, bundleIdStr, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                    cfPrefSetValue(key, langsList, bundleIdStr, kCFPreferencesAnyUser, kCFPreferencesAnyHost);
+                }
+            }
+            if (cfPrefSync) {
+                cfPrefSync(kCFPreferencesCurrentApp);
+                cfPrefSync(kCFPreferencesAnyApp);
+                if (bundleIdStr) cfPrefSync(bundleIdStr);
+            }
+            if (cfPrefGlobalSync) {
+                cfPrefGlobalSync(kCFPreferencesAnyApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                cfPrefGlobalSync(kCFPreferencesCurrentApp, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+                if (bundleIdStr) cfPrefGlobalSync(bundleIdStr, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+            }
+
+            void *readAppVal = cfPrefCopyApp ? cfPrefCopyApp(key, kCFPreferencesCurrentApp) : nullptr;
+            void *readLocaleLangs = cfLocaleCopyPrefLangs ? cfLocaleCopyPrefLangs() : nullptr;
+            size_t c1 = readAppVal ? GuestSceneCalls().callCount(readAppVal, "count") : 0;
+            size_t c2 = readLocaleLangs ? GuestSceneCalls().callCount(readLocaleLangs, "count") : 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "CFPreferences verification: readAppVal count=%{public}zu readLocaleLangs count=%{public}zu", c1, c2);
+            if (c2 > 0) {
+                void *first = GuestSceneCalls().callObjects(readLocaleLangs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
+                const char *fst = first ? reinterpret_cast<const char *>(GuestSceneCalls().callObject(first, "UTF8String")) : "null";
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CFLocaleCopyPreferredLanguages[0]: %{public}s", fst);
+            }
         }
     }
 
@@ -480,70 +566,6 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     if (gsFontInit) {
         gsFontInit();
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Called GSFontInitialize()");
-    }
-
-    using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
-    const auto ctFontCreateUI = dlsym ? reinterpret_cast<CTFontCreateUIFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateUIFontForLanguage")) : nullptr;
-    if (ctFontCreateUI) {
-        void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
-        void *uiFont = ctFontCreateUI(0 /* kCTFontUIFontSystem */, 32.0, zhStr);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFontCreateUIFontForLanguage(zh-Hans): %{public}p", uiFont);
-
-        using CTFontCopyCascadeListFn = void *(*)(void *, void *);
-        const auto ctFontCascade = dlsym ? reinterpret_cast<CTFontCopyCascadeListFn>(
-            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCopyDefaultCascadeListForLanguages")) : nullptr;
-        using CFArrayGetCountFn = int64_t (*)(void *);
-        using CFArrayGetValueFn = void *(*)(void *, int64_t);
-        const auto cfArrayGetCount = dlsym ? reinterpret_cast<CFArrayGetCountFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetCount")) : nullptr;
-        const auto cfArrayGetValue = dlsym ? reinterpret_cast<CFArrayGetValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetValueAtIndex")) : nullptr;
-        using CTFontDescCopyAttrFn = void *(*)(void *, void *);
-        const auto ctDescCopyAttr = dlsym ? reinterpret_cast<CTFontDescCopyAttrFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontDescriptorCopyAttribute")) : nullptr;
-        using CFStringGetCStringFn = bool (*)(void *, char *, int64_t, uint32_t);
-        const auto cfStrGetCString = dlsym ? reinterpret_cast<CFStringGetCStringFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringGetCString")) : nullptr;
-
-        using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
-        const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
-
-        if (uiFont && ctFontCascade && zhStr && cfArrayCreate && cfArrayGetCount && cfArrayGetValue) {
-            const void *vals[] = { zhStr };
-            void *langArray = cfArrayCreate(nullptr, vals, 1, nullptr);
-            void *cascades = ctFontCascade(uiFont, langArray);
-            if (langArray && cfRelease) cfRelease(langArray);
-            int64_t ccount = cascades ? cfArrayGetCount(cascades) : 0;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFont cascades count for zh-Hans: %{public}lld", (long long)ccount);
-            void *nameAttr = cfStringCreate(nullptr, "NSFontNameAttribute", 0x08000100);
-            for (int64_t ci = 0; ci < ccount && ci < 5; ++ci) {
-                void *cdesc = cfArrayGetValue(cascades, ci);
-                void *cname = (cdesc && ctDescCopyAttr && nameAttr) ? ctDescCopyAttr(cdesc, nameAttr) : nullptr;
-                char buf[128] = "null";
-                if (cname && cfStrGetCString) cfStrGetCString(cname, buf, sizeof(buf), 0x08000100);
-                if (cname && cfRelease) cfRelease(cname);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  cascade[%{public}lld]: %{public}s", (long long)ci, buf);
-            }
-            if (nameAttr && cfRelease) cfRelease(nameAttr);
-            if (cascades && cfRelease) cfRelease(cascades);
-        }
-
-        struct CFRange { int64_t location; int64_t length; };
-        using CTFontCreateForStringFn = void *(*)(void *, void *, CFRange);
-        const auto ctFontForStr = dlsym ? reinterpret_cast<CTFontCreateForStringFn>(
-            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateForString")) : nullptr;
-        using CTFontCopyPostScriptNameFn = void *(*)(void *);
-        const auto ctFontCopyPS = dlsym ? reinterpret_cast<CTFontCopyPostScriptNameFn>(
-            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCopyPostScriptName")) : nullptr;
-        if (uiFont && ctFontForStr) {
-            void *testStr = cfStringCreate(nullptr, "鸿蒙", 0x08000100);
-            void *fbFont = testStr ? ctFontForStr(uiFont, testStr, {0, 2}) : nullptr;
-            void *psName = (fbFont && ctFontCopyPS) ? ctFontCopyPS(fbFont) : nullptr;
-            char psBuf[128] = "null";
-            if (psName && cfStrGetCString) cfStrGetCString(psName, psBuf, sizeof(psBuf), 0x08000100);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFontCreateForString('鸿蒙') -> font=%{public}p name=%{public}s", fbFont, psBuf);
-            if (psName && cfRelease) cfRelease(psName);
-            if (fbFont && cfRelease) cfRelease(fbFont);
-            if (testStr && cfRelease) cfRelease(testStr);
-        }
-
-        if (zhStr && cfRelease) cfRelease(zhStr);
     }
 
     using GSFontRegisterURLFn = bool (*)(void *);
@@ -955,7 +977,11 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     }
                 }
             }
-            if (depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore") && !hasSublayersWithBackingStore) {
+            bool isTextLayer = className && (std::strstr(className, "Drawing") || std::strstr(className, "Label") || std::strstr(className, "Text"));
+            bool isContainerView = delName && (std::strstr(delName, "ProbeCanvas") || std::strstr(delName, "Window") || std::strstr(delName, "Transition") || std::strstr(delName, "DropShadow"));
+            bool shouldRasterize = depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore") &&
+                (isTextLayer || (!hasSublayersWithBackingStore && !isContainerView));
+            if (shouldRasterize) {
                 using CreateColorSpace = void *(*)();
                 using ReleaseColorSpace = void (*)(void *);
                 using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
@@ -1112,6 +1138,27 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     }
                 }
             }
+            // Pump the CoreFoundation RunLoop for 0.05s so that SwiftUI onAppear blocks
+            // and hosting controller layer hierarchy updates complete layout and sublayer attachment!
+            using CFRunLoopRunInModeFn = int32_t (*)(void *, double, bool);
+            using CFStringCreate = void *(*)(void *, const char *, uint32_t);
+            using CFReleaseFn = void (*)(const void *);
+            using Dlsym = void *(*)(void *, const char *);
+            const auto dlsymLocal = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+            const auto cfStringCreate = dlsymLocal ? reinterpret_cast<CFStringCreate>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString")) : nullptr;
+            const auto cfRelease = dlsymLocal ? reinterpret_cast<CFReleaseFn>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
+            const auto cfRunLoopRunInMode = dlsymLocal ? reinterpret_cast<CFRunLoopRunInModeFn>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRunLoopRunInMode")) : nullptr;
+            if (cfRunLoopRunInMode && cfStringCreate) {
+                void *defMode = cfStringCreate(nullptr, "kCFRunLoopDefaultMode", 0x08000100);
+                if (defMode) {
+                    cfRunLoopRunInMode(defMode, 0.05, false);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Pumped CFRunLoopRunInMode for 0.05s");
+                    if (cfRelease) cfRelease(defMode);
+                }
+            }
         }
         // Appearance and update delivery belong to the original scene/main
         // queue. Do not forward appearance twice or nest another RunLoop here;
@@ -1229,13 +1276,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         void *labelClass = getClass("UILabel");
                         callObject(sv, "setNeedsLayout");
                         callObject(sv, "layoutIfNeeded");
-                        callObject(sv, "setNeedsDisplay");
                         void *svLayer = callObject(sv, "layer");
                         if (svLayer) {
                             callObject(svLayer, "setNeedsLayout");
                             callObject(svLayer, "layoutIfNeeded");
-                            callObject(svLayer, "setNeedsDisplay");
-                            callObject(svLayer, "displayIfNeeded");
                         }
                     }
                 }
@@ -1244,8 +1288,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         if (layer) {
             callObject(layer, "setNeedsLayout");
             callObject(layer, "layoutIfNeeded");
-            callObject(layer, "setNeedsDisplay");
-            callObject(layer, "displayIfNeeded");
         }
         callObject(getClass("CATransaction"), "flush");
         if (layer) {
