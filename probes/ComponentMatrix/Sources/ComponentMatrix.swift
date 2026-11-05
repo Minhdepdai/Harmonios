@@ -206,20 +206,7 @@ private func hosting<V: View>(_ content: V) -> UIViewController {
 private func makeSwiftFixture() -> UIViewController {
     switch Evidence.caseID {
     case "swiftui.color": return hosting(Color.red)
-    case "swiftui.text":
-        let path = "/System/Library/Fonts/Core/PingFang.ttc"
-        let font: Font
-        if let url = CFURLCreateWithFileSystemPath(nil, path as CFString, CFURLPathStyle.cfurlposixPathStyle, false),
-           let dataProvider = CGDataProvider(url: url),
-           let cgFont = CGFont(dataProvider) {
-            let ct = CTFontCreateWithGraphicsFont(cgFont, 32.0, nil, nil)
-            Evidence.record("createdCTFont", ["name": String(describing: ct)])
-            font = Font(ct)
-        } else {
-            Evidence.record("fallbackSystemFont")
-            font = .system(size: 32)
-        }
-        return hosting(Text("Hello SwiftUI\n鸿蒙").font(font).foregroundStyle(.black))
+    case "swiftui.text": return hosting(Text("Hello SwiftUI\n鸿蒙").font(.system(size: 32)).foregroundStyle(.black))
     case "swiftui.image":
         let bundle = Bundle.main
         let path = bundle.path(forResource: "fixture", ofType: "png") ?? (bundle.bundlePath + "/fixture.png")
