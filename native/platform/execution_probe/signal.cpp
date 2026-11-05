@@ -423,15 +423,25 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && state.regs[30] == gBase + 0x78d37c0ULL) {
+            // ImageIO dlopened RawCamera plugin initialization function pointer fault.
+            // Return NULL to caller to skip unsupported camera raw plugins gracefully.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "ImageIO RawCamera plugin function pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+            state.regs[0] = 0;
+            state.pc = state.regs[30];
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : g_guestBegin;
-        if (gBase && state.pc == gBase + 0x490e2bcULL) {
-            // UIKit assertion at 0x18490e2bc: displayConfiguration was nil on UIScreen mainScreen.
-            // Recover by skipping the brk #0x1 (advance to epilogue at state.pc + 4).
+        if (gBase && (state.pc == gBase + 0x490e2bcULL || state.pc == gBase + 0x7f78a08ULL)) {
+            // UIKit assertion / abort: recover by skipping brk #0x1.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "UIKit displayConfiguration assertion bypassed pc=0x%{public}llx",
+                "UIKit assertion/abort bypassed pc=0x%{public}llx",
                 (unsigned long long)state.pc);
             state.pc = state.pc + 4;
             trapCount.fetch_add(1, std::memory_order_relaxed);

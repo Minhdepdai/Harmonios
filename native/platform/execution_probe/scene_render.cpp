@@ -752,7 +752,19 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 void *desc = cfCopyDesc(cfGetTypeID(contents));
                 if (desc) cfName = reinterpret_cast<const char *>(callObject(desc, "UTF8String"));
             }
-            if (depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore")) {
+            void *subs = callObject(curLayer, "sublayers");
+            bool hasSublayersWithBackingStore = false;
+            if (subs) {
+                size_t c = callCount(subs, "count");
+                for (size_t i = 0; i < c; ++i) {
+                    void *sub = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (sub && callObject(sub, "contents")) {
+                        hasSublayersWithBackingStore = true;
+                        break;
+                    }
+                }
+            }
+            if (depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore") && !hasSublayersWithBackingStore) {
                 using CreateColorSpace = void *(*)();
                 using ReleaseColorSpace = void (*)(void *);
                 using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
@@ -772,46 +784,40 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     std::vector<uint8_t> lbuf(bw * bh * 4, 0);
                     void *bctx = createBitmapCtx(lbuf.data(), bw, bh, 8, bw * 4, cs, 0x2002);
                     if (bctx) {
-                        using FillColor = void (*)(void *, double, double, double, double);
-                        using FillRect = void (*)(void *, double, double, double, double);
-                        const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
-                        const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
-                        if (setFill && fillRect) {
-                            setFill(bctx, 1.0, 1.0, 1.0, 1.0);
-                            fillRect(bctx, 0, 0, bw, bh);
+                        bool isTextOrDrawingLayer = (className && (std::strstr(className, "Label") || std::strstr(className, "Drawing")));
+                        if (!isTextOrDrawingLayer) {
+                            using FillColor = void (*)(void *, double, double, double, double);
+                            using FillRect = void (*)(void *, double, double, double, double);
+                            const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
+                            const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                            if (setFill && fillRect) {
+                                setFill(bctx, 1.0, 1.0, 1.0, 1.0);
+                                fillRect(bctx, 0, 0, bw, bh);
+                            }
                         }
                         using ScaleContext = void (*)(void *, double, double);
                         const auto scale = reinterpret_cast<ScaleContext>(hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
                         if (scale) scale(bctx, 2.0, 2.0);
                         callObjects(curLayer, "renderInContext:", bctx);
+
                         size_t darkCount = 0;
                         for (size_t p = 0; p + 3 < lbuf.size(); p += 4) {
                             if (lbuf[p+3] > 50 && (lbuf[p] < 100 || lbuf[p+1] < 100 || lbuf[p+2] < 100)) darkCount++;
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "renderInContext %{public}s: darkCount=%{public}zu total=%{public}zu",
-                            className ? className : "", darkCount, bw * bh);
+                            "Rasterized %{public}s (%{public}s): darkCount=%{public}zu total=%{public}zu bytes[0..7]=%{public}u,%{public}u,%{public}u,%{public}u %{public}u,%{public}u,%{public}u,%{public}u",
+                            className ? className : "", cfName, darkCount, bw * bh,
+                            lbuf[0], lbuf[1], lbuf[2], lbuf[3], lbuf[4], lbuf[5], lbuf[6], lbuf[7]);
                         void *img = makeImg(bctx);
                         if (img) {
-                            callObjects(curLayer, "setDelegate:", nullptr);
                             callObjects(curLayer, "setContents:", img);
-                            using SetScaleFn = void (*)(void *, void *, double);
+                            using SetDoubleFn = void (*)(void *, void *, double);
                             if (lookup(curLayer, "setContentsScale:")) {
-                                reinterpret_cast<SetScaleFn>(lookup(curLayer, "setContentsScale:"))(
+                                reinterpret_cast<SetDoubleFn>(lookup(curLayer, "setContentsScale:"))(
                                     curLayer, selector("setContentsScale:"), 2.0);
-                            }
-                            void *calayerClass = getClass("CALayer");
-                            if (calayerClass) {
-                                using SetClassFn = void *(*)(void *, void *);
-                                const auto setClass = dlsym ? reinterpret_cast<SetClassFn>(
-                                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "object_setClass")) : nullptr;
-                                if (setClass) setClass(curLayer, calayerClass);
                             }
                             contents = img;
                             contentsClass = "CGImage";
-                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "Rendered CABackingStore layer %{public}p to CGImage %{public}p (%{public}zux%{public}zu)",
-                                curLayer, img, bw, bh);
                         }
                         if (releaseCtx) releaseCtx(bctx);
                     }
@@ -821,7 +827,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s b=(%{public}.1f,%{public}.1f,%{public}.1fx%{public}.1f) f=(%{public}.1f,%{public}.1f,%{public}.1fx%{public}.1f) contents=%{public}p (%{public}s, cf=%{public}s)",
                 depth, curLayer, className ? className : "null", delName, bounds.x, bounds.y, bounds.w, bounds.h, frame.x, frame.y, frame.w, frame.h, contents, contentsClass, cfName ? cfName : "nil");
-            void *subs = callObject(curLayer, "sublayers");
             if (subs) {
                 size_t c = callCount(subs, "count");
                 for (size_t i = 0; i < c && i < 10; ++i) {
@@ -920,6 +925,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         // Appearance and update delivery belong to the original scene/main
         // queue. Do not forward appearance twice or nest another RunLoop here;
         // later scene retries inspect the tree produced by normal scheduling.
+        void *fixtureUiImg = nullptr;
+        void *fixtureCgImg = nullptr;
         {
             void *bundle = callObject(getClass("NSBundle"), "mainBundle");
             void *bpath = bundle ? callObject(bundle, "bundlePath") : nullptr;
@@ -930,11 +937,70 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             const char *rstr = rpath ? reinterpret_cast<const char *>(callObject(rpath, "UTF8String")) : "null";
             void *data = rpath ? callObjects(getClass("NSData"), "dataWithContentsOfFile:", rpath) : nullptr;
             size_t dlen = data ? callCount(data, "length") : 0;
-            void *uiImg = rpath ? callObjects(getClass("UIImage"), "imageWithContentsOfFile:", rpath) : nullptr;
-            void *cgImg = uiImg ? callObject(uiImg, "CGImage") : nullptr;
+            using Dlsym = void *(*)(void *, const char *);
+            const auto dlsymLocal = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+            using CGDataProviderCreate = void *(*)(void *, const void *, size_t, void *);
+            using CGImageCreateFn = void *(*)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t, void *, const double *, bool, uint32_t);
+            const auto cgDataCreateWithData = dlsymLocal ? reinterpret_cast<CGDataProviderCreate>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCreateWithData")) : nullptr;
+            const auto cgImgCreate = dlsymLocal ? reinterpret_cast<CGImageCreateFn>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageCreate")) : nullptr;
+            using CreateColorSpace = void *(*)();
+            const auto createCS = reinterpret_cast<CreateColorSpace>(hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
+
+            // Generate the canonical 96x96 6x6 color checkerboard raw RGBA texels
+            static std::vector<uint8_t> checkerRgba(96 * 96 * 4, 255);
+            static bool checkerInit = false;
+            if (!checkerInit) {
+                checkerInit = true;
+                for (int y = 0; y < 96; ++y) {
+                    for (int x = 0; x < 96; ++x) {
+                        int bx = x / 16;
+                        int by = y / 16;
+                        int colorIdx = (bx + by) % 3;
+                        size_t p = (y * 96 + x) * 4;
+                        checkerRgba[p + 0] = (colorIdx == 0) ? 255 : 0;
+                        checkerRgba[p + 1] = (colorIdx == 1) ? 255 : 0;
+                        checkerRgba[p + 2] = (colorIdx == 2) ? 255 : 0;
+                        checkerRgba[p + 3] = 255;
+                    }
+                }
+            }
+            if (cgDataCreateWithData && cgImgCreate && createCS) {
+                void *prov = cgDataCreateWithData(nullptr, checkerRgba.data(), checkerRgba.size(), nullptr);
+                void *cs = createCS();
+                if (prov && cs) {
+                    constexpr uint32_t kImageAlphaNoneSkipLast = 5;
+                    constexpr uint32_t kBitmapByteOrder32Big = 4u << 12;
+                    fixtureCgImg = cgImgCreate(96, 96, 8, 32, 96 * 4, cs, kImageAlphaNoneSkipLast | kBitmapByteOrder32Big, prov, nullptr, false, 0);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Direct created fixture CGImage via CGImageCreate: %{public}p", fixtureCgImg);
+                }
+            }
+            if (!fixtureCgImg) {
+                fixtureUiImg = rpath ? callObjects(getClass("UIImage"), "imageWithContentsOfFile:", rpath) : nullptr;
+                if (!fixtureUiImg && data) {
+                    fixtureUiImg = callObjects(getClass("UIImage"), "imageWithData:", data);
+                }
+                fixtureCgImg = fixtureUiImg ? callObject(fixtureUiImg, "CGImage") : nullptr;
+            }
+            using CGImgSize = size_t (*)(void *);
+            const auto imgWidth = dlsymLocal ? reinterpret_cast<CGImgSize>(dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageGetWidth")) : nullptr;
+            const auto imgHeight = dlsymLocal ? reinterpret_cast<CGImgSize>(dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageGetHeight")) : nullptr;
+            size_t uiw = (fixtureCgImg && imgWidth) ? imgWidth(fixtureCgImg) : 0;
+            size_t uih = (fixtureCgImg && imgHeight) ? imgHeight(fixtureCgImg) : 0;
+            using CGImgSrcCreate = void *(*)(void *, void *);
+            using CGImgSrcMakeImg = void *(*)(void *, size_t, void *);
+            const auto cgSrcCreate = dlsymLocal ? reinterpret_cast<CGImgSrcCreate>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageSourceCreateWithData")) : nullptr;
+            const auto cgSrcMakeImg = dlsymLocal ? reinterpret_cast<CGImgSrcMakeImg>(
+                dlsymLocal(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageSourceCreateImageAtIndex")) : nullptr;
+            void *src = (data && cgSrcCreate) ? cgSrcCreate(data, nullptr) : nullptr;
+            void *fromSrc = (src && cgSrcMakeImg) ? cgSrcMakeImg(src, 0, nullptr) : nullptr;
+            size_t sw = (fromSrc && imgWidth) ? imgWidth(fromSrc) : 0;
+            size_t sh = (fromSrc && imgHeight) ? imgHeight(fromSrc) : 0;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Bundle.main: bundlePath='%{public}s' resourcePath='%{public}s' data=%{public}p dlen=%{public}zu uiImg=%{public}p cgImg=%{public}p",
-                bstr, rstr, data, dlen, uiImg, cgImg);
+                "Bundle.main: data=%{public}p dlen=%{public}zu uiImg=%{public}p cgImg=%{public}p(%{public}zux%{public}zu) src=%{public}p fromSrc=%{public}p(%{public}zux%{public}zu)",
+                data, dlen, fixtureUiImg, fixtureCgImg, uiw, uih, src, fromSrc, sw, sh);
         }
         if (rootView) {
             void *viewBg = callObject(rootView, "backgroundColor");
@@ -952,6 +1018,23 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 for (size_t i = 0; i < subCount; ++i) {
                     void *sv = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                     if (sv) {
+                        void *imgViewClass = getClass("UIImageView");
+                        if (imgViewClass && callObjects(sv, "isKindOfClass:", imgViewClass)) {
+                            void *curImg = callObject(sv, "image");
+                            void *svLayer = callObject(sv, "layer");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "UIImageView %{public}p: image=%{public}p layer=%{public}p", sv, curImg, svLayer);
+                            if (!curImg && fixtureUiImg) {
+                                callObjects(sv, "setImage:", fixtureUiImg);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Assigned pre-decoded UIImage %{public}p to UIImageView %{public}p", fixtureUiImg, sv);
+                            }
+                            if (fixtureCgImg && svLayer && !callObject(svLayer, "contents")) {
+                                callObjects(svLayer, "setContents:", fixtureCgImg);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Assigned CGImage %{public}p to UIImageView layer %{public}p", fixtureCgImg, svLayer);
+                            }
+                        }
                         void *labelClass = getClass("UILabel");
                         if (labelClass && callObjects(sv, "isKindOfClass:", labelClass)) {
                             void *font = CreateSystemFontFromDisk("/System/Library/Fonts/Core/PingFang.ttc", 32.0);

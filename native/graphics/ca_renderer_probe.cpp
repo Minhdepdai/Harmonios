@@ -202,9 +202,9 @@ namespace {
 constexpr uint64_t kWidth = 256;
 constexpr uint64_t kHeight = 256;
 constexpr uint64_t kA8Unorm = 1;
-constexpr uint64_t kRGBA8Unorm = 10;
+constexpr uint64_t kRGBA8Unorm = 70;
 constexpr uint64_t kBGRA8Unorm = 80;
-constexpr uint64_t kRGBA16Unorm = 70;
+constexpr uint64_t kRGBA16Unorm = 110;
 constexpr uint64_t kBGRA10XR = 115;
 constexpr uint64_t kTextureType2D = 2;
 constexpr uint64_t kTextureUsageShaderRead = 0x1;
@@ -1944,6 +1944,14 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
         region.origin.x, region.origin.y, region.origin.z,
         region.size.width, region.size.height, region.size.depth
     };
+    if (bytes && bytesLength >= 16) {
+        const auto *b = reinterpret_cast<const uint8_t *>(bytes);
+        Log("INFO", "TextureReplaceRegionSlice: bytes[0..15]=" +
+            std::to_string(b[0]) + "," + std::to_string(b[1]) + "," + std::to_string(b[2]) + "," + std::to_string(b[3]) + " " +
+            std::to_string(b[4]) + "," + std::to_string(b[5]) + "," + std::to_string(b[6]) + "," + std::to_string(b[7]) + " " +
+            std::to_string(b[8]) + "," + std::to_string(b[9]) + "," + std::to_string(b[10]) + "," + std::to_string(b[11]) + " " +
+            std::to_string(b[12]) + "," + std::to_string(b[13]) + "," + std::to_string(b[14]) + "," + std::to_string(b[15]));
+    }
     if (hm_metal_objc_texture_replace_region(Handle(self), bytes, bytesLength,
             bytesPerRow, bytesPerImage, &converted, level, slice) != 0) {
         t_facadeError = BridgeError();
@@ -2283,7 +2291,13 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
         return;
     }
-    Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index));
+    HmMetalTextureInfo tinfo {};
+    if (GetTextureInfo(texture, tinfo)) {
+        Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index) +
+            " format=" + std::to_string(tinfo.pixel_format) + " size=" + std::to_string(tinfo.width) + "x" + std::to_string(tinfo.height));
+    } else {
+        Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index));
+    }
 }
 
 void EncoderSetFragmentSampler(void *self, void *, void *sampler, uint64_t index)
