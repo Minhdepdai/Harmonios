@@ -256,6 +256,7 @@ private func makeSwiftFixture() -> UIViewController {
     case "swiftui.scroll": return hosting(ScrollFixture())
     case "swiftui.list": return hosting(ListFixture())
     case "swiftui.navigation": return hosting(NavigationFixture())
+    case "swiftui.counter": return hosting(CounterFixture())
     default: Evidence.record("unknownCase"); return hosting(Color.purple)
     }
 }
@@ -346,6 +347,23 @@ struct NavigationFixture: View {
                 NavigationLink("Push detail") {
                     Color.green.overlay(Text("Detail reached")).onAppear { arrived = true; Evidence.callback("navigationArrived") }
                 }
+            }
+        }
+    }
+}
+struct CounterFixture: View {
+    @State private var count = 0
+    var body: some View {
+        InteractionFrame(changed: count > 0) {
+            VStack(spacing: 20) {
+                Text("Count: \(count)")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.black)
+                Button("Tap to Increment +1") {
+                    count += 1
+                    Evidence.callback("counterIncremented", ["count": count])
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
     }
