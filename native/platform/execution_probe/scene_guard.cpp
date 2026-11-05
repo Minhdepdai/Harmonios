@@ -27,12 +27,21 @@ extern "C" uint64_t hm_scene_probe_from_guest()
     inspectingUiSnapshot = previousInspecting;
     caughtSignal = previousSignal;
     if (previousProbe && (uiSnapshot.faulted || cancelledByScheduler)) {
-        caughtSignal = uiSnapshot.signal;
-        faultPc = uiSnapshot.faultPc;
-        faultAddress = uiSnapshot.faultAddress;
-        faultLr = uiSnapshot.faultLr;
-        std::copy(std::begin(uiSnapshot.faultArguments), std::end(uiSnapshot.faultArguments), faultArguments);
-        siglongjmp(*previousProbe, 1);
+        if (g_establishedWindow.load(std::memory_order_relaxed)) {
+            // Once the UI window has been established, secondary faults or background thread exits
+            // should not tear down the UI process. Keep the UI active!
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "UI window is established (0x%{public}llx); suppressing bail-out on fault/cancellation",
+                (unsigned long long)g_establishedWindow.load(std::memory_order_relaxed));
+            uiSnapshot.faulted = false;
+        } else {
+            caughtSignal = uiSnapshot.signal;
+            faultPc = uiSnapshot.faultPc;
+            faultAddress = uiSnapshot.faultAddress;
+            faultLr = uiSnapshot.faultLr;
+            std::copy(std::begin(uiSnapshot.faultArguments), std::end(uiSnapshot.faultArguments), faultArguments);
+            siglongjmp(*previousProbe, 1);
+        }
     }
     const auto priorRetries = uiSnapshot.retryCount;
     if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5 && !g_establishedWindow.load(std::memory_order_relaxed)) {

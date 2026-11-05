@@ -411,12 +411,12 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL)) {
-            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend.
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
+            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend / object_getClass.
             // On PAC-stripped / compatibility execution, if the masked pointer in x2, x17 or x13 is not a valid address,
             // return gracefully.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "objc retain/release/msgSend invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
+                "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
             state.regs[0] = 0;
             state.pc = state.regs[30];
@@ -434,16 +434,36 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && state.pc == gBase + 0x1f13cdf0ULL) {
+            // UIKit view state/animation update nil object dereference (ldr x24, [x22, #80] where x22 is NULL).
+            // Jump cleanly to epilogue at 0x19f13d2c4 to restore registers, free frame, and return!
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "UIKit view animation nil state recovered, jumped to epilogue pc=0x%{public}llx",
+                (unsigned long long)state.pc);
+            state.pc = gBase + 0x1f13d2c4ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : g_guestBegin;
-        if (gBase && (state.pc == gBase + 0x490e2bcULL || state.pc == gBase + 0x7f78a08ULL)) {
-            // UIKit assertion / abort: recover by skipping brk #0x1.
+        if (gBase && state.pc == gBase + 0x490e2bcULL) {
+            // UIKit assertion at 0x18490e2bc: displayConfiguration was nil on UIScreen mainScreen.
+            // Jump directly to the real function epilogue at 0x18490e260 to cleanly restore registers and return!
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "UIKit assertion/abort bypassed pc=0x%{public}llx",
+                "UIKit displayConfiguration assertion cleanly jumped to epilogue pc=0x%{public}llx",
                 (unsigned long long)state.pc);
-            state.pc = state.pc + 4;
+            state.pc = gBase + 0x490e260ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && state.pc == gBase + 0x7f78a08ULL) {
+            // abort() called: recover by returning to lr
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+            state.pc = state.regs[30];
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }

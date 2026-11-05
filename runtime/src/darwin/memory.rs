@@ -44,6 +44,8 @@ const MAP_SHARED: u32 = 0x0001;
 const MAP_PRIVATE: u32 = 0x0002;
 const MAP_FIXED: u32 = 0x0010;
 const MAP_ANON: u32 = 0x1000;
+const MAP_RESILIENT_CODESIGN: u32 = 0x2000;
+const MAP_RESILIENT_MEDIA: u32 = 0x4000;
 const MAP_UNIX03: u32 = 0x40000;
 const VM_FLAGS_ANYWHERE: u32 = 1;
 const MAX_MAPPING: u64 = 1 << 30;
@@ -112,7 +114,7 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     if flags & MAP_SHARED != 0 || flags & 3 != MAP_PRIVATE {
         return Some(Err(22)); // This runtime supports private mappings only.
     }
-    let allowed = MAP_PRIVATE | MAP_ANON | MAP_UNIX03;
+    let allowed = MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
     if flags & !allowed != 0 {
         return Some(Err(45));
     }

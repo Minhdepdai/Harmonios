@@ -915,7 +915,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 7] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 11] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -925,6 +925,11 @@ const RUNTIME_SERVICE_IMAGES: [&str; 7] = [
     "/System/Library/PrivateFrameworks/BoardServices.framework/BoardServices",
     "/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices",
     "/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices",
+    // FontServices and libGSFont provide system font catalog & discovery for CoreText/UIKit/SwiftUI.
+    "/System/Library/PrivateFrameworks/FontServices.framework/libFontParser.dylib",
+    "/System/Library/PrivateFrameworks/FontServices.framework/libGSFont.dylib",
+    "/System/Library/PrivateFrameworks/FontServices.framework/libGSFontCache.dylib",
+    "/System/Library/PrivateFrameworks/FontServices.framework/FontServices",
 ];
 
 /// Build the cache demand from the App's own dependency closure.

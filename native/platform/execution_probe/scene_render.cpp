@@ -220,9 +220,28 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     void *switchClass = getClass("UISwitch");
                     if (switchClass && callObjects(v, "isKindOfClass:", switchClass)) {
                         bool curOn = callCount(v, "isOn") != 0;
-                        callObjects(v, "setOn:animated:", reinterpret_cast<void *>(!curOn), reinterpret_cast<void *>(1));
+                        callObjects(v, "setOn:animated:", reinterpret_cast<void *>(!curOn), reinterpret_cast<void *>(0));
                         callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Toggled UISwitch %{public}p to %{public}d and sent valueChanged", v, !curOn ? 1 : 0);
+                    }
+                    void *sliderClass = getClass("UISlider");
+                    if (sliderClass && callObjects(v, "isKindOfClass:", sliderClass)) {
+                        using SetFloat = void (*)(void *, void *, float, bool);
+                        if (lookup(v, "setValue:animated:")) {
+                            reinterpret_cast<SetFloat>(lookup(v, "setValue:animated:"))(v, selector("setValue:animated:"), 0.8f, false);
+                        }
+                        callObject(v, "setNeedsLayout");
+                        callObject(v, "layoutIfNeeded");
+                        callObject(v, "setNeedsDisplay");
+                        void *slLayer = callObject(v, "layer");
+                        if (slLayer) {
+                            callObjects(slLayer, "setContents:", nullptr);
+                            callObject(slLayer, "setNeedsLayout");
+                            callObject(slLayer, "layoutIfNeeded");
+                            callObject(slLayer, "setNeedsDisplay");
+                        }
+                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Updated UISlider %{public}p to 0.8 and sent valueChanged", v);
                     }
                     void *btnClass = getClass("UIButton");
                     if (btnClass && callObjects(v, "isKindOfClass:", btnClass)) {
@@ -317,7 +336,7 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
     return ctf;
 }
 
-static void RegisterSystemFonts(uint64_t base) {
+void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     static bool fontsRegistered = false;
     if (fontsRegistered) return;
     fontsRegistered = true;
@@ -346,6 +365,7 @@ static void RegisterSystemFonts(uint64_t base) {
     }
 
     const char *fontPaths[] = {
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
         "/System/Library/Fonts/Core/PingFang.ttc",
         "/System/Library/Fonts/Core/PingFangUI.ttc",
         "/System/Library/Fonts/Core/SFUI.ttf",
@@ -363,6 +383,114 @@ static void RegisterSystemFonts(uint64_t base) {
     const auto ctRegGF = reinterpret_cast<CTRegisterGraphicsFont>(
         dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontManagerRegisterGraphicsFont"));
 
+    using Dlopen = void *(*)(const char *, int);
+    const auto dlopenFn = reinterpret_cast<Dlopen>(HmGuestObjcRuntimeSymbol("_dlopen"));
+    if (dlopenFn) {
+        void *gsH = dlopenFn("/System/Library/PrivateFrameworks/FontServices.framework/libGSFont.dylib", 2);
+        void *fsH = dlopenFn("/System/Library/PrivateFrameworks/FontServices.framework/FontServices", 2);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "FontServices dlopen: libGSFont=%{public}p FontServices=%{public}p", gsH, fsH);
+    }
+
+    // Set AppleLanguages in CoreFoundation preferences directly!
+    using CFPreferencesSetAppValueFn = void (*)(void *, void *, void *);
+    using CFPreferencesAppSynchronizeFn = bool (*)(void *);
+    const auto cfPrefSet = dlsym ? reinterpret_cast<CFPreferencesSetAppValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesSetAppValue")) : nullptr;
+    const auto cfPrefSync = dlsym ? reinterpret_cast<CFPreferencesAppSynchronizeFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFPreferencesAppSynchronize")) : nullptr;
+    using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
+    const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
+
+    if (cfPrefSet && cfPrefSync && cfArrayCreate && cfStringCreate) {
+        void *zh = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
+        void *en = cfStringCreate(nullptr, "en", 0x08000100);
+        const void *langsArr[] = { zh, en };
+        void *langsList = cfArrayCreate(nullptr, langsArr, 2, nullptr);
+        void *key = cfStringCreate(nullptr, "AppleLanguages", 0x08000100);
+        void *kCFPreferencesCurrentApp = cfStringCreate(nullptr, "kCFPreferencesCurrentApplication", 0x08000100);
+        void *kCFPreferencesAnyApp = cfStringCreate(nullptr, "kCFPreferencesAnyApplication", 0x08000100);
+
+        if (key && langsList) {
+            cfPrefSet(key, langsList, kCFPreferencesCurrentApp);
+            cfPrefSet(key, langsList, kCFPreferencesAnyApp);
+            cfPrefSync(kCFPreferencesCurrentApp);
+            cfPrefSync(kCFPreferencesAnyApp);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Set AppleLanguages in CFPreferences successfully!");
+        }
+    }
+
+    using GSFontInitFn = void (*)();
+    const auto gsFontInit = dlsym ? reinterpret_cast<GSFontInitFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "GSFontInitialize")) : nullptr;
+    if (gsFontInit) {
+        gsFontInit();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Called GSFontInitialize()");
+    }
+
+    using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
+    const auto ctFontCreateUI = dlsym ? reinterpret_cast<CTFontCreateUIFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateUIFontForLanguage")) : nullptr;
+    if (ctFontCreateUI) {
+        void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
+        void *uiFont = ctFontCreateUI(0 /* kCTFontUIFontSystem */, 32.0, zhStr);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFontCreateUIFontForLanguage(zh-Hans): %{public}p", uiFont);
+
+        using CTFontCopyCascadeListFn = void *(*)(void *, void *);
+        const auto ctFontCascade = dlsym ? reinterpret_cast<CTFontCopyCascadeListFn>(
+            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCopyDefaultCascadeListForLanguages")) : nullptr;
+        using CFArrayGetCountFn = int64_t (*)(void *);
+        using CFArrayGetValueFn = void *(*)(void *, int64_t);
+        const auto cfArrayGetCount = dlsym ? reinterpret_cast<CFArrayGetCountFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetCount")) : nullptr;
+        const auto cfArrayGetValue = dlsym ? reinterpret_cast<CFArrayGetValueFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetValueAtIndex")) : nullptr;
+        using CTFontDescCopyAttrFn = void *(*)(void *, void *);
+        const auto ctDescCopyAttr = dlsym ? reinterpret_cast<CTFontDescCopyAttrFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontDescriptorCopyAttribute")) : nullptr;
+        using CFStringGetCStringFn = bool (*)(void *, char *, int64_t, uint32_t);
+        const auto cfStrGetCString = dlsym ? reinterpret_cast<CFStringGetCStringFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringGetCString")) : nullptr;
+
+        using CFArrayCreateFn = void *(*)(void *, const void **, int64_t, void *);
+        const auto cfArrayCreate = dlsym ? reinterpret_cast<CFArrayCreateFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayCreate")) : nullptr;
+
+        if (uiFont && ctFontCascade && zhStr && cfArrayCreate && cfArrayGetCount && cfArrayGetValue) {
+            const void *vals[] = { zhStr };
+            void *langArray = cfArrayCreate(nullptr, vals, 1, nullptr);
+            void *cascades = ctFontCascade(uiFont, langArray);
+            if (langArray && cfRelease) cfRelease(langArray);
+            int64_t ccount = cascades ? cfArrayGetCount(cascades) : 0;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFont cascades count for zh-Hans: %{public}lld", (long long)ccount);
+            void *nameAttr = cfStringCreate(nullptr, "NSFontNameAttribute", 0x08000100);
+            for (int64_t ci = 0; ci < ccount && ci < 5; ++ci) {
+                void *cdesc = cfArrayGetValue(cascades, ci);
+                void *cname = (cdesc && ctDescCopyAttr && nameAttr) ? ctDescCopyAttr(cdesc, nameAttr) : nullptr;
+                char buf[128] = "null";
+                if (cname && cfStrGetCString) cfStrGetCString(cname, buf, sizeof(buf), 0x08000100);
+                if (cname && cfRelease) cfRelease(cname);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "  cascade[%{public}lld]: %{public}s", (long long)ci, buf);
+            }
+            if (nameAttr && cfRelease) cfRelease(nameAttr);
+            if (cascades && cfRelease) cfRelease(cascades);
+        }
+
+        struct CFRange { int64_t location; int64_t length; };
+        using CTFontCreateForStringFn = void *(*)(void *, void *, CFRange);
+        const auto ctFontForStr = dlsym ? reinterpret_cast<CTFontCreateForStringFn>(
+            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateForString")) : nullptr;
+        using CTFontCopyPostScriptNameFn = void *(*)(void *);
+        const auto ctFontCopyPS = dlsym ? reinterpret_cast<CTFontCopyPostScriptNameFn>(
+            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCopyPostScriptName")) : nullptr;
+        if (uiFont && ctFontForStr) {
+            void *testStr = cfStringCreate(nullptr, "鸿蒙", 0x08000100);
+            void *fbFont = testStr ? ctFontForStr(uiFont, testStr, {0, 2}) : nullptr;
+            void *psName = (fbFont && ctFontCopyPS) ? ctFontCopyPS(fbFont) : nullptr;
+            char psBuf[128] = "null";
+            if (psName && cfStrGetCString) cfStrGetCString(psName, psBuf, sizeof(psBuf), 0x08000100);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "CTFontCreateForString('鸿蒙') -> font=%{public}p name=%{public}s", fbFont, psBuf);
+            if (psName && cfRelease) cfRelease(psName);
+            if (fbFont && cfRelease) cfRelease(fbFont);
+            if (testStr && cfRelease) cfRelease(testStr);
+        }
+
+        if (zhStr && cfRelease) cfRelease(zhStr);
+    }
+
+    using GSFontRegisterURLFn = bool (*)(void *);
+    const auto gsFontRegURL = dlsym ? reinterpret_cast<GSFontRegisterURLFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "GSFontRegisterURL")) : nullptr;
+
     for (const char *path : fontPaths) {
         void *str = cfStringCreate(nullptr, path, 0x08000100 /* kCFStringEncodingUTF8 */);
         if (!str) continue;
@@ -370,6 +498,11 @@ static void RegisterSystemFonts(uint64_t base) {
         if (url) {
             void *err = nullptr;
             bool ok = false;
+            if (gsFontRegURL) {
+                ok = gsFontRegURL(url);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "GSFontRegisterURL(%{public}s): ok=%{public}d", path, ok ? 1 : 0);
+            }
             if (cgDataCreate && cgFontCreate && ctRegGF) {
                 void *prov = cgDataCreate(url);
                 if (prov) {
@@ -400,7 +533,7 @@ static void RegisterSystemFonts(uint64_t base) {
 
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
-    RegisterSystemFonts(base);
+    EnsureFontsInitialized(base);
     if (window && application && HasPendingGuestTouch()) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);
@@ -1036,13 +1169,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             }
                         }
                         void *labelClass = getClass("UILabel");
-                        if (labelClass && callObjects(sv, "isKindOfClass:", labelClass)) {
-                            void *font = CreateSystemFontFromDisk("/System/Library/Fonts/Core/PingFang.ttc", 32.0);
-                            if (font) {
-                                callObjects(sv, "setFont:", font);
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Assigned PingFang.ttc font to UILabel %{public}p", sv);
-                            }
-                        }
                         callObject(sv, "setNeedsLayout");
                         callObject(sv, "layoutIfNeeded");
                         callObject(sv, "setNeedsDisplay");

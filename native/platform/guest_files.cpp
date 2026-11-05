@@ -139,6 +139,14 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
     int fd = -1;
     const uint32_t error = OpenConfined(image, path, nativeFlags, &fd);
+    {
+        const char tag[] = "[open-attempt] ";
+        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(tag), sizeof(tag) - 1);
+        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(path), std::strlen(path));
+        char errBuf[32];
+        int errLen = snprintf(errBuf, sizeof(errBuf), " -> err=%u\n", error);
+        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(errBuf), errLen);
+    }
     if (error) {
         const char prefix[] = "[open failed] ";
         hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(prefix), sizeof(prefix) - 1);

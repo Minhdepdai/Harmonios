@@ -244,6 +244,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         applicationClass, sharedSelector);
     uiSnapshot.application = reinterpret_cast<uint64_t>(application);
     if (!application) return 0;
+    EnsureFontsInitialized(base);
     applicationEstablished.store(true, std::memory_order_release);
     const char *const applicationSelectors[] = {
         "_createSceneForSession:",
