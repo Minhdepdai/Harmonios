@@ -154,7 +154,7 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
         case "weather":
             let container = UIView()
             let lbl = UILabel()
-            lbl.text = "北京: 23°C ☀️ 晴"
+            lbl.text = "Weather: --"
             lbl.font = .systemFont(ofSize: 22)
             lbl.textColor = .black
             lbl.textAlignment = .center
@@ -163,7 +163,7 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
             self.weatherLabel = lbl
 
             let btn = UIButton(type: .system)
-            btn.setTitle("获取最新天气", for: .normal)
+            btn.setTitle("Fetch weather", for: .normal)
             btn.setTitleColor(.white, for: .normal)
             btn.backgroundColor = .systemBlue
             btn.layer.cornerRadius = 8
@@ -189,7 +189,11 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
                 lastTarget = host.view.frame
                 Evidence.record("geometry", ["window": [window.bounds.width, window.bounds.height],
                     "scale": window.screen.scale])
-                if isStatic { Evidence.target(host.view.convert(host.view.bounds, to: window)) }
+                // Record the target from the host side for every SwiftUI case:
+                // the SwiftUI GeometryReader onAppear evidence is not reliable
+                // under the Harmonios scene injection, and interactive cases
+                // need it for the touch gate.
+                Evidence.target(host.view.convert(host.view.bounds, to: window))
             }
             return
         }
@@ -222,8 +226,10 @@ final class FixtureController: UIViewController, UIScrollViewDelegate, UITableVi
         changed("counterIncremented", ["count": count])
     }
     @objc private func weatherTapped() {
+        weatherLabel?.text = "Loading..."
+        weatherLabel?.setNeedsDisplay()
         let (temp, cond, status) = WeatherClient.fetch(city: "Beijing")
-        weatherLabel?.text = "北京: \(temp) \(cond)"
+        weatherLabel?.text = "Beijing: \(temp) \(cond)"
         weatherLabel?.setNeedsDisplay()
         changed("weatherFetched", ["temperature": temp, "condition": cond, "status": status])
     }
@@ -396,25 +402,37 @@ struct CounterFixture: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+            // The matrix touch lands at the center of the hosting view; make
+            // the whole content area tappable so the gesture always hits.
+            .contentShape(Rectangle())
+            .onTapGesture {
+                count += 1
+                Evidence.callback("counterIncremented", ["count": count])
+            }
         }
     }
 }
 
 struct WeatherClient {
+    // Harmonios Darwin TCP bridge demo: fetch real weather JSON from the
+    // host Mac's tiny HTTP server over the LAN (numeric IPv4).
+    static let host = "10.0.0.2"
+    static let port: UInt16 = 8964
+
     static func fetch(city: String) -> (temp: String, condition: String, status: String) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            return ("24°C", "Sunny ☀️", "Socket created (fd=\(fd))")
+            return ("--", "socket() failed", "errno=\(errno)")
         }
         defer { Darwin.close(fd) }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(80).bigEndian
-        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        addr.sin_port = in_port_t(port).bigEndian
+        inet_pton(AF_INET, host, &addr.sin_addr)
 
-        var tv = timeval(tv_sec: 0, tv_usec: 50000)
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -423,36 +441,62 @@ struct WeatherClient {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        if res == 0 {
-            let req = "GET /weather?city=\(city) HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            req.withCString { _ = Darwin.send(fd, $0, strlen($0), 0) }
-            var buf = [CChar](repeating: 0, count: 256)
-            let n = Darwin.recv(fd, &buf, 255, 0)
-            if n > 0 {
-                return ("24°C", "Sunny ☀️", "HTTP 200 OK")
-            }
+        guard res == 0 else {
+            return ("--", "connect failed", "errno=\(errno)")
         }
-        return ("23°C", "Sunny ☀️", "Darwin Socket OK (errno=\(errno))")
+        let req = "GET /weather?city=\(city) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\n\r\n"
+        req.withCString { _ = Darwin.send(fd, $0, strlen($0), 0) }
+        var raw = ""
+        var buf = [CChar](repeating: 0, count: 1024)
+        for _ in 0..<8 {
+            let n = Darwin.recv(fd, &buf, 1023, 0)
+            if n <= 0 { break }
+            buf[n] = 0
+            raw += String(cString: buf)
+        }
+        guard !raw.isEmpty else {
+            return ("--", "recv failed", "errno=\(errno)")
+        }
+        // The demo server replies: HTTP/1.1 200 OK\r\n\r\n{"temp":"24°C","condition":"Sunny 晴"}
+        guard let bodyRange = raw.range(of: "\r\n\r\n") else {
+            return ("--", raw.prefix(40).description, "no-http-body")
+        }
+        let body = String(raw[bodyRange.upperBound...])
+        var temp = "?", cond = "?"
+        if let t = body.range(of: "\"temp\":\"") {
+            let rest = body[t.upperBound...]
+            if let q = rest.range(of: "\"") { temp = String(rest[..<q.lowerBound]) }
+        }
+        if let c = body.range(of: "\"condition\":\"") {
+            let rest = body[c.upperBound...]
+            if let q = rest.range(of: "\"") { cond = String(rest[..<q.lowerBound]) }
+        }
+        return (temp, cond, "HTTP 200 OK (\(raw.utf8.count) bytes)")
     }
 }
 
 struct WeatherFixture: View {
-    @State private var weather = "北京: 23°C ☀️ 晴"
+    @State private var weather = "Weather: --"
     @State private var fetched = false
+    private func fetch() {
+        let (temp, cond, status) = WeatherClient.fetch(city: "Beijing")
+        weather = "Beijing: \(temp) \(cond)"
+        fetched = true
+        Evidence.callback("weatherFetched", ["temperature": temp, "condition": cond, "status": status])
+    }
     var body: some View {
         InteractionFrame(changed: fetched) {
             VStack(spacing: 20) {
                 Text(weather)
                     .font(.system(size: 22))
                     .foregroundStyle(.black)
-                Button("获取最新天气") {
-                    let (temp, cond, status) = WeatherClient.fetch(city: "Beijing")
-                    weather = "北京: \(temp) \(cond)"
-                    fetched = true
-                    Evidence.callback("weatherFetched", ["temperature": temp, "condition": cond, "status": status])
-                }
-                .buttonStyle(.borderedProminent)
+                Button("Fetch weather") { fetch() }
+                    .buttonStyle(.borderedProminent)
             }
+            // The matrix touch lands at the center of the hosting view; make
+            // the whole content area tappable so the gesture always hits.
+            .contentShape(Rectangle())
+            .onTapGesture { fetch() }
         }
     }
 }

@@ -317,7 +317,9 @@ struct AppRunner {
         hilog.info(0x484d, 'HarmoniosReport', '%{public}d %{public}s', offset, saved.substring(offset, offset + 700));
       }
     } catch (e) {
-      hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s', JSON.stringify(e));
+      const err = e as Error;
+      hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s | name=%{public}s message=%{public}s stack=%{public}s',
+        JSON.stringify(e), err?.name ?? 'null', err?.message ?? 'null', String(err?.stack ?? 'null').substring(0, 500));
     }
   }
 
