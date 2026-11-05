@@ -11,7 +11,7 @@ impl MigSubsystem for VmSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 4811 | 4813 | 4829)
+        matches!(id, 4807 | 4811 | 4813 | 4829)
     }
 
     fn dispatch(
@@ -24,6 +24,56 @@ impl MigSubsystem for VmSubsystem {
             return None;
         }
         match request.id {
+            4807 => {
+                if request.size != 56 {
+                    return None;
+                }
+                let src = request.quad(32)?;
+                let size = request.quad(40)?;
+                let dst = request.quad(48)?;
+                let error = if size == 0 {
+                    0
+                } else if size > 64 * 1024 * 1024 {
+                    1
+                } else if let (Some(read), Some(write)) = (process.copy_in, process.copy_out) {
+                    let mut buf = vec![0u8; size as usize];
+                    let r1 = unsafe {
+                        read(
+                            process.host_context,
+                            src,
+                            buf.as_mut_ptr(),
+                            size as usize,
+                        )
+                    };
+                    let r2 = if r1 == 0 {
+                        unsafe {
+                            write(
+                                process.host_context,
+                                dst,
+                                buf.as_ptr(),
+                                size as usize,
+                            )
+                        }
+                    } else {
+                        1
+                    };
+                    if r1 == 0 && r2 == 0 {
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                let mut reply = [0u8; 72];
+                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_word(&mut reply, 32, error);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 36,
+                    complex: false,
+                })
+            }
             4811 => {
                 if request.size != 100
                     || !request.is_complex()

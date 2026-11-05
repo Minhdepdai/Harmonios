@@ -277,8 +277,126 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
     }
 }
 
+static void *CreateSystemFontFromDisk(const char *path, double size) {
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym) return nullptr;
+
+    using CFURLCreate = void *(*)(void *, void *, int, bool);
+    using CFStringCreate = void *(*)(void *, const char *, uint32_t);
+    using CGDataProviderCreateWithURL = void *(*)(void *);
+    using CGFontCreateWithDataProvider = void *(*)(void *);
+    using CTFontCreateWithGraphicsFontFn = void *(*)(void *, double, void *, void *);
+    using CFReleaseFn = void (*)(const void *);
+
+    const auto cfStringCreate = reinterpret_cast<CFStringCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString"));
+    const auto cfUrlCreate = reinterpret_cast<CFURLCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFURLCreateWithFileSystemPath"));
+    const auto cgDataCreate = reinterpret_cast<CGDataProviderCreateWithURL>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCreateWithURL"));
+    const auto cgFontCreate = reinterpret_cast<CGFontCreateWithDataProvider>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGFontCreateWithDataProvider"));
+    const auto ctFontCreate = reinterpret_cast<CTFontCreateWithGraphicsFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateWithGraphicsFont"));
+    const auto cfRelease = reinterpret_cast<CFReleaseFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease"));
+
+    if (!cfStringCreate || !cfUrlCreate || !cgDataCreate || !cgFontCreate || !ctFontCreate) return nullptr;
+
+    void *str = cfStringCreate(nullptr, path, 0x08000100);
+    if (!str) return nullptr;
+    void *url = cfUrlCreate(nullptr, str, 0, false);
+    if (cfRelease) cfRelease(str);
+    if (!url) return nullptr;
+
+    void *prov = cgDataCreate(url);
+    if (cfRelease) cfRelease(url);
+    if (!prov) return nullptr;
+
+    void *gf = cgFontCreate(prov);
+    if (cfRelease) cfRelease(prov);
+    if (!gf) return nullptr;
+
+    void *ctf = ctFontCreate(gf, size, nullptr, nullptr);
+    if (cfRelease) cfRelease(gf);
+    return ctf;
+}
+
+static void RegisterSystemFonts(uint64_t base) {
+    static bool fontsRegistered = false;
+    if (fontsRegistered) return;
+    fontsRegistered = true;
+
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym) return;
+
+    using CFURLCreate = void *(*)(void *, void *, int, bool);
+    using CFStringCreate = void *(*)(void *, const char *, uint32_t);
+    using CTRegisterURL = bool (*)(void *, uint32_t, void **);
+    using CFReleaseFn = void (*)(const void *);
+
+    const auto cfStringCreate = reinterpret_cast<CFStringCreate>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString"));
+    const auto cfUrlCreate = reinterpret_cast<CFURLCreate>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFURLCreateWithFileSystemPath"));
+    const auto ctRegister = reinterpret_cast<CTRegisterURL>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontManagerRegisterFontsForURL"));
+    const auto cfRelease = reinterpret_cast<CFReleaseFn>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease"));
+
+    if (!cfStringCreate || !cfUrlCreate || !ctRegister) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "CTFontManager entry points unavailable");
+        return;
+    }
+
+    const char *fontPaths[] = {
+        "/System/Library/Fonts/Core/PingFang.ttc",
+        "/System/Library/Fonts/Core/PingFangUI.ttc",
+        "/System/Library/Fonts/Core/SFUI.ttf",
+        "/System/Library/Fonts/SF-Pro.ttf"
+    };
+
+    using CGDataProviderCreateWithURL = void *(*)(void *);
+    using CGFontCreateWithDataProvider = void *(*)(void *);
+    using CTRegisterGraphicsFont = bool (*)(void *, void **);
+
+    const auto cgDataCreate = reinterpret_cast<CGDataProviderCreateWithURL>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCreateWithURL"));
+    const auto cgFontCreate = reinterpret_cast<CGFontCreateWithDataProvider>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGFontCreateWithDataProvider"));
+    const auto ctRegGF = reinterpret_cast<CTRegisterGraphicsFont>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontManagerRegisterGraphicsFont"));
+
+    for (const char *path : fontPaths) {
+        void *str = cfStringCreate(nullptr, path, 0x08000100 /* kCFStringEncodingUTF8 */);
+        if (!str) continue;
+        void *url = cfUrlCreate(nullptr, str, 0 /* kCFURLPOSIXPathStyle */, false);
+        if (url) {
+            void *err = nullptr;
+            bool ok = false;
+            if (cgDataCreate && cgFontCreate && ctRegGF) {
+                void *prov = cgDataCreate(url);
+                if (prov) {
+                    void *gf = cgFontCreate(prov);
+                    if (gf) {
+                        ok = ctRegGF(gf, &err);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "CTFontManagerRegisterGraphicsFont(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
+                        if (cfRelease) cfRelease(gf);
+                    }
+                    if (cfRelease) cfRelease(prov);
+                }
+            }
+            if (!ok && ctRegister) {
+                ok = ctRegister(url, 1 /* kCTFontManagerScopeProcess */, &err);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "CTFontManagerRegisterFontsForURL(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
+            }
+            if (cfRelease) cfRelease(url);
+        }
+        if (cfRelease) cfRelease(str);
+    }
+}
+
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
+    RegisterSystemFonts(base);
     if (window && application && HasPendingGuestTouch()) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);
@@ -612,9 +730,93 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             }
             void *contents = callObject(curLayer, "contents");
             const char *contentsClass = contents ? getClassName(getObjectClass(contents)) : "nil";
+            const auto bounds = readRect(curLayer, "bounds");
+            const auto frame = readRect(curLayer, "frame");
+            using Dlsym = void *(*)(void *, const char *);
+            using CGImgSize = size_t (*)(void *);
+            const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+            const auto imgWidth = dlsym ? reinterpret_cast<CGImgSize>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageGetWidth")) : nullptr;
+            const auto imgHeight = dlsym ? reinterpret_cast<CGImgSize>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageGetHeight")) : nullptr;
+            size_t iw = (contents && imgWidth) ? imgWidth(contents) : 0;
+            size_t ih = (contents && imgHeight) ? imgHeight(contents) : 0;
+            using CFCopyTypeIDDesc = void *(*)(uint64_t);
+            using CFGetTypeIDFn = uint64_t (*)(void *);
+            const auto cfGetTypeID = dlsym ? reinterpret_cast<CFGetTypeIDFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFGetTypeID")) : nullptr;
+            const auto cfCopyDesc = dlsym ? reinterpret_cast<CFCopyTypeIDDesc>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFCopyTypeIDDescription")) : nullptr;
+            const char *cfName = nullptr;
+            if (contents && cfGetTypeID && cfCopyDesc) {
+                void *desc = cfCopyDesc(cfGetTypeID(contents));
+                if (desc) cfName = reinterpret_cast<const char *>(callObject(desc, "UTF8String"));
+            }
+            if (depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore")) {
+                using CreateColorSpace = void *(*)();
+                using ReleaseColorSpace = void (*)(void *);
+                using CreateBitmapContext = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+                using ReleaseContext = void (*)(void *);
+                const auto createColorSpace = reinterpret_cast<CreateColorSpace>(hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
+                const auto releaseColorSpace = reinterpret_cast<ReleaseColorSpace>(hm_pac_sign_pointer(base + 0x3c31b80, 0, 0));
+                const auto createBitmapCtx = reinterpret_cast<CreateBitmapContext>(hm_pac_sign_pointer(base + 0x3c49148, 0, 0));
+                const auto releaseCtx = reinterpret_cast<ReleaseContext>(hm_pac_sign_pointer(base + 0x3fed2f8, 0, 0));
+                using MakeImage = void *(*)(void *);
+                const auto makeImg = dlsym ? reinterpret_cast<MakeImage>(
+                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextCreateImage")) : nullptr;
+
+                if (bounds.w > 0 && bounds.h > 0 && createColorSpace && createBitmapCtx && makeImg) {
+                    size_t bw = static_cast<size_t>(bounds.w * 2);
+                    size_t bh = static_cast<size_t>(bounds.h * 2);
+                    void *cs = createColorSpace();
+                    std::vector<uint8_t> lbuf(bw * bh * 4, 0);
+                    void *bctx = createBitmapCtx(lbuf.data(), bw, bh, 8, bw * 4, cs, 0x2002);
+                    if (bctx) {
+                        using FillColor = void (*)(void *, double, double, double, double);
+                        using FillRect = void (*)(void *, double, double, double, double);
+                        const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
+                        const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                        if (setFill && fillRect) {
+                            setFill(bctx, 1.0, 1.0, 1.0, 1.0);
+                            fillRect(bctx, 0, 0, bw, bh);
+                        }
+                        using ScaleContext = void (*)(void *, double, double);
+                        const auto scale = reinterpret_cast<ScaleContext>(hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
+                        if (scale) scale(bctx, 2.0, 2.0);
+                        callObjects(curLayer, "renderInContext:", bctx);
+                        size_t darkCount = 0;
+                        for (size_t p = 0; p + 3 < lbuf.size(); p += 4) {
+                            if (lbuf[p+3] > 50 && (lbuf[p] < 100 || lbuf[p+1] < 100 || lbuf[p+2] < 100)) darkCount++;
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "renderInContext %{public}s: darkCount=%{public}zu total=%{public}zu",
+                            className ? className : "", darkCount, bw * bh);
+                        void *img = makeImg(bctx);
+                        if (img) {
+                            callObjects(curLayer, "setDelegate:", nullptr);
+                            callObjects(curLayer, "setContents:", img);
+                            using SetScaleFn = void (*)(void *, void *, double);
+                            if (lookup(curLayer, "setContentsScale:")) {
+                                reinterpret_cast<SetScaleFn>(lookup(curLayer, "setContentsScale:"))(
+                                    curLayer, selector("setContentsScale:"), 2.0);
+                            }
+                            void *calayerClass = getClass("CALayer");
+                            if (calayerClass) {
+                                using SetClassFn = void *(*)(void *, void *);
+                                const auto setClass = dlsym ? reinterpret_cast<SetClassFn>(
+                                    dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "object_setClass")) : nullptr;
+                                if (setClass) setClass(curLayer, calayerClass);
+                            }
+                            contents = img;
+                            contentsClass = "CGImage";
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Rendered CABackingStore layer %{public}p to CGImage %{public}p (%{public}zux%{public}zu)",
+                                curLayer, img, bw, bh);
+                        }
+                        if (releaseCtx) releaseCtx(bctx);
+                    }
+                    if (cs && releaseColorSpace) releaseColorSpace(cs);
+                }
+            }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s contents=%{public}p (%{public}s) rgba=(%{public}.2f,%{public}.2f,%{public}.2f,%{public}.2f)",
-                depth, curLayer, className ? className : "null", delName, contents, contentsClass, r, g, b, a);
+                "Tree[%{public}d] layer=%{public}p class=%{public}s del=%{public}s b=(%{public}.1f,%{public}.1f,%{public}.1fx%{public}.1f) f=(%{public}.1f,%{public}.1f,%{public}.1fx%{public}.1f) contents=%{public}p (%{public}s, cf=%{public}s)",
+                depth, curLayer, className ? className : "null", delName, bounds.x, bounds.y, bounds.w, bounds.h, frame.x, frame.y, frame.w, frame.h, contents, contentsClass, cfName ? cfName : "nil");
             void *subs = callObject(curLayer, "sublayers");
             if (subs) {
                 size_t c = callCount(subs, "count");
@@ -715,6 +917,12 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         // queue. Do not forward appearance twice or nest another RunLoop here;
         // later scene retries inspect the tree produced by normal scheduling.
         if (rootView) {
+            void *viewBg = callObject(rootView, "backgroundColor");
+            void *rootLayer = callObject(rootView, "layer");
+            if (viewBg && rootLayer && !callObject(rootLayer, "backgroundColor")) {
+                void *cgColor = callObject(viewBg, "CGColor");
+                if (cgColor) callObjects(rootLayer, "setBackgroundColor:", cgColor);
+            }
             callObject(rootView, "setNeedsLayout");
             callObject(rootView, "layoutIfNeeded");
             callObject(rootView, "setNeedsDisplay");
@@ -724,6 +932,14 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 for (size_t i = 0; i < subCount; ++i) {
                     void *sv = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                     if (sv) {
+                        void *labelClass = getClass("UILabel");
+                        if (labelClass && callObjects(sv, "isKindOfClass:", labelClass)) {
+                            void *font = CreateSystemFontFromDisk("/System/Library/Fonts/Core/PingFang.ttc", 32.0);
+                            if (font) {
+                                callObjects(sv, "setFont:", font);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Assigned PingFang.ttc font to UILabel %{public}p", sv);
+                            }
+                        }
                         callObject(sv, "setNeedsLayout");
                         callObject(sv, "layoutIfNeeded");
                         callObject(sv, "setNeedsDisplay");
@@ -854,6 +1070,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         if (layer) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== RootView Layer Tree immediately before CARenderer ===");
                             dumpLayers(layer, 0);
+                            callObject(getClass("CATransaction"), "flush");
                         }
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
@@ -892,57 +1109,20 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         } else {
                             convertSnapshot = true;
                             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                                "real CARenderer result=%{public}d visible=%{public}d; trying UIKit view hierarchy",
-                                realResult, visible ? 1 : 0);
-                            using BeginImage = void (*)(double, double, bool, double);
-                            using GetImage = void *(*)();
-                            using EndImage = void (*)();
-                            using DrawImage = void (*)(void *, double, double, double, double, void *);
-                            const auto begin = reinterpret_cast<BeginImage>(GuestObjcRuntimeSymbol(
-                                "_UIGraphicsBeginImageContextWithOptions"));
-                            const auto getImage = reinterpret_cast<GetImage>(GuestObjcRuntimeSymbol(
-                                "_UIGraphicsGetImageFromCurrentImageContext"));
-                            const auto end = reinterpret_cast<EndImage>(GuestObjcRuntimeSymbol("_UIGraphicsEndImageContext"));
-                            const auto drawImage = reinterpret_cast<DrawImage>(GuestObjcRuntimeSymbol("_CGContextDrawImage"));
-                            if (begin && getImage && end && drawImage) {
-                                begin(width, height, false, 0.0);
-                                const auto drawSelector = selector("drawViewHierarchyInRect:afterScreenUpdates:");
-                                const auto drawImplementation = lookup(rootView,
-                                    "drawViewHierarchyInRect:afterScreenUpdates:");
-                                using DrawHierarchy = bool (*)(void *, void *, double, double, double, double, bool);
-                                if (drawImplementation) {
-                                    reinterpret_cast<DrawHierarchy>(drawImplementation)(rootView, drawSelector,
-                                        0, 0, width, height, true);
+                                "rendering view hierarchy via renderInContext: width=%{public}u height=%{public}u", width, height);
+                            std::fill(pixels.begin(), pixels.end(), 255);
+                            double scaleX = 1, scaleY = 1;
+                            if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h, &scaleX, &scaleY)) {
+                                using ScaleContext = void (*)(void *, double, double);
+                                const auto scale = reinterpret_cast<ScaleContext>(
+                                    hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
+                                if (scale) {
+                                    scale(ctx, scaleX, scaleY);
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
                                 }
-                                void *image = getImage();
-                                void *cgImage = image ? callObject(image, "CGImage") : nullptr;
-                                if (cgImage) drawImage(ctx, 0, 0, width, height, cgImage);
-                                end();
-                                visible = false;
-                                for (size_t index = 0; index + 3 < pixels.size(); index += 4) {
-                                    if (pixels[index + 3] && (pixels[index] || pixels[index + 1] || pixels[index + 2])) {
-                                        visible = true;
-                                        break;
-                                    }
-                                }
-                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                    "UIKit view hierarchy visible=%{public}d", visible ? 1 : 0);
                             }
-                            if (!visible) {
-                                double scaleX = 1, scaleY = 1;
-                                if (hm_snapshot_scale(width, height, windowBounds.w, windowBounds.h,
-                                        &scaleX, &scaleY)) {
-                                    using ScaleContext = void (*)(void *, double, double);
-                                    const auto scale = reinterpret_cast<ScaleContext>(
-                                        hm_pac_sign_pointer(base + 0x3d31514, 0, 0));
-                                    if (scale) {
-                                        scale(ctx, scaleX, scaleY);
-                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                            "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
-                                    }
-                                }
-                                callObjects(layer, "renderInContext:", ctx);
-                            }
+                            callObjects(layer, "renderInContext:", ctx);
                         }
                         if (convertSnapshot) {
                             const bool converted = hm_rgba_to_bgra_bottom_up(

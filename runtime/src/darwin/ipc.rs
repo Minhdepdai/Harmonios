@@ -419,7 +419,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let thread_running = a[3] as u32 == 0x103 && id == 3412 && request_size == 312;
     if !(matches!(
         request_size,
-        24 | 36 | 40 | 48 | 52 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
+        24 | 36 | 40 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
     ) || (restartable && (36..=1060).contains(&request_size))
         || registry_path
         || port_limits_rpc
@@ -455,7 +455,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4811 | 4813 | 4829 | 8000 | 8001
+                3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 1000 && known_clock != 0 && remote == known_clock)

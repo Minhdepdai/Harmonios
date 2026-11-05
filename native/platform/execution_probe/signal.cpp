@@ -377,6 +377,20 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
 
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
+#if defined(__aarch64__)
+    if (context && (number == SIGSEGV || number == SIGBUS || number == SIGTRAP)) {
+        static unsigned sigLogCount = 0;
+        if (sigLogCount++ < 50) {
+            auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+            uint32_t insn = 0;
+            if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "ProbeSignal entry: signo=%{public}d pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x activeProbe=%{public}p",
+                number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                insn, activeProbe);
+        }
+    }
+#endif
     if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
