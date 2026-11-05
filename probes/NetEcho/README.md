@@ -8,7 +8,9 @@ Coverage:
 
 - socket creation and close;
 - IPv4 `connect`, including `ECONNREFUSED` on loopback port 1;
-- `F_GETFL`/`F_SETFL`, `O_NONBLOCK`, and `EINPROGRESS` on TEST-NET-1;
+- `F_GETFL`/`F_SETFL`, `O_NONBLOCK`, and `EINPROGRESS` completion;
+- `poll`/`select` write readiness and Socket `EVFILT_WRITE`/`EVFILT_READ`;
+- `getsockopt(SO_ERROR)` for success and refused, including a second read clearing the error;
 - `send`/`recv`, `sendto`/`recvfrom`, and Socket FD `write`/`read`;
 - successful partial-I/O loops, payload comparison, `shutdown`, and close.
 
@@ -71,4 +73,6 @@ A final process exit or an outer diagnostic timeout is not itself the network
 result. Acceptance requires the actual `start`, `echo_connect`, three
 `echo_round_trip`, `shutdown`, `close`, and `pass` records, plus matching server
 bytes/hash. Negative-case records must contain Darwin `ECONNREFUSED=61` and
-`EINPROGRESS=36`.
+`EINPROGRESS=36`. Readiness acceptance additionally requires `poll_write`,
+`select_write`, `kevent_write`, `kevent_read`, `socket_error_connect`, and
+`socket_error_clear`.

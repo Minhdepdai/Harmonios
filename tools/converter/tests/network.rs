@@ -59,6 +59,12 @@ fn native_network_loopback_and_darwin_abi() {
         "missing real nonblocking connect observation: {stdout}"
     );
     assert!(
+        stdout.contains(
+            "Native readiness: revents, POLLNVAL, negative fd, asynchronous SO_ERROR=61 and read-clear passed"
+        ),
+        "missing native readiness result: {stdout}"
+    );
+    assert!(
         stdout.trim_end().ends_with(
             "Native network: loopback echo=16384 bytes; refused=61; address conversion, partial send/recv, backend read/write and close passed"
         ),

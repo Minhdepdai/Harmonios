@@ -6,6 +6,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -25,6 +27,15 @@ constexpr uint32_t kDarwinMsgMask = kDarwinMsgOob | kDarwinMsgPeek |
 constexpr uint32_t kDarwinONonblock = 0x4;
 constexpr uint32_t kDarwinFGetfl = 3;
 constexpr uint32_t kDarwinFSetfl = 4;
+constexpr uint32_t kDarwinPollIn = 0x01;
+constexpr uint32_t kDarwinPollPri = 0x02;
+constexpr uint32_t kDarwinPollOut = 0x04;
+constexpr uint32_t kDarwinPollErr = 0x08;
+constexpr uint32_t kDarwinPollHup = 0x10;
+constexpr uint32_t kDarwinPollNval = 0x20;
+constexpr uint32_t kDarwinPollInputMask = kDarwinPollIn |
+    kDarwinPollPri | kDarwinPollOut;
+constexpr size_t kMaxPollDescriptors = 64;
 
 int HostNoSignalFlag()
 {
@@ -219,4 +230,77 @@ extern "C" uint32_t hm_guest_net_fcntl(const void *, int32_t descriptor,
         return 0;
     }
     return 22;
+}
+
+extern "C" uint32_t hm_guest_net_socket_error(const void *, int32_t descriptor,
+    int32_t *value)
+{
+    if (!value) return 14;
+    *value = 0;
+    int pending = 0;
+    socklen_t length = sizeof(pending);
+    if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &pending, &length) != 0) {
+        return HmDarwinError(errno);
+    }
+    if (length != sizeof(pending)) return 5;
+    // getsockopt succeeded even when the pending socket error is nonzero.
+    // SO_ERROR is read-and-clear on both Darwin and the supported host APIs.
+    *value = static_cast<int32_t>(HmDarwinError(pending));
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
+    size_t count, int32_t timeout, uint32_t *ready_count)
+{
+    if (!ready_count) return 14;
+    *ready_count = 0;
+    if ((!items && count) || timeout < -1) return !items && count ? 14 : 22;
+    if (count > kMaxPollDescriptors) return 45;
+
+    pollfd host[kMaxPollDescriptors] {};
+    for (size_t index = 0; index < count; ++index) {
+        items[index].revents = 0;
+        items[index].reserved = 0;
+        items[index].data = 0;
+        host[index].fd = items[index].descriptor;
+        if (items[index].descriptor < 0) continue;
+        if (items[index].events & ~kDarwinPollInputMask) return 22;
+        short events = 0;
+        if (items[index].events & kDarwinPollIn) events |= POLLIN;
+        if (items[index].events & kDarwinPollPri) events |= POLLPRI;
+        if (items[index].events & kDarwinPollOut) events |= POLLOUT;
+        host[index].events = events;
+    }
+
+    const int polled = poll(host, count, timeout);
+    if (polled < 0) return HmDarwinError(errno);
+
+    uint32_t ready = 0;
+    for (size_t index = 0; index < count; ++index) {
+        uint32_t revents = 0;
+        if (host[index].revents & POLLIN) revents |= kDarwinPollIn;
+        if (host[index].revents & POLLPRI) revents |= kDarwinPollPri;
+        if (host[index].revents & POLLOUT) revents |= kDarwinPollOut;
+        if (host[index].revents & POLLERR) revents |= kDarwinPollErr;
+        if (host[index].revents & POLLHUP) revents |= kDarwinPollHup;
+        if (host[index].revents & POLLNVAL) revents |= kDarwinPollNval;
+        items[index].revents = revents;
+        if (revents) ++ready;
+
+        // Socket kqueue READ reports bytes available without consuming them.
+        // Include EOF/error wakeups so an empty read-side returns data=0.
+        if ((items[index].events & kDarwinPollIn) &&
+            (revents & (kDarwinPollIn | kDarwinPollErr | kDarwinPollHup))) {
+            int available = 0;
+            if (ioctl(items[index].descriptor, FIONREAD, &available) != 0) {
+                *ready_count = 0;
+                return HmDarwinError(errno);
+            }
+            items[index].data = available;
+        }
+        // TODO: EVFILT_WRITE data needs Darwin send-buffer space semantics;
+        // it remains zero in the current readiness-only ABI.
+    }
+    *ready_count = ready;
+    return 0;
 }

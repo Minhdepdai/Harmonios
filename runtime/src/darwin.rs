@@ -73,7 +73,8 @@ pub type CodeSignatureBlob = unsafe extern "C" fn(*const c_void, u32, u64, u64) 
 pub type ResolveFileId = unsafe extern "C" fn(*const c_void, u64, u64, *mut u8, *mut usize) -> u32;
 pub type ValidateDynamicThread = unsafe extern "C" fn(*const c_void, u64, u64, u32) -> u32;
 pub use network::{
-    HmNetAddress, NetConnect, NetFcntl, NetReceive, NetSend, NetShutdown, NetSocketCreate,
+    HmNetAddress, HmNetPollFd, NetConnect, NetFcntl, NetPoll, NetReceive, NetSend, NetShutdown,
+    NetSocketCreate, NetSocketError,
 };
 
 const CARRY: u64 = 1 << 29;
@@ -164,6 +165,8 @@ pub struct Process {
     pub(crate) net_receive: Option<NetReceive>,
     pub(crate) net_shutdown: Option<NetShutdown>,
     pub(crate) net_fcntl: Option<NetFcntl>,
+    pub(crate) net_socket_error: Option<NetSocketError>,
+    pub(crate) net_poll: Option<NetPoll>,
     pub(crate) code_signature_blob: Option<CodeSignatureBlob>,
     pub(crate) resolve_file_id: Option<ResolveFileId>,
     pub(crate) files: crate::vfs::Files,
@@ -315,6 +318,8 @@ impl Process {
             net_receive: None,
             net_shutdown: None,
             net_fcntl: None,
+            net_socket_error: None,
+            net_poll: None,
             code_signature_blob: None,
             resolve_file_id: None,
             files: crate::vfs::Files::default(),
@@ -381,8 +386,10 @@ impl Process {
             399 => 6,
             403 => 29,
             406 => 92,
+            407 => 93,
             409 => 98,
             413 => 133,
+            417 => 230,
             464 => 463,
             number => number,
         };
@@ -440,6 +447,19 @@ impl Process {
             } else {
                 frame.nzcv |= CARRY;
             }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if matches!(number, 3 | 4) && self.ordinary_kqueue.contains(frame.arguments[0] as u32) {
+            // XNU kqueueops uses fo_no_read/fo_no_write (ENXIO), not EBADF.
+            frame.result = [6, 0];
+            frame.nzcv |= CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == 6 && self.ordinary_kqueue.close(frame.arguments[0] as u32) {
+            frame.result = [0, 0];
+            frame.nzcv &= !CARRY;
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -823,7 +843,7 @@ impl Process {
                 return true;
             }
         }
-        if matches!(number, 29 | 97 | 98 | 133 | 134) {
+        if matches!(number, 29 | 93 | 97 | 98 | 118 | 133 | 134 | 230) {
             if let Some(result) = network::dispatch(self, frame, number) {
                 match result {
                     Ok(value) => {
@@ -1139,6 +1159,7 @@ impl Process {
                 return true;
             }
             if number == 6 {
+                self.ordinary_kqueue.close_fd(frame.arguments[0] as u32);
                 let error = self
                     .files
                     .close(frame.arguments[0] as u32, self.host_context, close)
@@ -1372,12 +1393,6 @@ impl Process {
                 self.handled.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
-        }
-        if number == 6 && self.ordinary_kqueue.close(frame.arguments[0] as u32) {
-            frame.result = [0, 0];
-            frame.nzcv &= !CARRY;
-            self.handled.fetch_add(1, Ordering::Relaxed);
-            return true;
         }
         if number == 360 {
             match threads::bsd_create(self, frame) {
@@ -1963,6 +1978,22 @@ pub unsafe extern "C" fn hm_process_set_network(
         process.net_receive = receive;
         process.net_shutdown = shutdown;
         process.net_fcntl = fcntl;
+    }
+}
+
+/// Register nonblocking completion and readiness callbacks.
+/// # Safety
+/// Configure before guest execution with the same live host context as the
+/// base network adapter. Poll records are borrowed only for each call.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_network_readiness(
+    process: *mut Process,
+    socket_error: Option<NetSocketError>,
+    poll: Option<NetPoll>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.net_socket_error = socket_error;
+        process.net_poll = poll;
     }
 }
 

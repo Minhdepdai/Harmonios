@@ -26,6 +26,9 @@ const EV_ONESHOT: u16 = 0x0010;
 const EV_CLEAR: u16 = 0x0020;
 const EV_RECEIPT: u16 = 0x0040;
 const EV_ERROR: u16 = 0x4000;
+const EV_EOF: u16 = 0x8000;
+const EVFILT_READ: i16 = -1;
+const EVFILT_WRITE: i16 = -2;
 const EVFILT_TIMER: i16 = -7;
 
 const NOTE_SECONDS: u32 = 0x1;
@@ -125,9 +128,73 @@ struct TimerSnapshot {
 }
 
 #[derive(Default)]
+struct SocketNote {
+    sequence: AtomicU32,
+    state: AtomicU32,
+    ident: AtomicU64,
+    filter: AtomicU32,
+    flags: AtomicU32,
+    fflags: AtomicU32,
+    udata: AtomicU64,
+}
+
+impl SocketNote {
+    fn clear(&self) {
+        self.state.store(0, Ordering::Relaxed);
+        self.ident.store(0, Ordering::Relaxed);
+        self.filter.store(0, Ordering::Relaxed);
+        self.flags.store(0, Ordering::Relaxed);
+        self.fflags.store(0, Ordering::Relaxed);
+        self.udata.store(0, Ordering::Relaxed);
+    }
+    fn reset(&self) {
+        self.clear();
+        self.sequence.store(0, Ordering::Release);
+    }
+    fn begin_update(&self) {
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+    }
+    fn end_update(&self) {
+        self.sequence.fetch_add(1, Ordering::Release);
+    }
+    fn snapshot(&self) -> SocketSnapshot {
+        loop {
+            let before = self.sequence.load(Ordering::Acquire);
+            if before & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let snapshot = SocketSnapshot {
+                state: self.state.load(Ordering::Acquire),
+                ident: self.ident.load(Ordering::Acquire),
+                filter: self.filter.load(Ordering::Acquire) as i16,
+                flags: self.flags.load(Ordering::Acquire) as u16,
+                fflags: self.fflags.load(Ordering::Acquire),
+                udata: self.udata.load(Ordering::Acquire),
+            };
+            let after = self.sequence.load(Ordering::Acquire);
+            if before == after && after & 1 == 0 {
+                return snapshot;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SocketSnapshot {
+    state: u32,
+    ident: u64,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    udata: u64,
+}
+
+#[derive(Default)]
 struct Queue {
     open: AtomicBool,
     timers: [Timer; TIMERS],
+    sockets: [SocketNote; TIMERS],
 }
 
 /// Fixed-capacity ordinary kqueue/timer namespace.
@@ -152,6 +219,9 @@ impl State {
                 for timer in &queue.timers {
                     timer.reset();
                 }
+                for note in &queue.sockets {
+                    note.reset();
+                }
                 return FD_BASE + index as u32;
             }
         }
@@ -172,7 +242,34 @@ impl State {
             timer.clear();
             timer.end_update();
         }
+        for note in &queue.sockets {
+            note.begin_update();
+            note.clear();
+            note.end_update();
+        }
         true
+    }
+
+    pub fn contains(&self, fd: u32) -> bool {
+        self.queue(fd).is_some()
+    }
+
+    /// XNU knote_fdclose removes every READ/WRITE knote for the closed guest
+    /// descriptor, across all ordinary queues, before that fd may be reused.
+    pub fn close_fd(&self, guest: u32) {
+        for queue in &self.queues {
+            if !queue.open.load(Ordering::Acquire) {
+                continue;
+            }
+            for note in &queue.sockets {
+                let snapshot = note.snapshot();
+                if snapshot.state & USED != 0 && snapshot.ident == guest as u64 {
+                    note.begin_update();
+                    note.clear();
+                    note.end_update();
+                }
+            }
+        }
     }
 
     fn queue(&self, fd: u32) -> Option<&Queue> {
@@ -337,6 +434,9 @@ impl State {
         event: &[u8; KEVENT_SIZE as usize],
     ) -> Result<(), u32> {
         let filter = i16::from_le_bytes(event[8..10].try_into().unwrap());
+        if matches!(filter, EVFILT_READ | EVFILT_WRITE) {
+            return self.apply_socket_change(process, queue, event, filter);
+        }
         if filter != EVFILT_TIMER {
             return Err(ENOTSUP);
         }
@@ -436,6 +536,89 @@ impl State {
         Ok(())
     }
 
+    fn apply_socket_change(
+        &self,
+        process: &Process,
+        queue: &Queue,
+        event: &[u8; KEVENT_SIZE as usize],
+        filter: i16,
+    ) -> Result<(), u32> {
+        let flags = event_flags(event);
+        if flags & !EVENT_FLAGS != 0 {
+            return Err(ENOTSUP);
+        }
+        let fflags = u32::from_le_bytes(event[12..16].try_into().unwrap());
+        if fflags != 0 {
+            // TODO: NOTE_LOWAT and other socket-specific fflags.
+            return Err(ENOTSUP);
+        }
+        let ident = u64::from_le_bytes(event[..8].try_into().unwrap());
+        let guest = u32::try_from(ident).map_err(|_| EBADF)?;
+        let events = if filter == EVFILT_READ {
+            super::network::POLLIN
+        } else {
+            super::network::POLLOUT
+        };
+        let existing = queue.sockets.iter().position(|note| {
+            let snapshot = note.snapshot();
+            snapshot.state & USED != 0 && snapshot.ident == ident && snapshot.filter == filter
+        });
+        let Some(index) = existing.or_else(|| {
+            (flags & EV_ADD != 0)
+                .then(|| {
+                    queue
+                        .sockets
+                        .iter()
+                        .position(|note| note.snapshot().state & USED == 0)
+                })
+                .flatten()
+        }) else {
+            return Err(if flags & EV_ADD != 0 && flags & EV_DELETE == 0 {
+                ENOSPC
+            } else {
+                ENOENT
+            });
+        };
+        let note = &queue.sockets[index];
+        let old = note.snapshot();
+        if old.state & USED != 0 && flags & EV_DELETE != 0 {
+            note.begin_update();
+            note.clear();
+            note.end_update();
+            return Ok(());
+        }
+        if old.state & USED == 0 && flags & EV_ADD == 0 {
+            return Err(ENOENT);
+        }
+        if flags & (EV_ADD | EV_ENABLE) != 0 {
+            // Validate ownership and the callback before publishing/enabling.
+            super::network::socket_readiness(process, guest, events)?;
+        }
+        note.begin_update();
+        if flags & EV_ADD != 0 {
+            note.ident.store(ident, Ordering::Relaxed);
+            note.filter.store(filter as u32, Ordering::Relaxed);
+            note.fflags.store(fflags, Ordering::Relaxed);
+            note.udata.store(
+                u64::from_le_bytes(event[24..32].try_into().unwrap()),
+                Ordering::Relaxed,
+            );
+            note.flags.store(u32::from(flags), Ordering::Relaxed);
+        }
+        let mut state = old.state & USED;
+        if flags & EV_ADD != 0 {
+            state = USED;
+        }
+        if flags & EV_DISABLE != 0 {
+            state &= !ENABLED;
+        } else if flags & EV_ENABLE != 0 || flags & EV_ADD != 0 && old.state & USED == 0 {
+            state |= ENABLED;
+        }
+        note.state.store(state, Ordering::Release);
+        note.end_update();
+        Ok(())
+    }
+
     fn drain_ready(
         &self,
         process: &Process,
@@ -479,6 +662,46 @@ impl State {
                 timer.state.fetch_and(!PENDING, Ordering::Release);
             }
             timer.end_update();
+        }
+        for note in &queue.sockets {
+            if count == capacity {
+                break;
+            }
+            let snapshot = note.snapshot();
+            if snapshot.state & USED == 0 || snapshot.state & ENABLED == 0 {
+                continue;
+            }
+            let interests = if snapshot.filter == EVFILT_READ {
+                super::network::POLLIN
+            } else {
+                super::network::POLLOUT
+            };
+            let (revents, data) =
+                super::network::socket_readiness(process, snapshot.ident as u32, interests)?;
+            let ready =
+                revents & (interests | super::network::POLLERR | super::network::POLLHUP) != 0;
+            if !ready {
+                if snapshot.state & PENDING != 0 {
+                    note.begin_update();
+                    note.state.fetch_and(!PENDING, Ordering::Release);
+                    note.end_update();
+                }
+                continue;
+            }
+            if snapshot.flags & EV_CLEAR != 0 && snapshot.state & PENDING != 0 {
+                continue;
+            }
+            let event = socket_event(snapshot, revents, data);
+            copy_out_event(process, write, output_address, &event)?;
+            output_address += KEVENT_SIZE;
+            count += 1;
+            note.begin_update();
+            if snapshot.flags & EV_ONESHOT != 0 {
+                note.clear();
+            } else if snapshot.flags & EV_CLEAR != 0 {
+                note.state.fetch_or(PENDING, Ordering::Release);
+            }
+            note.end_update();
         }
         Ok((output_address, count))
     }
@@ -626,6 +849,22 @@ fn timer_event(snapshot: TimerSnapshot) -> [u8; KEVENT_SIZE as usize] {
     event
 }
 
+fn socket_event(snapshot: SocketSnapshot, revents: u32, data: i64) -> [u8; KEVENT_SIZE as usize] {
+    let mut event = [0u8; KEVENT_SIZE as usize];
+    event[..8].copy_from_slice(&snapshot.ident.to_le_bytes());
+    event[8..10].copy_from_slice(&snapshot.filter.to_le_bytes());
+    let mut flags = snapshot.flags & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
+    if revents & super::network::POLLHUP != 0 && data == 0 {
+        // Cached bytes remain readable after HUP; only an empty stream is EOF.
+        flags |= EV_EOF;
+    }
+    event[10..12].copy_from_slice(&flags.to_le_bytes());
+    event[12..16].copy_from_slice(&snapshot.fflags.to_le_bytes());
+    event[16..24].copy_from_slice(&data.to_le_bytes());
+    event[24..32].copy_from_slice(&snapshot.udata.to_le_bytes());
+    event
+}
+
 fn receipt(mut event: [u8; KEVENT_SIZE as usize], error: u32) -> [u8; KEVENT_SIZE as usize] {
     let flags = event_flags(&event) | EV_ERROR;
     event[10..12].copy_from_slice(&flags.to_le_bytes());
@@ -654,6 +893,10 @@ mod tests {
         clock_calls: u32,
         leaves: u32,
         enters: u32,
+        revents: u32,
+        available: i64,
+        poll_error: u32,
+        poll_calls: u32,
     }
 
     impl Default for Host {
@@ -666,6 +909,10 @@ mod tests {
                 clock_calls: 0,
                 leaves: 0,
                 enters: 0,
+                revents: 0,
+                available: 0,
+                poll_error: 0,
+                poll_calls: 0,
             }
         }
     }
@@ -727,6 +974,50 @@ mod tests {
         CURRENT_HOST.with(|host| (*host.get()).enters += 1);
     }
 
+    unsafe extern "C" fn poll(
+        context: *const c_void,
+        records: *mut super::super::network::HmNetPollFd,
+        count: usize,
+        timeout: i32,
+        ready: *mut u32,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        assert_eq!(timeout, 0);
+        host.poll_calls += 1;
+        *ready = 0;
+        if host.poll_error != 0 {
+            return host.poll_error;
+        }
+        for record in std::slice::from_raw_parts_mut(records, count) {
+            if record.descriptor < 0 {
+                record.revents = 0;
+                continue;
+            }
+            record.revents = host.revents;
+            record.data = host.available;
+            if record.revents != 0 {
+                *ready += 1;
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn close(_: *const c_void, _: i32) -> u32 {
+        0
+    }
+
+    unsafe extern "C" fn open(
+        _: *const c_void,
+        _: i32,
+        _: *const u8,
+        _: usize,
+        _: u32,
+        _: u32,
+        _: *mut i32,
+    ) -> u32 {
+        78
+    }
+
     fn process(host: &mut Host) -> Process {
         CURRENT_HOST.with(|current| current.set(host));
         put_timeout(host, 2048, 0, 0);
@@ -735,6 +1026,9 @@ mod tests {
         process.clock = Some(clock);
         process.copy_in = Some(read);
         process.copy_out = Some(write);
+        process.open = Some(open);
+        process.close = Some(close);
+        process.net_poll = Some(poll);
         process.wait_leave = Some(leave);
         process.wait_enter = Some(enter);
         process
@@ -794,6 +1088,20 @@ mod tests {
         event[10..12].copy_from_slice(&flags.to_le_bytes());
         event[12..16].copy_from_slice(&fflags.to_le_bytes());
         event[16..24].copy_from_slice(&data.to_le_bytes());
+        event[24..32].copy_from_slice(&udata.to_le_bytes());
+        event
+    }
+
+    fn socket_change(
+        ident: u64,
+        filter: i16,
+        flags: u16,
+        udata: u64,
+    ) -> [u8; KEVENT_SIZE as usize] {
+        let mut event = [0u8; KEVENT_SIZE as usize];
+        event[..8].copy_from_slice(&ident.to_le_bytes());
+        event[8..10].copy_from_slice(&filter.to_le_bytes());
+        event[10..12].copy_from_slice(&flags.to_le_bytes());
         event[24..32].copy_from_slice(&udata.to_le_bytes());
         event
     }
@@ -1270,7 +1578,9 @@ mod tests {
         let address = (&*process as *const Process) as usize;
         let worker_state = state.clone();
         let worker = std::thread::spawn(move || unsafe {
-            CURRENT_HOST.with(|current| current.set((*(address as *const Process)).host_context as *mut Host));
+            CURRENT_HOST.with(|current| {
+                current.set((*(address as *const Process)).host_context as *mut Host)
+            });
             worker_state.kevent(
                 &*(address as *const Process),
                 &infinite_frame(fd, 0, 0, 4096, 1),
@@ -1279,6 +1589,109 @@ mod tests {
         std::thread::sleep(Duration::from_millis(10));
         assert!(state.close(fd));
         assert_eq!(worker.join().unwrap(), Some(Err(EBADF)));
+    }
+
+    #[test]
+    fn socket_read_write_clear_oneshot_and_close_fd() {
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let state = &process.ordinary_kqueue;
+        assert_eq!(process.files.insert_socket(91), Some(3));
+        let fd = state.create();
+        put_timer(
+            &mut host,
+            1024,
+            &socket_change(3, EVFILT_READ, EV_ADD | EV_ENABLE | EV_CLEAR, 0x55),
+        );
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+        host.revents = super::super::network::POLLIN;
+        host.available = 7;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_eq!(output_u16(&host, 4096, 8), EVFILT_READ as u16);
+        assert_eq!(output_u64(&host, 4096, 16), 7);
+        assert_eq!(output_u64(&host, 4096, 24), 0x55);
+        // EV_CLEAR suppresses a repeated level until readiness first drops.
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+        host.revents = 0;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+        host.revents = super::super::network::POLLIN;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+
+        put_timer(
+            &mut host,
+            1024,
+            &socket_change(3, EVFILT_WRITE, EV_ADD | EV_ENABLE | EV_ONESHOT, 0x66),
+        );
+        host.revents = super::super::network::POLLOUT | super::super::network::POLLHUP;
+        host.available = 0;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 1024, 1, 4096, 1, 0)),
+            Some(Ok(1))
+        );
+        assert_eq!(output_u16(&host, 4096, 8), EVFILT_WRITE as u16);
+        assert_ne!(output_u16(&host, 4096, 10) & EV_EOF, 0);
+        assert_eq!(output_u64(&host, 4096, 24), 0x66);
+        host.revents = super::super::network::POLLIN;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+
+        let mut close = TrapFrame {
+            number: 6,
+            arguments: [3, 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut close));
+        assert_eq!(close.result[0], 0);
+        host.revents = super::super::network::POLLIN;
+        assert_eq!(
+            state.kevent(&process, &frame(fd, 0, 0, 4096, 1, 0)),
+            Some(Ok(0))
+        );
+    }
+
+    #[test]
+    fn dispatch_closes_kqueue_before_files_and_read_write_return_enxio() {
+        let mut host = Host::default();
+        let process = process(&mut host);
+        let state = &process.ordinary_kqueue;
+        let fd = state.create();
+        for number in [3, 4] {
+            let mut frame = TrapFrame {
+                number,
+                arguments: [fd as u64, 0, 0, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 6);
+        }
+        for number in [6, 399] {
+            let fd = if number == 399 { state.create() } else { fd };
+            let mut frame = TrapFrame {
+                number,
+                arguments: [fd as u64, 0, 0, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert!(!state.contains(fd));
+        }
     }
 
     #[test]

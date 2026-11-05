@@ -107,6 +107,24 @@ typedef uint32_t (*HmNetFcntl)(const void *, int32_t, uint32_t, uint64_t, uint64
 void hm_process_set_network(HmProcess *process, HmNetSocketCreate create,
     HmNetConnect connect, HmNetSend send, HmNetReceive receive,
     HmNetShutdown shutdown, HmNetFcntl fcntl);
+// Stable readiness record. Event bits use Darwin POLLIN/POLLPRI/POLLOUT and
+// POLLERR/POLLHUP/POLLNVAL values; Native translates host poll flags explicitly.
+// data is the FIONREAD byte count for read results and zero for write results.
+typedef struct {
+    int32_t descriptor;
+    uint32_t events;
+    uint32_t revents;
+    uint32_t reserved;
+    int64_t data;
+} HmNetPollFd;
+// socket_error returns the pending SO_ERROR value as a positive Darwin errno.
+// A successful read (including a pending socket error) returns outer status 0.
+typedef uint32_t (*HmNetSocketError)(const void *, int32_t, int32_t *);
+// Poll performs one host wait. It sets ready_count=0 on every error and reports
+// the number of entries with nonzero revents on success.
+typedef uint32_t (*HmNetPoll)(const void *, HmNetPollFd *, size_t, int32_t, uint32_t *);
+void hm_process_set_network_readiness(HmProcess *process,
+    HmNetSocketError socket_error, HmNetPoll poll);
 typedef uint32_t (*HmFileRead)(const void *, int32_t, uint8_t *, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileSeek)(const void *, int32_t, int64_t, uint32_t, int64_t *);
 void hm_process_set_file_io(HmProcess *process, HmFileRead read, HmFileSeek seek);

@@ -17,4 +17,8 @@ uint32_t hm_guest_net_shutdown(const void *context, int32_t descriptor,
     uint32_t how);
 uint32_t hm_guest_net_fcntl(const void *context, int32_t descriptor,
     uint32_t command, uint64_t argument, uint64_t *result);
+uint32_t hm_guest_net_socket_error(const void *context, int32_t descriptor,
+    int32_t *value);
+uint32_t hm_guest_net_poll(const void *context, HmNetPollFd *items,
+    size_t count, int32_t timeout, uint32_t *ready_count);
 }

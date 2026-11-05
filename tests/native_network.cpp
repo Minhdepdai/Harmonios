@@ -32,6 +32,12 @@ extern "C" uint32_t hm_guest_copy_out(const void *, uint64_t, const uint8_t *, s
 }
 
 namespace {
+constexpr uint32_t kGuestPollIn = 0x01;
+constexpr uint32_t kGuestPollOut = 0x04;
+constexpr uint32_t kGuestPollErr = 0x08;
+constexpr uint32_t kGuestPollHup = 0x10;
+constexpr uint32_t kGuestPollNval = 0x20;
+
 void Require(bool condition, const std::string &message)
 {
     if (!condition) {
@@ -146,23 +152,33 @@ void SetBlocking(int descriptor, bool blocked)
     Require(flags == (blocked ? 0ull : 4ull), "guest exposes only O_NONBLOCK");
 }
 
+int32_t SocketError(int descriptor)
+{
+    int32_t value = -1;
+    Require(hm_guest_net_socket_error(nullptr, descriptor, &value) == 0,
+        "getsockopt(SO_ERROR) host call");
+    return value;
+}
+
 void FinishNonblockingConnect(int descriptor)
 {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     for (;;) {
-        pollfd waiting {descriptor, POLLOUT, 0};
+        HmNetPollFd waiting {descriptor, kGuestPollOut, 0, 0, 0};
+        uint32_t ready = 0;
         const int remaining = static_cast<int>(std::max<int64_t>(0,
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 deadline - std::chrono::steady_clock::now()).count()));
-        const int polled = poll(&waiting, 1, remaining);
-        if (polled < 0 && errno == EINTR) continue;
-        Require(polled > 0, "nonblocking connect poll completion");
+        const uint32_t error = hm_guest_net_poll(nullptr, &waiting, 1, remaining, &ready);
+        if (error == 4) continue;
+        Require(error == 0 && ready == 1 &&
+            (waiting.revents & (kGuestPollOut | kGuestPollErr | kGuestPollHup)) != 0 &&
+            (waiting.revents & kGuestPollNval) == 0 && waiting.data == 0,
+            "nonblocking connect NetPoll completion");
         break;
     }
-    int error = 0;
-    socklen_t size = sizeof(error);
-    Require(getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0,
-        "nonblocking connect completed with SO_ERROR=" + std::to_string(error));
+    Require(SocketError(descriptor) == 0, "nonblocking connect completed successfully");
+    Require(SocketError(descriptor) == 0, "successful SO_ERROR remains clear without a new error");
 }
 
 void TestErrnoMapping()
@@ -246,6 +262,54 @@ void TestConnectRefused()
     Require(hm_guest_close(nullptr, descriptor) == 0, "close refused socket");
 }
 
+void TestReadiness()
+{
+    const int closed = CreateGuestSocket();
+    Require(hm_guest_close(nullptr, closed) == 0, "close POLLNVAL fixture");
+    HmNetPollFd invalid[] = {
+        {closed, kGuestPollIn | kGuestPollOut, 0, 0, -1},
+        {-7, kGuestPollIn | kGuestPollOut, 0, 0, -1},
+    };
+    uint32_t ready = 99;
+    Require(hm_guest_net_poll(nullptr, invalid, 2, 0, &ready) == 0 && ready == 1,
+        "POLLNVAL and negative descriptor ready count");
+    Require(invalid[0].revents == kGuestPollNval && invalid[0].data == 0 &&
+        invalid[0].reserved == 0, "closed descriptor reports POLLNVAL");
+    Require(invalid[1].revents == 0 && invalid[1].data == 0 && invalid[1].reserved == 0,
+        "negative descriptor is ignored");
+
+    const int reservation = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    Require(reservation >= 0, "create asynchronous refused-port reservation");
+    sockaddr_in native {};
+    native.sin_family = AF_INET;
+    native.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    Require(bind(reservation, reinterpret_cast<const sockaddr *>(&native),
+        sizeof(native)) == 0, "bind asynchronous refused-port reservation");
+    socklen_t length = sizeof(native);
+    Require(getsockname(reservation, reinterpret_cast<sockaddr *>(&native),
+        &length) == 0, "read asynchronous refused reservation port");
+    const uint16_t port = ntohs(native.sin_port);
+    close(reservation);
+
+    const int descriptor = CreateGuestSocket();
+    SetBlocking(descriptor, false);
+    const auto address = Loopback(port);
+    const uint32_t connectResult = hm_guest_net_connect(nullptr, descriptor, &address);
+    Require(connectResult == 36, "asynchronous refused connect starts with EINPROGRESS, got " +
+        std::to_string(connectResult));
+    HmNetPollFd completed {descriptor, kGuestPollOut, 0, 0, -1};
+    ready = 0;
+    Require(hm_guest_net_poll(nullptr, &completed, 1, 5000, &ready) == 0 && ready == 1 &&
+        (completed.revents & (kGuestPollOut | kGuestPollErr | kGuestPollHup)) != 0 &&
+        (completed.revents & kGuestPollNval) == 0 && completed.data == 0,
+        "asynchronous refused connect readiness");
+    Require(SocketError(descriptor) == 61, "asynchronous refused SO_ERROR is Darwin 61");
+    Require(SocketError(descriptor) == 0, "pending refused SO_ERROR is read-and-clear");
+    Require(hm_guest_close(nullptr, descriptor) == 0, "close asynchronous refused socket");
+    std::cout << "Native readiness: revents, POLLNVAL, negative fd, asynchronous "
+        "SO_ERROR=61 and read-clear passed\n";
+}
+
 void TestLoopbackEcho()
 {
     EchoServer server;
@@ -258,6 +322,14 @@ void TestLoopbackEcho()
     const std::string connectObservation = connectResult == 36 ?
         "EINPROGRESS (Darwin errno 36)" : "immediate success (Darwin errno 0)";
     if (connectResult == 36) FinishNonblockingConnect(descriptor);
+    Require(SocketError(descriptor) == 0, "connected socket has no pending SO_ERROR");
+    Require(SocketError(descriptor) == 0, "connected SO_ERROR remains clear");
+
+    HmNetPollFd initiallyQuiet {descriptor, kGuestPollIn, 0, 0, -1};
+    uint32_t ready = 99;
+    Require(hm_guest_net_poll(nullptr, &initiallyQuiet, 1, 0, &ready) == 0 &&
+        ready == 0 && initiallyQuiet.revents == 0 && initiallyQuiet.data == 0,
+        "connected socket with no input has an empty short poll result");
 
     uint8_t byte = 0;
     size_t count = 99;
@@ -287,6 +359,11 @@ void TestLoopbackEcho()
         Require(error == 0 && count == 1, "initial backend send");
         sent = count;
     }
+    HmNetPollFd readReady {descriptor, kGuestPollIn, 0, 0, -1};
+    ready = 0;
+    Require(hm_guest_net_poll(nullptr, &readReady, 1, 5000, &ready) == 0 &&
+        ready == 1 && (readReady.revents & kGuestPollIn) != 0 && readReady.data == 1,
+        "NetPoll FIONREAD reports the one echoed byte");
     HmNetAddress from {};
     while (received == 0) {
         const uint32_t error = hm_guest_net_receive(nullptr, descriptor,
@@ -345,9 +422,16 @@ int main()
     static_assert(sizeof(HmNetAddress) == 24, "HmNetAddress C ABI size");
     static_assert(offsetof(HmNetAddress, port) == 18, "HmNetAddress port offset");
     static_assert(offsetof(HmNetAddress, scope_id) == 20, "HmNetAddress scope offset");
+    static_assert(sizeof(HmNetPollFd) == 24, "HmNetPollFd C ABI size");
+    static_assert(offsetof(HmNetPollFd, descriptor) == 0, "HmNetPollFd descriptor offset");
+    static_assert(offsetof(HmNetPollFd, events) == 4, "HmNetPollFd events offset");
+    static_assert(offsetof(HmNetPollFd, revents) == 8, "HmNetPollFd revents offset");
+    static_assert(offsetof(HmNetPollFd, reserved) == 12, "HmNetPollFd reserved offset");
+    static_assert(offsetof(HmNetPollFd, data) == 16, "HmNetPollFd data offset");
     TestErrnoMapping();
     TestValidation();
     TestConnectRefused();
+    TestReadiness();
     TestLoopbackEcho();
     return 0;
 }

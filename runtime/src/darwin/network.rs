@@ -5,6 +5,10 @@
 //! pointers are always accessed through the checked copy-in/copy-out boundary.
 use super::{Process, TrapFrame};
 use crate::vfs::{DescriptorKind, DescriptorLease};
+
+mod readiness;
+pub(crate) use readiness::{socket_readiness, POLLERR, POLLHUP, POLLIN, POLLOUT};
+pub use readiness::{HmNetPollFd, NetPoll, NetSocketError};
 use std::ffi::c_void;
 
 const IO_CAPACITY: usize = 4096;
@@ -370,6 +374,7 @@ pub(super) fn dispatch(
         133 => Some(send(process, frame, true)),
         29 => Some(receive(process, frame, true)),
         134 => Some(shutdown(process, frame)),
+        93 | 118 | 230 => readiness::dispatch(process, frame, number),
         _ => None,
     }
 }
@@ -471,6 +476,13 @@ mod tests {
         send_calls: usize,
         receive_calls: usize,
         shutdown_calls: usize,
+        socket_error: i32,
+        poll_revents: u32,
+        poll_error: u32,
+        available: i64,
+        poll_calls: u32,
+        now: u64,
+        clock_step: u64,
     }
 
     impl Host {
@@ -502,6 +514,13 @@ mod tests {
                 send_calls: 0,
                 receive_calls: 0,
                 shutdown_calls: 0,
+                socket_error: 0,
+                poll_revents: 0,
+                poll_error: 0,
+                available: 0,
+                poll_calls: 0,
+                now: 1_000_000,
+                clock_step: 0,
             }
         }
     }
@@ -678,6 +697,54 @@ mod tests {
         0
     }
 
+    unsafe extern "C" fn socket_error_callback(
+        context: *const c_void,
+        descriptor: i32,
+        output: *mut i32,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        *output = host.socket_error;
+        host.socket_error = 0;
+        0
+    }
+
+    unsafe extern "C" fn poll_callback(
+        context: *const c_void,
+        records: *mut HmNetPollFd,
+        count: usize,
+        timeout: i32,
+        ready: *mut u32,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        assert_eq!(timeout, 0);
+        host.poll_calls += 1;
+        *ready = 0;
+        if host.poll_error != 0 {
+            return host.poll_error;
+        }
+        for record in std::slice::from_raw_parts_mut(records, count) {
+            if record.descriptor < 0 {
+                record.revents = 0;
+                continue;
+            }
+            record.revents = host.poll_revents;
+            record.data = host.available;
+            if record.revents != 0 {
+                *ready += 1;
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn clock(context: *const c_void, kind: u32, output: *mut u64) -> u32 {
+        assert_eq!(kind, 0);
+        let host = &mut *(context as *mut Host);
+        *output = host.now;
+        host.now = host.now.saturating_add(host.clock_step);
+        0
+    }
+
     fn process(host: &mut Host) -> Process {
         GATE.with(|gate| gate.set((0, 0)));
         let mut process = Process::new(1, 0, 2);
@@ -693,6 +760,9 @@ mod tests {
         process.net_receive = Some(receive_socket);
         process.net_shutdown = Some(shutdown_socket);
         process.net_fcntl = Some(fcntl_socket);
+        process.net_socket_error = Some(socket_error_callback);
+        process.net_poll = Some(poll_callback);
+        process.clock = Some(clock);
         process.wait_leave = Some(leave);
         process.wait_enter = Some(enter);
         process
@@ -705,6 +775,21 @@ mod tests {
             nzcv: super::super::CARRY,
             ..Default::default()
         }
+    }
+
+    fn put_pollfd(host: &mut Host, address: u64, descriptor: i32, events: i16) {
+        let memory = &mut host.memory[address as usize..address as usize + 8];
+        memory[..4].copy_from_slice(&descriptor.to_le_bytes());
+        memory[4..6].copy_from_slice(&events.to_le_bytes());
+        memory[6..8].copy_from_slice(&0i16.to_le_bytes());
+    }
+
+    fn revents(host: &Host, address: u64) -> i16 {
+        i16::from_le_bytes(
+            host.memory[address as usize + 6..address as usize + 8]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     fn put_address(host: &mut Host, port: u16) {
@@ -1006,6 +1091,105 @@ mod tests {
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], EFAULT as u64);
         assert_eq!(host.receive_calls, 1);
+    }
+
+    #[test]
+    fn socket_error_is_returned_and_cleared_without_failing_getsockopt() {
+        assert_eq!(std::mem::size_of::<HmNetPollFd>(), 24);
+        assert_eq!(std::mem::offset_of!(HmNetPollFd, data), 16);
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        host.socket_error = 61;
+        host.memory[0x3004..0x3008].copy_from_slice(&4u32.to_le_bytes());
+        for expected in [61, 0] {
+            let mut frame = trap(118, [guest as u64, 0xffff, 0x1007, 0x3000, 0x3004, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert_eq!(
+                i32::from_le_bytes(host.memory[0x3000..0x3004].try_into().unwrap()),
+                expected
+            );
+            assert_eq!(
+                u32::from_le_bytes(host.memory[0x3004..0x3008].try_into().unwrap()),
+                4
+            );
+            assert_eq!(host.last_fd, 91);
+        }
+        host.socket_error = 61;
+        host.memory[0x3004..0x3008].copy_from_slice(&2u32.to_le_bytes());
+        let mut frame = trap(118, [guest as u64, 0xffff, 0x1007, 0x3000, 0x3004, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EINVAL as u64);
+        frame.arguments[2] = 1;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 42);
+    }
+
+    #[test]
+    fn poll_and_nocancel_preserve_revents_invalid_fds_and_errors() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        host.poll_revents = readiness::POLLIN;
+        for number in [230, 417] {
+            put_pollfd(&mut host, 0x3000, guest as i32, 1);
+            put_pollfd(&mut host, 0x3008, -1, 4);
+            put_pollfd(&mut host, 0x3010, 91, 1);
+            let mut frame = trap(number, [0x3000, 3, 0, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 2);
+            assert_eq!(revents(&host, 0x3000), 1);
+            assert_eq!(revents(&host, 0x3008), 0);
+            assert_eq!(revents(&host, 0x3010), 32);
+        }
+        put_pollfd(&mut host, 0x3000, guest as i32, 1);
+        let original = host.memory[0x3000..0x3008].to_vec();
+        host.poll_error = 4;
+        let mut frame = trap(230, [0x3000, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 4);
+        assert_eq!(&host.memory[0x3000..0x3008], original.as_slice());
+    }
+
+    #[test]
+    fn select_and_nocancel_use_32bit_sets_count_each_set_and_ebadf() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let _ = socket(&process);
+        host.poll_revents = readiness::POLLIN | readiness::POLLOUT;
+        for number in [93, 407] {
+            host.memory[0x3100..0x3104].copy_from_slice(&8u32.to_le_bytes());
+            host.memory[0x3104..0x3108].copy_from_slice(&8u32.to_le_bytes());
+            host.memory[0x3108..0x310c].copy_from_slice(&0u32.to_le_bytes());
+            host.memory[0x3110..0x3118].copy_from_slice(&0i64.to_le_bytes());
+            host.memory[0x3118..0x311c].copy_from_slice(&1i32.to_le_bytes());
+            host.memory[0x311c..0x3120].copy_from_slice(&u32::MAX.to_le_bytes());
+            let mut frame = trap(number, [4, 0x3100, 0x3104, 0x3108, 0x3110, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 2);
+            assert_eq!(
+                u32::from_le_bytes(host.memory[0x3100..0x3104].try_into().unwrap()),
+                8
+            );
+            assert_eq!(
+                u32::from_le_bytes(host.memory[0x3104..0x3108].try_into().unwrap()),
+                8
+            );
+            assert_eq!(
+                u32::from_le_bytes(host.memory[0x3108..0x310c].try_into().unwrap()),
+                0
+            );
+        }
+        host.memory[0x3100..0x3104].copy_from_slice(&0x18u32.to_le_bytes());
+        let original_write = u32::from_le_bytes(host.memory[0x3104..0x3108].try_into().unwrap());
+        let mut frame = trap(93, [5, 0x3100, 0x3104, 0x3108, 0x3110, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EBADF as u64);
+        assert_eq!(
+            u32::from_le_bytes(host.memory[0x3104..0x3108].try_into().unwrap()),
+            original_write
+        );
     }
 
     #[test]

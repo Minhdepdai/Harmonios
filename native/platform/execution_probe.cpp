@@ -106,6 +106,8 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_network(process, hm_guest_net_socket_create,
                 hm_guest_net_connect, hm_guest_net_send, hm_guest_net_receive,
                 hm_guest_net_shutdown, hm_guest_net_fcntl);
+            hm_process_set_network_readiness(process,
+                hm_guest_net_socket_error, hm_guest_net_poll);
             hm_process_set_file_stat(process, hm_guest_file_stat);
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
             hm_process_set_directory_reader(process, hm_guest_read_directory);
