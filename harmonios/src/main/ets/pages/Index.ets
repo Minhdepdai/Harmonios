@@ -2,9 +2,14 @@ import { common, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { promptAction, uiMaterial } from '@kit.ArkUI';
+import { promptAction, SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports, ProbeResult } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
+
+const TAB_BAR_HEIGHT = 56;
+const TAB_BAR_MIN_BOTTOM_MARGIN = 28;
+const TAB_BAR_NAVIGATION_GAP = 12;
+const TAB_BAR_CONTENT_GAP = 16;
 
 interface TargetManifest {
   name: string;
@@ -78,6 +83,8 @@ struct Index {
 
   private renderController: XComponentController = new XComponentController();
   private tabsController: TabsController = new TabsController();
+  private appsListScroller: Scroller = new Scroller();
+  private settingsListScroller: Scroller = new Scroller();
 
   private runtime?: RuntimeExports;
 
@@ -552,7 +559,7 @@ struct Index {
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
-      List({ space: 12 }) {
+      List({ space: 12, scroller: this.appsListScroller }) {
         ForEach(this.appsList, (app: AppItem) => {
           ListItem() {
             Row({ space: 14 }) {
@@ -652,11 +659,13 @@ struct Index {
       }
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: 16, right: 16, top: 8, bottom: 16 })
+      .padding({ left: 16, right: 16, top: 8 })
+      .contentEndOffset(this.floatingTabBarContentInset())
       .scrollBar(BarState.Off)
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
   }
 
   @Builder
@@ -737,6 +746,7 @@ struct Index {
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
   }
 
   @Builder
@@ -904,10 +914,11 @@ struct Index {
         .onClick(() => this.run())
       }
       .width('100%')
-      .padding({ left: 16, right: 16, bottom: 12 })
+      .padding({ left: 16, right: 16, bottom: this.floatingTabBarContentInset() })
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
   }
 
   // --- Tab 2: Settings & System Probes (Grouped List Style) ---
@@ -916,7 +927,7 @@ struct Index {
     Column() {
       this.topHeader('Settings')
 
-      List({ space: 16 }) {
+      List({ space: 16, scroller: this.settingsListScroller }) {
         // Group 1: Probe Gate Overview
         ListItem() {
           Column({ space: 8 }) {
@@ -1038,109 +1049,90 @@ struct Index {
       }
       .width('100%')
       .layoutWeight(1)
-      .padding({ left: 16, right: 16, top: 4, bottom: 16 })
+      .padding({ left: 16, right: 16, top: 4 })
+      .contentEndOffset(this.floatingTabBarContentInset())
       .scrollBar(BarState.Off)
     }
     .width('100%')
     .height('100%')
+    .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
   }
 
-  // --- Bottom Tab Item Builder ---
-  @Builder
-  private tabItemBuilder(title: string, symbol: Resource, index: number) {
-    Column({ space: 3 }) {
-      SymbolGlyph(symbol)
-        .fontSize(22)
-        .fontColor([this.currentTabIndex === index ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
-      Text(title)
-        .fontSize(10)
-        .fontWeight(this.currentTabIndex === index ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.currentTabIndex === index ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-    }
-    .width('100%')
-    .height('100%')
-    .justifyContent(FlexAlign.Center)
+  private floatingTabBarBottomMargin(): number {
+    // API 26 uses 28vp by default. Keep that spacing, while also clearing
+    // larger system navigation areas on devices without a gesture indicator.
+    return Math.max(TAB_BAR_MIN_BOTTOM_MARGIN, this.safeBottom + TAB_BAR_NAVIGATION_GAP);
+  }
+
+  private floatingTabBarContentInset(): number {
+    // barOverlap lets the list reach the physical bottom; this inset keeps its
+    // final content above the floating bar after scrolling all the way down.
+    return this.floatingTabBarBottomMargin() + TAB_BAR_HEIGHT + TAB_BAR_CONTENT_GAP;
+  }
+
+  private bottomTabBar(normalSymbol: Resource, selectedSymbol: Resource, title: string): BottomTabBarStyle {
+    const normal = new SymbolGlyphModifier(normalSymbol);
+    normal.fontColor([$r('sys.color.ohos_id_color_bottom_tab_icon_off')]);
+    const selected = new SymbolGlyphModifier(selectedSymbol);
+    selected.fontColor([$r('sys.color.ohos_id_color_activated')]);
+    return new BottomTabBarStyle({ normal: normal, selected: selected }, title)
+      .labelStyle({
+        selectedColor: $r('sys.color.ohos_id_color_bottom_tab_text_on'),
+        unselectedColor: $r('sys.color.ohos_id_color_bottom_tab_text_off')
+      });
   }
 
   build() {
     Navigation() {
-      Stack({ alignContent: Alignment.Bottom }) {
-        Tabs({ barPosition: BarPosition.End, controller: this.tabsController }) {
-          TabContent() {
-            this.appsTab()
-          }
-
-          TabContent() {
-            this.settingsTab()
-          }
+      Tabs({
+        barPosition: BarPosition.End,
+        index: this.currentTabIndex,
+        controller: this.tabsController
+      }) {
+        TabContent() {
+          this.appsTab()
         }
-        .barHeight(0)
-        .scrollable(false)
-        .width('100%')
-        .height('100%')
-        .onChange((index: number) => {
-          this.currentTabIndex = index;
-        })
+        .tabBar(this.bottomTabBar($r('sys.symbol.house'), $r('sys.symbol.house_fill'), 'Home'))
 
-        // Floating Rounded-Corner Frosted-Glass Navigation Dock matching |🏠 Home | ⚙️ Settings|
-        Row() {
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.house_fill'))
-              .fontSize(20)
-              .fontColor([this.currentTabIndex === 0 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
-            Text('Home')
-              .fontSize(14)
-              .fontWeight(this.currentTabIndex === 0 ? FontWeight.Bold : FontWeight.Normal)
-              .fontColor(this.currentTabIndex === 0 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-          }
-          .layoutWeight(1)
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .onClick(() => {
-            this.currentTabIndex = 0;
-            this.tabsController.changeIndex(0);
-          })
-
-          Divider()
-            .vertical(true)
-            .height(20)
-            .color('#33FFFFFF')
-
-          Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.gearshape_fill'))
-              .fontSize(20)
-              .fontColor([this.currentTabIndex === 1 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary')])
-            Text('Settings')
-              .fontSize(14)
-              .fontWeight(this.currentTabIndex === 1 ? FontWeight.Bold : FontWeight.Normal)
-              .fontColor(this.currentTabIndex === 1 ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.text_secondary'))
-          }
-          .layoutWeight(1)
-          .height('100%')
-          .justifyContent(FlexAlign.Center)
-          .onClick(() => {
-            this.currentTabIndex = 1;
-            this.tabsController.changeIndex(1);
-          })
+        TabContent() {
+          this.settingsTab()
         }
-        .width('70%')
-        .height(56)
-        .margin({ bottom: 20 })
-        .borderRadius(28)
-        .backgroundBlurStyle(BlurStyle.Thin)
-        .backgroundColor('#661A2228')
-        .border({ width: 0.5, color: '#33FFFFFF' })
-        .shadow({ radius: 16, color: '#33000000', offsetY: 6 })
+        .tabBar(this.bottomTabBar($r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), 'Settings'))
       }
+      .vertical(false)
+      .barMode(BarMode.Fixed)
+      .barHeight(TAB_BAR_HEIGHT)
+      .barOverlap(true)
+      .barFloatingStyle({
+        barBottomMargin: this.floatingTabBarBottomMargin(),
+        systemMaterial: new uiMaterial.ImmersiveMaterial({
+          style: uiMaterial.ImmersiveStyle.ULTRA_THIN,
+          applyShadow: true,
+          interactive: true
+        })
+      })
+      .scrollable(false)
       .width('100%')
       .height('100%')
+      .onChange((index: number) => {
+        this.currentTabIndex = index;
+      })
+      .onTabBarClick((index: number) => {
+        if (index !== this.currentTabIndex) {
+          return;
+        }
+        if (index === 0 && !this.activeAppRunning) {
+          this.appsListScroller.scrollEdge(Edge.Top);
+        } else if (index === 1) {
+          this.settingsListScroller.scrollEdge(Edge.Top);
+        }
+      })
     }
     .titleMode(NavigationTitleMode.Mini)
     .hideTitleBar(true)
     .hideBackButton(true)
     .width('100%')
     .height('100%')
-    .padding({ top: this.safeTop, bottom: this.safeBottom, left: this.safeLeft, right: this.safeRight })
     .backgroundColor($r('app.color.page_background'))
   }
 }
