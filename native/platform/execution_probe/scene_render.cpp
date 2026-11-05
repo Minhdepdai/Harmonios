@@ -993,8 +993,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     std::vector<uint8_t> lbuf(bw * bh * 4, 0);
                     void *bctx = createBitmapCtx(lbuf.data(), bw, bh, 8, bw * 4, cs, 0x2002);
                     if (bctx) {
-                        bool isTextOrDrawingLayer = (className && (std::strstr(className, "Label") || std::strstr(className, "Drawing")));
-                        if (!isTextOrDrawingLayer) {
+                        bool isTextOrDrawingOrHosting = (className && (std::strstr(className, "Label") || std::strstr(className, "Drawing"))) ||
+                            (delName && std::strstr(delName, "UIHostingView"));
+                        if (!isTextOrDrawingOrHosting) {
                             using FillColor = void (*)(void *, double, double, double, double);
                             using FillRect = void (*)(void *, double, double, double, double);
                             const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
