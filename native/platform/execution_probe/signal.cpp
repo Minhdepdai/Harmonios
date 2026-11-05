@@ -411,17 +411,22 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        // ----------------------------------------------------------------------
+        // Signal Fault Recovery Rules for ARM64e PAC / Tagged ISA
+        // ----------------------------------------------------------------------
+        // In PAC-stripped mode or on unhandled async callbacks, specific Darwin
+        // framework epilogues / functions can fault on NULL object dereference
+        // or unmapped side tables. Each pattern here recovers cleanly by jumping
+        // to the documented function epilogue / return address.
+
         if (gBase && (state.pc == gBase + 0x41b35cULL || state.pc == gBase + 0x41b34cULL)) {
-            // ARM64e pointer-authenticated or tagged isa dereference in objc casal sideTable loop.
-            // Jump cleanly to success path at 0x41b368!
+            // libobjc casal sideTable loop recovery -> jump to success path
             state.pc = gBase + 0x41b368ULL;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
-            // ARM64e pointer-authenticated or tagged isa dereference in objc_release / objc_retain / objc_msgSend / object_getClass.
-            // On PAC-stripped / compatibility execution, if the masked pointer in x2, x17 or x13 is not a valid address,
-            // return gracefully.
+            // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
@@ -431,8 +436,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.regs[30] == gBase + 0x78d37c0ULL) {
-            // ImageIO dlopened RawCamera plugin initialization function pointer fault.
-            // Return NULL to caller to skip unsupported camera raw plugins gracefully.
+            // ImageIO RawCamera plugin function pointer recovery -> return NULL
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "ImageIO RawCamera plugin function pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
@@ -442,8 +446,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x1f13cdf0ULL) {
-            // UIKit view state/animation update nil object dereference (ldr x24, [x22, #80] where x22 is NULL).
-            // Jump cleanly to epilogue at 0x19f13d2c4 to restore registers, free frame, and return!
+            // UIKit view state/animation update nil object dereference -> jump to epilogue
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "UIKit view animation nil state recovered, jumped to epilogue pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -452,8 +455,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x43ec808ULL) {
-            // QuartzCore render_layer nil pointer dereference (ldr x9, [x8, #16] where x8 is NULL).
-            // Jump cleanly to function exit at 0x43ec7c8 (returns 0).
+            // QuartzCore render_layer nil pointer dereference -> jump to function exit (returns 0)
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "QuartzCore render_layer nil dereference recovered, jumped to exit pc=0x%{public}llx",
                 (unsigned long long)state.pc);
