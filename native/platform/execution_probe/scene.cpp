@@ -383,35 +383,51 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
             void *role = callObjects(stringClass, "stringWithUTF8String:",
                 const_cast<char *>("UIWindowSceneSessionRoleApplication"));
             void *sessionAllocation = callObject(sessionClass, "alloc");
-            const char *initSessionName = "_initWithPersistentIdentifier:sessionRole:configurationName:";
-            const auto initSessionSelector = selector(initSessionName);
-            const auto initSessionImplementation = sessionAllocation ?
-                lookup(sessionAllocation, initSessionName) : nullptr;
-            using InitSession = void *(*)(void *, void *, void *, void *, void *);
-            session = (initSessionImplementation && uuid && role && configurationName) ?
-                reinterpret_cast<InitSession>(initSessionImplementation)(
-                    sessionAllocation, initSessionSelector, uuid,
-                    role, configurationName) : nullptr;
+            session = lookup(sessionAllocation, "_init") ?
+                callObject(sessionAllocation, "_init") :
+                callObject(sessionAllocation, "init");
+            if (session) {
+                using IvarFn = void *(*)(void *, const char *);
+                using SetIvarFn = void (*)(void *, void *, void *);
+                auto classGetIvar = reinterpret_cast<IvarFn>(GuestObjcRuntimeSymbol("_class_getInstanceVariable"));
+                auto objectSetIvar = reinterpret_cast<SetIvarFn>(GuestObjcRuntimeSymbol("_object_setInstanceVariable"));
+                if (classGetIvar && objectSetIvar) {
+                    void *ivId = classGetIvar(sessionClass, "_persistentIdentifier");
+                    if (ivId) objectSetIvar(session, ivId, uuid);
+                    void *ivRole = classGetIvar(sessionClass, "_role");
+                    if (ivRole) objectSetIvar(session, ivRole, role);
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Safe session creation finished session=%{public}p", session);
             uiSnapshot.sceneSession = reinterpret_cast<uint64_t>(session);
             uiSnapshot.stage = 11;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "SceneSession: role=%{public}p session=%{public}p", role, session);
             if (session) {
-                void *configurationClass = getClass("UISceneConfiguration");
-                configuration = configurationClass ? callObjects(configurationClass,
-                    "configurationWithName:sessionRole:", configurationName, role) : nullptr;
-                uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(configuration);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "SceneConfiguration: session=%{public}p configuration=%{public}p", session, configuration);
-                if (configuration) {
-                    const char *updateName = "_updateConfiguration:";
-                    const auto updateSelector = selector(updateName);
-                    const auto updateImplementation = lookup(session, updateName);
-                    using UpdateConfiguration = void (*)(void *, void *, void *);
-                    if (updateImplementation) {
-                        reinterpret_cast<UpdateConfiguration>(updateImplementation)(
-                            session, updateSelector, configuration);
+                sigjmp_buf configJump;
+                auto *prevConfigProbe = activeProbe;
+                if (sigsetjmp(configJump, 1) == 0) {
+                    activeProbe = &configJump;
+                    void *configurationClass = getClass("UISceneConfiguration");
+                    configuration = configurationClass ? callObjects(configurationClass,
+                        "configurationWithName:sessionRole:", configurationName, role) : nullptr;
+                    uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(configuration);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "SceneConfiguration: session=%{public}p configuration=%{public}p", session, configuration);
+                    if (configuration) {
+                        const char *updateName = "_updateConfiguration:";
+                        const auto updateSelector = selector(updateName);
+                        const auto updateImplementation = lookup(session, updateName);
+                        using UpdateConfiguration = void (*)(void *, void *, void *);
+                        if (updateImplementation) {
+                            reinterpret_cast<UpdateConfiguration>(updateImplementation)(
+                                session, updateSelector, configuration);
+                        }
                     }
+                    activeProbe = prevConfigProbe;
+                } else {
+                    activeProbe = prevConfigProbe;
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "SceneConfiguration setup trapped");
                 }
             }
         } else if (session) {
@@ -422,27 +438,36 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         delegate = callObject(application, "delegate");
         if (delegate && session && uiSnapshot.sceneConfiguration) {
             if (respondsToSelector(getObjectClass(delegate), selector("application:configurationForConnectingSceneSession:options:"))) {
-                void *delegateConfig = callObjects(delegate,
-                    "application:configurationForConnectingSceneSession:options:",
-                    application, session, reinterpret_cast<void *>(uiSnapshot.connectionOptions));
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "AppDelegate configurationForConnecting returned: %{public}p", delegateConfig);
-                if (delegateConfig) {
-                    // UIKit's factory reads session.configuration. Keep the
-                    // session in sync with the App delegate's chosen SwiftUI
-                    // configuration before creating or connecting its scene.
-                    configuration = delegateConfig;
-                    uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(delegateConfig);
-                    const auto updateSelector = selector("_updateConfiguration:");
-                    const auto updateImplementation = lookup(session, "_updateConfiguration:");
-                    if (updateImplementation) {
-                        using UpdateConfiguration = void (*)(void *, void *, void *);
-                        reinterpret_cast<UpdateConfiguration>(updateImplementation)(session, updateSelector, delegateConfig);
-                    }
-                    void *delClass = callObject(delegateConfig, "delegateClass");
-                    void *scClass = callObject(delegateConfig, "sceneClass");
+                sigjmp_buf delegateJump;
+                auto *prevDelProbe = activeProbe;
+                if (sigsetjmp(delegateJump, 1) == 0) {
+                    activeProbe = &delegateJump;
+                    void *delegateConfig = callObjects(delegate,
+                        "application:configurationForConnectingSceneSession:options:",
+                        application, session, reinterpret_cast<void *>(uiSnapshot.connectionOptions));
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "  delegateConfig sceneClass=%{public}p delegateClass=%{public}p", scClass, delClass);
+                        "AppDelegate configurationForConnecting returned: %{public}p", delegateConfig);
+                    if (delegateConfig) {
+                        // UIKit's factory reads session.configuration. Keep the
+                        // session in sync with the App delegate's chosen SwiftUI
+                        // configuration before creating or connecting its scene.
+                        configuration = delegateConfig;
+                        uiSnapshot.sceneConfiguration = reinterpret_cast<uint64_t>(delegateConfig);
+                        const auto updateSelector = selector("_updateConfiguration:");
+                        const auto updateImplementation = lookup(session, "_updateConfiguration:");
+                        if (updateImplementation) {
+                            using UpdateConfiguration = void (*)(void *, void *, void *);
+                            reinterpret_cast<UpdateConfiguration>(updateImplementation)(session, updateSelector, delegateConfig);
+                        }
+                        void *delClass = callObject(delegateConfig, "delegateClass");
+                        void *scClass = callObject(delegateConfig, "sceneClass");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "  delegateConfig sceneClass=%{public}p delegateClass=%{public}p", scClass, delClass);
+                    }
+                    activeProbe = prevDelProbe;
+                } else {
+                    activeProbe = prevDelProbe;
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "AppDelegate configurationForConnecting trapped");
                 }
             }
         }

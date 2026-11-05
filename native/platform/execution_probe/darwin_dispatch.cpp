@@ -472,6 +472,13 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
+    static uint32_t trapTraceCount = 0;
+    if (trapTraceCount++ < 30 || trapTraceCount % 10000 == 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "TrapDispatch: number=%{public}lld pc=0x%{public}llx lr=0x%{public}llx res=0x%{public}llx total=%{public}u",
+            (long long)frame.number, (unsigned long long)pc, (unsigned long long)state.regs[30],
+            (unsigned long long)frame.result[0], trapTraceCount);
+    }
     if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
         cancelledByScheduler = true;
         return false;
@@ -600,7 +607,7 @@ bool DispatchDarwinTrap(int number, void *context)
         // An empty timed receive is currently a polling boundary, not a host
         // blocking sleep. Release the guest gate briefly so registered main /
         // workloop callbacks cannot be starved by a tight CoreFoundation loop.
-        if (!guestWorker && idleMachReceive && guestStopping) {
+        if (!guestWorker && idleMachReceive) {
             GuestWaitLeave();
             const timespec yield {0, 1000000};
             nanosleep(&yield, nullptr);

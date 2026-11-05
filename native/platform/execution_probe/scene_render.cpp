@@ -460,22 +460,8 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
 
     const char *fontPaths[] = {
         "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
-        "/System/Library/Fonts/Core/PingFang.ttc",
-        "/System/Library/Fonts/Core/PingFangUI.ttc",
-        "/System/Library/Fonts/Core/SFUI.ttf",
-        "/System/Library/Fonts/SF-Pro.ttf"
+        "/System/Library/Fonts/Core/SFUI.ttf"
     };
-
-    using CGDataProviderCreateWithURL = void *(*)(void *);
-    using CGFontCreateWithDataProvider = void *(*)(void *);
-    using CTRegisterGraphicsFont = bool (*)(void *, void **);
-
-    const auto cgDataCreate = reinterpret_cast<CGDataProviderCreateWithURL>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCreateWithURL"));
-    const auto cgFontCreate = reinterpret_cast<CGFontCreateWithDataProvider>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGFontCreateWithDataProvider"));
-    const auto ctRegGF = reinterpret_cast<CTRegisterGraphicsFont>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontManagerRegisterGraphicsFont"));
 
     using Dlopen = void *(*)(const char *, int);
     const auto dlopenFn = reinterpret_cast<Dlopen>(HmGuestObjcRuntimeSymbol("_dlopen"));
@@ -500,34 +486,20 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         if (!str) continue;
         void *url = cfUrlCreate(nullptr, str, 0 /* kCFURLPOSIXPathStyle */, false);
         if (url) {
-            void *err = nullptr;
-            bool ok = false;
-            if (gsFontRegURL) {
-                ok = gsFontRegURL(url);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "GSFontRegisterURL(%{public}s): ok=%{public}d", path, ok ? 1 : 0);
-            }
-            if (cgDataCreate && cgFontCreate && ctRegGF) {
-                void *prov = cgDataCreate(url);
-                if (prov) {
-                    void *gf = cgFontCreate(prov);
-                    if (gf) {
-                        ok = ctRegGF(gf, &err);
-                        using CFErrorGetCodeFn = int64_t (*)(void *);
-                        const auto cfErrCode = dlsym ? reinterpret_cast<CFErrorGetCodeFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFErrorGetCode")) : nullptr;
-                        int64_t ecode = (err && cfErrCode) ? cfErrCode(err) : 0;
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "CTFontManagerRegisterGraphicsFont(%{public}s): ok=%{public}d code=%{public}lld",
-                            path, ok ? 1 : 0, (long long)ecode);
-                        if (cfRelease) cfRelease(gf);
-                    }
-                    if (cfRelease) cfRelease(prov);
+            sigjmp_buf fontJump;
+            sigjmp_buf *prevFontProbe = activeProbe;
+            if (sigsetjmp(fontJump, 1) == 0) {
+                activeProbe = &fontJump;
+                if (gsFontRegURL) {
+                    bool ok = gsFontRegURL(url);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "GSFontRegisterURL(%{public}s): ok=%{public}d", path, ok ? 1 : 0);
                 }
-            }
-            if (!ok && ctRegister) {
-                ok = ctRegister(url, 1 /* kCTFontManagerScopeProcess */, &err);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "CTFontManagerRegisterFontsForURL(%{public}s): ok=%{public}d err=%{public}p", path, ok ? 1 : 0, err);
+                activeProbe = prevFontProbe;
+            } else {
+                activeProbe = prevFontProbe;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "Font registration trap caught for %{public}s; skipped", path);
             }
             if (cfRelease) cfRelease(url);
         }

@@ -378,9 +378,9 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
 #if defined(__aarch64__)
-    if (context && (number == SIGSEGV || number == SIGBUS || number == SIGTRAP)) {
-        static unsigned sigLogCount = 0;
-        if (sigLogCount++ < 50) {
+    if (context && (number == SIGSEGV || number == SIGBUS)) {
+        static unsigned faultLogCount = 0;
+        if (faultLogCount++ < 50) {
             auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
             uint32_t insn = 0;
             if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
@@ -425,7 +425,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x8000820ULL || state.pc == gBase + 0x40f4a0ULL)) {
             // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
@@ -477,13 +477,24 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && state.pc == gBase + 0x7f78a08ULL) {
-            // abort() called: recover past brk #0x1
-            static uint32_t abortLogCount = 0;
-            if (abortLogCount++ < 10) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                    "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
-                    (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+        if (gBase && (state.pc >= gBase + 0x7f78a00ULL && state.pc <= gBase + 0x7f78a50ULL)) {
+            // abort() called: cleanly unwind frame to caller
+            uint64_t fp = state.regs[29];
+            uint64_t callerRecord[2] = {0};
+            if (fp && !(fp & 15) && activeGuest && !hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(callerRecord), sizeof(callerRecord))) {
+                const auto nextFp = hm_pac_strip_data(callerRecord[0]);
+                const auto callerPc = hm_pac_strip_instruction(callerRecord[1]);
+                static uint32_t abortLogCount = 0;
+                if (abortLogCount++ < 10) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                        "abort() cleanly returned to caller: callerPc=0x%{public}llx nextFp=0x%{public}llx",
+                        (unsigned long long)callerPc, (unsigned long long)nextFp);
+                }
+                state.regs[29] = nextFp;
+                state.pc = callerPc;
+                state.regs[0] = 0;
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
             }
             state.pc += 4;
             trapCount.fetch_add(1, std::memory_order_relaxed);
@@ -498,6 +509,27 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     }
 #endif
     if (DispatchDarwinTrap(number, context)) return;
+#if defined(__aarch64__)
+    if (number == SIGTRAP && context) {
+        auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+        const auto gBase = guestBegin ? guestBegin : g_guestBegin;
+        uint32_t insn = 0;
+        if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
+        static uint32_t unhandledTrapCount = 0;
+        if (unhandledTrapCount++ < 20) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSignal",
+                "UNHANDLED SIGTRAP! pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x off=0x%{public}llx",
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30], insn,
+                (unsigned long long)(gBase ? state.pc - gBase : 0));
+        }
+        if (!activeProbe) {
+            // No speculative probe active: advance past assertion/breakpoint to prevent infinite loop!
+            state.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
     if (activeProbe) {
         if (inspectingUiSnapshot) {
             uiSnapshot.signal = number;
