@@ -336,6 +336,33 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
     return ctf;
 }
 
+static void *(*g_orig_systemFontOfSize)(void *, void *, double) = nullptr;
+static void *(*g_orig_systemFontOfSizeWeight)(void *, void *, double, double) = nullptr;
+
+static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
+    const auto ctFontCreateUI = dlsym ? reinterpret_cast<CTFontCreateUIFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateUIFontForLanguage")) : nullptr;
+    using CFStringCreate = void *(*)(void *, const char *, uint32_t);
+    const auto cfStringCreate = dlsym ? reinterpret_cast<CFStringCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString")) : nullptr;
+    using CFReleaseFn = void (*)(const void *);
+    const auto cfRelease = dlsym ? reinterpret_cast<CFReleaseFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
+
+    if (ctFontCreateUI && cfStringCreate) {
+        void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
+        void *font = ctFontCreateUI(0 /* kCTFontUIFontSystem */, size, zhStr);
+        if (zhStr && cfRelease) cfRelease(zhStr);
+        if (font) return font;
+    }
+    if (g_orig_systemFontOfSize) return g_orig_systemFontOfSize(self, _cmd, size);
+    return nullptr;
+}
+
+static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, double weight) {
+    return Hooked_systemFontOfSize(self, _cmd, size);
+}
+
 void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     static bool fontsRegistered = false;
     if (fontsRegistered) return;
@@ -344,6 +371,37 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
     if (!dlsym) return;
+
+    // Swizzle [UIFont systemFontOfSize:] and [UIFont systemFontOfSize:weight:]
+    // to invoke CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, size, "zh-Hans")
+    // which automatically binds the complete CascadeList including PingFangSC!
+    using ClassGetInstanceMethod = void *(*)(void *, void *);
+    using MethodSetImp = void *(*)(void *, void *);
+    using MethodGetImp = void *(*)(void *);
+    const auto classGetInstanceMethod = reinterpret_cast<ClassGetInstanceMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto methodSetImp = reinterpret_cast<MethodSetImp>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    const auto methodGetImp = reinterpret_cast<MethodGetImp>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+
+    void *uiFontClass = getClass("UIFont");
+    void *uiFontMetaClass = uiFontClass ? getObjectClass(uiFontClass) : nullptr;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzling check: uiFontMetaClass=%{public}p classGetInstanceMethod=%{public}p methodSetImp=%{public}p",
+        uiFontMetaClass, classGetInstanceMethod, methodSetImp);
+    if (uiFontMetaClass && classGetInstanceMethod && methodSetImp && methodGetImp) {
+        void *m1 = classGetInstanceMethod(uiFontMetaClass, selector("systemFontOfSize:"));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "class_getInstanceMethod(UIFontMeta, systemFontOfSize:) -> %{public}p", m1);
+        if (m1) {
+            g_orig_systemFontOfSize = reinterpret_cast<void *(*)(void *, void *, double)>(
+                methodSetImp(m1, reinterpret_cast<void *>(&Hooked_systemFontOfSize)));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:] -> Hooked_systemFontOfSize (orig=%{public}p)", g_orig_systemFontOfSize);
+        }
+        void *m2 = classGetInstanceMethod(uiFontMetaClass, selector("systemFontOfSize:weight:"));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "class_getInstanceMethod(UIFontMeta, systemFontOfSize:weight:) -> %{public}p", m2);
+        if (m2) {
+            g_orig_systemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
+                methodSetImp(m2, reinterpret_cast<void *>(&Hooked_systemFontOfSizeWeight)));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:weight:] -> Hooked_systemFontOfSizeWeight (orig=%{public}p)", g_orig_systemFontOfSizeWeight);
+        }
+    }
 
     using CFURLCreate = void *(*)(void *, void *, int, bool);
     using CFStringCreate = void *(*)(void *, const char *, uint32_t);

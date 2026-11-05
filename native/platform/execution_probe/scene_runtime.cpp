@@ -30,6 +30,7 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
         const auto &symbol = HM_TARGET_OBJC_RUNTIME_SYMBOLS[i];
         if (!std::strcmp(name, symbol.name)) return base + symbol.offset;
     }
+    if (!std::strcmp(name, "_method_setImplementation")) return base + 4394028ULL;
     return 0;
 }
 
