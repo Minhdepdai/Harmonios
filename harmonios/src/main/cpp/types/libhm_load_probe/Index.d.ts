@@ -71,7 +71,17 @@ export interface RenderSurfaceResult {
   status: string;
 }
 
+export interface NetworkProbeResult {
+  success: boolean;
+  stage: string;
+  errno: number;
+  sent: number;
+  received: number;
+  detail: string;
+}
+
 export interface RuntimeExports {
+  runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
   attachRenderSurface: (id: string, width: number, height: number, pixelRatio?: number) => RenderSurfaceResult;
   detachRenderSurface: () => RenderSurfaceResult;

@@ -1,5 +1,6 @@
 #include "guest_files.h"
 #include "cache_image.h"
+#include "darwin_errno.h"
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -15,26 +16,11 @@ extern "C" ssize_t __getdirentries64(int, char *, size_t, off_t *);
 extern "C" void hm_guest_console(const void *, uint32_t, const uint8_t *, size_t);
 
 namespace {
+// Preserve the existing file-backend call sites while sharing the complete
+// host-to-Darwin mapping with the network backend.
 uint32_t DarwinError(int error)
 {
-    switch (error) {
-        case ENOENT: return 2;
-        case EINTR: return 4;
-        case EBADF: return 9;
-        case ENOMEM: return 12;
-        case EACCES: return 13;
-        case EFAULT: return 14;
-        case ENOTDIR: return 20;
-        case EISDIR: return 21;
-        case ESPIPE: return 29;
-        case EOVERFLOW: return 84;
-        case EINVAL: return 22;
-        case ENFILE: return 23;
-        case EMFILE: return 24;
-        case ELOOP: return 62;
-        case ENAMETOOLONG: return 63;
-        default: return 5;
-    }
+    return HmDarwinError(error);
 }
 
 template <typename T>

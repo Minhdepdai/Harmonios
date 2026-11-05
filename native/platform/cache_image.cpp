@@ -5,6 +5,9 @@
 #ifdef HM_HAS_BOOT_DYLD
 #include "packed_dyld.h"
 #endif
+#ifdef HM_HAS_AOT_TARGET
+#include "packed_target.h"
+#endif
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -65,6 +68,9 @@ struct Range {
 };
 std::vector<Range> ranges;
 std::vector<Range> bootstrapRanges;
+#ifdef HM_HAS_AOT_TARGET
+std::vector<Range> targetRanges;
+#endif
 HmDataPager dataPager;
 constexpr char cachePath[] = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
 struct Anonymous {
@@ -82,7 +88,11 @@ struct MappingView {
 MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t size) {
     if (!cache || address > UINT64_MAX - size) return {};
     struct Part { const uint8_t *base; std::vector<Range> *regions; };
-    const Part parts[] = {{cache->base, &ranges}, {cache->bootstrapBase, &bootstrapRanges}};
+    const Part parts[] = {{cache->base, &ranges}, {cache->bootstrapBase, &bootstrapRanges}
+#ifdef HM_HAS_AOT_TARGET
+        , {hm_target_image, &targetRanges}
+#endif
+    };
     for (const auto &part : parts) {
         if (!part.base || address < reinterpret_cast<uintptr_t>(part.base)) continue;
         const auto offset = address - reinterpret_cast<uintptr_t>(part.base);
@@ -128,6 +138,17 @@ HmCacheImage hm_prepare_cache_image()
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     hm_objc_aot_reset();
     dataPager.Reset();
+#ifdef HM_HAS_AOT_TARGET
+    // The packed App has its own address range, separate from the shared cache
+    // and bootstrap dyld. Preserve its generated per-segment permissions and
+    // let the existing VM protect path update each page afterwards.
+    targetRanges.clear();
+    for (const auto &segment : HM_TARGET_SEGMENTS) {
+        Range range {segment.offset, segment.size, segment.protection, {}, {}};
+        range.pageProtection.assign((range.size + 0x3fff) / 0x4000, range.protection);
+        targetRanges.push_back(std::move(range));
+    }
+#endif
     for (auto &r : anonymousRegions) if (r.base) {
         munmap(r.base, r.size);
         r.base = nullptr;

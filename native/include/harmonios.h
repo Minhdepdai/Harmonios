@@ -85,6 +85,28 @@ typedef uint32_t (*HmDuplicate)(const void *, int32_t, int32_t *);
 void hm_process_set_files(HmProcess *process, HmOpen open, HmClose close, HmDuplicate duplicate);
 typedef uint32_t (*HmReadDirectory)(const void *, int32_t, uint8_t *, size_t, size_t *, int64_t *);
 void hm_process_set_directory_reader(HmProcess *process, HmReadDirectory read);
+// C ABI network address. Port is in host byte order; IPv4 address[0..3]
+// contains network-order bytes. family is Darwin AF_INET=2 or AF_INET6=30.
+typedef struct {
+    uint8_t family;
+    uint8_t address[16];
+    uint16_t port;
+    uint32_t scope_id;
+} HmNetAddress;
+// Each send/receive callback performs one POSIX operation and sets *count=0
+// whenever it returns a nonzero Darwin errno. Socket creation/close/drain uses
+// the common HmClose ABI; hm_process_set_files is therefore also required.
+typedef uint32_t (*HmNetSocketCreate)(const void *, uint32_t, uint32_t, uint32_t, int32_t *);
+typedef uint32_t (*HmNetConnect)(const void *, int32_t, const HmNetAddress *);
+typedef uint32_t (*HmNetSend)(const void *, int32_t, const uint8_t *, size_t,
+    uint32_t, const HmNetAddress *, size_t *);
+typedef uint32_t (*HmNetReceive)(const void *, int32_t, uint8_t *, size_t,
+    uint32_t, HmNetAddress *, size_t *);
+typedef uint32_t (*HmNetShutdown)(const void *, int32_t, uint32_t);
+typedef uint32_t (*HmNetFcntl)(const void *, int32_t, uint32_t, uint64_t, uint64_t *);
+void hm_process_set_network(HmProcess *process, HmNetSocketCreate create,
+    HmNetConnect connect, HmNetSend send, HmNetReceive receive,
+    HmNetShutdown shutdown, HmNetFcntl fcntl);
 typedef uint32_t (*HmFileRead)(const void *, int32_t, uint8_t *, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileSeek)(const void *, int32_t, int64_t, uint32_t, int64_t *);
 void hm_process_set_file_io(HmProcess *process, HmFileRead read, HmFileSeek seek);

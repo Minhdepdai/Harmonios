@@ -83,6 +83,9 @@ struct Index {
   @StorageLink('safeBottom') safeBottom: number = 0;
   @StorageLink('safeLeft') safeLeft: number = 0;
   @StorageLink('safeRight') safeRight: number = 0;
+  @StorageLink('netProbeAddress') netProbeAddress: string = '';
+  @StorageLink('netProbePort') netProbePort: number = 0;
+  @StorageLink('netProbeRequest') @Watch('onNetworkProbeRequest') netProbeRequest: number = 0;
 
   private renderController: XComponentController = new XComponentController();
   private tabsController: TabsController = new TabsController();
@@ -90,6 +93,8 @@ struct Index {
   private settingsListScroller: Scroller = new Scroller();
 
   private runtime?: RuntimeExports;
+  private handledNetworkProbeRequest: number = 0;
+  private networkProbeInFlight: boolean = false;
 
   private ensureRuntime(): RuntimeExports {
     if (!this.runtime) { this.runtime = loadRuntime(cacheLibraryName); }
@@ -103,6 +108,37 @@ struct Index {
     // runtime boot and presents a black surface while the old run is cancelled.
     this.loadInstalledApps();
     this.appendLog('system', `Vulkan preflight: ${this.ensureRuntime().vulkanPreflight()}`);
+    this.runStoredNetworkProbe();
+  }
+
+  private onNetworkProbeRequest(): void {
+    this.runStoredNetworkProbe();
+  }
+
+  private runStoredNetworkProbe(): void {
+    const request = this.netProbeRequest;
+    if (request === 0 || request === this.handledNetworkProbeRequest ||
+      this.networkProbeInFlight || !this.netProbeAddress ||
+      this.netProbePort <= 0 || this.netProbePort > 65535) {
+      return;
+    }
+    this.handledNetworkProbeRequest = request;
+    this.networkProbeInFlight = true;
+    const address = this.netProbeAddress;
+    const port = this.netProbePort;
+    this.appendLog('system', `Starting async TCP echo probe ${address}:${port}`);
+    this.ensureRuntime().runNetworkProbe(address, port).then((result) => {
+      this.appendLog('system', `Network probe ${result.stage}: errno=${result.errno}, ` +
+        `sent=${result.sent}, received=${result.received}, ${result.detail}`);
+      hilog.info(0x484d, 'HarmoniosNet', 'Probe result: %{public}s', JSON.stringify(result));
+    }).catch((error: Error) => {
+      this.appendLog('system', `Network probe failed: ${String(error)}`);
+      hilog.error(0x484d, 'HarmoniosNet', 'Probe failed: %{public}s', String(error));
+    }).finally(() => {
+      this.networkProbeInFlight = false;
+      // A new Want may have arrived while the previous async work was running.
+      this.runStoredNetworkProbe();
+    });
   }
 
   onPageShow(): void {

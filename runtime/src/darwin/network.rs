@@ -1,0 +1,1049 @@
+//! Darwin BSD socket ABI adapter.
+//!
+//! The guest descriptor table owns every host socket. Native callbacks receive
+//! only registered host descriptors and platform-neutral addresses; guest
+//! pointers are always accessed through the checked copy-in/copy-out boundary.
+use super::{Process, TrapFrame};
+use crate::vfs::{DescriptorKind, DescriptorLease};
+use std::ffi::c_void;
+
+const IO_CAPACITY: usize = 4096;
+const EFAULT: u32 = 14;
+const EINVAL: u32 = 22;
+const EMFILE: u32 = 24;
+const ESPIPE: u32 = 29;
+const ENOTSOCK: u32 = 38;
+const EPROTOTYPE: u32 = 41;
+const EPROTONOSUPPORT: u32 = 43;
+const ENOTSUP: u32 = 45;
+const EAFNOSUPPORT: u32 = 47;
+const ENOSYS: u32 = 78;
+const EBADF: u32 = 9;
+const EIO: u32 = 5;
+
+/// Stable C ABI address. `port` is in host byte order; address bytes remain in
+/// network order. Family values are Darwin's stable AF_INET/AF_INET6 values.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct HmNetAddress {
+    pub family: u8,
+    pub address: [u8; 16],
+    pub port: u16,
+    pub scope_id: u32,
+}
+
+pub type NetSocketCreate = unsafe extern "C" fn(*const c_void, u32, u32, u32, *mut i32) -> u32;
+pub type NetConnect = unsafe extern "C" fn(*const c_void, i32, *const HmNetAddress) -> u32;
+pub type NetSend = unsafe extern "C" fn(
+    *const c_void,
+    i32,
+    *const u8,
+    usize,
+    u32,
+    *const HmNetAddress,
+    *mut usize,
+) -> u32;
+pub type NetReceive = unsafe extern "C" fn(
+    *const c_void,
+    i32,
+    *mut u8,
+    usize,
+    u32,
+    *mut HmNetAddress,
+    *mut usize,
+) -> u32;
+// NetSend/NetReceive report one host POSIX operation. On a nonzero errno the
+// callback must leave count=0; POSIX cannot report error+progress through this
+// ABI, so the adapter never discards an advertised partial count.
+pub type NetShutdown = unsafe extern "C" fn(*const c_void, i32, u32) -> u32;
+pub type NetFcntl = unsafe extern "C" fn(*const c_void, i32, u32, u64, *mut u64) -> u32;
+
+struct HostGate {
+    enter: Option<unsafe extern "C" fn()>,
+}
+
+impl HostGate {
+    fn new(process: &Process) -> Self {
+        let (leave, enter) = (process.wait_leave, process.wait_enter);
+        if let (Some(leave), Some(_)) = (leave, enter) {
+            unsafe { leave() };
+            Self { enter }
+        } else {
+            Self { enter: None }
+        }
+    }
+}
+
+impl Drop for HostGate {
+    fn drop(&mut self) {
+        if let Some(enter) = self.enter {
+            unsafe { enter() };
+        }
+    }
+}
+
+fn copy_in(process: &Process, address: u64, output: &mut [u8]) -> Result<(), u32> {
+    if output.is_empty() {
+        return Ok(());
+    }
+    if address == 0 || address.checked_add(output.len() as u64).is_none() {
+        return Err(EFAULT);
+    }
+    let read = process.copy_in.ok_or(EFAULT)?;
+    if unsafe {
+        read(
+            process.host_context,
+            address,
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(EFAULT)
+    }
+}
+
+fn copy_out(process: &Process, address: u64, input: &[u8]) -> Result<(), u32> {
+    if input.is_empty() {
+        return Ok(());
+    }
+    if address == 0 || address.checked_add(input.len() as u64).is_none() {
+        return Err(EFAULT);
+    }
+    let write = process.copy_out.ok_or(EFAULT)?;
+    if unsafe { write(process.host_context, address, input.as_ptr(), input.len()) } == 0 {
+        Ok(())
+    } else {
+        Err(EFAULT)
+    }
+}
+
+fn host_socket<'a>(process: &'a Process, raw: u64) -> Result<DescriptorLease<'a>, u32> {
+    let guest = u32::try_from(raw).map_err(|_| EBADF)?;
+    let close = process.close.ok_or(ENOSYS)?;
+    let lease = process
+        .files
+        .lease(guest, process.host_context, Some(close))
+        .ok_or(EBADF)?;
+    if lease.kind() != DescriptorKind::Socket {
+        return Err(ENOTSOCK);
+    }
+    Ok(lease)
+}
+
+fn read_address(process: &Process, pointer: u64, length: u64) -> Result<HmNetAddress, u32> {
+    // XNU sockaddr_in is exactly 16 bytes: len, family, port, IPv4, zero[8].
+    // getsockaddr_s overwrites the internal sa_len with the syscall length, so
+    // legacy guests need not initialize the first byte themselves.
+    if pointer == 0 {
+        return Err(EINVAL);
+    }
+    if length != 16 {
+        // NET-1 accepts the canonical IPv4 sockaddr_in only. This also avoids
+        // ignoring an inaccessible tail in a noncanonical extended address.
+        return Err(if length > 128 { 63 } else { EINVAL });
+    }
+    let mut bytes = [0u8; 16];
+    copy_in(process, pointer, &mut bytes)?;
+    // Stream sockets translate legacy AF_UNSPEC to AF_INET in XNU. Other
+    // families are rejected before any host sockaddr is constructed.
+    if bytes[1] != 0 && bytes[1] != 2 {
+        return Err(EAFNOSUPPORT);
+    }
+    let mut address = HmNetAddress {
+        family: 2,
+        port: u16::from_be_bytes([bytes[2], bytes[3]]),
+        ..Default::default()
+    };
+    address.address[..4].copy_from_slice(&bytes[4..8]);
+    // TODO(NET-2): AF_INET6/sockaddr_in6 conversion is intentionally outside
+    // the IPv4-only NET-1 scope.
+    Ok(address)
+}
+
+fn darwin_address(address: &HmNetAddress) -> Result<[u8; 16], u32> {
+    if address.family != 2 {
+        return Err(EAFNOSUPPORT);
+    }
+    let mut bytes = [0u8; 16];
+    bytes[0] = 16;
+    bytes[1] = 2;
+    bytes[2..4].copy_from_slice(&address.port.to_be_bytes());
+    bytes[4..8].copy_from_slice(&address.address[..4]);
+    Ok(bytes)
+}
+
+fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let (domain, kind, protocol) = (
+        frame.arguments[0] as u32,
+        frame.arguments[1] as u32,
+        frame.arguments[2] as u32,
+    );
+    if domain != 2 {
+        return Err(EAFNOSUPPORT);
+    }
+    if kind != 1 {
+        return Err(EPROTOTYPE);
+    }
+    if protocol != 0 && protocol != 6 {
+        return Err(EPROTONOSUPPORT);
+    }
+    let callback = process.net_socket.ok_or(ENOSYS)?;
+    // Socket creation requires the common close ABI so insertion failure and
+    // process destruction can never leak an owned host descriptor.
+    let close = process.close.ok_or(ENOSYS)?;
+    let mut host = -1;
+    let _gate = HostGate::new(process);
+    let error = unsafe { callback(process.host_context, domain, kind, protocol, &mut host) };
+    drop(_gate);
+    if error != 0 {
+        return Err(error);
+    }
+    if host < 0 {
+        return Err(EIO);
+    }
+    if let Some(guest) = process.files.insert_socket(host) {
+        return Ok(u64::from(guest));
+    }
+    unsafe { close(process.host_context, host) };
+    Err(EMFILE)
+}
+
+fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let host = host_socket(process, frame.arguments[0])?;
+    let address = read_address(process, frame.arguments[1], frame.arguments[2])?;
+    let callback = process.net_connect.ok_or(ENOSYS)?;
+    let _gate = HostGate::new(process);
+    let error = unsafe { callback(process.host_context, host.host(), &address) };
+    if error == 0 {
+        Ok(0)
+    } else {
+        Err(error)
+    }
+}
+
+fn send(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, u32> {
+    let host = host_socket(process, frame.arguments[0])?;
+    let address = if socket_call && frame.arguments[4] != 0 {
+        Some(read_address(
+            process,
+            frame.arguments[4],
+            frame.arguments[5],
+        )?)
+    } else {
+        None
+    };
+    let length = frame.arguments[2];
+    if length > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
+    let size = length.min(IO_CAPACITY as u64) as usize;
+    let mut bytes = [0u8; IO_CAPACITY];
+    copy_in(process, frame.arguments[1], &mut bytes[..size])?;
+    let flags = if socket_call {
+        frame.arguments[3] as u32
+    } else {
+        0
+    };
+    let callback = process.net_send.ok_or(ENOSYS)?;
+    let mut count = 0usize;
+    let _gate = HostGate::new(process);
+    let error = unsafe {
+        callback(
+            process.host_context,
+            host.host(),
+            bytes.as_ptr(),
+            size,
+            flags,
+            address.as_ref().map_or(std::ptr::null(), |value| value),
+            &mut count,
+        )
+    };
+    if error != 0 {
+        return Err(error);
+    }
+    if count > size {
+        return Err(EIO);
+    }
+    Ok(count as u64)
+}
+
+fn receive(process: &Process, frame: &TrapFrame, socket_call: bool) -> Result<u64, u32> {
+    let host = host_socket(process, frame.arguments[0])?;
+    let source_pointer = if socket_call { frame.arguments[4] } else { 0 };
+    let source_length_pointer = if socket_call { frame.arguments[5] } else { 0 };
+    let mut source_capacity = 0u32;
+    if source_length_pointer != 0 {
+        let mut bytes = [0u8; 4];
+        copy_in(process, source_length_pointer, &mut bytes)?;
+        source_capacity = u32::from_le_bytes(bytes);
+    }
+    let length = frame.arguments[2];
+    if length > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
+    let size = length.min(IO_CAPACITY as u64) as usize;
+    let mut bytes = [0u8; IO_CAPACITY];
+    let mut source = HmNetAddress::default();
+    let flags = if socket_call {
+        frame.arguments[3] as u32
+    } else {
+        0
+    };
+    if flags & 0x40 != 0 && length > IO_CAPACITY as u64 {
+        // TODO: segment MSG_WAITALL requests larger than the trap-safe staging
+        // buffer. Do not silently turn a full-wait request into a short read.
+        return Err(ENOTSUP);
+    }
+    let callback = process.net_receive.ok_or(ENOSYS)?;
+    let mut count = 0usize;
+    let _gate = HostGate::new(process);
+    let error = unsafe {
+        callback(
+            process.host_context,
+            host.host(),
+            bytes.as_mut_ptr(),
+            size,
+            flags,
+            if source_pointer == 0 {
+                std::ptr::null_mut()
+            } else {
+                &mut source
+            },
+            &mut count,
+        )
+    };
+    drop(_gate);
+    if error != 0 {
+        return Err(error);
+    }
+    if count > size {
+        return Err(EIO);
+    }
+    copy_out(process, frame.arguments[1], &bytes[..count])?;
+    if source_pointer != 0 {
+        let actual_length = if source.family == 0 || source_capacity == 0 {
+            0usize
+        } else {
+            let bytes = darwin_address(&source)?;
+            let copied = (source_capacity as usize).min(bytes.len());
+            copy_out(process, source_pointer, &bytes[..copied])?;
+            bytes.len()
+        };
+        if source_length_pointer != 0 {
+            copy_out(
+                process,
+                source_length_pointer,
+                &(actual_length as u32).to_le_bytes(),
+            )?;
+        }
+    }
+    Ok(count as u64)
+}
+
+fn shutdown(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let host = host_socket(process, frame.arguments[0])?;
+    let how = frame.arguments[1] as u32;
+    if how > 2 {
+        return Err(EINVAL);
+    }
+    let callback = process.net_shutdown.ok_or(ENOSYS)?;
+    let _gate = HostGate::new(process);
+    let error = unsafe { callback(process.host_context, host.host(), how) };
+    if error == 0 {
+        Ok(0)
+    } else {
+        Err(error)
+    }
+}
+
+pub(super) fn dispatch(
+    process: &Process,
+    frame: &TrapFrame,
+    number: i32,
+) -> Option<Result<u64, u32>> {
+    match number {
+        97 => Some(create(process, frame)),
+        98 => Some(connect(process, frame)),
+        133 => Some(send(process, frame, true)),
+        29 => Some(receive(process, frame, true)),
+        134 => Some(shutdown(process, frame)),
+        _ => None,
+    }
+}
+
+pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
+    let guest = u32::try_from(frame.arguments[0]).ok()?;
+    if process.files.kind(guest) != Some(DescriptorKind::Socket) {
+        return None;
+    }
+    if matches!(frame.number as i32, 153 | 414) {
+        return Some(Err(ESPIPE));
+    }
+    Some(receive(process, frame, false))
+}
+
+pub(super) fn write(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
+    let guest = u32::try_from(frame.arguments[0]).ok()?;
+    match process.files.kind(guest) {
+        Some(DescriptorKind::Socket) => Some(send(process, frame, false)),
+        Some(DescriptorKind::File) => None,
+        // stdout/stderr stay on the existing console path. Every other absent
+        // or already closed descriptor is a real EBADF, not an unknown syscall.
+        None if guest >= 3 => Some(Err(EBADF)),
+        None => None,
+    }
+}
+
+pub(super) fn fcntl(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
+    let guest = u32::try_from(frame.arguments[0]).ok()?;
+    match process.files.kind(guest) {
+        Some(DescriptorKind::Socket) => {}
+        Some(DescriptorKind::File) => return None,
+        None => return Some(Err(EBADF)),
+    }
+    let command = frame.arguments[1] as u32;
+    if !matches!(command, 3 | 4) {
+        // TODO: socket-specific Darwin fcntl commands beyond F_GETFL/F_SETFL.
+        return Some(Err(ENOTSUP));
+    }
+    let host = match host_socket(process, frame.arguments[0]) {
+        Ok(host) => host,
+        Err(error) => return Some(Err(error)),
+    };
+    let Some(callback) = process.net_fcntl else {
+        return Some(Err(ENOSYS));
+    };
+    let mut result = 0u64;
+    let _gate = HostGate::new(process);
+    let error = unsafe {
+        callback(
+            process.host_context,
+            host.host(),
+            command,
+            frame.arguments[2],
+            &mut result,
+        )
+    };
+    Some(if error == 0 { Ok(result) } else { Err(error) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const BUFFER: u64 = 0x1000;
+    const SOCKADDR: u64 = 0x100;
+    const ADDRLEN: u64 = 0x200;
+
+    thread_local! {
+        static GATE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    unsafe extern "C" fn leave() {
+        GATE.with(|gate| gate.set((gate.get().0 + 1, gate.get().1)));
+    }
+    unsafe extern "C" fn enter() {
+        GATE.with(|gate| gate.set((gate.get().0, gate.get().1 + 1)));
+    }
+
+    struct Host {
+        memory: Vec<u8>,
+        closed: Vec<i32>,
+        connected: Option<HmNetAddress>,
+        destination: Option<HmNetAddress>,
+        source: HmNetAddress,
+        provide_source: bool,
+        sent: Vec<u8>,
+        received: Vec<u8>,
+        send_limit: usize,
+        receive_limit: usize,
+        connect_error: u32,
+        send_error: u32,
+        receive_error: u32,
+        flags: u64,
+        last_flags: u32,
+        last_fd: i32,
+        connect_calls: usize,
+        send_calls: usize,
+        receive_calls: usize,
+        shutdown_calls: usize,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let mut source = HmNetAddress {
+                family: 2,
+                port: 9000,
+                ..Default::default()
+            };
+            source.address[..4].copy_from_slice(&[127, 0, 0, 1]);
+            Self {
+                memory: vec![0xa5; 0x4000],
+                closed: vec![],
+                connected: None,
+                destination: None,
+                source,
+                provide_source: true,
+                sent: vec![],
+                received: b"echo".to_vec(),
+                send_limit: usize::MAX,
+                receive_limit: usize::MAX,
+                connect_error: 0,
+                send_error: 0,
+                receive_error: 0,
+                flags: 0,
+                last_flags: 0,
+                last_fd: -1,
+                connect_calls: 0,
+                send_calls: 0,
+                receive_calls: 0,
+                shutdown_calls: 0,
+            }
+        }
+    }
+
+    unsafe extern "C" fn copy_guest_in(
+        context: *const c_void,
+        address: u64,
+        output: *mut u8,
+        size: usize,
+    ) -> u32 {
+        let host = &*(context as *const Host);
+        let start = address as usize;
+        let Some(end) = start.checked_add(size) else {
+            return EFAULT;
+        };
+        let Some(input) = host.memory.get(start..end) else {
+            return EFAULT;
+        };
+        std::ptr::copy_nonoverlapping(input.as_ptr(), output, size);
+        0
+    }
+
+    unsafe extern "C" fn copy_guest_out(
+        context: *const c_void,
+        address: u64,
+        input: *const u8,
+        size: usize,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        let start = address as usize;
+        let Some(end) = start.checked_add(size) else {
+            return EFAULT;
+        };
+        let Some(output) = host.memory.get_mut(start..end) else {
+            return EFAULT;
+        };
+        std::ptr::copy_nonoverlapping(input, output.as_mut_ptr(), size);
+        0
+    }
+
+    unsafe extern "C" fn create_socket(
+        _: *const c_void,
+        domain: u32,
+        kind: u32,
+        protocol: u32,
+        output: *mut i32,
+    ) -> u32 {
+        assert_eq!((domain, kind, protocol), (2, 1, 0));
+        *output = 91;
+        0
+    }
+
+    unsafe extern "C" fn open_file(
+        _: *const c_void,
+        _: i32,
+        _: *const u8,
+        _: usize,
+        _: u32,
+        _: u32,
+        _: *mut i32,
+    ) -> u32 {
+        ENOSYS
+    }
+
+    unsafe extern "C" fn close(context: *const c_void, descriptor: i32) -> u32 {
+        // The context is checked by the process-lifetime test below without
+        // relying on a guest-provided host descriptor number.
+        let host = &mut *(context as *mut Host);
+        host.closed.push(descriptor);
+        0
+    }
+
+    unsafe extern "C" fn duplicate(_: *const c_void, descriptor: i32, output: *mut i32) -> u32 {
+        assert_eq!(descriptor, 91);
+        *output = 105;
+        0
+    }
+
+    unsafe extern "C" fn connect_socket(
+        context: *const c_void,
+        descriptor: i32,
+        address: *const HmNetAddress,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        host.connect_calls += 1;
+        if host.connect_error != 0 {
+            return host.connect_error;
+        }
+        host.connected = Some(*address);
+        0
+    }
+
+    unsafe extern "C" fn send_socket(
+        context: *const c_void,
+        descriptor: i32,
+        data: *const u8,
+        size: usize,
+        flags: u32,
+        destination: *const HmNetAddress,
+        count: *mut usize,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        host.last_flags = flags;
+        host.send_calls += 1;
+        *count = 0;
+        if host.send_error != 0 {
+            return host.send_error;
+        }
+        let count_value = size.min(host.send_limit);
+        let bytes = std::slice::from_raw_parts(data, size);
+        host.sent = bytes[..count_value].to_vec();
+        host.destination = if destination.is_null() {
+            None
+        } else {
+            Some(*destination)
+        };
+        *count = count_value;
+        0
+    }
+
+    unsafe extern "C" fn receive_socket(
+        context: *const c_void,
+        descriptor: i32,
+        output: *mut u8,
+        size: usize,
+        flags: u32,
+        source: *mut HmNetAddress,
+        count: *mut usize,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        host.last_flags = flags;
+        host.receive_calls += 1;
+        *count = 0;
+        if host.receive_error != 0 {
+            return host.receive_error;
+        }
+        let count_value = size.min(host.receive_limit).min(host.received.len());
+        std::ptr::copy_nonoverlapping(host.received.as_ptr(), output, count_value);
+        if !source.is_null() && host.provide_source {
+            *source = host.source;
+        }
+        *count = count_value;
+        0
+    }
+
+    unsafe extern "C" fn shutdown_socket(context: *const c_void, descriptor: i32, how: u32) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        host.shutdown_calls += 1;
+        assert!(how <= 2);
+        0
+    }
+
+    unsafe extern "C" fn fcntl_socket(
+        context: *const c_void,
+        descriptor: i32,
+        command: u32,
+        argument: u64,
+        result: *mut u64,
+    ) -> u32 {
+        let host = &mut *(context as *mut Host);
+        host.last_fd = descriptor;
+        match command {
+            3 => *result = host.flags,
+            4 => {
+                host.flags = argument & 4;
+                *result = 0;
+            }
+            _ => return ENOTSUP,
+        }
+        0
+    }
+
+    fn process(host: &mut Host) -> Process {
+        GATE.with(|gate| gate.set((0, 0)));
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = (host as *mut Host).cast();
+        process.copy_in = Some(copy_guest_in);
+        process.copy_out = Some(copy_guest_out);
+        process.open = Some(open_file);
+        process.close = Some(close);
+        process.duplicate = Some(duplicate);
+        process.net_socket = Some(create_socket);
+        process.net_connect = Some(connect_socket);
+        process.net_send = Some(send_socket);
+        process.net_receive = Some(receive_socket);
+        process.net_shutdown = Some(shutdown_socket);
+        process.net_fcntl = Some(fcntl_socket);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        process
+    }
+
+    fn trap(number: i64, arguments: [u64; 8]) -> TrapFrame {
+        TrapFrame {
+            number,
+            arguments,
+            nzcv: super::super::CARRY,
+            ..Default::default()
+        }
+    }
+
+    fn put_address(host: &mut Host, port: u16) {
+        let memory = &mut host.memory[SOCKADDR as usize..SOCKADDR as usize + 16];
+        memory.fill(0);
+        memory[0] = 16;
+        memory[1] = 2;
+        memory[2..4].copy_from_slice(&port.to_be_bytes());
+        memory[4..8].copy_from_slice(&[10, 0, 0, 2]);
+    }
+
+    fn socket(process: &Process) -> u32 {
+        let mut frame = trap(97, [2, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.nzcv & super::super::CARRY, 0);
+        frame.result[0] as u32
+    }
+
+    #[test]
+    fn neutral_address_matches_the_public_c_layout() {
+        assert_eq!(std::mem::size_of::<HmNetAddress>(), 24);
+        assert_eq!(std::mem::offset_of!(HmNetAddress, address), 1);
+        assert_eq!(std::mem::offset_of!(HmNetAddress, port), 18);
+        assert_eq!(std::mem::offset_of!(HmNetAddress, scope_id), 20);
+    }
+
+    #[test]
+    fn socket_creation_requires_the_common_close_owner() {
+        let mut host = Host::new();
+        let mut process = process(&mut host);
+        process.close = None;
+        let mut frame = trap(97, [2, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], ENOSYS as u64);
+        assert!(process.files.host(3).is_none());
+        assert!(host.closed.is_empty());
+    }
+
+    #[test]
+    fn socket_creation_close_and_drop_use_the_existing_owned_fd_table() {
+        let mut host = Host::new();
+        {
+            let process = process(&mut host);
+            let guest = socket(&process);
+            assert_eq!(guest, 3);
+            assert_eq!(process.files.host(guest), Some(91));
+            assert_eq!(process.files.kind(guest), Some(DescriptorKind::Socket));
+            assert_eq!(process.files.host(91), None);
+            let mut frame = trap(399, [guest as u64, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert_eq!(host.closed, [91]);
+            frame.number = 6;
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], EBADF as u64);
+            assert_eq!(host.closed, [91]);
+            assert_eq!(socket(&process), 3);
+        }
+        assert_eq!(host.closed, [91, 91]);
+    }
+
+    #[test]
+    fn connect_decodes_ipv4_and_preserves_darwin_errors() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        put_address(&mut host, 5000);
+        for number in [98, 409] {
+            let mut frame = trap(number, [guest as u64, SOCKADDR, 16, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert_eq!(host.last_fd, 91);
+            let address = host.connected.unwrap();
+            assert_eq!(address.family, 2);
+            assert_eq!(address.port, 5000);
+            assert_eq!(&address.address[..4], &[10, 0, 0, 2]);
+        }
+        host.memory[SOCKADDR as usize] = 0;
+        host.memory[SOCKADDR as usize + 1] = 0;
+        let mut legacy = trap(98, [guest as u64, SOCKADDR, 16, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut legacy));
+        assert_eq!(legacy.result[0], 0);
+        host.memory[SOCKADDR as usize + 1] = 2;
+        host.connect_error = 61;
+        let mut frame = trap(98, [guest as u64, SOCKADDR, 16, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 61);
+        assert_ne!(frame.nzcv & super::super::CARRY, 0);
+        host.memory[SOCKADDR as usize + 1] = 30;
+        let calls = host.connect_calls;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EAFNOSUPPORT as u64);
+        assert_eq!(host.connect_calls, calls);
+        host.memory[SOCKADDR as usize + 1] = 2;
+        frame.arguments[2] = 8;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EINVAL as u64);
+    }
+
+    #[test]
+    fn sendto_recvfrom_preserve_partial_counts_flags_and_address_lengths() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        put_address(&mut host, 9000);
+        host.memory[BUFFER as usize..BUFFER as usize + 9].copy_from_slice(b"harmonios");
+        host.send_limit = 4;
+        let mut frame = trap(413, [guest as u64, BUFFER, 9, 0x80080, SOCKADDR, 16, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 4);
+        assert_eq!(host.sent, b"harm");
+        assert_eq!(host.last_flags, 0x80080);
+        assert_eq!(host.destination.unwrap().port, 9000);
+        assert_eq!(&host.destination.unwrap().address[..4], &[10, 0, 0, 2]);
+
+        host.receive_limit = 2;
+        host.memory[BUFFER as usize..BUFFER as usize + 9].fill(0xa5);
+        host.memory[ADDRLEN as usize..ADDRLEN as usize + 4].copy_from_slice(&4u32.to_le_bytes());
+        let mut frame = trap(29, [guest as u64, BUFFER, 9, 0x40, SOCKADDR, ADDRLEN, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 2);
+        assert_eq!(&host.memory[BUFFER as usize..BUFFER as usize + 2], b"ec");
+        assert_eq!(host.memory[BUFFER as usize + 2], 0xa5);
+        let source = &host.memory[SOCKADDR as usize..SOCKADDR as usize + 4];
+        assert_eq!(source, &[16, 2, 0x23, 0x28]);
+        assert_eq!(
+            u32::from_le_bytes(
+                host.memory[ADDRLEN as usize..ADDRLEN as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            16
+        );
+        assert_eq!(host.last_flags, 0x40);
+    }
+
+    #[test]
+    fn recvfrom_without_a_source_or_capacity_returns_data_and_zero_length() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        host.receive_limit = 2;
+        host.provide_source = false;
+        host.memory[ADDRLEN as usize..ADDRLEN as usize + 4].copy_from_slice(&16u32.to_le_bytes());
+        let mut frame = trap(29, [guest as u64, BUFFER, 4, 0, SOCKADDR, ADDRLEN, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 2);
+        assert_eq!(&host.memory[BUFFER as usize..BUFFER as usize + 2], b"ec");
+        assert_eq!(
+            u32::from_le_bytes(
+                host.memory[ADDRLEN as usize..ADDRLEN as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(host.memory[SOCKADDR as usize], 0xa5);
+
+        host.provide_source = true;
+        host.memory[ADDRLEN as usize..ADDRLEN as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 2);
+        assert_eq!(
+            u32::from_le_bytes(
+                host.memory[ADDRLEN as usize..ADDRLEN as usize + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            0
+        );
+        assert_eq!(host.memory[SOCKADDR as usize], 0xa5);
+    }
+
+    #[test]
+    fn socket_read_write_and_nocancel_share_the_same_host_socket() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        host.memory[BUFFER as usize..BUFFER as usize + 4].copy_from_slice(b"ping");
+        for number in [4, 397] {
+            let mut frame = trap(number, [guest as u64, BUFFER, 4, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 4);
+            assert_eq!(host.sent, b"ping");
+            assert_eq!(host.last_flags, 0);
+            assert_eq!(host.last_fd, 91);
+        }
+        for number in [3, 396] {
+            let mut frame = trap(number, [guest as u64, BUFFER, 4, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 4);
+            assert_eq!(&host.memory[BUFFER as usize..BUFFER as usize + 4], b"echo");
+            assert_eq!(host.last_flags, 0);
+        }
+        let calls = host.receive_calls;
+        let mut frame = trap(153, [guest as u64, BUFFER, 4, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], ESPIPE as u64);
+        assert_eq!(host.receive_calls, calls);
+    }
+
+    #[test]
+    fn closed_socket_write_and_fcntl_return_ebadf_not_enosys() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        let mut frame = trap(6, [guest as u64, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        let mut frame = trap(4, [guest as u64, BUFFER, 1, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EBADF as u64);
+        let mut frame = trap(92, [guest as u64, 3, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EBADF as u64);
+        assert_eq!(host.closed, [91]);
+    }
+
+    #[test]
+    fn nonblocking_fcntl_connect_and_io_errors_remain_distinct() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        put_address(&mut host, 9000);
+        for number in [92, 406] {
+            let mut frame = trap(number, [guest as u64, 4, 4, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert_eq!(host.flags, 4);
+            frame.arguments[1] = 3;
+            frame.arguments[2] = 0;
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 4);
+            assert_eq!(frame.nzcv & super::super::CARRY, 0);
+        }
+        host.connect_error = 36;
+        let mut frame = trap(98, [guest as u64, SOCKADDR, 16, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 36);
+        host.receive_error = 35;
+        let mut frame = trap(29, [guest as u64, BUFFER, 4, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 35);
+        host.send_error = 4;
+        let mut frame = trap(133, [guest as u64, BUFFER, 1, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 4);
+    }
+
+    #[test]
+    fn dup_preserves_socket_type_and_closes_each_owned_host_handle() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        let mut frame = trap(41, [guest as u64, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        let cloned = frame.result[0] as u32;
+        assert_eq!(cloned, 4);
+        assert_eq!(process.files.kind(cloned), Some(DescriptorKind::Socket));
+        assert_eq!(process.files.host(cloned), Some(105));
+        host.memory[BUFFER as usize] = b'x';
+        let mut frame = trap(4, [cloned as u64, BUFFER, 1, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 1);
+        assert_eq!(host.last_fd, 105);
+        for descriptor in [cloned, guest] {
+            let mut frame = trap(6, [descriptor as u64, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+        }
+        assert_eq!(host.closed, [105, 91]);
+    }
+
+    #[test]
+    fn bad_guest_memory_returns_efault_and_does_not_call_host_send() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        let mut frame = trap(98, [guest as u64, 0xdead, 16, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EFAULT as u64);
+        assert_eq!(host.connect_calls, 0);
+        let mut frame = trap(98, [guest as u64, 0, 16, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EINVAL as u64);
+        frame.arguments[1] = SOCKADDR;
+        frame.arguments[2] = 129;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 63);
+        let mut frame = trap(133, [guest as u64, 0, 1, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EFAULT as u64);
+        assert_eq!(host.send_calls, 0);
+        let mut frame = trap(29, [guest as u64, 0, 1, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EFAULT as u64);
+        assert_eq!(host.receive_calls, 1);
+        let mut frame = trap(29, [guest as u64, BUFFER, 1, 0, 0, 0xdead, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EFAULT as u64);
+        assert_eq!(host.receive_calls, 1);
+    }
+
+    #[test]
+    fn raw_host_and_regular_file_descriptors_are_not_accepted_as_sockets() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        assert_eq!(process.files.insert(17), Some(3));
+        for descriptor in [3, 91] {
+            let mut frame = trap(98, [descriptor, SOCKADDR, 16, 0, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(
+                frame.result[0],
+                if descriptor == 3 { ENOTSOCK } else { EBADF } as u64
+            );
+        }
+        assert_eq!(host.connect_calls, 0);
+        // XNU marks the historical send/recv slots as nosys. They must not be
+        // repurposed as new Harmonios syscall numbers.
+        for number in [101, 102] {
+            let mut frame = trap(number, [0; 8]);
+            assert!(!process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], ENOSYS as u64);
+        }
+    }
+
+    #[test]
+    fn shutdown_validates_how_and_balances_the_guest_gate() {
+        let mut host = Host::new();
+        let process = process(&mut host);
+        let guest = socket(&process);
+        let mut frame = trap(134, [guest as u64, 2, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(host.shutdown_calls, 1);
+        frame.arguments[1] = 3;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], EINVAL as u64);
+        assert_eq!(host.shutdown_calls, 1);
+        GATE.with(|gate| assert_eq!(gate.get(), (2, 2)));
+    }
+}

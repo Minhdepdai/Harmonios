@@ -62,6 +62,7 @@ set(HM_EXECUTION_PROBE_SOURCES
 
 set(HM_NATIVE_SOURCES napi_init.cpp ${HM_EXECUTION_PROBE_SOURCES}
     "${HM_ROOT}/native/platform/cache_image.cpp" "${HM_ROOT}/native/platform/code_signature.cpp" "${HM_ROOT}/native/platform/guest_files.cpp"
+    "${HM_ROOT}/native/platform/guest_network.cpp" "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp" "${HM_ROOT}/native/platform/data_pager.cpp" "${HM_ROOT}/native/graphics/bgra_frame.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"

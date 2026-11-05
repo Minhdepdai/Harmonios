@@ -10,6 +10,24 @@ export default class HarmoniosAbility extends UIAbility {
     this.updateSafeArea();
   };
 
+  private captureNetworkProbe(want: Want): void {
+    const parameters = want.parameters;
+    if (!parameters) {
+      return;
+    }
+    const address = parameters['netProbeAddress'];
+    const port = parameters['netProbePort'];
+    if (typeof address !== 'string' || typeof port !== 'number' ||
+      !Number.isInteger(port) || port <= 0 || port > 65535) {
+      return;
+    }
+    AppStorage.setOrCreate('netProbeAddress', address);
+    AppStorage.setOrCreate('netProbePort', port);
+    const request = (AppStorage.get<number>('netProbeRequest') ?? 0) + 1;
+    AppStorage.setOrCreate('netProbeRequest', request);
+    hilog.info(DOMAIN, 'HarmoniosNet', 'Queued TCP echo probe %{public}s:%{public}d', address, port);
+  }
+
   private updateSafeArea(): void {
     const mainWindow = this.mainWindow;
     if (!mainWindow) {
@@ -59,6 +77,11 @@ export default class HarmoniosAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onCreate');
+    this.captureNetworkProbe(want);
+  }
+
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    this.captureNetworkProbe(want);
   }
 
   onDestroy(): void {

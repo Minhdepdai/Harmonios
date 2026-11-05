@@ -1,10 +1,71 @@
 //! Guest descriptors own their host handles; arbitrary host descriptor numbers
 //! are never accepted from a Darwin caller. Fixed slots support the trap path.
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+//! Operation leases prevent close/reuse from changing a live host operation.
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+
+const FREE: i32 = -1;
+const INSERTING: i32 = -2;
+const CLOSING: i32 = -3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DescriptorKind {
+    File = 0,
+    Socket = 1,
+}
+
+pub type CloseDescriptor = unsafe extern "C" fn(*const c_void, i32) -> u32;
 
 struct Entry {
     descriptor: AtomicI32,
+    operations: AtomicU32,
+    kind: AtomicU8,
     path: [AtomicU8; 1024],
+}
+
+impl Entry {
+    fn release(&self, host: i32, context: *const c_void, close: Option<CloseDescriptor>) {
+        let previous = self.operations.fetch_sub(1, Ordering::AcqRel);
+        if previous == 1
+            && self
+                .descriptor
+                .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            // Only the single CLOSING→FREE winner may close the host handle.
+            // This also covers a lease that loses its publication recheck.
+            if let Some(close) = close {
+                unsafe { close(context, host) };
+            }
+        }
+    }
+}
+
+/// Keeps one host descriptor stable across an entire Native callback. A close
+/// may become visible to new guests immediately, but the final host close is
+/// deferred until the last live operation leaves the C ABI.
+pub struct DescriptorLease<'a> {
+    entry: &'a Entry,
+    host: i32,
+    kind: DescriptorKind,
+    context: *const c_void,
+    close: Option<CloseDescriptor>,
+}
+
+impl DescriptorLease<'_> {
+    pub fn host(&self) -> i32 {
+        self.host
+    }
+    pub fn kind(&self) -> DescriptorKind {
+        self.kind
+    }
+}
+
+impl Drop for DescriptorLease<'_> {
+    fn drop(&mut self) {
+        self.entry.release(self.host, self.context, self.close);
+    }
 }
 
 pub struct Files {
@@ -15,7 +76,9 @@ impl Default for Files {
         Self {
             entries: (0..256)
                 .map(|_| Entry {
-                    descriptor: AtomicI32::new(-1),
+                    descriptor: AtomicI32::new(FREE),
+                    operations: AtomicU32::new(0),
+                    kind: AtomicU8::new(DescriptorKind::File as u8),
                     path: std::array::from_fn(|_| AtomicU8::new(0)),
                 })
                 .collect::<Vec<_>>()
@@ -27,7 +90,13 @@ impl Files {
     pub fn insert(&self, host: i32) -> Option<u32> {
         self.insert_path(host, b"")
     }
+    pub fn insert_socket(&self, host: i32) -> Option<u32> {
+        self.insert_typed(host, b"", DescriptorKind::Socket)
+    }
     pub fn insert_path(&self, host: i32, path: &[u8]) -> Option<u32> {
+        self.insert_typed(host, path, DescriptorKind::File)
+    }
+    pub fn insert_typed(&self, host: i32, path: &[u8], kind: DescriptorKind) -> Option<u32> {
         if host < 0 || path.len() >= 1024 || path.contains(&0) {
             return None;
         }
@@ -38,12 +107,13 @@ impl Files {
             .find_map(|(index, entry)| {
                 entry
                     .descriptor
-                    .compare_exchange(-1, -2, Ordering::AcqRel, Ordering::Relaxed)
+                    .compare_exchange(FREE, INSERTING, Ordering::AcqRel, Ordering::Relaxed)
                     .ok()?;
                 for (slot, value) in entry.path.iter().zip(path) {
                     slot.store(*value, Ordering::Relaxed);
                 }
                 entry.path[path.len()].store(0, Ordering::Relaxed);
+                entry.kind.store(kind as u8, Ordering::Relaxed);
                 entry.descriptor.store(host, Ordering::Release);
                 Some(index as u32)
             })
@@ -54,10 +124,96 @@ impl Files {
             (host >= 0).then_some(host)
         })
     }
+    pub fn kind(&self, guest: u32) -> Option<DescriptorKind> {
+        self.host(guest)?;
+        let kind = self.entries[guest as usize].kind.load(Ordering::Acquire);
+        match kind {
+            0 => Some(DescriptorKind::File),
+            1 => Some(DescriptorKind::Socket),
+            _ => None,
+        }
+    }
+    pub fn lease(
+        &self,
+        guest: u32,
+        context: *const c_void,
+        close: Option<CloseDescriptor>,
+    ) -> Option<DescriptorLease<'_>> {
+        let entry = self.entries.get(guest as usize)?;
+        loop {
+            let host = entry.descriptor.load(Ordering::Acquire);
+            if host < 0 {
+                return None;
+            }
+            entry.operations.fetch_add(1, Ordering::AcqRel);
+            if entry.descriptor.load(Ordering::Acquire) == host {
+                let kind = match entry.kind.load(Ordering::Acquire) {
+                    0 => DescriptorKind::File,
+                    1 => DescriptorKind::Socket,
+                    _ => {
+                        entry.release(host, context, close);
+                        return None;
+                    }
+                };
+                return Some(DescriptorLease {
+                    entry,
+                    host,
+                    kind,
+                    context,
+                    close,
+                });
+            }
+            // close() won the race after our first descriptor read. Although no
+            // host callback was started, this may still be the final operation
+            // responsible for completing the deferred close.
+            entry.release(host, context, close);
+        }
+    }
+    /// Marks a guest descriptor closed immediately. The host close is deferred
+    /// while leases exist and is executed by the final lease instead.
+    /// TODO: close does not interrupt an already blocked host recv; cancellation
+    /// requires a separate host wakeup path and is not claimed by NET-1. A final
+    /// deferred host close error cannot be reported to the earlier close caller.
+    pub fn close(&self, guest: u32, context: *const c_void, close: CloseDescriptor) -> Option<u32> {
+        let entry = self.entries.get(guest as usize)?;
+        let host = entry.descriptor.load(Ordering::Acquire);
+        if host < 0 {
+            return None;
+        }
+        entry
+            .descriptor
+            .compare_exchange(host, CLOSING, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        if entry.operations.load(Ordering::Acquire) == 0
+            && entry
+                .descriptor
+                .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return Some(unsafe { close(context, host) });
+        }
+        Some(0)
+    }
+    /// Takes only an unleased descriptor. A busy CLOSING entry is completed by
+    /// its final lease, so drain never closes the same host handle twice.
     pub fn take(&self, guest: u32) -> Option<i32> {
-        self.entries.get(guest as usize).and_then(|slot| {
-            let host = slot.descriptor.swap(-1, Ordering::AcqRel);
-            (host >= 0).then_some(host)
+        self.entries.get(guest as usize).and_then(|entry| {
+            let host = entry.descriptor.load(Ordering::Acquire);
+            if host < 0 {
+                return None;
+            }
+            entry
+                .descriptor
+                .compare_exchange(host, CLOSING, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+            if entry.operations.load(Ordering::Acquire) != 0 {
+                return None;
+            }
+            entry
+                .descriptor
+                .compare_exchange(CLOSING, FREE, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+            Some(host)
         })
     }
     pub fn path(&self, guest: u32, output: &mut [u8; 1024]) -> Option<usize> {
@@ -83,6 +239,12 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe extern "C" fn close(context: *const c_void, descriptor: i32) -> u32 {
+        (*(context as *mut Vec<i32>)).push(descriptor);
+        0
+    }
+
     #[test]
     fn descriptor_reuse_preserves_the_virtual_path_for_each_object() {
         let files = Files::default();
@@ -105,12 +267,58 @@ mod tests {
         assert_eq!(files.insert(91), Some(3));
         assert_eq!(files.insert(105), Some(4));
         assert_eq!(files.host(3), Some(91));
+        assert_eq!(files.kind(3), Some(DescriptorKind::File));
         assert_eq!(files.host(91), None);
+        assert_eq!(files.insert_socket(108), Some(5));
+        assert_eq!(files.kind(5), Some(DescriptorKind::Socket));
+        assert_eq!(files.host(5), Some(108));
         assert_eq!(files.take(3), Some(91));
         assert_eq!(files.take(3), None);
         let mut closed = vec![];
         files.drain(|fd| closed.push(fd));
         files.drain(|_| panic!("descriptor closed twice"));
-        assert_eq!(closed, [105]);
+        assert_eq!(closed, [105, 108]);
+    }
+
+    #[test]
+    fn close_waits_for_live_leases_without_reusing_or_retyping_the_slot() {
+        let files = Files::default();
+        let mut closed = vec![];
+        let context = (&mut closed as *mut Vec<i32>).cast();
+        assert_eq!(files.insert_socket(91), Some(3));
+        let lease = files.lease(3, context, Some(close)).unwrap();
+        assert_eq!(lease.host(), 91);
+        assert_eq!(lease.kind(), DescriptorKind::Socket);
+        assert_eq!(files.close(3, context, close), Some(0));
+        assert!(closed.is_empty());
+        assert_eq!(files.insert(105), Some(4));
+        assert_eq!(files.take(4), Some(105));
+        assert!(files.lease(3, context, Some(close)).is_none());
+        assert_eq!(files.close(3, context, close), None);
+        drop(lease);
+        assert_eq!(closed, [91]);
+        assert_eq!(files.insert_socket(105), Some(3));
+        assert_eq!(files.kind(3), Some(DescriptorKind::Socket));
+        assert_eq!(files.take(3), Some(105));
+    }
+
+    #[test]
+    fn failed_lease_publication_still_completes_a_deferred_close() {
+        let files = Files::default();
+        let mut closed = vec![];
+        let context = (&mut closed as *mut Vec<i32>).cast();
+        assert_eq!(files.insert_socket(91), Some(3));
+        let entry = &files.entries[3];
+        // Controlled interleaving: the acquirer incremented operations, then
+        // close wins before the second descriptor load rejects publication.
+        entry.operations.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(files.close(3, context, close), Some(0));
+        assert!(closed.is_empty());
+        entry.release(91, context, Some(close));
+        assert_eq!(closed, [91]);
+        assert_eq!(entry.descriptor.load(Ordering::Acquire), FREE);
+        assert_eq!(entry.operations.load(Ordering::Acquire), 0);
+        assert_eq!(files.insert_socket(105), Some(3));
+        assert_eq!(files.take(3), Some(105));
     }
 }

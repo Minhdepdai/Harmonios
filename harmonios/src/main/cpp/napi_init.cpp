@@ -4,6 +4,7 @@
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
+#include "network_probe.h"
 #include <hilog/log.h>
 #include <memory>
 #include <string>
@@ -542,6 +543,73 @@ napi_value RunDiagnostics(napi_env env, napi_callback_info info)
     return promise;
 }
 
+struct NetworkProbeWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string address;
+    std::string payload;
+    uint32_t port = 0;
+    HmNetworkProbeResult result;
+};
+
+void ExecuteNetworkProbe(napi_env, void *data)
+{
+    auto *state = static_cast<NetworkProbeWork *>(data);
+    state->result = hm_run_network_probe(state->address, state->port, state->payload);
+}
+
+void CompleteNetworkProbe(napi_env env, napi_status status, void *data)
+{
+    std::unique_ptr<NetworkProbeWork> state(static_cast<NetworkProbeWork *>(data));
+    if (status != napi_ok) {
+        napi_value error;
+        napi_create_error(env, nullptr, Text(env, "Native network probe was cancelled"), &error);
+        napi_reject_deferred(env, state->deferred, error);
+    } else {
+        napi_value result;
+        napi_create_object(env, &result);
+        SetBool(env, result, "success", state->result.success);
+        SetText(env, result, "stage", state->result.stage);
+        SetInt(env, result, "errno", state->result.error);
+        SetCount(env, result, "sent", state->result.sent);
+        SetCount(env, result, "received", state->result.received);
+        SetText(env, result, "detail", state->result.detail);
+        napi_resolve_deferred(env, state->deferred, result);
+    }
+    napi_delete_async_work(env, state->work);
+}
+
+napi_value RunNetworkProbe(napi_env env, napi_callback_info info)
+{
+    size_t argc = 3;
+    napi_value args[3] {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto state = std::make_unique<NetworkProbeWork>();
+    state->payload = "Harmonios NET-0 TCP echo probe";
+    if ((argc != 2 && argc != 3) || !ReadString(env, args[0], state->address) ||
+        napi_get_value_uint32(env, args[1], &state->port) != napi_ok ||
+        state->port == 0 || state->port > 65535 ||
+        (argc == 3 && !ReadString(env, args[2], state->payload))) {
+        napi_throw_type_error(env, nullptr,
+            "Expected numeric IPv4 address, port 1...65535 and optional string payload");
+        return nullptr;
+    }
+    napi_value promise;
+    if (napi_create_promise(env, &state->deferred, &promise) != napi_ok) return nullptr;
+    napi_status status = napi_create_async_work(env, nullptr, Text(env, "Harmonios TCP echo probe"),
+        ExecuteNetworkProbe, CompleteNetworkProbe, state.get(), &state->work);
+    if (status == napi_ok) status = napi_queue_async_work(env, state->work);
+    if (status != napi_ok) {
+        napi_value error;
+        napi_create_error(env, nullptr, Text(env, "Cannot queue native network probe"), &error);
+        napi_reject_deferred(env, state->deferred, error);
+        if (state->work) napi_delete_async_work(env, state->work);
+        return promise;
+    }
+    state.release();
+    return promise;
+}
+
 napi_value SetGuestSafeArea(napi_env env, napi_callback_info info)
 {
     size_t argc = 4;
@@ -651,6 +719,7 @@ napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getRenderSurfaceStatus", nullptr, RenderSurfaceStatus, nullptr, nullptr, nullptr, napi_default, nullptr},

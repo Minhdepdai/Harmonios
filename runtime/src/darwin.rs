@@ -14,6 +14,7 @@ mod iokit;
 pub(crate) mod ipc;
 mod kevent;
 mod memory;
+mod network;
 mod ordinary_kqueue;
 mod ports;
 mod proc_info;
@@ -71,6 +72,9 @@ pub type FileStat =
 pub type CodeSignatureBlob = unsafe extern "C" fn(*const c_void, u32, u64, u64) -> u32;
 pub type ResolveFileId = unsafe extern "C" fn(*const c_void, u64, u64, *mut u8, *mut usize) -> u32;
 pub type ValidateDynamicThread = unsafe extern "C" fn(*const c_void, u64, u64, u32) -> u32;
+pub use network::{
+    HmNetAddress, NetConnect, NetFcntl, NetReceive, NetSend, NetShutdown, NetSocketCreate,
+};
 
 const CARRY: u64 = 1 << 29;
 const DARWIN_ENOSYS: u64 = 78;
@@ -154,6 +158,12 @@ pub struct Process {
     pub(crate) read_directory: Option<ReadDirectory>,
     pub(crate) file_read: Option<FileRead>,
     pub(crate) file_seek: Option<FileSeek>,
+    pub(crate) net_socket: Option<NetSocketCreate>,
+    pub(crate) net_connect: Option<NetConnect>,
+    pub(crate) net_send: Option<NetSend>,
+    pub(crate) net_receive: Option<NetReceive>,
+    pub(crate) net_shutdown: Option<NetShutdown>,
+    pub(crate) net_fcntl: Option<NetFcntl>,
     pub(crate) code_signature_blob: Option<CodeSignatureBlob>,
     pub(crate) resolve_file_id: Option<ResolveFileId>,
     pub(crate) files: crate::vfs::Files,
@@ -299,6 +309,12 @@ impl Process {
             read_directory: None,
             file_read: None,
             file_seek: None,
+            net_socket: None,
+            net_connect: None,
+            net_send: None,
+            net_receive: None,
+            net_shutdown: None,
+            net_fcntl: None,
             code_signature_blob: None,
             resolve_file_id: None,
             files: crate::vfs::Files::default(),
@@ -363,7 +379,10 @@ impl Process {
             397 => 4,
             398 => 5,
             399 => 6,
+            403 => 29,
             406 => 92,
+            409 => 98,
+            413 => 133,
             464 => 463,
             number => number,
         };
@@ -425,6 +444,20 @@ impl Process {
             return true;
         }
         if number == 4 {
+            if let Some(result) = network::write(self, frame) {
+                match result {
+                    Ok(value) => {
+                        frame.result = [value, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [error as u64, 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
             if let (Some(read), Some(console)) = (self.copy_in, self.console) {
                 let fd = frame.arguments[0] as u32;
                 let length = frame.arguments[2] as usize;
@@ -680,22 +713,27 @@ impl Process {
                 let mut path = [0u8; 1024];
                 let mut result = 0;
                 let mut error = 9;
-                if let (Some(host), Some(size)) = (
-                    self.files.host(frame.arguments[0] as u32),
-                    self.files.path(frame.arguments[0] as u32, &mut path),
-                ) {
-                    let mut cloned = -1;
-                    error = unsafe { duplicate(self.host_context, host, &mut cloned) };
-                    if error == 0 {
-                        if let Some(guest) = self.files.insert_path(cloned, &path[..size - 1]) {
-                            result = guest as u64;
-                        } else {
-                            if cloned >= 0 {
-                                unsafe {
-                                    close(self.host_context, cloned);
+                if let Some(lease) =
+                    self.files
+                        .lease(frame.arguments[0] as u32, self.host_context, Some(close))
+                {
+                    if let Some(size) = self.files.path(frame.arguments[0] as u32, &mut path) {
+                        let mut cloned = -1;
+                        error = unsafe { duplicate(self.host_context, lease.host(), &mut cloned) };
+                        if error == 0 {
+                            if let Some(guest) =
+                                self.files
+                                    .insert_typed(cloned, &path[..size - 1], lease.kind())
+                            {
+                                result = guest as u64;
+                            } else {
+                                if cloned >= 0 {
+                                    unsafe {
+                                        close(self.host_context, cloned);
+                                    }
                                 }
+                                error = 24;
                             }
-                            error = 24;
                         }
                     }
                 }
@@ -785,8 +823,31 @@ impl Process {
                 return true;
             }
         }
+        if matches!(number, 29 | 97 | 98 | 133 | 134) {
+            if let Some(result) = network::dispatch(self, frame, number) {
+                match result {
+                    Ok(value) => {
+                        frame.result = [value, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [error as u64, 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
         if matches!(number, 3 | 153 | 199 | 396 | 414) {
-            let result = if number == 199 {
+            let socket = if number == 199 {
+                None
+            } else {
+                network::read(self, frame)
+            };
+            let result = if socket.is_some() {
+                socket
+            } else if number == 199 {
                 files::seek(self, frame)
             } else {
                 files::read(self, frame)
@@ -908,6 +969,22 @@ impl Process {
             frame.nzcv |= CARRY;
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
+        }
+        if number == 92 {
+            if let Some(result) = network::fcntl(self, frame) {
+                match result {
+                    Ok(value) => {
+                        frame.result = [value, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [error as u64, 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
         }
         if number == 92 && frame.arguments[1] == 50 {
             if let Some(write) = self.copy_out {
@@ -1064,8 +1141,8 @@ impl Process {
             if number == 6 {
                 let error = self
                     .files
-                    .take(frame.arguments[0] as u32)
-                    .map_or(9, |host| unsafe { close(self.host_context, host) });
+                    .close(frame.arguments[0] as u32, self.host_context, close)
+                    .unwrap_or(9);
                 frame.result = [error as u64, 0];
                 if error == 0 {
                     frame.nzcv &= !CARRY;
@@ -1860,6 +1937,32 @@ pub unsafe extern "C" fn hm_process_set_file_io(
     if let Some(process) = process.as_mut() {
         process.file_read = read;
         process.file_seek = seek;
+    }
+}
+
+/// Register the host POSIX socket adapter. All callbacks use only host
+/// descriptors owned by the guest table and return positive Darwin errno.
+/// # Safety
+/// Configure before guest execution. Callbacks and their shared host context
+/// remain valid until process destruction; data pointers are valid only for
+/// the duration of each call and must not be retained.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_network(
+    process: *mut Process,
+    socket: Option<NetSocketCreate>,
+    connect: Option<NetConnect>,
+    send: Option<NetSend>,
+    receive: Option<NetReceive>,
+    shutdown: Option<NetShutdown>,
+    fcntl: Option<NetFcntl>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.net_socket = socket;
+        process.net_connect = connect;
+        process.net_send = send;
+        process.net_receive = receive;
+        process.net_shutdown = shutdown;
+        process.net_fcntl = fcntl;
     }
 }
 

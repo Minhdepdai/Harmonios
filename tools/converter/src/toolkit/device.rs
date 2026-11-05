@@ -1120,7 +1120,7 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
         }
         "logs" => {
-            let text = d.call(&["shell", "hilog", "-x", "-T", "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,AppRunner"])?;
+            let text = d.call(&["shell", "hilog", "-x", "-T", "Harmonios,HarmoniosNet,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,AppRunner"])?;
             write(&out.join("runtime.log"), &text)?;
             println!("{text}");
         }

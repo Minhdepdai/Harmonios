@@ -69,6 +69,17 @@ export interface RenderSurfaceResult {
   status: string;
 }
 
+export interface NetworkProbeResult {
+  success: boolean;
+  stage: string;
+  errno: number;
+  sent: number;
+  received: number;
+  detail: string;
+}
+
+export const runNetworkProbe: (address: string, port: number,
+  payload?: string) => Promise<NetworkProbeResult>;
 export const runDiagnostics: (probeDirectory: string, executablePath: string,
   sysrootPath: string) => Promise<DiagnosticsResult>;
 export const attachRenderSurface: (surfaceId: string, width: number,

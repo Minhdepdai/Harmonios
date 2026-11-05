@@ -1,0 +1,222 @@
+#include "guest_network.h"
+
+#include "darwin_errno.h"
+
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace {
+constexpr uint32_t kDarwinAfInet = 2;
+constexpr uint32_t kDarwinSockStream = 1;
+constexpr uint32_t kDarwinIpprotoTcp = 6;
+constexpr uint32_t kDarwinMsgOob = 0x1;
+constexpr uint32_t kDarwinMsgPeek = 0x2;
+constexpr uint32_t kDarwinMsgDontroute = 0x4;
+constexpr uint32_t kDarwinMsgWaitall = 0x40;
+constexpr uint32_t kDarwinMsgDontwait = 0x80;
+constexpr uint32_t kDarwinMsgNosignal = 0x80000;
+constexpr uint32_t kDarwinMsgMask = kDarwinMsgOob | kDarwinMsgPeek |
+    kDarwinMsgDontroute | kDarwinMsgWaitall | kDarwinMsgDontwait |
+    kDarwinMsgNosignal;
+constexpr uint32_t kDarwinONonblock = 0x4;
+constexpr uint32_t kDarwinFGetfl = 3;
+constexpr uint32_t kDarwinFSetfl = 4;
+
+int HostNoSignalFlag()
+{
+#ifdef MSG_NOSIGNAL
+    return MSG_NOSIGNAL;
+#else
+    // Socket creation installs SO_NOSIGPIPE where that is the host API.
+    return 0;
+#endif
+}
+
+bool TranslateMessageFlags(uint32_t guest, int &host)
+{
+    if (guest & ~kDarwinMsgMask) return false;
+    host = 0;
+    if (guest & kDarwinMsgOob) host |= MSG_OOB;
+    if (guest & kDarwinMsgPeek) host |= MSG_PEEK;
+    if (guest & kDarwinMsgDontroute) host |= MSG_DONTROUTE;
+    if (guest & kDarwinMsgWaitall) host |= MSG_WAITALL;
+    if (guest & kDarwinMsgDontwait) host |= MSG_DONTWAIT;
+    if (guest & kDarwinMsgNosignal) host |= HostNoSignalFlag();
+    return true;
+}
+
+uint32_t ToHostIpv4(const HmNetAddress *guest, sockaddr_in &host)
+{
+    if (!guest) return 14;
+    if (guest->family != kDarwinAfInet) return 47;
+    // IPv4 has no scope identifier. The remaining address bytes are reserved
+    // and are not part of the 32-bit IPv4 address.
+    if (guest->scope_id != 0) return 22;
+    host = {};
+    host.sin_family = AF_INET;
+    host.sin_port = htons(guest->port); // Guest port is host byte order.
+    // Do not reinterpret HmNetAddress as sockaddr: its address bytes already
+    // have network order, while sin_family/sin_port have host-specific layouts.
+    std::memcpy(&host.sin_addr, guest->address, sizeof(host.sin_addr));
+    return 0;
+}
+
+uint32_t FromHostIpv4(const sockaddr_in &host, HmNetAddress *guest)
+{
+    if (!guest) return 14;
+    if (host.sin_family != AF_INET) return 47;
+    HmNetAddress converted {};
+    converted.family = kDarwinAfInet;
+    std::memcpy(converted.address, &host.sin_addr, sizeof(host.sin_addr));
+    converted.port = ntohs(host.sin_port); // Guest port is host byte order.
+    converted.scope_id = 0;
+    *guest = converted;
+    return 0;
+}
+}
+
+extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
+    uint32_t type, uint32_t protocol, int32_t *descriptor)
+{
+    if (!descriptor) return 14;
+    *descriptor = -1;
+    if (domain != kDarwinAfInet) return 47;
+    // TODO(NET-1): support Darwin SOCK_NONBLOCK/SOCK_CLOEXEC only after their
+    // target-iOS XNU definitions are audited. NET-1 currently accepts exactly
+    // SOCK_STREAM and rejects every type flag instead of guessing their values.
+    if (type != kDarwinSockStream) return 41;
+    if (protocol != 0 && protocol != kDarwinIpprotoTcp) return 43;
+    const int fd = socket(AF_INET, SOCK_STREAM,
+        protocol == kDarwinIpprotoTcp ? IPPROTO_TCP : 0);
+    if (fd < 0) return HmDarwinError(errno);
+#if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
+    const int enabled = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+        const int error = errno;
+        close(fd);
+        return HmDarwinError(error);
+    }
+#endif
+    *descriptor = fd;
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
+    const HmNetAddress *address)
+{
+    sockaddr_in host {};
+    const uint32_t error = ToHostIpv4(address, host);
+    if (error) return error;
+    // A single libc call preserves EINTR, EAGAIN and EINPROGRESS for the Rust
+    // guest. Retrying here would change observable nonblocking socket semantics.
+    return connect(descriptor, reinterpret_cast<const sockaddr *>(&host),
+        sizeof(host)) == 0 ? 0 : HmDarwinError(errno);
+}
+
+extern "C" uint32_t hm_guest_net_send(const void *, int32_t descriptor,
+    const uint8_t *data, size_t size, uint32_t flags,
+    const HmNetAddress *destination, size_t *count)
+{
+    if (!count || (!data && size)) return 14;
+    *count = 0;
+    int hostFlags = 0;
+    if (!TranslateMessageFlags(flags, hostFlags)) return 22;
+    // Never let a guest write terminate the host process with SIGPIPE.
+    // TODO(NET-2): deliver guest SIGPIPE semantics in the runtime instead.
+    hostFlags |= HostNoSignalFlag();
+    ssize_t sent = 0;
+    if (destination) {
+        sockaddr_in host {};
+        const uint32_t error = ToHostIpv4(destination, host);
+        if (error) return error;
+        sent = sendto(descriptor, data, size, hostFlags,
+            reinterpret_cast<const sockaddr *>(&host), sizeof(host));
+    } else {
+        sent = send(descriptor, data, size, hostFlags);
+    }
+    if (sent < 0) return HmDarwinError(errno);
+    *count = static_cast<size_t>(sent);
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_net_receive(const void *, int32_t descriptor,
+    uint8_t *output, size_t size, uint32_t flags, HmNetAddress *from,
+    size_t *count)
+{
+    if (!count || (!output && size)) return 14;
+    *count = 0;
+    int hostFlags = 0;
+    if (!TranslateMessageFlags(flags, hostFlags)) return 22;
+    ssize_t received = 0;
+    sockaddr_in hostFrom {};
+    sockaddr_in connectedPeer {};
+    int peerError = 0;
+    bool haveConnectedPeer = false;
+    if (from) {
+        // Capture a connected TCP peer before I/O. macOS may leave recvfrom's
+        // source empty, and querying only after the echo peer closes can race
+        // with socket teardown. No guest address bytes are invented here.
+        socklen_t peerLength = sizeof(connectedPeer);
+        if (getpeername(descriptor, reinterpret_cast<sockaddr *>(&connectedPeer),
+            &peerLength) == 0) {
+            haveConnectedPeer = true;
+        } else {
+            peerError = errno; // Unconnected datagram sockets can use recvfrom.
+        }
+    }
+    socklen_t fromLength = sizeof(hostFrom);
+    if (from) {
+        received = recvfrom(descriptor, output, size, hostFlags,
+            reinterpret_cast<sockaddr *>(&hostFrom), &fromLength);
+    } else {
+        received = recv(descriptor, output, size, hostFlags);
+    }
+    if (received < 0) return HmDarwinError(errno);
+    if (from) {
+        if ((fromLength == 0 || hostFrom.sin_family != AF_INET) && haveConnectedPeer) {
+            hostFrom = connectedPeer;
+        } else if (fromLength == 0 && peerError) {
+            return HmDarwinError(peerError);
+        }
+        const uint32_t error = FromHostIpv4(hostFrom, from);
+        if (error) return error;
+    }
+    *count = static_cast<size_t>(received);
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_net_shutdown(const void *, int32_t descriptor,
+    uint32_t how)
+{
+    if (how > 2) return 22; // Darwin SHUT_RD/SHUT_WR/SHUT_RDWR are 0/1/2.
+    return shutdown(descriptor, static_cast<int>(how)) == 0 ? 0 : HmDarwinError(errno);
+}
+
+extern "C" uint32_t hm_guest_net_fcntl(const void *, int32_t descriptor,
+    uint32_t command, uint64_t argument, uint64_t *result)
+{
+    if (!result) return 14;
+    *result = 0;
+    if (command == kDarwinFGetfl) {
+        const int flags = fcntl(descriptor, F_GETFL);
+        if (flags < 0) return HmDarwinError(errno);
+        // Host access-mode and platform-specific flags are intentionally not
+        // exposed as Darwin bits. NET-1 exposes only Darwin O_NONBLOCK (0x4).
+        *result = (flags & O_NONBLOCK) ? kDarwinONonblock : 0;
+        return 0;
+    }
+    if (command == kDarwinFSetfl) {
+        const int current = fcntl(descriptor, F_GETFL);
+        if (current < 0) return HmDarwinError(errno);
+        // Preserve unrelated host flags, but translate only guest O_NONBLOCK.
+        const int updated = (current & ~O_NONBLOCK) |
+            ((argument & kDarwinONonblock) ? O_NONBLOCK : 0);
+        if (fcntl(descriptor, F_SETFL, updated) < 0) return HmDarwinError(errno);
+        return 0;
+    }
+    return 22;
+}
