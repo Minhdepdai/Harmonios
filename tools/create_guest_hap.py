@@ -20,7 +20,10 @@ END = "// END GENERATED GUEST MODULES"
 def module_name(manifest: dict) -> str:
     stem = re.sub(r"[^a-z0-9_]+", "_", manifest["name"].lower()).strip("_")
     stem = re.sub(r"_+", "_", stem)[:36] or "app"
-    digest = hashlib.sha256(manifest["bundleId"].encode()).hexdigest()[:8]
+    # Native target libraries are not reliably replaced when a same-named
+    # module is reinstalled with a different Mach-O. Include the executable
+    # hash so each AOT target has a fresh module/library path on device.
+    digest = hashlib.sha256(f"{manifest['bundleId']}:{manifest['sha256']}".encode()).hexdigest()[:8]
     return f"guest_{stem}_{digest}"
 
 

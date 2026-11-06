@@ -200,7 +200,7 @@ struct Index {
   }
 
   private loadInstalledApps(): void {
-    const list: AppItem[] = [];
+    const byBundle = new Map<string, AppItem>();
     try {
       const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
@@ -222,7 +222,7 @@ struct Index {
             const version = guest.version || '1.0';
             const versionInfo = guest.size ? `${version} · ${guest.bundleId} · ${guest.size}` :
               `${version} · ${guest.bundleId}`;
-            list.push({
+            byBundle.set(guest.bundleId, {
               id: guest.bundleId,
               name: guest.name,
               bundleId: guest.bundleId,
@@ -241,7 +241,7 @@ struct Index {
     } catch (error) {
       hilog.warn(0x484d, 'Harmonios', 'Failed to enumerate installed guest modules: %{public}s', String(error));
     }
-    this.appsList = list;
+    this.appsList = Array.from(byBundle.values());
   }
 
   private appendLog(type: 'guest' | 'system', line: string): void {
