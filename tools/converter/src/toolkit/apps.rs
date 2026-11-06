@@ -411,6 +411,25 @@ fn debug_report_ready(report: &Value, guest: &str, started_ms: u64, collect_only
                 .is_some_and(|timestamp| timestamp >= started_ms))
 }
 
+fn debug_target_image_error(
+    report: &Value,
+    guest: &str,
+    started_ms: u64,
+    collect_only: bool,
+) -> Option<String> {
+    let current = report["target"]["bundleId"] == guest
+        && (collect_only
+            || report["timestamp"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp >= started_ms));
+    if current && report["targetImage"]["status"] == "layout-mismatch" {
+        return Some(format!(
+            "guest AOT target layout-mismatch for {guest}; reinstall its App.app with harmonios install before debugging"
+        ));
+    }
+    None
+}
+
 fn device_time(device: Option<&str>) -> u64 {
     hdc_call(device, &["shell", "date", "+%s%3N"])
         .ok()
@@ -525,7 +544,12 @@ fn poll_independent_report(
                     );
                     return Ok(());
                 }
-                Ok(_) => {
+                Ok(report) => {
+                    if let Some(error) =
+                        debug_target_image_error(&report, id, started_ms, collect_only)
+                    {
+                        return Err(error);
+                    }
                     last_error = "report is stale, belongs to another guest, or has no dyld status".into()
                 }
                 Err(error) => last_error = format!("invalid report JSON: {error}"),
@@ -1016,5 +1040,15 @@ mod tests {
             100,
             true
         ));
+    }
+
+    #[test]
+    fn debug_run_fails_fast_on_current_layout_mismatch() {
+        let report = j!({"timestamp":100,"target":{"bundleId":"org.example.app"},
+            "targetImage":{"status":"layout-mismatch"},"dyldBootstrap":{"status":""}});
+        assert!(debug_target_image_error(&report, "org.example.app", 100, false).is_some());
+        assert!(debug_target_image_error(&report, "org.example.app", 101, false).is_none());
+        assert!(debug_target_image_error(&report, "org.example.other", 100, true).is_none());
+        assert!(debug_target_image_error(&report, "org.example.app", 101, true).is_some());
     }
 }
