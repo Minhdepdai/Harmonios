@@ -414,10 +414,51 @@ struct CounterFixture: View {
 }
 
 struct WeatherClient {
-    // Harmonios Darwin TCP bridge demo: fetch real weather JSON from the
-    // host Mac's tiny HTTP server over the LAN (numeric IPv4).
-    static let host = "10.0.0.2"
-    static let port: UInt16 = 8964
+    // Real free Chinese weather service: t.weather.itboy.net (Beijing 101010100).
+    // The current Darwin bridge accepts numeric IPv4 TCP; the CDN requires Host.
+    static let host = "124.160.123.162"
+    static let serviceHost = "t.weather.itboy.net"
+    static let port: UInt16 = 80
+    static let cityCode = "101010100"
+
+    private static func decodeChunkedBody(_ body: Data) -> Data? {
+        let bytes = [UInt8](body)
+        var offset = 0
+        var decoded = Data()
+
+        func readLine() -> String? {
+            var end = offset
+            while end + 1 < bytes.count {
+                if bytes[end] == 13, bytes[end + 1] == 10 {
+                    let line = String(decoding: bytes[offset..<end], as: UTF8.self)
+                    offset = end + 2
+                    return line
+                }
+                end += 1
+            }
+            return nil
+        }
+
+        while let line = readLine() {
+            let sizeField = line.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            guard let size = Int(String(sizeField).trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else {
+                return nil
+            }
+            if size == 0 {
+                // Consume optional trailers through their terminating empty line.
+                while let trailer = readLine() {
+                    if trailer.isEmpty { return decoded }
+                }
+                return nil
+            }
+            guard offset <= bytes.count, size <= bytes.count - offset else { return nil }
+            let end = offset + size
+            guard end + 1 < bytes.count, bytes[end] == 13, bytes[end + 1] == 10 else { return nil }
+            decoded.append(contentsOf: bytes[offset..<end])
+            offset = end + 2
+        }
+        return nil
+    }
 
     static func fetch(city: String) -> (temp: String, condition: String, status: String) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -432,7 +473,7 @@ struct WeatherClient {
         addr.sin_port = in_port_t(port).bigEndian
         inet_pton(AF_INET, host, &addr.sin_addr)
 
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var tv = timeval(tv_sec: 8, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
@@ -444,34 +485,65 @@ struct WeatherClient {
         guard res == 0 else {
             return ("--", "connect failed", "errno=\(errno)")
         }
-        let req = "GET /weather?city=\(city) HTTP/1.1\r\nHost: \(host)\r\nConnection: close\r\n\r\n"
+        let path = "/api/weather/city/\(cityCode)"
+        let req = "GET \(path) HTTP/1.1\r\nHost: \(serviceHost)\r\n" +
+            "User-Agent: Harmonios-ComponentMatrix/1.0\r\nAccept: application/json\r\n" +
+            "Accept-Encoding: identity\r\nConnection: close\r\n\r\n"
         req.withCString { _ = Darwin.send(fd, $0, strlen($0), 0) }
-        var raw = ""
-        var buf = [CChar](repeating: 0, count: 1024)
-        for _ in 0..<8 {
-            let n = Darwin.recv(fd, &buf, 1023, 0)
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = Darwin.recv(fd, &buf, 4096, 0)
             if n <= 0 { break }
-            buf[n] = 0
-            raw += String(cString: buf)
+            raw.append(contentsOf: buf.prefix(n))
         }
         guard !raw.isEmpty else {
             return ("--", "recv failed", "errno=\(errno)")
         }
-        // The demo server replies: HTTP/1.1 200 OK\r\n\r\n{"temp":"24°C","condition":"Sunny 晴"}
-        guard let bodyRange = raw.range(of: "\r\n\r\n") else {
-            return ("--", raw.prefix(40).description, "no-http-body")
+        guard let bodyRange = raw.range(of: Data([13, 10, 13, 10])) else {
+            return ("--", String(decoding: raw.prefix(40), as: UTF8.self), "no-http-body")
         }
-        let body = String(raw[bodyRange.upperBound...])
-        var temp = "?", cond = "?"
-        if let t = body.range(of: "\"temp\":\"") {
-            let rest = body[t.upperBound...]
-            if let q = rest.range(of: "\"") { temp = String(rest[..<q.lowerBound]) }
+        let header = String(decoding: raw[..<bodyRange.lowerBound], as: UTF8.self)
+        guard header.hasPrefix("HTTP/1.1 200") || header.hasPrefix("HTTP/1.0 200") else {
+            return ("--", String(header.prefix(60)), "unexpected-http-status")
         }
-        if let c = body.range(of: "\"condition\":\"") {
-            let rest = body[c.upperBound...]
-            if let q = rest.range(of: "\"") { cond = String(rest[..<q.lowerBound]) }
+
+        func headerValue(_ name: String) -> String? {
+            for line in header.components(separatedBy: "\r\n").dropFirst() {
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+                if key.lowercased() == name.lowercased() {
+                    return String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            return nil
         }
-        return (temp, cond, "HTTP 200 OK (\(raw.utf8.count) bytes)")
+
+        var body = raw.subdata(in: bodyRange.upperBound..<raw.count)
+        let chunked = headerValue("Transfer-Encoding")?.split(separator: ",").contains {
+            $0.trimmingCharacters(in: .whitespaces).lowercased() == "chunked"
+        } == true
+        if chunked {
+            guard let decoded = decodeChunkedBody(body) else {
+                return ("--", "invalid chunked HTTP body", "HTTP 200 OK (\(raw.count) bytes)")
+            }
+            body = decoded
+        }
+        if let encoding = headerValue("Content-Encoding")?.lowercased(),
+           encoding != "identity", !encoding.isEmpty {
+            return ("--", "unsupported HTTP content encoding: \(encoding)", "unsupported-content-encoding")
+        }
+
+        guard let object = try? JSONSerialization.jsonObject(with: body),
+              let root = object as? [String: Any],
+              let data = root["data"] as? [String: Any],
+              let temp = data["wendu"] as? String,
+              let humidity = data["shidu"] as? String,
+              let forecast = (data["forecast"] as? [[String: Any]])?.first,
+              let condition = forecast["type"] as? String else {
+            return ("--", "invalid weather JSON", "HTTP 200 OK (\(raw.count) bytes)")
+        }
+        return ("\(temp)C", "\(condition) / humidity \(humidity)", "HTTP 200 OK (\(raw.count) bytes)")
     }
 }
 
