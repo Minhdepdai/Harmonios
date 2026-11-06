@@ -1,4 +1,3 @@
-use super::bootstrap::ServiceName;
 use super::system_service::{MachServiceResult, SystemService};
 use crate::darwin::Process;
 use std::io::Write;
@@ -46,32 +45,14 @@ impl SystemService for CoreAnimationRenderService {
     fn bootstrap_port(&self, process: &Process) -> Option<u32> {
         let existing = self.port.load(Ordering::Acquire);
         if existing != 0 && process.ports.has_receive(existing) {
-            process.bootstrap_namespace.bootstrap_register(
-                ServiceName::from(self.name()), existing);
-            process.bootstrap_namespace.bootstrap_register(
-                ServiceName::from("com.apple.CARenderServer"), existing);
             return Some(existing);
         }
         let candidate = process.ports.construct(0x10).ok()?;
         match self.port.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {
-                process.bootstrap_namespace.bootstrap_register(
-                    ServiceName::from(self.name()), candidate);
-                process.bootstrap_namespace.bootstrap_register(
-                    ServiceName::from("com.apple.CARenderServer"), candidate);
-                Some(candidate)
-            }
+            Ok(_) => Some(candidate),
             Err(existing) => {
                 process.ports.discard_unpublished(candidate);
-                if existing != 0 && process.ports.has_receive(existing) {
-                    process.bootstrap_namespace.bootstrap_register(
-                        ServiceName::from(self.name()), existing);
-                    process.bootstrap_namespace.bootstrap_register(
-                        ServiceName::from("com.apple.CARenderServer"), existing);
-                    Some(existing)
-                } else {
-                    None
-                }
+                (existing != 0 && process.ports.has_receive(existing)).then_some(existing)
             }
         }
     }
@@ -114,21 +95,5 @@ impl SystemService for CoreAnimationRenderService {
         reply_buf[24..32].copy_from_slice(&NDR);
         Self::put(reply_buf, 32, MIG_BAD_ID as u32);
         Some(MachServiceResult::Reply(36))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bootstrap_port_registers_render_server_aliases() {
-        let process = Process::new(1, 0, 2);
-        let service = CoreAnimationRenderService::default();
-        let port = service.bootstrap_port(&process).unwrap();
-        assert_eq!(process.bootstrap_namespace.bootstrap_look_up(
-            &ServiceName::from("com.apple.coreanimation.render-server")), Some(port));
-        assert_eq!(process.bootstrap_namespace.bootstrap_look_up(
-            &ServiceName::from("com.apple.CARenderServer")), Some(port));
     }
 }

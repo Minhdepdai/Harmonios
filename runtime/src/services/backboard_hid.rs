@@ -1,4 +1,3 @@
-use super::bootstrap::ServiceName;
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
 use crate::xpc::XpcEncoder;
@@ -15,8 +14,6 @@ impl SystemService for BackBoardHidService {
     fn bootstrap_port(&self, process: &Process) -> Option<u32> {
         let existing = process.backboard_hid_services_port.load(Ordering::Acquire);
         if existing != 0 && process.ports.has_receive(existing) {
-            process.bootstrap_namespace.bootstrap_register(
-                ServiceName::from(self.name()), existing);
             return Some(existing);
         }
         let candidate = process.ports.construct(0x10).ok()?;
@@ -26,20 +23,10 @@ impl SystemService for BackBoardHidService {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => {
-                process.bootstrap_namespace.bootstrap_register(
-                    ServiceName::from(self.name()), candidate);
-                Some(candidate)
-            }
+            Ok(_) => Some(candidate),
             Err(existing) => {
                 process.ports.discard_unpublished(candidate);
-                if existing != 0 && process.ports.has_receive(existing) {
-                    process.bootstrap_namespace.bootstrap_register(
-                        ServiceName::from(self.name()), existing);
-                    Some(existing)
-                } else {
-                    None
-                }
+                (existing != 0 && process.ports.has_receive(existing)).then_some(existing)
             }
         }
     }
@@ -70,19 +57,5 @@ impl SystemService for BackBoardHidService {
 
     fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {
         None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bootstrap_port_registers_hid_service_name() {
-        let process = Process::new(1, 0, 2);
-        let service = BackBoardHidService;
-        let port = service.bootstrap_port(&process).unwrap();
-        assert_eq!(process.bootstrap_namespace.bootstrap_look_up(
-            &ServiceName::from("com.apple.backboard.hid-services.xpc")), Some(port));
     }
 }
