@@ -6,7 +6,7 @@
 #include "packed_dyld.h"
 #endif
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #include <cstring>
 #include <algorithm>
@@ -143,7 +143,8 @@ HmCacheImage hm_prepare_cache_image()
     // and bootstrap dyld. Preserve its generated per-segment permissions and
     // let the existing VM protect path update each page afterwards.
     targetRanges.clear();
-    for (const auto &segment : HM_TARGET_SEGMENTS) {
+    for (size_t index = 0; index < HM_TARGET_SEGMENT_COUNT; ++index) {
+        const auto &segment = HM_TARGET_SEGMENTS[index];
         Range range {segment.offset, segment.size, segment.protection, {}, {}};
         range.pageProtection.assign((range.size + 0x3fff) / 0x4000, range.protection);
         targetRanges.push_back(std::move(range));

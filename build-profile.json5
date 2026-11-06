@@ -43,6 +43,10 @@
   "modules": [
     { "name": "ioscache", "srcPath": "./ioscache",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "hmruntime", "srcPath": "./hmruntime",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    // BEGIN GENERATED GUEST MODULES
+    // END GENERATED GUEST MODULES
     {
       "name": "harmonios",
       "srcPath": "./harmonios",

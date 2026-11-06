@@ -75,6 +75,8 @@ class Runner:
         if snapshot.exists(): shutil.copy2(snapshot, output / "source-used.swift")
         self.builds = {b["caseId"]: b for b in self.manifest["builds"]}
         self.binary = None
+        self.module = None
+        self.ability = None
 
     def h(self, *args, **kwargs):
         try:
@@ -98,29 +100,29 @@ class Runner:
         self.h("shell", "rm", "-f", remote)
         return True
 
+    def registry_entry(self, bundle):
+        path = ROOT / "artifacts/cli/apps.json"
+        if not path.exists():
+            return {}
+        registry = json.loads(path.read_text())
+        return registry.get("apps", {}).get(bundle, {}) or {}
+
     def install(self, case, reuse):
         build = self.builds[case]
         binary = Path(build["app"]) / "ComponentMatrix"
         if digest(binary) != build["executableSha256"]:
             raise RuntimeError("built executable changed; rebuild the fixture manifest")
-        if reuse:
-            staged = ROOT / "harmonios/src/main/resources/rawfile/target/executable"
-            if not staged.exists() or digest(staged) != digest(binary):
-                raise RuntimeError("guest-only reuse requires the identical staged executable; remove --reuse-host")
-        command(self.cli + ["install", build["app"], "--device", self.device, "--output", self.output / case / "install"]
-                + (["--guest-only"] if reuse else []), self.output / case / "install.log", timeout=900)
-        asset = Path(build["app"]) / "fixture.png"
-        app_dir = Path(build["app"]).name
-        remote = f"data/storage/el2/base/haps/harmonios/files/apps/{app_dir}/fixture.png"
-        # Full installs stage packaged resources on launch; guest-only installs
-        # already copied them. Verify the latter before interpreting image loss.
-        if reuse:
-            observed = self.h("shell", "-b", HOST, "sha256sum", remote).split()[0]
-            expected = digest(asset)
-            write(self.output / case / "asset-verification.json", {"localSha256":expected,
-                "remoteSha256":observed,"verified":observed == expected,
-                "scope":"File transport only; guest ImageIO decode is not established"})
-            if observed != expected: raise RuntimeError("fixture asset transfer hash mismatch")
+        bundle = build["bundleId"]
+        entry = self.registry_entry(bundle)
+        if not reuse or not entry.get("moduleName"):
+            command(self.cli + ["install", build["app"], "--device", self.device,
+                    "--output", self.output / case / "install"],
+                    self.output / case / "install.log", timeout=900)
+            entry = self.registry_entry(bundle)
+        module, ability = entry.get("moduleName"), entry.get("abilityName")
+        if not module or not ability:
+            raise RuntimeError(f"independent guest HAP registry missing moduleName/abilityName for {bundle}")
+        self.module, self.ability = module, ability
         self.binary = build["executableSha256"]
 
     def run_one(self, case, reuse):
@@ -153,7 +155,7 @@ class Runner:
                     try:
                         partial = out / "polled-report.json"
                         self.h("file", "recv", "-b", HOST,
-                               "data/storage/el2/base/haps/harmonios/files/compat-report.json", partial)
+                               f"data/storage/el2/base/haps/{self.module}/files/compat-report.json", partial)
                         observed = json.loads(partial.read_text())
                         if report_is_current(observed, result["bundleId"], start_ms):
                             result["runtimeEndedBeforeInput"] = True
@@ -278,7 +280,7 @@ def main():
     parser.add_argument("--device", required=True)
     parser.add_argument("--output", type=Path, default=ROOT / "artifacts/component-matrix/guest")
     parser.add_argument("--timeout", type=float, default=65)
-    parser.add_argument("--reuse-host", action="store_true", help="first fixture also reuses an already installed identical executable")
+    parser.add_argument("--reuse-host", action="store_true", help="first fixture also reuses its registered independent guest HAP")
     args = parser.parse_args()
     cases = args.cases or CASES
     if any(c not in CASES for c in cases): parser.error("unknown component case")

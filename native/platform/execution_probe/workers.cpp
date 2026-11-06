@@ -1,7 +1,7 @@
 #include "internal.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 #include "workers.h"

@@ -5,6 +5,7 @@
 
 namespace {
 void *cacheHandle = nullptr;
+void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
 
 napi_value Load(napi_env env, napi_callback_info info)
@@ -31,6 +32,28 @@ napi_value Load(napi_env env, napi_callback_info info)
     if (symbol) dladdr(symbol, &origin);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Preloaded cache ELF: %{public}s symbol=%{public}p",
         origin.dli_fname ? origin.dli_fname : "unknown", symbol);
+    // Guest HAPs carry libhm_target.so. Its direct DT_NEEDED dependency pulls
+    // in the shared runtime before registering the descriptor through a stable
+    // C ABI. The launcher intentionally has no target library.
+    dlerror();
+    if (!targetHandle) targetHandle = dlopen("libhm_target.so", RTLD_NOW | RTLD_LOCAL);
+    if (targetHandle) {
+        using RegisterTarget = int (*)();
+        dlerror();
+        auto registerTarget = reinterpret_cast<RegisterTarget>(dlsym(targetHandle, "hm_target_register_v1"));
+        const int registration = registerTarget ? registerTarget() : -100;
+        if (registration != 0) {
+            const auto message = std::string("Application AOT target registration failed: ") +
+                std::to_string(registration);
+            napi_throw_error(env, nullptr, message.c_str());
+            return nullptr;
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Registered per-application AOT target");
+    } else {
+        const char *targetError = dlerror();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+            "No application target loaded: %{public}s", targetError ? targetError : "not present");
+    }
     if (!runtimeHandle) runtimeHandle = dlopen("libharmonios.so", RTLD_NOW | RTLD_LOCAL);
     if (!runtimeHandle) {
         const char *error = dlerror();
@@ -38,10 +61,10 @@ napi_value Load(napi_env env, napi_callback_info info)
         return nullptr;
     }
     napi_value exports;
-    if (napi_load_module_with_info(env, "libharmonios.so", "fun.oboard.hamintosh/harmonios", &exports) != napi_ok) {
-        napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded"); return nullptr;
+    if (napi_load_module_with_info(env, "libharmonios.so", "fun.oboard.hamintosh/hmruntime", &exports) != napi_ok) {
+        napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded from hmruntime HSP"); return nullptr;
     }
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Loaded signed HSP cache globally before runtime");
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Loaded shared runtime HSP after cache and target preload");
     return exports;
 }
 

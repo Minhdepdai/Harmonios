@@ -1,14 +1,17 @@
-//! App-oriented frontend. Native target changes always go through the existing
-//! prepare/build/sign/install pipeline; fast reuse is an explicit opt-in.
+//! App-oriented frontend for independently installed guest HAP modules.
+//! Legacy debug collection retains the existing device/report pipeline.
 use super::{device, fixtures, json, root, write_json, Result};
 use serde_json::{json as j, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch] [--guest-only]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: explicitly reuse the currently staged/signed host\n         --rebuild: prepare, incrementally build, sign and install (default)\n         --no-launch: install only (default); --launch: install and collect a run\n\nDebug defaults to run, saving the report, screenshot and timeout evidence.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
+const GUEST_ABILITY: &str = "GuestAbility";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --rebuild: legacy debug run rebuild (not supported by harmonios run)\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -183,6 +186,144 @@ fn output_dir(o: &Options, id: &str) -> Result<PathBuf> {
         .join(format!("{now}-{}", std::process::id())))
 }
 
+fn required_string(value: &Value, key: &str) -> Result<String> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("guest HAP metadata missing {key}"))
+}
+
+fn valid_module_name(module: &str) -> bool {
+    module.len() <= 54
+        && module.starts_with("guest_")
+        && module
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn installer_args(o: &Options, target: &Path, output: &Path) -> Vec<String> {
+    let mut args = vec![
+        "python3".into(),
+        root()
+            .join("tools/install_guest_hap.py")
+            .to_string_lossy()
+            .into_owned(),
+        "--launcher".into(),
+        "--target".into(),
+        target.to_string_lossy().into_owned(),
+        "--output".into(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some(device) = &o.device {
+        args.extend(["--device".into(), device.clone()]);
+    }
+    if o.launch {
+        args.push("--launch".into());
+    }
+    args
+}
+
+fn parse_installer_result(
+    success: bool,
+    stdout: &[u8],
+    stderr: &[u8],
+    launch_requested: bool,
+) -> Result<Value> {
+    let mut value: Value = serde_json::from_slice(stdout).map_err(|error| {
+        format!(
+            "invalid independent guest HAP installer output: {error}; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(stdout),
+            String::from_utf8_lossy(stderr)
+        )
+    })?;
+    if !success || value["ok"] != true {
+        let detail = value["error"].as_str().unwrap_or("installer failed");
+        let log = value["log"].as_str().unwrap_or("no log path reported");
+        return Err(format!(
+            "independent guest HAP installation failed: {detail}; log: {log}; stderr: {}",
+            String::from_utf8_lossy(stderr)
+        ));
+    }
+    let module = required_string(&value, "moduleName")?;
+    if !valid_module_name(&module) {
+        return Err(format!("invalid guest moduleName: {module}"));
+    }
+    required_string(&value, "hap")?;
+    if value["abilityName"].is_null() {
+        value["abilityName"] = j!(GUEST_ABILITY);
+    }
+    if value["hostBundle"].is_null() {
+        value["hostBundle"] = j!(HOST_BUNDLE);
+    }
+    valid_id(&required_string(&value, "abilityName")?)?;
+    valid_id(&required_string(&value, "hostBundle")?)?;
+    if launch_requested && value["launch"] != true {
+        return Err("independent guest HAP installer did not confirm launch".into());
+    }
+    Ok(value)
+}
+
+fn install_independent_guest(o: &Options, target: &Path, output: &Path) -> Result<Value> {
+    let args = installer_args(o, target, output);
+    let result = Command::new(&args[0])
+        .args(&args[1..])
+        .current_dir(root())
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", args[0]))?;
+    parse_installer_result(
+        result.status.success(),
+        &result.stdout,
+        &result.stderr,
+        o.launch,
+    )
+}
+
+fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>; 2]> {
+    let module = required_string(entry, "moduleName")?;
+    let ability = required_string(entry, "abilityName")?;
+    let host = required_string(entry, "hostBundle")?;
+    if !valid_module_name(&module) {
+        return Err(format!("invalid registered guest moduleName: {module}"));
+    }
+    valid_id(&ability)?;
+    valid_id(&host)?;
+    let mut prefix = vec!["hdc".to_string()];
+    if let Some(device) = device {
+        prefix.extend(["-t".into(), device.into()]);
+    }
+    let mut stop = prefix.clone();
+    stop.extend([
+        "shell".into(),
+        "aa".into(),
+        "force-stop".into(),
+        host.clone(),
+    ]);
+    let mut start = prefix;
+    start.extend([
+        "shell".into(),
+        "aa".into(),
+        "start".into(),
+        "-b".into(),
+        host,
+        "-m".into(),
+        module,
+        "-a".into(),
+        ability,
+    ]);
+    Ok([stop, start])
+}
+
+fn launch_registered_guest(entry: &Value, device: Option<&str>) -> Result<()> {
+    let [stop, start] = guest_launch_args(entry, device)?;
+    super::run(Command::new(&stop[0]).args(&stop[1..]))?;
+    let output = super::run(Command::new(&start[0]).args(&start[1..]))?;
+    if !output.contains("start ability successfully") {
+        return Err(format!("guest ability launch failed: {output}"));
+    }
+    Ok(())
+}
+
 fn check_fast(id: &str, entry: &Value) -> Result<()> {
     let staged = json(&manifest())?;
     if staged["bundleId"] != id || staged["sha256"] != entry["manifest"]["sha256"] {
@@ -241,6 +382,14 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
                 "install uses a fresh preparation; --fast/--rebuild are run/debug options".into(),
             );
         }
+        if o.guest_only {
+            return Err("--guest-only is no longer supported; use harmonios install <App.ipa|App.app> to build and install an independent guest HAP".into());
+        }
+        if o.host.as_deref().is_some_and(|host| host != HOST_BUNDLE) {
+            return Err(format!(
+                "independent guest HAP installation currently requires --bundle {HOST_BUNDLE}"
+            ));
+        }
         let source = Path::new(input)
             .canonicalize()
             .map_err(|e| format!("{input}: {e}"))?;
@@ -251,39 +400,24 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         } else {
             return Err("install requires an .ipa file or .app directory".into());
         }
-        let m = json(&manifest())?;
+        let staged_manifest = manifest();
+        let m = json(&staged_manifest)?;
         let id = m["bundleId"].as_str().ok_or("manifest missing bundleId")?;
         let cached = cache_app(&m)?;
         let out = output_dir(&o, id)?;
-        let mut a = o.device_args(&out);
-        a.extend(["--guest-id".into(), id.into()]);
-        a.push("--no-launch".into());
-        let result = if o.guest_only {
-            device::push_guest(
-                o.device.as_deref(),
-                o.host.as_deref().unwrap_or("fun.oboard.hamintosh"),
-            )
-        } else {
-            device::execute(&a, false)
-        };
+        let result = install_independent_guest(&o, staged_manifest.parent().unwrap(), &out);
         // Retain a recoverable import even when deployment fails. 'installed'
         // explicitly distinguishes registration from a successful deployment.
         let previous_report = registry["apps"][id]["latestOutput"].clone();
         registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":result.is_ok(),"latestOperationOutput":out,"latestOutput":previous_report});
-        if o.launch {
-            registry["apps"][id]["latestOutput"] = j!(out);
+        if let Ok(deployment) = &result {
+            for key in ["moduleName", "abilityName", "hostBundle", "hap"] {
+                registry["apps"][id][key] = deployment[key].clone();
+            }
         }
         save_registry(&registry)?;
         result?;
-        if o.launch {
-            a.retain(|v| v != "--no-launch");
-            a.extend(["--skip-build".into(), "--skip-install".into()]);
-            device::execute(&a, false)?;
-            let report = json(&out.join("device-compat-report.json"))?;
-            verify_report_target(&report, id)?;
-            verify_report_fault(&report)?;
-        }
-        println!("==> installed {id}; start with: harmonios run {id}");
+        println!("==> installed independent guest HAP {id}; start with: harmonios run {id}");
         return Ok(());
     }
     valid_id(input)?;
@@ -347,7 +481,22 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     if action != "run" && action != "collect" {
         return device::app_debug_action(action, input, &a, &out);
     }
+    if action == "run" && command == "run" {
+        if o.rebuild {
+            return Err("--rebuild is not supported for independent guest HAP runs; reinstall with harmonios install <App.ipa|App.app>".into());
+        }
+        // The phone runtime supports one active guest, so stop the shared bundle
+        // before directly starting the registered feature module. --fast has the
+        // same direct-launch behavior and deliberately skips all preparation.
+        let result = launch_registered_guest(&entry, o.device.as_deref());
+        registry["apps"][input]["latestOperationOutput"] = j!(out);
+        save_registry(&registry)?;
+        result?;
+        println!("==> launched independent guest HAP {input}");
+        return Ok(());
+    }
     if action == "run" {
+        // Legacy debug-run collection remains on the existing device pipeline.
         if o.fast {
             check_fast(input, &entry)?;
             a.extend(["--skip-build".into(), "--skip-install".into()]);
@@ -356,9 +505,6 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
                 .as_str()
                 .ok_or("registry missing cachedApp")?;
             fixtures::prepare_app(Path::new(cached))?;
-        }
-        if command == "run" {
-            a.push("--launch-only".into());
         }
     }
     let result = device::execute(&a, action == "collect");
@@ -467,5 +613,65 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--ability", "HarmoniosSpecifiedAbility"]));
         assert!(o.fast);
+    }
+
+    #[test]
+    fn independent_installer_receives_launcher_target_and_device() {
+        let o = options(&["--device", "phone", "--launch"]).unwrap();
+        let args = installer_args(&o, Path::new("staged/target"), Path::new("evidence"));
+        assert_eq!(args[0], "python3");
+        assert!(args.iter().any(|arg| arg == "--launcher"));
+        assert!(args.iter().any(|arg| arg == "--launch"));
+        assert!(args.windows(2).any(|w| w == ["--device", "phone"]));
+        assert!(args.windows(2).any(|w| w == ["--target", "staged/target"]));
+        assert!(args.windows(2).any(|w| w == ["--output", "evidence"]));
+    }
+
+    #[test]
+    fn installer_json_provides_registered_guest_identity() {
+        let output = br#"{"ok":true,"moduleName":"guest_demo_12345678","hap":"/tmp/guest.hap","launch":false}"#;
+        let deployment = parse_installer_result(true, output, b"", false).unwrap();
+        assert_eq!(deployment["moduleName"], "guest_demo_12345678");
+        assert_eq!(deployment["abilityName"], GUEST_ABILITY);
+        assert_eq!(deployment["hostBundle"], HOST_BUNDLE);
+        assert_eq!(deployment["hap"], "/tmp/guest.hap");
+        let [stop, start] = guest_launch_args(&deployment, Some("phone")).unwrap();
+        assert_eq!(
+            stop,
+            [
+                "hdc",
+                "-t",
+                "phone",
+                "shell",
+                "aa",
+                "force-stop",
+                HOST_BUNDLE
+            ]
+        );
+        assert_eq!(
+            start,
+            [
+                "hdc",
+                "-t",
+                "phone",
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                HOST_BUNDLE,
+                "-m",
+                "guest_demo_12345678",
+                "-a",
+                GUEST_ABILITY,
+            ]
+        );
+    }
+
+    #[test]
+    fn installer_failure_retains_diagnostic_log_path() {
+        let output = br#"{"ok":false,"error":"build failed","log":"/tmp/install.log"}"#;
+        let error = parse_installer_result(false, output, b"", false).unwrap_err();
+        assert!(error.contains("build failed"));
+        assert!(error.contains("/tmp/install.log"));
     }
 }

@@ -145,119 +145,51 @@ struct AppRunner {
     this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const moduleContext = context.createModuleContext('harmonios');
       const directory = `${context.filesDir}/probes`;
-      let manifest: TargetManifest | undefined = undefined;
-      let packagedTarget = false;
-
-      const packagedManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
-      const packagedManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
-        new Uint8Array(packagedManifestBytes.buffer.slice(packagedManifestBytes.byteOffset,
-          packagedManifestBytes.byteOffset + packagedManifestBytes.byteLength))
+      // Every entry HAP is self-contained. Want parameters may update the
+      // loading UI, but they must never select another module's executable.
+      const manifestBytes = await moduleContext.resourceManager.getRawFileContent('target/manifest.json');
+      const manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(manifestBytes.buffer.slice(manifestBytes.byteOffset,
+          manifestBytes.byteOffset + manifestBytes.byteLength))
       )) as TargetManifest;
+      this.appName = manifest.name;
+      this.bundleId = manifest.bundleId;
 
-      // An explicit CLI selection wins over remembered guest-only installs.
-      const explicitlySelected = this.currentWant?.parameters?.bundleId ? String(this.currentWant.parameters.bundleId) : '';
-      if (explicitlySelected === packagedManifest.bundleId) {
-        manifest = packagedManifest;
-        packagedTarget = true;
-      }
-      const appsDir = `${context.filesDir}/apps`;
-      if (!manifest && !explicitlySelected && fs.accessSync(appsDir)) {
-        // Highest priority: the guest-only install marker names exactly one
-        // pushed bundle; it wins even among many filesDir/apps entries.
-        const markerPath = `${appsDir}/.guest-only-current`;
-        if (fs.accessSync(markerPath)) {
-          try {
-            const marked = fs.readTextSync(markerPath).trim();
-            const markedManifestPath = `${appsDir}/${marked}/manifest.json`;
-            if (marked && fs.accessSync(markedManifestPath)) {
-              manifest = JSON.parse(fs.readTextSync(markedManifestPath)) as TargetManifest;
-              if (!manifest.bundleDirectory) {
-                manifest.bundleDirectory = marked;
-              }
-            } else {
-              fs.unlinkSync(markerPath);
-            }
-          } catch (_) {}
-        }
-      }
-      if (!manifest && fs.accessSync(appsDir)) {
-        const entries = fs.listFileSync(appsDir);
-        let pushedCount = 0;
-        let pushedGuest: TargetManifest | undefined = undefined;
-        for (const entry of entries) {
-          const manifestPath = `${appsDir}/${entry}/manifest.json`;
-          if (fs.accessSync(manifestPath)) {
-            try {
-              const content = fs.readTextSync(manifestPath);
-              const extra = JSON.parse(content) as TargetManifest;
-              if (!extra.bundleDirectory) {
-                extra.bundleDirectory = entry;
-              }
-              if (extra.bundleId === this.bundleId || entry === `${this.appName}.app` || extra.name === this.appName) {
-                manifest = extra;
-                break;
-              }
-              // The packaged target also lands in filesDir on first launch;
-              // only bundles that differ from it count as pushed guests.
-              if (extra.sha256 !== packagedManifest.sha256) {
-                pushedCount += 1;
-                pushedGuest = extra;
-              }
-            } catch (_) {}
-          }
-        }
-        // Bare `aa start` launches carry no Want parameters, so the id match
-        // above fails; a single pushed guest (guest-only install) then
-        // unambiguously identifies what to run. Zero or many fall through to
-        // the packaged target.
-        if (!manifest && !explicitlySelected && pushedCount === 1) {
-          manifest = pushedGuest;
-        }
-      }
-
-      // A guest pushed into filesDir/apps (fast guest-only install, see
-      // `harmonios install --guest-only`) always wins; only fresh installs
-      // with no pushed guest fall back to the packaged target.
-      if (!manifest && explicitlySelected && explicitlySelected !== packagedManifest.bundleId) {
-        throw new Error(`Selected guest is not installed: ${explicitlySelected}`);
-      }
-      if (!manifest) {
-        manifest = packagedManifest;
-        packagedTarget = true;
-      }
       const appDirectory = `${context.filesDir}/apps/${manifest.bundleDirectory}`;
-      if (packagedTarget) {
-        for (const relative of manifest.bundleFiles) {
-          if (relative.startsWith('/') || relative.split('/').includes('..')) {
-            throw new Error('Target bundle manifest contains an invalid path');
-          }
-          const path = `${appDirectory}/${relative}`;
-          const parent = path.substring(0, path.lastIndexOf('/'));
-          if (!fs.accessSync(parent)) {
-            fs.mkdirSync(parent, true);
-          }
-          const bytes = await context.resourceManager.getRawFileContent(`target/bundle/${relative}`);
-          const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-          try {
-            fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-          } finally {
-            fs.closeSync(file);
-          }
+      if (!fs.accessSync(appDirectory)) {
+        fs.mkdirSync(appDirectory, true);
+      }
+      for (const relative of manifest.bundleFiles) {
+        if (relative.startsWith('/') || relative.split('/').includes('..')) {
+          throw new Error('Target bundle manifest contains an invalid path');
         }
-        const manifestPath = `${appDirectory}/manifest.json`;
-        const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        const path = `${appDirectory}/${relative}`;
+        const parent = path.substring(0, path.lastIndexOf('/'));
+        if (!fs.accessSync(parent)) {
+          fs.mkdirSync(parent, true);
+        }
+        const bytes = await moduleContext.resourceManager.getRawFileContent(`target/bundle/${relative}`);
+        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {
-          fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
+          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
         } finally {
-          fs.closeSync(manifestFile);
+          fs.closeSync(file);
         }
       }
-      const sysrootDirectory = `${context.filesDir}/sysroot`;
+      const manifestPath = `${appDirectory}/manifest.json`;
+      const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
+      } finally {
+        fs.closeSync(manifestFile);
+      }
+      const sysrootDirectory = `${context.getApplicationContext().filesDir}/sysroot`;
       let packagedSysroot = true;
       let sysrootBytes: Uint8Array | undefined;
       try {
-        sysrootBytes = await context.resourceManager.getRawFileContent('sysroot/manifest.json');
+        sysrootBytes = await moduleContext.resourceManager.getRawFileContent('sysroot/manifest.json');
       } catch (_) {
         packagedSysroot = false;
       }
@@ -269,7 +201,18 @@ struct AppRunner {
         if (!fs.accessSync(sysrootDirectory)) {
           fs.mkdirSync(sysrootDirectory, true);
         }
-        for (const relative of sysrootManifest.files) {
+        const sysrootFiles = sysrootManifest.files.slice();
+        const requiredSysrootFiles = [
+          'usr/lib/dyld',
+          'usr/lib/libobjc-trampolines.dylib',
+          'System/Library/CoreServices/SystemVersion.plist',
+          'System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
+        ];
+        for (const required of requiredSysrootFiles) {
+          if (!sysrootFiles.includes(required)) sysrootFiles.push(required);
+        }
+        hilog.info(0x484d, 'AppRunner', 'Staging %{public}d shared sysroot files', sysrootFiles.length);
+        for (const relative of sysrootFiles) {
           if (relative.startsWith('/') || relative.split('/').includes('..')) {
             throw new Error('Runtime library manifest contains an invalid path');
           }
@@ -278,7 +221,7 @@ struct AppRunner {
           if (!fs.accessSync(parent)) {
             fs.mkdirSync(parent, true);
           }
-          const bytes = await context.resourceManager.getRawFileContent(`sysroot/${relative}`);
+          const bytes = await moduleContext.resourceManager.getRawFileContent(`sysroot/${relative}`);
           const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           try {
             fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
@@ -290,6 +233,11 @@ struct AppRunner {
         throw new Error('No packaged or previously staged sysroot is available');
       } else {
         hilog.info(0x484d, 'AppRunner', 'Reusing previously staged sysroot at %{public}s', sysrootDirectory);
+      }
+      // ApplicationContext.filesDir is shared by all modules in this bundle,
+      // including the multi-GB deferred cache-data pack.
+      if (!fs.accessSync(`${sysrootDirectory}/cache-data.pack`)) {
+        throw new Error('Shared cache-data.pack is not staged in the application files directory');
       }
       const metalLibraryPath = `${sysrootDirectory}/System/Library/Frameworks/QuartzCore.framework/default.metallib`;
       hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);

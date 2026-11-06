@@ -1,0 +1,53 @@
+cmake_minimum_required(VERSION 3.16)
+project(HarmoniosGuestTarget LANGUAGES CXX ASM)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+get_filename_component(HM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
+file(GLOB_RECURSE HM_TOOL_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/tools/converter/src/*.rs")
+list(APPEND HM_TOOL_SOURCES "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/tools/converter/Cargo.lock")
+set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
+    --manifest-path "${HM_ROOT}/tools/converter/Cargo.toml" --)
+
+add_library(hm_load_probe SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
+target_link_libraries(hm_load_probe PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
+
+if(NOT OHOS_ARCH STREQUAL "arm64-v8a" AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
+    message(FATAL_ERROR "Independent guest HAPs currently require arm64-v8a")
+endif()
+set(HM_SHARED_CACHE "${HM_ROOT}/artifacts/ios27-system/cache/dyld_shared_cache_arm64e")
+set(HM_FULL_HSP "${HM_ROOT}/ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so")
+if(NOT EXISTS "${HM_SHARED_CACHE}" AND EXISTS "${HM_FULL_HSP}")
+    set(HM_SHARED_CACHE "${HM_FULL_HSP}")
+endif()
+set(HM_TARGET_IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../resources/rawfile/target/executable")
+if(NOT EXISTS "${HM_TARGET_IMAGE}")
+    message(FATAL_ERROR "Guest executable is not staged: ${HM_TARGET_IMAGE}")
+endif()
+set(HM_AOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/aot")
+if(EXISTS "${HM_SHARED_CACHE}")
+    add_custom_command(OUTPUT "${HM_AOT_DIR}/packed_target.S" "${HM_AOT_DIR}/packed_target.h"
+            "${HM_AOT_DIR}/packed_target.ld"
+        COMMAND ${HM_TOOL_COMMAND} pack-macho "${HM_TARGET_IMAGE}" "${HM_AOT_DIR}"
+        DEPENDS ${HM_TOOL_SOURCES} "${HM_TARGET_IMAGE}" "${HM_SHARED_CACHE}" VERBATIM)
+elseif(EXISTS "${HM_AOT_DIR}/packed_target.S" AND EXISTS "${HM_AOT_DIR}/packed_target.h"
+        AND EXISTS "${HM_AOT_DIR}/packed_target.ld" AND EXISTS "${HM_AOT_DIR}/abi-plan.json")
+    message(STATUS "Reusing the audited packed target; the original shared cache is unavailable")
+else()
+    message(FATAL_ERROR "The original shared cache and reusable packed target are both unavailable")
+endif()
+
+add_library(hm_target SHARED
+    "${HM_ROOT}/native/platform/target_descriptor.cpp"
+    "${HM_AOT_DIR}/packed_target.S")
+target_include_directories(hm_target PRIVATE "${HM_AOT_DIR}" "${HM_ROOT}/native/platform")
+target_link_options(hm_target PRIVATE "-Wl,-T,${HM_AOT_DIR}/packed_target.ld")
+set_property(TARGET hm_target APPEND PROPERTY LINK_DEPENDS "${HM_AOT_DIR}/packed_target.ld")
+
+# Loading libhm_target.so pulls in the shared runtime and calls its explicit
+# target-registration C ABI. Do not copy libharmonios.so into this HAP.
+set(HM_RUNTIME_LIBRARY_DIR "${HM_ROOT}/hmruntime/build/default/intermediates/libs/default/arm64-v8a")
+target_link_options(hm_target PRIVATE "-L${HM_RUNTIME_LIBRARY_DIR}"
+    "-Wl,--no-as-needed" "-lharmonios" "-Wl,--as-needed")
+target_link_libraries(hm_target PRIVATE libhilog_ndk.z.so)

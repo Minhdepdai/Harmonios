@@ -5,7 +5,7 @@
 #include "darwin_probes.h"
 #include "packed_bootstrap.h"
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 #include "code_signature.h"
@@ -56,6 +56,11 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     static std::mutex cacheMutex;
     std::lock_guard<std::mutex> lock(cacheMutex);
     auto cache = hm_prepare_cache_image();
+#ifdef HM_HAS_AOT_TARGET
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+        "Target/cache UUID match: %{public}d", cache.base &&
+        std::memcmp(cache.base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0 ? 1 : 0);
+#endif
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared");
     if (!cache.error.empty()) { result.status = cache.error; return result; }
     if (!cache.bootstrapBase) { result.status = "requires-standalone-dyld"; return result; }

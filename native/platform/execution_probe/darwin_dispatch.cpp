@@ -1,7 +1,7 @@
 #include "internal.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 #include "entry_prologue.h"
@@ -16,7 +16,8 @@ bool InAppCode(uintptr_t address)
     const auto base = reinterpret_cast<uintptr_t>(activeApp);
     if (!base || address < base) return false;
     const auto offset = address - base;
-    for (const auto &segment : HM_TARGET_SEGMENTS) {
+    for (size_t index = 0; index < HM_TARGET_SEGMENT_COUNT; ++index) {
+        const auto &segment = HM_TARGET_SEGMENTS[index];
         if (segment.protection & 4 && offset >= segment.offset &&
             offset - segment.offset < segment.size) return true;
     }

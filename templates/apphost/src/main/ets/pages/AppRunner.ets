@@ -1,0 +1,360 @@
+import { common, Want } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { util } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { uiMaterial } from '@kit.ArkUI';
+import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
+import { cacheLibraryName } from 'ioscache';
+
+class GuestSurfaceController extends XComponentController {
+  private resized: () => void;
+
+  constructor(resized: () => void) {
+    super();
+    this.resized = resized;
+  }
+
+  onSurfaceChanged(_surfaceId: string, _rect: SurfaceRect): void {
+    this.resized();
+  }
+}
+
+interface TargetManifest {
+  name: string;
+  bundleId: string;
+  minimumOS: string;
+  sha256: string;
+  executable: string;
+  bundleDirectory: string;
+  bundleFiles: string[];
+}
+
+interface SysrootManifest {
+  files: string[];
+}
+
+interface CompatReport {
+  appExecuted?: boolean;
+}
+
+interface FrameRecord {
+  source: string;
+  nonBlackPixels: number;
+  nonTransparentPixels: number;
+}
+
+interface FrameDiagnostics {
+  totalFrames?: number;
+  recentFrames?: FrameRecord[];
+}
+
+@Entry
+@Component
+struct AppRunner {
+  @StorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
+  @State appName: string = 'Harmonios';
+  @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
+  @State rendererStatus: string = 'Connecting';
+  @State isRunning: boolean = true;
+  @State frameVisible: boolean = false;
+
+  @StorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
+  @StorageLink('safeBottom') @Watch('safeAreaChanged') safeBottom: number = 0;
+  @StorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
+  @StorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
+
+  private renderController: GuestSurfaceController = new GuestSurfaceController(() => this.attachRenderSurface());
+  private surfaceReady: boolean = false;
+  private surfaceId: string = '';
+  private surfaceWidth: number = 0;
+  private surfaceHeight: number = 0;
+  private runtime?: RuntimeExports;
+  private safeAreaChanged(): void {
+    this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+  }
+  private launchStarted: boolean = false;
+  private restartGeneration: number = 0;
+  private framePolling: boolean = false;
+
+  private targetAppChanged(): void {
+    const parameters = this.currentWant?.parameters;
+    const nextName = parameters?.appName ? String(parameters.appName) : this.appName;
+    const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+    this.appName = nextName;
+    this.bundleId = nextBundle;
+    const generation = ++this.restartGeneration;
+    hilog.info(0x484d, 'AppRunner', 'Target launch requested for %{public}s (%{public}s); restarting guest',
+      this.appName, this.bundleId);
+    if (!this.launchStarted) return;
+    this.launchStarted = false;
+    this.rendererStatus = 'Restarting';
+    this.ensureRuntime().cancelDiagnostics();
+    setTimeout(() => {
+      if (generation !== this.restartGeneration || this.launchStarted) return;
+      this.launchStarted = true;
+      this.runApp();
+    }, 100);
+  }
+
+  private ensureRuntime(): RuntimeExports {
+    if (!this.runtime) {
+      this.runtime = loadRuntime(cacheLibraryName);
+    }
+    return this.runtime;
+  }
+
+  aboutToAppear(): void {
+    if (this.currentWant?.parameters?.appName) {
+      this.appName = String(this.currentWant.parameters.appName);
+    }
+    if (this.currentWant?.parameters?.bundleId) {
+      this.bundleId = String(this.currentWant.parameters.bundleId);
+    }
+    hilog.info(0x484d, 'AppRunner', 'Launching %{public}s (%{public}s)', this.appName, this.bundleId);
+    hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
+    hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
+  }
+
+  private async watchFrames(): Promise<void> {
+    if (this.framePolling) return;
+    this.framePolling = true;
+    const runtime = this.ensureRuntime();
+    try {
+      for (let attempt = 0; attempt < 2000 && !this.frameVisible; ++attempt) {
+        await new Promise<void>((resolve) => setTimeout(() => resolve(), 50));
+        try {
+          const diagnostics = JSON.parse(runtime.getFrameDiagnostics()) as FrameDiagnostics;
+          const validFrame = diagnostics.recentFrames?.some((frame) =>
+            frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
+            (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
+          if (validFrame) {
+            this.frameVisible = true;
+            this.rendererStatus = 'First valid guest frame';
+            hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
+          }
+        } catch (_) {}
+      }
+    } finally {
+      this.framePolling = false;
+    }
+  }
+
+  private async runApp(): Promise<void> {
+    this.frameVisible = false;
+    this.rendererStatus = 'Starting guest';
+    this.watchFrames();
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const moduleContext = context.createModuleContext('__HM_MODULE_NAME__');
+      const directory = `${context.filesDir}/probes`;
+      // Every entry HAP is self-contained. Want parameters may update the
+      // loading UI, but they must never select another module's executable.
+      const manifestBytes = await moduleContext.resourceManager.getRawFileContent('target/manifest.json');
+      const manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(manifestBytes.buffer.slice(manifestBytes.byteOffset,
+          manifestBytes.byteOffset + manifestBytes.byteLength))
+      )) as TargetManifest;
+      this.appName = manifest.name;
+      this.bundleId = manifest.bundleId;
+
+      const appDirectory = `${context.filesDir}/apps/${manifest.bundleDirectory}`;
+      if (!fs.accessSync(appDirectory)) {
+        fs.mkdirSync(appDirectory, true);
+      }
+      for (const relative of manifest.bundleFiles) {
+        if (relative.startsWith('/') || relative.split('/').includes('..')) {
+          throw new Error('Target bundle manifest contains an invalid path');
+        }
+        const path = `${appDirectory}/${relative}`;
+        const parent = path.substring(0, path.lastIndexOf('/'));
+        if (!fs.accessSync(parent)) {
+          fs.mkdirSync(parent, true);
+        }
+        const bytes = await moduleContext.resourceManager.getRawFileContent(`target/bundle/${relative}`);
+        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } finally {
+          fs.closeSync(file);
+        }
+      }
+      const manifestPath = `${appDirectory}/manifest.json`;
+      const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
+      } finally {
+        fs.closeSync(manifestFile);
+      }
+      const sysrootDirectory = `${context.getApplicationContext().filesDir}/sysroot`;
+      let packagedSysroot = true;
+      let sysrootBytes: Uint8Array | undefined;
+      try {
+        sysrootBytes = await moduleContext.resourceManager.getRawFileContent('sysroot/manifest.json');
+      } catch (_) {
+        packagedSysroot = false;
+      }
+      if (packagedSysroot && sysrootBytes) {
+        const sysrootManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
+          new Uint8Array(sysrootBytes.buffer.slice(sysrootBytes.byteOffset,
+            sysrootBytes.byteOffset + sysrootBytes.byteLength))
+        )) as SysrootManifest;
+        if (!fs.accessSync(sysrootDirectory)) {
+          fs.mkdirSync(sysrootDirectory, true);
+        }
+        const sysrootFiles = sysrootManifest.files.slice();
+        const requiredSysrootFiles = [
+          'usr/lib/dyld',
+          'usr/lib/libobjc-trampolines.dylib',
+          'System/Library/CoreServices/SystemVersion.plist',
+          'System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e'
+        ];
+        for (const required of requiredSysrootFiles) {
+          if (!sysrootFiles.includes(required)) sysrootFiles.push(required);
+        }
+        hilog.info(0x484d, 'AppRunner', 'Staging %{public}d shared sysroot files', sysrootFiles.length);
+        for (const relative of sysrootFiles) {
+          if (relative.startsWith('/') || relative.split('/').includes('..')) {
+            throw new Error('Runtime library manifest contains an invalid path');
+          }
+          const path = `${sysrootDirectory}/${relative}`;
+          const parent = path.substring(0, path.lastIndexOf('/'));
+          if (!fs.accessSync(parent)) {
+            fs.mkdirSync(parent, true);
+          }
+          const bytes = await moduleContext.resourceManager.getRawFileContent(`sysroot/${relative}`);
+          const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          } finally {
+            fs.closeSync(file);
+          }
+        }
+      } else if (!fs.accessSync(sysrootDirectory)) {
+        throw new Error('No packaged or previously staged sysroot is available');
+      } else {
+        hilog.info(0x484d, 'AppRunner', 'Reusing previously staged sysroot at %{public}s', sysrootDirectory);
+      }
+      // ApplicationContext.filesDir is shared by all modules in this bundle,
+      // including the multi-GB deferred cache-data pack.
+      if (!fs.accessSync(`${sysrootDirectory}/cache-data.pack`)) {
+        throw new Error('Shared cache-data.pack is not staged in the application files directory');
+      }
+      const metalLibraryPath = `${sysrootDirectory}/System/Library/Frameworks/QuartzCore.framework/default.metallib`;
+      hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);
+      hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
+      const result = await this.ensureRuntime().runDiagnostics(directory, `${appDirectory}/${manifest.executable}`, sysrootDirectory);
+      const preflight = JSON.parse(result.compatReport) as CompatReport;
+      preflight.appExecuted = result.runtimeVerification.appExecuted;
+      const reportPath = `${context.filesDir}/compat-report.json`;
+      const saved = `{"timestamp":${Date.now()},` +
+        `"target":${JSON.stringify(manifest)},"targetImage":${JSON.stringify(result.targetImage)},` +
+        `"darwinProbe":${JSON.stringify(result.darwinProbe)},"pacProbe":${JSON.stringify(result.pacProbe)},` +
+        `"bootStackProbe":${JSON.stringify(result.bootStackProbe)},` +
+        `"rebaseProbe":${JSON.stringify(result.rebaseProbe)},` +
+        `"dyldBootstrap":${JSON.stringify(result.dyldBootstrap)},` +
+        `"runtimeVerification":${JSON.stringify(result.runtimeVerification)},` +
+        `"preflight":${JSON.stringify(preflight)},` +
+        `"caRendererProbe":${result.caRendererProbe || "{}"},` +
+        `"frameDiagnostics":${result.frameDiagnostics || "{}"}}`;
+      try {
+        const file = fs.openSync(reportPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        fs.writeSync(file.fd, saved);
+        fs.closeSync(file);
+      } catch (_) {}
+      for (let offset = 0; offset < saved.length; offset += 700) {
+        hilog.info(0x484d, 'HarmoniosReport', '%{public}d %{public}s', offset, saved.substring(offset, offset + 700));
+      }
+    } catch (e) {
+      const err = e as Error;
+      hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s | name=%{public}s message=%{public}s stack=%{public}s',
+        JSON.stringify(e), err?.name ?? 'null', err?.message ?? 'null', String(err?.stack ?? 'null').substring(0, 500));
+    }
+  }
+
+  private attachRenderSurface(): void {
+    if (!this.surfaceReady) return;
+    try {
+      const surfaceId = this.renderController.getXComponentSurfaceId();
+      const rect = this.renderController.getXComponentSurfaceRect();
+      const width = Math.round(rect.surfaceWidth);
+      const height = Math.round(rect.surfaceHeight);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      if (surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
+      const result = this.ensureRuntime().attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
+      this.rendererStatus = result.success ? 'Preparing guest' : `Failed: ${result.status}`;
+      hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
+      if (result.success) {
+        this.surfaceId = surfaceId;
+        this.surfaceWidth = width;
+        this.surfaceHeight = height;
+      }
+      if (result.success && !this.launchStarted) {
+        this.launchStarted = true;
+        this.ensureRuntime().setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+        this.runApp();
+      }
+    } catch (e) {
+      this.rendererStatus = `Error: ${String(e)}`;
+      hilog.error(0x484d, 'AppRunner', 'attach error: %{public}s', String(e));
+    }
+  }
+
+  private detachRenderSurface(): void {
+    this.surfaceReady = false;
+    this.surfaceId = '';
+    this.surfaceWidth = 0;
+    this.surfaceHeight = 0;
+    try {
+      this.ensureRuntime().detachRenderSurface();
+    } catch (_) {}
+  }
+
+  build() {
+    Stack({ alignContent: Alignment.Center }) {
+      XComponent({
+        type: XComponentType.SURFACE,
+        controller: this.renderController
+      })
+        .width('100%')
+        .height('100%')
+        .onLoad(() => {
+          this.surfaceReady = true;
+          this.attachRenderSurface();
+        })
+        .onDestroy(() => this.detachRenderSurface())
+        .onTouch((event: TouchEvent) => {
+          if (event) {
+            const touch = (event.touches && event.touches.length > 0) ? event.touches[0] :
+              (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches[0] : null;
+            if (touch) {
+              const handled = this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
+              hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
+                event.type, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
+            }
+          }
+        })
+      if (!this.frameVisible) {
+        Column({ space: 14 }) {
+          LoadingProgress()
+            .width(38)
+            .height(38)
+            .color($r('sys.color.ohos_id_color_emphasize'))
+          Text(`正在启动 ${this.appName}`)
+            .fontSize(19)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_primary'))
+          Text(this.rendererStatus)
+            .fontSize(13)
+            .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
+  }
+}

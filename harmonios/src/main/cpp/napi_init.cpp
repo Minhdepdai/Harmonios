@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 
 extern "C" int32_t hm_metal_probe_render_json(char *output, size_t outputLen);
@@ -119,16 +119,18 @@ napi_value TargetImageObject(napi_env env, const HmProbeResult &probe)
 {
     napi_value value = ProbeObject(env, probe);
 #if defined(HM_HAS_AOT_TARGET)
-    const auto instructionText = [](uint32_t instruction) {
-        std::ostringstream text;
-        text << "0x" << std::hex << instruction;
-        return text.str();
-    };
-    SetCount(env, value, "entryOffset", HM_TARGET_ENTRY_OFFSET);
-    SetText(env, value, "entryOriginalWord", instructionText(HM_TARGET_ENTRY_ORIGINAL_WORD));
-    SetCount(env, value, "entryReplayKind", HM_TARGET_ENTRY_REPLAY_KIND);
-    SetBool(env, value, "entryWitnessInstalled", HM_TARGET_ENTRY_WITNESS_INSTALLED != 0);
-    SetText(env, value, "entryWitnessInstruction", instructionText(HM_TARGET_ENTRY_WITNESS_INSTRUCTION));
+    if (hm_target_descriptor()) {
+        const auto instructionText = [](uint32_t instruction) {
+            std::ostringstream text;
+            text << "0x" << std::hex << instruction;
+            return text.str();
+        };
+        SetCount(env, value, "entryOffset", HM_TARGET_ENTRY_OFFSET);
+        SetText(env, value, "entryOriginalWord", instructionText(HM_TARGET_ENTRY_ORIGINAL_WORD));
+        SetCount(env, value, "entryReplayKind", HM_TARGET_ENTRY_REPLAY_KIND);
+        SetBool(env, value, "entryWitnessInstalled", HM_TARGET_ENTRY_WITNESS_INSTALLED != 0);
+        SetText(env, value, "entryWitnessInstruction", instructionText(HM_TARGET_ENTRY_WITNESS_INSTRUCTION));
+    }
 #endif
     return value;
 }
@@ -290,6 +292,10 @@ void Execute(napi_env, void *data)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Mach-O probe: %{public}s", state->macho.status.c_str());
     state->target.mode = "mach-o-aot-image";
 #ifdef HM_HAS_AOT_TARGET
+    if (!hm_target_descriptor()) {
+        state->target.status = "target-not-installed";
+        state->bootStack.status = "target-not-installed";
+    } else {
     state->bootStack = hm_boot_stack_execution_probe(hm_target_image);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Boot stack probe: %{public}s", state->bootStack.status.c_str());
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target data reset begin: %{public}s", state->executable.c_str());
@@ -304,7 +310,8 @@ void Execute(napi_env, void *data)
             bool writable = true;
             // dyld can make __DATA_CONST read-only after binding. Restore only
             // original writable segments, never signed executable pages.
-            for (const auto &segment : HM_TARGET_SEGMENTS) {
+            for (size_t segmentIndex = 0; segmentIndex < HM_TARGET_SEGMENT_COUNT; ++segmentIndex) {
+                const auto &segment = HM_TARGET_SEGMENTS[segmentIndex];
                 if (!(segment.protection & PROT_WRITE)) continue;
                 if ((segment.protection & PROT_EXEC) || mprotect(mapped + segment.offset,
                     segment.size, segment.protection)) {
@@ -381,6 +388,7 @@ void Execute(napi_env, void *data)
         }
     }
     if (state->target.status.empty()) state->target.status = "invalid-input";
+    }
 #else
     state->target.status = "not-packaged-for-this-architecture";
     state->bootStack.status = "not-packaged-for-this-architecture";
