@@ -24,6 +24,12 @@ RUNTIME_HSP = ROOT / "hmruntime/build/default/outputs/default/hmruntime-default-
 CACHE_HSP = ROOT / "ioscache/build/default/outputs/default/ioscache-default-signed.hsp"
 CACHE_DATA = ROOT / "artifacts/ios27-data/cache-data.pack"
 CACHE_DATA_MANIFEST = ROOT / "artifacts/ios27-data/cache-data.pack.json"
+IOS_RUNTIME_ROOT = Path("/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot")
+SHARED_FONT_FILES = [
+    "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+    "System/Library/Fonts/Core/SFUI.ttf",
+    "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
+]
 LAUNCHER_HAP = ROOT / "harmonios/build/default/outputs/default/harmonios-default-signed.hap"
 BUILD_TIMEOUT = 3600
 TRANSFER_TIMEOUT = 3600
@@ -191,6 +197,24 @@ def stage_shared_cache_data(device: str, output: Path) -> bool:
     return False
 
 
+def stage_shared_fonts(device: str, output: Path) -> int:
+    """Stage system fonts once, without embedding them in each guest HAP."""
+    staged = 0
+    for index, relative in enumerate(SHARED_FONT_FILES):
+        source = IOS_RUNTIME_ROOT / relative
+        remote = f"data/storage/el2/base/files/sysroot/{relative}"
+        if device_file_exists(device, remote, output / f"font-{index}-check.log"):
+            continue
+        require_file(source, "iOS system font", output / f"font-{index}-check.log")
+        parent = remote.rsplit("/", 1)[0]
+        run_hdc(device, ["shell", "-b", BUNDLE, "mkdir", "-p", parent],
+            output / f"font-{index}-mkdir.log")
+        run_hdc(device, ["file", "send", "-b", BUNDLE, "-z", str(source), remote],
+            output / f"font-{index}-send.log", timeout=TRANSFER_TIMEOUT)
+        staged += 1
+    return staged
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default=DEFAULT_DEVICE)
@@ -308,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         result["cacheDataReused"] = stage_shared_cache_data(args.device, output)
+        result["fontsStaged"] = stage_shared_fonts(args.device, output)
 
         if args.launch:
             # Phone UIAbilities share one process even when they live in

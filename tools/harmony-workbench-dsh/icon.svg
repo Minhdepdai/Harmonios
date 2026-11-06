@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
+  <title id="title">HarmonyOS Workbench</title>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="#315efb"/>
+  <rect x="19" y="11" width="26" height="42" rx="6" fill="none" stroke="#fff" stroke-width="3"/>
+  <path d="M27 16h10M29 47h6" stroke="#fff" stroke-width="2.5" stroke-linecap="round"/>
+  <rect x="24" y="22" width="6" height="6" rx="1.5" fill="#fff"/>
+  <rect x="34" y="22" width="6" height="6" rx="1.5" fill="#fff" opacity=".78"/>
+  <rect x="24" y="32" width="6" height="6" rx="1.5" fill="#fff" opacity=".78"/>
+  <rect x="34" y="32" width="6" height="6" rx="1.5" fill="#fff"/>
+  <path d="M12 22v20" stroke="#9db4ff" stroke-width="3" stroke-linecap="round"/>
+</svg>

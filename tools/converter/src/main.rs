@@ -16,7 +16,8 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa|App.app> [--device <id>] [--launch] [--guest-only]
+    harmonios install <App.ipa|App.app> [--device <id>] [--launch]
+    harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
     harmonios apps
@@ -185,7 +186,7 @@ fn main() {
             }
             cmd_convert(Path::new(&args[2]), out)
         }
-        "install" | "run" | "debug" | "apps" => toolkit::app_command(&args[1..]),
+        "install" | "run" | "debug" | "setup" | "apps" => toolkit::app_command(&args[1..]),
         "list" => {
             let mut device_opt = None;
             if args.len() >= 4 && args[2] == "--device" {

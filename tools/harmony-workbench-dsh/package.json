@@ -1,0 +1,44 @@
+{
+  "name": "@local/harmony-workbench",
+  "version": "1.1.0",
+  "private": true,
+  "description": "HarmonyOS device workbench with live mirroring, application management and phone controls.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "device-service.js",
+    "icon-service.js",
+    "icon-convert.py",
+    "hdc-compat.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-locale",
+        "@nszzj/dsh-scrcpy-core"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test device-service.test.js icon-service.test.js",
+    "check": "node --check index.js && node --check device-service.js && node --check icon-service.js && node --check hdc-compat.js && node --check client.js"
+  },
+  "license": "MIT"
+}

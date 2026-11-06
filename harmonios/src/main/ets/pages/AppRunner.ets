@@ -146,10 +146,18 @@ struct AppRunner {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const moduleContext = context.createModuleContext('harmonios');
+      const readRawFile = async (relative: string): Promise<Uint8Array> => {
+        try {
+          const bytes = await moduleContext.resourceManager.getRawFileContent(relative);
+          return new Uint8Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        } catch (error) {
+          throw new Error(`Missing rawfile ${relative}: ${String(error)}`);
+        }
+      };
       const directory = `${context.filesDir}/probes`;
       // Every entry HAP is self-contained. Want parameters may update the
       // loading UI, but they must never select another module's executable.
-      const manifestBytes = await moduleContext.resourceManager.getRawFileContent('target/manifest.json');
+      const manifestBytes = await readRawFile('target/manifest.json');
       const manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
         new Uint8Array(manifestBytes.buffer.slice(manifestBytes.byteOffset,
           manifestBytes.byteOffset + manifestBytes.byteLength))
@@ -170,7 +178,7 @@ struct AppRunner {
         if (!fs.accessSync(parent)) {
           fs.mkdirSync(parent, true);
         }
-        const bytes = await moduleContext.resourceManager.getRawFileContent(`target/bundle/${relative}`);
+        const bytes = await readRawFile(`target/bundle/${relative}`);
         const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {
           fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
@@ -189,7 +197,7 @@ struct AppRunner {
       let packagedSysroot = true;
       let sysrootBytes: Uint8Array | undefined;
       try {
-        sysrootBytes = await moduleContext.resourceManager.getRawFileContent('sysroot/manifest.json');
+        sysrootBytes = await readRawFile('sysroot/manifest.json');
       } catch (_) {
         packagedSysroot = false;
       }
@@ -221,7 +229,7 @@ struct AppRunner {
           if (!fs.accessSync(parent)) {
             fs.mkdirSync(parent, true);
           }
-          const bytes = await moduleContext.resourceManager.getRawFileContent(`sysroot/${relative}`);
+          const bytes = await readRawFile(`sysroot/${relative}`);
           const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           try {
             fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));

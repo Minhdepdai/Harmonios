@@ -109,7 +109,9 @@ def main() -> None:
             raise RuntimeError(f"missing shared sysroot input: {source}")
         output = shared_sysroot / relative
         output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, output)
+        if output.exists():
+            output.chmod(0o644)
+        shutil.copyfile(source, output)
         names.add(relative)
     sysroot_manifest["files"] = sorted(names)
     sysroot_manifest_path.write_text(json.dumps(sysroot_manifest, indent=2) + "\n")

@@ -46,6 +46,16 @@
     { "name": "hmruntime", "srcPath": "./hmruntime",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     // BEGIN GENERATED GUEST MODULES
+    { "name": "guest_contentmatrixa_b8adf0c7", "srcPath": "./apps/guest_contentmatrixa_b8adf0c7",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_swiftui_weather_cf35fda9", "srcPath": "./apps/guest_swiftui_weather_cf35fda9",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_uikit_color_53a69bb2", "srcPath": "./apps/guest_uikit_color_53a69bb2",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_uikit_counter_844b2512", "srcPath": "./apps/guest_uikit_counter_844b2512",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_uikit_weather_bed2e525", "srcPath": "./apps/guest_uikit_weather_bed2e525",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     // END GENERATED GUEST MODULES
     {
       "name": "harmonios",
