@@ -1,0 +1,390 @@
+:root {
+  --vp-c-brand-1: #0797b8;
+  --vp-c-brand-2: #08a9bd;
+  --vp-c-brand-3: #0788ad;
+  --vp-c-brand-soft: rgba(8, 169, 189, 0.13);
+  --vp-button-brand-bg: #079ab5;
+  --vp-button-brand-hover-bg: #08abc0;
+  --vp-button-brand-active-bg: #0788a5;
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(115deg, #168ef0 0%, #12bed0 48%, #25c993 100%);
+  --vp-home-hero-image-background-image: linear-gradient(135deg, rgba(23, 142, 240, 0.3), rgba(37, 201, 147, 0.3));
+  --vp-home-hero-image-filter: blur(72px);
+  --vp-font-family: Inter, "SF Pro Text", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+.dark {
+  --vp-c-brand-1: #43d5d0;
+  --vp-c-brand-2: #55e1d7;
+  --vp-c-brand-3: #2ebdbd;
+  --vp-c-brand-soft: rgba(57, 210, 198, 0.13);
+  --vp-button-brand-bg: #16b8b3;
+  --vp-button-brand-hover-bg: #27c9be;
+  --vp-button-brand-active-bg: #109f9e;
+  --vp-c-bg: #08111b;
+  --vp-c-bg-alt: #0b1621;
+  --vp-c-bg-soft: #0e1b27;
+}
+
+::selection {
+  color: #07171d;
+  background: rgba(85, 225, 215, 0.72);
+}
+
+.VPNavBarTitle .logo {
+  border-radius: 7px;
+  box-shadow: 0 3px 12px rgba(6, 139, 166, 0.15);
+}
+
+.VPNavBarTitle .title {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+
+.landing-page {
+  background:
+    radial-gradient(ellipse 60% 42% at 88% 4%, rgba(30, 203, 174, 0.09), transparent),
+    radial-gradient(ellipse 55% 46% at 2% 22%, rgba(22, 142, 240, 0.07), transparent),
+    var(--vp-c-bg);
+}
+
+.landing-page .VPHome {
+  position: relative;
+  margin-bottom: 72px;
+}
+
+.landing-page .VPHome::before {
+  position: absolute;
+  z-index: 0;
+  top: 0;
+  left: 50%;
+  width: 100vw;
+  height: 720px;
+  content: "";
+  pointer-events: none;
+  opacity: 0.42;
+  background-image: radial-gradient(rgba(70, 151, 174, 0.23) 0.7px, transparent 0.7px);
+  background-size: 24px 24px;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.65), transparent 82%);
+  transform: translateX(-50%);
+}
+
+.landing-page .VPHomeHero,
+.landing-page .VPHomeFeatures {
+  position: relative;
+  z-index: 1;
+}
+
+.hero-eyebrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  margin-bottom: 22px;
+  color: var(--vp-c-text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.17em;
+}
+
+.hero-eyebrow__dot {
+  position: relative;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22caa5;
+  box-shadow: 0 0 0 4px rgba(34, 202, 165, 0.1);
+}
+
+.landing-page .VPHero .container {
+  align-items: center;
+  max-width: 1200px;
+  gap: 34px;
+}
+
+.landing-page .VPHero .main {
+  max-width: 610px;
+}
+
+.landing-page .VPHero .heading .name {
+  margin: 0 0 13px;
+  font-size: 14px;
+  font-weight: 750;
+  line-height: 1.3;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.landing-page .VPHero .heading .text {
+  max-width: 620px;
+  color: var(--vp-c-text-1);
+  font-size: 48px;
+  font-weight: 680;
+  line-height: 1.14;
+  letter-spacing: -0.055em;
+}
+
+.landing-page .VPHero .tagline {
+  max-width: 560px;
+  padding-top: 24px;
+  color: var(--vp-c-text-2);
+  font-size: 16px;
+  font-weight: 400;
+  line-height: 1.9;
+  letter-spacing: 0.005em;
+}
+
+.landing-page .VPHero .actions {
+  gap: 4px;
+  margin: -6px;
+  padding-top: 30px;
+}
+
+.landing-page .VPHero .VPButton {
+  min-width: 126px;
+  border-radius: 12px;
+  font-weight: 600;
+  transition: transform 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+.landing-page .VPHero .VPButton:hover {
+  transform: translateY(-2px);
+}
+
+.landing-page .VPHero .VPButton.brand {
+  border-color: transparent;
+  color: #041c22;
+  background: linear-gradient(115deg, #54cdd9, #52dfb1);
+  box-shadow: 0 10px 28px rgba(24, 190, 169, 0.18);
+}
+
+.landing-page .VPHero .VPButton.brand:hover {
+  background: linear-gradient(115deg, #69dbe3, #68eabe);
+  box-shadow: 0 14px 34px rgba(24, 190, 169, 0.26);
+}
+
+.landing-page .VPHero .VPButton.alt {
+  border-color: var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+}
+
+.hero-footnote {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 22px;
+  color: var(--vp-c-text-3);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9px;
+  letter-spacing: 0.025em;
+}
+
+.hero-footnote__line {
+  width: 18px;
+  height: 1px;
+  background: var(--vp-c-divider);
+}
+
+.landing-page .VPHero .image {
+  width: 100%;
+  margin: 0;
+}
+
+.landing-page .VPHero .image-container {
+  width: 100%;
+  max-width: 460px;
+  height: 450px;
+  transform: none;
+}
+
+.landing-page .VPHero .image-bg {
+  width: 290px;
+  height: 290px;
+  opacity: 0.7;
+}
+
+.landing-page .VPHomeFeatures {
+  padding-top: 24px;
+}
+
+.landing-page .VPFeatures .container {
+  max-width: 1200px;
+}
+
+.landing-page .VPFeatures .item {
+  padding: 0 6px;
+}
+
+.landing-page .VPFeature {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 18px;
+  padding: 26px 24px;
+  background: color-mix(in srgb, var(--vp-c-bg-soft) 75%, transparent);
+  transition: border-color 200ms ease, transform 200ms ease, box-shadow 200ms ease;
+}
+
+.landing-page .VPFeature::before {
+  position: absolute;
+  top: 0;
+  left: 24px;
+  width: 42px;
+  height: 2px;
+  border-radius: 0 0 4px 4px;
+  content: "";
+  background: linear-gradient(90deg, #20a9e0, #3bd4a6);
+  opacity: 0.8;
+}
+
+.landing-page .VPFeature:hover {
+  border-color: rgba(37, 188, 179, 0.35);
+  box-shadow: 0 16px 40px rgba(5, 20, 31, 0.06);
+  transform: translateY(-3px);
+}
+
+.landing-page .VPFeature .title {
+  color: var(--vp-c-text-1);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.landing-page .VPFeature .details {
+  padding-top: 12px;
+  color: var(--vp-c-text-2);
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.landing-page .VPFooter {
+  position: relative;
+  border-top-color: var(--vp-c-divider);
+  color: var(--vp-c-text-3);
+}
+
+.vp-doc h1 {
+  letter-spacing: -0.035em;
+}
+
+.vp-doc h2 {
+  letter-spacing: -0.025em;
+}
+
+.vp-doc .custom-block {
+  border-radius: 12px;
+}
+
+.vp-doc div[class*="language-"] {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+}
+
+@media (min-width: 640px) {
+  .landing-page .VPHero .heading .text {
+    font-size: 58px;
+  }
+
+  .hero-eyebrow {
+    font-size: 11px;
+  }
+}
+
+@media (min-width: 960px) {
+  .landing-page .VPHero {
+    padding-top: calc(var(--vp-nav-height) + 66px);
+    padding-bottom: 70px;
+  }
+
+  .landing-page .VPHero .container {
+    gap: 54px;
+  }
+
+  .landing-page .VPHero .heading .name,
+  .landing-page .VPHero .heading .text,
+  .landing-page .VPHero .tagline {
+    margin-right: 0;
+    margin-left: 0;
+  }
+
+  .landing-page .VPHero .heading .text {
+    font-size: clamp(58px, 4.7vw, 70px);
+  }
+
+  .hero-eyebrow,
+  .hero-footnote {
+    justify-content: flex-start;
+  }
+
+  .landing-page .VPHero .image-container {
+    margin-right: 0;
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 959px) {
+  .landing-page .VPHero {
+    padding-top: calc(var(--vp-nav-height) + 46px);
+  }
+
+  .landing-page .VPHero .image {
+    margin-bottom: 34px;
+  }
+
+  .landing-page .VPHero .heading .name {
+    margin-right: auto;
+    margin-left: auto;
+  }
+
+  .landing-page .VPHero .heading .text {
+    margin-right: auto;
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 639px) {
+  .landing-page .VPHero {
+    padding-right: 20px;
+    padding-left: 20px;
+  }
+
+  .landing-page .VPHero .heading .text {
+    font-size: clamp(38px, 11vw, 48px);
+    letter-spacing: -0.05em;
+  }
+
+  .landing-page .VPHero .tagline {
+    padding-top: 18px;
+    font-size: 14px;
+    line-height: 1.85;
+  }
+
+  .landing-page .VPHero .image-container {
+    height: 390px;
+  }
+
+  .landing-page .VPHero .image-bg {
+    width: 220px;
+    height: 220px;
+  }
+
+  .landing-page .VPHomeFeatures {
+    padding-right: 14px;
+    padding-left: 14px;
+  }
+
+  .hero-footnote {
+    font-size: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .landing-page .VPHero .VPButton,
+  .landing-page .VPFeature {
+    transition: none;
+  }
+}
