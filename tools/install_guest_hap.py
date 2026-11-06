@@ -318,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         install_log = output / "install.log"
         run_hdc(
             args.device,
-            ["shell", "bm", "install", "-r", "-p", *remote_packages],
+            ["shell", "bm", "install", "-p", *remote_packages],
             install_log,
             timeout=INSTALL_TIMEOUT,
             success_marker="install bundle successfully",
