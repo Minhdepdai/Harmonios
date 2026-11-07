@@ -4,6 +4,10 @@
 #include <hilog/log.h>
 
 namespace {
+#ifndef HM_TARGET_LIBRARY_NAME
+#define HM_TARGET_LIBRARY_NAME "libhm_target.so"
+#endif
+
 void *cacheHandle = nullptr;
 void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
@@ -32,11 +36,11 @@ napi_value Load(napi_env env, napi_callback_info info)
     if (symbol) dladdr(symbol, &origin);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Preloaded cache ELF: %{public}s symbol=%{public}p",
         origin.dli_fname ? origin.dli_fname : "unknown", symbol);
-    // Guest HAPs carry libhm_target.so. Its direct DT_NEEDED dependency pulls
-    // in the shared runtime before registering the descriptor through a stable
-    // C ABI. The launcher intentionally has no target library.
+    // Guest HAPs carry a module-named target library. Its direct DT_NEEDED
+    // dependency pulls in the shared runtime before registering the descriptor
+    // through a stable C ABI. The launcher intentionally has no target library.
     dlerror();
-    if (!targetHandle) targetHandle = dlopen("libhm_target.so", RTLD_NOW | RTLD_LOCAL);
+    if (!targetHandle) targetHandle = dlopen(HM_TARGET_LIBRARY_NAME, RTLD_NOW | RTLD_LOCAL);
     if (targetHandle) {
         using RegisterTarget = int (*)();
         dlerror();

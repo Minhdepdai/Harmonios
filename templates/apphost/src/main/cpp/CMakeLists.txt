@@ -10,7 +10,16 @@ list(APPEND HM_TOOL_SOURCES "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/
 set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
     --manifest-path "${HM_ROOT}/tools/converter/Cargo.toml" --)
 
+# HarmonyOS exposes native libraries from all entry HAPs in the host package's
+# shared library directory. A fixed libhm_target.so name would therefore bind
+# one guest's AOT image to every other guest. Give the target library the
+# generated module name and compile that name into this guest's loader.
+get_filename_component(HM_GUEST_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+get_filename_component(HM_GUEST_MODULE "${HM_GUEST_DIRECTORY}" NAME)
+set(HM_TARGET_LIBRARY "hm_target_${HM_GUEST_MODULE}")
 add_library(hm_load_probe SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
+target_compile_definitions(hm_load_probe PRIVATE
+    HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so")
 target_link_libraries(hm_load_probe PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 
 if(NOT OHOS_ARCH STREQUAL "arm64-v8a" AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
@@ -38,16 +47,17 @@ else()
     message(FATAL_ERROR "The original shared cache and reusable packed target are both unavailable")
 endif()
 
-add_library(hm_target SHARED
+add_library(${HM_TARGET_LIBRARY} SHARED
     "${HM_ROOT}/native/platform/target_descriptor.cpp"
     "${HM_AOT_DIR}/packed_target.S")
-target_include_directories(hm_target PRIVATE "${HM_AOT_DIR}" "${HM_ROOT}/native/platform")
-target_link_options(hm_target PRIVATE "-Wl,-T,${HM_AOT_DIR}/packed_target.ld")
-set_property(TARGET hm_target APPEND PROPERTY LINK_DEPENDS "${HM_AOT_DIR}/packed_target.ld")
+target_include_directories(${HM_TARGET_LIBRARY} PRIVATE "${HM_AOT_DIR}" "${HM_ROOT}/native/platform")
+target_link_options(${HM_TARGET_LIBRARY} PRIVATE "-Wl,-T,${HM_AOT_DIR}/packed_target.ld")
+set_property(TARGET ${HM_TARGET_LIBRARY} APPEND PROPERTY LINK_DEPENDS "${HM_AOT_DIR}/packed_target.ld")
 
-# Loading libhm_target.so pulls in the shared runtime and calls its explicit
-# target-registration C ABI. Do not copy libharmonios.so into this HAP.
+# Loading the per-guest target library pulls in the shared runtime and calls
+# its explicit target-registration C ABI. Do not copy libharmonios.so into
+# this HAP.
 set(HM_RUNTIME_LIBRARY_DIR "${HM_ROOT}/hmruntime/build/default/intermediates/libs/default/arm64-v8a")
-target_link_options(hm_target PRIVATE "-L${HM_RUNTIME_LIBRARY_DIR}"
+target_link_options(${HM_TARGET_LIBRARY} PRIVATE "-L${HM_RUNTIME_LIBRARY_DIR}"
     "-Wl,--no-as-needed" "-lharmonios" "-Wl,--as-needed")
-target_link_libraries(hm_target PRIVATE libhilog_ndk.z.so)
+target_link_libraries(${HM_TARGET_LIBRARY} PRIVATE libhilog_ndk.z.so)
