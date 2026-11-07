@@ -48,6 +48,11 @@ interface FrameDiagnostics {
   recentFrames?: FrameRecord[];
 }
 
+interface StagingMarker {
+  files: string;
+  bytes: number;
+}
+
 @Entry
 @Component
 struct AppRunner {
@@ -154,6 +159,26 @@ struct AppRunner {
           throw new Error(`Missing rawfile ${relative}: ${String(error)}`);
         }
       };
+      const readTextFile = (path: string): string => {
+        const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+        try {
+          const buffer = new ArrayBuffer(4096);
+          const length = fs.readSync(file.fd, buffer, { length: 4096 });
+          return util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer.slice(0, length)));
+        } finally {
+          fs.closeSync(file);
+        }
+      };
+      const writeTextFile = (path: string, text: string): void => {
+        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          const encoded = new Uint8Array(text.length * 4);
+          const info = util.TextEncoder.create('utf-8').encodeIntoUint8Array(text, encoded);
+          fs.writeSync(file.fd, encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + info.written));
+        } finally {
+          fs.closeSync(file);
+        }
+      };
       const directory = `${context.filesDir}/probes`;
       // Every entry HAP is self-contained. Want parameters may update the
       // loading UI, but they must never select another module's executable.
@@ -219,7 +244,30 @@ struct AppRunner {
         for (const required of requiredSysrootFiles) {
           if (!sysrootFiles.includes(required)) sysrootFiles.push(required);
         }
+        // Stage once per content set: every guest launch used to rewrite the
+        // whole shared sysroot (including the multi-GB cache) with TRUNC while
+        // sibling guests of the same bundle may hold those files mapped.
+        // A marker recording the exact file list and total byte size lets
+        // later launches skip staging entirely; the installer is the only
+        // authoritative writer and updates the rawfile manifest when the set
+        // changes, which invalidates the marker.
+        const stagingMarkerPath = `${sysrootDirectory}/.hm-staging-marker`;
+        let stagingCurrent = false;
+        if (fs.accessSync(stagingMarkerPath)) {
+          try {
+            const marker = JSON.parse(readTextFile(stagingMarkerPath)) as StagingMarker;
+            if (marker.files === JSON.stringify(sysrootFiles)) {
+              let bytes = 0;
+              for (const relative of sysrootFiles) {
+                bytes += fs.statSync(`${sysrootDirectory}/${relative}`).size;
+              }
+              stagingCurrent = bytes === marker.bytes;
+            }
+          } catch (_) {}
+        }
+        if (!stagingCurrent) {
         hilog.info(0x484d, 'AppRunner', 'Staging %{public}d shared sysroot files', sysrootFiles.length);
+        let stagedBytes = 0;
         for (const relative of sysrootFiles) {
           if (relative.startsWith('/') || relative.split('/').includes('..')) {
             throw new Error('Runtime library manifest contains an invalid path');
@@ -236,6 +284,11 @@ struct AppRunner {
           } finally {
             fs.closeSync(file);
           }
+          stagedBytes += fs.statSync(path).size;
+        }
+        writeTextFile(stagingMarkerPath, JSON.stringify({ files: JSON.stringify(sysrootFiles), bytes: stagedBytes }));
+        } else {
+          hilog.info(0x484d, 'AppRunner', 'Reusing previously staged sysroot at %{public}s', sysrootDirectory);
         }
       } else if (!fs.accessSync(sysrootDirectory)) {
         throw new Error('No packaged or previously staged sysroot is available');
