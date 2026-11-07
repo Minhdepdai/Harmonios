@@ -9,7 +9,6 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const GUEST_ABILITY: &str = "GuestAbility";
 const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,HarmoniosTouch,AppRunner,HarmoniosSignal";
 const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (180s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
@@ -97,29 +96,6 @@ impl Options {
         }
         a
     }
-}
-
-fn setup_args(kind: &str, o: &Options) -> Result<Vec<String>> {
-    if !matches!(kind, "runtime" | "ioscache") {
-        return Err("setup expects runtime or ioscache".into());
-    }
-    let mut args = vec![
-        "python3".into(),
-        root()
-            .join("tools/setup_harmonios.py")
-            .to_string_lossy()
-            .into_owned(),
-        kind.into(),
-    ];
-    for (key, value) in [("--device", &o.device), ("--output", &o.output)] {
-        if let Some(value) = value {
-            args.extend([key.into(), value.clone()]);
-        }
-    }
-    if o.force {
-        args.push("--force".into());
-    }
-    Ok(args)
 }
 
 fn debug_timeout(o: &Options) -> Result<Duration> {
@@ -238,81 +214,8 @@ fn valid_module_name(module: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn installer_args(o: &Options, target: &Path, output: &Path) -> Vec<String> {
-    let mut args = vec![
-        "python3".into(),
-        root()
-            .join("tools/install_guest_hap.py")
-            .to_string_lossy()
-            .into_owned(),
-        "--launcher".into(),
-        "--target".into(),
-        target.to_string_lossy().into_owned(),
-        "--output".into(),
-        output.to_string_lossy().into_owned(),
-    ];
-    if let Some(device) = &o.device {
-        args.extend(["--device".into(), device.clone()]);
-    }
-    if o.launch {
-        args.push("--launch".into());
-    }
-    args
-}
-
-fn parse_installer_result(
-    success: bool,
-    stdout: &[u8],
-    stderr: &[u8],
-    launch_requested: bool,
-) -> Result<Value> {
-    let mut value: Value = serde_json::from_slice(stdout).map_err(|error| {
-        format!(
-            "invalid independent guest HAP installer output: {error}; stdout: {}; stderr: {}",
-            String::from_utf8_lossy(stdout),
-            String::from_utf8_lossy(stderr)
-        )
-    })?;
-    if !success || value["ok"] != true {
-        let detail = value["error"].as_str().unwrap_or("installer failed");
-        let log = value["log"].as_str().unwrap_or("no log path reported");
-        return Err(format!(
-            "independent guest HAP installation failed: {detail}; log: {log}; stderr: {}",
-            String::from_utf8_lossy(stderr)
-        ));
-    }
-    let module = required_string(&value, "moduleName")?;
-    if !valid_module_name(&module) {
-        return Err(format!("invalid guest moduleName: {module}"));
-    }
-    required_string(&value, "hap")?;
-    if value["abilityName"].is_null() {
-        value["abilityName"] = j!(GUEST_ABILITY);
-    }
-    if value["hostBundle"].is_null() {
-        value["hostBundle"] = j!(HOST_BUNDLE);
-    }
-    valid_id(&required_string(&value, "abilityName")?)?;
-    valid_id(&required_string(&value, "hostBundle")?)?;
-    if launch_requested && value["launch"] != true {
-        return Err("independent guest HAP installer did not confirm launch".into());
-    }
-    Ok(value)
-}
-
 fn install_independent_guest(o: &Options, target: &Path, output: &Path) -> Result<Value> {
-    let args = installer_args(o, target, output);
-    let result = Command::new(&args[0])
-        .args(&args[1..])
-        .current_dir(root())
-        .output()
-        .map_err(|error| format!("could not run {}: {error}", args[0]))?;
-    parse_installer_result(
-        result.status.success(),
-        &result.stdout,
-        &result.stderr,
-        o.launch,
-    )
+    super::native_install::install(o.device.as_deref(), target, output, o.launch, false)
 }
 
 fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>; 2]> {
@@ -685,13 +588,9 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         {
             return Err("setup accepts only --device, --output and --force".into());
         }
-        let args = setup_args(input, &o)?;
-        let output = super::run(
-            Command::new(&args[0])
-                .args(&args[1..])
-                .current_dir(root()),
-        )?;
-        print!("{output}");
+        let output = output_dir(&o, input)?;
+        let result = super::native_install::setup(input, o.device.as_deref(), &output, o.force)?;
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
         return Ok(());
     }
     if command == "install" {
@@ -726,18 +625,15 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         let id = m["bundleId"].as_str().ok_or("manifest missing bundleId")?;
         let cached = cache_app(&m)?;
         let out = output_dir(&o, id)?;
-        let result = install_independent_guest(&o, staged_manifest.parent().unwrap(), &out);
-        // Retain a recoverable import even when deployment fails. 'installed'
-        // explicitly distinguishes registration from a successful deployment.
+        // A failed deployment leaves detailed logs but must never erase the
+        // last known launchable guest from the local registry.
+        let deployment = install_independent_guest(&o, staged_manifest.parent().unwrap(), &out)?;
         let previous_report = registry["apps"][id]["latestOutput"].clone();
-        registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":result.is_ok(),"latestOperationOutput":out,"latestOutput":previous_report});
-        if let Ok(deployment) = &result {
-            for key in ["moduleName", "abilityName", "hostBundle", "hap"] {
-                registry["apps"][id][key] = deployment[key].clone();
-            }
+        registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":true,"latestOperationOutput":out,"latestOutput":previous_report});
+        for key in ["moduleName", "abilityName", "hostBundle", "hap"] {
+            registry["apps"][id][key] = deployment[key].clone();
         }
         save_registry(&registry)?;
-        result?;
         println!("==> installed independent guest HAP {id}; start with: harmonios run {id}");
         return Ok(());
     }
@@ -923,25 +819,8 @@ mod tests {
     }
 
     #[test]
-    fn independent_installer_receives_launcher_target_and_device() {
-        let o = options(&["--device", "phone", "--launch"]).unwrap();
-        let args = installer_args(&o, Path::new("staged/target"), Path::new("evidence"));
-        assert_eq!(args[0], "python3");
-        assert!(args.iter().any(|arg| arg == "--launcher"));
-        assert!(args.iter().any(|arg| arg == "--launch"));
-        assert!(args.windows(2).any(|w| w == ["--device", "phone"]));
-        assert!(args.windows(2).any(|w| w == ["--target", "staged/target"]));
-        assert!(args.windows(2).any(|w| w == ["--output", "evidence"]));
-    }
-
-    #[test]
-    fn installer_json_provides_registered_guest_identity() {
-        let output = br#"{"ok":true,"moduleName":"guest_demo_12345678","hap":"/tmp/guest.hap","launch":false}"#;
-        let deployment = parse_installer_result(true, output, b"", false).unwrap();
-        assert_eq!(deployment["moduleName"], "guest_demo_12345678");
-        assert_eq!(deployment["abilityName"], GUEST_ABILITY);
-        assert_eq!(deployment["hostBundle"], HOST_BUNDLE);
-        assert_eq!(deployment["hap"], "/tmp/guest.hap");
+    fn registered_guest_identity_is_launchable() {
+        let deployment = j!({"moduleName":"guest_demo_12345678","abilityName":"GuestAbility","hostBundle":HOST_BUNDLE,"hap":"/tmp/guest.hap"});
         let [stop, start] = guest_launch_args(&deployment, Some("phone")).unwrap();
         assert_eq!(
             stop,
@@ -969,39 +848,26 @@ mod tests {
                 "-m",
                 "guest_demo_12345678",
                 "-a",
-                GUEST_ABILITY,
+                "GuestAbility",
             ]
         );
     }
 
     #[test]
-    fn installer_failure_retains_diagnostic_log_path() {
-        let output = br#"{"ok":false,"error":"build failed","log":"/tmp/install.log"}"#;
-        let error = parse_installer_result(false, output, b"", false).unwrap_err();
-        assert!(error.contains("build failed"));
-        assert!(error.contains("/tmp/install.log"));
+    fn native_setup_accepts_only_supported_components() {
+        assert_eq!(
+            super::super::native_install::component("ioscache").unwrap(),
+            "ioscache"
+        );
+        assert!(super::super::native_install::component("launcher").is_err());
     }
 
     #[test]
-    fn setup_forwards_mode_device_output_and_force() {
-        let o = options(&[
-            "--device",
-            "phone",
-            "--output",
-            "setup-evidence",
-            "--force",
-        ])
-        .unwrap();
-        let args = setup_args("ioscache", &o).unwrap();
-        assert_eq!(args[0], "python3");
-        assert!(args[1].ends_with("tools/setup_harmonios.py"));
-        assert_eq!(args[2], "ioscache");
-        assert!(args.windows(2).any(|w| w == ["--device", "phone"]));
-        assert!(args
-            .windows(2)
-            .any(|w| w == ["--output", "setup-evidence"]));
-        assert!(args.iter().any(|arg| arg == "--force"));
-        assert!(setup_args("launcher", &o).is_err());
+    fn setup_options_keep_device_output_and_force() {
+        let o = options(&["--device", "phone", "--output", "setup-evidence", "--force"]).unwrap();
+        assert_eq!(o.device.as_deref(), Some("phone"));
+        assert_eq!(o.output.as_deref(), Some("setup-evidence"));
+        assert!(o.force);
     }
 
     #[test]

@@ -1,0 +1,709 @@
+//! Native Rust implementation of guest packaging and device deployment.
+use super::{json, root, Result};
+use serde_json::{json as j, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const BUNDLE: &str = "fun.oboard.hamintosh";
+const DEVICE: &str = "10.0.0.140:37269";
+const HVIGOR: &str = "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw";
+const RUNTIME_HSP: &str = "hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp";
+const CACHE_HSP: &str = "ioscache/build/default/outputs/default/ioscache-default-signed.hsp";
+const LAUNCHER_HAP: &str = "harmonios/build/default/outputs/default/harmonios-default-signed.hap";
+const CACHE_DATA: &str = "artifacts/ios27-data/cache-data.pack";
+const CACHE_MANIFEST: &str = "artifacts/ios27-data/cache-data.pack.json";
+const IOS_ROOT: &str = "/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot";
+
+fn command(args: &[String], log: &Path) -> Result<String> {
+    let process = Command::new(&args[0])
+        .args(&args[1..])
+        .current_dir(root())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = format!(
+        "$ {}\nstatus: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        args.join(" "),
+        process.status,
+        String::from_utf8_lossy(&process.stdout),
+        String::from_utf8_lossy(&process.stderr)
+    );
+    if let Some(parent) = log.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(log, text);
+    if !process.status.success() {
+        return Err(format!(
+            "command failed: {}; log: {}",
+            args.join(" "),
+            log.display()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&process.stdout).into_owned())
+}
+fn hdc(device: &str, args: &[String], log: &Path) -> Result<String> {
+    let mut full = vec!["hdc".into(), "-t".into(), device.into()];
+    full.extend_from_slice(args);
+    let output = command(&full, log)?;
+    if output.contains("[Fail]") || output.contains("Permission denied") {
+        return Err(format!("HDC rejected command; log: {}", log.display()));
+    }
+    Ok(output)
+}
+fn build(module: &str, task: &str, log: &Path) -> Result<()> {
+    command(
+        &[
+            HVIGOR.into(),
+            task.into(),
+            "-p".into(),
+            "buildMode=debug".into(),
+            "--mode".into(),
+            "module".into(),
+            "-p".into(),
+            "product=default".into(),
+            "-p".into(),
+            format!("module={module}@default"),
+            "--no-daemon".into(),
+        ],
+        log,
+    )
+    .map(|_| ())
+}
+fn copy_dir(source: &Path, destination: &Path) -> Result<()> {
+    fs::create_dir_all(destination).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = destination.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+fn replace(path: &Path, old: &str, new: &str) -> Result<()> {
+    let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if !text.contains(old) {
+        return Err(format!(
+            "missing template placeholder {old} in {}",
+            path.display()
+        ));
+    }
+    fs::write(path, text.replace(old, new)).map_err(|e| e.to_string())
+}
+pub(crate) fn component(kind: &str) -> Result<&'static str> {
+    match kind {
+        "runtime" => Ok("hmruntime"),
+        "ioscache" => Ok("ioscache"),
+        _ => Err("setup expects runtime or ioscache".into()),
+    }
+}
+fn module_name(manifest: &Value) -> Result<String> {
+    let name = manifest["name"].as_str().ok_or("manifest missing name")?;
+    let bundle = manifest["bundleId"]
+        .as_str()
+        .ok_or("manifest missing bundleId")?;
+    let sha = manifest["sha256"]
+        .as_str()
+        .ok_or("manifest missing sha256")?;
+    let mut stem = String::new();
+    let mut underscore = false;
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            stem.push(ch);
+            underscore = false;
+        } else if !underscore {
+            stem.push('_');
+            underscore = true;
+        }
+    }
+    let stem = stem.trim_matches('_').chars().take(36).collect::<String>();
+    let hash = format!("{:x}", Sha256::digest(format!("{bundle}:{sha}").as_bytes()));
+    Ok(format!(
+        "guest_{}_{}",
+        if stem.is_empty() { "app" } else { &stem },
+        &hash[..8]
+    ))
+}
+fn update_modules(module: &str) -> Result<()> {
+    let path = root().join("apps/modules.json");
+    let mut data = if path.exists() {
+        json(&path)?
+    } else {
+        j!({"schemaVersion":1,"modules":{}})
+    };
+    data["modules"][module] = j!({"srcPath":format!("./apps/{module}")});
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let profile = root().join("build-profile.json5");
+    let text = fs::read_to_string(&profile).map_err(|e| e.to_string())?;
+    let begin = "// BEGIN GENERATED GUEST MODULES";
+    let end = "// END GENERATED GUEST MODULES";
+    let start = text.find(begin).ok_or("missing generated module begin")?;
+    let finish = text[start..]
+        .find(end)
+        .map(|v| start + v)
+        .ok_or("missing generated module end")?;
+    let mut entries = String::new();
+    if let Some(modules) = data["modules"].as_object() {
+        let mut names: Vec<_> = modules.keys().collect();
+        names.sort();
+        for name in names {
+            let src = modules[name]["srcPath"].as_str().unwrap_or("");
+            entries.push_str(&format!("    {{ \"name\": \"{name}\", \"srcPath\": \"{src}\",\n      \"targets\": [{{ \"name\": \"default\", \"applyToProducts\": [\"default\"] }}] }},\n"));
+        }
+    }
+    fs::write(
+        profile,
+        format!(
+            "{}{}\n{}    {}{}",
+            &text[..start],
+            begin,
+            entries,
+            end,
+            &text[finish + end.len()..]
+        ),
+    )
+    .map_err(|e| e.to_string())
+}
+fn create_guest(target: &Path) -> Result<Value> {
+    let target_manifest = json(&target.join("manifest.json"))?;
+    for key in [
+        "name",
+        "bundleId",
+        "bundleDirectory",
+        "bundleFiles",
+        "executable",
+        "sha256",
+    ] {
+        if target_manifest[key].is_null() {
+            return Err(format!("target manifest missing {key}"));
+        }
+    }
+    let module = module_name(&target_manifest)?;
+    let destination = root().join(format!("apps/{module}"));
+    if destination.exists() {
+        if !destination.join(".harmonios-generated").is_file() {
+            return Err(format!(
+                "refusing to replace non-generated {}",
+                destination.display()
+            ));
+        }
+        fs::remove_dir_all(&destination).map_err(|e| e.to_string())?;
+    }
+    copy_dir(&root().join("templates/apphost"), &destination)?;
+    fs::write(
+        destination.join(".harmonios-generated"),
+        "Generated by the Rust Harmonios toolchain\n",
+    )
+    .map_err(|e| e.to_string())?;
+    copy_dir(
+        target,
+        &destination.join("src/main/resources/rawfile/target"),
+    )?;
+    for resource in ["sysroot", "probes"] {
+        let source = root().join(format!("harmonios/src/main/resources/rawfile/{resource}"));
+        if source.is_dir() {
+            copy_dir(
+                &source,
+                &destination.join(format!("src/main/resources/rawfile/{resource}")),
+            )?;
+        }
+    }
+    let shared = destination.join("src/main/resources/rawfile/sysroot");
+    let mut sysroot = json(&shared.join("manifest.json"))?;
+    let files = [(root().join("runtime/sysroot/usr/lib/dyld"), "usr/lib/dyld"), (root().join("runtime/sysroot/SystemVersion.plist"), "System/Library/CoreServices/SystemVersion.plist"), (root().join("artifacts/staged-sysroot/usr/lib/libobjc-trampolines.dylib"), "usr/lib/libobjc-trampolines.dylib"), (root().join("artifacts/staged-sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"), "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")];
+    let mut names = sysroot["files"].as_array().cloned().unwrap_or_default();
+    for (source, relative) in files {
+        if !source.is_file() {
+            return Err(format!(
+                "missing shared sysroot input: {}",
+                source.display()
+            ));
+        }
+        let output = shared.join(relative);
+        fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
+        if output.exists() {
+            let mut permissions = fs::metadata(&output)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            permissions.set_readonly(false);
+            fs::set_permissions(&output, permissions).map_err(|e| e.to_string())?;
+        }
+        fs::copy(source, output).map_err(|e| e.to_string())?;
+        names.push(j!(relative));
+    }
+    names.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    names.dedup();
+    sysroot["files"] = j!(names);
+    fs::write(
+        shared.join("manifest.json"),
+        serde_json::to_vec_pretty(&sysroot).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    let oh = destination.join("oh_modules");
+    fs::create_dir_all(&oh).map_err(|e| e.to_string())?;
+    for (name, link) in [
+        ("ioscache", "../../../ioscache"),
+        ("hmruntime", "../../../hmruntime"),
+        (
+            "libhm_load_probe.so",
+            "../src/main/cpp/types/libhm_load_probe",
+        ),
+    ] {
+        let _ = std::os::unix::fs::symlink(link, oh.join(name));
+    }
+    let bundle = target_manifest["bundleId"].as_str().unwrap_or("");
+    let ability = format!(
+        "Guest_{}Ability",
+        &format!("{:x}", Sha256::digest(bundle.as_bytes()))[..8]
+    );
+    let metadata = j!({"name":target_manifest["name"],"bundleId":bundle,"moduleName":module,"abilityName":ability,"version":target_manifest.get("version").and_then(Value::as_str).unwrap_or("1.0")});
+    replace(
+        &destination.join("src/main/module.json5"),
+        "__HM_MODULE_NAME__",
+        &module,
+    )?;
+    replace(
+        &destination.join("src/main/module.json5"),
+        "__HM_ABILITY_NAME__",
+        &ability,
+    )?;
+    replace(
+        &destination.join("src/main/module.json5"),
+        "__HM_GUEST_METADATA_JSON__",
+        &serde_json::to_string(&metadata.to_string()).map_err(|e| e.to_string())?,
+    )?;
+    replace(
+        &destination.join("oh-package.json5"),
+        "__HM_MODULE_NAME__",
+        &module,
+    )?;
+    replace(
+        &destination.join("src/main/ets/pages/AppRunner.ets"),
+        "__HM_MODULE_NAME__",
+        &module,
+    )?;
+    replace(
+        &destination.join("src/main/resources/base/element/string.json"),
+        "__HM_APP_NAME__",
+        target_manifest["name"].as_str().unwrap_or("App"),
+    )?;
+    update_modules(&module)?;
+    Ok(
+        j!({"moduleName":module,"abilityName":ability,"hap":destination.join(format!("build/default/outputs/default/{module}-default-signed.hap"))}),
+    )
+}
+fn ensure_host_storage(device: &str, output: &Path) -> Result<()> {
+    hdc(
+        device,
+        &[
+            "shell".into(),
+            "aa".into(),
+            "start".into(),
+            "-b".into(),
+            BUNDLE.into(),
+            "-m".into(),
+            "harmonios".into(),
+            "-a".into(),
+            "HarmoniosAbility".into(),
+        ],
+        &output.join("start-host.log"),
+    )?;
+    for attempt in 1..=5 {
+        if hdc(
+            device,
+            &["shell".into(), "-b".into(), BUNDLE.into(), "pwd".into()],
+            &output.join(format!("host-ready-{attempt}.log")),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    Err(format!(
+        "host sandbox did not become available after retry; logs: {}",
+        output.display()
+    ))
+}
+fn stage_file(device: &str, source: &Path, target: &str, output: &Path, label: &str) -> Result<()> {
+    if !source.is_file() {
+        return Err(format!("missing staged input: {}", source.display()));
+    }
+    let parent = target
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    hdc(
+        device,
+        &[
+            "shell".into(),
+            "-b".into(),
+            BUNDLE.into(),
+            "mkdir".into(),
+            "-p".into(),
+            parent.into(),
+        ],
+        &output.join(format!("{label}-mkdir.log")),
+    )?;
+    hdc(
+        device,
+        &[
+            "file".into(),
+            "send".into(),
+            "-b".into(),
+            BUNDLE.into(),
+            "-z".into(),
+            source.to_string_lossy().into_owned(),
+            target.into(),
+        ],
+        &output.join(format!("{label}-send.log")),
+    )
+    .map(|_| ())
+}
+
+fn ls_reports_file(output: &str) -> bool {
+    !output.contains("No such file or directory") && !output.starts_with("ls:")
+}
+
+fn remote_file_exists(device: &str, remote: &str, output: &Path, label: &str) -> bool {
+    match hdc(
+        device,
+        &[
+            "shell".into(),
+            "-b".into(),
+            BUNDLE.into(),
+            "ls".into(),
+            remote.into(),
+        ],
+        &output.join(label),
+    ) {
+        // HDC returns a zero process status even when its remote `ls` prints
+        // this diagnostic. Treat output, rather than status alone, as the
+        // existence contract.
+        Ok(result) => ls_reports_file(&result),
+        Err(_) => false,
+    }
+}
+
+fn stage_cache(device: &str, output: &Path) -> Result<bool> {
+    ensure_host_storage(device, output)?;
+    let pack = "data/storage/el2/base/files/sysroot/cache-data.pack";
+    let manifest = "data/storage/el2/base/files/sysroot/cache-data.pack.json";
+    let present = [pack, manifest]
+        .iter()
+        .all(|remote| remote_file_exists(device, remote, output, "cache-check.log"));
+    if present {
+        return Ok(true);
+    }
+    stage_file(device, &root().join(CACHE_DATA), pack, output, "cache")?;
+    stage_file(
+        device,
+        &root().join(CACHE_MANIFEST),
+        manifest,
+        output,
+        "cache-manifest",
+    )?;
+    Ok(false)
+}
+fn stage_fonts(device: &str, output: &Path) -> Result<usize> {
+    ensure_host_storage(device, output)?;
+    let mut staged = 0;
+    for relative in [
+        "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+        "System/Library/Fonts/Core/SFUI.ttf",
+        "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
+    ] {
+        let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
+        if remote_file_exists(device, &remote, output, "font-check.log") {
+            continue;
+        }
+        stage_file(
+            device,
+            &Path::new(IOS_ROOT).join(relative),
+            &remote,
+            output,
+            "font",
+        )?;
+        staged += 1;
+    }
+    Ok(staged)
+}
+fn guest_modules(dump: &str) -> BTreeSet<String> {
+    let mut remaining = dump;
+    let mut modules = BTreeSet::new();
+    const KEY: &str = "\"moduleName\": \"guest_";
+    while let Some(index) = remaining.find(KEY) {
+        let name = &remaining[index + "\"moduleName\": \"".len()..];
+        if let Some(end) = name.find('"') {
+            let module = &name[..end];
+            if module
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+            {
+                modules.insert(module.into());
+            }
+            remaining = &name[end + 1..];
+        } else {
+            break;
+        }
+    }
+    modules
+}
+fn remove_stale_guests(device: &str, current: &str, output: &Path) -> Result<Vec<String>> {
+    let dump = hdc(
+        device,
+        &[
+            "shell".into(),
+            "bm".into(),
+            "dump".into(),
+            "-n".into(),
+            BUNDLE.into(),
+        ],
+        &output.join("guest-modules.log"),
+    )?;
+    let mut removed = Vec::new();
+    for module in guest_modules(&dump) {
+        if module != current {
+            hdc(
+                device,
+                &[
+                    "shell".into(),
+                    "bm".into(),
+                    "uninstall".into(),
+                    "-n".into(),
+                    BUNDLE.into(),
+                    "-m".into(),
+                    module.clone(),
+                    "-k".into(),
+                ],
+                &output.join(format!("remove-{module}.log")),
+            )?;
+            removed.push(module);
+        }
+    }
+    Ok(removed)
+}
+fn install_packages(device: &str, packages: Vec<(PathBuf, &str)>, output: &Path) -> Result<()> {
+    let token = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let mut remote = Vec::new();
+    for (local, role) in packages {
+        if !local.is_file() {
+            return Err(format!("missing built package: {}", local.display()));
+        }
+        let path = format!(
+            "/data/local/tmp/harmonios-native-{token}-{role}-{}",
+            local.file_name().unwrap().to_string_lossy()
+        );
+        hdc(
+            device,
+            &[
+                "file".into(),
+                "send".into(),
+                local.to_string_lossy().into_owned(),
+                path.clone(),
+            ],
+            &output.join(format!("send-{role}.log")),
+        )?;
+        remote.push(path);
+    }
+    let mut args = vec!["shell".into(), "bm".into(), "install".into(), "-p".into()];
+    args.extend(remote.iter().cloned());
+    let installed = hdc(device, &args, &output.join("install.log"))?;
+    let cleanup = std::iter::once("shell".into())
+        .chain(std::iter::once("rm".into()))
+        .chain(std::iter::once("-f".into()))
+        .chain(remote)
+        .collect::<Vec<_>>();
+    let _ = hdc(device, &cleanup, &output.join("cleanup.log"));
+    if !installed.contains("install bundle successfully") {
+        return Err(format!("guest installation failed: {installed}"));
+    }
+    Ok(())
+}
+pub fn install(
+    device: Option<&str>,
+    target: &Path,
+    output: &Path,
+    launch: bool,
+    force_cache: bool,
+) -> Result<Value> {
+    fs::create_dir_all(output).map_err(|e| e.to_string())?;
+    let created = create_guest(target)?;
+    let module = created["moduleName"]
+        .as_str()
+        .ok_or("missing guest module")?
+        .to_string();
+    let ability = created["abilityName"]
+        .as_str()
+        .ok_or("missing guest ability")?
+        .to_string();
+    let hap = PathBuf::from(created["hap"].as_str().ok_or("missing guest HAP")?);
+    build(
+        "hmruntime",
+        "assembleHsp",
+        &output.join("build-hmruntime.log"),
+    )?;
+    build(
+        "harmonios",
+        "assembleHap",
+        &output.join("build-launcher.log"),
+    )?;
+    build(
+        &module,
+        "assembleHap",
+        &output.join(format!("build-{module}.log")),
+    )?;
+    let device = device.unwrap_or(DEVICE);
+    let dumped = hdc(
+        device,
+        &[
+            "shell".into(),
+            "bm".into(),
+            "dump".into(),
+            "-n".into(),
+            BUNDLE.into(),
+        ],
+        &output.join("cache-dump.log"),
+    )
+    .unwrap_or_default();
+    let cache_reused = dumped.contains("ioscache") && !force_cache;
+    let mut packages = vec![
+        (hap.clone(), "guest"),
+        (root().join(RUNTIME_HSP), "runtime"),
+        (root().join(LAUNCHER_HAP), "launcher"),
+    ];
+    if !cache_reused {
+        build(
+            "ioscache",
+            "assembleHsp",
+            &output.join("build-ioscache.log"),
+        )?;
+        packages.push((root().join(CACHE_HSP), "cache"));
+    }
+    install_packages(device, packages, output)?;
+    let stale_modules = remove_stale_guests(device, &module, output)?;
+    let cache_data_reused = stage_cache(device, output)?;
+    let fonts_staged = stage_fonts(device, output)?;
+    if launch {
+        let _ = hdc(
+            device,
+            &[
+                "shell".into(),
+                "aa".into(),
+                "force-stop".into(),
+                BUNDLE.into(),
+            ],
+            &output.join("force-stop.log"),
+        );
+        let started = hdc(
+            device,
+            &[
+                "shell".into(),
+                "aa".into(),
+                "start".into(),
+                "-b".into(),
+                BUNDLE.into(),
+                "-m".into(),
+                module.clone(),
+                "-a".into(),
+                ability.clone(),
+            ],
+            &output.join("launch.log"),
+        )?;
+        if !started.contains("start ability successfully") {
+            return Err(format!("guest launch failed: {started}"));
+        }
+    }
+    Ok(
+        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"removedGuestModules":stale_modules,"launch":launch}),
+    )
+}
+pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Result<Value> {
+    let module = component(kind)?;
+    fs::create_dir_all(output).map_err(|e| e.to_string())?;
+    build(
+        module,
+        "assembleHsp",
+        &output.join(format!("build-{module}.log")),
+    )?;
+    let hsp = root().join(if kind == "runtime" {
+        RUNTIME_HSP
+    } else {
+        CACHE_HSP
+    });
+    let device = device.unwrap_or(DEVICE);
+    let dump = hdc(
+        device,
+        &[
+            "shell".into(),
+            "bm".into(),
+            "dump".into(),
+            "-n".into(),
+            BUNDLE.into(),
+        ],
+        &output.join("module-dump.log"),
+    )
+    .unwrap_or_default();
+    let reused = dump.contains(module) && !force;
+    if !reused {
+        install_packages(device, vec![(hsp, module)], output)?;
+    }
+    let cache_data_reused = if kind == "ioscache" {
+        stage_cache(device, output)?
+    } else {
+        false
+    };
+    let fonts_staged = if kind == "runtime" {
+        stage_fonts(device, output)?
+    } else {
+        0
+    };
+    Ok(
+        j!({"ok":true,"component":kind,"moduleName":module,"reused":reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guest_module_parser_only_selects_guests() {
+        let dump = "{\"moduleName\": \"hmruntime\"}\n{\"moduleName\": \"guest_weather_1234abcd\"}";
+        assert_eq!(
+            guest_modules(dump),
+            BTreeSet::from(["guest_weather_1234abcd".into()])
+        );
+    }
+    #[test]
+    fn module_name_is_stable_and_safe() {
+        let manifest = j!({"name":"Weather !","bundleId":"org.example.weather","sha256":"abc"});
+        assert_eq!(
+            module_name(&manifest).unwrap(),
+            module_name(&manifest).unwrap()
+        );
+        assert!(module_name(&manifest)
+            .unwrap()
+            .starts_with("guest_weather_"));
+    }
+    #[test]
+    fn hdc_ls_diagnostic_is_not_an_existing_file() {
+        assert!(!ls_reports_file("ls: file: No such file or directory\n"));
+        assert!(ls_reports_file("cache-data.pack\n"));
+    }
+}

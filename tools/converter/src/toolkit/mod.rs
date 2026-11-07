@@ -9,6 +9,7 @@ mod extract;
 mod fixtures;
 mod headers;
 mod macho;
+mod native_install;
 mod objc;
 mod pacstrip;
 mod reports;
