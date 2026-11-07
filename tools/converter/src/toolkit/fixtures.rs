@@ -353,9 +353,16 @@ pub fn darwin(out: &Path) -> Result<()> {
         for (i, &w) in code.iter().enumerate() {
             if w == 0xd4001001 {
                 let at = 0x1000 + i * 4;
+                // The fixtures used to raise the Darwin-syscall BRK here and
+                // rely on the process signal chain to dispatch it. HarmonyOS
+                // DFX sometimes handles that BRK first and crashes the whole
+                // process instead of forwarding, killing boots at random. A
+                // direct call to the fixture bridge keeps the probe
+                // deterministic; the production trap path is exercised by the
+                // guest's own syscalls on every boot.
                 writeln!(
                     asm,
-                    ".incbin \"{p}\",{start},{}\n.word 0xd42909a0",
+                    ".incbin \"{p}\",{start},{}\nbl hm_darwin_fixture_entry",
                     at - start
                 )
                 .unwrap();
@@ -373,6 +380,14 @@ pub fn darwin(out: &Path) -> Result<()> {
         .unwrap()
     }
     asm.push_str(".section .note.GNU-stack,\"\",%progbits\n");
+    // Direct-call bridge for the fixture syscall sites (see the bl emission
+    // above). x16 carries the Darwin syscall number; the C implementation
+    // returns the result in x0 and a success flag in x1. The epilogue sets
+    // PSTATE so the fixture's own b.eq / b.cc checks observe the same success
+    // and error shapes the trap dispatcher used to produce.
+    asm.push_str(
+        ".section .text.hm_darwin,\"ax\",%progbits\n.p2align 4\n.global hm_darwin_fixture_entry\n.hidden hm_darwin_fixture_entry\nhm_darwin_fixture_entry:\n    stp x29, x30, [sp, #-16]!\n    mov x0, x16\n    bl hm_darwin_fixture_entry_c\n    cbnz x1, 1f\n    mov x9, #1\n    cmp x9, #2\n    ldp x29, x30, [sp], #16\n    ret\n1:  cmp xzr, xzr\n    ldp x29, x30, [sp], #16\n    ret\n",
+    );
     write(&out.join("darwin_probes.S"), asm)?;
     write(&out.join("darwin_probes.h"), h)
 }

@@ -555,6 +555,29 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
 #endif
     if (DispatchDarwinTrap(number, context)) return;
     if (activeProbe) {
+#if defined(__aarch64__)
+        if (context && number != SIGTRAP) {
+            // A non-trap fault whose pc is outside this probe's executable
+            // ranges is not the probe's: workers on the same host thread
+            // (e.g. metal2vulkan teardown) occasionally fault while a probe
+            // context is live. Hijacking those would both kill the worker's
+            // real diagnosis and misattribute the failure to the probe.
+            const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+            const auto pc = static_cast<uintptr_t>(state.pc);
+            const bool inProbeCode = (guestBegin && pc >= guestBegin && pc <= guestEnd) ||
+                (bootstrapBegin && pc >= bootstrapBegin && pc <= bootstrapEnd);
+            if (!inProbeCode) {
+                foreignFault = true;
+                foreignFaultSignal = number;
+                foreignFaultPc = pc;
+                foreignFaultLr = state.regs[30];
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "foreign fault suppressed: signo=%{public}d pc=0x%{public}llx lr=0x%{public}llx",
+                    number, (unsigned long long)pc, (unsigned long long)state.regs[30]);
+                siglongjmp(*activeProbe, 1);
+            }
+        }
+#endif
         if (inspectingUiSnapshot) {
             uiSnapshot.signal = number;
             uiSnapshot.faultAddress = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;

@@ -29,6 +29,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     caughtSignal = 0;
     trapCount = 0;
     abortBypassCount.store(0, std::memory_order_relaxed);
+    foreignFault = false;
+    foreignFaultSignal = 0;
+    foreignFaultPc = 0;
+    foreignFaultLr = 0;
     faultPc = faultAddress = faultLr = 0;
     lastSyscall = 0;
     dispatchingCall = 0;
@@ -131,6 +135,13 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         if (cancelledByScheduler) {
             result.status = "execution-cancelled";
             result.signal = 0;
+            result.value = 0;
+        } else if (foreignFault) {
+            // Rescued from a fault that did not belong to this probe's code
+            // (see ProbeSignal). Report it as its own incident instead of
+            // blaming the fixture under test.
+            result.status = "foreign-fault";
+            result.signal = foreignFaultSignal;
             result.value = 0;
         } else {
             result.signal = caughtSignal;

@@ -10,6 +10,12 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
     result.trapFallbackCount = result.traps;
     result.directCallCount = directCallCount.load(std::memory_order_relaxed);
     result.swiftVwtAddressBridges = swiftVwtAddressBridges.load(std::memory_order_relaxed);
+    if (foreignFault) {
+        std::ostringstream foreign;
+        foreign << " foreignFault signo=" << foreignFaultSignal << " pc=0x" << std::hex
+                << foreignFaultPc << " lr=0x" << foreignFaultLr << std::dec;
+        result.message += foreign.str();
+    }
     result.cacheBase = guestBegin;
     result.sceneFaultPc = uiSnapshot.faultPc;
     result.sceneWindow = uiSnapshot.window;
