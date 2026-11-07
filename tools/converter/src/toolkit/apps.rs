@@ -740,12 +740,17 @@ fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) ->
             && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
             && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
     }).collect()).unwrap_or_default();
+    // Any valid guest frame dismisses the AppRunner overlay; color counters
+    // stay informational (their thresholds do not match every SwiftUI color,
+    // e.g. Color.blue's green channel exceeds the blue-pixel cutoff).
     let red_pixels = valid.iter().filter_map(|f| f["redPixels"].as_u64()).max().unwrap_or(0);
-    let first_frame = !valid.is_empty() && red_pixels > 0;
+    let blue_pixels = valid.iter().filter_map(|f| f["bluePixels"].as_u64()).max().unwrap_or(0);
+    let first_frame = !valid.is_empty();
     let summary = j!({
         "guest": guest,
         "firstFrame": first_frame,
         "redPixels": red_pixels,
+        "bluePixels": blue_pixels,
         "validFrames": valid.len(),
         "launchOverlayDismissed": first_frame,
         "status": report["dyldBootstrap"]["status"],
