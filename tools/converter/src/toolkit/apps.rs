@@ -102,7 +102,10 @@ fn debug_timeout(o: &Options) -> Result<Duration> {
     let seconds = o
         .timeout
         .as_deref()
-        .unwrap_or("180")
+        // The guest's own diagnostic window is 180s and the report lands only
+        // after it closes; polling must outlive that window plus report write
+        // time or every debug run ends in a stale-report timeout.
+        .unwrap_or("240")
         .parse::<f64>()
         .map_err(|_| "invalid --timeout")?;
     Ok(Duration::from_secs_f64(seconds))
@@ -721,7 +724,41 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     result?;
     let report = json(&out.join("device-compat-report.json"))?;
     verify_report_target(&report, input)?;
+    summarize_debug_report(&report, input, &out)?;
     verify_report_fault(&report)?;
+    Ok(())
+}
+
+/// Reduce the collected device report to the launch verdicts that matter:
+/// whether the guest produced a real first frame (which is exactly what
+/// dismisses the AppRunner "正在启动" overlay) and where the boot stopped.
+fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) -> Result<()> {
+    let rv = &report["runtimeVerification"];
+    let frames = report["frameDiagnostics"]["recentFrames"].as_array();
+    let valid: Vec<&Value> = frames.map(|list| list.iter().filter(|f| {
+        matches!(f["source"].as_str(), Some("apple-transaction" | "guest-layer-snapshot"))
+            && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
+            && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
+    }).collect()).unwrap_or_default();
+    let red_pixels = valid.iter().filter_map(|f| f["redPixels"].as_u64()).max().unwrap_or(0);
+    let first_frame = !valid.is_empty() && red_pixels > 0;
+    let summary = j!({
+        "guest": guest,
+        "firstFrame": first_frame,
+        "redPixels": red_pixels,
+        "validFrames": valid.len(),
+        "launchOverlayDismissed": first_frame,
+        "status": report["dyldBootstrap"]["status"],
+        "lifecycleStage": rv["lifecycleStage"],
+        "appExecuted": rv["appExecuted"],
+        "entryWitnessExecuted": rv["entryWitnessExecuted"],
+        "sceneCreated": rv["sceneCreated"],
+        "windowCreated": rv["windowCreated"],
+        "diagnosticTimedOut": rv["diagnosticTimedOut"],
+        "signal": rv["signal"],
+    });
+    println!("==> launch verdict: {}", serde_json::to_string(&summary).unwrap());
+    write(&out.join("verdict.json"), serde_json::to_string_pretty(&summary).unwrap())?;
     Ok(())
 }
 
