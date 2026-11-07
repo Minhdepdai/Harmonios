@@ -525,8 +525,7 @@ fn install_packages(device: &str, packages: Vec<(PathBuf, &str)>, output: &Path)
         )?;
         remote.push(path);
     }
-    let mut args = vec!["shell".into(), "bm".into(), "install".into(), "-p".into()];
-    args.extend(remote.iter().cloned());
+    let args = package_install_args(&remote);
     let installed = hdc(device, &args, &output.join("install.log"))?;
     let cleanup = std::iter::once("shell".into())
         .chain(std::iter::once("rm".into()))
@@ -538,6 +537,15 @@ fn install_packages(device: &str, packages: Vec<(PathBuf, &str)>, output: &Path)
         return Err(format!("guest installation failed: {installed}"));
     }
     Ok(())
+}
+
+fn package_install_args(remote: &[String]) -> Vec<String> {
+    // Development HAPs retain a stable versionCode. `-r` selects replacement
+    // and `-d` permits that same-version payload to replace the installed one.
+    // Without both, bm reports success while continuing to run stale native code.
+    let mut args = vec!["shell".into(), "bm".into(), "install".into(), "-r".into(), "-d".into(), "-p".into()];
+    args.extend(remote.iter().cloned());
+    args
 }
 pub fn install(
     device: Option<&str>,
@@ -713,5 +721,10 @@ mod tests {
     fn hdc_ls_diagnostic_is_not_an_existing_file() {
         assert!(!ls_reports_file("ls: file: No such file or directory\n"));
         assert!(ls_reports_file("cache-data.pack\n"));
+    }
+    #[test]
+    fn package_install_replaces_existing_module_payload() {
+        let args = package_install_args(&["/data/local/tmp/guest.hap".into()]);
+        assert_eq!(&args[..6], ["shell", "bm", "install", "-r", "-d", "-p"]);
     }
 }
