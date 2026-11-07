@@ -428,6 +428,22 @@ fn stage_fonts(device: &str, output: &Path) -> Result<usize> {
         "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
         "System/Library/Fonts/Core/SFUI.ttf",
         "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
+        // CoreEmoji.framework: UIKit/SwiftUI emoji resolution asserts when the
+        // framework bundle is absent from the sysroot (CEMUtilityFunctions.cpp
+        // "CoreEmoji framework bundle could not be found"), stalling launch.
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/Info.plist",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/Emoticons.dat",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/LocaleData-en.dat",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/emoji.bitmap",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/emoji.dat",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/emojimeta.dat",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/equivalences.plist",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbol.dat",
+        "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbolmeta.dat",
+        // QuartzCore's Metal context asserts (ogl-metal.mm: "metallib_url != nil")
+        // when the framework's default.metallib is absent, so the very first
+        // CARenderer layer render aborts and no guest frame is ever produced.
+        "System/Library/Frameworks/QuartzCore.framework/default.metallib",
     ] {
         let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
         if remote_file_exists(device, &remote, output, "font-check.log") {
