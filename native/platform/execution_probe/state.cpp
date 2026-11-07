@@ -20,6 +20,7 @@ HmProcess *g_activeProcess = nullptr;
 thread_local std::atomic<uint64_t> trapCount {0};
 std::atomic<uint64_t> swiftVwtAddressBridges {0};
 thread_local std::atomic<uint64_t> directCallCount {0};
+thread_local std::atomic<unsigned> abortBypassCount {0};
 thread_local bool cancelledByScheduler = false;
 thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;

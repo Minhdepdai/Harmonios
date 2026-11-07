@@ -28,6 +28,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     sigjmp_buf jump;
     caughtSignal = 0;
     trapCount = 0;
+    abortBypassCount.store(0, std::memory_order_relaxed);
     faultPc = faultAddress = faultLr = 0;
     lastSyscall = 0;
     dispatchingCall = 0;

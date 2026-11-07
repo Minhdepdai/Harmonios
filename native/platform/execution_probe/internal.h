@@ -191,6 +191,7 @@ extern HmProcess * g_activeProcess;
 extern thread_local std::atomic<uint64_t> trapCount;
 extern std::atomic<uint64_t> swiftVwtAddressBridges;
 extern thread_local std::atomic<uint64_t> directCallCount;
+extern thread_local std::atomic<unsigned> abortBypassCount;
 extern thread_local bool cancelledByScheduler;
 extern thread_local bool sceneBootstrapAttempted;
 extern thread_local uint64_t sceneRetryAfterNs;

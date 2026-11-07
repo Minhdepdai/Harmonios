@@ -478,13 +478,72 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && state.pc == gBase + 0x7f78a08ULL) {
-            // abort() called: recover by returning to lr
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
-                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
-            state.pc = state.regs[30];
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return;
+            // abort() called: bypass recovers by returning to lr. A caller
+            // whose lr already points at abort() re-enters the same trap
+            // immediately, so a persistent assertion spins the guest main
+            // thread here forever. This branch runs before the scheduler
+            // stop gate below, which previously made the diagnostic timeout
+            // unable to end the run: no report, permanent launch screen.
+            // Honor the stop gate and cap repeated bypasses so the run ends
+            // with recorded evidence instead.
+            const bool stopping = guestStopping && guestStopping->load(std::memory_order_acquire);
+            const unsigned bypasses = abortBypassCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (stopping || bypasses > 100) {
+                cancelledByScheduler = cancelledByScheduler || stopping;
+            } else {
+                if (bypasses <= 3 || bypasses % 10000 == 0) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                        "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx count=%{public}u",
+                        (unsigned long long)state.pc, (unsigned long long)state.regs[30], bypasses);
+                }
+                if (bypasses <= 2) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                        "abort context: x0=0x%{public}llx x1=0x%{public}llx x2=0x%{public}llx x3=0x%{public}llx x4=0x%{public}llx x5=0x%{public}llx x6=0x%{public}llx x7=0x%{public}llx sp=0x%{public}llx",
+                        (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                        (unsigned long long)state.regs[2], (unsigned long long)state.regs[3],
+                        (unsigned long long)state.regs[4], (unsigned long long)state.regs[5],
+                        (unsigned long long)state.regs[6], (unsigned long long)state.regs[7],
+                        (unsigned long long)state.sp);
+                    uint64_t frame = state.regs[29];
+                    const uint64_t gEnd = guestBegin ? guestEnd : g_guestEnd;
+                    for (unsigned index = 0; index < 24 && frame && !(frame & 15); ++index) {
+                        uint64_t record[2] {};
+                        std::memcpy(record, reinterpret_cast<const void *>(frame), sizeof(record));
+                        const uint64_t next = record[0];
+                        const uint64_t returnAddress = record[1];
+                        const bool inCache = gBase && returnAddress >= gBase && gEnd > returnAddress;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "abort frame %{public}u = %{public}s+0x%{public}llx (raw 0x%{public}llx)",
+                            index, inCache ? "cache" : "host",
+                            (unsigned long long)(inCache ? returnAddress - gBase : returnAddress),
+                            (unsigned long long)returnAddress);
+                        if (next <= frame) break;
+                        frame = next;
+                    }
+                    if (activeGuest) {
+                        for (unsigned reg = 0; reg < 4; ++reg) {
+                            char text[96] {};
+                            bool printable = false;
+                            for (size_t i = 0; i + 1 < sizeof(text); ++i) {
+                                char byte = 0;
+                                if (hm_guest_copy_in(activeGuest, state.regs[reg] + i,
+                                        reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
+                                text[i] = byte;
+                                printable = printable || (byte >= 32 && byte < 127);
+                            }
+                            if (printable) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                                    "abort string x%{public}u=\"%{public}s\"", reg, text);
+                            }
+                        }
+                    }
+                }
+                state.pc = state.regs[30];
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            // Terminal: leave pc untouched and fall through to the standard
+            // probe-fault handling so the run ends with recorded evidence.
         }
         if (gBase && (state.pc == gBase + 0x1a251610ULL || state.pc == gBase + 0x1a24c6ccULL)) {
             // Restore bypassed NOP at CTFontDescriptorCreateForUIType or CTFontCreateWithFontDescriptor
