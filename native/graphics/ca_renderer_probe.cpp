@@ -1283,7 +1283,24 @@ std::vector<uint8_t> ReadFileBytes(const char *path)
 {
     std::string actual = path ? path : "";
 #if !defined(__APPLE__)
-    if (actual.rfind("/System/Library", 0) == 0) actual = "/data/storage/el2/base/haps/harmonios/files/sysroot" + actual;
+    // Guest frameworks resolve against the shared application sysroot that
+    // every module's AppRunner stages into (and the installer populates).
+    // The legacy launcher-module staging stays as a fallback for hosts that
+    // have not restaged since the move to the application files directory.
+    if (actual.rfind("/System/Library", 0) == 0) {
+        static const char *const roots[] = {
+            "/data/storage/el2/base/files/sysroot",
+            "/data/storage/el2/base/haps/harmonios/files/sysroot",
+        };
+        for (const char *root : roots) {
+            const std::string candidate = std::string(root) + actual;
+            std::ifstream probe(candidate, std::ios::binary);
+            if (probe) {
+                actual = candidate;
+                break;
+            }
+        }
+    }
 #endif
     std::ifstream file(actual, std::ios::binary);
     if (!file) return {};
