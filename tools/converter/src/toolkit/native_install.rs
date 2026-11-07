@@ -75,6 +75,28 @@ fn build(module: &str, task: &str, log: &Path) -> Result<()> {
     )
     .map(|_| ())
 }
+
+/// Orphaned native intermediates once bundled a stale libharmonios.so into
+/// the launcher HAP, which then shadowed the hmruntime HSP copy in the
+/// package's shared library directory and silently downgraded every guest.
+/// The launcher must only ever carry the small loader.
+fn assert_launcher_excludes_runtime() -> Result<()> {
+    let hap = root().join(LAUNCHER_HAP);
+    let file = fs::File::open(&hap).map_err(|e| format!("cannot open {}: {e}", hap.display()))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("cannot read {}: {e}", hap.display()))?;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if name.ends_with("libharmonios.so") {
+            return Err(format!(
+                "{} embeds {name}; stale intermediates would shadow the hmruntime HSP copy",
+                hap.display()
+            ));
+        }
+    }
+    Ok(())
+}
 fn copy_dir(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
@@ -501,10 +523,58 @@ fn retained_guest_modules(device: &str, current: &str, output: &Path) -> Result<
     }
     Ok(retained)
 }
+/// Hash of the built runtime native library; compared against the stamp
+/// written after the last successful install to decide whether a version
+/// upgrade is required (see the call site).
+fn native_runtime_sha() -> Result<String> {
+    let library = root().join("hmruntime/build/default/intermediates/libs/default/arm64-v8a/libharmonios.so");
+    let bytes = fs::read(&library).map_err(|e| format!("cannot read {}: {e}", library.display()))?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+/// Increment and persist the bundle versionCode. bm install only re-extracts
+/// native libraries on a real version change, so a runtime payload change
+/// must move this forward before the packages are built.
+fn bump_bundle_version(log: &Path) -> Result<()> {
+    let counter_path = root().join("artifacts/cli/bundle-version");
+    let counter: u64 = fs::read_to_string(&counter_path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(1000000);
+    let next = counter + 1;
+    let app_json5 = root().join("AppScope/app.json5");
+    let text = fs::read_to_string(&app_json5)
+        .map_err(|e| format!("cannot read {}: {e}", app_json5.display()))?;
+    let mut replaced = false;
+    let updated = text
+        .lines()
+        .map(|line| {
+            if line.contains("\"versionCode\"") {
+                replaced = true;
+                let indent = line.len() - line.trim_start().len();
+                format!("{}\"versionCode\": {},", " ".repeat(indent), next)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !replaced {
+        return Err(format!("no versionCode line in {}", app_json5.display()));
+    }
+    if let Some(parent) = counter_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::write(&counter_path, next.to_string()).map_err(|e| e.to_string())?;
+    fs::write(&app_json5, format!("{updated}\n")).map_err(|e| e.to_string())?;
+    let _ = fs::write(log, format!("versionCode {counter} -> {next}\n"));
+    Ok(())
+}
+
 fn install_packages(
     device: &str,
     packages: Vec<(PathBuf, &str)>,
-    replace_modules: &[&str],
+    replace_modules: &[String],
     output: &Path,
 ) -> Result<()> {
     let token = SystemTime::now()
@@ -546,7 +616,7 @@ fn install_packages(
                 "-n".into(),
                 BUNDLE.into(),
                 "-m".into(),
-                (*module).into(),
+                module.clone(),
                 "-k".into(),
             ],
             &output.join(format!("replace-uninstall-{module}.log")),
@@ -602,11 +672,46 @@ pub fn install(
         "assembleHap",
         &output.join("build-launcher.log"),
     )?;
+    assert_launcher_excludes_runtime()?;
     build(
         &module,
         "assembleHap",
         &output.join(format!("build-{module}.log")),
     )?;
+    // Bundle Manager keeps a same-version module's previously extracted
+    // native libraries even when the replacement payload carries different
+    // .so files, and extracted copies survive bundle uninstalls. HAP modules
+    // (guests, launcher) force re-extraction through a per-module uninstall,
+    // but shared HSPs cannot be uninstalled individually ("uninstall missing
+    // installed module"). The supported lever for an HSP change is therefore
+    // a real version upgrade: bump the bundle versionCode so bm install
+    // replaces and re-extracts every payload at the new version. Detection
+    // hashes the freshly built native library; the versionCode lives in the
+    // package metadata, not the .so, so the packages are rebuilt after the
+    // bump to embed it. The stamp records what was actually installed.
+    let native_sha = native_runtime_sha()?;
+    let stamp = root().join("artifacts/cli/runtime-module.sha256");
+    let previous = fs::read_to_string(&stamp).unwrap_or_default();
+    let runtime_refresh = previous.trim() != native_sha;
+    if runtime_refresh {
+        bump_bundle_version(&output.join("bump-version.log"))?;
+        build(
+            "hmruntime",
+            "assembleHsp",
+            &output.join("rebuild-hmruntime.log"),
+        )?;
+        build(
+            "harmonios",
+            "assembleHap",
+            &output.join("rebuild-launcher.log"),
+        )?;
+        assert_launcher_excludes_runtime()?;
+        build(
+            &module,
+            "assembleHap",
+            &output.join(format!("rebuild-{module}.log")),
+        )?;
+    }
     let device = device.unwrap_or(DEVICE);
     let dumped = hdc(
         device,
@@ -626,7 +731,7 @@ pub fn install(
         (root().join(RUNTIME_HSP), "runtime"),
         (root().join(LAUNCHER_HAP), "launcher"),
     ];
-    if !cache_reused {
+    if !cache_reused || runtime_refresh {
         build(
             "ioscache",
             "assembleHsp",
@@ -634,7 +739,13 @@ pub fn install(
         )?;
         packages.push((root().join(CACHE_HSP), "cache"));
     }
-    install_packages(device, packages, &[&module], output)?;
+    install_packages(device, packages, &[module.clone()], output)?;
+    if runtime_refresh {
+        if let Some(parent) = stamp.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&stamp, &native_sha);
+    }
     // Every guest HAP is independently addressable. Removing every module
     // except the just-installed one makes otherwise valid apps disappear on
     // a subsequent install. Keep them installed and retain the inventory as
