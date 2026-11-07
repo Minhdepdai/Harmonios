@@ -213,7 +213,14 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
     size_t span, uint64_t *entryOffset)
 {
     if (original.size() < 32 || ReadU32(original.data()) != 0xfeedfacf ||
-        ReadU32(original.data() + 4) != 0x100000c || ReadU32(original.data() + 12) != 2) return -2;
+        ReadU32(original.data() + 4) != 0x100000c || ReadU32(original.data() + 12) != 2) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+            "Target AOT invalid Mach-O header size=%{public}zu magic=%{public}x cpu=%{public}x type=%{public}x",
+            original.size(), original.size() >= 4 ? ReadU32(original.data()) : 0,
+            original.size() >= 8 ? ReadU32(original.data() + 4) : 0,
+            original.size() >= 16 ? ReadU32(original.data() + 12) : 0);
+        return -2;
+    }
     const uint32_t commandCount = ReadU32(original.data() + 16);
     const uint32_t commandBytes = ReadU32(original.data() + 20);
     if (commandCount > commandBytes / 8 || 32ull + commandBytes > original.size()) return -2;
@@ -235,7 +242,15 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
                 ReadU64(command + 48), ReadU32(command + 60),
                 std::string(reinterpret_cast<const char *>(command + 8), 16)};
             segment.name = segment.name.c_str();
-            if (segment.fileSize > segment.vmSize || segment.file + segment.fileSize > original.size()) return -5;
+            if (segment.fileSize > segment.vmSize || segment.file > original.size() ||
+                segment.fileSize > original.size() - segment.file) {
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+                    "Target AOT invalid segment=%{public}s file=%{public}llu fileSize=%{public}llu vmSize=%{public}llu original=%{public}zu",
+                    segment.name.c_str(), static_cast<unsigned long long>(segment.file),
+                    static_cast<unsigned long long>(segment.fileSize),
+                    static_cast<unsigned long long>(segment.vmSize), original.size());
+                return -5;
+            }
             if (segment.name == "__TEXT" && !hasText) { textVm = segment.vm; hasText = true; }
             segments.push_back(segment);
         } else if (kind == 0x80000028) {
@@ -251,12 +266,24 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
             "Target AOT compare: %{public}s fileSize=%{public}llu",
             segment.name.c_str(), (unsigned long long)segment.fileSize);
-        if (segment.vm < textVm || segment.vm - textVm + segment.vmSize > span) return -4;
+        if (segment.vm < textVm || segment.vm - textVm > span ||
+            segment.vmSize > span - (segment.vm - textVm)) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+                "Target AOT segment outside image=%{public}s vm=%{public}llx text=%{public}llx size=%{public}llu span=%{public}zu",
+                segment.name.c_str(), static_cast<unsigned long long>(segment.vm),
+                static_cast<unsigned long long>(textVm), static_cast<unsigned long long>(segment.vmSize), span);
+            return -4;
+        }
         const size_t offset = static_cast<size_t>(segment.vm - textVm);
         if (std::memcmp(mapped + offset, original.data() + segment.file, segment.fileSize) != 0) {
+            size_t mismatch = 0;
+            while (mismatch < segment.fileSize && mapped[offset + mismatch] == original[segment.file + mismatch]) {
+                ++mismatch;
+            }
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
-                "Target AOT byte mismatch: segment=%{public}s offset=0x%{public}zx fileSize=%{public}llu",
-                segment.name.c_str(), offset, (unsigned long long)segment.fileSize);
+                "Target AOT byte mismatch: segment=%{public}s offset=0x%{public}zx mismatch=0x%{public}zx expected=%{public}x actual=%{public}x fileSize=%{public}llu",
+                segment.name.c_str(), offset, mismatch,
+                original[segment.file + mismatch], mapped[offset + mismatch], (unsigned long long)segment.fileSize);
             return -5;
         }
     }

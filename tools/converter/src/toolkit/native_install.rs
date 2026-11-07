@@ -125,7 +125,10 @@ fn module_name(manifest: &Value) -> Result<String> {
             underscore = true;
         }
     }
-    let stem = stem.trim_matches('_').chars().take(36).collect::<String>();
+    // This name is also the Harmony ability process name, limited to 31
+    // characters. Its value has a leading `:`, so reserve 16 bytes for that,
+    // `guest_`, the separator, and the deterministic eight-hex suffix.
+    let stem = stem.trim_matches('_').chars().take(15).collect::<String>();
     let hash = format!("{:x}", Sha256::digest(format!("{bundle}:{sha}").as_bytes()));
     Ok(format!(
         "guest_{}_{}",
@@ -700,6 +703,11 @@ mod tests {
         assert!(module_name(&manifest)
             .unwrap()
             .starts_with("guest_weather_"));
+    }
+    #[test]
+    fn module_name_fits_harmony_process_limit() {
+        let manifest = j!({"name":"SwiftUIHelloWorld With A Long Display Name","bundleId":"org.example.weather","sha256":"abc"});
+        assert!(module_name(&manifest).unwrap().len() <= 30);
     }
     #[test]
     fn hdc_ls_diagnostic_is_not_an_existing_file() {

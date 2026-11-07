@@ -23,7 +23,9 @@ func run(_ executable: String, _ arguments: [String], capture: Bool = false) thr
 let fileManager = FileManager.default
 let directory = URL(fileURLWithPath: #filePath).standardizedFileURL.deletingLastPathComponent()
 let artifacts = directory.appendingPathComponent("artifact", isDirectory: true)
-let variant = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "red"
+let arguments = Array(CommandLine.arguments.dropFirst())
+let simulator = arguments.contains("--simulator")
+let variant = arguments.first(where: { !$0.hasPrefix("--") }) ?? "red"
 let variants = [
     "red": ("SwiftUIHelloWorld.swift", "SwiftUIHelloWorld.ipa"),
     "update": ("SwiftUIHelloWorldUpdate.swift", "SwiftUIHelloWorldUpdate.ipa"),
@@ -31,13 +33,14 @@ let variants = [
     "text": ("SwiftUIText.swift", "SwiftUIText.ipa"),
     "runloop-stop": ("SwiftUIRunLoopStop.swift", "SwiftUIRunLoopStop.ipa")
 ]
-guard let selected = variants[variant], CommandLine.arguments.count <= 2 else {
-    fputs("Usage: ./build.swift [red|update|appear-blue|text|runloop-stop]\n", stderr)
+guard let selected = variants[variant], arguments.allSatisfy({ $0 == variant || $0 == "--simulator" }) else {
+    fputs("Usage: ./build.swift [red|update|appear-blue|text|runloop-stop] [--simulator]\n", stderr)
     exit(2)
 }
 let temporary = fileManager.temporaryDirectory.appendingPathComponent("SwiftUIHelloWorld-\(UUID().uuidString)", isDirectory: true)
 let app = temporary.appendingPathComponent("Payload/SwiftUIHelloWorld.app", isDirectory: true)
 let ipa = artifacts.appendingPathComponent(selected.1)
+let simulatorApp = artifacts.appendingPathComponent("SwiftUIHelloWorld-simulator.app", isDirectory: true)
 let environment = ProcessInfo.processInfo.environment
 let profilePath = environment["PROVISIONING_PROFILE"] ?? NSHomeDirectory() + "/Library/Developer/Xcode/UserData/Provisioning Profiles/62c095c5-8e61-4208-a0a8-b799692976be.mobileprovision"
 let identity = environment["CODE_SIGN_IDENTITY"] ?? "F6DAB165255781A27F0377ACA75933AFAD6296F9"
@@ -46,9 +49,12 @@ do {
     defer { try? fileManager.removeItem(at: temporary) }
     try fileManager.createDirectory(at: app, withIntermediateDirectories: true)
     try fileManager.createDirectory(at: artifacts, withIntermediateDirectories: true)
-    let sdk = try run("/usr/bin/xcrun", ["--sdk", "iphoneos", "--show-sdk-path"], capture: true)
-    try run("/usr/bin/xcrun", ["--sdk", "iphoneos", "swiftc", "-parse-as-library",
-        "-target", "arm64-apple-ios27.0", "-sdk", sdk,
+    let sdkName = simulator ? "iphonesimulator" : "iphoneos"
+    let platform = simulator ? "iPhoneSimulator" : "iPhoneOS"
+    let target = simulator ? "arm64-apple-ios27.0-simulator" : "arm64-apple-ios27.0"
+    let sdk = try run("/usr/bin/xcrun", ["--sdk", sdkName, "--show-sdk-path"], capture: true)
+    try run("/usr/bin/xcrun", ["--sdk", sdkName, "swiftc", "-parse-as-library",
+        "-target", target, "-sdk", sdk,
         directory.appendingPathComponent(selected.0).path,
         "-o", app.appendingPathComponent("SwiftUIHelloWorld").path])
     let info: [String: Any] = [
@@ -59,10 +65,10 @@ do {
         "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
         "MinimumOSVersion": "27.0",
-        "DTSDKName": "iphoneos27.0",
-        "DTPlatformName": "iphoneos",
+        "DTSDKName": simulator ? "iphonesimulator27.0" : "iphoneos27.0",
+        "DTPlatformName": simulator ? "iphonesimulator" : "iphoneos",
         "DTPlatformVersion": "27.0",
-        "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        "CFBundleSupportedPlatforms": [platform],
         "LSRequiresIPhoneOS": true,
         "UIDeviceFamily": [1, 2],
         "UIRequiredDeviceCapabilities": ["arm64"],
@@ -81,6 +87,15 @@ do {
     ]
     let plist = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
     try plist.write(to: app.appendingPathComponent("Info.plist"))
+    if simulator {
+        if fileManager.fileExists(atPath: simulatorApp.path) {
+            try fileManager.removeItem(at: simulatorApp)
+        }
+        try fileManager.copyItem(at: app, to: simulatorApp)
+        print("Created \(simulatorApp.path) (variant: \(variant), simulator)")
+        try fileManager.removeItem(at: temporary)
+        exit(0)
+    }
     let profile = URL(fileURLWithPath: profilePath)
     let decoded = temporary.appendingPathComponent("profile.plist")
     try run("/usr/bin/security", ["cms", "-D", "-i", profile.path, "-o", decoded.path])

@@ -14,6 +14,7 @@
 ./build.swift appear-blue   # onAppear 立即变蓝，验证视图激活而非 timer
 ./build.swift text          # 单独验证 SwiftUI Text("鸿蒙")
 ./build.swift runloop-stop  # 仅调度诊断：2 秒后主动停止主 RunLoop
+./build.swift red --simulator # 生成可安装到 iOS Simulator 的同源 .app
 ```
 
 分别输出 `artifact/SwiftUIHelloWorld.ipa`、`SwiftUIHelloWorldUpdate.ipa`、`SwiftUIAppearBlue.ipa`、`SwiftUIText.ipa` 和 `SwiftUIRunLoopStop.ipa`，重复运行只覆盖对应变体。`red` 和 `update` 的 `onAppear` 会写 stderr 诊断标记；`runloop-stop` 不能用于首帧、连续运行或第二帧验收。
