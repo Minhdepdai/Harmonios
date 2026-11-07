@@ -27,20 +27,22 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 let simulator = arguments.contains("--simulator")
 let variant = arguments.first(where: { !$0.hasPrefix("--") }) ?? "red"
 let variants = [
-    "red": ("SwiftUIHelloWorld.swift", "SwiftUIHelloWorld.ipa"),
-    "update": ("SwiftUIHelloWorldUpdate.swift", "SwiftUIHelloWorldUpdate.ipa"),
-    "appear-blue": ("SwiftUIAppearBlue.swift", "SwiftUIAppearBlue.ipa"),
-    "text": ("SwiftUIText.swift", "SwiftUIText.ipa"),
-    "runloop-stop": ("SwiftUIRunLoopStop.swift", "SwiftUIRunLoopStop.ipa")
+    "red": ("SwiftUIHelloWorld.swift", "SwiftUIColorRed.ipa", "com.example.HarmoniosColorRed", "SwiftUIColorRed"),
+    "blue": ("SwiftUIBlue.swift", "SwiftUIColorBlue.ipa", "com.example.HarmoniosColorBlue", "SwiftUIColorBlue"),
+    "yellow": ("SwiftUIYellow.swift", "SwiftUIColorYellow.ipa", "com.example.HarmoniosColorYellow", "SwiftUIColorYellow"),
+    "update": ("SwiftUIHelloWorldUpdate.swift", "SwiftUIHelloWorldUpdate.ipa", "com.example.SwiftUIHelloWorld", "SwiftUIHelloWorld"),
+    "appear-blue": ("SwiftUIAppearBlue.swift", "SwiftUIAppearBlue.ipa", "com.example.SwiftUIHelloWorld", "SwiftUIHelloWorld"),
+    "text": ("SwiftUIText.swift", "SwiftUIText.ipa", "com.example.SwiftUIHelloWorld", "SwiftUIHelloWorld"),
+    "runloop-stop": ("SwiftUIRunLoopStop.swift", "SwiftUIRunLoopStop.ipa", "com.example.SwiftUIHelloWorld", "SwiftUIHelloWorld")
 ]
 guard let selected = variants[variant], arguments.allSatisfy({ $0 == variant || $0 == "--simulator" }) else {
-    fputs("Usage: ./build.swift [red|update|appear-blue|text|runloop-stop] [--simulator]\n", stderr)
+    fputs("Usage: ./build.swift [red|blue|yellow|update|appear-blue|text|runloop-stop] [--simulator]\n", stderr)
     exit(2)
 }
 let temporary = fileManager.temporaryDirectory.appendingPathComponent("SwiftUIHelloWorld-\(UUID().uuidString)", isDirectory: true)
-let app = temporary.appendingPathComponent("Payload/SwiftUIHelloWorld.app", isDirectory: true)
+let app = temporary.appendingPathComponent("Payload/\(selected.3).app", isDirectory: true)
 let ipa = artifacts.appendingPathComponent(selected.1)
-let simulatorApp = artifacts.appendingPathComponent("SwiftUIHelloWorld-simulator.app", isDirectory: true)
+let simulatorApp = artifacts.appendingPathComponent("\(selected.3)-simulator.app", isDirectory: true)
 let environment = ProcessInfo.processInfo.environment
 let profilePath = environment["PROVISIONING_PROFILE"] ?? NSHomeDirectory() + "/Library/Developer/Xcode/UserData/Provisioning Profiles/62c095c5-8e61-4208-a0a8-b799692976be.mobileprovision"
 let identity = environment["CODE_SIGN_IDENTITY"] ?? "F6DAB165255781A27F0377ACA75933AFAD6296F9"
@@ -56,11 +58,11 @@ do {
     try run("/usr/bin/xcrun", ["--sdk", sdkName, "swiftc", "-parse-as-library",
         "-target", target, "-sdk", sdk,
         directory.appendingPathComponent(selected.0).path,
-        "-o", app.appendingPathComponent("SwiftUIHelloWorld").path])
+        "-o", app.appendingPathComponent(selected.3).path])
     let info: [String: Any] = [
-        "CFBundleExecutable": "SwiftUIHelloWorld",
-        "CFBundleIdentifier": "com.example.SwiftUIHelloWorld",
-        "CFBundleName": "SwiftUIHelloWorld",
+        "CFBundleExecutable": selected.3,
+        "CFBundleIdentifier": selected.2,
+        "CFBundleName": selected.3,
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": "1.0",
         "CFBundleVersion": "1",
@@ -105,12 +107,12 @@ do {
           let profileEntitlements = profileInfo["Entitlements"] as? [String: Any],
           let applicationID = profileEntitlements["application-identifier"] as? String,
           let team = profileEntitlements["com.apple.developer.team-identifier"] as? String,
-          applicationID == "\(team).*" || applicationID == "\(team).com.example.SwiftUIHelloWorld",
+          applicationID == "\(team).*" || applicationID == "\(team).\(selected.2)",
           profileEntitlements["get-task-allow"] as? Bool == true else {
         throw NSError(domain: "Build", code: 1, userInfo: [NSLocalizedDescriptionKey: "Provisioning profile is expired or incompatible with the app."])
     }
     try fileManager.copyItem(at: profile, to: app.appendingPathComponent("embedded.mobileprovision"))
-    let entitlements: [String: Any] = ["application-identifier": "\(team).com.example.SwiftUIHelloWorld", "com.apple.developer.team-identifier": team, "get-task-allow": true]
+    let entitlements: [String: Any] = ["application-identifier": "\(team).\(selected.2)", "com.apple.developer.team-identifier": team, "get-task-allow": true]
     let entitlementsURL = temporary.appendingPathComponent("entitlements.plist")
     try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0).write(to: entitlementsURL)
     try run("/usr/bin/codesign", ["--force", "--sign", identity, "--entitlements", entitlementsURL.path, "--timestamp=none", app.path])

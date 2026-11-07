@@ -465,7 +465,7 @@ fn guest_modules(dump: &str) -> BTreeSet<String> {
     }
     modules
 }
-fn remove_stale_guests(device: &str, current: &str, output: &Path) -> Result<Vec<String>> {
+fn retained_guest_modules(device: &str, current: &str, output: &Path) -> Result<Vec<String>> {
     let dump = hdc(
         device,
         &[
@@ -477,27 +477,13 @@ fn remove_stale_guests(device: &str, current: &str, output: &Path) -> Result<Vec
         ],
         &output.join("guest-modules.log"),
     )?;
-    let mut removed = Vec::new();
+    let mut retained = Vec::new();
     for module in guest_modules(&dump) {
         if module != current {
-            hdc(
-                device,
-                &[
-                    "shell".into(),
-                    "bm".into(),
-                    "uninstall".into(),
-                    "-n".into(),
-                    BUNDLE.into(),
-                    "-m".into(),
-                    module.clone(),
-                    "-k".into(),
-                ],
-                &output.join(format!("remove-{module}.log")),
-            )?;
-            removed.push(module);
+            retained.push(module);
         }
     }
-    Ok(removed)
+    Ok(retained)
 }
 fn install_packages(
     device: &str,
@@ -633,7 +619,11 @@ pub fn install(
         packages.push((root().join(CACHE_HSP), "cache"));
     }
     install_packages(device, packages, &[&module], output)?;
-    let stale_modules = remove_stale_guests(device, &module, output)?;
+    // Every guest HAP is independently addressable. Removing every module
+    // except the just-installed one makes otherwise valid apps disappear on
+    // a subsequent install. Keep them installed and retain the inventory as
+    // deployment evidence instead.
+    let retained_modules = retained_guest_modules(device, &module, output)?;
     let cache_data_reused = stage_cache(device, output)?;
     let fonts_staged = stage_fonts(device, output)?;
     if launch {
@@ -667,7 +657,7 @@ pub fn install(
         }
     }
     Ok(
-        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"removedGuestModules":stale_modules,"launch":launch}),
+        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"retainedGuestModules":retained_modules,"launch":launch}),
     )
 }
 pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Result<Value> {
