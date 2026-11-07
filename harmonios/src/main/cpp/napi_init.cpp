@@ -358,12 +358,13 @@ void Execute(napi_env, void *data)
                 state->executable.c_str(), original.size(), static_cast<unsigned long long>(HM_TARGET_SPAN), reset);
             auto expectedImage = original;
             bool transformsValid = original.size() >= 8;
+            const char *transformError = transformsValid ? nullptr : "original-image-too-small";
             uint64_t previousPc = 0;
             for (size_t i = 0; transformsValid && i < HM_TARGET_SWIFT_VWT_ADDRESS_SITE_COUNT; ++i) {
                 const auto &site = HM_TARGET_SWIFT_VWT_ADDRESS_SITES[i];
                 if (site.pc <= previousPc || site.pc < 4 || site.pc > HM_TARGET_SPAN - 4 ||
                     site.fileOffset < 4 || site.fileOffset > original.size() - 4) {
-                    transformsValid = false; break;
+                    transformsValid = false; transformError = "invalid-swift-vwt-site"; break;
                 }
                 uint32_t words[2] {};
                 std::memcpy(words, original.data() + site.fileOffset - 4, sizeof(words));
@@ -376,7 +377,7 @@ void Execute(napi_env, void *data)
                     ((site.operation >> 10) & 0xfff) != 64 ||
                     ((site.operation >> 5) & 31) != table || table == 31 || metadata == 31 ||
                     metadata == table || (site.operation & 31) == 31) {
-                    transformsValid = false; break;
+                    transformsValid = false; transformError = "swift-vwt-instruction-mismatch"; break;
                 }
                 const uint32_t replacement = HM_TARGET_SWIFT_VWT_ADDRESS_BRK;
                 std::memcpy(expectedImage.data() + site.fileOffset, &replacement, sizeof(replacement));
@@ -388,15 +389,24 @@ void Execute(napi_env, void *data)
                 if (prologue != HM_TARGET_ENTRY_ORIGINAL_WORD ||
                     HM_TARGET_ENTRY_REPLAY_KIND != HmEntryReplayKindForInstruction(prologue)) {
                     transformsValid = false;
+                    transformError = "entry-prologue-mismatch";
                 } else if (HM_TARGET_ENTRY_WITNESS_INSTALLED) {
                     if (!HmEntryPrologueSupported(prologue)) {
                         transformsValid = false;
+                        transformError = "unsupported-entry-prologue";
                     } else {
                         const uint32_t entryWitness = HM_TARGET_ENTRY_WITNESS_INSTRUCTION;
                         std::memcpy(expectedImage.data() + HM_TARGET_ENTRY_OFFSET, &entryWitness, sizeof(entryWitness));
                     }
                 }
+            } else if (transformsValid) {
+                transformsValid = false;
+                transformError = "entry-offset-out-of-range";
             }
+            OH_LOG_Print(LOG_APP, transformsValid ? LOG_INFO : LOG_ERROR, 0x484d, "Harmonios",
+                "Target AOT transforms valid=%{public}d reason=%{public}s entry=%{public}llu bytes=%{public}zu",
+                transformsValid ? 1 : 0, transformError ? transformError : "ok",
+                static_cast<unsigned long long>(HM_TARGET_ENTRY_OFFSET), original.size());
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target AOT validation begin");
             // Validate every mapped byte, including each approved AOT bridge.
             // No executable page is changed at runtime.

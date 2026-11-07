@@ -20,8 +20,9 @@ int hm_runtime_bind_target_v1(const HmTargetDescriptor *descriptor)
     }
     boundTarget = descriptor;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
-        "Bound per-application AOT target image=%{public}p span=%{public}llu",
-        descriptor->image, static_cast<unsigned long long>(descriptor->span));
+        "Bound AOT descriptor=%{public}p image=%{public}p span=%{public}llu entry=%{public}llu word=0x%{public}x",
+        descriptor, descriptor->image, static_cast<unsigned long long>(descriptor->span),
+        static_cast<unsigned long long>(descriptor->entryOffset), descriptor->entryOriginalWord);
     return 0;
 }
 

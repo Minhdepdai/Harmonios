@@ -499,7 +499,12 @@ fn remove_stale_guests(device: &str, current: &str, output: &Path) -> Result<Vec
     }
     Ok(removed)
 }
-fn install_packages(device: &str, packages: Vec<(PathBuf, &str)>, output: &Path) -> Result<()> {
+fn install_packages(
+    device: &str,
+    packages: Vec<(PathBuf, &str)>,
+    replace_modules: &[&str],
+    output: &Path,
+) -> Result<()> {
     let token = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -524,6 +529,26 @@ fn install_packages(device: &str, packages: Vec<(PathBuf, &str)>, output: &Path)
             &output.join(format!("send-{role}.log")),
         )?;
         remote.push(path);
+    }
+    // Bundle Manager can accept a same-version replacement while retaining the
+    // existing module's native library mapping. Upload every package first,
+    // then remove only the matching guest immediately before the atomic bundle
+    // install so the new per-application descriptor must be loaded.
+    for module in replace_modules {
+        let _ = hdc(
+            device,
+            &[
+                "shell".into(),
+                "bm".into(),
+                "uninstall".into(),
+                "-n".into(),
+                BUNDLE.into(),
+                "-m".into(),
+                (*module).into(),
+                "-k".into(),
+            ],
+            &output.join(format!("replace-uninstall-{module}.log")),
+        );
     }
     let args = package_install_args(&remote);
     let installed = hdc(device, &args, &output.join("install.log"))?;
@@ -607,7 +632,7 @@ pub fn install(
         )?;
         packages.push((root().join(CACHE_HSP), "cache"));
     }
-    install_packages(device, packages, output)?;
+    install_packages(device, packages, &[&module], output)?;
     let stale_modules = remove_stale_guests(device, &module, output)?;
     let cache_data_reused = stage_cache(device, output)?;
     let fonts_staged = stage_fonts(device, output)?;
@@ -673,7 +698,7 @@ pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Re
     .unwrap_or_default();
     let reused = dump.contains(module) && !force;
     if !reused {
-        install_packages(device, vec![(hsp, module)], output)?;
+        install_packages(device, vec![(hsp, module)], &[], output)?;
     }
     let cache_data_reused = if kind == "ioscache" {
         stage_cache(device, output)?

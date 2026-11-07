@@ -41,6 +41,11 @@ napi_value Load(napi_env env, napi_callback_info info)
         using RegisterTarget = int (*)();
         dlerror();
         auto registerTarget = reinterpret_cast<RegisterTarget>(dlsym(targetHandle, "hm_target_register_v1"));
+        Dl_info targetOrigin {};
+        if (registerTarget) dladdr(reinterpret_cast<void *>(registerTarget), &targetOrigin);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
+            "Target registration symbol from %{public}s symbol=%{public}p",
+            targetOrigin.dli_fname ? targetOrigin.dli_fname : "unknown", registerTarget);
         const int registration = registerTarget ? registerTarget() : -100;
         if (registration != 0) {
             const auto message = std::string("Application AOT target registration failed: ") +
