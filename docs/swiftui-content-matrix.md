@@ -143,3 +143,7 @@ A 的红色子层分量已证明为 `(1,0,0,1)`，但 Quartz 回退快照最初�
 A 随后暴露出快照只按 1× 输出、红色区域只有 320×480 pixel 的问题；Demo 源码未改。实际 window 为 `363.428558×817.142883` point，surface 为 `1272×2860` pixel，两个方向均为 3.5×。回退快照现在用 `hm_snapshot_scale` 校验几何，并通过公开 `CGContextScaleCTM` 导出将 point 正确映射到 surface pixel；真实 CARenderer/Metal 路径不做重复缩放。
 
 `guest-scale-export/A` 已取得 1 个有效帧，`redPixels=1881600`（1120×1680），真机截图显示正确的大尺寸红色区域和下方白色容器。连续帧与 B/C 仍需后续运行验证，不能把本轮单帧当作完整 A/B/C 验收。
+
+## 后续里程碑：三色探针首帧与真实 CARenderer 链路（2026-11-07）
+
+红/蓝/黄三个 SwiftUI 纯色 App 以独立 guest HAP 形态完成首帧验收，真实 CARenderer/Metal 渲染全链路（metallib 加载、函数特化、Vulkan 管线、绘制、fence、present）在独立 guest 下打通，红像素计数 `3293110` 与本文 iPhone 原生参照精确一致。阻断链为三层断言（CoreEmoji、default.metallib、宿主 sysroot 路径）加一个不可终止的 abort 自旋；`harmonios debug` 现在直接输出首帧判定。详见 `swiftui-color-first-frame-2026-11-07.md`。
