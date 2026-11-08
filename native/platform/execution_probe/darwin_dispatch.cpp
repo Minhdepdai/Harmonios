@@ -130,10 +130,12 @@ bool DispatchDarwinTrap(int number, void *context)
             (unsigned long long)bootstrapBegin, (unsigned long long)bootstrapEnd);
         return false;
     }
-    if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
+    const auto workersInstance = g_activeWorkers.load(std::memory_order_acquire);
+    const bool globallyStopped = workersInstance && workersInstance->timedOut.load(std::memory_order_acquire);
+    if ((guestStopping && guestStopping->load(std::memory_order_acquire)) || globallyStopped) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-            "DispatchDarwinTrap rejected by guestStopping pc=0x%{public}llx",
-            (unsigned long long)pc);
+            "DispatchDarwinTrap rejected by stop gate pc=0x%{public}llx global=%{public}d",
+            (unsigned long long)pc, globallyStopped ? 1 : 0);
         cancelledByScheduler = true;
         return false;
     }

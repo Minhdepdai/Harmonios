@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "fun.oboard.hamintosh",
     "vendor": "example",
-    "versionCode": 1000011,
+    "versionCode": 1000012,
     "versionName": "1.0.0",
     "buildVersion": "1",
     "icon": "$media:layered_image",
