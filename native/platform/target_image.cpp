@@ -14,9 +14,14 @@ int hm_runtime_bind_target_v1(const HmTargetDescriptor *descriptor)
         return -1;
     }
     if (boundTarget && boundTarget != descriptor) {
-        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosLoad",
-            "A different AOT target is already bound in this process");
-        return -2;
+        // Sequential multi-guest flow: the previous guest is suspended in the
+        // background when the next one binds. One live binding per process is
+        // still enforced, but the new descriptor replaces the old instead of
+        // failing; the launcher/loader never runs two guests at once. A true
+        // concurrent registry (per-session descriptors) is future work.
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosLoad",
+            "Replacing previously bound AOT target %{public}p with %{public}p",
+            boundTarget, descriptor);
     }
     boundTarget = descriptor;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",

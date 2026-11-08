@@ -127,8 +127,13 @@ struct AppRunner {
       this.bundleId = String(this.currentWant.parameters.bundleId);
     }
     hilog.info(0x484d, 'AppRunner', 'Launching %{public}s (%{public}s)', this.appName, this.bundleId);
-    hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
-    hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
+    try {
+      hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
+      hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
+    } catch (error) {
+      this.rendererStatus = `Runtime unavailable: ${String(error)}`;
+      hilog.error(0x484d, 'AppRunner', 'Runtime bring-up failed: %{public}s', String(error));
+    }
   }
 
   private async watchFrames(): Promise<void> {
