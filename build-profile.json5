@@ -58,6 +58,8 @@
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_counter_c13febbc", "srcPath": "./apps/guest_counter_c13febbc",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_swiftui_counter_0ef01789", "srcPath": "./apps/guest_swiftui_counter_0ef01789",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_swiftui_text_2ceb765f", "srcPath": "./apps/guest_swiftui_text_2ceb765f",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_swiftui_toggle_56353a56", "srcPath": "./apps/guest_swiftui_toggle_56353a56",
