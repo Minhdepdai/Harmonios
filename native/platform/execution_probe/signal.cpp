@@ -556,7 +556,23 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         }
     }
 #endif
-    if (DispatchDarwinTrap(number, context)) return;
+    if (DispatchDarwinTrap(number, context)) {
+        const uint64_t n = trapCount.load(std::memory_order_relaxed);
+        if (n && n % 20000 == 0) {
+            uintptr_t pc = 0, lr = 0;
+            uint32_t insn = 0;
+            if (context) {
+                const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+                pc = static_cast<uintptr_t>(state.pc);
+                lr = state.regs[30];
+                std::memcpy(&insn, reinterpret_cast<const void *>(pc), sizeof(insn));
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "trap storm marker #%llu pc=0x%{public}llx lr=0x%{public}llx insn=0x%{public}08x",
+                (unsigned long long)n, (unsigned long long)pc, (unsigned long long)lr, insn);
+        }
+        return;
+    }
     if (activeProbe) {
 #if defined(__aarch64__)
         if (context && number != SIGTRAP) {
