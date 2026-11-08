@@ -405,6 +405,10 @@ bool GuestWorkers::Start() {
                     pthread_kill(dynamicTid, SIGTRAP);
                     escalated = true;
                 }
+                if (g_mainGuestTid && g_mainInGuest.load(std::memory_order_acquire)) {
+                    pthread_kill(g_mainGuestTid, SIGTRAP);
+                    escalated = true;
+                }
                 if (escalated) {
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                         "Diagnostic watchdog escalated: delivered SIGTRAP to wedged guest workers");

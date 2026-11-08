@@ -193,6 +193,8 @@ extern std::atomic<uint64_t> swiftVwtAddressBridges;
 extern std::atomic<uint64_t> g_dataFaultPages;
 extern std::atomic<uint64_t> g_trapHistogram[12];
 extern const char *const g_trapHistogramNames[12];
+extern std::atomic<bool> g_mainInGuest;
+extern pthread_t g_mainGuestTid;
 extern thread_local std::atomic<uint64_t> directCallCount;
 extern thread_local std::atomic<unsigned> abortBypassCount;
 extern thread_local bool foreignFault;

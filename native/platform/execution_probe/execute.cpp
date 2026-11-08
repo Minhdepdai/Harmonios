@@ -119,6 +119,8 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
 #endif
     if (sigsetjmp(jump, 1) == 0) {
         activeProbe = &jump;
+        g_mainGuestTid = pthread_self();
+        g_mainInGuest.store(true, std::memory_order_release);
         // The App's entry is never called directly: original Apple dyld owns linking.
         int value;
 #if defined(__aarch64__)
@@ -127,6 +129,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
 #else
         value = reinterpret_cast<int (*)()>(entry)();
 #endif
+        g_mainInGuest.store(false, std::memory_order_release);
         activeProbe = nullptr;
         result.value = value;
         result.status = value == expected ? "passed" : "wrong-result";

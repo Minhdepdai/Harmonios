@@ -26,6 +26,8 @@ thread_local int foreignFaultSignal = 0;
 thread_local uintptr_t foreignFaultPc = 0;
 thread_local uintptr_t foreignFaultLr = 0;
 std::atomic<uint64_t> g_dataFaultPages {0};
+std::atomic<bool> g_mainInGuest {false};
+pthread_t g_mainGuestTid = 0;
 // Startup profiling: dispatched Darwin syscall census by family.
 std::atomic<uint64_t> g_trapHistogram[12] = {};
 const char *const g_trapHistogramNames[12] = {
