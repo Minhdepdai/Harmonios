@@ -73,6 +73,7 @@ bool GuestWorkers::Stop() {
     }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
+        worker.tid = pthread_self();
         bool initialized = false, attached = false;
         const auto self = worker.allocation + Guard + Stack;
         activeProcess = process; activeGuest = cache; activeApp = app;
@@ -176,6 +177,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 ((priority & 0x80000000U) ? 0x00010000 : 0);
             ++worker.calls;
             if (!eventUpcall) ++worker.rootCalls;
+            worker.inGuest.store(true, std::memory_order_release);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Registered ARM64e C function pointers use IA/zero. Failed
@@ -187,6 +189,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     flags, eventUpcall ? 1 : 0);
                 worker.diagnostics = "pthread-entry-returned-unexpectedly";
             }
+            worker.inGuest.store(false, std::memory_order_release);
             activeProbe = nullptr;
             initialized = true;
             if (workerParked) {
@@ -267,6 +270,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
     }
 
 void GuestWorkers::RunDynamic() {
+        dynamicTid = pthread_self();
         activeProcess = process; activeGuest = cache; activeApp = app;
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
@@ -318,6 +322,7 @@ void GuestWorkers::RunDynamic() {
                 "Dynamic entry slot=%{public}u pc=0x%{public}llx sp=0x%{public}llx kport=0x%{public}x read=%{public}d",
                 slot, (unsigned long long)start.state.pc, (unsigned long long)start.state.sp, kport, kportRead);
             sigjmp_buf jump;
+            dynamicInGuest.store(true, std::memory_order_release);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Let the creator and other native workers run while this guest
@@ -326,6 +331,7 @@ void GuestWorkers::RunDynamic() {
                 hm_enter_guest_state(&start.state);
                 dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
             }
+            dynamicInGuest.store(false, std::memory_order_release);
             GuestWaitEnter();
             activeProbe = nullptr;
             const bool normalExit = dynamicNormalExit;
@@ -372,9 +378,37 @@ bool GuestWorkers::Start() {
         dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(180), [this] { return timerDone; })) {
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(180),
+                    [this] { return timerDone.load(std::memory_order_acquire); })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
+                // A guest trap storm can keep worker threads inside dispatched
+                // traps forever, so Finish()'s joins never complete and the
+                // diagnostic report is never written. Escalate: after a grace
+                // period, deliver SIGTRAP to any worker still alive. Our signal
+                // handler sees the stop gate and longjmps the worker out of its
+                // guest context, letting the joins finish and the report land.
+                lock.unlock();
+                for (int grace = 0; grace < 100 && !timerDone.load(std::memory_order_acquire); ++grace)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                if (timerDone.load(std::memory_order_acquire)) return;
+                bool escalated = false;
+                for (auto &worker : workers) {
+                    if (worker.tid && worker.host.joinable() &&
+                            worker.inGuest.load(std::memory_order_acquire)) {
+                        pthread_kill(worker.tid, SIGTRAP);
+                        escalated = true;
+                    }
+                }
+                if (dynamicTid && dynamicHost.joinable() &&
+                        dynamicInGuest.load(std::memory_order_acquire)) {
+                    pthread_kill(dynamicTid, SIGTRAP);
+                    escalated = true;
+                }
+                if (escalated) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Diagnostic watchdog escalated: delivered SIGTRAP to wedged guest workers");
+                }
             }
         });
         return true;
@@ -382,7 +416,7 @@ bool GuestWorkers::Start() {
 
 std::string GuestWorkers::Finish() {
         Stop();
-        { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
+        { std::lock_guard<std::mutex> lock(timerMutex); timerDone.store(true, std::memory_order_release); }
         timerCondition.notify_all();
         GuestWaitLeave();
         for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();

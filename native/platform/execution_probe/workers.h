@@ -14,9 +14,13 @@ struct GuestWorkers {
         bool primaryFault = false;
         std::string diagnostics;
         std::thread host;
+        pthread_t tid = 0;
+        std::atomic<bool> inGuest {false};
     } workers[4];
     static constexpr uint32_t DynamicSlots = 32;
     std::thread dynamicHost;
+    pthread_t dynamicTid = 0;
+    std::atomic<bool> dynamicInGuest {false};
     uint64_t dynamicCalls = 0;
     bool dynamicPrimaryFault = false;
     std::string dynamicDiagnostics;
@@ -27,7 +31,7 @@ struct GuestWorkers {
     std::atomic<bool> timedOut {false};
     std::mutex timerMutex;
     std::condition_variable timerCondition;
-    bool timerDone = false;
+    std::atomic<bool> timerDone {false};
     std::thread timer;
     static constexpr size_t Guard = 0x4000, Stack = 512 * 1024, Pthread = 0x8000;
     static constexpr size_t Allocation = 2 * Guard + Stack + Pthread;
