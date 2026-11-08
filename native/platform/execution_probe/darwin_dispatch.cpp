@@ -148,6 +148,13 @@ bool DispatchDarwinTrap(int number, void *context)
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
+        static bool loggedPostUiApplicationTrap = false;
+        if (!loggedPostUiApplicationTrap) {
+            loggedPostUiApplicationTrap = true;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Scene gate: UIApplicationMain-post trap fired attempted=%{public}d appCode=%{public}d",
+                sceneBootstrapAttempted ? 1 : 0, appCodeExecuted ? 1 : 0);
+        }
         if (!sceneBootstrapAttempted && appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
@@ -385,6 +392,22 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    {
+        const int64_t n = frame.number;
+        size_t bucket = 11;
+        if (n == -47) bucket = 0;
+        else if (n == 369 || n == 374 || n == 375) bucket = 1;
+        else if (n == 368) bucket = 2;
+        else if (n == -24 || n == -25 || n == -26 || n == -27) bucket = 3;
+        else if (n == 360 || n == 361 || n == 366 || n == 367) bucket = 4;
+        else if (n == 5 || n == 6 || n == 48 || n == 327 || n == 398) bucket = 5;
+        else if (n == 202 || n == 651) bucket = 6;
+        else if (n < -20 && n > -48) bucket = 7;
+        else if (n == 197 || n == 340 || n == 80) bucket = 8;
+        else if (n == 20 || n == 184 || n == 187 || n == 116) bucket = 9;
+        else if (n == 63 || n == 464 || n == 466 || n == 78) bucket = 10;
+        g_trapHistogram[bucket].fetch_add(1, std::memory_order_relaxed);
+    }
     if (dynamicGuest && dynamicSyscallLogCount < 64) {
         ++dynamicSyscallLogCount;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

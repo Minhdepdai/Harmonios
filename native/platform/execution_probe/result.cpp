@@ -311,6 +311,18 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
 #if defined(__aarch64__)
     result.message += workerDiagnostics;
 #endif
+    {
+        // Startup census last: earlier message fields may overwrite the
+        // string wholesale (mach_msg2 send, abort reason).
+        std::ostringstream census;
+        census << " startupCensus dataFaultPages=" << g_dataFaultPages.load(std::memory_order_relaxed)
+               << " traps=" << trapCount.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < 12; ++i) {
+            const uint64_t count = g_trapHistogram[i].load(std::memory_order_relaxed);
+            if (count) census << ' ' << g_trapHistogramNames[i] << '=' << count;
+        }
+        result.message += census.str();
+    }
 }
 
 } // namespace hm::probe

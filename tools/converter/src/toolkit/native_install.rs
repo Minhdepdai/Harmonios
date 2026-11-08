@@ -280,10 +280,10 @@ fn create_guest(target: &Path) -> Result<Value> {
     let oh = destination.join("oh_modules");
     fs::create_dir_all(&oh).map_err(|e| e.to_string())?;
     for (name, link) in [
-        ("ioscache", "../../../ioscache"),
-        ("hmruntime", "../../../hmruntime"),
+        ("ioscache".to_string(), "../../../ioscache"),
+        ("hmruntime".to_string(), "../../../hmruntime"),
         (
-            "libhm_load_probe.so",
+            format!("libhm_load_probe_{module}.so"),
             "../src/main/cpp/types/libhm_load_probe",
         ),
     ] {

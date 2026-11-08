@@ -25,6 +25,13 @@ thread_local bool foreignFault = false;
 thread_local int foreignFaultSignal = 0;
 thread_local uintptr_t foreignFaultPc = 0;
 thread_local uintptr_t foreignFaultLr = 0;
+std::atomic<uint64_t> g_dataFaultPages {0};
+// Startup profiling: dispatched Darwin syscall census by family.
+std::atomic<uint64_t> g_trapHistogram[12] = {};
+const char *const g_trapHistogramNames[12] = {
+    "mach_msg", "kevent", "workloop", "psynch", "thread", "fileio",
+    "sysctl", "mach_port", "vm", "time", "fcntl_stat", "other"
+};
 thread_local bool cancelledByScheduler = false;
 thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;

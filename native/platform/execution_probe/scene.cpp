@@ -894,6 +894,14 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                     "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx, continuing without bailing out!",
                     uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc);
+                if (uiSnapshot.faultPc) {
+                    uint32_t insn = 0;
+                    std::memcpy(&insn, reinterpret_cast<const void *>(uiSnapshot.faultPc), sizeof(insn));
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "FBSScene fault insn=0x%{public}08x signal=%{public}d address=0x%{public}llx lr=0x%{public}llx",
+                        insn, uiSnapshot.signal, (unsigned long long)uiSnapshot.faultAddress,
+                        (unsigned long long)uiSnapshot.faultLr);
+                }
                 if (uiSnapshot.uiScene && uiSnapshot.stage == 28) {
                     void *scene = reinterpret_cast<void *>(uiSnapshot.uiScene);
                     sigjmp_buf finishJump;

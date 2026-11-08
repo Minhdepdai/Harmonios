@@ -13,14 +13,18 @@ set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
 # HarmonyOS exposes native libraries from all entry HAPs in the host package's
 # shared library directory. A fixed libhm_target.so name would therefore bind
 # one guest's AOT image to every other guest. Give the target library the
-# generated module name and compile that name into this guest's loader.
+# generated module name and compile that name into this guest's loader. The
+# loader itself must be module-named as well: same-named libraries from every
+# guest HAP overwrite each other in the shared directory, and the last
+# installed guest's loader would bind every other guest to its target.
 get_filename_component(HM_GUEST_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
 get_filename_component(HM_GUEST_MODULE "${HM_GUEST_DIRECTORY}" NAME)
 set(HM_TARGET_LIBRARY "hm_target_${HM_GUEST_MODULE}")
-add_library(hm_load_probe SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
-target_compile_definitions(hm_load_probe PRIVATE
+set(HM_LOADER_LIBRARY "hm_load_probe_${HM_GUEST_MODULE}")
+add_library(${HM_LOADER_LIBRARY} SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
+target_compile_definitions(${HM_LOADER_LIBRARY} PRIVATE
     HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so")
-target_link_libraries(hm_load_probe PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
+target_link_libraries(${HM_LOADER_LIBRARY} PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 
 if(NOT OHOS_ARCH STREQUAL "arm64-v8a" AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     message(FATAL_ERROR "Independent guest HAPs currently require arm64-v8a")

@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
-import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
+import { loadRuntime, RuntimeExports } from 'libhm_load_probe___HM_MODULE_NAME__.so';
 import { cacheLibraryName } from 'ioscache';
 
 class GuestSurfaceController extends XComponentController {

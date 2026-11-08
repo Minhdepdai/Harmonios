@@ -395,7 +395,10 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
         errno = savedErrno;
-        if (loaded) return;
+        if (loaded) {
+            g_dataFaultPages.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (DispatchSwiftValueWitnessAddress(number, context)) return;
     if (AdaptSignedSwiftValueWitness(number, info, context)) return;
