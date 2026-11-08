@@ -116,10 +116,16 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   onForeground(): void {
     this.updateSystemBars();
     this.updateSafeArea();
+    AppStorage.setOrCreate('guestActive', true);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onForeground');
   }
 
   onBackground(): void {
+    // A background guest that keeps executing its diagnostic run burns CPU
+    // and gets reaped by the system, destroying the ability the user expects
+    // to return to. Suspend execution instead: the guest heap and the last
+    // presented frame stay intact, and the singleton ability survives.
+    AppStorage.setOrCreate('guestActive', false);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onBackground');
   }
 }

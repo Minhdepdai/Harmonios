@@ -116,10 +116,12 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   onForeground(): void {
     this.updateSystemBars();
     this.updateSafeArea();
+    AppStorage.setOrCreate('guestActive', true);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onForeground');
   }
 
   onBackground(): void {
+    AppStorage.setOrCreate('guestActive', false);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onBackground');
   }
 }

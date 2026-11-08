@@ -57,6 +57,7 @@ interface StagingMarker {
 @Component
 struct AppRunner {
   @StorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
+  @StorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
   @State rendererStatus: string = 'Connecting';
@@ -80,6 +81,16 @@ struct AppRunner {
   private launchStarted: boolean = false;
   private restartGeneration: number = 0;
   private framePolling: boolean = false;
+
+  private guestActiveChanged(): void {
+    if (this.guestActive) return;
+    try {
+      this.ensureRuntime().cancelDiagnostics();
+      hilog.info(0x484d, 'AppRunner', 'Guest suspended in background; diagnostics cancelled, frame state retained');
+    } catch (error) {
+      hilog.warn(0x484d, 'AppRunner', 'Guest suspend failed: %{public}s', String(error));
+    }
+  }
 
   private targetAppChanged(): void {
     const parameters = this.currentWant?.parameters;
