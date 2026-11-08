@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "workers.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
