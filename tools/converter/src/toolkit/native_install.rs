@@ -528,7 +528,11 @@ fn retained_guest_modules(device: &str, current: &str, output: &Path) -> Result<
 /// upgrade is required (see the call site).
 fn native_runtime_sha() -> Result<String> {
     let library = root().join("hmruntime/build/default/intermediates/libs/default/arm64-v8a/libharmonios.so");
-    let bytes = fs::read(&library).map_err(|e| format!("cannot read {}: {e}", library.display()))?;
+    sha256_file(&library)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
@@ -693,6 +697,10 @@ pub fn install(
     let stamp = root().join("artifacts/cli/runtime-module.sha256");
     let previous = fs::read_to_string(&stamp).unwrap_or_default();
     let runtime_refresh = previous.trim() != native_sha;
+    let launcher_sha = sha256_file(&root().join(LAUNCHER_HAP))?;
+    let launcher_stamp_path = root().join("artifacts/cli/launcher-module.sha256");
+    let launcher_previous = fs::read_to_string(&launcher_stamp_path).unwrap_or_default();
+    let launcher_refresh = launcher_previous.trim() != launcher_sha;
     if runtime_refresh {
         bump_bundle_version(&output.join("bump-version.log"))?;
         build(
@@ -739,12 +747,24 @@ pub fn install(
         )?;
         packages.push((root().join(CACHE_HSP), "cache"));
     }
-    install_packages(device, packages, &[module.clone()], output)?;
+    let mut replace_modules = vec![module.clone()];
+    if launcher_refresh {
+        // The launcher is a HAP module: per-module uninstall forces native
+        // re-extraction on same-version replacement, same as guests.
+        replace_modules.push("harmonios".to_string());
+    }
+    install_packages(device, packages, &replace_modules, output)?;
     if runtime_refresh {
         if let Some(parent) = stamp.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(&stamp, &native_sha);
+    }
+    if launcher_refresh {
+        if let Some(parent) = launcher_stamp_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&launcher_stamp_path, &launcher_sha);
     }
     // Every guest HAP is independently addressable. Removing every module
     // except the just-installed one makes otherwise valid apps disappear on
