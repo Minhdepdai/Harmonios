@@ -97,5 +97,13 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
         blob.assign(signature.begin() + offset, signature.begin() + offset + length);
     }
     if (image.entitlementsXml.empty() && image.entitlementsDer.empty()) return "code-signature-entitlements-missing";
+    const std::string key = "<key>com.apple.assertiond.system-shell</key>";
+    const auto keyBegin = std::search(image.entitlementsXml.begin(), image.entitlementsXml.end(), key.begin(), key.end());
+    if (keyBegin != image.entitlementsXml.end()) {
+        const auto valueBegin = keyBegin + key.size();
+        const std::string next = "<key>", enabled = "<true";
+        const auto nextKey = std::search(valueBegin, image.entitlementsXml.end(), next.begin(), next.end());
+        image.platformBinary = std::search(valueBegin, nextKey, enabled.begin(), enabled.end()) != nextKey;
+    }
     return {};
 }

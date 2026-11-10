@@ -69,6 +69,7 @@ pub type FileRead =
 pub type FileSeek = unsafe extern "C" fn(*const c_void, i32, i64, u32, *mut i64) -> u32;
 pub type FileStat =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, *mut u8, usize) -> u32;
+pub type Mkdir = unsafe extern "C" fn(*const c_void, *const u8, usize, u32) -> u32;
 pub type CodeSignatureBlob = unsafe extern "C" fn(*const c_void, u32, u64, u64) -> u32;
 pub type ResolveFileId = unsafe extern "C" fn(*const c_void, u64, u64, *mut u8, *mut usize) -> u32;
 pub type ValidateDynamicThread = unsafe extern "C" fn(*const c_void, u64, u64, u32) -> u32;
@@ -119,7 +120,9 @@ pub struct Process {
     pub(crate) task_special_port_requests: AtomicU64,
     pub(crate) io_main_port: AtomicU32,
     pub(crate) io_registry_port: AtomicU32,
+    pub(crate) io_chosen_service_port: AtomicU32,
     pub(crate) io_display_service_port: AtomicU32,
+    pub(crate) io_backlight_service_port: AtomicU32,
     pub(crate) iokit: iokit::State,
     pub(crate) iokit_open_count: AtomicU32,
     pub(crate) special_reply_port: AtomicU32,
@@ -156,6 +159,7 @@ pub struct Process {
     pub(crate) close: Option<Close>,
     pub(crate) duplicate: Option<Duplicate>,
     pub(crate) file_stat: Option<FileStat>,
+    pub(crate) mkdir: Option<Mkdir>,
     pub(crate) read_directory: Option<ReadDirectory>,
     pub(crate) file_read: Option<FileRead>,
     pub(crate) file_seek: Option<FileSeek>,
@@ -168,6 +172,7 @@ pub struct Process {
     pub(crate) net_socket_error: Option<NetSocketError>,
     pub(crate) net_poll: Option<NetPoll>,
     pub(crate) code_signature_blob: Option<CodeSignatureBlob>,
+    pub(crate) platform_binary: bool,
     pub(crate) resolve_file_id: Option<ResolveFileId>,
     pub(crate) files: crate::vfs::Files,
     pub(crate) host_context: *const c_void,
@@ -270,7 +275,9 @@ impl Process {
             task_special_port_requests: AtomicU64::new(0),
             io_main_port: AtomicU32::new(0),
             io_registry_port: AtomicU32::new(0),
+            io_chosen_service_port: AtomicU32::new(0),
             io_display_service_port: AtomicU32::new(0),
+            io_backlight_service_port: AtomicU32::new(0),
             iokit: iokit::State::default(),
             iokit_open_count: AtomicU32::new(0),
             special_reply_port: AtomicU32::new(0),
@@ -309,6 +316,7 @@ impl Process {
             close: None,
             duplicate: None,
             file_stat: None,
+            mkdir: None,
             read_directory: None,
             file_read: None,
             file_seek: None,
@@ -321,6 +329,7 @@ impl Process {
             net_socket_error: None,
             net_poll: None,
             code_signature_blob: None,
+            platform_binary: false,
             resolve_file_id: None,
             files: crate::vfs::Files::default(),
             host_context: std::ptr::null(),
@@ -397,7 +406,13 @@ impl Process {
         // HarmonyOS reports the application sandbox as uid/gid 2000.
         if matches!(number, 24 | 25 | 43 | 47 | 327 | 367) {
             let value = match number {
-                24 | 25 => 2000,
+                24 | 25 => {
+                    if self.platform_binary {
+                        501
+                    } else {
+                        2000
+                    }
+                }
                 43 | 47 => 20,
                 _ => 0,
             };
@@ -803,7 +818,7 @@ impl Process {
                 return true;
             }
         }
-        if number == 169 {
+        if number == 169 || number == 170 {
             if let Some(error) = csops::csops(self, frame) {
                 frame.result = [error as u64, 0];
                 if error == 0 {
@@ -882,6 +897,18 @@ impl Process {
                         frame.result = [error as u64, 0];
                         frame.nzcv |= CARRY;
                     }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if matches!(number, 136 | 475) {
+            if let Some(error) = files::mkdir(self, frame) {
+                frame.result = [error as u64, 0];
+                if error == 0 {
+                    frame.nzcv &= !CARRY;
+                } else {
+                    frame.nzcv |= CARRY;
                 }
                 self.handled.fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -1258,6 +1285,16 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if number == 478 && frame.arguments[0] == 0x100 && matches!(frame.arguments[3], 0 | 4 | 8) {
+            // The host pthread already exists and owns its scheduling policy.
+            // Accept the no-op, fixed-priority and timeshare forms used during
+            // BoardServices initialization; QoS/voucher/workqueue transitions
+            // remain unsupported until their state is represented here.
+            frame.result = [0, 0];
+            frame.nzcv &= !CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if number == 478 && frame.arguments[0] == 0x800 {
             // __bsdthread_ctl(BSDTHREAD_CTL_QOS_MAX_PARALLELISM): this is a
             // query of the host's available logical/realtime parallelism, not
@@ -1585,6 +1622,23 @@ impl Process {
                 Some(result as u64)
             }
             -43 => activity::generate(self, frame).map(u64::from),
+            -44 if frame.arguments[0] == 0x103 => {
+                if frame.arguments[1] != self.pid as u64 {
+                    Some(4)
+                } else if self.ports.acquire_send(0x103) {
+                    self.copy_out.map(|write| unsafe {
+                        let error = write(
+                            self.host_context,
+                            frame.arguments[2],
+                            0x103u32.to_le_bytes().as_ptr(),
+                            size_of::<u32>(),
+                        );
+                        if error == 0 { 0 } else { 10 }
+                    })
+                } else {
+                    Some(4)
+                }
+            }
             -18 if frame.arguments[0] == 0x103 => {
                 let result = self.ports.deallocate(frame.arguments[1] as u32);
                 self.iokit.reap(self);
@@ -2024,6 +2078,16 @@ pub unsafe extern "C" fn hm_process_set_file_stat(
 }
 
 /// # Safety
+/// Configure before guest execution. The callback creates only single-level
+/// directories below the validated guest sysroot.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_mkdir(process: *mut Process, callback: Option<Mkdir>) {
+    if let Some(process) = process.as_mut() {
+        process.mkdir = callback;
+    }
+}
+
+/// # Safety
 /// Configure before guest execution. The callback copies only the signed
 /// executable's prevalidated entitlement blobs into guest-owned memory.
 #[no_mangle]
@@ -2033,6 +2097,15 @@ pub unsafe extern "C" fn hm_process_set_code_signature(
 ) {
     if let Some(process) = process.as_mut() {
         process.code_signature_blob = callback;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution from the target's own platform entitlements.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_platform_binary(process: *mut Process, platform: bool) {
+    if let Some(process) = process.as_mut() {
+        process.platform_binary = platform;
     }
 }
 
@@ -2792,6 +2865,27 @@ mod tests {
     }
 
     #[test]
+    fn bsdthread_set_self_accepts_only_supported_scheduling_flags() {
+        let process = Process::new(1, 0, 2);
+        let mut frame = TrapFrame {
+            number: 478,
+            arguments: [0x100, 0, 0, 4, 0, 0, 0, 0],
+            nzcv: CARRY,
+            ..Default::default()
+        };
+        for flags in [0, 4, 8] {
+            frame.arguments[3] = flags;
+            frame.nzcv = CARRY;
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result, [0, 0]);
+            assert_eq!(frame.nzcv & CARRY, 0);
+        }
+        frame.arguments[3] = 1;
+        frame.nzcv = 0;
+        assert!(!process.dispatch(&mut frame));
+    }
+
+    #[test]
     fn bsdthread_max_parallelism_uses_host_capacity_and_validates_arguments() {
         let process = Process::new(1, 0, 2);
         let expected = std::thread::available_parallelism()
@@ -2886,6 +2980,59 @@ mod tests {
             assert_eq!(frame.result[0], port);
         }
         assert_eq!(process.handled.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn task_name_for_pid_returns_a_live_task_send_right() {
+        unsafe extern "C" fn write(
+            context: *const std::ffi::c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            if address != 16 || size != 4 {
+                return 14;
+            }
+            std::ptr::copy_nonoverlapping(data, (context as *mut u8).add(16), 4);
+            0
+        }
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 20];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write);
+        let mut frame = TrapFrame {
+            number: -44,
+            arguments: [0x103, 42, 16, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(u32::from_le_bytes(memory[16..20].try_into().unwrap()), 0x103);
+        assert!(process.ports.has_send(0x103));
+        frame.arguments[1] = 41;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 4);
+    }
+
+    #[test]
+    fn uid_and_euid_use_the_ios_mobile_identity() {
+        let mut process = Process::new(1, 0, 2);
+        process.platform_binary = true;
+        for number in [24, 25] {
+            let mut frame = TrapFrame {
+                number,
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result, [501, 0]);
+        }
+        process.platform_binary = false;
+        let mut frame = TrapFrame {
+            number: 24,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [2000, 0]);
     }
 }
 

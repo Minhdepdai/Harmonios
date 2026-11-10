@@ -3,6 +3,8 @@
 //! Preserve the subscription and callback references without fabricating an
 //! input device or dispatching synthetic hardware callbacks.
 use super::ipc::io_registry_service;
+#[cfg(test)]
+use super::ipc::{io_backlight_service, io_chosen_service};
 use super::{Process, TrapFrame};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +79,8 @@ fn matching(bytes: &[u8]) -> Option<Matching> {
                         | b"IOAcceleratorES\0"
                         | b"AGXAccelerator"
                         | b"AGXAccelerator\0"
+                        | b"AppleKeyStore"
+                        | b"AppleKeyStore\0"
                         | b"IOPlatformExpertDevice"
                         | b"IOPlatformExpertDevice\0"
                         | b"IOCoreSurfaceRoot"
@@ -212,7 +216,7 @@ fn empty_reply(id: u32, local: u32) -> [u8; 44] {
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let id = (a[4] >> 32) as u32;
-    if !matches!(id, 2862 | 2865 | 2880 | 2881 | 2884 | 2816 | 2802) {
+    if !matches!(id, 2862 | 2865 | 2880 | 2881 | 2884 | 2816 | 2810 | 2806 | 2802) {
         return None;
     }
     let remote = a[3] as u32;
@@ -233,7 +237,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     {
         return None;
     }
-    if matches!(id, 2880 | 2881)
+    if matches!(id, 2880 | 2881 | 2806)
         && !process.ports.has_send(remote)
         && process.ports.has_receive(remote)
     {
@@ -388,6 +392,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 if !dictionary
                     .windows(b"AGXAccelerator".len())
                     .any(|window| window == b"AGXAccelerator")
+                    && !dictionary
+                        .windows(b"AppleKeyStore".len())
+                        .any(|window| window == b"AppleKeyStore")
                 {
                     return None;
                 }
@@ -439,6 +446,83 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 let bytes = reply(id, local, iterator);
                 if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
                     process.ports.deallocate(iterator);
+                    return Some(0x10004008);
+                }
+                return Some(0);
+            }
+            if id == 2806 {
+                if word(request, 0)? != 0x1513
+                    || request.get(24..32)? != NDR
+                    || a[5] as u32 != 0
+                    || word(request, 32)? != 0
+                {
+                    return None;
+                }
+                let count = word(request, 36)? as usize;
+                if !(1..=128).contains(&count) {
+                    return None;
+                }
+                let options_offset = 40 + align(count)?;
+                if size != options_offset + 4
+                    || request.get(40..40 + count)? != b"IODeviceTree\0"
+                {
+                    return None;
+                }
+                let _options = word(request, options_offset)?;
+                let Some(service) = io_registry_service(process) else {
+                    return Some(INVALID_DEST);
+                };
+                let Some(slot) = slots.iter_mut().find(|slot| slot.iterator == 0) else {
+                    return Some(0x10000004);
+                };
+                let Some(iterator) = process.ports.construct_send() else {
+                    return Some(0x10000004);
+                };
+                let mut references = [0; 8];
+                references[0] = u64::from(service);
+                *slot = Subscription {
+                    iterator,
+                    wake: 0,
+                    kind: 3,
+                    matching: Matching::default(),
+                    references,
+                    reference_count: 1,
+                    armed: false,
+                };
+                let bytes = reply(id, local, iterator);
+                if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
+                    process.ports.deallocate(iterator);
+                    *slot = Subscription::default();
+                    return Some(0x10004008);
+                }
+                return Some(0);
+            }
+            if id == 2810 {
+                if size != 24 || word(request, 0)? != 0x1513 || a[5] as u32 != 0 {
+                    return None;
+                }
+                let name: &[u8] = if remote == process.io_registry_port.load(Ordering::Acquire) {
+                    b"P3\0"
+                } else if remote == process.io_chosen_service_port.load(Ordering::Acquire) {
+                    b"chosen\0"
+                } else if remote == process.io_backlight_service_port.load(Ordering::Acquire) {
+                    b"backlight\0"
+                } else if remote == process.io_display_service_port.load(Ordering::Acquire) {
+                    b"AppleCLCD\0"
+                } else {
+                    return None;
+                };
+                let mut bytes = [0u8; 172];
+                for (index, value) in [0x1200u32, 164, 0, local, 0, id + 100]
+                    .into_iter()
+                    .enumerate()
+                {
+                    bytes[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                bytes[24..32].copy_from_slice(&NDR);
+                bytes[36..36 + name.len()].copy_from_slice(name);
+                bytes[164..168].copy_from_slice(&8u32.to_le_bytes());
+                if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
                     return Some(0x10004008);
                 }
                 return Some(0);
@@ -737,6 +821,48 @@ mod tests {
     }
 
     #[test]
+    fn apple_key_store_captured_matching_returns_not_found_without_a_backend() {
+        let mut memory = [0; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        process.io_main_port.store(0, Ordering::Release);
+        assert_eq!(process.ports.deallocate(main), 0);
+        memory.fill(0);
+        let mut captured = hex(concat!(
+            "131500005400000003220000030a000000000000400b0000",
+            "000000000100000030000000d30000000100008110000008",
+            "494f50726f7669646572436c617373000d0000894170706c",
+            "654b657953746f7265000000"
+        ));
+        assert_eq!(captured.len(), 84);
+        assert_eq!(word(&captured, 32), Some(48));
+        assert_eq!(matching(&captured[36..]), Some(Matching::default()));
+        captured[8..12].copy_from_slice(&main.to_le_bytes());
+        captured[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[..84].copy_from_slice(&captured);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (84 << 32) | 0x1513,
+                ((local as u64) << 32) | main as u64,
+                2880 << 32,
+                (local as u64) << 32,
+                48,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 0), Some(0x1200));
+        assert_eq!(word(&memory, 4), Some(36));
+        assert_eq!(word(&memory, 12), Some(local));
+        assert_eq!(word(&memory, 20), Some(2980));
+        assert_eq!(word(&memory, 32), Some(0xe000_02f0));
+        assert_eq!(used(&process), 0);
+    }
+
+    #[test]
     fn platform_expert_captured_matching_returns_the_product_service() {
         let mut memory = [0; 1024];
         let (process, main, local, _) = setup(&mut memory);
@@ -779,6 +905,118 @@ mod tests {
         assert_eq!(process.io_registry_port.load(Ordering::Acquire), service);
         assert!(process.ports.has_send(main));
         assert_eq!(used(&process), 0);
+    }
+
+    #[test]
+    fn registry_iterator_yields_the_product_service_then_exhausts() {
+        let mut memory = [0; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        process.io_main_port.store(0, Ordering::Release);
+        assert_eq!(process.ports.deallocate(main), 0);
+        memory.fill(0);
+        let mut captured = hex(concat!(
+            "131500003c00000007200000030a000000000000f60a0000",
+            "0000000001000000000000000d000000494f446576696365",
+            "547265650000000001000000"
+        ));
+        assert_eq!(captured.len(), 60);
+        captured[8..12].copy_from_slice(&main.to_le_bytes());
+        captured[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[..60].copy_from_slice(&captured);
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (60 << 32) | 0x1513,
+                ((local as u64) << 32) | main as u64,
+                2806 << 32,
+                (local as u64) << 32,
+                48,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), Some(2906));
+        let iterator = word(&memory, 28).unwrap();
+        let service = process.io_registry_port.load(Ordering::Acquire);
+        assert_ne!(service, 0);
+        assert!(process.ports.has_send(iterator));
+        assert_eq!(used(&process), 1);
+
+        frame.arguments[2] = (24 << 32) | 0x1513;
+        frame.arguments[3] = ((local as u64) << 32) | iterator as u64;
+        frame.arguments[4] = 2802 << 32;
+        for round in 0..2 {
+            memory[..24].fill(0);
+            memory[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+            memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+            memory[8..12].copy_from_slice(&iterator.to_le_bytes());
+            memory[12..16].copy_from_slice(&local.to_le_bytes());
+            memory[20..24].copy_from_slice(&2802u32.to_le_bytes());
+            assert_eq!(message2(&process, &frame), Some(0));
+            if round == 0 {
+                assert_eq!(word(&memory, 28), Some(service));
+            } else {
+                assert_eq!(word(&memory, 32), Some(0xe000_02c0));
+            }
+        }
+    }
+
+    #[test]
+    fn registry_entry_name_returns_the_product_name() {
+        let mut memory = [0; 1024];
+        let (process, _, local, _) = setup(&mut memory);
+        let service = io_registry_service(&process).unwrap();
+        memory.fill(0);
+        let mut captured = hex("131500001800000003240000030a000000000000fa0a0000");
+        captured[8..12].copy_from_slice(&service.to_le_bytes());
+        captured[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[..24].copy_from_slice(&captured);
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (24 << 32) | 0x1513,
+                ((local as u64) << 32) | service as u64,
+                2810 << 32,
+                (local as u64) << 32,
+                48,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 0), Some(0x1200));
+        assert_eq!(word(&memory, 4), Some(164));
+        assert_eq!(word(&memory, 20), Some(2910));
+        assert_eq!(word(&memory, 32), Some(0));
+        assert_eq!(&memory[36..39], b"P3\0");
+        assert_eq!(word(&memory, 164), Some(8));
+
+        let chosen = io_chosen_service(&process).unwrap();
+        frame.arguments[3] = ((local as u64) << 32) | chosen as u64;
+        memory[..24].fill(0);
+        memory[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&chosen.to_le_bytes());
+        memory[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[20..24].copy_from_slice(&2810u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(&memory[36..43], b"chosen\0");
+
+        let backlight = io_backlight_service(&process).unwrap();
+        frame.arguments[3] = ((local as u64) << 32) | backlight as u64;
+        memory[..24].fill(0);
+        memory[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        memory[4..8].copy_from_slice(&24u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&backlight.to_le_bytes());
+        memory[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[20..24].copy_from_slice(&2810u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(&memory[36..46], b"backlight\0");
     }
 
     #[test]

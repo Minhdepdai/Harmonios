@@ -3,6 +3,16 @@
 #include "bgra_frame.h"
 #include "ca_layer_renderer.h"
 
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <sys/mman.h>
+#include <unordered_map>
+#include <unistd.h>
+
 namespace hm::probe {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, const HmCacheImage *, uint64_t)
@@ -296,6 +306,13 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
     }
 }
 
+static void *GuestTextSymbol(const char *name) {
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym || !name) return nullptr;
+    return dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name[0] == '_' ? name + 1 : name);
+}
+
 static void *CreateSystemFontFromDisk(const char *path, double size) {
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -304,42 +321,253 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
     using CFURLCreate = void *(*)(void *, void *, int, bool);
     using CFStringCreate = void *(*)(void *, const char *, uint32_t);
     using CGDataProviderCreateWithURL = void *(*)(void *);
+    using CGDataProviderCopyData = void *(*)(void *);
+    using CFDataGetLength = int64_t (*)(void *);
+    using CFDataGetBytePtr = const uint8_t *(*)(void *);
     using CGFontCreateWithDataProvider = void *(*)(void *);
+    using CGFontGetNumberOfGlyphs = int64_t (*)(void *);
     using CTFontCreateWithGraphicsFontFn = void *(*)(void *, double, void *, void *);
+    using CTFontManagerCreateFontDescriptorsFromURL = void *(*)(void *, void **);
+    using CTFontCreateWithFontDescriptorFn = void *(*)(void *, double, void *);
     using CFReleaseFn = void (*)(const void *);
 
     const auto cfStringCreate = reinterpret_cast<CFStringCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString"));
     const auto cfUrlCreate = reinterpret_cast<CFURLCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFURLCreateWithFileSystemPath"));
     const auto cgDataCreate = reinterpret_cast<CGDataProviderCreateWithURL>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCreateWithURL"));
+    const auto cgDataCopy = reinterpret_cast<CGDataProviderCopyData>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGDataProviderCopyData"));
+    const auto cfDataLen = reinterpret_cast<CFDataGetLength>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFDataGetLength"));
+    const auto cfDataPtr = reinterpret_cast<CFDataGetBytePtr>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFDataGetBytePtr"));
     const auto cgFontCreate = reinterpret_cast<CGFontCreateWithDataProvider>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGFontCreateWithDataProvider"));
+    const auto cgFontGlyphs = reinterpret_cast<CGFontGetNumberOfGlyphs>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGFontGetNumberOfGlyphs"));
     const auto ctFontCreate = reinterpret_cast<CTFontCreateWithGraphicsFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateWithGraphicsFont"));
+    const auto ctMgrDescs = reinterpret_cast<CTFontManagerCreateFontDescriptorsFromURL>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontManagerCreateFontDescriptorsFromURL"));
+    const auto ctFontFromDesc = reinterpret_cast<CTFontCreateWithFontDescriptorFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateWithFontDescriptor"));
     const auto cfRelease = reinterpret_cast<CFReleaseFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease"));
 
-    if (!cfStringCreate || !cfUrlCreate || !cgDataCreate || !cgFontCreate || !ctFontCreate) return nullptr;
+    if (!cfStringCreate || !cfUrlCreate || !cgDataCreate || !ctFontCreate) return nullptr;
 
     void *str = cfStringCreate(nullptr, path, 0x08000100);
-    if (!str) return nullptr;
+    if (!str) { OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "DiskFont: CFString failed for %{public}s", path); return nullptr; }
     void *url = cfUrlCreate(nullptr, str, 0, false);
     if (cfRelease) cfRelease(str);
-    if (!url) return nullptr;
+    if (!url) { OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "DiskFont: CFURL failed for %{public}s", path); return nullptr; }
 
     void *prov = cgDataCreate(url);
-    if (cfRelease) cfRelease(url);
-    if (!prov) return nullptr;
-
-    void *gf = cgFontCreate(prov);
-    if (cfRelease) cfRelease(prov);
-    if (!gf) return nullptr;
-
+    if (prov && cgDataCopy && cfDataLen && cfDataPtr) {
+        void *data = cgDataCopy(prov);
+        const int64_t length = data ? cfDataLen(data) : -1;
+        const uint8_t *bytes = data ? cfDataPtr(data) : nullptr;
+        uint32_t magic = bytes ? (static_cast<uint32_t>(bytes[0]) << 24 | static_cast<uint32_t>(bytes[1]) << 16 |
+                                  static_cast<uint32_t>(bytes[2]) << 8 | static_cast<uint32_t>(bytes[3])) : 0;
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "DiskFont: %{public}s provider data length=%{public}lld magic=0x%{public}08x",
+            path, static_cast<long long>(length), magic);
+        if (data && cfRelease) cfRelease(data);
+    }
+    // TrueType collections fail through CGFontCreateWithDataProvider; ask the
+    // font manager for per-face descriptors instead and take the first face.
+    if (std::strstr(path, ".ttc") && ctMgrDescs && ctFontFromDesc) {
+        void *err = nullptr;
+        void *descs = ctMgrDescs(url, &err);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "DiskFont: %{public}s CTFontManagerCreateFontDescriptorsFromURL -> %{public}p err=%{public}p",
+            path, descs, err);
+        void *desc = nullptr;
+        using CFArrayGetCount = int64_t (*)(void *);
+        using CFArrayGetValue = void *(*)(void *, int64_t);
+        const auto cfArrayCount = reinterpret_cast<CFArrayGetCount>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetCount"));
+        const auto cfArrayValue = reinterpret_cast<CFArrayGetValue>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFArrayGetValueAtIndex"));
+        if (descs && cfArrayCount && cfArrayValue && cfArrayCount(descs) > 0) {
+            desc = cfArrayValue(descs, 0);
+            void *ctf = desc ? ctFontFromDesc(desc, size, nullptr) : nullptr;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "DiskFont: %{public}s ttc faces=%{public}lld firstFont=%{public}p",
+                path, static_cast<long long>(cfArrayCount(descs)), ctf);
+            if (descs && cfRelease) cfRelease(descs);
+            if (url && cfRelease) cfRelease(url);
+            url = nullptr;
+            if (ctf) return ctf;
+        } else if (descs && cfRelease) cfRelease(descs);
+        if (url && cfRelease) cfRelease(url);
+        url = nullptr;
+    }
+    void *gf = prov && cgFontCreate ? cgFontCreate(prov) : nullptr;
+    if (url && cfRelease) cfRelease(url);
+    if (prov && cfRelease) cfRelease(prov);
+    if (!gf) { OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "DiskFont: CGFont failed for %{public}s", path); return nullptr; }
+    if (cgFontGlyphs) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "DiskFont: %{public}s glyphs=%{public}lld", path, static_cast<long long>(cgFontGlyphs(gf)));
+    }
     void *ctf = ctFontCreate(gf, size, nullptr, nullptr);
     if (cfRelease) cfRelease(gf);
+    if (!ctf) { OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "DiskFont: CTFont failed for %{public}s", path); return nullptr; }
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "DiskFont: built font from %{public}s size=%{public}f", path, size);
     return ctf;
+}
+
+// SwiftUI reaches into CoreText directly, so patch the two lookup entry points
+// to serve fonts built from the staged files. CTFontCreateWithFontDescriptor
+// stays intact because the TTC path below needs its original implementation.
+static std::recursive_mutex g_diskFontLock;
+static std::unordered_map<uint64_t, void *> g_sizeFontCache;
+static thread_local bool g_creatingDiskFont = false;
+
+static void *DiskFontForRequest(double size, bool cjk) {
+    if (g_creatingDiskFont) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(g_diskFontLock);
+    const uint64_t key = (static_cast<uint64_t>(cjk ? 1 : 0) << 56) |
+        static_cast<uint64_t>(size * 4.0 + 0.5);
+    auto found = g_sizeFontCache.find(key);
+    if (found != g_sizeFontCache.end()) return found->second;
+    struct CreatingGuard {
+        CreatingGuard() { g_creatingDiskFont = true; }
+        ~CreatingGuard() { g_creatingDiskFont = false; }
+    } guard;
+    void *font = CreateSystemFontFromDisk(
+        cjk ? "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc"
+            : "/System/Library/Fonts/Core/SFUI.ttf", size);
+    if (!font && cjk) {
+        font = CreateSystemFontFromDisk("/System/Library/Fonts/Core/SFUI.ttf", size);
+    }
+    g_sizeFontCache.emplace(key, font);
+    return font;
+}
+
+static std::atomic<unsigned> g_patchCallsUIFont {0};
+static std::atomic<unsigned> g_patchCallsWithName {0};
+
+static void *Shim_CTFontCreateUIFontForLanguage(uint32_t kind, double size, void *language) {
+    const unsigned call = g_patchCallsUIFont.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call == 1 || call % 50 == 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "Patched CTFontCreateUIFontForLanguage call #%u kind=%{public}u size=%{public}f",
+            call, kind, size);
+    }
+    return DiskFontForRequest(size, true);
+}
+
+static void *Shim_CTFontCreateWithName(void *name, double size, void *matrix) {
+    const unsigned call = g_patchCallsWithName.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (call == 1 || call % 50 == 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "Patched CTFontCreateWithName call #%u size=%{public}f", call, size);
+    }
+    return DiskFontForRequest(size, true);
+}
+
+static bool InstallProloguePatch(void *target, void *shim, const char *label) {
+    if (!target || !shim) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "FontPatch %{public}s: missing target/shim", label);
+        return false;
+    }
+    target = reinterpret_cast<void *>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(target)));
+    const uintptr_t address = reinterpret_cast<uintptr_t>(target);
+    uintptr_t vmaStart = 0;
+    uintptr_t vmaEnd = 0;
+    unsigned long long fileOffset = 0;
+    char vmaPermissions[5] {};
+    char backingPath[256] {};
+    if (FILE *maps = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), maps)) {
+            unsigned long long start = 0;
+            unsigned long long end = 0;
+            unsigned long long offset = 0;
+            char permissions[5] {};
+            char path[256] {};
+            if (std::sscanf(line, "%llx-%llx %4s %llx %*s %*s %255s",
+                    &start, &end, permissions, &offset, path) == 5 &&
+                address >= start && address < end) {
+                vmaStart = start;
+                vmaEnd = end;
+                fileOffset = offset;
+                std::memcpy(vmaPermissions, permissions, sizeof(vmaPermissions));
+                std::memcpy(backingPath, path, sizeof(backingPath));
+                break;
+            }
+        }
+        std::fclose(maps);
+    }
+    const long hostPageSize = sysconf(_SC_PAGESIZE);
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+        "FontPatch %{public}s: target=%{public}p VMA=%{public}llx-%{public}llx %{public}s file=%{public}s offset=%{public}llx",
+        label, target, static_cast<unsigned long long>(vmaStart),
+        static_cast<unsigned long long>(vmaEnd), vmaPermissions, backingPath, fileOffset);
+    if (!vmaStart || !std::strchr(vmaPermissions, 'x') || !backingPath[0] ||
+        backingPath[0] == '[' || hostPageSize <= 0) return false;
+
+    const size_t pageSize = static_cast<size_t>(hostPageSize);
+    const uintptr_t page = address & ~static_cast<uintptr_t>(pageSize - 1);
+    const size_t patchSpan = ((address + 16 + pageSize - 1) &
+        ~static_cast<uintptr_t>(pageSize - 1)) - page;
+    if (page < vmaStart || patchSpan > vmaEnd - page) return false;
+
+    uint8_t trampoline[16] {};
+    const uint32_t ldrX16 = 0x58000090; // ldr x16, #8
+    const uint32_t brX16 = 0xD61F0200;  // br x16
+    const uint64_t shimAddr = reinterpret_cast<uint64_t>(shim);
+    std::memcpy(trampoline, &ldrX16, 4);
+    std::memcpy(trampoline + 4, &brX16, 4);
+    std::memcpy(trampoline + 8, &shimAddr, 8);
+
+    std::vector<uint8_t> patchedPage(patchSpan);
+    std::memcpy(patchedPage.data(), reinterpret_cast<const void *>(page), patchSpan);
+    std::memcpy(patchedPage.data() + (address - page), trampoline, sizeof(trampoline));
+    const int descriptor = memfd_create("hm-font-patch", 0);
+    if (descriptor < 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "FontPatch %{public}s: memfd_create failed errno=%{public}d", label, errno);
+        return false;
+    }
+    const ssize_t written = write(descriptor, patchedPage.data(), patchedPage.size());
+    const int writeError = errno;
+    if (written != static_cast<ssize_t>(patchedPage.size())) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "FontPatch %{public}s: memfd write=%{public}zd errno=%{public}d", label, written, writeError);
+        close(descriptor);
+        return false;
+    }
+    void *mapped = mmap(reinterpret_cast<void *>(page), patchSpan, PROT_READ | PROT_EXEC,
+        MAP_PRIVATE | MAP_FIXED, descriptor, 0);
+    const int mapError = errno;
+    close(descriptor);
+    if (mapped == MAP_FAILED) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "FontPatch %{public}s: executable replacement failed errno=%{public}d", label, mapError);
+        return false;
+    }
+    __builtin___clear_cache(reinterpret_cast<char *>(target),
+        reinterpret_cast<char *>(target) + sizeof(trampoline));
+    uint8_t readBack[16] {};
+    std::memcpy(readBack, target, sizeof(readBack));
+    const bool installed = std::memcmp(readBack, trampoline, sizeof(trampoline)) == 0;
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+        "FontPatch %{public}s executable replacement at %{public}p -> %{public}p readback=%{public}d",
+        label, target, shim, installed ? 1 : 0);
+    return installed;
+}
+
+static void InstallFontLookasidePatches() {
+    static bool attempted = false;
+    if (attempted) return;
+    attempted = true;
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym) return;
+    void *uiFontFn = dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateUIFontForLanguage");
+    void *withNameFn = dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateWithName");
+    InstallProloguePatch(uiFontFn, reinterpret_cast<void *>(&Shim_CTFontCreateUIFontForLanguage), "CTFontCreateUIFontForLanguage");
+    InstallProloguePatch(withNameFn, reinterpret_cast<void *>(&Shim_CTFontCreateWithName), "CTFontCreateWithName");
 }
 
 static void *(*g_orig_systemFontOfSize)(void *, void *, double) = nullptr;
 static void *(*g_orig_systemFontOfSizeWeight)(void *, void *, double, double) = nullptr;
 
 static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
+    static std::atomic<unsigned> hookCalls {0};
+    const unsigned call = hookCalls.fetch_add(1, std::memory_order_relaxed) + 1;
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
     using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
@@ -355,6 +583,17 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
         if (zhStr && cfRelease) cfRelease(zhStr);
         if (font) return font;
     }
+    // The CoreText font database is empty in this environment (no fontd),
+    // so every lookup above returns nil and text renders invisibly. Build
+    // the system font directly from the staged font files instead.
+    void *disk = CreateSystemFontFromDisk(
+        "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc", size);
+    if (!disk) disk = CreateSystemFontFromDisk("/System/Library/Fonts/Core/SFUI.ttf", size);
+    if (call == 1 || call % 25 == 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "systemFont hook call #%u size=%{public}f diskFont=%{public}p", call, size, disk);
+    }
+    if (disk) return disk;
     if (g_orig_systemFontOfSize) return g_orig_systemFontOfSize(self, _cmd, size);
     return nullptr;
 }
@@ -600,6 +839,76 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
             if (cfRelease) cfRelease(url);
         }
         if (cfRelease) cfRelease(str);
+    }
+
+    using CTFontManagerCreateDescriptorsFn = void *(*)(void *, void **);
+    using CTFontDescriptorCopyWithAttributesFn = void *(*)(void *, void *);
+    using CTFontManagerRegisterDescriptorsFn = bool (*)(void *, uint32_t, void **);
+    using CFArrayGetCountFn = int64_t (*)(void *);
+    using CFArrayGetValueFn = void *(*)(void *, int64_t);
+    const auto createDescriptors = reinterpret_cast<CTFontManagerCreateDescriptorsFn>(
+        GuestTextSymbol("_CTFontManagerCreateFontDescriptorsFromURL"));
+    const auto copyWithAttributes = reinterpret_cast<CTFontDescriptorCopyWithAttributesFn>(
+        GuestTextSymbol("_CTFontDescriptorCreateCopyWithAttributes"));
+    const auto registerDescriptors = reinterpret_cast<CTFontManagerRegisterDescriptorsFn>(
+        GuestTextSymbol("_CTFontManagerRegisterFontDescriptors"));
+    const auto arrayCount = reinterpret_cast<CFArrayGetCountFn>(GuestTextSymbol("_CFArrayGetCount"));
+    const auto arrayValue = reinterpret_cast<CFArrayGetValueFn>(GuestTextSymbol("_CFArrayGetValueAtIndex"));
+    void *aliasKey = cfStringCreate(nullptr, "CTFontPostScriptNameAliases", 0x08000100);
+    if (createDescriptors && copyWithAttributes && registerDescriptors && arrayCount && arrayValue &&
+        cfArrayCreate && aliasKey) {
+        const char *systemNames[] = {
+            ".AppleSystemUIFont", ".AppleSystemUIFontEmphasized", ".AppleSystemUIFontBold",
+            ".AppleSystemUIFontItalic", ".AppleSystemUIFontBoldItalic"
+        };
+        void *aliases[5] {};
+        for (size_t index = 0; index < 5; ++index) {
+            aliases[index] = cfStringCreate(nullptr, systemNames[index], 0x08000100);
+        }
+        void *aliasList = cfArrayCreate(nullptr, const_cast<const void **>(aliases), 5, nullptr);
+        void *attributes = callObjects(getClass("NSDictionary"), "dictionaryWithObject:forKey:", aliasList, aliasKey);
+        void *path = cfStringCreate(nullptr, "/System/Library/Fonts/Core/SFUI.ttf", 0x08000100);
+        void *url = path ? cfUrlCreate(nullptr, path, 0, false) : nullptr;
+        void *error = nullptr;
+        void *descriptors = url ? createDescriptors(url, &error) : nullptr;
+        void *baseDescriptor = descriptors && arrayCount(descriptors) > 0 ? arrayValue(descriptors, 0) : nullptr;
+        void *aliasDescriptor = baseDescriptor ? copyWithAttributes(baseDescriptor, attributes) : nullptr;
+        const void *descriptorValues[] = {aliasDescriptor};
+        void *registration = aliasDescriptor ? cfArrayCreate(nullptr, descriptorValues, 1, nullptr) : nullptr;
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "System font alias inputs: descriptors=%{public}p base=%{public}p alias=%{public}p registration=%{public}p registerFn=%{public}p",
+            descriptors, baseDescriptor, aliasDescriptor, registration, registerDescriptors);
+        bool registered = false;
+        sigjmp_buf aliasJump;
+        auto *previousProbe = activeProbe;
+        if (sigsetjmp(aliasJump, 1) == 0) {
+            activeProbe = &aliasJump;
+            registered = registration ? registerDescriptors(registration, 1, &error) : false;
+            activeProbe = previousProbe;
+        } else {
+            activeProbe = previousProbe;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "System font descriptor registration faulted");
+        }
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "System font aliases: descriptors=%{public}p base=%{public}p alias=%{public}p registered=%{public}d error=%{public}p",
+            descriptors, baseDescriptor, aliasDescriptor, registered ? 1 : 0, error);
+        if (registration && cfRelease) cfRelease(registration);
+        if (aliasDescriptor && cfRelease) cfRelease(aliasDescriptor);
+        if (descriptors && cfRelease) cfRelease(descriptors);
+        if (url && cfRelease) cfRelease(url);
+        if (path && cfRelease) cfRelease(path);
+        if (attributes && cfRelease) cfRelease(attributes);
+        if (aliasList && cfRelease) cfRelease(aliasList);
+        for (void *name : aliases) if (name && cfRelease) cfRelease(name);
+        if (cfRelease) cfRelease(aliasKey);
+
+        using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
+        const auto createSystemFont = reinterpret_cast<CTFontCreateUIFontFn>(GuestTextSymbol("_CTFontCreateUIFontForLanguage"));
+        void *font = createSystemFont ? createSystemFont(0, 32, nullptr) : nullptr;
+        void *family = font ? callObject(font, "familyName") : nullptr;
+        const char *name = family ? reinterpret_cast<const char *>(callObject(family, "UTF8String")) : nullptr;
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+            "System font after alias registration: font=%{public}p family=%{public}s", font, name ? name : "nil");
     }
 }
 
@@ -998,8 +1307,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         if (!isTextOrDrawingOrHosting) {
                             using FillColor = void (*)(void *, double, double, double, double);
                             using FillRect = void (*)(void *, double, double, double, double);
-                            const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
-                            const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                            const auto setFill = reinterpret_cast<FillColor>(GuestTextSymbol("_CGContextSetRGBFillColor"));
+                            const auto fillRect = reinterpret_cast<FillRect>(GuestTextSymbol("_CGContextFillRect"));
                             if (setFill && fillRect) {
                                 setFill(bctx, 1.0, 1.0, 1.0, 1.0);
                                 fillRect(bctx, 0, 0, bw, bh);
@@ -1248,10 +1557,13 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         void *labelClass = getClass("UILabel");
                         callObject(sv, "setNeedsLayout");
                         callObject(sv, "layoutIfNeeded");
+                        callObject(sv, "setNeedsDisplay");
                         void *svLayer = callObject(sv, "layer");
                         if (svLayer) {
                             callObject(svLayer, "setNeedsLayout");
                             callObject(svLayer, "layoutIfNeeded");
+                            callObject(svLayer, "setNeedsDisplay");
+                            callObject(svLayer, "displayIfNeeded");
                         }
                     }
                 }
@@ -1260,6 +1572,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         if (layer) {
             callObject(layer, "setNeedsLayout");
             callObject(layer, "layoutIfNeeded");
+            callObject(layer, "setNeedsDisplay");
+            callObject(layer, "displayIfNeeded");
         }
         callObject(getClass("CATransaction"), "flush");
         if (layer) {
@@ -1295,8 +1609,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         bitmapFormatProbeDone = true;
                         using FillColor = void (*)(void *, double, double, double, double);
                         using FillRect = void (*)(void *, double, double, double, double);
-                        const auto setFill = reinterpret_cast<FillColor>(GuestObjcRuntimeSymbol("_CGContextSetRGBFillColor"));
-                        const auto fillRect = reinterpret_cast<FillRect>(GuestObjcRuntimeSymbol("_CGContextFillRect"));
+                        const auto setFill = reinterpret_cast<FillColor>(GuestTextSymbol("_CGContextSetRGBFillColor"));
+                        const auto fillRect = reinterpret_cast<FillRect>(GuestTextSymbol("_CGContextFillRect"));
                         for (uint32_t info : {0x2000U, 0x2001U, 0x2002U, 0x2003U, 0x4001U, 0x4002U}) {
                             uint32_t probe[4] {};
                             void *probeCtx = createBitmapCtx(probe, 2, 2, 8, 8, colorSpace, info);
@@ -1312,6 +1626,272 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         }
                     }
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling renderInContext on layer %{public}p", layer);
+                    // Text gap probe: the text fixtures render nothing on device
+                    // while colors and shapes draw perfectly. Decide between a
+                    // clear dynamic label color and broken glyph rasterization.
+                    static bool textGapProbeDone = false;
+                    if (!textGapProbeDone) {
+                        textGapProbeDone = true;
+                        void *uiColorClass = getClass("UIColor");
+                        void *labelColor = uiColorClass ? callObject(uiColorClass, "labelColor") : nullptr;
+                        void *fixedBlack = uiColorClass ? callObject(uiColorClass, "blackColor") : nullptr;
+                        for (const auto &probe : {std::pair<const char *, void *>{"labelColor", labelColor},
+                                                  std::pair<const char *, void *>{"blackColor", fixedBlack}}) {
+                            if (!probe.second) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "Color probe %{public}s unavailable", probe.first);
+                                continue;
+                            }
+                            using GetRGBA = bool (*)(void *, void *, double *, double *, double *, double *);
+                            const auto implementation = lookup(probe.second, "getRed:green:blue:alpha:");
+                            double r = -1, g = -1, b = -1, a = -1;
+                            const bool ok = implementation ? reinterpret_cast<GetRGBA>(implementation)(
+                                probe.second, selector("getRed:green:blue:alpha:"), &r, &g, &b, &a) : false;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Color probe %{public}s ok=%{public}d rgba=%{public}f,%{public}f,%{public}f,%{public}f",
+                                probe.first, ok ? 1 : 0, r, g, b, a);
+                        }
+                        using CtxSetFill = void (*)(void *, double, double, double, double);
+                        using CtxFillRect = void (*)(void *, double, double, double, double);
+                        using CtxSetTextPos = void (*)(void *, double, double);
+                        using CTFontCreateWithNameFn = void *(*)(void *, double, void *);
+                        using CTLineCreateFn = void *(*)(void *);
+                        using CTLineDrawFn = void (*)(void *, void *);
+                        using AttrInitFn = void *(*)(void *, void *, void *, void *);
+                        const auto ctFontCreate = reinterpret_cast<CTFontCreateWithNameFn>(GuestTextSymbol("_CTFontCreateWithName"));
+                        const auto ctLineCreate = reinterpret_cast<CTLineCreateFn>(GuestTextSymbol("_CTLineCreateWithAttributedString"));
+                        const auto ctLineDraw = reinterpret_cast<CTLineDrawFn>(GuestTextSymbol("_CTLineDraw"));
+                        const auto setFill = reinterpret_cast<CtxSetFill>(GuestTextSymbol("_CGContextSetRGBFillColor"));
+                        const auto fillRect = reinterpret_cast<CtxFillRect>(GuestTextSymbol("_CGContextFillRect"));
+                        const auto setTextPos = reinterpret_cast<CtxSetTextPos>(GuestTextSymbol("_CGContextSetTextPosition"));
+                        using CTLineGetRunsFn = void *(*)(void *);
+                        using CTRunGlyphCountFn = int64_t (*)(void *);
+                        using CFArrayCountFn = int64_t (*)(void *);
+                        using CFArrayValueFn = void *(*)(void *, int64_t);
+                        using CTLineBoundsFn = double (*)(void *, double *, double *, double *);
+                        const auto ctLineRuns = reinterpret_cast<CTLineGetRunsFn>(GuestTextSymbol("_CTLineGetGlyphRuns"));
+                        const auto ctRunGlyphs = reinterpret_cast<CTRunGlyphCountFn>(GuestTextSymbol("_CTRunGetGlyphCount"));
+                        const auto cfArrayCount = reinterpret_cast<CFArrayCountFn>(GuestTextSymbol("_CFArrayGetCount"));
+                        const auto cfArrayValue = reinterpret_cast<CFArrayValueFn>(GuestTextSymbol("_CFArrayGetValueAtIndex"));
+                        const auto ctLineBounds = reinterpret_cast<CTLineBoundsFn>(GuestTextSymbol("_CTLineGetTypographicBounds"));
+                        auto logLine = [&](const char *label, void *line) {
+                            void *runs = line && ctLineRuns ? ctLineRuns(line) : nullptr;
+                            const int64_t count = runs && cfArrayCount ? cfArrayCount(runs) : -1;
+                            int64_t glyphs = 0;
+                            for (int64_t index = 0; runs && cfArrayValue && ctRunGlyphs && index < count; ++index) {
+                                glyphs += ctRunGlyphs(cfArrayValue(runs, index));
+                            }
+                            double ascent = -1, descent = -1, leading = -1;
+                            const double width = line && ctLineBounds ? ctLineBounds(line, &ascent, &descent, &leading) : -1;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Line contents %{public}s: line=%{public}p runs=%{public}p runCount=%{public}lld glyphs=%{public}lld width=%{public}f ascent=%{public}f descent=%{public}f",
+                                label, line, runs, static_cast<long long>(count), static_cast<long long>(glyphs), width, ascent, descent);
+                        };
+                        void *stringClass = getClass("NSString");
+                        void *fontName = stringClass ? callObjects(stringClass, "stringWithUTF8String:",
+                            const_cast<char *>("SFUIText")) : nullptr;
+                        void *font = (ctFontCreate && fontName) ? ctFontCreate(fontName, 64, nullptr) : nullptr;
+                        // Which font creation entry points actually yield a font?
+                        using UIFontLangFn = void *(*)(uint32_t, double, void *);
+                        const auto ctFontUI = reinterpret_cast<UIFontLangFn>(GuestTextSymbol("_CTFontCreateUIFontForLanguage"));
+                        void *lang = stringClass ? callObjects(stringClass, "stringWithUTF8String:",
+                            const_cast<char *>("zh-Hans")) : nullptr;
+                        for (uint32_t kind : {0U, 1U}) {
+                            void *uiFont = ctFontUI ? ctFontUI(kind, 32, lang) : nullptr;
+                            void *family = uiFont ? callObject(uiFont, "familyName") : nullptr;
+                            const char *familyName = family ? reinterpret_cast<const char *(*)(void *, void *)>(
+                                lookup(family, "UTF8String"))(family, selector("UTF8String")) : nullptr;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "UIFont probe kind=%{public}u font=%{public}p family=%{public}s",
+                                kind, uiFont, familyName ? familyName : "nil");
+                        }
+                        // Census: which registry-serving symbols exist, and is
+                        // anything registered under CTFontManager yet?
+                        {
+                            const char *want[] = {
+                                "_GSFontCreateUIFont", "_GSFontCopyUIFontDescriptor",
+                                "_GSFontCopySystemFontDescriptor", "_GSFontRegisterFont",
+                                "_GSFontSetSystemFont", "_GSFontRegisterURL",
+                                "_GSFontInitializeSystemFonts", "_GSFontCopyFontFamilyName",
+                                "_CTFontManagerCopyAvailableFontFamilyNames",
+                                "_CTFontCopyFamilyName", "_CTFontCopyPostScriptName",
+                                "_CTFontGetGlyphsForCharacters", "_CTTypesetterCreateWithAttributedString",
+                                "_CTTypesetterCreateLine"
+                            };
+                            for (const char *name : want) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "FontCensus %{public}s -> %{public}p", name,
+                                    GuestTextSymbol(name));
+                            }
+                            using CopyFamNamesFn = void *(*)();
+                            const auto copyFamNames = reinterpret_cast<CopyFamNamesFn>(
+                                GuestTextSymbol("_CTFontManagerCopyAvailableFontFamilyNames"));
+                            if (copyFamNames) {
+                                void *families = copyFamNames();
+                                using CFArrayGetCount = long (*)(void *);
+                                using CFArrayGetValue = void *(*)(void *, long);
+                                const auto famCount = reinterpret_cast<CFArrayGetCount>(GuestTextSymbol("_CFArrayGetCount"));
+                                const auto famValue = reinterpret_cast<CFArrayGetValue>(GuestTextSymbol("_CFArrayGetValueAtIndex"));
+                                const long count = families && famCount ? famCount(families) : -1;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "CTFontManagerCopyAvailableFontFamilyNames count=%{public}ld", count);
+                                for (long index = 0; famValue && index < count && index < 8; ++index) {
+                                    void *name = famValue(families, index);
+                                    const char *utf8 = name ? reinterpret_cast<const char *(*)(void *, void *)>(
+                                        lookup(name, "UTF8String"))(name, selector("UTF8String")) : nullptr;
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                        "  family[%{public}ld]=%{public}s", index, utf8 ? utf8 : "nil");
+                                }
+                            }
+                        }
+                        using CTCopyNameFn = void *(*)(void *);
+                        const auto ctCopyFamily = reinterpret_cast<CTCopyNameFn>(GuestTextSymbol("_CTFontCopyFamilyName"));
+                        const auto ctCopyPSName = reinterpret_cast<CTCopyNameFn>(GuestTextSymbol("_CTFontCopyPostScriptName"));
+                        using CTGlyphsForCharsFn = bool (*)(void *, const uint16_t *, uint16_t *, long);
+                        const auto ctGlyphsForChars = reinterpret_cast<CTGlyphsForCharsFn>(GuestTextSymbol("_CTFontGetGlyphsForCharacters"));
+                        void *namedFamily = font && ctCopyFamily ? ctCopyFamily(font) : nullptr;
+                        const char *namedFamilyName = namedFamily ? reinterpret_cast<const char *(*)(void *, void *)>(
+                            lookup(namedFamily, "UTF8String"))(namedFamily, selector("UTF8String")) : nullptr;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "CTFontCreateWithName(SFUIText) -> %{public}p family=%{public}s",
+                            font, namedFamilyName ? namedFamilyName : "nil");
+                        void *textA = stringClass ? callObjects(stringClass, "stringWithUTF8String:",
+                            const_cast<char *>("A")) : nullptr;
+                        void *text = stringClass ? callObjects(stringClass, "stringWithUTF8String:",
+                            const_cast<char *>("鸿")) : nullptr;
+                        void *attrKey = stringClass ? callObjects(stringClass, "stringWithUTF8String:",
+                            const_cast<char *>("NSFont")) : nullptr;
+                        void *attrs = (font && attrKey) ? callObjects(getClass("NSDictionary"),
+                            "dictionaryWithObject:forKey:", font, attrKey) : nullptr;
+                        void *attrAlloc = callObject(getClass("NSAttributedString"), "alloc");
+                        void *attrString = (attrAlloc && textA && attrs) ? reinterpret_cast<AttrInitFn>(lookup(attrAlloc, "initWithString:attributes:"))(
+                            attrAlloc, selector("initWithString:attributes:"), textA, attrs) : nullptr;
+                        void *line = (ctLineCreate && attrString) ? ctLineCreate(attrString) : nullptr;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Line probe A: attrs=%{public}p attrString=%{public}p line=%{public}p",
+                            attrs, attrString, line);
+                        logLine("named", line);
+                        // Bypass the empty font database: build fonts directly from
+                        // the staged font files and measure real glyph output.
+                        // The whole block runs under its own guard: a fault in any
+                        // single guest call is reported and skips the remainder.
+                        sigjmp_buf fontJump;
+                        auto *prevFontProbe = activeProbe;
+                        void *fileFont = nullptr;
+                        void *line2 = nullptr;
+                        void *line2ViaTypesetter = nullptr;
+                        void *glyphCtx2 = nullptr;
+                        bool fileGlyphsA = false;
+                        bool fileGlyphsCJK = false;
+                        const bool fontProbeFault = sigsetjmp(fontJump, 1) != 0;
+                        if (!fontProbeFault) {
+                        activeProbe = &fontJump;
+                        fileFont = CreateSystemFontFromDisk(
+                            "/System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc", 64);
+                        if (!fileFont) fileFont = CreateSystemFontFromDisk("/System/Library/Fonts/Core/SFUI.ttf", 64);
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Font-from-file (CreateSystemFontFromDisk): font=%{public}p", fileFont);
+                        if (fileFont && ctGlyphsForChars) {
+                            const uint16_t chA = 'A';
+                            const uint16_t chCJK = 0x9E3F; // 鸿
+                            uint16_t glyphsOut[2] = {0, 0};
+                            fileGlyphsA = ctGlyphsForChars(fileFont, &chA, glyphsOut, 1);
+                            fileGlyphsCJK = ctGlyphsForChars(fileFont, &chCJK, glyphsOut + 1, 1);
+                        }
+                        void *fileFamily = fileFont && ctCopyFamily ? ctCopyFamily(fileFont) : nullptr;
+                        const char *fileFamilyName = fileFamily ? reinterpret_cast<const char *(*)(void *, void *)>(
+                            lookup(fileFamily, "UTF8String"))(fileFamily, selector("UTF8String")) : nullptr;
+                        void *filePS = fileFont && ctCopyPSName ? ctCopyPSName(fileFont) : nullptr;
+                        const char *filePSName = filePS ? reinterpret_cast<const char *(*)(void *, void *)>(
+                            lookup(filePS, "UTF8String"))(filePS, selector("UTF8String")) : nullptr;
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Font-from-file: font=%{public}p family=%{public}s ps=%{public}s glyphsA=%{public}d glyphsCJK=%{public}d",
+                            fileFont, fileFamilyName ? fileFamilyName : "nil",
+                            filePSName ? filePSName : "nil", fileGlyphsA ? 1 : 0, fileGlyphsCJK ? 1 : 0);
+                        if (fileFont && ctLineCreate) {
+                            void *attrs2 = (fileFont && attrKey) ? callObjects(getClass("NSDictionary"),
+                                "dictionaryWithObject:forKey:", fileFont, attrKey) : nullptr;
+                            void *attrAlloc2 = callObject(getClass("NSAttributedString"), "alloc");
+                            void *attrString2 = (attrAlloc2 && textA && attrs2) ? reinterpret_cast<AttrInitFn>(lookup(attrAlloc2, "initWithString:attributes:"))(
+                                attrAlloc2, selector("initWithString:attributes:"), textA, attrs2) : nullptr;
+                            line2 = attrString2 ? ctLineCreate(attrString2) : nullptr;
+                            logLine("from-file", line2);
+                            using CTTypesetterCreateFn = void *(*)(void *);
+                            using CTTypesetterCreateLineFn = void *(*)(void *, long, long);
+                            const auto ctTypesetterCreate = reinterpret_cast<CTTypesetterCreateFn>(
+                                GuestTextSymbol("_CTTypesetterCreateWithAttributedString"));
+                            const auto ctTypesetterLine = reinterpret_cast<CTTypesetterCreateLineFn>(
+                                GuestTextSymbol("_CTTypesetterCreateLine"));
+                            void *typesetter = (ctTypesetterCreate && attrString2) ? ctTypesetterCreate(attrString2) : nullptr;
+                            line2ViaTypesetter = (ctTypesetterLine && typesetter) ? ctTypesetterLine(typesetter, 0, 1) : nullptr;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Font-from-file line probe A: attrs=%{public}p attrString=%{public}p line=%{public}p typesetter=%{public}p lineViaTypesetter=%{public}p",
+                                attrs2, attrString2, line2, typesetter, line2ViaTypesetter);
+                        }
+                        activeProbe = prevFontProbe;
+                        }
+                        if (fontProbeFault) {
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Font-from-file probe faulted; see earlier context");
+                        }
+                        uint32_t glyphProbe2[96 * 96] {};
+                        glyphCtx2 = createBitmapCtx(glyphProbe2, 96, 96, 8, 96 * 4, colorSpace, 0x2001);
+                        if (glyphCtx2 && setFill && fillRect) {
+                            setFill(glyphCtx2, 1, 1, 1, 1);
+                            fillRect(glyphCtx2, 0, 0, 96, 96);
+                        }
+                        if (glyphCtx2 && line2 && ctLineDraw && setTextPos) {
+                            setTextPos(glyphCtx2, 8, 80);
+                            ctLineDraw(line2, glyphCtx2);
+                        }
+                        uint32_t ink2 = 0;
+                        for (uint32_t pixel : glyphProbe2) {
+                            const uint8_t *c = reinterpret_cast<const uint8_t *>(&pixel);
+                            if (c[3] && c[0] + c[1] + c[2] < 600) ++ink2;
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Font-from-file glyph probe A: line=%{public}p ctx=%{public}p inkPixels=%{public}u/9216",
+                            line2, glyphCtx2, ink2);
+                        if (glyphCtx2) releaseCtx(glyphCtx2);
+                        uint32_t glyphProbe3[96 * 96] {};
+                        void *glyphCtx3 = createBitmapCtx(glyphProbe3, 96, 96, 8, 96 * 4, colorSpace, 0x2001);
+                        if (glyphCtx3 && setFill && fillRect) {
+                            setFill(glyphCtx3, 1, 1, 1, 1);
+                            fillRect(glyphCtx3, 0, 0, 96, 96);
+                        }
+                        if (glyphCtx3 && line2ViaTypesetter && ctLineDraw && setTextPos) {
+                            setTextPos(glyphCtx3, 8, 80);
+                            ctLineDraw(line2ViaTypesetter, glyphCtx3);
+                        }
+                        uint32_t ink3 = 0;
+                        for (uint32_t pixel : glyphProbe3) {
+                            const uint8_t *c = reinterpret_cast<const uint8_t *>(&pixel);
+                            if (c[3] && c[0] + c[1] + c[2] < 600) ++ink3;
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Font-from-file glyph probe A via typesetter: line=%{public}p inkPixels=%{public}u/9216",
+                            line2ViaTypesetter, ink3);
+                        if (glyphCtx3) releaseCtx(glyphCtx3);
+                        uint32_t glyphProbe[96 * 96] {};
+                        void *glyphCtx = createBitmapCtx(glyphProbe, 96, 96, 8, 96 * 4, colorSpace, 0x2001);
+                        if (glyphCtx && setFill && fillRect) {
+                            setFill(glyphCtx, 1, 1, 1, 1);
+                            fillRect(glyphCtx, 0, 0, 96, 96);
+                        }
+                        if (glyphCtx && line && ctLineDraw && setTextPos) {
+                            setTextPos(glyphCtx, 8, 80);
+                            ctLineDraw(line, glyphCtx);
+                        }
+                        uint32_t ink = 0;
+                        for (uint32_t pixel : glyphProbe) {
+                            const uint8_t *c = reinterpret_cast<const uint8_t *>(&pixel);
+                            if (c[3] && c[0] + c[1] + c[2] < 600) ++ink;
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Glyph rasterization probe: font=%{public}p line=%{public}p ctx=%{public}p inkPixels=%{public}u/9216",
+                            font, line, glyphCtx, ink);
+                        if (glyphCtx) releaseCtx(glyphCtx);
+                    }
                     sigjmp_buf renderJump;
                     auto *prevProbe = activeProbe;
                     if (sigsetjmp(renderJump, 1) == 0) {

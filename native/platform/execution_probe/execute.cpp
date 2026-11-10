@@ -1,6 +1,8 @@
 #include "internal.h"
 #include "frame_diagnostics.h"
+#include "render_server.h"
 #include "workers.h"
+#include <cstddef>
 
 namespace hm::probe {
 
@@ -11,12 +13,14 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
 {
     std::lock_guard<std::mutex> lock(probeMutex);
     const auto startingFrame = hm_frame_diagnostics_total_count();
+    AlternateSignalStack alternateSignalStack;
     struct sigaction action {};
     action.sa_sigaction = ProbeSignal;
-    action.sa_flags = SA_SIGINFO;
+    action.sa_flags = SA_SIGINFO | (alternateSignalStack.active ? SA_ONSTACK : 0);
     sigemptyset(&action.sa_mask);
     size_t installed = 0;
     for (; installed < signalCount; ++installed) {
+        if (signals[installed] == SIGTRAP) action.sa_flags |= SA_NODEFER;
         if (sigaction(signals[installed], &action, &previousActions[installed]) != 0) break;
     }
     if (installed != signalCount) {
@@ -105,6 +109,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
+        if (!InstallInitialDisplayConnectionObserver(cache)) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosScene",
+                "UIScreen initial-display AOT boundary does not match the loaded cache");
+        }
     }
 #if defined(__aarch64__)
     GuestWorkers workers(process, cache, activeApp);

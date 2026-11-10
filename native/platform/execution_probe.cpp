@@ -82,7 +82,8 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
     const auto signature = hm_prepare_code_signature(cache);
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared; platformBinary=%{public}d",
+        cache.platformBinary ? 1 : 0);
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
     if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
@@ -108,6 +109,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_fcntl(process, hm_objc_aot_fcntl);
             hm_process_set_vm_deallocate(process, hm_guest_vm_deallocate);
             hm_process_set_files(process, hm_guest_open, hm_guest_close, hm_guest_duplicate);
+            hm_process_set_mkdir(process, hm_guest_mkdir);
             hm_process_set_network(process, hm_guest_net_socket_create,
                 hm_guest_net_connect, hm_guest_net_send, hm_guest_net_receive,
                 hm_guest_net_shutdown, hm_guest_net_fcntl);
@@ -117,6 +119,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
             hm_process_set_directory_reader(process, hm_guest_read_directory);
             hm_process_set_code_signature(process, hm_guest_code_signature_blob);
+            hm_process_set_platform_binary(process, cache.platformBinary);
             hm_process_set_resolve_file_id(process, hm_guest_resolve_file_id);
             // Native evidence: control actually reached Apple dyld's entry.
             // App handoff remains a separate fact and must set appExecuted

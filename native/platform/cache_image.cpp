@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <array>
+#include <atomic>
 #include <sys/stat.h>
 #if defined(__aarch64__)
 #include <dlfcn.h>
@@ -59,6 +60,31 @@ extern "C" const uint8_t hm_ios_cache_descriptor_end[];
 extern "C" const uint8_t hm_ios_cache_data[];
 extern "C" const uint8_t hm_ios_cache_data_end[];
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
+struct HostSignalStack {
+    std::atomic<uintptr_t> base {0};
+    std::atomic<size_t> size {0};
+};
+std::array<HostSignalStack, 128> hostSignalStacks;
+extern "C" void hm_register_signal_stack(void *address, size_t size)
+{
+    const auto base = reinterpret_cast<uintptr_t>(address);
+    for (auto &stack : hostSignalStacks) {
+        uintptr_t empty = 0;
+        if (!stack.base.compare_exchange_strong(empty, base, std::memory_order_acq_rel)) continue;
+        stack.size.store(size, std::memory_order_release);
+        return;
+    }
+}
+extern "C" void hm_unregister_signal_stack(void *address)
+{
+    const auto base = reinterpret_cast<uintptr_t>(address);
+    for (auto &stack : hostSignalStacks) {
+        if (stack.base.load(std::memory_order_acquire) != base) continue;
+        stack.size.store(0, std::memory_order_release);
+        stack.base.store(0, std::memory_order_release);
+        return;
+    }
+}
 namespace {
 uint64_t Quad(const uint8_t *p) { uint64_t n; std::memcpy(&n, p, 8); return n; }
 struct Range {
@@ -123,6 +149,12 @@ bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8
     if (dataPager.Contains(address, size)) return dataPager.Access(address, size, protection);
     const auto stack = reinterpret_cast<uintptr_t>(cache->stack);
     if (address >= stack && size <= cache->stackSize && address - stack <= cache->stackSize - size) return (protection & ~3U) == 0;
+    for (const auto &signalStack : hostSignalStacks) {
+        const auto base = signalStack.base.load(std::memory_order_acquire);
+        const auto mapped = signalStack.size.load(std::memory_order_acquire);
+        if (base && address >= base && size <= mapped && address - base <= mapped - size)
+            return (protection & ~3U) == 0;
+    }
     const auto view = FindMapping(cache, address, size);
     if (!view.pages) return false;
     if (!size) return true;

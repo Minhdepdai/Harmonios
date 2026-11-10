@@ -786,9 +786,12 @@ napi_value Init(napi_env env, napi_value exports)
 }
 }
 
+#ifndef HM_NAPI_MODULE_NAME
+#define HM_NAPI_MODULE_NAME "harmonios"
+#endif
 static napi_module module = {
     .nm_version = 1, .nm_flags = 0, .nm_filename = nullptr,
-    .nm_register_func = Init, .nm_modname = "harmonios", .nm_priv = nullptr, .reserved = {0}
+    .nm_register_func = Init, .nm_modname = HM_NAPI_MODULE_NAME, .nm_priv = nullptr, .reserved = {0}
 };
 extern "C" __attribute__((constructor)) void RegisterHarmoniosModule()
 {

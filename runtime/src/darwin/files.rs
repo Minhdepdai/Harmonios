@@ -144,6 +144,29 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     Some(if error == 0 { 0 } else { EFAULT })
 }
 
+pub(super) fn mkdir(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let (parent, address, mode) = match frame.number {
+        136 => (AT_FDCWD, frame.arguments[0], frame.arguments[1]),
+        475 => (
+            frame.arguments[0] as i32,
+            frame.arguments[1],
+            frame.arguments[2],
+        ),
+        _ => return None,
+    };
+    let mut path = [0u8; MAX_PATH];
+    let size = match read_path(process, address, &mut path) {
+        Ok(size) => size,
+        Err(error) => return Some(error),
+    };
+    let (path, size) = match fstatat_path(process, parent, &path[..size]) {
+        Ok(resolved) => resolved,
+        Err(error) => return Some(error),
+    };
+    let callback = process.mkdir?;
+    Some(unsafe { callback(process.host_context, path.as_ptr(), size, mode as u32) })
+}
+
 pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
     let callback = process.file_stat?;
     let (address, mode) = match number {
@@ -283,8 +306,8 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
     Some(Ok(count as u64))
 }
 
-// Partial reads are legal BSD results. Bound trap-stack use without allocating
-// or touching host descriptor numbers supplied directly by a guest.
+// Keep the scratch buffer bounded without turning its size into a guest-visible
+// short read. CoreFoundation can request an entire property list in one call.
 pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
     let callback = process.file_read?;
     let copy_out = process.copy_out?;
@@ -299,7 +322,8 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     if length > i64::MAX as u64 {
         return Some(Err(EINVAL));
     }
-    if length != 0 && frame.arguments[1] == 0 {
+    let address = frame.arguments[1];
+    if length != 0 && (address == 0 || address.checked_add(length - 1).is_none()) {
         return Some(Err(EFAULT));
     }
     let offset = if matches!(frame.number as i32, 153 | 414) {
@@ -311,37 +335,44 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         -1
     };
     let mut bytes = [0u8; 4096];
-    let size = length.min(bytes.len() as u64) as usize;
-    let mut count = 0usize;
-    let error = unsafe {
-        callback(
-            process.host_context,
-            host,
-            bytes.as_mut_ptr(),
-            size,
-            offset,
-            &mut count,
-        )
-    };
-    if error != 0 {
-        return Some(Err(error));
-    }
-    if count > size {
-        return Some(Err(5));
-    }
-    if count != 0
-        && unsafe {
-            copy_out(
+    let mut transferred = 0;
+    let mut position = offset;
+    loop {
+        let size = (length - transferred).min(bytes.len() as u64) as usize;
+        let mut count = 0usize;
+        let error = unsafe {
+            callback(
                 process.host_context,
-                frame.arguments[1],
-                bytes.as_ptr(),
-                count,
+                host,
+                bytes.as_mut_ptr(),
+                size,
+                position,
+                &mut count,
             )
-        } != 0
-    {
-        return Some(Err(EFAULT));
+        };
+        let error = if error != 0 {
+            error
+        } else if count > size {
+            5
+        } else if count != 0 {
+            unsafe { copy_out(process.host_context, address + transferred, bytes.as_ptr(), count) }
+        } else {
+            0
+        };
+        if error != 0 {
+            return Some(if transferred == 0 { Err(error) } else { Ok(transferred) });
+        }
+        transferred += count as u64;
+        if count < size || transferred == length {
+            return Some(Ok(transferred));
+        }
+        if position >= 0 {
+            match position.checked_add(count as i64) {
+                Some(next) => position = next,
+                None => return Some(Ok(transferred)),
+            }
+        }
     }
-    Some(Ok(count as u64))
 }
 
 pub(super) fn seek(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
@@ -566,6 +597,63 @@ mod tests {
             assert!(process.files.host(3).is_none());
         }
         assert_eq!(host.calls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn file_reads_larger_than_scratch_buffer_deliver_all_bytes() {
+        struct ReadHost {
+            bytes: [u8; 6536],
+            position: usize,
+        }
+        unsafe extern "C" fn get(
+            context: *const c_void,
+            _: i32,
+            output: *mut u8,
+            size: usize,
+            offset: i64,
+            count: *mut usize,
+        ) -> u32 {
+            let host = &mut *context.cast_mut().cast::<ReadHost>();
+            let start = if offset < 0 { host.position } else { offset as usize };
+            *count = size.min(7000 - start);
+            for index in 0..*count {
+                *output.add(index) = ((start + index) % 251) as u8;
+            }
+            if offset < 0 {
+                host.position += *count;
+            }
+            0
+        }
+        unsafe extern "C" fn put(
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            let host = &mut *context.cast_mut().cast::<ReadHost>();
+            let start = (address - 0x100) as usize;
+            host.bytes[start..start + size].copy_from_slice(std::slice::from_raw_parts(data, size));
+            0
+        }
+        let mut host = ReadHost { bytes: [0; 6536], position: 0 };
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = (&mut host as *mut ReadHost).cast();
+        process.file_read = Some(get);
+        process.copy_out = Some(put);
+        assert_eq!(process.files.insert(91), Some(3));
+        for (number, offset) in [(3, 0), (153, 97)] {
+            let mut frame = TrapFrame {
+                number,
+                arguments: [3, 0x100, host.bytes.len() as u64, offset, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], host.bytes.len() as u64);
+            assert_eq!(host.position, host.bytes.len());
+            assert!(host.bytes.iter().enumerate().all(|(i, &byte)| {
+                byte == ((i + offset as usize) % 251) as u8
+            }));
+        }
     }
 
     #[test]
@@ -812,6 +900,16 @@ mod tests {
         process
     }
 
+    unsafe extern "C" fn make_dir(context: *const c_void, path: *const u8, size: usize, mode: u32) -> u32 {
+        let host = &mut *(context as *mut Host);
+        if path.is_null() || size != host.expected_size || mode != 0o755 {
+            return 22;
+        }
+        assert_eq!(std::slice::from_raw_parts(path, size), &host.expected[..size]);
+        host.calls.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
     fn host(path: &[u8]) -> Host {
         let mut host = Host::default();
         host.path[..path.len()].copy_from_slice(path);
@@ -878,6 +976,42 @@ mod tests {
         host.error = 13;
         assert_eq!(stat(&process, &frame, 339), Some(13));
         assert!(host.output.iter().all(|byte| *byte == 0xa5));
+    }
+
+    #[test]
+    fn mkdir_uses_the_validated_path_and_mode() {
+        let mut host = host(b"/Library/Caches");
+        let mut process = process(&mut host);
+        process.mkdir = Some(make_dir);
+        let mut call = frame(136, [0x100, 0o755, 0, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut call));
+        assert_eq!(call.result[0], 0);
+        assert_eq!(call.nzcv & super::super::CARRY, 0);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn mkdirat_resolves_fdcwd_and_registered_parent_paths() {
+        let mut host = host(b"/Library/Caches");
+        let mut process = process(&mut host);
+        process.mkdir = Some(make_dir);
+        let mut call = frame(475, [AT_FDCWD as u64, 0x100, 0o755, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut call));
+        assert_eq!(call.result[0], 0);
+        assert_eq!(call.nzcv & super::super::CARRY, 0);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 1);
+
+        let mut host = self::host(b"Caches");
+        let expected = b"/Library/Caches";
+        host.expected[..expected.len()].copy_from_slice(expected);
+        host.expected_size = expected.len();
+        let mut process = self::process(&mut host);
+        process.mkdir = Some(make_dir);
+        assert_eq!(process.files.insert_path(33, b"/Library"), Some(3));
+        let mut call = frame(475, [3, 0x100, 0o755, 0, 0, 0, 0, 0]);
+        assert!(process.dispatch(&mut call));
+        assert_eq!(call.result[0], 0);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

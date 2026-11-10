@@ -62,7 +62,17 @@ int main()
         return 1;
     }
     uint64_t registers[32] {};
+    for (size_t i = 0; i < 32; ++i) registers[i] = 0xabc000 + i;
     uint64_t stackPointer = 0;
+    if (!HmEntryPrologueSupported(HM_ENTRY_BRANCH_NEXT) ||
+        HmEntryReplayKindForInstruction(HM_ENTRY_BRANCH_NEXT) != HM_ENTRY_REPLAY_BRANCH_NEXT ||
+        !HmReplayEntryPrologue(HM_ENTRY_REPLAY_BRANCH_NEXT, stackPointer, registers, 32) ||
+        stackPointer != 0) {
+        return 3;
+    }
+    for (size_t i = 0; i < 32; ++i) {
+        if (registers[i] != 0xabc000 + i) return 4;
+    }
     if (HmReplayEntryPrologue(HM_ENTRY_REPLAY_NONE, stackPointer, registers, 32) ||
         HmReplayEntryPrologue(HM_ENTRY_REPLAY_STP_X29_X30_16, stackPointer, nullptr, 32) ||
         HmReplayEntryPrologue(HM_ENTRY_REPLAY_STP_X29_X30_16, stackPointer, registers, 29)) {

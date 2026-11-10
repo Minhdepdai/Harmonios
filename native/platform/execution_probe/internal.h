@@ -66,6 +66,37 @@ static_assert(offsetof(HmDynamicThreadStart, state) == 16, "dynamic thread state
 // Private implementation boundary. Keep the public ABI in execution_probe.h.
 namespace hm::probe {
 
+extern "C" void hm_register_signal_stack(void *, size_t);
+extern "C" void hm_unregister_signal_stack(void *);
+
+class AlternateSignalStack {
+public:
+    AlternateSignalStack() : storage_(4 * 1024 * 1024 / sizeof(std::max_align_t))
+    {
+        stack_t stack {};
+        stack.ss_sp = storage_.data();
+        stack.ss_size = storage_.size() * sizeof(std::max_align_t);
+        active = sigaltstack(&stack, &previous) == 0;
+        if (active) hm_register_signal_stack(stack.ss_sp, stack.ss_size);
+    }
+
+    ~AlternateSignalStack()
+    {
+        if (!active) return;
+        hm_unregister_signal_stack(storage_.data());
+        stack_t disabled {};
+        disabled.ss_flags = SS_DISABLE;
+        sigaltstack(&disabled, nullptr);
+        sigaltstack(&previous, nullptr);
+    }
+
+    bool active = false;
+
+private:
+    std::vector<std::max_align_t> storage_;
+    stack_t previous {};
+};
+
 // Safe-area state is also called by the NAPI bridge on non-ARM targets.
 extern std::atomic<double> g_safeTop, g_safeLeft, g_safeBottom, g_safeRight;
 

@@ -17,6 +17,21 @@ void AuditXpcServiceNames(const HmDarwinTrap &frame, bool dispatched)
         if (word(payload) == 0x40585043 && word(payload + 4) == 5 &&
                 word(payload + 8) == 0xf000) break;
     if (payload + 12 > size) return;
+    if (memmem(request, size, "rbs_selector", 12)) {
+        static unsigned selectorMessages = 0;
+        if (selectorMessages++ < 4) {
+            char encoded[1025] {};
+            constexpr char digits[] = "0123456789abcdef";
+            const auto bytes = std::min<size_t>(size, 512);
+            for (size_t index = 0; index < bytes; ++index) {
+                encoded[index * 2] = digits[request[index] >> 4];
+                encoded[index * 2 + 1] = digits[request[index] & 15];
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "RBS selector wire destination=0x%{public}x result=0x%{public}llx dispatched=%{public}d size=%{public}zu hex=%{public}s",
+                uint32_t(frame.arguments[3]), (unsigned long long)frame.result[0], dispatched, size, encoded);
+        }
+    }
     for (size_t offset = payload + 20; offset + 16 <= size; offset += 4) {
         if (std::memcmp(request + offset, "name\0\0\0\0", 8) || word(offset + 8) != 0x9000) continue;
         const auto length = word(offset + 12);
@@ -54,6 +69,22 @@ void AuditXpcServiceNames(const HmDarwinTrap &frame, bool dispatched)
             entry.dispatched = dispatched;
         }
         ++xpcServiceNames[slot].calls;
+        if (!std::strcmp(reinterpret_cast<const char *>(name), "com.apple.runningboard")) {
+            static unsigned runningBoardMessages = 0;
+            if (runningBoardMessages++ < 2) {
+                char encoded[513] {};
+                constexpr char digits[] = "0123456789abcdef";
+                const auto bytes = std::min<size_t>(size, 256);
+                for (size_t index = 0; index < bytes; ++index) {
+                    encoded[index * 2] = digits[request[index] >> 4];
+                    encoded[index * 2 + 1] = digits[request[index] & 15];
+                }
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "RBS service message destination=0x%{public}x result=0x%{public}llx dispatched=%{public}d size=%{public}zu hex=%{public}s",
+                    uint32_t(frame.arguments[3]), (unsigned long long)frame.result[0], dispatched,
+                    size, encoded);
+            }
+        }
     }
 }
 void AuditKeventChanges(const HmDarwinTrap &frame)
@@ -81,6 +112,12 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
         g_swiftUIRedLayerReady.store(true, std::memory_order_release);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Observed containerViewDrawRect in console! SwiftUI layout complete! Arming immediate scene snapshot!");
+    }
+    static unsigned coreAnimationMirrors = 0;
+    if ((memmem(bytes, size, "CoreAnimation", 13) != nullptr ||
+            memmem(bytes, size, "CASGetDisplays", 13) != nullptr) && coreAnimationMirrors++ < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "%{public}.*s", static_cast<int>(size), reinterpret_cast<const char *>(bytes));
     }
     // Keep the complete existing recent-console capture below. Mirroring every
     // write into HiLog can produce tens of thousands of entries per second,
@@ -127,6 +164,25 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
 void RecordTrap(uintptr_t pc, uintptr_t caller, const HmDarwinTrap &frame, bool dispatched,
     uint64_t indirect)
 {
+    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    static unsigned mainScreenAudits = 0;
+    if (base && activeGuest &&
+        (caller == base + 0x43e8e70ULL || caller == base + 0x4872d70ULL) &&
+        mainScreenAudits++ < 8) {
+        uint64_t display = 0;
+        hm_guest_copy_in(activeGuest, base + 0x67025308ULL,
+            reinterpret_cast<uint8_t *>(&display), sizeof(display));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Main-screen audit: caller=cache+0x%{public}llx CADisplay.mainDisplay=0x%{public}llx",
+            (unsigned long long)(caller - base), (unsigned long long)display);
+    }
+    if (base && caller == base + 0x44123d0ULL) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "CASGetDisplays mach call: number=%{public}lld a1=0x%{public}llx a2=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx",
+            (long long)frame.number, (unsigned long long)frame.arguments[1],
+            (unsigned long long)frame.arguments[2], (unsigned long long)frame.arguments[3],
+            (unsigned long long)frame.arguments[4]);
+    }
     // Keep both traces independent, including the ring cursor and budget.
     auto *records = inspectingUiSnapshot ? uiSnapshot.trace : trapTrace;
     const size_t capacity = inspectingUiSnapshot ? std::size(uiSnapshot.trace) : trapTraceCapacity;

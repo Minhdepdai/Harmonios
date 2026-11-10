@@ -16,6 +16,7 @@ struct HmCacheImage {
     uint64_t rebases = 0;
     uint64_t cacheFileDevice = 0, cacheFileInode = 0;
     bool dataPackRequired = false;
+    bool platformBinary = false;
     std::vector<uint8_t> entitlementsXml;
     std::vector<uint8_t> entitlementsDer;
     std::string error;

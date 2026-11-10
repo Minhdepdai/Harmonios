@@ -27,6 +27,69 @@ impl MigSubsystem for TaskSubsystem {
         let a = frame.arguments;
         match request.id {
             3405 => {
+                if request.word(32)? != 15 {
+                    if let Some(console) = process.console {
+                        let message = format!(
+                            "[HarmoniosProbe] task info flavor={} count={} size={} ndr={}\n",
+                            request.word(32)?,
+                            request.word(36)?,
+                            request.size,
+                            request.has_ndr_at(24)
+                        );
+                        unsafe {
+                            console(process.host_context, 2, message.as_ptr(), message.len());
+                        }
+                    }
+                }
+                if request.size == 40 && request.has_ndr_at(24) && request.word(32)? == 3 {
+                    if request.word(36)? < 4 {
+                        return Some(MigReply::failure(4));
+                    }
+                    const REPLY_SIZE: u32 = 40 + 4 * 4;
+                    if (a[6] as u32) < REPLY_SIZE {
+                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    }
+                    let mut reply = [0u8; 72];
+                    reply[24..32].copy_from_slice(&NDR);
+                    MigEncoder::write_word(&mut reply, 32, 0);
+                    MigEncoder::write_word(&mut reply, 36, 4);
+                    return Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: REPLY_SIZE as usize,
+                        complex: false,
+                    });
+                }
+                if request.size == 40 && request.has_ndr_at(24) && request.word(32)? == 4 {
+                    if request.word(36)? < 7 {
+                        return Some(MigReply::failure(4));
+                    }
+                    const REPLY_SIZE: u32 = 40 + 7 * 4;
+                    if (a[6] as u32) < REPLY_SIZE {
+                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    }
+                    let mut reply = [0u8; 72];
+                    reply[24..32].copy_from_slice(&NDR);
+                    MigEncoder::write_word(&mut reply, 32, 0);
+                    MigEncoder::write_word(&mut reply, 36, 7);
+                    return Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: REPLY_SIZE as usize,
+                        complex: false,
+                    });
+                }
+                if let Some(console) = process.console {
+                    let message = format!(
+                        "task audit info: size={} ndr={} flavor={} count={} receive=0x{:x}\n",
+                        request.size,
+                        request.has_ndr_at(24),
+                        request.word(32).unwrap_or(u32::MAX),
+                        request.word(36).unwrap_or(u32::MAX),
+                        a[6]
+                    );
+                    unsafe {
+                        console(process.host_context, 2, message.as_ptr(), message.len());
+                    }
+                }
                 if request.size != 40
                     || !request.has_ndr_at(24)
                     || request.word(32)? != 15
@@ -44,7 +107,7 @@ impl MigSubsystem for TaskSubsystem {
                 MigEncoder::write_word(&mut reply, 32, 0);
                 MigEncoder::write_word(&mut reply, 36, TOKEN_WORDS);
                 let token = [
-                    u32::MAX,    // unset audit id
+                    501,         // mobile-user audit id
                     501,         // effective uid
                     501,         // effective gid
                     501,         // real uid
@@ -279,5 +342,69 @@ impl MigSubsystem for TaskSubsystem {
             }
             _ => None,
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_thread_times_info_uses_the_four_word_reply_layout() {
+        let process = Process::new(42, 1, 99);
+        let mut bytes = [0u8; 40];
+        bytes[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0x203u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&3405u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&NDR);
+        bytes[32..36].copy_from_slice(&3u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&4u32.to_le_bytes());
+        let request = MachMessage::parse(&bytes).unwrap();
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0, 0, 0, 0, 0, 56, 0],
+            ..Default::default()
+        };
+        let Some(MigReply::Buffer { bytes, size, complex }) =
+            TaskSubsystem.dispatch(&process, &frame, &request)
+        else {
+            panic!("missing task thread times reply");
+        };
+        assert_eq!(size, 56);
+        assert!(!complex);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 4);
+        assert!(bytes[40..56].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn task_basic_info_32_uses_the_seven_word_reply_layout() {
+        let process = Process::new(42, 1, 99);
+        let mut bytes = [0u8; 40];
+        bytes[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0x203u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&3405u32.to_le_bytes());
+        bytes[24..32].copy_from_slice(&NDR);
+        bytes[32..36].copy_from_slice(&4u32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&7u32.to_le_bytes());
+        let request = MachMessage::parse(&bytes).unwrap();
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0, 0, 0, 0, 0, 68, 0],
+            ..Default::default()
+        };
+        let Some(MigReply::Buffer { bytes, size, complex }) =
+            TaskSubsystem.dispatch(&process, &frame, &request)
+        else {
+            panic!("missing task basic info reply");
+        };
+        assert_eq!(size, 68);
+        assert!(!complex);
+        assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0);
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 7);
+        assert!(bytes[40..68].iter().all(|byte| *byte == 0));
     }
 }

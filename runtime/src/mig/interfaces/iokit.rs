@@ -1,4 +1,6 @@
-use crate::darwin::ipc::{io_display_service, io_registry_service};
+use crate::darwin::ipc::{
+    io_backlight_service, io_chosen_service, io_display_service, io_registry_service,
+};
 use crate::darwin::{Process, TrapFrame};
 use crate::mig::encoder::MigEncoder;
 use crate::mig::message::{MachMessage, MigReply, MACH_RCV_TOO_LARGE, MACH_SEND_INVALID_DEST, NDR};
@@ -50,6 +52,16 @@ impl MigSubsystem for IOKitSubsystem {
                         // /product is a real IOPlatformDevice registry entry, not
                         // an alias for an AGX or display service.
                         let Some(service) = io_registry_service(process) else {
+                            return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                        };
+                        service
+                    } else if path == b"IODeviceTree:/chosen" {
+                        let Some(service) = io_chosen_service(process) else {
+                            return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                        };
+                        service
+                    } else if path == b"IODeviceTree:/backlight" {
+                        let Some(service) = io_backlight_service(process) else {
                             return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
                         };
                         service
@@ -145,7 +157,11 @@ impl MigSubsystem for IOKitSubsystem {
                 let property = &request.raw[52..name_end - 1];
                 if property != b"APTDevice"
                     && property != b"supports-apt"
+                    && property != b"supports-autodim"
+                    && property != b"display-corner-radius"
                     && property != b"artwork-display-gamut"
+                    && property != b"display-scale"
+                    && property != b"display-rotation"
                 {
                     if (a[6] as u32) < 36 {
                         return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
@@ -160,7 +176,7 @@ impl MigSubsystem for IOKitSubsystem {
                     })
                 } else {
                     let value_size = match property {
-                        b"supports-apt" => 8,
+                        b"supports-apt" | b"supports-autodim" | b"display-corner-radius" => 8,
                         b"artwork-display-gamut" => 12,
                         _ => 16,
                     };
@@ -179,13 +195,20 @@ impl MigSubsystem for IOKitSubsystem {
                     value[..4].copy_from_slice(&[0xd3, 0, 0, 0]);
                     if property == b"supports-apt" {
                         value[4..8].copy_from_slice(&0x8b00_0001u32.to_le_bytes());
+                    } else if matches!(property, b"supports-autodim" | b"display-corner-radius") {
+                        value[4..8].copy_from_slice(&0x8b00_0000u32.to_le_bytes());
                     } else if property == b"artwork-display-gamut" {
                         // Apple's native /product registry stores the CFString "P3".
                         value[4..8].copy_from_slice(&0x8900_0002u32.to_le_bytes());
                         value[8..12].copy_from_slice(b"P3\0\0");
                     } else {
+                        let number: u64 = match property {
+                            b"display-scale" => 2,
+                            b"display-rotation" => 0,
+                            _ => 1,
+                        };
                         value[4..8].copy_from_slice(&0x8400_0040u32.to_le_bytes());
-                        value[8..].copy_from_slice(&1u64.to_le_bytes());
+                        value[8..].copy_from_slice(&number.to_le_bytes());
                     }
                     if unsafe { write(process.host_context, output, value.as_ptr(), value_size) }
                         != 0

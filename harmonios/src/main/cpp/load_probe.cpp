@@ -2,15 +2,148 @@
 #include <dlfcn.h>
 #include <string>
 #include <hilog/log.h>
+#ifdef HM_CACHE_SHARDS_HEADER
+#include HM_CACHE_SHARDS_HEADER
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+#endif
 
 namespace {
 #ifndef HM_TARGET_LIBRARY_NAME
 #define HM_TARGET_LIBRARY_NAME "libhm_target.so"
 #endif
+#ifndef HM_CACHE_LIBRARY_NAME
+#define HM_CACHE_LIBRARY_NAME "libhm_ioscache.so"
+#endif
+#ifndef HM_RUNTIME_LIBRARY_NAME
+#define HM_RUNTIME_LIBRARY_NAME "libharmonios.so"
+#endif
+#ifndef HM_RUNTIME_MODULE_PATH
+#define HM_RUNTIME_MODULE_PATH "fun.oboard.hamintosh/hmruntime"
+#endif
 
 void *cacheHandle = nullptr;
 void *targetHandle = nullptr;
 void *runtimeHandle = nullptr;
+
+#ifdef HM_CACHE_SHARDS_HEADER
+struct ShardPathQuery {
+    const char *library;
+    std::string path;
+};
+
+int FindShardPath(dl_phdr_info *info, size_t, void *context)
+{
+    auto &query = *static_cast<ShardPathQuery *>(context);
+    const char *name = info->dlpi_name ? info->dlpi_name : "";
+    const char *slash = std::strrchr(name, '/');
+    if (std::strcmp(slash ? slash + 1 : name, query.library) == 0) {
+        query.path = name;
+        return 1;
+    }
+    return 0;
+}
+
+bool ReadShardBytes(int fd, uint64_t offset, uint8_t *bytes, size_t size)
+{
+    while (size) {
+        const auto count = pread(fd, bytes, size, static_cast<off_t>(offset));
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        bytes += count;
+        offset += count;
+        size -= count;
+    }
+    return true;
+}
+
+bool MapCacheShards(void *handle, std::string &error)
+{
+    static bool mapped = false;
+    static std::vector<void *> handles;
+    if (mapped) return true;
+    const auto base = static_cast<uint8_t *>(dlsym(handle, "hm_ios_cache_base"));
+    const auto descriptor = static_cast<const uint8_t *>(dlsym(handle, "hm_ios_cache_descriptor"));
+    if (!base || !descriptor) {
+        error = "cache shard shell symbols are missing";
+        return false;
+    }
+    uint64_t span;
+    std::memcpy(&span, descriptor + 24, sizeof(span));
+    struct ShardFile {
+        std::string library;
+        int fd = -1;
+        std::string path;
+        ~ShardFile() { if (fd >= 0) close(fd); }
+    };
+    std::vector<ShardFile> shards;
+    shards.reserve(sizeof(hmCacheShardRanges) / sizeof(hmCacheShardRanges[0]));
+    for (const auto &range : hmCacheShardRanges) {
+        if (!range.size || range.cacheOffset % 0x4000 || range.fileOffset % 0x4000 ||
+            range.size % 0x4000 || range.cacheOffset > span || range.size > span - range.cacheOffset ||
+            range.fileOffset > INT64_MAX || range.size > INT64_MAX - range.fileOffset) {
+            error = std::string("invalid cache shard range for ") + range.library;
+            return false;
+        }
+        auto found = shards.begin();
+        for (; found != shards.end(); ++found) {
+            if (found->library == range.library) break;
+        }
+        if (found == shards.end()) {
+            dlerror();
+            void *shardHandle = dlopen(range.library, RTLD_NOW | RTLD_LOCAL);
+            if (!shardHandle) {
+                const char *detail = dlerror();
+                error = std::string("cache shard dlopen failed for ") + range.library + ": " +
+                    (detail ? detail : "unknown");
+                return false;
+            }
+            handles.push_back(shardHandle);
+            ShardPathQuery query {range.library, {}};
+            dl_iterate_phdr(FindShardPath, &query);
+            if (query.path.empty()) {
+                error = std::string("cache shard path not found for ") + range.library;
+                return false;
+            }
+            shards.emplace_back();
+            found = shards.end() - 1;
+            found->library = range.library;
+            found->path = std::move(query.path);
+            found->fd = open(found->path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            if (found->fd < 0) {
+                error = std::string("cache shard open failed for ") + found->path + ": " + std::strerror(errno);
+                return false;
+            }
+        }
+        auto *destination = base + range.cacheOffset;
+        void *result = mmap(destination, range.size, PROT_READ | PROT_EXEC,
+            MAP_PRIVATE | MAP_FIXED, found->fd, static_cast<off_t>(range.fileOffset));
+        if (result == MAP_FAILED) {
+            error = std::string("cache shard mmap failed for ") + range.library + ": " + std::strerror(errno);
+            return false;
+        }
+        if (result != destination) {
+            munmap(result, range.size);
+            error = "cache shard mmap returned an unexpected address";
+            return false;
+        }
+        uint8_t expected[16];
+        if (!ReadShardBytes(found->fd, range.fileOffset, expected, sizeof(expected)) ||
+            std::memcmp(destination, expected, sizeof(expected)) != 0) {
+            error = std::string("cache shard byte check failed for ") + range.library;
+            return false;
+        }
+    }
+    mapped = true;
+    return true;
+}
+#endif
 
 napi_value Load(napi_env env, napi_callback_info info)
 {
@@ -19,7 +152,7 @@ napi_value Load(napi_env env, napi_callback_info info)
     napi_get_cb_info(env, info, &argc, &argument, nullptr, nullptr);
     char name[64] {};
     if (argc != 1 || napi_get_value_string_utf8(env, argument, name, sizeof(name), &size) != napi_ok ||
-        std::string(name) != "libhm_ioscache.so") {
+        std::string(name) != HM_CACHE_LIBRARY_NAME) {
         napi_throw_type_error(env, nullptr, "Expected the ioscache HSP library name");
         return nullptr;
     }
@@ -36,6 +169,16 @@ napi_value Load(napi_env env, napi_callback_info info)
     if (symbol) dladdr(symbol, &origin);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Preloaded cache ELF: %{public}s symbol=%{public}p",
         origin.dli_fname ? origin.dli_fname : "unknown", symbol);
+#ifdef HM_CACHE_SHARDS_HEADER
+    std::string shardError;
+    if (!MapCacheShards(cacheHandle, shardError)) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosLoad", "%{public}s", shardError.c_str());
+        napi_throw_error(env, nullptr, shardError.c_str());
+        return nullptr;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Mapped %{public}zu signed cache shard ranges",
+        sizeof(hmCacheShardRanges) / sizeof(hmCacheShardRanges[0]));
+#endif
     // Guest HAPs carry a module-named target library. Its direct DT_NEEDED
     // dependency pulls in the shared runtime before registering the descriptor
     // through a stable C ABI. The launcher intentionally has no target library.
@@ -63,14 +206,14 @@ napi_value Load(napi_env env, napi_callback_info info)
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad",
             "No application target loaded: %{public}s", targetError ? targetError : "not present");
     }
-    if (!runtimeHandle) runtimeHandle = dlopen("libharmonios.so", RTLD_NOW | RTLD_LOCAL);
+    if (!runtimeHandle) runtimeHandle = dlopen(HM_RUNTIME_LIBRARY_NAME, RTLD_NOW | RTLD_LOCAL);
     if (!runtimeHandle) {
         const char *error = dlerror();
         napi_throw_error(env, nullptr, error ? error : "Runtime dlopen failed after HSP preload");
         return nullptr;
     }
     napi_value exports;
-    if (napi_load_module_with_info(env, "libharmonios.so", "fun.oboard.hamintosh/hmruntime", &exports) != napi_ok) {
+    if (napi_load_module_with_info(env, HM_RUNTIME_LIBRARY_NAME, HM_RUNTIME_MODULE_PATH, &exports) != napi_ok) {
         napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded from hmruntime HSP"); return nullptr;
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Loaded shared runtime HSP after cache and target preload");
@@ -83,7 +226,7 @@ napi_value Probe(napi_env env, napi_callback_info)
     // dependency load failure in the actual runtime module.
     dlerror();
     static void *handle = nullptr;
-    if (!handle) handle = dlopen("libharmonios.so", RTLD_NOW | RTLD_LOCAL);
+    if (!handle) handle = dlopen(HM_RUNTIME_LIBRARY_NAME, RTLD_NOW | RTLD_LOCAL);
     const char *message = handle ? "Runtime loaded; native exports unavailable" : dlerror();
     napi_value result;
     napi_create_string_utf8(env, message ? message : "Runtime load failed without dlerror",

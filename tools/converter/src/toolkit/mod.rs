@@ -80,14 +80,53 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
         return Ok(());
     }
     match arg(&a, 0)? {
+        "verify-relinked-cache" => {
+            let llvm = Path::new("/Applications/DevEco-Studio.app/Contents/sdk/default/hms/native/BiSheng/bin/llvm-nm");
+            let result = cache_pack::verify_relinked_cache(
+                Path::new(arg(&a, 1)?),
+                Path::new(arg(&a, 2)?),
+                llvm,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "audit-arm64e-target" => {
+            let result = macho::audit_arm64e_target(Path::new(arg(&a, 1)?))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "prepare-arm64e-experiment" => {
+            let result =
+                macho::prepare_arm64e_experiment(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         "dump-backboard-headers" => headers::dump(
-            Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?),
+            Path::new(arg(&a, 1)?),
+            Path::new(arg(&a, 2)?),
             Path::new(option(&a, "--ipsw").ok_or("--ipsw required")?),
         ),
         "build" | "sign" => {
             let mut options = a[1..].to_vec();
             options.push("--build-only".into());
             device::execute(&options, false)
+        }
+        "inspect-zip-member" => {
+            let metadata = download::locate(arg(&a, 1)?, arg(&a, 2)?)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&metadata).map_err(|e| e.to_string())?
+            );
+            Ok(())
         }
         "fetch-zip-member" | "fetch-zip-member-aria2" => {
             let workers = option(&a, "--workers")
@@ -161,6 +200,20 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             Ok(())
         }
         "pack-cache" => {
+            if a.iter().any(|v| v == "--audit-full") {
+                let report = cache_pack::audit_full(Path::new(arg(&a, 1)?))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+                if report["failures"]
+                    .as_array()
+                    .is_some_and(|failures| !failures.is_empty())
+                {
+                    return Err("full cache image audit failed".into());
+                }
+                return Ok(());
+            }
             let clang=option(&a,"--clang").map(PathBuf::from).unwrap_or_else(||PathBuf::from("/Applications/DevEco-Studio.app/Contents/sdk/default/hms/native/BiSheng/bin/clang"));
             let pac_mode = match option(&a, "--pac") {
                 Some(value) => pacstrip::PacMode::parse(value)
@@ -174,6 +227,7 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
                 option(&a, "--pages").map(Path::new),
                 a.iter().any(|v| v == "--full"),
                 pac_mode,
+                option(&a, "--soname").unwrap_or("libhm_ioscache.so"),
             )?;
             println!("{}",serde_json::to_string_pretty(&serde_json::json!({"library":manifest["library"],"selectedBytes":manifest["selectedBytes"]})).map_err(|e|e.to_string())?);
             Ok(())
@@ -297,12 +351,24 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             Ok(())
         }
         "cache-address" => {
-            let base = option(&a, "--runtime-base").map(cache_debug::number).transpose()?;
-            println!("{}", cache_debug::address(Path::new(arg(&a, 1)?), cache_debug::number(arg(&a, 2)?)?, base)?);
+            let base = option(&a, "--runtime-base")
+                .map(cache_debug::number)
+                .transpose()?;
+            println!(
+                "{}",
+                cache_debug::address(
+                    Path::new(arg(&a, 1)?),
+                    cache_debug::number(arg(&a, 2)?)?,
+                    base
+                )?
+            );
             Ok(())
         }
         "cache-objc-class" => {
-            println!("{}", cache_debug::objc_class(Path::new(arg(&a, 1)?), cache_debug::number(arg(&a, 2)?)?)?);
+            println!(
+                "{}",
+                cache_debug::objc_class(Path::new(arg(&a, 1)?), cache_debug::number(arg(&a, 2)?)?)?
+            );
             Ok(())
         }
         "cache-selector" => {
@@ -346,4 +412,6 @@ pub(crate) fn pack_target(input: &Path, out: &Path) -> Result<()> {
     macho::pack(input, out, "target")
 }
 
-pub(crate) fn app_command(args: &[String]) -> Result<()> { apps::execute(args) }
+pub(crate) fn app_command(args: &[String]) -> Result<()> {
+    apps::execute(args)
+}

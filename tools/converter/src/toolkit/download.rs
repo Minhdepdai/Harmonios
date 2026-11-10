@@ -87,7 +87,7 @@ fn half(b: &[u8], p: usize) -> Result<usize> {
             .unwrap(),
     ) as usize)
 }
-fn locate(url: &str, member: &str) -> Result<Value> {
+pub fn locate(url: &str, member: &str) -> Result<Value> {
     let (tail, r, etag) = fetch(url, "-131072")?;
     let bounds = r
         .strip_prefix("bytes ")
@@ -345,7 +345,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut served = 0;
-            while served < 4 && Instant::now() < deadline {
+            while served < 7 && Instant::now() < deadline {
                 let (mut s, _) = match listener.accept() {
                     Ok(s) => s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -388,7 +388,7 @@ mod tests {
                 s.write_all(body).unwrap();
                 served += 1;
             }
-            assert_eq!(served, 4);
+            assert_eq!(served, 7);
         });
         let dir = std::env::temp_dir().join(format!(
             "harmonios-download-test-{}",
@@ -396,6 +396,16 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("member");
+        let metadata = locate(
+            &format!("http://{address}/fixture.zip"),
+            "Payload/Test.app/Test",
+        )
+        .unwrap();
+        assert_eq!(metadata["size"], payload.len() as u64);
+        assert!(
+            !out.exists(),
+            "inspecting metadata must not create a download"
+        );
         let result = download(
             &format!("http://{address}/fixture.zip"),
             "Payload/Test.app/Test",

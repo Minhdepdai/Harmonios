@@ -73,6 +73,7 @@ bool GuestWorkers::Stop() {
     }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
+        AlternateSignalStack alternateSignalStack;
         worker.tid = pthread_self();
         bool initialized = false, attached = false;
         const auto self = worker.allocation + Guard + Stack;
@@ -199,6 +200,19 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
                 if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                    uint32_t instruction = 0;
+                    hm_guest_copy_in(cache, faultPc, reinterpret_cast<uint8_t *>(&instruction), sizeof(instruction));
+                    char methodName[128] {};
+                    const auto selectorAddress = hm_pac_strip_data(faultArguments[1]);
+                    for (size_t index = 0; index + 1 < sizeof(methodName); ++index) {
+                        if (hm_guest_copy_in(cache, selectorAddress + index,
+                                reinterpret_cast<uint8_t *>(methodName + index), 1) || !methodName[index]) break;
+                    }
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Worker first stop: signal=%{public}d pc=0x%{public}llx offset=0x%{public}llx instruction=0x%{public}x activeProbe=%{public}p stopping=%{public}d selector=%{public}s",
+                        caughtSignal, (unsigned long long)faultPc,
+                        (unsigned long long)(faultPc - guestBegin), instruction, activeProbe,
+                        stopping.load(std::memory_order_acquire) ? 1 : 0, methodName);
                     worker.primaryFault = Stop();
                 }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
@@ -258,10 +272,11 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 }
                 worker.diagnostics += detail.str();
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx",
+                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx detail=%{public}s",
                     (unsigned long long)id, worker.primaryFault ? 1 : 0, worker.signal,
                     (long long)worker.syscall, (unsigned long long)worker.pc,
-                    (unsigned long long)worker.lr, (unsigned long long)worker.address);
+                    (unsigned long long)worker.lr, (unsigned long long)worker.address,
+                    worker.diagnostics.c_str());
             }
             GuestWaitLeave();
         }
@@ -270,6 +285,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
     }
 
 void GuestWorkers::RunDynamic() {
+        AlternateSignalStack alternateSignalStack;
         dynamicTid = pthread_self();
         activeProcess = process; activeGuest = cache; activeApp = app;
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;

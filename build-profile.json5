@@ -94,6 +94,8 @@
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_uikit_counter_844b2512", "srcPath": "./apps/guest_uikit_counter_844b2512",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_uikit_text_dbdda953", "srcPath": "./apps/guest_uikit_text_dbdda953",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_uikit_weather_a33e120e", "srcPath": "./apps/guest_uikit_weather_a33e120e",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_uikit_weather_afe59fda", "srcPath": "./apps/guest_uikit_weather_afe59fda",

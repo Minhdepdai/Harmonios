@@ -37,7 +37,8 @@ pub fn build_stack(
     if token == 0 {
         token = 1;
     }
-    let env_entries = [
+    let mut env_entries = [
+        "HOME=/var/mobile",
         "MallocAllowInternalSecurity=1",
         "MallocSecureAllocator=0",
         "MallocNanoZone=0",
@@ -45,7 +46,12 @@ pub fn build_stack(
         // pinpoints the framework whose static init does not complete.
         "DYLD_PRINT_INITIALIZERS=1",
         "DYLD_PRINT_STATISTICS=1",
-    ];
+    ]
+    .to_vec();
+    if executable.ends_with("SpringBoard.app/SpringBoard") {
+        // BoardServices reads its service domains from the bundle's Info.plist.
+        env_entries.push("XPC_SERVICE_NAME=com.apple.SpringBoard");
+    }
     let apple_entries = [
         format!("executable_path={executable}"),
         format!("ptr_munge=0x{token:016x}"),
@@ -88,7 +94,7 @@ pub fn build_stack(
         apple_at += entry.len() + 1;
     }
     let mut env_at = env_offset;
-    for entry in env_entries {
+    for entry in &env_entries {
         bytes[env_at..env_at + entry.len()].copy_from_slice(entry.as_bytes());
         env_at += entry.len() + 1;
     }
@@ -174,7 +180,7 @@ mod tests {
         assert_eq!(word(1), 1);
         assert_eq!(word(2), layout.argument_pointer);
         assert_eq!(word(3), 0);
-        const ENVS: usize = 5;
+        const ENVS: usize = 6;
         for i in 0..ENVS {
             assert!(
                 i == 0 || word(4 + i) > word(4 + i - 1),
@@ -182,6 +188,8 @@ mod tests {
             );
         }
         assert_eq!(word(4 + ENVS), 0);
+        let home = (word(4) - base) as usize;
+        assert!(bytes[home..].starts_with(b"HOME=/var/mobile\0"));
         let apple_index = 4 + ENVS + 1;
         assert_eq!(word(apple_index), layout.apple_pointer);
         assert!(word(apple_index + 1) > word(apple_index));
@@ -199,6 +207,28 @@ mod tests {
         assert_ne!(token, b"0x0000000000000000");
         let third = (word(apple_index + 2) - base) as usize;
         assert!(bytes[third..].starts_with(b"ptrauth_disabled=1\0"));
+    }
+
+    #[test]
+    fn springboard_stack_keeps_service_domains_in_the_bundle() {
+        let mut bytes = vec![0u8; 16384];
+        let base = 0x1000_0000;
+        let layout = build_stack(
+            &mut bytes,
+            base,
+            0x2000_0000,
+            "/apps/SpringBoard.app/SpringBoard",
+        )
+        .unwrap();
+        let offset = (layout.stack_pointer - base) as usize;
+        let word = |index: usize| {
+            let start = offset + index * 8;
+            u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+        };
+        let xpc_service = (word(10) - base) as usize;
+        assert!(bytes[xpc_service..].starts_with(b"XPC_SERVICE_NAME=com.apple.SpringBoard\0"));
+        assert_eq!(word(11), 0);
+        assert!(!bytes.windows(17).any(|window| window == b"BSServiceDomains="));
     }
 
     #[test]

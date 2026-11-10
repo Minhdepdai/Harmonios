@@ -244,6 +244,30 @@ struct Index {
     this.appsList = Array.from(byBundle.values());
   }
 
+  private enterSimulator(): void {
+    this.loadInstalledApps();
+    const springBoard = this.appsList.find((app: AppItem) => app.bundleId === 'com.apple.springboard');
+    if (!springBoard) {
+      this.getUIContext().getPromptAction().showToast({
+        message: 'SpringBoard 尚未安装，无法进入模拟器', duration: 3000
+      });
+      return;
+    }
+    this.ensureRuntime().cancelDiagnostics();
+    this.detachRenderSurface();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const want: Want = {
+      bundleName: 'fun.oboard.hamintosh', moduleName: springBoard.moduleName,
+      abilityName: springBoard.abilityName,
+      parameters: { 'bundleId': springBoard.bundleId, 'appName': springBoard.name }
+    };
+    context.startAbility(want).catch((error: BusinessError) => {
+      this.getUIContext().getPromptAction().showToast({
+        message: `无法启动 SpringBoard: ${error.message}`, duration: 3000
+      });
+    });
+  }
+
   private appendLog(type: 'guest' | 'system', line: string): void {
     const time = new Date().toLocaleTimeString();
     const formatted = `[${time}] ${line}`;
@@ -616,18 +640,9 @@ struct Index {
         .backgroundColor($r('sys.color.ohos_id_color_component_normal'))
         .borderRadius(14)
       } else {
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-            .fontSize(14)
-            .fontColor(['#34C759'])
-          Text('Darwin Ready')
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .padding({ left: 8, right: 10, top: 4, bottom: 4 })
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(12)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        Button('进入模拟器')
+          .fontSize(12)
+          .onClick(() => this.enterSimulator())
       }
     }
     .width('100%')
@@ -655,18 +670,9 @@ struct Index {
 
         Blank()
 
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-            .fontSize(14)
-            .fontColor(['#34C759'])
-          Text('Darwin Ready')
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .padding({ left: 8, right: 10, top: 4, bottom: 4 })
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(12)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        Button('进入模拟器')
+          .fontSize(12)
+          .onClick(() => this.enterSimulator())
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 8 })

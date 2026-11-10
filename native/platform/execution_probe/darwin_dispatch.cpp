@@ -107,6 +107,11 @@ bool DispatchDarwinTrap(int number, void *context)
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+    if (guestBegin && pc == guestBegin + 0xc76061cULL) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "cache+0xc76061c reached activeProbe=%{public}p proc=%{public}p instruction=0x%{public}x",
+            activeProbe, proc, instruction);
+    }
     // Provision the QuartzCore render-server port global (verified write): the
     // guest's mach_port_type gate then passes and CA connects to the local stub,
     // exposing the real render-server protocol on-device.
@@ -141,9 +146,51 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
 #if defined(HM_HAS_AOT_TARGET)
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x2eb19078ULL) {
+        if (static_cast<int32_t>(state.regs[0]) < 1) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "proc_pidinfo entry pid=%{public}d flavor=0x%{public}llx lr=cache+0x%{public}llx",
+                static_cast<int>(state.regs[0]), (unsigned long long)state.regs[1],
+                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin));
+            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
+                uint64_t words[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(words), sizeof(words))) break;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "proc_pidinfo frame %{public}u=cache+0x%{public}llx", index,
+                    (unsigned long long)(hm_pac_strip_instruction(words[1]) - guestBegin));
+                if (words[0] <= fp) break;
+                fp = words[0] & 0x0000ffffffffffffULL;
+            }
+        }
+        state.pc += 4;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0xc32c780ULL) {
+        auto *handle = CreateCurrentProcessHandle();
+        if (!handle) return false;
+        state.regs[0] = reinterpret_cast<uintptr_t>(handle);
+        state.pc = state.regs[30];
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0xc32c61cULL) {
+        auto *identity = CreateCurrentProcessIdentity();
+        if (!identity) return false;
+        state.regs[0] = reinterpret_cast<uintptr_t>(identity);
+        state.pc = state.regs[30];
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x45059d38ULL) {
+        PostInitialDisplayConnections(activeGuest);
+        state.regs[30] = pc + 4;
+        state.pc = guestBegin + 0x48009d90ULL;
+        trapCount.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x491407cULL) {
-        // UIApplicationMain is observed only: sharedApplication is still nil at
-        // this early point, so scene creation belongs at CFRunLoopRun below.
         state.pc = pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -204,7 +251,12 @@ bool DispatchDarwinTrap(int number, void *context)
         return true;
     }
 #endif
-    if ((instruction & 0xffe0001fU) == 0xd4400000U) {
+    if (pc == guestBegin + 0xf99409cULL && instruction == 0xd4200000U) {
+        LogBoardServicesAssertion(state.regs);
+    }
+    if ((instruction & 0xffe0001fU) == 0xd4400000U ||
+        ((pc == guestBegin + 0xf8a1450ULL || pc == guestBegin + 0x44f3b5f4ULL) &&
+            instruction == 0xd4200000U)) {
         // Audited diagnostic HLT inserted by pack_cache. Record all argument
         // registers and stop without pretending to skip the original call.
         HmDarwinTrap record {};
@@ -214,6 +266,50 @@ bool DispatchDarwinTrap(int number, void *context)
             for (size_t i = 0; i < std::size(diagnosticRegisters); ++i)
                 diagnosticRegisters[i] = state.regs[i];
             capturedDiagnosticRegisters = true;
+        }
+        static unsigned diagnosticStacks = 0;
+        if (diagnosticStacks++ < 2) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "diagnostic BRK pc=cache+0x%{public}llx lr=cache+0x%{public}llx x19=0x%{public}llx",
+                (unsigned long long)(pc - guestBegin),
+                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
+                (unsigned long long)state.regs[19]);
+            uint64_t words[4] {};
+            hm_guest_copy_in(activeGuest, state.regs[19], reinterpret_cast<uint8_t *>(words), sizeof(words));
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "diagnostic x19 words: 0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
+                (unsigned long long)words[0], (unsigned long long)words[1],
+                (unsigned long long)words[2], (unsigned long long)words[3]);
+            char text[257] {};
+            for (size_t index = 0; index < 256; ++index) {
+                const char byte = reinterpret_cast<const char *>(state.regs[19] + 16)[index];
+                text[index] = byte >= 32 && byte < 127 ? byte : 0;
+                if (!text[index]) break;
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "diagnostic text: %{public}s", text);
+            using ObjectClass = void *(*)(void *);
+            using ClassName = const char *(*)(void *);
+            const auto objectClass = reinterpret_cast<ObjectClass>(GuestObjcRuntimeSymbol("_object_getClass"));
+            const auto className = reinterpret_cast<ClassName>(GuestObjcRuntimeSymbol("_class_getName"));
+            for (size_t index = 20; index <= 25; ++index) {
+                const auto object = reinterpret_cast<void *>(state.regs[index]);
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "diagnostic x%{public}zu=0x%{public}llx class=%{public}s", index,
+                    (unsigned long long)state.regs[index],
+                    object && objectClass && className ? className(objectClass(object)) : "<none>");
+            }
+            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+            for (unsigned index = 0; index < 16 && fp && !(fp & 15); ++index) {
+                uint64_t frame[2] {};
+                std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof(frame));
+                const auto caller = hm_pac_strip_instruction(frame[1]);
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "diagnostic frame %{public}u=cache+0x%{public}llx", index,
+                    (unsigned long long)(caller - guestBegin));
+                if (frame[0] <= fp) break;
+                fp = frame[0] & 0x0000ffffffffffffULL;
+            }
         }
         RecordTrap(pc, state.regs[30], record, false);
         trapCount.fetch_add(1, std::memory_order_relaxed);
@@ -394,6 +490,29 @@ bool DispatchDarwinTrap(int number, void *context)
         if (activeProbe) siglongjmp(*activeProbe, 1);
         return false;
     }
+    if (frame.number == 336 && static_cast<int32_t>(frame.arguments[1]) < 1) {
+        static unsigned pathEntryLogs = 0;
+        if (pathEntryLogs++ < 2) {
+            uint64_t token[4] {};
+            hm_guest_copy_in(activeGuest, state.sp, reinterpret_cast<uint8_t *>(token), sizeof(token));
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "proc path entry pc=cache+0x%{public}llx lr=cache+0x%{public}llx words=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
+                (unsigned long long)(pc - guestBegin),
+                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
+                (unsigned long long)token[0], (unsigned long long)token[1],
+                (unsigned long long)token[2], (unsigned long long)token[3]);
+            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
+                uint64_t frameWords[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "proc path entry frame %{public}u=cache+0x%{public}llx", index,
+                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
+                if (frameWords[0] <= fp) break;
+                fp = frameWords[0] & 0x0000ffffffffffffULL;
+            }
+        }
+    }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
     {
         const int64_t n = frame.number;
@@ -431,6 +550,15 @@ bool DispatchDarwinTrap(int number, void *context)
             static_cast<uint32_t>(frame.arguments[4] >> 32),
             static_cast<unsigned long long>(frame.arguments[2] >> 32),
             (unsigned long long)frame.arguments[1]);
+    }
+    if (frame.number == -47 && (frame.arguments[4] >> 32) == 3405) {
+        uint32_t auditReply[18] {};
+        hm_guest_copy_in(activeGuest, frame.arguments[0], reinterpret_cast<uint8_t *>(auditReply), sizeof(auditReply));
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "task audit reply mach=0x%{public}llx bits=0x%{public}x ret=0x%{public}x count=0x%{public}x token=0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x",
+            (unsigned long long)frame.result[0], auditReply[0], auditReply[8], auditReply[9],
+            auditReply[10], auditReply[11], auditReply[12], auditReply[13], auditReply[14],
+            auditReply[15], auditReply[16], auditReply[17]);
     }
     static constexpr bool kLogMachMessages = false;
     if (kLogMachMessages && inspectingUiSnapshot && frame.number != -47 && frame.number < 0) {
@@ -498,12 +626,57 @@ bool DispatchDarwinTrap(int number, void *context)
             (long long)frame.number, dispatched, (unsigned long long)pc);
         return false;
     }
+    if (frame.number == 336 && static_cast<int32_t>(frame.arguments[1]) < 1) {
+        static unsigned pathTokenLogs = 0;
+        if (pathTokenLogs++ < 2) {
+            uint64_t token[4] {};
+            hm_guest_copy_in(activeGuest, state.sp, reinterpret_cast<uint8_t *>(token), sizeof(token));
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "proc path token lr=cache+0x%{public}llx words=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
+                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
+                (unsigned long long)token[0], (unsigned long long)token[1],
+                (unsigned long long)token[2], (unsigned long long)token[3]);
+            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
+                uint64_t frameWords[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "proc path frame %{public}u=cache+0x%{public}llx", index,
+                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
+                if (frameWords[0] <= fp) break;
+                fp = frameWords[0] & 0x0000ffffffffffffULL;
+            }
+        }
+    }
+    if (frame.number == 478) {
+        static unsigned pipeRoutineLogs = 0;
+        if (pipeRoutineLogs++ < 4) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "xpc_pipe_routine pc=cache+0x%{public}llx lr=cache+0x%{public}llx args=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx result=0x%{public}llx",
+                (unsigned long long)(pc - guestBegin),
+                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
+                (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
+                (unsigned long long)frame.arguments[2], (unsigned long long)frame.arguments[3],
+                (unsigned long long)frame.result[0]);
+            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
+            for (unsigned index = 0; index < 8 && fp && !(fp & 15); ++index) {
+                uint64_t frameWords[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "xpc_pipe_routine frame %{public}u=cache+0x%{public}llx", index,
+                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
+                if (frameWords[0] <= fp) break;
+                fp = frameWords[0] & 0x0000ffffffffffffULL;
+            }
+        }
+    }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
     if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
         cancelledByScheduler = true;
         return false;
     }
-    if (stopUnknownSyscall && dispatched != 0) {
+    if (stopUnknownSyscall && dispatched != 0 &&
+        !(frame.number == 375 && frame.result[0] == 3)) {
         if (!inspectingUiSnapshot) {
             size_t slot = 0;
             while (slot < unsupportedCount && unsupportedCalls[slot].number != frame.number) ++slot;

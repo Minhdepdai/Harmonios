@@ -32,12 +32,23 @@ fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or_else(|| format!("missing string: {k}"))
 }
 fn expected_pac_word(word: u32, offset: u64, code: &[(u64, u64, bool)]) -> Option<u32> {
-    if !pacstrip::may_contain_pac(word) { return None; }
+    if !pacstrip::may_contain_pac(word) {
+        return None;
+    }
     match pacstrip::rewrite_word(word) {
-        (Some(after), Some(class)) if code
-            .get(code.partition_point(|&(low, _, _)| low <= offset).wrapping_sub(1))
-            .is_some_and(|&(_, high, ldra)| offset.checked_add(4).is_some_and(|end| end <= high)
-                && (ldra || !matches!(class, "LDRAA" | "LDRAB"))) => Some(after),
+        (Some(after), Some(class))
+            if code
+                .get(
+                    code.partition_point(|&(low, _, _)| low <= offset)
+                        .wrapping_sub(1),
+                )
+                .is_some_and(|&(_, high, ldra)| {
+                    offset.checked_add(4).is_some_and(|end| end <= high)
+                        && (ldra || !matches!(class, "LDRAA" | "LDRAB"))
+                }) =>
+        {
+            Some(after)
+        }
         _ => None,
     }
 }
@@ -68,20 +79,29 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
         }
         for path in p["instructionAuditImages"].as_array().into_iter().flatten() {
             let path = path.as_str().ok_or("invalid PAC audit image")?;
-            let image = source.images.iter().find(|i| i.path == path)
+            let image = source
+                .images
+                .iter()
+                .find(|i| i.path == path)
                 .ok_or("PAC audit image missing from source cache")?;
             let ldra = pacstrip::ldra_whitelisted(path);
             for section in cache::image(&source, image.address)?.sections {
                 if section.flags & 0x80000400 != 0 {
-                    pac_code.push((section.address - source.preferred_base,
-                        section.address - source.preferred_base + section.size, ldra));
+                    pac_code.push((
+                        section.address - source.preferred_base,
+                        section.address - source.preferred_base + section.size,
+                        ldra,
+                    ));
                 }
             }
         }
         for section in cache::image(&source, source.dyld_header_address)?.sections {
             if section.flags & 0x80000400 != 0 {
-                pac_code.push((section.address - source.preferred_base,
-                    section.address - source.preferred_base + section.size, false));
+                pac_code.push((
+                    section.address - source.preferred_base,
+                    section.address - source.preferred_base + section.size,
+                    false,
+                ));
             }
         }
         // The cache builder's branch islands are executable code too.
@@ -90,8 +110,11 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
                 for mapping in &file.mappings {
                     if mapping.flags & 8 != 0 {
                         let skip = if mapping.file_offset == 0 { 16384 } else { 0 };
-                        pac_code.push((mapping.address - source.preferred_base + skip,
-                            mapping.address - source.preferred_base + mapping.size, false));
+                        pac_code.push((
+                            mapping.address - source.preferred_base + skip,
+                            mapping.address - source.preferred_base + mapping.size,
+                            false,
+                        ));
                     }
                 }
             }
@@ -176,14 +199,20 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
                 }
                 visited.insert(offset);
             } else {
-                let replacement = if strip_pac { expected_pac_word(w, offset, &pac_code) } else { None };
+                let replacement = if strip_pac {
+                    expected_pac_word(w, offset, &pac_code)
+                } else {
+                    None
+                };
                 let expected = replacement.unwrap_or(w);
                 if got != expected {
                     return Err(format!(
                         "unaudited code mutation at {offset:#x}: expected {expected:#010x}, packed {got:#010x}"
                     ));
                 }
-                if replacement.is_some() { pac += 1; }
+                if replacement.is_some() {
+                    pac += 1;
+                }
             }
         }
     }
@@ -300,32 +329,55 @@ impl Device<'_> {
         let size = std::fs::metadata(local).map_err(|e| e.to_string())?.len();
         if !sandbox && size > CHUNK && remote.starts_with("/data/local/tmp/") {
             let mut input = File::open(local).map_err(|e| e.to_string())?;
-            let scratch = std::env::temp_dir().join(format!("harmonios-transfer-{}.part", std::process::id()));
+            let scratch = std::env::temp_dir()
+                .join(format!("harmonios-transfer-{}.part", std::process::id()));
             struct Cleanup(PathBuf);
-            impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_file(&self.0);
+                }
+            }
             let _cleanup = Cleanup(scratch.clone());
             let part = format!("{remote}.part");
             let assembled = format!("{remote}.assembling");
             let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
             let previous = self.try_call(&["shell", "stat", "-c", "%s", &assembled]);
-            let mut sent = previous.trim().parse::<u64>().ok()
-                .filter(|n| *n <= size && (*n == size || *n % CHUNK == 0)).unwrap_or(0);
+            let mut sent = previous
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n <= size && (*n == size || *n % CHUNK == 0))
+                .unwrap_or(0);
             if sent != 0 {
                 let digest = self.try_call(&["shell", "sha256sum", &assembled]);
-                if digest.split_whitespace().next() != Some(file_hash_prefix(local, sent)?.as_str()) {
+                if digest.split_whitespace().next() != Some(file_hash_prefix(local, sent)?.as_str())
+                {
                     sent = 0;
                 } else {
-                    input.seek(SeekFrom::Start(sent)).map_err(|e| e.to_string())?;
+                    input
+                        .seek(SeekFrom::Start(sent))
+                        .map_err(|e| e.to_string())?;
                     println!("==> resume verified transfer at {sent}/{size} bytes");
                 }
             }
             while sent < size {
                 let mut output = File::create(&scratch).map_err(|e| e.to_string())?;
-                let copied = std::io::copy(&mut (&mut input).take(CHUNK), &mut output).map_err(|e| e.to_string())?;
-                if copied == 0 { return Err("source shortened during HDC transfer".into()); }
+                let copied = std::io::copy(&mut (&mut input).take(CHUNK), &mut output)
+                    .map_err(|e| e.to_string())?;
+                if copied == 0 {
+                    return Err("source shortened during HDC transfer".into());
+                }
                 drop(output);
                 self.send_one(&scratch, &part, false)?;
-                self.call(&["shell", &format!("cat {} {} {}", quote(&part), if sent == 0 { ">" } else { ">>" }, quote(&assembled))])?;
+                self.call(&[
+                    "shell",
+                    &format!(
+                        "cat {} {} {}",
+                        quote(&part),
+                        if sent == 0 { ">" } else { ">>" },
+                        quote(&assembled)
+                    ),
+                ])?;
                 sent += copied;
                 println!("==> transferred {sent}/{size} bytes");
             }
@@ -348,10 +400,12 @@ impl Device<'_> {
         };
         // HAP/ZIP are compressed application archives; HSP stores libhm_ioscache.so
         // uncompressed, so -z significantly speeds up the over-the-network transfer.
-        if self.compress_transfer && !matches!(
-            local.extension().and_then(|e| e.to_str()),
-            Some("hap" | "zip")
-        ) {
+        if self.compress_transfer
+            && !matches!(
+                local.extension().and_then(|e| e.to_str()),
+                Some("hap" | "zip")
+            )
+        {
             a.push("-z");
         }
         a.extend([&p, remote]);
@@ -634,7 +688,9 @@ fn decode(records: &str) -> Option<Value> {
 fn screenshot(d: &Device, out: &Path) -> Result<()> {
     let remote = format!("/data/local/tmp/harmonios-shot-{}.jpeg", std::process::id());
     let local = out.join("harmonios-latest.jpeg");
-    if local.exists() { std::fs::remove_file(&local).map_err(|e| e.to_string())?; }
+    if local.exists() {
+        std::fs::remove_file(&local).map_err(|e| e.to_string())?;
+    }
     d.call(&["shell", "snapshot_display", "-f", &remote])?;
     d.call(&["file", "recv", &remote, &local.to_string_lossy()])?;
     let bytes = read(&local)?;
@@ -678,7 +734,11 @@ fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path)
     let config = json(config)?;
     let source = cache::load(&library)?;
     let mut records = Vec::new();
-    for item in config["instructionPatches"].as_array().into_iter().flatten() {
+    for item in config["instructionPatches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
         let parse = |key: &str| -> Result<u64> {
             u64::from_str_radix(string(item, key)?.trim_start_matches("0x"), 16)
                 .map_err(|e| e.to_string())
@@ -703,7 +763,9 @@ fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path)
         let at = range_offset as usize;
         let current = cache::u32le(&page, at)?;
         if current != expected && current != replacement {
-            return Err(format!("incremental instruction source mismatch at {offset:#x}"));
+            return Err(format!(
+                "incremental instruction source mismatch at {offset:#x}"
+            ));
         }
         if current == expected {
             page[at..at + 4].copy_from_slice(&replacement.to_le_bytes());
@@ -714,7 +776,8 @@ fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path)
             .write(true)
             .open(&library)
             .map_err(|e| e.to_string())?;
-        elf.seek(SeekFrom::Start(elf_at)).map_err(|e| e.to_string())?;
+        elf.seek(SeekFrom::Start(elf_at))
+            .map_err(|e| e.to_string())?;
         let mut word = [0u8; 4];
         elf.read_exact(&mut word).map_err(|e| e.to_string())?;
         let current = u32::from_le_bytes(word);
@@ -722,8 +785,10 @@ fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path)
             return Err(format!("incremental ELF source mismatch at {offset:#x}"));
         }
         if current == expected {
-            elf.seek(SeekFrom::Start(elf_at)).map_err(|e| e.to_string())?;
-            elf.write_all(&replacement.to_le_bytes()).map_err(|e| e.to_string())?;
+            elf.seek(SeekFrom::Start(elf_at))
+                .map_err(|e| e.to_string())?;
+            elf.write_all(&replacement.to_le_bytes())
+                .map_err(|e| e.to_string())?;
         }
         drop(elf);
         write(&page_path, &page)?;
@@ -807,7 +872,8 @@ pub(crate) fn push_guest(device: Option<&str>, bundle: &str) -> Result<()> {
     }
     // Marker so AppRunner runs this guest on a bare launch even when other
     // bundles live in filesDir/apps (removed by full host installs).
-    let marker = std::env::temp_dir().join(format!("harmonios-guest-marker-{}", std::process::id()));
+    let marker =
+        std::env::temp_dir().join(format!("harmonios-guest-marker-{}", std::process::id()));
     std::fs::write(&marker, dir.as_bytes()).map_err(|e| e.to_string())?;
     let marker_result = d.send(
         &marker,
@@ -877,54 +943,74 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             // instruction patches). The image set itself is derived from the App's
             // own LC_LOAD_DYLIB closure plus the runtime services UIKit opens.
             let overrides = r.join("tools/cache-demand-overrides.json");
-            let overrides = if overrides.is_file() { Some(overrides) } else { None };
+            let overrides = if overrides.is_file() {
+                Some(overrides)
+            } else {
+                None
+            };
             let cache_output = r.join("artifacts/ios27-aot");
             let library = cache_output.join("libhm_ioscache.so");
             let demand_path = cache_output.join("demand.json");
-            let app_executable = r.join(
-                "harmonios/src/main/resources/rawfile/target/executable",
-            );
-            let expected_mode = if pac_mode == pacstrip::PacMode::Strip { "strip" } else { "none" };
+            let app_executable = r.join("harmonios/src/main/resources/rawfile/target/executable");
+            let expected_mode = if pac_mode == pacstrip::PacMode::Strip {
+                "strip"
+            } else {
+                "none"
+            };
             let pac_stale = json(&cache_output.join("package.json"))
-                .map(|manifest| contains("--force-cache-hsp")
-                    || manifest["pacMode"] != expected_mode
-                    || manifest["pacTransformVersion"] != pacstrip::TRANSFORM_VERSION)
+                .map(|manifest| {
+                    contains("--force-cache-hsp")
+                        || manifest["pacMode"] != expected_mode
+                        || manifest["pacTransformVersion"] != pacstrip::TRANSFORM_VERSION
+                })
                 .unwrap_or(true);
             if pac_stale && contains("--no-repack-cache") {
-                return Err("packaged PAC transform is stale; rebuild without --no-repack-cache".into());
+                return Err(
+                    "packaged PAC transform is stale; rebuild without --no-repack-cache".into(),
+                );
             }
             if contains("--repack-cache") || pac_stale || !library.is_file() {
                 if !original_cache_available {
-                    apply_incremental_patches(&primary, &cache_output, overrides.as_deref()
-                        .ok_or("incremental AOT patch requires cache-demand-overrides.json")?)?;
+                    apply_incremental_patches(
+                        &primary,
+                        &cache_output,
+                        overrides
+                            .as_deref()
+                            .ok_or("incremental AOT patch requires cache-demand-overrides.json")?,
+                    )?;
                 } else {
-                println!("==> derive cache demand from App dependencies (Rust)");
-                let demand = super::cache_pack::derive_demand(
-                    &primary,
-                    &app_executable,
-                    overrides.as_deref(),
-                )?;
-                if !demand["missingDependencies"]
-                    .as_array()
-                    .is_some_and(|v| v.is_empty())
-                {
+                    println!("==> derive cache demand from App dependencies (Rust)");
+                    let demand = super::cache_pack::derive_demand(
+                        &primary,
+                        &app_executable,
+                        overrides.as_deref(),
+                    )?;
+                    if !demand["missingDependencies"]
+                        .as_array()
+                        .is_some_and(|v| v.is_empty())
+                    {
+                        println!(
+                            "    cache does not carry: {}",
+                            demand["missingDependencies"]
+                        );
+                    }
+                    super::write_json(&demand_path, &demand)?;
                     println!(
-                        "    cache does not carry: {}",
-                        demand["missingDependencies"]
+                        "==> repack signed cache inputs (Rust, pac={})",
+                        if pac_mode == super::pacstrip::PacMode::Strip {
+                            "strip"
+                        } else {
+                            "none"
+                        }
                     );
-                }
-                super::write_json(&demand_path, &demand)?;
-                println!(
-                    "==> repack signed cache inputs (Rust, pac={})",
-                    if pac_mode == super::pacstrip::PacMode::Strip { "strip" } else { "none" }
-                );
-                super::cache_pack::pack(
+                    super::cache_pack::pack(
                     &primary,
                     &cache_output,
                     Path::new("/Applications/DevEco-Studio.app/Contents/sdk/default/hms/native/BiSheng/bin/clang"),
                     Some(&demand_path),
                     false,
                     pac_mode,
+                    "libhm_ioscache.so",
                 )?;
                 }
             }
@@ -968,8 +1054,10 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
                 std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
                 std::fs::copy(&source, &target).map_err(|e| e.to_string())?;
             }
-            let hsp_signed = r.join("ioscache/build/default/outputs/default/ioscache-default-signed.hsp");
-            let build_hsp = copy_needed || !hsp_signed.is_file() || contains("--repack-cache") || pac_stale;
+            let hsp_signed =
+                r.join("ioscache/build/default/outputs/default/ioscache-default-signed.hsp");
+            let build_hsp =
+                copy_needed || !hsp_signed.is_file() || contains("--repack-cache") || pac_stale;
             let tasks: &[(&str, &str)] = if build_hsp {
                 &[("assembleHsp", "ioscache"), ("assembleHap", "harmonios")]
             } else {
@@ -1003,7 +1091,11 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             let packaged = r.join(
                 "ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so",
             );
-            let reference = if packaged.is_file() { &packaged } else { &source };
+            let reference = if packaged.is_file() {
+                &packaged
+            } else {
+                &source
+            };
             if cached_hsp_identity(&hsp)?["cacheSHA256"] != file_hash(reference)? {
                 return Err("signed HSP does not contain the current audited cache ELF".into());
             }
@@ -1044,7 +1136,9 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
     if !collect_only {
         let ability = option(a, "--ability").unwrap_or("HarmoniosAbility");
         let mut launch_args = vec!["shell", "aa", "start", "-a", ability, "-b", d.bundle];
-        if let Some(guest) = option(a, "--guest-id") { launch_args.extend(["--ps", "bundleId", guest]); }
+        if let Some(guest) = option(a, "--guest-id") {
+            launch_args.extend(["--ps", "bundleId", guest]);
+        }
         let t = d.call(&launch_args)?;
         launch_result(t)?;
         if contains("--launch-only") {
@@ -1085,11 +1179,16 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
             write_json(&report, &v)?;
             write(&output.join("report-device.log"), &records)?;
             let capture = !contains("--no-screenshot") && report_has_guest_frame(&v);
-            if capture { screenshot(&d, &output)?; }
-            write_json(&output.join("screenshot-state.json"), &j!({
-                "captured":capture,
-                "reason":if contains("--no-screenshot") { "disabled by caller" } else if !capture { "guest has not executed and produced a valid frame" } else { "valid guest frame" }
-            }))?;
+            if capture {
+                screenshot(&d, &output)?;
+            }
+            write_json(
+                &output.join("screenshot-state.json"),
+                &j!({
+                    "captured":capture,
+                    "reason":if contains("--no-screenshot") { "disabled by caller" } else if !capture { "guest has not executed and produced a valid frame" } else { "valid guest frame" }
+                }),
+            )?;
             println!("{}",serde_json::to_string_pretty(&j!({"report":report,"status":v["dyldBootstrap"]["status"],"traps":v["dyldBootstrap"]["traps"],"signal":v["dyldBootstrap"]["signal"],"appExecuted":v["preflight"]["appExecuted"],"detail":v["dyldBootstrap"]["detail"],"frameDiagnostics":v["frameDiagnostics"]})).unwrap());
             return Ok(());
         }
@@ -1105,10 +1204,17 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
 }
 
 /// Read-only diagnostics (and an explicit stop action) do not rebuild/relaunch.
-pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: &Path) -> Result<()> {
-    let d = Device { id: option(args, "--device"),
+pub(super) fn app_debug_action(
+    action: &str,
+    guest: &str,
+    args: &[String],
+    out: &Path,
+) -> Result<()> {
+    let d = Device {
+        id: option(args, "--device"),
         bundle: option(args, "--bundle").unwrap_or("fun.oboard.hamintosh"),
-        compress_transfer: true };
+        compress_transfer: true,
+    };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     match action {
         "status" => {
@@ -1126,11 +1232,16 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
         }
         "threads" | "memory" => {
             let pid = d.call(&["shell", "pidof", d.bundle])?;
-            let pid = pid.split_whitespace().next().filter(|p| p.parse::<u64>().is_ok())
+            let pid = pid
+                .split_whitespace()
+                .next()
+                .filter(|p| p.parse::<u64>().is_ok())
                 .ok_or("host is not running")?;
             let args = if action == "threads" {
                 vec!["shell", "hidumper", "-p", pid, "--thread", "-v"]
-            } else { vec!["shell", "hidumper", "--mem", pid] };
+            } else {
+                vec!["shell", "hidumper", "--mem", pid]
+            };
             let text = d.call(&args)?;
             write(&out.join(format!("{action}.log")), &text)?;
             println!("{text}");
@@ -1140,8 +1251,12 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
             write(&out.join("crashes.log"), &text)?;
             println!("{text}");
         }
-        "screenshot" => { screenshot(&d, out)?; }
-        "stop" => { println!("{}", d.call(&["shell", "aa", "force-stop", d.bundle])?); }
+        "screenshot" => {
+            screenshot(&d, out)?;
+        }
+        "stop" => {
+            println!("{}", d.call(&["shell", "aa", "force-stop", d.bundle])?);
+        }
         _ => return Err(format!("unsupported diagnostic: {action}")),
     }
     println!("==> evidence: {}", out.display());
@@ -1149,12 +1264,20 @@ pub(super) fn app_debug_action(action: &str, guest: &str, args: &[String], out: 
 }
 
 fn report_has_guest_frame(report: &Value) -> bool {
-    let executed = report["dyldBootstrap"]["appExecuted"] == true || report["preflight"]["appExecuted"] == true;
-    executed && report["frameDiagnostics"]["recentFrames"].as_array().is_some_and(|frames| frames.iter().any(|f| {
-        matches!(f["source"].as_str(), Some("apple-transaction" | "guest-layer-snapshot"))
-            && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
-            && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
-    }))
+    let executed = report["dyldBootstrap"]["appExecuted"] == true
+        || report["preflight"]["appExecuted"] == true;
+    executed
+        && report["frameDiagnostics"]["recentFrames"]
+            .as_array()
+            .is_some_and(|frames| {
+                frames.iter().any(|f| {
+                    matches!(
+                        f["source"].as_str(),
+                        Some("apple-transaction" | "guest-layer-snapshot")
+                    ) && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
+                        && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
+                })
+            })
 }
 
 fn report_matches_guest(report: &Value, guest: Option<&str>) -> bool {
@@ -1241,13 +1364,19 @@ mod tests {
     #[test]
     fn pac_audit_requires_complete_source_code_word_and_ldra_permission() {
         let code = [(0x100, 0x110, false), (0x200, 0x210, true)];
-        assert_eq!(expected_pac_word(0xd65f0fff, 0x100, &code), Some(pacstrip::RET));
+        assert_eq!(
+            expected_pac_word(0xd65f0fff, 0x100, &code),
+            Some(pacstrip::RET)
+        );
         assert_eq!(expected_pac_word(0xd65f0fff, 0xfc, &code), None);
         assert_eq!(expected_pac_word(0xd65f0fff, 0x110, &code), None);
         assert_eq!(expected_pac_word(0xd65f0fff, 0x10e, &code), None);
         // LDRAB-looking literals outside the whitelist remain byte identical.
         assert_eq!(expected_pac_word(0xf8200420, 0x100, &code), None);
-        assert_eq!(expected_pac_word(0xf8200420, 0x200, &code), Some(0xf9400020));
+        assert_eq!(
+            expected_pac_word(0xf8200420, 0x200, &code),
+            Some(0xf9400020)
+        );
         assert_eq!(expected_pac_word(0xd503201f, 0x100, &code), None);
         assert_eq!(expected_pac_word(0xd65f0fff, u64::MAX, &code), None);
     }

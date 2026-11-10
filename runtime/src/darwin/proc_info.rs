@@ -4,7 +4,8 @@
 use super::{Process, TrapFrame};
 
 const PROC_INFO_CALL_PIDINFO: u64 = 2;
-const PROC_PIDPATHINFO: u64 = 2;
+const PROC_PIDPATHINFO: u64 = 11;
+const PIF_COMPARE_IDVERSION: u64 = 1;
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 const MAXPATHLEN: usize = 1024;
 const PROC_PIDUNIQIDENTIFIERINFO: u64 = 17;
@@ -25,7 +26,7 @@ fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
     bytes[16..24]
         .copy_from_slice(&unique_identity(process.pid, process.thread_id as u32).to_le_bytes());
     bytes[24..32].copy_from_slice(&unique_identity(process.parent_pid, 1).to_le_bytes());
-    bytes[32..36].copy_from_slice(&1u32.to_le_bytes()); // p_idversion
+    bytes[32..36].copy_from_slice(&(process.thread_id as u32).to_le_bytes()); // p_idversion
     bytes[36..40].copy_from_slice(&1u32.to_le_bytes()); // p_orig_ppidversion
     bytes
 }
@@ -38,10 +39,23 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         return Some((EINVAL, 0));
     }
     if pid != process.pid {
+        if let Some(console) = process.console {
+            let message = format!(
+                "[HarmoniosProbe] proc info identity mismatch: call={} pid={} process={} flavor={} flags=0x{:x} idversion=0x{:x}\n",
+                call, pid, process.pid, flavor, frame.arguments[3], frame.arguments[4]
+            );
+            unsafe {
+                console(process.host_context, 2, message.as_ptr(), message.len());
+            }
+        }
         return Some((ESRCH, 0));
     }
-    let buffer = frame.arguments[4];
-    let size = frame.arguments[5];
+    let extended_id = flavor == PROC_PIDPATHINFO && frame.arguments[3] & PIF_COMPARE_IDVERSION != 0;
+    if extended_id && frame.arguments[4] != process.thread_id {
+        return Some((ESRCH, 0));
+    }
+    let buffer = if extended_id { frame.arguments[6] } else { frame.arguments[4] };
+    let size = if extended_id { frame.arguments[7] } else { frame.arguments[5] };
     let Some(copy_out) = process.copy_out else {
         return Some((EFAULT, 0));
     };
@@ -58,7 +72,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> 
         };
         path[..source.len()].copy_from_slice(source);
         let error = unsafe { copy_out(process.host_context, buffer, path.as_ptr(), path.len()) };
-        return Some(if error == 0 { (0, 0) } else { (EFAULT, 0) });
+        return Some(if error == 0 { (0, source.len() as u64) } else { (EFAULT, 0) });
     }
     if flavor != PROC_PIDUNIQIDENTIFIERINFO {
         return Some((EINVAL, 0));
@@ -132,9 +146,16 @@ mod tests {
             u64::from_le_bytes(output[24..32].try_into().unwrap()),
             unique_identity(5678, 1)
         );
-        assert_eq!(u32::from_le_bytes(output[32..36].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(output[32..36].try_into().unwrap()), 0x99aa_bbcc);
         assert_eq!(u32::from_le_bytes(output[36..40].try_into().unwrap()), 1);
         assert!(output[40..].iter().all(|byte| *byte == 0));
+        frame.arguments[3] = 1;
+        frame.arguments[6] = u64::MAX;
+        frame.arguments[7] = u64::MAX;
+        assert_eq!(
+            query(&process, &frame),
+            Some((0, PROC_PIDUNIQIDENTIFIERINFO_SIZE as u64))
+        );
         frame.arguments[1] = 1235;
         assert_eq!(query(&process, &frame), Some((ESRCH, 0)));
         frame.arguments[1] = 1234;
@@ -163,10 +184,22 @@ mod tests {
         process.host_context = output.as_mut_ptr().cast();
         process.copy_out = Some(write);
         let mut frame = frame(1234, PROC_PIDPATHINFO, MAXPATHLEN as u64);
-        assert_eq!(query(&process, &frame), Some((0, 0)));
+        assert_eq!(query(&process, &frame), Some((0, path.len() as u64)));
         assert_eq!(&output[..path.len()], path);
         assert_eq!(output[path.len()], 0);
         assert!(output[path.len() + 1..].iter().all(|byte| *byte == 0));
+        output.fill(0xAA);
+        frame.arguments[3] = PIF_COMPARE_IDVERSION;
+        frame.arguments[4] = 2;
+        frame.arguments[5] = 0;
+        frame.arguments[6] = 0x100;
+        frame.arguments[7] = MAXPATHLEN as u64;
+        assert_eq!(query(&process, &frame), Some((0, path.len() as u64)));
+        assert_eq!(&output[..path.len()], path);
+        frame.arguments[4] = 3;
+        assert_eq!(query(&process, &frame), Some((ESRCH, 0)));
+        frame.arguments[3] = 0;
+        frame.arguments[4] = 0x100;
         frame.arguments[5] = (MAXPATHLEN - 1) as u64;
         assert_eq!(query(&process, &frame), Some((ENOMEM, 0)));
         frame.arguments[5] = (PROC_PIDPATHINFO_MAXSIZE + 1) as u64;

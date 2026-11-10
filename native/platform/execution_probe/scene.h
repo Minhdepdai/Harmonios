@@ -18,7 +18,9 @@ void SceneDelegateWillConnectOnMain(void *context);
 namespace hm::probe {
 
 extern std::atomic<uint64_t> appleHidDeliveryManager;
+extern thread_local bool exceptionObservationActive;
 void InstallExceptionObserver();
+void *ObserveSceneException(void *exception);
 void *AppleHidManagerForClient(void *, void *, void *token);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);
 void DumpGuestConnectionClass(const char *name);

@@ -75,18 +75,27 @@ impl MigSubsystem for VmSubsystem {
                 })
             }
             4811 => {
-                if request.size != 100
-                    || !request.is_complex()
-                    || request.word(24)? != 1
-                    || request.word(28)? != 0
-                {
+                if request.size != 100 || !request.is_complex() || request.word(24)? != 1 {
+                    return None;
+                }
+                let size = request.quad(56)?;
+                if size == 0 {
+                    let mut reply = [0u8; 72];
+                    reply[24..32].copy_from_slice(&NDR);
+                    MigEncoder::write_word(&mut reply, 32, 4);
+                    return Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: 36,
+                        complex: false,
+                    });
+                }
+                if request.word(28)? != 0 {
                     return None;
                 }
                 let Some(map) = process.vm_map else {
                     return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
                 };
                 let mut address = request.quad(48)?;
-                let size = request.quad(56)?;
                 let mask = request.quad(64)?;
                 let flags = request.word(72)?;
                 let current_protection = request.word(88)?;

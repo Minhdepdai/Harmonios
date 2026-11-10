@@ -60,8 +60,16 @@ pub(crate) fn io_registry_service(process: &Process) -> Option<u32> {
     service_port(process, &process.io_registry_port)
 }
 
+pub(crate) fn io_chosen_service(process: &Process) -> Option<u32> {
+    service_port(process, &process.io_chosen_service_port)
+}
+
 pub(crate) fn io_display_service(process: &Process) -> Option<u32> {
     service_port(process, &process.io_display_service_port)
+}
+
+pub(crate) fn io_backlight_service(process: &Process) -> Option<u32> {
+    service_port(process, &process.io_backlight_service_port)
 }
 
 pub(crate) fn semaphore_service(process: &Process) -> Option<u32> {
@@ -211,8 +219,8 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
             ..Default::default()
         };
         send_frame.arguments[2] = ((message_size as u64) << 32) | u64::from(word(&header, 0));
-        send_frame.arguments[3] = u64::from(word(&header, 8));
-        send_frame.arguments[4] = u64::from(word(&header, 16));
+        send_frame.arguments[3] = u64::from(word(&header, 8)) | (u64::from(word(&header, 12)) << 32);
+        send_frame.arguments[4] = u64::from(word(&header, 16)) | (u64::from(word(&header, 20)) << 32);
         let sent = super::xpc::send(process, &send_frame, a[0], message_size);
         if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
             return sent;
@@ -268,6 +276,47 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     if let Some(result) = send_vector(process, frame) {
         return Some(result);
+    }
+    if a[1] & MACH64_SEND_MQ_CALL == 0 && a[1] & 3 == 3 && (a[4] >> 32) as u32 == 0x9d27 {
+        let Some(read) = process.copy_in else {
+            return Some(0x1000_0002);
+        };
+        let mut header = [0u8; 24];
+        if unsafe {
+            read(
+                process.host_context,
+                a[0],
+                header.as_mut_ptr(),
+                header.len(),
+            )
+        } != 0
+        {
+            return Some(0x1000_0002);
+        }
+        let header_size = word(&header, 4) as usize;
+        let send_size = if header_size == 0 { a[2] as u32 as usize } else { header_size };
+        if !(24..=4096).contains(&send_size) {
+            return Some(0x1000_0002);
+        }
+        let mut service_frame = TrapFrame {
+            number: frame.number,
+            arguments: frame.arguments,
+            ..Default::default()
+        };
+        service_frame.arguments[2] = ((send_size as u64) << 32) | u64::from(word(&header, 0));
+        let sent = super::xpc::send(process, &service_frame, a[0], send_size).unwrap_or(0x1000_0003);
+        if sent != 0 {
+            return Some(sent);
+        }
+        service_frame.arguments[1] &= !MACH_SEND_MSG;
+        service_frame.arguments[2] = 0;
+        return super::xpc::receive(process, &service_frame).or(Some(
+            if process.ports.has_receive((a[5] >> 32) as u32) {
+                0x1000_4003
+            } else {
+                0x1000_4002
+            },
+        ));
     }
     // mach_msg2 packs send_size (low 32) and rcv_size (high 32) into a[2].
     // Some legacy callers place the size in the high half instead; accept the
@@ -397,6 +446,22 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
     }
     let id = (a[4] >> 32) as u32;
+    if id == 3405 {
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "[HarmoniosProbe] MIG task_info entry remote=0x{:x} local=0x{:x} size={} options=0x{:x} send={} receive={} reply={} receive_size=0x{:x}",
+                a[3] as u32,
+                (a[3] >> 32) as u32,
+                request_size,
+                a[1],
+                process.ports.has_send(a[3] as u32),
+                process.ports.has_receive(a[3] as u32),
+                process.ports.is_reply((a[3] >> 32) as u32),
+                a[6]
+            ),
+        );
+    }
     // The host bootstrap port is process-owned, but this compatibility kernel
     // does not yet register launchd services. XPC service lookup uses ids with
     // the 0x40000000 flag and an attached voucher. Report the destination as
@@ -416,6 +481,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         && id == 207
         && (28..=256).contains(&request_size)
         && request_size.is_multiple_of(4);
+    let bootstrap_root = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
+        && id == 216
+        && request_size == 40;
     let thread_running = a[3] as u32 == 0x103 && id == 3412 && request_size == 312;
     if !(matches!(
         request_size,
@@ -446,8 +514,14 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let known_io_registry = process
         .io_registry_port
         .load(std::sync::atomic::Ordering::Acquire);
+    let known_io_chosen = process
+        .io_chosen_service_port
+        .load(std::sync::atomic::Ordering::Acquire);
     let known_io_display = process
         .io_display_service_port
+        .load(std::sync::atomic::Ordering::Acquire);
+    let known_io_backlight = process
+        .io_backlight_service_port
         .load(std::sync::atomic::Ordering::Acquire);
     let deferred_reclamation = remote == 0x103 && id == 90;
     let valid_destination = matches!(
@@ -461,13 +535,18 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
         || (id == 2809 && known_io_main != 0 && remote == known_io_main)
-        || (id == 2810 && known_io_registry != 0 && remote == known_io_registry)
+        || (id == 2810
+            && ((known_io_registry != 0 && remote == known_io_registry)
+                || (known_io_chosen != 0 && remote == known_io_chosen)))
         || (id == 2889
             && ((known_io_registry != 0 && remote == known_io_registry)
-                || (known_io_display != 0 && remote == known_io_display)))
+                || (known_io_chosen != 0 && remote == known_io_chosen)
+                || (known_io_display != 0 && remote == known_io_display)
+                || (known_io_backlight != 0 && remote == known_io_backlight)))
         || (id == 2880 && known_io_main != 0 && remote == known_io_main)
         || deferred_reclamation
-        || bootstrap_lookup;
+        || bootstrap_lookup
+        || bootstrap_root;
     if !valid_destination {
         return None;
     }
@@ -514,6 +593,30 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(0x10000010);
     }
 
+    if bootstrap_root {
+        let Some(root) = bootstrap_service(process) else {
+            return Some(0x10000003);
+        };
+        if !process.ports.acquire_send(root) {
+            return Some(0x10000003);
+        }
+        let mut reply = [0u8; 52];
+        for (offset, value) in [
+            (0, 0x8000_1200),
+            (4, 52),
+            (12, local),
+            (20, id + 100),
+            (24, 1),
+            (28, root),
+            (36, 17 << 16),
+            (48, 0),
+        ] {
+            write_value(&mut reply, offset, value);
+        }
+        reply[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        return Some(unsafe { write(process.host_context, a[0], reply.as_ptr(), reply.len()) });
+    }
+
     if bootstrap_lookup {
         let name_bytes = &request[24..request_size];
         let end = name_bytes
@@ -526,7 +629,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             .as_ref()
             .and_then(|service| service.bootstrap_port(process));
         let mut reply = [0u8; 72];
-        let success = service_port.is_some();
+        let success = service_port.is_some_and(|port| process.ports.acquire_send(port));
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "[HarmoniosProbe] MIG bootstrap lookup={} port=0x{:x} success={}",
+                name,
+                service_port.unwrap_or(0),
+                success
+            ),
+        );
         write_value(&mut reply, 0, if success { 0x8000_1200 } else { 0x1200 });
         write_value(&mut reply, 4, if success { 52 } else { 36 });
         write_value(&mut reply, 12, local);
@@ -543,6 +655,34 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         let length = if success { 52 } else { 36 };
         return Some(unsafe { write(process.host_context, a[0], reply.as_ptr(), length) });
+    }
+
+    if remote == 0x103 && id == 3405 && word(&request, 32) == 18 {
+        if word(&request, 36) < 10 {
+            return Some(4);
+        }
+        if a[6] < 80 {
+            return Some(0x10004004);
+        }
+        let mut reply = [0u8; 80];
+        for (offset, value) in [(0, 0x1200), (4, 80), (12, local), (20, id + 100)] {
+            write_value(&mut reply, offset, value);
+        }
+        reply[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        write_value(&mut reply, 32, 0);
+        write_value(&mut reply, 36, 10);
+        let result = unsafe { write(process.host_context, a[0], reply.as_ptr(), reply.len()) };
+        super::xpc::console_line(
+            process,
+            format_args!(
+                "[HarmoniosProbe] MIG task_info flavor={} count={} receive_size=0x{:x} reply=80 result=0x{:x}",
+                word(&request, 32),
+                word(&request, 36),
+                a[6],
+                result
+            ),
+        );
+        return Some(result);
     }
 
     if deferred_reclamation {
@@ -971,6 +1111,68 @@ mod tests {
         assert_eq!(message(&process, &receive), Some(0));
         assert_eq!(&memory[1024..1048], expected.as_slice());
         assert_eq!(message(&process, &receive), Some(0x1000_4003));
+    }
+
+    #[test]
+    fn legacy_synchronous_send_preserves_the_local_reply_port() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let service = process
+            .bootstrap_namespace
+            .get_service_by_name("com.apple.CARenderServer")
+            .unwrap();
+        let port = service.bootstrap_port(&process).unwrap();
+        let reply_port = process.ports.construct(0x10).unwrap();
+        write_main_queue_message(&mut memory, 256, port, 0x9d27);
+        memory[256 + 4..256 + 8].copy_from_slice(&36u32.to_le_bytes());
+        memory[256 + 12..256 + 16].copy_from_slice(&reply_port.to_le_bytes());
+        let send = TrapFrame {
+            number: -31,
+            arguments: [256, 0x11, 36, 56, u64::from(reply_port), 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(message(&process, &send), Some(0));
+    }
+
+    #[test]
+    fn scalar_display_query_reaches_the_render_service() {
+        unsafe extern "C" fn log(_context: *const std::ffi::c_void, _fd: u32, bytes: *const u8, size: usize) {
+            eprintln!("{}", std::str::from_utf8(std::slice::from_raw_parts(bytes, size)).unwrap());
+        }
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.console = Some(log);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let service = process
+            .bootstrap_namespace
+            .get_service_by_name("com.apple.CARenderServer")
+            .unwrap();
+        let port = service.bootstrap_port(&process).unwrap();
+        let reply_port = process.ports.construct(0x10).unwrap();
+        write_main_queue_message(&mut memory, 256, port, 0x9d27);
+        memory[256 + 4..256 + 8].copy_from_slice(&0u32.to_le_bytes());
+        memory[256 + 12..256 + 16].copy_from_slice(&reply_port.to_le_bytes());
+        let call = TrapFrame {
+            number: -47,
+            arguments: [
+                256,
+                0x2_0000_0003,
+                (64u64 << 32) | 36,
+                u64::from(port) | (u64::from(reply_port) << 32),
+                0x9d27u64 << 32,
+                u64::from(reply_port) << 32,
+                64,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &call), Some(0));
+        assert_eq!(word(&memory[256..], 20), 0x9d8b);
     }
 
     #[test]
@@ -1821,6 +2023,135 @@ mod tests {
     }
 
     #[test]
+    fn iokit_backlight_path_returns_a_distinct_local_service() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let io_main = process.ports.construct(0x10).unwrap();
+        process
+            .io_main_port
+            .store(io_main, std::sync::atomic::Ordering::Release);
+        let local = process.ports.construct(0x1000).unwrap();
+        memory.fill(0);
+        let captured = hex("131500004000000003220000030a000000000000f90a000000000000010000000000000018000000494f446576696365547265653a2f6261636b6c6967687400");
+        assert_eq!(captured.len(), 64);
+        memory[..64].copy_from_slice(&captured);
+        for (offset, value) in [(8, io_main), (12, local)] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (64 << 32) | 0x1513,
+                ((local as u64) << 32) | u64::from(io_main),
+                2809 << 32,
+                (local as u64) << 32,
+                48,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        let service = word(&memory, 28);
+        assert_ne!(service, 0);
+        assert_ne!(service, io_main);
+        assert!(process.ports.has_send(service));
+        assert_eq!(
+            process
+                .io_backlight_service_port
+                .load(std::sync::atomic::Ordering::Acquire),
+            service
+        );
+        assert_eq!(
+            process
+                .io_registry_port
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn iokit_backlight_autodim_returns_a_serialized_false() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let service = io_backlight_service(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        memory.fill(0);
+        let captured = hex("131500005c00000007270000030a000000000000490b000000000000010000000000000001000000000000000000000011000000737570706f7274732d6175746f64696d000000000000000028a5811f600000000008000000000000");
+        assert_eq!(captured.len(), 92);
+        memory[..92].copy_from_slice(&captured);
+        for (offset, value) in [(8, service), (12, local), (76, 96)] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[80..84].fill(0);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (92 << 32) | 0x1513,
+                ((local as u64) << 32) | service as u64,
+                2889 << 32,
+                (local as u64) << 32,
+                72,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), 2989);
+        assert_eq!(&memory[96..104], &[0xd3, 0, 0, 0, 0, 0, 0, 0x8b]);
+    }
+
+    #[test]
+    fn iokit_display_corner_radius_returns_a_serialized_false() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let service = io_registry_service(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        memory.fill(0);
+        let captured = hex(concat!(
+            "131500006000000003240000030a000000000000490b0000",
+            "000000000100000000000000010000000000000000000000",
+            "16000000646973706c61792d636f726e65722d7261646975",
+            "73000000000000007823313a5a0000000008000000000000"
+        ));
+        assert_eq!(captured.len(), 96);
+        memory[..96].copy_from_slice(&captured);
+        for (offset, value) in [(8, service), (12, local), (80, 96)] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[84..88].fill(0);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (96 << 32) | 0x1513,
+                ((local as u64) << 32) | service as u64,
+                2889 << 32,
+                (local as u64) << 32,
+                72,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), 2989);
+        assert_eq!(&memory[96..104], &[0xd3, 0, 0, 0, 0, 0, 0, 0x8b]);
+    }
+
+    #[test]
     fn iokit_display_match_returns_a_local_service_port() {
         let mut process = Process::new(1, 0, 2);
         let mut memory = [0u8; 128];
@@ -1866,6 +2197,104 @@ mod tests {
         assert!(process.ports.has_receive(service));
         assert!(process.ports.has_send(service));
         assert_eq!(word(&memory, 36), 17 << 16);
+    }
+
+    #[test]
+    fn iokit_chosen_path_returns_display_scale_and_rotation() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 256];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let io_main = process.ports.construct(0x10).unwrap();
+        process
+            .io_main_port
+            .store(io_main, std::sync::atomic::Ordering::Release);
+        let local = process.ports.construct(0x1000).unwrap();
+        memory.fill(0);
+        for (offset, value) in [
+            (0, 0x1513u32),
+            (4, 64),
+            (8, io_main),
+            (12, local),
+            (20, 2809),
+            (36, 21),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        memory[40..61].copy_from_slice(b"IODeviceTree:/chosen\0");
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (64 << 32) | 0x1513,
+                ((local as u64) << 32) | u64::from(io_main),
+                2809 << 32,
+                (local as u64) << 32,
+                72,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        let service = word(&memory, 28);
+        assert_ne!(service, 0);
+        assert_eq!(
+            process
+                .io_chosen_service_port
+                .load(std::sync::atomic::Ordering::Acquire),
+            service
+        );
+
+        for (name, expected) in [
+            (&b"display-scale\0"[..], 2u64),
+            (&b"display-rotation\0"[..], 0u64),
+        ] {
+            memory.fill(0);
+            let size = 72 + ((name.len() + 3) & !3);
+            let output_offset = 56 + ((name.len() + 3) & !3);
+            let capacity_offset = output_offset + 8;
+            for (offset, value) in [
+                (0, 0x1513u32),
+                (4, size as u32),
+                (8, service),
+                (12, local),
+                (20, 2889),
+                (48, name.len() as u32),
+            ] {
+                memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            memory[24..32].copy_from_slice(&NDR);
+            memory[52..52 + name.len()].copy_from_slice(name);
+            memory[output_offset..output_offset + 8].copy_from_slice(&96u64.to_le_bytes());
+            memory[capacity_offset..capacity_offset + 8].copy_from_slice(&16u64.to_le_bytes());
+            frame.arguments[2] = ((size as u64) << 32) | 0x1513;
+            frame.arguments[3] = ((local as u64) << 32) | u64::from(service);
+            frame.arguments[4] = 2889 << 32;
+            assert_eq!(message2(&process, &frame), Some(0));
+            assert_eq!(&memory[96..100], &[0xd3, 0, 0, 0]);
+            assert_eq!(word(&memory, 100), 0x8400_0040);
+            assert_eq!(quad(&memory, 104), expected);
+        }
+
+        memory.fill(0);
+        for (offset, value) in [
+            (0, 0x1513u32),
+            (4, 84),
+            (8, service),
+            (12, local),
+            (20, 2889),
+            (48, 9),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        memory[52..61].copy_from_slice(b"missing!\0");
+        frame.arguments[2] = (84 << 32) | 0x1513;
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!((word(&memory, 4), word(&memory, 32)), (36, 0xe000_02f0));
     }
 
     #[test]
@@ -2110,6 +2539,81 @@ mod tests {
         assert_eq!(word(&memory, 24), 1);
         assert_eq!(word(&memory, 48), 0);
         assert!(process.ports.has_receive(word(&memory, 28)));
+        assert!(process.ports.has_send(word(&memory, 28)));
+    }
+
+    #[test]
+    fn mig_bootstrap_get_root_returns_the_live_bootstrap_send_right() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let root = super::bootstrap_service(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        assert!(process.ports.acquire_send(root));
+        assert!(process.ports.acquire_send(0x303));
+        for (index, value) in [0x1513, 40, 0x303, local, 0, 216].into_iter().enumerate() {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (40u64 << 32) | 0x1513,
+                ((local as u64) << 32) | 0x303,
+                216 << 32,
+                (local as u64) << 32,
+                4096,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), 52);
+        assert_eq!(word(&memory, 12), local);
+        assert_eq!(word(&memory, 20), 316);
+        assert_eq!(word(&memory, 24), 1);
+        assert_eq!(word(&memory, 28), root);
+        assert_eq!(word(&memory, 36), 17 << 16);
+        assert!(process.ports.has_send(root));
+    }
+
+    #[test]
+    fn mig_task_basic_info_64_2_returns_the_ten_word_layout() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        for (index, value) in [0x1513, 40, 0x103, local, 0, 3405, 1, 0, 18, 10]
+            .into_iter()
+            .enumerate()
+        {
+            memory[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (40u64 << 32) | 0x1513,
+                ((local as u64) << 32) | 0x103,
+                3405 << 32,
+                (local as u64) << 32,
+                80,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), 80);
+        assert_eq!(word(&memory, 20), 3505);
+        assert_eq!(word(&memory, 36), 10);
+        assert!(memory[40..80].iter().all(|byte| *byte == 0));
     }
 
     #[test]
@@ -2655,6 +3159,51 @@ mod tests {
         assert_eq!(word(&memory, 20), 4911);
         assert_eq!(word(&memory, 32), 0);
         assert_eq!(quad(&memory, 36), 0x7000_0000);
+    }
+
+    #[test]
+    fn kernelrpc_mach_vm_map_rejects_zero_size_before_a_memory_object() {
+        let mut process = Process::new(1, 0, 2);
+        process.vm_map = Some(vm_map);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        assert!(process.ports.acquire_send(0x103));
+        let object = process.ports.construct(0x10).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        for (i, value) in [0x8000_1513, 100, 0x103, local, 0, 4811]
+            .into_iter()
+            .enumerate()
+        {
+            memory[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..28].copy_from_slice(&1u32.to_le_bytes());
+        memory[28..32].copy_from_slice(&object.to_le_bytes());
+        memory[36..40].copy_from_slice(&(19u32 << 16).to_le_bytes());
+        memory[40..48].copy_from_slice(&NDR);
+        memory[64..72].copy_from_slice(&0x3fffu64.to_le_bytes());
+        memory[72..76].copy_from_slice(&0x3310_0001u32.to_le_bytes());
+        memory[88..92].copy_from_slice(&1u32.to_le_bytes());
+        memory[92..96].copy_from_slice(&1u32.to_le_bytes());
+        memory[96..100].copy_from_slice(&2u32.to_le_bytes());
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (100 << 32) | 0x8000_1513,
+                ((local as u64) << 32) | 0x103,
+                4811 << 32,
+                ((local as u64) << 32) | 1,
+                64,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), 4911);
+        assert_eq!(word(&memory, 32), 4);
     }
 
     unsafe extern "C" fn vm_reallocate(

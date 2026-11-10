@@ -11,6 +11,144 @@ use std::{
     process::Command,
 };
 const PAGE: u64 = 0x4000;
+fn valid_cache_soname(name: &str) -> bool {
+    name.starts_with("lib")
+        && name.ends_with(".so")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+}
+fn literal_target(pc: u64, word: u32) -> Option<u64> {
+    // Load-register literal encodings; V=1, opc=3 is reserved.
+    if word & 0x3b00_0000 != 0x1800_0000 || word & 0xc400_0000 == 0xc400_0000 {
+        return None;
+    }
+    let displacement = ((((word >> 5) & 0x7ffff) as i32) << 13 >> 11) as i64;
+    pc.checked_add_signed(displacement)
+}
+fn initial_image_queue(
+    dyld: u64,
+    images: impl IntoIterator<Item = u64>,
+    full: bool,
+) -> VecDeque<(u64, usize)> {
+    let mut queue = VecDeque::from([(dyld, 0)]);
+    if full {
+        queue.extend(images.into_iter().map(|address| (address, 0)));
+    }
+    queue
+}
+pub fn audit_full(primary: &Path) -> Result<Value> {
+    let c = cache::load(primary)?;
+    if c.platform != 2 || c.os_version < 27 << 16 {
+        return Err("expected iOS 27+ device cache".into());
+    }
+    let mut failures = Vec::new();
+    let mut code_sections = 0usize;
+    let mut code_bytes = 0u64;
+    let mut svc_count = 0u64;
+    let mut pac_rewritable = 0u64;
+    let mut pac_retained = 0u64;
+    let mut pac_classes: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut pac_samples: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+    let mut retained_sites = Vec::new();
+    let mut literal_targets = BTreeMap::new();
+    for image in &c.images {
+        match cache::image(&c, image.address) {
+            Ok(meta) => {
+                for section in meta.sections {
+                    if section.flags & 0x80000400 != 0 {
+                        code_sections += 1;
+                        code_bytes += section.size;
+                        if section.size != 0 {
+                            match cache::location(&c, section.address, section.size) {
+                                Ok((_, mapping, _)) if mapping.max_protection & 4 != 0 => {
+                                    if section.size % 4 != 0 || section.address % 4 != 0 {
+                                        failures
+                                            .push(j!({"path":image.path,"section":section.name,
+                                            "error":"unaligned code section"}));
+                                        continue;
+                                    }
+                                    let mut offset = 0u64;
+                                    while offset < section.size {
+                                        let len = (section.size - offset).min(1024 * 1024) as usize;
+                                        let bytes = cache::vm(&c, section.address + offset, len)?;
+                                        for (index, word) in bytes.chunks_exact(4).enumerate() {
+                                            let word = u32::from_le_bytes(word.try_into().unwrap());
+                                            let pc = section.address + offset + index as u64 * 4;
+                                            // AArch64 LDR literal forms: imm19 is signed and scaled by four.
+                                            // This identifies referenced words, not complete literal pools.
+                                            if let Some(target) = literal_target(pc, word) {
+                                                literal_targets.entry(target & !3).or_insert(pc);
+                                            }
+                                            if word == 0xd4001001 {
+                                                svc_count += 1;
+                                            }
+                                            if pacstrip::may_contain_pac(word) {
+                                                let (replacement, class) =
+                                                    pacstrip::rewrite_word(word);
+                                                if let Some(class) = class {
+                                                    *pac_classes.entry(class).or_default() += 1;
+                                                    let samples =
+                                                        pac_samples.entry(class).or_default();
+                                                    if samples.len() < 3 {
+                                                        samples.push(j!({"image":image.path,"section":section.name,
+                                                            "address":format!("{:#x}",section.address + offset + index as u64 * 4),
+                                                            "word":format!("{word:#010x}")}));
+                                                    }
+                                                    if replacement.is_some()
+                                                        && (!matches!(class, "LDRAA" | "LDRAB")
+                                                            || pacstrip::ldra_whitelisted(
+                                                                &image.path,
+                                                            ))
+                                                    {
+                                                        pac_rewritable += 1;
+                                                    } else {
+                                                        pac_retained += 1;
+                                                        if retained_sites.len() < 100 {
+                                                            retained_sites.push(j!({"image":image.path,"section":section.name,
+                                                                "address":format!("{:#x}",section.address + offset + index as u64 * 4),
+                                                                "word":format!("{word:#010x}"),"class":class}));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        offset += len as u64;
+                                    }
+                                }
+                                Ok(_) => failures
+                                    .push(j!({"path":image.path,"section":section.name,
+                                    "error":"code section is not in an executable mapping"})),
+                                Err(error) => failures
+                                    .push(j!({"path":image.path,"section":section.name,
+                                    "error":error})),
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => failures.push(j!({"path": image.path, "error": error})),
+        }
+    }
+    let mut literal_pac_overlaps = Vec::new();
+    for (&target, &source) in &literal_targets {
+        if let Ok(bytes) = cache::vm(&c, target, 4) {
+            let word = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+            if let (_, Some(class)) = pacstrip::rewrite_word(word) {
+                literal_pac_overlaps.push(
+                    j!({"address":format!("{target:#x}"),"source":format!("{source:#x}"),
+                    "word":format!("{word:#010x}"),"class":class}),
+                );
+            }
+        }
+    }
+    Ok(j!({"primaryUUID":c.files[0].uuid,"images":c.images.len(),
+        "codeSections":code_sections,"codeBytes":code_bytes,"svcInstructions":svc_count,
+        "pacRewritableCandidates":pac_rewritable,"pacRetainedCandidates":pac_retained,
+        "pacCandidateClasses":pac_classes,"pacCandidateSamples":pac_samples,"retainedSites":retained_sites,
+        "literalTargetCandidates":literal_targets.len(),"literalTargetPacOverlaps":literal_pac_overlaps,
+        "failures":failures}))
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Range {
@@ -382,6 +520,40 @@ fn elf_verify(
     }
     Ok(())
 }
+
+pub fn verify_relinked_cache(library: &Path, manifest: &Path, llvm_nm: &Path) -> Result<Value> {
+    let plan = json(manifest)?;
+    let ranges: Vec<Range> =
+        serde_json::from_value(plan["ranges"].clone()).map_err(|e| e.to_string())?;
+    let span = plan["regionSize"]
+        .as_u64()
+        .ok_or("missing cache region size")?;
+    let symbols = run(Command::new(llvm_nm)
+        .args(["-D", "--defined-only"])
+        .arg(library))?;
+    let symbol = |name: &str| -> Result<u64> {
+        symbols
+            .lines()
+            .find_map(|line| {
+                let fields: Vec<_> = line.split_whitespace().collect();
+                if fields.last() == Some(&name) {
+                    fields
+                        .first()
+                        .and_then(|value| u64::from_str_radix(value, 16).ok())
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| format!("missing cache symbol {name}"))
+    };
+    let start = symbol("hm_ios_cache_base")?;
+    let blob = symbol("hm_ios_cache_data")?;
+    elf_verify(library, &ranges, start, span, blob, None)?;
+    Ok(
+        j!({"verified":true,"ranges":ranges.len(),"cacheBase":format!("{start:#x}"),
+        "primaryUUID":plan["primaryUUID"],"library":library}),
+    )
+}
 pub fn pack(
     primary: &Path,
     out: &Path,
@@ -389,7 +561,11 @@ pub fn pack(
     config: Option<&Path>,
     full: bool,
     pac_mode: pacstrip::PacMode,
+    soname: &str,
 ) -> Result<Value> {
+    if !valid_cache_soname(soname) {
+        return Err("invalid cache library SONAME".into());
+    }
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
     let out = out.canonicalize().map_err(|e| e.to_string())?;
     let c = cache::load(primary)?;
@@ -410,9 +586,15 @@ pub fn pack(
     let mut spans = vec![];
     let mut code: Vec<(u64, u64, Option<String>)> = vec![];
     let mut allsegs = vec![];
-    let mut queue = VecDeque::from([(c.dyld_header_address, 0usize)]);
+    let mut queue = initial_image_queue(
+        c.dyld_header_address,
+        c.images.iter().map(|image| image.address),
+        full,
+    );
     let mut selected = BTreeSet::new();
     let mut explicit = BTreeSet::new();
+    // Full mappings alone are not sufficient: the instruction conversion
+    // below is driven by image code sections, not by the mapped ranges.
     let depth = if yes("dependencies") {
         usize::MAX
     } else {
@@ -727,9 +909,7 @@ pub fn pack(
                 if end <= start {
                     continue;
                 }
-                let ldra_allowed = image
-                    .as_deref()
-                    .is_some_and(pacstrip::ldra_whitelisted);
+                let ldra_allowed = image.as_deref().is_some_and(pacstrip::ldra_whitelisted);
                 for at in (start..end).step_by(4) {
                     let p = (at - r.address) as usize;
                     let mut w = cache::u32le(&b, p)?;
@@ -864,7 +1044,7 @@ pub fn pack(
     write(&out.join("cache.S"), asm)?;
     write(&out.join("cache.ld"), ld)?;
     let obj = out.join("cache.o");
-    let library = out.join("libhm_ioscache.so");
+    let library = out.join(soname);
     run(Command::new(clang)
         .arg("--target=aarch64-linux-ohos")
         .arg("-c")
@@ -873,13 +1053,7 @@ pub fn pack(
         .arg(&obj))?;
     let bin = clang.parent().ok_or("clang directory")?;
     run(Command::new(bin.join("ld.lld"))
-        .args([
-            "-shared",
-            "--hash-style=both",
-            "-soname",
-            "libhm_ioscache.so",
-            "-T",
-        ])
+        .args(["-shared", "--hash-style=both", "-soname", soname, "-T"])
         .arg(out.join("cache.ld"))
         .arg(&obj)
         .arg("-o")
@@ -905,7 +1079,6 @@ pub fn pack(
     write_json(&out.join("package.json"), &manifest)?;
     Ok(manifest)
 }
-
 
 /// Images the guest loads through `dlopen`/XPC at runtime rather than through a
 /// static `LC_LOAD_DYLIB` entry. UIKit's scene bring-up opens the BackBoard HID
@@ -990,9 +1163,44 @@ pub fn derive_demand(
     Ok(demand)
 }
 
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cache_soname_is_a_safe_library_basename() {
+        assert!(super::valid_cache_soname("libhm_ioscache.so"));
+        assert!(super::valid_cache_soname(
+            "libhm_ioscache_full_experiment.so"
+        ));
+        for name in [
+            "../libfoo.so",
+            "libfoo.so/bar",
+            "libfoo.so;id",
+            "foo.so",
+            "libfoo",
+        ] {
+            assert!(!super::valid_cache_soname(name));
+        }
+    }
+    #[test]
+    fn full_mode_scans_every_image_and_partial_starts_with_dyld() {
+        let images = [0x2000, 0x3000, 0x4000];
+        let full = super::initial_image_queue(0x1000, images, true);
+        assert_eq!(
+            full.into_iter()
+                .map(|(address, _)| address)
+                .collect::<Vec<_>>(),
+            vec![0x1000, 0x2000, 0x3000, 0x4000]
+        );
+        let partial = super::initial_image_queue(0x1000, images, false);
+        assert_eq!(partial.into_iter().collect::<Vec<_>>(), vec![(0x1000, 0)]);
+    }
+    #[test]
+    fn literal_target_decodes_signed_offsets_and_rejects_reserved_form() {
+        assert_eq!(super::literal_target(0x1000, 0x1c000100), Some(0x1020));
+        assert_eq!(super::literal_target(0x2000, 0x18ffffe0), Some(0x1ffc));
+        assert_eq!(super::literal_target(0x1000, 0xdcaf476d), None);
+        assert_eq!(super::literal_target(0x1000, 0xd503237f), None);
+    }
     use super::*;
     #[test]
     fn branch_targets_are_signed_and_only_direct() {
