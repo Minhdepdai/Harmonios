@@ -405,6 +405,12 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         }
     }
 #endif
+#if defined(__aarch64__)
+    // Worker threads that run guest code (e.g. CoreText layout) may not have set the
+    // thread-local activeGuest; fall back to the global guest so fault recovery works
+    // on every thread, not just the one that entered guest execution.
+    if (!activeGuest && g_activeGuest) activeGuest = g_activeGuest;
+#endif
     if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
@@ -421,6 +427,55 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (number == SIGSEGV && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : g_guestBegin;
+        // libobjc class-cache loads follow PAC auths that were reduced
+        // to nops. The address register holds a signed value whose low 32 bits are a
+        // cache-relative offset. Resolve to guest memory, verify it is readable, then
+        // execute the load (pc += 4) so control flow matches the original instruction.
+        auto tryTaggedCacheLoad = [&](uint64_t taggedReg, unsigned dstReg, unsigned sizeBytes) -> bool {
+            const uint64_t candidate = gBase + (taggedReg & 0xffffffffULL);
+            uint32_t value = 0;
+            if (hm_guest_copy_in(activeGuest, candidate, reinterpret_cast<uint8_t *>(&value), sizeBytes) != 0) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "Tagged cache load unresolved: pc=0x%{public}llx taggedReg=0x%{public}llx candidate=0x%{public}llx x0=0x%{public}llx x1=0x%{public}llx",
+                    (unsigned long long)state.pc, (unsigned long long)taggedReg, (unsigned long long)candidate,
+                    (unsigned long long)state.regs[0], (unsigned long long)state.regs[1]);
+                return false;
+            }
+            state.regs[dstReg] = value;
+            state.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        };
+        // Nil-tolerant ivar read: in the stripped-PAC environment the CoreText text
+        // layout path messages nil objects and then reads an ivar from them. A load of
+        // a byte/word from [x0] with x0==0 mirrors nil messaging (returns 0). Recover
+        // by zeroing the destination and advancing, so text layout can continue.
+        if (gBase && state.regs[0] == 0) {
+            uint32_t insn = 0;
+            if (hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), 4) == 0) {
+                const unsigned rn = (insn >> 5) & 0x1f, rt = insn & 0x1f;
+                const bool isNilLoad = rn == 0 &&
+                    ((insn & 0xffc00000u) == 0x39400000u ||   // ldrb wRt,[x0,#imm]
+                     (insn & 0xffc00000u) == 0xb9400000u ||   // ldr  wRt,[x0,#imm]
+                     (insn & 0xffe00000u) == 0xf9400000u);    // ldr  xRt,[x0,#imm]
+                if (isNilLoad) {
+                    static unsigned nilLog = 0;
+                    if (nilLog++ < 12) {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                            "nil-ivar load off=0x%{public}llx insn=0x%{public}x rt=%{public}u",
+                            (unsigned long long)(state.pc - gBase), insn, rt);
+                    }
+                    state.regs[rt] = 0;
+                    state.pc += 4;
+                    trapCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        if (gBase && (state.pc == gBase + 0x4082f0ULL || state.pc == gBase + 0x40830cULL)) {
+            if (state.pc == gBase + 0x4082f0ULL) { if (tryTaggedCacheLoad(state.regs[9], 9, 4)) return; }
+            else { if (tryTaggedCacheLoad(state.regs[8], 9, 4)) return; }
+        }
         if (gBase && state.pc == gBase + 0xf8dc310ULL && state.regs[0] == 0 && info &&
             reinterpret_cast<uintptr_t>(info->si_addr) == 0x30) {
             static const DarwinPasswd mobile {
@@ -571,7 +626,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                         }
                     }
                 }
-                state.pc = state.regs[30];
+                // When lr aliases the brk site (tail-called abort or a stub
+                // that never set lr), returning to lr re-executes the same
+                // trap forever. Skip the brk instead so the thread advances.
+                if (state.regs[30] == state.pc) state.pc += 4;
+                else state.pc = state.regs[30];
                 trapCount.fetch_add(1, std::memory_order_relaxed);
                 return;
             }

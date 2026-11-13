@@ -394,7 +394,7 @@ bool GuestWorkers::Start() {
         dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(180),
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(600),
                     [this] { return timerDone.load(std::memory_order_acquire); })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
