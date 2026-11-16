@@ -441,8 +441,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
             // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx",
-                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+                "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx x0=0x%{public}llx x16=0x%{public}llx x17=0x%{public}llx address=0x%{public}llx",
+                (unsigned long long)state.pc, (unsigned long long)state.regs[30],
+                (unsigned long long)state.regs[0], (unsigned long long)state.regs[16],
+                (unsigned long long)state.regs[17],
+                (unsigned long long)(info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0));
             state.regs[0] = 0;
             state.pc = state.regs[30];
             trapCount.fetch_add(1, std::memory_order_relaxed);
@@ -550,6 +553,33 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     }
                 }
                 for (size_t i = 0; i < 8; ++i) uiSnapshot.faultArguments[i] = state.regs[i];
+                // Preserve the actual failing dispatch, before another recovered
+                // scene fault replaces this snapshot. Never dereference guest
+                // selectors or frame pointers directly from the signal handler.
+                char faultSelector[160] {};
+                for (size_t i = 0; activeGuest && i + 1 < sizeof(faultSelector); ++i) {
+                    uint8_t byte = 0;
+                    if (hm_guest_copy_in(activeGuest, hm_pac_strip_data(state.regs[1]) + i,
+                            &byte, 1) || !byte) break;
+                    faultSelector[i] = byte >= 32 && byte < 127 ? static_cast<char>(byte) : '?';
+                }
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "Scene dispatch fault: stage=%{public}u address=0x%{public}llx x0=0x%{public}llx x1=0x%{public}llx x2=0x%{public}llx x3=0x%{public}llx x9=0x%{public}llx selector=%{public}s",
+                    uiSnapshot.stage, (unsigned long long)uiSnapshot.faultAddress,
+                    (unsigned long long)state.regs[0], (unsigned long long)state.regs[1],
+                    (unsigned long long)state.regs[2], (unsigned long long)state.regs[3],
+                    (unsigned long long)state.regs[9], faultSelector);
+                for (unsigned reg : {0U, 2U}) {
+                    uint64_t words[6] {};
+                    const bool read = activeGuest && !hm_guest_copy_in(activeGuest,
+                        hm_pac_strip_data(state.regs[reg]), reinterpret_cast<uint8_t *>(words), sizeof(words));
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                        "Scene dispatch object x%{public}u read=%{public}d words=%{public}llx,%{public}llx,%{public}llx,%{public}llx,%{public}llx,%{public}llx",
+                        reg, read ? 1 : 0, (unsigned long long)words[0], (unsigned long long)words[1],
+                        (unsigned long long)words[2], (unsigned long long)words[3],
+                        (unsigned long long)words[4], (unsigned long long)words[5]);
+                }
+                uiSnapshot.faultFrameCount = 0;
                 uint64_t frame = state.regs[29];
                 while (uiSnapshot.faultFrameCount < std::size(uiSnapshot.faultFrames)) {
                     uint64_t record[2];
@@ -560,6 +590,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                         hm_pac_strip_instruction(record[1]);
                     if (next <= frame) break;
                     frame = next;
+                }
+                for (size_t i = 0; i < uiSnapshot.faultFrameCount; ++i) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                        "Scene dispatch frame %{public}u pc=0x%{public}llx",
+                        static_cast<unsigned>(i), (unsigned long long)uiSnapshot.faultFrames[i]);
                 }
             }
 #endif

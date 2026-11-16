@@ -348,7 +348,10 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
 
     if (ctFontCreateUI && cfStringCreate) {
         void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
-        void *font = ctFontCreateUI(0 /* kCTFontUIFontSystem */, size, zhStr);
+        // CTFont.h: User is 0; System is 2. Requesting User can select
+        // LastResort on a guest without a configured user font preference.
+        constexpr uint32_t kCTFontUIFontSystem = 2;
+        void *font = ctFontCreateUI(kCTFontUIFontSystem, size, zhStr);
         if (zhStr && cfRelease) cfRelease(zhStr);
         if (font) return font;
     }
@@ -363,7 +366,12 @@ static void *Hooked_preferredLanguages(void *self, void *_cmd) {
     if (arrClass && strClass) {
         void *zh = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("zh-Hans"));
         void *en = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("en"));
-        return GuestSceneCalls().callObjects(arrClass, "arrayWithObjects:", zh, en, nullptr);
+        // The ELF bridge passes fixed arguments in registers. Darwin ARM64
+        // variadic arguments use the stack, so arrayWithObjects: would read
+        // unrelated caller data as objects after its first argument.
+        void *languages[] = {zh, en};
+        if (zh && en) return GuestSceneCalls().callObjects(arrClass,
+            "arrayWithObjects:count:", languages, reinterpret_cast<void *>(2));
     }
     if (CurrentSession().g_orig_preferredLanguages) return CurrentSession().g_orig_preferredLanguages(self, _cmd);
     return nullptr;

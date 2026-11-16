@@ -1245,3 +1245,66 @@ scene fault PC=cache+0x4082f0，LR=cache+0x8000ce4；viewDidLoad只完成背景�
 原信号非法ObjC指针旁路和scene fault恢复仍属于稳定性限制，不能继续吞错
 后把纯色画面当作计时器应用成功。未做此处推测性修复，证据目录不改写。
 研发当前只在main；stable工作树作为恢复产物来源保留，不再修改源码。
+
+
+## Counter真实原始故障定位（main续研）
+
+本轮从main 33837b8继续，工作树初始干净，约12GiB空闲。上轮属于实质
+进展（提交、合并、main构建与设备控制通过），不是无进展等待。
+从重链接ELF分析原始PC时要加Apple preferred base 0x180000000；直接输入
+cache offset到cache-address只会得到null，不能当符号不存在。
+cache-address 0x1804082f0对应libobjc.A.dylib函数起点0x1804082ac+0x44；
+LR 0x188000ce4对应libobjcMsgSend消息分派慢路径，尚不足以锁定UILabel/字体。
+反汇编输出counter-fault-disassembly/，未下载或重建cache。
+
+现有scene fault会恢复后继续，snapshot还可能被后续fault覆盖，managed
+不会像旧180秒diagnostic那样自动落结束报告。signal.cpp补有界诊断：x0..x3、
+x9、fault address、通过hm_guest_copy_in读selector，以及最多12条原FP链。
+每次捕获先清faultFrameCount，防止将不同fault栈混在一起。未扩展非法指针
+旁路，没有跳过guest代码。小runtime构建5.639秒通过，原Counter已签名HAP
+复用不改guest输入，counter-dispatch-fault/正在设备运行。
+
+
+### 对齐到原guest调用点，未误判网络调度
+
+第一诊断counter-dispatch-fault/ PID45089，第二诊断counter-fault-objects/
+PID47936均复现相同故障；完整运行65/60秒，各只有launch事件和纯背景帧。
+第二诊断包已冻结diagnostic-runtime.hsp，inputs.json记录SHA；第一轮只保存
+构建/安装日志与设备trace，未冻结该轮HSP，不声称具备其精确安装包读回。
+对象与调用栈诊断扩到现有16帧（不是12），读取均经hm_guest_copy_in有界。
+
+第二轮stage28 selector=hash，fault x9=0，x0/预期class参数落在guest栈上。
+回溯经CoreFoundation hash查找与CoreText，末尾原target+0x419c。
+对固定DualCounterA Mach-O反汇编确认：0x100004198处调用
+objc_msgSend$boldSystemFontOfSize:，0x10000419c是返回地址。
+因此此次失败发生于viewDidLoad中title的bold UIFont创建，早于addSubview、
+NSTimer和pthread_create。不能把它归因于多guest等待门/socket。
+CoreText不同函数符号解析部分因ELF没有对应LINKEDIT demand data失败；
+只用可核对的image范围和指令，不凭缺失symbol猜函数名。相关反汇编在
+counter-{coretext-key,coretext-hash,hash-msgstub,msgsend-entry}-disassembly/。
+
+在致命hash前1ms，旧规则已在objc cache+0x40527c回收一次非法指针。
+它可能使后续状态失真，但尚未证明因果。给原恢复日志补x0/x16/x17和
+fault address，继续观察最早坏操作数，不扩大/关闭旁路、不把后续崩溃
+吞掉视作成功。counter-recovery-origin/是第三个有界诊断，非完整能力门槛。
+
+
+### 找到并修正语言数组桥接的可变参数ABI错误
+
+counter-recovery-origin/ PID51819保留最早坏操作数：objc retain收到
+x0=cache+0x6bded0，首字0xa9bb67fad503201f是代码；另一元素首字
+0x7469577961727261是ASCII片段。LR=cache+0x5fca88属于CoreFoundation
+数组构造的逐项retain循环（反汇编已核对），不是有效NSArray元素。
+source审计仅一处native variadic ObjC调用：Hooked_preferredLanguages
+以普通callObjects桥接arrayWithObjects:(zh,en,nil)。该桥接是固定C函数
+签名，Linux/ELF将en,nil放x3/x4；Apple ARM64方法期待变参放栈。
+
+用同一SDK clang、无需头文件的小C样例分别-target arm64-apple-ios27.0
+和aarch64-linux-ohos编译验证：Darwin调用前stp x3,xzr,[sp]；ELF只设置
+x4=0后直接branch，证据language-array-fixed/{variadic-abi.c,*-variadic-abi.s}。
+不是凭记忆断言ABI。修正用NSArray arrayWithObjects:count:，栈上固定两元素
+数组+count=2，传参都属于固定签名；任一字符串创建失败则走原方法fallback，
+不向NSArray传nil元素。没有修改原Counter的bold字体/文字/计时/网络/按钮。
+
+小HSP已构建，冻结language-array-fixed/runtime-1000041.hsp及SHA清单；
+正在同设备相同entitled IPA上观察。此时尚不能写成故障解决/完整goal通过。
