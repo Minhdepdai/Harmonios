@@ -216,3 +216,9 @@ main上的entry replay、renderer isolation、signal router、observer测试均�
 克隆到main artifacts/bin/harmonios，host-tools-target暂引用原唯一缓存。
 main首次构建即使复制旧Rust archive，Ninja无旧命令记录仍触发Rust重编译；
 不能假定仅修改mtime可以可靠跳过。只构建小hmruntime，未重打巨大cache。
+
+main整合完成：edab852，main小HSP构建151.465秒成功，设备PID61089
+managed ContentB控制36.84秒同hash出帧。main-integration/main-stage-manifest.json
+与main-runtime-1000041.hsp已冻结；恢复命令/证据见专题最后一节。
+当前约12GiB可用；goal仍active。下一步从Counter stage28原始故障开始，
+不是先猜NSTimer/socket：viewDidLoad只改了背景色，子view/timer/network未建成。

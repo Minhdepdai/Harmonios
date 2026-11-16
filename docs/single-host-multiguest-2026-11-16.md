@@ -1219,3 +1219,29 @@ main重跑native entry replay、renderer两线程隔离、signal router两线程
 CLI二进制克隆到main，host-tools-target只引用原缓存。首次main构建小HSP
 即使复制已审计Rust archive，Ninja缺命令记录仍启动Rust编译，已记录此坑；
 不以touch archive声称构建缓存可完全迁移。空间保持8GiB保护，不重打cache。
+
+### main构建与设备控制完成
+
+main合并提交edab852（父提交de796ca和c79d997），工作树当时干净。
+main小hmruntime构建成功，2分31.465秒；Rust cache约621MiB，当前空闲约
+12GiB，未构建巨大cache HSP。main-integration/runtime-build.log记录全程。
+使用这份main HSP和冻结two-managed-contentb-1000041.hap重新安装，
+main-integration/contentb-control/ PID61089，managed guest1000/root61343，
+36.84秒1272x2860真实guest-layer-snapshot出帧，hash0x194bab7ffe1a76a5。
+该结果验证工作区整合后的单App基线，不复用旧结论宣称main双App全验收。
+HSP冻结为main-integration/main-runtime-1000041.hsp（APFS clone）；
+main-stage-manifest.json含包哈希、backend/cache身份、设备结果及范围。
+恢复命令：
+python3 tools/verify_private_guest_frame.py --device 10.0.0.140:37269 \
+  --managed --output artifacts/multiguest-20261116/main-recheck \
+  --runtime-hsp artifacts/multiguest-20261116/main-integration/main-runtime-1000041.hsp \
+  --guest-hap artifacts/multiguest-20261116/two-managed-contentb-1000041.hap
+注意此命令有意force-stop整个宿主，仅用于冷启动基线控制。
+
+下一问题有明确线索：旧Counter PID54478的stage28 willConnect回调中，
+scene fault PC=cache+0x4082f0，LR=cache+0x8000ce4；viewDidLoad只完成背景色，
+后续rootView subviews=0，没有view-ready/scene-ready事件。应定位原始故障
+与字体/UILabel初始化，不应先把未创建的NSTimer或socket判为调度失败。
+原信号非法ObjC指针旁路和scene fault恢复仍属于稳定性限制，不能继续吞错
+后把纯色画面当作计时器应用成功。未做此处推测性修复，证据目录不改写。
+研发当前只在main；stable工作树作为恢复产物来源保留，不再修改源码。
