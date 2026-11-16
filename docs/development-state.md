@@ -1,7 +1,77 @@
-# 开发续接入口（2026-11-13）
+# 开发续接入口（更新至2026-11-16）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+## 2026-11-16 当前续接
+
+目标已设为active：单宿主两个真实iOS guest都保持运行，后台计时与网络继续。
+先读 `single-host-multiguest-2026-11-16.md`，包含前轮最后实验补记、
+已通过的设备内核/签名映射证据、复现命令与本轮进展。
+两个真实UIKit App同PID出帧/切换已通过；完整计时/网络/输入验收尚未通过。
+原main已由用户提交到d7bc408。本轮用户要求提交并回main，正在整合；
+整合完成前构建仍在stable，不能把尚未构建的main称作设备验证版本。
+用户已解锁，Mach-O双实例设备执行已通过（v1000007/PID48949），
+等待钩子/计时/TCP独立，A停止后B继续。随后在原宿主内的诊断feature中
+复用已安装cache，Apple strlen两个alias的30组测试通过（PID52919）。
+原ContentMatrixB仍冷启动出帧（PID53260/hash0x194bab7ffe1a76a5）。
+完整dyld/UIKit双App未通过。cache VM已改为HmCacheImage独立上下文：
+设备PID63161两个真实cache alias各加载2页，私有写入、deferred指针重定位、
+两线程各1000次堆读写、跨guest拒绝及A heap释放后B存活通过。
+新hmruntime已构建并安装（仍1000041），PID65077日志确认per-image-v1，
+ContentMatrixB仍冷启动同hash出帧。原旧HSP已保存在pre-memory-context，
+新包/哈希/诊断结果详见当日专题末尾。全UIKit多开和10/10未完成。
+诊断PID2816又通过两份bootstrap dyld私有映射7段初始化/权限检查，尚未
+执行dyld入口。随后target快照/私有映射与线程scope已实现；PID6816每线程
+1000次选择/嵌套恢复通过，legacy不同target绑定仍返回-2。
+新scoped-v1已接入启动/worker线程并安装，PID8471约33秒同hash出帧。
+GuestSessionState已接入process/worker、等待门、触摸队列、窗口、render-server
+地址、字体IMP等；PID13533设备隔离通过，实际Mach-O新等待门/取消后B继续。
+新session运行时已安装，PID15177日志确认per-guest-v1，约35秒同hash出帧。
+ObjC AOT已按HmCacheImage隔离，生产HmSignedGuestView RAII mapper已加入。
+首轮发现4KiB/16KiB映射对齐缺口，修正后PID21097/23678各8池隔离通过。
+新ObjC runtime已安装，PID26324日志确认per-image-v1，约35秒同hash出帧。
+owner/prepared-cache已接通真实UIKit：最初private出帧不稳定，线程采样发现
+图形桥接把硬件PAC指针交给普通ELF BLR，停在带PAC高位的object_getClass。
+已修正CodePointer/HostImplementation的host/guest调用约定，固定HSP/HAP
+private连续冷启动10/10同hash通过（30.05..34.02秒）；最后legacy对照也通过。
+冻结包private-ui-elf-abi-{runtime,contentb}-1000041.{hsp,hap}，精确名字/清单/
+恢复命令见专题末尾；主证据private-ui-elf-abi-cold-gate.json。
+目前仍一份private实验owner，180秒诊断上限/单槽保护在；private输入尚未路由。
+renderer runtime/facade/entries/guest对象表和scene HID/exception/fault标志已按
+session归属；设备PID47910隔离检查通过，native两线程各2000次通过。
+最终新包private PID51152和legacy PID52077各一次同hash出帧通过，非10/10。
+冻结renderer-session-{runtime,contentb}-1000041.{hsp,hap}，清单renderer-session-
+stage-manifest.json；旧elf-abi包10/10仍独立保留，详见专题末尾。
+共享signal router已实现并pin模块；host两线程各2000次和设备PID56289
+Mach-O计时/TCP通过。private Execute不再用全局锁，legacy probeMutex仍保留。
+managed registry/loader/逻辑PID/输入handle已接入真实App，PID61678出帧并
+超过3分钟继续执行；新帧ID版本PID2567出帧guestSessionId=1000。最终同包
+legacy控制PID2685也通过。冻结managed-identity-{runtime,contentb}-1000041
+安装包及managed-identity-stage-manifest.json；各1次，不是新包10/10。
+上传曾60秒超时，已确认partial HSP后同包重传通过；完整失败/恢复见专题。
+managed线程取消诊断时限，旧diagnostic仍180秒；registry暂限两槽且closed
+owner保留，关闭/重开和资源回收尚未设备验证。single-slot private诊断仍保留。
+surface/window/最后帧已按session独立，background保留最后帧且不提交，
+foreground重放；FrameDiagnostics区分presented/replayed，不把后台帧算可见。
+各Ability的Want/visibility/safearea改为LocalStorage；首次漏@Entry shared
+绑定导致legacy错路已纠正，失败证据保留。普通无参数启动默认managed；
+旧legacy需managedGuest=false，privateGuest=true仍保留旧实验入口。
+ContentMatrixA小feature guest_contentmatrixa_44eb1db5/Guest_b8adf0c7Ability
+已构建、安装并加入CLI目录。two-managed-first/ PID15296及资源控制PID19010
+两真实UIKit App都出帧和B/A/B/A切换；最终无参数门槛PID34264完整自动PASS。
+B hash0x194bab7ffe1a76a5，A hash0x178c3c3816d240a5，均1272x2860，各自ID。
+最终同次PSS单B375.18MiB、双App555.34MiB（单点，含host/GPU，非长期上限）。
+冻结two-managed-{runtime,contenta,contentb}-1000041.{hsp,hap}及清单
+ two-managed-stage-manifest.json；原10/10基线另保留，新包未做10/10。
+observer发现两次遥测时序缺口已校准：同PID补证，不改写原false目录；详见专题。
+本轮最后有意aa force-stop清理设备负载，不假定34264仍存活；goal仍active。
+下一步真实UIKit计时/HTTP socket/UIButton验收App，验证后台与输入内容，
+随后处理原生lifecycle、idle等待CPU、关闭回收/重开、frame history与debug报告。
+不能把两色静态App的RootCPU增长当作计时/网络/交互已完成。legacy锁和target
+冲突保护保留；managed暂两槽，closed owner仍保留，native stop/join未设备验收。
+主证据目录：main artifacts/multiguest-20261116/。
+磁盘约13.4GiB，保留8GiB，不重打包巨大cache。
 
 ## 最新路线变更（优先于下文历史步骤）
 
@@ -62,9 +132,10 @@ main 中用户原有的三个未跟踪文件必须保留：
   errno/readiness 有证据；DNS/TLS/HTTP 尚未验收。
 - NetEcho 外层 debug 60 秒超时等待图形诊断报告；网络判定单独通过，
   不能把这个外层超时写成网络失败或把它改成全功能 PASS。
-- 同包动态隔离在本手机不生效，实际仍同进程。独立 bundle 工程已生成，
-  两个轻量探针编译成功、独立 loader SDK 编译成功；尚未签名/安装，
-  因此手机真正多开尚未实现验收，也未完成后台持续执行/恢复验收。
+- 同包动态隔离在本手机不生效。两个独立小探针已签名、构建、安装，
+  之后按用户决定停止独立应用路线；单宿主内核并发与最小签名映射设备
+  检查已通过。11月16日真正执行Mach-O代码、计时/TCP及Apple cache私有VM检查已通过；
+  完整UIKit多开与前后台持续运行均未完成验收。
 - HEAD Darwin direct bridge 存在 x1 指针 ABI 问题，但未证明它就是出帧
   回归根因。不要把 daa2583 写成设备二分确定的坏提交。
 
@@ -119,3 +190,17 @@ NetEcho 为 `org.harmonios.net.echo`，模块 `guest_netecho_44ed6b41`。
 
 新增事实、命令或失败后，应先更新相关专题，再更新本入口的当前状态。
 文档不得保存私钥、密码、token、OAuth code 或带凭据的 URL。
+
+## 2026-11-16 提交与工作区整合
+
+用户明确要求提交当前重大进展，后续回main研发。提交范围包含恢复基线上的
+多guest owner/cache/ObjC/renderer/surface隔离、signal router、managed registry、
+共享宿主安装工具与设备验收工具。现有two-managed冻结包与旧10/10包保留。
+Counter新入口SUB SP回放已通过native/Rust定向测试，原ContentB设备控制通过。
+最新dualcounter-entitled-first/ PID54478：A真实入口执行、window建立，
+1272x2860 guest-layer-snapshot hash0xb1684ffa3efd1ce5；90秒只见launch事件，
+未见NSTimer tick/HTTP收发成功证据。不能将其记为完整后台计时/网络通过。
+当前目标保持active；下一步先定位真实Counter更新路径。
+整合必须保留main原有服务源码与研究文档，稳定路径采用已验证的恢复实现，
+不能将main后续SpringBoard试验修改自动混入已验证基线后继续沿用旧验收结论。
+签名产物、生成guest、sysroot/cache、密钥和构建缓存不进入Git提交。
