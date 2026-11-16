@@ -154,28 +154,6 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     return 0;
 }
 
-extern "C" uint32_t hm_guest_mkdir(const void *context, const uint8_t *bytes, size_t length, uint32_t mode)
-{
-    const auto *image = static_cast<const HmCacheImage *>(context);
-    char path[1024] {};
-    if (!image || length == 0 || length >= sizeof(path) || mode & ~0777U) return 22;
-    std::memcpy(path, bytes, length);
-    char *slash = std::strrchr(path, '/');
-    if (!slash || !slash[1]) return 22;
-    const std::string parent = slash == path ? "/" : std::string(path, slash - path);
-    int directory = -1;
-    const uint32_t error = OpenConfined(image, parent.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW, &directory);
-    if (error) return error;
-    const int result = mkdirat(directory, slash + 1, mode);
-    const int saved = errno;
-    close(directory);
-    const uint32_t resultError = result ? DarwinError(saved) : 0;
-    char message[1100];
-    const int size = snprintf(message, sizeof(message), "[mkdir] %s -> err=%u\n", path, resultError);
-    hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(message), size);
-    return resultError;
-}
-
 extern "C" uint32_t hm_guest_close(const void *, int32_t descriptor)
 {
     return close(descriptor) ? DarwinError(errno) : 0;
@@ -211,12 +189,6 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
     close(descriptor);
     if (result) return DarwinError(statError);
     FillDarwinStat(info, output);
-    if (std::strstr(guest, "Caches")) {
-        char message[1100];
-        const int size = snprintf(message, sizeof(message), "[stat] %s mode=%#o uid=%u gid=%u\n", guest,
-            static_cast<unsigned>(info.st_mode), info.st_uid, info.st_gid);
-        hm_guest_console(context, 2, reinterpret_cast<const uint8_t *>(message), size);
-    }
     return 0;
 }
 

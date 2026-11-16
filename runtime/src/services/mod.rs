@@ -19,7 +19,7 @@ use std::sync::Arc;
 pub fn default_bootstrap() -> BootstrapNamespace {
     let bs = BootstrapNamespace::new();
     bs.register_service(Arc::new(NotificationCenterService));
-    bs.register_service(Arc::new(RunningBoardService::default()));
+    bs.register_service(Arc::new(RunningBoardService));
     bs.register_service(Arc::new(CfprefsdService));
     bs.register_service(Arc::new(BackBoardHidService));
     let core_animation = Arc::new(CoreAnimationRenderService::default());

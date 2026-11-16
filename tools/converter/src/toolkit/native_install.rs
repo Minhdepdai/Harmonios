@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -22,10 +23,12 @@ const CACHE_MANIFEST: &str = "artifacts/ios27-data/cache-data.pack.json";
 const IOS_ROOT: &str = "/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot";
 
 fn command(args: &[String], log: &Path) -> Result<String> {
-    let process = Command::new(&args[0])
-        .args(&args[1..])
-        .current_dir(root())
-        .output()
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]).current_dir(root());
+    if args[0] == HVIGOR {
+        command.env("HARMONIOS_TOOLS_BINARY", std::env::current_exe().map_err(|e| e.to_string())?);
+    }
+    let process = command.output()
         .map_err(|e| e.to_string())?;
     let text = format!(
         "$ {}\nstatus: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
@@ -56,8 +59,43 @@ fn hdc(device: &str, args: &[String], log: &Path) -> Result<String> {
     }
     Ok(output)
 }
+const GIB: u64 = 1024 * 1024 * 1024;
+const BUILD_RESERVE: u64 = 8 * GIB;
+
+fn available_bytes(df: &str) -> Result<u64> {
+    df.lines().last().and_then(|line| line.split_whitespace().nth(3))
+        .and_then(|field| field.parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+        .ok_or_else(|| "cannot determine available disk space from df -Pk".into())
+}
+
+fn check_build_space(module: &str) -> Result<()> {
+    let output = Command::new("df").args(["-Pk"]).arg(root()).output().map_err(|e| e.to_string())?;
+    if !output.status.success() { return Err("cannot check available build space".into()); }
+    let free = available_bytes(&String::from_utf8_lossy(&output.stdout))?;
+    let payload = if module == "ioscache" {
+        fs::metadata(root().join("ioscache/libs/arm64-v8a/libhm_ioscache.so"))
+            .map_err(|e| e.to_string())?.len().saturating_mul(4)
+    } else { GIB };
+    let required = BUILD_RESERVE.saturating_add(payload);
+    if free < required {
+        return Err(format!("insufficient disk space for {module}: {:.1} GiB available, {:.1} GiB required (including 8 GiB reserve); build was not started", free as f64 / GIB as f64, required as f64 / GIB as f64));
+    }
+    Ok(())
+}
+
+fn trim_cache_intermediates(workspace: &Path) {
+    let build = workspace.join("ioscache/build/default");
+    for name in ["ioscache-default-unsigned.hsp", "ioscache.har", "ioscache.tgz"] {
+        let _ = fs::remove_file(build.join("outputs/default").join(name));
+    }
+    // Keep signed packages, stripped metadata, and immutable AOT inputs.
+    let _ = fs::remove_dir_all(build.join("cache"));
+}
+
 fn build(module: &str, task: &str, log: &Path) -> Result<()> {
-    command(
+    check_build_space(module)?;
+    let result = command(
         &[
             HVIGOR.into(),
             task.into(),
@@ -73,7 +111,9 @@ fn build(module: &str, task: &str, log: &Path) -> Result<()> {
         ],
         log,
     )
-    .map(|_| ())
+    .map(|_| ());
+    if result.is_ok() || module == "ioscache" { trim_cache_intermediates(&root()); }
+    result
 }
 
 /// Orphaned native intermediates once bundled a stale libharmonios.so into
@@ -321,6 +361,11 @@ fn create_guest(target: &Path) -> Result<Value> {
         &module,
     )?;
     replace(
+        &destination.join("src/main/ets/abilitystage/GuestAbilityStage.ets"),
+        "__HM_MODULE_NAME__",
+        &module,
+    )?;
+    replace(
         &destination.join("src/main/resources/base/element/string.json"),
         "__HM_APP_NAME__",
         target_manifest["name"].as_str().unwrap_or("App"),
@@ -532,8 +577,15 @@ fn native_runtime_sha() -> Result<String> {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    Ok(format!("{:x}", Sha256::digest(&bytes)))
+    let mut file = fs::File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        digest.update(&buffer[..n]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 /// Increment and persist the bundle versionCode. bm install only re-extracts
@@ -545,10 +597,13 @@ fn bump_bundle_version(log: &Path) -> Result<()> {
         .ok()
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(1000000);
-    let next = counter + 1;
     let app_json5 = root().join("AppScope/app.json5");
     let text = fs::read_to_string(&app_json5)
         .map_err(|e| format!("cannot read {}: {e}", app_json5.display()))?;
+    let configured = text.lines().find(|line| line.contains("\"versionCode\""))
+        .and_then(|line| line.split_once(':')).and_then(|(_, value)| value.trim().trim_end_matches(',').parse::<u64>().ok())
+        .ok_or("cannot read configured versionCode")?;
+    let next = counter.max(configured).checked_add(1).ok_or("bundle version overflow")?;
     let mut replaced = false;
     let updated = text
         .lines()
@@ -855,6 +910,29 @@ pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn disk_capacity_uses_available_blocks_and_rejects_invalid_output() {
+        assert_eq!(available_bytes("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk 10000 4000 6000 40% /path with spaces\n").unwrap(), 6000 * 1024);
+        assert!(available_bytes("df failed").is_err());
+        assert!(available_bytes("device 1 2 18446744073709551615 99% /").is_err());
+    }
+    #[test]
+    fn trimming_cache_keeps_signed_packages_and_cache_inputs() {
+        let temp = std::env::temp_dir().join(format!("hm-trim-{}", std::process::id()));
+        let outputs = temp.join("ioscache/build/default/outputs/default");
+        fs::create_dir_all(&outputs).unwrap();
+        fs::write(outputs.join("ioscache-default-signed.hsp"), b"signed").unwrap();
+        fs::write(outputs.join("ioscache-default-unsigned.hsp"), b"temporary").unwrap();
+        fs::write(outputs.join("ioscache.har"), b"temporary").unwrap();
+        fs::create_dir_all(temp.join("artifacts/ios27-aot")).unwrap();
+        fs::write(temp.join("artifacts/ios27-aot/package.json"), b"inputs").unwrap();
+        trim_cache_intermediates(&temp);
+        assert_eq!(fs::read(outputs.join("ioscache-default-signed.hsp")).unwrap(), b"signed");
+        assert!(!outputs.join("ioscache-default-unsigned.hsp").exists());
+        assert!(!outputs.join("ioscache.har").exists());
+        assert!(temp.join("artifacts/ios27-aot/package.json").exists());
+        fs::remove_dir_all(temp).unwrap();
+    }
     #[test]
     fn guest_module_parser_only_selects_guests() {
         let dump = "{\"moduleName\": \"hmruntime\"}\n{\"moduleName\": \"guest_weather_1234abcd\"}";

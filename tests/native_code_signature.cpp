@@ -57,21 +57,8 @@ std::vector<uint8_t> Fixture(std::vector<uint8_t> &xml, std::vector<uint8_t> &de
 }
 }
 
-int main(int argc, char **argv)
+int main()
 {
-    if (argc == 2) {
-        HmCacheImage image;
-        image.executable = argv[1];
-        const auto error = hm_prepare_code_signature(image);
-        if (!error.empty()) {
-            std::cerr << error << '\n';
-            return 1;
-        }
-        std::cout << "entitlements XML bytes=" << image.entitlementsXml.size()
-                  << " DER bytes=" << image.entitlementsDer.size() << '\n';
-        assert(image.platformBinary);
-        return 0;
-    }
     namespace fs = std::filesystem;
     const auto path = fs::temp_directory_path() / "harmonios-code-signature-fixture";
     std::vector<uint8_t> xml, der;
@@ -83,7 +70,6 @@ int main(int argc, char **argv)
     HmCacheImage image;
     image.executable = path.c_str();
     assert(hm_prepare_code_signature(image).empty());
-    assert(!image.platformBinary);
     assert(image.entitlementsXml == xml);
     assert(image.entitlementsDer == der);
 

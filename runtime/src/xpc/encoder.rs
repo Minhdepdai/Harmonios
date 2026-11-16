@@ -191,30 +191,8 @@ impl<'a> XpcReplyBuilder<'a> {
 }
 
 impl XpcEncoder {
-    pub fn build_launchd_error(bytes: &mut [u8], reply: u32, error: i64) -> usize {
-        let mut builder = XpcReplyBuilder::new_simple(bytes, reply).expect("buffer space");
-        builder.put_int64(b"error", error).expect("put error");
-        let length = builder.finish().expect("finish");
-        Self::put_word(bytes, 20, 0x2000_0000);
-        length
-    }
-
-    pub fn build_launchd_check_in_reply(bytes: &mut [u8], reply: u32, port: u32) -> usize {
-        let mut builder =
-            XpcReplyBuilder::new_complex_with_port(bytes, reply, port).expect("buffer space");
-        builder.write_key(b"port").expect("put port key");
-        // libxpc's mach-recv object consumes the next descriptor in order.
-        Self::put_word(builder.buf, builder.cursor, 0x15000);
-        builder.cursor += 4;
-        builder.dict_entry_count += 1;
-        let length = builder.finish().expect("finish");
-        Self::put_word(bytes, 20, 0x2000_0000);
-        Self::put_word(bytes, 36, 16 << 16); // MACH_MSG_TYPE_PORT_RECEIVE
-        length
-    }
-
     pub fn build_bootstrap_service_reply(
-        bytes: &mut [u8],
+        bytes: &mut [u8; 512],
         port: u32,
         service: u32,
         request_pid: u32,
@@ -231,7 +209,7 @@ impl XpcEncoder {
     }
 
     pub fn build_bootstrap_lookup_error(
-        bytes: &mut [u8],
+        bytes: &mut [u8; 512],
         port: u32,
         request_pid: u32,
         request_execcnt: u32,
@@ -245,14 +223,14 @@ impl XpcEncoder {
         b.finish().expect("finish")
     }
 
-    pub fn build_rbs_unavailable_reply(bytes: &mut [u8], port: u32) -> usize {
+    pub fn build_rbs_unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
         let mut b = XpcReplyBuilder::new_simple(bytes, port).expect("buffer space");
         b.put_int64(b"__RBSXPCError__", 1)
             .expect("put __RBSXPCError__");
         b.finish().expect("finish")
     }
 
-    pub fn build_preferences_unavailable_reply(bytes: &mut [u8], port: u32) -> usize {
+    pub fn build_preferences_unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
         let mut b = XpcReplyBuilder::new_simple(bytes, port).expect("buffer space");
         b.put_int64(b"CFPreferencesErrorType", 0)
             .expect("put CFPreferencesErrorType");
@@ -266,7 +244,7 @@ impl XpcEncoder {
         b.finish().expect("finish")
     }
 
-    pub fn build_connection_invalid_reply(bytes: &mut [u8], port: u32) -> usize {
+    pub fn build_connection_invalid_reply(bytes: &mut [u8; 512], port: u32) -> usize {
         let mut b = XpcReplyBuilder::new_simple(bytes, port).expect("buffer space");
         b.put_string(b"XPCErrorDescription", b"Connection invalid")
             .expect("put XPCErrorDescription");

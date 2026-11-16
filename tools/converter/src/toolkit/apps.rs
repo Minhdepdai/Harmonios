@@ -10,7 +10,7 @@ use std::{
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
 const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,HarmoniosTouch,AppRunner,HarmoniosSignal";
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (180s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -235,12 +235,8 @@ fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>
         prefix.extend(["-t".into(), device.into()]);
     }
     let mut stop = prefix.clone();
-    stop.extend([
-        "shell".into(),
-        "aa".into(),
-        "force-stop".into(),
-        host.clone(),
-    ]);
+    // Starting one singleton guest must preserve every other guest process.
+    stop.extend(["shell".into(), "power-shell".into(), "wakeup".into()]);
     let mut start = prefix;
     start.extend([
         "shell".into(),
@@ -506,6 +502,10 @@ fn debug_independent_guest(
     let mut result = if collect_only {
         Ok(())
     } else {
+        // Explicit debug-run keeps its cold-start contract. Normal run and
+        // launcher activation never stop the bundle; collect is non-disruptive.
+        let host = required_string(entry, "hostBundle")?;
+        hdc_call(o.device.as_deref(), &["shell", "aa", "force-stop", &host])?;
         match launch_registered_guest_output(entry, o.device.as_deref()) {
             Ok(log) => {
                 write(&out.join("launch.log"), log)?;
@@ -861,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn registered_guest_identity_is_launchable() {
+    fn registered_guest_launch_preserves_other_processes() {
         let deployment = j!({"moduleName":"guest_demo_12345678","abilityName":"GuestAbility","hostBundle":HOST_BUNDLE,"hap":"/tmp/guest.hap"});
         let [stop, start] = guest_launch_args(&deployment, Some("phone")).unwrap();
         assert_eq!(
@@ -871,9 +871,8 @@ mod tests {
                 "-t",
                 "phone",
                 "shell",
-                "aa",
-                "force-stop",
-                HOST_BUNDLE
+                "power-shell",
+                "wakeup"
             ]
         );
         assert_eq!(
@@ -913,8 +912,8 @@ mod tests {
     }
 
     #[test]
-    fn independent_debug_defaults_to_180_seconds_and_allows_override() {
-        assert_eq!(debug_timeout(&Options::default()).unwrap(), Duration::from_secs(180));
+    fn independent_debug_defaults_to_240_seconds_and_allows_override() {
+        assert_eq!(debug_timeout(&Options::default()).unwrap(), Duration::from_secs(240));
         let o = options(&["--timeout", "12.5"]).unwrap();
         assert_eq!(debug_timeout(&o).unwrap(), Duration::from_secs_f64(12.5));
     }

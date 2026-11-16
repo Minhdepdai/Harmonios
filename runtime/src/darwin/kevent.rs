@@ -32,8 +32,6 @@ const EV_RECEIPT: u16 = 0x0040;
 const EV_ONESHOT: u16 = 0x0010;
 const EV_ERROR: u16 = 0x4000;
 
-const ESRCH: u32 = 3;
-const EVFILT_PROC: i16 = -4;
 const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
@@ -139,7 +137,7 @@ impl UserNote {
         let filter = i16::from_le_bytes(bytes[8..10].try_into().ok()?);
         if !matches!(
             filter,
-            EVFILT_PROC | EVFILT_TIMER | EVFILT_MACHPORT | EVFILT_USER | EVFILT_MEMORYSTATUS | EVFILT_WORKLOOP
+            EVFILT_TIMER | EVFILT_MACHPORT | EVFILT_USER | EVFILT_MEMORYSTATUS | EVFILT_WORKLOOP
         ) {
             return None;
         }
@@ -494,9 +492,6 @@ impl State {
     }
 
     fn apply_event(&self, note: UserNote, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
-        if note.filter == EVFILT_PROC {
-            return Err(if note.ident == u32::MAX as u64 { ESRCH } else { ENOTSUP });
-        }
         if note.filter == EVFILT_WORKLOOP {
             if note.fflags & 0xf != 1 {
                 return Err(if note.fflags & 0xf == 2 {

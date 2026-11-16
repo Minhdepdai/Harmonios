@@ -9,8 +9,9 @@
 先读 `single-host-multiguest-2026-11-16.md`，包含前轮最后实验补记、
 已通过的设备内核/签名映射证据、复现命令与本轮进展。
 两个真实UIKit App同PID出帧/切换已通过；完整计时/网络/输入验收尚未通过。
-原main已由用户提交到d7bc408。本轮用户要求提交并回main，正在整合；
-整合完成前构建仍在stable，不能把尚未构建的main称作设备验证版本。
+原main已由用户提交到d7bc408。现按用户要求将stable实现提交并整合回main；
+当前唯一研发工作区为/Users/oboard/Development/Harmonios（main）。
+stable保留旧构建与冻结产物供恢复，不再继续在那里修改源码。
 用户已解锁，Mach-O双实例设备执行已通过（v1000007/PID48949），
 等待钩子/计时/TCP独立，A停止后B继续。随后在原宿主内的诊断feature中
 复用已安装cache，Apple strlen两个alias的30组测试通过（PID52919）。
@@ -97,15 +98,14 @@ APFS 克隆去重又释放约 4.6 GiB；当前约 16 GiB 可用，保留完整 S
 
 | 路径 | 用途 |
 | --- | --- |
-| `/Users/oboard/Development/Harmonios` | 原始 main（实验起始 HEAD 5ddfbb1），历史证据主目录 |
-| `/Users/oboard/Development/Harmonios-stable` | 当前唯一构建工作区，分支 codex/recover-multiapp-network，基于 ff1394a |
+| `/Users/oboard/Development/Harmonios` | 当前main研发/构建工作区及证据主目录 |
+| `/Users/oboard/Development/Harmonios-stable` | 已提交恢复分支c79d997，保留旧构建与产物；不再研发 |
 | `/Users/oboard/Development/Harmonios-recovery-2ed529` | 已验证的旧基线源码对照，不重建缓存 |
 | `/Users/oboard/Development/Harmonios-recovery-ff1394a` | 已验证的网络恢复源码对照，不重建缓存 |
 | `/Users/oboard/Development/Harmonios-recovery-head` | 失败的 HEAD 源码对照，不重建缓存 |
 
-本轮代码仍是 stable 分支工作树修改，尚未提交；部分动态 target 修改
-由 git apply --3way 引入处于暂存区，其余未暂存。不要 reset/clean。
-main 中用户原有的三个未跟踪文件必须保留：
+恢复分支实现已提交c79d997，整合保留main历史与文档。不要reset/clean。
+main中用户原有的三个服务源码继续保留（已由d7bc408跟踪）：
 `runtime/src/services/logd.rs`、`mobilegestalt.rs`、`springboard_listener.rs`。
 
 ## 今天做过什么，分别在哪里读
@@ -135,7 +135,7 @@ main 中用户原有的三个未跟踪文件必须保留：
 - 同包动态隔离在本手机不生效。两个独立小探针已签名、构建、安装，
   之后按用户决定停止独立应用路线；单宿主内核并发与最小签名映射设备
   检查已通过。11月16日真正执行Mach-O代码、计时/TCP及Apple cache私有VM检查已通过；
-  完整UIKit多开与前后台持续运行均未完成验收。
+  两个真实UIKit App同PID出帧切换已验收；后台计时/网络/输入尚未验收。
 - HEAD Darwin direct bridge 存在 x1 指针 ABI 问题，但未证明它就是出帧
   回归根因。不要把 daa2583 写成设备二分确定的坏提交。
 
@@ -204,3 +204,15 @@ Counter新入口SUB SP回放已通过native/Rust定向测试，原ContentB设备
 整合必须保留main原有服务源码与研究文档，稳定路径采用已验证的恢复实现，
 不能将main后续SpringBoard试验修改自动混入已验证基线后继续沿用旧验收结论。
 签名产物、生成guest、sysroot/cache、密钥和构建缓存不进入Git提交。
+
+main整合采用明确源码边界：native/runtime/harmonios/hmruntime/templates、
+converter及测试恢复为c79d997中实际验证的版本，不自动拼入后续SpringBoard
+推进行为。main独有的服务源码、研究文档、网站及其他文件保留；旧main历史
+是merge父提交，可恢复，非删除研究历史。精确路径清单在
+artifacts/multiguest-20261116/main-integration/stable-build-source-paths.json。
+main上的entry replay、renderer isolation、signal router、observer测试均通过。
+生成App输入用APFS clone迁移，原main ContentB目录保存在main-integration/；
+克隆的旧绝对路径build状态移到证据目录，后续在main重新生成。host CLI已
+克隆到main artifacts/bin/harmonios，host-tools-target暂引用原唯一缓存。
+main首次构建即使复制旧Rust archive，Ninja无旧命令记录仍触发Rust重编译；
+不能假定仅修改mtime可以可靠跳过。只构建小hmruntime，未重打巨大cache。

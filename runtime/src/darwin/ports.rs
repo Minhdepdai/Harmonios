@@ -265,19 +265,10 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 },
             )
         }
-        MachTrap::PortType => {
-            let result = process.ports.port_type(name);
-            if name == 0x403 {
-                if let Some(console) = process.console {
-                    let message = format!("CoreAnimation port type: {:?}\n", result);
-                    unsafe { console(process.host_context, 2, message.as_ptr(), message.len()) };
-                }
-            }
-            Some(match result {
-                Ok(rights) => copy_word(process, frame.arguments[2], rights),
-                Err(error) => error,
-            })
-        },
+        MachTrap::PortType => Some(match process.ports.port_type(name) {
+            Ok(rights) => copy_word(process, frame.arguments[2], rights),
+            Err(error) => error,
+        }),
         MachTrap::PortAllocate => {
             let right = PortRight::from_raw(frame.arguments[1] as u32)?;
             let allocated = match right {

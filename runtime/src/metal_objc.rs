@@ -253,10 +253,6 @@ unsafe fn copy_c_string(text: &str, output: *mut c_char, output_len: usize) -> R
 }
 
 fn device_options() -> DeviceOptions {
-    // Diagnostics only (default-off in the runtime): trace every VkPipeline
-    // creation so a stalled CARenderer init shows exactly which shader or
-    // pipeline step never returns. Never read by product paths.
-    std::env::set_var("METAL2VULKAN_LOG_PIPELINES", "1");
     let mut options = DeviceOptions::default();
     let harmony_loader = Path::new("/system/lib64/libvulkan.so");
     if harmony_loader.exists() {

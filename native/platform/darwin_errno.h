@@ -17,7 +17,6 @@ inline uint32_t HmDarwinError(int error)
         case ENOMEM: return 12;
         case EACCES: return 13;
         case EFAULT: return 14;
-        case EEXIST: return 17;
         case ENOTDIR: return 20;
         case EISDIR: return 21;
         case EINVAL: return 22;

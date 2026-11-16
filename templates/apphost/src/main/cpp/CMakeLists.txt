@@ -3,12 +3,20 @@ project(HarmoniosGuestTarget LANGUAGES CXX ASM)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-get_filename_component(HM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+if(NOT DEFINED HM_ROOT)
+    get_filename_component(HM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+endif()
+if(NOT DEFINED HM_HOST_BUNDLE_ID)
+    set(HM_HOST_BUNDLE_ID "fun.oboard.hamintosh")
+endif()
 find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 file(GLOB_RECURSE HM_TOOL_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/tools/converter/src/*.rs")
 list(APPEND HM_TOOL_SOURCES "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/tools/converter/Cargo.lock")
 set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
     --manifest-path "${HM_ROOT}/tools/converter/Cargo.toml" --)
+if(DEFINED ENV{HARMONIOS_TOOLS_BINARY})
+    set(HM_TOOL_COMMAND "$ENV{HARMONIOS_TOOLS_BINARY}")
+endif()
 
 # HarmonyOS exposes native libraries from all entry HAPs in the host package's
 # shared library directory. A fixed libhm_target.so name would therefore bind
@@ -23,7 +31,8 @@ set(HM_TARGET_LIBRARY "hm_target_${HM_GUEST_MODULE}")
 set(HM_LOADER_LIBRARY "hm_load_probe_${HM_GUEST_MODULE}")
 add_library(${HM_LOADER_LIBRARY} SHARED "${HM_ROOT}/harmonios/src/main/cpp/load_probe.cpp")
 target_compile_definitions(${HM_LOADER_LIBRARY} PRIVATE
-    HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so")
+    HM_TARGET_LIBRARY_NAME="lib${HM_TARGET_LIBRARY}.so"
+    HM_RUNTIME_MODULE_PATH="${HM_HOST_BUNDLE_ID}/hmruntime")
 target_link_libraries(${HM_LOADER_LIBRARY} PRIVATE libace_napi.z.so libhilog_ndk.z.so dl)
 
 if(NOT OHOS_ARCH STREQUAL "arm64-v8a" AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
@@ -31,6 +40,10 @@ if(NOT OHOS_ARCH STREQUAL "arm64-v8a" AND NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "a
 endif()
 set(HM_SHARED_CACHE "${HM_ROOT}/artifacts/ios27-system/cache/dyld_shared_cache_arm64e")
 set(HM_FULL_HSP "${HM_ROOT}/ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so")
+    # Read immutable cache inputs while Hvigor refreshes stripped intermediates.
+    if(EXISTS "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
+        set(HM_FULL_HSP "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
+    endif()
 if(NOT EXISTS "${HM_SHARED_CACHE}" AND EXISTS "${HM_FULL_HSP}")
     set(HM_SHARED_CACHE "${HM_FULL_HSP}")
 endif()

@@ -11,3 +11,5 @@ constexpr uint64_t HM_OBJC_SIGNATUREOFFSET = 32, HM_OBJC_SIGNATURESIZE = 32;
 constexpr uint64_t HM_OBJC_CODEEND = 0xd000;
 constexpr size_t HM_OBJC_POOL_COUNT = 2;
 static uint8_t *const HM_OBJC_POOLS[] = {hm_objc_pool_0, hm_objc_pool_1};
+
+#define hm_objc_source hm_objc_image

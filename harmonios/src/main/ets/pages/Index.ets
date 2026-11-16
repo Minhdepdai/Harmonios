@@ -757,11 +757,9 @@ struct Index {
                     'appName': app.name
                   };
                   want.parameters = params;
-                  // Each guest runs in its own process, and singleton abilities
-                  // come forward without a restart. A plain start therefore
-                  // returns to a running guest instantly and boots a new one
-                  // on first open; restartApp would kill the process and
-                  // force a full guest reboot on every tap.
+                  // Bring a singleton forward without restarting the host.
+                  // Dynamic ability isolation applies to PC/tablet; phones
+                  // require a separate Harmony bundle for each live guest.
                   context.startAbility(want).catch((error: BusinessError) => {
                     hilog.error(0x484d, 'Harmonios', 'Guest restart failed: %{public}d %{public}s',
                       error.code, error.message);

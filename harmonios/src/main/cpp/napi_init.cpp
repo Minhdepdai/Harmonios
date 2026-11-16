@@ -1,6 +1,7 @@
 #include "napi/native_api.h"
 #include "harmonios.h"
 #include "execution_probe.h"
+#include "guest_registry.h"
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -32,6 +33,7 @@ struct DiagnosticsWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     std::string directory, executable, sysroot, report;
+    bool privateSession=false;
     HmProbeResult raw, macho, packaged;
     HmProbeResult target;
     HmProbeResult darwin;
@@ -417,7 +419,9 @@ void Execute(napi_env, void *data)
                 state->target.status = reset != 0 ? "app-data-reset-failed" :
                     code == 0 ? "mapped-awaiting-dyld" : "layout-mismatch";
                 if (code == 0 && state->pac.status == "passed") {
-                    state->dyld = hm_start_cached_dyld(hm_target_image, state->executable, state->sysroot);
+                    state->dyld = state->privateSession ?
+                        hm_start_private_dyld(hm_target_descriptor(),expectedImage.data(),expectedImage.size(),state->executable,state->sysroot) :
+                        hm_start_cached_dyld(hm_target_image, state->executable, state->sysroot);
                 }
                 state->target.error = code;
                 state->target.detail = "Mach-O segments and audited Swift ABI bridges are packaged in signed ELF at original relative VM offsets; all bytes were validated.";
@@ -488,7 +492,7 @@ bool ReadString(napi_env env, napi_value arg, std::string &out)
     return out.find('\0') == std::string::npos;
 }
 
-napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result)
+napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result,int attachment=-1)
 {
     napi_value value;
     napi_create_object(env, &value);
@@ -497,7 +501,7 @@ napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result
     napi_get_boolean(env, result.success, &success);
     napi_set_named_property(env, value, "success", success);
     napi_value attached;
-    napi_get_boolean(env, hm_harmony_surface_is_attached(), &attached);
+    napi_get_boolean(env, attachment<0?hm_harmony_surface_is_attached():attachment!=0, &attached);
     napi_set_named_property(env, value, "attached", attached);
     return value;
 }
@@ -565,8 +569,10 @@ napi_value RunDiagnostics(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;
     napi_value args[3] {};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    void *mode=nullptr;
+    napi_get_cb_info(env, info, &argc, args, nullptr, &mode);
     auto state = std::make_unique<DiagnosticsWork>();
+    state->privateSession=mode!=nullptr;
     if (argc != 3 || !ReadString(env, args[0], state->directory) ||
         !ReadString(env, args[1], state->executable) || !ReadString(env, args[2], state->sysroot)) {
         napi_throw_type_error(env, nullptr, "Expected probe directory, executable path and sysroot path");
@@ -760,10 +766,127 @@ napi_value CaRendererProbe(napi_env env, napi_callback_info)
     return Text(env, output.data());
 }
 
+struct GuestRegistryWork {
+    napi_deferred deferred=nullptr;
+    napi_async_work work=nullptr;
+    const HmTargetDescriptor *target=nullptr;
+    std::string executable,sysroot,error;
+    uint64_t handle=0;
+    bool stop=false,stopped=false,hasSurface=false;
+    HmGuestSurfaceOptions surface;
+};
+void ExecuteGuestRegistry(napi_env,void *raw) {
+    auto &work=*static_cast<GuestRegistryWork *>(raw);
+    try {
+        if(work.stop)work.stopped=hm_guest_registry_stop(work.handle);
+        else work.handle=hm_guest_registry_start(work.target,work.executable,work.sysroot,work.error,work.hasSurface?&work.surface:nullptr);
+    } catch(...) {work.error="guest-registry-host-exception";}
+}
+void CompleteGuestRegistry(napi_env env,napi_status status,void *raw) {
+    std::unique_ptr<GuestRegistryWork> work(static_cast<GuestRegistryWork *>(raw));
+    napi_value value;
+    if(status!=napi_ok||!work->error.empty()) {
+        napi_create_error(env,nullptr,Text(env,work->error.empty()?"guest-registry-work-failed":work->error),&value);
+        napi_reject_deferred(env,work->deferred,value);
+    } else {
+        if(work->stop)napi_get_boolean(env,work->stopped,&value);
+        else napi_create_double(env,static_cast<double>(work->handle),&value);
+        napi_resolve_deferred(env,work->deferred,value);
+    }
+    napi_delete_async_work(env,work->work);
+}
+bool ReadGuestHandle(napi_env env,napi_value value,uint64_t &handle) {
+    double number=0;
+    if(napi_get_value_double(env,value,&number)!=napi_ok||!std::isfinite(number)||number<1||number>9007199254740991.0||std::floor(number)!=number)return false;
+    handle=static_cast<uint64_t>(number);return true;
+}
+napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
+    size_t argc=4;napi_value args[4] {};void *mode=nullptr;
+    napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    auto work=std::make_unique<GuestRegistryWork>();work->stop=mode!=nullptr;
+    void *target=nullptr;
+    if(work->stop ? (argc!=1||!ReadGuestHandle(env,args[0],work->handle)) :
+            ((argc!=3&&argc!=4)||napi_get_value_external(env,args[0],&target)!=napi_ok||!target||
+             !ReadString(env,args[1],work->executable)||!ReadString(env,args[2],work->sysroot))) {
+        napi_throw_type_error(env,nullptr,"Expected native target/executable/sysroot, or guest handle for stop");return nullptr;
+    }
+    if(!work->stop&&argc==4) {
+        auto getNumber=[&](const char *name,double &out) {napi_value value;return napi_get_named_property(env,args[3],name,&value)==napi_ok&&napi_get_value_double(env,value,&out)==napi_ok&&std::isfinite(out);};
+        napi_value id,visible;double width=0,height=0;
+        auto &surface=work->surface;
+        if(napi_get_named_property(env,args[3],"id",&id)!=napi_ok||!ReadString(env,id,surface.id)||
+           !getNumber("width",width)||!getNumber("height",height)||width<1||height<1||width>8192||height>8192||std::floor(width)!=width||std::floor(height)!=height||
+           !getNumber("pixelRatio",surface.pixelRatio)||surface.pixelRatio<=0||!getNumber("top",surface.top)||
+           !getNumber("left",surface.left)||!getNumber("bottom",surface.bottom)||!getNumber("right",surface.right)||
+           napi_get_named_property(env,args[3],"visible",&visible)!=napi_ok||napi_get_value_bool(env,visible,&surface.visible)!=napi_ok) {
+            napi_throw_type_error(env,nullptr,"Invalid guest surface options");return nullptr;
+        }
+        surface.width=static_cast<uint32_t>(width);surface.height=static_cast<uint32_t>(height);work->hasSurface=true;
+    }
+    work->target=static_cast<const HmTargetDescriptor *>(target);
+    napi_value promise;napi_create_promise(env,&work->deferred,&promise);
+    auto status=napi_create_async_work(env,nullptr,Text(env,"Harmonios guest registry"),ExecuteGuestRegistry,CompleteGuestRegistry,work.get(),&work->work);
+    if(status==napi_ok)status=napi_queue_async_work(env,work->work);
+    if(status!=napi_ok) {
+        napi_value error;napi_create_error(env,nullptr,Text(env,"Cannot queue guest registry work"),&error);
+        napi_reject_deferred(env,work->deferred,error);if(work->work)napi_delete_async_work(env,work->work);
+    } else work.release();
+    return promise;
+}
+napi_value GuestRegistryState(napi_env env,napi_callback_info info) {
+    size_t argc=1;napi_value args[1];uint64_t handle=0;void *mode=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    if(argc!=1||!ReadGuestHandle(env,args[0],handle)) {napi_throw_type_error(env,nullptr,"Expected guest handle");return nullptr;}
+    return Text(env,mode?hm_guest_registry_frames(handle):hm_guest_registry_state(handle));
+}
+napi_value GuestRegistryTouch(napi_env env,napi_callback_info info) {
+    size_t argc=4;napi_value args[4],value;uint64_t handle=0;int32_t type=0;double x=0,y=0;
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    if(argc!=4||!ReadGuestHandle(env,args[0],handle)||napi_get_value_int32(env,args[1],&type)!=napi_ok||
+            napi_get_value_double(env,args[2],&x)!=napi_ok||napi_get_value_double(env,args[3],&y)!=napi_ok) {
+        napi_throw_type_error(env,nullptr,"Expected guest handle/type/x/y");return nullptr;
+    }
+    napi_get_boolean(env,hm_guest_registry_touch(handle,type,x,y),&value);return value;
+}
+napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
+    size_t argc=5;napi_value args[5];void *mode=nullptr;uint64_t handle=0;
+    napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    const auto operation=reinterpret_cast<uintptr_t>(mode);
+    if(argc<1||!ReadGuestHandle(env,args[0],handle)) {napi_throw_type_error(env,nullptr,"Expected guest surface handle");return nullptr;}
+    HmRenderSurfaceResult result {false,"invalid-guest-surface-operation"};
+    if(operation==1&&argc==2) {
+        bool visible=false;if(napi_get_value_bool(env,args[1],&visible)!=napi_ok) {napi_throw_type_error(env,nullptr,"Expected visibility");return nullptr;}
+        result=hm_guest_registry_set_visible(handle,visible);
+    } else if(operation==2&&argc==1)result={hm_guest_registry_detach_surface(handle),"guest-surface-detached"};
+    else if(operation==3&&argc==5) {
+        double values[4] {};
+        for(size_t i=0;i<4;++i)if(napi_get_value_double(env,args[i+1],values+i)!=napi_ok||!std::isfinite(values[i])) {napi_throw_type_error(env,nullptr,"Expected guest safe area");return nullptr;}
+        hm_guest_registry_safe_area(handle,values[0],values[1],values[2],values[3]);result={true,"guest-safe-area-updated"};
+    } else if(operation==0&&argc==5) {
+        HmGuestSurfaceOptions surface;
+        if(!ReadString(env,args[1],surface.id)||napi_get_value_uint32(env,args[2],&surface.width)!=napi_ok||
+           napi_get_value_uint32(env,args[3],&surface.height)!=napi_ok||napi_get_value_double(env,args[4],&surface.pixelRatio)!=napi_ok||
+           !std::isfinite(surface.pixelRatio)||surface.pixelRatio<=0) {napi_throw_type_error(env,nullptr,"Invalid guest surface geometry");return nullptr;}
+        result=hm_guest_registry_attach_surface(handle,surface);
+    }
+    return RenderSurfaceObject(env,result,hm_guest_registry_surface_attached(handle)?1:0);
+}
+napi_value PrivateDiagnosticState(napi_env env,napi_callback_info) {return Text(env,hm_private_guest_diagnostic_state());}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
+        {"attachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setGuestSessionVisible",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"detachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(2)},
+        {"setGuestSessionSafeArea",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(3)},
+        {"startGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"stopGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"getGuestSessionState",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestSessionFrames",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"dispatchGuestSessionTouch",nullptr,GuestRegistryTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
+        {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -786,12 +909,9 @@ napi_value Init(napi_env env, napi_value exports)
 }
 }
 
-#ifndef HM_NAPI_MODULE_NAME
-#define HM_NAPI_MODULE_NAME "harmonios"
-#endif
 static napi_module module = {
     .nm_version = 1, .nm_flags = 0, .nm_filename = nullptr,
-    .nm_register_func = Init, .nm_modname = HM_NAPI_MODULE_NAME, .nm_priv = nullptr, .reserved = {0}
+    .nm_register_func = Init, .nm_modname = "harmonios", .nm_priv = nullptr, .reserved = {0}
 };
 extern "C" __attribute__((constructor)) void RegisterHarmoniosModule()
 {

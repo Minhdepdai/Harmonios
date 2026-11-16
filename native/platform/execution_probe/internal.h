@@ -1,8 +1,10 @@
 #pragma once
+#include "signal_router.h"
 
 #include "../execution_probe.h"
 #include "harmonios.h"
 #include "cache_image.h"
+#include "session_state.h"
 #include <hilog/log.h>
 #include <dlfcn.h>
 #include <sstream>
@@ -66,39 +68,7 @@ static_assert(offsetof(HmDynamicThreadStart, state) == 16, "dynamic thread state
 // Private implementation boundary. Keep the public ABI in execution_probe.h.
 namespace hm::probe {
 
-extern "C" void hm_register_signal_stack(void *, size_t);
-extern "C" void hm_unregister_signal_stack(void *);
-
-class AlternateSignalStack {
-public:
-    AlternateSignalStack() : storage_(4 * 1024 * 1024 / sizeof(std::max_align_t))
-    {
-        stack_t stack {};
-        stack.ss_sp = storage_.data();
-        stack.ss_size = storage_.size() * sizeof(std::max_align_t);
-        active = sigaltstack(&stack, &previous) == 0;
-        if (active) hm_register_signal_stack(stack.ss_sp, stack.ss_size);
-    }
-
-    ~AlternateSignalStack()
-    {
-        if (!active) return;
-        hm_unregister_signal_stack(storage_.data());
-        stack_t disabled {};
-        disabled.ss_flags = SS_DISABLE;
-        sigaltstack(&disabled, nullptr);
-        sigaltstack(&previous, nullptr);
-    }
-
-    bool active = false;
-
-private:
-    std::vector<std::max_align_t> storage_;
-    stack_t previous {};
-};
-
 // Safe-area state is also called by the NAPI bridge on non-ARM targets.
-extern std::atomic<double> g_safeTop, g_safeLeft, g_safeBottom, g_safeRight;
 
 struct TrapRecord {
     uint64_t sequence;
@@ -193,45 +163,18 @@ struct UiSnapshot {
 
 struct UnsupportedCall { int64_t number; uint64_t arguments[8]; uint64_t result; bool delivered; uint64_t count; char path[512]; };
 
-struct XpcServiceNameAudit {
-    char name[256] {};
-    uint8_t request[512] {}, vectors[48] {};
-    size_t capturedSize = 0, fullSize = 0;
-    uint32_t destination = 0, calls = 0;
-    uint64_t arguments[8] {};
-    uint64_t result = 0;
-    bool inspector = false;
-    bool dispatched = false;
-};
+
 
 extern std::mutex probeMutex;
 extern thread_local sigjmp_buf * activeProbe;
 extern thread_local volatile sig_atomic_t caughtSignal;
-inline constexpr int signals[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP};
-inline constexpr size_t signalCount = sizeof(signals) / sizeof(signals[0]);
-extern struct sigaction previousActions[4];
 extern thread_local HmProcess * activeProcess;
 extern thread_local uintptr_t guestBegin;
 extern thread_local uintptr_t guestEnd;
 extern thread_local uintptr_t bootstrapBegin;
 extern thread_local uintptr_t bootstrapEnd;
-extern const HmCacheImage * g_activeGuest;
-extern uintptr_t g_guestBegin;
-extern uintptr_t g_guestEnd;
-extern HmProcess * g_activeProcess;
 extern thread_local std::atomic<uint64_t> trapCount;
-extern std::atomic<uint64_t> swiftVwtAddressBridges;
-extern std::atomic<uint64_t> g_dataFaultPages;
-extern std::atomic<uint64_t> g_trapHistogram[12];
-extern const char *const g_trapHistogramNames[12];
-extern std::atomic<bool> g_mainInGuest;
-extern pthread_t g_mainGuestTid;
 extern thread_local std::atomic<uint64_t> directCallCount;
-extern thread_local std::atomic<unsigned> abortBypassCount;
-extern thread_local bool foreignFault;
-extern thread_local int foreignFaultSignal;
-extern thread_local uintptr_t foreignFaultPc;
-extern thread_local uintptr_t foreignFaultLr;
 extern thread_local bool cancelledByScheduler;
 extern thread_local bool sceneBootstrapAttempted;
 extern thread_local uint64_t sceneRetryAfterNs;
@@ -261,11 +204,6 @@ extern thread_local uint64_t faultArguments[8];
 extern thread_local uint64_t faultFrames[32];
 extern thread_local size_t faultFrameCount;
 extern thread_local uint64_t faultRegisters[12];
-extern std::atomic<bool> appCodeExecuted;
-extern std::atomic<bool> applicationEstablished;
-extern std::atomic<uint64_t> appCodeTrapCount;
-extern std::atomic<uint64_t> appCodeWitnessPc;
-extern std::atomic<uint64_t> entryWitnessTrapCount;
 extern thread_local uint64_t sceneBlockingCandidates;
 extern thread_local uint64_t sceneStackMatched;
 extern thread_local uint64_t lastSceneCandidateLr;
@@ -279,15 +217,8 @@ extern thread_local KeventCallAudit keventCalls[64];
 extern thread_local size_t keventCallCount;
 extern thread_local size_t keventCallDropped;
 extern thread_local UiSnapshot uiSnapshot;
-extern std::atomic<uint64_t> guestConsoleMirrors;
-extern std::atomic<uint64_t> probeConsoleMirrors;
-extern std::atomic<bool> guestSurfaceGeometryChanged;
-extern std::atomic<double> hostSurfacePixelRatio;
-extern std::atomic<bool> g_guestTouchPending;
-extern std::atomic<uint64_t> g_establishedWindow;
 bool HasPendingGuestTouch();
 bool PopGuestTouch(int32_t &type, double &x, double &y);
-extern std::atomic<bool> caRendererProbeAttempted;
 extern thread_local bool inspectingUiSnapshot;
 extern thread_local bool appearanceForwarded;
 extern thread_local uint64_t faultVolatile[11];
@@ -310,18 +241,13 @@ extern thread_local uint8_t machSendRequest[4096];
 extern thread_local size_t machSendRequestSize;
 extern thread_local uint8_t machSendVectors[48];
 extern thread_local bool capturedSendVectors;
-extern XpcServiceNameAudit xpcServiceNames[32];
-extern size_t xpcServiceNameCount;
-extern size_t xpcServiceNameDropped;
 extern thread_local char guestConsole[8192];
 extern thread_local size_t guestConsoleSize;
-extern std::atomic<bool> g_swiftUIRedLayerReady;
 inline constexpr size_t trapTraceCapacity = 256;
 extern thread_local TrapRecord trapTrace[256];
 extern thread_local size_t trapTraceCount;
 extern thread_local size_t trapTraceNext;
 #if defined(__aarch64__)
-extern pthread_mutex_t guestGate;
 extern thread_local bool guestGateHeld;
 extern thread_local bool guestWorker;
 extern thread_local bool dynamicGuest;
@@ -359,5 +285,5 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
 bool Execute(void *entry, HmProbeResult &result, int expected = 42,
     HmProcess *process = nullptr, size_t codeSize = 0,
     void *guestStack = nullptr, const void *appHeader = nullptr,
-    const HmCacheImage *cache = nullptr);
+    const HmCacheImage *cache = nullptr, GuestSessionState *session = nullptr);
 } // namespace hm::probe

@@ -1,0 +1,120 @@
+#include <dlfcn.h>
+#include <elf.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "signed_guest_view.h"
+void HmSignedGuestView::Clear() noexcept {
+    if(base!=MAP_FAILED) munmap(base,size);
+    base=MAP_FAILED;size=0;entry=originalEntry=originalBase=nullptr;ranges.clear();
+}
+HmSignedGuestView::~HmSignedGuestView() { Clear(); }
+uint8_t *HmSignedGuestView::Alias(const void *original,size_t count,uint32_t flags) const noexcept {
+    const auto address=reinterpret_cast<uintptr_t>(original),begin=reinterpret_cast<uintptr_t>(originalBase);
+    if(!originalBase || address<begin || address-begin>=size)return nullptr;
+    auto *alias=static_cast<uint8_t *>(base)+(address-begin);
+    return Contains(reinterpret_cast<uintptr_t>(alias),count,flags)?alias:nullptr;
+}
+bool HmSignedGuestView::Contains(uint64_t address, size_t count, uint32_t flags) const {
+    if (!count) return true;
+    for (const auto &range : ranges)
+        if ((range.flags & flags) == flags && address >= range.start && address <= range.end && count <= range.end - address)
+            return true;
+    return false;
+}
+std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias,uint64_t anchorAddend,HmSignedGuestLimits limits) {
+    const auto error=[](const char *stage){return std::string(stage);};
+    if(!limits.maxSpan || limits.maxSpan>(1ULL<<36))return error("mapping-span-limit");
+    if(!anchor || anchorAddend>UINTPTR_MAX-reinterpret_cast<uintptr_t>(anchor))return error("anchor-addend");
+    auto original=reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(anchor)+anchorAddend);
+    Dl_info info {};
+    if (!original || !dladdr(reinterpret_cast<void *>(original), &info) || !info.dli_fname || !info.dli_fbase)
+        return error("locate-guest-image");
+    const int fd = open(info.dli_fname, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return error("open-signed-guest-image");
+    struct Close { int fd; ~Close() { close(fd); } } closer {fd};
+    struct stat stat {};
+    Elf64_Ehdr header {};
+    if (fstat(fd, &stat) || pread(fd, &header, sizeof(header), 0) != sizeof(header) ||
+        std::memcmp(header.e_ident, ELFMAG, SELFMAG) || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+        header.e_type != ET_DYN || header.e_machine != EM_AARCH64 ||
+        header.e_ident[EI_DATA]!=ELFDATA2LSB || !S_ISREG(stat.st_mode) ||
+        header.e_phentsize != sizeof(Elf64_Phdr) || header.e_phnum > limits.maxSegments || header.e_phnum == 0 ||
+        header.e_phoff > static_cast<uint64_t>(stat.st_size) ||
+        header.e_phnum * sizeof(Elf64_Phdr) > stat.st_size - header.e_phoff)
+        return error("validate-guest-image-elf");
+    std::vector<Elf64_Phdr> segments(header.e_phnum);
+    const auto bytes = segments.size() * sizeof(Elf64_Phdr);
+    if (pread(fd, segments.data(), bytes, header.e_phoff) != static_cast<ssize_t>(bytes))
+        return error("read-segments");
+    const uint64_t page = sysconf(_SC_PAGESIZE);
+    if (!page || (page & (page - 1))) return error("page-size");
+    const auto down = [page](uint64_t n) { return n & ~(page - 1); };
+    const auto up = [page](uint64_t n) { return (n + page - 1) & ~(page - 1); };
+    uint64_t span = 0, alignment=std::max<uint64_t>(page,0x4000);
+    bool zeroBase = false;
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_LOAD) continue;
+        if (segment.p_vaddr > limits.maxSpan || segment.p_memsz > limits.maxSpan - segment.p_vaddr ||
+            segment.p_filesz > segment.p_memsz || segment.p_offset > static_cast<uint64_t>(stat.st_size) ||
+            segment.p_filesz > stat.st_size - segment.p_offset ||
+            segment.p_vaddr % page != segment.p_offset % page ||
+            ((segment.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)))
+            return error("unsupported-segment");
+        if (segment.p_align>1 && ((segment.p_align&(segment.p_align-1)) || segment.p_align>(1ULL<<21))) return error("segment-alignment");
+        alignment=std::max(alignment,segment.p_align);
+        span = std::max(span, up(segment.p_vaddr + segment.p_memsz));
+        zeroBase |= down(segment.p_vaddr) == 0;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(original) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+    if (!span || !zeroBase || offset >= span) return error("guest-image-span");
+    bool executable = false;
+    for (const auto &segment : segments)
+        if (segment.p_type == PT_LOAD && (segment.p_flags & PF_X) &&
+            offset >= segment.p_vaddr && offset + 4 <= segment.p_vaddr + segment.p_filesz) executable = true;
+    if (!executable) return error("symbol-not-executable");
+    alias.Clear();
+    bool complete=false;
+    struct Rollback { HmSignedGuestView &view;bool &complete;~Rollback(){if(!complete)view.Clear();} } rollback{alias,complete};
+    alias.size = span;
+    void *reservation=mmap(nullptr,span+alignment,PROT_NONE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (reservation==MAP_FAILED) { alias.base=MAP_FAILED;return error("reserve-alias"); }
+    const auto raw=reinterpret_cast<uintptr_t>(reservation);
+    const auto aligned=(raw+alignment-1)&~(alignment-1);
+    const auto prefix=aligned-raw,suffix=span+alignment-prefix-span;
+    if (prefix) munmap(reservation,prefix);
+    if (suffix) munmap(reinterpret_cast<void *>(aligned+span),suffix);
+    alias.base=reinterpret_cast<void *>(aligned);
+    for (const auto &segment : segments) {
+        if (segment.p_type != PT_LOAD || !segment.p_memsz) continue;
+        const int protection = ((segment.p_flags & PF_R) ? PROT_READ : 0) |
+            ((segment.p_flags & PF_W) ? PROT_WRITE : 0) | ((segment.p_flags & PF_X) ? PROT_EXEC : 0);
+        alias.ranges.push_back({reinterpret_cast<uintptr_t>(alias.base) + segment.p_vaddr,
+            reinterpret_cast<uintptr_t>(alias.base) + segment.p_vaddr + segment.p_memsz, segment.p_flags});
+        const auto start = down(segment.p_vaddr);
+        const auto fileEnd = up(segment.p_vaddr + segment.p_filesz);
+        if (segment.p_filesz && mmap(static_cast<char *>(alias.base) + start, fileEnd - start,
+            protection, MAP_PRIVATE | MAP_FIXED, fd, down(segment.p_offset)) == MAP_FAILED)
+            return error("map-signed-file-segment");
+        const auto memoryEnd = up(segment.p_vaddr + segment.p_memsz);
+        if (memoryEnd > fileEnd && mmap(static_cast<char *>(alias.base) + fileEnd, memoryEnd - fileEnd,
+            protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+            return error("map-private-bss");
+        if (segment.p_memsz > segment.p_filesz && (segment.p_flags & PF_W)) {
+            const auto end = std::min(fileEnd, segment.p_vaddr + segment.p_memsz);
+            std::memset(static_cast<char *>(alias.base) + segment.p_vaddr + segment.p_filesz, 0,
+                end - segment.p_vaddr - segment.p_filesz);
+        }
+    }
+    alias.entry=static_cast<char *>(alias.base)+offset;
+    alias.originalEntry=original;alias.originalBase=info.dli_fbase;
+    complete=true;return {};
+}

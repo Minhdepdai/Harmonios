@@ -18,7 +18,22 @@ struct HmTargetSceneIdleRange { uint64_t begin, end; };
 struct HmTargetSwiftAbiAuthSite { uint64_t pc, first, second; };
 struct HmTargetObjcPointer { uint64_t slot, target, diversity, cacheTarget; };
 
-// Returns null in the launcher, which deliberately has no per-app AOT target.
+// A scoped descriptor is borrowed from a live guest session. Array metadata and
+// signed mappings must remain alive until this scope and all its workers exit.
+// This selects metadata only; it does not make global scene/ObjC state concurrent.
+class HmTargetScope {
+public:
+    explicit HmTargetScope(const HmTargetDescriptor *descriptor) noexcept;
+    ~HmTargetScope();
+    HmTargetScope(const HmTargetScope &) = delete;
+    HmTargetScope &operator=(const HmTargetScope &) = delete;
+private:
+    const HmTargetDescriptor *previous_;
+};
+bool hm_target_descriptor_valid(const HmTargetDescriptor *descriptor);
+extern "C" int hm_runtime_bind_target_v1(const HmTargetDescriptor *descriptor);
+// Scoped guest first, otherwise the strictly bound legacy target. Returns null
+// in an unbound launcher; metadata access in a signal handler performs no locks.
 const HmTargetDescriptor *hm_target_descriptor();
 
 #define hm_target_image (hm_target_descriptor()->image)

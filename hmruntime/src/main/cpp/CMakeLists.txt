@@ -12,6 +12,9 @@ find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" REQUIRED)
 file(GLOB_RECURSE HM_TOOL_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/tools/converter/src/*.rs")
 set(HM_TOOL_COMMAND "${CARGO_EXECUTABLE}" run --quiet --locked
     --manifest-path "${HM_ROOT}/tools/converter/Cargo.toml" --)
+if(DEFINED ENV{HARMONIOS_TOOLS_BINARY})
+    set(HM_TOOL_COMMAND "$ENV{HARMONIOS_TOOLS_BINARY}")
+endif()
 list(APPEND HM_TOOL_SOURCES "${HM_ROOT}/tools/converter/Cargo.toml" "${HM_ROOT}/tools/converter/Cargo.lock")
 set(HM_CACHE_PACKAGE "${HM_ROOT}/artifacts/ios27-aot/package.json")
 if(EXISTS "${HM_CACHE_PACKAGE}")
@@ -53,6 +56,8 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/scene_runtime.cpp"
     "${HM_ROOT}/native/platform/execution_probe/signal.cpp"
     "${HM_ROOT}/native/platform/execution_probe/state.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/session_state.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/signal_router.cpp"
     "${HM_ROOT}/native/platform/execution_probe/syscall.cpp"
     "${HM_ROOT}/native/platform/execution_probe/workers.cpp"
 )
@@ -63,6 +68,9 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/cache_image.cpp"
     "${HM_ROOT}/native/platform/code_signature.cpp"
     "${HM_ROOT}/native/platform/guest_files.cpp"
+    "${HM_ROOT}/native/platform/signed_guest_view.cpp"
+    "${HM_ROOT}/native/platform/guest_session_owner.cpp"
+    "${HM_ROOT}/native/platform/guest_registry.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
@@ -104,6 +112,10 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     list(APPEND HM_NATIVE_SOURCES "${HM_BOOTSTRAP_DIR}/packed_bootstrap.S" "${HM_BOOTSTRAP_DIR}/packed_bootstrap.h")
     set(HM_SHARED_CACHE "${HM_ROOT}/artifacts/ios27-system/cache/dyld_shared_cache_arm64e")
     set(HM_FULL_HSP "${HM_ROOT}/ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so")
+    # Read immutable cache inputs while Hvigor refreshes stripped intermediates.
+    if(EXISTS "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
+        set(HM_FULL_HSP "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
+    endif()
     if(NOT EXISTS "${HM_SHARED_CACHE}" AND EXISTS "${HM_FULL_HSP}")
         set(HM_SHARED_CACHE "${HM_FULL_HSP}")
         message(STATUS "Using the complete HSP as the target AOT metadata source")
@@ -144,14 +156,7 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
 endif()
 
 add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
-if(DEFINED HM_EXPERIMENT_RUNTIME_NAME)
-    if(NOT HM_EXPERIMENT_RUNTIME_NAME MATCHES "^[A-Za-z0-9_]+$")
-        message(FATAL_ERROR "Invalid experimental runtime name")
-    endif()
-    set_target_properties(harmonios PROPERTIES OUTPUT_NAME "${HM_EXPERIMENT_RUNTIME_NAME}")
-    target_compile_definitions(harmonios PRIVATE HM_NAPI_MODULE_NAME="${HM_EXPERIMENT_RUNTIME_NAME}")
-endif()
-target_compile_definitions(harmonios PRIVATE _GNU_SOURCE)
+target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1)
 endif()
@@ -181,16 +186,11 @@ if(DEFINED HM_DYLD_DIR)
 endif()
 target_include_directories(harmonios PRIVATE "${HM_ROOT}/include" "${HM_ROOT}/native/include"
     "${HM_ROOT}/native/platform" "${HM_ROOT}/native/graphics")
-if(DEFINED HM_EXPERIMENT_CACHE_ELF)
-    set(HM_CACHE_ELF "${HM_EXPERIMENT_CACHE_ELF}")
-else()
-    set(HM_CACHE_ELF "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
-endif()
+set(HM_CACHE_ELF "${HM_ROOT}/artifacts/ios27-aot/libhm_ioscache.so")
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos" AND EXISTS "${HM_CACHE_ELF}")
     target_compile_definitions(harmonios PRIVATE HM_HAS_IOS_CACHE=1)
-    target_link_options(harmonios PRIVATE "-Wl,--no-as-needed" "${HM_CACHE_ELF}" "-Wl,--as-needed")
-elseif(DEFINED HM_EXPERIMENT_CACHE_ELF)
-    message(FATAL_ERROR "Experimental cache library is missing or incompatible with this architecture")
+    target_link_options(harmonios PRIVATE "-L${HM_ROOT}/artifacts/ios27-aot"
+        "-Wl,--no-as-needed" "-lhm_ioscache" "-Wl,--as-needed")
 endif()
 target_link_libraries(harmonios PRIVATE harmonios_runtime libace_napi.z.so libhilog_ndk.z.so
     native_window libnative_drawing.so dl m)

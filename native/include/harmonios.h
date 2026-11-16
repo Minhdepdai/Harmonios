@@ -85,8 +85,6 @@ typedef uint32_t (*HmDuplicate)(const void *, int32_t, int32_t *);
 void hm_process_set_files(HmProcess *process, HmOpen open, HmClose close, HmDuplicate duplicate);
 typedef uint32_t (*HmReadDirectory)(const void *, int32_t, uint8_t *, size_t, size_t *, int64_t *);
 void hm_process_set_directory_reader(HmProcess *process, HmReadDirectory read);
-typedef uint32_t (*HmMkdir)(const void *, const uint8_t *, size_t, uint32_t);
-void hm_process_set_mkdir(HmProcess *process, HmMkdir mkdir);
 // C ABI network address. Port is in host byte order; IPv4 address[0..3]
 // contains network-order bytes. family is Darwin AF_INET=2 or AF_INET6=30.
 typedef struct {
@@ -135,7 +133,6 @@ typedef uint32_t (*HmFileStat)(const void *, int32_t, const uint8_t *, size_t,
 void hm_process_set_file_stat(HmProcess *process, HmFileStat callback);
 typedef uint32_t (*HmCodeSignatureBlob)(const void *, uint32_t, uint64_t, uint64_t);
 void hm_process_set_code_signature(HmProcess *process, HmCodeSignatureBlob callback);
-void hm_process_set_platform_binary(HmProcess *process, bool platformBinary);
 typedef uint32_t (*HmResolveFileId)(const void *, uint64_t, uint64_t, uint8_t *, size_t *);
 void hm_process_set_resolve_file_id(HmProcess *process, HmResolveFileId callback);
 void hm_process_set_wait_hooks(HmProcess *process, void (*leave)(void), void (*enter)(void));

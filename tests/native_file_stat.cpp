@@ -147,16 +147,6 @@ int main()
     assert(hm_convert_linux_dirents(linuxEntries, 48, entries, 24, &count, &cookie) == 22);
     linuxEntries[16] = 0;
     assert(hm_convert_linux_dirents(linuxEntries, 48, entries, 64, &count, &cookie) == 5);
-    const auto cache = root / "Library/Caches/MappedImageCache";
-    fs::create_directories(cache.parent_path());
-    const std::string cachePath = "/Library/Caches/MappedImageCache";
-    const auto *cacheBytes = reinterpret_cast<const uint8_t *>(cachePath.data());
-    const auto firstMkdir = hm_guest_mkdir(&image, cacheBytes, cachePath.size(), 0777);
-    const auto secondMkdir = hm_guest_mkdir(&image, cacheBytes, cachePath.size(), 0777);
-    std::cerr << "mkdir results: " << firstMkdir << ", " << secondMkdir << '\n';
-    assert(firstMkdir == 0);
-    assert(fs::is_directory(cache));
-    assert(secondMkdir == 17);
     fs::remove_all(root);
     std::cout << "file stat: guest root, descriptor and symlink confinement passed\n";
 }

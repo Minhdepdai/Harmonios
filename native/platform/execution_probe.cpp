@@ -22,7 +22,7 @@ void ConfigureHostDisplay(HmProcess *process)
 {
     uint32_t surfaceWidth = 0, surfaceHeight = 0;
     if (hm_harmony_surface_get_geometry(&surfaceWidth, &surfaceHeight)) {
-        const float scale = static_cast<float>(hostSurfacePixelRatio.load(std::memory_order_acquire));
+        const float scale = static_cast<float>(CurrentSession().hostSurfacePixelRatio.load(std::memory_order_acquire));
         hm_process_set_display(process, surfaceWidth, surfaceHeight, scale, scale);
     }
     // This API is present in the SDK but not in every device system image.
@@ -48,21 +48,31 @@ void ConfigureHostDisplay(HmProcess *process)
 }
 } // namespace hm::probe
 
-HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &executable, const std::string &sysroot)
+HmProbeResult hm_start_cached_dyld(const void *appHeader,const std::string &executable,const std::string &sysroot)
 {
-    HmProbeResult result;
-    result.mode = "apple-dyld-bootstrap";
-#if defined(__aarch64__)
     static std::mutex cacheMutex;
     std::lock_guard<std::mutex> lock(cacheMutex);
-    auto cache = hm_prepare_cache_image();
+    auto cache=hm_prepare_cache_image();
+    return hm_start_prepared_dyld(cache,appHeader,executable,sysroot,LegacySession());
+}
+
+HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
+    const std::string &executable,const std::string &sysroot,GuestSessionState &session)
+{
+    HmProbeResult result;
+    result.mode="apple-dyld-bootstrap";
+#if defined(__aarch64__)
+    GuestSessionScope sessionScope(session);
+    if (!cache.error.empty()) { result.status = cache.error; return result; }
+#ifdef HM_HAS_AOT_TARGET
+    HmTargetScope targetScope(cache.target.get());
+#endif
 #ifdef HM_HAS_AOT_TARGET
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
         "Target/cache UUID match: %{public}d", cache.base &&
         std::memcmp(cache.base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0 ? 1 : 0);
 #endif
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared");
-    if (!cache.error.empty()) { result.status = cache.error; return result; }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared; memoryContext=per-image-v1 targetContext=scoped-v1 executionSession=per-guest-v1 objcContext=per-image-v1");
     if (!cache.bootstrapBase) { result.status = "requires-standalone-dyld"; return result; }
     cache.sysroot = sysroot.c_str();
     const auto cacheData = hm_prepare_cache_data(cache);
@@ -82,8 +92,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     cache.executable = executable.c_str();
     cache.sysroot = sysroot.c_str();
     const auto signature = hm_prepare_code_signature(cache);
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared; platformBinary=%{public}d",
-        cache.platformBinary ? 1 : 0);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld code signature prepared");
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
     if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
@@ -91,7 +100,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
         result.status = "dyld-stack-setup-failed";
         result.error = errno;
     } else {
-        auto *process = hm_process_create(getpid(), getppid(), gettid());
+        auto *process = hm_process_create(session.logicalPid ? session.logicalPid : getpid(), getppid(), gettid());
         if (!process) result.status = "process-create-failed";
         else {
             hm_process_set_executable(process, executable.c_str(), executable.size());
@@ -109,7 +118,6 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_fcntl(process, hm_objc_aot_fcntl);
             hm_process_set_vm_deallocate(process, hm_guest_vm_deallocate);
             hm_process_set_files(process, hm_guest_open, hm_guest_close, hm_guest_duplicate);
-            hm_process_set_mkdir(process, hm_guest_mkdir);
             hm_process_set_network(process, hm_guest_net_socket_create,
                 hm_guest_net_connect, hm_guest_net_send, hm_guest_net_receive,
                 hm_guest_net_shutdown, hm_guest_net_fcntl);
@@ -119,14 +127,13 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
             hm_process_set_directory_reader(process, hm_guest_read_directory);
             hm_process_set_code_signature(process, hm_guest_code_signature_blob);
-            hm_process_set_platform_binary(process, cache.platformBinary);
             hm_process_set_resolve_file_id(process, hm_guest_resolve_file_id);
             // Native evidence: control actually reached Apple dyld's entry.
             // App handoff remains a separate fact and must set appExecuted
             // at the real App entry call.
             result.dyldEntered = true;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Entering Apple dyld entry=0x%{public}llx", (unsigned long long)cache.entry);
-            Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache);
+            Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache, &session);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
             hm_process_destroy(process);
             result.status = result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
@@ -185,8 +192,8 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
         for (size_t i = 0; i < std::size(diagnosticRegisters); ++i)
             detail << " x" << std::dec << i << "=0x" << std::hex << diagnosticRegisters[i];
     }
-    detail << ". lazyDataPages=" << std::dec << hm_cache_data_pages();
-    if (hm_cache_data_error()[0]) detail << ", dataPager=" << hm_cache_data_error();
+    detail << ". lazyDataPages=" << std::dec << hm_cache_data_pages(&cache);
+    if (hm_cache_data_error(&cache)[0]) detail << ", dataPager=" << hm_cache_data_error(&cache);
     if (result.redToBlueVerified) {
         detail << ". Valid guest pixels verify a red-to-blue content update.";
     } else if (result.contentUpdateVerified) {
@@ -210,70 +217,36 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
     return result;
 }
 
-#if defined(__aarch64__)
-// Resolved once by the probe owner; the fixture bridge itself must not call
-// any libc function, or a PLT resolution would run inside the fixture
-// execution context, where the lazy resolver mis-resolves and faults. The
-// volatile storage stops the compiler from constant-propagating the value
-// back into a getpid() call.
-static volatile uint64_t hm_darwin_fixture_host_pid = 0;
-#endif
-
 HmProbeResult hm_darwin_execution_probe()
 {
     HmProbeResult result;
     result.mode = "darwin-arm64-syscall-bridge";
 #if defined(__aarch64__)
-    // The fixtures call the Darwin bridge directly (see darwin_probes.S); no
-    // trap or process is involved anymore.
+    HmProcess *process = hm_process_create(getpid(), getppid(), gettid());
+    if (!process) { result.status = "process-create-failed"; return result; }
     struct Fixture { const uint8_t *image; size_t codeSize; int expected; };
-    const int hostPid = getpid();
-    hm_darwin_fixture_host_pid = static_cast<uint64_t>(hostPid);
     const Fixture fixtures[] = {
-        {hm_darwin_getpid_image, HM_DARWIN_GETPID_CODE_SIZE, hostPid},
+        {hm_darwin_getpid_image, HM_DARWIN_GETPID_CODE_SIZE, getpid()},
         {hm_darwin_unix_error_image, HM_DARWIN_UNIX_ERROR_CODE_SIZE, 78},
         {hm_darwin_mach_self_image, HM_DARWIN_MACH_SELF_CODE_SIZE, 0x103},
         {hm_darwin_mach_error_image, HM_DARWIN_MACH_ERROR_CODE_SIZE, 46},
     };
-    HmProcess *process = hm_process_create(getpid(), getppid(), gettid());
-    if (!process) { result.status = "process-create-failed"; return result; }
+    uint64_t traps = 0;
     for (const auto &fixture : fixtures) {
         const bool passed = Execute(const_cast<uint8_t *>(fixture.image) + 0x1000,
             result, fixture.expected, process, fixture.codeSize);
+        traps += result.traps;
         if (!passed) break;
     }
+    result.traps = traps;
+    if (result.status == "passed" && traps != 4) result.status = "trap-count-mismatch";
     hm_process_destroy(process);
-    result.detail = "Darwin getpid, BSD ENOSYS/carry, Mach task identity and unsupported Mach return crossed the fixture bridge directly. The production trap boundary is exercised by the guest's own syscalls on every boot.";
+    result.detail = "Darwin getpid, BSD ENOSYS/carry, Mach task identity and unsupported Mach return crossed the signed AOT trap boundary. This is not App startup.";
 #else
     result.status = "unsupported-architecture";
 #endif
     return result;
 }
-
-#if defined(__aarch64__)
-// Hidden visibility keeps the trampoline's branch direct (no PLT/GOT): a
-// preemptible symbol would route through the lazy PLT, whose resolver
-// mis-resolves when reached from the hand-written fixture trampoline.
-__attribute__((visibility("hidden")))
-extern "C" uint64_t hm_darwin_fixture_entry_c(uint64_t number, uint64_t *error)
-{
-    *error = 0;
-    switch (static_cast<int64_t>(number)) {
-    case 20: // getpid
-        return hm_darwin_fixture_host_pid;
-    case 32767: // BSD ENOSYS probe: error shape, value 78
-        *error = 1;
-        return 78;
-    case -28: // mach task self
-        return 0x103;
-    case -32767: // unsupported Mach: value 46
-        return 46;
-    default:
-        *error = 1;
-        return 78;
-    }
-}
-#endif
 
 #if defined(__aarch64__)
 extern "C" const uint8_t hm_packaged_probe_image[4104];

@@ -572,6 +572,7 @@ fn entry_replay_kind(instruction: u32) -> u32 {
         0xa9bf7bfd => 1, // stp x29, x30, [sp, #-16]!
         0xa9be4ff4 => 2, // stp x20, x19, [sp, #-32]!
         0x14000001 => 3, // b +4; handler advances PC without side effects
+        word if word & 0xff8003ff == 0xd10003ff => 4, // sub sp, sp, #imm{, lsl #12}
         _ => 0,
     }
 }
@@ -1192,8 +1193,11 @@ mod tests {
         assert_eq!(entry_replay_kind(0xa9bf7bfd), 1);
         assert_eq!(entry_replay_kind(0xa9be4ff4), 2);
         assert_eq!(entry_replay_kind(0x14000001), 3);
+        assert_eq!(entry_replay_kind(0xd10103ff), 4);
+        assert_eq!(entry_replay_kind(0xd14007ff), 4);
         for word in [
             0, 0x14000000, 0x14000002, 0xa9bd7bfd, 0xa9be4ff5, 0xd43fffc0, 0xd503201f,
+            0xd101001f, 0xd10103e0, 0xf10103ff, 0x910103ff,
         ] {
             assert_eq!(entry_replay_kind(word), 0);
         }

@@ -6,6 +6,7 @@ const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSpecified';
 
 export default class HarmoniosSpecifiedAbility extends UIAbility {
+  private localState: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
 
@@ -31,10 +32,10 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
       const leftPx = Math.max(system.leftRect.width, cutout.leftRect.width, navigation.leftRect.width);
       const bottomPx = Math.max(system.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height);
       const rightPx = Math.max(system.rightRect.width, cutout.rightRect.width, navigation.rightRect.width);
-      AppStorage.setOrCreate('safeTop', this.pxToVp(topPx));
-      AppStorage.setOrCreate('safeLeft', this.pxToVp(leftPx));
-      AppStorage.setOrCreate('safeBottom', this.pxToVp(bottomPx));
-      AppStorage.setOrCreate('safeRight', this.pxToVp(rightPx));
+      this.localState.setOrCreate('safeTop', this.pxToVp(topPx));
+      this.localState.setOrCreate('safeLeft', this.pxToVp(leftPx));
+      this.localState.setOrCreate('safeBottom', this.pxToVp(bottomPx));
+      this.localState.setOrCreate('safeRight', this.pxToVp(rightPx));
       hilog.info(DOMAIN, TAG, 'Safe area updated px: top=%{public}d bottom=%{public}d left=%{public}d right=%{public}d',
         topPx, bottomPx, leftPx, rightPx);
     } catch (error) {
@@ -67,7 +68,8 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: %{public}s', JSON.stringify(want.parameters));
-    AppStorage.setOrCreate('currentAppWant', want);
+    this.localState.setOrCreate('currentAppWant', want);
+    this.localState.setOrCreate('guestActive', true);
   }
 
   onDestroy(): void {
@@ -76,7 +78,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onNewWant: %{public}s', JSON.stringify(want.parameters));
-    AppStorage.setOrCreate('currentAppWant', want);
+    this.localState.setOrCreate('currentAppWant', want);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -96,7 +98,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
       });
       this.updateSafeArea();
     } catch (_) {}
-    windowStage.loadContent('pages/AppRunner', (err) => {
+    windowStage.loadContent('pages/AppRunner', this.localState, (err) => {
       if (err.code) {
         hilog.error(DOMAIN, TAG, 'Failed to load AppRunner: %{public}s', JSON.stringify(err));
         return;
@@ -116,16 +118,14 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   onForeground(): void {
     this.updateSystemBars();
     this.updateSafeArea();
-    AppStorage.setOrCreate('guestActive', true);
+    this.localState.setOrCreate('guestActive', true);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onForeground');
   }
 
   onBackground(): void {
-    // A background guest that keeps executing its diagnostic run burns CPU
-    // and gets reaped by the system, destroying the ability the user expects
-    // to return to. Suspend execution instead: the guest heap and the last
-    // presented frame stay intact, and the singleton ability survives.
-    AppStorage.setOrCreate('guestActive', false);
+    // Visibility belongs to this Ability. Managed guests keep their workers,
+    // timers and network running when another guest becomes foreground.
+    this.localState.setOrCreate('guestActive', false);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onBackground');
   }
 }

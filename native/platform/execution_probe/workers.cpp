@@ -18,6 +18,9 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
         "Dynamic state candidate pc=0x%{public}llx sp=0x%{public}llx flags=0x%{public}x cache=%{public}p app=%{public}d",
         (unsigned long long)pc, (unsigned long long)sp, flags, cache, cache && InAppCode(pc) ? 1 : 0);
     if (!cache) return InvalidArgument;
+#ifdef HM_HAS_AOT_TARGET
+    HmTargetScope targetScope(cache->target.get());
+#endif
     // Signed thread-state and IB-signed-LR conversion is a separate boundary.
     // Raw pointers are also valid in the cache's globally stripped PAC mode.
     if ((flags & ~(NoPtrauth | IbSignedLr)) || (flags & IbSignedLr) ||
@@ -62,8 +65,7 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
     return 0;
 }
 
-std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
-GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a) {}
+GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a), session(&CurrentSession()) {}
 
 bool GuestWorkers::Stop() {
         const bool first = !stopping.exchange(true, std::memory_order_acq_rel);
@@ -73,8 +75,10 @@ bool GuestWorkers::Stop() {
     }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
-        AlternateSignalStack alternateSignalStack;
-        worker.tid = pthread_self();
+        GuestSessionScope sessionScope(*session);
+#ifdef HM_HAS_AOT_TARGET
+        HmTargetScope targetScope(cache->target.get());
+#endif
         bool initialized = false, attached = false;
         const auto self = worker.allocation + Guard + Stack;
         activeProcess = process; activeGuest = cache; activeApp = app;
@@ -116,7 +120,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // UIApplication startup. Once the application exists and ordinary
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
-            const bool managerEvent = (applicationEstablished.load(std::memory_order_acquire)
+            const bool managerEvent = (CurrentSession().applicationEstablished.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
                 || HM_TARGET_ENTRY_OFFSET == 16384
 #endif
@@ -178,7 +182,6 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 ((priority & 0x80000000U) ? 0x00010000 : 0);
             ++worker.calls;
             if (!eventUpcall) ++worker.rootCalls;
-            worker.inGuest.store(true, std::memory_order_release);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Registered ARM64e C function pointers use IA/zero. Failed
@@ -190,7 +193,6 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     flags, eventUpcall ? 1 : 0);
                 worker.diagnostics = "pthread-entry-returned-unexpectedly";
             }
-            worker.inGuest.store(false, std::memory_order_release);
             activeProbe = nullptr;
             initialized = true;
             if (workerParked) {
@@ -199,20 +201,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
-                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
-                    uint32_t instruction = 0;
-                    hm_guest_copy_in(cache, faultPc, reinterpret_cast<uint8_t *>(&instruction), sizeof(instruction));
-                    char methodName[128] {};
-                    const auto selectorAddress = hm_pac_strip_data(faultArguments[1]);
-                    for (size_t index = 0; index + 1 < sizeof(methodName); ++index) {
-                        if (hm_guest_copy_in(cache, selectorAddress + index,
-                                reinterpret_cast<uint8_t *>(methodName + index), 1) || !methodName[index]) break;
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                        "Worker first stop: signal=%{public}d pc=0x%{public}llx offset=0x%{public}llx instruction=0x%{public}x activeProbe=%{public}p stopping=%{public}d selector=%{public}s",
-                        caughtSignal, (unsigned long long)faultPc,
-                        (unsigned long long)(faultPc - guestBegin), instruction, activeProbe,
-                        stopping.load(std::memory_order_acquire) ? 1 : 0, methodName);
+                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
                     worker.primaryFault = Stop();
                 }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
@@ -272,11 +261,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 }
                 worker.diagnostics += detail.str();
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx detail=%{public}s",
+                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx",
                     (unsigned long long)id, worker.primaryFault ? 1 : 0, worker.signal,
                     (long long)worker.syscall, (unsigned long long)worker.pc,
-                    (unsigned long long)worker.lr, (unsigned long long)worker.address,
-                    worker.diagnostics.c_str());
+                    (unsigned long long)worker.lr, (unsigned long long)worker.address);
             }
             GuestWaitLeave();
         }
@@ -285,8 +273,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
     }
 
 void GuestWorkers::RunDynamic() {
-        AlternateSignalStack alternateSignalStack;
-        dynamicTid = pthread_self();
+        GuestSessionScope sessionScope(*session);
+#ifdef HM_HAS_AOT_TARGET
+        HmTargetScope targetScope(cache->target.get());
+#endif
         activeProcess = process; activeGuest = cache; activeApp = app;
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
@@ -338,7 +328,6 @@ void GuestWorkers::RunDynamic() {
                 "Dynamic entry slot=%{public}u pc=0x%{public}llx sp=0x%{public}llx kport=0x%{public}x read=%{public}d",
                 slot, (unsigned long long)start.state.pc, (unsigned long long)start.state.sp, kport, kportRead);
             sigjmp_buf jump;
-            dynamicInGuest.store(true, std::memory_order_release);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Let the creator and other native workers run while this guest
@@ -347,13 +336,12 @@ void GuestWorkers::RunDynamic() {
                 hm_enter_guest_state(&start.state);
                 dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
             }
-            dynamicInGuest.store(false, std::memory_order_release);
             GuestWaitEnter();
             activeProbe = nullptr;
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
-                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
                     dynamicPrimaryFault = Stop();
                 }
                 if (dynamicDiagnostics.empty()) {
@@ -393,42 +381,13 @@ bool GuestWorkers::Start() {
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
         dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
+            GuestSessionScope sessionScope(*session);
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(600),
-                    [this] { return timerDone.load(std::memory_order_acquire); })) {
+            const auto limit=session->diagnosticTimeoutSeconds;
+            if (!limit) {timerCondition.wait(lock,[this] {return timerDone;});return;}
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
-                // A guest trap storm can keep worker threads inside dispatched
-                // traps forever, so Finish()'s joins never complete and the
-                // diagnostic report is never written. Escalate: after a grace
-                // period, deliver SIGTRAP to any worker still alive. Our signal
-                // handler sees the stop gate and longjmps the worker out of its
-                // guest context, letting the joins finish and the report land.
-                lock.unlock();
-                for (int grace = 0; grace < 100 && !timerDone.load(std::memory_order_acquire); ++grace)
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                if (timerDone.load(std::memory_order_acquire)) return;
-                bool escalated = false;
-                for (auto &worker : workers) {
-                    if (worker.tid && worker.host.joinable() &&
-                            worker.inGuest.load(std::memory_order_acquire)) {
-                        pthread_kill(worker.tid, SIGTRAP);
-                        escalated = true;
-                    }
-                }
-                if (dynamicTid && dynamicHost.joinable() &&
-                        dynamicInGuest.load(std::memory_order_acquire)) {
-                    pthread_kill(dynamicTid, SIGTRAP);
-                    escalated = true;
-                }
-                if (g_mainGuestTid && g_mainInGuest.load(std::memory_order_acquire)) {
-                    pthread_kill(g_mainGuestTid, SIGTRAP);
-                    escalated = true;
-                }
-                if (escalated) {
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                        "Diagnostic watchdog escalated: delivered SIGTRAP to wedged guest workers");
-                }
             }
         });
         return true;
@@ -436,7 +395,7 @@ bool GuestWorkers::Start() {
 
 std::string GuestWorkers::Finish() {
         Stop();
-        { std::lock_guard<std::mutex> lock(timerMutex); timerDone.store(true, std::memory_order_release); }
+        { std::lock_guard<std::mutex> lock(timerMutex); timerDone = true; }
         timerCondition.notify_all();
         GuestWaitLeave();
         for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();

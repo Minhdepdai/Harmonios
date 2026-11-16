@@ -80,3 +80,9 @@ Thumbs.db
 /external_refs/
 runtime/artifacts/
 artifacts/
+
+# External inputs and generated probe packages
+/external_refs
+/probes/*/artifact/
+
+/probes/DualGuestAcceptance/artifact-*/

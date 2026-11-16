@@ -1201,3 +1201,21 @@ registry保持running/appExecuted，只有guest launch计数0事件；尚未取�
 回main研发；先提交stable已验证实现，再整合回main，保留main服务源码和
 研究文档。后续build使用main，迁移构建缓存时采用原路径或受控引用，
 不重建多份巨大cache，不删除旧证据或盲清理worktree。
+
+
+### main整合的实际边界与检查
+
+stable实现提交c79d997；main先提交最新实验记录de796ca，再合并恢复分支。
+冲突集中在旧main的scene/signal/loader/安装工具与恢复实现。当前活跃构建
+输入采用c79d997原样版本（296条路径），保留main独有文件，包括用户的
+logd/mobilegestalt/springboard_listener源码、研究文档与网站。研究历史在
+main merge父提交仍完整可查；不是把未验证SpringBoard修改悄悄拼回运行路径。
+精确路径清单stable-build-source-paths.json在main-integration证据目录。
+
+main重跑native entry replay、renderer两线程隔离、signal router两线程
+信号转发与替换拒绝、managed observation测试全部通过，Python语法检查通过。
+生成小guest用APFS clone迁入main，原main B目录备份保留，绝对路径旧构建
+状态移入main-integration；原稳定worktree不删除，避免断开其冻结证据依赖。
+CLI二进制克隆到main，host-tools-target只引用原缓存。首次main构建小HSP
+即使复制已审计Rust archive，Ninja缺命令记录仍启动Rust编译，已记录此坑；
+不以touch archive声称构建缓存可完全迁移。空间保持8GiB保护，不重打cache。

@@ -2,6 +2,7 @@
   "module": {
     "name": "__HM_MODULE_NAME__",
     "type": "feature",
+    "srcEntry": "./ets/abilitystage/GuestAbilityStage.ets",
     "description": "$string:module_desc",
     "mainElement": "__HM_ABILITY_NAME__",
     "deviceTypes": ["phone", "tablet", "2in1"],
@@ -29,7 +30,6 @@
         "exported": true,
         "launchType": "singleton",
         "removeMissionAfterTerminate": false,
-        "process": ":__HM_MODULE_NAME__",
         "skills": [
           {
             "entities": ["entity.system.home"],

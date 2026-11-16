@@ -1,5 +1,4 @@
 #include "internal.h"
-#include "workers.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -29,23 +28,15 @@ bool InAppCode(uintptr_t address)
 void MarkAppCodeExecuted(uintptr_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
-    if (!InAppCode(address) || appCodeExecuted.exchange(true, std::memory_order_acq_rel)) return;
-    appCodeWitnessPc.store(address, std::memory_order_relaxed);
-    appCodeTrapCount.store(trapCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    if (!InAppCode(address) || CurrentSession().appCodeExecuted.exchange(true, std::memory_order_acq_rel)) return;
+    CurrentSession().appCodeWitnessPc.store(address, std::memory_order_relaxed);
+    CurrentSession().appCodeTrapCount.store(trapCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
         "AppCode first executed at pc=0x%{public}llx (traps=%{public}llu)",
-        (unsigned long long)address, (unsigned long long)appCodeTrapCount.load(std::memory_order_relaxed));
+        (unsigned long long)address, (unsigned long long)CurrentSession().appCodeTrapCount.load(std::memory_order_relaxed));
 #endif
 }
 
-#if defined(__aarch64__)
-extern "C" void GuestWaitLeave() {
-    if (guestGateHeld) { guestGateHeld = false; pthread_mutex_unlock(&guestGate); }
-}
-extern "C" void GuestWaitEnter() {
-    if (!guestGateHeld) { pthread_mutex_lock(&guestGate); guestGateHeld = true; }
-}
-#endif
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 template<typename State>
 bool SceneIdleStackMatches(const State &state)
@@ -102,16 +93,11 @@ bool SceneIdleStackMatches(const State &state)
 bool DispatchDarwinTrap(int number, void *context)
 {
 #if defined(__aarch64__)
-    HmProcess *proc = activeProcess ? activeProcess : g_activeProcess;
+    HmProcess *proc = activeProcess ? activeProcess : CurrentSession().g_activeProcess;
     if (number != SIGTRAP || !context) return false;
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
-    if (guestBegin && pc == guestBegin + 0xc76061cULL) {
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-            "cache+0xc76061c reached activeProbe=%{public}p proc=%{public}p instruction=0x%{public}x",
-            activeProbe, proc, instruction);
-    }
     // Provision the QuartzCore render-server port global (verified write): the
     // guest's mach_port_type gate then passes and CA connects to the local stub,
     // exposing the real render-server protocol on-device.
@@ -124,8 +110,8 @@ bool DispatchDarwinTrap(int number, void *context)
     }
     DynamicGuestGateGuard dynamicGate;
     MarkAppCodeExecuted(pc);
-    const auto gBegin = guestBegin ? guestBegin : g_guestBegin;
-    const auto gEnd = guestEnd ? guestEnd : g_guestEnd;
+    const auto gBegin = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+    const auto gEnd = guestEnd ? guestEnd : CurrentSession().g_guestEnd;
     const bool inCache = gBegin && pc >= gBegin && (gEnd ? pc <= gEnd - 4 : true);
     const bool inBootstrap = bootstrapBegin && pc >= bootstrapBegin && pc <= bootstrapEnd - 4;
     const bool inApp = InAppCode(pc);
@@ -136,61 +122,17 @@ bool DispatchDarwinTrap(int number, void *context)
             (unsigned long long)bootstrapBegin, (unsigned long long)bootstrapEnd);
         return false;
     }
-    const auto workersInstance = g_activeWorkers.load(std::memory_order_acquire);
-    const bool globallyStopped = workersInstance && workersInstance->timedOut.load(std::memory_order_acquire);
-    if ((guestStopping && guestStopping->load(std::memory_order_acquire)) || globallyStopped) {
+    if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-            "DispatchDarwinTrap rejected by stop gate pc=0x%{public}llx global=%{public}d",
-            (unsigned long long)pc, globallyStopped ? 1 : 0);
+            "DispatchDarwinTrap rejected by guestStopping pc=0x%{public}llx",
+            (unsigned long long)pc);
         cancelledByScheduler = true;
         return false;
     }
 #if defined(HM_HAS_AOT_TARGET)
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x2eb19078ULL) {
-        if (static_cast<int32_t>(state.regs[0]) < 1) {
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "proc_pidinfo entry pid=%{public}d flavor=0x%{public}llx lr=cache+0x%{public}llx",
-                static_cast<int>(state.regs[0]), (unsigned long long)state.regs[1],
-                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin));
-            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
-            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
-                uint64_t words[2] {};
-                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(words), sizeof(words))) break;
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "proc_pidinfo frame %{public}u=cache+0x%{public}llx", index,
-                    (unsigned long long)(hm_pac_strip_instruction(words[1]) - guestBegin));
-                if (words[0] <= fp) break;
-                fp = words[0] & 0x0000ffffffffffffULL;
-            }
-        }
-        state.pc += 4;
-        trapCount.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0xc32c780ULL) {
-        auto *handle = CreateCurrentProcessHandle();
-        if (!handle) return false;
-        state.regs[0] = reinterpret_cast<uintptr_t>(handle);
-        state.pc = state.regs[30];
-        trapCount.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0xc32c61cULL) {
-        auto *identity = CreateCurrentProcessIdentity();
-        if (!identity) return false;
-        state.regs[0] = reinterpret_cast<uintptr_t>(identity);
-        state.pc = state.regs[30];
-        trapCount.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x45059d38ULL) {
-        PostInitialDisplayConnections(activeGuest);
-        state.regs[30] = pc + 4;
-        state.pc = guestBegin + 0x48009d90ULL;
-        trapCount.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x491407cULL) {
+        // UIApplicationMain is observed only: sharedApplication is still nil at
+        // this early point, so scene creation belongs at CFRunLoopRun below.
         state.pc = pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -198,14 +140,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
-        static bool loggedPostUiApplicationTrap = false;
-        if (!loggedPostUiApplicationTrap) {
-            loggedPostUiApplicationTrap = true;
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Scene gate: UIApplicationMain-post trap fired attempted=%{public}d appCode=%{public}d",
-                sceneBootstrapAttempted ? 1 : 0, appCodeExecuted ? 1 : 0);
-        }
-        if (!sceneBootstrapAttempted && appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (!sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -221,7 +156,7 @@ bool DispatchDarwinTrap(int number, void *context)
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
-        if (!sceneBootstrapAttempted && appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (!sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -243,20 +178,15 @@ bool DispatchDarwinTrap(int number, void *context)
         // Replay the exact audited LC_MAIN prologue selected by the converter.
         // This is not an inference from an arbitrary App/ABI bridge trap.
         if (!activeGuest || !HmReplayEntryPrologue(HM_TARGET_ENTRY_REPLAY_KIND,
-                state.sp, state.regs, std::size(state.regs))) return false;
-        entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
+                state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
+        CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
         state.pc += 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
 #endif
-    if (pc == guestBegin + 0xf99409cULL && instruction == 0xd4200000U) {
-        LogBoardServicesAssertion(state.regs);
-    }
-    if ((instruction & 0xffe0001fU) == 0xd4400000U ||
-        ((pc == guestBegin + 0xf8a1450ULL || pc == guestBegin + 0x44f3b5f4ULL) &&
-            instruction == 0xd4200000U)) {
+    if ((instruction & 0xffe0001fU) == 0xd4400000U) {
         // Audited diagnostic HLT inserted by pack_cache. Record all argument
         // registers and stop without pretending to skip the original call.
         HmDarwinTrap record {};
@@ -266,50 +196,6 @@ bool DispatchDarwinTrap(int number, void *context)
             for (size_t i = 0; i < std::size(diagnosticRegisters); ++i)
                 diagnosticRegisters[i] = state.regs[i];
             capturedDiagnosticRegisters = true;
-        }
-        static unsigned diagnosticStacks = 0;
-        if (diagnosticStacks++ < 2) {
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "diagnostic BRK pc=cache+0x%{public}llx lr=cache+0x%{public}llx x19=0x%{public}llx",
-                (unsigned long long)(pc - guestBegin),
-                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
-                (unsigned long long)state.regs[19]);
-            uint64_t words[4] {};
-            hm_guest_copy_in(activeGuest, state.regs[19], reinterpret_cast<uint8_t *>(words), sizeof(words));
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "diagnostic x19 words: 0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
-                (unsigned long long)words[0], (unsigned long long)words[1],
-                (unsigned long long)words[2], (unsigned long long)words[3]);
-            char text[257] {};
-            for (size_t index = 0; index < 256; ++index) {
-                const char byte = reinterpret_cast<const char *>(state.regs[19] + 16)[index];
-                text[index] = byte >= 32 && byte < 127 ? byte : 0;
-                if (!text[index]) break;
-            }
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "diagnostic text: %{public}s", text);
-            using ObjectClass = void *(*)(void *);
-            using ClassName = const char *(*)(void *);
-            const auto objectClass = reinterpret_cast<ObjectClass>(GuestObjcRuntimeSymbol("_object_getClass"));
-            const auto className = reinterpret_cast<ClassName>(GuestObjcRuntimeSymbol("_class_getName"));
-            for (size_t index = 20; index <= 25; ++index) {
-                const auto object = reinterpret_cast<void *>(state.regs[index]);
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "diagnostic x%{public}zu=0x%{public}llx class=%{public}s", index,
-                    (unsigned long long)state.regs[index],
-                    object && objectClass && className ? className(objectClass(object)) : "<none>");
-            }
-            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
-            for (unsigned index = 0; index < 16 && fp && !(fp & 15); ++index) {
-                uint64_t frame[2] {};
-                std::memcpy(frame, reinterpret_cast<const void *>(fp), sizeof(frame));
-                const auto caller = hm_pac_strip_instruction(frame[1]);
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "diagnostic frame %{public}u=cache+0x%{public}llx", index,
-                    (unsigned long long)(caller - guestBegin));
-                if (frame[0] <= fp) break;
-                fp = frame[0] & 0x0000ffffffffffffULL;
-            }
         }
         RecordTrap(pc, state.regs[30], record, false);
         trapCount.fetch_add(1, std::memory_order_relaxed);
@@ -326,9 +212,9 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
-                g_establishedWindow.load(std::memory_order_acquire) &&
-                g_guestTouchPending.load(std::memory_order_acquire)) {
+        if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted &&
+                CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
+                CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -344,9 +230,9 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.regs[30];
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted &&
-                g_establishedWindow.load(std::memory_order_acquire) &&
-                g_guestTouchPending.load(std::memory_order_acquire)) {
+        if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted &&
+                CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
+                CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Lock trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -445,7 +331,7 @@ bool DispatchDarwinTrap(int number, void *context)
     // first scene exists (or when a guest touch is pending), turn only an audited RunLoop's initial blocking wait
     // into a poll. A queued real message is still consumed; only an empty poll
     // becomes the safe scene-delivery boundary below.
-    const bool touchPendingWait = g_guestTouchPending.load(std::memory_order_acquire);
+    const bool touchPendingWait = CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
     if (!guestWorker && (!sceneBootstrapAttempted || touchPendingWait) && activeGuest &&
             frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
             !(frame.arguments[1] & 0x100) &&
@@ -490,46 +376,7 @@ bool DispatchDarwinTrap(int number, void *context)
         if (activeProbe) siglongjmp(*activeProbe, 1);
         return false;
     }
-    if (frame.number == 336 && static_cast<int32_t>(frame.arguments[1]) < 1) {
-        static unsigned pathEntryLogs = 0;
-        if (pathEntryLogs++ < 2) {
-            uint64_t token[4] {};
-            hm_guest_copy_in(activeGuest, state.sp, reinterpret_cast<uint8_t *>(token), sizeof(token));
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "proc path entry pc=cache+0x%{public}llx lr=cache+0x%{public}llx words=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
-                (unsigned long long)(pc - guestBegin),
-                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
-                (unsigned long long)token[0], (unsigned long long)token[1],
-                (unsigned long long)token[2], (unsigned long long)token[3]);
-            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
-            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
-                uint64_t frameWords[2] {};
-                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "proc path entry frame %{public}u=cache+0x%{public}llx", index,
-                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
-                if (frameWords[0] <= fp) break;
-                fp = frameWords[0] & 0x0000ffffffffffffULL;
-            }
-        }
-    }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
-    {
-        const int64_t n = frame.number;
-        size_t bucket = 11;
-        if (n == -47) bucket = 0;
-        else if (n == 369 || n == 374 || n == 375) bucket = 1;
-        else if (n == 368) bucket = 2;
-        else if (n == -24 || n == -25 || n == -26 || n == -27) bucket = 3;
-        else if (n == 360 || n == 361 || n == 366 || n == 367) bucket = 4;
-        else if (n == 5 || n == 6 || n == 48 || n == 327 || n == 398) bucket = 5;
-        else if (n == 202 || n == 651) bucket = 6;
-        else if (n < -20 && n > -48) bucket = 7;
-        else if (n == 197 || n == 340 || n == 80) bucket = 8;
-        else if (n == 20 || n == 184 || n == 187 || n == 116) bucket = 9;
-        else if (n == 63 || n == 464 || n == 466 || n == 78) bucket = 10;
-        g_trapHistogram[bucket].fetch_add(1, std::memory_order_relaxed);
-    }
     if (dynamicGuest && dynamicSyscallLogCount < 64) {
         ++dynamicSyscallLogCount;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -550,15 +397,6 @@ bool DispatchDarwinTrap(int number, void *context)
             static_cast<uint32_t>(frame.arguments[4] >> 32),
             static_cast<unsigned long long>(frame.arguments[2] >> 32),
             (unsigned long long)frame.arguments[1]);
-    }
-    if (frame.number == -47 && (frame.arguments[4] >> 32) == 3405) {
-        uint32_t auditReply[18] {};
-        hm_guest_copy_in(activeGuest, frame.arguments[0], reinterpret_cast<uint8_t *>(auditReply), sizeof(auditReply));
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-            "task audit reply mach=0x%{public}llx bits=0x%{public}x ret=0x%{public}x count=0x%{public}x token=0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x 0x%{public}x",
-            (unsigned long long)frame.result[0], auditReply[0], auditReply[8], auditReply[9],
-            auditReply[10], auditReply[11], auditReply[12], auditReply[13], auditReply[14],
-            auditReply[15], auditReply[16], auditReply[17]);
     }
     static constexpr bool kLogMachMessages = false;
     if (kLogMachMessages && inspectingUiSnapshot && frame.number != -47 && frame.number < 0) {
@@ -626,57 +464,12 @@ bool DispatchDarwinTrap(int number, void *context)
             (long long)frame.number, dispatched, (unsigned long long)pc);
         return false;
     }
-    if (frame.number == 336 && static_cast<int32_t>(frame.arguments[1]) < 1) {
-        static unsigned pathTokenLogs = 0;
-        if (pathTokenLogs++ < 2) {
-            uint64_t token[4] {};
-            hm_guest_copy_in(activeGuest, state.sp, reinterpret_cast<uint8_t *>(token), sizeof(token));
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "proc path token lr=cache+0x%{public}llx words=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx",
-                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
-                (unsigned long long)token[0], (unsigned long long)token[1],
-                (unsigned long long)token[2], (unsigned long long)token[3]);
-            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
-            for (unsigned index = 0; index < 12 && fp && !(fp & 15); ++index) {
-                uint64_t frameWords[2] {};
-                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "proc path frame %{public}u=cache+0x%{public}llx", index,
-                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
-                if (frameWords[0] <= fp) break;
-                fp = frameWords[0] & 0x0000ffffffffffffULL;
-            }
-        }
-    }
-    if (frame.number == 478) {
-        static unsigned pipeRoutineLogs = 0;
-        if (pipeRoutineLogs++ < 4) {
-            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "xpc_pipe_routine pc=cache+0x%{public}llx lr=cache+0x%{public}llx args=0x%{public}llx 0x%{public}llx 0x%{public}llx 0x%{public}llx result=0x%{public}llx",
-                (unsigned long long)(pc - guestBegin),
-                (unsigned long long)(hm_pac_strip_instruction(state.regs[30]) - guestBegin),
-                (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
-                (unsigned long long)frame.arguments[2], (unsigned long long)frame.arguments[3],
-                (unsigned long long)frame.result[0]);
-            uint64_t fp = state.regs[29] & 0x0000ffffffffffffULL;
-            for (unsigned index = 0; index < 8 && fp && !(fp & 15); ++index) {
-                uint64_t frameWords[2] {};
-                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(frameWords), sizeof(frameWords))) break;
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "xpc_pipe_routine frame %{public}u=cache+0x%{public}llx", index,
-                    (unsigned long long)(hm_pac_strip_instruction(frameWords[1]) - guestBegin));
-                if (frameWords[0] <= fp) break;
-                fp = frameWords[0] & 0x0000ffffffffffffULL;
-            }
-        }
-    }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
     if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
         cancelledByScheduler = true;
         return false;
     }
-    if (stopUnknownSyscall && dispatched != 0 &&
-        !(frame.number == 375 && frame.result[0] == 3)) {
+    if (stopUnknownSyscall && dispatched != 0) {
         if (!inspectingUiSnapshot) {
             size_t slot = 0;
             while (slot < unsupportedCount && unsupportedCalls[slot].number != frame.number) ++slot;
@@ -734,8 +527,8 @@ bool DispatchDarwinTrap(int number, void *context)
         lastIdleMachReceivePort = static_cast<uint32_t>(frame.number == -47 ? (frame.arguments[5] >> 32) : frame.arguments[4]);
         lastIdleTrapCount = trapCount.load(std::memory_order_relaxed);
         lastIdleGuestWorker = guestWorker;
-        lastIdleAppCodeExecuted = appCodeExecuted;
-        if (!guestWorker && appCodeExecuted && idleMachReceiveCount <= 5) {
+        lastIdleAppCodeExecuted = CurrentSession().appCodeExecuted;
+        if (!guestWorker && CurrentSession().appCodeExecuted && idleMachReceiveCount <= 5) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "RunLoop idle candidate: lr=0x%{public}llx fp=0x%{public}llx traps=%{public}llu",
                 (unsigned long long)state.regs[30], (unsigned long long)state.regs[29],
@@ -743,23 +536,23 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     bool safeSceneIdle = false;
-    if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted && uiSnapshot.window &&
-            guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
+    if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted && uiSnapshot.window &&
+            CurrentSession().guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
         // Coalesce host resize notifications; mutate UIKit only when the
         // original guest main thread next reaches the audited scene boundary.
         sceneBootstrapAttempted = false;
         sceneRetryAfterNs = 0;
         uiSnapshot.retryCount = 0;
     }
-    const bool swiftUIReady = g_swiftUIRedLayerReady.load(std::memory_order_acquire);
+    const bool swiftUIReady = CurrentSession().g_swiftUIRedLayerReady.load(std::memory_order_acquire);
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && !inspectingUiSnapshot && appCodeExecuted && activeGuest &&
+    if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted && activeGuest &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
         if (!sceneBootstrapAttempted && idleMachReceive) {
             safeSceneIdle = SceneIdleStackMatches(state);
         } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive) {
             safeSceneIdle = true;
-        } else if (g_establishedWindow.load(std::memory_order_acquire) && g_guestTouchPending.load(std::memory_order_acquire)) {
+        } else if (CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Syscall trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -771,7 +564,7 @@ bool DispatchDarwinTrap(int number, void *context)
     // dispatch_main can remain busy servicing real manager events and never
     // reach a CFRunLoop timeout. A successful main-thread workqueue return is
     // a scheduler boundary, not an arbitrary UIKit call-stack guess.
-    if (!guestWorker && !inspectingUiSnapshot && !sceneBootstrapAttempted && appCodeExecuted && activeGuest &&
+    if (!guestWorker && !inspectingUiSnapshot && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && activeGuest &&
             frame.number == 368 && (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 ||
                 frame.arguments[0] == 0x100) && frame.result[0] == 0 &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
@@ -779,7 +572,7 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #endif
     if (safeSceneIdle) {
-        const bool touchPending = g_guestTouchPending.load(std::memory_order_acquire);
+        const bool touchPending = CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
         timespec now {};
         if (!touchPending && !swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
                 uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec < sceneRetryAfterNs) {
@@ -787,7 +580,7 @@ bool DispatchDarwinTrap(int number, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
-        g_swiftUIRedLayerReady.store(false, std::memory_order_release);
+        CurrentSession().g_swiftUIRedLayerReady.store(false, std::memory_order_release);
         // Deliver the initial scene from the same main-thread guest context that
         // is already waiting for FrontBoard. The trampoline preserves every
         // interrupted register and resumes after the completed Mach receive.

@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
-import { loadRuntime, RuntimeExports } from 'libhm_load_probe.so';
+import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
 class GuestSurfaceController extends XComponentController {
@@ -41,6 +41,7 @@ interface FrameRecord {
   source: string;
   nonBlackPixels: number;
   nonTransparentPixels: number;
+  presented?: boolean;
 }
 
 interface FrameDiagnostics {
@@ -53,21 +54,21 @@ interface StagingMarker {
   bytes: number;
 }
 
-@Entry
+@Entry({ useSharedStorage: true })
 @Component
 struct AppRunner {
-  @StorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
-  @StorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
+  @LocalStorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
+  @LocalStorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
   @State rendererStatus: string = 'Connecting';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
 
-  @StorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
-  @StorageLink('safeBottom') @Watch('safeAreaChanged') safeBottom: number = 0;
-  @StorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
-  @StorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
+  @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
+  @LocalStorageLink('safeBottom') @Watch('safeAreaChanged') safeBottom: number = 0;
+  @LocalStorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
+  @LocalStorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
 
   private renderController: GuestSurfaceController = new GuestSurfaceController(() => this.attachRenderSurface());
   private surfaceReady: boolean = false;
@@ -75,14 +76,30 @@ struct AppRunner {
   private surfaceWidth: number = 0;
   private surfaceHeight: number = 0;
   private runtime?: RuntimeExports;
+  private managedTarget?: GuestTargetDescriptor;
+  private managedHandle: number = 0;
+  private managedStateTimer: number = -1;
+  aboutToDisappear(): void {
+    if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
+    this.managedStateTimer = -1;
+  }
   private safeAreaChanged(): void {
-    this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+    if (this.managedHandle > 0) this.runtime?.setGuestSessionSafeArea(this.managedHandle, this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+    else if (!this.managedTarget) this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
   }
   private launchStarted: boolean = false;
   private restartGeneration: number = 0;
   private framePolling: boolean = false;
 
   private guestActiveChanged(): void {
+    if (this.managedTarget) {
+      if (this.managedHandle > 0) {
+        if (this.guestActive) this.attachRenderSurface(true);
+        this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
+      }
+      hilog.info(0x484d, 'AppRunner', 'Managed guest visibility=%{public}d handle=%{public}d', this.guestActive ? 1 : 0, this.managedHandle);
+      return;
+    }
     if (this.guestActive) return;
     try {
       this.ensureRuntime().cancelDiagnostics();
@@ -96,6 +113,10 @@ struct AppRunner {
     const parameters = this.currentWant?.parameters;
     const nextName = parameters?.appName ? String(parameters.appName) : this.appName;
     const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
+    if (this.launchStarted && nextBundle === this.bundleId) {
+      this.appName = nextName;
+      return;
+    }
     this.appName = nextName;
     this.bundleId = nextBundle;
     const generation = ++this.restartGeneration;
@@ -114,7 +135,13 @@ struct AppRunner {
 
   private ensureRuntime(): RuntimeExports {
     if (!this.runtime) {
-      this.runtime = loadRuntime(cacheLibraryName);
+      if (this.currentWant?.parameters?.managedGuest !== false && this.currentWant?.parameters?.privateGuest !== true) {
+        const loaded = loadRuntimeSession(cacheLibraryName);
+        this.runtime = loaded.runtime;
+        this.managedTarget = loaded.descriptor;
+      } else {
+        this.runtime = loadRuntime(cacheLibraryName);
+      }
     }
     return this.runtime;
   }
@@ -144,14 +171,17 @@ struct AppRunner {
       for (let attempt = 0; attempt < 2000 && !this.frameVisible; ++attempt) {
         await new Promise<void>((resolve) => setTimeout(() => resolve(), 50));
         try {
-          const diagnostics = JSON.parse(runtime.getFrameDiagnostics()) as FrameDiagnostics;
+          if (this.managedTarget && this.managedHandle <= 0) continue;
+          const frameJson = this.managedHandle > 0 ? runtime.getGuestSessionFrames(this.managedHandle) : runtime.getFrameDiagnostics();
+          const diagnostics = JSON.parse(frameJson) as FrameDiagnostics;
           const validFrame = diagnostics.recentFrames?.some((frame) =>
-            frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
+            frame.presented !== false && frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
             (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
           if (validFrame) {
             this.frameVisible = true;
             this.rendererStatus = 'First valid guest frame';
             hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
+            hilog.info(0x484d, 'RecoveryFrames', 'guest=%{public}s frames=%{public}s', this.bundleId, JSON.stringify(diagnostics));
           }
         } catch (_) {}
       }
@@ -319,7 +349,33 @@ struct AppRunner {
       const metalLibraryPath = `${sysrootDirectory}/System/Library/Frameworks/QuartzCore.framework/default.metallib`;
       hilog.info(0x484d, 'AppRunner', 'sysroot=%{public}s default.metallib exists=%{public}d', sysrootDirectory, fs.accessSync(metalLibraryPath) ? 1 : 0);
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
-      const result = await this.ensureRuntime().runDiagnostics(directory, `${appDirectory}/${manifest.executable}`, sysrootDirectory);
+      if (this.managedTarget) {
+        hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
+        this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
+          id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
+          pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
+          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive
+        });
+        this.attachRenderSurface(true);
+        this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
+        hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
+        this.managedStateTimer = setInterval(() => {
+          hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
+        }, 2000);
+        return;
+      }
+      const privateGuest = this.currentWant?.parameters?.privateGuest === true;
+      hilog.info(0x484d, 'AppRunner', 'Guest memory mode=%{public}s', privateGuest ? 'private' : 'legacy');
+      let privateSnapshotTimer: number = -1;
+      if (privateGuest) {
+        privateSnapshotTimer = setInterval(() => {
+          hilog.info(0x484d, 'PrivateGuestState', '%{public}s', this.ensureRuntime().getPrivateDiagnosticState());
+        }, 2000);
+      }
+      const result = privateGuest ?
+        await this.ensureRuntime().runPrivateDiagnostics(directory, `${appDirectory}/${manifest.executable}`, sysrootDirectory) :
+        await this.ensureRuntime().runDiagnostics(directory, `${appDirectory}/${manifest.executable}`, sysrootDirectory);
+      if (privateSnapshotTimer >= 0) clearInterval(privateSnapshotTimer);
       const preflight = JSON.parse(result.compatReport) as CompatReport;
       preflight.appExecuted = result.runtimeVerification.appExecuted;
       const reportPath = `${context.filesDir}/compat-report.json`;
@@ -348,7 +404,7 @@ struct AppRunner {
     }
   }
 
-  private attachRenderSurface(): void {
+  private attachRenderSurface(force: boolean = false): void {
     if (!this.surfaceReady) return;
     try {
       const surfaceId = this.renderController.getXComponentSurfaceId();
@@ -356,8 +412,16 @@ struct AppRunner {
       const width = Math.round(rect.surfaceWidth);
       const height = Math.round(rect.surfaceHeight);
       if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
-      if (surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
-      const result = this.ensureRuntime().attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
+      if (!force && surfaceId === this.surfaceId && width === this.surfaceWidth && height === this.surfaceHeight) return;
+      const runtime = this.ensureRuntime();
+      if (this.managedTarget && this.managedHandle === 0) {
+        this.surfaceId = surfaceId; this.surfaceWidth = width; this.surfaceHeight = height;
+        if (!this.launchStarted) { this.launchStarted = true; this.runApp(); }
+        return;
+      }
+      const result = this.managedHandle > 0 ?
+        runtime.attachGuestSessionSurface(this.managedHandle, surfaceId, width, height, this.getUIContext().vp2px(1)) :
+        runtime.attachRenderSurface(surfaceId, width, height, this.getUIContext().vp2px(1));
       this.rendererStatus = result.success ? 'Preparing guest' : `Failed: ${result.status}`;
       hilog.info(0x484d, 'AppRunner', 'attachRenderSurface: %{public}s (%{public}d x %{public}d)', result.status, width, height);
       if (result.success) {
@@ -382,7 +446,8 @@ struct AppRunner {
     this.surfaceWidth = 0;
     this.surfaceHeight = 0;
     try {
-      this.ensureRuntime().detachRenderSurface();
+      if (this.managedHandle > 0) this.ensureRuntime().detachGuestSessionSurface(this.managedHandle);
+      else if (!this.managedTarget) this.ensureRuntime().detachRenderSurface();
     } catch (_) {}
   }
 
@@ -404,7 +469,9 @@ struct AppRunner {
             const touch = (event.touches && event.touches.length > 0) ? event.touches[0] :
               (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches[0] : null;
             if (touch) {
-              const handled = this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
+              const handled = this.managedHandle > 0 ?
+                this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, event.type, touch.x, touch.y) :
+                this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
               hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
                 event.type, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
             }

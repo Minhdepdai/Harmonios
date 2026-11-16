@@ -1,42 +1,35 @@
 #include "internal.h"
 #include "frame_diagnostics.h"
-#include "render_server.h"
 #include "workers.h"
-#include <cstddef>
+#ifdef HM_HAS_AOT_TARGET
+#include "target_image.h"
+#endif
 
 namespace hm::probe {
 
 bool Execute(void *entry, HmProbeResult &result, int expected,
     HmProcess *process, size_t codeSize,
     void *guestStack, const void *appHeader,
-    const HmCacheImage *cache)
+    const HmCacheImage *cache, GuestSessionState *session)
 {
-    std::lock_guard<std::mutex> lock(probeMutex);
+    GuestSessionScope sessionScope(session ? *session : CurrentSession());
+    std::unique_lock<std::mutex> sessionExecution(CurrentSession().executionMutex,std::try_to_lock);
+    if (!sessionExecution.owns_lock()) {result.status="session-already-running";return false;}
+    // Legacy callers still reuse the original address space. Private sessions
+    // own distinct mappings/state and share the process-lifetime signal router.
+    std::unique_lock<std::mutex> legacyExecution(probeMutex,std::defer_lock);
+    if (&CurrentSession()==&LegacySession()) legacyExecution.lock();
+#ifdef HM_HAS_AOT_TARGET
+    HmTargetScope targetScope(cache ? cache->target.get() : nullptr);
+#endif
+    if (CurrentSession().stopRequested.load()) {result.status="execution-cancelled";return false;}
     const auto startingFrame = hm_frame_diagnostics_total_count();
-    AlternateSignalStack alternateSignalStack;
-    struct sigaction action {};
-    action.sa_sigaction = ProbeSignal;
-    action.sa_flags = SA_SIGINFO | (alternateSignalStack.active ? SA_ONSTACK : 0);
-    sigemptyset(&action.sa_mask);
-    size_t installed = 0;
-    for (; installed < signalCount; ++installed) {
-        if (signals[installed] == SIGTRAP) action.sa_flags |= SA_NODEFER;
-        if (sigaction(signals[installed], &action, &previousActions[installed]) != 0) break;
-    }
-    if (installed != signalCount) {
-        result.error = errno;
-        result.status = "signal-guard-failed";
-        while (installed > 0) { --installed; sigaction(signals[installed], &previousActions[installed], nullptr); }
-        return false;
+    if (const int error=EnsureGuestSignalRouter(ProbeSignal)) {
+        result.error=error;result.status="signal-router-unavailable";return false;
     }
     sigjmp_buf jump;
     caughtSignal = 0;
     trapCount = 0;
-    abortBypassCount.store(0, std::memory_order_relaxed);
-    foreignFault = false;
-    foreignFaultSignal = 0;
-    foreignFaultPc = 0;
-    foreignFaultLr = 0;
     faultPc = faultAddress = faultLr = 0;
     lastSyscall = 0;
     dispatchingCall = 0;
@@ -46,17 +39,17 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     faultFrameCount = 0;
     capturedX17 = false;
     capturedDiagnosticRegisters = false;
-    appCodeExecuted = false;
-    applicationEstablished.store(false, std::memory_order_relaxed);
-    appCodeTrapCount.store(0, std::memory_order_relaxed);
-    appCodeWitnessPc.store(0, std::memory_order_relaxed);
-    entryWitnessTrapCount.store(0, std::memory_order_relaxed);
+    CurrentSession().appCodeExecuted = false;
+    CurrentSession().applicationEstablished.store(false, std::memory_order_relaxed);
+    CurrentSession().appCodeTrapCount.store(0, std::memory_order_relaxed);
+    CurrentSession().appCodeWitnessPc.store(0, std::memory_order_relaxed);
+    CurrentSession().entryWitnessTrapCount.store(0, std::memory_order_relaxed);
     sceneBlockingCandidates = sceneStackMatched = 0;
     lastSceneCandidateLr = lastSceneCandidateFp = 0;
     lastSceneCandidateMatched = false;
     uiSnapshot = {};
-    guestConsoleMirrors.store(0, std::memory_order_relaxed);
-    probeConsoleMirrors.store(0, std::memory_order_relaxed);
+    CurrentSession().guestConsoleMirrors.store(0, std::memory_order_relaxed);
+    CurrentSession().probeConsoleMirrors.store(0, std::memory_order_relaxed);
     inspectingUiSnapshot = false;
     appearanceForwarded = false;
     threadCallCount = threadRegistrationSize = 0;
@@ -70,10 +63,10 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     unsupportedCount = 0;
     cancelledByScheduler = false;
     directCallCount.store(0, std::memory_order_relaxed);
-    swiftVwtAddressBridges.store(0, std::memory_order_relaxed);
-    g_swiftUIRedLayerReady.store(false, std::memory_order_relaxed);
-    g_guestTouchPending.store(false, std::memory_order_relaxed);
-    g_establishedWindow.store(0, std::memory_order_relaxed);
+    CurrentSession().swiftVwtAddressBridges.store(0, std::memory_order_relaxed);
+    CurrentSession().g_swiftUIRedLayerReady.store(false, std::memory_order_relaxed);
+    CurrentSession().g_guestTouchPending.store(false, std::memory_order_relaxed);
+    CurrentSession().g_establishedWindow.store(0, std::memory_order_relaxed);
 #if defined(__aarch64__)
     guestStopping = nullptr;
 #endif
@@ -90,45 +83,39 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     machSendRequestSize = 0;
     capturedSendVectors = false;
     guestConsoleSize = 0;
-    xpcServiceNameCount = xpcServiceNameDropped = 0;
-    std::fill(std::begin(xpcServiceNames), std::end(xpcServiceNames), XpcServiceNameAudit {});
+    CurrentSession().xpcServiceNameCount = CurrentSession().xpcServiceNameDropped = 0;
+    std::fill(std::begin(CurrentSession().xpcServiceNames), std::end(CurrentSession().xpcServiceNames), XpcServiceNameAudit {});
     std::memset(guestConsole, 0, sizeof(guestConsole));
     trapTraceCount = trapTraceNext = 0;
     activeGuest = cache;
     activeApp = static_cast<const uint8_t *>(appHeader);
     std::memset(requestedPath, 0, sizeof(requestedPath));
     activeProcess = process;
-    g_activeProcess = process;
+    SetSessionProcess(process);
+    if (CurrentSession().stopRequested.load()) hm_process_stop_threads(process);
     guestBegin = reinterpret_cast<uintptr_t>(entry);
     guestEnd = guestBegin + codeSize;
     bootstrapBegin = bootstrapEnd = 0;
     if (cache) {
-        g_activeGuest = cache;
-        g_guestBegin = reinterpret_cast<uintptr_t>(cache->base);
-        g_guestEnd = g_guestBegin + cache->span;
+        CurrentSession().g_activeGuest = cache;
+        CurrentSession().g_guestBegin = reinterpret_cast<uintptr_t>(cache->base);
+        CurrentSession().g_guestEnd = CurrentSession().g_guestBegin + cache->span;
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
-        if (!InstallInitialDisplayConnectionObserver(cache)) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosScene",
-                "UIScreen initial-display AOT boundary does not match the loaded cache");
-        }
     }
 #if defined(__aarch64__)
     GuestWorkers workers(process, cache, activeApp);
     const bool workersStarted = cache && process && workers.Start();
-    if (workersStarted) g_activeWorkers.store(&workers, std::memory_order_release);
+    if (workersStarted) CurrentSession().g_activeWorkers.store(&workers, std::memory_order_release);
     if (cache && process && !workersStarted) {
         result.status = "worker-setup-failed";
-        activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr; g_activeProcess = nullptr;
-        for (size_t i = 0; i < signalCount; ++i) sigaction(signals[i], &previousActions[i], nullptr);
+        activeGuest = nullptr; activeApp = nullptr; activeProcess = nullptr; SetSessionProcess(nullptr);
         return false;
     }
 #endif
     if (sigsetjmp(jump, 1) == 0) {
         activeProbe = &jump;
-        g_mainGuestTid = pthread_self();
-        g_mainInGuest.store(true, std::memory_order_release);
         // The App's entry is never called directly: original Apple dyld owns linking.
         int value;
 #if defined(__aarch64__)
@@ -137,7 +124,6 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
 #else
         value = reinterpret_cast<int (*)()>(entry)();
 #endif
-        g_mainInGuest.store(false, std::memory_order_release);
         activeProbe = nullptr;
         result.value = value;
         result.status = value == expected ? "passed" : "wrong-result";
@@ -146,13 +132,6 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
         if (cancelledByScheduler) {
             result.status = "execution-cancelled";
             result.signal = 0;
-            result.value = 0;
-        } else if (foreignFault) {
-            // Rescued from a fault that did not belong to this probe's code
-            // (see ProbeSignal). Report it as its own incident instead of
-            // blaming the fixture under test.
-            result.status = "foreign-fault";
-            result.signal = foreignFaultSignal;
             result.value = 0;
         } else {
             result.signal = caughtSignal;
@@ -163,7 +142,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     }
 #if defined(__aarch64__)
     const std::string workerDiagnostics = workersStarted ? workers.Finish() : "";
-    g_activeWorkers.store(nullptr, std::memory_order_release);
+    CurrentSession().g_activeWorkers.store(nullptr, std::memory_order_release);
     const bool diagnosticTimeout = cancelledByScheduler && workersStarted &&
         workers.timedOut.load(std::memory_order_acquire);
     CollectProbeResult(result, startingFrame, diagnosticTimeout, workerDiagnostics);
@@ -175,10 +154,9 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     guestStopping = nullptr;
 #endif
     activeProcess = nullptr;
-    g_activeProcess = nullptr;
+    SetSessionProcess(nullptr);
     guestBegin = guestEnd = 0;
     bootstrapBegin = bootstrapEnd = 0;
-    for (size_t i = 0; i < signalCount; ++i) sigaction(signals[i], &previousActions[i], nullptr);
     return result.status == "passed";
 }
 

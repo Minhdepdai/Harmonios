@@ -149,7 +149,8 @@ napi_value Load(napi_env env, napi_callback_info info)
 {
     size_t argc = 1, size = 0;
     napi_value argument;
-    napi_get_cb_info(env, info, &argc, &argument, nullptr, nullptr);
+    void *mode=nullptr;
+    napi_get_cb_info(env, info, &argc, &argument, nullptr, &mode);
     char name[64] {};
     if (argc != 1 || napi_get_value_string_utf8(env, argument, name, sizeof(name), &size) != napi_ok ||
         std::string(name) != HM_CACHE_LIBRARY_NAME) {
@@ -184,7 +185,12 @@ napi_value Load(napi_env env, napi_callback_info info)
     // through a stable C ABI. The launcher intentionally has no target library.
     dlerror();
     if (!targetHandle) targetHandle = dlopen(HM_TARGET_LIBRARY_NAME, RTLD_NOW | RTLD_LOCAL);
-    if (targetHandle) {
+    const void *sessionDescriptor=nullptr;
+    if (targetHandle && mode) {
+        using Describe = const void *(*)();
+        auto describe=reinterpret_cast<Describe>(dlsym(targetHandle,"hm_target_descriptor_v1"));
+        if (!describe || !(sessionDescriptor=describe())) {napi_throw_error(env,nullptr,"Target descriptor unavailable");return nullptr;}
+    } else if (targetHandle) {
         using RegisterTarget = int (*)();
         dlerror();
         auto registerTarget = reinterpret_cast<RegisterTarget>(dlsym(targetHandle, "hm_target_register_v1"));
@@ -217,6 +223,15 @@ napi_value Load(napi_env env, napi_callback_info info)
         napi_throw_error(env, nullptr, "Runtime N-API exports could not be loaded from hmruntime HSP"); return nullptr;
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLoad", "Loaded shared runtime HSP after cache and target preload");
+    if (mode) {
+        if (!sessionDescriptor) {napi_throw_error(env,nullptr,"Session requires an application target");return nullptr;}
+        napi_value loaded,descriptor;
+        napi_create_object(env,&loaded);
+        napi_create_external(env,const_cast<void *>(sessionDescriptor),nullptr,nullptr,&descriptor);
+        napi_set_named_property(env,loaded,"runtime",exports);
+        napi_set_named_property(env,loaded,"descriptor",descriptor);
+        return loaded;
+    }
     return exports;
 }
 
@@ -238,9 +253,10 @@ napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor properties[] = {
         {"probeRuntimeLoad", nullptr, Probe, nullptr, nullptr, nullptr, napi_default, nullptr},
-        {"loadRuntime", nullptr, Load, nullptr, nullptr, nullptr, napi_default, nullptr}
+        {"loadRuntime", nullptr, Load, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"loadRuntimeSession", nullptr, Load, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)}
     };
-    napi_define_properties(env, exports, 2, properties);
+    napi_define_properties(env, exports, 3, properties);
     return exports;
 }
 

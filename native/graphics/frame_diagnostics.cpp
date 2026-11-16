@@ -1,4 +1,5 @@
 #include "frame_diagnostics.h"
+#include "../platform/execution_probe/session_state.h"
 
 #include <chrono>
 #include <deque>
@@ -44,9 +45,14 @@ extern "C" uint64_t hm_frame_fnv1a_64(const uint8_t *data, size_t size)
     return hash;
 }
 
-extern "C" void hm_frame_diagnostics_record(HmFrameSource source, uint32_t width,
-    uint32_t height, uint32_t source_stride, uint32_t buffer_stride,
-    uint32_t pixel_format, const uint8_t *pixels, size_t size)
+extern "C" void hm_frame_diagnostics_record(HmFrameSource source,uint32_t width,uint32_t height,
+    uint32_t source_stride,uint32_t buffer_stride,uint32_t pixel_format,const uint8_t *pixels,size_t size)
+{
+    hm_frame_diagnostics_record_visibility(source,width,height,source_stride,buffer_stride,pixel_format,pixels,size,true,false);
+}
+void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,uint32_t height,
+    uint32_t source_stride,uint32_t buffer_stride,uint32_t pixel_format,const uint8_t *pixels,size_t size,
+    bool presented,bool replayed)
 {
     constexpr uint64_t fnvOffset = 14695981039346656037ULL;
     constexpr uint64_t fnvPrime = 1099511628211ULL;
@@ -98,11 +104,13 @@ extern "C" void hm_frame_diagnostics_record(HmFrameSource source, uint32_t width
         blue
     };
 
+    record.guestSessionId=hm::probe::CurrentSession().logicalPid;
+    record.presented=presented;record.replayed=replayed;
     recentRecords.push_back(record);
     while (recentRecords.size() > MAX_RING_BUFFER) {
         recentRecords.pop_front();
     }
-    if (width && height && nonBlack && nonTransparent &&
+    if (presented && width && height && nonBlack && nonTransparent &&
         (source == HM_FRAME_SOURCE_APPLE_TRANSACTION || source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) {
         validFrameHistory.push_back(record);
     }
@@ -134,7 +142,7 @@ std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_co
     return result;
 }
 
-HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence)
+static HmFrameProgress FrameProgress(uint64_t starting_sequence, uint64_t session_id, bool filter)
 {
     HmFrameProgress progress;
     bool seenRed = false;
@@ -149,7 +157,7 @@ HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence)
         return frame.nonTransparentPixels * 2 >= area && color * 100 >= frame.nonTransparentPixels * 95;
     };
     for (const auto &frame : history) {
-        if (frame.sequenceNumber <= starting_sequence || !frame.width || !frame.height ||
+        if (!frame.presented || (filter && frame.guestSessionId != session_id) || frame.sequenceNumber <= starting_sequence || !frame.width || !frame.height ||
             !frame.nonBlackPixels || !frame.nonTransparentPixels ||
             (frame.source != HM_FRAME_SOURCE_APPLE_TRANSACTION &&
              frame.source != HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) continue;
@@ -178,10 +186,14 @@ HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence)
     return progress;
 }
 
-std::string hm_frame_diagnostics_to_json(size_t max_count)
+HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence) {
+    return FrameProgress(starting_sequence,0,false);
+}
+HmFrameProgress hm_frame_diagnostics_progress_for_session(uint64_t session_id,uint64_t starting_sequence) {
+    return FrameProgress(starting_sequence,session_id,true);
+}
+static std::string FrameJson(const std::vector<HmFrameDiagnosticRecord> &snapshot,uint64_t total)
 {
-    const auto snapshot = hm_frame_diagnostics_snapshot(max_count);
-    const uint64_t total = hm_frame_diagnostics_total_count();
 
     std::ostringstream ss;
     ss << "{\"totalFrames\":" << total << ",\"recentFrames\":[";
@@ -190,6 +202,9 @@ std::string hm_frame_diagnostics_to_json(size_t max_count)
         if (i > 0) ss << ",";
         ss << "{"
            << "\"sequenceNumber\":" << rec.sequenceNumber << ","
+           << "\"guestSessionId\":" << rec.guestSessionId << ","
+           << "\"presented\":" << (rec.presented?"true":"false") << ","
+           << "\"replayed\":" << (rec.replayed?"true":"false") << ","
            << "\"source\":\"" << SourceToString(rec.source) << "\","
            << "\"width\":" << rec.width << ","
            << "\"height\":" << rec.height << ","
@@ -206,4 +221,19 @@ std::string hm_frame_diagnostics_to_json(size_t max_count)
     }
     ss << "]}";
     return ss.str();
+}
+
+std::string hm_frame_diagnostics_to_json(size_t max_count) {
+    return FrameJson(hm_frame_diagnostics_snapshot(max_count),hm_frame_diagnostics_total_count());
+}
+std::string hm_frame_diagnostics_for_session(uint64_t session_id,size_t max_count) {
+    std::vector<HmFrameDiagnosticRecord> selected;
+    uint64_t total=0;
+    {
+        std::lock_guard<std::mutex> lock(diagnosticsMutex);
+        for(const auto &record:recentRecords)if(record.guestSessionId==session_id)selected.push_back(record);
+        for(const auto &record:validFrameHistory)if(record.guestSessionId==session_id)++total;
+    }
+    if(selected.size()>max_count)selected.erase(selected.begin(),selected.end()-max_count);
+    return FrameJson(selected,total);
 }

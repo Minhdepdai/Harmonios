@@ -12,7 +12,7 @@ use crate::services::CfprefsdService;
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
-use crate::xpc::{XpcDecoder, XpcEncoder, XPC_TYPE_STRING};
+use crate::xpc::{XpcDecoder, XpcEncoder};
 use std::cell::UnsafeCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,15 +29,6 @@ const LOCAL_MESSAGE_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
 const MAX_TRAILER_SIZE: usize = 68;
 const LOCAL_MESSAGE_BYTES: usize = LOCAL_MESSAGE_BODY_CAPACITY + MAX_TRAILER_SIZE;
-const LAUNCHD_CHECK_IN: u32 = 0x4000_0325;
-const LAUNCHD_USER_SESSIONS_INFO: u32 = 0x4000_0388;
-// Named BoardServices listeners declared in com.apple.SpringBoard.plist.
-const SPRINGBOARD_LISTENERS: [&[u8]; 4] = [
-    b"com.apple.frontboard.systemappservices",
-    b"com.apple.posterboardui.services",
-    b"com.apple.siri.activation.service",
-    b"com.apple.usernotifications.systemservice",
-];
 
 /// Zero-allocation bounded stack buffer for logging on the trap hot-path.
 pub(crate) struct FixedWriter<const N: usize> {
@@ -99,7 +90,7 @@ enum ReplySender {
 
 #[derive(Clone, Copy)]
 struct PendingReply {
-    bytes: [u8; 2048],
+    bytes: [u8; 512],
     length: usize,
     port: u32,
     sender: ReplySender,
@@ -108,7 +99,7 @@ struct PendingReply {
 impl Default for PendingReply {
     fn default() -> Self {
         Self {
-            bytes: [0; 2048],
+            bytes: [0; 512],
             length: 0,
             port: 0,
             sender: ReplySender::LocalProcess,
@@ -146,7 +137,6 @@ struct Buffers {
     /// The launchd-pipe endpoint handed to the guest after the "w00t"
     /// registration. Modern (launchd-managed) bootstrap lookups arrive here.
     pipe_port: u32,
-    springboard_listeners: [u32; SPRINGBOARD_LISTENERS.len()],
 }
 
 pub(crate) struct State {
@@ -170,7 +160,6 @@ impl Default for State {
                 local_message_count: 0,
                 connections: [0; 8],
                 pipe_port: 0,
-                springboard_listeners: [0; SPRINGBOARD_LISTENERS.len()],
             }),
         }
     }
@@ -228,7 +217,7 @@ impl Buffers {
         &mut self,
         port: u32,
         sender: ReplySender,
-        build: impl FnOnce(&mut [u8]) -> usize,
+        build: impl FnOnce(&mut [u8; 512]) -> usize,
     ) -> bool {
         if self.reply_count == self.replies.len() {
             return false;
@@ -317,7 +306,7 @@ pub(crate) fn rbs_message(bytes: &[u8]) -> Option<(RbsRequestKind, Option<Value<
 
 #[inline]
 fn bootstrap_service_reply(
-    bytes: &mut [u8],
+    bytes: &mut [u8; 512],
     port: u32,
     service: u32,
     request_pid: u32,
@@ -327,19 +316,19 @@ fn bootstrap_service_reply(
 }
 
 #[inline]
-fn bootstrap_lookup_error(bytes: &mut [u8], port: u32, process: &Process) -> usize {
+fn bootstrap_lookup_error(bytes: &mut [u8; 512], port: u32, process: &Process) -> usize {
     XpcEncoder::build_bootstrap_lookup_error(bytes, port, process.pid, process.thread_id as u32)
 }
 
 #[cfg(test)]
 #[inline]
-fn rbs_unavailable_reply(bytes: &mut [u8], port: u32) -> usize {
+fn rbs_unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
     XpcEncoder::build_rbs_unavailable_reply(bytes, port)
 }
 
 #[cfg(test)]
 #[inline]
-fn unavailable_reply(bytes: &mut [u8], port: u32) -> usize {
+fn unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
     XpcEncoder::build_preferences_unavailable_reply(bytes, port)
 }
 
@@ -361,24 +350,8 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return Some(INVALID_DATA);
         }
         let request = &buffers.request[..size];
-        if word(request, 8) == Some(0x403) {
-            if let Some(console) = process.console {
-                let mut writer = FixedWriter::<512>::new();
-                let _ = write!(writer, "CASGetDisplays raw:");
-                for index in 0..6 {
-                    let _ = write!(writer, " {:x}", word(request, index * 4).unwrap_or(0));
-                }
-                let _ = write!(writer, " expected: {:x} {:x} {:x} {:x} {:x} {:x}\n",
-                    frame.arguments[2] as u32, size as u32, frame.arguments[3] as u32,
-                    (frame.arguments[3] >> 32) as u32, frame.arguments[4] as u32,
-                    (frame.arguments[4] >> 32) as u32);
-                unsafe {
-                    console(process.host_context, 2, writer.as_bytes().as_ptr(), writer.as_bytes().len());
-                }
-            }
-        }
         if word(request, 0)? != frame.arguments[2] as u32
-            || (word(request, 4)? != 0 && word(request, 4)? != size as u32)
+            || word(request, 4)? != size as u32
             || word(request, 8)? != frame.arguments[3] as u32
             || word(request, 12)? != (frame.arguments[3] >> 32) as u32
             || word(request, 16)? != frame.arguments[4] as u32
@@ -582,71 +555,12 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return None;
         }
         let payload = request.get(24..)?;
-        let remote_dest = frame.arguments[3] as u32;
-        let bootstrap = process.bootstrap_port.load(Ordering::Acquire);
-        if reply_port != 0
-            && (remote_dest == bootstrap || remote_dest == buffers.pipe_port)
-            && matches!(id, LAUNCHD_CHECK_IN | LAUNCHD_USER_SESSIONS_INFO)
-        {
-            let root = XpcDecoder::parse_root(payload)?;
-            if buffers.reply_count == REPLY_CAPACITY {
-                return Some(SEND_TIMED_OUT);
-            }
-            let result = if id == LAUNCHD_CHECK_IN {
-                let name = XpcDecoder::dictionary_get(root, b"name")?;
-                if name.kind != XPC_TYPE_STRING {
-                    return Some(INVALID_DATA);
-                }
-                let name = name.body.strip_suffix(b"\0")?;
-                let executable = if process.executable.is_null() {
-                    &[][..]
-                } else {
-                    // The launcher owns this immutable string for the process lifetime.
-                    unsafe {
-                        std::slice::from_raw_parts(
-                            process.executable.cast::<u8>(),
-                            process.executable_len,
-                        )
-                    }
-                };
-                match SPRINGBOARD_LISTENERS.iter().position(|entry| *entry == name) {
-                    Some(index) if executable.ends_with(b"/SpringBoard.app/SpringBoard") => {
-                        let port = &mut buffers.springboard_listeners[index];
-                        if process.ports.has_receive(*port) {
-                            Err(16) // EBUSY
-                        } else {
-                            process
-                                .ports
-                                .construct(0x10)
-                                .map(|name| {
-                                    *port = name;
-                                    name
-                                })
-                                .map_err(|_| 12) // ENOMEM
-                        }
-                    }
-                    _ => Err(3), // ESRCH
-                }
-            } else {
-                // Optional launchd user-sessions query. Report its absence on
-                // the live pipe so subsequent requests can still reach launchd.
-                Err(78) // ENOSYS
-            };
-            buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| match result {
-                Ok(port) => XpcEncoder::build_launchd_check_in_reply(reply, reply_port, port),
-                Err(error) => XpcEncoder::build_launchd_error(reply, reply_port, error),
-            });
-            process.workqueue.machport_message_arrived(reply_port);
-            process.workqueue.dispatch_manager_message_arrived();
-            process.xpc.notify();
-            return Some(0);
-        }
         if let Some(name) = bootstrap_lookup_name(payload) {
             let name_str =
                 std::str::from_utf8(name.strip_suffix(b"\0").unwrap_or(name)).unwrap_or("");
             if let Some(console) = process.console {
                 let mut writer = FixedWriter::<128>::new();
-                let _ = writeln!(writer, "[HarmoniosProbe] bootstrap lookup request: {}", name_str);
+                let _ = writeln!(writer, "bootstrap lookup request: {}", name_str);
                 unsafe {
                     console(
                         process.host_context,
@@ -707,9 +621,6 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             }
             if let Some(service) = matched_service {
                 if let Some(service_port) = service.bootstrap_port(process) {
-                    if !process.ports.acquire_send(service_port) {
-                        return Some(SEND_INVALID_DEST);
-                    }
                     if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
                         bootstrap_service_reply(
                             reply,
@@ -743,8 +654,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return None;
         }
 
+        let remote_dest = frame.arguments[3] as u32;
         for service in process.bootstrap_namespace.all_services() {
-            let mut temp_reply = [0u8; 2048];
+            let mut temp_reply = [0u8; 512];
             match service.handle_mach(request, remote_dest, process, &mut temp_reply) {
                 Some(MachServiceResult::Accepted) => return Some(0),
                 Some(MachServiceResult::Reply(reply_len)) => {
@@ -806,7 +718,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 let mut writer = FixedWriter::<256>::new();
                 let _ = writeln!(
                     writer,
-                    "[HarmoniosProbe] xpc send dropped unhandled: id=0x{:x} size={} remote=0x{:x} bits=0x{:x}",
+                    "xpc send dropped unhandled: id=0x{:x} size={} remote=0x{:x} bits=0x{:x}",
                     id,
                     size,
                     remote_dest,
@@ -1001,7 +913,7 @@ struct ReceiveLayout {
 fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveLayout> {
     let a = frame.arguments;
     if a[1] & 0x1_0000_0000 == 0 {
-        return Some(ReceiveLayout {
+        return (a[2] == 0).then_some(ReceiveLayout {
             address: a[0],
             capacity: a[6] as u32 as usize,
         });
@@ -1163,6 +1075,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let vector = a[1] & 0x1_0000_0000 != 0;
     if a[1] & 3 != 2
+        || (!vector && a[2] != 0)
         || (vector && a[2] >> 32 != 2)
         || requested_trailer(a[1]).is_none()
     {
@@ -1216,7 +1129,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
 fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
-    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 {
+    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 || a[2] != 0 {
         return None;
     }
     let port = (a[5] >> 32) as u32;
@@ -1225,36 +1138,13 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let index = (0..buffers.reply_count).find(|index| buffers.replies[*index].port == port)?;
         let trailer = requested_trailer(a[1])?;
         let length = buffers.replies[index].length;
-        let capacity = a[6] as u32 as usize;
-        if capacity < length + trailer {
-            const MACH_RCV_LARGE: u64 = 0x4;
-            // A size-probing receive leaves the reply queued and reports the
-            // Mach message size (without the trailer) in msgh_size.
-            if a[1] & MACH_RCV_LARGE != 0 && capacity >= 8 {
-                let size = (length as u32).to_le_bytes();
-                if unsafe { write(process.host_context, a[0] + 4, size.as_ptr(), size.len()) } != 0 {
-                    return Some(RCV_INVALID_DATA);
-                }
-            }
+        if (a[6] as u32 as usize) < length + trailer {
             return Some(RCV_TOO_LARGE);
         }
         {
             let sender = buffers.replies[index].sender;
             let reply = &mut buffers.replies[index].bytes;
             encode_trailer(process, reply, length, trailer, sender);
-            if word(reply, 20) == Some(0x9d8b) {
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<512>::new();
-                    let _ = write!(writer, "CASGetDisplays reply:");
-                    for index in 0..14 {
-                        let _ = write!(writer, " {:x}", word(reply, index * 4).unwrap_or(0));
-                    }
-                    let _ = writeln!(writer);
-                    unsafe {
-                        console(process.host_context, 2, writer.as_bytes().as_ptr(), writer.as_bytes().len());
-                    }
-                }
-            }
             if unsafe { write(process.host_context, a[0], reply.as_ptr(), length + trailer) } != 0 {
                 return Some(RCV_INVALID_DATA);
             }
@@ -1583,75 +1473,6 @@ mod tests {
     }
 
     #[test]
-    fn launchd_user_sessions_error_leaves_named_check_in_available() {
-        let mut process = Process::new(42, 1, 99);
-        let mut memory = [0u8; 8192];
-        process.copy_in = Some(read);
-        process.copy_out = Some(write);
-        process.host_context = memory.as_mut_ptr().cast();
-        let executable = b"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
-        process.executable = executable.as_ptr().cast();
-        process.executable_len = executable.len();
-        let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
-        let reply = process.ports.construct(0x1000).unwrap();
-        let mut payload = [0x4058_5043u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
-        payload.extend(dict(&[]));
-        let query = vector(
-            &mut memory,
-            bootstrap,
-            reply,
-            LAUNCHD_USER_SESSIONS_INFO,
-            0x1513,
-            &payload,
-        );
-        assert_eq!(super::super::ipc::message2(&process, &query), Some(0));
-        let mut receive = TrapFrame {
-            number: -47,
-            arguments: [256, 0x4_0311_0206, 0x2c_0013_1513, 0, 0, u64::from(reply) << 32, 44, 0],
-            ..Default::default()
-        };
-        assert_eq!(super::super::ipc::message2(&process, &receive), Some(RCV_TOO_LARGE));
-        let reply_size = word(&memory, 260).unwrap();
-        assert_eq!(reply_size, 64);
-        receive.arguments[1] &= !0x4;
-        receive.arguments[6] = u64::from(reply_size) + 52;
-        assert_eq!(super::super::ipc::message2(&process, &receive), Some(0));
-        assert_eq!(word(&memory, 256 + 20), Some(0x2000_0000));
-        assert_eq!(word(&memory, 256 + 56), Some(78));
-
-        payload.truncate(8);
-        payload.extend(dict(&[
-            ("type", number(6)),
-            ("handle", number(0)),
-            ("name", text("com.apple.frontboard.systemappservices")),
-        ]));
-        let check_in = vector(
-            &mut memory,
-            bootstrap,
-            reply,
-            LAUNCHD_CHECK_IN,
-            0x1513,
-            &payload,
-        );
-        assert_eq!(super::super::ipc::message2(&process, &check_in), Some(0));
-        assert_eq!(super::super::ipc::message2(&process, &check_in), Some(0));
-
-        process
-            .xpc
-            .with(|buffers| {
-                assert_eq!(buffers.reply_count, 2);
-                let check_in = &buffers.replies[0].bytes;
-                assert_eq!(word(check_in, 20), Some(0x2000_0000));
-                assert_eq!(word(check_in, 24), Some(1));
-                assert_eq!(word(check_in, 36), Some(16 << 16));
-                assert_eq!(word(check_in, 68), Some(0x15000));
-                assert!(process.ports.has_receive(word(check_in, 28).unwrap()));
-                assert_eq!(word(&buffers.replies[1].bytes, 56), Some(16));
-            })
-            .unwrap();
-    }
-
-    #[test]
     fn core_animation_transport_accepts_async_and_rejects_unknown_sync() {
         let mut process = Process::new(42, 1, 99);
         let mut memory = [0u8; 8192];
@@ -1704,7 +1525,6 @@ mod tests {
         let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
         let frame = vector(&mut memory, bootstrap, reply_port, 207, 0x1513, &payload);
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
-        assert!(process.ports.has_send(service_port));
         process.xpc.with(|buffers| {
             assert_eq!(buffers.reply_count, 1);
             let reply = &buffers.replies[0];

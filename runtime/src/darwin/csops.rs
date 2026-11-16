@@ -12,10 +12,8 @@ const EFAULT: u32 = 14;
 const EINVAL: u32 = 22;
 
 const CS_OPS_STATUS: u64 = 0;
-const CS_OPS_DER_ENTITLEMENTS_BLOB: u64 = 16;
 const CS_VALID: u32 = 0x0000_0001;
 const CS_SIGNED: u32 = 0x2000_0000;
-const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
 
 /// Handle the status query justified by the packaged, signed App executable.
 ///
@@ -30,13 +28,6 @@ pub(super) fn csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if pid != 0 && pid != process.pid {
         return Some(ESRCH);
     }
-    if frame.number == 170 && frame.arguments[4] == 0 {
-        return Some(EINVAL);
-    }
-    if operation == CS_OPS_DER_ENTITLEMENTS_BLOB {
-        let blob = process.code_signature_blob?;
-        return Some(unsafe { blob(process.host_context, 7, address, size) });
-    }
     if operation != CS_OPS_STATUS {
         return None;
     }
@@ -44,15 +35,7 @@ pub(super) fn csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(EINVAL);
     }
     let write = process.copy_out?;
-    let mut status = CS_VALID | CS_SIGNED;
-    if process.platform_binary {
-        status |= CS_PLATFORM_BINARY;
-    }
-    if let Some(console) = process.console {
-        let message = format!("[csops] status=0x{:x} platform={}\n", status, process.platform_binary);
-        unsafe { console(process.host_context, 2, message.as_ptr(), message.len()) };
-    }
-    let status = status.to_le_bytes();
+    let status = (CS_VALID | CS_SIGNED).to_le_bytes();
     let error = unsafe { write(process.host_context, address, status.as_ptr(), status.len()) };
     Some(if error == 0 { 0 } else { EFAULT })
 }
@@ -91,15 +74,6 @@ mod tests {
         0
     }
 
-    unsafe extern "C" fn der_blob(context: *const c_void, kind: u32, address: u64, size: u64) -> u32 {
-        if kind != 7 || address != 0x100 || size < 8 {
-            return 22;
-        }
-        let host = &mut *(context as *mut Host);
-        host.bytes[4..8].copy_from_slice(&12u32.to_be_bytes());
-        0
-    }
-
     fn process(host: &mut Host) -> Process {
         let mut process = Process::new(41_134, 1, 2);
         process.host_context = (host as *mut Host).cast();
@@ -132,36 +106,6 @@ mod tests {
             assert_eq!(csops(&process, &call), Some(0));
         }
         assert_eq!(host.calls, 4); // only the requested four-byte prefix is copied
-    }
-
-    #[test]
-    fn platform_status_is_scoped_to_the_target_entitlements() {
-        let mut host = Host::default();
-        let mut process = process(&mut host);
-        process.platform_binary = true;
-        assert_eq!(csops(&process, &frame(0, CS_OPS_STATUS, 4)), Some(0));
-        assert_eq!(
-            u32::from_le_bytes(host.bytes[..4].try_into().unwrap()),
-            CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY
-        );
-        let mut audit = frame(0, CS_OPS_STATUS, 4);
-        audit.number = 170;
-        audit.arguments[4] = 1;
-        assert_eq!(csops(&process, &audit), Some(0));
-        audit.arguments[4] = 0;
-        assert_eq!(csops(&process, &audit), Some(EINVAL));
-    }
-
-    #[test]
-    fn der_entitlements_use_the_packaged_code_signature_blob() {
-        let mut host = Host::default();
-        let mut process = process(&mut host);
-        process.code_signature_blob = Some(der_blob);
-        let mut call = frame(0, CS_OPS_DER_ENTITLEMENTS_BLOB, 8);
-        call.number = 170;
-        call.arguments[4] = 1;
-        assert_eq!(csops(&process, &call), Some(0));
-        assert_eq!(&host.bytes[4..8], &12u32.to_be_bytes());
     }
 
     #[test]

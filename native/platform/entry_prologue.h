@@ -8,20 +8,21 @@
 // Any other prologue must remain uninstrumented rather than being guessed.
 constexpr uint32_t HM_ENTRY_PROLOGUE_STP_X29_X30_16 = 0xa9bf7bfdU;
 constexpr uint32_t HM_ENTRY_PROLOGUE_STP_X20_X19_32 = 0xa9be4ff4U;
-constexpr uint32_t HM_ENTRY_BRANCH_NEXT = 0x14000001U;
 
 enum HmEntryReplayKind : uint32_t {
     HM_ENTRY_REPLAY_NONE = 0,
     HM_ENTRY_REPLAY_STP_X29_X30_16 = 1,
     HM_ENTRY_REPLAY_STP_X20_X19_32 = 2,
     HM_ENTRY_REPLAY_BRANCH_NEXT = 3,
+    HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE = 4,
 };
 
 constexpr uint32_t HmEntryReplayKindForInstruction(uint32_t instruction)
 {
     return instruction == HM_ENTRY_PROLOGUE_STP_X29_X30_16 ? HM_ENTRY_REPLAY_STP_X29_X30_16 :
         instruction == HM_ENTRY_PROLOGUE_STP_X20_X19_32 ? HM_ENTRY_REPLAY_STP_X20_X19_32 :
-        instruction == HM_ENTRY_BRANCH_NEXT ? HM_ENTRY_REPLAY_BRANCH_NEXT :
+        instruction == 0x14000001U ? HM_ENTRY_REPLAY_BRANCH_NEXT :
+        (instruction & 0xff8003ffU) == 0xd10003ffU ? HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE :
         HM_ENTRY_REPLAY_NONE;
 }
 
@@ -31,12 +32,19 @@ constexpr bool HmEntryPrologueSupported(uint32_t instruction)
 }
 
 inline bool HmReplayEntryPrologue(uint32_t kind, uint64_t &stackPointer,
-    uint64_t *registers, size_t registerCount)
+    uint64_t *registers, size_t registerCount, uint32_t originalInstruction = 0)
 {
-    // B +4 reaches the same PC as the trap handler's normal advance, and
-    // does not read or alter registers or the stack.
-    if (kind == HM_ENTRY_REPLAY_BRANCH_NEXT) return true;
     if (!registers || registerCount < 30) return false;
+    if (kind == HM_ENTRY_REPLAY_BRANCH_NEXT)
+        return originalInstruction == 0x14000001U;
+    if (kind == HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE) {
+        if (HmEntryReplayKindForInstruction(originalInstruction) != kind) return false;
+        const uint64_t immediate = (originalInstruction >> 10) & 0xfff;
+        const uint64_t adjustment = immediate << ((originalInstruction & (1U << 22)) ? 12 : 0);
+        // SUB (not SUBS) changes only SP. No stack store, GPR or NZCV update.
+        stackPointer -= adjustment;
+        return true;
+    }
     uint64_t saved[2];
     if (kind == HM_ENTRY_REPLAY_STP_X29_X30_16) {
         stackPointer -= 16;
