@@ -5,7 +5,7 @@
 #include "darwin_probes.h"
 #include "packed_bootstrap.h"
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 #include "code_signature.h"
@@ -22,7 +22,7 @@ void ConfigureHostDisplay(HmProcess *process)
 {
     uint32_t surfaceWidth = 0, surfaceHeight = 0;
     if (hm_harmony_surface_get_geometry(&surfaceWidth, &surfaceHeight)) {
-        const float scale = static_cast<float>(hostSurfacePixelRatio.load(std::memory_order_acquire));
+        const float scale = static_cast<float>(CurrentSession().hostSurfacePixelRatio.load(std::memory_order_acquire));
         hm_process_set_display(process, surfaceWidth, surfaceHeight, scale, scale);
     }
     // This API is present in the SDK but not in every device system image.
@@ -48,16 +48,31 @@ void ConfigureHostDisplay(HmProcess *process)
 }
 } // namespace hm::probe
 
-HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &executable, const std::string &sysroot)
+HmProbeResult hm_start_cached_dyld(const void *appHeader,const std::string &executable,const std::string &sysroot)
 {
-    HmProbeResult result;
-    result.mode = "apple-dyld-bootstrap";
-#if defined(__aarch64__)
     static std::mutex cacheMutex;
     std::lock_guard<std::mutex> lock(cacheMutex);
-    auto cache = hm_prepare_cache_image();
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared");
+    auto cache=hm_prepare_cache_image();
+    return hm_start_prepared_dyld(cache,appHeader,executable,sysroot,LegacySession());
+}
+
+HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
+    const std::string &executable,const std::string &sysroot,GuestSessionState &session)
+{
+    HmProbeResult result;
+    result.mode="apple-dyld-bootstrap";
+#if defined(__aarch64__)
+    GuestSessionScope sessionScope(session);
     if (!cache.error.empty()) { result.status = cache.error; return result; }
+#ifdef HM_HAS_AOT_TARGET
+    HmTargetScope targetScope(cache.target.get());
+#endif
+#ifdef HM_HAS_AOT_TARGET
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+        "Target/cache UUID match: %{public}d", cache.base &&
+        std::memcmp(cache.base + 88, HM_TARGET_OBJC_CACHE_UUID, 16) == 0 ? 1 : 0);
+#endif
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Cached dyld image prepared; memoryContext=per-image-v1 targetContext=scoped-v1 executionSession=per-guest-v1 objcContext=per-image-v1");
     if (!cache.bootstrapBase) { result.status = "requires-standalone-dyld"; return result; }
     cache.sysroot = sysroot.c_str();
     const auto cacheData = hm_prepare_cache_data(cache);
@@ -85,7 +100,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
         result.status = "dyld-stack-setup-failed";
         result.error = errno;
     } else {
-        auto *process = hm_process_create(getpid(), getppid(), gettid());
+        auto *process = hm_process_create(session.logicalPid ? session.logicalPid : getpid(), getppid(), gettid());
         if (!process) result.status = "process-create-failed";
         else {
             hm_process_set_executable(process, executable.c_str(), executable.size());
@@ -118,7 +133,7 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
             // at the real App entry call.
             result.dyldEntered = true;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Entering Apple dyld entry=0x%{public}llx", (unsigned long long)cache.entry);
-            Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache);
+            Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache, &session);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
             hm_process_destroy(process);
             result.status = result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
@@ -177,8 +192,8 @@ HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &exe
         for (size_t i = 0; i < std::size(diagnosticRegisters); ++i)
             detail << " x" << std::dec << i << "=0x" << std::hex << diagnosticRegisters[i];
     }
-    detail << ". lazyDataPages=" << std::dec << hm_cache_data_pages();
-    if (hm_cache_data_error()[0]) detail << ", dataPager=" << hm_cache_data_error();
+    detail << ". lazyDataPages=" << std::dec << hm_cache_data_pages(&cache);
+    if (hm_cache_data_error(&cache)[0]) detail << ", dataPager=" << hm_cache_data_error(&cache);
     if (result.redToBlueVerified) {
         detail << ". Valid guest pixels verify a red-to-blue content update.";
     } else if (result.contentUpdateVerified) {

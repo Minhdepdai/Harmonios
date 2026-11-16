@@ -5,9 +5,7 @@
 #ifdef HM_HAS_BOOT_DYLD
 #include "packed_dyld.h"
 #endif
-#ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
-#endif
+#include "target_image.h"
 #include <cstring>
 #include <algorithm>
 #include <vector>
@@ -16,6 +14,8 @@
 #include <unistd.h>
 #include <time.h>
 #include <array>
+#include <atomic>
+#include <mutex>
 #include <sys/stat.h>
 #if defined(__aarch64__)
 #include <dlfcn.h>
@@ -29,17 +29,19 @@ bool hm_guest_pac_is_stripped()
     // library loads, so the weak reference normally binds. On devices whose
     // linker leaves the weak data address null anyway, fall back to an
     // explicit lookup in the already-loaded cache image, and latch the value.
-    static int8_t latched = -1;
-    if (latched < 0) {
+    static std::atomic<int8_t> latched {-1};
+    auto value = latched.load(std::memory_order_acquire);
+    if (value < 0) {
         const uint64_t *mode = &hm_ios_cache_pac_mode ? &hm_ios_cache_pac_mode : nullptr;
         if (!mode) {
             if (void *cache = dlopen("libhm_ioscache.so", RTLD_NOW | RTLD_NOLOAD)) {
                 mode = reinterpret_cast<const uint64_t *>(dlsym(cache, "hm_ios_cache_pac_mode"));
             }
         }
-        latched = mode && *mode == 1 ? 1 : 0;
+        value = mode && *mode == 1 ? 1 : 0;
+        latched.store(value, std::memory_order_release);
     }
-    return latched == 1;
+    return value == 1;
 #else
     return false;
 #endif
@@ -66,12 +68,6 @@ struct Range {
     const uint8_t *original = nullptr;
     std::vector<uint8_t> pageProtection;
 };
-std::vector<Range> ranges;
-std::vector<Range> bootstrapRanges;
-#ifdef HM_HAS_AOT_TARGET
-std::vector<Range> targetRanges;
-#endif
-HmDataPager dataPager;
 constexpr char cachePath[] = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
 struct Anonymous {
     uint8_t *base = nullptr;
@@ -80,18 +76,33 @@ struct Anonymous {
     // storage so the synchronous trap path never calls the host allocator.
     std::array<uint8_t, 65536> permissions {};
 };
-std::array<Anonymous, 64> anonymousRegions;
+} // namespace
+struct HmCacheMemory {
+    std::vector<Range> ranges, bootstrapRanges, targetRanges;
+    HmDataPager dataPager;
+    std::array<Anonymous, 64> anonymousRegions;
+    std::shared_ptr<HmObjcAotState> objc;
+    ~HmCacheMemory() {
+        for (auto &region : anonymousRegions) if (region.base) munmap(region.base, region.size);
+    }
+};
+namespace {
+// The old default mapping retains its heap until the next serialized launch,
+// matching the previous diagnostic lifetime. Private views have explicit owners.
+std::shared_ptr<HmCacheMemory> legacyMemory;
 struct MappingView {
     uint8_t *pages = nullptr;
     uint64_t protection = 0, offset = 0;
 };
 MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t size) {
-    if (!cache || address > UINT64_MAX - size) return {};
+    if (!cache || !cache->memory || address > UINT64_MAX - size) return {};
+    auto &ranges = cache->memory->ranges;
+    auto &bootstrapRanges = cache->memory->bootstrapRanges;
+    auto &anonymousRegions = cache->memory->anonymousRegions;
+    auto &targetRanges = cache->memory->targetRanges;
     struct Part { const uint8_t *base; std::vector<Range> *regions; };
     const Part parts[] = {{cache->base, &ranges}, {cache->bootstrapBase, &bootstrapRanges}
-#ifdef HM_HAS_AOT_TARGET
-        , {hm_target_image, &targetRanges}
-#endif
+        , {cache->targetBase, &targetRanges}
     };
     for (const auto &part : parts) {
         if (!part.base || address < reinterpret_cast<uintptr_t>(part.base)) continue;
@@ -109,7 +120,7 @@ MappingView FindMapping(const HmCacheImage *cache, uint64_t address, uint64_t si
     }
     return {};
 }
-bool Contains(uint64_t offset, uint64_t size, uint64_t protection) {
+bool Contains(const std::vector<Range> &ranges, uint64_t offset, uint64_t size, uint64_t protection) {
     auto found = std::upper_bound(ranges.begin(), ranges.end(), offset,
         [](uint64_t value, const Range &range) { return value < range.start; });
     if (found == ranges.begin()) return false;
@@ -118,8 +129,9 @@ bool Contains(uint64_t offset, uint64_t size, uint64_t protection) {
         (r.protection & protection) == protection;
 }
 bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8_t protection) {
-    if (!cache || address > UINT64_MAX - size) return false;
-    if (hm_objc_aot_access(address, size, protection)) return true;
+    if (!cache || !cache->memory || address > UINT64_MAX - size) return false;
+    auto &dataPager = cache->memory->dataPager;
+    if (hm_objc_aot_access(cache,address, size, protection)) return true;
     if (dataPager.Contains(address, size)) return dataPager.Access(address, size, protection);
     const auto stack = reinterpret_cast<uintptr_t>(cache->stack);
     if (address >= stack && size <= cache->stackSize && address - stack <= cache->stackSize - size) return (protection & ~3U) == 0;
@@ -132,27 +144,41 @@ bool CanAccess(const HmCacheImage *cache, uint64_t address, uint64_t size, uint8
 }
 }
 #endif
-HmCacheImage hm_prepare_cache_image()
+static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
+    [[maybe_unused]] uint8_t *bootstrap, [[maybe_unused]] const HmTargetDescriptor *target,
+    [[maybe_unused]] const HmObjcAotMapping *objc, [[maybe_unused]] bool legacy)
 {
     HmCacheImage image;
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    hm_objc_aot_reset();
-    dataPager.Reset();
-#ifdef HM_HAS_AOT_TARGET
-    // The packed App has its own address range, separate from the shared cache
-    // and bootstrap dyld. Preserve its generated per-segment permissions and
-    // let the existing VM protect path update each page afterwards.
-    targetRanges.clear();
-    for (const auto &segment : HM_TARGET_SEGMENTS) {
-        Range range {segment.offset, segment.size, segment.protection, {}, {}};
-        range.pageProtection.assign((range.size + 0x3fff) / 0x4000, range.protection);
-        targetRanges.push_back(std::move(range));
-    }
+#ifdef HM_HAS_BOOT_DYLD
+    if (!bootstrap) { image.error = "private-bootstrap-mapping-required"; return image; }
 #endif
-    for (auto &r : anonymousRegions) if (r.base) {
-        munmap(r.base, r.size);
-        r.base = nullptr;
-        r.size = 0;
+#ifdef HM_HAS_AOT_TARGET
+    if (!target) { image.error = "private-target-mapping-required"; return image; }
+#endif
+    if (target && !hm_target_descriptor_valid(target)) { image.error = "invalid-target-descriptor"; return image; }
+    if (!base) { image.error = "cache-base-missing"; return image; }
+    image.memory = std::make_shared<HmCacheMemory>();
+    auto &ranges = image.memory->ranges;
+    auto &targetRanges = image.memory->targetRanges;
+    if (target) {
+        image.target=std::make_shared<HmTargetDescriptor>(*target);
+        image.targetBase=const_cast<uint8_t *>(target->image);
+    }
+#ifdef HM_HAS_BOOT_DYLD
+    auto &bootstrapRanges = image.memory->bootstrapRanges;
+#endif
+    const auto objcError=hm_prepare_objc_aot(image,objc,legacy);
+    if (!objcError.empty()) { image.error=objcError;return image; }
+    image.memory->objc=image.objc;
+    if (target) {
+        const auto *segments=static_cast<const HmTargetSegment *>(target->segments);
+        for (size_t index=0;index<target->segmentCount;++index) {
+            const auto &segment=segments[index];
+            Range range {segment.offset,segment.size,segment.protection,{}, {}};
+            range.pageProtection.assign((range.size+0x3fff)/0x4000,range.protection);
+            targetRanges.push_back(std::move(range));
+        }
     }
     const auto *meta = hm_ios_cache_descriptor;
     const size_t bytes = reinterpret_cast<uintptr_t>(hm_ios_cache_descriptor_end) - reinterpret_cast<uintptr_t>(meta);
@@ -166,7 +192,6 @@ HmCacheImage hm_prepare_cache_image()
         span == 0 || span > (1ULL << 36) || header >= span || entry >= span) {
         image.error = "invalid-cache-layout"; return image;
     }
-    auto *base = const_cast<uint8_t *>(hm_ios_cache_base);
     if (reinterpret_cast<uintptr_t>(base) > UINTPTR_MAX - span) {
         image.error = "cache-address-overflow"; return image;
     }
@@ -207,13 +232,13 @@ HmCacheImage hm_prepare_cache_image()
     if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) {
         image.error = "cache-gap-protection-failed"; return image;
     }
-    if (!Contains(header, 32, 1) || !Contains(entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
+    if (!Contains(ranges, header, 32, 1) || !Contains(ranges, entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
         image.error = "invalid-cache-dyld-header"; return image;
     }
     const auto *records = meta + 64 + count * 32;
     for (size_t i = 0; i < rebases; ++i) {
         const auto *p = records + i * 24;
-        if (!Contains(Quad(p), 8, 2) || Quad(p + 8) >= span || p[18] > 3 || p[19] > 3 || p[21] || p[22] || p[23]) {
+        if (!Contains(ranges, Quad(p), 8, 2) || Quad(p + 8) >= span || p[18] > 3 || p[19] > 3 || p[21] || p[22] || p[23]) {
             image.error = "invalid-cache-rebase-record"; return image;
         }
     }
@@ -243,7 +268,7 @@ HmCacheImage hm_prepare_cache_image()
     }
     image.base = base; image.span = span; image.entry = base + entry; image.rebases = rebases;
 #ifdef HM_HAS_BOOT_DYLD
-    image.bootstrapBase = const_cast<uint8_t *>(hm_dyld_image);
+    image.bootstrapBase = bootstrap;
     image.bootstrapSpan = HM_DYLD_SPAN;
     if (bootstrapRanges.empty()) {
         for (const auto &s : HM_DYLD_SEGMENTS) {
@@ -276,9 +301,36 @@ HmCacheImage hm_prepare_cache_image()
     return image;
 }
 
+HmCacheImage hm_prepare_cache_image()
+{
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    legacyMemory.reset();
+    uint8_t *bootstrap = nullptr;
+#ifdef HM_HAS_BOOT_DYLD
+    bootstrap = const_cast<uint8_t *>(hm_dyld_image);
+#endif
+    const HmTargetDescriptor *target=nullptr;
+#ifdef HM_HAS_AOT_TARGET
+    target=hm_target_descriptor();
+#endif
+    auto image = PrepareCacheView(const_cast<uint8_t *>(hm_ios_cache_base), bootstrap, target, nullptr, true);
+    legacyMemory = image.memory;
+    return image;
+#else
+    return PrepareCacheView(nullptr, nullptr, nullptr, nullptr, true);
+#endif
+}
+HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase, const HmTargetDescriptor *target, const HmObjcAotMapping *objc)
+{
+    return PrepareCacheView(cacheBase, bootstrapBase, target, objc, false);
+}
+
 std::string hm_prepare_cache_data(HmCacheImage &image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    if (!image.memory || !image.base || !image.sysroot) return "cache-data-context-missing";
+    auto &dataPager = image.memory->dataPager;
+    auto &ranges = image.memory->ranges;
     const std::string path = std::string(image.sysroot) + "/cache-data.pack";
     if (!dataPager.Open(path.c_str(), image.base, image.span, image.base + 88, hm_guest_sign_pointer, Quad(image.base + 224))) {
         return !image.dataPackRequired && std::strcmp(dataPager.Error(), "cache-data-not-staged") == 0 ? "" : dataPager.Error();
@@ -292,25 +344,27 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    return image && dataPager.Fault(address);
+    return image && image->memory && image->memory->dataPager.Fault(address);
 #else
     return false;
 #endif
 }
 
-uint64_t hm_cache_data_pages()
+uint64_t hm_cache_data_pages(const HmCacheImage *image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    return dataPager.Pages();
+    auto *memory = image ? image->memory.get() : legacyMemory.get();
+    return memory ? memory->dataPager.Pages() : 0;
 #else
     return 0;
 #endif
 }
 
-const char *hm_cache_data_error()
+const char *hm_cache_data_error(const HmCacheImage *image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    return dataPager.Error();
+    auto *memory = image ? image->memory.get() : legacyMemory.get();
+    return memory ? memory->dataPager.Error() : "";
 #else
     return "";
 #endif
@@ -332,10 +386,12 @@ bool hm_bootstrap_rebase_witness(const HmCacheImage &image)
 std::string hm_prepare_cache_dynamic_data(HmCacheImage &image)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    if (!image.memory) return "cache-memory-context-missing";
+    auto &ranges = image.memory->ranges;
     // Apple SharedCacheRuntime creates this kernel-owned page separately from
     // the cache files. Match the v4 layout used by this bootstrap dyld, with
     // real backing-file IDs and no processor-specific function variants enabled.
-    if (!image.base || !image.sysroot || !Contains(0, 512, 1)) return "cache-dynamic-header-missing";
+    if (!image.base || !image.sysroot || !Contains(ranges, 0, 512, 1)) return "cache-dynamic-header-missing";
     const auto offset = Quad(image.base + 496), size = Quad(image.base + 504);
     if (size != 0x4000 || offset % 0x4000 || offset > image.span || size > image.span - offset)
         return "cache-dynamic-layout-invalid";
@@ -392,10 +448,11 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
-    if (!cache || setMaximum) return 46; // KERN_NOT_SUPPORTED
+    if (!cache || !cache->memory || setMaximum) return 46;
+    auto &dataPager = cache->memory->dataPager;
     if (protection & ~0x17U || (protection & 6) == 6 || address % 0x4000 || size % 0x4000) return 4;
     if (!size) return 0;
-    const auto aot = hm_objc_aot_protect(address, size, protection & 7);
+    const auto aot = hm_objc_aot_protect(cache,address, size, protection & 7);
     if (aot >= 0) return static_cast<uint32_t>(aot);
     if (dataPager.Contains(address, size)) return dataPager.Protect(address, size, protection & 7);
     const auto view = FindMapping(cache, address, size);
@@ -454,6 +511,8 @@ std::string hm_prepare_commpage()
     // XNU arm/cpu_capabilities.h defines a mutable and a read-only commpage.
     // Keep optional CPU/time fast paths disabled until their host counterparts
     // are implemented; Darwin's own fallback calls then reach our trap boundary.
+    static std::mutex commpageMutex;
+    std::lock_guard<std::mutex> lock(commpageMutex);
     static bool ready = false;
     if (ready) return {};
     constexpr uintptr_t addresses[] = {0xfffffc000ULL, 0xfffff4000ULL};
@@ -509,11 +568,12 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
-    if (!addressPointer) return 4;
+    if (!cache || !cache->memory || !addressPointer) return 4;
+    auto &anonymousRegions = cache->memory->anonymousRegions;
     if (protection & ~3U) return 2; // Executable pages must come from signed AOT mappings.
     if (!size || size > (1ULL << 30) || mask > (1ULL << 30) - 1 || (mask & (mask + 1))) return 4;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
-    const auto aotReservation = hm_objc_aot_reserve(addressPointer, size, mask, flags, protection);
+    const auto aotReservation = hm_objc_aot_reserve(cache,addressPointer, size, mask, flags, protection);
     if (aotReservation >= 0) return static_cast<uint32_t>(aotReservation);
     const auto userFlags = flags & 0x00ffffffU;
     if (userFlags == 0x4000) {
@@ -576,7 +636,9 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     uint64_t size, uint32_t protection, int32_t descriptor, uint64_t offset)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    if (!context || !address || descriptor < 0) return 22;
+    const auto *cache = static_cast<const HmCacheImage *>(context);
+    if (!cache || !cache->memory || !address || descriptor < 0) return 22;
+    auto &anonymousRegions = cache->memory->anonymousRegions;
     if (!size || size > (1ULL << 30) || offset > UINT64_MAX - size || offset % 0x4000) return 22;
     if (protection & ~3U) return 45; // Signed AOT images own executable mappings.
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
@@ -606,15 +668,18 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     return 46;
 #endif
 }
-extern "C" uint32_t hm_guest_vm_deallocate(const void *, uint64_t address, uint64_t size)
+extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address, uint64_t size)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    const auto *cache = static_cast<const HmCacheImage *>(context);
+    if (!cache || !cache->memory) return 4;
+    auto &anonymousRegions = cache->memory->anonymousRegions;
     if (!size) return 0;
     if (address % 0x4000 || size > UINT64_MAX - 0x3fff) return 4;
     const auto rounded = (size + 0x3fff) & ~0x3fffULL;
     if (address > UINT64_MAX - rounded) return 4;
     const auto end = address + rounded;
-    const auto aot = hm_objc_aot_deallocate(address, rounded);
+    const auto aot = hm_objc_aot_deallocate(cache,address, rounded);
     if (aot >= 0) return static_cast<uint32_t>(aot);
     for (size_t index = 0; index < anonymousRegions.size(); ++index) {
         auto &region = anonymousRegions[index];

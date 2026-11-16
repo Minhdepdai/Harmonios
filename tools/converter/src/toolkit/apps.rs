@@ -1,14 +1,16 @@
-//! App-oriented frontend. Native target changes always go through the existing
-//! prepare/build/sign/install pipeline; fast reuse is an explicit opt-in.
-use super::{device, fixtures, json, root, write_json, Result};
+//! App-oriented frontend for independently installed guest HAP modules.
+use super::{device, fixtures, json, root, write, write_json, Result};
 use serde_json::{json as j, Value};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    process::Command,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch] [--guest-only]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: explicitly reuse the currently staged/signed host\n         --rebuild: prepare, incrementally build, sign and install (default)\n         --no-launch: install only (default); --launch: install and collect a run\n\nDebug defaults to run, saving the report, screenshot and timeout evidence.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
+const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,HarmoniosTouch,AppRunner,HarmoniosSignal";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -21,6 +23,7 @@ struct Options {
     launch: bool,
     no_launch: bool,
     guest_only: bool,
+    force: bool,
     no_screenshot: bool,
 }
 impl Options {
@@ -58,6 +61,7 @@ impl Options {
                 "--launch" => o.launch = true,
                 "--no-launch" => o.no_launch = true,
                 "--guest-only" => o.guest_only = true,
+                "--force" => o.force = true,
                 "--no-screenshot" => o.no_screenshot = true,
                 _ => return Err(format!("unknown option: {key}\n{HELP}")),
             }
@@ -93,6 +97,20 @@ impl Options {
         a
     }
 }
+
+fn debug_timeout(o: &Options) -> Result<Duration> {
+    let seconds = o
+        .timeout
+        .as_deref()
+        // The guest's own diagnostic window is 180s and the report lands only
+        // after it closes; polling must outlive that window plus report write
+        // time or every debug run ends in a stale-report timeout.
+        .unwrap_or("240")
+        .parse::<f64>()
+        .map_err(|_| "invalid --timeout")?;
+    Ok(Duration::from_secs_f64(seconds))
+}
+
 fn valid_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 255
@@ -183,15 +201,341 @@ fn output_dir(o: &Options, id: &str) -> Result<PathBuf> {
         .join(format!("{now}-{}", std::process::id())))
 }
 
-fn check_fast(id: &str, entry: &Value) -> Result<()> {
-    let staged = json(&manifest())?;
-    if staged["bundleId"] != id || staged["sha256"] != entry["manifest"]["sha256"] {
-        return Err(
-            "--fast requires the same currently staged target; omit --fast to rebuild".into(),
-        );
+fn required_string(value: &Value, key: &str) -> Result<String> {
+    value[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("guest HAP metadata missing {key}"))
+}
+
+fn valid_module_name(module: &str) -> bool {
+    module.len() <= 54
+        && module.starts_with("guest_")
+        && module
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn install_independent_guest(o: &Options, target: &Path, output: &Path) -> Result<Value> {
+    super::native_install::install(o.device.as_deref(), target, output, o.launch, false)
+}
+
+fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>; 2]> {
+    let module = required_string(entry, "moduleName")?;
+    let ability = required_string(entry, "abilityName")?;
+    let host = required_string(entry, "hostBundle")?;
+    if !valid_module_name(&module) {
+        return Err(format!("invalid registered guest moduleName: {module}"));
     }
-    println!("==> fast reuse: assuming the selected device has this host build; omit --fast after code/device changes");
+    valid_id(&ability)?;
+    valid_id(&host)?;
+    let mut prefix = vec!["hdc".to_string()];
+    if let Some(device) = device {
+        prefix.extend(["-t".into(), device.into()]);
+    }
+    let mut stop = prefix.clone();
+    // Starting one singleton guest must preserve every other guest process.
+    stop.extend(["shell".into(), "power-shell".into(), "wakeup".into()]);
+    let mut start = prefix;
+    start.extend([
+        "shell".into(),
+        "aa".into(),
+        "start".into(),
+        "-b".into(),
+        host,
+        "-m".into(),
+        module,
+        "-a".into(),
+        ability,
+    ]);
+    Ok([stop, start])
+}
+
+fn launch_registered_guest_output(entry: &Value, device: Option<&str>) -> Result<String> {
+    let [stop, start] = guest_launch_args(entry, device)?;
+    let stopped = super::run(Command::new(&stop[0]).args(&stop[1..]))?;
+    let output = super::run(Command::new(&start[0]).args(&start[1..]))?;
+    if !output.contains("start ability successfully") {
+        return Err(format!("guest ability launch failed: {output}"));
+    }
+    Ok(format!("{stopped}{output}"))
+}
+
+fn launch_registered_guest(entry: &Value, device: Option<&str>) -> Result<()> {
+    launch_registered_guest_output(entry, device).map(|_| ())
+}
+
+fn hdc_args(device: Option<&str>, args: &[&str]) -> Vec<String> {
+    let mut result = vec!["hdc".to_string()];
+    if let Some(device) = device {
+        result.extend(["-t".into(), device.into()]);
+    }
+    result.extend(args.iter().map(|arg| (*arg).into()));
+    result
+}
+
+fn hdc_call(device: Option<&str>, args: &[&str]) -> Result<String> {
+    let args = hdc_args(device, args);
+    let output = Command::new(&args[0])
+        .args(&args[1..])
+        .output()
+        .map_err(|error| format!("could not run hdc: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() || text.contains("[Fail]") || text.contains("Permission denied") {
+        return Err(format!("HDC command failed: {text}"));
+    }
+    Ok(text)
+}
+
+fn guest_report_remote(entry: &Value) -> Result<String> {
+    let module = required_string(entry, "moduleName")?;
+    if !valid_module_name(&module) {
+        return Err(format!("invalid registered guest moduleName: {module}"));
+    }
+    Ok(format!(
+        "data/storage/el2/base/haps/{module}/files/compat-report.json"
+    ))
+}
+
+fn debug_report_ready(report: &Value, guest: &str, started_ms: u64, collect_only: bool) -> bool {
+    report["target"]["bundleId"] == guest
+        && report["dyldBootstrap"]["status"]
+            .as_str()
+            .is_some_and(|status| !status.is_empty())
+        && (collect_only
+            || report["timestamp"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp >= started_ms))
+}
+
+fn debug_target_image_error(
+    report: &Value,
+    guest: &str,
+    started_ms: u64,
+    collect_only: bool,
+) -> Option<String> {
+    let current = report["target"]["bundleId"] == guest
+        && (collect_only
+            || report["timestamp"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp >= started_ms));
+    if current && report["targetImage"]["status"] == "layout-mismatch" {
+        return Some(format!(
+            "guest AOT target layout-mismatch for {guest}; reinstall its App.app with harmonios install before debugging"
+        ));
+    }
+    None
+}
+
+fn device_time(device: Option<&str>) -> u64 {
+    hdc_call(device, &["shell", "date", "+%s%3N"])
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        })
+}
+
+fn capture_debug_screenshot(device: Option<&str>, out: &Path) -> Result<()> {
+    let remote = format!("/data/local/tmp/harmonios-shot-{}.jpeg", std::process::id());
+    let local = out.join("harmonios-latest.jpeg");
+    if local.exists() {
+        fs::remove_file(&local).map_err(|error| error.to_string())?;
+    }
+    hdc_call(device, &["shell", "snapshot_display", "-f", &remote])?;
+    let local_arg = local.to_string_lossy().into_owned();
+    let received = hdc_call(device, &["file", "recv", &remote, &local_arg]);
+    let _ = hdc_call(device, &["shell", "rm", "-f", &remote]);
+    received?;
+    let bytes = fs::read(&local).map_err(|error| error.to_string())?;
+    if !bytes.starts_with(&[0xff, 0xd8]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(format!("incomplete JPEG screenshot: {}", local.display()));
+    }
     Ok(())
+}
+
+fn save_debug_evidence(device: Option<&str>, out: &Path, no_screenshot: bool) -> Result<()> {
+    let runtime = hdc_call(
+        device,
+        &["shell", "hilog", "-x", "-T", DEBUG_LOG_TAGS],
+    )
+    .unwrap_or_else(|error| error);
+    write(&out.join("runtime.log"), runtime)?;
+    let records = hdc_call(device, &["shell", "hilog", "-x", "-T", "HarmoniosReport"])
+        .unwrap_or_else(|error| error);
+    write(&out.join("report-device.log"), records)?;
+    let system = hdc_call(device, &["shell", "hilog", "-x"]).unwrap_or_else(|error| error);
+    write(&out.join("system.log"), system)?;
+
+    let mut screenshot_error = None;
+    let captured = if no_screenshot {
+        false
+    } else {
+        match capture_debug_screenshot(device, out) {
+            Ok(()) => true,
+            Err(error) => {
+                screenshot_error = Some(error);
+                false
+            }
+        }
+    };
+    let reason = if no_screenshot {
+        "disabled by caller".to_string()
+    } else if captured {
+        "captured after independent HAP diagnostics".to_string()
+    } else {
+        screenshot_error
+            .clone()
+            .unwrap_or_else(|| "screenshot unavailable".into())
+    };
+    write_json(
+        &out.join("screenshot-state.json"),
+        &j!({"captured":captured,"reason":reason}),
+    )?;
+    if let Some(error) = screenshot_error {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn poll_independent_report(
+    id: &str,
+    entry: &Value,
+    o: &Options,
+    out: &Path,
+    started_ms: u64,
+    collect_only: bool,
+) -> Result<()> {
+    let host = required_string(entry, "hostBundle")?;
+    valid_id(&host)?;
+    let remote = guest_report_remote(entry)?;
+    let timeout = debug_timeout(o)?;
+    let deadline = Instant::now() + timeout;
+    let partial = out.join("device-report.partial.json");
+    let partial_arg = partial.to_string_lossy().into_owned();
+    let report_path = out.join("device-compat-report.json");
+    let mut last_error;
+    loop {
+        match hdc_call(
+            o.device.as_deref(),
+            &["file", "recv", "-b", &host, &remote, &partial_arg],
+        ) {
+            Ok(_) => match json(&partial) {
+                Ok(report) if debug_report_ready(&report, id, started_ms, collect_only) => {
+                    write_json(&report_path, &report)?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&j!({
+                            "report":report_path,
+                            "status":report["dyldBootstrap"]["status"],
+                            "traps":report["dyldBootstrap"]["traps"],
+                            "signal":report["dyldBootstrap"]["signal"],
+                            "appExecuted":report["preflight"]["appExecuted"],
+                            "detail":report["dyldBootstrap"]["detail"],
+                            "frameDiagnostics":report["frameDiagnostics"]
+                        }))
+                        .unwrap()
+                    );
+                    return Ok(());
+                }
+                Ok(report) => {
+                    if let Some(error) =
+                        debug_target_image_error(&report, id, started_ms, collect_only)
+                    {
+                        return Err(error);
+                    }
+                    last_error = "report is stale, belongs to another guest, or has no dyld status".into()
+                }
+                Err(error) => last_error = format!("invalid report JSON: {error}"),
+            },
+            Err(error) => last_error = error,
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "diagnostic timeout after {} seconds waiting for {remote}: {last_error}",
+                timeout.as_secs_f64()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn debug_independent_guest(
+    action: &str,
+    id: &str,
+    entry: &Value,
+    o: &Options,
+    out: &Path,
+) -> Result<()> {
+    fs::create_dir_all(out).map_err(|error| error.to_string())?;
+    for name in [
+        "device-compat-report.json",
+        "device-report.partial.json",
+        "harmonios-latest.jpeg",
+    ] {
+        let path = out.join(name);
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+    }
+    let collect_only = action == "collect";
+    let started_ms = if collect_only {
+        0
+    } else {
+        device_time(o.device.as_deref())
+    };
+    write_json(
+        &out.join("debug-request.json"),
+        &j!({"action":action,"guest":id,"moduleName":entry["moduleName"],
+            "abilityName":entry["abilityName"],"startedDeviceMillis":started_ms,
+            "timeoutSeconds":debug_timeout(o)?.as_secs_f64()}),
+    )?;
+
+    let mut result = if collect_only {
+        Ok(())
+    } else {
+        // Explicit debug-run keeps its cold-start contract. Normal run and
+        // launcher activation never stop the bundle; collect is non-disruptive.
+        let host = required_string(entry, "hostBundle")?;
+        hdc_call(o.device.as_deref(), &["shell", "aa", "force-stop", &host])?;
+        match launch_registered_guest_output(entry, o.device.as_deref()) {
+            Ok(log) => {
+                write(&out.join("launch.log"), log)?;
+                Ok(())
+            }
+            Err(error) => {
+                write(&out.join("launch.log"), &error)?;
+                Err(error)
+            }
+        }
+    };
+    if result.is_ok() {
+        result = poll_independent_report(id, entry, o, out, started_ms, collect_only);
+    }
+    let evidence = save_debug_evidence(o.device.as_deref(), out, o.no_screenshot);
+    match (result, evidence) {
+        (Ok(()), Ok(())) => {
+            println!("==> evidence: {}", out.display());
+            Ok(())
+        }
+        (Err(primary), Ok(())) => Err(format!("{primary}; evidence: {}", out.display())),
+        (Ok(()), Err(evidence)) => Err(format!(
+            "debug evidence capture failed: {evidence}; evidence: {}",
+            out.display()
+        )),
+        (Err(primary), Err(evidence)) => Err(format!(
+            "{primary}; evidence capture also failed: {evidence}; evidence: {}",
+            out.display()
+        )),
+    }
 }
 pub(super) fn execute(args: &[String]) -> Result<()> {
     if args.iter().any(|s| s == "--help" || s == "-h") {
@@ -235,11 +579,39 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     } else {
         None
     };
+    if command == "setup" {
+        if o.fast
+            || o.rebuild
+            || o.launch
+            || o.no_launch
+            || o.guest_only
+            || o.no_screenshot
+            || o.host.is_some()
+            || o.timeout.is_some()
+        {
+            return Err("setup accepts only --device, --output and --force".into());
+        }
+        let output = output_dir(&o, input)?;
+        let result = super::native_install::setup(input, o.device.as_deref(), &output, o.force)?;
+        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        return Ok(());
+    }
     if command == "install" {
+        if o.force {
+            return Err("--force applies only to setup".into());
+        }
         if o.fast || o.rebuild {
             return Err(
                 "install uses a fresh preparation; --fast/--rebuild are run/debug options".into(),
             );
+        }
+        if o.guest_only {
+            return Err("--guest-only is no longer supported; use harmonios install <App.ipa|App.app> to build and install an independent guest HAP".into());
+        }
+        if o.host.as_deref().is_some_and(|host| host != HOST_BUNDLE) {
+            return Err(format!(
+                "independent guest HAP installation currently requires --bundle {HOST_BUNDLE}"
+            ));
         }
         let source = Path::new(input)
             .canonicalize()
@@ -251,39 +623,21 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         } else {
             return Err("install requires an .ipa file or .app directory".into());
         }
-        let m = json(&manifest())?;
+        let staged_manifest = manifest();
+        let m = json(&staged_manifest)?;
         let id = m["bundleId"].as_str().ok_or("manifest missing bundleId")?;
         let cached = cache_app(&m)?;
         let out = output_dir(&o, id)?;
-        let mut a = o.device_args(&out);
-        a.extend(["--guest-id".into(), id.into()]);
-        a.push("--no-launch".into());
-        let result = if o.guest_only {
-            device::push_guest(
-                o.device.as_deref(),
-                o.host.as_deref().unwrap_or("fun.oboard.hamintosh"),
-            )
-        } else {
-            device::execute(&a, false)
-        };
-        // Retain a recoverable import even when deployment fails. 'installed'
-        // explicitly distinguishes registration from a successful deployment.
+        // A failed deployment leaves detailed logs but must never erase the
+        // last known launchable guest from the local registry.
+        let deployment = install_independent_guest(&o, staged_manifest.parent().unwrap(), &out)?;
         let previous_report = registry["apps"][id]["latestOutput"].clone();
-        registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":result.is_ok(),"latestOperationOutput":out,"latestOutput":previous_report});
-        if o.launch {
-            registry["apps"][id]["latestOutput"] = j!(out);
+        registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":true,"latestOperationOutput":out,"latestOutput":previous_report});
+        for key in ["moduleName", "abilityName", "hostBundle", "hap"] {
+            registry["apps"][id][key] = deployment[key].clone();
         }
         save_registry(&registry)?;
-        result?;
-        if o.launch {
-            a.retain(|v| v != "--no-launch");
-            a.extend(["--skip-build".into(), "--skip-install".into()]);
-            device::execute(&a, false)?;
-            let report = json(&out.join("device-compat-report.json"))?;
-            verify_report_target(&report, id)?;
-            verify_report_fault(&report)?;
-        }
-        println!("==> installed {id}; start with: harmonios run {id}");
+        println!("==> installed independent guest HAP {id}; start with: harmonios run {id}");
         return Ok(());
     }
     valid_id(input)?;
@@ -309,6 +663,12 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     }
     if o.guest_only || o.launch || o.no_launch {
         return Err("--guest-only/--launch/--no-launch are install options".into());
+    }
+    if o.force {
+        return Err("--force applies only to setup".into());
+    }
+    if action == "run" && o.rebuild {
+        return Err("--rebuild is not supported for independent guest HAPs; reinstall with harmonios install <App.ipa|App.app>".into());
     }
     let entry = registry["apps"]
         .get(input)
@@ -347,32 +707,63 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     if action != "run" && action != "collect" {
         return device::app_debug_action(action, input, &a, &out);
     }
-    if action == "run" {
-        if o.fast {
-            check_fast(input, &entry)?;
-            a.extend(["--skip-build".into(), "--skip-install".into()]);
-        } else {
-            let cached = entry["cachedApp"]
-                .as_str()
-                .ok_or("registry missing cachedApp")?;
-            fixtures::prepare_app(Path::new(cached))?;
-        }
-        if command == "run" {
-            a.push("--launch-only".into());
-        }
+    if action == "run" && command == "run" {
+        // Plain run intentionally returns after launch. Use debug run to wait
+        // for diagnostics and preserve report/screenshot/log evidence.
+        let result = launch_registered_guest(&entry, o.device.as_deref());
+        registry["apps"][input]["latestOperationOutput"] = j!(out);
+        save_registry(&registry)?;
+        result?;
+        println!("==> launched independent guest HAP {input}");
+        return Ok(());
     }
-    let result = device::execute(&a, action == "collect");
+    let result = debug_independent_guest(action, input, &entry, &o, &out);
     registry["apps"][input]["latestOperationOutput"] = j!(out);
-    if command == "debug" {
-        registry["apps"][input]["latestOutput"] = j!(out);
-    }
+    registry["apps"][input]["latestOutput"] = j!(out);
     save_registry(&registry)?;
     result?;
-    if command == "debug" {
-        let report = json(&out.join("device-compat-report.json"))?;
-        verify_report_target(&report, input)?;
-        verify_report_fault(&report)?;
-    }
+    let report = json(&out.join("device-compat-report.json"))?;
+    verify_report_target(&report, input)?;
+    summarize_debug_report(&report, input, &out)?;
+    verify_report_fault(&report)?;
+    Ok(())
+}
+
+/// Reduce the collected device report to the launch verdicts that matter:
+/// whether the guest produced a real first frame (which is exactly what
+/// dismisses the AppRunner "正在启动" overlay) and where the boot stopped.
+fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) -> Result<()> {
+    let rv = &report["runtimeVerification"];
+    let frames = report["frameDiagnostics"]["recentFrames"].as_array();
+    let valid: Vec<&Value> = frames.map(|list| list.iter().filter(|f| {
+        matches!(f["source"].as_str(), Some("apple-transaction" | "guest-layer-snapshot"))
+            && f["nonBlackPixels"].as_u64().is_some_and(|n| n > 0)
+            && f["nonTransparentPixels"].as_u64().is_some_and(|n| n > 0)
+    }).collect()).unwrap_or_default();
+    // Any valid guest frame dismisses the AppRunner overlay; color counters
+    // stay informational (their thresholds do not match every SwiftUI color,
+    // e.g. Color.blue's green channel exceeds the blue-pixel cutoff).
+    let red_pixels = valid.iter().filter_map(|f| f["redPixels"].as_u64()).max().unwrap_or(0);
+    let blue_pixels = valid.iter().filter_map(|f| f["bluePixels"].as_u64()).max().unwrap_or(0);
+    let first_frame = !valid.is_empty();
+    let summary = j!({
+        "guest": guest,
+        "firstFrame": first_frame,
+        "redPixels": red_pixels,
+        "bluePixels": blue_pixels,
+        "validFrames": valid.len(),
+        "launchOverlayDismissed": first_frame,
+        "status": report["dyldBootstrap"]["status"],
+        "lifecycleStage": rv["lifecycleStage"],
+        "appExecuted": rv["appExecuted"],
+        "entryWitnessExecuted": rv["entryWitnessExecuted"],
+        "sceneCreated": rv["sceneCreated"],
+        "windowCreated": rv["windowCreated"],
+        "diagnosticTimedOut": rv["diagnosticTimedOut"],
+        "signal": rv["signal"],
+    });
+    println!("==> launch verdict: {}", serde_json::to_string(&summary).unwrap());
+    write(&out.join("verdict.json"), serde_json::to_string_pretty(&summary).unwrap())?;
     Ok(())
 }
 
@@ -467,5 +858,104 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--ability", "HarmoniosSpecifiedAbility"]));
         assert!(o.fast);
+    }
+
+    #[test]
+    fn registered_guest_launch_preserves_other_processes() {
+        let deployment = j!({"moduleName":"guest_demo_12345678","abilityName":"GuestAbility","hostBundle":HOST_BUNDLE,"hap":"/tmp/guest.hap"});
+        let [stop, start] = guest_launch_args(&deployment, Some("phone")).unwrap();
+        assert_eq!(
+            stop,
+            [
+                "hdc",
+                "-t",
+                "phone",
+                "shell",
+                "power-shell",
+                "wakeup"
+            ]
+        );
+        assert_eq!(
+            start,
+            [
+                "hdc",
+                "-t",
+                "phone",
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                HOST_BUNDLE,
+                "-m",
+                "guest_demo_12345678",
+                "-a",
+                "GuestAbility",
+            ]
+        );
+    }
+
+    #[test]
+    fn native_setup_accepts_only_supported_components() {
+        assert_eq!(
+            super::super::native_install::component("ioscache").unwrap(),
+            "ioscache"
+        );
+        assert!(super::super::native_install::component("launcher").is_err());
+    }
+
+    #[test]
+    fn setup_options_keep_device_output_and_force() {
+        let o = options(&["--device", "phone", "--output", "setup-evidence", "--force"]).unwrap();
+        assert_eq!(o.device.as_deref(), Some("phone"));
+        assert_eq!(o.output.as_deref(), Some("setup-evidence"));
+        assert!(o.force);
+    }
+
+    #[test]
+    fn independent_debug_defaults_to_240_seconds_and_allows_override() {
+        assert_eq!(debug_timeout(&Options::default()).unwrap(), Duration::from_secs(240));
+        let o = options(&["--timeout", "12.5"]).unwrap();
+        assert_eq!(debug_timeout(&o).unwrap(), Duration::from_secs_f64(12.5));
+    }
+
+    #[test]
+    fn independent_report_path_uses_registered_module() {
+        let entry = j!({"moduleName":"guest_demo_12345678"});
+        assert_eq!(
+            guest_report_remote(&entry).unwrap(),
+            "data/storage/el2/base/haps/guest_demo_12345678/files/compat-report.json"
+        );
+        assert!(guest_report_remote(&j!({"moduleName":"harmonios"})).is_err());
+    }
+
+    #[test]
+    fn debug_run_rejects_stale_reports_but_collect_accepts_current_guest() {
+        let report = j!({"timestamp":100,"target":{"bundleId":"org.example.app"},
+            "dyldBootstrap":{"status":"completed"}});
+        assert!(debug_report_ready(&report, "org.example.app", 100, false));
+        assert!(!debug_report_ready(&report, "org.example.app", 101, false));
+        assert!(debug_report_ready(&report, "org.example.app", 101, true));
+        let without_timestamp = j!({"target":{"bundleId":"org.example.app"},
+            "dyldBootstrap":{"status":"completed"}});
+        assert!(debug_report_ready(&without_timestamp, "org.example.app", 101, true));
+        assert!(!debug_report_ready(&without_timestamp, "org.example.app", 101, false));
+        assert!(!debug_report_ready(&report, "org.example.other", 100, true));
+        assert!(!debug_report_ready(
+            &j!({"timestamp":100,"target":{"bundleId":"org.example.app"},
+                "dyldBootstrap":{"status":""}}),
+            "org.example.app",
+            100,
+            true
+        ));
+    }
+
+    #[test]
+    fn debug_run_fails_fast_on_current_layout_mismatch() {
+        let report = j!({"timestamp":100,"target":{"bundleId":"org.example.app"},
+            "targetImage":{"status":"layout-mismatch"},"dyldBootstrap":{"status":""}});
+        assert!(debug_target_image_error(&report, "org.example.app", 100, false).is_some());
+        assert!(debug_target_image_error(&report, "org.example.app", 101, false).is_none());
+        assert!(debug_target_image_error(&report, "org.example.other", 100, true).is_none());
+        assert!(debug_target_image_error(&report, "org.example.app", 101, true).is_some());
     }
 }

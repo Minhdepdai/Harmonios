@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Independent Harmonios guest application"
+    },
+    {
+      "name": "GuestAbility_desc",
+      "value": "__HM_APP_NAME__"
+    },
+    {
+      "name": "GuestAbility_label",
+      "value": "__HM_APP_NAME__"
+    }
+  ]
+}

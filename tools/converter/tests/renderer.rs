@@ -15,10 +15,11 @@ fn compile_and_run(test_source: &str, implementation: &str, binary_name: &str, e
     fs::create_dir_all(&temporary).expect("create renderer test directory");
     let binary = temporary.join(binary_name);
     let compiler = Command::new("c++")
-        .args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-I"])
+        .args(["-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(root.join("native/graphics"))
         .arg(root.join("tests").join(test_source))
         .arg(root.join("native/graphics").join(implementation))
+        .arg(root.join("native/platform/execution_probe/session_state.cpp"))
         .arg("-o")
         .arg(&binary)
         .output()

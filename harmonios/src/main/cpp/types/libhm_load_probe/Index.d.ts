@@ -80,9 +80,28 @@ export interface NetworkProbeResult {
   detail: string;
 }
 
+export interface GuestSurfaceOptions {
+  id: string; width: number; height: number; pixelRatio: number;
+  top: number; left: number; bottom: number; right: number; visible: boolean;
+}
+export interface GuestTargetDescriptor { readonly __nativeGuestTarget: boolean; }
+export interface LoadedGuestRuntime { runtime: RuntimeExports; descriptor: GuestTargetDescriptor; }
+export const loadRuntimeSession: (cacheLibraryName: string) => LoadedGuestRuntime;
+
 export interface RuntimeExports {
+  startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
+  attachGuestSessionSurface: (handle: number, id: string, width: number, height: number, pixelRatio: number) => RenderSurfaceResult;
+  detachGuestSessionSurface: (handle: number) => RenderSurfaceResult;
+  setGuestSessionVisible: (handle: number, visible: boolean) => RenderSurfaceResult;
+  setGuestSessionSafeArea: (handle: number, top: number, left: number, bottom: number, right: number) => RenderSurfaceResult;
+  stopGuestSession: (handle: number) => Promise<boolean>;
+  getGuestSessionState: (handle: number) => string;
+  getGuestSessionFrames: (handle: number) => string;
+  dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number) => boolean;
   runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
+  getPrivateDiagnosticState: () => string;
+  runPrivateDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
   attachRenderSurface: (id: string, width: number, height: number, pixelRatio?: number) => RenderSurfaceResult;
   detachRenderSurface: () => RenderSurfaceResult;
   setGuestSafeArea: (top: number, left: number, bottom: number, right: number) => void;

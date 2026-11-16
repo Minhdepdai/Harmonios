@@ -31,16 +31,16 @@ void AuditXpcServiceNames(const HmDarwinTrap &frame, bool dispatched)
         }
         if (!valid) continue;
         size_t slot = 0;
-        for (; slot < xpcServiceNameCount; ++slot) {
-            const auto &entry = xpcServiceNames[slot];
+        for (; slot < CurrentSession().xpcServiceNameCount; ++slot) {
+            const auto &entry = CurrentSession().xpcServiceNames[slot];
             if (entry.inspector == inspectingUiSnapshot && entry.destination == uint32_t(frame.arguments[3]) &&
                     entry.dispatched == dispatched && entry.result == frame.result[0] &&
                     !std::strcmp(entry.name, reinterpret_cast<const char *>(name))) break;
         }
-        if (slot == xpcServiceNameCount) {
-            if (slot == std::size(xpcServiceNames)) { ++xpcServiceNameDropped; continue; }
-            ++xpcServiceNameCount;
-            auto &entry = xpcServiceNames[slot];
+        if (slot == CurrentSession().xpcServiceNameCount) {
+            if (slot == std::size(CurrentSession().xpcServiceNames)) { ++CurrentSession().xpcServiceNameDropped; continue; }
+            ++CurrentSession().xpcServiceNameCount;
+            auto &entry = CurrentSession().xpcServiceNames[slot];
             std::memcpy(entry.name, name, length);
             entry.fullSize = size;
             entry.capturedSize = size < sizeof(entry.request) ? size : sizeof(entry.request);
@@ -53,7 +53,7 @@ void AuditXpcServiceNames(const HmDarwinTrap &frame, bool dispatched)
             entry.inspector = inspectingUiSnapshot;
             entry.dispatched = dispatched;
         }
-        ++xpcServiceNames[slot].calls;
+        ++CurrentSession().xpcServiceNames[slot].calls;
     }
 }
 void AuditKeventChanges(const HmDarwinTrap &frame)
@@ -78,7 +78,7 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     auto &used = inspectingUiSnapshot ? uiSnapshot.consoleSize : guestConsoleSize;
     if (!bytes || !size) return;
     if (memmem(bytes, size, "containerViewDrawRect", 21) != nullptr) {
-        g_swiftUIRedLayerReady.store(true, std::memory_order_release);
+        CurrentSession().g_swiftUIRedLayerReady.store(true, std::memory_order_release);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Observed containerViewDrawRect in console! SwiftUI layout complete! Arming immediate scene snapshot!");
     }
@@ -90,11 +90,11 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     constexpr char probePrefix[] = "[HarmoniosProbe] ";
     if (size <= 2048 && size >= sizeof(probePrefix) - 1 &&
             !std::memcmp(bytes, probePrefix, sizeof(probePrefix) - 1) &&
-            probeConsoleMirrors.fetch_add(1, std::memory_order_relaxed) < 128) {
+            CurrentSession().probeConsoleMirrors.fetch_add(1, std::memory_order_relaxed) < 128) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosProbe",
             "%{public}.*s", static_cast<int>(size), reinterpret_cast<const char *>(bytes));
     }
-    const auto mirror = guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
+    const auto mirror = CurrentSession().guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
     if (mirror < 256) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
             "guest %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",

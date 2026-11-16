@@ -1,0 +1,10 @@
+{
+  "module": {
+    "name": "hmruntime",
+    "type": "shared",
+    "description": "$string:module_desc",
+    "deviceTypes": ["phone", "tablet", "2in1"],
+    "deliveryWithInstall": true,
+    "installationFree": false
+  }
+}

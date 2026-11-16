@@ -1,7 +1,7 @@
 #include "scene.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 
@@ -18,13 +18,12 @@ uint64_t GuestObjcRuntimeSymbol(const char *)
 // The matching cache implementation authenticates the old slot and re-signs
 // the replacement with its address discriminator. Preserve Foundation's own
 // preprocessor and the exception it returns; observe only this diagnostic.
-uint64_t previousExceptionPreprocessor = 0;
-bool exceptionObserverInstalled = false;
+
 
 uint64_t GuestObjcRuntimeSymbol(const char *name)
 {
-    const auto *guest = activeGuest ? activeGuest : g_activeGuest;
-    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    const auto *guest = activeGuest ? activeGuest : CurrentSession().g_activeGuest;
+    const auto base = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
     if (!guest || !base || std::memcmp(guest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) return 0;
     for (size_t i = 0; i < HM_TARGET_OBJC_RUNTIME_SYMBOL_COUNT; ++i) {
         const auto &symbol = HM_TARGET_OBJC_RUNTIME_SYMBOLS[i];
@@ -77,7 +76,7 @@ void WorkspaceDefinitionInvoke(WorkspaceDefinitionBlock *block, void *definition
         definition, identity, block->specification);
 }
 
-std::atomic<uint64_t> appleHidDeliveryManager {0};
+
 bool IsLocalHidClient(void *token)
 {
     if (!token) return false;
@@ -88,11 +87,11 @@ bool IsLocalHidClient(void *token)
     const auto selector = reinterpret_cast<Selector>(GuestObjcRuntimeSymbol("_sel_registerName"))("pid");
     const auto imp = reinterpret_cast<GetImp>(GuestObjcRuntimeSymbol("_class_getMethodImplementation"))(objectClass(token), selector);
     using Pid = int32_t (*)(void *, void *);
-    return imp && reinterpret_cast<Pid>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(imp)))(token, selector) == getpid();
+    return imp && reinterpret_cast<Pid>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(imp)))(token, selector) == static_cast<int32_t>(CurrentSession().logicalPid ? CurrentSession().logicalPid : getpid());
 }
 void *AppleHidManagerForClient(void *, void *, void *token)
 {
-    return IsLocalHidClient(token) ? reinterpret_cast<void *>(appleHidDeliveryManager.load(std::memory_order_acquire)) : nullptr;
+    return IsLocalHidClient(token) ? reinterpret_cast<void *>(CurrentSession().appleHidDeliveryManager.load(std::memory_order_acquire)) : nullptr;
 }
 uint64_t AppleHidPermittedRules(void *, void *, void *token)
 {
@@ -144,15 +143,15 @@ void DumpGuestConnectionClass(const char *name)
 
 void RestoreExceptionObserver()
 {
-    if (!exceptionObserverInstalled) return;
+    if (!CurrentSession().exceptionObserverInstalled) return;
     using SetPreprocessor = uint64_t (*)(uint64_t);
-    reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(previousExceptionPreprocessor);
-    exceptionObserverInstalled = false;
+    reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(CurrentSession().previousExceptionPreprocessor);
+    CurrentSession().exceptionObserverInstalled = false;
 }
 
 void *ObserveSceneException(void *exception)
 {
-    const auto previous = previousExceptionPreprocessor;
+    const auto previous = CurrentSession().previousExceptionPreprocessor;
     if (inspectingUiSnapshot) RestoreExceptionObserver();
     if (previous) {
         using Preprocessor = void *(*)(void *);
@@ -206,8 +205,8 @@ void InstallExceptionObserver()
 {
     using SetPreprocessor = uint64_t (*)(uint64_t);
     const auto observer = hm_pac_sign_pointer(reinterpret_cast<uint64_t>(ObserveSceneException), 0, 0);
-    previousExceptionPreprocessor = reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(observer);
-    exceptionObserverInstalled = true;
+    CurrentSession().previousExceptionPreprocessor = reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(observer);
+    CurrentSession().exceptionObserverInstalled = true;
 }
 #endif
 

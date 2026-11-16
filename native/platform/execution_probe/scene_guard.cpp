@@ -27,12 +27,12 @@ extern "C" uint64_t hm_scene_probe_from_guest()
     inspectingUiSnapshot = previousInspecting;
     caughtSignal = previousSignal;
     if (previousProbe && (uiSnapshot.faulted || cancelledByScheduler)) {
-        if (g_establishedWindow.load(std::memory_order_relaxed)) {
+        if (CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
             // Once the UI window has been established, secondary faults or background thread exits
             // should not tear down the UI process. Keep the UI active!
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                 "UI window is established (0x%{public}llx); suppressing bail-out on fault/cancellation",
-                (unsigned long long)g_establishedWindow.load(std::memory_order_relaxed));
+                (unsigned long long)CurrentSession().g_establishedWindow.load(std::memory_order_relaxed));
             uiSnapshot.faulted = false;
         } else {
             caughtSignal = uiSnapshot.signal;
@@ -44,7 +44,7 @@ extern "C" uint64_t hm_scene_probe_from_guest()
         }
     }
     const auto priorRetries = uiSnapshot.retryCount;
-    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5 && !g_establishedWindow.load(std::memory_order_relaxed)) {
+    if (!uiSnapshot.faulted && !cancelledByScheduler && priorRetries < 5 && !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
         timespec now {};
         if (!clock_gettime(CLOCK_MONOTONIC, &now)) {
             uiSnapshot.retryCount = priorRetries + 1;
@@ -97,7 +97,7 @@ extern "C" void hm_clear_ca_renderer_last_report()
 {
     std::lock_guard<std::mutex> lock(caRendererReportMutex);
     caRendererLastReport.clear();
-    caRendererProbeAttempted.store(false, std::memory_order_release);
+    CurrentSession().caRendererProbeAttempted.store(false, std::memory_order_release);
 }
 
 void StoreCaRendererReport(const char *json)

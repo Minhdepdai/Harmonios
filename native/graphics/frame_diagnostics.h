@@ -35,6 +35,8 @@ struct HmFrameDiagnosticRecord {
     uint64_t nonTransparentPixels;
     uint64_t redPixels;
     uint64_t bluePixels;
+    uint64_t guestSessionId = 0;
+    bool presented = true, replayed = false;
 };
 
 struct HmFrameProgress {
@@ -79,3 +81,12 @@ HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence);
 // Formats the records as JSON string.
 std::string hm_frame_diagnostics_to_json(size_t max_count = 32);
 #endif
+
+// Managed-session views must never count another guest's visible frames.
+HmFrameProgress hm_frame_diagnostics_progress_for_session(uint64_t session_id, uint64_t starting_sequence = 0);
+std::string hm_frame_diagnostics_for_session(uint64_t session_id, size_t max_count = 32);
+
+// Background renders are retained separately from proof of visible submission.
+void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,uint32_t height,
+    uint32_t source_stride,uint32_t buffer_stride,uint32_t pixel_format,
+    const uint8_t *pixels,size_t size,bool presented,bool replayed);

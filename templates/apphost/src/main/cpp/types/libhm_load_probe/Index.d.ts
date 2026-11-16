@@ -1,0 +1,116 @@
+export const probeRuntimeLoad: () => string;
+
+export interface ProbeResult {
+  mode: string;
+  status: string;
+  detail: string;
+  value: number;
+  errno: number;
+  signal: number;
+  traps: number;
+  faultPc: string;
+  faultAddress: string;
+  syscall: string;
+  selfRebaseWitness: boolean;
+  dyldEntered: boolean;
+  appExecuted: boolean;
+  requestPath: string;
+  message: string;
+  unsupportedCalls: string;
+}
+
+export interface RuntimeVerificationResult {
+  runtimeExecutionAttempted: boolean;
+  dyldEntered: boolean;
+  runtimeExecutionVerified: boolean;
+  appExecuted: boolean;
+  sceneInjectionEntered: boolean;
+  sceneCreated: boolean;
+  windowCreated: boolean;
+  validFrameGenerated: boolean;
+  secondFrameVerified: boolean;
+  contentUpdateVerified: boolean;
+  redToBlueVerified: boolean;
+  diagnosticTimedOut: boolean;
+  validFrameCount: number;
+  firstValidFrameSequence: number;
+  secondValidFrameSequence: number;
+  latestValidFrameSequence: number;
+  firstValidFrameHash: string;
+  secondValidFrameHash: string;
+  latestValidFrameHash: string;
+  lifecycleStage: string;
+  targetImageStatus: string;
+  runtimeStatus: string;
+  traps: number;
+  signal: number;
+  faultPc: string;
+  faultAddress: string;
+}
+
+export interface DiagnosticsResult {
+  runtime: string;
+  rawProbe: ProbeResult;
+  machoProbe: ProbeResult;
+  packagedProbe: ProbeResult;
+  targetImage: ProbeResult;
+  darwinProbe: ProbeResult;
+  pacProbe: ProbeResult;
+  bootStackProbe: ProbeResult;
+  rebaseProbe: ProbeResult;
+  dyldBootstrap: ProbeResult;
+  runtimeVerification: RuntimeVerificationResult;
+  compatReport: string;
+  caRendererProbe: string;
+  frameDiagnostics: string;
+}
+
+export interface RenderSurfaceResult {
+  success: boolean;
+  attached: boolean;
+  status: string;
+}
+
+export interface NetworkProbeResult {
+  success: boolean;
+  stage: string;
+  errno: number;
+  sent: number;
+  received: number;
+  detail: string;
+}
+
+export interface GuestSurfaceOptions {
+  id: string; width: number; height: number; pixelRatio: number;
+  top: number; left: number; bottom: number; right: number; visible: boolean;
+}
+export interface GuestTargetDescriptor { readonly __nativeGuestTarget: boolean; }
+export interface LoadedGuestRuntime { runtime: RuntimeExports; descriptor: GuestTargetDescriptor; }
+export const loadRuntimeSession: (cacheLibraryName: string) => LoadedGuestRuntime;
+
+export interface RuntimeExports {
+  startGuestSession: (target: GuestTargetDescriptor, executable: string, sysroot: string, surface?: GuestSurfaceOptions) => Promise<number>;
+  attachGuestSessionSurface: (handle: number, id: string, width: number, height: number, pixelRatio: number) => RenderSurfaceResult;
+  detachGuestSessionSurface: (handle: number) => RenderSurfaceResult;
+  setGuestSessionVisible: (handle: number, visible: boolean) => RenderSurfaceResult;
+  setGuestSessionSafeArea: (handle: number, top: number, left: number, bottom: number, right: number) => RenderSurfaceResult;
+  stopGuestSession: (handle: number) => Promise<boolean>;
+  getGuestSessionState: (handle: number) => string;
+  getGuestSessionFrames: (handle: number) => string;
+  dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number) => boolean;
+  runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
+  runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
+  getPrivateDiagnosticState: () => string;
+  runPrivateDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
+  attachRenderSurface: (id: string, width: number, height: number, pixelRatio?: number) => RenderSurfaceResult;
+  detachRenderSurface: () => RenderSurfaceResult;
+  setGuestSafeArea: (top: number, left: number, bottom: number, right: number) => void;
+  dispatchTouchEvent: (type: number, x: number, y: number) => boolean;
+  cancelDiagnostics: () => void;
+  vulkanPreflight: () => string;
+  metalRenderProbe: () => string;
+  caRendererProbe: () => string;
+  getFrameDiagnostics: () => string;
+  resetFrameDiagnostics: () => string;
+}
+export const loadRuntime: (cacheLibraryName: string) => RuntimeExports;

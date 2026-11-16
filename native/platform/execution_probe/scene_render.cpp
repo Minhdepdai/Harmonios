@@ -49,7 +49,6 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
     void *touchClass = getClass("UITouch");
     if (!touchClass) return;
 
-    static void *persistentTouch = nullptr;
 
     int32_t type = 0;
     double touchX = 0, touchY = 0;
@@ -72,11 +71,11 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         }
         activeProbe = &touchJump;
 
-        void *touch = persistentTouch;
+        void *touch = CurrentSession().persistentTouch;
         if (phase == 0 || !touch) {
             void *allocTouch = callObject(touchClass, "alloc");
             touch = allocTouch ? callObject(allocTouch, "init") : nullptr;
-            persistentTouch = touch;
+            CurrentSession().persistentTouch = touch;
         }
         if (!touch) {
             activeProbe = prevProbe;
@@ -289,7 +288,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         }
 
         if (phase == 3 || phase == 4) {
-            persistentTouch = nullptr;
+            CurrentSession().persistentTouch = nullptr;
         }
 
         activeProbe = prevProbe;
@@ -336,8 +335,6 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
     return ctf;
 }
 
-static void *(*g_orig_systemFontOfSize)(void *, void *, double) = nullptr;
-static void *(*g_orig_systemFontOfSizeWeight)(void *, void *, double, double) = nullptr;
 
 static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
     using Dlsym = void *(*)(void *, const char *);
@@ -355,12 +352,10 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
         if (zhStr && cfRelease) cfRelease(zhStr);
         if (font) return font;
     }
-    if (g_orig_systemFontOfSize) return g_orig_systemFontOfSize(self, _cmd, size);
+    if (CurrentSession().g_orig_systemFontOfSize) return CurrentSession().g_orig_systemFontOfSize(self, _cmd, size);
     return nullptr;
 }
 
-static void *(*g_orig_preferredLanguages)(void *, void *) = nullptr;
-static void *(*g_orig_preferredLanguagesForCurrentUser)(void *, void *, bool) = nullptr;
 
 static void *Hooked_preferredLanguages(void *self, void *_cmd) {
     void *arrClass = GuestSceneCalls().getClass("NSArray");
@@ -370,7 +365,7 @@ static void *Hooked_preferredLanguages(void *self, void *_cmd) {
         void *en = GuestSceneCalls().callObjects(strClass, "stringWithUTF8String:", const_cast<char *>("en"));
         return GuestSceneCalls().callObjects(arrClass, "arrayWithObjects:", zh, en, nullptr);
     }
-    if (g_orig_preferredLanguages) return g_orig_preferredLanguages(self, _cmd);
+    if (CurrentSession().g_orig_preferredLanguages) return CurrentSession().g_orig_preferredLanguages(self, _cmd);
     return nullptr;
 }
 
@@ -383,9 +378,8 @@ static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, 
 }
 
 void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
-    static bool fontsRegistered = false;
-    if (fontsRegistered) return;
-    fontsRegistered = true;
+    if (CurrentSession().fontsRegistered) return;
+    CurrentSession().fontsRegistered = true;
 
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -409,16 +403,16 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         void *m1 = classGetInstanceMethod(uiFontMetaClass, selector("systemFontOfSize:"));
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "class_getInstanceMethod(UIFontMeta, systemFontOfSize:) -> %{public}p", m1);
         if (m1) {
-            g_orig_systemFontOfSize = reinterpret_cast<void *(*)(void *, void *, double)>(
+            CurrentSession().g_orig_systemFontOfSize = reinterpret_cast<void *(*)(void *, void *, double)>(
                 methodSetImp(m1, reinterpret_cast<void *>(&Hooked_systemFontOfSize)));
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:] -> Hooked_systemFontOfSize (orig=%{public}p)", g_orig_systemFontOfSize);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:] -> Hooked_systemFontOfSize (orig=%{public}p)", CurrentSession().g_orig_systemFontOfSize);
         }
         void *m2 = classGetInstanceMethod(uiFontMetaClass, selector("systemFontOfSize:weight:"));
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "class_getInstanceMethod(UIFontMeta, systemFontOfSize:weight:) -> %{public}p", m2);
         if (m2) {
-            g_orig_systemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
+            CurrentSession().g_orig_systemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
                 methodSetImp(m2, reinterpret_cast<void *>(&Hooked_systemFontOfSizeWeight)));
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:weight:] -> Hooked_systemFontOfSizeWeight (orig=%{public}p)", g_orig_systemFontOfSizeWeight);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:weight:] -> Hooked_systemFontOfSizeWeight (orig=%{public}p)", CurrentSession().g_orig_systemFontOfSizeWeight);
         }
 
         void *localeClass = getClass("NSLocale");
@@ -426,13 +420,13 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         if (localeMetaClass) {
             void *mPref = classGetInstanceMethod(localeMetaClass, selector("preferredLanguages"));
             if (mPref) {
-                g_orig_preferredLanguages = reinterpret_cast<void *(*)(void *, void *)>(
+                CurrentSession().g_orig_preferredLanguages = reinterpret_cast<void *(*)(void *, void *)>(
                     methodSetImp(mPref, reinterpret_cast<void *>(&Hooked_preferredLanguages)));
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [NSLocale preferredLanguages] -> Hooked_preferredLanguages");
             }
             void *mPrefUser = classGetInstanceMethod(localeMetaClass, selector("_preferredLanguagesForCurrentUser:"));
             if (mPrefUser) {
-                g_orig_preferredLanguagesForCurrentUser = reinterpret_cast<void *(*)(void *, void *, bool)>(
+                CurrentSession().g_orig_preferredLanguagesForCurrentUser = reinterpret_cast<void *(*)(void *, void *, bool)>(
                     methodSetImp(mPrefUser, reinterpret_cast<void *>(&Hooked_preferredLanguagesForCurrentUser)));
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [NSLocale _preferredLanguagesForCurrentUser:] -> Hooked_preferredLanguagesForCurrentUser");
             }
@@ -702,10 +696,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         // guest lays out within the HarmonyOS notch / navigation area. The guest
         // screen has no native notion of the host cutout, so add it here.
         if (rootViewController) {
-            const double safeTop = g_safeTop.load(std::memory_order_acquire);
-            const double safeLeft = g_safeLeft.load(std::memory_order_acquire);
-            const double safeBottom = g_safeBottom.load(std::memory_order_acquire);
-            const double safeRight = g_safeRight.load(std::memory_order_acquire);
+            const double safeTop = CurrentSession().g_safeTop.load(std::memory_order_acquire);
+            const double safeLeft = CurrentSession().g_safeLeft.load(std::memory_order_acquire);
+            const double safeBottom = CurrentSession().g_safeBottom.load(std::memory_order_acquire);
+            const double safeRight = CurrentSession().g_safeRight.load(std::memory_order_acquire);
             if (safeTop > 0 || safeBottom > 0 || safeLeft > 0 || safeRight > 0) {
                 const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
                 if (setInsetsImp) {
@@ -787,7 +781,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         {
             uint32_t pixelWidth = 0, pixelHeight = 0;
             if (hm_harmony_surface_get_geometry(&pixelWidth, &pixelHeight) && pixelWidth && pixelHeight) {
-                const float scale = hm_process_display_scale(activeProcess ? activeProcess : g_activeProcess);
+                const float scale = hm_process_display_scale(activeProcess ? activeProcess : CurrentSession().g_activeProcess);
                 if (scale > 0) assigned = {0, 0, pixelWidth / scale, pixelHeight / scale};
             }
         }
@@ -850,7 +844,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 subviews ? callCount(subviews, "count") : 0, rootView ? callCount(rootView, "isHidden") : 0);
             logColor("Root layer background", layerBackground);
             logColor("Root view background", viewBackground);
-            static bool hostingMethodsDumped = false;
+            auto &hostingMethodsDumped = CurrentSession().hostingMethodsDumped;
             if (!hostingMethodsDumped) {
                 hostingMethodsDumped = true;
                 using CopyMethods = void **(*)(void *, unsigned *);
@@ -1061,7 +1055,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "SFSymbol classes: SFSymbolAssets=%{public}p SFSymbolImage=%{public}p UIImage=%{public}p CUICatalog=%{public}p",
                 getClass("_SFSymbolAssets"), getClass("_SFSymbolImage"), getClass("UIImage"), getClass("CUICatalog"));
-            static bool symbolClassesDumped = false;
+            auto &symbolClassesDumped = CurrentSession().symbolClassesDumped;
             if (!symbolClassesDumped) {
                 symbolClassesDumped = true;
                 using CopyClasses = void **(*)(uint32_t *);
@@ -1159,23 +1153,19 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             const auto createCS = reinterpret_cast<CreateColorSpace>(hm_pac_sign_pointer(base + 0x3c434d4, 0, 0));
 
             // Generate the canonical 96x96 6x6 color checkerboard raw RGBA texels
-            static std::vector<uint8_t> checkerRgba(96 * 96 * 4, 255);
-            static bool checkerInit = false;
-            if (!checkerInit) {
-                checkerInit = true;
+            static const std::vector<uint8_t> checkerRgba = [] {
+                std::vector<uint8_t> pixels(96 * 96 * 4, 255);
                 for (int y = 0; y < 96; ++y) {
                     for (int x = 0; x < 96; ++x) {
-                        int bx = x / 16;
-                        int by = y / 16;
-                        int colorIdx = (bx + by) % 3;
-                        size_t p = (y * 96 + x) * 4;
-                        checkerRgba[p + 0] = (colorIdx == 0) ? 255 : 0;
-                        checkerRgba[p + 1] = (colorIdx == 1) ? 255 : 0;
-                        checkerRgba[p + 2] = (colorIdx == 2) ? 255 : 0;
-                        checkerRgba[p + 3] = 255;
+                        const int colorIdx = (x / 16 + y / 16) % 3;
+                        const size_t p = (y * 96 + x) * 4;
+                        pixels[p + 0] = colorIdx == 0 ? 255 : 0;
+                        pixels[p + 1] = colorIdx == 1 ? 255 : 0;
+                        pixels[p + 2] = colorIdx == 2 ? 255 : 0;
                     }
                 }
-            }
+                return pixels;
+            }();
             if (cgDataCreateWithData && cgImgCreate && createCS) {
                 void *prov = cgDataCreateWithData(nullptr, checkerRgba.data(), checkerRgba.size(), nullptr);
                 void *cs = createCS();
@@ -1290,7 +1280,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "BitmapCtx: cs=%{public}p ctx=%{public}p", colorSpace, ctx);
                 if (ctx) {
-                    static bool bitmapFormatProbeDone = false;
+                    auto &bitmapFormatProbeDone = CurrentSession().bitmapFormatProbeDone;
                     if (!bitmapFormatProbeDone) {
                         bitmapFormatProbeDone = true;
                         using FillColor = void (*)(void *, double, double, double, double);

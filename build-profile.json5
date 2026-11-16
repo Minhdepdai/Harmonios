@@ -43,6 +43,17 @@
   "modules": [
     { "name": "ioscache", "srcPath": "./ioscache",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "hmruntime", "srcPath": "./hmruntime",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    // BEGIN GENERATED GUEST MODULES
+    { "name": "guest_contentmatrixb_2db154a6", "srcPath": "./apps/guest_contentmatrixb_2db154a6",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_netecho_44ed6b41", "srcPath": "./apps/guest_netecho_44ed6b41",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    {"name": "guest_contentmatrixa_44eb1db5", "srcPath": "./apps/guest_contentmatrixa_44eb1db5", "targets": [{"name": "default", "applyToProducts": ["default"]}]},
+    {"name": "guest_dualcountera_1c93fad6", "srcPath": "./apps/guest_dualcountera_1c93fad6", "targets": [{"name": "default", "applyToProducts": ["default"]}]},
+    {"name": "guest_dualcounterb_42a2bb6f", "srcPath": "./apps/guest_dualcounterb_42a2bb6f", "targets": [{"name": "default", "applyToProducts": ["default"]}]},
+    // END GENERATED GUEST MODULES
     {
       "name": "harmonios",
       "srcPath": "./harmonios",

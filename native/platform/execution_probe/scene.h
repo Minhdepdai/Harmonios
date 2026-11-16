@@ -17,7 +17,6 @@ void SceneDelegateWillConnectOnMain(void *context);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 
-extern std::atomic<uint64_t> appleHidDeliveryManager;
 void InstallExceptionObserver();
 void *AppleHidManagerForClient(void *, void *, void *token);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);

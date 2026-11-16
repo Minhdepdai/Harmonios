@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -47,10 +47,22 @@ interface CompatReport {
   error?: string;
 }
 
+interface GuestMetadata {
+  name: string;
+  bundleId: string;
+  moduleName: string;
+  abilityName: string;
+  version?: string;
+  size?: string;
+  icon?: string;
+}
+
 interface AppItem {
   id: string;
   name: string;
   bundleId: string;
+  moduleName: string;
+  abilityName: string;
   icon: ResourceStr;
   versionInfo: string;
   isRunnable: boolean;
@@ -93,6 +105,7 @@ struct Index {
   private settingsListScroller: Scroller = new Scroller();
 
   private runtime?: RuntimeExports;
+  private cacheMigrationStarted: boolean = false;
   private handledNetworkProbeRequest: number = 0;
   private networkProbeInFlight: boolean = false;
 
@@ -107,6 +120,7 @@ struct Index {
     // entry that starts an app; otherwise the first Open becomes a slow second
     // runtime boot and presents a black surface while the old run is cancelled.
     this.loadInstalledApps();
+    this.migrateSharedCacheData();
     this.appendLog('system', `Vulkan preflight: ${this.ensureRuntime().vulkanPreflight()}`);
     this.runStoredNetworkProbe();
   }
@@ -145,124 +159,113 @@ struct Index {
     this.loadInstalledApps();
   }
 
-  private resolveAppIcon(appDirectory: string, manifestIcon?: string): ResourceStr {
-    try {
-      if (manifestIcon) {
-        if (fs.accessSync(manifestIcon)) {
-          return `file://${manifestIcon}`;
-        }
-        const fromAppDir = `${appDirectory}/${manifestIcon}`;
-        if (fs.accessSync(fromAppDir)) {
-          return `file://${fromAppDir}`;
-        }
-      }
-      if (fs.accessSync(appDirectory)) {
-        const files = fs.listFileSync(appDirectory);
-        let candidate = files.find((f: string) => f.toLowerCase().includes('icon') && f.endsWith('.png'));
-        if (!candidate) {
-          candidate = files.find((f: string) => f.endsWith('.png'));
-        }
-        if (candidate) {
-          return `file://${appDirectory}/${candidate}`;
-        }
-      }
-    } catch (_) {}
-    return $r('app.media.startIcon');
-  }
-
-  private getAppSize(appDir: string, fallbackSize: string): string {
-    try {
-      if (fs.accessSync(appDir)) {
-        let total = 0;
-        const calcDir = (dir: string): void => {
-          const files = fs.listFileSync(dir);
-          for (const f of files) {
-            const p = `${dir}/${f}`;
-            try {
-              const stat = fs.statSync(p);
-              if (stat.isDirectory()) {
-                calcDir(p);
-              } else {
-                total += stat.size;
-              }
-            } catch (_) {}
-          }
-        };
-        calcDir(appDir);
-        if (total > 0) {
-          if (total < 1024 * 1024) {
-            return `${Math.round(total / 1024)} KB`;
-          } else {
-            return `${(total / (1024 * 1024)).toFixed(1)} MB`;
-          }
-        }
-      }
-    } catch (_) {}
-    return fallbackSize;
-  }
-
-  private async loadInstalledApps(): Promise<void> {
-    const list: AppItem[] = [];
-    try {
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const targetManifestBytes = await context.resourceManager.getRawFileContent('target/manifest.json');
-      const manifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
-        new Uint8Array(targetManifestBytes.buffer.slice(targetManifestBytes.byteOffset,
-          targetManifestBytes.byteOffset + targetManifestBytes.byteLength))
-      )) as TargetManifest;
-      this.name = manifest.name;
-      this.bundleId = manifest.bundleId;
-
-      const appDir = `${context.filesDir}/apps/${manifest.bundleDirectory}`;
-      const icon = this.resolveAppIcon(appDir, manifest.icon);
-      const version = manifest.version || '1.0';
-      const size = manifest.size || (manifest.name === 'SwiftUIHelloWorld' ? '92 KB' : this.getAppSize(appDir, '92 KB'));
-      const desc = `${version} · ${manifest.bundleId} · ${size}`;
-
-      list.push({
-        id: manifest.bundleId,
-        name: manifest.name,
-        bundleId: manifest.bundleId,
-        icon: icon,
-        versionInfo: desc,
-        isRunnable: true
-      });
-    } catch (e) {
-      hilog.warn(0x484d, 'Harmonios', 'Failed to load target manifest: %{public}s', String(e));
+  private resolveGuestIcon(manifestIcon?: string): ResourceStr {
+    const icon = manifestIcon?.trim();
+    if (!icon) {
+      return $r('app.media.startIcon');
     }
+    return icon.startsWith('/') ? `file://${icon}` : icon;
+  }
 
+  private async copyMissingTree(source: string, destination: string): Promise<void> {
+    if (!fs.accessSync(destination)) fs.mkdirSync(destination, true);
+    for (const entry of fs.listFileSync(source)) {
+      const from = `${source}/${entry}`;
+      const to = `${destination}/${entry}`;
+      if (fs.statSync(from).isDirectory()) {
+        await this.copyMissingTree(from, to);
+      } else if (!fs.accessSync(to)) {
+        await fs.copyFile(from, to);
+      }
+    }
+  }
+
+  private async migrateSharedCacheData(): Promise<void> {
+    if (this.cacheMigrationStarted) return;
+    this.cacheMigrationStarted = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const appsDir = `${context.filesDir}/apps`;
-      if (fs.accessSync(appsDir)) {
-        const entries = fs.listFileSync(appsDir);
-        for (const entry of entries) {
-          if (entry.endsWith('.app') && !list.some(a => a.name === entry.replace('.app', '') || a.id === entry.replace('.app', ''))) {
-            const manifestPath = `${appsDir}/${entry}/manifest.json`;
-            if (fs.accessSync(manifestPath)) {
-              try {
-                const content = fs.readTextSync(manifestPath);
-                const extra = JSON.parse(content) as TargetManifest;
-                const appDir = `${appsDir}/${entry}`;
-                const icon = this.resolveAppIcon(appDir, extra.icon);
-                const version = extra.version || '1.0';
-                const size = extra.size || this.getAppSize(appDir, '128 MB');
-                list.push({
-                  id: extra.bundleId,
-                  name: extra.name,
-                  bundleId: extra.bundleId,
-                  icon: icon,
-                  versionInfo: `${version} · ${extra.bundleId} · ${size}`,
-                  isRunnable: true
-                });
-              } catch (_) {}
+      const sharedDirectory = `${context.getApplicationContext().filesDir}/sysroot`;
+      const legacyDirectory = `${context.filesDir}/sysroot`;
+      if (fs.accessSync(legacyDirectory)) {
+        this.appendLog('system', 'Migrating missing sysroot resources to the shared application directory...');
+        await this.copyMissingTree(legacyDirectory, sharedDirectory);
+        this.appendLog('system', 'Shared sysroot migration completed');
+        hilog.info(0x484d, 'Harmonios', 'Migrated missing sysroot resources to %{public}s', sharedDirectory);
+      }
+    } catch (error) {
+      hilog.error(0x484d, 'Harmonios', 'Shared cache-data migration failed: %{public}s', String(error));
+      this.appendLog('system', `Shared cache-data migration failed: ${String(error)}`);
+    }
+  }
+
+  private loadInstalledApps(): void {
+    const byBundle = new Map<string, AppItem>();
+    try {
+      const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
+      const bundleInfo = bundleManager.getBundleInfoForSelfSync(flags);
+      const modules = bundleInfo.hapModulesInfo || [];
+      for (const moduleInfo of modules) {
+        const metadataEntries = moduleInfo.metadata || [];
+        for (const metadata of metadataEntries) {
+          if (metadata.name !== 'harmonios.guest') {
+            continue;
+          }
+          try {
+            const guest = JSON.parse(metadata.value) as GuestMetadata;
+            if (!guest.name || !guest.bundleId || !guest.moduleName || !guest.abilityName) {
+              hilog.warn(0x484d, 'Harmonios', 'Ignoring incomplete guest metadata in %{public}s', moduleInfo.name);
+              continue;
             }
+            const version = guest.version || '1.0';
+            const versionInfo = guest.size ? `${version} · ${guest.bundleId} · ${guest.size}` :
+              `${version} · ${guest.bundleId}`;
+            byBundle.set(guest.bundleId, {
+              id: guest.bundleId,
+              name: guest.name,
+              bundleId: guest.bundleId,
+              moduleName: guest.moduleName,
+              abilityName: guest.abilityName,
+              icon: this.resolveGuestIcon(guest.icon),
+              versionInfo: versionInfo,
+              isRunnable: true
+            });
+          } catch (error) {
+            hilog.warn(0x484d, 'Harmonios', 'Failed to parse guest metadata in %{public}s: %{public}s',
+              moduleInfo.name, String(error));
           }
         }
       }
-    } catch (_) {}
+    } catch (error) {
+      hilog.warn(0x484d, 'Harmonios', 'Failed to enumerate installed guest modules: %{public}s', String(error));
+    }
+    this.appsList = Array.from(byBundle.values());
+  }
 
-    this.appsList = list;
+  private enterSimulator(): void {
+    this.loadInstalledApps();
+    const springBoard = this.appsList.find((app: AppItem) => app.bundleId === 'com.apple.springboard');
+    if (!springBoard) {
+      this.getUIContext().getPromptAction().showToast({
+        message: 'SpringBoard 尚未安装，无法进入模拟器', duration: 3000
+      });
+      return;
+    }
+    this.ensureRuntime().cancelDiagnostics();
+    this.detachRenderSurface();
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const want: Want = {
+      bundleName: 'fun.oboard.hamintosh', moduleName: springBoard.moduleName,
+      abilityName: springBoard.abilityName,
+      parameters: { 'bundleId': springBoard.bundleId, 'appName': springBoard.name }
+    };
+    context.startAbility(want).catch((error: BusinessError) => {
+      this.getUIContext().getPromptAction().showToast({
+        message: `无法启动 SpringBoard: ${error.message}`, duration: 3000
+      });
+    });
   }
 
   private appendLog(type: 'guest' | 'system', line: string): void {
@@ -344,8 +347,8 @@ struct Index {
       const shortcutId = this.shortcutIdFor(app);
       const want: Want = {
         bundleName: 'fun.oboard.hamintosh',
-        moduleName: 'harmonios',
-        abilityName: 'HarmoniosSpecifiedAbility',
+        moduleName: app.moduleName,
+        abilityName: app.abilityName,
         parameters: {
           'bundleId': app.bundleId,
           'appName': app.name
@@ -457,7 +460,7 @@ struct Index {
         }
         await this.copyResource(context, `target/bundle/${relative}`, path);
       }
-      await this.loadInstalledApps();
+      this.loadInstalledApps();
       const sysrootManifestBytes = await context.resourceManager.getRawFileContent('sysroot/manifest.json');
       const sysrootManifest = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(
         new Uint8Array(sysrootManifestBytes.buffer.slice(sysrootManifestBytes.byteOffset,
@@ -637,18 +640,9 @@ struct Index {
         .backgroundColor($r('sys.color.ohos_id_color_component_normal'))
         .borderRadius(14)
       } else {
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-            .fontSize(14)
-            .fontColor(['#34C759'])
-          Text('Darwin Ready')
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .padding({ left: 8, right: 10, top: 4, bottom: 4 })
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(12)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        Button('进入模拟器')
+          .fontSize(12)
+          .onClick(() => this.enterSimulator())
       }
     }
     .width('100%')
@@ -676,18 +670,9 @@ struct Index {
 
         Blank()
 
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-            .fontSize(14)
-            .fontColor(['#34C759'])
-          Text('Darwin Ready')
-            .fontSize(12)
-            .fontColor($r('app.color.text_secondary'))
-        }
-        .padding({ left: 8, right: 10, top: 4, bottom: 4 })
-        .backgroundColor($r('app.color.card_background'))
-        .borderRadius(12)
-        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        Button('进入模拟器')
+          .fontSize(12)
+          .onClick(() => this.enterSimulator())
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 8 })
@@ -764,15 +749,25 @@ struct Index {
                   this.detachRenderSurface();
                   const want: Want = {
                     bundleName: 'fun.oboard.hamintosh',
-                    abilityName: 'HarmoniosSpecifiedAbility',
-                    moduleName: 'harmonios'
+                    abilityName: app.abilityName,
+                    moduleName: app.moduleName
                   };
                   const params: Record<string, Object> = {
                     'bundleId': app.bundleId,
                     'appName': app.name
                   };
                   want.parameters = params;
-                  context.startAbility(want);
+                  // Bring a singleton forward without restarting the host.
+                  // Dynamic ability isolation applies to PC/tablet; phones
+                  // require a separate Harmony bundle for each live guest.
+                  context.startAbility(want).catch((error: BusinessError) => {
+                    hilog.error(0x484d, 'Harmonios', 'Guest restart failed: %{public}d %{public}s',
+                      error.code, error.message);
+                    this.getUIContext().getPromptAction().showToast({
+                      message: `Unable to open ${app.name}: ${error.message}`,
+                      duration: 2500
+                    });
+                  });
                 }
               })
             }

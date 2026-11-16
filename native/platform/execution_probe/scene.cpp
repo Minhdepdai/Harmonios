@@ -18,8 +18,8 @@ extern "C" int HmProbeUiScene()
     // This independent post-run scene probe must not inherit the original App
     // run's stop gate. Other worker threads retain their own stop state.
     guestStopping = nullptr;
-    const auto *guest = activeGuest ? activeGuest : g_activeGuest;
-    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    const auto *guest = activeGuest ? activeGuest : CurrentSession().g_activeGuest;
+    const auto base = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "HmProbeUiScene: guest=%{public}p base=%{public}p",
         guest, reinterpret_cast<void*>(base));
     if (!guest) return 0;
@@ -33,7 +33,7 @@ return GuestSceneCalls{}.Probe(guest, base);
 int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
 {
     static constexpr bool kRunOffscreenProbeDuringWindowBringup = false;
-    if (kRunOffscreenProbeDuringWindowBringup && !caRendererProbeAttempted.exchange(true, std::memory_order_acq_rel)) {
+    if (kRunOffscreenProbeDuringWindowBringup && !CurrentSession().caRendererProbeAttempted.exchange(true, std::memory_order_acq_rel)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
             "probe thread isMain=%{public}llu", callCount(getClass("NSThread"), "isMainThread"));
         std::vector<char> caProbeJson(16384, 0);
@@ -50,8 +50,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     const auto priorFailurePc = uiSnapshot.faultPc;
     const auto priorWorkspaceFaultPc = uiSnapshot.workspaceFaultPc;
     const auto priorWindow = uiSnapshot.window;
-    const auto established = g_establishedWindow.load(std::memory_order_acquire) ?
-        g_establishedWindow.load(std::memory_order_acquire) : priorWindow;
+    const auto established = CurrentSession().g_establishedWindow.load(std::memory_order_acquire) ?
+        CurrentSession().g_establishedWindow.load(std::memory_order_acquire) : priorWindow;
     if (established && HasPendingGuestTouch()) {
         void *existingWindow = reinterpret_cast<void *>(established);
         void *application = callObject(getClass("UIApplication"), "sharedApplication");
@@ -118,13 +118,13 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     uint8_t earlyB = 0xee, bssB = 0xee;
     uint32_t earlyG = 0xeeeeeeee, g3544v = 0xeeeeeeee, slotV = 0xeeeeeeee;
     if (activeGuest) {
-        if (g_rsEarlyByte) hm_guest_copy_in(activeGuest, g_rsEarlyByte, &earlyB, 1);
-        if (g_rsBssFlag) hm_guest_copy_in(activeGuest, g_rsBssFlag, &bssB, 1);
-        if (g_rsEarlyGlobal) hm_guest_copy_in(activeGuest, g_rsEarlyGlobal,
+        if (CurrentSession().g_rsEarlyByte) hm_guest_copy_in(activeGuest, CurrentSession().g_rsEarlyByte, &earlyB, 1);
+        if (CurrentSession().g_rsBssFlag) hm_guest_copy_in(activeGuest, CurrentSession().g_rsBssFlag, &bssB, 1);
+        if (CurrentSession().g_rsEarlyGlobal) hm_guest_copy_in(activeGuest, CurrentSession().g_rsEarlyGlobal,
             reinterpret_cast<uint8_t *>(&earlyG), 4);
-        if (g_rs3544) hm_guest_copy_in(activeGuest, g_rs3544,
+        if (CurrentSession().g_rs3544) hm_guest_copy_in(activeGuest, CurrentSession().g_rs3544,
             reinterpret_cast<uint8_t *>(&g3544v), 4);
-        if (g_rsBootstrapSlot) hm_guest_copy_in(activeGuest, g_rsBootstrapSlot,
+        if (CurrentSession().g_rsBootstrapSlot) hm_guest_copy_in(activeGuest, CurrentSession().g_rsBootstrapSlot,
             reinterpret_cast<uint8_t *>(&slotV), 4);
     }
     const uint32_t serverPort = renderServerPort ? renderServerPort(nullptr) : 0;
@@ -137,9 +137,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     // libxpc lookup-connection witness: the send path (0x18059dae8) reads
     // x25=[0x1e016b000+120], x24=[x25+24] (connection object), sends to
     // [x24+24] (full 64-bit struct pointer to xpc_pipe).
-    if (activeGuest && g_libxpcPage) {
+    if (activeGuest && CurrentSession().g_libxpcPage) {
         uint64_t root = 0;
-        if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120,
+        if (hm_guest_copy_in(activeGuest, CurrentSession().g_libxpcPage + 120,
                 reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
             uint64_t conn = 0;
             if (hm_guest_copy_in(activeGuest, root + 24,
@@ -200,16 +200,16 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     // mechanism broken" from "CA's call context differs".
     {
         using BootstrapLookUp = uint32_t (*)(uint32_t, const char *, uint32_t *);
-        const auto lookUp = reinterpret_cast<BootstrapLookUp>(g_rsLookUpFn);
+        const auto lookUp = reinterpret_cast<BootstrapLookUp>(CurrentSession().g_rsLookUpFn);
         uint32_t outPort = 0;
         const uint32_t lu = lookUp && slotV != 0xeeeeeeee && slotV != 0
             ? lookUp(slotV, "com.apple.CARenderServer", &outPort) : 0xdead;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "bootstrap_look_up(CARenderServer)=%{public}x out=0x%{public}x (fn=0x%{public}llx)",
-            lu, outPort, (unsigned long long)g_rsLookUpFn);
-        if (activeGuest && g_libxpcPage) {
+            lu, outPort, (unsigned long long)CurrentSession().g_rsLookUpFn);
+        if (activeGuest && CurrentSession().g_libxpcPage) {
             uint64_t root = 0;
-            if (hm_guest_copy_in(activeGuest, g_libxpcPage + 120, reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
+            if (hm_guest_copy_in(activeGuest, CurrentSession().g_libxpcPage + 120, reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
                 uint64_t conn = 0;
                 if (hm_guest_copy_in(activeGuest, root + 24, reinterpret_cast<uint8_t *>(&conn), 8) == 0 && conn) {
                     uint64_t connSend = 0;
@@ -245,7 +245,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     uiSnapshot.application = reinterpret_cast<uint64_t>(application);
     if (!application) return 0;
     EnsureFontsInitialized(base);
-    applicationEstablished.store(true, std::memory_order_release);
+    CurrentSession().applicationEstablished.store(true, std::memory_order_release);
     const char *const applicationSelectors[] = {
         "_createSceneForSession:",
         "_createSceneForSession:withTransitionContext:",
@@ -335,7 +335,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 }
                 void *serverClass = getClass("BKHIDEventDeliveryManagerServer");
                 if (serverClass && manager && adapterClass) {
-                    appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
+                    CurrentSession().appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
                     void *adapter = callObject(callObject(adapterClass, "alloc"), "init");
                     void *server = callObjects(callObject(serverClass, "alloc"),
                         "initWithDeliveryManagerProvider:ruleChangeAuthority:", adapter, adapter);
@@ -460,7 +460,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // BackBoard HID bootstrap can assert off the main queue
                     // (BRK #0). Guard it independently of scene creation and
                     // stop retrying once an attempt has faulted.
-                    static bool appleHidSetupFaulted = false;
+                    auto &appleHidSetupFaulted = CurrentSession().appleHidSetupFaulted;
                     if (!appleHidSetupFaulted && !uiSnapshot.appleHidServerActivated) {
                         sigjmp_buf hidSetupJump;
                         auto *prevHidProbe = activeProbe;
@@ -496,7 +496,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Apple HID: adapter class=%{public}p", adapterClass);
                             if (serverClass && manager && adapterClass) {
-                                appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
+                                CurrentSession().appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager), std::memory_order_release);
                                 void *adapter = callObject(callObject(adapterClass, "alloc"), "init");
                                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Apple HID: server init");
                                 void *server = callObjects(callObject(serverClass, "alloc"),
@@ -617,7 +617,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace falling back to pseudoScene");
                     // One-shot: dump the class-side method surface so a missing or
                     // renamed pseudoScene factory shows up in the device log.
-                    static bool fbsMethodsDumped = false;
+                    auto &fbsMethodsDumped = CurrentSession().fbsMethodsDumped;
                     if (fbsClass && !fbsMethodsDumped) {
                         fbsMethodsDumped = true;
                         using CopyMethods = void **(*)(void *, uint32_t *);
@@ -650,7 +650,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         "FBSScene class=%{public}p respondsPseudo=%{public}d pseudoResult=%{public}p spec=%{public}p uuid=%{public}p",
                         fbsClass, respondsPseudo ? 1 : 0, fbsScene, specification, uuid);
                 }
-                static bool sceneConnectionMethodsDumped = false;
+                auto &sceneConnectionMethodsDumped = CurrentSession().sceneConnectionMethodsDumped;
                 if (!sceneConnectionMethodsDumped) {
                     sceneConnectionMethodsDumped = true;
                     DumpGuestConnectionClass("FBSScene");
@@ -668,7 +668,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 // +[BKSHIDEventDeliveryManager sharedInstance] asserts (BRK #0)
                 // off the main queue on iOS 27. Probe it exactly once under its
                 // own signal guard, then leave scene creation undisturbed.
-                static bool bksDeliveryProbeFaulted = false;
+                auto &bksDeliveryProbeFaulted = CurrentSession().bksDeliveryProbeFaulted;
                 void *bksDelivery = nullptr;
                 if (bksDeliveryClass && !bksDeliveryProbeFaulted) {
                     sigjmp_buf hidJump;
@@ -975,7 +975,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         }
     }
     uiSnapshot.window = reinterpret_cast<uint64_t>(window);
-    if (window) g_establishedWindow.store(reinterpret_cast<uint64_t>(window), std::memory_order_release);
+    if (window) CurrentSession().g_establishedWindow.store(reinterpret_cast<uint64_t>(window), std::memory_order_release);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Final window: %{public}p", window);
     InspectWindow(window, application, guest, base);
     uiSnapshot.inspected = true;

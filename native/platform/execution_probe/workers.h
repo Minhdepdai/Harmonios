@@ -4,7 +4,6 @@
 #if defined(__aarch64__)
 namespace hm::probe {
 struct GuestWorkers;
-extern std::atomic<GuestWorkers *> g_activeWorkers;
 struct GuestWorkers {
     struct Worker {
         uint64_t allocation = 0, workloop = 0;
@@ -23,6 +22,7 @@ struct GuestWorkers {
     HmProcess *process;
     const HmCacheImage *cache;
     const uint8_t *app;
+    GuestSessionState *session;
     std::atomic<bool> stopping {false};
     std::atomic<bool> timedOut {false};
     std::mutex timerMutex;

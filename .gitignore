@@ -1,3 +1,7 @@
+# Documentation site
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+
 # HarmonyOS / DevEco build state
 node_modules/
 oh_modules/
@@ -29,6 +33,9 @@ venv/
 /harmonios/src/main/resources/rawfile/target/
 /harmonios/src/main/resources/rawfile/sysroot/
 /harmonios/src/main/resources/rawfile/probes/
+/apps/
+/templates/apphost/src/main/resources/rawfile/sysroot/
+/templates/apphost/src/main/resources/rawfile/probes/
 
 # App, firmware, extracted Apple code and crash data
 *.ipa
@@ -73,3 +80,9 @@ Thumbs.db
 /external_refs/
 runtime/artifacts/
 artifacts/
+
+# External inputs and generated probe packages
+/external_refs
+/probes/*/artifact/
+
+/probes/DualGuestAcceptance/artifact-*/

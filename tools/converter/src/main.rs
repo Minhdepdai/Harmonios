@@ -16,7 +16,8 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa|App.app> [--device <id>] [--launch] [--guest-only]
+    harmonios install <App.ipa|App.app> [--device <id>] [--launch]
+    harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
     harmonios apps
@@ -33,6 +34,8 @@ Advanced commands:
     harmonios remove <app_dir_or_bundle> [--device <id>]
     harmonios prepare-ipa <App.ipa>
     harmonios pack-macho <Mach-O> <output_dir> [--role target|bootstrap|dyld]
+    harmonios audit-arm64e-target <Mach-O>
+    harmonios prepare-arm64e-experiment <Mach-O> <output>
     harmonios prepare-bootstrap <dyld> <cache> <output_dir>
     harmonios pack-probe <image> <assembly>
     harmonios pack-darwin-probe <output_dir>
@@ -45,7 +48,9 @@ Advanced commands:
     harmonios cache-address <cache> <address> [--runtime-base <base>]
     harmonios cache-objc-class <cache> <classref_VM_address>
     harmonios cache-selector <cache> <stub_VM_address>
-    harmonios pack-cache <cache> <output_dir> --pages <config> [--clang <path>]
+    harmonios pack-cache <cache> <output_dir> --pages <config> [--clang <path>] [--soname <name>]
+    harmonios pack-cache <cache> --audit-full
+    harmonios verify-relinked-cache <ELF> <package.json>
     harmonios pack-cache-data <cache> <output_file>
     harmonios pack-objc-trampolines <dylib> <output_dir> [--pools 8]
     harmonios pack-objc-trampolines <dylib> --verify-elf <ELF>
@@ -60,6 +65,7 @@ Advanced commands:
     harmonios stage-sysroot <source_dir> [--output <directory>]
     harmonios stage-system-resources <source_dir> <paths...> [--output <directory>]
     harmonios fetch-zip-member <URL> <member> <output_file> [--workers 16]
+    harmonios inspect-zip-member <URL> <member>
     harmonios extract-sysroot <archive> <output_dir> --ipsw <path> --pem-db <path>
     harmonios extract-bootstrap <archive> <output_dir> --ipsw <path> --cache <cache>
     harmonios render-probe
@@ -185,7 +191,7 @@ fn main() {
             }
             cmd_convert(Path::new(&args[2]), out)
         }
-        "install" | "run" | "debug" | "apps" => toolkit::app_command(&args[1..]),
+        "install" | "run" | "debug" | "setup" | "apps" => toolkit::app_command(&args[1..]),
         "list" => {
             let mut device_opt = None;
             if args.len() >= 4 && args[2] == "--device" {
@@ -211,6 +217,10 @@ fn main() {
         }
         "build"
         | "sign"
+        | "verify-relinked-cache"
+        | "audit-arm64e-target"
+        | "prepare-arm64e-experiment"
+        | "inspect-zip-member"
         | "fetch-zip-member"
         | "fetch-zip-member-aria2"
         | "extract-sysroot"

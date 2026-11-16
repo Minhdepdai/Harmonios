@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Install the two small UIKit acceptance modules, observe one original guest.
+
+Saves observations rather than collapsing frame, timer, network and input into
+one PASS. A timeout leaves the current host available for diagnosis.
+"""
+import argparse,hashlib,json,re,shutil,subprocess,time,zipfile
+from pathlib import Path
+ROOT=Path(__file__).resolve().parents[1]
+HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+HOST='fun.oboard.hamintosh'
+APPS={'A':('guest_dualcountera_1c93fad6','Guest_90b50c6cAbility'),'B':('guest_dualcounterb_42a2bb6f','Guest_33410d70Ability')}
+def run(device,output,seconds,install):
+    if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError("8 GiB reserve")
+    output.mkdir(parents=True,exist_ok=True)
+    def call(name,*args):
+        result=subprocess.run([HDC,'-t',device,*map(str,args)],capture_output=True,text=True,timeout=240 if args[0]=='install' else 45)
+        (output/(name+'.log')).write_text(result.stdout+result.stderr);result.check_returncode();return result.stdout+result.stderr
+    def inventory(name):
+        text=call(name,'shell','bm','dump','-n',HOST);return json.loads(text[text.index('{'):])
+    before=inventory('bundle-before')
+    if before['versionCode']!=1000041:raise RuntimeError('fixed host version changed')
+    def modules(data):return {m.get('name',m.get('moduleName')) for m in data.get('hapModuleInfos',data.get('hapModulesInfo',[]))}
+    packages={}
+    for tag,(module,_) in APPS.items():
+        hap=ROOT/f'apps/{module}/build/default/outputs/default/{module}-default-signed.hap'
+        with zipfile.ZipFile(hap) as z:
+            info=json.loads(z.read('module.json'))
+            if info['app']['bundleName']!=HOST or info['app']['versionCode']!=1000041 or info['module']['name']!=module:raise RuntimeError('package identity mismatch')
+            if any(n.endswith('/libharmonios.so') or 'libhm_ioscache' in n for n in z.namelist()):raise RuntimeError('feature embeds shared library')
+        packages[tag]={'path':str(hap),'sha256':hashlib.sha256(hap.read_bytes()).hexdigest()}
+    (output/'packages.json').write_text(json.dumps(packages,indent=2)+'\n')
+    if install:
+        call('intentional-stop','shell','aa','force-stop',HOST)
+        for tag,(module,_) in APPS.items():
+            if module in modules(before):call('uninstall-'+tag,'shell','bm','uninstall','-n',HOST,'-m',module,'-k')
+            if 'install bundle successfully' not in call('install-'+tag,'install',packages[tag]['path']):raise RuntimeError('install rejected')
+        after=inventory('bundle-after')
+        if not modules(before).issubset(modules(after)):raise RuntimeError('old module disappeared')
+        call('clear-hilog','shell','hilog','-r');call('wake','shell','power-shell','wakeup')
+        if 'start ability successfully' not in call('launch-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('launch rejected')
+    start=time.monotonic();pid=None;seen={};states={};guest=[];frames={}
+    while time.monotonic()-start<seconds:
+        process=call('processes','shell','ps','-A','-o','PID,ARGS');current=next((line.split()[0] for line in process.splitlines() if line.split()[1:]==[HOST]),None)
+        if not current:raise RuntimeError('host not present; inspect saved state before restart')
+        if pid and current!=pid:raise RuntimeError('host restarted during observation')
+        pid=current
+        text=call('hilog-snapshot','shell','hilog','-x','-T','ManagedGuestState,RecoveryFrames,AppRunner,Harmonios,HarmoniosScene,HarmoniosGuest,HarmoniosProbe,HarmoniosSignal,HarmoniosCARenderer,HarmoniosTouch')
+        for line in text.splitlines():
+            fields=line.split()
+            if len(fields)<3 or fields[2]!=pid:continue
+            fresh=line not in seen;seen[line]=None
+            if 'ManagedGuestState:' in line:
+                tail=line.split('ManagedGuestState:',1)[1];state=json.loads(tail[tail.index('{'):]);states[state['handle']]=state
+            if 'DUAL_GUEST_JSON {' in line and fresh:
+                value=line.split('DUAL_GUEST_JSON ',1)[1];decoder=json.JSONDecoder()
+                try:entry,_=decoder.raw_decode(value);guest.append(entry)
+                except json.JSONDecodeError:pass # Raw console fragments stay in hilog.
+            if 'RecoveryFrames:' in line:
+                match=re.search(r'guest=([^ ]+) frames=(.*)',line)
+                if match:frames[match[1]]=json.loads(match[2])
+        result={'hostPid':int(pid),'observedSeconds':time.monotonic()-start,'states':states,'guestEvents':guest,'frames':frames,'fullGoalAcceptance':False}
+        (output/'hilog.txt').write_text('\n'.join(seen)+'\n');(output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
+        if states and all(state.get("finished") for state in states.values()):break
+        time.sleep(2)
+    remote='/data/local/tmp/dualcounter-observation.jpeg';call('screenshot','shell','snapshot_display','-f',remote);call('screenshot-recv','file','recv',remote,output/'screen.jpeg')
+    print(json.dumps(result),flush=True)
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--device',required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--seconds',type=int,default=90);parser.add_argument('--observe-existing',action='store_true');args=parser.parse_args();run(args.device,args.output,args.seconds,not args.observe_existing)

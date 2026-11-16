@@ -1,0 +1,177 @@
+#include "guest_session_owner.h"
+#include "execution_probe.h"
+#include "../graphics/harmony_surface_state.h"
+#include "target_image.h"
+#include "objc_aot.h"
+#include "harmonios.h"
+#include <dlfcn.h>
+#include <elf.h>
+#include <mutex>
+#include <sstream>
+#include <signal.h>
+#include <ucontext.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#include <cstring>
+#include <cerrno>
+namespace hm::probe {void ProbeSignal(int,siginfo_t *,void *);}
+namespace {
+std::atomic<HmGuestSessionOwner *> diagnosticOwner {nullptr};
+int sampleSignal=0;
+void SampleRoot(int,siginfo_t *,void *raw) {
+#if defined(__aarch64__)
+    auto *owner=diagnosticOwner.load(std::memory_order_acquire);
+    if(!owner||!raw)return;
+    auto &session=owner->session;auto *context=static_cast<ucontext_t *>(raw);
+    const auto &r=context->uc_mcontext;
+    session.samplePc.store(r.pc,std::memory_order_relaxed);session.sampleLr.store(r.regs[30],std::memory_order_relaxed);
+    session.sampleSp.store(r.sp,std::memory_order_relaxed);session.sampleFp.store(r.regs[29],std::memory_order_relaxed);
+    uint64_t mask=0;std::memcpy(&mask,&context->uc_sigmask,sizeof(mask));session.sampleMask.store(mask,std::memory_order_relaxed);
+    session.sampleCount.fetch_add(1,std::memory_order_release);
+#endif
+}
+void InstallSamplingSignal() {
+    if(sampleSignal)return;
+    for(int number=SIGRTMAX-2;number>SIGRTMIN+8;--number) {
+        struct sigaction old {};if(sigaction(number,nullptr,&old)||old.sa_handler!=SIG_DFL)continue;
+        struct sigaction action {};action.sa_sigaction=SampleRoot;action.sa_flags=SA_SIGINFO;sigemptyset(&action.sa_mask);
+        if(!sigaction(number,&action,nullptr)){sampleSignal=number;return;}
+    }
+}
+}
+extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
+
+#include <hilog/log.h>
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
+#include "packed_dyld.h"
+#ifdef HM_HAS_OBJC_AOT
+#include "objc_trampolines.h"
+#endif
+extern "C" const uint8_t hm_ios_cache_base[];
+#endif
+std::string HmGuestSessionOwner::Pin(const void *anchor) {
+    Dl_info info {};
+    if(!anchor||!dladdr(anchor,&info)||!info.dli_fname)return "guest-library-origin";
+    void *handle=dlopen(info.dli_fname,RTLD_NOW|RTLD_NOLOAD);
+    if(!handle)return "guest-library-pin";
+    libraries.emplace_back(handle,[](void *p){dlclose(p);});return {};
+}
+std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const uint8_t *expected,size_t expectedSize) {
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
+    if(!hm_target_descriptor_valid(target)||!expected||!expectedSize||expectedSize>(512ULL<<20))return "private-target-input";
+    for(auto *anchor:{hm_ios_cache_base,hm_dyld_image,target->image}) {
+        auto error=Pin(anchor);if(!error.empty())return error;
+    }
+    auto error=hm_map_signed_guest_view(hm_ios_cache_base,cacheView,0,{8ULL<<30,1024});
+    if(!error.empty())return "private-cache-"+error;
+    error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
+    if(!error.empty())return "private-runtime-"+error;
+    error=hm_map_signed_guest_view(target->image,targetView,0,{512ULL<<20,256});
+    if(!error.empty())return "private-target-"+error;
+    descriptor=*target;descriptor.image=static_cast<uint8_t *>(targetView.entry);
+    const auto *segments=static_cast<const HmTargetSegment *>(target->segments);
+    for(size_t i=0;i<target->segmentCount;++i) {
+        auto &s=segments[i];auto at=reinterpret_cast<uintptr_t>(descriptor.image)+s.offset;
+        uint32_t flags=(s.protection&1?PF_R:0)|(s.protection&2?PF_W:0)|(s.protection&4?PF_X:0);
+        if(!targetView.Contains(at,s.size,flags))return "private-target-envelope";
+    }
+    if(hm_reset_app_data(expected,expectedSize,const_cast<uint8_t *>(descriptor.image),descriptor.span))return "private-target-data-reset";
+    uint64_t entry=0;
+    if(hm_validate_aot_image(expected,expectedSize,descriptor.image,descriptor.span,&entry)||entry!=descriptor.entryOffset)return "private-target-byte-validation";
+    auto *bootstrap=static_cast<uint8_t *>(runtimeView.entry);
+    for(auto &s:HM_DYLD_SEGMENTS) {
+        uint32_t flags=(s.protection&1?PF_R:0)|(s.protection&2?PF_W:0)|(s.protection&4?PF_X:0);
+        if(!runtimeView.Contains(reinterpret_cast<uintptr_t>(bootstrap)+s.offset,s.size,flags))return "private-bootstrap-envelope";
+    }
+    HmObjcAotMapping objc;
+#ifdef HM_HAS_OBJC_AOT
+    objc.image=runtimeView.Alias(hm_objc_image);
+    if(!objc.image)return "private-objc-anchor";
+    for(size_t page=0;page<HM_OBJC_SPAN;page+=0x4000)
+        if(!runtimeView.Contains(reinterpret_cast<uintptr_t>(objc.image)+page,0x4000,PF_R))return "private-objc-image-envelope";
+    for(auto *original:HM_OBJC_POOLS) {
+        auto *pool=runtimeView.Alias(original);
+        if(!pool || !runtimeView.Contains(reinterpret_cast<uintptr_t>(pool),0x4000,PF_R|PF_W) ||
+            !runtimeView.Contains(reinterpret_cast<uintptr_t>(pool)+0x4000,HM_OBJC_TEXTSIZE,PF_R|PF_X))return "private-objc-pool-envelope";
+        objc.pools.push_back(pool);
+    }
+#endif
+    cache=hm_prepare_cache_view(static_cast<uint8_t *>(cacheView.entry),bootstrap,&descriptor,&objc);
+    if(!cache.error.empty())return cache.error;
+    auto &host=hm::probe::LegacySession();
+    session.g_safeTop=host.g_safeTop.load();session.g_safeLeft=host.g_safeLeft.load();
+    session.g_safeBottom=host.g_safeBottom.load();session.g_safeRight=host.g_safeRight.load();
+    session.hostSurfacePixelRatio=host.hostSurfacePixelRatio.load();
+    {
+        std::lock_guard<std::mutex> lock(host.surface->mutex);
+        session.surface->window=host.surface->window;
+        session.surface->width=host.surface->width;session.surface->height=host.surface->height;
+        session.surface->visible=host.surface->visible;
+    }
+    OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
+        "Private guest prepared graphicsAbi=elf-raw-v1 cache=%{public}p originalCache=%{public}p bootstrap=%{public}p originalBootstrap=%{public}p target=%{public}p originalTarget=%{public}p",
+        cache.base,hm_ios_cache_base,cache.bootstrapBase,hm_dyld_image,cache.targetBase,target->image);
+    return {};
+#else
+    return "private-guest-not-packaged";
+#endif
+}
+HmProbeResult hm_start_private_dyld(const HmTargetDescriptor *target,const uint8_t *expected,size_t size,
+    const std::string &executable,const std::string &sysroot) {
+    // First full private UIKit experiment. Keep its address space resident until
+    // process exit because its diagnostic sampler holds a raw owner pointer.
+    // Managed Apps use guest_registry.cpp instead of this legacy experiment.
+    static std::mutex mutex;std::lock_guard<std::mutex> lock(mutex);
+    static std::shared_ptr<HmGuestSessionOwner> retained;
+    HmProbeResult result;result.mode="apple-dyld-private-session";
+    if(retained){result.status="private-session-already-created";return result;}
+    auto owner=std::make_shared<HmGuestSessionOwner>();
+    result.status=owner->Prepare(target,expected,size);
+    if(!result.status.empty()) {
+        OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"Harmonios","Private guest preparation failed: %{public}s",result.status.c_str());return result;
+    }
+    owner->executable=executable;owner->sysroot=sysroot;retained=owner;
+    owner->session.rootTid.store(gettid());InstallSamplingSignal();
+    diagnosticOwner.store(owner.get(),std::memory_order_release);
+    owner->executionActive.store(true);
+    result=hm_start_prepared_dyld(owner->cache,owner->descriptor.image,owner->executable,owner->sysroot,owner->session);
+    owner->executionActive.store(false);
+    result.mode="apple-dyld-private-session";return result;
+}
+
+std::string hm_private_guest_diagnostic_state() {
+    auto *owner=diagnosticOwner.load(std::memory_order_acquire);
+    if(!owner)return "{\"prepared\":false}";
+    auto &session=owner->session;std::ostringstream out;
+    if(sampleSignal && owner->executionActive.load())syscall(SYS_tgkill,getpid(),session.rootTid.load(),sampleSignal);
+    struct sigaction action {};sigaction(SIGSEGV,nullptr,&action);
+    Dl_info handlerInfo {};dladdr(reinterpret_cast<void *>(action.sa_sigaction),&handlerInfo);
+    const bool ours=action.sa_sigaction==hm::probe::ProbeSignal;
+    const auto sampledPc=session.samplePc.load();Dl_info sampleInfo {};dladdr(reinterpret_cast<void *>(sampledPc),&sampleInfo);
+    out<<"{\"prepared\":true,\"running\":"<<(owner->executionActive.load()?"true":"false")<<",\"segvHandlerOurs\":"<<(ours?"true":"false")
+       <<",\"segvHandlerModule\":\""<<(handlerInfo.dli_fname?handlerInfo.dli_fname:"")<<"\""
+       <<",\"legacySignals\":"<<hm::probe::LegacySession().signalCount.load()
+       <<",\"lastFaultLoaded\":"<<session.lastFaultLoaded.load()
+       <<",\"pagerError\":\""<<session.lastPagerError.load()<<"\",\"signals\":"<<session.signalCount.load()
+       <<",\"number\":"<<session.lastSignalNumber.load()<<",\"pc\":\"0x"<<std::hex<<session.lastSignalPc.load()
+       <<"\",\"lr\":\"0x"<<session.lastSignalLr.load()<<"\",\"address\":\"0x"<<session.lastSignalAddress.load()
+       <<"\",\"cache\":\"0x"<<reinterpret_cast<uintptr_t>(owner->cache.base)
+       <<"\",\"nativeRuntime\":\"0x"<<reinterpret_cast<uintptr_t>(owner->runtimeView.originalBase)<<"\""
+       <<",\"samples\":"<<std::dec<<session.sampleCount.load(std::memory_order_acquire)
+       <<",\"sampleModule\":\""<<(sampleInfo.dli_fname?sampleInfo.dli_fname:"")<<"\",\"sampleOffset\":\"0x"<<std::hex<<(sampleInfo.dli_fbase?sampledPc-reinterpret_cast<uintptr_t>(sampleInfo.dli_fbase):0)<<"\""
+       <<",\"samplePc\":\"0x"<<std::hex<<session.samplePc.load()<<"\",\"sampleLr\":\"0x"<<session.sampleLr.load()
+       <<"\",\"sampleSp\":\"0x"<<session.sampleSp.load()<<"\",\"sampleFp\":\"0x"<<session.sampleFp.load()
+       <<"\",\"sampleMask\":\"0x"<<session.sampleMask.load()<<"\",\"stack\":[";
+    uint64_t fp=session.sampleFp.load();bool first=true;
+    for(size_t i=0;i<8 && fp && !(fp&7);++i) {
+        uint64_t words[2] {};iovec local{words,sizeof(words)},remote{reinterpret_cast<void *>(fp),sizeof(words)};
+        if(syscall(SYS_process_vm_readv,getpid(),&local,1,&remote,1,0)!=sizeof(words))break;
+        const auto pc=hm_pac_strip_instruction(words[1]);Dl_info symbol {};dladdr(reinterpret_cast<void *>(pc),&symbol);
+        if(!first)out<<',';first=false;
+        out<<"{\"pc\":\"0x"<<pc<<"\",\"module\":\""<<(symbol.dli_fname?symbol.dli_fname:"")
+           <<"\",\"offset\":\"0x"<<(symbol.dli_fbase?pc-reinterpret_cast<uintptr_t>(symbol.dli_fbase):0)<<"\"}";
+        if(words[0]<=fp || words[0]-fp>(1ULL<<20))break;fp=words[0];
+    }
+    out<<"]}";return out.str();
+}

@@ -2,13 +2,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <memory>
 #include <vector>
+struct HmCacheMemory;
+struct HmTargetDescriptor;
+struct HmObjcAotState;
+struct HmObjcAotMapping;
 struct HmCacheImage {
+    std::shared_ptr<HmCacheMemory> memory;
+    std::shared_ptr<HmObjcAotState> objc;
     uint8_t *base = nullptr;
     size_t span = 0;
     void *entry = nullptr;
     uint8_t *bootstrapBase = nullptr;
     size_t bootstrapSpan = 0;
+    uint8_t *targetBase = nullptr;
+    std::shared_ptr<const HmTargetDescriptor> target;
     uint8_t *stack = nullptr;
     size_t stackSize = 0;
     const char *executable = nullptr;
@@ -23,13 +32,20 @@ struct HmCacheImage {
 // Caller serializes preparation and execution. Each launch restores data before
 // signing cache pointers with this host process's PAC keys.
 HmCacheImage hm_prepare_cache_image();
+// The caller owns the full signed cache mapping. Private preparation never
+// resets the legacy ObjC state. A build with bootstrap/target support requires
+// independently owned bootstrap/target mappings before it can use this API.
+// An ObjC AOT build also requires its own signed image/pools mapping.
+// Target metadata arrays are borrowed; their library must remain loaded.
+HmCacheImage hm_prepare_cache_view(uint8_t *cacheBase, uint8_t *bootstrapBase = nullptr,
+    const HmTargetDescriptor *target = nullptr, const HmObjcAotMapping *objc = nullptr);
 bool hm_guest_pac_is_stripped();
 uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key);
 std::string hm_prepare_cache_dynamic_data(HmCacheImage &image);
 std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
-uint64_t hm_cache_data_pages();
-const char *hm_cache_data_error();
+uint64_t hm_cache_data_pages(const HmCacheImage *image = nullptr);
+const char *hm_cache_data_error(const HmCacheImage *image = nullptr);
 extern "C" uint32_t hm_guest_resolve_file_id(const void *context, uint64_t device,
     uint64_t inode, uint8_t *path, size_t *size);
 bool hm_bootstrap_rebase_witness(const HmCacheImage &image);

@@ -17,6 +17,7 @@ struct HmRenderSurfaceResult {
 HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     uint32_t width, uint32_t height);
 void hm_harmony_surface_detach();
+HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible);
 
 // Copies a tightly packed BGRA frame into the current OHNativeWindow and
 // presents it. This is the M1 CoreAnimation/IOSurface software-output entry.

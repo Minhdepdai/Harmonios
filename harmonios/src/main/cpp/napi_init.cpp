@@ -1,6 +1,7 @@
 #include "napi/native_api.h"
 #include "harmonios.h"
 #include "execution_probe.h"
+#include "guest_registry.h"
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -20,7 +21,7 @@
 #include <sys/stat.h>
 #include <sys/mman.h>
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 
 extern "C" int32_t hm_metal_probe_render_json(char *output, size_t outputLen);
@@ -32,6 +33,7 @@ struct DiagnosticsWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
     std::string directory, executable, sysroot, report;
+    bool privateSession=false;
     HmProbeResult raw, macho, packaged;
     HmProbeResult target;
     HmProbeResult darwin;
@@ -119,16 +121,18 @@ napi_value TargetImageObject(napi_env env, const HmProbeResult &probe)
 {
     napi_value value = ProbeObject(env, probe);
 #if defined(HM_HAS_AOT_TARGET)
-    const auto instructionText = [](uint32_t instruction) {
-        std::ostringstream text;
-        text << "0x" << std::hex << instruction;
-        return text.str();
-    };
-    SetCount(env, value, "entryOffset", HM_TARGET_ENTRY_OFFSET);
-    SetText(env, value, "entryOriginalWord", instructionText(HM_TARGET_ENTRY_ORIGINAL_WORD));
-    SetCount(env, value, "entryReplayKind", HM_TARGET_ENTRY_REPLAY_KIND);
-    SetBool(env, value, "entryWitnessInstalled", HM_TARGET_ENTRY_WITNESS_INSTALLED != 0);
-    SetText(env, value, "entryWitnessInstruction", instructionText(HM_TARGET_ENTRY_WITNESS_INSTRUCTION));
+    if (hm_target_descriptor()) {
+        const auto instructionText = [](uint32_t instruction) {
+            std::ostringstream text;
+            text << "0x" << std::hex << instruction;
+            return text.str();
+        };
+        SetCount(env, value, "entryOffset", HM_TARGET_ENTRY_OFFSET);
+        SetText(env, value, "entryOriginalWord", instructionText(HM_TARGET_ENTRY_ORIGINAL_WORD));
+        SetCount(env, value, "entryReplayKind", HM_TARGET_ENTRY_REPLAY_KIND);
+        SetBool(env, value, "entryWitnessInstalled", HM_TARGET_ENTRY_WITNESS_INSTALLED != 0);
+        SetText(env, value, "entryWitnessInstruction", instructionText(HM_TARGET_ENTRY_WITNESS_INSTRUCTION));
+    }
 #endif
     return value;
 }
@@ -211,7 +215,14 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
     size_t span, uint64_t *entryOffset)
 {
     if (original.size() < 32 || ReadU32(original.data()) != 0xfeedfacf ||
-        ReadU32(original.data() + 4) != 0x100000c || ReadU32(original.data() + 12) != 2) return -2;
+        ReadU32(original.data() + 4) != 0x100000c || ReadU32(original.data() + 12) != 2) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+            "Target AOT invalid Mach-O header size=%{public}zu magic=%{public}x cpu=%{public}x type=%{public}x",
+            original.size(), original.size() >= 4 ? ReadU32(original.data()) : 0,
+            original.size() >= 8 ? ReadU32(original.data() + 4) : 0,
+            original.size() >= 16 ? ReadU32(original.data() + 12) : 0);
+        return -2;
+    }
     const uint32_t commandCount = ReadU32(original.data() + 16);
     const uint32_t commandBytes = ReadU32(original.data() + 20);
     if (commandCount > commandBytes / 8 || 32ull + commandBytes > original.size()) return -2;
@@ -233,7 +244,15 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
                 ReadU64(command + 48), ReadU32(command + 60),
                 std::string(reinterpret_cast<const char *>(command + 8), 16)};
             segment.name = segment.name.c_str();
-            if (segment.fileSize > segment.vmSize || segment.file + segment.fileSize > original.size()) return -5;
+            if (segment.fileSize > segment.vmSize || segment.file > original.size() ||
+                segment.fileSize > original.size() - segment.file) {
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+                    "Target AOT invalid segment=%{public}s file=%{public}llu fileSize=%{public}llu vmSize=%{public}llu original=%{public}zu",
+                    segment.name.c_str(), static_cast<unsigned long long>(segment.file),
+                    static_cast<unsigned long long>(segment.fileSize),
+                    static_cast<unsigned long long>(segment.vmSize), original.size());
+                return -5;
+            }
             if (segment.name == "__TEXT" && !hasText) { textVm = segment.vm; hasText = true; }
             segments.push_back(segment);
         } else if (kind == 0x80000028) {
@@ -249,12 +268,24 @@ int ValidateTargetAotImage(const std::vector<uint8_t> &original, const uint8_t *
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
             "Target AOT compare: %{public}s fileSize=%{public}llu",
             segment.name.c_str(), (unsigned long long)segment.fileSize);
-        if (segment.vm < textVm || segment.vm - textVm + segment.vmSize > span) return -4;
+        if (segment.vm < textVm || segment.vm - textVm > span ||
+            segment.vmSize > span - (segment.vm - textVm)) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
+                "Target AOT segment outside image=%{public}s vm=%{public}llx text=%{public}llx size=%{public}llu span=%{public}zu",
+                segment.name.c_str(), static_cast<unsigned long long>(segment.vm),
+                static_cast<unsigned long long>(textVm), static_cast<unsigned long long>(segment.vmSize), span);
+            return -4;
+        }
         const size_t offset = static_cast<size_t>(segment.vm - textVm);
         if (std::memcmp(mapped + offset, original.data() + segment.file, segment.fileSize) != 0) {
+            size_t mismatch = 0;
+            while (mismatch < segment.fileSize && mapped[offset + mismatch] == original[segment.file + mismatch]) {
+                ++mismatch;
+            }
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "Harmonios",
-                "Target AOT byte mismatch: segment=%{public}s offset=0x%{public}zx fileSize=%{public}llu",
-                segment.name.c_str(), offset, (unsigned long long)segment.fileSize);
+                "Target AOT byte mismatch: segment=%{public}s offset=0x%{public}zx mismatch=0x%{public}zx expected=%{public}x actual=%{public}x fileSize=%{public}llu",
+                segment.name.c_str(), offset, mismatch,
+                original[segment.file + mismatch], mapped[offset + mismatch], (unsigned long long)segment.fileSize);
             return -5;
         }
     }
@@ -290,6 +321,10 @@ void Execute(napi_env, void *data)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Mach-O probe: %{public}s", state->macho.status.c_str());
     state->target.mode = "mach-o-aot-image";
 #ifdef HM_HAS_AOT_TARGET
+    if (!hm_target_descriptor()) {
+        state->target.status = "target-not-installed";
+        state->bootStack.status = "target-not-installed";
+    } else {
     state->bootStack = hm_boot_stack_execution_probe(hm_target_image);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Boot stack probe: %{public}s", state->bootStack.status.c_str());
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target data reset begin: %{public}s", state->executable.c_str());
@@ -304,7 +339,8 @@ void Execute(napi_env, void *data)
             bool writable = true;
             // dyld can make __DATA_CONST read-only after binding. Restore only
             // original writable segments, never signed executable pages.
-            for (const auto &segment : HM_TARGET_SEGMENTS) {
+            for (size_t segmentIndex = 0; segmentIndex < HM_TARGET_SEGMENT_COUNT; ++segmentIndex) {
+                const auto &segment = HM_TARGET_SEGMENTS[segmentIndex];
                 if (!(segment.protection & PROT_WRITE)) continue;
                 if ((segment.protection & PROT_EXEC) || mprotect(mapped + segment.offset,
                     segment.size, segment.protection)) {
@@ -324,12 +360,13 @@ void Execute(napi_env, void *data)
                 state->executable.c_str(), original.size(), static_cast<unsigned long long>(HM_TARGET_SPAN), reset);
             auto expectedImage = original;
             bool transformsValid = original.size() >= 8;
+            const char *transformError = transformsValid ? nullptr : "original-image-too-small";
             uint64_t previousPc = 0;
             for (size_t i = 0; transformsValid && i < HM_TARGET_SWIFT_VWT_ADDRESS_SITE_COUNT; ++i) {
                 const auto &site = HM_TARGET_SWIFT_VWT_ADDRESS_SITES[i];
                 if (site.pc <= previousPc || site.pc < 4 || site.pc > HM_TARGET_SPAN - 4 ||
                     site.fileOffset < 4 || site.fileOffset > original.size() - 4) {
-                    transformsValid = false; break;
+                    transformsValid = false; transformError = "invalid-swift-vwt-site"; break;
                 }
                 uint32_t words[2] {};
                 std::memcpy(words, original.data() + site.fileOffset - 4, sizeof(words));
@@ -342,7 +379,7 @@ void Execute(napi_env, void *data)
                     ((site.operation >> 10) & 0xfff) != 64 ||
                     ((site.operation >> 5) & 31) != table || table == 31 || metadata == 31 ||
                     metadata == table || (site.operation & 31) == 31) {
-                    transformsValid = false; break;
+                    transformsValid = false; transformError = "swift-vwt-instruction-mismatch"; break;
                 }
                 const uint32_t replacement = HM_TARGET_SWIFT_VWT_ADDRESS_BRK;
                 std::memcpy(expectedImage.data() + site.fileOffset, &replacement, sizeof(replacement));
@@ -354,15 +391,24 @@ void Execute(napi_env, void *data)
                 if (prologue != HM_TARGET_ENTRY_ORIGINAL_WORD ||
                     HM_TARGET_ENTRY_REPLAY_KIND != HmEntryReplayKindForInstruction(prologue)) {
                     transformsValid = false;
+                    transformError = "entry-prologue-mismatch";
                 } else if (HM_TARGET_ENTRY_WITNESS_INSTALLED) {
                     if (!HmEntryPrologueSupported(prologue)) {
                         transformsValid = false;
+                        transformError = "unsupported-entry-prologue";
                     } else {
                         const uint32_t entryWitness = HM_TARGET_ENTRY_WITNESS_INSTRUCTION;
                         std::memcpy(expectedImage.data() + HM_TARGET_ENTRY_OFFSET, &entryWitness, sizeof(entryWitness));
                     }
                 }
+            } else if (transformsValid) {
+                transformsValid = false;
+                transformError = "entry-offset-out-of-range";
             }
+            OH_LOG_Print(LOG_APP, transformsValid ? LOG_INFO : LOG_ERROR, 0x484d, "Harmonios",
+                "Target AOT transforms valid=%{public}d reason=%{public}s entry=%{public}llu bytes=%{public}zu",
+                transformsValid ? 1 : 0, transformError ? transformError : "ok",
+                static_cast<unsigned long long>(HM_TARGET_ENTRY_OFFSET), original.size());
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Target AOT validation begin");
             // Validate every mapped byte, including each approved AOT bridge.
             // No executable page is changed at runtime.
@@ -373,7 +419,9 @@ void Execute(napi_env, void *data)
                 state->target.status = reset != 0 ? "app-data-reset-failed" :
                     code == 0 ? "mapped-awaiting-dyld" : "layout-mismatch";
                 if (code == 0 && state->pac.status == "passed") {
-                    state->dyld = hm_start_cached_dyld(hm_target_image, state->executable, state->sysroot);
+                    state->dyld = state->privateSession ?
+                        hm_start_private_dyld(hm_target_descriptor(),expectedImage.data(),expectedImage.size(),state->executable,state->sysroot) :
+                        hm_start_cached_dyld(hm_target_image, state->executable, state->sysroot);
                 }
                 state->target.error = code;
                 state->target.detail = "Mach-O segments and audited Swift ABI bridges are packaged in signed ELF at original relative VM offsets; all bytes were validated.";
@@ -381,6 +429,7 @@ void Execute(napi_env, void *data)
         }
     }
     if (state->target.status.empty()) state->target.status = "invalid-input";
+    }
 #else
     state->target.status = "not-packaged-for-this-architecture";
     state->bootStack.status = "not-packaged-for-this-architecture";
@@ -443,7 +492,7 @@ bool ReadString(napi_env env, napi_value arg, std::string &out)
     return out.find('\0') == std::string::npos;
 }
 
-napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result)
+napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result,int attachment=-1)
 {
     napi_value value;
     napi_create_object(env, &value);
@@ -452,7 +501,7 @@ napi_value RenderSurfaceObject(napi_env env, const HmRenderSurfaceResult &result
     napi_get_boolean(env, result.success, &success);
     napi_set_named_property(env, value, "success", success);
     napi_value attached;
-    napi_get_boolean(env, hm_harmony_surface_is_attached(), &attached);
+    napi_get_boolean(env, attachment<0?hm_harmony_surface_is_attached():attachment!=0, &attached);
     napi_set_named_property(env, value, "attached", attached);
     return value;
 }
@@ -520,8 +569,10 @@ napi_value RunDiagnostics(napi_env env, napi_callback_info info)
 {
     size_t argc = 3;
     napi_value args[3] {};
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    void *mode=nullptr;
+    napi_get_cb_info(env, info, &argc, args, nullptr, &mode);
     auto state = std::make_unique<DiagnosticsWork>();
+    state->privateSession=mode!=nullptr;
     if (argc != 3 || !ReadString(env, args[0], state->directory) ||
         !ReadString(env, args[1], state->executable) || !ReadString(env, args[2], state->sysroot)) {
         napi_throw_type_error(env, nullptr, "Expected probe directory, executable path and sysroot path");
@@ -715,10 +766,127 @@ napi_value CaRendererProbe(napi_env env, napi_callback_info)
     return Text(env, output.data());
 }
 
+struct GuestRegistryWork {
+    napi_deferred deferred=nullptr;
+    napi_async_work work=nullptr;
+    const HmTargetDescriptor *target=nullptr;
+    std::string executable,sysroot,error;
+    uint64_t handle=0;
+    bool stop=false,stopped=false,hasSurface=false;
+    HmGuestSurfaceOptions surface;
+};
+void ExecuteGuestRegistry(napi_env,void *raw) {
+    auto &work=*static_cast<GuestRegistryWork *>(raw);
+    try {
+        if(work.stop)work.stopped=hm_guest_registry_stop(work.handle);
+        else work.handle=hm_guest_registry_start(work.target,work.executable,work.sysroot,work.error,work.hasSurface?&work.surface:nullptr);
+    } catch(...) {work.error="guest-registry-host-exception";}
+}
+void CompleteGuestRegistry(napi_env env,napi_status status,void *raw) {
+    std::unique_ptr<GuestRegistryWork> work(static_cast<GuestRegistryWork *>(raw));
+    napi_value value;
+    if(status!=napi_ok||!work->error.empty()) {
+        napi_create_error(env,nullptr,Text(env,work->error.empty()?"guest-registry-work-failed":work->error),&value);
+        napi_reject_deferred(env,work->deferred,value);
+    } else {
+        if(work->stop)napi_get_boolean(env,work->stopped,&value);
+        else napi_create_double(env,static_cast<double>(work->handle),&value);
+        napi_resolve_deferred(env,work->deferred,value);
+    }
+    napi_delete_async_work(env,work->work);
+}
+bool ReadGuestHandle(napi_env env,napi_value value,uint64_t &handle) {
+    double number=0;
+    if(napi_get_value_double(env,value,&number)!=napi_ok||!std::isfinite(number)||number<1||number>9007199254740991.0||std::floor(number)!=number)return false;
+    handle=static_cast<uint64_t>(number);return true;
+}
+napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
+    size_t argc=4;napi_value args[4] {};void *mode=nullptr;
+    napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    auto work=std::make_unique<GuestRegistryWork>();work->stop=mode!=nullptr;
+    void *target=nullptr;
+    if(work->stop ? (argc!=1||!ReadGuestHandle(env,args[0],work->handle)) :
+            ((argc!=3&&argc!=4)||napi_get_value_external(env,args[0],&target)!=napi_ok||!target||
+             !ReadString(env,args[1],work->executable)||!ReadString(env,args[2],work->sysroot))) {
+        napi_throw_type_error(env,nullptr,"Expected native target/executable/sysroot, or guest handle for stop");return nullptr;
+    }
+    if(!work->stop&&argc==4) {
+        auto getNumber=[&](const char *name,double &out) {napi_value value;return napi_get_named_property(env,args[3],name,&value)==napi_ok&&napi_get_value_double(env,value,&out)==napi_ok&&std::isfinite(out);};
+        napi_value id,visible;double width=0,height=0;
+        auto &surface=work->surface;
+        if(napi_get_named_property(env,args[3],"id",&id)!=napi_ok||!ReadString(env,id,surface.id)||
+           !getNumber("width",width)||!getNumber("height",height)||width<1||height<1||width>8192||height>8192||std::floor(width)!=width||std::floor(height)!=height||
+           !getNumber("pixelRatio",surface.pixelRatio)||surface.pixelRatio<=0||!getNumber("top",surface.top)||
+           !getNumber("left",surface.left)||!getNumber("bottom",surface.bottom)||!getNumber("right",surface.right)||
+           napi_get_named_property(env,args[3],"visible",&visible)!=napi_ok||napi_get_value_bool(env,visible,&surface.visible)!=napi_ok) {
+            napi_throw_type_error(env,nullptr,"Invalid guest surface options");return nullptr;
+        }
+        surface.width=static_cast<uint32_t>(width);surface.height=static_cast<uint32_t>(height);work->hasSurface=true;
+    }
+    work->target=static_cast<const HmTargetDescriptor *>(target);
+    napi_value promise;napi_create_promise(env,&work->deferred,&promise);
+    auto status=napi_create_async_work(env,nullptr,Text(env,"Harmonios guest registry"),ExecuteGuestRegistry,CompleteGuestRegistry,work.get(),&work->work);
+    if(status==napi_ok)status=napi_queue_async_work(env,work->work);
+    if(status!=napi_ok) {
+        napi_value error;napi_create_error(env,nullptr,Text(env,"Cannot queue guest registry work"),&error);
+        napi_reject_deferred(env,work->deferred,error);if(work->work)napi_delete_async_work(env,work->work);
+    } else work.release();
+    return promise;
+}
+napi_value GuestRegistryState(napi_env env,napi_callback_info info) {
+    size_t argc=1;napi_value args[1];uint64_t handle=0;void *mode=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    if(argc!=1||!ReadGuestHandle(env,args[0],handle)) {napi_throw_type_error(env,nullptr,"Expected guest handle");return nullptr;}
+    return Text(env,mode?hm_guest_registry_frames(handle):hm_guest_registry_state(handle));
+}
+napi_value GuestRegistryTouch(napi_env env,napi_callback_info info) {
+    size_t argc=4;napi_value args[4],value;uint64_t handle=0;int32_t type=0;double x=0,y=0;
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    if(argc!=4||!ReadGuestHandle(env,args[0],handle)||napi_get_value_int32(env,args[1],&type)!=napi_ok||
+            napi_get_value_double(env,args[2],&x)!=napi_ok||napi_get_value_double(env,args[3],&y)!=napi_ok) {
+        napi_throw_type_error(env,nullptr,"Expected guest handle/type/x/y");return nullptr;
+    }
+    napi_get_boolean(env,hm_guest_registry_touch(handle,type,x,y),&value);return value;
+}
+napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
+    size_t argc=5;napi_value args[5];void *mode=nullptr;uint64_t handle=0;
+    napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    const auto operation=reinterpret_cast<uintptr_t>(mode);
+    if(argc<1||!ReadGuestHandle(env,args[0],handle)) {napi_throw_type_error(env,nullptr,"Expected guest surface handle");return nullptr;}
+    HmRenderSurfaceResult result {false,"invalid-guest-surface-operation"};
+    if(operation==1&&argc==2) {
+        bool visible=false;if(napi_get_value_bool(env,args[1],&visible)!=napi_ok) {napi_throw_type_error(env,nullptr,"Expected visibility");return nullptr;}
+        result=hm_guest_registry_set_visible(handle,visible);
+    } else if(operation==2&&argc==1)result={hm_guest_registry_detach_surface(handle),"guest-surface-detached"};
+    else if(operation==3&&argc==5) {
+        double values[4] {};
+        for(size_t i=0;i<4;++i)if(napi_get_value_double(env,args[i+1],values+i)!=napi_ok||!std::isfinite(values[i])) {napi_throw_type_error(env,nullptr,"Expected guest safe area");return nullptr;}
+        hm_guest_registry_safe_area(handle,values[0],values[1],values[2],values[3]);result={true,"guest-safe-area-updated"};
+    } else if(operation==0&&argc==5) {
+        HmGuestSurfaceOptions surface;
+        if(!ReadString(env,args[1],surface.id)||napi_get_value_uint32(env,args[2],&surface.width)!=napi_ok||
+           napi_get_value_uint32(env,args[3],&surface.height)!=napi_ok||napi_get_value_double(env,args[4],&surface.pixelRatio)!=napi_ok||
+           !std::isfinite(surface.pixelRatio)||surface.pixelRatio<=0) {napi_throw_type_error(env,nullptr,"Invalid guest surface geometry");return nullptr;}
+        result=hm_guest_registry_attach_surface(handle,surface);
+    }
+    return RenderSurfaceObject(env,result,hm_guest_registry_surface_attached(handle)?1:0);
+}
+napi_value PrivateDiagnosticState(napi_env env,napi_callback_info) {return Text(env,hm_private_guest_diagnostic_state());}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
+        {"attachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setGuestSessionVisible",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"detachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(2)},
+        {"setGuestSessionSafeArea",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(3)},
+        {"startGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"stopGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"getGuestSessionState",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestSessionFrames",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"dispatchGuestSessionTouch",nullptr,GuestRegistryTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
+        {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -1,7 +1,7 @@
 #include "internal.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 #include "workers.h"
@@ -18,6 +18,9 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
         "Dynamic state candidate pc=0x%{public}llx sp=0x%{public}llx flags=0x%{public}x cache=%{public}p app=%{public}d",
         (unsigned long long)pc, (unsigned long long)sp, flags, cache, cache && InAppCode(pc) ? 1 : 0);
     if (!cache) return InvalidArgument;
+#ifdef HM_HAS_AOT_TARGET
+    HmTargetScope targetScope(cache->target.get());
+#endif
     // Signed thread-state and IB-signed-LR conversion is a separate boundary.
     // Raw pointers are also valid in the cache's globally stripped PAC mode.
     if ((flags & ~(NoPtrauth | IbSignedLr)) || (flags & IbSignedLr) ||
@@ -62,8 +65,7 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
     return 0;
 }
 
-std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
-GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a) {}
+GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a), session(&CurrentSession()) {}
 
 bool GuestWorkers::Stop() {
         const bool first = !stopping.exchange(true, std::memory_order_acq_rel);
@@ -73,6 +75,10 @@ bool GuestWorkers::Stop() {
     }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
+        GuestSessionScope sessionScope(*session);
+#ifdef HM_HAS_AOT_TARGET
+        HmTargetScope targetScope(cache->target.get());
+#endif
         bool initialized = false, attached = false;
         const auto self = worker.allocation + Guard + Stack;
         activeProcess = process; activeGuest = cache; activeApp = app;
@@ -114,7 +120,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // UIApplication startup. Once the application exists and ordinary
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
-            const bool managerEvent = (applicationEstablished.load(std::memory_order_acquire)
+            const bool managerEvent = (CurrentSession().applicationEstablished.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
                 || HM_TARGET_ENTRY_OFFSET == 16384
 #endif
@@ -195,7 +201,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
-                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
                     worker.primaryFault = Stop();
                 }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
@@ -267,6 +273,10 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
     }
 
 void GuestWorkers::RunDynamic() {
+        GuestSessionScope sessionScope(*session);
+#ifdef HM_HAS_AOT_TARGET
+        HmTargetScope targetScope(cache->target.get());
+#endif
         activeProcess = process; activeGuest = cache; activeApp = app;
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
@@ -331,7 +341,7 @@ void GuestWorkers::RunDynamic() {
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
-                if (!g_establishedWindow.load(std::memory_order_relaxed)) {
+                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
                     dynamicPrimaryFault = Stop();
                 }
                 if (dynamicDiagnostics.empty()) {
@@ -371,8 +381,11 @@ bool GuestWorkers::Start() {
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
         dynamicHost = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
+            GuestSessionScope sessionScope(*session);
             std::unique_lock<std::mutex> lock(timerMutex);
-            if (!timerCondition.wait_for(lock, std::chrono::seconds(180), [this] { return timerDone; })) {
+            const auto limit=session->diagnosticTimeoutSeconds;
+            if (!limit) {timerCondition.wait(lock,[this] {return timerDone;});return;}
+            if (!timerCondition.wait_for(lock, std::chrono::seconds(limit), [this] { return timerDone; })) {
                 timedOut.store(true, std::memory_order_release);
                 Stop();
             }

@@ -1,6 +1,8 @@
 #include "harmony_surface.h"
 #include "bgra_frame.h"
 #include "frame_diagnostics.h"
+#include "harmony_surface_state.h"
+#include "../platform/execution_probe/session_state.h"
 
 #include <hilog/log.h>
 #include <native_window/buffer_handle.h>
@@ -28,24 +30,21 @@
 #include <unistd.h>
 
 namespace {
-std::mutex surfaceMutex;
-OHNativeWindow *nativeWindow = nullptr;
-uint32_t surfaceWidth = 0;
-uint32_t surfaceHeight = 0;
+hm::graphics::GuestSurfaceState &Surface() {return *hm::probe::CurrentSession().surface;}
+OHNativeWindow *Window() {return static_cast<OHNativeWindow *>(Surface().window.get());}
 
-HmRenderSurfaceResult PresentInternal(const uint8_t *pixels, size_t size,
-    uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source)
+HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
+    uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source,bool replayed=false)
 {
     if (!pixels || !width || !height || stride < width * 4)
         return {false, "invalid-frame"};
 
-    std::lock_guard<std::mutex> lock(surfaceMutex);
-    if (!nativeWindow) return {false, "surface-not-attached"};
-    if (width != surfaceWidth || height != surfaceHeight) return {false, "frame-geometry-mismatch"};
+    if (!Window()) return {false, "surface-not-attached"};
+    if (width != Surface().width || height != Surface().height) return {false, "frame-geometry-mismatch"};
 
     OHNativeWindowBuffer *buffer = nullptr;
     int fence = -1;
-    int reqErr = OH_NativeWindow_NativeWindowRequestBuffer(nativeWindow, &buffer, &fence);
+    int reqErr = OH_NativeWindow_NativeWindowRequestBuffer(Window(), &buffer, &fence);
     if (reqErr != 0 || !buffer) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosRender",
             "PresentInternal: RequestBuffer failed err=%{public}d buffer=%{public}p", reqErr, buffer);
@@ -58,7 +57,7 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels, size_t size,
             static_cast<uint32_t>(handle->stride) < width * 4) {
         OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosRender",
             "PresentInternal: Invalid buffer handle=%{public}p", handle);
-        (void)OH_NativeWindow_NativeWindowAbortBuffer(nativeWindow, buffer);
+        (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-invalid-buffer"};
     }
 
@@ -73,22 +72,22 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels, size_t size,
     if (!mapped || !hm_copy_bgra_frame(mapped, static_cast<size_t>(handle->size),
             static_cast<uint32_t>(handle->stride), pixels, size, width, height, stride)) {
         if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
-        (void)OH_NativeWindow_NativeWindowAbortBuffer(nativeWindow, buffer);
+        (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-copy-failed"};
     }
     if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
 
     Region region {nullptr, 0};
-    if (OH_NativeWindow_NativeWindowFlushBuffer(nativeWindow, buffer, -1, region) != 0) {
-        (void)OH_NativeWindow_NativeWindowAbortBuffer(nativeWindow, buffer);
+    if (OH_NativeWindow_NativeWindowFlushBuffer(Window(), buffer, -1, region) != 0) {
+        (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-flush-failed"};
     }
 
     // Record frame provenance diagnostics
-    hm_frame_diagnostics_record(source, width, height, stride,
+    hm_frame_diagnostics_record_visibility(source, width, height, stride,
         static_cast<uint32_t>(handle->stride),
         static_cast<uint32_t>(handle->format),
-        pixels, size);
+        pixels, size,true,replayed);
 
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
         "PresentInternal: frame presented successfully to OHNativeWindow! w=%{public}u h=%{public}u",
@@ -96,20 +95,43 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels, size_t size,
 
     return {true, "frame-presented"};
 }
+HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t width,uint32_t height,
+    uint32_t stride,HmFrameSource source)
+{
+    if(!pixels||!width||!height||width>8192||height>8192||uint64_t(width)*4>stride||
+            uint64_t(height-1)*stride+uint64_t(width)*4>size)return {false,"invalid-frame"};
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    auto &surface=Surface();
+    if(hm::probe::CurrentSession().logicalPid) {
+        const uint64_t bytes=uint64_t(width)*height*4;
+        if(bytes>(64ULL<<20))return {false,"retained-frame-budget"};
+        surface.lastPixels.resize(bytes);
+        for(uint32_t row=0;row<height;++row)
+            std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);
+        surface.lastWidth=width;surface.lastHeight=height;surface.lastStride=width*4;surface.lastSource=source;
+        if(!surface.visible||!surface.window) {
+            hm_frame_diagnostics_record_visibility(source,width,height,stride,width*4,
+                NATIVEBUFFER_PIXEL_FMT_BGRA_8888,pixels,size,false,false);
+            return {true,"background-frame-retained"};
+        }
+    }
+    return SubmitLocked(pixels,size,width,height,stride,source);
+}
+
 }
 
 bool hm_harmony_surface_is_attached()
 {
-    std::lock_guard<std::mutex> lock(surfaceMutex);
-    return nativeWindow != nullptr;
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    return Window() != nullptr;
 }
 
 bool hm_harmony_surface_get_geometry(uint32_t *width, uint32_t *height)
 {
-    std::lock_guard<std::mutex> lock(surfaceMutex);
-    if (!nativeWindow || !surfaceWidth || !surfaceHeight) return false;
-    if (width) *width = surfaceWidth;
-    if (height) *height = surfaceHeight;
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    if ((!Window() && !hm::probe::CurrentSession().logicalPid) || !Surface().width || !Surface().height) return false;
+    if (width) *width = Surface().width;
+    if (height) *height = Surface().height;
     return true;
 }
 
@@ -147,40 +169,44 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     (void)OH_NativeWindow_NativeWindowHandleOpt(window, SET_SWAP_INTERVAL, 1);
     (void)OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT, 250);
 
+    std::shared_ptr<void> previous;
     {
-        std::lock_guard<std::mutex> lock(surfaceMutex);
-        if (nativeWindow) {
-            OH_NativeWindow_CleanCache(nativeWindow);
-            OH_NativeWindow_DestroyNativeWindow(nativeWindow);
-        }
-        nativeWindow = window;
-        surfaceWidth = width;
-        surfaceHeight = height;
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        previous=std::move(Surface().window);
+        Surface().window=std::shared_ptr<void>(window,[](void *raw) {
+            auto *owned=static_cast<OHNativeWindow *>(raw);
+            OH_NativeWindow_CleanCache(owned);OH_NativeWindow_DestroyNativeWindow(owned);
+        });
+        Surface().width=width;Surface().height=height;
     }
     return {true, "surface-attached"};
 }
 
 void hm_harmony_surface_detach()
 {
-    OHNativeWindow *window = nullptr;
+    std::shared_ptr<void> previous;
     {
-        std::lock_guard<std::mutex> lock(surfaceMutex);
-        window = nativeWindow;
-        nativeWindow = nullptr;
-        surfaceWidth = 0;
-        surfaceHeight = 0;
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        previous=std::move(Surface().window);
+        if(!hm::probe::CurrentSession().logicalPid)Surface().width=Surface().height=0;
     }
-    if (window) {
-        OH_NativeWindow_CleanCache(window);
-        OH_NativeWindow_DestroyNativeWindow(window);
-    }
+}
+
+HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible)
+{
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    auto &surface=Surface();surface.visible=visible;
+    if(!visible)return {true,"surface-background"};
+    if(surface.lastPixels.empty())return {true,"surface-visible-no-frame"};
+    return SubmitLocked(surface.lastPixels.data(),surface.lastPixels.size(),surface.lastWidth,
+        surface.lastHeight,surface.lastStride,surface.lastSource,true);
 }
 
 void *hm_harmony_surface_retain_native_window()
 {
-    std::lock_guard<std::mutex> lock(surfaceMutex);
-    if (!nativeWindow || OH_NativeWindow_NativeObjectReference(nativeWindow) != 0) return nullptr;
-    return nativeWindow;
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    if (!Window() || OH_NativeWindow_NativeObjectReference(Window()) != 0) return nullptr;
+    return Window();
 }
 
 void hm_harmony_surface_release_native_window(void *window)
@@ -205,10 +231,10 @@ HmRenderSurfaceResult hm_harmony_surface_present_swiftui_scene()
     uint32_t width = 0;
     uint32_t height = 0;
     {
-        std::lock_guard<std::mutex> lock(surfaceMutex);
-        if (!nativeWindow) return {false, "surface-not-attached"};
-        width = surfaceWidth;
-        height = surfaceHeight;
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        if (!Window()) return {false, "surface-not-attached"};
+        width = Surface().width;
+        height = Surface().height;
     }
     if (!width || !height) return {false, "invalid-surface-geometry"};
 
@@ -316,10 +342,10 @@ HmRenderSurfaceResult hm_harmony_surface_present_test_pattern(uint32_t pattern_i
     uint32_t width = 0;
     uint32_t height = 0;
     {
-        std::lock_guard<std::mutex> lock(surfaceMutex);
-        if (!nativeWindow) return {false, "surface-not-attached"};
-        width = surfaceWidth;
-        height = surfaceHeight;
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        if (!Window()) return {false, "surface-not-attached"};
+        width = Surface().width;
+        height = Surface().height;
     }
     if (!width || !height) return {false, "invalid-surface-geometry"};
 

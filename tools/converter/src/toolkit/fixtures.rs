@@ -353,12 +353,7 @@ pub fn darwin(out: &Path) -> Result<()> {
         for (i, &w) in code.iter().enumerate() {
             if w == 0xd4001001 {
                 let at = 0x1000 + i * 4;
-                writeln!(
-                    asm,
-                    ".incbin \"{p}\",{start},{}\n.word 0xd42909a0",
-                    at - start
-                )
-                .unwrap();
+                writeln!(asm, ".incbin \"{p}\",{start},{}\n.word 0xd42909a0", at - start).unwrap();
                 start = at + 4
             }
         }

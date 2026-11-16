@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 
 namespace {
 bool check(uint32_t kind, size_t adjustment, size_t firstRegister, size_t secondRegister)
@@ -68,6 +69,25 @@ int main()
         HmReplayEntryPrologue(HM_ENTRY_REPLAY_STP_X29_X30_16, stackPointer, registers, 29)) {
         return 2;
     }
+    uint64_t memory[64];for(auto &word:memory)word=0xfeedface;
+    uint64_t unchanged[32];for(size_t i=0;i<32;++i)unchanged[i]=0x100+i;
+    for(unsigned shifted=0;shifted<2;++shifted)for(unsigned immediate=0;immediate<4096;++immediate) {
+        const uint32_t instruction=0xd10003ffU|(shifted<<22)|(immediate<<10);
+        uint64_t regs[32];std::memcpy(regs,unchanged,sizeof(regs));
+        const auto original=reinterpret_cast<uint64_t>(memory+48);auto sp=original;
+        if(HmEntryReplayKindForInstruction(instruction)!=HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE||
+           !HmReplayEntryPrologue(HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE,sp,regs,32,instruction)||
+           sp!=original-(uint64_t(immediate)<<(shifted?12:0))||std::memcmp(regs,unchanged,sizeof(regs)))return 3;
+        for(auto word:memory)if(word!=0xfeedface)return 4;
+    }
+    for(uint32_t instruction:{0xd101001fU,0xd10103e0U,0xf10103ffU,0x910103ffU}) {
+        auto sp=reinterpret_cast<uint64_t>(memory+48);const auto original=sp;
+        if(HmEntryPrologueSupported(instruction)||HmReplayEntryPrologue(HM_ENTRY_REPLAY_SUB_SP_IMMEDIATE,sp,unchanged,32,instruction)||sp!=original)return 5;
+    }
+    auto branchSp=reinterpret_cast<uint64_t>(memory+48);const auto branchOriginal=branchSp;
+    if(HmEntryReplayKindForInstruction(0x14000001)!=HM_ENTRY_REPLAY_BRANCH_NEXT||
+       !HmReplayEntryPrologue(HM_ENTRY_REPLAY_BRANCH_NEXT,branchSp,unchanged,32,0x14000001)||branchSp!=branchOriginal||
+       HmReplayEntryPrologue(HM_ENTRY_REPLAY_BRANCH_NEXT,branchSp,unchanged,32,0x14000002))return 6;
     std::puts("Entry prologues: exact 16/32-byte replay and rejection boundaries passed");
     return 0;
 }

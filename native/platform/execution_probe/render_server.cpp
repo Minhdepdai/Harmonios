@@ -4,15 +4,6 @@ namespace hm::probe {
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 extern "C" uint32_t hm_process_bootstrap_port(HmProcess *process);
 extern "C" uint32_t hm_process_port_rights(HmProcess *process, uint32_t name);
-uint64_t g_rsBootstrapSlot = 0;  // *(u32*) here must be a live bootstrap port
-uint64_t g_rsTaskPortSlot = 0;   // *(u32*) here must be mach_task_self (0x103)
-uint64_t g_rsEarlyByte = 0;      // byte[0x1e7021000+140] gate
-uint64_t g_rsEarlyGlobal = 0;    // [0x1e3fd8000+0xAF8] early-return global
-uint64_t g_rs3544 = 0;           // [0x1e7024000+3544] side-path global
-uint64_t g_rsBssFlag = 0;        // byte[0x1e3fdb000+2416] branch flag
-uint64_t g_rsLookUpFn = 0;       // runtime addr of bootstrap_look_up wrapper
-uint64_t g_libxpcPage = 0;       // runtime page of the 0x1e016b000 libxpc data region
-uint64_t g_libxpcInnerSend = 0;  // runtime addr of 0x1805d4e8c inner send
 // One-time: write the local CoreAnimation render-server PORT NAME into the
 // QuartzCore global that CARenderServerGetServerPort reads ([x23, #0x65c]).
 // Witness evidence (device hilog) proved the global holds a port NAME, not a
@@ -21,20 +12,20 @@ uint64_t g_libxpcInnerSend = 0;  // runtime addr of 0x1805d4e8c inner send
 // the name is a live render-server port inherited into the task's IPC space;
 // here hm_process_core_animation_port creates/serves the local stub instead.
 void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
-    static bool attempted = false;
+    auto &attempted=CurrentSession().renderServerAttempted;
     {
-        static unsigned ensureCalls = 0;
+    auto &ensureCalls=CurrentSession().renderServerEnsureCalls;
         if (++ensureCalls == 1 || ensureCalls == 100 || ensureCalls == 10000) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "EnsureRenderServerPort call #%u page=0x%{public}llx",
-                ensureCalls, (unsigned long long)g_libxpcPage);
+                ensureCalls, (unsigned long long)CurrentSession().g_libxpcPage);
         }
     }
     if (attempted || !guest) return;
     attempted = true;
     // CARenderServerGetServerPort is a QuartzCore function (not in the ObjC
     // runtime symbol table), so resolve it by its cache offset from the base.
-    const auto base = guestBegin ? guestBegin : g_guestBegin;
+    const auto base = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
     if (!base) return;
     const uint64_t fn = base + 0x43ff1e0ULL;
     uint64_t globalAddr = 0;
@@ -93,21 +84,21 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             // as bootstrap_look_up's first arg). libxpc leaves it 0/dead here,
             // so CA silently returns 0 after the mach_port_type gate. Chase and
             // fill it idempotently (below, every trap) once discovered.
-            if (p128) g_rsBootstrapSlot = p128;
-            if (p200) g_rsTaskPortSlot = p200;
-            g_libxpcPage = page;  // 0x1e016b000 region: task object + connection root
+            if (p128) CurrentSession().g_rsBootstrapSlot = p128;
+            if (p200) CurrentSession().g_rsTaskPortSlot = p200;
+            CurrentSession().g_libxpcPage = page;  // 0x1e016b000 region: task object + connection root
             break;
         }
     }
     // Decode the remaining gate addresses for call-time witnessing:
-    //   g_rsEarlyByte  = byte[0x1e7021000+140]  (1 -> return [0x1e3fd8000+0xAF8])
-    //   g_rsEarlyGlobal= [0x1e3fd8000+0xAF8]    (adrp x21 inside 0x1845c4c8c)
-    //   g_rs3544       = [0x1e7024000+3544]     (!= -1 -> log-and-continue side)
-    //   g_rsBssFlag    = byte[0x1e3fdb000+2416] (1 -> alternate branch)
+    //   CurrentSession().g_rsEarlyByte  = byte[0x1e7021000+140]  (1 -> return [0x1e3fd8000+0xAF8])
+    //   CurrentSession().g_rsEarlyGlobal= [0x1e3fd8000+0xAF8]    (adrp x21 inside 0x1845c4c8c)
+    //   CurrentSession().g_rs3544       = [0x1e7024000+3544]     (!= -1 -> log-and-continue side)
+    //   CurrentSession().g_rsBssFlag    = byte[0x1e3fdb000+2416] (1 -> alternate branch)
     {
         const uint64_t earlyFn = base + (0x1845c4c8cULL - 0x180000000ULL);
-        g_rsLookUpFn = base + (0x1805c1458ULL - 0x180000000ULL); // bootstrap_look_up wrapper
-        g_libxpcInnerSend = base + (0x1805d4e8cULL - 0x180000000ULL); // inner send
+        CurrentSession().g_rsLookUpFn = base + (0x1805c1458ULL - 0x180000000ULL); // bootstrap_look_up wrapper
+        CurrentSession().g_libxpcInnerSend = base + (0x1805d4e8cULL - 0x180000000ULL); // inner send
         uint32_t insn = 0;
         if (hm_guest_copy_in(guest, fn + (0x1843ff224ULL - 0x1843ff1e0ULL),
                 reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
@@ -115,7 +106,7 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
             imm |= (insn >> 29) & 0x3;
             if (imm & (1LL << 20)) imm -= (1LL << 21);
-            g_rsEarlyByte = ((fn + 0x44) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 140;
+            CurrentSession().g_rsEarlyByte = ((fn + 0x44) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 140;
         }
         if (hm_guest_copy_in(guest, earlyFn + (0x1845c4cb4ULL - 0x1845c4c8cULL),
                 reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
@@ -123,7 +114,7 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
             imm |= (insn >> 29) & 0x3;
             if (imm & (1LL << 20)) imm -= (1LL << 21);
-            g_rsEarlyGlobal = ((earlyFn + 0x28) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2808;
+            CurrentSession().g_rsEarlyGlobal = ((earlyFn + 0x28) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2808;
         }
         if (hm_guest_copy_in(guest, fn + (0x1843ff308ULL - 0x1843ff1e0ULL),
                 reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
@@ -131,7 +122,7 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
             imm |= (insn >> 29) & 0x3;
             if (imm & (1LL << 20)) imm -= (1LL << 21);
-            g_rs3544 = ((fn + 0x128) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 3544;
+            CurrentSession().g_rs3544 = ((fn + 0x128) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 3544;
         }
         if (hm_guest_copy_in(guest, fn + (0x1843ff318ULL - 0x1843ff1e0ULL),
                 reinterpret_cast<uint8_t *>(&insn), 4) == 0 &&
@@ -139,38 +130,38 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
             int64_t imm = static_cast<int64_t>((insn >> 5) & 0x7FFFF) << 2;
             imm |= (insn >> 29) & 0x3;
             if (imm & (1LL << 20)) imm -= (1LL << 21);
-            g_rsBssFlag = ((fn + 0x138) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2416;
+            CurrentSession().g_rsBssFlag = ((fn + 0x138) & ~0xFFFULL) + (static_cast<uint64_t>(imm) << 12) + 2416;
         }
         uint8_t b = 0; uint32_t w = 0;
-        hm_guest_copy_in(guest, g_rsEarlyByte, &b, 1);
+        hm_guest_copy_in(guest, CurrentSession().g_rsEarlyByte, &b, 1);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "RS gates: earlyByte@0x%{public}llx=%{public}u earlyGlobal@0x%{public}llx g3544@0x%{public}llx bssFlag@0x%{public}llx",
-            (unsigned long long)g_rsEarlyByte, b,
-            (unsigned long long)g_rsEarlyGlobal, (unsigned long long)g_rs3544,
-            (unsigned long long)g_rsBssFlag);
+            (unsigned long long)CurrentSession().g_rsEarlyByte, b,
+            (unsigned long long)CurrentSession().g_rsEarlyGlobal, (unsigned long long)CurrentSession().g_rs3544,
+            (unsigned long long)CurrentSession().g_rsBssFlag);
         (void)w;
     }
     // Token write witness: poll the libxpc connection send field [conn+24]
     // and log the trap index whenever it changes. This locates the libxpc
     // init moment that writes the XNU-style token (low half constant 0x5260,
     // high half varies per run; not one of our 0xNN03 names, not a fileport).
-    if (g_libxpcPage) {
-        static uint64_t watchTraps = 0;
-        static uint32_t lastToken = 0;
-        static bool watchInit = false;
+    if (CurrentSession().g_libxpcPage) {
+    auto &watchTraps=CurrentSession().renderWatchTraps;
+    auto &lastToken=CurrentSession().renderLastToken;
+    auto &watchInit=CurrentSession().renderWatchInit;
         watchTraps++;
         const bool dense = watchTraps < 4096;  // writes happen early; poll densely first
         if ((dense && watchTraps % 32 == 0) || watchTraps % 4096 == 0) {
-            static bool watchArmed = false;
+    auto &watchArmed=CurrentSession().renderWatchArmed;
             if (!watchArmed) {
                 watchArmed = true;
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "token watch alive: page=0x%{public}llx trap=%{public}llu",
-                    (unsigned long long)g_libxpcPage, (unsigned long long)watchTraps);
+                    (unsigned long long)CurrentSession().g_libxpcPage, (unsigned long long)watchTraps);
             }
-            hm_cache_data_fault(guest, g_libxpcPage + 120);
+            hm_cache_data_fault(guest, CurrentSession().g_libxpcPage + 120);
             uint64_t root = 0;
-            if (hm_guest_copy_in(guest, g_libxpcPage + 120,
+            if (hm_guest_copy_in(guest, CurrentSession().g_libxpcPage + 120,
                     reinterpret_cast<uint8_t *>(&root), 8) == 0 && root) {
                 uint64_t conn = 0;
                 if (hm_guest_copy_in(guest, root + 24,
@@ -196,42 +187,42 @@ void EnsureRenderServerPort(const HmCacheImage *guest, HmProcess *proc) {
         }
     }
     // Every trap (idempotent): keep the libxpc bootstrap-port slot live. CA
-    // reads *(u32*)g_rsBootstrapSlot and requires a non-null, non-dead port name
+    // reads *(u32*)CurrentSession().g_rsBootstrapSlot and requires a non-null, non-dead port name
     // before calling bootstrap_look_up("com.apple.CARenderServer"). Only fill an
     // empty/dead slot; never clobber a live value libxpc may have stored.
-    if (g_rsBootstrapSlot) {
+    if (CurrentSession().g_rsBootstrapSlot) {
         uint32_t current = 0;
-        if (hm_guest_copy_in(guest, g_rsBootstrapSlot,
+        if (hm_guest_copy_in(guest, CurrentSession().g_rsBootstrapSlot,
                 reinterpret_cast<uint8_t *>(&current), 4) == 0 &&
             (current == 0 || current == 0xffffffffu)) {
             const uint32_t bootstrap = proc ? hm_process_bootstrap_port(proc) : 0;
             if (bootstrap) {
-                hm_guest_copy_out(guest, g_rsBootstrapSlot,
+                hm_guest_copy_out(guest, CurrentSession().g_rsBootstrapSlot,
                     reinterpret_cast<const uint8_t *>(&bootstrap), 4);
-                static bool logged = false;
+    auto &logged=CurrentSession().renderLoggedBootstrap;
                 if (!logged) {
                     logged = true;
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                         "RS bootstrap slot 0x%{public}llx filled with port 0x%{public}x",
-                        (unsigned long long)g_rsBootstrapSlot, bootstrap);
+                        (unsigned long long)CurrentSession().g_rsBootstrapSlot, bootstrap);
                 }
             }
         }
     }
-    if (g_rsTaskPortSlot) {
+    if (CurrentSession().g_rsTaskPortSlot) {
         uint32_t current = 0;
-        if (hm_guest_copy_in(guest, g_rsTaskPortSlot,
+        if (hm_guest_copy_in(guest, CurrentSession().g_rsTaskPortSlot,
                 reinterpret_cast<uint8_t *>(&current), 4) == 0 &&
             (current == 0 || current == 0xffffffffu)) {
             const uint32_t taskSelf = 0x103;
-            hm_guest_copy_out(guest, g_rsTaskPortSlot,
+            hm_guest_copy_out(guest, CurrentSession().g_rsTaskPortSlot,
                 reinterpret_cast<const uint8_t *>(&taskSelf), 4);
-            static bool loggedTask = false;
+    auto &loggedTask=CurrentSession().renderLoggedTask;
             if (!loggedTask) {
                 loggedTask = true;
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "RS task port slot 0x%{public}llx filled with mach_task_self (0x103)",
-                    (unsigned long long)g_rsTaskPortSlot);
+                    (unsigned long long)CurrentSession().g_rsTaskPortSlot);
             }
         }
     }

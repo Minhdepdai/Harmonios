@@ -8,42 +8,75 @@ use std::{
 };
 
 fn elf_u16(bytes: &[u8], at: usize) -> Result<u16> {
-    Ok(u16::from_le_bytes(bytes.get(at..at + 2).ok_or("truncated ELF field")?.try_into().unwrap()))
+    Ok(u16::from_le_bytes(
+        bytes
+            .get(at..at + 2)
+            .ok_or("truncated ELF field")?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn elf_u32(bytes: &[u8], at: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(bytes.get(at..at + 4).ok_or("truncated ELF field")?.try_into().unwrap()))
+    Ok(u32::from_le_bytes(
+        bytes
+            .get(at..at + 4)
+            .ok_or("truncated ELF field")?
+            .try_into()
+            .unwrap(),
+    ))
 }
 fn elf_u64(bytes: &[u8], at: usize) -> Result<u64> {
-    Ok(u64::from_le_bytes(bytes.get(at..at + 8).ok_or("truncated ELF field")?.try_into().unwrap()))
+    Ok(u64::from_le_bytes(
+        bytes
+            .get(at..at + 8)
+            .ok_or("truncated ELF field")?
+            .try_into()
+            .unwrap(),
+    ))
 }
 
-fn hsp_mappings(bytes: &[u8], preferred_base: u64, file_size: u64) -> Result<Vec<Mapping>> {
+fn hsp_mappings(
+    bytes: &[u8],
+    preferred_base: u64,
+    file_size: u64,
+    cache_base: u64,
+) -> Result<Vec<Mapping>> {
     if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
         return Err("HSP is not little-endian ELF64".into());
     }
     let phoff = elf_u64(bytes, 32)? as usize;
     let phentsize = elf_u16(bytes, 54)? as usize;
     let phnum = elf_u16(bytes, 56)? as usize;
-    if phentsize != 56 || phoff.checked_add(phnum.checked_mul(phentsize).ok_or("ELF PH overflow")?)
-        .is_none_or(|end| end > bytes.len())
+    if phentsize != 56
+        || phoff
+            .checked_add(phnum.checked_mul(phentsize).ok_or("ELF PH overflow")?)
+            .is_none_or(|end| end > bytes.len())
     {
         return Err("invalid HSP program-header table".into());
     }
     let mut mappings = Vec::new();
     for index in 0..phnum {
         let at = phoff + index * phentsize;
-        if elf_u32(bytes, at)? != 1 { continue; }
+        if elf_u32(bytes, at)? != 1 {
+            continue;
+        }
         let offset = elf_u64(bytes, at + 8)?;
         let vaddr = elf_u64(bytes, at + 16)?;
         let size = elf_u64(bytes, at + 32)?;
-        if vaddr < 0x18000 { continue; }
-        if size == 0 { continue; }
+        if vaddr < cache_base {
+            continue;
+        }
+        if size == 0 {
+            continue;
+        }
         if offset.checked_add(size).is_none_or(|end| end > file_size) {
             return Err(format!("invalid HSP PT_LOAD mapping offset={offset:#x} vaddr={vaddr:#x} size={size:#x} fileSize={file_size:#x}"));
         }
         let protection = elf_u32(bytes, at + 4)?;
         mappings.push(Mapping {
-            address: preferred_base + vaddr - 0x18000,
+            address: preferred_base
+                .checked_add(vaddr - cache_base)
+                .ok_or("cache mapping address overflow")?,
             size,
             file_offset: offset,
             max_protection: protection,
@@ -54,8 +87,57 @@ fn hsp_mappings(bytes: &[u8], preferred_base: u64, file_size: u64) -> Result<Vec
             slide_version: None,
         });
     }
-    if mappings.is_empty() { return Err("HSP has no loadable cache mappings".into()); }
+    if mappings.is_empty() {
+        return Err("HSP has no loadable cache mappings".into());
+    }
     Ok(mappings)
+}
+
+fn hsp_cache_base(
+    file: &mut File,
+    header: &[u8],
+    file_size: u64,
+    expected_uuid: &str,
+) -> Result<u64> {
+    if header.len() < 64 || &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return Err("HSP is not little-endian ELF64".into());
+    }
+    let phoff = elf_u64(header, 32)? as usize;
+    let phentsize = elf_u16(header, 54)? as usize;
+    let phnum = elf_u16(header, 56)? as usize;
+    if phentsize != 56
+        || phoff
+            .checked_add(phnum.checked_mul(phentsize).ok_or("ELF PH overflow")?)
+            .is_none_or(|end| end > header.len())
+    {
+        return Err("invalid HSP program-header table".into());
+    }
+    let mut found = None;
+    for index in 0..phnum {
+        let at = phoff + index * phentsize;
+        if elf_u32(header, at)? != 1 || elf_u64(header, at + 32)? < 104 {
+            continue;
+        }
+        let offset = elf_u64(header, at + 8)?;
+        if offset.checked_add(104).is_none_or(|end| end > file_size) {
+            return Err("invalid HSP mapping".into());
+        }
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|e| e.to_string())?;
+        let mut cache_header = [0u8; 104];
+        file.read_exact(&mut cache_header)
+            .map_err(|e| e.to_string())?;
+        let uuid: String = cache_header[88..104]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        if &cache_header[..16] == b"dyld_v1  arm64e\0" && uuid == expected_uuid {
+            if found.replace(elf_u64(header, at + 16)?).is_some() {
+                return Err("multiple cache base mappings".into());
+            }
+        }
+    }
+    found.ok_or_else(|| "cache base mapping not found".into())
 }
 
 fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> {
@@ -63,9 +145,15 @@ fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> 
     let file_size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = [0u8; 64];
     file.read_exact(&mut header).map_err(|e| e.to_string())?;
-    if &header[..8] != b"HMDATA01" { return Err("invalid data pack magic".into()); }
+    if &header[..8] != b"HMDATA01" {
+        return Err("invalid data pack magic".into());
+    }
     let count = u64::from_le_bytes(header[40..48].try_into().unwrap()) as usize;
-    if count > 16384 || 64u64.checked_add(count as u64 * 80).is_none_or(|end| end > file_size) {
+    if count > 16384
+        || 64u64
+            .checked_add(count as u64 * 80)
+            .is_none_or(|end| end > file_size)
+    {
         return Err("invalid data pack record count".into());
     }
     let mut records = vec![0u8; count * 80];
@@ -77,8 +165,11 @@ fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> 
         let size = field(8);
         let position = field(16);
         let max = field(24) as u32;
-        if offset % 0x4000 != 0 || size == 0 || size % 0x4000 != 0 ||
-            position.checked_add(size).is_none_or(|end| end > file_size) {
+        if offset % 0x4000 != 0
+            || size == 0
+            || size % 0x4000 != 0
+            || position.checked_add(size).is_none_or(|end| end > file_size)
+        {
             return Err(format!("invalid data pack mapping at record {index}: offset={offset:#x} size={size:#x} position={position:#x} fileSize={file_size:#x}"));
         }
         mappings.push(Mapping {
@@ -98,21 +189,34 @@ fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> 
 
 fn load_hsp(path: &Path) -> Result<CacheSet> {
     let info = super::json(&super::root().join("artifacts/cache-info-current.json"))?;
-    let preferred_base = info["preferredBase"].as_u64().ok_or("cache-info preferredBase")?;
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let preferred_base = info["preferredBase"]
+        .as_u64()
+        .ok_or("cache-info preferredBase")?;
+    let primary_uuid = info["files"][0]["uuid"]
+        .as_str()
+        .ok_or("cache-info primary UUID")?;
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
     let file_size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut bytes = Vec::new();
-    file.take(64 * 1024).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    let images = info["images"].as_array().ok_or("cache-info images")?
-        .iter().map(|image| CachedImage {
+    (&mut file)
+        .take(64 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let cache_base = hsp_cache_base(&mut file, &bytes, file_size, primary_uuid)?;
+    let images = info["images"]
+        .as_array()
+        .ok_or("cache-info images")?
+        .iter()
+        .map(|image| CachedImage {
             address: image["address"].as_u64().unwrap_or(0),
             path: image["path"].as_str().unwrap_or("").to_owned(),
-        }).collect();
+        })
+        .collect();
     let mut files = vec![CacheFile {
         path: path.to_path_buf(),
         uuid: info["files"][0]["uuid"].as_str().unwrap_or("").to_owned(),
         size: file_size,
-        mappings: hsp_mappings(&bytes, preferred_base, file_size)?,
+        mappings: hsp_mappings(&bytes, preferred_base, file_size, cache_base)?,
     }];
     let data_pack = super::root().join("artifacts/ios27-data/cache-data.pack");
     if data_pack.is_file() {
@@ -137,11 +241,18 @@ fn load_hsp(path: &Path) -> Result<CacheSet> {
 }
 
 pub fn load(p: &Path) -> Result<CacheSet> {
+    if p.extension().is_some_and(|ext| ext == "so") {
+        return load_hsp(p);
+    }
     match harmonios_runtime::cache::read(p) {
         Ok(cache) => Ok(cache),
         Err(original) => {
             let hsp = super::root().join("ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so");
-            if hsp.is_file() { load_hsp(&hsp) } else { Err(original) }
+            if hsp.is_file() {
+                load_hsp(&hsp)
+            } else {
+                Err(original)
+            }
         }
     }
 }
@@ -598,11 +709,45 @@ mod tests {
         bytes[72..80].copy_from_slice(&0x4000u64.to_le_bytes());
         bytes[80..88].copy_from_slice(&0x19000u64.to_le_bytes());
         bytes[96..104].copy_from_slice(&0x2000u64.to_le_bytes());
-        let mappings = hsp_mappings(&bytes, 0x180000000, 0x8000).unwrap();
+        let mappings = hsp_mappings(&bytes, 0x180000000, 0x8000, 0x18000).unwrap();
         assert_eq!(mappings.len(), 1);
         assert_eq!(mappings[0].address, 0x180001000);
         assert_eq!(mappings[0].file_offset, 0x4000);
         assert_eq!(mappings[0].size, 0x2000);
         assert_eq!(mappings[0].protection, 5);
+        let shifted = hsp_mappings(&bytes, 0x180000000, 0x8000, 0x14000).unwrap();
+        assert_eq!(shifted[0].address, 0x180005000);
+    }
+
+    #[test]
+    fn hsp_cache_base_uses_primary_uuid_not_first_cache_magic() {
+        let mut bytes = vec![0u8; 1024];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+        bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+        for (index, offset, vaddr, uuid_byte) in
+            [(0, 256u64, 0x14000u64, 0x11u8), (1, 512, 0x24000, 0x22)]
+        {
+            let ph = 64 + index * 56;
+            bytes[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+            bytes[ph + 8..ph + 16].copy_from_slice(&offset.to_le_bytes());
+            bytes[ph + 16..ph + 24].copy_from_slice(&vaddr.to_le_bytes());
+            bytes[ph + 32..ph + 40].copy_from_slice(&104u64.to_le_bytes());
+            let base = offset as usize;
+            bytes[base..base + 16].copy_from_slice(b"dyld_v1  arm64e\0");
+            bytes[base + 88..base + 104].fill(uuid_byte);
+        }
+        let path = std::env::temp_dir().join(format!("harmonios-hsp-base-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        assert_eq!(
+            hsp_cache_base(&mut file, &bytes, bytes.len() as u64, &"22".repeat(16)).unwrap(),
+            0x24000
+        );
+        assert!(hsp_cache_base(&mut file, &bytes, bytes.len() as u64, &"33".repeat(16)).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 #include "internal.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
-#include "packed_target.h"
+#include "target_image.h"
 #endif
 #endif
 
@@ -367,7 +367,7 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
         trace.result[0] = raw + 64;
         RecordTrap(state.pc, state.regs[30], trace, true);
         state.pc += 4;
-        swiftVwtAddressBridges.fetch_add(1, std::memory_order_relaxed);
+        CurrentSession().swiftVwtAddressBridges.fetch_add(1, std::memory_order_relaxed);
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -378,8 +378,19 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
 #if defined(__aarch64__)
+    if (context) {
+        auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;
+        auto &session=CurrentSession();
+        session.lastSignalPc.store(registers.pc,std::memory_order_relaxed);
+        session.lastSignalLr.store(registers.regs[30],std::memory_order_relaxed);
+        session.lastSignalAddress.store(info?reinterpret_cast<uintptr_t>(info->si_addr):0,std::memory_order_relaxed);
+        session.lastSignalNumber.store(number,std::memory_order_relaxed);
+        session.signalCount.fetch_add(1,std::memory_order_relaxed);
+    }
+#endif
+#if defined(__aarch64__)
     if (context && (number == SIGSEGV || number == SIGBUS || number == SIGTRAP)) {
-        static unsigned sigLogCount = 0;
+        static thread_local volatile sig_atomic_t sigLogCount = 0;
         if (sigLogCount++ < 50) {
             auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
             uint32_t insn = 0;
@@ -395,6 +406,8 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
         errno = savedErrno;
+        CurrentSession().lastFaultLoaded.store(loaded?1:0,std::memory_order_relaxed);
+        CurrentSession().lastPagerError.store(hm_cache_data_error(activeGuest),std::memory_order_relaxed);
         if (loaded) return;
     }
     if (DispatchSwiftValueWitnessAddress(number, context)) return;
@@ -403,7 +416,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
 #if defined(__aarch64__)
     if (number == SIGSEGV && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
-        const auto gBase = guestBegin ? guestBegin : g_guestBegin;
+        const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
         if (gBase && state.pc == gBase + 0x5b4584ULL && state.regs[1] == 0) {
             // libxpc reply handler block without reply dictionary (x1 == NULL).
             // Skip the invocation and jump straight to the function epilogue at 0x5b46d0.
@@ -466,7 +479,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
-        const auto gBase = guestBegin ? guestBegin : g_guestBegin;
+        const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
         if (gBase && state.pc == gBase + 0x490e2bcULL) {
             // UIKit assertion at 0x18490e2bc: displayConfiguration was nil on UIScreen mainScreen.
             // Jump directly to the real function epilogue at 0x18490e260 to cleanly restore registers and return!
@@ -652,7 +665,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     inForwarding = true;
     for (size_t i = 0; i < signalCount; ++i) {
         if (signals[i] != number) continue;
-        const auto &previous = previousActions[i];
+        const auto *snapshot = PreviousGuestSignalAction(number);
+        if (!snapshot) _exit(128 + number);
+        const auto &previous = *snapshot;
 #if defined(__aarch64__)
         if (context) {
             const auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;

@@ -571,8 +571,78 @@ fn entry_replay_kind(instruction: u32) -> u32 {
     match instruction {
         0xa9bf7bfd => 1, // stp x29, x30, [sp, #-16]!
         0xa9be4ff4 => 2, // stp x20, x19, [sp, #-32]!
+        0x14000001 => 3, // b +4; handler advances PC without side effects
+        word if word & 0xff8003ff == 0xd10003ff => 4, // sub sp, sp, #imm{, lsl #12}
         _ => 0,
     }
+}
+
+pub fn audit_arm64e_target(input: &Path) -> Result<serde_json::Value> {
+    let original = read(input)?;
+    let image = macho::parse(&original)?;
+    if image.file_type != 2 || image.cpu_subtype & 0x00ff_ffff != 2 || image.encrypted {
+        return Err("expected an unencrypted arm64e executable".into());
+    }
+    let fixups = macho::fixups::parse(&original, &image)?;
+    let mut transformed = original.clone();
+    let pac = super::pacstrip::strip_macho_code(&mut transformed)?;
+    let changes: Vec<_> = original
+        .chunks_exact(4)
+        .zip(transformed.chunks_exact(4))
+        .enumerate()
+        .filter_map(|(index, (before, after))| {
+            if before == after {
+                None
+            } else {
+                Some(serde_json::json!({"fileOffset":index * 4,
+                    "before":format!("{:#010x}",u32::from_le_bytes(before.try_into().unwrap())),
+                    "after":format!("{:#010x}",u32::from_le_bytes(after.try_into().unwrap()))}))
+            }
+        })
+        .collect();
+    Ok(
+        serde_json::json!({"sha256":hash(&original),"cpuSubtype":image.cpu_subtype,
+        "platform":image.platform,"entryFileOffset":image.entry_file_offset,
+        "pacRewritten":pac.rewritten,"pacUnrewritable":pac.left,"changes":changes,
+        "fixups":fixups,"note":"Offline audit only; no runnable image produced"}),
+    )
+}
+
+pub fn prepare_arm64e_experiment(input: &Path, output: &Path) -> Result<serde_json::Value> {
+    if output.exists() {
+        return Err("refusing to overwrite an existing experimental image".into());
+    }
+    let original = read(input)?;
+    let image = macho::parse(&original)?;
+    if image.file_type != 2
+        || image.cpu_subtype & 0x00ff_ffff != 2
+        || image.platform != Some(2)
+        || image.encrypted
+        || image.slice_offset != 0
+    {
+        return Err("expected a thin unencrypted iOS arm64e executable".into());
+    }
+    // Require the original chained fixups to parse before producing anything.
+    let fixups = macho::fixups::parse(&original, &image)?;
+    let mut transformed = original.clone();
+    let pac = super::pacstrip::strip_macho_code(&mut transformed)?;
+    if !pac.left.is_empty() {
+        return Err("unrewritable PAC instructions remain in target".into());
+    }
+    // Experimental keys-off main executable: retain the original file size,
+    // fixup chains and load commands. The original signature no longer matches.
+    transformed[8..12].copy_from_slice(&0u32.to_le_bytes());
+    let candidate = macho::parse(&transformed)?;
+    let candidate_fixups = macho::fixups::parse(&transformed, &candidate)?;
+    if candidate.cpu_subtype != 0 || candidate_fixups.fixups.len() != fixups.fixups.len() {
+        return Err("experimental target identity or fixups changed unexpectedly".into());
+    }
+    write(output, &transformed)?;
+    Ok(
+        serde_json::json!({"originalSha256":hash(&original),"candidateSha256":hash(&transformed),
+        "pacRewritten":pac.rewritten,"fixupCount":fixups.fixups.len(),"output":output,
+        "warning":"Experimental image has an invalidated Apple code signature; dyld binding and execution are unverified"}),
+    )
 }
 
 pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
@@ -735,7 +805,12 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
         }
         h.push_str("};\n");
         let (f, s) = target_plan.as_ref().unwrap();
-        let c = cache::load(&root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"))?;
+        let cache_path = std::env::var_os("HARMONIOS_IOS_CACHE_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e")
+            });
+        let c = cache::load(&cache_path)?;
         let ob = objc(&m, f, &c)?;
         writeln!(
             h,
@@ -1117,7 +1192,13 @@ mod tests {
     fn entry_replay_kind_is_limited_to_exact_native_replays() {
         assert_eq!(entry_replay_kind(0xa9bf7bfd), 1);
         assert_eq!(entry_replay_kind(0xa9be4ff4), 2);
-        for word in [0, 0xa9bd7bfd, 0xa9be4ff5, 0xd43fffc0, 0xd503201f] {
+        assert_eq!(entry_replay_kind(0x14000001), 3);
+        assert_eq!(entry_replay_kind(0xd10103ff), 4);
+        assert_eq!(entry_replay_kind(0xd14007ff), 4);
+        for word in [
+            0, 0x14000000, 0x14000002, 0xa9bd7bfd, 0xa9be4ff5, 0xd43fffc0, 0xd503201f,
+            0xd101001f, 0xd10103e0, 0xf10103ff, 0x910103ff,
+        ] {
             assert_eq!(entry_replay_kind(word), 0);
         }
     }

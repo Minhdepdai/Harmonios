@@ -2,34 +2,21 @@
 
 namespace hm::probe {
 
-std::atomic<double> g_safeTop {0}, g_safeLeft {0}, g_safeBottom {0}, g_safeRight {0};
 std::mutex probeMutex;
 thread_local sigjmp_buf *activeProbe = nullptr;
 thread_local volatile sig_atomic_t caughtSignal = 0;
 
-struct sigaction previousActions[signalCount];
 thread_local HmProcess *activeProcess = nullptr;
 thread_local uintptr_t guestBegin = 0;
 thread_local uintptr_t guestEnd = 0;
 thread_local uintptr_t bootstrapBegin = 0, bootstrapEnd = 0;
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "Signal counters must be lock-free");
-const HmCacheImage *g_activeGuest = nullptr;
-uintptr_t g_guestBegin = 0;
-uintptr_t g_guestEnd = 0;
-HmProcess *g_activeProcess = nullptr;
 thread_local std::atomic<uint64_t> trapCount {0};
-std::atomic<uint64_t> swiftVwtAddressBridges {0};
 thread_local std::atomic<uint64_t> directCallCount {0};
 thread_local bool cancelledByScheduler = false;
 thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;
 thread_local uint64_t sceneResumePc = 0;
-std::atomic<uint64_t> guestConsoleMirrors {0};
-std::atomic<uint64_t> probeConsoleMirrors {0};
-std::atomic<bool> guestSurfaceGeometryChanged {false};
-std::atomic<double> hostSurfacePixelRatio {1};
-std::atomic<bool> g_guestTouchPending {false};
-std::atomic<uint64_t> g_establishedWindow {0};
 thread_local uint64_t idleMachReceiveCount = 0;
 thread_local uint32_t lastIdleMachReceivePort = 0;
 thread_local uint64_t lastIdleTrapCount = 0;
@@ -53,13 +40,7 @@ thread_local uint64_t faultArguments[8] = {};
 thread_local uint64_t faultFrames[32] = {};
 thread_local size_t faultFrameCount = 0;
 thread_local uint64_t faultRegisters[12] = {};
-// Application entry is a process-wide fact, not a property of whichever host
-// thread happened to observe the original App instruction first.
-std::atomic<bool> appCodeExecuted {false};
-std::atomic<bool> applicationEstablished {false};
-std::atomic<uint64_t> appCodeTrapCount {0};
-std::atomic<uint64_t> appCodeWitnessPc {0};
-std::atomic<uint64_t> entryWitnessTrapCount {0};
+// Shared guest facts live in GuestSessionState; trap evidence remains per thread.
 thread_local uint64_t sceneBlockingCandidates = 0;
 thread_local uint64_t sceneStackMatched = 0;
 thread_local uint64_t lastSceneCandidateLr = 0;
@@ -76,7 +57,6 @@ thread_local size_t keventCallCount = 0;
 thread_local size_t keventCallDropped = 0;
 
 thread_local UiSnapshot uiSnapshot;
-std::atomic<bool> caRendererProbeAttempted {false};
 thread_local bool inspectingUiSnapshot = false;
 thread_local bool appearanceForwarded = false;
 thread_local uint64_t faultVolatile[11] = {};
@@ -104,24 +84,18 @@ thread_local size_t machSendRequestSize = 0;
 thread_local uint8_t machSendVectors[48] {};
 thread_local bool capturedSendVectors = false;
 
-// Execute holds probeMutex; guestGate serializes root and worker traps.
 // Retain raw evidence independently of the console tail. These are diagnostic
 // candidates, not a claim that the complete XPC envelope has been decoded.
-XpcServiceNameAudit xpcServiceNames[32] {};
-size_t xpcServiceNameCount = 0, xpcServiceNameDropped = 0;
 
 thread_local char guestConsole[8192] {};
 thread_local size_t guestConsoleSize = 0;
 
-std::atomic<bool> g_swiftUIRedLayerReady {false};
 
 thread_local TrapRecord trapTrace[trapTraceCapacity] {};
 thread_local size_t trapTraceCount = 0;
 thread_local size_t trapTraceNext = 0;
 
 #if defined(__aarch64__)
-pthread_mutex_t guestGate = PTHREAD_MUTEX_INITIALIZER;
-thread_local bool guestGateHeld = false;
 thread_local bool guestWorker = false;
 thread_local bool dynamicGuest = false;
 thread_local bool dynamicNormalExit = false;

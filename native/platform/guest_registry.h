@@ -1,0 +1,27 @@
+#pragma once
+#include <cstdint>
+#include <string>
+#include "../graphics/harmony_surface.h"
+struct HmTargetDescriptor;
+struct HmGuestSurfaceOptions {
+    std::string id;
+    uint32_t width=0,height=0;
+    double pixelRatio=1,top=0,left=0,bottom=0,right=0;
+    bool visible=true;
+};
+// Initial bounded registry: two distinct guest address spaces in one host.
+// Closed owners remain resident until teardown of guest callbacks/resources is
+// audited. A stopped slot is not silently reused or allowed to grow memory.
+uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &executable,
+    const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface=nullptr);
+bool hm_guest_registry_stop(uint64_t handle);
+bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
+std::string hm_guest_registry_state(uint64_t handle);
+
+std::string hm_guest_registry_frames(uint64_t handle);
+
+HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t,const HmGuestSurfaceOptions &);
+HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t,bool);
+bool hm_guest_registry_detach_surface(uint64_t);
+bool hm_guest_registry_surface_attached(uint64_t);
+void hm_guest_registry_safe_area(uint64_t,double,double,double,double);

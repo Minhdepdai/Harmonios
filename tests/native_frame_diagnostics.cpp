@@ -1,4 +1,5 @@
 #include "frame_diagnostics.h"
+#include "../native/platform/execution_probe/session_state.h"
 
 #include <cassert>
 #include <cstdint>
@@ -149,6 +150,30 @@ int main()
     assert(!progress.redToBlue);
     hm_frame_diagnostics_reset();
 
+    // Two real session scopes, including identical content: provenance must
+    // use session identity, not infer the producer from color/hash.
+    hm_frame_diagnostics_reset();
+    hm::probe::GuestSessionState a,b;a.logicalPid=1000;b.logicalPid=1001;
+    const uint8_t opaque[] = {0,0,255,255};
+    {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,opaque,4);}
+    {hm::probe::GuestSessionScope scope(b);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,opaque,4);}
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount==1);
+    assert(hm_frame_diagnostics_progress_for_session(1001).validCount==1);
+    assert(hm_frame_diagnostics_progress_for_session(1000).firstSequence==1);
+    assert(hm_frame_diagnostics_progress_for_session(1001).firstSequence==2);
+    assert(hm_frame_diagnostics_progress_for_session(1002).validCount==0);
+    const auto onlyA=hm_frame_diagnostics_for_session(1000);
+    assert(onlyA.find("\"guestSessionId\":1000")!=std::string::npos);
+    assert(onlyA.find("\"guestSessionId\":1001")==std::string::npos);
+    const uint8_t changed[] = {255,0,0,255};
+    {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record_visibility(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,changed,4,false,false);}
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount==1);
+    assert(!hm_frame_diagnostics_progress_for_session(1000).contentUpdated);
+    assert(hm_frame_diagnostics_for_session(1000).find("\"presented\":false")!=std::string::npos);
+    {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record_visibility(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,changed,4,true,true);}
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount==2);
+    assert(hm_frame_diagnostics_progress_for_session(1000).redToBlue);
+    assert(hm_frame_diagnostics_for_session(1000).find("\"replayed\":true")!=std::string::npos);
     std::cout << "Frame diagnostics: recording, provenance, hashing and JSON passed\n";
     return 0;
 }

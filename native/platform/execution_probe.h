@@ -50,6 +50,14 @@ HmProbeResult hm_darwin_execution_probe();
 HmProbeResult hm_pac_execution_probe();
 HmProbeResult hm_boot_stack_execution_probe(const void *appHeader);
 HmProbeResult hm_authenticated_rebase_probe();
+struct HmCacheImage;
+struct HmTargetDescriptor;
+namespace hm::probe { struct GuestSessionState; }
+HmProbeResult hm_start_prepared_dyld(HmCacheImage &,const void *appHeader,
+    const std::string &executable,const std::string &sysroot,hm::probe::GuestSessionState &);
+std::string hm_private_guest_diagnostic_state();
+HmProbeResult hm_start_private_dyld(const HmTargetDescriptor *,const uint8_t *expectedTarget,
+    size_t expectedSize,const std::string &executable,const std::string &sysroot);
 HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &executable, const std::string &sysroot);
 extern "C" int HmProbeUiScene();
 extern "C" int hm_safe_probe_ui_scene();

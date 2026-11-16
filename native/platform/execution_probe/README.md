@@ -7,7 +7,8 @@ The files in this directory are independent translation units registered in
 
 | File | Responsibility |
 | --- | --- |
-| `execute.cpp` | Signal guard installation, execution setup and teardown |
+| `execute.cpp` | Execution setup, session exclusion and teardown |
+| `signal_router.cpp`, `signal_router.h` | Shared process-lifetime registration and immutable previous handlers |
 | `state.cpp`, `internal.h` | Shared probe state, diagnostic records and internal contracts |
 | `darwin_dispatch.cpp` | Trap decoding, syscall dispatch and scheduling decisions |
 | `syscall.cpp` | Direct syscall and BSD/Mach ABI entry points |
@@ -15,6 +16,7 @@ The files in this directory are independent translation units registered in
 | `audit.cpp` | Bounded trap, XPC, kevent and console evidence |
 | `result.cpp` | Frame milestones and diagnostic result serialization |
 | `workers.cpp`, `workers.h` | Guest workqueue and dynamic thread lifecycles |
+| `session_state.cpp`, `session_state.h` | Guest-owned shared state, scopes and wait gates |
 | `input.cpp` | Safe-area updates, bounded touch queue and cancellation |
 | `render_server.cpp`, `render_server.h` | CoreAnimation server bootstrap and gate addresses |
 | `scene.cpp` | Application, scene-session and window discovery/connection |
@@ -25,10 +27,19 @@ The files in this directory are independent translation units registered in
 
 ## Invariants
 
-- `Execute` serializes probe sessions with `probeMutex`. On ARM64, root and
-  worker traps share `guestGate`; wait hooks release and reacquire that gate.
+- `Execute` retains `probeMutex` for the reused legacy address space. Private
+  owners use their own `executionMutex`; root/worker traps use that session's
+  `guestGate`. Wait hooks release and reacquire that gate.
+- Signal handlers install once and retain a module loader reference until
+  process exit. Ending one guest never restores process handlers used by another.
+  Previous actions are immutable and signal-safe to read. A later external
+  handler replacement is rejected instead of overwritten.
 - Thread-local fault, trap and scene evidence must remain thread-local. The
-  shared application-entry witnesses remain atomic and process-wide.
+  shared application-entry witnesses remain atomic and belong to each session.
+- `GuestSessionState` owns the renderer runtime/class/entry-point/object caches.
+  Session construction allocates this state before guest/signal execution; all
+  guest callbacks must run with the owning `GuestSessionScope`. Native backend
+  handles may share a Device; guest ObjC pointers must never cross sessions.
 - Signal handling uses the original fixed-size diagnostic storage and jump
   guards. Keep allocation and report formatting outside the signal path.
 - Original App execution, scene creation and valid frame generation are

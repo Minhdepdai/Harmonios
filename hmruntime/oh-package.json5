@@ -1,0 +1,9 @@
+{
+  "name": "hmruntime",
+  "version": "1.0.0",
+  "main": "Index.ets",
+  "description": "Shared Harmonios execution and rendering runtime",
+  "dependencies": {
+    "ioscache": "file:../ioscache"
+  }
+}

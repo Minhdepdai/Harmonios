@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include "ca_layer_renderer.h"
+#include "ca_renderer_state.h"
+#include "../platform/execution_probe/session_state.h"
 #include <array>
 #include <cinttypes>
 #include <cmath>
@@ -39,6 +41,9 @@
 
 // Supplied by execution_probe.cpp while an audited Apple cache is active.
 uint64_t HmGuestObjcRuntimeSymbol(const char *name);
+#if defined(__aarch64__) && !defined(__APPLE__)
+uint64_t hm_guest_sign_pointer(uint64_t,uint64_t,uint32_t);
+#endif
 
 extern "C" {
 // Supplied by native/abi/pac_sign.S on Harmony ARM64.
@@ -261,9 +266,11 @@ T CodePointer(uint64_t pointer)
 {
     if (!pointer) return nullptr;
     const uint64_t raw = StripCode(pointer);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__APPLE__)
     return reinterpret_cast<T>(hm_pac_sign_pointer(raw, 0, 0));
 #else
+    // The ELF host emits plain BLR, not BLRAA. Native C++ calls require a
+    // canonical code address even when the destination contains Apple code.
     return reinterpret_cast<T>(raw);
 #endif
 }
@@ -271,46 +278,24 @@ T CodePointer(uint64_t pointer)
 template <typename T>
 T HostImplementation(T pointer)
 {
-#if defined(__aarch64__)
-    return reinterpret_cast<T>(hm_pac_sign_pointer(reinterpret_cast<uint64_t>(pointer), 0, 0));
+#if defined(__aarch64__) && !defined(__APPLE__)
+    // The installed Apple cache may have PAC authentication stripped offline.
+    // Match its convention for IMPs stored into that guest's ObjC runtime.
+    return reinterpret_cast<T>(hm_guest_sign_pointer(reinterpret_cast<uint64_t>(pointer),0,0));
+#elif defined(__aarch64__)
+    return reinterpret_cast<T>(hm_pac_sign_pointer(reinterpret_cast<uint64_t>(pointer),0,0));
 #else
     return pointer;
 #endif
 }
 
-struct ObjcMethodDescription {
-    void *name;
-    const char *types;
-};
-
-struct RuntimeApi {
-    void *(*objc_getClass)(const char *) = nullptr;
-    void *(*objc_allocateClassPair)(void *, const char *, size_t) = nullptr;
-    void (*objc_registerClassPair)(void *) = nullptr;
-    bool (*class_addMethod)(void *, void *, void *, const char *) = nullptr;
-    bool (*class_addProtocol)(void *, void *) = nullptr;
-    bool (*class_conformsToProtocol)(void *, void *) = nullptr;
-    void *(*object_getClass)(void *) = nullptr;
-    const char *(*class_getName)(void *) = nullptr;
-    void *(*class_getSuperclass)(void *) = nullptr;
-    void *(*class_getInstanceMethod)(void *, void *) = nullptr;
-    void *(*sel_registerName)(const char *) = nullptr;
-    const char *(*sel_getName)(void *) = nullptr;
-    void *(*class_getMethodImplementation)(void *, void *) = nullptr;
-    bool (*class_respondsToSelector)(void *, void *) = nullptr;
-    const char *(*method_getTypeEncoding)(void *) = nullptr;
-    void *(*objc_getProtocol)(const char *) = nullptr;
-    void **(*objc_copyProtocolList)(unsigned *) = nullptr;
-    const char *(*protocol_getName)(void *) = nullptr;
-    ObjcMethodDescription (*protocol_getMethodDescription)(void *, void *, bool, bool) = nullptr;
-    void (*guest_free)(void *) = nullptr;
-    void *(*dlopen)(const char *, int) = nullptr;
-    void *(*dlsym)(void *, const char *) = nullptr;
-};
-
-RuntimeApi g_rt;
-bool g_runtimeReady = false;
-std::string g_runtimeError;
+using namespace hm::graphics;
+RendererSessionState &Renderer()
+{
+    // Session construction happens before signal handlers/guest execution.
+    // Root and worker threads select the same owner through GuestSessionScope.
+    return *hm::probe::CurrentSession().renderer;
+}
 
 template <typename T>
 bool ResolveRuntime(T &output, const char *name, std::vector<std::string> &missing)
@@ -326,10 +311,9 @@ bool ResolveRuntime(T &output, const char *name, std::vector<std::string> &missi
 
 bool EnsureRuntime()
 {
-    if (g_runtimeReady) return true;
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (g_runtimeReady) return true;
+    if (Renderer().runtimeReady) return true;
+    std::lock_guard<std::mutex> lock(Renderer().runtimeMutex);
+    if (Renderer().runtimeReady) return true;
     RuntimeApi api;
     std::vector<std::string> missing;
     ResolveRuntime(api.objc_getClass, "_objc_getClass", missing);
@@ -358,10 +342,10 @@ bool EnsureRuntime()
         std::ostringstream error;
         error << "guest runtime symbols unavailable:";
         for (const auto &name : missing) error << ' ' << name;
-        g_runtimeError = error.str();
+        Renderer().runtimeError = error.str();
         return false;
     }
-    g_rt = api;
+    Renderer().runtime = api;
     // RTLD_NOW on Darwin is 2. Loading the real frameworks also makes their
     // classes, protocols, C entry points and exported NSString keys visible.
     const char *const frameworks[] = {
@@ -372,37 +356,37 @@ bool EnsureRuntime()
         "/System/Library/Frameworks/QuartzCore.framework/QuartzCore",
     };
     for (const char *path : frameworks) {
-        if (!g_rt.dlopen(path, 2)) {
-            g_runtimeError = std::string("guest dlopen failed: ") + path;
-            g_rt = {};
+        if (!Renderer().runtime.dlopen(path, 2)) {
+            Renderer().runtimeError = std::string("guest dlopen failed: ") + path;
+            Renderer().runtime = {};
             return false;
         }
     }
-    g_runtimeReady = true;
-    g_runtimeError.clear();
+    Renderer().runtimeReady = true;
+    Renderer().runtimeError.clear();
     return true;
 }
 
 void *Selector(const char *name)
 {
-    if (!g_runtimeReady || !name) return nullptr;
+    if (!Renderer().runtimeReady || !name) return nullptr;
     return reinterpret_cast<void *>(StripData(
-        reinterpret_cast<uint64_t>(g_rt.sel_registerName(name))));
+        reinterpret_cast<uint64_t>(Renderer().runtime.sel_registerName(name))));
 }
 
 void *GetClass(const char *name)
 {
-    return g_runtimeReady && name ? g_rt.objc_getClass(name) : nullptr;
+    return Renderer().runtimeReady && name ? Renderer().runtime.objc_getClass(name) : nullptr;
 }
 
 void *Lookup(void *receiver, const char *name)
 {
     if (!receiver || !name) return nullptr;
     void *selector = Selector(name);
-    void *cls = g_rt.object_getClass(receiver);
-    if (!selector || !cls || !g_rt.class_respondsToSelector(cls, selector)) return nullptr;
+    void *cls = Renderer().runtime.object_getClass(receiver);
+    if (!selector || !cls || !Renderer().runtime.class_respondsToSelector(cls, selector)) return nullptr;
     return CodePointer<void *>(reinterpret_cast<uint64_t>(
-        g_rt.class_getMethodImplementation(cls, selector)));
+        Renderer().runtime.class_getMethodImplementation(cls, selector)));
 }
 
 // Local equivalents of the execution probe's minimal helpers. They resolve
@@ -460,10 +444,6 @@ float CallFloat(void *receiver, const char *name)
     return reinterpret_cast<Method>(implementation)(receiver, Selector(name));
 }
 
-struct CGPoint { double x, y; };
-struct CGSize { double width, height; };
-struct CGRect { CGPoint origin; CGSize size; };
-struct CATransform3D { double m[16]; };
 static_assert(sizeof(CGPoint) == 16 && sizeof(CGRect) == 32 && sizeof(CATransform3D) == 128,
     "ARM64 CoreGraphics/CoreAnimation layout");
 
@@ -575,33 +555,31 @@ std::string BridgeError()
     return error && *error ? error : "unspecified Metal bridge error";
 }
 
-std::mutex g_selectorMutex;
-std::set<std::string> g_seenSelectors;
-std::vector<std::string> g_unimplementedSelectors;
+
 thread_local std::string t_facadeError;
 
 void NoteUnimplemented(void *receiver, void *selector)
 {
-    const char *selectorName = selector ? g_rt.sel_getName(selector) : nullptr;
-    void *cls = receiver ? g_rt.object_getClass(receiver) : nullptr;
-    const char *className = cls ? g_rt.class_getName(cls) : nullptr;
+    const char *selectorName = selector ? Renderer().runtime.sel_getName(selector) : nullptr;
+    void *cls = receiver ? Renderer().runtime.object_getClass(receiver) : nullptr;
+    const char *className = cls ? Renderer().runtime.class_getName(cls) : nullptr;
     std::string key = std::string(className ? className : "<nil>") + " " +
         (selectorName ? selectorName : "<nil>");
     {
-        std::lock_guard<std::mutex> lock(g_selectorMutex);
-        if (!g_seenSelectors.insert(key).second) return;
-        if (g_unimplementedSelectors.size() < kMaxLoggedSelectors)
-            g_unimplementedSelectors.push_back(key);
+        std::lock_guard<std::mutex> lock(Renderer().selectorMutex);
+        if (!Renderer().seenSelectors.insert(key).second) return;
+        if (Renderer().unimplementedSelectors.size() < kMaxLoggedSelectors)
+            Renderer().unimplementedSelectors.push_back(key);
     }
     Log("INFO", key + ": unimplemented selector; forwarding a zero return");
 }
 
 void *MethodSignatureForSelector(void *self, void *, void *selector)
 {
-    void *cls = g_rt.object_getClass(self);
-    void *method = g_rt.class_getInstanceMethod(cls, selector);
+    void *cls = Renderer().runtime.object_getClass(self);
+    void *method = Renderer().runtime.class_getInstanceMethod(cls, selector);
     if (method) {
-        const char *types = g_rt.method_getTypeEncoding(method);
+        const char *types = Renderer().runtime.method_getTypeEncoding(method);
         if (types) return CallObjects(GetClass("NSMethodSignature"),
             "signatureWithObjCTypes:", const_cast<char *>(types));
     }
@@ -610,13 +588,13 @@ void *MethodSignatureForSelector(void *self, void *, void *selector)
     // NSObject messages with fabricated signatures. This also covers inherited
     // MTLResource and MTLAllocation declarations.
     unsigned count = 0;
-    void **all = g_rt.objc_copyProtocolList(&count);
+    void **all = Renderer().runtime.objc_copyProtocolList(&count);
     void *signature = nullptr;
     for (unsigned i = 0; i < count && !signature; ++i) {
-        const char *candidate = g_rt.protocol_getName(all[i]);
+        const char *candidate = Renderer().runtime.protocol_getName(all[i]);
         if (!candidate || std::strncmp(candidate, "MTL", 3) != 0) continue;
         for (int required = 1; required >= 0 && !signature; --required) {
-            ObjcMethodDescription description = g_rt.protocol_getMethodDescription(
+            ObjcMethodDescription description = Renderer().runtime.protocol_getMethodDescription(
                 all[i], selector, required != 0, true);
             if (description.name && description.types) {
                 signature = CallObjects(GetClass("NSMethodSignature"),
@@ -624,7 +602,7 @@ void *MethodSignatureForSelector(void *self, void *, void *selector)
             }
         }
     }
-    if (all) g_rt.guest_free(all);
+    if (all) Renderer().runtime.guest_free(all);
     return signature;
 }
 
@@ -643,13 +621,8 @@ void ForwardInvocation(void *self, void *, void *invocation)
     CallVoidObjects(invocation, "setReturnValue:", zero.data());
 }
 
-enum class FacadeKind {
-    Device, Texture, Queue, CommandBuffer, Library, Function, Pipeline, Buffer, RenderEncoder,
-    Sampler, Count
-};
-constexpr size_t kFacadeCount = static_cast<size_t>(FacadeKind::Count);
-std::array<void *, kFacadeCount> g_facadeClasses {};
-std::array<const char *, kFacadeCount> g_facadeNames {{
+
+const std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalDevice", "HarmoniosMetalTexture",
     "HarmoniosMetalCommandQueue", "HarmoniosMetalCommandBuffer",
     "HarmoniosMetalLibrary", "HarmoniosMetalFunction", "HarmoniosMetalRenderPipelineState",
@@ -657,45 +630,31 @@ std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalSamplerState"
 }};
 
-struct RenderGeometry {
-    double scaleX = 1, scaleY = 1;
-    uint32_t width = 0, height = 0;
-};
-struct HandleEntry {
-    FacadeKind kind;
-    uint64_t handle;
-    uint64_t protectionOptions = 0;
-    void *label = nullptr;
-    void *parent = nullptr;
-    std::vector<uint32_t> responsibleTaskIds {};
-    RenderGeometry geometry {};
-};
-std::mutex g_handleMutex;
-std::unordered_map<void *, HandleEntry> g_handles;
+
 
 uint64_t Handle(void *object)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(object);
-    return found == g_handles.end() ? 0 : found->second.handle;
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(object);
+    return found == Renderer().handles.end() ? 0 : found->second.handle;
 }
 
 FacadeKind Kind(void *object)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(object);
-    return found == g_handles.end() ? FacadeKind::Count : found->second.kind;
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(object);
+    return found == Renderer().handles.end() ? FacadeKind::Count : found->second.kind;
 }
 
 uint64_t TakeHandle(void *object, FacadeKind expected)
 {
     HandleEntry entry {FacadeKind::Count, 0};
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(object);
-        if (found == g_handles.end() || found->second.kind != expected) return 0;
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(object);
+        if (found == Renderer().handles.end() || found->second.kind != expected) return 0;
         entry = found->second;
-        g_handles.erase(found);
+        Renderer().handles.erase(found);
     }
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
@@ -704,17 +663,17 @@ uint64_t TakeHandle(void *object, FacadeKind expected)
 
 uint64_t CommandBufferProtection(void *object)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(object);
-    return found != g_handles.end() && found->second.kind == FacadeKind::CommandBuffer
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(object);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::CommandBuffer
         ? found->second.protectionOptions : 0;
 }
 
 void *Parent(void *object)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(object);
-    return found == g_handles.end() ? nullptr : found->second.parent;
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(object);
+    return found == Renderer().handles.end() ? nullptr : found->second.parent;
 }
 
 void ReleaseRustHandle(FacadeKind kind, uint64_t handle)
@@ -739,11 +698,11 @@ void Dealloc(void *self, void *)
 {
     HandleEntry entry {FacadeKind::Count, 0};
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(self);
-        if (found != g_handles.end()) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end()) {
             entry = found->second;
-            g_handles.erase(found);
+            Renderer().handles.erase(found);
         }
     }
     ReleaseRustHandle(entry.kind, entry.handle);
@@ -759,7 +718,7 @@ struct MethodSpec { const char *name; void *implementation; const char *types; }
 bool AddMethods(void *cls, const MethodSpec *specs, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
-        if (!g_rt.class_addMethod(cls, Selector(specs[i].name), specs[i].implementation, specs[i].types)) {
+        if (!Renderer().runtime.class_addMethod(cls, Selector(specs[i].name), specs[i].implementation, specs[i].types)) {
             Log("ERROR", std::string("class_addMethod failed for ") + specs[i].name);
             return false;
         }
@@ -769,14 +728,14 @@ bool AddMethods(void *cls, const MethodSpec *specs, size_t count)
 
 bool AddProtocol(void *cls, const char *name)
 {
-    void *protocol = g_rt.objc_getProtocol(name);
+    void *protocol = Renderer().runtime.objc_getProtocol(name);
     if (!protocol) {
         Log("INFO", std::string("optional protocol absent: ") + name);
         return true;
     }
-    if (g_rt.class_conformsToProtocol(cls, protocol)) return true;
-    if (g_rt.class_addProtocol(cls, protocol)) return true;
-    return g_rt.class_conformsToProtocol(cls, protocol);
+    if (Renderer().runtime.class_conformsToProtocol(cls, protocol)) return true;
+    if (Renderer().runtime.class_addProtocol(cls, protocol)) return true;
+    return Renderer().runtime.class_conformsToProtocol(cls, protocol);
 }
 
 void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr);
@@ -819,7 +778,6 @@ uint64_t DepthResourceIndex(void *, void *);
 uint64_t DepthHash(void *, void *);
 struct DepthResourceID;
 DepthResourceID DepthGpuResourceID(void *, void *);
-extern void *g_defaultDevice;
 void *UnsupportedObject(void *self, void *selector);
 void *UnsupportedObjectObject(void *self, void *selector, void *object);
 void *UnsupportedObjectObjectError(void *self, void *selector, void *object, void **error);
@@ -892,8 +850,8 @@ void EncoderEnd(void *self, void *);
 
 bool EnsureFacades()
 {
-    static std::mutex mutex;
-    static bool ready = false;
+    auto &mutex = Renderer().facadeMutex;
+    auto &ready = Renderer().facadesReady;
     if (ready) return true;
     std::lock_guard<std::mutex> lock(mutex);
     if (ready) return true;
@@ -1072,7 +1030,7 @@ bool EnsureFacades()
     };
     void *nsobject = GetClass("NSObject");
     if (!nsobject) {
-        g_runtimeError = "NSObject is unavailable in the guest";
+        Renderer().runtimeError = "NSObject is unavailable in the guest";
         return false;
     }
     for (size_t i = 0; i < kFacadeCount; ++i) {
@@ -1081,30 +1039,30 @@ bool EnsureFacades()
         if (!cls) {
             void *superclass = GetClass(superclasses[i]);
             if (!superclass) superclass = nsobject;
-            cls = g_rt.objc_allocateClassPair(superclass, name, 0);
+            cls = Renderer().runtime.objc_allocateClassPair(superclass, name, 0);
             if (!cls) {
-                g_runtimeError = std::string("objc_allocateClassPair failed: ") + name;
+                Renderer().runtimeError = std::string("objc_allocateClassPair failed: ") + name;
                 return false;
             }
             if (!AddMethods(cls, methods[i], counts[i]) ||
                 !AddMethods(cls, fallbackMethods, std::size(fallbackMethods))) {
-                g_runtimeError = std::string("method registration failed: ") + name;
+                Renderer().runtimeError = std::string("method registration failed: ") + name;
                 return false;
             }
             for (size_t p = 0; protocols[i][p]; ++p) {
                 if (!AddProtocol(cls, protocols[i][p])) {
-                    g_runtimeError = std::string("protocol registration failed: ") + protocols[i][p];
+                    Renderer().runtimeError = std::string("protocol registration failed: ") + protocols[i][p];
                     return false;
                 }
             }
-            g_rt.objc_registerClassPair(cls);
+            Renderer().runtime.objc_registerClassPair(cls);
         }
-        g_facadeClasses[i] = cls;
+        Renderer().facadeClasses[i] = cls;
     }
     if (!GetClass("HMMetalDepthStencilState")) {
         void *superclass = GetClass("_MTLDepthStencilState");
         if (!superclass) superclass = nsobject;
-        void *cls = g_rt.objc_allocateClassPair(superclass, "HMMetalDepthStencilState", 0);
+        void *cls = Renderer().runtime.objc_allocateClassPair(superclass, "HMMetalDepthStencilState", 0);
         const MethodSpec methods[] = {
             {"label", reinterpret_cast<void *>(&DepthLabel), "@16@0:8"},
             {"device", reinterpret_cast<void *>(&DepthDevice), "@16@0:8"},
@@ -1122,11 +1080,11 @@ bool EnsureFacades()
             {"debugDescription", reinterpret_cast<void *>(&DepthLabel), "@16@0:8"},
         };
         if (!cls || !AddMethods(cls, methods, std::size(methods))) {
-            g_runtimeError = "depth-stencil class registration failed";
+            Renderer().runtimeError = "depth-stencil class registration failed";
             return false;
         }
         AddProtocol(cls, "MTLDepthStencilState");
-        g_rt.objc_registerClassPair(cls);
+        Renderer().runtime.objc_registerClassPair(cls);
     }
     ready = true;
     return true;
@@ -1140,7 +1098,7 @@ void *Autorelease(void *object)
 void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent)
 {
     if (!handle) return nullptr;
-    void *cls = g_facadeClasses[static_cast<size_t>(kind)];
+    void *cls = Renderer().facadeClasses[static_cast<size_t>(kind)];
     void *object = CallObject(cls, "alloc");
     if (!object) {
         ReleaseRustHandle(kind, handle);
@@ -1151,7 +1109,7 @@ void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent)
     // _MTLResource state initialized from the real descriptor.
     void *initialized = object;
     if (kind == FacadeKind::Texture && parent && Lookup(object, "initWithDevice:descriptor:")) {
-        initialized = CallObjects(object, "initWithDevice:descriptor:", g_defaultDevice, parent);
+        initialized = CallObjects(object, "initWithDevice:descriptor:", Renderer().defaultDevice, parent);
     }
     if (!initialized) {
         ReleaseRustHandle(kind, handle);
@@ -1160,8 +1118,8 @@ void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent)
     {
         HandleEntry entry {kind, handle};
         if (kind == FacadeKind::Function && parent) entry.parent = CallObject(parent, "retain");
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        g_handles.emplace(initialized, entry);
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.emplace(initialized, entry);
     }
     return initialized;
 }
@@ -1232,7 +1190,7 @@ void *DepthLabel(void *, void *)
     const char name[] = "Harmonios default depth state";
     return CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>(name));
 }
-void *DepthDevice(void *, void *) { Log("INFO", "DepthDevice"); return g_defaultDevice; }
+void *DepthDevice(void *, void *) { Log("INFO", "DepthDevice"); return Renderer().defaultDevice; }
 uint64_t DepthCompare(void *, void *) { Log("INFO", "DepthCompare"); return 1; }
 bool DepthWrite(void *, void *) { Log("INFO", "DepthWrite"); return true; }
 bool DepthReadsDepth(void *, void *) { return true; }
@@ -1252,7 +1210,7 @@ void *DeviceNewDepthStencil(void *, void *, void *descriptor)
     const char *initPath = "alloc-only";
     if (object && Lookup(object, "initWithDevice:depthStencilDescriptor:")) {
         initPath = "initWithDevice:depthStencilDescriptor:";
-        object = CallObjects(object, "initWithDevice:depthStencilDescriptor:", g_defaultDevice, descriptor);
+        object = CallObjects(object, "initWithDevice:depthStencilDescriptor:", Renderer().defaultDevice, descriptor);
     } else if (object && Lookup(object, "initWithDescriptor:")) {
         initPath = "initWithDescriptor:";
         object = CallObjects(object, "initWithDescriptor:", descriptor);
@@ -1283,7 +1241,24 @@ std::vector<uint8_t> ReadFileBytes(const char *path)
 {
     std::string actual = path ? path : "";
 #if !defined(__APPLE__)
-    if (actual.rfind("/System/Library", 0) == 0) actual = "/data/storage/el2/base/haps/harmonios/files/sysroot" + actual;
+    // Guest frameworks resolve against the shared application sysroot that
+    // every module's AppRunner stages into (and the installer populates).
+    // The legacy launcher-module staging stays as a fallback for hosts that
+    // have not restaged since the move to the application files directory.
+    if (actual.rfind("/System/Library", 0) == 0) {
+        static const char *const roots[] = {
+            "/data/storage/el2/base/files/sysroot",
+            "/data/storage/el2/base/haps/harmonios/files/sysroot",
+        };
+        for (const char *root : roots) {
+            const std::string candidate = std::string(root) + actual;
+            std::ifstream probe(candidate, std::ios::binary);
+            if (probe) {
+                actual = candidate;
+                break;
+            }
+        }
+    }
 #endif
     std::ifstream file(actual, std::ios::binary);
     if (!file) return {};
@@ -1462,7 +1437,7 @@ void *DeviceNewSampler(void *self, void *, void *descriptor)
     return MakeFacade(FacadeKind::Sampler, sampler, self);
 }
 
-void *SamplerDevice(void *, void *) { return g_defaultDevice; }
+void *SamplerDevice(void *, void *) { return Renderer().defaultDevice; }
 void *SamplerLabel(void *, void *)
 {
     const char label[] = "Harmonios sampler state";
@@ -1671,7 +1646,7 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     return facade;
 }
 
-void *PipelineDevice(void *, void *) { return g_defaultDevice; }
+void *PipelineDevice(void *, void *) { return Renderer().defaultDevice; }
 void *PipelineLabel(void *, void *)
 {
     const char label[] = "Harmonios render pipeline";
@@ -1697,7 +1672,7 @@ uint64_t DeviceMaxBufferLength(void *self, void *)
 
 uint64_t DevicePrivateCount(void *self, void *selector)
 {
-    const char *name = selector ? g_rt.sel_getName(selector) : nullptr;
+    const char *name = selector ? Renderer().runtime.sel_getName(selector) : nullptr;
     if (!name) {
         t_facadeError = "private device property has no selector name";
         return 0;
@@ -1716,7 +1691,7 @@ uint64_t DevicePrivateCount(void *self, void *selector)
 void *MarkUnsupported(void *self, void *selector)
 {
     NoteUnimplemented(self, selector);
-    const char *name = selector ? g_rt.sel_getName(selector) : nullptr;
+    const char *name = selector ? Renderer().runtime.sel_getName(selector) : nullptr;
     t_facadeError = std::string("Metal selector is not implemented: ") + (name ? name : "<nil>");
     return nullptr;
 }
@@ -1766,7 +1741,7 @@ void *DeviceNewBufferBytes(void *self, void *, const void *bytes, uint64_t lengt
 
 void *BufferDevice(void *self, void *)
 {
-    return g_defaultDevice ? g_defaultDevice :
+    return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_buffer_device(Handle(self))));
 }
 
@@ -1790,9 +1765,9 @@ void BufferSetLabel(void *self, void *, void *label)
     void *retained = label ? CallObject(label, "retain") : nullptr;
     void *previous = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(self);
-        if (found == g_handles.end() || found->second.kind != FacadeKind::Buffer) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found == Renderer().handles.end() || found->second.kind != FacadeKind::Buffer) {
             if (retained) CallVoid(retained, "release");
             t_facadeError = "setLabel called on an invalid buffer";
             Log("ERROR", t_facadeError);
@@ -1806,9 +1781,9 @@ void BufferSetLabel(void *self, void *, void *label)
 
 void *BufferLabel(void *self, void *)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(self);
-    return found != g_handles.end() && found->second.kind == FacadeKind::Buffer
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::Buffer
         ? found->second.label : nullptr;
 }
 
@@ -1825,11 +1800,10 @@ uint64_t TextureScalar(void *self, uint64_t HmMetalTextureInfo::*field)
     return GetTextureInfo(self, info) ? info.*field : 0;
 }
 
-extern void *g_defaultDevice;
 
 void *TextureDevice(void *self, void *)
 {
-    return g_defaultDevice ? g_defaultDevice :
+    return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_texture_device(Handle(self))));
 }
 uint64_t TextureWidth(void *self, void *) { return TextureScalar(self, &HmMetalTextureInfo::width); }
@@ -1969,7 +1943,7 @@ void TextureReplaceRegion(void *self, void *, MTLRegion region, uint64_t level,
 
 void *QueueDevice(void *self, void *)
 {
-    return g_defaultDevice ? g_defaultDevice :
+    return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_queue_device(Handle(self))));
 }
 
@@ -1991,7 +1965,7 @@ void *QueueCommandBufferDescriptor(void *self, void *, void *)
 
 void *CommandBufferDevice(void *self, void *)
 {
-    return g_defaultDevice ? g_defaultDevice :
+    return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_command_buffer_device(Handle(self))));
 }
 
@@ -2031,9 +2005,9 @@ void CommandBufferSetResponsibleTaskIDs(void *self, void *, const uint32_t *ids,
         Log("ERROR", t_facadeError);
         return;
     }
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(self);
-    if (found == g_handles.end() || found->second.kind != FacadeKind::CommandBuffer) {
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    if (found == Renderer().handles.end() || found->second.kind != FacadeKind::CommandBuffer) {
         t_facadeError = "responsible task IDs target a non-command-buffer object";
         Log("ERROR", t_facadeError);
         return;
@@ -2055,9 +2029,9 @@ void CommandBufferSetProtectionOptions(void *self, void *, uint64_t options)
         Log("ERROR", "setProtectionOptions: " + t_facadeError);
         return;
     }
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(self);
-    if (found != g_handles.end() && found->second.kind == FacadeKind::CommandBuffer)
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    if (found != Renderer().handles.end() && found->second.kind == FacadeKind::CommandBuffer)
         found->second.protectionOptions = options;
 }
 
@@ -2118,8 +2092,8 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     Log("INFO", "real renderCommandEncoderWithDescriptor opened");
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encoder, self);
     if (facade) {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        g_handles.at(facade).geometry = g_handles.at(texture).geometry;
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.at(facade).geometry = Renderer().handles.at(texture).geometry;
     }
     return Autorelease(facade);
 }
@@ -2130,9 +2104,9 @@ void EncoderSetLabel(void *self, void *, void *label)
     void *retained = label ? CallObject(label, "retain") : nullptr;
     void *previous = nullptr;
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(self);
-        if (found == g_handles.end() || found->second.kind != FacadeKind::RenderEncoder) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found == Renderer().handles.end() || found->second.kind != FacadeKind::RenderEncoder) {
             if (retained) CallVoid(retained, "release");
             t_facadeError = "setLabel called on an ended or invalid render encoder";
             Log("ERROR", t_facadeError);
@@ -2146,9 +2120,9 @@ void EncoderSetLabel(void *self, void *, void *label)
 
 void *EncoderLabel(void *self, void *)
 {
-    std::lock_guard<std::mutex> lock(g_handleMutex);
-    auto found = g_handles.find(self);
-    return found != g_handles.end() && found->second.kind == FacadeKind::RenderEncoder
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::RenderEncoder
         ? found->second.label : nullptr;
 }
 
@@ -2156,9 +2130,9 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
 {
     RenderGeometry geometry;
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(self);
-        if (found != g_handles.end()) geometry = found->second.geometry;
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end()) geometry = found->second.geometry;
     }
     // Only the final app-window target carries this mapping. Intermediate
     // render textures and ordinary Metal command encoders keep pixel units.
@@ -2181,9 +2155,9 @@ void EncoderSetScissor(void *self, void *, MTLScissorRect rect)
 {
     RenderGeometry geometry;
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        auto found = g_handles.find(self);
-        if (found != g_handles.end()) geometry = found->second.geometry;
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end()) geometry = found->second.geometry;
     }
     if (geometry.width && geometry.height) {
         const auto clip = [](double value, uint32_t extent) {
@@ -2364,51 +2338,17 @@ void EncoderEnd(void *self, void *)
     Log("INFO", "real render encoder endEncoding consumed");
 }
 
-struct EntryPoints {
-    void *(*copyAllDevices)() = nullptr;
-    void (*addDevice)(void *) = nullptr;
-    void *(*createDefaultDevice)() = nullptr;
-    void *(*createColor)(double, double, double, double) = nullptr;
-    void (*releaseColor)(void *) = nullptr;
-    void *(*dataProviderCreateWithData)(void *, const void *, size_t, void *) = nullptr;
-    void (*dataProviderRelease)(void *) = nullptr;
-    void *(*colorSpaceCreateDeviceRGB)() = nullptr;
-    void (*colorSpaceRelease)(void *) = nullptr;
-    void *(*imageCreate)(size_t, size_t, size_t, size_t, size_t, void *, uint32_t,
-        void *, const double *, bool, int) = nullptr;
-    void (*imageRelease)(void *) = nullptr;
-    double (*currentMediaTime)() = nullptr;
-    void *(*createGraphicsFontWithDataProvider)(void *) = nullptr;
-    void *(*createFontWithGraphicsFont)(void *, double, const void *, void *) = nullptr;
-    bool (*getGlyphsForCharacters)(void *, const uint16_t *, uint16_t *, int64_t) = nullptr;
-    void (*releaseCF)(void *) = nullptr;
-    void *rendererQueueKey = nullptr;
-    void *nearestFilter = nullptr;
-    void *ctFontAttributeName = nullptr;
-    void *ctForegroundColorAttributeName = nullptr;
-    void *(*createBitmapContext)(void *, size_t, size_t, size_t, size_t, void *, uint32_t) = nullptr;
-    void (*contextSetFillColor)(void *, void *) = nullptr;
-    void (*contextFillRect)(void *, CGRect) = nullptr;
-    void (*contextSetTextDrawingMode)(void *, int32_t) = nullptr;
-    void (*contextSetShouldAntialias)(void *, bool) = nullptr;
-    void (*contextSetShouldSmoothFonts)(void *, bool) = nullptr;
-    void (*contextSetTextPosition)(void *, double, double) = nullptr;
-    void *(*createLineWithAttributedString)(void *) = nullptr;
-    void (*lineDraw)(void *, void *) = nullptr;
-    void *(*bitmapContextCreateImage)(void *) = nullptr;
-};
 
-EntryPoints g_entries;
 
 bool EnsureEntryPoints()
 {
-    static bool ready = false;
+    auto &ready = Renderer().entriesReady;
     if (ready) return true;
     if (!EnsureRuntime()) return false;
     // Darwin RTLD_DEFAULT is (void *)-2, distinct from Harmony's host value.
     void *const rtlDDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
     auto resolve = [&](const char *name) -> uint64_t {
-        return reinterpret_cast<uint64_t>(g_rt.dlsym(rtlDDefault, name));
+        return reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, name));
     };
     struct Required { const char *name; uint64_t address; };
     Required required[] = {
@@ -2425,18 +2365,18 @@ bool EnsureEntryPoints()
         std::ostringstream error;
         error << "guest framework symbols unavailable:";
         for (const auto &name : missing) error << ' ' << name;
-        g_runtimeError = error.str();
+        Renderer().runtimeError = error.str();
         return false;
     }
-    g_entries.copyAllDevices = CodePointer<void *(*)()>(required[0].address);
-    g_entries.addDevice = CodePointer<void (*)(void *)>(required[1].address);
-    g_entries.createDefaultDevice = CodePointer<void *(*)()>(required[2].address);
-    g_entries.createColor = CodePointer<void *(*)(double, double, double, double)>(required[3].address);
-    g_entries.releaseColor = CodePointer<void (*)(void *)>(required[4].address);
-    g_entries.currentMediaTime = CodePointer<double (*)()>(required[5].address);
-    g_entries.rendererQueueKey = *reinterpret_cast<void **>(required[6].address);
-    if (!g_entries.rendererQueueKey) {
-        g_runtimeError = "kCARendererMetalCommandQueue contains a null NSString";
+    Renderer().entries.copyAllDevices = CodePointer<void *(*)()>(required[0].address);
+    Renderer().entries.addDevice = CodePointer<void (*)(void *)>(required[1].address);
+    Renderer().entries.createDefaultDevice = CodePointer<void *(*)()>(required[2].address);
+    Renderer().entries.createColor = CodePointer<void *(*)(double, double, double, double)>(required[3].address);
+    Renderer().entries.releaseColor = CodePointer<void (*)(void *)>(required[4].address);
+    Renderer().entries.currentMediaTime = CodePointer<double (*)()>(required[5].address);
+    Renderer().entries.rendererQueueKey = *reinterpret_cast<void **>(required[6].address);
+    if (!Renderer().entries.rendererQueueKey) {
+        Renderer().runtimeError = "kCARendererMetalCommandQueue contains a null NSString";
         return false;
     }
     ready = true;
@@ -2445,11 +2385,11 @@ bool EnsureEntryPoints()
 
 bool EnsureScene3EntryPoints()
 {
-    static bool ready = false;
+    auto &ready = Renderer().scene3Ready;
     if (ready) return true;
     void *const rtlDDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
     auto resolve = [&](const char *name) -> uint64_t {
-        return reinterpret_cast<uint64_t>(g_rt.dlsym(rtlDDefault, name));
+        return reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, name));
     };
     struct Required { const char *name; uint64_t address; };
     Required required[] = {
@@ -2471,40 +2411,40 @@ bool EnsureScene3EntryPoints()
         std::ostringstream error;
         error << "scene-3 CoreText bitmap symbols unavailable:";
         for (const auto &name : missing) error << ' ' << name;
-        g_runtimeError = error.str();
+        Renderer().runtimeError = error.str();
         return false;
     }
-    g_entries.ctFontAttributeName = *reinterpret_cast<void **>(required[4].address);
-    g_entries.ctForegroundColorAttributeName = *reinterpret_cast<void **>(required[5].address);
-    if (!g_entries.ctFontAttributeName || !g_entries.ctForegroundColorAttributeName) {
-        g_runtimeError = "CoreText font/foreground attribute names contain a null CFString";
+    Renderer().entries.ctFontAttributeName = *reinterpret_cast<void **>(required[4].address);
+    Renderer().entries.ctForegroundColorAttributeName = *reinterpret_cast<void **>(required[5].address);
+    if (!Renderer().entries.ctFontAttributeName || !Renderer().entries.ctForegroundColorAttributeName) {
+        Renderer().runtimeError = "CoreText font/foreground attribute names contain a null CFString";
         return false;
     }
-    g_entries.releaseCF = CodePointer<void (*)(void *)>(required[0].address);
-    g_entries.getGlyphsForCharacters = CodePointer<bool (*)(void *, const uint16_t *, uint16_t *, int64_t)>(required[1].address);
-    g_entries.createGraphicsFontWithDataProvider = CodePointer<void *(*)(void *)>(required[2].address);
-    g_entries.createFontWithGraphicsFont = CodePointer<void *(*)(void *, double, const void *, void *)>(required[3].address);
-    g_entries.createBitmapContext = CodePointer<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(required[6].address);
-    g_entries.contextSetFillColor = CodePointer<void (*)(void *, void *)>(required[7].address);
-    g_entries.contextFillRect = CodePointer<void (*)(void *, CGRect)>(required[8].address);
-    g_entries.contextSetTextDrawingMode = CodePointer<void (*)(void *, int32_t)>(required[9].address);
-    g_entries.contextSetShouldAntialias = CodePointer<void (*)(void *, bool)>(required[10].address);
-    g_entries.contextSetTextPosition = CodePointer<void (*)(void *, double, double)>(required[11].address);
-    g_entries.createLineWithAttributedString = CodePointer<void *(*)(void *)>(required[12].address);
-    g_entries.lineDraw = CodePointer<void (*)(void *, void *)>(required[13].address);
-    g_entries.bitmapContextCreateImage = CodePointer<void *(*)(void *)>(required[14].address);
-    g_entries.contextSetShouldSmoothFonts = CodePointer<void (*)(void *, bool)>(required[15].address);
+    Renderer().entries.releaseCF = CodePointer<void (*)(void *)>(required[0].address);
+    Renderer().entries.getGlyphsForCharacters = CodePointer<bool (*)(void *, const uint16_t *, uint16_t *, int64_t)>(required[1].address);
+    Renderer().entries.createGraphicsFontWithDataProvider = CodePointer<void *(*)(void *)>(required[2].address);
+    Renderer().entries.createFontWithGraphicsFont = CodePointer<void *(*)(void *, double, const void *, void *)>(required[3].address);
+    Renderer().entries.createBitmapContext = CodePointer<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(required[6].address);
+    Renderer().entries.contextSetFillColor = CodePointer<void (*)(void *, void *)>(required[7].address);
+    Renderer().entries.contextFillRect = CodePointer<void (*)(void *, CGRect)>(required[8].address);
+    Renderer().entries.contextSetTextDrawingMode = CodePointer<void (*)(void *, int32_t)>(required[9].address);
+    Renderer().entries.contextSetShouldAntialias = CodePointer<void (*)(void *, bool)>(required[10].address);
+    Renderer().entries.contextSetTextPosition = CodePointer<void (*)(void *, double, double)>(required[11].address);
+    Renderer().entries.createLineWithAttributedString = CodePointer<void *(*)(void *)>(required[12].address);
+    Renderer().entries.lineDraw = CodePointer<void (*)(void *, void *)>(required[13].address);
+    Renderer().entries.bitmapContextCreateImage = CodePointer<void *(*)(void *)>(required[14].address);
+    Renderer().entries.contextSetShouldSmoothFonts = CodePointer<void (*)(void *, bool)>(required[15].address);
     ready = true;
     return true;
 }
 
 bool EnsureScene1EntryPoints()
 {
-    static bool ready = false;
+    auto &ready = Renderer().scene1Ready;
     if (ready) return true;
     void *const rtlDDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
     auto resolve = [&](const char *name) -> uint64_t {
-        return reinterpret_cast<uint64_t>(g_rt.dlsym(rtlDDefault, name));
+        return reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, name));
     };
     struct Required { const char *name; uint64_t address; };
     Required required[] = {
@@ -2521,44 +2461,42 @@ bool EnsureScene1EntryPoints()
         std::ostringstream error;
         error << "scene-1 CoreGraphics symbols unavailable:";
         for (const auto &name : missing) error << ' ' << name;
-        g_runtimeError = error.str();
+        Renderer().runtimeError = error.str();
         return false;
     }
-    g_entries.dataProviderCreateWithData = CodePointer<void *(*)(void *, const void *, size_t, void *)>(required[0].address);
-    g_entries.dataProviderRelease = CodePointer<void (*)(void *)>(required[1].address);
-    g_entries.colorSpaceCreateDeviceRGB = CodePointer<void *(*)()>(required[2].address);
-    g_entries.colorSpaceRelease = CodePointer<void (*)(void *)>(required[3].address);
-    g_entries.imageCreate = CodePointer<void *(*)(size_t, size_t, size_t, size_t, size_t,
+    Renderer().entries.dataProviderCreateWithData = CodePointer<void *(*)(void *, const void *, size_t, void *)>(required[0].address);
+    Renderer().entries.dataProviderRelease = CodePointer<void (*)(void *)>(required[1].address);
+    Renderer().entries.colorSpaceCreateDeviceRGB = CodePointer<void *(*)()>(required[2].address);
+    Renderer().entries.colorSpaceRelease = CodePointer<void (*)(void *)>(required[3].address);
+    Renderer().entries.imageCreate = CodePointer<void *(*)(size_t, size_t, size_t, size_t, size_t,
         void *, uint32_t, void *, const double *, bool, int)>(required[4].address);
-    g_entries.imageRelease = CodePointer<void (*)(void *)>(required[5].address);
-    g_entries.nearestFilter = *reinterpret_cast<void **>(required[6].address);
-    if (!g_entries.nearestFilter) {
-        g_runtimeError = "kCAFilterNearest contains a null NSString";
+    Renderer().entries.imageRelease = CodePointer<void (*)(void *)>(required[5].address);
+    Renderer().entries.nearestFilter = *reinterpret_cast<void **>(required[6].address);
+    if (!Renderer().entries.nearestFilter) {
+        Renderer().runtimeError = "kCAFilterNearest contains a null NSString";
         return false;
     }
     ready = true;
     return true;
 }
 
-void *g_registeredDevice = nullptr;
-void *g_defaultDevice = nullptr;
-uint64_t g_devicesBeforeRegistration = 0;
+
 
 bool RegisterDefaultDevice(std::string &error)
 {
-    if (g_defaultDevice && Kind(g_defaultDevice) == FacadeKind::Device) return true;
+    if (Renderer().defaultDevice && Kind(Renderer().defaultDevice) == FacadeKind::Device) return true;
     uint64_t handle = hm_metal_objc_device_create();
     if (!handle) {
         error = "Metal device creation: " + BridgeError();
         return false;
     }
-    g_defaultDevice = MakeFacade(FacadeKind::Device, handle);
-    if (!g_defaultDevice) {
+    Renderer().defaultDevice = MakeFacade(FacadeKind::Device, handle);
+    if (!Renderer().defaultDevice) {
         error = "could not allocate the Harmonios MTLDevice facade";
         return false;
     }
-    g_registeredDevice = g_defaultDevice; // Keep the direct device alive for this offscreen probe.
-    g_devicesBeforeRegistration = 0;
+    Renderer().registeredDevice = Renderer().defaultDevice; // Keep the direct device alive for this offscreen probe.
+    Renderer().devicesBeforeRegistration = 0;
     return true;
 }
 
@@ -2593,14 +2531,14 @@ void *MakeScene0(std::string &error)
         CallVoid(root, "release");
         return nullptr;
     }
-    void *background = g_entries.createColor(0.1, 0.1, 0.2, 1.0);
+    void *background = Renderer().entries.createColor(0.1, 0.1, 0.2, 1.0);
     if (!background || !CallVoidObjects(root, "setBackgroundColor:", background)) {
-        if (background) g_entries.releaseColor(background);
+        if (background) Renderer().entries.releaseColor(background);
         error = "could not set root backgroundColor";
         CallVoid(root, "release");
         return nullptr;
     }
-    g_entries.releaseColor(background);
+    Renderer().entries.releaseColor(background);
     const double colors[3][4] = {{1, 0, 0, 1}, {0, 1, 0, 0.5}, {0, 0, 1, 1}};
     for (int i = 0; i < 3; ++i) {
         void *layer = CallObject(layerClass, "layer");
@@ -2610,11 +2548,11 @@ void *MakeScene0(std::string &error)
             return nullptr;
         }
         CGRect frame {{20.0 + i * 50.0, 20.0 + i * 40.0}, {120, 120}};
-        void *color = g_entries.createColor(colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
+        void *color = Renderer().entries.createColor(colors[i][0], colors[i][1], colors[i][2], colors[i][3]);
         const bool valid = color && SetRect(layer, "setFrame:", frame) &&
             CallVoidObjects(layer, "setBackgroundColor:", color) &&
             CallVoidObjects(root, "addSublayer:", layer);
-        if (color) g_entries.releaseColor(color);
+        if (color) Renderer().entries.releaseColor(color);
         if (!valid) {
             error = "could not construct a scene-0 sublayer";
             CallVoid(root, "release");
@@ -2627,7 +2565,7 @@ void *MakeScene0(std::string &error)
 void *MakeScene1(std::string &error)
 {
     if (!EnsureScene1EntryPoints()) {
-        error = g_runtimeError;
+        error = Renderer().runtimeError;
         return nullptr;
     }
     void *layerClass = GetClass("CALayer");
@@ -2637,17 +2575,17 @@ void *MakeScene1(std::string &error)
         return nullptr;
     }
     root = CallObject(root, "retain");
-    void *background = g_entries.createColor(0.1, 0.1, 0.2, 1.0);
+    void *background = Renderer().entries.createColor(0.1, 0.1, 0.2, 1.0);
     if (!background || !SetRect(root, "setBounds:", {{0, 0}, {kWidth, kHeight}}) ||
         !SetPoint(root, "setPosition:", {kWidth / 2.0, kHeight / 2.0}) ||
         !SetBool(root, "setGeometryFlipped:", false) ||
         !CallVoidObjects(root, "setBackgroundColor:", background)) {
-        if (background) g_entries.releaseColor(background);
+        if (background) Renderer().entries.releaseColor(background);
         CallVoid(root, "release");
         error = "could not configure scene-1 root";
         return nullptr;
     }
-    g_entries.releaseColor(background);
+    Renderer().entries.releaseColor(background);
 
     void *container = CallObject(layerClass, "layer");
     if (!container || !SetRect(container, "setFrame:", {{48, 48}, {96, 96}}) ||
@@ -2666,15 +2604,15 @@ void *MakeScene1(std::string &error)
         0,0,0,255, 0,0,255,255, 255,255,0,255, 0,0,0,255,
         0,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255,
     };
-    void *provider = g_entries.dataProviderCreateWithData(nullptr, rgba, sizeof(rgba), nullptr);
-    void *colorSpace = g_entries.colorSpaceCreateDeviceRGB();
+    void *provider = Renderer().entries.dataProviderCreateWithData(nullptr, rgba, sizeof(rgba), nullptr);
+    void *colorSpace = Renderer().entries.colorSpaceCreateDeviceRGB();
     constexpr uint32_t kImageAlphaNoneSkipLast = 5;
     constexpr uint32_t kBitmapByteOrder32Big = 4u << 12;
-    void *image = provider && colorSpace ? g_entries.imageCreate(4, 4, 8, 32, 16,
+    void *image = provider && colorSpace ? Renderer().entries.imageCreate(4, 4, 8, 32, 16,
         colorSpace, kImageAlphaNoneSkipLast | kBitmapByteOrder32Big,
         provider, nullptr, false, 0) : nullptr;
-    if (provider) g_entries.dataProviderRelease(provider);
-    if (colorSpace) g_entries.colorSpaceRelease(colorSpace);
+    if (provider) Renderer().entries.dataProviderRelease(provider);
+    if (colorSpace) Renderer().entries.colorSpaceRelease(colorSpace);
     if (!image) {
         CallVoid(root, "release");
         error = "CGImageCreate failed for the real 4x4 opaque pixels";
@@ -2686,10 +2624,10 @@ void *MakeScene1(std::string &error)
         SetRect(imageLayer, "setFrame:", {{-16, -16}, {128, 128}}) &&
         CallVoidObjects(imageLayer, "setContents:", image) &&
         SetRect(imageLayer, "setContentsRect:", {{0.25, 0.25}, {0.5, 0.5}}) &&
-        CallVoidObjects(imageLayer, "setMinificationFilter:", g_entries.nearestFilter) &&
-        CallVoidObjects(imageLayer, "setMagnificationFilter:", g_entries.nearestFilter) &&
+        CallVoidObjects(imageLayer, "setMinificationFilter:", Renderer().entries.nearestFilter) &&
+        CallVoidObjects(imageLayer, "setMagnificationFilter:", Renderer().entries.nearestFilter) &&
         CallVoidObjects(container, "addSublayer:", imageLayer);
-    g_entries.imageRelease(image);
+    Renderer().entries.imageRelease(image);
     if (!valid) {
         CallVoid(root, "release");
         error = "could not configure scene-1 CGImage layer";
@@ -2712,13 +2650,13 @@ void *CreateScene3Font(std::string &error)
         error = std::string("could not read the bundled PingFangSC.ttf font bytes: ") + path;
         return nullptr;
     }
-    void *provider = g_entries.dataProviderCreateWithData(
+    void *provider = Renderer().entries.dataProviderCreateWithData(
         nullptr, bytes.data(), bytes.size(), nullptr);
-    void *graphicsFont = provider ? g_entries.createGraphicsFontWithDataProvider(provider) : nullptr;
-    void *font = graphicsFont ? g_entries.createFontWithGraphicsFont(
+    void *graphicsFont = provider ? Renderer().entries.createGraphicsFontWithDataProvider(provider) : nullptr;
+    void *font = graphicsFont ? Renderer().entries.createFontWithGraphicsFont(
         graphicsFont, 32.0, nullptr, nullptr) : nullptr;
-    if (graphicsFont) g_entries.releaseCF(graphicsFont);
-    if (provider) g_entries.dataProviderRelease(provider);
+    if (graphicsFont) Renderer().entries.releaseCF(graphicsFont);
+    if (provider) Renderer().entries.dataProviderRelease(provider);
     if (!font) error = "CGFont/CTFont creation failed for the bundled PingFangSC.ttf bytes";
     return font;
 }
@@ -2726,7 +2664,7 @@ void *CreateScene3Font(std::string &error)
 void *MakeScene3(std::string &error)
 {
     if (!EnsureScene3EntryPoints() || !EnsureScene1EntryPoints()) {
-        error = g_runtimeError;
+        error = Renderer().runtimeError;
         return nullptr;
     }
     void *layerClass = GetClass("CALayer");
@@ -2737,12 +2675,12 @@ void *MakeScene3(std::string &error)
         return nullptr;
     }
     root = CallObject(root, "retain");
-    void *background = g_entries.createColor(0.1, 0.1, 0.2, 1.0);
+    void *background = Renderer().entries.createColor(0.1, 0.1, 0.2, 1.0);
     if (!background || !SetRect(root, "setBounds:", {{0, 0}, {kWidth, kHeight}}) ||
         !SetPoint(root, "setPosition:", {kWidth / 2.0, kHeight / 2.0}) ||
         !SetBool(root, "setGeometryFlipped:", false) ||
         !CallVoidObjects(root, "setBackgroundColor:", background)) {
-        if (background) g_entries.releaseColor(background);
+        if (background) Renderer().entries.releaseColor(background);
         CallVoid(root, "release");
         error = "could not configure scene-3 root";
         return nullptr;
@@ -2752,28 +2690,28 @@ void *MakeScene3(std::string &error)
     // It needs no font-service registration and no name-based fallback.
     void *font = CreateScene3Font(error);
     if (!font) {
-        g_entries.releaseColor(background);
+        Renderer().entries.releaseColor(background);
         CallVoid(root, "release");
         return nullptr;
     }
     const uint16_t characters[2] = {0x9e3f, 0x8499};
     uint16_t glyphs[2] = {0, 0};
-    const bool mapped = g_entries.getGlyphsForCharacters(font, characters, glyphs, 2);
+    const bool mapped = Renderer().entries.getGlyphsForCharacters(font, characters, glyphs, 2);
     Log("INFO", "scene-3 CoreText bundled glyphs mapped=" + std::to_string(mapped) +
         " hong=" + std::to_string(glyphs[0]) + " meng=" + std::to_string(glyphs[1]));
     if (!mapped || glyphs[0] != 28878 || glyphs[1] != 22312) {
-        g_entries.releaseCF(font);
-        g_entries.releaseColor(background);
+        Renderer().entries.releaseCF(font);
+        Renderer().entries.releaseColor(background);
         CallVoid(root, "release");
         error = "bundled PingFang SC did not map 鸿蒙 to the required real glyphs";
         return nullptr;
     }
 
     void *string = CallObjects(stringClass, "stringWithUTF8String:", const_cast<char *>(u8"鸿蒙"));
-    void *white = g_entries.createColor(1, 1, 1, 1);
+    void *white = Renderer().entries.createColor(1, 1, 1, 1);
     void *attributeValues[2] = {font, white};
     void *attributeKeys[2] = {
-        g_entries.ctFontAttributeName, g_entries.ctForegroundColorAttributeName,
+        Renderer().entries.ctFontAttributeName, Renderer().entries.ctForegroundColorAttributeName,
     };
     void *attributes = string && white ? CallObjects(GetClass("NSDictionary"),
         "dictionaryWithObjects:forKeys:count:", attributeValues, attributeKeys,
@@ -2781,28 +2719,28 @@ void *MakeScene3(std::string &error)
     void *attributedClass = GetClass("NSAttributedString");
     void *attributed = attributes && attributedClass ? CallObjects(CallObject(attributedClass, "alloc"),
         "initWithString:attributes:", string, attributes) : nullptr;
-    void *line = attributed ? g_entries.createLineWithAttributedString(attributed) : nullptr;
+    void *line = attributed ? Renderer().entries.createLineWithAttributedString(attributed) : nullptr;
     if (attributed) CallVoid(attributed, "release");
 
     // This is a real opaque BGRA CGBitmapContext whose storage is owned by
     // CoreGraphics. Only guest Apple frameworks shape and rasterize the text.
-    void *colorSpace = g_entries.colorSpaceCreateDeviceRGB();
+    void *colorSpace = Renderer().entries.colorSpaceCreateDeviceRGB();
     constexpr uint32_t kBGRA8Bitmap = 1 | (2u << 12); // premultipliedFirst | 32Little
-    void *context = colorSpace ? g_entries.createBitmapContext(
+    void *context = colorSpace ? Renderer().entries.createBitmapContext(
         nullptr, 224, 64, 8, 224 * 4, colorSpace, kBGRA8Bitmap) : nullptr;
     void *image = nullptr;
     void *imageLayer = nullptr;
     bool valid = line && context;
     if (valid) {
-        g_entries.contextSetFillColor(context, background); // the exact root CGColor
-        g_entries.contextFillRect(context, {{0, 0}, {224, 64}});
-        g_entries.contextSetFillColor(context, white);
-        g_entries.contextSetTextDrawingMode(context, 0); // kCGTextFill
-        g_entries.contextSetShouldAntialias(context, true);
-        g_entries.contextSetShouldSmoothFonts(context, false);
-        g_entries.contextSetTextPosition(context, 0, 16);
-        g_entries.lineDraw(line, context);
-        image = g_entries.bitmapContextCreateImage(context);
+        Renderer().entries.contextSetFillColor(context, background); // the exact root CGColor
+        Renderer().entries.contextFillRect(context, {{0, 0}, {224, 64}});
+        Renderer().entries.contextSetFillColor(context, white);
+        Renderer().entries.contextSetTextDrawingMode(context, 0); // kCGTextFill
+        Renderer().entries.contextSetShouldAntialias(context, true);
+        Renderer().entries.contextSetShouldSmoothFonts(context, false);
+        Renderer().entries.contextSetTextPosition(context, 0, 16);
+        Renderer().entries.lineDraw(line, context);
+        image = Renderer().entries.bitmapContextCreateImage(context);
         imageLayer = CallObject(layerClass, "layer");
         // Match the native CARenderer CGImage row orientation, as in scene 1.
         CATransform3D flip {{1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}};
@@ -2816,13 +2754,13 @@ void *MakeScene3(std::string &error)
     Log("INFO", "scene-3 guest CoreText bitmap line=" + std::to_string(line != nullptr) +
         " context=" + std::to_string(context != nullptr) +
         " image=" + std::to_string(image != nullptr));
-    if (image) g_entries.imageRelease(image);
-    if (context) g_entries.releaseCF(context);
-    if (line) g_entries.releaseCF(line);
-    if (colorSpace) g_entries.colorSpaceRelease(colorSpace);
-    if (white) g_entries.releaseColor(white);
-    g_entries.releaseCF(font);
-    g_entries.releaseColor(background);
+    if (image) Renderer().entries.imageRelease(image);
+    if (context) Renderer().entries.releaseCF(context);
+    if (line) Renderer().entries.releaseCF(line);
+    if (colorSpace) Renderer().entries.colorSpaceRelease(colorSpace);
+    if (white) Renderer().entries.releaseColor(white);
+    Renderer().entries.releaseCF(font);
+    Renderer().entries.releaseColor(background);
     if (!valid) {
         CallVoid(root, "release");
         error = "could not create the guest CoreText bitmap and real CALayer contents image";
@@ -2840,8 +2778,8 @@ void *MakeScene2(std::string &error)
         return nullptr;
     }
     gradient = CallObject(gradient, "retain");
-    void *red = g_entries.createColor(1, 0, 0, 1);
-    void *blue = g_entries.createColor(0, 0, 1, 1);
+    void *red = Renderer().entries.createColor(1, 0, 0, 1);
+    void *blue = Renderer().entries.createColor(0, 0, 1, 1);
     void *colorValues[2] = {red, blue};
     void *colors = red && blue ? CallObjects(GetClass("NSArray"),
         "arrayWithObjects:count:", colorValues, reinterpret_cast<void *>(2)) : nullptr;
@@ -2852,8 +2790,8 @@ void *MakeScene2(std::string &error)
         SetPoint(gradient, "setStartPoint:", {0, 0.5}) &&
         SetPoint(gradient, "setEndPoint:", {1, 0.5});
     // Do not set `type`: the scene exercises CAGradientLayer's default axial mode.
-    if (red) g_entries.releaseColor(red);
-    if (blue) g_entries.releaseColor(blue);
+    if (red) Renderer().entries.releaseColor(red);
+    if (blue) Renderer().entries.releaseColor(blue);
     if (!valid) {
         CallVoid(gradient, "release");
         error = "could not configure scene-2 colors, geometry, startPoint or endPoint";
@@ -3178,14 +3116,14 @@ int RunProbe(ProbeReport &report, int scene)
 {
     report.scene = scene;
     if (!EnsureFacades() || !EnsureEntryPoints())
-        return Fail(report, "runtime", g_runtimeError.empty() ? "guest Objective-C runtime unavailable" : g_runtimeError);
+        return Fail(report, "runtime", Renderer().runtimeError.empty() ? "guest Objective-C runtime unavailable" : Renderer().runtimeError);
     report.stage = "device-registration";
     Log("INFO", "stage: device-registration");
     std::string error;
     if (!RegisterDefaultDevice(error)) return Fail(report, report.stage, error);
-    report.devicesBefore = g_devicesBeforeRegistration;
+    report.devicesBefore = Renderer().devicesBeforeRegistration;
     char deviceName[512] {};
-    if (hm_metal_objc_device_name(Handle(g_defaultDevice), deviceName, sizeof(deviceName)) == 0)
+    if (hm_metal_objc_device_name(Handle(Renderer().defaultDevice), deviceName, sizeof(deviceName)) == 0)
         report.device = deviceName;
 
     ObjectCleanup cleanup;
@@ -3210,7 +3148,7 @@ int RunProbe(ProbeReport &report, int scene)
 
     report.stage = "metal-texture";
     Log("INFO", "stage: metal-texture");
-    uint64_t textureHandle = hm_metal_objc_device_new_bgra8_texture(Handle(g_defaultDevice),
+    uint64_t textureHandle = hm_metal_objc_device_new_bgra8_texture(Handle(Renderer().defaultDevice),
         kWidth, kHeight, kTextureUsageShaderRead | kTextureUsageRenderTarget);
     void *texture = textureHandle ? MakeFacade(FacadeKind::Texture, textureHandle, descriptor) : nullptr;
     if (!texture) {
@@ -3220,14 +3158,14 @@ int RunProbe(ProbeReport &report, int scene)
     cleanup.own(texture);
     report.stage = "command-queue";
     Log("INFO", "stage: command-queue");
-    void *queue = CallObject(g_defaultDevice, "newCommandQueue");
+    void *queue = CallObject(Renderer().defaultDevice, "newCommandQueue");
     if (!queue) {
         error = t_facadeError.empty() ? "newCommandQueue returned nil" : t_facadeError;
         return Fail(report, report.stage, error);
     }
     cleanup.own(queue);
     void *options = CallObjects(GetClass("NSDictionary"), "dictionaryWithObject:forKey:",
-        queue, g_entries.rendererQueueKey);
+        queue, Renderer().entries.rendererQueueKey);
     if (!options) return Fail(report, "renderer-options", "NSDictionary renderer options creation failed");
 
     report.stage = "renderer";
@@ -3235,7 +3173,7 @@ int RunProbe(ProbeReport &report, int scene)
     std::ostringstream rendererDebug;
     rendererDebug << std::hex << reinterpret_cast<uint64_t>(Lookup(GetClass("CARenderer"), "rendererWithMTLTexture:options:"))
                   << " optionsCount=" << CallUint(options, "count")
-                  << " queueKey=" << reinterpret_cast<const char *>(CallObject(g_entries.rendererQueueKey, "UTF8String"));
+                  << " queueKey=" << reinterpret_cast<const char *>(CallObject(Renderer().entries.rendererQueueKey, "UTF8String"));
     Log("INFO", rendererDebug.str());
     void *renderer = CallObjects(GetClass("CARenderer"), "rendererWithMTLTexture:options:", texture, options);
     if (!renderer) return Fail(report, report.stage, "CARenderer refused the real facade texture");
@@ -3258,7 +3196,7 @@ int RunProbe(ProbeReport &report, int scene)
     if (!begin) return Fail(report, report.stage, "CARenderer beginFrameAtTime unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"),
-        g_entries.currentMediaTime(), nullptr);
+        Renderer().entries.currentMediaTime(), nullptr);
     const CGRect bounds = CallRect(renderer, "bounds");
     Log("INFO", "stage: render-frame");
     if (!SetRect(renderer, "addUpdateRect:", bounds) || !CallVoid(renderer, "render") ||
@@ -3423,12 +3361,12 @@ int RunProbe(ProbeReport &report, int scene)
         }
     }
     {
-        std::lock_guard<std::mutex> lock(g_selectorMutex);
-        if (!g_seenSelectors.empty()) {
+        std::lock_guard<std::mutex> lock(Renderer().selectorMutex);
+        if (!Renderer().seenSelectors.empty()) {
             std::ostringstream unsupported;
-            unsupported << "scene-" << scene << " used " << g_seenSelectors.size()
+            unsupported << "scene-" << scene << " used " << Renderer().seenSelectors.size()
                         << " unimplemented Metal selectors";
-            if (!g_unimplementedSelectors.empty()) unsupported << ": " << g_unimplementedSelectors.front();
+            if (!Renderer().unimplementedSelectors.empty()) unsupported << ": " << Renderer().unimplementedSelectors.front();
             return Fail(report, report.stage, unsupported.str());
         }
     }
@@ -3513,12 +3451,12 @@ std::string ReportJson(const ProbeReport &report)
         json << '}';
     }
     {
-        std::lock_guard<std::mutex> lock(g_selectorMutex);
-        json << ",\"unimplementedSelectorCount\":" << g_seenSelectors.size()
+        std::lock_guard<std::mutex> lock(Renderer().selectorMutex);
+        json << ",\"unimplementedSelectorCount\":" << Renderer().seenSelectors.size()
              << ",\"unimplementedSelectors\":[";
-        for (size_t i = 0; i < g_unimplementedSelectors.size(); ++i) {
+        for (size_t i = 0; i < Renderer().unimplementedSelectors.size(); ++i) {
             if (i) json << ',';
-            json << '\"' << JsonEscape(g_unimplementedSelectors[i]) << '\"';
+            json << '\"' << JsonEscape(Renderer().unimplementedSelectors[i]) << '\"';
         }
         json << ']';
     }
@@ -3575,22 +3513,22 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         reinterpret_cast<void *>(targetHeight), nullptr);
     if (!descriptor || !SetUint(descriptor, "setUsage:", 5))
         return fail("could not create the layer target texture descriptor");
-    const uint64_t textureHandle = hm_metal_objc_device_new_bgra8_texture(Handle(g_defaultDevice),
+    const uint64_t textureHandle = hm_metal_objc_device_new_bgra8_texture(Handle(Renderer().defaultDevice),
         targetWidth, targetHeight, 5);
     void *texture = textureHandle ? MakeFacade(FacadeKind::Texture, textureHandle, descriptor) : nullptr;
     if (!texture || Kind(texture) != FacadeKind::Texture)
         return fail("could not create the real layer target texture");
     {
-        std::lock_guard<std::mutex> lock(g_handleMutex);
-        g_handles.at(texture).geometry = {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.at(texture).geometry = {
             width / logicalWidth, height / logicalHeight, width, height};
     }
     cleanup.own(texture);
-    void *queue = CallObject(g_defaultDevice, "newCommandQueue");
+    void *queue = CallObject(Renderer().defaultDevice, "newCommandQueue");
     if (!queue || Kind(queue) != FacadeKind::Queue) return fail("could not create the real command queue");
     cleanup.own(queue);
     void *options = CallObjects(GetClass("NSDictionary"),
-        "dictionaryWithObject:forKey:", queue, g_entries.rendererQueueKey);
+        "dictionaryWithObject:forKey:", queue, Renderer().entries.rendererQueueKey);
     Log("INFO", "real layer before rendererWithMTLTexture");
     void *renderer = options ? CallObjects(GetClass("CARenderer"),
         "rendererWithMTLTexture:options:", texture, options) : nullptr;
@@ -3613,7 +3551,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"),
-        g_entries.currentMediaTime(), nullptr);
+        Renderer().entries.currentMediaTime(), nullptr);
     Log("INFO", "real layer beginFrame completed");
     const CGRect bounds = CallRect(renderer, "bounds");
     Log("INFO", "real layer update rect " + std::to_string(bounds.origin.x) + "," +

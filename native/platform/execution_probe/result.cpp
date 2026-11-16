@@ -9,7 +9,7 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
     result.traps = trapCount.load(std::memory_order_relaxed);
     result.trapFallbackCount = result.traps;
     result.directCallCount = directCallCount.load(std::memory_order_relaxed);
-    result.swiftVwtAddressBridges = swiftVwtAddressBridges.load(std::memory_order_relaxed);
+    result.swiftVwtAddressBridges = CurrentSession().swiftVwtAddressBridges.load(std::memory_order_relaxed);
     result.cacheBase = guestBegin;
     result.sceneFaultPc = uiSnapshot.faultPc;
     result.sceneWindow = uiSnapshot.window;
@@ -21,7 +21,7 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
     result.sceneInjectionEntered = uiSnapshot.attempted;
     result.sceneCreated = uiSnapshot.uiScene != 0 || uiSnapshot.windowScene != 0;
     result.windowCreated = uiSnapshot.window != 0;
-    const auto frameProgress = hm_frame_diagnostics_progress_since(startingFrame);
+    const auto frameProgress = CurrentSession().logicalPid ? hm_frame_diagnostics_progress_for_session(CurrentSession().logicalPid,startingFrame) : hm_frame_diagnostics_progress_since(startingFrame);
     result.validFrameCount = frameProgress.validCount;
     result.validFrameGenerated = frameProgress.validCount != 0;
     result.secondFrameVerified = frameProgress.secondSequence != 0;
@@ -36,9 +36,9 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
     result.faultPc = faultPc;
     result.faultAddress = faultAddress;
     result.syscall = lastSyscall;
-    result.appExecuted = appCodeExecuted;
+    result.appExecuted = CurrentSession().appCodeExecuted;
 #if defined(HM_HAS_AOT_TARGET)
-    result.entryWitnessTrapCount = entryWitnessTrapCount.load(std::memory_order_relaxed);
+    result.entryWitnessTrapCount = CurrentSession().entryWitnessTrapCount.load(std::memory_order_relaxed);
     result.entryWitnessExecuted = result.entryWitnessTrapCount != 0;
 #endif
 #if defined(__aarch64__)
@@ -210,12 +210,12 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
         }
         result.message += events.str();
     }
-    if (xpcServiceNameCount || xpcServiceNameDropped) {
+    if (CurrentSession().xpcServiceNameCount || CurrentSession().xpcServiceNameDropped) {
         std::ostringstream names;
-        names << " XPC service name candidates dropped=" << xpcServiceNameDropped;
+        names << " XPC service name candidates dropped=" << CurrentSession().xpcServiceNameDropped;
         constexpr char hex[] = "0123456789abcdef";
-        for (size_t i = 0; i < xpcServiceNameCount; ++i) {
-            const auto &entry = xpcServiceNames[i];
+        for (size_t i = 0; i < CurrentSession().xpcServiceNameCount; ++i) {
+            const auto &entry = CurrentSession().xpcServiceNames[i];
             names << " [name=" << entry.name << " inspector=" << entry.inspector
                 << " dispatched=" << entry.dispatched
                 << " destination=0x" << std::hex << entry.destination << " result=0x" << entry.result
@@ -255,7 +255,7 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
         result.message += frames.str();
     }
     result.message += " guestConsoleWrites=" + std::to_string(
-        guestConsoleMirrors.load(std::memory_order_relaxed));
+        CurrentSession().guestConsoleMirrors.load(std::memory_order_relaxed));
     activeGuest = nullptr;
     activeApp = nullptr;
 #if defined(__aarch64__)
@@ -268,8 +268,8 @@ void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,
             << " lastIdleWorker=" << (lastIdleGuestWorker ? 1 : 0)
             << " lastIdleAppCode=" << (lastIdleAppCodeExecuted ? 1 : 0)
             << " sceneAttempted=" << (sceneBootstrapAttempted ? 1 : 0)
-            << " appWitnessTraps=" << appCodeTrapCount.load(std::memory_order_relaxed)
-            << " appWitnessPC=0x" << std::hex << appCodeWitnessPc.load(std::memory_order_relaxed) << std::dec
+            << " appWitnessTraps=" << CurrentSession().appCodeTrapCount.load(std::memory_order_relaxed)
+            << " appWitnessPC=0x" << std::hex << CurrentSession().appCodeWitnessPc.load(std::memory_order_relaxed) << std::dec
             << " sceneBlockingCandidates=" << sceneBlockingCandidates
             << " sceneStackMatched=" << sceneStackMatched
             << " lastSceneCandidateMatched=" << (lastSceneCandidateMatched ? 1 : 0)
