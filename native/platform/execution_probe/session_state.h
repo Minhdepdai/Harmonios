@@ -44,6 +44,10 @@ struct GuestSessionState {
     std::atomic<uint64_t> entryWitnessTrapCount {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     std::atomic<bool> g_guestTouchPending {0};
+    std::atomic<bool> sceneEventSourceReady {false};
+    bool sceneEventInstallAttempted = false, sceneEventDispatching = false;
+    void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
+    std::atomic<uint64_t> sceneEventCallbacks {0}, sceneEventWrongOwner {0};
     std::atomic<bool> appCodeExecuted {0};
     std::atomic<bool> applicationEstablished {0};
     std::atomic<bool> caRendererProbeAttempted {0};

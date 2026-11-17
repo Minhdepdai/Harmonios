@@ -51,6 +51,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/render_server.cpp"
     "${HM_ROOT}/native/platform/execution_probe/result.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/scene_events.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene_guard.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene_render.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene_runtime.cpp"

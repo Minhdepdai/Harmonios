@@ -154,6 +154,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
        <<",\"surfaceVisible\":"<<(visible?"true":"false")<<",\"surfaceAttached\":"<<(attached?"true":"false")
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
+       <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
+       <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
        <<",\"validFrameCount\":"<<frames.validCount<<",\"rootTid\":"<<session.rootTid.load()<<",\"running\":"<<(owner.executionActive.load()?"true":"false")
        <<",\"finished\":"<<(record->finished?"true":"false")<<",\"stopRequested\":"<<(session.stopRequested.load()?"true":"false")
        <<",\"appExecuted\":"<<(session.appCodeExecuted.load()?"true":"false")<<",\"signals\":"<<session.signalCount.load()

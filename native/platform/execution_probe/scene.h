@@ -18,6 +18,7 @@ void SceneDelegateWillConnectOnMain(void *context);
 namespace hm::probe {
 
 void InstallExceptionObserver();
+void InstallGuestSceneEventSource();
 void *AppleHidManagerForClient(void *, void *, void *token);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);
 void DumpGuestConnectionClass(const char *name);

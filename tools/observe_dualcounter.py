@@ -66,6 +66,9 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30):
         # Preserve the exact same host and roots while changing the foreground.
         # These observations do not replace timer, input or lifecycle acceptance.
         if start_second and not phases and ready('A'):
+            # Same host and actual Counter inputs: preserve the one-App point
+            # before B is launched, rather than compare different experiments.
+            call('memory-A-only','shell','hidumper','--mem',str(pid))
             phase={'action':'start-B','timeNs':time.time_ns(),'hostPid':int(pid),'networkA':network('A'),'states':dict(states)}
             if 'start ability successfully' not in call('launch-B','shell','aa','start','-b',HOST,'-m',APPS['B'][0],'-a',APPS['B'][1]):raise RuntimeError('B launch rejected')
             phases.append(phase)
@@ -74,6 +77,7 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30):
                 second_ready_at=time.monotonic()
                 phases[0].update({'secondGuestReadyTimeNs':time.time_ns(),'networkAWhenBReady':network('A'),'networkBWhenBReady':network('B')})
             if time.monotonic()-second_ready_at>=background_seconds and len(states)==2 and all(s.get('running') and not s.get('finished') for s in states.values()):
+                call('memory-two-counter','shell','hidumper','--mem',str(pid))
                 phase={'action':'return-A','timeNs':time.time_ns(),'hostPid':int(pid),'networkA':network('A'),'networkB':network('B'),'backgroundSecondsAfterBReady':time.monotonic()-second_ready_at,'states':dict(states)}
                 if 'start ability successfully' not in call('return-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('A return rejected')
                 phases.append(phase)

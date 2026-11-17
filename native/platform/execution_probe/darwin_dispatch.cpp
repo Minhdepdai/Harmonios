@@ -212,7 +212,7 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted &&
+        if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                 CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
                 CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -230,7 +230,7 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.regs[30];
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted &&
+        if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                 CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
                 CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -552,7 +552,7 @@ bool DispatchDarwinTrap(int number, void *context)
             safeSceneIdle = SceneIdleStackMatches(state);
         } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive) {
             safeSceneIdle = true;
-        } else if (CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
+        } else if (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Syscall trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);

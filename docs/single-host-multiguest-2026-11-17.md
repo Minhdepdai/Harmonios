@@ -261,3 +261,145 @@ artifacts/native-frame-diagnostics-test > artifacts/multiguest-20261117/frame-hi
 设备证据仍属于mach-timer-portset冻结包，不扩大该包验收范围。
 磁盘df约11GiB可用，高于8GiB保留线；没有清理基线/固件/签名证据，没有
 重复构建cache或推送远程。当前完整goal仍active。
+
+
+## 主RunLoop事件源首次实现（设备验收进行中）
+
+继续main（起点e53fb83），前轮为实际代码/测试/提交进展，goal未缩小。
+检查发现触摸仍在任意TSD/lock trap和系统调用出口改PC重入UIKit。新增
+scene_events.cpp，用本机iPhoneOS SDK的公开CFMachPort/CFRunLoop声明：
+在原guest主线程注册source，callback核对TLS session、rootTid、消息ID和stop，
+仅在正常CF事件边界调用DispatchPendingTouches。managed成功安装source后
+关闭三处任意trap触摸注入；legacy与source失败时的旧行为暂保留。
+
+Rust每Process绑定一个该guest自己的receive port；固定原子generation合并
+唤醒，独立于8条普通消息FIFO，不按触摸次数分配。仅匹配该端口或包含它的
+portset，24字节接收header包含local port，复用scalar/vector布局和trailer；
+copyout成功才确认generation，投递期间新post不会被确认旧generation抹掉。
+source/port/context随目前保留的managed owner存活，关闭回收仍未验收，
+没有在host析构线程强行CFRelease。callback不循环InspectWindow，避免
+重复分配当前一次性GPU资源；持续显示问题本步仍未解决。
+
+主机定向测试首次命令exit101；随后修正错误地址测试（0会被布局层先拒绝，
+改为8190触发真实copyout越界）后通过。首次重定向日志被第二次命令覆盖，
+这是记录缺口，不伪造原始失败日志；今后复跑使用独立文件名。
+scene-event-transport-test.log覆盖10000次post合并一次、短buffer/坏地址
+不消费、只收自己的portset、重复注册、拒绝换端口、transport占用时post、
+两guest同名端口独立、stop后拒绝post。相关XPC12 passed/1既有ignored，
+日志scene-events-xpc-tests.log，非全部runtime测试。
+
+小HSP构建15.175秒成功（已有格式/toolchain警告未改），没有重建cache。
+冻结scene-events-first/runtime-1000041.hsp和stage-manifest.json；源码含
+未提交改动，不能仅凭baseCommit恢复。新ContentB控制PID4826，38.85秒
+hash0x194bab7ffe1a76a5，sourceReady=true/callback0/wrongOwner0：仅注册
+不是输入验收。随后有意停止该控制，安装原Counter A/B，bounded600秒
+server与155秒observer开始同PID6223实验，具体结论需待观察完成。
+
+
+### 首包正常事件回调输入通过，最终包复验进行中
+
+scene-events-first/input-rounds/result.json，PID6223未重启，A→B→A→B四次
+真实uitest点击(600,1150)通过。独立手机HTTP新收据最终A clicks2/B2，
+每次目标恰+1、另一guest不变，两边ticks各再+2以上、seq继续，root仍running。
+source callback各4次、wrongOwner均0；不是手动调用UIButton action或host
+计数。新增tools/verify_dualcounter_input.py，要求同PID、两端新收据、timer
+推进、source ready/归属/可见性，保存每次输入前后状态；不安装或重启。
+不把这个子门槛称为连续显示或完整goal通过。
+
+独立background-timer-http-result.json：A后台31.66秒ticks+31，B后台
+61.61秒ticks+61。第一次派生分析误把输入切换后的全部收据也算B后台；
+已立即拒绝并保存background-analysis-rejected.json（passed=false及原因），
+纠正B窗口终点为首次A点击，此前没有B再次前台动作。不修改原手机收据。
+
+代码审阅补上source发布与UI队列生产者共用锁，防止安装临界时选择旧wake
+后被清掉的竞态。新增copyout内再次post的generation测试，以及vector
+独立overwrite目的地测试。最终XPC13 passed/1既有ignored，日志
+scene-events-final-xpc-tests.log。最终小HSP构建10.820秒成功；冻结到
+scene-events-final/，正在安装后重新做ContentB控制及原A/B输入验收。
+首包和最终包区分，不把首包设备通过直接归给最终包。
+
+旧bounded server在最终包有意安装（已经停止旧宿主）时，通过lsof/ps确认
+89258属于本实验server，SIGINT清洁结束，返回0；随后启动新的600秒server，
+日志保存在final目录，避免验收中途撞上旧server期限。没有因观察超时
+重启guest，没有删除或覆盖first手机证据。仍约12GiB可用。
+
+
+### 发布锁版本设备通过与统一触摸入口复核
+
+scene-events-final/小包ContentB控制PID11576，38.12秒同hash出帧，1/1。
+同包双Counter PID13072，A/B root13668/14156，后台窗口A31.58秒ticks+30、
+B46.46秒ticks+46，独立收据与窗口起止已保存。交叉输入5轮共10次全部通过，
+最终新收据A ticks168/clicks5、B ticks120/clicks5，seq347/238；每步新收据
+双端ticks再+2以上、目标click恰+1、另一端不变，同一host未重启。
+输入后截图screen-after-input.jpeg仍是旧画面：B Timer119/HTTP233/Clicks4，
+并非最新业务Clicks5；按钮文字仍倒置，不能把输入业务通过写成显示同步通过。
+双App含GPU等PSS单点646674KiB（约631.52MiB），memory-during-input.log，
+没有本次单App基准或长期斜率，不声称内存上限。
+
+状态遥测还有缺口：输入末尾最新日志callbacks A10/B8，而B实际已5次点击。
+AppRunner aboutToDisappear会清轮询，返回前台未统一恢复；日志可滞后，
+只把它作为source注册/已观察回调归属证据，业务推进以新HTTP收据为准。
+verifier已显式注明stateEvidenceScope，不用state.running替代实时业务证据。
+模板遥测恢复待后续与显示/生命周期一起处理，本轮未改小feature输入。
+
+构建后又加强了namespace单测：peer也具备有效copyout与直接同名接收端口，
+避免因无写回函数或不同set名使隔离测试空通过。13 passed/1 ignored，
+scene-events-namespace-xpc-tests.log。final包原始built-xpc.rs及已核对SHA、
+post-build-tests-only.patch说明测试差异，生产Rust逻辑未改。
+
+最后审计发现InspectWindow/Probe的bootstrap/geometry路径还可能遇到触摸。
+新增DispatchPendingTouches统一守卫：sourceReady时仅sceneEventDispatching
+允许drain。不能只禁三处trap而忽略这些旧调用入口；正在重新构建守卫包，
+后续证据独立放scene-events-guarded/，不覆盖已通过的final包与记录。
+
+
+### 统一守卫版设备实验
+
+scene-events-build-guarded.log构建12.572秒成功。统一守卫版冻结目录
+scene-events-guarded/（HSP、SHA、全部本次编译源码hash、固定Counter IPA
+引用/cache UUID/Metal revision）；源码未继续改动。新ContentB控制PID17887，
+38.03秒hash0x194bab7ffe1a76a5通过，仍1/1而不是新10/10。
+有意替换runtime后，原final server98552经lsof/ps确认并SIGINT返回0；新的
+600秒server独立日志在guarded目录，未覆盖原结果。随后启动155秒observer。
+
+observer额外在A已真实出帧/HTTP、尚未启动B前保存memory-A-only.log，
+B已出帧/HTTP且前台保持30秒后保存memory-two-counter.log，均hidumper
+--mem同一PID。这样可记录真实Counter同次运行增量；单点仍含GPU/host/字体，
+不能据此给出长期上限或将增量全归某一cache。仅增加观察，没有重启/模拟。
+
+
+### 守卫版最终结果与恢复入口
+
+当前main源码各编译文件SHA已逐一与scene-events-guarded/stage-manifest.json
+核对一致。PID19044，A/B各5次共10次交叉点击全部通过；最新手机收据
+A ticks174/clicks5/seq370，B ticks126/clicks5/seq251。同PID保留，没有观察
+超时后重启。统一入口守卫有效，因此不会靠bootstrap/geometry路径偷偷
+drain触摸；root主CFMachPort callback负责已启用source的输入。
+后台timer+HTTP子门槛A32.97秒ticks+32、B53.42秒ticks+52，独立原始收据
+与明确窗口在background-timer-http-result.json。fullGoalAcceptance仍false。
+
+资源结果必须完整报告：同次PSS单A396815KiB、双App556972KiB，第二guest
+增160157KiB（约156.4MiB）；十次切换/点击前561433KiB、后737335KiB，
+增175902KiB（约171.8MiB）。memory-summary.json引用四份hidumper原文。
+这表明本轮资源尚未稳住，但不能仅凭两点把增量全部认定为泄漏或某个对象。
+源码中一次性CARenderer target/queue/renderer未释放、geometry attach仍可
+重复InspectWindow，是下一步需复用并设备对照的已知分配路径；本轮没有
+盲开连续snapshot来冒充持续显示。主机磁盘约11GiB，仍保留8GiB底线。
+
+复验守卫包ContentB：使用本专题既有verify_private_guest_frame.py命令，
+--runtime-hsp改为artifacts/multiguest-20261117/scene-events-guarded/runtime-1000041.hsp，
+--output必须新目录。原10/10基线保留，守卫版仅ContentB1/1控制。
+双Counter：先启动600秒server（新日志），安装/核对守卫HSP后运行：
+python3 tools/observe_dualcounter.py --device 10.0.0.140:37269 --seconds 155 \
+  --start-second --output <新目录>
+observer结束后，保持同PID和server，再运行：
+python3 tools/verify_dualcounter_input.py --device 10.0.0.140:37269 \
+  --receipts <该server原始jsonl> --rounds 5 --output <新的输入证据目录>
+输入工具不安装、不重启、不停止guest；输入结果与连续显示/lifecycle分开。
+当前设备最后确认PID19044存活，server为独立600秒有时限任务；下轮先查
+实际存活状态和server停止时间，不把失去收据自动判成guest死锁/退出。
+
+下一步仍为renderer资源复用、前台真实持续绘制、原生生命周期、状态轮询
+恢复、关闭join/回收及重开，再做当前完整产物重复冷启动门槛。输入UIKit
+分发仍有历史sendEvent/direct touches等兼容路径，本次只证明固定UIButton
+输入与guest隔离，不泛称所有UIKit控件兼容。goal保持active。

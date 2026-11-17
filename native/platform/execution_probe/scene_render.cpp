@@ -8,6 +8,11 @@ namespace hm::probe {
 void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, const HmCacheImage *, uint64_t)
 {
     if (!window || !application) return;
+    // Bootstrap/geometry snapshots may also encounter the touch queue. Once
+    // the source is installed, only its normal main-RunLoop callback may drain
+    // it; a legacy scene trampoline must not reenter UIKit to deliver input.
+    if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) &&
+            !CurrentSession().sceneEventDispatching) return;
 
     using SetLocFn = void (*)(void *, void *, double, double, bool);
     using SetPhaseFn = void (*)(void *, void *, long long);
@@ -610,6 +615,7 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
     EnsureFontsInitialized(base);
+    if (window && application) InstallGuestSceneEventSource();
     if (window && application && HasPendingGuestTouch()) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
         DispatchPendingTouches(window, application, guest, base);

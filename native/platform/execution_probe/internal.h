@@ -30,6 +30,8 @@
 #include <pthread.h>
 extern "C" uint32_t hm_process_core_animation_port(void *process);
 extern "C" void hm_process_set_touch_pending(HmProcess *, bool);
+extern "C" bool hm_process_register_scene_port(const HmProcess *, uint32_t);
+extern "C" bool hm_process_post_scene_event(const HmProcess *);
 
 #if defined(__aarch64__)
 extern "C" int hm_enter_guest_stack(void *entry, void *stack, const void *header);

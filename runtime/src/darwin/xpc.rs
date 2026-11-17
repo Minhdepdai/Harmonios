@@ -15,7 +15,7 @@ use crate::xpc::Value;
 use crate::xpc::{XpcDecoder, XpcEncoder};
 use std::cell::UnsafeCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -142,6 +142,9 @@ struct Buffers {
 
 pub(crate) struct State {
     busy: AtomicBool,
+    scene_port: AtomicU32,
+    scene_sent: AtomicU64,
+    scene_received: AtomicU64,
     buffers: UnsafeCell<Buffers>,
     pub(crate) ready: Condvar,
     pub(crate) epoch: Mutex<u64>,
@@ -151,6 +154,9 @@ impl Default for State {
     fn default() -> Self {
         Self {
             busy: AtomicBool::new(false),
+            scene_port: AtomicU32::new(0),
+            scene_sent: AtomicU64::new(0),
+            scene_received: AtomicU64::new(0),
             ready: Condvar::new(),
             epoch: Mutex::new(0),
             buffers: UnsafeCell::new(Buffers {
@@ -963,6 +969,55 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
     })
 }
 
+// One coalesced host-to-main event per guest, independent of ordinary FIFO
+// capacity. Generations preserve an event posted while copyout is in progress.
+const SCENE_EVENT_ID: u32 = 0x484d0001;
+
+pub(super) fn register_scene_port(process: &Process, port: u32) -> bool {
+    port != 0 && process.ports.has_receive(port) &&
+        process.xpc.scene_port.compare_exchange(0, port, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|existing| existing == port, |_| true)
+}
+
+pub(super) fn post_scene_event(process: &Process) -> bool {
+    let port = process.xpc.scene_port.load(Ordering::Acquire);
+    if process.stopping.load(Ordering::Acquire) || port == 0 || !process.ports.has_receive(port) {
+        return false;
+    }
+    process.xpc.scene_sent.fetch_add(1, Ordering::AcqRel);
+    process.xpc.notify();
+    true
+}
+
+fn receive_scene_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let port = process.xpc.scene_port.load(Ordering::Acquire);
+    let receiver = (frame.arguments[5] >> 32) as u32;
+    if port == 0 || !process.ports.has_receive(port) ||
+        (receiver != port && !process.ports.port_set_contains(receiver, port)) {
+        return None;
+    }
+    let layout = local_receive_layout(process, frame)?;
+    let trailer = requested_trailer(frame.arguments[1])?;
+    let write = process.copy_out?;
+    process.xpc.with(|_| {
+        let sent = process.xpc.scene_sent.load(Ordering::Acquire);
+        if sent == process.xpc.scene_received.load(Ordering::Acquire) {
+            return None;
+        }
+        if layout.capacity < 24 + trailer { return Some(RCV_TOO_LARGE); }
+        let mut message = [0u8; 24 + MAX_TRAILER_SIZE];
+        for (index, value) in [17u32 << 8, 24, 0, port, 0, SCENE_EVENT_ID].into_iter().enumerate() {
+            message[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        encode_trailer(process, &mut message, 24, trailer, ReplySender::LocalProcess);
+        if unsafe { write(process.host_context, layout.address, message.as_ptr(), 24 + trailer) } != 0 {
+            return Some(RCV_INVALID_DATA);
+        }
+        process.xpc.scene_received.store(sent, Ordering::Release);
+        Some(0)
+    })?
+}
+
 fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let port = (a[5] >> 32) as u32;
@@ -1082,6 +1137,9 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 }
 
 pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
+    if let Some(result) = receive_scene_once(process, frame) {
+        return Some(result);
+    }
     if let Some(result) = receive_timer_once(process, frame) {
         return Some(result);
     }
@@ -1180,6 +1238,107 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scene_events_are_bounded_coalesced_and_guest_local() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let port = process.ports.construct(0x10).unwrap();
+        let other = process.ports.construct(0x10).unwrap();
+        let set = process.ports.allocate_port_set().unwrap();
+        assert_eq!(process.ports.insert_member(port, set), 0);
+        assert!(!register_scene_port(&process, 0));
+        assert!(!post_scene_event(&process));
+        assert!(register_scene_port(&process, port));
+        assert!(register_scene_port(&process, port));
+        assert!(!register_scene_port(&process, other));
+        let mut frame = TrapFrame {
+            arguments: [4096, 2, 0, 0, 0, u64::from(set) << 32, 512, 0],
+            ..Default::default()
+        };
+        for _ in 0..10000 { assert!(post_scene_event(&process)); }
+        frame.arguments[5] = u64::from(other) << 32;
+        assert_eq!(receive_scene_once(&process, &frame), None);
+        frame.arguments[5] = u64::from(set) << 32;
+        frame.arguments[6] = 24; // needs the minimum 8-byte trailer too
+        assert_eq!(receive_scene_once(&process, &frame), Some(RCV_TOO_LARGE));
+        frame.arguments[6] = 512;
+        frame.arguments[0] = 8190;
+        assert_eq!(receive_scene_once(&process, &frame), Some(RCV_INVALID_DATA));
+        frame.arguments[0] = 4096;
+        assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        assert_eq!(word(&memory[4096..], 0), Some(17 << 8));
+        assert_eq!(word(&memory[4096..], 4), Some(24));
+        assert_eq!(word(&memory[4096..], 8), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(port));
+        assert_eq!(word(&memory[4096..], 20), Some(SCENE_EVENT_ID));
+        assert_eq!(receive_scene_once(&process, &frame), None);
+        // Posting while ordinary transport is claimed must not lose the wake.
+        process.xpc.with(|_| assert!(post_scene_event(&process))).unwrap();
+        assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        assert_eq!(receive_scene_once(&process, &frame), None);
+        let mut peer = Process::new(43, 1, 100);
+        let mut peer_memory = [0u8; 8192];
+        peer.copy_out = Some(write);
+        peer.host_context = peer_memory.as_mut_ptr().cast();
+        let peer_port = peer.ports.construct(0x10).unwrap();
+        assert_eq!(peer_port, port); // names may match, namespaces must not
+        assert!(register_scene_port(&peer, peer_port));
+        assert!(post_scene_event(&process));
+        frame.arguments[5] = u64::from(peer_port) << 32;
+        assert_eq!(receive_scene_once(&peer, &frame), None);
+        assert!(peer_memory.iter().all(|byte| *byte == 0));
+        frame.arguments[5] = u64::from(set) << 32;
+        assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        process.copy_in = Some(read);
+        frame.arguments = [256, 2 | (1 << 32), 2 << 32, 0, 0, u64::from(set) << 32, 0, 0];
+        memory[256..264].copy_from_slice(&1024u64.to_le_bytes());
+        memory[264..272].copy_from_slice(&4096u64.to_le_bytes());
+        memory[276..280].copy_from_slice(&32u32.to_le_bytes());
+        assert!(post_scene_event(&process));
+        assert_eq!(receive(&process, &frame), Some(0));
+        assert_eq!(word(&memory[4096..], 20), Some(SCENE_EVENT_ID));
+        assert!(memory[1024..1056].iter().all(|byte| *byte == 0));
+        assert_eq!(receive(&process, &frame), None);
+        process.stopping.store(true, Ordering::Release);
+        assert!(!post_scene_event(&process));
+    }
+
+    #[test]
+    fn scene_event_copyout_preserves_a_concurrent_post() {
+        struct Context {
+            memory: [u8; 8192],
+            process: *const Process,
+            post_on_write: bool,
+        }
+        unsafe extern "C" fn write_and_post(
+            context: *const c_void, address: u64, data: *const u8, size: usize,
+        ) -> u32 {
+            let context = &mut *(context as *mut Context);
+            let result = write(context.memory.as_mut_ptr().cast(), address, data, size);
+            if result == 0 && context.post_on_write {
+                context.post_on_write = false;
+                assert!(post_scene_event(&*context.process));
+            }
+            result
+        }
+        let mut process = Process::new(42, 1, 99);
+        let mut context = Context { memory: [0; 8192], process: &process, post_on_write: true };
+        process.copy_out = Some(write_and_post);
+        process.host_context = (&mut context as *mut Context).cast();
+        let port = process.ports.construct(0x10).unwrap();
+        assert!(register_scene_port(&process, port));
+        assert!(post_scene_event(&process));
+        let frame = TrapFrame {
+            arguments: [4096, 2, 0, 0, 0, u64::from(port) << 32, 512, 0],
+            ..Default::default()
+        };
+        assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        assert_eq!(receive_scene_once(&process, &frame), None);
+    }
 
     /// Sanitized protocol test for the launchd pipe registration, built from
     /// the on-device wire capture (52 bytes, remote=0x1403, id "w00t").

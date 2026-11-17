@@ -70,7 +70,12 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
         CurrentSession().guestTouchQueue.push_back({type, x, y});
     }
     CurrentSession().g_guestTouchPending.store(true, std::memory_order_release);
-    if (CurrentSession().g_activeProcess) hm_process_set_touch_pending(CurrentSession().g_activeProcess, true);
+    if (CurrentSession().g_activeProcess) {
+        if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))
+            hm_process_post_scene_event(CurrentSession().g_activeProcess);
+        else
+            hm_process_set_touch_pending(CurrentSession().g_activeProcess, true);
+    }
     return true;
 }
 

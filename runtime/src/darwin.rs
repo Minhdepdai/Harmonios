@@ -1765,6 +1765,18 @@ pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pen
     }
 }
 
+/// Bind exactly one guest-owned receive port for native main-RunLoop events.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_register_scene_port(process: *const Process, port: u32) -> bool {
+    process.as_ref().is_some_and(|p| xpc::register_scene_port(p, port))
+}
+
+/// Coalesce a wake without entering Apple code on the host UI thread.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_post_scene_event(process: *const Process) -> bool {
+    process.as_ref().is_some_and(xpc::post_scene_event)
+}
+
 /// Return the local CoreAnimation render-server port for explicit client binding.
 /// Return the task's bootstrap port name. libxpc caches it in its per-task
 /// object; CARenderServerGetServerPort requires a live (non-null, non-dead)

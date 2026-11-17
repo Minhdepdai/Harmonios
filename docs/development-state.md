@@ -18,8 +18,22 @@ A单次输入新收据通过，B随后输入无新收据，false保留；持续�
 首帧/第二帧/累计内容变化保留，已淘汰区间查询显式historyComplete=false。
 5002帧、跨session淘汰/首帧保留/区间完整性/reset主机测试通过；尚未构建
 或安装此诊断改动，不能继承冻结HSP的设备通过结论。
-下一步guest主事件循环事件源处理输入/生命周期/刷新；先复用并审计renderer
+输入现已接入guest主RunLoop事件源；下一步生命周期/刷新；先复用并审计renderer
 资源，不盲开循环snapshot。磁盘约11GiB，继续保留8GiB，不重打巨大cache。
+
+本轮新增guest主RunLoop Mach事件源与固定generation唤醒；source启用后禁止
+TSD/lock/syscall及bootstrap/geometry路径直接drain触摸。callback核对session/
+rootTid。主机XPC13 passed/1既有ignored，含post合并、copyout竞态与portset/
+vector/同名端口跨guest隔离。单纯state日志可能滞后，不代替新HTTP业务证据。
+scene-events-first/四次交叉点击、scene-events-final/十次交叉点击通过；
+最后统一入口守卫版scene-events-guarded/的ContentB控制PID17887同hash通过，
+双Counter PID19044最终十次输入复验通过，A/B各clicks5，均继续计时/HTTP。
+守卫版A后台32.97秒ticks+32、B后台53.42秒ticks+52；仍是子门槛，非完整goal。
+同次真实Counter PSS：单A396815KiB、双App556972KiB，增量160157KiB，
+仅单点含GPU等；不是长期上限。随后十次切换/点击PSS从561433增至737335KiB，
+增175902KiB（约172MiB），先处理renderer复用并定位增长，不能称资源稳定。
+连续画面、按钮倒置、模板状态轮询恢复、
+生命周期与关闭回收仍待完成。详见11月17日专题最新小节。
 
 ## 2026-11-16 当前续接（历史）
 
