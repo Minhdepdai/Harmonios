@@ -3503,80 +3503,131 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     std::string setupError;
     if (!EnsureEntryPoints() || !EnsureFacades() || !RegisterDefaultDevice(setupError))
         return fail(setupError.empty() ? "could not initialize the real CARenderer facade" : setupError);
-    ObjectCleanup cleanup;
-    void *root = CallObject(rootLayer, "retain");
-    if (!root) return fail("could not retain the real root layer");
-    cleanup.own(root);
-    void *descriptor = CallObjects(GetClass("MTLTextureDescriptor"),
-        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-        reinterpret_cast<void *>(kBGRA8Unorm), reinterpret_cast<void *>(targetWidth),
-        reinterpret_cast<void *>(targetHeight), nullptr);
-    if (!descriptor || !SetUint(descriptor, "setUsage:", 5))
-        return fail("could not create the layer target texture descriptor");
-    const uint64_t textureHandle = hm_metal_objc_device_new_bgra8_texture(Handle(Renderer().defaultDevice),
-        targetWidth, targetHeight, 5);
-    void *texture = textureHandle ? MakeFacade(FacadeKind::Texture, textureHandle, descriptor) : nullptr;
-    if (!texture || Kind(texture) != FacadeKind::Texture)
-        return fail("could not create the real layer target texture");
+    auto &target = Renderer().layerTarget;
+    if (target.poisoned.load(std::memory_order_acquire))
+        return fail("layer target is poisoned by an earlier incomplete render");
+    bool expected = false;
+    if (!target.busy.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+        return fail("layer target is already rendering");
+    struct RenderGuard {
+        LayerRenderTarget &target;
+        ~RenderGuard() { target.busy.store(false, std::memory_order_release); }
+    } renderGuard {target};
+    // A guest signal may longjmp out of this function. Do not repeatedly
+    // allocate replacement targets after an interrupted initialization/frame.
+    target.poisoned.store(true, std::memory_order_release);
+    struct AutoreleasePool {
+        void *object;
+        ~AutoreleasePool() { if (object) CallVoid(object, "drain"); }
+    } pool {CallObject(CallObject(GetClass("NSAutoreleasePool"), "alloc"), "init")};
+    if (!pool.object) return fail("could not create the layer autorelease pool");
+    if (!target.queue) {
+        target.queue = CallObject(Renderer().defaultDevice, "newCommandQueue");
+        if (!target.queue || Kind(target.queue) != FacadeKind::Queue)
+            return fail("could not create the real command queue");
+    }
+    if (!target.texture || target.width != width || target.height != height) {
+        void *descriptor = CallObjects(GetClass("MTLTextureDescriptor"),
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            reinterpret_cast<void *>(kBGRA8Unorm), reinterpret_cast<void *>(targetWidth),
+            reinterpret_cast<void *>(targetHeight), nullptr);
+        if (!descriptor || !SetUint(descriptor, "setUsage:", 5))
+            return fail("could not create the layer target texture descriptor");
+        const uint64_t handle = hm_metal_objc_device_new_bgra8_texture(Handle(Renderer().defaultDevice),
+            targetWidth, targetHeight, 5);
+        void *texture = handle ? MakeFacade(FacadeKind::Texture, handle, descriptor) : nullptr;
+        if (!texture || Kind(texture) != FacadeKind::Texture)
+            return fail("could not create the real layer target texture");
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            Renderer().handles.at(texture).geometry = {
+                width / logicalWidth, height / logicalHeight, width, height};
+        }
+        // setDestination: is a public CARenderer API. The previous frame's
+        // fence has completed before a destination can be replaced here.
+        if (target.renderer && !CallVoidObjects(target.renderer, "setDestination:", texture)) {
+            CallVoid(texture, "release");
+            return fail("could not resize the CARenderer destination");
+        }
+        void *previous = target.texture;
+        target.texture = texture;
+        target.width = width; target.height = height;
+        target.textureCreates.fetch_add(1, std::memory_order_relaxed);
+        if (previous) CallVoid(previous, "release");
+    }
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(texture).geometry = {
+        Renderer().handles.at(target.texture).geometry = {
             width / logicalWidth, height / logicalHeight, width, height};
     }
-    cleanup.own(texture);
-    void *queue = CallObject(Renderer().defaultDevice, "newCommandQueue");
-    if (!queue || Kind(queue) != FacadeKind::Queue) return fail("could not create the real command queue");
-    cleanup.own(queue);
-    void *options = CallObjects(GetClass("NSDictionary"),
-        "dictionaryWithObject:forKey:", queue, Renderer().entries.rendererQueueKey);
-    Log("INFO", "real layer before rendererWithMTLTexture");
-    void *renderer = options ? CallObjects(GetClass("CARenderer"),
-        "rendererWithMTLTexture:options:", texture, options) : nullptr;
-    Log("INFO", "real layer rendererWithMTLTexture returned");
-    if (!renderer) return fail("could not create CARenderer for the real layer");
-    renderer = CallObject(renderer, "retain");
-    Log("INFO", "real layer renderer retained");
-    cleanup.own(renderer);
-    Log("INFO", "real layer renderer created");
-    void *layerContext = sceneContext ? sceneContext : CallObject(root, "context");
-    if (!layerContext) layerContext = CallObject(root, "_context");
-    void *localContext = layerContext ? layerContext : CallObject(GetClass("CAContext"), "localContext");
-    if (localContext) CallVoidObjects(renderer, "setContext:", localContext);
-    Log("INFO", "real layer context selected=" + std::to_string(layerContext != nullptr));
-    if (!CallVoidObjects(renderer, "setLayer:", root) ||
-        !SetRect(renderer, "setBounds:", {{0, 0}, {logicalWidth, logicalHeight}}))
-        return fail("could not attach the real root layer to CARenderer");
-    Log("INFO", "real layer attached to CARenderer");
+    if (!target.renderer) {
+        void *options = CallObjects(GetClass("NSDictionary"),
+            "dictionaryWithObject:forKey:", target.queue, Renderer().entries.rendererQueueKey);
+        void *created = options ? CallObjects(GetClass("CARenderer"),
+            "rendererWithMTLTexture:options:", target.texture, options) : nullptr;
+        if (!created) return fail("could not create CARenderer for the real layer");
+        target.renderer = CallObject(created, "retain");
+        if (!target.renderer) return fail("could not retain CARenderer");
+        target.rendererCreates.fetch_add(1, std::memory_order_relaxed);
+        Log("INFO", "real layer reusable renderer created");
+    }
+    void *renderer = target.renderer;
+    if (target.root != rootLayer) {
+        if (!CallVoidObjects(renderer, "setLayer:", rootLayer))
+            return fail("could not attach the real root layer to CARenderer");
+        target.root = rootLayer; // CARenderer's strong layer property owns it.
+    }
+    void *context = sceneContext;
+    if (!context && !target.context) context = CallObject(rootLayer, "context");
+    if (!context && !target.context) context = CallObject(rootLayer, "_context");
+    if (!context && !target.context) context = CallObject(GetClass("CAContext"), "localContext");
+    if (context && context != target.context) {
+        if (!CallVoidObjects(renderer, "setContext:", context))
+            return fail("could not select the real layer context");
+        target.context = context;
+    }
+    if (target.logicalWidth != logicalWidth || target.logicalHeight != logicalHeight) {
+        if (!SetRect(renderer, "setBounds:", {{0, 0}, {logicalWidth, logicalHeight}}))
+            return fail("could not set the renderer bounds");
+        target.logicalWidth = logicalWidth; target.logicalHeight = logicalHeight;
+    }
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"),
         Renderer().entries.currentMediaTime(), nullptr);
-    Log("INFO", "real layer beginFrame completed");
-    const CGRect bounds = CallRect(renderer, "bounds");
-    Log("INFO", "real layer update rect " + std::to_string(bounds.origin.x) + "," +
-        std::to_string(bounds.origin.y) + " " + std::to_string(bounds.size.width) + "x" +
-        std::to_string(bounds.size.height));
-    if (!SetRect(renderer, "addUpdateRect:", bounds) || !CallVoid(renderer, "render") ||
-        !CallVoid(renderer, "endFrame")) return fail("CARenderer frame sequence failed");
-    Log("INFO", "real layer frame rendered");
-    void *fence = CallObject(queue, "commandBuffer");
+    if (!SetRect(renderer, "addUpdateRect:", {{0, 0}, {logicalWidth, logicalHeight}}) ||
+        !CallVoid(renderer, "render") || !CallVoid(renderer, "endFrame"))
+        return fail("CARenderer frame sequence failed");
+    const uint64_t fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
     if (!fence) return fail("could not create the layer completion fence");
-    fence = CallObject(fence, "retain");
-    cleanup.own(fence);
-    GraphicsWaitScope wait;
-    if (!CallVoid(fence, "commit") || !CallVoid(fence, "waitUntilCompleted"))
-        return fail("layer fence commit/wait failed");
-    if (CallUint(fence, "status") != kCompleted) return fail("layer fence did not complete");
-    Log("INFO", "real layer fence completed");
+    target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
+    struct FenceRelease {
+        uint64_t handle;
+        LayerRenderTarget &target;
+        ~FenceRelease() {
+            hm_metal_objc_command_buffer_release(handle);
+            target.fencesReleased.fetch_add(1, std::memory_order_relaxed);
+        }
+    } fenceRelease {fence, target};
+    {
+        // No Apple calls while the guest gate is released for the GPU wait.
+        GraphicsWaitScope wait;
+        if (hm_metal_objc_command_buffer_commit(fence) != 0 ||
+            hm_metal_objc_command_buffer_wait(fence, 60000) != 0 ||
+            hm_metal_objc_command_buffer_status(fence) != kCompleted)
+            return fail("layer fence commit/wait failed: " + BridgeError());
+    }
     MTLRegion region {{0, 0, 0}, {targetWidth, targetHeight, 1}};
-    void *getBytes = Lookup(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
+    void *getBytes = Lookup(target.texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
     if (!getBytes) return fail("layer texture readback is unavailable");
     t_facadeError.clear();
     using GetBytes = void (*)(void *, void *, void *, uint64_t, MTLRegion, uint64_t);
-    reinterpret_cast<GetBytes>(getBytes)(texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+    reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
         output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
     if (!t_facadeError.empty()) return fail(t_facadeError);
+    target.frames.fetch_add(1, std::memory_order_relaxed);
+    target.poisoned.store(false, std::memory_order_release);
     if (error && errorSize) error[0] = 0;
     return 0;
 }

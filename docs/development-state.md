@@ -5,35 +5,39 @@
 
 ## 2026-11-17 当前续接（优先）
 
-先读single-host-multiguest-2026-11-17.md，再查11月16日历史。
-当前研发目录是/Users/oboard/Development/Harmonios，分支main；
-stable等worktree仅保留历史恢复对照，不在那里继续修改或重复构建缓存。
-已提交9cc3d0b（按钮重复action）、0bdd5b5（Mach timer portset/vector接收）、
-840410d（默认关闭根线程采样）、d03f247（有时限双App观察工具）。
-最新冻结HSP的双Counter同PID46979：A/B真正后台NSTimer和HTTP子门槛通过，
-各后台30秒以上，ticks分别+30/+31；ContentB同hash控制1/1，非新10/10。
-A单次输入新收据通过，B随后输入无新收据，false保留；持续画面刷新和原生
-生命周期仍未验收。goal保持active，不把后台计时/HTTP当完整多App通过。
-本轮补帧诊断历史上限：详细有效帧最多4096、最近帧64、session摘要最多64；
-首帧/第二帧/累计内容变化保留，已淘汰区间查询显式historyComplete=false。
-5002帧、跨session淘汰/首帧保留/区间完整性/reset主机测试通过；尚未构建
-或安装此诊断改动，不能继承冻结HSP的设备通过结论。
-输入现已接入guest主RunLoop事件源；下一步生命周期/刷新；先复用并审计renderer
-资源，不盲开循环snapshot。磁盘约11GiB，继续保留8GiB，不重打巨大cache。
+先读single-host-multiguest-2026-11-17.md最新小节，再查11月16日历史。
+当前唯一研发/构建目录/Users/oboard/Development/Harmonios，分支main；
+stable/recovery worktree保留恢复对照，不在其中继续研发或重复构建cache。
+旧10/10出帧基线独立保留；最近每个新HSP只有ContentB1/1控制，不扩写为10/10。
 
-本轮新增guest主RunLoop Mach事件源与固定generation唤醒；source启用后禁止
-TSD/lock/syscall及bootstrap/geometry路径直接drain触摸。callback核对session/
-rootTid。主机XPC13 passed/1既有ignored，含post合并、copyout竞态与portset/
-vector/同名端口跨guest隔离。单纯state日志可能滞后，不代替新HTTP业务证据。
-scene-events-first/四次交叉点击、scene-events-final/十次交叉点击通过；
-最后统一入口守卫版scene-events-guarded/的ContentB控制PID17887同hash通过，
-双Counter PID19044最终十次输入复验通过，A/B各clicks5，均继续计时/HTTP。
-守卫版A后台32.97秒ticks+32、B后台53.42秒ticks+52；仍是子门槛，非完整goal。
-同次真实Counter PSS：单A396815KiB、双App556972KiB，增量160157KiB，
-仅单点含GPU等；不是长期上限。随后十次切换/点击PSS从561433增至737335KiB，
-增175902KiB（约172MiB），先处理renderer复用并定位增长，不能称资源稳定。
-连续画面、按钮倒置、模板状态轮询恢复、
-生命周期与关闭回收仍待完成。详见11月17日专题最新小节。
+已提交关键进展：0bdd5b5真实Mach timer portset/vector协议，840410d默认无采样，
+e53fb83有界帧诊断历史（4096详细有效帧/64展示帧/64session累计摘要），
+3786028每guest主RunLoop Mach事件源与统一触摸drain守卫。源码现在已在设备
+构建/安装，不再沿用早期“帧历史尚未安装”的状态。状态轮询可能滞后，业务
+以独立新HTTP收据为准，不用state.running代替计时/网络推进。
+
+最新复用renderer检查点：artifacts/multiguest-20261117/reusable-renderer-first/。
+小HSP与源码SHA/提交在stage-manifest.json，cache UUID/Metal/backend未改。
+ContentB PID24792，37.48秒原hash0x194bab7ffe1a76a5出帧。双Counter PID27202，
+A/B后台33.25/50.16秒ticks分别+33/+50，正常HTTP继续；同PID两轮共20次
+交叉点击通过，各clicks10。每guest renderer1/texture1，已观察12次渲染，
+fence created12/released12、poison=false。root和输入隔离子门槛通过，非完整goal。
+
+按guest复用CARenderer/texture/queue，正常每帧guest autorelease pool与明确
+释放的Rust完成栅栏；GPU等待期间不调用Apple方法。中断时poison阻止无限
+重建。真正resize使用公共setDestination，但本轮未设备验收resize；私有Metal
+facade shell及managed owner stop/join/detach的完整回收仍待审计。
+
+同次PSS：单A374012KiB、双App550811KiB，首次十次切换点击552290→563373KiB
+（+11083KiB约10.8MiB），第二轮→566300KiB（+2927KiB约2.9MiB）。前版
+同类实验首轮+175902KiB（约171.8MiB）；改善是观察结果，非长期上限/无泄漏证明。
+完整原文与memory-summary.json都保留。磁盘约11GiB，保持8GiB保留线，不重打cache。
+
+下一步：正常guest事件/真实timer驱动的持续绘制（目前画面仍只在snapshot
+触发点更新），用精简刷新替代重复scene bringup；恢复前台状态轮询，处理按钮
+文字倒置、原生生命周期、关闭回收/重开，最后当前完整产物重复冷启动门槛。
+周期绘制尚未启用，不能把12次重复渲染写成连续显示通过。goal保持active。
+下轮先确认PID27202与600秒server的实际状态，不因失去收据自动重启guest。
 
 ## 2026-11-16 当前续接（历史）
 

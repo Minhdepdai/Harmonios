@@ -403,3 +403,68 @@ python3 tools/verify_dualcounter_input.py --device 10.0.0.140:37269 \
 恢复、关闭join/回收及重开，再做当前完整产物重复冷启动门槛。输入UIKit
 分发仍有历史sendEvent/direct touches等兼容路径，本次只证明固定UIButton
 输入与guest隔离，不泛称所有UIKit控件兼容。goal保持active。
+
+
+## 每guest复用CARenderer/纹理/队列（进行中）
+
+本轮从main 3786028继续，前轮为实际代码/设备/提交进展。先核对main干净、
+磁盘约11GiB、设备原PID19044存活。原guarded server有stopped收据，失去
+HTTP收据不能推断guest退出。本轮有意安装新runtime控制才停止旧宿主。
+
+新增RendererSessionState.layerTarget，root/renderer/texture/queue/context/
+逻辑与像素bounds按guest保留；相同geometry渲染不重新分配target。公共
+CARenderer setDestination:用于真正resize，前帧fence完成后切换并release
+旧texture。接口依据本机Apple SDK QuartzCore/CARenderer.h（包含iOS可用
+声明），没有猜私有resize方法。原一次性offscreen probes仍保留原路径。
+
+每帧使用guest NSAutoreleasePool，CARenderer/root属性拥有对象，renderer/
+queue/texture各自保留一次；原额外root retain与每帧ObjC fence retain移除。
+fence直接使用同一Rust command queue创建/commit/wait/release，RAII保证
+正常返回/错误路径释放；GPU等待释放guest gate期间不调用Apple方法。
+目标进入调用时设poison，成功清除；guest signal longjmp中断后拒绝反复
+新建目标，保留错误而非无限分配旁路。busy防重复渲染。新增只读原子计数
+rendererCreates/textureCreates/frames/fencesCreated/fencesReleased/poison。
+
+不能据此声称完整资源回收：facade Dealloc仍刻意不调用不兼容的Apple
+私有Metal superclass析构，也未证明ObjC shell全部释放；managed owner
+stop/join/detach回收仍待审计。resize/长时间连续绘制仍需设备证据。当前
+尚未启用周期渲染，避免把一次初始化通过扩大为持续绘制通过。
+
+小HSP首次构建6.558秒成功，reusable-renderer-build-first.log。既有native
+renderer ownership两线程各2000次测试通过，reusable-renderer-native-isolation.log；
+它不执行Apple/GPU，不能替代设备。冻结reusable-renderer-first/输入SHA。
+设备ContentB PID24792，37.48秒同hash0x194bab7ffe1a76a5出帧，renderer1/
+texture1/frame1，fence created1/released1、poison=false；新包仅1/1控制。
+随后启动600秒独立server与155秒双Counter observer，正在做相同十次输入/
+前后PSS对照；原scene-events-guarded证据不覆盖、不改写。
+
+
+### 复用版两轮输入/后台/资源对照通过（非完整goal）
+
+reusable-renderer-first/ PID27202：A后台33.247841秒ticks+33，B后台
+50.15616秒ticks+50，原收据/窗口在background-timer-http-result.json。
+input-rounds/与input-rounds-second/保持同一host与原Counter，每轮5次A/B
+交叉、共20次点击全部通过；最终新收据A ticks282/clicks10/seq598，
+B ticks234/clicks10/seq484。每步双端timer继续、目标click恰+1、另一端不变。
+最新已观察每guest rendererCreates1/textureCreates1、renderFrames12、
+fencesCreated12/fencesReleased12，poison=false。计数来自各自session，不
+按全局hash或颜色推断归属。遥测可滞后，最新HTTP业务证据与状态快照分列。
+
+同次PSS单A374012KiB、双App550811KiB；第一轮输入前552290KiB、后563373KiB，
+增11083KiB（约10.8MiB）；第二轮后566300KiB，再增2927KiB（约2.9MiB）。
+旧统一守卫版同类首轮增175902KiB（约171.8MiB）。保留所有五份hidumper
+原文与memory-summary.json；这里只比较实际观察，不声称统计结论、增长
+已完全消除或长期内存上限。未做resize、stop/join资源回收门槛。
+
+冻结runtime-1000041.hsp及stage-manifest.json，源码哈希与当前提交逐项
+核对。恢复命令仍用verify_private_guest_frame.py，runtime改为
+artifacts/multiguest-20261117/reusable-renderer-first/runtime-1000041.hsp；
+ContentB HAP仍two-managed-contentb-1000041.hap。双Counter与输入验证沿用
+上节observer/input工具，server/输出用新路径，固定guest IPA未改。输入
+第二轮命令只换新output，不安装/重启host。所有恢复源码与旧10/10产物保留。
+
+下一步应在正常CFRunLoop事件/真实guest timer后调用精简绘制，复用本次
+目标与输出缓冲，不反复跑InspectWindow/scene bringup（会分配context与
+诊断资源）。连续帧需区分replayed和真实新画面，并与截图文字/guest业务
+值对应；前台JS轮询aboutToDisappear清理后恢复也需补。上述仍未实现，
+不把本次重复snapshot通过写成前台持续更新通过。goal仍active。

@@ -1,4 +1,5 @@
 #include "guest_registry.h"
+#include "../graphics/ca_renderer_state.h"
 #include "guest_session_owner.h"
 #include "target_image.h"
 #include "entry_prologue.h"
@@ -156,6 +157,12 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
        <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
+       <<",\"layerRendererCreates\":"<<session.renderer->layerTarget.rendererCreates.load()
+       <<",\"layerTextureCreates\":"<<session.renderer->layerTarget.textureCreates.load()
+       <<",\"layerRenderFrames\":"<<session.renderer->layerTarget.frames.load()
+       <<",\"layerFencesCreated\":"<<session.renderer->layerTarget.fencesCreated.load()
+       <<",\"layerFencesReleased\":"<<session.renderer->layerTarget.fencesReleased.load()
+       <<",\"layerTargetPoisoned\":"<<(session.renderer->layerTarget.poisoned.load()?"true":"false")
        <<",\"validFrameCount\":"<<frames.validCount<<",\"rootTid\":"<<session.rootTid.load()<<",\"running\":"<<(owner.executionActive.load()?"true":"false")
        <<",\"finished\":"<<(record->finished?"true":"false")<<",\"stopRequested\":"<<(session.stopRequested.load()?"true":"false")
        <<",\"appExecuted\":"<<(session.appCodeExecuted.load()?"true":"false")<<",\"signals\":"<<session.signalCount.load()
