@@ -468,3 +468,262 @@ ContentB HAP仍two-managed-contentb-1000041.hap。双Counter与输入验证沿�
 诊断资源）。连续帧需区分replayed和真实新画面，并与截图文字/guest业务
 值对应；前台JS轮询aboutToDisappear清理后恢复也需补。上述仍未实现，
 不把本次重复snapshot通过写成前台持续更新通过。goal仍active。
+
+
+## 正常RunLoop阶段持续绘制首版（设备待验）
+
+复用检查点已提交6f15244。继续在同一main接入scene_refresh.cpp，基于已建立
+window/root layer作精简layout/display/transaction flush与真实CARenderer绘制，
+不重跑scene bringup、不创建新的CAContext或诊断fixture。每session复用一个
+最多64MiB输出缓冲，画面仍是guest真实UIView/CALayer树，不用host替代计数。
+
+CFRunLoopObserver kCFRunLoopBeforeWaiting在原root线程注册common modes；
+核对owner/rootTid/stop与重入保护。只有成功的guest Mach timer接收generation
+变化，或真实input/visibility/geometry请求，才绘制；没有host周期帧ticker、
+没有人为调用NSTimer回调。后台surface只保留原帧、不在observer中做GPU提交，
+前台变化通过现有scene Mach source唤醒，随后更新当前内容。几何变化改走
+observer，source+observer就绪时不再因它重新进入legacy scene trampoline。
+普通legacy/source失败时仍保留原恢复路径，不宣称所有UIKit动画/异步UI均覆盖。
+
+公共接口签名读本机iPhoneOS SDK CoreFoundation/CFRunLoop.h；阶段设计参考
+Apple公开CFRunLoop.c：
+https://github.com/apple-oss-distributions/CF/blob/main/CFRunLoop.c
+这是2015公开实现，仅作架构参考，不能当成iOS27精确源码匹配。
+Native每次实际present后只记录本session最近1帧，保留frame sequence/hash/
+presented/replayed，避免32帧JSON超出hilog行长。每guest计数observer ready/
+paints/failures；JS轮询恢复仍待补，不能只依赖旧的state日志。
+
+Rust timer_deliveries只在timer成功copyout并cancel后增加，新增C ABI只读；
+原portset/vector测试断言短buffer与错误地址不增加、两次成功接收计数为2。
+连续版相关XPC13 passed/1既有ignored，continuous-first-xpc-tests.log；
+不是NSTimer callback数量的主机单测证明，真正显示仍要截图/业务验收。
+小HSP构建14.394秒成功，continuous-build-first.log；冻结continuous-first/，
+正进行ContentB控制。新画面能力尚未设备通过，不标完整goal通过。
+
+
+### 持续首版未通过截图验收，不能用新帧序号代替新内容
+
+continuous-first/ContentB控制PID35356，37.95秒原hash通过，observerReady=true。
+双Counter PID37015的正常beforeWaiting确有新提交，但连续native frame hash
+保持不变。current.jpeg/ocr显示Guest A Timer0、HTTP0/1、Clicks0，独立手机
+收据timer已大幅推进。display/result.json明确false，原截图/OCR/日志保留。
+首轮OCR把数字0识别为O，工具数字字段首先解析失败；独立恒定hash与截图
+同样表明旧内容，没有把这个false说成显示通过。后续工具仅在已知数字字段
+将O/o标准化为0，保留raw OCR，仍要求timer逐次增加、落后收据<=3tick、
+clicks匹配、不同原生非replayed帧hash；不会因此把静态Timer0验成持续更新。
+
+初步代码发现精简刷新只对根layer调用displayIfNeeded。已增加遍历实际
+sublayers调用各自layoutIfNeeded/displayIfNeeded（不合成host文字或计数），
+构建continuous-build-display-tree.log 6.230秒成功。新包与源码SHA独立冻结
+continuous-display-tree/，正安装后做ContentB及双Counter截图复验。还不能
+假定它已解决所有backing-store兼容，必要时继续对真实CALayer内容调查。
+continuous-first的built-scene-refresh.cpp已按原SHA核对封存，保留失败输入。
+
+续接确认PID37015仍活着；原server600秒到期后最后B ticks518收据及stopped
+保留，exec句柄也确认终止，不能把收据停止说成guest退出。新包验收的
+force-stop是有意替换runtime，不是因观察/server超时重启。goal仍active。
+
+
+### 子树刷新仍旧图；正常文字/脏标记审计定位
+
+continuous-display-tree/控制PID35648，37.80秒同hash通过。首observer在aa
+异步启动尚无PID的一瞬间报host not present；重新pidof确认原启动PID37617
+实际存活，没有重启。修正observer只在从未观察到PID时给15秒启动等待；
+同PID --observe-existing --start-second续接，结果在observation-resumed/。
+两App正常提交增加，但hash不变。display/result.json新的数字字段标准化后
+仍明确false：截图A Timer0，对应新手机HTTP ticks239，非OCR歧义造成的通过。
+
+新增有上限的layer audit（每session最多16条文本记录），仅在正常root
+RunLoop回调读取实际UILabel文字/needsDisplay/contents CF type，不用RT信号
+采样。小HSP continuous-build-layer-audit.log 18.341秒成功；冻结
+continuous-layer-audit/。控制PID41711，36.79秒同hash。仅启动CounterA作
+70秒诊断，PID44642，实际观察末样68.05秒。审计明确：status UILabel.text
+随Timer1→5更新，dirtyBefore=1/dirtyAfter=0，contents=CABackingStore；标题
+contents=CGImage不变，按钮CATintedImage为CFType。这不是timer/model没推进，
+而是backing-store到显示的环节仍停留旧内容。原日志与收据保留，不标显示通过。
+同时host的geometry/visibility post读取Process指针已改用guestTouchMutex，
+与SetSessionProcess(nullptr)同步，防止新增host唤醒路径与销毁交叉。
+
+### backing-store真实CGImage转换实验，仍未通过
+
+加入仅对叶子CABackingStore的CoreGraphics转换：实际CALayer renderInContext，
+不读取文字来合成host像素。每guest两个LRU bitmap context槽，用公共CGAPI
+保存/恢复CTM、清理/按实际contentsScale和bounds绘制、生成CGImage交给原
+CARenderer合成。CoreGraphics自己拥有bitmap存储，避免CGImage引用临时host
+vector；CALayer保留image后CFRelease本地image；槽淘汰时CFRelease context。
+colorSpace/contexts仍随当前保留owner存活，完整stop回收尚未实现。单张位图
+限制64MiB；非叶子backing store、CATintedImage等未因此泛化支持。
+
+首构建11.597秒，再补未知typeID=0不能误判CABackingStore的守卫，第二构建
+continuous-build-backing-raster-type-guard.log 12.591秒。冻结
+continuous-backing-raster/；控制PID48722，38.83秒同hash。双Counter PID50799
+observer155秒，source/observer真实执行，已见每guest转换数增加且context仅1，
+但最终帧hash仍相同，不能声称图已更新。display门槛正在保留新的false记录。
+
+下一步加有限像素/时间审计，分开核对真实CGBitmapContext字节hash和
+CARenderer beginFrame mediaTime。构建continuous-build-pixel-time-audit.log
+9.519秒成功，尚未安装/验证。不得从“转换次数”或“帧序号”推断显示通过，
+也不能先认定private context、GPU readback或backing-store任一环节为根因。
+
+
+### 位图像素与帧时间审计给出明确分叉
+
+pixel/time审计包continuous-pixel-time-audit/：ContentB控制PID57196，
+38.44秒原hash通过。仅CounterA诊断PID58890，正常status backing raster
+像素hash逐秒不同（600x260，db329515da8dd52d、a58c765d1bc0bdf5、
+b27cb6ea7492e6d5等），而最终画面hash仍af66fa403d52ca41。
+CARenderer mediaTime219307.230394→219320.403200持续前进，不能归为
+计时值固定。已见的GPU texture bind/draw日志仅在首帧秒出现，后续无新
+同类日志；Log函数没有对它们设配额。这进一步把分叉缩到位图更新之后、
+实际合成/提交之前；不直接断言Vulkan readback或private context根因。
+
+复核6f15244复用改动发现初始化顺序变化：原一次性函数先setContext再
+setLayer，重构后变成先layer再context。已恢复原顺序，并在context变化
+时即使root地址相同也重新setLayer。小包continuous-build-context-order.log
+9.724秒成功，冻结continuous-context-order/，正做设备控制。该顺序差异
+是代码事实，是否解释动态旧图仍待设备验证，不提前写成根因已解决。
+
+也查本地冻结Metal backend readback/host-shadow路径：程序commit会提升
+shared gpu_work、使旧shadow失效；没有仅凭getBytes结果认定backend出错，
+本轮未改Metal backend revision。公共CARenderer API参考Apple文档：
+https://developer.apple.com/documentation/quartzcore/carenderer
+https://developer.apple.com/documentation/quartzcore/carenderer/endframe()
+文档只说明endFrame释放本帧数据，不能由此直接证明目标纹理是否需每帧重绑，
+后续若实验会单独记录证据。
+
+
+### context绑定顺序修正后，真实持续显示子门槛通过
+
+continuous-context-order/控制PID63174，37.59秒原hash通过。CounterA诊断
+PID65141的连续hash开始变化；保持同PID --observe-existing --start-second
+启动B，dual-observation/115秒完成B前台保持30秒后返回A，没有重启原A。
+observer现将guest自身GUEST_JSON中的logical PID/guest身份与连续native帧
+关联，避免首帧RecoveryFrames从hilog淘汰后误认为尚未出帧；不按颜色猜身份。
+
+新增tools/verify_dualcounter_display.py：每App前台3次原始截图，期间不点击/
+不切换；OCR读Timer/Clicks，要求Timer逐次增加、与该guest最新手机HTTP收据
+差<=3tick、Clicks相等，并有新presented/nonreplayed native sequence与不同
+hash，另一guest同时timer/HTTP继续。截图与raw OCR均保留，数值字段O/o→0
+标准化也保留原文本。PID65141 display/result.json=true：A506→511→515，
+B258→262→266；这是设备真实文字更新，不是host overlay或人为timer callback。
+同代码输入10次也通过，两端各clicks5；after-input.jpeg/ocr显示B Timer1004、
+Clicks5，说明点击后画面也实际同步。按钮文字倒置仍在，不扩大为全UIKit兼容。
+
+顺序修正是本轮真实有效改动：原one-shot先context再layer；6f15244复用代码
+颠倒了顺序，还在context换了/root地址未换时跳过root重绑。新代码恢复顺序、
+重绑条件，其他像素/时间诊断相同，已从静态最终hash变为动态文字/像素通过。
+必须纠正资源结论：6f15244的低增长来自未验证动态重绘的实验，不可作为真实
+持续绘制下资源已稳的证明。旧3786028 snapshot/出帧基线、6f静态/业务检查点
+都保留，新完整产物还需资源与生命周期验收。
+
+### 真正重绘后仍有线性GPU资源增长，主动清理实验
+
+PID65141 PSS两点1202178→1666646KiB（约1.15→1.59GiB），GL
+791536→1251276KiB；采样相隔约442秒，包含持续重绘和输入，不是只统计
+脚本10次点击的50秒。memory-summary.json保存原值/文件时间与范围。
+server600秒结束后仅重启独立300秒server取得同PID新收据，输入验收未重启
+guest；两个server各stopped事件保留。大幅增长后有意aa force-stop，回执
+force stop process successfully，保留截图/内存/业务结果。不是观察超时后
+推断guest终止，也未把低频/停止绘制冒充资源修复。
+
+增加只读liveMetalTextures/Buffers/CommandBuffers/Encoders/Pipelines与
+layerTargetBusy计数（poison在渲染中临时为true，应结合busy，不单看它判故障）。
+continuous-build-live-handles.log 19.186秒成功。首次设备清单读取时HDC Offline，
+content-control/bundle-before.log是E001005；尚未安装新包，却因旧工具直接
+index('{')给ValueError。已加HDC显式[Fail]检测/无JSON错误说明，避免把传输
+错误变成设备判定。用户确认原地址未变，旧tconn完成后新查询Connected，
+没有重启手机App来解决传输状态。旧失败保留，新输出content-control-reconnected/。
+该控制PID19795，41.52秒原hash通过。
+
+仅CounterA live-handles诊断PID22732：约42次渲染，textures45/buffers42/
+commandBuffers1/encoders0；延长后632次渲染，textures635/buffers632/
+commandBuffers1/encoders0/pipelines4，非渲染中。PSS1117684KiB、GL858367KiB，
+再次有意force-stop防止继续积累。具体指向每帧保留一个纹理和buffer，不能
+只从总PSS猜Vulkan驱动。新observer可显式--stop-after-observation作预先声明
+的有界诊断清理，默认仍保持原guest运行，避免分析期间让已知泄漏负载长跑。
+
+### command-buffer对象销毁实验（待验）
+
+现有Dealloc只释放Rust handle/外部label-parent，不销毁继承的Objective-C/
+C++存储。私有Metal基类可能保留帧资源；新增公共object_dispose仅用于
+CommandBuffer facade，在释放Rust ownership后清理实例，不直接调用私有
+Metal GPU-specific dealloc。参考本机objc/runtime.h与Apple公开objc4：
+https://github.com/apple-oss-distributions/objc4/blob/main/runtime/objc-runtime-new.mm
+object_dispose会执行C++/ARC ivar/弱引用清理并释放存储，但这不证明本机
+iOS27私有Metal析构一定安全，必须设备验证。其他facade完整销毁尚未改。
+
+构建continuous-build-command-dispose.log 7.777秒成功，冻结
+continuous-command-dispose/。控制PID29696，38.01秒原hash通过；尚未发生
+实际旧CB销毁（counter0），所以不能据此称清理正确。正在运行单CounterA
+110秒、有计划结束清理的诊断，记录disposals/live对象数量与动态帧，goal仍active。
+
+### object_dispose结果与基类析构对照
+
+continuous-command-dispose单A PID31704完成110秒有界观察并主动清理，
+73次scenePaints/73次commandBufferDisposals后仍有textures77/buffers74、
+commandBuffers1/encoders0/pipelines4。因此公共object_dispose并未解决逐帧
+资源保留；不能把实例存储释放次数当成GPU资源释放成功。
+
+下一对照continuous-command-super-dispose仅对CommandBuffer尝试调用实际
+Metal基类dealloc，释放Rust外部handle后调用super实现，不能再二次
+object_dispose。该私有析构可能依赖未初始化硬件状态，属于待验实验。
+构建continuous-build-command-super-dispose.log 7.674秒成功；HSP与源码
+SHA冻结在同名stage，先ContentB控制再110秒单A诊断，不让已知泄漏负载
+无人值守长跑。当前main，磁盘17GiB，保留8GiB，不重打cache或另建target。
+
+### CommandBuffer基类析构：buffer改善、texture仍未解决
+
+continuous-command-super-dispose控制PID38749，42.65秒同原hash通过。
+单A PID40286：约45秒9次paint时13texture/3buffer，约72秒35次时
+39/3，最后71次paint/71次CBdispose时75texture/3buffer、CB1、
+scenePaintFailures0。110秒观察后planned-diagnostic-cleanup.log明确
+force stop成功。该路径在此设备上实际执行71次无已见终态，但不是完整
+Metal析构兼容性或无泄漏证明。对比object_dispose的73次paint/77texture/
+74buffer，基类析构确实消除了本实验的buffer线性积累；texture仍各帧+1。
+
+准备同包双App复验时误启动新360秒HTTP fixture，旧180秒fixture仍监听，
+得到Address already in use，原server-dual.log保留。lsof+ps确认仅本轮
+fixture PID42810后kill -INT正常结束，旧stopped事件保留，再启动
+server-dual-restarted，输出http-dual-restarted.jsonl；未改guest/网络端口。
+这不是guest网络失败。双App本轮有界155秒观察后立即截图/OCR和输入，再
+主动停止已知纹理积累负载；不将该包作为长期稳定性已完成版本。
+
+本轮Rust XPC定向测试13通过/1既有ignored，native renderer session
+两线程各2000次通过（不含Apple/GPU执行），Python工具py_compile通过。
+
+### 最新同包双guest显示复验
+
+continuous-command-super-dispose/dual-observation PID42148完成155秒，
+A启动B、B前台至少30秒后返回A，后台原计时/HTTP都继续。返回A动作完成
+后开始display脚本，observer只剩读取日志/最终截图，未再切换或重启；
+observer最终screen.jpeg不约定前台身份，以display分App截图为准。
+display/result.json liveDisplayAcceptance=true：A112→116→121，
+B77→81→85，手机新收据差<=3tick，新native序号/hash推进，非重放帧。
+fullGoalAcceptance仍false。input前PSS670391KiB/GL266188KiB仅为该时点，
+不是稳定内存上限。随后同PID五轮共十次点击全部通过，A/B各clicks5。
+
+复验命令（stage=artifacts/multiguest-20261117/continuous-command-super-dispose）：
+python3 tools/observe_dualcounter.py --device 10.0.0.140:37269 --seconds 155 --start-second --output "$stage/dual-observation"
+python3 tools/verify_dualcounter_display.py --device 10.0.0.140:37269 --receipts "$stage/http-dual-restarted.jsonl" --output "$stage/display"
+python3 tools/verify_dualcounter_input.py --device 10.0.0.140:37269 --receipts "$stage/http-dual-restarted.jsonl" --output "$stage/input" --rounds 5
+输出目录必须新建，勿覆盖证据；server有界360秒，脚本结束后不能把fixture
+到时停止导致的无收据误认为guest网络坏了。
+
+最终同PID input/result.json inputBusinessAcceptance=true、10/10步骤true，
+双方持续计时与新手机HTTP收据，未重启。after-input-ocr.txt：Guest B、
+Timer158、HTTP331/331、Clicks5；原JPEG保留。最终只读日志A paints82/
+CBdispose82/textures80/buffers3，B paints110/CBdispose110/textures109/
+buffers3；两者scenePaintFailures0、running且未finished。日志状态可能
+滞后，业务验收仍取新收据，不用state.running当进度。
+
+memory-final-dual.log PSS736799KiB、GL331856KiB；相较input前
+670391/266188都增长，不能宣称资源稳定。intentional-stop-final-dual.log
+明确force stop成功，防止提交和分析时让已知纹理积累继续。冻结HSP未变，
+完整goal仍false：纹理回收、原生生命周期、关闭/join/回收/重开、resize、
+按钮文字倒置与最新完整产物10次冷启动仍待处理。最新资源修复只证明CB
+基类清理后buffer不再各帧积累；不外推任意guest或私有Metal版本兼容。
+
+本轮提交持续显示检查点：由真实timer接收代数和输入/可见性触发主RunLoop
+刷新；CABackingStore叶子用真实CGImage内容转换，复用两个bitmap context；
+恢复context先于layer绑定，增加新帧/截图/业务联合验收与只读资源计数。
+保留旧6f15244和3786028冻结基线供回退，不以新纹理泄漏实验覆盖旧验收结论。

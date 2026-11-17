@@ -338,6 +338,11 @@ bool EnsureRuntime()
     ResolveRuntime(api.guest_free, "_free", missing);
     ResolveRuntime(api.dlopen, "_dlopen", missing);
     ResolveRuntime(api.dlsym, "_dlsym", missing);
+    if (api.dlsym) {
+        api.object_dispose = CodePointer<decltype(api.object_dispose)>(reinterpret_cast<uint64_t>(
+            api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "object_dispose")));
+        if (!api.object_dispose) missing.push_back("object_dispose");
+    }
     if (!missing.empty()) {
         std::ostringstream error;
         error << "guest runtime symbols unavailable:";
@@ -708,9 +713,21 @@ void Dealloc(void *self, void *)
     ReleaseRustHandle(entry.kind, entry.handle);
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
-    // The facade has no Apple C++ implementation object. Calling a private
-    // Metal superclass destructor would dereference state that never existed.
-
+    if (entry.kind == FacadeKind::CommandBuffer) {
+        // The runtime-only disposal experiment left one texture and buffer per
+        // frame alive. Test the command-buffer base's own cleanup, which may
+        // release manually managed retained frame references before disposal.
+        Renderer().commandBufferDisposals.fetch_add(1, std::memory_order_relaxed);
+        void *base = Renderer().runtime.class_getSuperclass(
+            Renderer().facadeClasses[static_cast<size_t>(FacadeKind::CommandBuffer)]);
+        void *dealloc = base ? Renderer().runtime.class_getMethodImplementation(base, Selector("dealloc")) : nullptr;
+        if (dealloc) {
+            using Dispose = void (*)(void *, void *);
+            CodePointer<Dispose>(reinterpret_cast<uint64_t>(dealloc))(self, Selector("dealloc"));
+        } else {
+            Renderer().runtime.object_dispose(self);
+        }
+    }
 }
 
 struct MethodSpec { const char *name; void *implementation; const char *types; };
@@ -3572,19 +3589,22 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         Log("INFO", "real layer reusable renderer created");
     }
     void *renderer = target.renderer;
-    if (target.root != rootLayer) {
-        if (!CallVoidObjects(renderer, "setLayer:", rootLayer))
-            return fail("could not attach the real root layer to CARenderer");
-        target.root = rootLayer; // CARenderer's strong layer property owns it.
-    }
     void *context = sceneContext;
     if (!context && !target.context) context = CallObject(rootLayer, "context");
     if (!context && !target.context) context = CallObject(rootLayer, "_context");
     if (!context && !target.context) context = CallObject(GetClass("CAContext"), "localContext");
-    if (context && context != target.context) {
+    const bool contextChanged = context && context != target.context;
+    // Preserve the working one-shot setup order. A context change must bind
+    // the model root afterwards, even when the root object's address is equal.
+    if (contextChanged) {
         if (!CallVoidObjects(renderer, "setContext:", context))
             return fail("could not select the real layer context");
         target.context = context;
+    }
+    if (target.root != rootLayer || contextChanged) {
+        if (!CallVoidObjects(renderer, "setLayer:", rootLayer))
+            return fail("could not attach the real root layer to CARenderer");
+        target.root = rootLayer; // CARenderer's strong layer property owns it.
     }
     if (target.logicalWidth != logicalWidth || target.logicalHeight != logicalHeight) {
         if (!SetRect(renderer, "setBounds:", {{0, 0}, {logicalWidth, logicalHeight}}))
@@ -3594,8 +3614,10 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
-    reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"),
-        Renderer().entries.currentMediaTime(), nullptr);
+    const double frameTime = Renderer().entries.currentMediaTime();
+    if (target.frames.load(std::memory_order_relaxed) < 16)
+        Log("INFO", "reusable layer frame mediaTime=" + std::to_string(frameTime));
+    reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"), frameTime, nullptr);
     if (!SetRect(renderer, "addUpdateRect:", {{0, 0}, {logicalWidth, logicalHeight}}) ||
         !CallVoid(renderer, "render") || !CallVoid(renderer, "endFrame"))
         return fail("CARenderer frame sequence failed");

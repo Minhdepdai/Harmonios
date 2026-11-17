@@ -536,7 +536,7 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     bool safeSceneIdle = false;
-    if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted && uiSnapshot.window &&
+    if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneFrameObserverReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted && uiSnapshot.window &&
             CurrentSession().guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
         // Coalesce host resize notifications; mutate UIKit only when the
         // original guest main thread next reaches the audited scene boundary.

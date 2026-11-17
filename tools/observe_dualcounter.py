@@ -10,14 +10,19 @@ ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 HOST='fun.oboard.hamintosh'
 APPS={'A':('guest_dualcountera_1c93fad6','Guest_90b50c6cAbility'),'B':('guest_dualcounterb_42a2bb6f','Guest_33410d70Ability')}
-def run(device,output,seconds,install,start_second=False,background_seconds=30):
+def run(device,output,seconds,install,start_second=False,background_seconds=30,stop_after=False):
     if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError("8 GiB reserve")
     output.mkdir(parents=True,exist_ok=True)
     def call(name,*args):
         result=subprocess.run([HDC,'-t',device,*map(str,args)],capture_output=True,text=True,timeout=240 if args[0]=='install' else 45)
-        (output/(name+'.log')).write_text(result.stdout+result.stderr);result.check_returncode();return result.stdout+result.stderr
+        text=result.stdout+result.stderr;(output/(name+'.log')).write_text(text);result.check_returncode()
+        if any(line.startswith('[Fail]') for line in text.splitlines()):
+            raise RuntimeError(f'HDC command failed; inspect {output/(name+".log")} before retrying')
+        return text
     def inventory(name):
-        text=call(name,'shell','bm','dump','-n',HOST);return json.loads(text[text.index('{'):])
+        text=call(name,'shell','bm','dump','-n',HOST)
+        if '{' not in text:raise RuntimeError(f'Bundle dump has no JSON; inspect {output/(name+".log")}')
+        return json.loads(text[text.index('{'):])
     before=inventory('bundle-before')
     if before['versionCode']!=1000041:raise RuntimeError('fixed host version changed')
     def modules(data):return {m.get('name',m.get('moduleName')) for m in data.get('hapModuleInfos',data.get('hapModulesInfo',[]))}
@@ -39,10 +44,15 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30):
         if not modules(before).issubset(modules(after)):raise RuntimeError('old module disappeared')
         call('clear-hilog','shell','hilog','-r');call('wake','shell','power-shell','wakeup')
         if 'start ability successfully' not in call('launch-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('launch rejected')
-    start=time.monotonic();pid=None;seen={};states={};guest=[];frames={};phases=[];second_ready_at=None
+    start=time.monotonic();pid=None;seen={};states={};guest=[];frames={};native_frames={};phases=[];second_ready_at=None
     while time.monotonic()-start<seconds:
         process=call('processes','shell','ps','-A','-o','PID,ARGS');current=next((line.split()[0] for line in process.splitlines() if line.split()[1:]==[HOST]),None)
-        if not current:raise RuntimeError('host not present; inspect saved state before restart')
+        if not current:
+            # aa start returns before the process is necessarily visible.
+            # Only the initial, never-observed PID gets a bounded startup wait.
+            if pid is None and time.monotonic()-start<15:
+                time.sleep(0.25);continue
+            raise RuntimeError('host not present; inspect saved state before restart')
         if pid and current!=pid:raise RuntimeError('host restarted during observation')
         pid=current
         text=call('hilog-snapshot','shell','hilog','-x','-T','ManagedGuestState,RecoveryFrames,AppRunner,Harmonios,HarmoniosScene,HarmoniosGuest,HarmoniosProbe,HarmoniosSignal,HarmoniosCARenderer,HarmoniosTouch')
@@ -59,6 +69,13 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30):
             if 'RecoveryFrames:' in line:
                 match=re.search(r'guest=([^ ]+) frames=(.*)',line)
                 if match:frames[match[1]]=json.loads(match[2])
+            match=re.search(r'Continuous frame guest=(\d+).* frames=(.*)',line)
+            if match:native_frames[int(match[1])]=json.loads(match[2])
+        # The guest's own report supplies logical PID -> A/B identity. New
+        # continuous records stay usable after first-frame logs leave hilog.
+        identities={e['pid']:e['guest'] for e in guest if e.get('guest') in APPS and 'pid' in e}
+        for handle,report in native_frames.items():
+            if handle in identities:frames['org.harmonios.dualcounter.'+identities[handle].lower()]=report
         def network(tag):
             return max((e.get('network',0) for e in guest if e.get('guest')==tag),default=0)
         def ready(tag):
@@ -86,6 +103,10 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30):
         if states and any(state.get("finished") for state in states.values()):break
         time.sleep(2)
     remote='/data/local/tmp/dualcounter-observation.jpeg';call('screenshot','shell','snapshot_display','-f',remote);call('screenshot-recv','file','recv',remote,output/'screen.jpeg')
+    if stop_after:
+        call('planned-diagnostic-cleanup','shell','aa','force-stop',HOST)
+        result['intentionallyStoppedAfterBoundedDiagnostic']=True
+        (output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result),flush=True)
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--device',required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--seconds',type=int,default=90);parser.add_argument('--observe-existing',action='store_true');parser.add_argument('--start-second',action='store_true',help='after A renders and receives HTTP, start B; after B does likewise, return A in the same host');args=parser.parse_args();run(args.device,args.output,args.seconds,not args.observe_existing,args.start_second)
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--device',required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--seconds',type=int,default=90);parser.add_argument('--observe-existing',action='store_true');parser.add_argument('--start-second',action='store_true',help='after A renders and receives HTTP, start B; after B does likewise, return A in the same host');parser.add_argument('--stop-after-observation',action='store_true',help='explicit planned cleanup after a bounded diagnostic; default leaves original host running');args=parser.parse_args();run(args.device,args.output,args.seconds,not args.observe_existing,args.start_second,stop_after=args.stop_after_observation)

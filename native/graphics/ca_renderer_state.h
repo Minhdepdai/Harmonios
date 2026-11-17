@@ -38,6 +38,7 @@ struct RuntimeApi {
     const char *(*protocol_getName)(void *) = nullptr;
     ObjcMethodDescription (*protocol_getMethodDescription)(void *, void *, bool, bool) = nullptr;
     void (*guest_free)(void *) = nullptr;
+    void *(*object_dispose)(void *) = nullptr;
     void *(*dlopen)(const char *, int) = nullptr;
     void *(*dlsym)(void *, const char *) = nullptr;
 };
@@ -113,8 +114,28 @@ struct LayerRenderTarget {
     std::atomic<uint64_t> fencesCreated {0}, fencesReleased {0};
 };
 
+struct BackingRasterState {
+    struct Target { void *context = nullptr; size_t width = 0, height = 0; uint64_t used = 0; };
+    std::array<Target, 2> targets {};
+    uint64_t epoch = 0, backingStoreType = 0;
+    bool attempted = false, ready = false;
+    void *colorSpace = nullptr;
+    uint64_t (*typeID)(void *) = nullptr;
+    void *(*describeType)(uint64_t) = nullptr;
+    void (*release)(void *) = nullptr;
+    void *(*createColorSpace)() = nullptr;
+    void *(*createContext)(void *, size_t, size_t, size_t, size_t, void *, uint32_t) = nullptr;
+    void *(*createImage)(void *) = nullptr;
+    void *(*data)(void *) = nullptr;
+    void (*save)(void *) = nullptr, (*restore)(void *) = nullptr;
+    void (*clear)(void *, CGRect) = nullptr;
+    void (*scale)(void *, double, double) = nullptr, (*translate)(void *, double, double) = nullptr;
+    std::atomic<uint64_t> conversions {0}, contextCreates {0}, lastPixelHash {0};
+};
+
 struct RendererSessionState {
     LayerRenderTarget layerTarget;
+    BackingRasterState backingRaster;
     RuntimeApi runtime;
     bool runtimeReady = false, facadesReady = false, entriesReady = false;
     bool scene1Ready = false, scene3Ready = false;
@@ -127,5 +148,6 @@ struct RendererSessionState {
     EntryPoints entries;
     void *registeredDevice = nullptr, *defaultDevice = nullptr;
     uint64_t devicesBeforeRegistration = 0;
+    std::atomic<uint64_t> commandBufferDisposals {0};
 };
 } // namespace hm::graphics

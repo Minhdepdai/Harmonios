@@ -1,4 +1,6 @@
 #include "scene.h"
+#include "ca_renderer_state.h"
+#include "harmony_surface_state.h"
 #include <sys/syscall.h>
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -12,6 +14,29 @@ struct MachPortContext {
     void (*release)(const void *);
     void *(*copyDescription)(const void *);
 };
+
+void SceneBeforeWaiting(void *, uint64_t activity, void *info)
+{
+    auto *session = static_cast<GuestSessionState *>(info);
+    if (!session || activity != (1ULL << 5) || &CurrentSession() != session || guestWorker ||
+            session->rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid)) ||
+            session->stopRequested.load(std::memory_order_acquire) || inspectingUiSnapshot ||
+            session->scenePainting || !session->renderer->layerTarget.frames.load(std::memory_order_acquire)) return;
+    const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
+    const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
+    session->sceneLastTimerDelivery = deliveries;
+    if (!timerAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
+            !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard<std::mutex> lock(session->surface->mutex);
+        if (!session->surface->visible || !session->surface->window) return;
+    }
+    session->sceneNeedsFrame.store(false, std::memory_order_release);
+    session->scenePainting = true;
+    if (!GuestSceneCalls{}.RefreshEstablishedWindow())
+        session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
+    session->scenePainting = false;
+}
 
 void SceneEventReceived(void *, void *message, int64_t size, void *info)
 {
@@ -31,10 +56,11 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     GuestSceneCalls calls;
     void *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
     void *application = calls.callObject(calls.getClass("UIApplication"), "sharedApplication");
-    if (window && application && HasPendingGuestTouch())
+    if (window && application && HasPendingGuestTouch()) {
         calls.DispatchPendingTouches(window, application, session->g_activeGuest, session->g_guestBegin);
-    // Continuous painting will use a reusable target; do not run the allocating
-    // one-shot InspectWindow renderer for every RunLoop event.
+        session->sceneNeedsFrame.store(true, std::memory_order_release);
+    }
+    // Paint only at the normal before-waiting observer, after input returns.
     session->sceneEventDispatching = false;
 }
 } // namespace
@@ -90,6 +116,23 @@ void InstallGuestSceneEventSource()
         hm_process_set_touch_pending(session.g_activeProcess, false);
         session.sceneEventSourceReady.store(true, std::memory_order_release);
         if (HasPendingGuestTouch()) hm_process_post_scene_event(session.g_activeProcess);
+    }
+    using ObserverCallback = void (*)(void *, uint64_t, void *);
+    using CreateObserver = void *(*)(void *, uint64_t, uint8_t, int64_t, ObserverCallback, MachPortContext *);
+    using AddObserver = void (*)(void *, void *, void *);
+    using ContainsObserver = uint8_t (*)(void *, void *, void *);
+    const auto createObserver = reinterpret_cast<CreateObserver>(symbol("CFRunLoopObserverCreate"));
+    const auto addObserver = reinterpret_cast<AddObserver>(symbol("CFRunLoopAddObserver"));
+    const auto containsObserver = reinterpret_cast<ContainsObserver>(symbol("CFRunLoopContainsObserver"));
+    if (createObserver && addObserver && containsObserver) {
+        const auto observerCallback = reinterpret_cast<ObserverCallback>(hm_pac_sign_pointer(
+            reinterpret_cast<uint64_t>(&SceneBeforeWaiting), 0, 0));
+        session.sceneFrameObserver = createObserver(nullptr, 1ULL << 5, 1, 0, observerCallback, &context);
+        if (session.sceneFrameObserver) {
+            addObserver(loop, session.sceneFrameObserver, *commonModes);
+            session.sceneFrameObserverReady.store(
+                containsObserver(loop, session.sceneFrameObserver, *commonModes) != 0, std::memory_order_release);
+        }
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Guest main event source ready guest=%{public}llu port=%{public}u",

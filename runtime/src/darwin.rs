@@ -110,6 +110,7 @@ pub struct Process {
     pub(crate) signal_pending: AtomicU32,
     pub(crate) event_pending: AtomicU32,
     pub(crate) touch_pending: std::sync::atomic::AtomicBool,
+    pub(crate) timer_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
     pub(crate) bootstrap_port: AtomicU32,
@@ -259,6 +260,7 @@ impl Process {
             signal_pending: AtomicU32::new(0),
             event_pending: AtomicU32::new(0),
             touch_pending: std::sync::atomic::AtomicBool::new(false),
+            timer_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
             identity_ports: [(-28, 0x103), (-27, 0x203), (-29, 0x303)],
@@ -1763,6 +1765,12 @@ pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pen
             process.xpc.ready.notify_all();
         }
     }
+}
+
+/// Successful kernel timer receives, not a host frame clock or guest callback count.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_timer_delivery_count(process: *const Process) -> u64 {
+    process.as_ref().map_or(0, |p| p.timer_deliveries.load(Ordering::Acquire))
 }
 
 /// Bind exactly one guest-owned receive port for native main-RunLoop events.

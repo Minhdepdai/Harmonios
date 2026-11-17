@@ -31,9 +31,14 @@ def verify(device,output,install=True,private=True,runtime_hsp=None,guest_hap=No
             def readable(value):return value.decode(errors='replace') if isinstance(value,bytes) else value or ''
             (output/(name+'.log')).write_text(readable(error.stdout)+readable(error.stderr)+'\nobserver timeout; inspect device state before retrying\n')
             raise
-        text=result.stdout+result.stderr;(output/(name+'.log')).write_text(text);result.check_returncode();return text
+        text=result.stdout+result.stderr;(output/(name+'.log')).write_text(text);result.check_returncode()
+        if any(line.startswith('[Fail]') for line in text.splitlines()):
+            raise RuntimeError(f'HDC command failed; inspect {output/(name+".log")} before retrying')
+        return text
     def inventory(name):
-        text=call(name,'shell','bm','dump','-n',BUNDLE);return json.loads(text[text.index('{'):])
+        text=call(name,'shell','bm','dump','-n',BUNDLE)
+        if '{' not in text:raise RuntimeError(f'Bundle dump has no JSON; inspect {output/(name+".log")}')
+        return json.loads(text[text.index('{'):])
     before=inventory('bundle-before')
     if before['versionCode']!=1000041:raise RuntimeError('host version changed; refusing diagnostic replacement')
     packages=[runtime_hsp or ROOT/'hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp',guest_hap or ROOT/f'apps/{MODULE}/build/default/outputs/default/{MODULE}-default-signed.hap']

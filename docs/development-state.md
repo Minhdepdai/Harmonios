@@ -39,6 +39,27 @@ facade shell及managed owner stop/join/detach的完整回收仍待审计。
 周期绘制尚未启用，不能把12次重复渲染写成连续显示通过。goal保持active。
 下轮先确认PID27202与600秒server的实际状态，不因失去收据自动重启guest。
 
+### 最新持续显示与资源诊断（覆盖前述下一步）
+
+context/layer绑定顺序恢复后，continuous-context-order/PID65141已通过
+双App各三次截图：Timer A506/511/515、B258/262/266，与手机HTTP收据匹配，
+新native帧非重放且hash变化；10次交叉点击与屏幕Clicks5同步通过。
+刷新由真实guest timer接收/输入/可见性事件触发，在原guest主RunLoop执行，
+后台不绘制但原NSTimer和HTTP继续。不是host模拟计时或叠加文字。
+
+资源仍未通过：真实重绘PSS1202178→1666646KiB（约442秒），已主动停止。
+live-handles单A PID22732每帧多一个texture/buffer，632帧后635/632。
+公共object_dispose实验PID31704销毁73个CB后77texture/74buffer，未解决。
+最新command-super-dispose尝试真实CB基类dealloc，ContentB PID38749
+42.65秒同hash通过，单A PID40286完成71次paint/CBdispose，buffer稳定3但texture75。
+同包双guest PID42148显示与10次交叉点击复验通过，A/B各clicks5，
+最终截图B Timer158/Clicks5；两边buffer3，texture仍增至80/109。
+取证后主动force-stop，PSS670391→736799KiB，非稳定内存通过。
+不能将这个实验或6f的静态低增长称为长期内存稳定；详见当日专题末尾。
+HDC Offline后已按用户确认的原地址重连，无需computer use。当前main，
+约17GiB可用，保留8GiB；不重打cache/不新增Rust target。
+资源/resize/原生生命周期/关闭回收重开与最新产物10/10仍未完成，goal active。
+
 ## 2026-11-16 当前续接（历史）
 
 目标已设为active：单宿主两个真实iOS guest都保持运行，后台计时与网络继续。

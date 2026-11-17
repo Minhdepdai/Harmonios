@@ -1133,6 +1133,7 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(RCV_INVALID_DATA);
     }
     process.ports.cancel_timer(port).ok()?;
+    process.timer_deliveries.fetch_add(1, Ordering::Release);
     Some(0)
 }
 
@@ -1548,7 +1549,9 @@ mod tests {
         );
         assert_eq!(process.ports.timer_deadline(timer), Some(100));
         memory[264..272].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(process.timer_deliveries.load(Ordering::Acquire), 1);
         assert_eq!(receive_ready(&process, &frame, true), Some(0));
+        assert_eq!(process.timer_deliveries.load(Ordering::Acquire), 2);
         assert_eq!(word(&memory[4096..], 12), Some(timer));
         assert_eq!(word(&memory[4096..], 52), Some(8));
         assert!(memory[1024..1080].iter().all(|byte| *byte == 0));

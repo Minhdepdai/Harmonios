@@ -5,6 +5,7 @@
 #include <mutex>
 #include <memory>
 #include <deque>
+#include <vector>
 #include <pthread.h>
 struct HmCacheImage;
 struct HmProcess;
@@ -46,6 +47,12 @@ struct GuestSessionState {
     std::atomic<bool> g_guestTouchPending {0};
     std::atomic<bool> sceneEventSourceReady {false};
     bool sceneEventInstallAttempted = false, sceneEventDispatching = false;
+    std::atomic<bool> sceneFrameObserverReady {false}, sceneNeedsFrame {false};
+    void *sceneFrameObserver = nullptr;
+    uint64_t sceneLastTimerDelivery = 0;
+    bool scenePainting = false;
+    std::vector<uint8_t> sceneFramePixels;
+    std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
     std::atomic<uint64_t> sceneEventCallbacks {0}, sceneEventWrongOwner {0};
     std::atomic<bool> appCodeExecuted {0};

@@ -19,6 +19,7 @@
 #include <sstream>
 #include <thread>
 #include <unistd.h>
+extern "C" bool hm_process_post_scene_event(const HmProcess *);
 namespace {
 struct GuestRecord {
     uint64_t id=0;
@@ -151,12 +152,29 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     bool visible=false,attached=false;size_t retained=0;uint32_t width=0,height=0;
     {auto &surface=*session.surface;std::lock_guard<std::mutex> lock(surface.mutex);
      visible=surface.visible;attached=bool(surface.window);retained=surface.lastPixels.size();width=surface.width;height=surface.height;}
+    std::array<uint64_t,hm::graphics::kFacadeCount> facadeCounts {};
+    {std::lock_guard<std::mutex> lock(session.renderer->handleMutex);
+     for(const auto &item:session.renderer->handles) {
+         const auto kind=static_cast<size_t>(item.second.kind);
+         if(kind<facadeCounts.size())++facadeCounts[kind];
+     }}
     std::ostringstream out;
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
        <<",\"surfaceVisible\":"<<(visible?"true":"false")<<",\"surfaceAttached\":"<<(attached?"true":"false")
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
        <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
+       <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
+       <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
+       <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()
+       <<",\"metalCommandBufferDisposals\":"<<session.renderer->commandBufferDisposals.load()
+       <<",\"liveMetalTextures\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::Texture)]
+       <<",\"liveMetalBuffers\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::Buffer)]
+       <<",\"liveMetalCommandBuffers\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::CommandBuffer)]
+       <<",\"liveMetalEncoders\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::RenderEncoder)]
+       <<",\"liveMetalPipelines\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::Pipeline)]
+       <<",\"layerTargetBusy\":"<<(session.renderer->layerTarget.busy.load()?"true":"false")
        <<",\"layerRendererCreates\":"<<session.renderer->layerTarget.rendererCreates.load()
        <<",\"layerTextureCreates\":"<<session.renderer->layerTarget.textureCreates.load()
        <<",\"layerRenderFrames\":"<<session.renderer->layerTarget.frames.load()
@@ -199,7 +217,15 @@ HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t id,const HmGuest
 HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t id,bool visible) {
     auto record=Find(id);if(!record)return {false,"guest-not-found"};
     hm::probe::GuestSessionScope scope(record->owner->session);
-    return hm_harmony_surface_set_visible(visible);
+    auto result=hm_harmony_surface_set_visible(visible);
+    auto &session=record->owner->session;
+    session.sceneNeedsFrame.store(true,std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(session.guestTouchMutex);
+        if(session.sceneEventSourceReady.load(std::memory_order_acquire)&&session.g_activeProcess)
+            hm_process_post_scene_event(session.g_activeProcess);
+    }
+    return result;
 }
 bool hm_guest_registry_detach_surface(uint64_t id) {
     auto record=Find(id);if(!record)return false;

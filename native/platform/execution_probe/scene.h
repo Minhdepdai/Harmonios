@@ -105,6 +105,7 @@ struct GuestSceneCalls {
     void InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base);
     void DispatchPendingTouches(void *window, void *application, const HmCacheImage *guest, uint64_t base);
     void EnsureFontsInitialized(uint64_t base);
+    bool RefreshEstablishedWindow();
 };
 } // namespace hm::probe
 #endif

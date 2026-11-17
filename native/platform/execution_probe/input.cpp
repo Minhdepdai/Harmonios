@@ -39,6 +39,10 @@ extern "C" void hm_guest_surface_geometry_changed(double pixelRatio)
     if (std::isfinite(pixelRatio) && pixelRatio > 0)
         CurrentSession().hostSurfacePixelRatio.store(pixelRatio, std::memory_order_release);
     CurrentSession().guestSurfaceGeometryChanged.store(true, std::memory_order_release);
+    CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
+    if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_activeProcess)
+        hm_process_post_scene_event(CurrentSession().g_activeProcess);
 }
 extern "C" bool hm_graphics_wait_leave()
 {
