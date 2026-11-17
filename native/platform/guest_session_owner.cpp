@@ -21,24 +21,58 @@ std::atomic<HmGuestSessionOwner *> diagnosticOwner {nullptr};
 int sampleSignal=0;
 void SampleRoot(int,siginfo_t *,void *raw) {
 #if defined(__aarch64__)
-    auto *owner=diagnosticOwner.load(std::memory_order_acquire);
-    if(!owner||!raw)return;
-    auto &session=owner->session;auto *context=static_cast<ucontext_t *>(raw);
+    if(!raw)return;
+    auto &session=hm::probe::CurrentSession();
+    if(session.rootTid.load(std::memory_order_relaxed)!=static_cast<uint64_t>(gettid()))return;
+    const int savedErrno=errno;
+    auto *context=static_cast<ucontext_t *>(raw);
     const auto &r=context->uc_mcontext;
+    session.sampleSequence.fetch_add(1,std::memory_order_acq_rel);
     session.samplePc.store(r.pc,std::memory_order_relaxed);session.sampleLr.store(r.regs[30],std::memory_order_relaxed);
     session.sampleSp.store(r.sp,std::memory_order_relaxed);session.sampleFp.store(r.regs[29],std::memory_order_relaxed);
     uint64_t mask=0;std::memcpy(&mask,&context->uc_sigmask,sizeof(mask));session.sampleMask.store(mask,std::memory_order_relaxed);
+    // Read the bounded native/guest FP chain through the kernel. Guest memory
+    // helpers may take locks held by the interrupted thread.
+    uint64_t fp=r.regs[29]&0x0000ffffffffffffULL;
+    unsigned count=0;
+    for(;count<std::size(session.sampleFrames);++count) {
+        if((fp&15)||fp<r.sp||fp-r.sp>(1ULL<<20))break;
+        uint64_t record[2] {};
+        iovec local {record,sizeof(record)},remote {reinterpret_cast<void *>(fp),sizeof(record)};
+        if(syscall(SYS_process_vm_readv,getpid(),&local,1,&remote,1,0)!=sizeof(record))break;
+        session.sampleFrames[count].store(record[1]&0x0000ffffffffffffULL,std::memory_order_relaxed);
+        const uint64_t next=record[0]&0x0000ffffffffffffULL;
+        if(next<=fp){++count;break;}
+        fp=next;
+    }
+    session.sampleFrameCount.store(count,std::memory_order_relaxed);
     session.sampleCount.fetch_add(1,std::memory_order_release);
+    session.sampleSequence.fetch_add(1,std::memory_order_release);
+    errno=savedErrno;
 #endif
 }
 void InstallSamplingSignal() {
-    if(sampleSignal)return;
+    static std::once_flag once;
+    std::call_once(once,[] {
+    Dl_info info {};
+    if(!dladdr(reinterpret_cast<void *>(SampleRoot),&info)||!info.dli_fname||
+        !dlopen(info.dli_fname,RTLD_NOW|RTLD_NOLOAD))return;
     for(int number=SIGRTMAX-2;number>SIGRTMIN+8;--number) {
         struct sigaction old {};if(sigaction(number,nullptr,&old)||old.sa_handler!=SIG_DFL)continue;
-        struct sigaction action {};action.sa_sigaction=SampleRoot;action.sa_flags=SA_SIGINFO;sigemptyset(&action.sa_mask);
+        struct sigaction action {};action.sa_sigaction=SampleRoot;action.sa_flags=SA_SIGINFO|SA_RESTART;sigemptyset(&action.sa_mask);
         if(!sigaction(number,&action,nullptr)){sampleSignal=number;return;}
     }
+    });
 }
+}
+int hm_request_guest_root_sample(hm::probe::GuestSessionState &session) {
+    InstallSamplingSignal();
+    if(!sampleSignal)return ENOTSUP;
+    struct sigaction action {};
+    if(sigaction(sampleSignal,nullptr,&action))return errno;
+    if(!(action.sa_flags&SA_SIGINFO)||action.sa_sigaction!=SampleRoot)return EBUSY;
+    const auto tid=session.rootTid.load();if(!tid)return ESRCH;
+    return syscall(SYS_tgkill,getpid(),tid,sampleSignal)==0?0:errno;
 }
 extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 

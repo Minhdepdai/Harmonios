@@ -6,7 +6,12 @@
 #include "../graphics/frame_diagnostics.h"
 #include "../graphics/harmony_surface_state.h"
 #include <atomic>
+#include <algorithm>
+#include <cerrno>
+#include <iterator>
 #include <cstring>
+#include <dlfcn.h>
+#include <hilog/log.h>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -104,6 +109,11 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
             try {result=hm_start_prepared_dyld(owner.cache,owner.descriptor.image,owner.executable,owner.sysroot,owner.session);}
             catch(...) {result.status="guest-root-host-exception";}
             owner.executionActive=false;
+            OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
+                "Managed root finished handle=%{public}llu status=%{public}s signal=%{public}d pc=0x%{public}llx address=0x%{public}llx detail=%{public}s",
+                (unsigned long long)record->id,result.status.c_str(),result.signal,
+                (unsigned long long)result.faultPc,(unsigned long long)result.faultAddress,
+                result.detail.substr(0,2048).c_str());
             std::lock_guard<std::mutex> status(record->statusMutex);record->result=std::move(result);record->finished=true;
         });
     } catch(...) {registry.records.erase(record->id);error="guest-root-thread-create";return 0;}
@@ -122,10 +132,20 @@ bool hm_guest_registry_touch(uint64_t id,int32_t type,double x,double y) {
     {std::lock_guard<std::mutex> status(record->statusMutex);if(record->finished)return false;}
     return hm::probe::DispatchSessionTouch(record->owner->session,type,x,y);
 }
-std::string hm_guest_registry_state(uint64_t id) {
+std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     auto record=Find(id);if(!record)return "{\"found\":false}";
     auto &owner=*record->owner;auto &session=owner.session;
     std::lock_guard<std::mutex> status(record->statusMutex);
+    const int sampleError=sampleRoot?(owner.executionActive.load()?hm_request_guest_root_sample(session):ESRCH):0;
+    const auto sequence=session.sampleSequence.load(std::memory_order_acquire);
+    const auto samples=session.sampleCount.load(std::memory_order_acquire);
+    const auto pc=session.samplePc.load(),lr=session.sampleLr.load(),sp=session.sampleSp.load(),fp=session.sampleFp.load();
+    const auto count=std::min<unsigned>(session.sampleFrameCount.load(),std::size(session.sampleFrames));
+    uint64_t sampledFrames[16] {};
+    for(unsigned i=0;i<count;++i)sampledFrames[i]=session.sampleFrames[i].load();
+    const bool consistent=sequence&&!(sequence&1)&&sequence==session.sampleSequence.load(std::memory_order_acquire);
+    Dl_info sampleInfo {};
+    const bool sampleMapped=pc&&dladdr(reinterpret_cast<void *>(pc),&sampleInfo);
     const auto frames=hm_frame_diagnostics_progress_for_session(id);
     bool visible=false,attached=false;size_t retained=0;uint32_t width=0,height=0;
     {auto &surface=*session.surface;std::lock_guard<std::mutex> lock(surface.mutex);
@@ -137,9 +157,16 @@ std::string hm_guest_registry_state(uint64_t id) {
        <<",\"validFrameCount\":"<<frames.validCount<<",\"rootTid\":"<<session.rootTid.load()<<",\"running\":"<<(owner.executionActive.load()?"true":"false")
        <<",\"finished\":"<<(record->finished?"true":"false")<<",\"stopRequested\":"<<(session.stopRequested.load()?"true":"false")
        <<",\"appExecuted\":"<<(session.appCodeExecuted.load()?"true":"false")<<",\"signals\":"<<session.signalCount.load()
+       <<",\"sampleRequested\":"<<(sampleRoot?"true":"false")<<",\"sampleError\":"<<sampleError<<",\"sampleCount\":"<<samples<<",\"sampleConsistent\":"<<(consistent?"true":"false")
+       <<",\"samplePc\":"<<pc<<",\"sampleLr\":"<<lr<<",\"sampleSp\":"<<sp<<",\"sampleFp\":"<<fp
+       <<",\"sampleModule\":\""<<(sampleMapped&&sampleInfo.dli_fname?sampleInfo.dli_fname:"")<<"\",\"sampleModuleOffset\":"
+       <<(sampleMapped?pc-reinterpret_cast<uintptr_t>(sampleInfo.dli_fbase):0)
        <<",\"window\":\"0x"<<std::hex<<session.g_establishedWindow.load()<<"\",\"cache\":\"0x"<<reinterpret_cast<uintptr_t>(owner.cache.base)
        <<"\",\"bootstrap\":\"0x"<<reinterpret_cast<uintptr_t>(owner.cache.bootstrapBase)<<"\",\"target\":\"0x"<<reinterpret_cast<uintptr_t>(owner.descriptor.image)
-       <<"\",\"status\":\""<<(record->finished?record->result.status:"running")<<"\",\"fullTwoAppAcceptance\":false}";
+       <<"\",\"status\":\""<<(record->finished?record->result.status:"running")<<"\",\"sampleFrames\":[";
+    for(unsigned i=0;i<count;++i){if(i)out<<',';out<<'"'<<"0x"<<sampledFrames[i]<<'"';}
+    out<<"],\"terminalSignal\":"<<std::dec<<record->result.signal<<",\"terminalFaultPc\":"<<record->result.faultPc
+       <<",\"terminalFaultAddress\":"<<record->result.faultAddress<<",\"fullTwoAppAcceptance\":false}";
     return out.str();
 }
 

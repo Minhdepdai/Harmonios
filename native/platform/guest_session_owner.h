@@ -18,3 +18,6 @@ struct HmGuestSessionOwner {
 private:
     std::string Pin(const void *anchor);
 };
+// Nonblocking diagnostic request. Samples are owned by the selected guest;
+// no raw owner pointer is retained by the process-wide signal handler.
+int hm_request_guest_root_sample(hm::probe::GuestSessionState &);

@@ -16,7 +16,7 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &e
     const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface=nullptr);
 bool hm_guest_registry_stop(uint64_t handle);
 bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
-std::string hm_guest_registry_state(uint64_t handle);
+std::string hm_guest_registry_state(uint64_t handle, bool sampleRoot = false);
 
 std::string hm_guest_registry_frames(uint64_t handle);
 

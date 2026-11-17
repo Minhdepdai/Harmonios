@@ -95,7 +95,7 @@ export interface RuntimeExports {
   setGuestSessionVisible: (handle: number, visible: boolean) => RenderSurfaceResult;
   setGuestSessionSafeArea: (handle: number, top: number, left: number, bottom: number, right: number) => RenderSurfaceResult;
   stopGuestSession: (handle: number) => Promise<boolean>;
-  getGuestSessionState: (handle: number) => string;
+  getGuestSessionState: (handle: number, sampleRoot?: boolean) => string;
   getGuestSessionFrames: (handle: number) => string;
   dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number) => boolean;
   runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;

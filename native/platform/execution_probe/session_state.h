@@ -63,6 +63,9 @@ struct GuestSessionState {
     uint64_t g_libxpcPage {0};
     uint64_t g_libxpcInnerSend {0};
     std::atomic<uint64_t> rootTid {0},sampleCount {0},samplePc {0},sampleLr {0},sampleSp {0},sampleFp {0},sampleMask {0};
+    std::atomic<uint64_t> sampleFrames[16] {};
+    std::atomic<unsigned> sampleFrameCount {0};
+    std::atomic<uint64_t> sampleSequence {0};
     std::atomic<uint64_t> lastFaultLoaded {0};
     std::atomic<const char *> lastPagerError {""};
     std::atomic<uint64_t> signalCount {0},lastSignalPc {0},lastSignalLr {0},lastSignalAddress {0},lastSignalNumber {0};

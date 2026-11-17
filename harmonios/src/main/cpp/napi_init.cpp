@@ -834,9 +834,11 @@ napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
     return promise;
 }
 napi_value GuestRegistryState(napi_env env,napi_callback_info info) {
-    size_t argc=1;napi_value args[1];uint64_t handle=0;void *mode=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
-    if(argc!=1||!ReadGuestHandle(env,args[0],handle)) {napi_throw_type_error(env,nullptr,"Expected guest handle");return nullptr;}
-    return Text(env,mode?hm_guest_registry_frames(handle):hm_guest_registry_state(handle));
+    size_t argc=2;napi_value args[2];uint64_t handle=0;bool sample=false;void *mode=nullptr;napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
+    if(argc<1||argc>2||!ReadGuestHandle(env,args[0],handle)||(argc>1&&napi_get_value_bool(env,args[1],&sample)!=napi_ok)) {
+        napi_throw_type_error(env,nullptr,"Expected guest handle and optional sampling flag");return nullptr;
+    }
+    return Text(env,mode?hm_guest_registry_frames(handle):hm_guest_registry_state(handle,sample));
 }
 napi_value GuestRegistryTouch(napi_env env,napi_callback_info info) {
     size_t argc=4;napi_value args[4],value;uint64_t handle=0;int32_t type=0;double x=0,y=0;
