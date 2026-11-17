@@ -727,3 +727,196 @@ memory-final-dual.log PSS736799KiB、GL331856KiB；相较input前
 刷新；CABackingStore叶子用真实CGImage内容转换，复用两个bitmap context；
 恢复context先于layer绑定，增加新帧/截图/业务联合验收与只读资源计数。
 保留旧6f15244和3786028冻结基线供回退，不以新纹理泄漏实验覆盖旧验收结论。
+
+### bb8fe01后的纹理保留诊断
+
+上一goal轮为progress：main提交bb8fe01，双App实际持续显示与10次点击
+通过，纹理积累仍未解决。本轮开始工作区干净，HDC原地址在线、宿主已按
+上轮计划停止，磁盘18GiB。继续在main，不创建新worktree/target/cache。
+
+continuous-handler-audit为保持原行为的诊断：拦截addCompletedHandler:/
+addScheduledHandler:计数后调用实际基类原IMP，不自行回调、不改变block
+所有权。原源码未重写这些方法，不等于Apple基类未实现；先验证真实调用。
+另在前16帧、最多各4个存活纹理记录尺寸/retainCount，执行于原guest
+root持有执行门时，先解开handleMutex再调用Apple，GPU等待中不做此事。
+这些计数不能单独证明回调是否被执行，也不是纹理所有权修复。
+构建continuous-build-handler-audit.log 6.608秒成功，新小HSP与源码SHA
+冻结continuous-handler-audit/，下一步ContentB控制+有界单A诊断。
+
+continuous-handler-audit控制PID47729，39.36秒原hash通过；单A PID49096
+110秒诊断paint73，completed注册148/scheduled71，texture77/buffer3。
+旧600x260文字纹理retainCount1，主目标1272x2860引用3、标题600x90引用1；
+注册回调在真实绘制使用，不能把未实现selector当结论。已按计划force-stop。
+
+下一有界对照continuous-handler-invoke-audit：遵循Clang公开Block ABI的
+stack literal/copy-dispose helpers，用guest _Block_copy/_Block_release
+保留原block，基类仍决定调用时机和线程，wrapper仅计数再调用原invoke。
+不修改原guest block内存、不主动执行其回调。原IMP由class_getInstanceMethod
+先确认存在，再解析，避免把forwarder误认真实实现。需设备验证wrapper本身，
+不能将零调用直接归因为桥接缺陷。构建7.135秒，新小HSP及源码已冻结。
+参考：
+https://clang.llvm.org/docs/Block-ABI-Apple.html
+https://developer.apple.com/documentation/metal/mtlcommandbuffer/addcompletedhandler(_:)
+Apple文档说明完成后派发所注册handler；该规范不证明本项目实际调用路径。
+
+invoke-audit控制PID52359，37.05秒同hash通过；未继续旧包单A，因为增加
+必要的诊断自校准：使用guest Block runtime复制嵌套native无副作用block，
+手动只调用该probe，必须原调用/外包装调用/包装dispose各恰好1，且heap
+存储不同于原stack；通过后才包装真实Apple回调，否则保留原block直传。
+这不手动调用真实guest业务回调，也不构成GPU完成证据。
+continuous-handler-selftest构建7.295秒，源码/HSP冻结同名目录。
+
+### 已注册的Metal回调确实执行，先不重写派发
+
+continuous-handler-selftest控制PID54218，39.34秒原hash通过，嵌套
+block复制/调用/dispose自校准通过。单A PID55646最终paint71，completed
+注册144/实际调用142，scheduled69/68，selfTest1，texture75/buffer3。
+差额接近仍活着的当前CB，不能声称回调完全未执行；旧文字纹理仍保留。
+已planned force-stop成功。基于这个新证据，放弃无根据改写回调派发的
+方向，先查缓存记账/资源大小接口，不能仅因native commit没直接调用
+handler就推出Apple继承路径不派发。具体在哪个Apple方法派发仍未定位。
+
+下一诊断continuous-resource-size-audit只包装SDK声明的NSUInteger只读
+allocatedSize/currentAllocatedSize，仍返回实际基类结果并计数。仅在
+基类class_getInstanceMethod确认存在时安装诊断override，否则不添加
+selector，避免改变respondsToSelector导致调用方走新路径。回调诊断亦
+加同样守卫。最初未加守卫的构建5.949秒未部署；guarded构建5.967秒
+成功，已冻结同名stage。下一步先控制再110秒单A，按调用次数判断这些
+属性是否参与当前真实绘制，不先把返回0或缓存策略当已证实根因。
+签名核对本机iPhoneOS SDK Metal.framework/Headers/MTLResource.h:327、
+MTLDevice.h:553。当前仅新增小HSP/源码克隆，没有重打cache或新增target。
+
+### 临时内容恢复候选（待验）
+
+resource-size-audit控制PID58446，40.78秒同hash通过；运行时确认
+_MTLDevice无currentAllocatedSize、_MTLResource无allocatedSize方法，
+守卫跳过override，不改变respondsToSelector。当前重绘未出现这两个
+unimplemented-selector日志，诊断计数0不能单独证明调用方从未检查接口
+存在性，更不能据此确定缓存记账为根因。100秒单A原计划结束清理后再换包。
+
+下一候选continuous-restore-contents：原代码每帧把真实CABackingStore
+永久换为转换的CGImage；改为只在绘制期间转换，持有原contents与layer，
+readback/present后（包括普通错误返回）RAII倒序恢复原contents、释放
+持有并flush。最多1024个临时转换；不修改CGImage不可变像素，不靠降低
+真实timer/绘制频率绕过增长。原bitmap context仍两槽复用。
+这个改动可以保留guest原model内容，但是否改善资源仍需同输入设备对照，
+不能写成已解决泄漏。构建6.174秒，HSP和完整涉及源码冻结同名stage。
+
+continuous-restore-contents控制PID62115，38.35秒同hash通过；单A
+PID63453完成110秒paint72、texture76/buffer3，scenePaintFailures0，
+非重放帧hash持续变化。planned cleanup成功。恢复原contents不消除积累，
+故撤回该候选源码，完整HSP/涉及源码保存在同名stage，不提交为资源修复。
+
+下一对照只在GPU完成/readback后setLayer:nil，target.root置空确保下帧
+按原context→layer流程重绑，仍复用renderer/queue/texture。不销毁渲染器、
+不改timer频率、不改guest输入。依据本机CARenderer.h公开nullable strong
+layer属性与endFrame释放帧数据注释；解除关联是否释放旧image仍是待验假设，
+不是从API文档推导已有设备结论。
+
+### 解除layer后出现静态帧，不能当内存修复
+
+continuous-detach-layer构建6.100秒，控制PID1333，39.16秒原hash通过。
+单A PID3732约12次paint时texture4/buffer1、completed注册只有2，
+连续输出hash仍af66fa403d52ca41未变；显然不能将低资源当成功。
+观察中只失去绘制更新，原业务timer/HTTP仍前进，保留原110秒有界诊断。
+下一候选在解除layer之后同时清空本地target.context标记，强制下帧重新
+选择实际context并先setContext再setLayer。只清本地缓存标记，不主动释放
+Apple context对象；真实setter仍负责其所有权。待新包出帧控制和动态哈希
+同时验证，不能沿用前一候选静态低增长结论。
+
+continuous-detach-layer最终PID3732 paint72、texture4/buffer1，业务继续，
+输出静态hash不变；计划force-stop成功。低资源完全不足以判通过，撤回
+setLayer:nil候选。detach-rebind构建6.755秒成功但未部署，源已进一步
+转向回调句柄审计；不能把这次未部署构建写为设备结果。
+
+### 完成回调期间的command buffer有效性（待验）
+
+更直接的所有权疑点：Dealloc先擦map/释放Rust，再调用Apple基类析构，
+而已证实基类路径会触发回调。新增包装只读检查：真实completed block
+调用时commandBuffer参数非空，是否仍能从其所属renderer map找到句柄，
+以及真实Rust状态是否Completed；不借用当前线程的默认session表。
+没有有效句柄不直接等于纹理根因，先设备取证，不主动改写回调派发。
+恢复bb8fe01持续绘制行为，移除解除layer，不混入静态画面候选。
+continuous-build-callback-handle-audit.log 6.431秒成功，源码/HSP冻结
+continuous-callback-handle-audit/，下轮控制再有界单A。
+
+callback-handle-audit控制PID7048通过；单A PID8820约39.8秒时paint2、
+completed实际调用4，四次均在owner map找不到句柄，Completed有效句柄0。
+这证明回调期间对象已被桥接提前失效，不等于已证明纹理根因。保持原95秒
+有界诊断收尾，不因一次观察结束重启同产物。
+
+下一候选将CommandBuffer外部map/Rust ownership保留到Apple基类dealloc
+返回，期间不持有handleMutex；回调可正常查询status/device/protection等。
+返回后self可能已释放，只按pointer值查外部map并比对原handle后删除，再
+释放Rust handle/外部label-parent。其他facade析构顺序不变。
+构建后先控制/单A，必须确认WithoutHandle归零且Completed有效计数推进；
+是否修复纹理增长另看真实重绘/live资源，不从修正所有权直接推导。
+
+旧顺序审计最终PID8820，95秒paint58、真实completed调用116次，
+WithoutHandle116/WithCompletedHandle0，texture62/buffer3；计划force-stop
+成功。完整同输入负面对照保留continuous-callback-handle-audit/。
+新顺序构建7.260秒，源码/HSP冻结continuous-callback-handle-lifetime/。
+
+### 回调句柄生命周期修正子门槛通过，纹理仍增长
+
+continuous-callback-handle-lifetime控制PID11798，40.38秒原hash通过。
+单A PID13707完成110秒paint72，completed真实调用144次，全都找到
+Completed句柄（WithCompletedHandle144/WithoutHandle0），texture76/
+buffer3、scenePaintFailures0；计划force-stop成功。与旧顺序116次全
+失效直接对照，确认修复回调对象的可查询生命周期，但未消除纹理积累。
+本轮native session两线程各2000次再通过，明确不包含Apple/GPU执行。
+
+在同包开始双App复验之前，用lsof+ps核对本轮180秒fixture PID23892后
+SIGINT正常结束（原stopped保留），再启动新360秒fixture，输出http-dual.jsonl。
+没有遇到端口冲突，不重启新fixture来冒充guest网络恢复。
+
+尝试进一步核对真正安装HSP：bundle-after.log明确hapPath为
+/data/app/el1/bundle/public/fun.oboard.hamintosh/hmruntime.hsp；
+hdc shell sha256sum该文件返回Permission denied（shell exit仍0），保留
+installed-runtime-sha256.log。因此本轮只能声称本地冻结HSP/native ELF
+SHA+成功安装记录+新PID执行新审计字段，不能写成设备HSP字节readback已匹配。
+可后续在宿主自身UID下核对loaded ELF build-id/文件hash；不为此请求root或
+绕过系统权限。共享GPU源码亦已读：Device::system_default_with按相同options
+复用现存device，device_options固定同一loader/default配置；这是源码证据，
+尚未额外增加设备内部Arc身份验收。
+
+### 同包双App回归与本轮收尾
+
+continuous-callback-handle-lifetime/dual-observation PID15901完成155秒，
+B前台保持至少30秒后返回A，两个真实NSTimer/HTTP持续推进。同PID
+display/result.json=true：A139→143→149、B106→111→116，每张对应
+新手机收据/非重放native帧。input/result.json=true，五轮十次交叉点击
+全通过、A/B各5，after-input.jpeg/OCR显示B Timer216、HTTP433/433、Clicks5。
+
+final-dual-state.log：A paints113/texture112/buffer3、B135/133/3，
+scenePaintFailures均0。两边自校准均1，completed真实调用分别226/270，
+WithCompletedHandle也分别226/270，WithoutHandle均0；独立派生
+callback-validity-result.json observedCallbackOwnershipAcceptance=true，
+明确只覆盖已观察回调对象有效性，不覆盖全部Metal兼容/内存稳定。
+
+memory-before-input.log PSS667257KiB、GL266248；final为734999、
+331856，仍增长。已intentional-stop-final-dual.log force-stop成功，
+不让已知纹理积累在写文档/提交时继续。360秒独立fixture有界自动结束，
+即便fixture到期也不是guest网络失败的证明。所有脚本/构建都走CLI。
+
+本轮各对照均使用同一固定Counter IPA/cache UUID/backend revision：
+
+| 单A实验 | paints | live texture/buffer | completed回调证据 | 动态显示 |
+| --- | ---: | --- | --- | --- |
+| handler-selftest PID55646 | 71 | 75/3 | 实际执行142，句柄尚未审计 | hash更新 |
+| resource-size PID60337 | 62 | 66/3 | 实际执行124 | hash更新 |
+| restore-contents PID63453 | 72 | 76/3 | 未改善积累 | hash更新 |
+| detach-layer PID3732 | 72 | 4/1 | 后续未实际提交新工作 | hash静止，失败 |
+| old lifetime PID8820 | 58 | 62/3 | 116次全遇无句柄 | hash更新 |
+| fixed lifetime PID13707 | 72 | 76/3 | 144次全为有效Completed | hash更新 |
+
+不能重复走的弯路：低texture数若伴随静态hash不是资源修复；看到注册
+handler但native commit没显式派发，不等于Apple基类不执行；object_dispose
+不替代基类MRC析构；完成回调期间必须保留可查询的Rust对象。
+
+当前提交仅修正已证实的CB生命周期，并保留有界自校准诊断，未提交失败的
+restore-contents/detach-layer候选。下一步沿600x260旧文字纹理的retain/
+release和缓存清理路径追实际最后一份ownership；不要再次假设回调完全
+缺失。后续完整关闭/join/释放owner之前需重新审计回调诊断owner指针生命周期，
+当前registry closed owner仍保留，不能外推已支持完整销毁。
+原生生命周期/关闭回收重开/resize/最新10次冷启动尚未验收，goal保持active。

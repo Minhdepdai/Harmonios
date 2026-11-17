@@ -60,6 +60,27 @@ HDC Offline后已按用户确认的原地址重连，无需computer use。当前
 约17GiB可用，保留8GiB；不重打cache/不新增Rust target。
 资源/resize/原生生命周期/关闭回收重开与最新产物10/10仍未完成，goal active。
 
+### 最新CB回调生命周期修正（覆盖上面实验下一步）
+
+本轮定位独立错误：旧Dealloc在Apple基类析构回调前擦除map/释放Rust。
+continuous-callback-handle-audit/PID8820的116次真实completed回调全无句柄。
+现保留map和Rust直到基类清理/回调返回，再按外部key清表释放，避免访问
+已free的self存储。continuous-callback-handle-lifetime已冻结HSP和源码；
+控制PID11798同hash通过，单A PID13707的144次完成回调全读到有效Completed。
+
+同包双App PID15901：截图A139/143/149、B106/111/116，10次交叉点击通过，
+两边各clicks5，背景timer/HTTP继续；496次完成回调全有效、WithoutHandle0，
+两端自校准均通过。native session两线程各2000通过（非Apple/GPU验证）。
+取证后已明确force-stop，恢复时先查实际状态，不用失去收据推断进程终止。
+
+纹理仍未解决：最终A texture112/B133、buffer各3，PSS667257→734999KiB。
+restore-contents候选未改善；detach-layer虽texture4却导致静态hash，已撤回。
+所有负面对照/操作/恢复在当日专题末尾。不要再次把静态低增长或假设“完成
+回调完全未执行”当正确方向。下一步追旧600x260文字纹理最后ownership。
+设备安装HSP直接sha256读取被权限拒绝，不能声称字节readback已匹配。
+当前main，磁盘约18GiB，守住8GiB，不重打cache/不新建Rust target。
+原生生命周期、关闭/join/回收/重开、resize、最新10次冷启动仍未验收，goal active。
+
 ## 2026-11-16 当前续接（历史）
 
 目标已设为active：单宿主两个真实iOS guest都保持运行，后台计时与网络继续。

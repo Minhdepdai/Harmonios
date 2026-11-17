@@ -342,6 +342,12 @@ bool EnsureRuntime()
         api.object_dispose = CodePointer<decltype(api.object_dispose)>(reinterpret_cast<uint64_t>(
             api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "object_dispose")));
         if (!api.object_dispose) missing.push_back("object_dispose");
+        api.block_copy = CodePointer<decltype(api.block_copy)>(reinterpret_cast<uint64_t>(
+            api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_Block_copy")));
+        api.block_release = CodePointer<decltype(api.block_release)>(reinterpret_cast<uint64_t>(
+            api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_Block_release")));
+        api.stackBlockClass = api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "_NSConcreteStackBlock");
+        if (!api.block_copy || !api.block_release || !api.stackBlockClass) missing.push_back("Block runtime");
     }
     if (!missing.empty()) {
         std::ostringstream error;
@@ -707,16 +713,13 @@ void Dealloc(void *self, void *)
         auto found = Renderer().handles.find(self);
         if (found != Renderer().handles.end()) {
             entry = found->second;
-            Renderer().handles.erase(found);
+            if (entry.kind != FacadeKind::CommandBuffer) Renderer().handles.erase(found);
         }
     }
-    ReleaseRustHandle(entry.kind, entry.handle);
-    if (entry.label) CallVoid(entry.label, "release");
-    if (entry.parent) CallVoid(entry.parent, "release");
     if (entry.kind == FacadeKind::CommandBuffer) {
-        // The runtime-only disposal experiment left one texture and buffer per
-        // frame alive. Test the command-buffer base's own cleanup, which may
-        // release manually managed retained frame references before disposal.
+        // The base destructor executes its registered handlers. They may query
+        // this command buffer's status/device, so its Rust ownership and map
+        // entry must remain valid until those callbacks and cleanup return.
         Renderer().commandBufferDisposals.fetch_add(1, std::memory_order_relaxed);
         void *base = Renderer().runtime.class_getSuperclass(
             Renderer().facadeClasses[static_cast<size_t>(FacadeKind::CommandBuffer)]);
@@ -727,7 +730,15 @@ void Dealloc(void *self, void *)
         } else {
             Renderer().runtime.object_dispose(self);
         }
+        // self may now be freed. Only use its pointer value as an external key.
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end() && found->second.handle == entry.handle)
+            Renderer().handles.erase(found);
     }
+    ReleaseRustHandle(entry.kind, entry.handle);
+    if (entry.label) CallVoid(entry.label, "release");
+    if (entry.parent) CallVoid(entry.parent, "release");
 }
 
 struct MethodSpec { const char *name; void *implementation; const char *types; };
@@ -735,6 +746,15 @@ struct MethodSpec { const char *name; void *implementation; const char *types; }
 bool AddMethods(void *cls, const MethodSpec *specs, size_t count)
 {
     for (size_t i = 0; i < count; ++i) {
+        const char *name = specs[i].name;
+        if (!std::strcmp(name, "allocatedSize") || !std::strcmp(name, "currentAllocatedSize") ||
+                !std::strcmp(name, "addCompletedHandler:") || !std::strcmp(name, "addScheduledHandler:")) {
+            void *base = Renderer().runtime.class_getSuperclass(cls);
+            if (!base || !Renderer().runtime.class_getInstanceMethod(base, Selector(name))) {
+                Log("INFO", std::string("diagnostic leaves absent inherited selector unchanged: ") + name);
+                continue;
+            }
+        }
         if (!Renderer().runtime.class_addMethod(cls, Selector(specs[i].name), specs[i].implementation, specs[i].types)) {
             Log("ERROR", std::string("class_addMethod failed for ") + specs[i].name);
             return false;
@@ -824,6 +844,7 @@ uint64_t TextureResourceOptions(void *self, void *);
 bool TextureAllowOptimized(void *self, void *);
 bool TextureFramebufferOnly(void *, void *) { return false; }
 uint64_t TextureProtectionOptions(void *self, void *);
+uint64_t ResourceSizeAudit(void *self, void *selector);
 void TextureGetBytes(void *self, void *, void *bytes, uint64_t bytesPerRow,
     MTLRegion region, uint64_t level);
 void TextureGetBytesSlice(void *self, void *, void *bytes, uint64_t bytesPerRow,
@@ -837,6 +858,7 @@ void *QueueCommandBuffer(void *self, void *);
 void *QueueCommandBufferDescriptor(void *self, void *, void *);
 void *CommandBufferDevice(void *self, void *);
 void CommandBufferCommit(void *self, void *);
+void CommandBufferAddHandler(void *self, void *selector, void *block);
 void CommandBufferWait(void *self, void *);
 void CommandBufferWaitScheduled(void *self, void *);
 uint64_t CommandBufferStatus(void *self, void *);
@@ -880,6 +902,7 @@ bool EnsureFacades()
         {"newCommandQueueWithDescriptor:", reinterpret_cast<void *>(&DeviceNewQueueDescriptor), "@24@0:8@16"},
         {"name", reinterpret_cast<void *>(&DeviceName), "@16@0:8"},
         {"registryID", reinterpret_cast<void *>(&DeviceRegistryID), "Q16@0:8"},
+        {"currentAllocatedSize", reinterpret_cast<void *>(&ResourceSizeAudit), "Q16@0:8"},
         {"featureProfile", reinterpret_cast<void *>(&DeviceFeatureProfile), "Q16@0:8"},
         {"maxBufferLength", reinterpret_cast<void *>(&DeviceMaxBufferLength), "Q16@0:8"},
         {"gpuCoreCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
@@ -925,6 +948,7 @@ bool EnsureFacades()
     const MethodSpec textureMethods[] = {
         {"device", reinterpret_cast<void *>(&TextureDevice), "@16@0:8"},
         {"width", reinterpret_cast<void *>(&TextureWidth), "Q16@0:8"},
+        {"allocatedSize", reinterpret_cast<void *>(&ResourceSizeAudit), "Q16@0:8"},
         {"height", reinterpret_cast<void *>(&TextureHeight), "Q16@0:8"},
         {"depth", reinterpret_cast<void *>(&TextureDepth), "Q16@0:8"},
         {"mipmapLevelCount", reinterpret_cast<void *>(&TextureMipmaps), "Q16@0:8"},
@@ -961,6 +985,8 @@ bool EnsureFacades()
     const MethodSpec bufferMethods[] = {
         {"device", reinterpret_cast<void *>(&CommandBufferDevice), "@16@0:8"},
         {"commit", reinterpret_cast<void *>(&CommandBufferCommit), "v16@0:8"},
+        {"addCompletedHandler:", reinterpret_cast<void *>(&CommandBufferAddHandler), "v24@0:8@?16"},
+        {"addScheduledHandler:", reinterpret_cast<void *>(&CommandBufferAddHandler), "v24@0:8@?16"},
         {"waitUntilCompleted", reinterpret_cast<void *>(&CommandBufferWait), "v16@0:8"},
         {"waitUntilScheduled", reinterpret_cast<void *>(&CommandBufferWaitScheduled), "v16@0:8"},
         {"status", reinterpret_cast<void *>(&CommandBufferStatus), "Q16@0:8"},
@@ -1823,6 +1849,24 @@ void *TextureDevice(void *self, void *)
     return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_texture_device(Handle(self))));
 }
+uint64_t ResourceSizeAudit(void *self, void *selector)
+{
+    const bool texture = selector == Selector("allocatedSize");
+    const auto kind = texture ? FacadeKind::Texture : FacadeKind::Device;
+    void *base = Renderer().runtime.class_getSuperclass(Renderer().facadeClasses[static_cast<size_t>(kind)]);
+    void *method = base ? Renderer().runtime.class_getInstanceMethod(base, selector) : nullptr;
+    void *implementation = method ? Renderer().runtime.class_getMethodImplementation(base, selector) : nullptr;
+    using Size = uint64_t (*)(void *, void *);
+    const uint64_t size = implementation ? CodePointer<Size>(reinterpret_cast<uint64_t>(implementation))(self, selector) : 0;
+    auto &queries = texture ? Renderer().textureSizeQueries : Renderer().deviceSizeQueries;
+    auto &last = texture ? Renderer().textureSizeLast : Renderer().deviceSizeLast;
+    last.store(size, std::memory_order_relaxed);
+    if (queries.fetch_add(1, std::memory_order_relaxed) < 16)
+        Log("INFO", std::string("resource size audit kind=") + (texture ? "texture" : "device") +
+            " size=" + std::to_string(size) + " inherited=" + (method ? "true" : "false"));
+    return size;
+}
+
 uint64_t TextureWidth(void *self, void *) { return TextureScalar(self, &HmMetalTextureInfo::width); }
 uint64_t TextureHeight(void *self, void *) { return TextureScalar(self, &HmMetalTextureInfo::height); }
 uint64_t TextureDepth(void *self, void *) { return TextureScalar(self, &HmMetalTextureInfo::depth); }
@@ -1984,6 +2028,119 @@ void *CommandBufferDevice(void *self, void *)
 {
     return Renderer().defaultDevice ? Renderer().defaultDevice :
         Autorelease(MakeFacade(FacadeKind::Device, hm_metal_objc_command_buffer_device(Handle(self))));
+}
+
+struct HandlerAuditBlock;
+struct HandlerAuditDescriptor {
+    uintptr_t reserved, size;
+    void (*copy)(HandlerAuditBlock *, const HandlerAuditBlock *);
+    void (*dispose)(HandlerAuditBlock *);
+    const char *signature;
+};
+struct HandlerAuditBlock {
+    void *isa;
+    uint32_t flags, reserved;
+    void (*invoke)(HandlerAuditBlock *, void *);
+    HandlerAuditDescriptor *descriptor;
+    void *original;
+    void *(*copyOriginal)(const void *);
+    void (*releaseOriginal)(const void *);
+    std::atomic<uint64_t> *invocations;
+    std::atomic<uint64_t> *disposals = nullptr;
+    hm::graphics::RendererSessionState *owner = nullptr;
+};
+void CopyHandlerAudit(HandlerAuditBlock *destination, const HandlerAuditBlock *source)
+{
+    destination->original = source->copyOriginal(source->original);
+}
+void DisposeHandlerAudit(HandlerAuditBlock *block)
+{
+    if (block->original) block->releaseOriginal(block->original);
+    if (block->disposals) block->disposals->fetch_add(1, std::memory_order_relaxed);
+}
+void InvokeHandlerAudit(HandlerAuditBlock *block, void *commandBuffer)
+{
+    block->invocations->fetch_add(1, std::memory_order_relaxed);
+    if (block->owner && commandBuffer && block->invocations == &block->owner->completedHandlerInvocations) {
+        uint64_t handle = 0;
+        {
+            std::lock_guard<std::mutex> lock(block->owner->handleMutex);
+            auto found = block->owner->handles.find(commandBuffer);
+            if (found != block->owner->handles.end() && found->second.kind == FacadeKind::CommandBuffer)
+                handle = found->second.handle;
+        }
+        if (!handle) {
+            if (block->owner->completedCallbacksWithoutHandle.fetch_add(1, std::memory_order_relaxed) < 16)
+                Log("INFO", "completed callback sees no live command-buffer handle");
+        } else if (hm_metal_objc_command_buffer_status(handle) == kCompleted) {
+            block->owner->completedCallbacksWithCompletedHandle.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // Preserve the actual thread and timing chosen by the inherited handler.
+    struct OriginalHeader { void *isa; uint32_t flags, reserved; void *invoke; };
+    const auto *original = static_cast<const OriginalHeader *>(block->original);
+    using Invoke = void (*)(void *, void *);
+    CodePointer<Invoke>(reinterpret_cast<uint64_t>(original->invoke))(block->original, commandBuffer);
+}
+
+void InvokeHandlerAuditProbe(HandlerAuditBlock *block, void *)
+{
+    block->invocations->fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ValidateHandlerAudit()
+{
+    if (Renderer().handlerAuditSelfTestsPassed.load(std::memory_order_acquire)) return true;
+    std::atomic<uint64_t> originalCalls {0}, wrapperCalls {0}, disposals {0};
+    static HandlerAuditDescriptor descriptor {0, sizeof(HandlerAuditBlock),
+        &CopyHandlerAudit, &DisposeHandlerAudit, "v16@?0@8"};
+    HandlerAuditBlock original {Renderer().runtime.stackBlockClass, 0, 0,
+        &InvokeHandlerAuditProbe, &descriptor, nullptr, nullptr, nullptr, &originalCalls};
+    HandlerAuditBlock wrapper {Renderer().runtime.stackBlockClass, (1U << 25) | (1U << 30), 0,
+        &InvokeHandlerAudit, &descriptor, &original, Renderer().runtime.block_copy, Renderer().runtime.block_release,
+        &wrapperCalls, &disposals};
+    auto *copied = static_cast<HandlerAuditBlock *>(Renderer().runtime.block_copy(&wrapper));
+    if (!copied) return false;
+    const bool copiedStorage = copied != &wrapper && copied->original != &original;
+    CodePointer<decltype(copied->invoke)>(reinterpret_cast<uint64_t>(copied->invoke))(copied, nullptr);
+    Renderer().runtime.block_release(copied);
+    const bool passed = copiedStorage && originalCalls.load() == 1 && wrapperCalls.load() == 1 && disposals.load() == 1;
+    if (passed) Renderer().handlerAuditSelfTestsPassed.fetch_add(1, std::memory_order_release);
+    Log(passed ? "INFO" : "ERROR", std::string("handler audit nested block copy/invoke/dispose self-test=") +
+        (passed ? "passed" : "failed"));
+    return passed;
+}
+
+void CommandBufferAddHandler(void *self, void *selector, void *block)
+{
+    const bool completed = selector == Selector("addCompletedHandler:");
+    auto &counter = completed ? Renderer().completedHandlerRegistrations : Renderer().scheduledHandlerRegistrations;
+    const auto count = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    void *base = Renderer().runtime.class_getSuperclass(
+        Renderer().facadeClasses[static_cast<size_t>(FacadeKind::CommandBuffer)]);
+    const bool inherited = base && Renderer().runtime.class_getInstanceMethod(base, selector);
+    void *implementation = inherited ? Renderer().runtime.class_getMethodImplementation(base, selector) : nullptr;
+    if (count <= 16)
+        Log("INFO", std::string("command handler registration kind=") + (completed ? "completed" : "scheduled") +
+            " count=" + std::to_string(count) + " inherited=" + (implementation ? "true" : "false"));
+    if (implementation) {
+        // Diagnostic pass-through: retain the inherited block ownership and
+        // dispatch behavior. Do not invoke a guest block on a backend thread.
+        using AddHandler = void (*)(void *, void *, void *);
+        if (!ValidateHandlerAudit()) {
+            CodePointer<AddHandler>(reinterpret_cast<uint64_t>(implementation))(self, selector, block);
+            return;
+        }
+        static HandlerAuditDescriptor descriptor {0, sizeof(HandlerAuditBlock),
+            &CopyHandlerAudit, &DisposeHandlerAudit, "v16@?0@8"};
+        HandlerAuditBlock wrapper {Renderer().runtime.stackBlockClass, (1U << 25) | (1U << 30), 0,
+            &InvokeHandlerAudit, &descriptor, block, Renderer().runtime.block_copy, Renderer().runtime.block_release,
+            completed ? &Renderer().completedHandlerInvocations : &Renderer().scheduledHandlerInvocations,
+            nullptr, &Renderer()};
+        CodePointer<AddHandler>(reinterpret_cast<uint64_t>(implementation))(self, selector, block ? &wrapper : nullptr);
+    } else {
+        Log("ERROR", "command handler inherited implementation unavailable");
+    }
 }
 
 void CommandBufferCommit(void *self, void *)
@@ -3648,6 +3805,25 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
         output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
     if (!t_facadeError.empty()) return fail(t_facadeError);
+    if (target.frames.load(std::memory_order_relaxed) < 16) {
+        std::vector<void *> textures;
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            for (const auto &item : Renderer().handles)
+                if (item.second.kind == FacadeKind::Texture) textures.push_back(item.first);
+        }
+        // Root still owns the guest execution gate. No Apple method is called
+        // while holding the facade-map mutex or during a GPU wait.
+        std::sort(textures.begin(), textures.end(), std::less<void *>{});
+        for (size_t i = 0; i < std::min<size_t>(textures.size(), 4); ++i) {
+            void *texture = textures[i];
+            std::ostringstream audit;
+            audit << "live texture audit frame=" << target.frames.load() << " object=" << texture
+                  << " width=" << TextureWidth(texture, nullptr) << " height=" << TextureHeight(texture, nullptr)
+                  << " retainCount=" << CallUint(texture, "retainCount") << " live=" << textures.size();
+            Log("INFO", audit.str());
+        }
+    }
     target.frames.fetch_add(1, std::memory_order_relaxed);
     target.poisoned.store(false, std::memory_order_release);
     if (error && errorSize) error[0] = 0;

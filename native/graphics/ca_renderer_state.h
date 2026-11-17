@@ -39,6 +39,9 @@ struct RuntimeApi {
     ObjcMethodDescription (*protocol_getMethodDescription)(void *, void *, bool, bool) = nullptr;
     void (*guest_free)(void *) = nullptr;
     void *(*object_dispose)(void *) = nullptr;
+    void *(*block_copy)(const void *) = nullptr;
+    void (*block_release)(const void *) = nullptr;
+    void *stackBlockClass = nullptr;
     void *(*dlopen)(const char *, int) = nullptr;
     void *(*dlsym)(void *, const char *) = nullptr;
 };
@@ -149,5 +152,10 @@ struct RendererSessionState {
     void *registeredDevice = nullptr, *defaultDevice = nullptr;
     uint64_t devicesBeforeRegistration = 0;
     std::atomic<uint64_t> commandBufferDisposals {0};
+    std::atomic<uint64_t> completedHandlerRegistrations {0}, scheduledHandlerRegistrations {0};
+    std::atomic<uint64_t> completedHandlerInvocations {0}, scheduledHandlerInvocations {0};
+    std::atomic<uint64_t> handlerAuditSelfTestsPassed {0};
+    std::atomic<uint64_t> completedCallbacksWithoutHandle {0}, completedCallbacksWithCompletedHandle {0};
+    std::atomic<uint64_t> textureSizeQueries {0}, textureSizeLast {0}, deviceSizeQueries {0}, deviceSizeLast {0};
 };
 } // namespace hm::graphics

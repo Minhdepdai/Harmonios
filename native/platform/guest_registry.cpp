@@ -169,6 +169,17 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()
        <<",\"metalCommandBufferDisposals\":"<<session.renderer->commandBufferDisposals.load()
+       <<",\"metalCompletedHandlerRegistrations\":"<<session.renderer->completedHandlerRegistrations.load()
+       <<",\"metalScheduledHandlerRegistrations\":"<<session.renderer->scheduledHandlerRegistrations.load()
+       <<",\"metalCompletedHandlerInvocations\":"<<session.renderer->completedHandlerInvocations.load()
+       <<",\"metalScheduledHandlerInvocations\":"<<session.renderer->scheduledHandlerInvocations.load()
+       <<",\"metalHandlerAuditSelfTestsPassed\":"<<session.renderer->handlerAuditSelfTestsPassed.load()
+       <<",\"metalCompletedCallbacksWithoutHandle\":"<<session.renderer->completedCallbacksWithoutHandle.load()
+       <<",\"metalCompletedCallbacksWithCompletedHandle\":"<<session.renderer->completedCallbacksWithCompletedHandle.load()
+       <<",\"metalTextureSizeQueries\":"<<session.renderer->textureSizeQueries.load()
+       <<",\"metalTextureSizeLast\":"<<session.renderer->textureSizeLast.load()
+       <<",\"metalDeviceSizeQueries\":"<<session.renderer->deviceSizeQueries.load()
+       <<",\"metalDeviceSizeLast\":"<<session.renderer->deviceSizeLast.load()
        <<",\"liveMetalTextures\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::Texture)]
        <<",\"liveMetalBuffers\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::Buffer)]
        <<",\"liveMetalCommandBuffers\":"<<facadeCounts[static_cast<size_t>(hm::graphics::FacadeKind::CommandBuffer)]
