@@ -332,6 +332,41 @@ impl Space {
         })
     }
 
+    /// Select a due timer addressed directly or through this process's port
+    /// set. Unrelated timers must never wake a receiver on another port/set.
+    pub fn expired_timer_for_receive(&self, receive: u32, now: u64) -> Option<u32> {
+        if self.is_timer(receive) {
+            return self
+                .timer_deadline(receive)
+                .filter(|deadline| *deadline <= now)
+                .map(|_| receive);
+        }
+        if !self.has_port_set(receive) {
+            return None;
+        }
+        let set_index = (receive >> 8).wrapping_sub(1) as usize;
+        let mut earliest: Option<(u32, u64)> = None;
+        for (word_index, members) in self.members[set_index].iter().enumerate() {
+            let mut bits = members.load(Ordering::Acquire);
+            while bits != 0 {
+                let index = word_index * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let value = self.slots[index].load(Ordering::Acquire);
+                if value & (RECEIVE | TIMER) != RECEIVE | TIMER {
+                    continue;
+                }
+                let deadline = self.timers[index].load(Ordering::Acquire);
+                if deadline != 0
+                    && deadline <= now
+                    && earliest.is_none_or(|(_, prior)| deadline < prior)
+                {
+                    earliest = Some((((index as u32 + 1) << 8) | (value as u32 & 255), deadline));
+                }
+            }
+        }
+        earliest.map(|(name, _)| name)
+    }
+
     pub fn timer_deadline(&self, name: u32) -> Option<u64> {
         if !self.is_timer(name) {
             return None;

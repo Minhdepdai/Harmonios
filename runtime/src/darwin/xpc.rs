@@ -86,6 +86,7 @@ enum ReplySender {
     LocalProcess,
     // The compatibility kernel owns the guest's bootstrap namespace.
     Bootstrap,
+    Kernel,
 }
 
 #[derive(Clone, Copy)]
@@ -866,10 +867,18 @@ fn encode_trailer(
 ) {
     bytes[length..length + trailer].fill(0);
     put(bytes, length + 4, trailer as u32);
+    if matches!(sender, ReplySender::Kernel) {
+        // XNU's kernel security token is {0,1}; its audit token is all zero.
+        if trailer >= 20 {
+            put(bytes, length + 16, 1);
+        }
+        return;
+    }
     if trailer >= 20 {
         let (uid, pid) = match sender {
             ReplySender::LocalProcess => (501, process.pid),
             ReplySender::Bootstrap => (0, 1),
+            ReplySender::Kernel => (0, 0), // returned above
         };
         put(bytes, length + 12, uid);
         put(bytes, length + 16, uid);
@@ -1033,25 +1042,39 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
 fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
-    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 {
+    if a[1] & 3 != 2 {
         return None;
     }
-    let port = (a[5] >> 32) as u32;
-    let deadline = process.ports.timer_deadline(port)?;
+    let receive_port = (a[5] >> 32) as u32;
+    if !process.ports.has_receive(receive_port) && !process.ports.has_port_set(receive_port) {
+        return None;
+    }
     let clock = process.clock?;
     let mut now = 0u64;
-    if unsafe { clock(process.host_context, 0, &mut now) } != 0 || now < deadline {
+    if unsafe { clock(process.host_context, 0, &mut now) } != 0 {
         return None;
     }
-    if (a[6] as u32) < 48 {
+    let port = process.ports.expired_timer_for_receive(receive_port, now)?;
+    let layout = local_receive_layout(process, frame)?;
+    let trailer = requested_trailer(a[1])?;
+    if layout.capacity < 48 + trailer {
         return Some(RCV_TOO_LARGE);
     }
     let write = process.copy_out?;
-    let mut message = [0u8; 48];
-    for (index, value) in [0x1513, 48, port, 0, 0, 0].into_iter().enumerate() {
+    let mut message = [0u8; 48 + 68];
+    for (index, value) in [17 << 8, 48, 0, port, 0, 0].into_iter().enumerate() {
         message[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
     }
-    if unsafe { write(process.host_context, a[0], message.as_ptr(), message.len()) } != 0 {
+    encode_trailer(process, &mut message, 48, trailer, ReplySender::Kernel);
+    if unsafe {
+        write(
+            process.host_context,
+            layout.address,
+            message.as_ptr(),
+            48 + trailer,
+        )
+    } != 0
+    {
         return Some(RCV_INVALID_DATA);
     }
     process.ports.cancel_timer(port).ok()?;
@@ -1059,10 +1082,10 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 }
 
 pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
+    if let Some(result) = receive_timer_once(process, frame) {
+        return Some(result);
+    }
     if !vector {
-        if let Some(result) = receive_timer_once(process, frame) {
-            return Some(result);
-        }
         if let Some(result) = receive_once(process, frame) {
             return Some(result);
         }
@@ -1181,14 +1204,14 @@ mod tests {
         assert_eq!(word(&msg, 12), Some(0)); // msgh_local (fire-and-forget)
         assert_eq!(word(&msg, 20), Some(0x7730_3074)); // "w00t"
         assert_eq!(word(&msg, 24), Some(2)); // descriptor count
-        // Descriptor 1 @28 (12-byte slot, XNU message.h LP64 layout:
-        // name u32, pad1 u32, pad2 u16 @+8, disposition u8 @+10, type u8 @+11).
+                                             // Descriptor 1 @28 (12-byte slot, XNU message.h LP64 layout:
+                                             // name u32, pad1 u32, pad2 u16 @+8, disposition u8 @+10, type u8 @+11).
         assert_eq!(word(&msg, 28), Some(0x2503)); // name
         let tail1 = word(&msg, 36).unwrap();
         assert_eq!(tail1, 0x0010_0000);
         assert_eq!(tail1 >> 16 & 0xff, 16); // disposition byte 38 = MOVE_RECEIVE
         assert_eq!(tail1 >> 24 & 0xff, 0x00); // type byte 39 = PORT
-        // Descriptor 2 @40: MOVE_SEND of the client's receive port.
+                                              // Descriptor 2 @40: MOVE_SEND of the client's receive port.
         assert_eq!(word(&msg, 40), Some(0x2403)); // name
         let tail2 = word(&msg, 48).unwrap();
         assert_eq!(tail2, 0x0014_0000);
@@ -1288,10 +1311,10 @@ mod tests {
         assert_eq!(receive_timer_once(&process, &frame), None);
         NOW.store(100, Ordering::SeqCst);
         assert_eq!(receive_timer_once(&process, &frame), Some(0));
-        assert_eq!(word(&memory[4096..], 0), Some(0x1513));
+        assert_eq!(word(&memory[4096..], 0), Some(17 << 8));
         assert_eq!(word(&memory[4096..], 4), Some(48));
-        assert_eq!(word(&memory[4096..], 8), Some(timer));
-        assert_eq!(word(&memory[4096..], 12), Some(0));
+        assert_eq!(word(&memory[4096..], 8), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(timer));
         assert_eq!(word(&memory[4096..], 20), Some(0));
         assert_eq!(process.ports.timer_deadline(timer), None);
         assert_eq!(receive_timer_once(&process, &frame), None);
@@ -1299,6 +1322,78 @@ mod tests {
         frame.arguments[6] = 47;
         assert_eq!(receive_timer_once(&process, &frame), Some(RCV_TOO_LARGE));
         assert_eq!(process.ports.timer_deadline(timer), Some(100));
+    }
+
+    #[test]
+    fn mach_timer_port_set_delivery_preserves_members_and_overwrite_buffers() {
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            unsafe { *output = 100 };
+            0
+        }
+        let mut memory = Box::new([0u8; 8192]);
+        let mut process = Box::new(Process::new(42, 1, 99));
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.clock = Some(clock);
+        let timer = process.ports.construct_timer().unwrap();
+        let unrelated = process.ports.construct_timer().unwrap();
+        let set = process.ports.allocate_port_set().unwrap();
+        let empty_set = process.ports.allocate_port_set().unwrap();
+        assert_eq!(process.ports.insert_member(timer, set), 0);
+        assert_eq!(process.ports.arm_timer(timer, 100), 0);
+        assert_eq!(process.ports.arm_timer(unrelated, 1), 0);
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [4096, 2 | (3 << 24), 0, 0, 0, u64::from(set) << 32, 512, 0],
+            ..Default::default()
+        };
+        assert_eq!(receive_ready(&process, &frame, false), Some(0));
+        // XNU ipc_kmsg_copyout_header flips the send header's destination
+        // into the receive header's local port, not its remote/reply port.
+        assert_eq!(word(&memory[4096..], 0), Some(17 << 8));
+        assert_eq!(word(&memory[4096..], 4), Some(48));
+        assert_eq!(word(&memory[4096..], 8), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(timer));
+        assert_eq!(word(&memory[4096..], 52), Some(52));
+        assert_eq!(word(&memory[4096..], 64), Some(1)); // kernel security token {0,1}
+        assert!(memory[4164..4196].iter().all(|byte| *byte == 0)); // kernel audit token
+        assert_eq!(process.ports.timer_deadline(timer), None);
+        assert_eq!(process.ports.timer_deadline(unrelated), Some(1));
+        assert!(process.ports.port_set_contains(set, timer));
+        assert_eq!(receive_ready(&process, &frame, false), None);
+        frame.arguments[5] = u64::from(empty_set) << 32;
+        assert_eq!(receive_ready(&process, &frame, false), None);
+
+        process.ports.arm_timer(timer, 100);
+        frame.arguments = [
+            256,
+            2 | (1 << 32),
+            2 << 32,
+            0,
+            0,
+            u64::from(set) << 32,
+            0,
+            0,
+        ];
+        memory[256..264].copy_from_slice(&1024u64.to_le_bytes());
+        memory[264..272].copy_from_slice(&4096u64.to_le_bytes());
+        memory[276..280].copy_from_slice(&55u32.to_le_bytes());
+        assert_eq!(receive_ready(&process, &frame, true), Some(RCV_TOO_LARGE));
+        assert_eq!(process.ports.timer_deadline(timer), Some(100));
+        memory[276..280].copy_from_slice(&56u32.to_le_bytes());
+        memory[264..272].copy_from_slice(&8190u64.to_le_bytes());
+        assert_eq!(
+            receive_ready(&process, &frame, true),
+            Some(RCV_INVALID_DATA)
+        );
+        assert_eq!(process.ports.timer_deadline(timer), Some(100));
+        memory[264..272].copy_from_slice(&4096u64.to_le_bytes());
+        assert_eq!(receive_ready(&process, &frame, true), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(timer));
+        assert_eq!(word(&memory[4096..], 52), Some(8));
+        assert!(memory[1024..1080].iter().all(|byte| *byte == 0));
+        assert_eq!(receive_ready(&process, &frame, true), None);
     }
 
     fn number(n: u64) -> Vec<u8> {
@@ -1559,7 +1654,16 @@ mod tests {
         // and verify it so the rest of the sequence sees an empty queue.
         let drain_frame = TrapFrame {
             number: -47,
-            arguments: [4096, 0x4_0700_420e, 0, 0, 0, u64::from(client) << 32, 1024, 0],
+            arguments: [
+                4096,
+                0x4_0700_420e,
+                0,
+                0,
+                0,
+                u64::from(client) << 32,
+                1024,
+                0,
+            ],
             ..Default::default()
         };
         assert_eq!(super::super::ipc::message2(&process, &drain_frame), Some(0));
