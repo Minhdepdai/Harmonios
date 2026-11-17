@@ -1308,3 +1308,8 @@ x4=0后直接branch，证据language-array-fixed/{variadic-abi.c,*-variadic-abi.
 
 小HSP已构建，冻结language-array-fixed/runtime-1000041.hsp及SHA清单；
 正在同设备相同entitled IPA上观察。此时尚不能写成故障解决/完整goal通过。
+
+
+11月17日封存补记：旧dualcounter-http-receipts.jsonl完整字节已压缩为
+同目录.jsonl.gz，压缩/解压SHA相等，重复原文件移除。旧server已停止，
+不要复用上文历史PID；哈希和解析说明见11月17日专题与http-archive-and-summary.json。

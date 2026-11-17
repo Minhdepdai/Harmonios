@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 HOST='fun.oboard.hamintosh'
 APPS={'A':('guest_dualcountera_1c93fad6','Guest_90b50c6cAbility'),'B':('guest_dualcounterb_42a2bb6f','Guest_33410d70Ability')}
-def run(device,output,seconds,install,start_second=False):
+def run(device,output,seconds,install,start_second=False,background_seconds=30):
     if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError("8 GiB reserve")
     output.mkdir(parents=True,exist_ok=True)
     def call(name,*args):
@@ -39,7 +39,7 @@ def run(device,output,seconds,install,start_second=False):
         if not modules(before).issubset(modules(after)):raise RuntimeError('old module disappeared')
         call('clear-hilog','shell','hilog','-r');call('wake','shell','power-shell','wakeup')
         if 'start ability successfully' not in call('launch-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('launch rejected')
-    start=time.monotonic();pid=None;seen={};states={};guest=[];frames={};phases=[]
+    start=time.monotonic();pid=None;seen={};states={};guest=[];frames={};phases=[];second_ready_at=None
     while time.monotonic()-start<seconds:
         process=call('processes','shell','ps','-A','-o','PID,ARGS');current=next((line.split()[0] for line in process.splitlines() if line.split()[1:]==[HOST]),None)
         if not current:raise RuntimeError('host not present; inspect saved state before restart')
@@ -70,12 +70,16 @@ def run(device,output,seconds,install,start_second=False):
             if 'start ability successfully' not in call('launch-B','shell','aa','start','-b',HOST,'-m',APPS['B'][0],'-a',APPS['B'][1]):raise RuntimeError('B launch rejected')
             phases.append(phase)
         elif start_second and len(phases)==1 and ready('B'):
-            phase={'action':'return-A','timeNs':time.time_ns(),'hostPid':int(pid),'networkA':network('A'),'networkB':network('B'),'states':dict(states)}
-            if 'start ability successfully' not in call('return-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('A return rejected')
-            phases.append(phase)
+            if second_ready_at is None:
+                second_ready_at=time.monotonic()
+                phases[0].update({'secondGuestReadyTimeNs':time.time_ns(),'networkAWhenBReady':network('A'),'networkBWhenBReady':network('B')})
+            if time.monotonic()-second_ready_at>=background_seconds and len(states)==2 and all(s.get('running') and not s.get('finished') for s in states.values()):
+                phase={'action':'return-A','timeNs':time.time_ns(),'hostPid':int(pid),'networkA':network('A'),'networkB':network('B'),'backgroundSecondsAfterBReady':time.monotonic()-second_ready_at,'states':dict(states)}
+                if 'start ability successfully' not in call('return-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('A return rejected')
+                phases.append(phase)
         result={'hostPid':int(pid),'observedSeconds':time.monotonic()-start,'states':states,'guestEvents':guest,'frames':frames,'foregroundActions':phases,'fullGoalAcceptance':False}
         (output/'hilog.txt').write_text('\n'.join(seen)+'\n');(output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
-        if states and all(state.get("finished") for state in states.values()):break
+        if states and any(state.get("finished") for state in states.values()):break
         time.sleep(2)
     remote='/data/local/tmp/dualcounter-observation.jpeg';call('screenshot','shell','snapshot_display','-f',remote);call('screenshot-recv','file','recv',remote,output/'screen.jpeg')
     print(json.dumps(result),flush=True)

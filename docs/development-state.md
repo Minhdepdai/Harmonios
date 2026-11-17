@@ -1,9 +1,19 @@
-# 开发续接入口（更新至2026-11-16）
+# 开发续接入口（更新至2026-11-17）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
-## 2026-11-16 当前续接
+## 2026-11-17 当前续接（优先）
+
+先读single-host-multiguest-2026-11-17.md，再查11月16日历史。
+当前main HEAD39d8634（本轮开始），上一轮ABI/字体/双App observer已提交。
+双Counter同PID59559切换后真实HTTP均推进，A3→1560、B20→1640；NSTimer都0。
+隔夜原PID及两root仍存活，证据已保存；有意停止负载、停止旧HTTP server。
+完整HTTP原字节已gzip校验封存（jsonl.gz），重复raw文件移除，详情见当日记录。
+不能把百万次HTTP或root CPU增长称作timer/输入/完整goal通过。
+本轮增加managed根线程采样以定位主事件循环，尚待设备验证；继续在main。
+
+## 2026-11-16 当前续接（历史）
 
 目标已设为active：单宿主两个真实iOS guest都保持运行，后台计时与网络继续。
 先读 `single-host-multiguest-2026-11-16.md`，包含前轮最后实验补记、
@@ -222,3 +232,27 @@ managed ContentB控制36.84秒同hash出帧。main-integration/main-stage-manife
 与main-runtime-1000041.hsp已冻结；恢复命令/证据见专题最后一节。
 当前约12GiB可用；goal仍active。下一步从Counter stage28原始故障开始，
 不是先猜NSTimer/socket：viewDidLoad只改了背景色，子view/timer/network未建成。
+
+11月17日新增实测：UIFontSystem=2后正文可读，按钮文字仍上下方向异常。
+首次点击A加2，已移除UIButton重复sendActions；新包A/B各一次都加1，
+但交叉隔离门槛失败：PID27014的A随后dyld-execution-fault，没有点击B后
+A新收据。原false结果保留，不能记完整输入/后台验收通过。
+采样可能侵入native等待：已改默认关闭，仅getGuestSessionState(handle,true)
+显式请求，并补errno/SA_RESTART。新终态字段和root detail待设备控制；
+下一步默认无采样复验持续运行，再从真实终态追计时，不扩大旁路。
+
+最新实质进展：Mach timer portset/vector/接收端header/trailer已修正。
+新包ContentB控制PID44866同hash通过；PID46979双Counter真正后台计时+HTTP
+子门槛通过：A后台30秒ticks+30、B后台31秒ticks+31，独立手机收据匹配。
+原NSTimer继续约14分钟，A ticks867/B829；不是host模拟计数。
+当前包A输入新收据1/B0通过，但B再点击后无B新收据，false原样保留；
+state running并不能证明业务推进。前台画面只在旧snapshot触发点更新，
+与真实timer值不一致；生命周期也未验收。goal仍active，不标完整通过。
+下一步guest CFRunLoop正常事件源处理输入/生命周期/刷新，并先解决一次性
+CARenderer资源不释放与frame history无界；不得盲开循环snapshot。详情见
+11月17日专题末尾、mach-timer-portset/background-timer-http-result.json。
+
+检查点已提交：9cc3d0b/0bdd5b5/840410d，细节与恢复命令见当日专题最后
+一节。冻结timer新HSP、Rust/source hash与两个未改Counter IPA都在main
+artifacts/multiguest-20261117/mach-timer-portset/。不能将后台timer+HTTP
+子门槛true当作完整goal通过；最新B输入与连续显示、生命周期仍未通过。
