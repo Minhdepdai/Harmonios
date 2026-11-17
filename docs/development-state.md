@@ -6,12 +6,20 @@
 ## 2026-11-17 当前续接（优先）
 
 先读single-host-multiguest-2026-11-17.md，再查11月16日历史。
-当前main HEAD39d8634（本轮开始），上一轮ABI/字体/双App observer已提交。
-双Counter同PID59559切换后真实HTTP均推进，A3→1560、B20→1640；NSTimer都0。
-隔夜原PID及两root仍存活，证据已保存；有意停止负载、停止旧HTTP server。
-完整HTTP原字节已gzip校验封存（jsonl.gz），重复raw文件移除，详情见当日记录。
-不能把百万次HTTP或root CPU增长称作timer/输入/完整goal通过。
-本轮增加managed根线程采样以定位主事件循环，尚待设备验证；继续在main。
+当前研发目录是/Users/oboard/Development/Harmonios，分支main；
+stable等worktree仅保留历史恢复对照，不在那里继续修改或重复构建缓存。
+已提交9cc3d0b（按钮重复action）、0bdd5b5（Mach timer portset/vector接收）、
+840410d（默认关闭根线程采样）、d03f247（有时限双App观察工具）。
+最新冻结HSP的双Counter同PID46979：A/B真正后台NSTimer和HTTP子门槛通过，
+各后台30秒以上，ticks分别+30/+31；ContentB同hash控制1/1，非新10/10。
+A单次输入新收据通过，B随后输入无新收据，false保留；持续画面刷新和原生
+生命周期仍未验收。goal保持active，不把后台计时/HTTP当完整多App通过。
+本轮补帧诊断历史上限：详细有效帧最多4096、最近帧64、session摘要最多64；
+首帧/第二帧/累计内容变化保留，已淘汰区间查询显式historyComplete=false。
+5002帧、跨session淘汰/首帧保留/区间完整性/reset主机测试通过；尚未构建
+或安装此诊断改动，不能继承冻结HSP的设备通过结论。
+下一步guest主事件循环事件源处理输入/生命周期/刷新；先复用并审计renderer
+资源，不盲开循环snapshot。磁盘约11GiB，继续保留8GiB，不重打巨大cache。
 
 ## 2026-11-16 当前续接（历史）
 

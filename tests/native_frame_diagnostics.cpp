@@ -174,6 +174,41 @@ int main()
     assert(hm_frame_diagnostics_progress_for_session(1000).validCount==2);
     assert(hm_frame_diagnostics_progress_for_session(1000).redToBlue);
     assert(hm_frame_diagnostics_for_session(1000).find("\"replayed\":true")!=std::string::npos);
-    std::cout << "Frame diagnostics: recording, provenance, hashing and JSON passed\n";
+    // Long-running B must neither grow retained metadata without bound nor
+    // erase A's original frame and later content transition.
+    hm_frame_diagnostics_reset();
+    {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,opaque,4);}
+    {
+        hm::probe::GuestSessionScope scope(b);
+        for (int index = 0; index < 5000; ++index)
+            hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,changed,4);
+    }
+    {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,changed,4);}
+    assert(hm_frame_diagnostics_retained_valid_count() == 4096);
+    assert(hm_frame_diagnostics_snapshot(10000).size() == 64);
+    progress = hm_frame_diagnostics_progress_since(0);
+    assert(progress.historyComplete && progress.validCount == 5002);
+    assert(progress.firstSequence == 1 && progress.secondSequence == 2);
+    auto progressA = hm_frame_diagnostics_progress_for_session(1000);
+    assert(progressA.historyComplete && progressA.validCount == 2);
+    assert(progressA.firstSequence == 1 && progressA.latestSequence == 5002);
+    assert(progressA.redToBlue && progressA.contentUpdated);
+    assert(hm_frame_diagnostics_progress_for_session(1001).validCount == 5000);
+    assert(hm_frame_diagnostics_for_session(1001).find("\"totalFrames\":5000") != std::string::npos);
+    progress = hm_frame_diagnostics_progress_since(10);
+    assert(!progress.historyComplete && progress.validCount == 0);
+    progress = hm_frame_diagnostics_progress_since(5001);
+    assert(progress.historyComplete && progress.validCount == 1);
+    assert(!progress.contentUpdated && !progress.redToBlue);
+    // Only A's first frame was discarded. B's evictions do not invalidate
+    // A's interval starting immediately after that first frame.
+    progressA = hm_frame_diagnostics_progress_for_session(1000, 1);
+    assert(progressA.historyComplete && progressA.validCount == 1);
+    assert(progressA.firstSequence == 5002 && !progressA.redToBlue);
+    hm_frame_diagnostics_reset();
+    assert(hm_frame_diagnostics_retained_valid_count() == 0);
+    assert(hm_frame_diagnostics_progress_since(0).validCount == 0);
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 0);
+    std::cout << "Frame diagnostics: recording, provenance, hashing, JSON and bounded history passed\n";
     return 0;
 }

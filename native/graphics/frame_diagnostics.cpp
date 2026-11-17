@@ -2,6 +2,7 @@
 #include "../platform/execution_probe/session_state.h"
 
 #include <chrono>
+#include <array>
 #include <deque>
 #include <iomanip>
 #include <mutex>
@@ -10,11 +11,49 @@
 namespace {
 std::mutex diagnosticsMutex;
 std::deque<HmFrameDiagnosticRecord> recentRecords;
-// Lightweight metadata only (no pixels): lifecycle evidence must not lose the
-// first two valid frames when the bounded presentation ring advances.
-std::vector<HmFrameDiagnosticRecord> validFrameHistory;
+// Bound detailed history separately from constant-size lifetime evidence.
+std::deque<HmFrameDiagnosticRecord> validFrameHistory;
 uint64_t totalFrameCount = 0;
 constexpr size_t MAX_RING_BUFFER = 64;
+constexpr size_t MAX_VALID_HISTORY = 4096;
+struct ProgressState {
+    HmFrameProgress progress;
+    bool seenRed = false;
+    uint32_t redWidth = 0, redHeight = 0;
+    uint64_t discardedThrough = 0;
+    void Add(const HmFrameDiagnosticRecord &frame) {
+        const auto solid = [&](uint64_t color) {
+            return frame.nonTransparentPixels * 2 >= uint64_t(frame.width) * frame.height &&
+                color * 100 >= frame.nonTransparentPixels * 95;
+        };
+        if(solid(frame.redPixels)) {
+            seenRed=true;redWidth=frame.width;redHeight=frame.height;
+        } else if(seenRed&&frame.width==redWidth&&frame.height==redHeight&&solid(frame.bluePixels)) {
+            progress.redToBlue=true;
+        }
+        if(!progress.validCount) {
+            progress.firstSequence=frame.sequenceNumber;progress.firstHash=frame.contentHash;
+        } else {
+            if(progress.validCount==1) {progress.secondSequence=frame.sequenceNumber;progress.secondHash=frame.contentHash;}
+            if(frame.contentHash!=progress.latestHash)progress.contentUpdated=true;
+        }
+        ++progress.validCount;progress.latestSequence=frame.sequenceNumber;progress.latestHash=frame.contentHash;
+    }
+};
+ProgressState lifetimeProgress;
+struct SessionProgress {bool occupied=false;uint64_t id=0;ProgressState state;};
+// The runtime admits two managed guests plus legacy probes. Keep a hard bound
+// even if another diagnostic caller supplies arbitrary logical identities.
+std::array<SessionProgress,64> sessionProgress;
+bool sessionProgressSaturated=false;
+ProgressState *FindSessionProgress(uint64_t id,bool create=false) {
+    for(auto &entry:sessionProgress)if(entry.occupied&&entry.id==id)return &entry.state;
+    if(create) {
+        for(auto &entry:sessionProgress)if(!entry.occupied) {entry.occupied=true;entry.id=id;return &entry.state;}
+        sessionProgressSaturated=true;
+    }
+    return nullptr;
+}
 
 const char *SourceToString(HmFrameSource source)
 {
@@ -113,6 +152,14 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
     if (presented && width && height && nonBlack && nonTransparent &&
         (source == HM_FRAME_SOURCE_APPLE_TRANSACTION || source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) {
         validFrameHistory.push_back(record);
+        lifetimeProgress.Add(record);
+        if(auto *session=FindSessionProgress(record.guestSessionId,true))session->Add(record);
+        while(validFrameHistory.size()>MAX_VALID_HISTORY) {
+            const auto &removed=validFrameHistory.front();
+            lifetimeProgress.discardedThrough=removed.sequenceNumber;
+            if(auto *session=FindSessionProgress(removed.guestSessionId))session->discardedThrough=removed.sequenceNumber;
+            validFrameHistory.pop_front();
+        }
     }
 }
 
@@ -121,6 +168,7 @@ extern "C" void hm_frame_diagnostics_reset(void)
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
     recentRecords.clear();
     validFrameHistory.clear();
+    lifetimeProgress={};sessionProgress={};sessionProgressSaturated=false;
     totalFrameCount = 0;
 }
 
@@ -128,6 +176,10 @@ extern "C" uint64_t hm_frame_diagnostics_total_count(void)
 {
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
     return totalFrameCount;
+}
+extern "C" size_t hm_frame_diagnostics_retained_valid_count(void) {
+    std::lock_guard<std::mutex> lock(diagnosticsMutex);
+    return validFrameHistory.size();
 }
 
 std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_count)
@@ -144,46 +196,18 @@ std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_co
 
 static HmFrameProgress FrameProgress(uint64_t starting_sequence, uint64_t session_id, bool filter)
 {
-    HmFrameProgress progress;
-    bool seenRed = false;
-    uint32_t redWidth = 0, redHeight = 0;
-    std::vector<HmFrameDiagnosticRecord> history;
-    {
-        std::lock_guard<std::mutex> lock(diagnosticsMutex);
-        history = validFrameHistory;
+    std::lock_guard<std::mutex> lock(diagnosticsMutex);
+    const auto *summary=filter?FindSessionProgress(session_id):&lifetimeProgress;
+    if(summary&&summary->progress.validCount&&starting_sequence<summary->progress.firstSequence)
+        return summary->progress;
+    const auto discarded=summary?summary->discardedThrough:lifetimeProgress.discardedThrough;
+    if(starting_sequence<discarded||(filter&&!summary&&sessionProgressSaturated&&starting_sequence==0)) {
+        HmFrameProgress incomplete;incomplete.historyComplete=false;return incomplete;
     }
-    const auto solidColor = [](uint64_t color, const HmFrameDiagnosticRecord &frame) {
-        const uint64_t area = uint64_t(frame.width) * frame.height;
-        return frame.nonTransparentPixels * 2 >= area && color * 100 >= frame.nonTransparentPixels * 95;
-    };
-    for (const auto &frame : history) {
-        if (!frame.presented || (filter && frame.guestSessionId != session_id) || frame.sequenceNumber <= starting_sequence || !frame.width || !frame.height ||
-            !frame.nonBlackPixels || !frame.nonTransparentPixels ||
-            (frame.source != HM_FRAME_SOURCE_APPLE_TRANSACTION &&
-             frame.source != HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) continue;
-        if (solidColor(frame.redPixels, frame)) {
-            seenRed = true;
-            redWidth = frame.width;
-            redHeight = frame.height;
-        } else if (seenRed && frame.width == redWidth && frame.height == redHeight &&
-                solidColor(frame.bluePixels, frame)) {
-            progress.redToBlue = true;
-        }
-        if (!progress.validCount) {
-            progress.firstSequence = frame.sequenceNumber;
-            progress.firstHash = frame.contentHash;
-        } else {
-            if (progress.validCount == 1) {
-                progress.secondSequence = frame.sequenceNumber;
-                progress.secondHash = frame.contentHash;
-            }
-            if (frame.contentHash != progress.latestHash) progress.contentUpdated = true;
-        }
-        ++progress.validCount;
-        progress.latestSequence = frame.sequenceNumber;
-        progress.latestHash = frame.contentHash;
-    }
-    return progress;
+    ProgressState selected;
+    for(const auto &frame:validFrameHistory)
+        if(frame.sequenceNumber>starting_sequence&&(!filter||frame.guestSessionId==session_id))selected.Add(frame);
+    return selected.progress;
 }
 
 HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence) {
@@ -232,7 +256,7 @@ std::string hm_frame_diagnostics_for_session(uint64_t session_id,size_t max_coun
     {
         std::lock_guard<std::mutex> lock(diagnosticsMutex);
         for(const auto &record:recentRecords)if(record.guestSessionId==session_id)selected.push_back(record);
-        for(const auto &record:validFrameHistory)if(record.guestSessionId==session_id)++total;
+        if(const auto *summary=FindSessionProgress(session_id))total=summary->progress.validCount;
     }
     if(selected.size()>max_count)selected.erase(selected.begin(),selected.end()-max_count);
     return FrameJson(selected,total);

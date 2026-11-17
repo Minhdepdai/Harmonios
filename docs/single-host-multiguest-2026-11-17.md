@@ -230,3 +230,34 @@ python3 tools/verify_private_guest_frame.py --device 10.0.0.140:37269 \
 由packages.json审计，固定bundle/version1000041，不重打cache。
 server到时结束后没有收据时先查stopped事件；可仅重启server取原guest
 新收据，不要因观察超时重启手机App。这样保留真实状态与失败证据。
+
+
+## main提交核对与帧历史空间上限
+
+用户再次要求提交重大进展并在main工作。核对pwd、git status与worktree list：
+实际研发目录/Users/oboard/Development/Harmonios，分支main，HEAD d03f247，
+提交前领先origin/main四个提交。stable/recovery worktree仅保留历史对照，
+没有切回或删除；本次仅命令行操作，不需要computer use。已验证的按钮、
+Mach timer、默认无采样、观察工具进展分别提交9cc3d0b/0bdd5b5/840410d/d03f247。
+
+尚未提交的frame_diagnostics改动本次完成主机验证后提交。原validFrameHistory
+vector无界，连续帧会持续积累元数据；现改为最多4096条详细有效帧，加固定
+64个session累计摘要，最近展示记录仍最多64条，不存像素副本。全程与各guest
+首/第二/最新帧、hash、累计数量和内容变化独立保留，不因别的guest刷新淘汰。
+非零checkpoint查询若已丢失区间，返回historyComplete=false及零计数，避免
+以残缺区间作通过证据；session自己的淘汰序号独立，不被其他guest误伤。
+摘要身份槽用尽时不再分配，未知身份的全程查询保守标不完整。未改变现有
+replayed帧统计语义，不借此声称已有真正新绘制或连续显示。
+
+验证命令（main目录，生成的小二进制和日志留artifacts、不提交）：
+clang++ -std=c++17 -pthread -Wall -Wextra -Werror -Inative/graphics \
+  tests/native_frame_diagnostics.cpp native/graphics/frame_diagnostics.cpp \
+  native/platform/execution_probe/session_state.cpp -o artifacts/native-frame-diagnostics-test
+artifacts/native-frame-diagnostics-test > artifacts/multiguest-20261117/frame-history-bounded-test.log
+
+退出码0。原有像素/身份/透明度/重放/JSON测试与新增5002帧测试全部通过，
+覆盖4096/64上限、A首帧被B大量刷新淘汰后仍保留完整摘要、旧区间不完整、
+近期区间完整、A区间不被B淘汰误伤、reset清空。此次未重建/安装HSP，最新
+设备证据仍属于mach-timer-portset冻结包，不扩大该包验收范围。
+磁盘df约11GiB可用，高于8GiB保留线；没有清理基线/固件/签名证据，没有
+重复构建cache或推送远程。当前完整goal仍active。

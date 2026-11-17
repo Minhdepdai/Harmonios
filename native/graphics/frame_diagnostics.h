@@ -45,6 +45,9 @@ struct HmFrameProgress {
     uint64_t firstHash = 0, secondHash = 0, latestHash = 0;
     bool contentUpdated = false;
     bool redToBlue = false;
+    // Nonzero checkpoints older than retained history are not evidence of a
+    // complete interval. Lifetime/session summaries keep the original frames.
+    bool historyComplete = true;
 };
 
 #ifdef __cplusplus
@@ -61,6 +64,7 @@ void hm_frame_diagnostics_reset(void);
 
 // Returns the total number of frames recorded since process start or last reset.
 uint64_t hm_frame_diagnostics_total_count(void);
+size_t hm_frame_diagnostics_retained_valid_count(void);
 
 // Computes 64-bit FNV-1a hash of a byte buffer.
 uint64_t hm_frame_fnv1a_64(const uint8_t *data, size_t size);
