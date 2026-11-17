@@ -194,8 +194,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     callObjects(v, "touchesBegan:withEvent:", touchSet, event);
                 } else if (phase == 1 && lookup(v, "touchesMoved:withEvent:")) {
                     callObjects(v, "touchesMoved:withEvent:", touchSet, event);
-                } else if ((phase == 3 || phase == 4) && lookup(v, "touchesEnded:withEvent:")) {
+                } else if (phase == 3 && lookup(v, "touchesEnded:withEvent:")) {
                     callObjects(v, "touchesEnded:withEvent:", touchSet, event);
+                } else if (phase == 4 && lookup(v, "touchesCancelled:withEvent:")) {
+                    callObjects(v, "touchesCancelled:withEvent:", touchSet, event);
                 }
 
                 void *gestures = callObject(v, "gestureRecognizers");
@@ -208,8 +210,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                                 callObjects(gr, "touchesBegan:withEvent:", touchSet, event);
                             } else if (phase == 1 && lookup(gr, "touchesMoved:withEvent:")) {
                                 callObjects(gr, "touchesMoved:withEvent:", touchSet, event);
-                            } else if ((phase == 3 || phase == 4) && lookup(gr, "touchesEnded:withEvent:")) {
+                            } else if (phase == 3 && lookup(gr, "touchesEnded:withEvent:")) {
                                 callObjects(gr, "touchesEnded:withEvent:", touchSet, event);
+                            } else if (phase == 4 && lookup(gr, "touchesCancelled:withEvent:")) {
+                                callObjects(gr, "touchesCancelled:withEvent:", touchSet, event);
                             }
                         }
                     }
@@ -242,10 +246,8 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                         callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Updated UISlider %{public}p to 0.8 and sent valueChanged", v);
                     }
-                    void *btnClass = getClass("UIButton");
-                    if (btnClass && callObjects(v, "isKindOfClass:", btnClass)) {
-                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x40));
-                    }
+                    // UIButton tracking owns touchUpInside. Sending the action
+                    // again here duplicates a real click after touchesEnded:.
                 }
             }
 
