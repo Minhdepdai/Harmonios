@@ -103,15 +103,21 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30,s
                 phase={'action':'return-A','timeNs':time.time_ns(),'hostPid':int(pid),'networkA':network('A'),'networkB':network('B'),'backgroundSecondsAfterBReady':time.monotonic()-second_ready_at,'states':dict(states)}
                 if 'start ability successfully' not in call('return-A','shell','aa','start','-b',HOST,'-m',APPS['A'][0],'-a',APPS['A'][1]):raise RuntimeError('A return rejected')
                 phases.append(phase)
-        result={'hostPid':int(pid),'observedSeconds':time.monotonic()-start,'states':states,'guestEvents':guest,'frames':frames,'foregroundActions':phases,'fullGoalAcceptance':False}
+        finished=any(state.get('finished') for state in states.values())
+        result={'hostPid':int(pid),'observedSeconds':time.monotonic()-start,'states':states,'guestEvents':guest,'frames':frames,'foregroundActions':phases,'guestFinishedDuringObservation':finished,'observationEndReason':'guest-finished' if finished else 'observing','fullGoalAcceptance':False}
         (output/'hilog.txt').write_text('\n'.join(seen)+'\n');(output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
-        if states and any(state.get("finished") for state in states.values()):break
+        if finished:break
         time.sleep(2)
+    if not result['guestFinishedDuringObservation']:
+        result['observationEndReason']='duration-elapsed'
+    (output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
     remote='/data/local/tmp/dualcounter-observation.jpeg';call('screenshot','shell','snapshot_display','-f',remote);call('screenshot-recv','file','recv',remote,output/'screen.jpeg')
     if stop_after:
         call('planned-diagnostic-cleanup','shell','aa','force-stop',HOST)
         result['intentionallyStoppedAfterBoundedDiagnostic']=True
         (output/'observation.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result),flush=True)
+    if result['guestFinishedDuringObservation']:
+        raise RuntimeError(f'guest finished during observation; inspect {output/"observation.json"}; no restart was attempted')
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--device',required=True);parser.add_argument('--output',type=Path,required=True);parser.add_argument('--seconds',type=int,default=90);parser.add_argument('--observe-existing',action='store_true');parser.add_argument('--start-second',action='store_true',help='after A renders and receives HTTP, start B; after B does likewise, return A in the same host');parser.add_argument('--stop-after-observation',action='store_true',help='explicit planned cleanup after a bounded diagnostic; default leaves original host running');args=parser.parse_args();run(args.device,args.output,args.seconds,not args.observe_existing,args.start_second,stop_after=args.stop_after_observation)

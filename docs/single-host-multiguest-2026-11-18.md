@@ -323,3 +323,225 @@ root签名HSP，按已验证冻结runtime重新安装回执成功。source写回
 确保后续Ninja重编译临时probe object，不能只依赖旧mtime。Counter A/B
 filled安装未更换，手机宿主保持停止。main仅提交可复用指针工具与本轮
 实测记录；纹理增长、生命周期等原goal要求仍未完成。
+
+
+## 下一轮：branch island 与完成 Block 释放的证据缺口
+
+上一轮cf252a5属于progress，源vtable与packed指针工具改变了后续定位。
+本轮main从干净状态开始，手机原地址在线，磁盘13GiB，保留8GiB。
+texture-release-path/analyze_release_calls.py只读mmap实际cache HSP，
+解析PT_LOAD与cache UUID定位原VM；扫描4.17MB QuartzCore __text中的
+B/BL，沿实际ADRP+ADD+BR island或直接B转发解析目标。原“只找直接
+objc_release BL”会漏island与寄存器专用入口，已补分析范围；扫描不是
+所有间接/函数表调用的穷举。27个release导出解析成功，x16/17/18实际
+无对应导出，错误保留。另查CFRelease/objc_storeStrong及邻近+64 load/add。
+第一版43处/32种selector候选中未见release，只是该局部扫描结果，不能
+推导没有释放。现101199条直接调用/分支与候选JSON/脚本保留同目录。
+
+确认creator函数0x18450c9f4从owner+64载入x21，0x18450ca14经
+0x18813b3f0到_objc_release_x21(0x180406384)，其前面是替换texture view
+的分支；不是由此证明常规body旧纹理已释放。更完整函数尾已保存。
+不改cache字节，不增加完整cache/新target，只读取小片段与mmap现有HSP。
+
+现有handler audit只证明调用/Completed handle与嵌套selftest释放，实际
+每帧wrapper未统计disposal。新有界诊断增加completed/scheduled handler
+Disposals（在原_Block_release返回后计数），前4次只读原Block的size/
+invoke/dispose/captures，保留原复制/调用/释放代码，不增加retain/release。
+指针按既有StripData/CodePointer处理PAC；第一次构建后补descriptor数据
+指针去PAC，再构建；仅第二个包冻结并安装，不将首包当设备结果。
+新HSP与源码/hash在handler-dispose/，先ContentB再固定filled单A诊断。
+即使Disposals为0，也需区分未进入dispose与原Block释放中途fault，不能
+仅以该单一值证明从未调用；若二者都增长则继续查原始dispose代码。
+
+
+## 实际 Block disposal 与 ISA：均未解释纹理增长
+
+handler-dispose控制PID15622、37.40秒同hash通过；单A PID17387
+100.70秒、64paint/0失败，texture68/buffer3。completed注册130/调用128/
+wrapper disposal128，scheduled63/62/62；两个completed与一个scheduled
+差额对应仍存活的当前CB，不能称全部注册项已完成。disposal计数在
+原_Block_release返回后增加，证明wrapper dispose已进入且该release
+返回，不等于所有原始capture对象最终析构。真实Timer63/HTTP126、
+正向圆角截图通过；观察按计划停止。该结果不支持包装Block一直未释放。
+
+原始前几份completed block size40/80、scheduled48，flags0xc0000000，
+没有HAS_COPY_DISPOSE位。原invoke分别映射QuartzCore0x1844ac2e4/
+0x1844ac414/0x18450b774；前两个实际代码涉及context完成序号/统计。
+对应代码/地址在handler-dispose/callback-code，不能把已释放包装器当
+GPU纹理回收修复。没有更改原handler派发线程/时机或手动提前触发。
+
+进一步临时只读context-vtable：只在已验证invoke=cache+0x44ac2e4、
+size40的首个completed block读其capture context首word。该回调原代码
+读取context+5152，注册时对象实际存活。控制PID20377、38.32秒通过；
+context=0x61d867c000，vtable0x60c14cd300，当前cache0x60584c8000，
+preferred0x1e9005300。128项按真实packed slide链解出；其slot78/84函数
+0x1846e721c/0x18448b044直接调用已确认creator0x18450c5dc，建立实际
+context表与纹理创建路径的对应。未将邻近slot86的数据上传方法误作销毁。
+该临时硬编码探针仅冻结，不进入最终常用代码，控制后明确停止宿主。
+
+texture-isa再只读前16帧/最多4个存活texture的raw ISA与class+32 word。
+控制PID23774、38.01秒同hash通过；单A PID24915最后保存68.24秒
+（70秒预算最后轮询），30paint/0失败，texture34/buffer3，60完成回调/
+60disposal。真实Timer30/HTTP62，正向圆角通过并计划停止。
+body texture retainCount1、ISA0x01000061dac45a11，runtime class
+0x61dac45a10，classData0x80000061da803924；目标retainCount3对应
+ISA0x03000061dac45a11。与实际_objc_release的类掩码/default-RR位及
+inline计数相符，没有看到RC编码为零的immortal对象。不能据此证明每个
+旧texture实际进入过release，亦不直接改写ISA/refcount。源码/HSP/原日志
+冻结texture-isa/，两个临时探针后续都撤回保留常用handler计数。
+
+函数边界元数据也已读取并ULEB解码为12783个start，creator与回调起点
+均实际在表中。texture-release-path/field-address-release-helpers.json的
+owner附近候选0x1844b0d44，检查完整指令发现原ADD x0,owner,#64之后
+x0已被MOV覆盖，不能当作该字段传给释放helper。这只是静态候选，非命中
+最后owner的证据。分析脚本/反汇编保留，避免再次只按邻近指令判语义。
+
+## CARenderer 生命周期回收实验（待设备结果）
+
+保持guest/model/window、queue和目标texture，仅每16帧在GPU fence完成/
+readback之后先drain当前frame pool，再release实际CARenderer；清空本地
+renderer/context/root标记，让下帧走原构造与context→layer绑定流程。
+不重复之前只setLayer:nil导致静态帧的候选，也不将简单资源下降当通过。
+先drain是因为当前真实CB完成回调会在其析构路径执行，不能先销毁它们
+capture的renderer context再让回调运行。失败仍poison target，避免盲分配。
+新增rendererRetirements计数，仅作16帧诊断，不宣称这是最终缓存策略或
+已修内存。先固定ContentB控制，再固定filled单A100秒观察跨多个回收边界
+的真实hash/Timer/HTTP；若静态/丢帧或texture继续线性增长则撤回候选。
+没有重打cache、新guest包名或新Rust target；磁盘仍高于8GiB。
+
+
+## 16帧释放失败：定位到缺少 MTLResource.heap
+
+renderer-retire控制PID30321、37.67秒同hash通过。但单A PID31809
+52.9秒即finished=true：scenePaints14、layerRenderFrames16、retirements0、
+targetBusy/poisoned=true，fence16创建/15释放。阶段9发生SIGSEGV后经旧
+scene恢复路径返回dyld-returned-unexpectedly；terminalSignal0/PC0不能
+据此称没有故障，ProbeSignal已保存真实pc0x6058900f30与栈。不重启同一
+失败guest冒充持续通过；按明确stop-after-observation保存截图/日志后停止。
+
+该旧observer记录finished却退出码0，仅表示采集结束，容易被误读。现
+增加guestFinishedDuringObservation/observationEndReason；实际看到终态时
+先保存证据与截图、执行明确请求的cleanup，再报非零，不自动restart。
+正常观察时限届满标duration-elapsed，不将超时视作guest终止。新增三个
+HDC边界重放测试：真实终态字段触发失败且不重启、请求的清理先于报错、
+正常有界观察不假称终止；3/3通过，既有managed观察测试1/1通过。
+测试不装包/不调用设备，不作为设备渲染验收。原失败真实记录仍保留。
+
+在下一build覆盖调试ELF之前，通过已记录deallocImp0x6055ab1008与真实
+ELF符号0x771008求load bias0x6055340000。实际故障栈frame0指向
+MethodSignatureForSelector:602（ELF0x7715d8），并非Dealloc；frame9/10
+映射CallVoid与hm_ca_renderer_render_layer:3872，即renderer release调用，
+而不是前面的pool drain。原symbolizer/nm结果与来源说明保存在
+renderer-retire/native-fault-symbolization.json，后续不能拿新build符号
+直接解释旧PC。frozen源码第3872行和签名HSP均保留，可交叉核对。
+
+guest frame3对应QuartzCore0x184503ef4，之前一条BL到0x18801a6b0，
+cache-selector实际解出heap；后续0x18801b170是makeAliasable，仅heap
+非nil才调用。缺heap导致进入通用MethodSignatureForSelector，内部枚举
+全局协议列表时fault；不能把它简化为所有协议数据都坏或盲跳过析构。
+本机Xcode iPhoneOS SDK MTLResource.h:310-314明确heap为nullable，
+非heap分配资源返回nil。当前Rust new_texture/new_buffer路径均直接分配，
+native没有newHeap路径，所以给Texture/Buffer实现真实heap=nil是正确
+API语义，不是伪造GPU能力。增加metalResourceHeapQueries计数验证命中。
+
+先恢复已测handler-dispose常用代码/安装包；加入heap实现后的非周期清理
+源码单独冻结standalone-heap-source/，再只为实验恢复16帧retire逻辑。
+renderer-retire-heap/冻结新HSP/三份源码/hash，保留新native-symbols.txt。
+其ContentB PID38677、37.56秒同hash通过，正进行固定filled单A100秒。
+成功与否以跨多个实际回收边界的新hash/计时/HTTP及live资源判断，未提前
+写成稳定内存修复。磁盘13GiB，唯一main与现有target/cache仍保留。
+
+
+## heap 修正越过原 fault，但周期退役仍阻塞：撤回周期策略
+
+renderer-retire-heap单A PID40085最后约100.2秒：paint停在14、retirements0、
+heapQueries1、buffer从3降至1、texture19，root仍finished=false。真实HTTP
+worker继续（保存network1160）而NSTimer停在ticks15。只能称清理未完成/
+主线程业务停滞，不能称guest已终止，也不能将网络还活着当双端通过。
+此观察按预先明确stop-after-observation停止，日志有force-stop成功；
+不是依据时限推断进程自行死亡。未继续启用16帧策略为常用修复。
+
+已恢复standalone-heap-source的非周期源码，只保留正确heap=nil、
+handler disposal观测与observer终态非零；新常用HSP冻结standalone-heap/，
+ELF确认无retire/contextVtable临时标记。ContentB PID37874、37.40秒同hash
+控制通过。现正在该包上150秒双App回归（dual/，start-second，故意保留
+同一host给后续display/input）；HTTP fixture预算300秒。尚未取得结果前
+不记新双App通过；测试结束要明确停止宿主/fixture，保留8GiB。
+
+## 已核对真实 command-buffer 生命周期方法，尚未接入
+
+发现一种待验证的时序解释：已完成CB若仍被持有，当前桥只在其析构路径
+执行Apple handlers，waitUntilCompleted只等待Rust而未通知Apple状态机。
+这不等于回调完全不执行，也不能仅凭差额指定是“首个”还是“最后一个”CB。
+需要在实际后端完成时派发，并保留每个buffer的exactly-once与所属guest。
+
+为查方法先在Mac原生Metal只枚举_MTLCommandBuffer（无设备/GPU提交），
+没有启动/安装iOS模拟器。command-buffer-completion/mac-methods.tsv仅作
+候选名，不能代替目标iOS证据。随后按实际iOS cache class export，使用
+cache-pointers解class+32→RO、RO+32→method list，得到106个方法。
+解析依据仓库已有Apple dyld源码：common/ObjCVisitor.cpp相对method格式、
+common/DyldSharedCache.h ObjCOptimizationHeader，当前flags0xe000000f，
+12字节entry；selector/types均相对缓存selector buffer base，IMP相对自身
+字段。不能把类型偏移错误当作普通相对entry。全106名称/类型可打印，
+ios-methods.json、原字节和decode_ios_methods.py均保留。
+
+目标实际方法：
+- didScheduleWithStartTime:endTime:error:，v40@0:8Q16Q24@32，IMP1a54de5dc。
+- didCompleteWithStartTime:endTime:error:，同类型，IMP1a54de154。
+- didSchedule:error:，v32@0:8Q16@24，IMP1a54de7e4仅RET，不可误用。
+- addScheduledHandler/addCompletedHandler及dealloc均已在同表验证。
+完整反汇编显示两个WithStartTime方法设置状态3/4、调用并清空handler链；
+dealloc也调用相同链处理函数。这解释了为何旧代码能在析构时看到回调。
+Mac check_lifecycle.m对零初始化真实_MTLCommandBuffer注册两个handler，
+用实际typed方法传0/0/nil后，释放前后scheduled/completed都恰为1；
+mac-lifecycle-result.json明确hardwareSubmission=false，不能称iOS GPU通过。
+
+下一步实现仍未进行：在backend真实Scheduled/Completed后、guest gate
+已重获且对应owner线程上，调用经类型校验的Apple通知方法一次。需要
+commit期间/等待完成前持有ObjC self，完成后正确归还；在frame fence后
+也排空仍存活的已完成facade，不能依赖dealloc。注意回调重入、锁外Apple
+调用、原helper清空链后dealloc不得重复调用，错误状态不得伪报Completed。
+0时间戳只表示未提供GPU计时，不虚构测量。是否由此解决清理等待/纹理
+增长，必须用同输入设备再验，当前没有提交或安装该时序修正。
+
+## 用户询问 Harmonios-stable 的用途
+
+实际git worktree list：main仍在Harmonios；Harmonios-stable是分支
+codex/recover-multiapp-network，c79d997，工作区干净，作为旧恢复对照。
+main artifacts/host-tools-target仍是到stable/artifacts/host-tools-target
+的符号链接，当前工具构建复用它，所以不能直接整目录删除。未在stable
+继续研发，也未因这个询问删除目录。另实际Git报告三个recovery旧条目
+prunable（gitdir指向已不存在路径）；与旧文档“recovery目录仍保留”的
+描述不同，不能未经检查依赖目录存在。本轮未执行删除/prune操作。
+
+
+## 非周期常用包双 App 回归与测试服务超时收尾
+
+standalone-heap HSP在同PID39493完成150秒双App观察，观察器正常
+observationEndReason=duration-elapsed，不将它写为guest终止；两次前台
+动作都执行。随后display/result.json=true，A三图Timer195→200→204、
+B160→165→170，分别与新手机收据/新非重放帧一致。未启用周期retire。
+
+接续操作超过HTTP fixture原300秒预算，原input/在任何点击前因缺新
+收据失败，false/error原样保留。实际pidof仍39493，没有重启宿主或重新
+安装以掩盖失败。memory-before-input-resume.log保存当时Total PSS862613kB、
+GL463188kB，这是单点内存，不是稳定/无增长证明。后续操作应由一个
+有finally cleanup的有界协调脚本执行，不将服务预算与人工接续时延分开。
+
+resume_input_bounded.py为同一PID启动新120秒fixture，输入检查预算90秒，
+finally再次核对PID后明确force-stop并SIGINT/wait自己创建的server子进程。
+input-resumed/result.json实际inputBusinessAcceptance=true：五轮十次交叉
+点击，每次目标+1、peer不变，两端clicks5。末条独立收据A ticks536/
+seq1089、B488/999；这不是仅150秒的照片，不能混淆时间。新服务与原
+服务的日志分开保留。input-resumed-cleanup.json确认观察到39493后停止
+成功；不杀其他PID，不留下泄漏实验长跑。source/guest/cache未切换。
+
+常用代码仅包含standalone heap API、原Block disposal观测、observer
+终态非零及其3个重放测试。原有managed观察测试也通过；diff/py_compile
+通过。不包含失败的周期retire、临时context/ISA读探针或尚未实施的
+Metal完成状态通知。当前纹理增长与清理等待问题仍未修，最新同包10次
+冷启动、原生生命周期/关闭回收重开等原goal验收仍未完成。
+
+本轮常用heap与观察器修正已提交main，两个提交见Git log。收尾
+工作区干净，测试宿主/fixture已停止；df当前19GiB可用（本轮起初13GiB），
+不将这个差额归因为未执行的清理。后续仍使用8GiB保护线。

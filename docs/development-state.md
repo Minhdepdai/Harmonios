@@ -3,7 +3,33 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
-## 2026-11-18 当前续接（优先）
+## 2026-11-18 午后续接（最新）
+
+先看当日专题最后几节，本轮heap/handler统计/observer修正已提交main；
+工作区干净，测试已停止。收尾df约19GiB，仍保留8GiB保护线。
+16帧CARenderer回收候选失败：第一次在renderer release查询未实现heap，
+进入全局协议转发fault；已按SDK给独立分配Texture/Buffer实现heap=nil。
+加入heap后越过fault，但主线程清理阻塞，timer停在15、HTTP worker继续。
+两次周期候选已撤回；不得作为正常默认包或称已修纹理增长。
+当前正常源码不含周期回收/临时vtable或ISA探针；HSP standalone-heap/，
+ContentB控制通过；同PID39493双App150秒观察、六张动态显示与十次交叉
+点击通过。原HTTP服务到期导致第一次输入前置检查失败；保持原PID，
+新有界服务补验后明确停止宿主和服务。详情见专题与standalone-heap/。
+单点PSS862613kB/GL463188kB，不当作内存稳定证明。
+新增observer发现真实finished终态时保存证据后报非零，正常预算届满不当
+作终止；3个HDC重放测试和既有managed测试通过。
+
+iOS真实_MTLCommandBuffer方法表106项已按dyld源码解码；已验证
+WithStartTime的didSchedule/didComplete实际ABI与清空handler逻辑。
+Mac纯CPU helper检查显示释放前后各恰调用1次，只是补充证据，不是iOS
+GPU验收。下一步接入真实backend完成通知，不能继续只依赖CB析构触发；
+尚未实施。保留回调owner、guest gate、self生命周期及exactly-once守卫。
+
+Harmonios-stable仍是干净c79d997旧恢复worktree，不是当前开发目录；
+main的唯一host-tools-target缓存仍符号链接到它，清理前必须迁移缓存。
+实际三个recovery目录当前已不存在，Git仅留prunable旧条目，本轮未删。
+
+## 2026-11-18 当前续接（较早）
 
 先读single-host-multiguest-2026-11-18.md。用户本轮优先按钮问题：
 标题倒置已在原legacy按钮修复，CATintedImage必须按ObjC类名识别，
