@@ -837,6 +837,13 @@ uint64_t TexturePixelFormat(void *self, void *);
 uint64_t TextureType(void *self, void *);
 uint64_t TextureUsage(void *self, void *);
 uint64_t TextureAPI(void *, void *) { return 2; }
+void *StandaloneResourceHeap(void *, void *)
+{
+    // All supported texture/buffer creation paths allocate standalone Vulkan
+    // resources. MTLResource.heap is nil for resources not created by MTLHeap.
+    Renderer().resourceHeapQueries.fetch_add(1, std::memory_order_relaxed);
+    return nullptr;
+}
 uint64_t TextureStorageMode(void *self, void *);
 uint64_t TextureCacheMode(void *self, void *);
 uint64_t TextureHazardMode(void *self, void *);
@@ -946,6 +953,7 @@ bool EnsureFacades()
         {"newDepthStencilStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewDepthStencil), "@24@0:8@16"},
     };
     const MethodSpec textureMethods[] = {
+        {"heap", reinterpret_cast<void *>(&StandaloneResourceHeap), "@16@0:8"},
         {"device", reinterpret_cast<void *>(&TextureDevice), "@16@0:8"},
         {"width", reinterpret_cast<void *>(&TextureWidth), "Q16@0:8"},
         {"allocatedSize", reinterpret_cast<void *>(&ResourceSizeAudit), "Q16@0:8"},
@@ -1016,6 +1024,7 @@ bool EnsureFacades()
         {"device", reinterpret_cast<void *>(&PipelineDevice), "@16@0:8"},
     };
     const MethodSpec realBufferMethods[] = {
+        {"heap", reinterpret_cast<void *>(&StandaloneResourceHeap), "@16@0:8"},
         {"device", reinterpret_cast<void *>(&BufferDevice), "@16@0:8"},
         {"length", reinterpret_cast<void *>(&BufferLength), "Q16@0:8"},
         {"contents", reinterpret_cast<void *>(&BufferContents), "^v16@0:8"},
@@ -2144,10 +2153,33 @@ void CommandBufferAddHandler(void *self, void *selector, void *block)
         }
         static HandlerAuditDescriptor descriptor {0, sizeof(HandlerAuditBlock),
             &CopyHandlerAudit, &DisposeHandlerAudit, "v16@?0@8"};
+        if (block && count <= 4) {
+            struct OriginalBlock { void *isa; uint32_t flags, reserved; void *invoke; const uintptr_t *descriptor; };
+            const auto *original = static_cast<const OriginalBlock *>(block);
+            const auto *originalDescriptor = reinterpret_cast<const uintptr_t *>(StripData(
+                reinterpret_cast<uintptr_t>(original->descriptor)));
+            const auto size = originalDescriptor[1];
+            std::ostringstream audit;
+            audit << "handler capture audit kind=" << (completed ? "completed" : "scheduled")
+                  << " size=" << size << " flags=0x" << std::hex << original->flags
+                  << " invoke=" << CodePointer<void *>(reinterpret_cast<uintptr_t>(original->invoke));
+            if (original->flags & (1U << 25))
+                audit << " dispose=" << CodePointer<void *>(originalDescriptor[3]);
+            if (size >= sizeof(OriginalBlock) && size <= 512) {
+                const size_t words = std::min<size_t>((size - sizeof(OriginalBlock)) / sizeof(uintptr_t), 4);
+                const auto *captures = reinterpret_cast<const uint8_t *>(block) + sizeof(OriginalBlock);
+                audit << " captures=";
+                for (size_t i=0; i<words; ++i) {
+                    uintptr_t value=0;std::memcpy(&value,captures+i*sizeof(value),sizeof(value));
+                    audit << value << ',';
+                }
+            }
+            Log("INFO", audit.str());
+        }
         HandlerAuditBlock wrapper {Renderer().runtime.stackBlockClass, (1U << 25) | (1U << 30), 0,
             &InvokeHandlerAudit, &descriptor, block, Renderer().runtime.block_copy, Renderer().runtime.block_release,
             completed ? &Renderer().completedHandlerInvocations : &Renderer().scheduledHandlerInvocations,
-            nullptr, &Renderer()};
+            completed ? &Renderer().completedHandlerDisposals : &Renderer().scheduledHandlerDisposals, &Renderer()};
         CodePointer<AddHandler>(reinterpret_cast<uint64_t>(implementation))(self, selector, block ? &wrapper : nullptr);
     } else {
         Log("ERROR", "command handler inherited implementation unavailable");

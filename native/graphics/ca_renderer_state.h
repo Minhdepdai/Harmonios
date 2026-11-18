@@ -153,8 +153,10 @@ struct RendererSessionState {
     uint64_t devicesBeforeRegistration = 0;
     std::atomic<uint64_t> commandBufferDisposals {0};
     std::atomic<uint64_t> textureCreationAudits {0};
+    std::atomic<uint64_t> resourceHeapQueries {0};
     std::atomic<uint64_t> completedHandlerRegistrations {0}, scheduledHandlerRegistrations {0};
     std::atomic<uint64_t> completedHandlerInvocations {0}, scheduledHandlerInvocations {0};
+    std::atomic<uint64_t> completedHandlerDisposals {0}, scheduledHandlerDisposals {0};
     std::atomic<uint64_t> handlerAuditSelfTestsPassed {0};
     std::atomic<uint64_t> completedCallbacksWithoutHandle {0}, completedCallbacksWithCompletedHandle {0};
     std::atomic<uint64_t> textureSizeQueries {0}, textureSizeLast {0}, deviceSizeQueries {0}, deviceSizeLast {0};
