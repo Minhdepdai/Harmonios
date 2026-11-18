@@ -157,6 +157,13 @@ pub fn resources(source: &Path, out: &Path, paths: &[String]) -> Result<Value> {
         .as_array_mut()
         .ok_or("invalid resource sources")?
         .push(j!({"root":source,"systemVersion":version,"files":files}));
+    // Resource hashes change even when paths and byte counts do not. Bind the
+    // device staging marker to this manifest revision, without reading the
+    // multi-GB cache again just to update small resource files.
+    manifest.as_object_mut().unwrap().remove("contentId");
+    manifest["contentId"] = j!(hash(
+        &serde_json::to_vec(&manifest).map_err(|e| e.to_string())?
+    ));
     write_json(&out.join("manifest.json"), &manifest)?;
     Ok(j!(files))
 }

@@ -220,3 +220,8 @@ Swift exclusivity检查；新探针继续读touch/paint边界，仍未交付为�
 测试已包含bounded history；把包装的expected同步实际检查范围。
 renderer两项通过，直接-O2 native诊断测试亦通过。没有降低断言。
 将纯CPU优化与资源缓存失效分别提交main，临时图形/TLS探针不提交。
+
+main 0f8ea20提交诊断CPU优化、renderer包装校准与完整研发记录。
+资源marker提交仅包含可选manifest revision的生产/消费与回归测试；
+不提交Apple固件、生成HAP/HSP、密钥或一次性图形/TLS探针。该提交
+解决资源更新失效，不能当作默认Glass已稳定的承诺。

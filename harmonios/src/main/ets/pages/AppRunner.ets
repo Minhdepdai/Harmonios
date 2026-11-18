@@ -31,6 +31,7 @@ interface TargetManifest {
 
 interface SysrootManifest {
   files: string[];
+  contentId?: string;
 }
 
 interface CompatReport {
@@ -50,6 +51,7 @@ interface FrameDiagnostics {
 }
 
 interface StagingMarker {
+  contentId?: string;
   files: string;
   bytes: number;
 }
@@ -302,7 +304,7 @@ struct AppRunner {
         if (fs.accessSync(stagingMarkerPath)) {
           try {
             const marker = JSON.parse(readTextFile(stagingMarkerPath)) as StagingMarker;
-            if (marker.files === JSON.stringify(sysrootFiles)) {
+            if (marker.files === JSON.stringify(sysrootFiles) && marker.contentId === sysrootManifest.contentId) {
               let bytes = 0;
               for (const relative of sysrootFiles) {
                 bytes += fs.statSync(`${sysrootDirectory}/${relative}`).size;
@@ -332,7 +334,7 @@ struct AppRunner {
           }
           stagedBytes += fs.statSync(path).size;
         }
-        writeTextFile(stagingMarkerPath, JSON.stringify({ files: JSON.stringify(sysrootFiles), bytes: stagedBytes }));
+        writeTextFile(stagingMarkerPath, JSON.stringify({ contentId: sysrootManifest.contentId, files: JSON.stringify(sysrootFiles), bytes: stagedBytes }));
         } else {
           hilog.info(0x484d, 'AppRunner', 'Reusing previously staged sysroot at %{public}s', sysrootDirectory);
         }
