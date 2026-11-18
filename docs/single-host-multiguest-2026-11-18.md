@@ -35,7 +35,8 @@ verify_counter_button.py只读原截图并裁取固定按钮区做OCR/四角像�
 bridge成功，安装协调kickstart仍timeout，残留launchctl PID40140已终止；
 协调服务仍spawn scheduled/runs50，原生参考仍未完成。未重置模拟器数据。
 另试直接simctl spawn UIKit离屏参考工具，编译成功但SIGTRAP退出，
-无图像，不作为原生参考证据，源码保留probes/ButtonAppearance。
+无图像，不作为原生参考证据；失败源码保留于
+artifacts/multiguest-20261117/button-native-reference/source/NativeReference.m。
 
 Guest.m新增编译期BUTTON_APPEARANCE：0保留原legacy、1真实UIKit filled
 配置+Large圆角、2真实UIKit glass配置；不在宿主统一强制圆角或绘制替代按钮。
@@ -119,3 +120,77 @@ Hash精确恢复到其input目录，验证包继续用实际设备通过的冻�
 纹理增长、原生生命周期、关闭/join/回收重开、resize与最新10次冷启动
 仍未完成，原goal保持active。RR诊断冻结包可后续恢复用于追600x260
 文字纹理最后ownership；不要丢失这次已验证的正常按钮能力。
+
+## 正常按钮检查点之后恢复纹理RR诊断
+
+上一goal轮为progress：0a92feb已提交按钮修正与多App回归证据。当前main
+干净、手机原地址在线、旧宿主与fixture已停止，磁盘14GiB/保留8GiB。
+恢复11月17日已冻结但未跑Counter的RR诊断：对应三个源文件在a632d29
+到0a92feb之间没有变化，只重放这三文件的诊断，不覆盖新按钮两处scene
+代码。输入保持已验证filled A/B原HAP与Mach-O SHA，不重新生成guest。
+保留首8份/至多128条600x260文字纹理retain/release/caller日志及累计计数。
+显式RR转发会改变ObjC custom-RR路径，因此仍是诊断，不能只看资源减少
+就宣称生命周期已修复；先控制、再有界单A，核对真实动态帧。
+
+
+## APFS 恢复时间戳导致实际编译输入陈旧
+
+恢复 RR 三文件后的第一次 HSP 构建虽然 2.041 秒 success，Ninja 未重编译；
+解压签名 HSP 的 libharmonios.so 检查，缺 texture ownership 与新计数字符串。
+未将该包安装或记为 RR 测试。旧源 mtime 1794930476 早于 object 1794931193；
+显式 touch 三个恢复源码后 8.718 秒构建才包含诊断。随后增加 loaded UUID
+观测字段，texture-ownership-build-identity.log 6.493 秒成功，实际 ELF 同时
+包含 RR、sourceImageUuid、CATintedImage。冻结在 texture-ownership-filled/，
+manifest 保存基准 commit、源码 hash、签名 HSP hash；没有重打 cache。
+
+同类问题也发生在 guest：staging-mtime-proof/before.json 的 raw executable
+已是已验证 filled SHA711648ac…83305，但 abi-plan.json 仍记 Glass-pattern
+SHAf87913e9…80107，source mtime 早于 plan。此前安装的 HAP 是直接复制的
+冻结 filled，不能把中间状态错误写成已经部署了错误图像。
+stage_inputs.py 现于 APFS clone 后 touch executable，保持内容 hash 但使
+Ninja 重新打包。重新 staging 原 filled 输入并构建 A 10.058 秒，after.json
+的 source 与 abi-plan SHA 相同。B 输入也 touch；B 当前签名 HAP 仍为已验证
+冻结 filled，不把未重建 B 的旧 plan 宣称通过。
+
+新增 verify_packaged_guest.py：校验 HAP raw manifest SHA，解析真实 Mach-O
+LC_UUID，要求该 UUID 出现在同包实际 native target ELF。A 重建包通过，
+UUID d61d99aeb6234ada810a4753765dac21。用真实 filled raw + 真实旧 Glass
+native ELF 构造未签名 negative-stale-native.zip，预检实际拒绝；该负例
+从未安装。该 witness 是输入身份检查，不是所有 AOT 转换的正确性证明。
+observe_dualcounter 在安装前执行预检；新 runtime 从实际 target descriptor
+有界解析并缓存 UUID，通过 sourceImageUuid 导出，observer 将其与包身份
+比较；旧冻结 runtime 无字段仍可观察，但不声称完成 loaded UUID 对照。
+设备不能读回整个已安装 HAP，仍区分包哈希、安装回执与 loaded image。
+Python 三工具 py_compile 通过。磁盘 15GiB，保留 8GiB，不新增 worktree。
+
+
+## RR 有界设备结果与恢复
+
+texture-ownership-filled/content-control：PID57087，40.19秒与基线相同
+0x194bab7ffe1a76a5、1272x2860 出帧，sourceImageUuid 字段存在。
+同一新 runtime 单 A PID58052 观察100.59秒，loaded UUID 与包预检匹配；
+62 paint/0失败、66 texture creates/live、retain2/release0/dealloc0，buffer3。
+首8份600x260诊断仅观察 create(refs1)，没有进入其审计 retain/release 方法；
+不能据此排除 ObjC 优化 RR 或直接底层调用，也不能声称已找到最后释放者。
+124 completed callback 全部保持有效 Completed handle，缺 handle 为0。
+真实 Timer63/HTTP131，新手机HTTP收据独立保存。appearance/result.json
+正向标题及圆角为true。观察按明确计划停止宿主，非崩溃或超时当终止。
+
+该诊断未修纹理增长，不作为常用默认实现：已冻结源码/HSP后撤回这次
+显式 texture RR override 与计数，只保留已测 loaded UUID 的观测功能。
+下一步应追实际持有者/底层RR路径，不能再以完成回调不存在作为前提。
+本轮用户要求的方向/圆角已有0a92feb与双App十次输入证据；Glass仍是
+已量化缺口，不能写成完整效果已修复。
+
+
+## 常用 runtime 收尾与新检查点
+
+撤回诊断 RR 后 main 常用 HSP 构建 6.641 秒成功，签名 ELF 确认保留
+CATintedImage/sourceImageUuid，且不含 texture ownership 诊断。冻结
+normal-button-identity/runtime-1000041.hsp 及 manifest。该常用包重新安装后
+ContentB PID61074、37.78秒实际同hash控制通过，loaded UUID
+字段存在；只称单次控制，不扩大为两App/十次重启/Glass通过。随后明确
+force-stop 成功，避免测试持续增长；Counter A/B 保持正常 filled 安装。
+HTTP fixture 已按150秒预算自行退出，无挂起观察器。当前 main 提交输入
+暂存mtime、包内native身份预检与loaded UUID观测功能；纹理RR仅留诊断
+归档，不进入常用默认实现。按钮方向/圆角仍以0a92feb双App设备验收为据。

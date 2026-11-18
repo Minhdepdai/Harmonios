@@ -18,14 +18,27 @@ Glass已实际请求并做条纹对照：PID39293的按钮内部过渡0.816px、
 需区分UIKit效果策略/SDK/AX/scene traits与实际滤镜路径。原生模拟器安装协调
 服务阻塞，原生完整截图参考尚未取得；失败源码/采样/取消与恢复均有记录。
 
-最终已恢复并安装button-filled冻结A/B HAP，校验本地SHA且模块安装回执成功；
-宿主有意停止，未留下泄漏测试长跑。source/runtime/guest哈希与截图/OCR、
-input/display/appearance结果在artifacts/multiguest-20261118/button-filled/。
-新builder保存源码/builder快照与编译命令；stage_inputs只换小target并先APFS备份。
-main唯一研发目录，磁盘约14GiB，守住8GiB，无新worktree/target/cache重打。
-原goal active：纹理增长、原生生命周期、关闭/join/回收重开、resize及最新冷启动
-重复门槛仍未完成。RR追踪候选仅旧ContentB控制通过，未跑Counter，冻结包
-保留在11月17日目录；不要将其当作已验证修复或覆盖正常按钮检查点。
+按钮修正提交main 0a92feb，双App的input/display/appearance结果与冻结
+filled HAP保留artifacts/multiguest-20261118/button-filled/。新builder保存
+源码与命令快照，stage_inputs只换小target并先APFS备份。
+
+发现恢复旧时间戳导致Ninja沿用旧native中间产物：stage_inputs现touch
+executable强制重新打包，A实测source/abi-plan SHA一致。新增
+verify_packaged_guest.py在安装前校验manifest SHA和LC_UUID在native ELF
+中的身份witness，真实Glass native+filled raw负例实际拒绝且从未安装。
+runtime新sourceImageUuid读取实际target descriptor；observer可比较包与
+loaded image（旧runtime无字段不冒充已测）。这是图像身份检查，不等于
+完整AOT正确性或设备安装包全字节readback。
+
+纹理RR有界诊断实际跑单A PID58052：100.59秒62paint/0失败，Timer63/
+HTTP131，loaded UUID相同且正向圆角再通过；texture66持续增长、buffer3，
+124完成回调handle有效，首8动态纹理只见create未进审计RR方法。诊断未修
+泄漏，已冻结到texture-ownership-filled/，撤回显式RR override，保留
+loaded UUID功能。常用无RR新HSP位于normal-button-identity/；设备控制及
+收尾状态见当日专题末尾，不沿用诊断包作为正常默认产物。
+main唯一研发目录，磁盘约15GiB，守住8GiB，无新worktree/target/cache重打。
+原goal active：纹理增长、原生生命周期、关闭/join/回收重开、resize及最新
+冷启动重复门槛仍未完成。完整Liquid Glass仍未验收。
 
 ## 2026-11-17 当前续接（优先）
 

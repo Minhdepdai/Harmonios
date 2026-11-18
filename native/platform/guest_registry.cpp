@@ -24,6 +24,7 @@ namespace {
 struct GuestRecord {
     uint64_t id=0;
     const uint8_t *sourceImage=nullptr;
+    std::string sourceImageUuid;
     std::shared_ptr<HmGuestSessionOwner> owner;
     std::thread root;
     std::mutex statusMutex,joinMutex;
@@ -35,6 +36,28 @@ struct Registry {
     std::map<uint64_t,std::shared_ptr<GuestRecord>> records;
     uint64_t nextId=1000;
 };
+std::string SourceImageUuid(const HmTargetDescriptor &target) {
+    if(target.span<32)return {};
+    auto word=[&](size_t at){uint32_t value=0;std::memcpy(&value,target.image+at,4);return value;};
+    if(word(0)!=0xfeedfacfU)return {};
+    const uint32_t count=word(16),bytes=word(20);
+    if(count>4096||uint64_t(bytes)+32>target.span)return {};
+    size_t offset=32,limit=32+bytes;
+    for(uint32_t i=0;i<count;++i) {
+        if(offset+8>limit)return {};
+        const uint32_t command=word(offset),size=word(offset+4);
+        if(size<8||size>limit-offset)return {};
+        if(command==0x1b) {
+            if(size<24)return {};
+            static const char hex[]="0123456789abcdef";
+            std::string result;result.reserve(32);
+            for(size_t n=offset+8;n<offset+24;++n) {const uint8_t b=target.image[n];result+=hex[b>>4];result+=hex[b&15];}
+            return result;
+        }
+        offset+=size;
+    }
+    return {};
+}
 Registry &Sessions() {static auto *registry=new Registry;return *registry;}
 std::shared_ptr<GuestRecord> Find(uint64_t id) {
     auto &registry=Sessions();std::lock_guard<std::mutex> lock(registry.mutex);
@@ -86,7 +109,7 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
     error=ExpectedTarget(*target,executable,expected);if(!error.empty())return 0;
     auto record=std::make_shared<GuestRecord>();record->owner=std::make_shared<HmGuestSessionOwner>();
     error=record->owner->Prepare(target,expected.data(),expected.size());if(!error.empty())return 0;
-    record->id=registry.nextId++;record->sourceImage=target->image;
+    record->id=registry.nextId++;record->sourceImage=target->image;record->sourceImageUuid=SourceImageUuid(*target);
     auto &owner=*record->owner;owner.executable=executable;owner.sysroot=sysroot;
     owner.session.logicalPid=record->id;owner.session.diagnosticTimeoutSeconds=0;
     if(surface) {
@@ -160,6 +183,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
      }}
     std::ostringstream out;
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
+       <<",\"sourceImageUuid\":\""<<record->sourceImageUuid<<"\""
        <<",\"surfaceVisible\":"<<(visible?"true":"false")<<",\"surfaceAttached\":"<<(attached?"true":"false")
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")

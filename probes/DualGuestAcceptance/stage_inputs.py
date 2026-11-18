@@ -52,6 +52,8 @@ for tag, module, source, target, previous, entry in plan:
     shutil.rmtree(target / 'bundle')
     shutil.copytree(source, target / 'bundle', copy_function=clone)
     clone(source / previous['executable'], target / 'executable')
+    # APFS clones can retain an old mtime. Ninja must repack restored bytes.
+    (target / 'executable').touch()
     previous['sha256'] = entry['executableSha256']
     previous['sourceIPA'] = entry['ipa']
     previous['bundleFiles'] = sorted(str(x.relative_to(source)) for x in source.rglob('*') if x.is_file())

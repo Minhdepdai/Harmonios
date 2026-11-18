@@ -6,6 +6,7 @@ one PASS. A timeout leaves the current host available for diagnosis.
 """
 import argparse,hashlib,json,re,shutil,subprocess,time,zipfile
 from pathlib import Path
+from verify_packaged_guest import inspect_guest_package
 ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 HOST='fun.oboard.hamintosh'
@@ -33,7 +34,7 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30,s
             info=json.loads(z.read('module.json'))
             if info['app']['bundleName']!=HOST or info['app']['versionCode']!=1000041 or info['module']['name']!=module:raise RuntimeError('package identity mismatch')
             if any(n.endswith('/libharmonios.so') or 'libhm_ioscache' in n for n in z.namelist()):raise RuntimeError('feature embeds shared library')
-        packages[tag]={'path':str(hap),'sha256':hashlib.sha256(hap.read_bytes()).hexdigest()}
+        packages[tag]={'path':str(hap),'sha256':hashlib.sha256(hap.read_bytes()).hexdigest(),**inspect_guest_package(hap,module)}
     (output/'packages.json').write_text(json.dumps(packages,indent=2)+'\n')
     if install:
         call('intentional-stop','shell','aa','force-stop',HOST)
@@ -74,6 +75,10 @@ def run(device,output,seconds,install,start_second=False,background_seconds=30,s
         # The guest's own report supplies logical PID -> A/B identity. New
         # continuous records stay usable after first-frame logs leave hilog.
         identities={e['pid']:e['guest'] for e in guest if e.get('guest') in APPS and 'pid' in e}
+        for handle,state in states.items():
+            tag=identities.get(int(handle))
+            if tag and 'sourceImageUuid' in state and state['sourceImageUuid']!=packages[tag]['sourceImageUuid']:
+                raise RuntimeError('loaded native guest UUID differs from the package input; preserve the host and inspect deployment')
         for handle,report in native_frames.items():
             if handle in identities:frames['org.harmonios.dualcounter.'+identities[handle].lower()]=report
         def network(tag):
