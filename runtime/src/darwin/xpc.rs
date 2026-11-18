@@ -116,6 +116,8 @@ struct LocalMessage {
     bytes: [u8; LOCAL_MESSAGE_BYTES],
     length: usize,
     port: u32,
+    auxiliary: [u8; 128],
+    auxiliary_length: usize,
 }
 
 impl Default for LocalMessage {
@@ -124,6 +126,8 @@ impl Default for LocalMessage {
             bytes: [0; LOCAL_MESSAGE_BYTES],
             length: 0,
             port: 0,
+            auxiliary: [0; 128],
+            auxiliary_length: 0,
         }
     }
 }
@@ -789,6 +793,17 @@ pub(super) fn send_local(
     address: u64,
     message_size: usize,
 ) -> u32 {
+    send_local_with_auxiliary(process, _frame, address, message_size, &[])
+}
+
+pub(super) fn send_local_with_auxiliary(
+    process: &Process,
+    _frame: &TrapFrame,
+    address: u64,
+    message_size: usize,
+    auxiliary: &[u8],
+) -> u32 {
+    if auxiliary.len() > 128 { return INVALID_DATA; }
     let Some(read) = process.copy_in else {
         return INVALID_DATA;
     };
@@ -832,6 +847,9 @@ pub(super) fn send_local(
         slot.bytes.fill(0);
         slot.length = message_size;
         slot.port = port;
+        slot.auxiliary.fill(0);
+        slot.auxiliary[..auxiliary.len()].copy_from_slice(auxiliary);
+        slot.auxiliary_length = auxiliary.len();
         if unsafe {
             read(
                 process.host_context,
@@ -923,6 +941,8 @@ fn requested_trailer(options: u64) -> Option<usize> {
 struct ReceiveLayout {
     address: u64,
     capacity: usize,
+    auxiliary_address: u64,
+    auxiliary_capacity: usize,
 }
 
 fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveLayout> {
@@ -931,6 +951,8 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
         return (a[2] == 0).then_some(ReceiveLayout {
             address: a[0],
             capacity: a[6] as u32 as usize,
+            auxiliary_address: 0,
+            auxiliary_capacity: 0,
         });
     }
     if a[2] >> 32 != 2 {
@@ -949,12 +971,11 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
     {
         return None;
     }
-    // This vertical slice carries an ordinary message, not an XPC auxiliary
-    // activity vector. A nonempty auxiliary output remains explicitly outside
-    // the boundary instead of being silently discarded.
-    if word(&vectors, 40)? != 0 {
-        return None;
-    }
+    let auxiliary_data = u64::from_le_bytes(vectors[24..32].try_into().ok()?);
+    let auxiliary_overwrite = u64::from_le_bytes(vectors[32..40].try_into().ok()?);
+    let auxiliary_capacity = word(&vectors, 44)? as usize;
+    let auxiliary_address = if auxiliary_overwrite != 0 { auxiliary_overwrite } else { auxiliary_data };
+    if auxiliary_capacity != 0 && (auxiliary_address == 0 || auxiliary_capacity < 8) { return None; }
     let data = u64::from_le_bytes(vectors[..8].try_into().ok()?);
     let receive_address = u64::from_le_bytes(vectors[8..16].try_into().ok()?);
     Some(ReceiveLayout {
@@ -966,6 +987,8 @@ fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveL
             data
         },
         capacity: word(&vectors, 20)? as usize,
+        auxiliary_address,
+        auxiliary_capacity,
     })
 }
 
@@ -1085,6 +1108,18 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             )
         } != 0
         {
+            return Some(RCV_INVALID_DATA);
+        }
+        // XNU drops auxiliary data when a receiver supplies no room. With
+        // room but no payload it writes the eight-byte EOF header instead.
+        let empty_auxiliary = [0u8; 8];
+        let auxiliary = if message.auxiliary_length == 0 {
+            &empty_auxiliary[..]
+        } else {
+            &message.auxiliary[..message.auxiliary_length]
+        };
+        if layout.auxiliary_address != 0 && layout.auxiliary_capacity >= auxiliary.len() &&
+            unsafe { write(process.host_context, layout.auxiliary_address, auxiliary.as_ptr(), auxiliary.len()) } != 0 {
             return Some(RCV_INVALID_DATA);
         }
         buffers.remove_local_message(index);

@@ -75,6 +75,15 @@ bool GuestWorkers::Stop() {
     }
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
+        void *hostStackBase = nullptr;
+        size_t hostStackSize = 0;
+        stack_t hostSignalStack {};
+        sigaltstack(nullptr, &hostSignalStack);
+        pthread_attr_t hostAttributes;
+        if (!pthread_getattr_np(pthread_self(), &hostAttributes)) {
+            pthread_attr_getstack(&hostAttributes, &hostStackBase, &hostStackSize);
+            pthread_attr_destroy(&hostAttributes);
+        }
         GuestSessionScope sessionScope(*session);
 #ifdef HM_HAS_AOT_TARGET
         HmTargetScope targetScope(cache->target.get());
@@ -260,11 +269,19 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     detail << ']';
                 }
                 worker.diagnostics += detail.str();
+                sigaltstack(nullptr, &hostSignalStack);
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx",
+                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx stackLow=0x%{public}llx stackHigh=0x%{public}llx hostStackLow=0x%{public}llx hostStackHigh=0x%{public}llx signalStackLow=0x%{public}llx signalStackHigh=0x%{public}llx signalStackFlags=%{public}d",
                     (unsigned long long)id, worker.primaryFault ? 1 : 0, worker.signal,
                     (long long)worker.syscall, (unsigned long long)worker.pc,
-                    (unsigned long long)worker.lr, (unsigned long long)worker.address);
+                    (unsigned long long)worker.lr, (unsigned long long)worker.address,
+                    (unsigned long long)(worker.allocation + Guard),
+                    (unsigned long long)(worker.allocation + Guard + Stack),
+                    (unsigned long long)reinterpret_cast<uintptr_t>(hostStackBase),
+                    (unsigned long long)(reinterpret_cast<uintptr_t>(hostStackBase) + hostStackSize),
+                    (unsigned long long)reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp),
+                    (unsigned long long)(reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp) + hostSignalStack.ss_size),
+                    hostSignalStack.ss_flags);
             }
             GuestWaitLeave();
         }

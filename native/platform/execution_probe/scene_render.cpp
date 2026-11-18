@@ -25,14 +25,25 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
 
+#if !defined(__APPLE__)
+    // The target reads touch/options as consecutive 32-bit stack words.
+    // AAPCS64 would put separate narrow parameters eight bytes apart. One
+    // eight-byte aggregate transports Darwin's actual stack layout intact.
+    struct HIDContactOptions { uint32_t touch, options; };
+    static_assert(sizeof(HIDContactOptions) == 8);
     using IOHIDEventCreateDigitizerEventFn = void *(*)(void *, uint64_t,
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-        double, double, double, double, double, bool, bool, uint32_t);
+        double, double, double, double, double, uint32_t, HIDContactOptions);
+#else
+    using IOHIDEventCreateDigitizerEventFn = void *(*)(void *, uint64_t,
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        double, double, double, double, double, uint32_t, uint32_t, uint32_t);
+#endif
     using IOHIDEventCreateDigitizerFingerEventWithQualityFn = void *(*)(void *,
         uint64_t, uint32_t, uint32_t, uint32_t,
         double, double, double, double, double,
         double, double, double, double, double,
-        double, double, uint32_t);
+        uint32_t, uint32_t, uint32_t);
     using IOHIDEventSetIntegerValueFn = void (*)(void *, uint32_t, int);
     using IOHIDEventAppendEventFn = void (*)(void *, void *);
     using CFReleaseFn = void (*)(const void *);
@@ -106,15 +117,20 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         }
 
         void *hitTestImp = lookup(window, "hitTest:withEvent:");
-        void *targetView = nullptr;
-        if (hitTestImp) {
-            targetView = reinterpret_cast<HitTestFn>(hitTestImp)(window, selector("hitTest:withEvent:"), touchX, touchY, event);
-        }
+        // UIKit binds a touch to its initial hit view for the entire sequence.
+        // A pressed switch can change its hit-test geometry; retargeting Up
+        // loses the recognizers that received Down.
+        void *targetView = phase == 0 ? nullptr : callObject(touch, "view");
         if (!targetView) {
-            void *rvc = callObject(window, "rootViewController");
-            targetView = rvc ? callObject(rvc, "view") : window;
+            if (hitTestImp) {
+                targetView = reinterpret_cast<HitTestFn>(hitTestImp)(window, selector("hitTest:withEvent:"), touchX, touchY, event);
+            }
+            if (!targetView) {
+                void *rvc = callObject(window, "rootViewController");
+                targetView = rvc ? callObject(rvc, "view") : window;
+            }
+            callObjects(touch, "setView:", targetView);
         }
-        callObjects(touch, "setView:", targetView);
 
         void *setPhaseImp = lookup(touch, "setPhase:");
         if (setPhaseImp) {
@@ -143,11 +159,17 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         void *handEvent = nullptr;
         if (createDigitizer && createFinger && setInteger && appendEvent && machAbs) {
             const uint64_t mTime = machAbs();
-            handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, false, true, 0);
+            const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
+            const bool isTouching = phase != 3 && phase != 4;
+#if !defined(__APPLE__)
+            handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0,
+                isTouching ? 1U : 0U, HIDContactOptions {isTouching ? 1U : 0U, 0});
+#else
+            handEvent = createDigitizer(nullptr, mTime, 3, 0, 0, mask, 0, 0, 0, 0, 0, 0,
+                isTouching ? 1U : 0U, isTouching ? 1U : 0U, 0);
+#endif
             if (handEvent) {
                 setInteger(handEvent, 0xb0019, 1);
-                const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
-                const double isTouching = (phase == 3 || phase == 4) ? 0.0 : 1.0;
                 void *finger = createFinger(nullptr, mTime, 1, 2, mask, touchX, touchY, 0.0, 0.0, 0.0,
                     5.0, 5.0, 1.0, 1.0, 1.0, isTouching, isTouching, 0);
                 if (finger) {
@@ -178,116 +200,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
 
             callObjects(application, "sendEvent:", event);
-            callObjects(window, "sendEvent:", event);
+            // UIApplication owns window, responder and gesture delivery.
+            // Replaying the same touch through each of those layers creates
+            // duplicate began sequences and corrupts recognizer touch counts.
 
-            std::vector<void *> viewsToDeliver;
-            if (targetView) viewsToDeliver.push_back(targetView);
-            void *controlClass = getClass("UIControl");
-            void *cur = targetView ? callObject(targetView, "superview") : nullptr;
-            while (cur && cur != window) {
-                if (controlClass && callObjects(cur, "isKindOfClass:", controlClass)) {
-                    viewsToDeliver.push_back(cur);
-                    break;
-                }
-                cur = callObject(cur, "superview");
-            }
-
-            void *touchSet = callObjects(getClass("NSSet"), "setWithObject:", touch);
-            for (void *v : viewsToDeliver) {
-                if (!v || !touchSet) continue;
-                if (phase == 0 && lookup(v, "touchesBegan:withEvent:")) {
-                    callObjects(v, "touchesBegan:withEvent:", touchSet, event);
-                } else if (phase == 1 && lookup(v, "touchesMoved:withEvent:")) {
-                    callObjects(v, "touchesMoved:withEvent:", touchSet, event);
-                } else if (phase == 3 && lookup(v, "touchesEnded:withEvent:")) {
-                    callObjects(v, "touchesEnded:withEvent:", touchSet, event);
-                } else if (phase == 4 && lookup(v, "touchesCancelled:withEvent:")) {
-                    callObjects(v, "touchesCancelled:withEvent:", touchSet, event);
-                }
-
-                void *gestures = callObject(v, "gestureRecognizers");
-                if (gestures) {
-                    size_t count = callCount(gestures, "count");
-                    for (size_t g = 0; g < count; ++g) {
-                        void *gr = callObjects(gestures, "objectAtIndexedSubscript:", reinterpret_cast<void *>(g));
-                        if (gr) {
-                            if (phase == 0 && lookup(gr, "touchesBegan:withEvent:")) {
-                                callObjects(gr, "touchesBegan:withEvent:", touchSet, event);
-                            } else if (phase == 1 && lookup(gr, "touchesMoved:withEvent:")) {
-                                callObjects(gr, "touchesMoved:withEvent:", touchSet, event);
-                            } else if (phase == 3 && lookup(gr, "touchesEnded:withEvent:")) {
-                                callObjects(gr, "touchesEnded:withEvent:", touchSet, event);
-                            } else if (phase == 4 && lookup(gr, "touchesCancelled:withEvent:")) {
-                                callObjects(gr, "touchesCancelled:withEvent:", touchSet, event);
-                            }
-                        }
-                    }
-                }
-
-                if (phase == 3) {
-                    void *switchClass = getClass("UISwitch");
-                    if (switchClass && callObjects(v, "isKindOfClass:", switchClass)) {
-                        bool curOn = callCount(v, "isOn") != 0;
-                        callObjects(v, "setOn:animated:", reinterpret_cast<void *>(!curOn), reinterpret_cast<void *>(0));
-                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Toggled UISwitch %{public}p to %{public}d and sent valueChanged", v, !curOn ? 1 : 0);
-                    }
-                    void *sliderClass = getClass("UISlider");
-                    if (sliderClass && callObjects(v, "isKindOfClass:", sliderClass)) {
-                        using SetFloat = void (*)(void *, void *, float, bool);
-                        if (lookup(v, "setValue:animated:")) {
-                            reinterpret_cast<SetFloat>(lookup(v, "setValue:animated:"))(v, selector("setValue:animated:"), 0.8f, false);
-                        }
-                        callObject(v, "setNeedsLayout");
-                        callObject(v, "layoutIfNeeded");
-                        callObject(v, "setNeedsDisplay");
-                        void *slLayer = callObject(v, "layer");
-                        if (slLayer) {
-                            callObjects(slLayer, "setContents:", nullptr);
-                            callObject(slLayer, "setNeedsLayout");
-                            callObject(slLayer, "layoutIfNeeded");
-                            callObject(slLayer, "setNeedsDisplay");
-                        }
-                        callObjects(v, "sendActionsForControlEvents:", reinterpret_cast<void *>(0x1000));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Updated UISlider %{public}p to 0.8 and sent valueChanged", v);
-                    }
-                    // UIButton tracking owns touchUpInside. Sending the action
-                    // again here duplicates a real click after touchesEnded:.
-                }
-            }
-
-            void *tbl = targetView;
-            void *tableClass = getClass("UITableView");
-            while (tbl && tbl != window) {
-                if (tableClass && callObjects(tbl, "isKindOfClass:", tableClass)) break;
-                tbl = callObject(tbl, "superview");
-            }
-            if (tbl && tableClass && callObjects(tbl, "isKindOfClass:", tableClass) && phase == 3) {
-                using PointMethod = void *(*)(void *, void *, double, double);
-                void *ipImp = lookup(tbl, "indexPathForRowAtPoint:");
-                void *ip = nullptr;
-                if (ipImp) {
-                    ip = reinterpret_cast<PointMethod>(ipImp)(tbl, selector("indexPathForRowAtPoint:"), touchX, touchY);
-                }
-                if (!ip) {
-                    void *idxPathClass = getClass("NSIndexPath");
-                    if (idxPathClass && lookup(idxPathClass, "indexPathForRow:inSection:")) {
-                        using IdxMethod = void *(*)(void *, void *, int64_t, int64_t);
-                        ip = reinterpret_cast<IdxMethod>(lookup(idxPathClass, "indexPathForRow:inSection:"))(
-                            idxPathClass, selector("indexPathForRow:inSection:"), 0, 0);
-                    }
-                }
-                if (ip) {
-                    callObjects(tbl, "selectRowAtIndexPath:animated:scrollPosition:", ip, reinterpret_cast<void *>(1), reinterpret_cast<void *>(0));
-                    void *del = callObject(tbl, "delegate");
-                    if (del && lookup(del, "tableView:didSelectRowAtIndexPath:")) {
-                        using SelectRow = void (*)(void *, void *, void *, void *);
-                        reinterpret_cast<SelectRow>(lookup(del, "tableView:didSelectRowAtIndexPath:"))(
-                            del, selector("tableView:didSelectRowAtIndexPath:"), tbl, ip);
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "Triggered tableView:didSelectRowAtIndexPath on delegate %{public}p", del);
-                    }
-                }
-            }
         }
 
         if (handEvent && cfRelease) {

@@ -725,3 +725,242 @@ UISlider强制0.8路径；本次未命中，后续即便命中也不能用作原
 fixture当前无持续重绘，三个texture没有增加。仍要在接续时查实际状态，
 不假设PID1019持续存在。原多guest目标未完成且未改变，当前先处理
 用户指定Toggle交互，再续资源诊断。
+
+
+## Toggle 输入回调分段诊断（进行中）
+
+开工读取文档、main干净、df19GiB，原PID1019仍实际存在。尝试只读
+dumpcatcher -p1019 -t1323，设备命令不存在，失败保留original-root-stack；
+没有因此重启或把观察超时当进程终态。下一步仅首4次scene event回调
+增加checkpoint，区分GuestSceneCalls初始化、UIApplication查找、HID符号
+解析、UITouch初始化、取event和hitTest。临时诊断不修改guest状态/回调，
+原源码已APFS克隆到toggle-input-route/baseline-*；小HSP构建后明确
+重启同一输入做可控诊断（原因是加载新增检查点，不是认为旧进程死了）。
+
+
+分段HSP构建8.142秒，ELF实际含checkpoint字符串；固定Toggle冷启
+PID4637/TID4871可出帧。点击仍只有宿主Down/Up，首次检查与稍后读取
+均sceneEventCallbacks0，没有进入新增callback日志，不能认定停在hitTest。
+HIDumper -h可用（--help不支持，失败保留），线程列表与process信息
+显示root有CPU活动；/proc/root wchan读为0，不等于有完整用户栈。
+下一诊断只改本地忽略的Toggle AppRunner，增加显式Want参数
+sampleGuestRoot=true，并仅第20/25/30个2秒poll请求原有NAPI sampler；
+默认Want不启用。原生sampler保留errno/SA_RESTART，仍可能影响等待，
+故只作诊断证据，不替代无采样回归。未开启所有App默认周期采样。
+原page备份和新增page快照在toggle-input-route/，profile临时模块行
+只为构建，结束恢复；guest Mach-O保持原hash/UUID。
+
+
+采样宿主小HAP7.698秒构建，显式Want启用后PID8004取三次样本：第一次
+在InspectWindow像素vector销毁，是短时取样点；后两次同一musl等待PC，
+原生FP链对应Rust xpc::receive→ipc::message2→Process::dispatch，证明
+能回到真正Mach等待，不能继续称root一直卡在首个回调。第三样本后
+点击捕获完整callback、HID解析、touch初始化与hitTest checkpoint。
+第一次复用observe脚本输出目录覆盖了launch-observation/初始截图路径；
+原observe-console仍保存首次完整结果，已抽取initial-route-observation，
+所有输入/采样原日志未覆盖。后续event-object/使用独立目录，避免重犯。
+
+只凭进入event obtained而未Deliver，曾考虑event=nil；实际新日志
+PID12575显示UIApplication _touchesEvent返回有效0x61d9588200，排除
+这个假设。缓存UIEvent方法表也只作辅助，不据旧iOS26头文件改构造。
+cache-symbol需--kind objc读取数据导出，默认code失败；UITouchesEvent
+未导出并不证明类不存在。UIEvent方法列表为相对list-list，解析四个
+候选头均合法，59项base方法可读，相关原字节/脚本保留。
+
+关键实际顺序：callback→touch popped→hitTest returned，紧接同TID
+Fast-path: dispatching pending touches，尚未完成前一个事件就嵌套进入
+旧Probe路径。源码允许swiftUIReady在任意idleMachReceive重试，未排除
+sceneEventDispatching/scenePainting；touch pending还会将已有CF事件源的
+Apple接收改成空poll。候选：所有scene注入边界拒绝活动callback/绘制；
+已有source时不再用pending touch强制poll；SwiftUI retry仅首个完成帧前。
+同时移除UISwitch强制setOn/sendActions兜底，避免伪通过或双翻转。
+此时尚未设备验证，不声称Toggle已修。保留checkpoint便于对照，最终
+会撤回临时日志与显式采样page，只保留验证过的功能修正。
+
+
+no-reentry候选小HSP6.271秒构建，PID14773约45.43秒首帧通过（不因
+首40秒无帧而重启）。点击后Down/Up完整进入Delivering touch，不再出现
+第一次事件半途Fast-path嵌套；sceneEventCallbacks2、paint2、0失败、
+poison=false，sampleCount0。但仍无valueChanged，不能宣称Toggle修复。
+实际图层树表明UISwitch的ModernVisualElement和leaf UIView位于中间
+层级。旧补充派发只处理leaf和最近UIControl的gestureRecognizers，跳过
+中间祖先。下一个候选保持原直接view/control跟踪，识别器改遍历完整
+命中view→window祖先链，并按对象去重每事件只调用一次；有界日志记录
+实际祖先/识别器类，仍不直接改Switch状态。是否正确需真实回调和像素
+验证；不能以识别器方法调用成功替代切换/长按验收。
+
+
+gesture-ancestors HSP6.165秒构建，PID16925约43秒首帧，实际日志确认
+ModernVisualElement含LongPress/Pan两个识别器、UISwitch有Tap、HostingView
+有SwiftUI gesture/hover；完整Down/Up均派发，但仍无valueChanged。这
+只证明祖先路径存在和派发，不把它写为正常Toggle通过。
+
+进一步发现实际ABI错误：现代码把
+IOHIDEventCreateDigitizerFingerEventWithQuality末尾range/touch声明为
+double，合计12个double；目标iOS实际0x18f0a15ac反汇编使用x5/x6/x7
+整型参数（range/touch/options），浮点参数仅d0..d7和栈上两个double。
+这意味着原调用未正确传递手指range/touch。直接按目标已验证ABI改为
+10 doubles + bool/bool/u32，同时让父hand的range/touch与实际phase一致，
+Up不再维持touch=true。当前尚未验收行为。旧third-party sweettouch仅
+作线索，不用其不同版本AppendEvent声明覆盖本cache。Apple官方源码
+浏览确认IOHID事件模型，但C用户态头路径404、GitHub API tree403均保留
+为失败，不冒称已取得该声明；本次签名证据来自实际cache反汇编。
+另加入有界GR state/numberOfTouches/isEnabled只读日志，检查识别器是否
+真正进入识别状态，不靠主观截图判断。
+
+
+HID ABI候选6.365秒构建，PID19416约42.98秒首帧。实际一手指Down后
+LongPress touches1、Pan touches3、Tap state5(Failed)，Up后仍无onChange。
+不能把ABI修正本身当业务通过。旧链先application sendEvent、再window
+sendEvent，再直接views/control和手势touchesBegan/Ended，存在同一事件
+多入口重放。下一候选仅UIApplication标准sendEvent入口，不再手动给
+window/view/GR派发；移除强制Switch/Slider改值及table delegate调用
+随旧重放一起消失。保留只读GR状态日志验证一手指不再变三个，必须
+重新验证原双Counter点击，不能以Toggle子目标替代已有能力。
+
+父IOHIDEventCreateDigitizerEvent实际反汇编还显示栈上连续两w参数
+（touch/options）；ELF与Darwin窄参数栈布局可能不同，这是另一待处理
+ABI点，当前未宣称所有HID字段已正确。AppendEvent实际目标读取x0/x1，
+没有照第三方新声明贸然改参。网页IOHIDEventTypes.h路径404，不能当
+已取得接口声明。
+
+
+application-only候选6.224秒构建，PID21214约44.5秒首帧；单点击Down
+后Pan touches从3降到1，Tap不再在Down立即Failed，但仍无valueChanged。
+原长按脚本当时只收HarmoniosTouch/Probe/State，没有检查终态；稍后
+完整状态发现longClick期间guest已经finished=true，不能将后续无画面
+误写为仅手势未响应。真实16:41:46.181发生MIG0xaf6/2806、request60
+未实现，根状态dyld-needs-darwin-call/signal5；Up16:41:47.179 handled0，
+因为guest已终止，而不是触摸队列只处理Down。完整终态和额外日志保留
+application-only/terminal-state.json、long-press-fault.log。没有因deadline
+自动重启，同一进程证据先保存，下一版因协议修正才显式冷启。
+
+本地Apple XNU osfmk/device/device.defs从2800编号，第6为
+io_registry_create_iterator(master, c_string[*:128] plane, u32 options,
+out iterator)；iokit/Kernel/IOUserClient.cpp:3264起给出服务端语义。
+当前本地registry尚未实现全plane遍历，候选严格校验master port、NDR、
+count/字符串终止/长度/完整包后返回真实kIOReturnUnsupported，不伪造
+空硬件或成功iterator。新增wire单测覆盖正确错误reply、无假端口、
+无NUL/超长/错误master负例。下一设备包另有首4次callback内请求原字节
+日志，验证真实60字节布局是否与规范一致；未提前称长按修复。
+
+
+registry-iterator14项IOKit单测通过，HSP12.969秒构建，但PID25121启动
+约2.94秒即出现worker原生SIGSEGV，root随后dyld-execution-cancelled，
+尚未进入UIKit/2806查询；这不是该协议设备验证通过。匹配当前ELF的
+0x7342c0/0x7348cc符号化为hm_convert_linux_dirents:220与
+hm_guest_read_directory:275；精确指令是栈局部参数store，不是目录数据
+解析的边界条件。故障地址5b56074ff0，尚无该worker allocation确切
+边界，不能直接断言栈溢出或扩大栈。读取/proc/25121/maps权限拒绝，
+已保存。下一版仅在实际worker错误日志增加已有分配的stackLow/High，
+不修改worker栈容量。旧错误完整保留，没有超时后盲重启。
+
+HID父参数adapter补充：目标ldp w8,w9读取incoming SP+0/+4。采用
+8字节{u32 touch,u32 options}聚合作为ELF传输参数，避免窄参数按8字节
+间隔存放；range单独传u32。Mac arm64裸汇编callee从incomingSP读64位
+的4项transport测试通过（0/1 contact × 0/0x12345678 options）。这只是
+ABI栈传输检查，不是iOS GPU/手势证明。首次Mac编译缺C++标准头失败，
+改无标准库头、明确SDK后成功，原源码和结果在hid_stack_probe*。
+当前磁盘16GiB（较前19GiB下降，未据此声称执行过清理），继续保留8GiB。
+
+
+packed-hid候选6.509秒构建，PID31769约2.7秒同类worker故障：
+实际worker stackLow5b81404000/high5b81484000，fault5b56056ff0在此
+范围之外，不能增加guest512KiB栈了事。更新当前匹配ELF，原生PC
+6055a742fc相对符号化仍需使用新偏移而非上一包7342c0；native-symbols
+与原日志均随包冻结。为区分native宿主栈与其他匿名区域，下一诊断只
+在worker线程进入guest之前通过pthread_getattr_np/attr_getstack读取
+自身原生stack范围，错误时一起记录，不改变分配/权限。
+当前主机时钟已到20:23，文档实验仍属11月18日；不将工具poll未出现
+新日志的间隔当guest继续健康运行的证明，两个observer均实际非零退出。
+
+
+host-stack包6.538秒构建，PID34071同一native栈store fault：worker
+stack5b81568000..5b815e8000、native pthread栈6057315000..6057415890，
+fault5b5605dff0两者都不在，不能增加native pthread容量了事。下一只读
+检查继承的sigaltstack范围，确认是否另有平台信号栈；源码当前无自行
+注册altstack，宿主平台可能已有，须取实际数据，不靠假设修改容量。
+三个新包的早期终态均留存，当前2806长按设备验证仍未达到。
+
+
+signal-stack包6.562秒构建，PID35627再次实际失败，记录signalStack
+5b56079000..5b56080000（0x7000=28KiB），fault5b56078ff0恰低于
+下界16字节；native/guest stack范围另在日志中。由此才确认备用
+信号栈溢出，未修改平台注册的sigaltstack或加大guest/native线程栈。
+目录路径Rust files::directory的4096字节缓冲和native read_directory
+的4096字节缓冲同时嵌套于trap栈，候选均改堆临时存储；C++采用
+nothrow并在失败时返回Darwin ENOMEM，容量/目录cookie/错误语义保持。
+这还不是所有trap路径栈预算合格的证明，先定向协议测试，再设备重验。
+
+目录堆缓冲候选：Rust files 11项通过，Mac native_file_stat通过；Mac
+不执行Linux getdents分支。directory-heap HSP13.493秒构建，PID37292
+约47.9秒真实Toggle首帧，启动信号栈故障恢复。并不代表所有trap栈合格。
+随后点击/长按仍失败：实际2806包60字节、IODeviceTree count13/options1
+与wire测试一致；20:34:48.947 root执行brk#1，MACH_SEND_INVALID_DATA
+0x10000002，pc60595f92fc/cache6058e38000，非原Unhandled MIG。
+终态finished=true，callbacks2/paint3；长按未验收。下一诊断只记录2806
+回包与早期失败Mach结果，区分协议回包和后续24字节通知，不伪造成功。
+证据toggle-input-route/directory-heap/。当前guest已终态，无HTTP服务。
+
+mach-result包PID41467首帧46.14秒。长按重现终止：2806 dispatched0/
+result0，reply id2906/status e00002c7，证明设备确收真实Unsupported。
+随后opts500000011（向量MQ、send-only、send timeout）本地唤醒消息
+result10000002。cache+7c12fc的brk静态字符串明确为Unable to send
+message to wake up port；故障不是2806本身，也不是玻璃shader证据。
+下一诊断冻结48字节向量，避免凭猜测放宽校验。2806单测正例改经真实
+ipc::message2路由，既有畸形/错误端口负例仍保留。
+
+wake-vector/PID43162冻结向量：普通消息24字节，第二向量send40/rcv128，
+非空活动附带数据。现有send_vector校验后专门拒绝普通FIFO附带向量，
+由此返回INVALID_DATA。Apple当前源码已小文件下载到证据目录（未拉仓库）：
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_kmsg.c
+put_vector_to_user明确无接收aux空间时可丢弃，有空间无payload写EOF头。
+候选为每条有界普通消息增加128字节aux存储，入队/通知仍真实、按guest
+隔离；本地接收有足够aux空间时copyout，无空间依XNU处理，失败保留消息。
+保留原严格aux头校验，本轮不是所有向量模式完整实现。新增40字节唤醒
+重放覆盖失败copyout后重收/无重复消息/scalar兼容接收，IPC42项通过。
+下一包local-aux设备重验，尚未称Toggle成功。
+
+local-aux/PID45590首帧42.48秒；原1.5秒长按不再brk退出，后采样running/
+finished=false、callbacks2/paint7/validFrames8、poison=false。无valueChanged，
+不能称切换通过。ROI前两张相同、第三张开关区域改变，仅说明动态按压
+画面，不是完整LiquidGlass。截图白底也无法判定背景模糊/折射。
+Down命中ModernVisualElement而Up重新hitTest变UIView；UIKit同一touch
+应保持初始view，候选仅Began命中/绑定，后续复用touch.view。下一包
+retained-hit独立验收。运行时全测试247通过/1原有ignored，跨guest同名
+端口隔离新增断言通过。磁盘15GiB，守8GiB，没有完整cache/新target。
+
+retained-hit/PID47062真实短点击Down/Up目标相同，仍无valueChanged；随后
+1.5秒长按在20:52:03.579收到原guest SwiftUI valueChanged/isOn=true。
+截图after-long.jpeg开关本体绿色，状态指示区仍红（像素255,56,59），
+不能把callback当SwiftUI完整刷新已通过，更不能称正常点击/Glass通过。
+首次短点ingress间隔95ms，分发期间331ms，时序是否影响仍待诊断，
+本轮未凭猜测新增延时或伪造timestamp。正常page源码已恢复；临时
+native checkpoint/GR/wire日志撤回；保留错误时guest/native/signal栈边界。
+clean-runtime冻结无临时trace小HSP，开始ContentB和同PID双Counter回归。
+profile仅移除本轮临时Toggle生成行，未改其他模块/签名。未提交待回归。
+
+clean-runtime无临时trace包ContentB/PID49756通过：38.16秒，hash
+194bab7ffe1a76a5、有效frame与logical/host隔离。双Counter回归协调器
+复用已有小包、HTTP服务330秒/观察150秒/显示与10次输入验证，finally
+匹配PID才force-stop并终止fixture；不留下泄漏测试长跑。设备验证期间
+只写文档/证据，未再修改部署的功能源码。最终Toggle脚本另存，待双App
+验收结束后复装普通原始page HAP；未提前写最终通过。
+
+clean-runtime双Counter/PID51134观察150.72秒，无guest终态；随后六张
+连续显示截图、十次交叉点击全部通过。UIApplication单入口没有破坏
+既有Counter输入，独立HTTP收据验证后台计时/网络和点击状态隔离。
+测试终于finally匹配PID后force-stop，fixture SIGINT退出；没有留下
+资源增长测试长跑。末次输入后PSS739715kB/GL331864kB，仍不能称内存
+稳定。已有线性纹理增长未修，整体goal继续active，非全部目标验收。
+最终普通Toggle页面复装/无探针包复验另存clean-runtime/final-toggle/。
+
+最终普通page复装成功，clean-runtime/final-toggle/PID54933：两个不同
+位置短点均0回调；两次长按收到true/false，sampleCount0。截图原生开关
+确实绿/灰变化，但SwiftUI状态区始终红；完整Toggle未通过。用户指出
+圆形thumb明显偏下、越出轨道；此前只核对回调/颜色漏检几何，这是本轮
+验收遗漏，明确撤回任何外观正常含义。正在继续查坐标/纹理合成，不做
+Switch专用硬编码offset来遮掩问题。首帧层树thumb UIImageView
+bounds43x43/frame(-6,-3,43,43)，track/父51x31；需进一步检查实际CGImage
+透明边界、contents配置和渲染结果，不能凭frame猜根因。CLI首次用不存在
+ca_layer*通配路径在zsh失败，改rg --files定位native/graphics后读取。

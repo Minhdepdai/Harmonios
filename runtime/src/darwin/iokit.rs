@@ -212,10 +212,13 @@ fn empty_reply(id: u32, local: u32) -> [u8; 44] {
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let id = (a[4] >> 32) as u32;
-    if !matches!(id, 2862 | 2865 | 2880 | 2881 | 2884 | 2816 | 2802) {
+    if !matches!(id, 2862 | 2865 | 2880 | 2881 | 2884 | 2816 | 2802 | 2806) {
         return None;
     }
     let remote = a[3] as u32;
+    if id == 2806 && (remote == 0 || remote != process.io_main_port.load(Ordering::Acquire)) {
+        return None;
+    }
     if id == 2884 && (remote == 0 || remote != process.io_main_port.load(Ordering::Acquire)) {
         return None;
     }
@@ -233,7 +236,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     {
         return None;
     }
-    if matches!(id, 2880 | 2881)
+    if matches!(id, 2806 | 2880 | 2881)
         && !process.ports.has_send(remote)
         && process.ports.has_receive(remote)
     {
@@ -275,6 +278,31 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         .iokit
         .with(|slots| {
             reap(slots, process);
+            if id == 2806 {
+                // XNU device.defs: io_registry_create_iterator(master, plane,
+                // options). This local registry does not implement whole-plane
+                // traversal. Return a genuine error, not a fake empty registry
+                // or a fatal unhandled Mach trap during UIKit gesture work.
+                let count = word(request, 36)? as usize;
+                if word(request, 0)? != 0x1513
+                    || request.get(24..32)? != NDR
+                    || a[5] as u32 != 0
+                    || word(request, 32)? != 0
+                    || !(2..=128).contains(&count)
+                    || size != 40 + align(count)? + 4
+                {
+                    return None;
+                }
+                let plane = request.get(40..40 + count)?;
+                if plane.last() != Some(&0) || plane[..count - 1].contains(&0) {
+                    return None;
+                }
+                let bytes = status_reply(id, local, 0xe000_02c7);
+                if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
+                    return Some(0x10004008);
+                }
+                return Some(0);
+            }
             if id == 2865 {
                 let selector = word(request, 32).unwrap_or(0xffff);
                 process
@@ -920,6 +948,58 @@ mod tests {
         }
         assert_eq!(message2(&process, &next), Some(0));
         assert_eq!(word(&memory, 32), Some(0xe00002c0));
+    }
+
+    #[test]
+    fn registry_plane_iterator_reports_unsupported_without_fake_port() {
+        let mut memory = [0; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        process.io_main_port.store(main, Ordering::Release);
+        memory.fill(0);
+        for (at, value) in [
+            (0, 0x1513),
+            (4, 60),
+            (8, main),
+            (12, local),
+            (20, 2806),
+            (36, 13),
+            (56, 1),
+        ] {
+            put(&mut memory, at, value);
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        memory[40..53].copy_from_slice(b"IODeviceTree\0");
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (60 << 32) | 0x1513,
+                ((local as u64) << 32) | main as u64,
+                2806 << 32,
+                (local as u64) << 32,
+                48,
+                0,
+            ],
+            ..Default::default()
+        };
+        let request = memory[..60].to_vec();
+        // Replay through the real router, not just the IOKit leaf handler.
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 0), Some(0x1200));
+        assert_eq!(word(&memory, 4), Some(36));
+        assert_eq!(word(&memory, 20), Some(2906));
+        assert_eq!(word(&memory, 32), Some(0xe000_02c7));
+        assert_eq!(used(&process), 0);
+        memory[..60].copy_from_slice(&request);
+        memory[52] = b'x';
+        assert_eq!(message2(&process, &frame), None);
+        memory[..60].copy_from_slice(&request);
+        put(&mut memory, 36, 129);
+        assert_eq!(message2(&process, &frame), None);
+        memory[..60].copy_from_slice(&request);
+        process.io_main_port.store(0, Ordering::Release);
+        assert_eq!(message2(&process, &frame), None);
     }
 
     #[test]

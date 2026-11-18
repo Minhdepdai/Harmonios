@@ -7,6 +7,7 @@
 #include "entry_prologue.h"
 #include "mach_receive.h"
 #include "render_server.h"
+#include "ca_renderer_state.h"
 
 namespace hm::probe {
 
@@ -97,6 +98,10 @@ bool DispatchDarwinTrap(int number, void *context)
     if (number != SIGTRAP || !context) return false;
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
+    // Event delivery and frame callbacks already own the guest main RunLoop.
+    // A nested Apple wait must not become another bootstrap/touch trampoline.
+    const bool sceneInjectionAllowed = !inspectingUiSnapshot &&
+        !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
     // Provision the QuartzCore render-server port global (verified write): the
     // guest's mach_port_type gate then passes and CA connects to the local stub,
@@ -140,7 +145,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
-        if (!sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -156,7 +161,7 @@ bool DispatchDarwinTrap(int number, void *context)
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
-        if (!sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -212,7 +217,7 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
+        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                 CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
                 CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -230,7 +235,7 @@ bool DispatchDarwinTrap(int number, void *context)
         state.pc = state.regs[30];
         trapCount.fetch_add(1, std::memory_order_relaxed);
 #if defined(HM_HAS_AOT_TARGET)
-        if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
+        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                 CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
                 CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -332,7 +337,8 @@ bool DispatchDarwinTrap(int number, void *context)
     // into a poll. A queued real message is still consumed; only an empty poll
     // becomes the safe scene-delivery boundary below.
     const bool touchPendingWait = CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
-    if (!guestWorker && (!sceneBootstrapAttempted || touchPendingWait) && activeGuest &&
+    if (!guestWorker && sceneInjectionAllowed &&
+            (!sceneBootstrapAttempted || (touchPendingWait && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))) && activeGuest &&
             frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
             !(frame.arguments[1] & 0x100) &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
@@ -536,7 +542,7 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     bool safeSceneIdle = false;
-    if (!guestWorker && !inspectingUiSnapshot && !CurrentSession().sceneFrameObserverReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted && uiSnapshot.window &&
+    if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneFrameObserverReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted && uiSnapshot.window &&
             CurrentSession().guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
         // Coalesce host resize notifications; mutate UIKit only when the
         // original guest main thread next reaches the audited scene boundary.
@@ -546,11 +552,12 @@ bool DispatchDarwinTrap(int number, void *context)
     }
     const bool swiftUIReady = CurrentSession().g_swiftUIRedLayerReady.load(std::memory_order_acquire);
 #if defined(HM_HAS_AOT_TARGET)
-    if (!guestWorker && !inspectingUiSnapshot && CurrentSession().appCodeExecuted && activeGuest &&
+    if (!guestWorker && sceneInjectionAllowed && CurrentSession().appCodeExecuted && activeGuest &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {
         if (!sceneBootstrapAttempted && idleMachReceive) {
             safeSceneIdle = SceneIdleStackMatches(state);
-        } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive) {
+        } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive &&
+                !CurrentSession().renderer->layerTarget.frames.load(std::memory_order_acquire)) {
             safeSceneIdle = true;
         } else if (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -564,7 +571,7 @@ bool DispatchDarwinTrap(int number, void *context)
     // dispatch_main can remain busy servicing real manager events and never
     // reach a CFRunLoop timeout. A successful main-thread workqueue return is
     // a scheduler boundary, not an arbitrary UIKit call-stack guess.
-    if (!guestWorker && !inspectingUiSnapshot && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && activeGuest &&
+    if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && activeGuest &&
             frame.number == 368 && (frame.arguments[0] == 4 || frame.arguments[0] == 0x40 ||
                 frame.arguments[0] == 0x100) && frame.result[0] == 0 &&
             !std::memcmp(activeGuest->base + 88, HM_TARGET_OBJC_CACHE_UUID, 16)) {

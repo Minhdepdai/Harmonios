@@ -101,6 +101,8 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(0x10000002); // MACH_SEND_INVALID_DATA
     }
     let mut message = [0u8; 24];
+    let mut auxiliary = [0u8; 128];
+    let mut auxiliary_size = 0;
     for index in 0..2 {
         let at = index * 24;
         let data = quad(&vectors, at);
@@ -114,7 +116,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
             // vector, not part of the XPC dictionary or a port descriptor.
             // Bound it to libsyscall's 128-byte auxiliary limit and validate
             // its header without placing a large buffer on the trap stack.
-            let mut auxiliary = [0u8; 128];
+            auxiliary_size = send_size;
             if !(8..=auxiliary.len()).contains(&send_size)
                 || unsafe {
                     read(
@@ -165,18 +167,14 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if sent.is_some() || !process.ports.has_receive(remote) {
         return sent;
     }
-    // A known compatibility service keeps its existing XPC handler. Only an
-    // unclaimed message to a receive right owned by this process enters the
-    // ordinary local FIFO (for example, a main-queue RunLoop wakeup). This
-    // slice has no auxiliary-message storage, so do not partially deliver one.
-    if word(&vectors, 40) != 0 {
-        return Some(0x1000_0002); // MACH_SEND_INVALID_DATA
-    }
-    Some(super::xpc::send_local(
+    // Keep the opaque activity payload with the ordinary FIFO message.
+    // A RunLoop wakeup can carry the same auxiliary vector as an XPC send.
+    Some(super::xpc::send_local_with_auxiliary(
         process,
         frame,
         quad(&vectors, 0),
         message_size as usize,
+        &auxiliary[..auxiliary_size],
     ))
 }
 
@@ -1066,6 +1064,59 @@ mod tests {
             ..timed
         };
         assert_eq!(message2(&process, &no_name), Some(0x1000_4002));
+    }
+
+    #[test]
+    fn runloop_vector_wakeup_preserves_auxiliary_and_failed_receive() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 4096];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_send_memory);
+        process.copy_out = Some(write_send_memory);
+        let port = process.ports.construct(0x10).unwrap();
+        write_main_queue_message(&mut memory, 512, port, 0);
+        memory[..8].copy_from_slice(&512u64.to_le_bytes());
+        memory[16..20].copy_from_slice(&24u32.to_le_bytes());
+        memory[24..32].copy_from_slice(&1024u64.to_le_bytes());
+        memory[40..44].copy_from_slice(&40u32.to_le_bytes());
+        memory[1024..1064].fill(0x6a);
+        memory[1024..1028].copy_from_slice(&40u32.to_le_bytes());
+        memory[1028..1032].fill(0);
+        let auxiliary = memory[1024..1064].to_vec();
+        let send = TrapFrame {
+            number: -47,
+            arguments: [0, 0x5_0000_0011, (2 << 32) | 0x13, u64::from(port), 0, 0, 2, 0],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &send), Some(0));
+        let mut peer = Process::new(2, 0, 3);
+        let mut peer_memory = [0u8; 4096];
+        peer.host_context = peer_memory.as_mut_ptr().cast();
+        peer.copy_in = Some(read_send_memory);
+        peer.copy_out = Some(write_send_memory);
+        let peer_port = peer.ports.construct(0x10).unwrap();
+        assert_eq!(peer_port, port); // names may coincide across guests
+        let peer_receive = TrapFrame { arguments: [2048, 0x102, 0, 0, 0, u64::from(peer_port)<<32, 128, 0], ..Default::default() };
+        assert_eq!(message2(&peer, &peer_receive), Some(0x10004003));
+        let receive = main_queue_vector_receive(&mut memory, 2048, port, 0x5_0700_0906);
+        memory[24..32].copy_from_slice(&4090u64.to_le_bytes());
+        memory[44..48].copy_from_slice(&128u32.to_le_bytes());
+        assert_eq!(message2(&process, &receive), Some(0x10004008));
+        memory[24..32].copy_from_slice(&3072u64.to_le_bytes());
+        assert_eq!(message2(&process, &receive), Some(0));
+        assert_eq!(&memory[3072..3112], auxiliary.as_slice());
+        assert_eq!(word(&memory[2048..], 20), 0);
+        assert_eq!(message2(&process, &receive), Some(0x10004003));
+        // A scalar receiver has no auxiliary buffer: XNU discards the opaque
+        // activity vector while still delivering the ordinary message.
+        memory[..8].copy_from_slice(&512u64.to_le_bytes());
+        memory[16..20].copy_from_slice(&24u32.to_le_bytes());
+        memory[24..32].copy_from_slice(&1024u64.to_le_bytes());
+        memory[40..44].copy_from_slice(&40u32.to_le_bytes());
+        assert_eq!(message2(&process, &send), Some(0));
+        let scalar = TrapFrame { arguments: [2048, 0x102, 0, 0, 0, u64::from(port)<<32, 128, 0], ..Default::default() };
+        assert_eq!(message2(&process, &scalar), Some(0));
+        assert_eq!(message2(&process, &scalar), Some(0x10004003));
     }
 
     #[test]

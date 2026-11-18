@@ -3,6 +3,33 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-18 Toggle 输入诊断续接（最新，未提交候选）
+
+main有未提交候选，先读当日专题末尾、toggle-input-route/各独立实验。
+旧scene重试重入实际触摸，已加callback/paint守卫与首帧后停止legacy
+重试；UIApplication单入口把一手指Pan touches从3降为1，移除强制改值。
+HID Finger末尾range/touch原误double，改为目标cache整数ABI；父hand
+Darwin相邻栈word使用8字节聚合传输，Mac裸asm4例通过。
+
+真实长按先因MIG2806未实现退出；按IORegistryCreateIterator严格回包
+Unsupported已设备确认。随后RunLoop唤醒附带40字节活动向量，被普通
+FIFO拒绝导致CF brk；local-aux增加每消息128字节有界存储，PID45590
+长按不再退出且出8帧，但无valueChanged，不能称Toggle/Glass通过。
+IOKit正例经过真实router；全部runtime测试247通过/1原有ignored。
+
+启动worker故障已确认fault低于平台28KiB备用信号栈下界16字节；Rust
+和native目录两个4KiB缓冲改堆，恢复多个包真实首帧。未扩大线程/信号
+栈，未证明所有trap栈预算合格。native_file_stat与files11测试通过。
+retained-hit保留touch初始view后长按有true回调。最终无临时trace小包
+ContentB/PID49756 hash194bab7ffe1a76a5通过；双Counter/PID51134观察
+150.72秒、六张连续截图、十次交叉点击全部通过，后台timer/HTTP持续，
+finally停止宿主和fixture。纹理95/89仍增长，PSS739715kB，非内存通过。
+生成page与临时profile已恢复，正常HAP复装；最终Toggle/PID54933两次
+短点无回调、两长按true/false、sampleCount0；SwiftUI状态区仍红。
+用户指出thumb圆圈偏下越轨，确实此前漏检几何；Toggle外观未通过。
+现继续查thumb图像/坐标，不用控件专用offset。临时wire/GR日志已撤回。
+磁盘15GiB，保留8GiB，不新建target/重打cache，原goal active。
+
 ## 2026-11-18 用户指定 Toggle 实测（最新）
 
 先读当日专题最后三节。用户要求安装原swiftui.toggle并测试切换/长按。

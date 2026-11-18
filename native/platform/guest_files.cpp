@@ -7,6 +7,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <memory>
+#include <new>
 #if !defined(__APPLE__)
 #include <sys/syscall.h>
 #else
@@ -268,11 +270,15 @@ extern "C" uint32_t hm_guest_read_directory(const void *, int32_t descriptor,
 #else
     const off_t base = lseek(descriptor, 0, SEEK_CUR);
     if (base < 0) return DarwinError(errno);
-    alignas(8) uint8_t input[4096];
-    const long result = syscall(SYS_getdents64, descriptor, input, sizeof(input));
+    // Trap callbacks can execute on the host's small alternate signal stack.
+    // Keep directory scratch storage off that stack, as in the Rust caller.
+    constexpr size_t inputSize = 4096;
+    std::unique_ptr<uint8_t[]> input(new (std::nothrow) uint8_t[inputSize]);
+    if (!input) return 12; // Darwin ENOMEM
+    const long result = syscall(SYS_getdents64, descriptor, input.get(), inputSize);
     if (result < 0) return DarwinError(errno);
     int64_t cookie = base;
-    const uint32_t error = hm_convert_linux_dirents(input, static_cast<size_t>(result),
+    const uint32_t error = hm_convert_linux_dirents(input.get(), static_cast<size_t>(result),
         output, size, count, &cookie);
     // Conversion can expand records. Rewind to the last emitted entry so the
     // next guest read resumes without silently dropping any directory names.

@@ -223,7 +223,10 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
     }
     let extended = capacity >= 1024; // XNU dirent_private.h
     let usable = capacity.saturating_sub(if extended { 4 } else { 0 });
-    let mut bytes = [0u8; 4096];
+    // The native trap router may run on a small platform-owned signal stack.
+    // The directory backend also needs scratch space; do not nest two 4 KiB
+    // stack buffers under the Rust IPC/dispatch frames.
+    let mut bytes = vec![0u8; 4096];
     let size = usable.min(bytes.len() as u64) as usize;
     let mut count = 0usize;
     let mut position = 0i64;

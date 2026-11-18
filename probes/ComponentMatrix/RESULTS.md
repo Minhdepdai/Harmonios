@@ -4,16 +4,26 @@ The original `swiftui.toggle/swiftui-toggle.app` now renders in the shared
 managed host. This supersedes its historical startup-fault result below for
 the current runtime only. The loaded image UUID matches the packaged input.
 
-A real click and a 1.506-second long press did not trigger `valueChanged`;
-the switch/state ROI remained pixel-identical. Host Down/Up ingress is proven,
-but native control interaction and Liquid Glass are **not verified**. The scene
-event callback count reached one, with no UIKit delivery marker observed.
-The existing forced UISwitch mutation fallback was not observed and would
-not prove native tracking correctness if it were used.
+The first install did not deliver native interaction. Follow-up diagnostics
+fixed scene callback reentry, HID integer/stack argument layout, duplicate
+UIKit delivery, and touch-view continuity. Long press then triggered the
+original guest's `valueChanged(isOn: true)` and the native switch turned green.
+The thumb is visibly displaced downward beyond the track; geometry is failing.
+Short clicks still did not change state, and the SwiftUI state-color region
+remained red after the callback. Normal Toggle interaction and complete
+SwiftUI state rendering therefore remain **not verified**.
 
-Evidence: `artifacts/multiguest-20261118/toggle-request/`. See
-`docs/single-host-multiguest-2026-11-18.md` for installation, input identity,
-raw captures, current limitations and recovery commands.
+Long press also exposed an unsupported IORegistry iterator request followed
+by a rejected local RunLoop wakeup carrying a 40-byte activity vector.
+The runtime now returns a genuine unsupported registry reply and retains
+bounded auxiliary data with ordinary FIFO messages. Device evidence crossed
+both prior terminal faults. This does not establish complete Liquid Glass:
+the fixture has a white background and no blur/refraction acceptance exists.
+
+Evidence: `artifacts/multiguest-20261118/toggle-request/` and
+`artifacts/multiguest-20261118/toggle-input-route/`. See
+`docs/single-host-multiguest-2026-11-18.md` for package identity, original
+failures, screenshots, candidate/control results and recovery commands.
 
 The remainder of this document records earlier runs with their original
 runtime and gates; it is not a claim about the current runtime.
