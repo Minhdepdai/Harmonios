@@ -378,6 +378,21 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             );
             Ok(())
         }
+        "cache-pointers" => {
+            let count = option(&a, "--count")
+                .unwrap_or("1")
+                .parse::<usize>()
+                .map_err(|_| "invalid pointer count")?;
+            println!(
+                "{}",
+                cache_debug::pointers(
+                    Path::new(arg(&a, 1)?),
+                    cache_debug::number(arg(&a, 2)?)?,
+                    count
+                )?
+            );
+            Ok(())
+        }
         "cache-symbol" => {
             let c = cache::load(Path::new(arg(&a, 1)?))?;
             let offset = match option(&a, "--kind").unwrap_or("code") {

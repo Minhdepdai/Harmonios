@@ -44,6 +44,7 @@ Advanced commands:
     harmonios dump-backboard-headers <cache> <output_dir> --ipsw <path>
     harmonios cache-read <cache> <VM_address> <size> <output_file>
     harmonios cache-symbol <cache> <library> <symbol>
+    harmonios cache-pointers <cache> <VM_address> [--count 1]
     harmonios cache-disassemble <cache> <VM_address> [--size 256] [--output <directory>]
     harmonios cache-address <cache> <address> [--runtime-base <base>]
     harmonios cache-objc-class <cache> <classref_VM_address>
@@ -246,6 +247,7 @@ fn main() {
         | "prepare-bootstrap"
         | "cache-read"
         | "cache-symbol"
+        | "cache-pointers"
         | "cache-disassemble"
         | "cache-address"
         | "cache-objc-class"

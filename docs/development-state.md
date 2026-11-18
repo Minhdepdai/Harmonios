@@ -43,7 +43,17 @@ newTextureWithDescriptor:返回值保存在内部owner的+64字段；当前纹�
 retain/release IMP映射libobjc默认实现。下一步查该QuartzCore内部owner
 销毁/缓存驱逐；具体C++类仍未确认，不能称已修内存。反汇编与VM证据
 见当日专题及texture-creator/cache-analysis。宿主和fixture已计划停止。
-main唯一研发目录，磁盘约14GiB，守住8GiB，无新worktree/target/cache重打。
+下一轮texture-owner/临时ARM只读探针实际发现owner/source地址会复用，
+旧纹理仍在，不能再假设所有CPU owner永不回收。source表已映射QuartzCore
+AUTH_CONST 0x1e8ffe8d0；前两slot到0x184514f6c，再到0x1844cb5f4清理路径，
+类名与动态清理命中仍未确认。单A PID5722 62paint/0失败、真实计时/HTTP/
+按钮通过，texture66仍增长；诊断已停止，临时硬编码探针撤回，恢复安装
+texture-creator冻结常用HSP。详见当日专题末尾。
+新增cache-pointers可读取原split cache或磁盘节省HSP+HMDATA01回退，
+按实际slide chain/metadata CRC解码表，拒绝无链null slot及非法范围；
+12项真实vtable和四个负例通过。不恢复GB级sidecars，host CLI已更新，
+旧CLI与前后hash已冻结。main唯一研发目录，磁盘约13GiB，守住8GiB，
+复用唯一host target但工具依赖重编译消耗约1GiB；无新worktree/cache重打。
 原goal active：纹理增长、原生生命周期、关闭/join/回收重开、resize及最新
 冷启动重复门槛仍未完成。完整Liquid Glass仍未验收。
 

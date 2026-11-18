@@ -242,3 +242,84 @@ retainImp0x60592b9de8/releaseImp0x60592ba038对应libobjc.A.dylib的
 宿主已按计划停止，ps复核无该PID；HTTP fixture已按210秒上限自然退出，
 收尾检查未找到可发SIGINT的进程（fixture-planned-stop.json的pids为空），
 HTTP日志存在stopped。不将计划发送信号写成实际已发送。main原goal active。
+
+
+## 下一轮：捕获已确认调用点的 QuartzCore owner
+
+上一轮是progress：ae800b2与实际cache地址/指令/selector证据已提交；
+本轮先读续接入口及当日末尾，main初始干净。新增临时只读ARM64入口，
+尾分支传递原x19/x20/LR给C++；原三个ObjC参数、callee-saved寄存器和LR
+不修改，最终仍调用原DeviceNewTexture逻辑。只有caller严格等于当前
+cache base+0x450c804时读取owner前96/source前32字节；该callsite原指令
+已访问owner+88与source+184，其余调用者不解引用保存寄存器。限前8条。
+该偏移来自固定cache的实际证据，仅作本轮诊断，不宣称跨cache通用ABI。
+不更改RR、缓存策略、texture内容或绘制频率，目标识别内部owner布局。
+
+texture-owner-build.log 7.018秒成功。首次对签名包stripped ELF按内部符号
+反汇编，objdump警告missing symbol，不能将其称入口不存在。改从对应
+unstripped构建ELF读入口0x7a14c0，确认仅mov x3,x19 / mov x4,x20 /
+mov x5,x30 / b forward@plt；再按签名ELF实际PT_LOAD映射读取相同地址
+16字节，前三条和尾分支编码匹配。证据entry-unstripped-disassembly.txt
+和packaged-entry-bytes.json均保留，无需复制大调试库或重新打cache。
+源码、签名HSP、hash、临时stripped库冻结texture-owner/。正在ContentB
+控制与后续固定filled Counter的同输入有界诊断。
+
+新增小工具cache-pointers，复用已有rebased_pointer/实际slide链解码，
+限制8字节对齐、1..64项、checked_add，避免把AUTH_CONST原始PAC链位
+当成可执行地址。复用唯一artifacts/host-tools-target与DEBUG=0；本次cargo
+仍触发metal2vulkan依赖重编译，ps确认rustc在实际高CPU工作，非凭无输出
+重启构建。磁盘13GiB仍高于8GiB，继续监控。rustfmt默认递归格式化mod
+子模块，已撤回本轮造成的七个无关格式差异，只保留三个目标工具文件。
+
+
+## owner 记录地址复用与源图像清理路径（证据，不是修复）
+
+texture-owner ContentB PID3769，37.94秒同hash通过；单A PID5722保存
+99.99秒，62paint/0失败、texture66/buffer3，124完成回调handle有效、
+缺handle0。真实Timer63/HTTP124，独立手机收据134份、末条ticks67/
+seq134，二者保存时间不同，不能把轮询值视为完全同步。正向圆角通过。
+observer已计划停止宿主，ps确认无host；HTTP按210秒上限自然退出。
+该次仅单A诊断，不覆盖新双App/生命周期/完整goal门槛。
+
+实际固定调用点捕获x19 owner及x20 source。owner前两个word均等于
+source，+64在创建前为0、+88是descriptor；例如body owner0x61da0b8280
+和source0x61d9cb80c0在不同帧重复出现，同时旧facade仍存活。只能说
+地址被复用，不能区分仍存活对象重置与allocator回用，更不能继续断言
+每帧所有CPU owner永不回收。source前word为0x60c14c68d0，实际private
+cache base0x60584c8000，映射QuartzCore AUTH_CONST preferred
+0x1e8ffe8d0。尺寸word也对应600x260，但具体C++类名仍未证实。
+
+首版cache-pointers依赖原split-cache slide信息，实际失败no cache rebase。
+原因是为磁盘保护保留的primary缺原sidecars，cache::load使用已链接HSP+
+cache-data.pack回退；其synthetic mapping没有slide_info_size。不能将失败
+当作vtable无效，不能直接把带PAC链位的raw数值当代码指针。
+工具现支持HMDATA01里实际保存的page size/valueAdd/page starts：校验
+UUID/preferredBase、metadata范围/CRC，沿该页真实v5 chain验证slot成员
+再解码target；无链slot严格拒绝。保留原split-cache路径，未恢复或重打
+完整cache。首次host工具构建2m27s，补packed路径后增量6.42秒。
+该过程复用唯一host-tools-target，但依赖重编译消耗约1GiB，磁盘13GiB。
+
+实际命令（固定本轮cache）：
+  artifacts/bin/harmonios cache-pointers <cache> 0x1e8ffe8d0 --count 12
+12项成功解码，source-vtable-decoded-packed.json保存结果。count0/65、
+未对齐地址、vtable之前无链的null slot均实际拒绝，负例结果保存
+pointer-negative-checks.json。旧CLI按APFS clone备份harmonios-before-pointer-tools，
+artifacts/bin/harmonios已更新新CLI，前后SHA保留host-tool-identity.json。
+
+前两slot是0x18461f318/0x18461f31c，指令分别分支/调用0x184514f6c，
+第二条路径在返回前还有额外调用；仅由此不指定其完整语义。后者再到
+0x1844cb5f4。基类清理指令检查
+source+12的bit31后可到0x184514b64全局清理路径。创建时的字段不是
+销毁时字段，没有动态命中证据，不据此认定该分支永不运行或强设标志。
+目前定位到实际表与清理代码，尚未证明具体漏释放位置，不修改其缓存策略。
+对应disassembly文件保留。quartzcore-scan读取4.17MB __text，扫描+64
+清零/objc_release调用仅产生候选，邻近两个命中实际属于其他大小对象；
+没有据此冒充owner析构定位。后续应沿上述已验证表/清理路径继续取证。
+
+临时硬编码调用点的ARM探针已完整冻结HSP/源码后从main撤回，不作为
+通用产品路径；临时31,139,344字节ELF解压副本已删，SHA/入口证据及原HSP
+仍保留。已恢复ae800b2原native源码（与texture-creator源SHA一致）及
+root签名HSP，按已验证冻结runtime重新安装回执成功。source写回当前mtime
+确保后续Ninja重编译临时probe object，不能只依赖旧mtime。Counter A/B
+filled安装未更换，手机宿主保持停止。main仅提交可复用指针工具与本轮
+实测记录；纹理增长、生命周期等原goal要求仍未完成。
