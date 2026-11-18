@@ -23,6 +23,7 @@ pub struct Space {
     timers: [AtomicU64; CAPACITY],
     queue_limits: [AtomicU32; CAPACITY],
     next_generation: [AtomicU32; CAPACITY],
+    receive_cursors: [AtomicU32; CAPACITY],
 }
 
 impl Default for Space {
@@ -36,6 +37,7 @@ impl Default for Space {
             timers: std::array::from_fn(|_| AtomicU64::new(0)),
             queue_limits: std::array::from_fn(|_| AtomicU32::new(5)),
             next_generation: std::array::from_fn(|_| AtomicU32::new(3)),
+            receive_cursors: std::array::from_fn(|_| AtomicU32::new(0)),
         };
         // Kernel-backed objects are available before the first self trap.
         // Each self trap creates a new user reference to its send right.
@@ -267,9 +269,23 @@ impl Space {
                 .ok()
                 .map(|_| {
                     self.queue_limits[index].store(5, Ordering::Release);
+                    self.receive_cursors[index].store(0, Ordering::Release);
                     (((index + 1) as u32) << 8) | generation
                 })
             })
+    }
+
+    // Receiver-local hint for fair selection among compatibility readiness
+    // sources. It carries no messages or rights and resets on name reuse.
+    pub(crate) fn receive_cursor(&self, name: u32) -> u32 {
+        if !self.has_receive(name) && !self.has_port_set(name) { return 0; }
+        self.receive_cursors[(name >> 8) as usize - 1].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_receive_cursor(&self, name: u32, next: u32) {
+        if self.has_receive(name) || self.has_port_set(name) {
+            self.receive_cursors[(name >> 8) as usize - 1].store(next, Ordering::Release);
+        }
     }
 
     pub fn queue_limit(&self, name: u32) -> Result<u32, u32> {

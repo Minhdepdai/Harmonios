@@ -215,6 +215,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         }
 
         activeProbe = prevProbe;
+        // Return to the normal RunLoop between queued input events. Native
+        // gesture recognition can schedule a timer/observer after Began;
+        // draining Ended in the same source callback prevents that work.
+        if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) break;
     }
 }
 

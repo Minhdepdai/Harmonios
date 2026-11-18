@@ -1,7 +1,42 @@
-# 开发续接入口（更新至2026-11-18）
+# 开发续接入口（更新至2026-11-19）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+## 2026-11-19 当前用户优先项
+
+先读single-host-multiguest-2026-11-19.md，再看18日末尾。用户明确要求
+掉帧、切换时green轨道矩形clip、系统默认Liquid Glass三项修复。当前
+main fd68c58之后公平输入/测试工具未提交；不要丢弃已有代码/失败记录。
+设备PID30401未重启，已有Toggle1000和CounterA1001都运行；用户切换
+前台后状态已变，接续先读实际visible/source UUID。只读连续切换采样
+visual-perf/正在进行，尚未部署新图形候选。默认玻璃采用条件已查Apple
+官方与技能；原guest SDK27且未设UI兼容flag，不用手动样式遮掩默认缺失。
+新帧输入验收超时是漏采Continuous frame标签，原false保留，已补工具；
+不是guest终止，不以超时重启。磁盘16GiB守8GiB，未声称执行清理。
+
+## 2026-11-18 短点击与就绪调度（最新，待最终回归）
+
+main已有fd68c58，当前未提交候选见当日专题末尾和toggle-timing/。
+逐事件timing证明旧短点Down/Up实际同callback，+2总数含空唤醒；不能
+仅按总数推断分发顺序。正式scene source改每callback一事件，余队列
+真实重新唤醒后，短点仍失败。真实LongPress最低0.01秒，短点期间
+ready定时器未获交付，长按才交付。固定scene→timer→reply→local可饥饿。
+
+候选按接收端/port-set轮换真实ready来源，每guest额外1024字节，成功
+才推进，错误copyout保留位置/事件，名字重分配清零且验证generation。
+旧优先级实际wire负例投递scene0x403而应为到期timer0x503，明确失败；
+新调度同例通过，全部runtime248通过/1原有ignored。one-event单改失败
+也保留，不把它独立称修复。fair-ready/PID22382真实短点/短点/长按/
+短点累计true/false/true/false，native switch变化且圆圈正确。
+SwiftUI状态区仍红；timestamp仍消费时生成，排队延迟会放大手势时长，
+未称所有输入时序正确，后续须保留ingress时间并验证阈值。
+
+只读timing日志已撤回，clean-fair-ready无探针小包正在ContentB/双Counter/
+普通Toggle最终回归；完成再提交。恢复基线用上一节fd68c58 HSP。
+另发现旧InspectWindow空UIImageView棋盘注入兜底，需独立移除并验缺失
+资源语义，不能拿它算真实guest能力。生命周期/关闭重开/纹理增长/
+新产物10冷启动/完整Glass仍待验，原goal active。磁盘13GiB，守8GiB。
 
 ## 2026-11-18 Toggle 圆圈错位已修正（最新）
 

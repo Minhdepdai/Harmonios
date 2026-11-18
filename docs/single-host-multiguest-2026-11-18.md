@@ -1066,3 +1066,72 @@ UIImageView CGImage，保留view管理的几何/翻转标志，关联标记由Ob
 开启态thumb列1017；工具仅判垂直中线/包含，直径独立显示，不代表真机
 全像素/形状/Glass。失败原件、负例与本次正例三项结果见geometry-test-
 summary.json。磁盘仍13GiB，保留8GiB，未删除stable缓存链接。
+
+自动续接goal：上一轮归类为progress（两次main提交、设备回归和错位负例
+已改变权威状态）。开始先读入口/当日末尾，main干净、磁盘13GiB、手机
+实际PID13004仍在。继续普通App输入/状态刷新缺口，不缩小单宿主双guest
+目标。原final-toggle记录两短点分别令callback0→2→4，故“Down/Up必在
+同一callback被批量吃掉”的猜测不成立，未据此改队列。新toggle-timing/
+只读记录前8个callback的touch/event timestamp、类型、触摸数、祖先
+手势minimumPressDuration/delays/state，先取真实值再改；无人为延时、
+强制改值或直接调用手势方法。只构建小HSP，保留8GiB空间线。
+
+read-only/PID15870首帧45.2秒，三短点仍0改变、长按1次true。逐事件
+日志给出新证据：短点Down/Up实际同callback1、3、7，长按5/6分开。
+前面对“callback总数每次+2”作出的分开判断过强，第二次可以是空唤醒；
+已纠正，不把计数当实际分发序列。touch/event timestamp相差约1ms，
+event/type=0、touch/type=0、allTouches1。真实LongPress最低时长0.01秒，
+Down处理330ms期间Up已入队；无RunLoop边界就发送Ended会取消待识别。
+候选one-event只在正式scene source每callback派发1个队列事件，若队列
+剩余则通过真实coalesced Mach端口重新唤醒，交回原RunLoop处理timer/
+observer；legacy初始无source路径不改，不加延时/嵌套runloop/强制手势。
+先检验这一项，尚未修改timer/scene readiness优先级。
+
+one-event/PID17769首帧43秒；短点Down/Up已真实分成callback1/2、3/4，
+间隔约0.6/0.4秒，仍无回调。短点之间timerReceives保持1；长按才增到3
+并收到true，证明只拆回调不够。当前receive_ready固定scene→timer→
+reply→local，真实到期timer或主队列普通消息可以被持续ready的前项饿死。
+
+候选fair-ready为每个Mach接收端/port-set保存独立游标（每guest额外
+256×4=1024字节），成功交付后轮换四类真实ready来源；只尝试原有
+接收器，未到期timer不生成消息，copyout失败不推进游标或消费事件。
+新名字分配重置游标，旧generation不能改新对象。各来源内部FIFO不改。
+新增实际wire重放让scene持续重发、timer一直到期、普通消息持续排队；
+旧固定优先级负例失败：实际投递scene0x403而期望已到期timer0x503，
+不是仅检查实现变量。新调度通过同一重放、错误copyout保留、跨接收端/
+名字复用隔离。全runtime248通过/1原有ignored。未改任何时钟或人为延时。
+下一设备包仍带只读timing日志，先验证真实短点与SwiftUI显示结果。
+另发现InspectWindow旧fixture图像兜底会给空UIImageView注入棋盘图，
+该历史行为不等于真实guest能力；本轮先固定输入链单变量，后续必须
+单独移除并验资源缺失语义，不能用它支撑普通App图像验收。
+
+fair-ready/PID22382首帧45.1秒；真实短点left/right、长按、短点on四项
+分别累计1/2/3/4次原guest valueChanged，值true/false/true/false。Native
+switch正确交替绿/灰，圆圈仍对齐；首次短点Down→Up之间timerReceives
+从1增2，不再被scene先吃Up取消。SwiftUI色块依然红，明确未修状态区。
+此前总builds.json已被后续单case构建覆盖（只列swiftui.text），不能用
+它推断原bdfa…Toggle精确源码；运行guest仍原hash/UUID，不重编替换。
+当前源码各保存版InteractionFrame确为changed条件蓝/红，但此处仍需
+区分真实guest源码/图层更新/生命周期，不能只凭回调称全SwiftUI通过。
+
+还保留边界：touch/HID timestamp仍在分发时生成，排队可放大guest看到
+的短点时长（首次约1.4秒）；本轮只证实真实短点能驱动开关，未验一般
+长按阈值/输入延迟正确。后续需保留ingress单调时间并核验手势时序。
+已撤回只读timing日志，构建clean-fair-ready正式候选；下步用无探针
+小包复验原Toggle、ContentB与双Counter，完成后提交，不混写Glass/
+SwiftUI状态色/资源稳定性。磁盘13GiB，仍未新建target或重打cache。
+
+clean-fair-ready无探针HSP ContentB/PID25632通过：40.14秒，原hash
+194bab7ffe1a76a5。双Counter当前PID27171在同宿主启动B后再回A，双方
+timer/HTTP继续；观察与后续连续画面/交叉点击尚在跑，不提前记PASS。
+本轮未把调度公平当精确跨port-set消息到达顺序证明，也未声称输入延迟
+或所有长按阈值正确；剩余ingress时间、SwiftUI图层/生命周期、停止重开
+回收仍在原目标内。仅已就绪事件轮换，无主机sleep/强制UIKit动作。
+
+跨日续接已转single-host-multiguest-2026-11-19.md：无探针公平调度包
+双Counter/PID27171全部显示/后台timer/HTTP/十次输入通过，最终各click5，
+PSS738866kB/GL331941kB；清理后普通Toggle/PID30401首帧41.6秒，
+短点callback累计1/2、两长按累计3/4且true/false交替。新工具4次短点
+回调与原生绿/灰通过；加帧门槛首次失败因漏采Continuous frame，原件
+保留，补标签后19日同PID双guest环境复验2次通过。不是因超时重启。
+资源增长/色块红/Glass/动态clip/帧率均不因输入PASS而变成通过。

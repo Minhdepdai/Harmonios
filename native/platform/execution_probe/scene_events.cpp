@@ -59,6 +59,9 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     if (window && application && HasPendingGuestTouch()) {
         calls.DispatchPendingTouches(window, application, session->g_activeGuest, session->g_guestBegin);
         session->sceneNeedsFrame.store(true, std::memory_order_release);
+        // The coalesced wake may have covered several ingress events. Re-arm
+        // it for the remaining queue after delivering exactly one event.
+        if (HasPendingGuestTouch()) hm_process_post_scene_event(session->g_activeProcess);
     }
     // Paint only at the normal before-waiting observer, after input returns.
     session->sceneEventDispatching = false;

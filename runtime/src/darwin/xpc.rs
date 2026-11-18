@@ -1173,18 +1173,27 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
 }
 
 pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
-    if let Some(result) = receive_scene_once(process, frame) {
-        return Some(result);
-    }
-    if let Some(result) = receive_timer_once(process, frame) {
-        return Some(result);
-    }
-    if !vector {
-        if let Some(result) = receive_once(process, frame) {
+    let receiver = (frame.arguments[5] >> 32) as u32;
+    let start = process.ports.receive_cursor(receiver) % 4;
+    // A busy scene source must not cancel a due gesture timer before it can
+    // run. Likewise animation timers must not starve main-queue messages.
+    // Rotate only after real successful delivery; failed copyout leaves both
+    // the queued event and its scheduling position intact.
+    for offset in 0..4 {
+        let source = (start + offset) % 4;
+        let result = match source {
+            0 => receive_scene_once(process, frame),
+            1 => receive_timer_once(process, frame),
+            2 if !vector => receive_once(process, frame),
+            3 => receive_local_once(process, frame),
+            _ => None,
+        };
+        if let Some(result) = result {
+            if result == 0 { process.ports.set_receive_cursor(receiver, (source + 1) % 4); }
             return Some(result);
         }
     }
-    receive_local_once(process, frame)
+    None
 }
 
 pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
@@ -1481,6 +1490,70 @@ mod tests {
         process.xpc.notify();
         assert_eq!(receiver.join().unwrap(), Some(0x10004005));
         assert_eq!(LEFT.load(Ordering::SeqCst), ENTERED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ready_sources_are_fair_per_receiver_and_keep_failed_delivery() {
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            unsafe { *output = 100 }; 0
+        }
+        let mut memory = Box::new([0u8; 8192]);
+        let mut process = Box::new(Process::new(42, 1, 99));
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.clock = Some(clock);
+        let scene = process.ports.construct(0x10).unwrap();
+        let timer = process.ports.construct_timer().unwrap();
+        let local = process.ports.construct(0x10).unwrap();
+        let set = process.ports.allocate_port_set().unwrap();
+        for member in [scene, timer, local] { assert_eq!(process.ports.insert_member(member, set), 0); }
+        assert!(register_scene_port(&process, scene));
+        for (i, value) in [0x13, 24, local, 0, 0, 0x1234u32].into_iter().enumerate() {
+            put(&mut memory[..], 512 + i * 4, value);
+        }
+        let mut frame = TrapFrame { number: -47,
+            arguments: [8190, 0x102, 0, 0, 0, u64::from(set) << 32, 512, 0],
+            ..Default::default() };
+        assert!(post_scene_event(&process));
+        assert_eq!(receive_ready(&process, &frame, false), Some(RCV_INVALID_DATA));
+        assert_eq!(process.ports.receive_cursor(set), 0);
+        frame.arguments[0] = 4096;
+        assert_eq!(receive_ready(&process, &frame, false), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(scene));
+        process.ports.arm_timer(timer, 100);
+        assert!(post_scene_event(&process));
+        let before_failure = process.ports.receive_cursor(set);
+        frame.arguments[6] = 24;
+        assert_eq!(receive_ready(&process, &frame, false), Some(RCV_TOO_LARGE));
+        assert_eq!(process.ports.timer_deadline(timer), Some(100));
+        assert_eq!(process.ports.receive_cursor(set), before_failure);
+        frame.arguments[6] = 512;
+        assert_eq!(receive_ready(&process, &frame, false), Some(0));
+        assert_eq!(word(&memory[4096..], 12), Some(timer));
+        // All three producers remain ready. A fixed scene-first or timer-first
+        // policy starves another real source indefinitely in this replay.
+        for _ in 0..3 {
+            for expected in [local, scene, timer] {
+                assert!(post_scene_event(&process));
+                process.ports.arm_timer(timer, 100);
+                if !local_message_waiting(&process, local) {
+                    assert_eq!(send_local(&process, &frame, 512, 24), 0);
+                }
+                assert_eq!(receive_ready(&process, &frame, false), Some(0));
+                assert_eq!(word(&memory[4096..], 12), Some(expected));
+            }
+        }
+        let other = process.ports.allocate_port_set().unwrap();
+        process.ports.set_receive_cursor(other, 3);
+        assert_eq!(process.ports.receive_cursor(set), 2);
+        process.ports.discard_unpublished(other);
+        let replacement = process.ports.allocate_port_set().unwrap();
+        assert_eq!(replacement >> 8, other >> 8);
+        assert_ne!(replacement, other);
+        assert_eq!(process.ports.receive_cursor(replacement), 0);
+        process.ports.set_receive_cursor(other, 3);
+        assert_eq!(process.ports.receive_cursor(replacement), 0);
     }
 
     #[test]

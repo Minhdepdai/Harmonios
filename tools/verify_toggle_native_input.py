@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Tap an already installed original Toggle and verify callbacks and native pixels.
+
+Does not install, launch, restart, or mutate guest state directly. Coordinates
+are physical display pixels measured for the selected fixture. SwiftUI body
+refresh and Liquid Glass remain separate acceptance dimensions.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+from PIL import Image
+
+HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
+HOST = 'fun.oboard.hamintosh'
+GUEST = 'org.harmonios.components.swiftui.toggle'
+CASE = 'swiftui.toggle'
+
+
+def read_evidence(text, pid, image_uuid):
+    states, frames, events = {}, [], {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] != str(pid):
+            continue
+        if 'ManagedGuestState:' in line:
+            state = json.loads(line.split('ManagedGuestState:', 1)[1])
+            states[state['handle']] = state
+        if 'RecoveryFrames: guest=' + GUEST + ' frames=' in line:
+            frames.extend(json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
+        if 'HarmoniosScene:' in line and 'Continuous frame guest=' in line and ' frames=' in line:
+            frames.extend(json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
+        if '[HarmoniosProbe] {' in line:
+            event = json.loads(line.split('[HarmoniosProbe] ', 1)[1])
+            if event.get('caseId') == CASE and event.get('event') == 'valueChanged':
+                events[event['sequence']] = event
+    candidates = [s for s in states.values() if s.get('sourceImageUuid') == image_uuid
+                  and s.get('surfaceVisible')]
+    if len(candidates) != 1:
+        raise RuntimeError('missing or ambiguous visible guest identity')
+    state = candidates[0]
+    if not state.get('running') or state.get('finished') or state.get('stopRequested'):
+        raise RuntimeError('guest terminal or stopping; preserve original process')
+    valid = [f for f in frames if f.get('guestSessionId') == state['handle'] and f.get('presented')
+             and not f.get('replayed') and f.get('source') == 'guest-layer-snapshot']
+    if not valid:
+        raise RuntimeError('no real frame for the selected guest')
+    return state, [events[k] for k in sorted(events)], max(valid, key=lambda f: f['sequenceNumber'])
+
+
+def green_fraction(path, track):
+    with Image.open(path) as image:
+        x, y, width, height = track
+        if width <= 0 or height <= 0 or not (0 <= x < x + width <= image.width
+                                           and 0 <= y < y + height <= image.height):
+            raise ValueError('track must lie inside screenshot')
+        pixels = image.convert('RGB').crop((x, y, x + width, y + height)).tobytes()
+    triples = zip(pixels[0::3], pixels[1::3], pixels[2::3])
+    return sum(g > 100 and g > r + 40 and g > b + 40 for r, g, b in triples) / (len(pixels) // 3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--device', required=True)
+    parser.add_argument('--pid', required=True, type=int)
+    parser.add_argument('--image-uuid', required=True)
+    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--track', nargs=4, type=int, required=True)
+    parser.add_argument('--off-x', type=int, required=True)
+    parser.add_argument('--on-x', type=int, required=True)
+    parser.add_argument('--y', type=int, required=True)
+    parser.add_argument('--initial-state', choices=['off', 'on'], required=True)
+    parser.add_argument('--rounds', type=int, default=4)
+    args = parser.parse_args()
+    if not 1 <= args.rounds <= 20:
+        parser.error('rounds must be 1..20')
+    args.output.mkdir(parents=True, exist_ok=False)
+    result = {'hostPid': args.pid, 'steps': [], 'nativeToggleInputAcceptance': False,
+              'swiftUIBodyAcceptance': None, 'liquidGlassAcceptance': None,
+              'transitionClipAcceptance': None, 'framePacingAcceptance': None,
+              'fullGoalAcceptance': False,
+              'scope': 'original Toggle callback and native switch pixels; not SwiftUI body or Glass'}
+
+    def h(name, *command):
+        response = subprocess.run([HDC, '-t', args.device, *map(str, command)],
+                                  capture_output=True, text=True, timeout=30)
+        text = response.stdout + response.stderr
+        (args.output / (name + '.log')).write_text(text)
+        response.check_returncode()
+        if '[Fail]' in text:
+            raise RuntimeError('HDC failure; inspect saved response')
+        return text
+
+    def evidence(name):
+        if h(name + '-pid', 'shell', 'pidof', HOST).strip() != str(args.pid):
+            raise RuntimeError('original host changed; no automatic restart')
+        return read_evidence(h(name, 'shell', 'hilog', '-x', '-T',
+                               'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios'),
+                             args.pid, args.image_uuid)
+
+    def shot(name):
+        remote = '/data/local/tmp/harmonios-toggle-input-' + name + '.jpeg'
+        h(name + '-capture', 'shell', 'snapshot_display', '-f', remote)
+        path = args.output / (name + '.jpeg')
+        h(name + '-receive', 'file', 'recv', remote, path)
+        return path
+
+    try:
+        state, events, frame = evidence('initial')
+        result['initial'] = {'state': state, 'frame': frame}
+        previous_frame = frame['sequenceNumber']
+        previous_count = state['validFrameCount']
+        current = args.initial_state == 'on'
+        if events and bool(events[-1]['isOn']) != current:
+            raise RuntimeError('initial callback state disagrees with requested setup')
+        if (green_fraction(shot('initial'), args.track) > .15) != current:
+            raise RuntimeError('initial native pixels disagree with requested setup')
+        sequence = max((e['sequence'] for e in events), default=0)
+        for index in range(args.rounds):
+            name = 'tap-' + str(index + 1)
+            h(name + '-input', 'shell', 'uitest', 'uiInput', 'click',
+              args.on_x if current else args.off_x, args.y)
+            expected = not current
+            start = time.monotonic()
+            poll = 0
+            while True:
+                state, events, frame = evidence(name + '-poll-' + str(poll))
+                poll += 1
+                fresh = [e for e in events if e['sequence'] > sequence]
+                if fresh:
+                    if len(fresh) != 1 or bool(fresh[0]['isOn']) != expected:
+                        raise RuntimeError('duplicate or incorrect native valueChanged')
+                    if frame['sequenceNumber'] > previous_frame and state['validFrameCount'] > previous_count:
+                        break
+                if time.monotonic() - start >= 12:
+                    raise RuntimeError('short tap lacks a fresh callback and presented frame')
+                time.sleep(.5)
+            # Capture a settled real frame, not only the structured callback.
+            time.sleep(1)
+            picture = shot(name)
+            state, settled, frame = evidence(name + '-settled')
+            if [e for e in settled if e['sequence'] > sequence] != fresh:
+                raise RuntimeError('late duplicate callback or rotated evidence; preserve logs')
+            fraction = green_fraction(picture, args.track)
+            passed = (fraction > .15) == expected
+            result['steps'].append({'expectedOn': expected, 'event': fresh[0],
+                                    'greenFraction': fraction, 'screenshot': picture.name,
+                                    'state': state, 'frame': frame,
+                                    'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
+                                    'passed': passed})
+            if not passed:
+                raise RuntimeError('callback changed but native pixels did not')
+            sequence, current = fresh[0]['sequence'], expected
+            previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
+        result['nativeToggleInputAcceptance'] = True
+    except Exception as error:
+        result['failure'] = str(error)
+        raise
+    finally:
+        (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    print(json.dumps({'hostPid': args.pid, 'rounds': len(result['steps']),
+                      'nativeToggleInputAcceptance': result['nativeToggleInputAcceptance']}))
+
+
+if __name__ == '__main__':
+    main()
