@@ -194,3 +194,51 @@ force-stop 成功，避免测试持续增长；Counter A/B 保持正常 filled �
 HTTP fixture 已按150秒预算自行退出，无挂起观察器。当前 main 提交输入
 暂存mtime、包内native身份预检与loaded UUID观测功能；纹理RR仅留诊断
 归档，不进入常用默认实现。按钮方向/圆角仍以0a92feb双App设备验收为据。
+
+
+## 下一轮：不覆盖 RR 的纹理创建调用点
+
+上一轮属于progress：0a92feb按钮及d4aa6ca暂存/包内与loaded image身份
+校验已提交，常用ContentB控制通过，真实RR设备结果改变了下一步判断。
+本轮main开始干净、手机原地址在线、宿主已停止、磁盘14GiB/保留8GiB。
+保留全部filled输入与cache/backend；仅为DeviceNewTexture前8次创建记录
+Apple实际caller、retain/release/dealloc IMP，不安装自定义RR方法、不增加
+纹理retain/release、不降绘制频率。目标先定位实际创建/底层所有权路径，
+不是将尚未观测到审计RR误写为没有任何底层引用计数调用。
+
+texture-creator-build.log 6.536秒成功；实际签名ELF含creator audit、
+CATintedImage、sourceImageUuid且无RR override诊断。源码/HSP/hash冻结
+texture-creator/。ContentB控制PID63038、39.71秒同hash通过。
+继续同一固定filled输入单A100秒诊断，独立HTTP fixture上限210秒，
+observer明确stop-after-observation；未创建新包名、worktree或Rust缓存。
+
+
+## 纹理创建已定位 QuartzCore，尚未修回收
+
+texture-creator/counter-A PID64437 最后保存observedSeconds98.20（100秒
+预算的最后轮询点），计划stop-after-observation成功。61paint/0失败，
+texture65/buffer3，122完成回调handle有效、缺handle0；真实Timer63/
+HTTP125。正向圆角appearance仍true；loaded UUID继续与filled输入相同。
+实际HTTP收据与原始截图保留。不将仅此单A推为双App新一轮通过。
+
+前8次真正DeviceNewTexture调用caller相同0x605d3b4804，actual private
+cache base0x6058ea8000。通过现有CLI cache-address（--runtime-base）映射
+到QuartzCore preferred0x18450c804，函数起点0x18450c5dc，偏移0x228。
+cache-disassemble读取原cache对应指令，调用0x18801b6a0的下一条是
+str x0,[x19,#64]；cache-selector实际解出newTextureWithDescriptor:。
+因此可直接观察的是QuartzCore内部对象保存new纹理返回值，不能仅由Rust
+live计数推断Rust孤立泄漏。内部对象的确切C++类、销毁与缓存驱逐尚未定位。
+retainImp0x60592b9de8/releaseImp0x60592ba038对应libobjc.A.dylib的
+0x180411de8/0x180412038，分别分支至0x180411d5c/0x18041237c。
+这是当前无customRR实例的默认方法，不外推所有优化RR都必经ObjC消息。
+反汇编、VM映射、selector结果在texture-creator/cache-analysis/；没有
+解包/重打完整cache，仅读取数百字节指令。不增加引用计数，不回收仍可能
+被Apple持有的纹理，不靠降低timer/绘制频率掩盖增长。
+
+下一步针对实际QuartzCore owner及清理路径取证，不再重新猜纹理创建位置、
+完成回调不存在，或将静态hash的低texture判作修复。常用诊断为每guest
+至多8条creator日志，无RR override；实际构建与设备控制/动态截图都已测。
+原normal-button-identity冻结HSP可直接恢复，Counter输入没有替换。
+宿主已按计划停止，ps复核无该PID；HTTP fixture已按210秒上限自然退出，
+收尾检查未找到可发SIGINT的进程（fixture-planned-stop.json的pids为空），
+HTTP日志存在stopped。不将计划发送信号写成实际已发送。main原goal active。

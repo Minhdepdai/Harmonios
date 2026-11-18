@@ -152,6 +152,7 @@ struct RendererSessionState {
     void *registeredDevice = nullptr, *defaultDevice = nullptr;
     uint64_t devicesBeforeRegistration = 0;
     std::atomic<uint64_t> commandBufferDisposals {0};
+    std::atomic<uint64_t> textureCreationAudits {0};
     std::atomic<uint64_t> completedHandlerRegistrations {0}, scheduledHandlerRegistrations {0};
     std::atomic<uint64_t> completedHandlerInvocations {0}, scheduledHandlerInvocations {0};
     std::atomic<uint64_t> handlerAuditSelfTestsPassed {0};

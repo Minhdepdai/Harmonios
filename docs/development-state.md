@@ -36,7 +36,14 @@ HTTP131，loaded UUID相同且正向圆角再通过；texture66持续增长、bu
 泄漏，已冻结到texture-ownership-filled/，撤回显式RR override，保留
 loaded UUID功能。常用无RR新HSP位于normal-button-identity/；设备控制及
 收尾状态见当日专题末尾，不沿用诊断包作为正常默认产物。
-main唯一研发目录，磁盘约15GiB，守住8GiB，无新worktree/target/cache重打。
+新增无RR覆盖的前8次纹理caller诊断，texture-creator/单A PID64437
+61paint/0失败、Timer63/HTTP125、方向/圆角再通过，纹理65仍增长。
+实际创建caller映射QuartzCore 0x18450c804（函数0x18450c5dc），
+newTextureWithDescriptor:返回值保存在内部owner的+64字段；当前纹理
+retain/release IMP映射libobjc默认实现。下一步查该QuartzCore内部owner
+销毁/缓存驱逐；具体C++类仍未确认，不能称已修内存。反汇编与VM证据
+见当日专题及texture-creator/cache-analysis。宿主和fixture已计划停止。
+main唯一研发目录，磁盘约14GiB，守住8GiB，无新worktree/target/cache重打。
 原goal active：纹理增长、原生生命周期、关闭/join/回收重开、resize及最新
 冷启动重复门槛仍未完成。完整Liquid Glass仍未验收。
 

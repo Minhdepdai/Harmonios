@@ -1223,6 +1223,17 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
     }
     Log("INFO", "DeviceNewTexture: before facade");
     void *facade = MakeFacade(FacadeKind::Texture, texture, descriptor);
+    if (facade && Renderer().textureCreationAudits.fetch_add(1, std::memory_order_relaxed) < 8) {
+        // Observe the actual Apple caller without installing custom retain /
+        // release methods, which can change ObjC's optimized ownership path.
+        std::ostringstream audit;
+        audit << "texture creator audit object=" << facade << " width=" << width << " height=" << height
+              << " caller=" << reinterpret_cast<void *>(hm_pac_strip_instruction(
+                     reinterpret_cast<uint64_t>(__builtin_return_address(0))));
+        for (const char *name : {"retain", "release", "dealloc"})
+            audit << " " << name << "Imp=" << Lookup(facade, name);
+        Log("INFO", audit.str());
+    }
     Log("INFO", "DeviceNewTexture: after facade");
     return facade;
 }
