@@ -964,3 +964,105 @@ Switch专用硬编码offset来遮掩问题。首帧层树thumb UIImageView
 bounds43x43/frame(-6,-3,43,43)，track/父51x31；需进一步检查实际CGImage
 透明边界、contents配置和渲染结果，不能凭frame猜根因。CLI首次用不存在
 ca_layer*通配路径在zsh失败，改rg --files定位native/graphics后读取。
+
+已在main提交ca0e8f0，固定输入/协议/目录信号栈修正及其回归证据，明确
+保留短点/SwiftUI刷新/错位/Glass未完成边界。继续本轮thumb几何诊断：
+临时只读记录小CGImage层的frame/position/anchor/contentsRect/Center/
+Scale/Gravity，并用Apple CGContextDrawImage导出原图像素到宿主files，
+区分透明边距和合成位置。首版探针编译失败因临时Rect别名未定义，
+改用现有hm::graphics::CGRect与头文件；未部署失败包。无新增target。
+
+image-geometry/PID57376真实首帧。thumb CGImage43x43、contentsScale1、
+gravity resize、position15.5,18.5、anchor0.5/0.5，contentsRect全图；
+contentsCenter约(.499767,0,.000465,1)。Apple CGContextDrawImage导出
+7396字节并通过hdc file recv -b取得（无CUA）；白色核心bbox(8,5)-(34,31)、
+row centroid18，与43图像的中心存在阴影边界差异。不能直接把CG绘制输出
+当原始provider行序：CGContext可能翻转，所以进一步导出provider以及
+祖先isGeometryFlipped/contentsAreFlipped。尚未认定backend根因或修好。
+HDC file recv -h不支持，失败保留；正确命令是file recv -b bundle
+相对data/storage/el2/base/files路径；导出每图约7KiB，无大资源复制。
+
+image-provider/PID59191首帧44.4秒。CGImage bpc8/bpp32/bpr192/
+bitmapInfo1，原provider8256字节；实际43列白核心同样row18，排除仅
+CGContext导出翻转造成的假象。图层及所有UIView祖先geometryFlipped0、
+contentsAreFlipped1；不覆盖getter（Apple文档明确不应override），也不
+改变view管理的geometryFlipped。官方文档：
+https://developer.apple.com/documentation/quartzcore/calayer/contentsareflipped()
+https://developer.apple.com/documentation/quartzcore/calayer/isgeometryflipped
+当前CGImage白心原图18.5-3=15.5恰应位于track中；画面却偏下，方向处理
+成为待证假设。现有Mac scene1参考还显式对CGImage层作Y反射，设备scene1
+没有，不能把不同平台设置一句“same geometry”当所有UIKit图像方向证明。
+下一诊断仅把小CGImage contentsCenter改全图，frame/position不改，用于
+区分九宫格路径；是临时负对照，不是生产修复或验收。
+磁盘13GiB（较15下降，根因未定）：hmruntime/build195MiB、诊断目录
+822MiB、复用target deps1.3GiB/incremental0；仍守8GiB，不删stable链接。
+
+image-full-center首帧通过但thumb仍偏下；将contentsCenter设全图没有
+修正错位，撤回该诊断修改，九宫格伸缩不是当前已证根因。下一image-
+reflect只在导出小CGImage上下反射像素行、设置等尺寸CGImage，保留
+frame/position/contentsRect/contentsCenter全部原值；检验是否图像方向
+造成可见偏移。此为一次性对照，不能当连续动画/所有图像兼容验收。
+
+image-reflect首帧圆圈回到轨道中线，frame/position/contentsCenter均未改，
+证明此处可见错位来自图像上下方向，不是任意坐标offset。候选把8-bit
+UIImageView/CGImage、contentsAreFlipped=true在进入offscreen CARenderer
+前反射像素行；保留几何/裁剪/cap参数。初始和连续帧共用，ObjC关联对象
+持有该层已准备的图像，避免每帧重复翻转/复制，层销毁自动释放；原有
+CABackingStore快照也标记，防止再次反射。HDR不进入此8-bit路径。
+
+image-normalize/PID1571首帧仍错、计数0、明确Could not prepare日志。
+查明GuestObjcRuntimeSymbol只查生成的有限符号表，没有associatedObject
+两函数；改经guest dlsym真实导出解析，没有猜cache偏移。第一次编辑脚本
+匹配两处CFGetTypeID而断言失败、文件未写；后续shell仍构建旧源码，但
+该包未安装。修正匹配范围并set -e，6.456秒成功构建，独立目录image-
+normalize-dlsym正在设备验证。不要把候选或一次性反射称动画已通过。
+
+image-normalize-dlsym/PID3506首帧44.0秒，实际imageOrientationConversions2。
+新增截图几何门槛tools/verify_toggle_thumb_geometry.py，track/white-radius/
+thumb列由实际层树与原图给出，物理坐标作为CLI参数，不固定在工具内。
+旧image-provider负例：偏下20.5px、白圆越轨，明确拒绝；新首帧白心974.5/
+track中线974.75，误差-0.25px、直径误差0.5px、完全含于轨道，通过。
+随后真实长按valueChanged=true、开关绿，修正后的圆圈仍居中；bitmap
+准备次数5/有效frame8，没有逐帧反射回去。按住阶段原始截图显示本体
+扩展，仍白底，不能由此称完整Glass已开启。接续同PID再验off与短点。
+
+同PID3506后续长按off回调false，圆圈仍居中；两次短点仍不触发回调。
+末validFrames15/准备8，未出现逐帧反转，running/finished=false。
+几何off误差-0.25px、on+0.25px，均在轨道内。几何工具首版误把off
+原图直径同时当作on的直径约束，on报告直径差7.5px但中线正确，false
+原报告保留geometry-on.json。工具明确只验垂直对齐/包含，直径独立报告
+而不将不同state的源图直径混验；geometry-on-vertical.json/geometry-
+off.json通过。负例越轨/偏下仍必须被拒绝；不得称圆角/尺寸等全部匹配。
+生产候选已撤回所有图像导出/临时属性修改，bitmap准备仅针对8-bit
+UIImageView CGImage且contentsAreFlipped=true，真实ObjC关联标记防重复。
+无控件专用偏移。开始同一小HSP ContentB/双Counter最终回归。
+
+最终方向修复验收：同一HSP ContentB/PID7687约40.21秒通过原hash
+194bab7ffe1a76a5；双Counter/PID9583观察150.49秒、六张连续显示与
+十次交叉点击全通过，最后A/B clicks各5，后台timer/HTTP持续；image
+准备各0，未对Counter无关层做转换。最后纹理96/91、PSS739340kB/
+GL331872kB，旧资源增长仍未解决。finally停止测试宿主与330秒fixture。
+
+复装普通Toggle HAP（同bundle/module/version1000041，无采样page），
+最终PID13004约42.7秒首帧；真实两短点无回调、两长按true/false，
+sampleCount0。初始/开/关三张截图的中线/包含门槛均通过：误差分别
+-0.25/+0.25/-0.25px；原错位负例+20.5px仍拒绝。状态区仍红，完整
+Toggle短点/SwiftUI刷新/Glass未通过，不能以几何PASS合并这些维度。
+手机明确保留此PID的Toggle关闭态供用户看，不留Counter或HTTP长跑。
+
+恢复入口：当前main的fix(graphics): align UIKit image rows提交（Git
+中查实际hash），精确安装HSP/源码哈希见image-normalize-dlsym/manifest。
+可直接复装其中runtime-1000041.hsp与toggle-request/toggle-1000041.hap，
+force-stop fun.oboard.hamintosh后启动guest_swiftui_toggle_56353a56 /
+Guest_2d2f4efdAbility；不要使用image-helper-candidate.cpp旧草稿或一次性
+image-reflect对照作默认源码。重建只assembleHsp，不重打cache/建target。
+最终同源提交映射另存accepted-main-commit.json。所有临时图像导出、
+contentsCenter诊断和手工反射修改已从源码撤回；方向修正只准备8-bit
+UIImageView CGImage，保留view管理的几何/翻转标志，关联标记由ObjC管理。
+
+新增工具复验示例（本机此guest/此屏幕，参数来自层树和原图，不通用
+硬编码）：python3 tools/verify_toggle_thumb_geometry.py --image <截图>
+--track 892.5 920.5 178.5 108.5 --thumb-x 947 --radius 47.25 --output <JSON>。
+开启态thumb列1017；工具仅判垂直中线/包含，直径独立显示，不代表真机
+全像素/形状/Glass。失败原件、负例与本次正例三项结果见geometry-test-
+summary.json。磁盘仍13GiB，保留8GiB，未删除stable缓存链接。

@@ -107,5 +107,8 @@ struct GuestSceneCalls {
     void EnsureFontsInitialized(uint64_t base);
     bool RefreshEstablishedWindow();
 };
+// Match UIKit CGImage row direction to the offscreen CARenderer convention.
+bool PrepareGuestImageLayer(GuestSceneCalls &, void *layer);
+bool RememberPreparedGuestImage(GuestSceneCalls &, void *layer, void *image);
 } // namespace hm::probe
 #endif

@@ -144,6 +144,7 @@ struct BackingRasterState {
 struct RendererSessionState {
     LayerRenderTarget layerTarget;
     BackingRasterState backingRaster;
+    std::atomic<uint64_t> imageOrientationConversions {0};
     RuntimeApi runtime;
     bool runtimeReady = false, facadesReady = false, entriesReady = false;
     bool scene1Ready = false, scene3Ready = false;

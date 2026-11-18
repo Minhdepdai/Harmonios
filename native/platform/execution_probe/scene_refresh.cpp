@@ -9,6 +9,89 @@
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 namespace {
+const char preparedImageKey = 0;
+
+bool IsImageViewLayer(GuestSceneCalls &calls, void *layer)
+{
+    void *delegate = calls.callObject(layer, "delegate");
+    void *imageView = calls.getClass("UIImageView");
+    return delegate && imageView && calls.callObjects(delegate, "isKindOfClass:", imageView);
+}
+}
+
+bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image)
+{
+    if (!IsImageViewLayer(calls, layer)) return true;
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    const auto set = dlsym ? reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "objc_setAssociatedObject")) : nullptr;
+    if (!set) return false;
+    // The image has no reference back to its layer. The guest ObjC runtime
+    // releases this one retained marker when replaced or when the layer dies.
+    set(layer, &preparedImageKey, image, 1); // RETAIN_NONATOMIC
+    return true;
+}
+
+bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
+{
+    if (!IsImageViewLayer(calls, layer) || !calls.callCount(layer, "contentsAreFlipped")) return true;
+    void *contents = calls.callObject(layer, "contents");
+    if (!contents) return RememberPreparedGuestImage(calls, layer, nullptr);
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym) return false;
+    const auto symbol = [&](const char *name) { return dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name); };
+    const auto get = reinterpret_cast<void *(*)(void *, const void *)>(symbol("objc_getAssociatedObject"));
+    if (!get) return false;
+    if (get(layer, &preparedImageKey) == contents) return true;
+    const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
+    const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(symbol("CGImageGetTypeID"));
+    if (!typeID || !imageTypeID) return false;
+    if (typeID(contents) != imageTypeID()) return true;
+    const auto widthFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetWidth"));
+    const auto heightFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetHeight"));
+    const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetBitsPerComponent"));
+    if (!widthFn || !heightFn || !bitsFn) return false;
+    // The current UI render target is eight bits per component. Leave HDR
+    // image formats outside this compatibility path rather than truncate them.
+    if (bitsFn(contents) != 8) return true;
+    const size_t width = widthFn(contents), height = heightFn(contents);
+    constexpr size_t maxPixels = 64 * 1024 * 1024 / 4;
+    if (!width || !height || width > maxPixels || height > maxPixels / width) return false;
+    const auto colorSpace = reinterpret_cast<void *(*)()>(symbol("CGColorSpaceCreateDeviceRGB"));
+    const auto create = reinterpret_cast<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(symbol("CGBitmapContextCreate"));
+    const auto draw = reinterpret_cast<void (*)(void *, hm::graphics::CGRect, void *)>(symbol("CGContextDrawImage"));
+    const auto translate = reinterpret_cast<void (*)(void *, double, double)>(symbol("CGContextTranslateCTM"));
+    const auto scale = reinterpret_cast<void (*)(void *, double, double)>(symbol("CGContextScaleCTM"));
+    const auto makeImage = reinterpret_cast<void *(*)(void *)>(symbol("CGBitmapContextCreateImage"));
+    const auto release = reinterpret_cast<void (*)(void *)>(symbol("CFRelease"));
+    if (!colorSpace || !create || !draw || !translate || !scale || !makeImage || !release) return false;
+    void *cs = colorSpace();
+    void *context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
+    if (cs) release(cs);
+    if (!context) return false;
+    // Reflect image rows only. Model geometry, cap insets, contentsRect,
+    // contentsCenter and the UIKit-owned flip flags remain untouched.
+    translate(context, 0, double(height));
+    scale(context, 1, -1);
+    draw(context, {{0, 0}, {double(width), double(height)}}, contents);
+    void *image = makeImage(context);
+    release(context);
+    if (!image) return false;
+    const bool marked = RememberPreparedGuestImage(calls, layer, image);
+    if (marked) {
+        calls.callObjects(layer, "setContents:", image);
+        const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Prepared UIKit image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu",
+            (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height);
+    }
+    release(image);
+    return marked;
+}
+
+namespace {
 bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren)
 {
     auto &raster = CurrentSession().renderer->backingRaster;
@@ -97,9 +180,10 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     void *image = raster.createImage(target->context);
     if (!image) return false;
     calls.callObjects(layer, "setContents:", image);
+    const bool prepared = RememberPreparedGuestImage(calls, layer, image);
     raster.release(image); // CALayer owns the snapshot; context stays reusable.
     raster.conversions.fetch_add(1, std::memory_order_relaxed);
-    return true;
+    return prepared;
 }
 } // namespace
 
@@ -177,7 +261,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         void *children = callObject(current, "sublayers");
         const auto count = children ? callCount(children, "count") : 0;
-        if (!RasterizeBackingStore(*this, current, count != 0)) {
+        if (!PrepareGuestImageLayer(*this, current) || !RasterizeBackingStore(*this, current, count != 0)) {
             backingReady = false; return;
         }
         for (unsigned long index = 0; index < count; ++index)

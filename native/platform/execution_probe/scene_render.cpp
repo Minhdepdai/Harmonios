@@ -863,6 +863,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 if (rgba && count >= 2) { r = rgba[0]; g = rgba[1]; }
                 if (rgba && count >= 4) { b = rgba[2]; a = rgba[3]; }
             }
+            if (!PrepareGuestImageLayer(*this, curLayer)) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "Could not prepare UIKit image orientation");
+                return;
+            }
             void *contents = callObject(curLayer, "contents");
             const char *contentsClass = contents ? getClassName(getObjectClass(contents)) : "nil";
             const auto bounds = readRect(curLayer, "bounds");
@@ -954,6 +958,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         void *img = makeImg(bctx);
                         if (img) {
                             callObjects(curLayer, "setContents:", img);
+                            RememberPreparedGuestImage(*this, curLayer, img);
                             using SetDoubleFn = void (*)(void *, void *, double);
                             if (lookup(curLayer, "setContentsScale:")) {
                                 reinterpret_cast<SetDoubleFn>(lookup(curLayer, "setContentsScale:"))(

@@ -3,6 +3,29 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-18 Toggle 圆圈错位已修正（最新）
+
+main本轮fix(graphics): align UIKit image rows，实际hash查Git或
+image-normalize-dlsym/accepted-main-commit.json；先读当日专题末尾。
+此前漏检的thumb偏下20.5px/越轨已修正：原图透明边距上下方向适配，
+不改frame/position/caps/flip flags。初始与连续帧准备8-bit UIImageView
+CGImage，ObjC关联持有已准备图像防重复，层销毁释放；HDR不在此路径。
+关联函数必须guest dlsym解析，生成RuntimeSymbol表不包含这两项。
+临时图像导出/九宫格修改均撤回；不要恢复旧草稿/一次性反射诊断。
+
+同一最终HSP ContentB/PID7687原hash通过；双Counter/PID9583观察
+150.49秒、六张动态截图、十次交叉点击全通过，后台timer/HTTP持续，
+finally停止宿主和fixture。纹理96/91仍增长、PSS739340kB，非内存通过。
+普通HAP复装后Toggle/PID13004约42.7秒首帧，初始/开/关中线误差
+-0.25/+0.25/-0.25px全部在轨道内；错误原图负例+20.5px明确拒绝。
+两短点仍0回调、两长按true/false、sampleCount0、SwiftUI状态区仍红；
+正常短点、SwiftUI刷新与完整Glass未通过，勿将几何PASS合并成TogglePASS。
+手机保留该Toggle关闭态；下次接续先查实际状态，不假设仍在运行。
+工具tools/verify_toggle_thumb_geometry.py参数来自实际track/原图，
+只验垂直中线/包含，直径独立报告；on/off源图不混验同一直径。
+精确小HSP及源码/安装哈希image-normalize-dlsym/，原始HAP toggle-request/。
+磁盘13GiB，守8GiB；无新target/cache重打，stable链接不能删。goal active。
+
 ## 2026-11-18 Toggle 输入诊断续接（最新，未提交候选）
 
 main有未提交候选，先读当日专题末尾、toggle-input-route/各独立实验。

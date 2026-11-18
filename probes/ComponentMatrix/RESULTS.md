@@ -8,7 +8,12 @@ The first install did not deliver native interaction. Follow-up diagnostics
 fixed scene callback reentry, HID integer/stack argument layout, duplicate
 UIKit delivery, and touch-view continuity. Long press then triggered the
 original guest's `valueChanged(isOn: true)` and the native switch turned green.
-The thumb is visibly displaced downward beyond the track; geometry is failing.
+The original thumb was visibly displaced downward beyond the track. A later
+image-row preparation now passes off/on vertical alignment checks
+(within 0.25 physical pixels); the original 20.5-pixel displaced frame is
+rejected as a negative control. ContentB and dual Counter display, background timer/HTTP, and ten-click
+regressions pass on the final runtime; the normal Toggle HAP cold launch
+repeats the off/on/off geometry results.
 Short clicks still did not change state, and the SwiftUI state-color region
 remained red after the callback. Normal Toggle interaction and complete
 SwiftUI state rendering therefore remain **not verified**.
