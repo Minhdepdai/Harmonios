@@ -920,3 +920,45 @@ release和缓存清理路径追实际最后一份ownership；不要再次假设�
 缺失。后续完整关闭/join/释放owner之前需重新审计回调诊断owner指针生命周期，
 当前registry closed owner仍保留，不能外推已支持完整销毁。
 原生生命周期/关闭回收重开/resize/最新10次冷启动尚未验收，goal保持active。
+
+### a632d29后：纹理retain/release有界追踪
+
+上一goal轮为progress：main a632d29修正回调生命周期并复验双App动态
+显示、HTTP/计时、10次输入。当前main干净，设备同地址在线，旧宿主已明确
+停止；独立fixture已结束，端口空闲，磁盘18GiB，保留8GiB。
+
+新诊断continuous-texture-ownership为texture facade加retain/release
+转发，调用原基类IMP，不手动增减额外引用。创建时分配guest内serial，
+前8个对象记录尺寸/初始refs/class，只跟踪其中600x260文字纹理的调用
+和caller PC；最多128条详细ownership日志，另有创建/retain/release/
+dealloc累计只读计数。先解handleMutex再调用Apple，release后不读可能已
+销毁的self。注意添加显式RR方法会改变ObjC runtime的custom-RR路径，
+这是诊断介入，不得自动将行为变化归为资源修复。
+构建continuous-build-texture-ownership.log 6.439秒成功，源码/HSP冻结
+continuous-texture-ownership/，准备原ContentB控制及有界单A诊断。
+
+### 用户优先修按钮：标题方向、圆角与Liquid Glass
+
+用户明确要求本轮修复按钮，原goal保持，先处理该界面正确性。
+RR ownership诊断只完成ContentB PID21858/42.92秒同hash控制，未运行
+Counter追踪；包/源码已冻结continuous-texture-ownership。已将RR临时
+代码恢复到a632d29，避免与按钮修复混合。
+
+现有截图after-input.jpeg按钮标题垂直倒置，正文正常；既有层诊断按钮
+标题是CATintedImage，正文CABackingStore走CGImage兼容转换。候选扩展
+同一真实CALayer renderInContext路径处理叶子CATintedImage，覆盖首次
+snapshot与后续刷新。初始snapshot同时改为CoreGraphics管理bitmap存储
+并平衡CGImage Create引用，避免图像依赖离开函数的临时vector。
+构建button-build-tinted-raster.log 7.180秒，源码/HSP冻结button-tinted-raster。
+
+原Counter源码仅buttonWithType:System+backgroundColor:white，未设置
+配置/cornerRadius，未请求glass；不能直接说所有系统UIButton都应玻璃。
+已查Apple UIButtonConfiguration glass/prominentGlass与cornerStyle文档，
+将对照原生真实效果。使用ios-debugger-agent技能，但按用户CLI偏好，
+对已Booted的HarmoniosCounter模拟器直接clang/simctl，不下载或创建runtime。
+原生原Guest源码已编译，安装进程simctl PID56120仍在等待；原生截图命令
+提前执行，得到SpringBoard而非App，不能作为按钮参考。尝试停止截图时
+进程已自然结束（kill no such process），未杀安装进程、未因等待重装。
+参考程序/日志在button-native-reference/，继续检查同一安装请求。
+https://developer.apple.com/documentation/uikit/uibutton/configuration-swift.struct
+https://developer.apple.com/videos/play/wwdc2025/284/

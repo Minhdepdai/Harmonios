@@ -44,7 +44,9 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
         if (name && !std::strcmp(name, "CABackingStore")) raster.backingStoreType = type;
         if (description) raster.release(description);
     }
-    if (!raster.backingStoreType || type != raster.backingStoreType) return true;
+    const char *contentsClass = calls.getClassName(calls.getObjectClass(contents));
+    const bool tinted = contentsClass && !std::strcmp(contentsClass, "CATintedImage");
+    if ((!raster.backingStoreType || type != raster.backingStoreType) && !tinted) return true;
     using Rect = hm::graphics::CGRect;
     using GetRect = Rect (*)(void *, void *);
     using GetScale = double (*)(void *, void *);

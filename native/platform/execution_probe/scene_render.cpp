@@ -981,7 +981,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             }
             bool isTextLayer = className && (std::strstr(className, "Drawing") || std::strstr(className, "Label") || std::strstr(className, "Text"));
             bool isContainerView = delName && (std::strstr(delName, "ProbeCanvas") || std::strstr(delName, "Window") || std::strstr(delName, "Transition") || std::strstr(delName, "DropShadow"));
-            bool shouldRasterize = depth > 0 && contents && cfName && !std::strcmp(cfName, "CABackingStore") &&
+            bool shouldRasterize = depth > 0 && contents && cfName &&
+                (!std::strcmp(cfName, "CABackingStore") ||
+                 (contentsClass && !std::strcmp(contentsClass, "CATintedImage"))) &&
                 (isTextLayer || (!hasSublayersWithBackingStore && !isContainerView));
             if (shouldRasterize) {
                 using CreateColorSpace = void *(*)();
@@ -1000,8 +1002,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     size_t bw = static_cast<size_t>(bounds.w * 2);
                     size_t bh = static_cast<size_t>(bounds.h * 2);
                     void *cs = createColorSpace();
-                    std::vector<uint8_t> lbuf(bw * bh * 4, 0);
-                    void *bctx = createBitmapCtx(lbuf.data(), bw, bh, 8, bw * 4, cs, 0x2002);
+                    // Let CoreGraphics own snapshot storage beyond this stack frame.
+                    void *bctx = createBitmapCtx(nullptr, bw, bh, 8, bw * 4, cs, 0x2002);
                     if (bctx) {
                         bool isTextOrDrawingOrHosting = (className && (std::strstr(className, "Label") || std::strstr(className, "Drawing"))) ||
                             (delName && std::strstr(delName, "UIHostingView"));
@@ -1020,14 +1022,19 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         if (scale) scale(bctx, 2.0, 2.0);
                         callObjects(curLayer, "renderInContext:", bctx);
 
+                        using BitmapData = void *(*)(void *);
+                        const auto getData = dlsym ? reinterpret_cast<BitmapData>(
+                            dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGBitmapContextGetData")) : nullptr;
+                        const auto *lbuf = getData ? static_cast<const uint8_t *>(getData(bctx)) : nullptr;
                         size_t darkCount = 0;
-                        for (size_t p = 0; p + 3 < lbuf.size(); p += 4) {
+                        for (size_t p = 0; lbuf && p + 3 < bw * bh * 4; p += 4) {
                             if (lbuf[p+3] > 50 && (lbuf[p] < 100 || lbuf[p+1] < 100 || lbuf[p+2] < 100)) darkCount++;
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "Rasterized %{public}s (%{public}s): darkCount=%{public}zu total=%{public}zu bytes[0..7]=%{public}u,%{public}u,%{public}u,%{public}u %{public}u,%{public}u,%{public}u,%{public}u",
                             className ? className : "", cfName, darkCount, bw * bh,
-                            lbuf[0], lbuf[1], lbuf[2], lbuf[3], lbuf[4], lbuf[5], lbuf[6], lbuf[7]);
+                            lbuf ? lbuf[0] : 0, lbuf ? lbuf[1] : 0, lbuf ? lbuf[2] : 0, lbuf ? lbuf[3] : 0,
+                            lbuf ? lbuf[4] : 0, lbuf ? lbuf[5] : 0, lbuf ? lbuf[6] : 0, lbuf ? lbuf[7] : 0);
                         void *img = makeImg(bctx);
                         if (img) {
                             callObjects(curLayer, "setContents:", img);
@@ -1038,6 +1045,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             }
                             contents = img;
                             contentsClass = "CGImage";
+                            using ReleaseImage = void (*)(void *);
+                            const auto releaseImage = dlsym ? reinterpret_cast<ReleaseImage>(
+                                dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CGImageRelease")) : nullptr;
+                            if (releaseImage) releaseImage(img);
                         }
                         if (releaseCtx) releaseCtx(bctx);
                     }

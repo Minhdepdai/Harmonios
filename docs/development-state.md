@@ -1,7 +1,31 @@
-# 开发续接入口（更新至2026-11-17）
+# 开发续接入口（更新至2026-11-18）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+## 2026-11-18 当前续接（优先）
+
+先读single-host-multiguest-2026-11-18.md。用户本轮优先按钮问题：
+标题倒置已在原legacy按钮修复，CATintedImage必须按ObjC类名识别，
+其CF描述只是通用CFType；首次/连续帧均用实际CALayer CG绘制转换。
+Counter默认改为真实UIKit filled配置+Large圆角，保留显式legacy/glass。
+button-filled/PID25150双App六次截图的文字方向/四角像素、持续Timer/HTTP、
+十次交叉点击均通过，各clicks5；方向/尖角负对照分别被拒绝。小HSP
+ContentB控制通过一次，未扩大为新产物10次冷启动。
+
+Glass已实际请求并做条纹对照：PID39293的按钮内部过渡0.816px、外部0.800px，
+条纹仍锐利，只观测到透明混色，完整模糊/折射未验收。不可先认定shader根因；
+需区分UIKit效果策略/SDK/AX/scene traits与实际滤镜路径。原生模拟器安装协调
+服务阻塞，原生完整截图参考尚未取得；失败源码/采样/取消与恢复均有记录。
+
+最终已恢复并安装button-filled冻结A/B HAP，校验本地SHA且模块安装回执成功；
+宿主有意停止，未留下泄漏测试长跑。source/runtime/guest哈希与截图/OCR、
+input/display/appearance结果在artifacts/multiguest-20261118/button-filled/。
+新builder保存源码/builder快照与编译命令；stage_inputs只换小target并先APFS备份。
+main唯一研发目录，磁盘约14GiB，守住8GiB，无新worktree/target/cache重打。
+原goal active：纹理增长、原生生命周期、关闭/join/回收重开、resize及最新冷启动
+重复门槛仍未完成。RR追踪候选仅旧ContentB控制通过，未跑Counter，冻结包
+保留在11月17日目录；不要将其当作已验证修复或覆盖正常按钮检查点。
 
 ## 2026-11-17 当前续接（优先）
 

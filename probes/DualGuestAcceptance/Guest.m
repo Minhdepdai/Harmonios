@@ -8,6 +8,12 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifndef BUTTON_GLASS_PATTERN
+#define BUTTON_GLASS_PATTERN 0
+#endif
+#ifndef BUTTON_APPEARANCE
+#define BUTTON_APPEARANCE 0
+#endif
 #ifndef GUEST_TAG
 #define GUEST_TAG "A"
 #endif
@@ -64,7 +70,30 @@ static void *Network(void *unused) {
     self.view.backgroundColor=strcmp(GUEST_TAG,"A")==0?[UIColor colorWithRed:0.10 green:0.18 blue:0.34 alpha:1]:[UIColor colorWithRed:0.12 green:0.30 blue:0.19 alpha:1];
     UILabel *title=[[UILabel alloc]initWithFrame:CGRectMake(20,80,300,45)];title.text=@"Guest " GUEST_TAG;title.textColor=UIColor.whiteColor;title.font=[UIFont boldSystemFontOfSize:28];[self.view addSubview:title];
     self.status=[[UILabel alloc]initWithFrame:CGRectMake(20,140,300,130)];self.status.numberOfLines=4;self.status.textColor=UIColor.whiteColor;self.status.font=[UIFont systemFontOfSize:20];[self.view addSubview:self.status];
-    UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];button.frame=CGRectMake(20,300,280,64);button.backgroundColor=UIColor.whiteColor;[button setTitle:@"Add one click" forState:UIControlStateNormal];[button addTarget:self action:@selector(clicked:) forControlEvents:UIControlEventTouchUpInside];[self.view addSubview:button];
+#if BUTTON_GLASS_PATTERN
+    // Diagnostic stripes extend beyond the button so blur can be measured
+    // against the same unoccluded background. Disabled for ordinary fixtures.
+    for (NSInteger i=0;i<20;++i) {
+        UIView *stripe=[[UIView alloc]initWithFrame:CGRectMake(20+i*14,280,14,104)];
+        stripe.backgroundColor=i%2?UIColor.whiteColor:UIColor.blackColor;
+        [self.view addSubview:stripe];
+    }
+#endif
+    UIButton *button=[UIButton buttonWithType:UIButtonTypeSystem];
+#if BUTTON_APPEARANCE == 0
+    button.backgroundColor=UIColor.whiteColor;[button setTitle:@"Add one click" forState:UIControlStateNormal];
+#else
+    UIButtonConfiguration *configuration = BUTTON_APPEARANCE == 2 ? UIButtonConfiguration.glassButtonConfiguration : UIButtonConfiguration.filledButtonConfiguration;
+    configuration.title=@"Add one click";
+    configuration.cornerStyle=UIButtonConfigurationCornerStyleLarge;
+    if (BUTTON_APPEARANCE == 1) {
+        configuration.baseBackgroundColor=UIColor.whiteColor;
+        configuration.baseForegroundColor=UIColor.systemBlueColor;
+    }
+    button.configuration=configuration;
+#endif
+    button.frame=CGRectMake(20,300,280,64);
+    [button addTarget:self action:@selector(clicked:) forControlEvents:UIControlEventTouchUpInside];[self.view addSubview:button];
     self.clock=[NSTimer timerWithTimeInterval:1 target:self selector:@selector(tick:) userInfo:nil repeats:YES];[[NSRunLoop mainRunLoop]addTimer:self.clock forMode:NSRunLoopCommonModes];
     pthread_t thread;int error=pthread_create(&thread,NULL,Network,NULL);if(!error)pthread_detach(thread);else atomic_store(&networkError,error);
     [self updateLabel];Report("view-ready");
