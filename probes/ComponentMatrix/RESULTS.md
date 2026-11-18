@@ -1,3 +1,23 @@
+# Current device follow-up (2026-11-18)
+
+The original `swiftui.toggle/swiftui-toggle.app` now renders in the shared
+managed host. This supersedes its historical startup-fault result below for
+the current runtime only. The loaded image UUID matches the packaged input.
+
+A real click and a 1.506-second long press did not trigger `valueChanged`;
+the switch/state ROI remained pixel-identical. Host Down/Up ingress is proven,
+but native control interaction and Liquid Glass are **not verified**. The scene
+event callback count reached one, with no UIKit delivery marker observed.
+The existing forced UISwitch mutation fallback was not observed and would
+not prove native tracking correctness if it were used.
+
+Evidence: `artifacts/multiguest-20261118/toggle-request/`. See
+`docs/single-host-multiguest-2026-11-18.md` for installation, input identity,
+raw captures, current limitations and recovery commands.
+
+The remainder of this document records earlier runs with their original
+runtime and gates; it is not a claim about the current runtime.
+
 # Component matrix results
 
 Batch updated (UTC): `2026-11-04T05:31:33.963826+00:00`. Native reference execution was not run.

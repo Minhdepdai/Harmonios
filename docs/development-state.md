@@ -3,6 +3,24 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-18 用户指定 Toggle 实测（最新）
+
+先读当日专题最后三节。用户要求安装原swiftui.toggle并测试切换/长按。
+已用当前共享模板在同包1000041重建同名小feature；未重编译guest，
+原SHA bdfa0ffa…，UUID f866fea868a53cf5a46d6a25e277abbe与loaded匹配。
+正常b8a5c78 HSP上PID1019/TID1323实际SwiftUI开关出帧；点击及1.506秒
+长按均未切换、无valueChanged。开关/状态ROI四张截图与before像素相同。
+sceneEventCallbacks仅1，未见实际Delivering touch；输入到宿主不等于
+guest交互通过。Liquid Glass未验证，不能先归因shader。证据toggle-request/。
+发现既有UISwitch强制setOn/sendActions兜底，本次未命中，后续不能把
+此兜底当原生手势。临时profile行构建后已恢复HEAD，生成模块仍在本地
+且HAP已安装。手机保留Toggle供用户查看，接续先查实际PID/画面。
+
+上一项completed-renderer-release一次释放诊断仅ContentB控制通过，
+尚未跨16帧测试；因用户转向Toggle，已恢复三个native文件到b8a5c78，
+未作为默认策略或用于Toggle。原多guest目标保持active；先查Toggle输入
+callback停在哪一步，再续资源/生命周期验收。磁盘仍守8GiB保护线。
+
 ## 2026-11-18 完成通知修正（最新）
 
 main实施真实backend状态驱动Metal scheduled/completed通知，在commit/

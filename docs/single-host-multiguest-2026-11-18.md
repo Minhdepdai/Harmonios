@@ -649,3 +649,79 @@ run_counter_bounded.py、run_dual_bounded.py保存实际协调命令与清理。
 重跑须新建证据目录并修改脚本输出路径，不能覆盖此次false/true记录。
 两个脚本都已退出，dual-cleanup.json显示原PID58408已明确停止；最终
 pidof为空、TCP51098无listener，磁盘19GiB，main唯一研发目录，保留8GiB。
+
+
+## 完成回调之后的一次性 CARenderer 清理诊断（进行中）
+
+b8a5c78正常基线已提交，main开工干净、磁盘19GiB、HDC在线；前轮是
+实质进展（真实完成通知+设备回归），未完成总goal。现在仅第16个完成帧
+做一次renderer release，区分及时完成通知是否解除旧清理阻塞。保留
+guest/model/root、输出texture/queue，真实fence完成和Apple通知后先
+drain当前frame pool，再清target指针并release；记录两个phase日志与
+retirement计数。新renderer必须重设bounds，所以清logicalWidth/Height；
+旧失败实验缺此重建几何重置，不能直接沿用。此候选不是默认周期策略，
+也不预称内存修复。源基线克隆在completed-renderer-release/baseline-*，
+成功/失败都保存新HSP+源码，结束撤回临时诊断。首次diff命令在本机
+报illegal option，改用Python difflib读取旧实验差异，未修改其他目录。
+下一步小HSP构建、固定ContentB、单A有界业务/新hash/资源检查；未获
+结果前不称释放成功。仍复用唯一target，不重打cache，不新增worktree。
+
+
+## 用户要求安装既有 swiftui.toggle 并测试切换/长按
+
+用户指定artifacts/component-matrix/device/swiftui.toggle目录；实际包含
+两个不同二进制.app。选择builds清单与既有目标一致的swiftui-toggle.app，
+SHA bdfa0ffae1e7e39a4f54b04c3adec94401cdc579534119d67a53a94573a237c0，
+保留原SwiftUI Toggle公开API及onChange valueChanged埋点，不重编译guest。
+另旧ComponentMatrix.app SHA d742…属于不同输入，不混用。
+完成通知后的一次renderer释放候选ContentB PID63812、41.04秒同hash
+通过，但用户转向Toggle时尚未运行跨第16帧诊断；明确停止宿主，恢复
+三个native文件到b8a5c78，未将该候选用于Toggle。该诊断尚无清理结论。
+
+既有Toggle feature目录是旧模板且未构建，先整体移动到toggle-request/
+previous-generated-module保留，再按相同bundle/同moduleName重新生成
+当前共享宿主模板（不是新独立包）。prepare_shared_guest只克隆审核过
+的sysroot/probes，生成小IPA保存原始三文件；构建13.686秒成功，小HAP
+UUID/SHA身份检查通过。版本保持1000041，不重打cache、不新建Rusttarget。
+安装采用前轮验证过的completion-notify-iokit正常HSP，避免一次释放候选
+干扰；安装/模块清单/launch回执保存toggle-request/，正在读取真实设备
+出帧与组件日志；切换/长按/Liquid Glass尚未得出结果。
+
+
+## Toggle 实机结论：显示通过，切换和长按效果未通过
+
+原始SwiftUI fixture未重新编译；HAP验证的source UUID
+f866fea868a53cf5a46d6a25e277abbe与设备loadedSource完全相同。
+normal completion-notify-iokit HSP安装后，PID1019/TID1323真实SwiftUI
+Toggle出帧，白底Enable和灰色关闭开关、上方红色状态标记可见，
+before.jpeg保留。这比旧RESULTS表中0x40be18早期启动失败有进展，
+但不能把画面显示当正常交互通过。宿主仍同包1000041，其他模块保留。
+
+真实uitest click980,978命中组件显示区域，Harmony Down/Up坐标映射
+为guest280,279.43；间隔约0.101秒，未见SwiftUI valueChanged，也未见
+Delivering touch日志。之后longClick同坐标，Down16:07:51.703、
+Up16:07:53.209，持续1.506秒；同时保存三张原始hold截图。首张截图
+采集在longClick命令未结束时完成；CLI命令未结束本身不等于每一像素
+采集时刻都处于Down，因此同时保留输入时间与截图起止。
+开关和状态ROI[75,275,1080,1100]在点击/hold三图与before完全相同
+（RGB绝对差0），无切换、无长按玻璃形变/模糊可见证据。白色平底
+fixture本身也不足以独立验证背后模糊/折射，不把“没看到”扩大为
+所有Liquid Glass都不支持。
+
+press-settled-events：sceneEventCallbacks1、scenePaints1、validFrame3、
+纹理3，running=true/finished=false/poison=false；之后触摸仍到宿主，
+未见实际UIKit交付标记。先定位input delivery/guest event callback，
+不能据此先归罪shader。代码另有旧UISwitch setOn/sendActions兜底与
+UISlider强制0.8路径；本次未命中，后续即便命中也不能用作原生gesture
+正确性的证明。未在本轮为得到PASS伪造onChange或直接改guest状态。
+
+所有安装/身份/输入/截图和result.json在toggle-request/；原guest
+二进制/Info/fixture封入小IPA，旧生成模块已完整保留，最新模块使用
+当前template。临时生成的build-profile模块行已保存generated-profile-row，
+构建后恢复HEAD原profile，避免把本次忽略产物路径当持久源码修改。
+重建先运行prepare_shared_guest.py该IPA，会按原名重新加入profile；
+既有目录复用时用--reuse-module guest_swiftui_toggle_56353a56。
+手机保留当前Toggle前台供用户查看，没有遗留资源实验/HTTP服务；此
+fixture当前无持续重绘，三个texture没有增加。仍要在接续时查实际状态，
+不假设PID1019持续存在。原多guest目标未完成且未改变，当前先处理
+用户指定Toggle交互，再续资源诊断。
