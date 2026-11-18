@@ -68,3 +68,155 @@ profile候选仅加阶段耗时与SDK/traits/clip实际状态，不伪造裁剪�
 之前无探针clean-fair-ready ContentB原hash通过、双Counter PID27171
 150秒观察/六张动态截图/十次点击全通过且清理fixture，详18日末尾。
 该候选还存在输入timestamp消费时生成的问题，不能称通用手势阈值正确。
+
+已提交输入可恢复点main b278673（先前8edb957仅本地body超过72列，立即
+amend重排，未推送）。工作区后续仅图形诊断变更。默认玻璃核验的SDK
+函数签名从Apple官方dyld_priv.h取得并存artifact：uint32_t(void)，无猜
+偏移/手动启用。profile小包加入只读UI环境（program SDK/minOS、image0、
+OS、app/scene状态、traits和减少透明度）、图层model/presentation radius/
+mask、布局/Metal/呈现与编码/fence/readback阶段时间。clip属性读取本身
+有开销，计时结果注明诊断负担，不当最终帧率；不修改这些属性。
+现在原PID30401动态失败证据已完整保存，将为安装profile HSP明确
+force-stop并冷启一次，只装小HSP，不重打cache/改原guest。用户当前
+Counter与Toggle的共存已保存，OS force-stop不是原生guest关闭回收验收。
+
+## 阶段计时、环境与首个性能修正
+
+profile HSP计划冷启PID46745，原Toggle约49.1秒首帧，原UUID不变。
+原生环境实际SDK/minOS均0x1b0000、OS27.0，减少透明度/深色增强均0；
+UIApplication却是background(2)，UIWindowScene是unattached(-1)，trait
+scale1（宿主pixelRatio3.5）。这只是Glass路径线索，尚非根因证明。
+模型/呈现层两个51×31 UIView均cornerRadius15.5、masksToBounds0、
+mask=nil；因此不要强制clip或改控件frame掩盖问题。
+
+profile九帧中去首帧，中位present162.540ms、total310.499ms。
+GPU温态encode5~43ms、fence1.4~7.7ms、readback16~34ms；初次shader
+编译encode1644ms不混入稳态。C++ debug的frame_diagnostics为-O0；
+每帧同步遍历全屏FNV和颜色统计。仅对这个纯CPU文件追加-O2，未
+优化信号/guest执行桥，Rust本来已release。现有native诊断测试在-O2
+通过（记录、来源、hash、JSON、bounded history）。实际编译命令确认
+-O0后-O2生效。小HSP构建6.669秒成功；冻结optimized-diagnostics/
+含CMake/诊断源码补充hash，计划冷启PID50424约44.2秒首帧，20张
+动态采样。去首帧九帧中位present73.567ms、total186.127ms，分别比
+前样本低54.7%/40.1%；这是相同HDC采样条件下的有限样本，布局/
+clip只读探针仍在，不称60FPS或全部掉帧已修。
+
+发现FunctionNewSpecialized将未显式设置的所有声明常量补0。Apple
+官方reset文档明确删除值，MSL的is_function_constant_defined应为false；
+backend FunctionConstantValues::defaults也保持undefined。新候选只
+传实际indexed/named值；没有人为Glass开关。待设备对照，不能先写
+圆角或Glass修复。参考 https://developer.apple.com/documentation/metal/mtlfunctionconstantvalues
+与 https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf
+原失败/成功证据均不覆盖，候选undefined-constants/。磁盘此时12GiB，
+仍守8GiB；没有新target/cache打包，没有声称清理空间。
+
+## 排除失败候选与基础圆角对照
+
+undefined-constants/PID52034仍首帧/切换成功，但shader显式常量数仍为
+60/5；22张采样frame006/013四角全绿，矩形未修。该候选已撤回；
+Mac桥接同候选反而报NeedsInput(FunctionConstant53)并abort134，表明
+不能只改单边常量默认语义就交付。保留失败日志/源码。旧注释称reset
+补0不符合Apple文档，是待单独校准事项，不以此掩盖本次缺陷。
+
+Mac独立CALayer参考最初在renderer绑定前flush，得到green0无效；补
+绑定后flush原生scale1获得green1353/corners0。原生3.5并不自动缩放
+几何（green仍1353），不能将它作350×280几何参考。bridge必须先
+建CAContext并绑定root，否则green0无效；补context后有真实缺陷：
+white7411/transparent589、green0，并收到type7(3D)纹理未实现。
+这是Mac路径独立缺口，没有在手机日志中找到相同请求，不称手机
+Toggle根因。所有源码/错误在rounded-reference/，复用已有101MiB
+Rust archive，没有创建target。原生Metal fence使用CARenderer同一queue。
+
+手机小HSP isolated-rounded/PID55174，首次输入前执行两个不可见的
+100×80pt/350×280px纯CALayer探针，不提交宿主窗口；显式禁用隐式
+动画。radius0绿色19224/corners1156；radius15.5绿色16629/corners12，
+两例transparent0、result0。证明圆形cornerRadius基础路径能工作；
+该一次性探针不是生产功能，已保存源码后从工作树撤走。
+
+clip-content/PID56554增加只读bg/contents/curve/动画观察，原Toggle
+首帧成功且20张切换采样。全部UIKit相关层cornerCurve=continuous；
+有绿色实色UIView rgba(.204,.780,.349,1)、radius15.5，切换中
+masksToBounds确实0/1变化。未改属性。现只补continuous独立对照，
+不能把只测默认circular的前例扩大成全部曲线通过。每次小HSP更换
+均为明确的计划冷启，未用观察超时重启。
+
+continuous-rounded/PID58004同一不可见探针追加cornerCurve continuous：
+shape0/1/2绿色19224/16629/16629、corners1156/12/12，均无透明洞。
+基础continuous也能工作，不能凭UIKit用了continuous就改成circular。
+探针再次保存后撤走。下一轮仅只读查询UISwitch/UIView/trait/scene/
+application与Glass/Fluid/Design相关的真实selector和cache地址。编辑
+脚本曾对InstallGuestSceneEventSource整行断言错误并在set-e退出，
+只有scene_runtime过滤器写入，未构建/部署；核对diff后精确修正锚点。
+visual-perf所有证据总计303MiB、各小HSP31MiB，磁盘约11GiB，
+继续8GiB门槛，未清理target或签名/恢复包。原goal仍active。
+
+## 默认玻璃的实际选择门槛（未验收）
+
+glass-selectors/PID60156约43.9秒首帧；只读方法表与cache反汇编定位
+UISwitch +visualElementForTraitCollection: cache+0x4bea924，真实两个
+类引用分别UISwitchModernVisualElement与UISwitchDesignLibraryVisualElement。
+工厂依赖UIKit默认设计gate，而非由我们的offscreen renderer挑类。
+_UIKitFeatures +uncachedSolariumEnabledForCurrentDeviceIdiom 的真实
+IMP cache+0x498f0a0；solarium-policy/PID61806读取Solarium0、
+controlsShouldAddGlass0、glassUserInterfaceStyle0。函数继续调用真实
+SwiftUICore的设计策略；没有改getter/写gate字节。SupportsAquaDuck是
+另一个NSUserDefaults可选override，不据此私自设成true。反汇编、
+selector解析、原始slice都在glass-selectors/与solarium-policy/。
+
+设备日志FeatureFlags/GlobalDisclosures.plist打开err2，staged sysroot
+确实无FeatureFlags。已存在的只读固件挂载/Volumes/Rave24A437.D28OS
+与cache同build24A437，SwiftUI.plist Solarium为FeatureComplete且
+DisclosureRequired UUID在同固件GlobalDisclosures中Disclosed=true。
+未下载/挂载/复制整DMG，也未用模拟器flag冒充固件。
+
+featureflag-resources候选仅向原同名Toggle feature sysroot添加四份
+同固件原件：Global/GlobalDisclosures/Domain SwiftUI/UIKit，共22374
+字节，保存SHA与原manifest。原manifest仅12文件/2459021字节，不含
+多GB cache-data.pack，因此本次marker失效不会重写大cache。小guest
+HAP8.510秒构建、5.5MiB，原MachO SHA/UUID/native witness均校验；
+profile临时行构建后恢复原件。当前同HSP（solarium-policy）计划冷启
+PID64005测试资源补齐；日志GlobalDisclosures已从err2变err0。尚未
+见最终策略/画面结论，不称Glass修复。原始/候选manifest和HAP都保留。
+注意这些文件被stage至共享私有sysroot后，复装原HAP不会自动删除
+额外文件；若候选失败，须显式通过宿主清理这四条路径并恢复manifest，
+不能只复装旧包就声称资源环境已还原。磁盘12GiB守8GiB。
+
+## 资源补齐后的实际结果与未完成边界
+
+featureflag-resources/PID64005约46.57秒首帧，Solarium从0变1；
+UISwitch从51×31变63×28，实际生成_UILiquidLensView（类名去空格
+为_UILiquidLensView，不以截图外观替代类证据）。controlsGlass/
+glassStyle仍0，不能称模糊/折射完整启用。21张切换采样全停在关闭
+态，随后native-input工具在初始检查明确finished/status dyld-execution-
+fault，不是输入PASS。第一触摸后root在libswiftCore cache+0x1cab4b0
+(函数起点0x1cab424)读0x4退出；原PID终态/寄存器/反汇编已保存。
+
+发现原CoreUI assets来自模拟器24A434而cache/固件24A437；因此
+matched-ui-resources另换同固件全部8份CoreUI原件，连4份FeatureFlags
+共12文件的HAP ZIP内容SHA均已核对。原guest executable SHA/UUID
+保持一致，小HAP8.249秒构建，同HSP计划冷启PID2956出帧。
+第一次工具把--track错误当xyxy传参（实际x/y/width/height），未送
+触摸就被边界检查拒绝；原false保存。保持同PID、改为851/925/220/98
+再测，第一触摸仍在相同libswiftCore位置/地址4终止，不能把匹配
+CoreUI资源算成输入修复。没有自动重启或忽略终态。
+
+资源staging另有实质错误：marker只比文件名与设备旧文件大小，改
+同名/同大小文件会继续读旧资源。SysrootManifest/StagingMarker增加
+可选contentId，生产resource stager从包含资源SHA的manifest生成ID，
+无需重读GB cache；有ID时变化会失效，旧无ID清单保留兼容。模板、
+宿主页与本次生成页同步；设备日志确认Staging16而非复用旧marker。
+CLI集成测试以green→black等长输入验证旧名/大小不变而ID变化、
+实际copyout字节正确，1项通过；ArkTS真实小HAP构建通过。host CLI
+经唯一cache tools/build_host_tools.sh更新，原二进制与前后SHA保留。
+
+Swift开源Exclusivity.cpp与设备指令都表明这里涉及线程本地访问链，
+但尚不能认定scene longjmp是根因。swift-access-audit/PID5266只读
+检查同cache实际TSD+856：scene-entry和scene-exit都head0，足以否定
+“整个scene结束时已遗留非零访问链”的简单说法。没有清零TLS/关闭
+Swift exclusivity检查；新探针继续读touch/paint边界，仍未交付为修复。
+参考 https://github.com/swiftlang/swift/blob/main/stdlib/public/runtime/Exclusivity.cpp
+
+现有converter renderer测试包装仍期待早期stdout字符串，而native
+测试已包含bounded history；把包装的expected同步实际检查范围。
+renderer两项通过，直接-O2 native诊断测试亦通过。没有降低断言。
+将纯CPU优化与资源缓存失效分别提交main，临时图形/TLS探针不提交。

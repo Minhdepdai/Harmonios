@@ -158,6 +158,11 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
 endif()
 
 add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
+# Full-resolution hash/color diagnostics run on every presented frame. Keep
+# their pixel loops optimized even in debug builds, without changing the
+# optimization or stack behavior of the signal/guest execution bridge.
+set_source_files_properties("${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
+    PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1)

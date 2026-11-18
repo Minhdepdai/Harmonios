@@ -7,13 +7,23 @@
 
 先读single-host-multiguest-2026-11-19.md，再看18日末尾。用户明确要求
 掉帧、切换时green轨道矩形clip、系统默认Liquid Glass三项修复。当前
-main fd68c58之后公平输入/测试工具未提交；不要丢弃已有代码/失败记录。
-设备PID30401未重启，已有Toggle1000和CounterA1001都运行；用户切换
-前台后状态已变，接续先读实际visible/source UUID。只读连续切换采样
-visual-perf/正在进行，尚未部署新图形候选。默认玻璃采用条件已查Apple
-官方与技能；原guest SDK27且未设UI兼容flag，不用手动样式遮掩默认缺失。
-新帧输入验收超时是漏采Continuous frame标签，原false保留，已补工具；
-不是guest终止，不以超时重启。磁盘16GiB守8GiB，未声称执行清理。
+main已提交b278673。性能/资源marker修正按独立提交保留，图形只读探针不提交；
+先看当日记录末尾。frame_diagnostics独立-O2实测present中位162.54→
+73.567ms、total310.499→186.127ms；有限采样，非60FPS验收。
+手机基础circular/continuous圆角纯CALayer都通过，Toggle动态矩形仍未
+修；不要强制clip/改radius掩盖。新发现默认Solarium因缺FeatureFlags
+为0；补同固件4原件22KB后变1，生成_UILiquidLensView与63×28新
+外形，但第一触摸libswiftCore cache+0x1cab4b0/address4终止。
+同固件24A437 CoreUI原件对照同样失败，不能称Glass/输入通过。
+matched-ui-resources/PID2956原终态保留；swift-access-audit/PID5266
+新冷启只读scene entry/exit均TLS head0，简单longjmp遗留假设未证实。
+接续正在加touch/paint边界读证，不清TLS/关闭exclusivity检查。
+工作树还有SysrootManifest contentId失效修正（CLI等长文件更新测试
+1项通过、ArkTS构建/设备Staging16已验证）；原build-profile已恢复。
+原guest raw SHA/UUID不变。注意新增FeatureFlags会留在设备共享sysroot，
+复装旧HAP不会自动删除；如撤回须显式清理4条路径，恢复原manifest。
+当前matched UI HAP与诊断HSP仍在手机，先读实际PID与状态。磁盘12GiB
+守8GiB，未清理；复用唯一target/cache，无巨大包重打。goal active。
 
 ## 2026-11-18 短点击与就绪调度（最新，待最终回归）
 

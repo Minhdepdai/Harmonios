@@ -49,6 +49,6 @@ fn frame_diagnostics_provenance_and_hashing() {
         "native_frame_diagnostics.cpp",
         "frame_diagnostics.cpp",
         "native-frame-diagnostics",
-        "Frame diagnostics: recording, provenance, hashing and JSON passed",
+        "Frame diagnostics: recording, provenance, hashing, JSON and bounded history passed",
     );
 }
