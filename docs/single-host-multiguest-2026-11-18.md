@@ -545,3 +545,107 @@ Metal完成状态通知。当前纹理增长与清理等待问题仍未修，最
 本轮常用heap与观察器修正已提交main，两个提交见Git log。收尾
 工作区干净，测试宿主/fixture已停止；df当前19GiB可用（本轮起初13GiB），
 不将这个差额归因为未执行的清理。后续仍使用8GiB保护线。
+
+
+## 完成通知首轮失败与真实 IOSurface 追踪依赖
+
+在main实施每CB commit保活、真实backend状态驱动的scheduled/completed通知，
+通过目标类实际方法及精确ABI查找，在guest gate重获后、handle锁外调用，
+并以通知守卫防止重入重复派发。0时间戳表示未提供GPU测量。错误通过
+NSError传递，不能把backend失败伪报Completed。当前只是候选，未验收。
+第一次构建因引用不存在CommandBufferError失败，改为明确的backend错误
+桥后小HSP构建7.046秒成功；未新建Rust target或重打cache。Mac helper在
+NSZombieEnabled=YES下仍释放前后各1次回调，无硬件提交，不作iOS证据。
+
+冻结completion-notify/首轮HSP/source/manifest；ContentB PID49918控制失败，
+不是双App验收。最终finished=true、signal11，首轮scheduled/completed
+通知计数各1而实际handler invocation为0。进一步读取HarmoniosSignal
+（旧控制器未收集此tag）保存signal-live.log，发现更早15:43:31.816的
+stage9 SIGTRAP及16帧：实际didComplete+0x26c调用0x1a54df324追踪检查，
+进入IOAccelerator dispatch_once初始化，再到IOSurface0x1c2848128，发
+IOConnectMethod selector32的一标量输出请求。原Rust仅支持selector13，
+因此该请求未处理；不能只按后续最终栈异常猜原因。native符号表已在
+下一build前保存，ASLR bias0x6055340000与当前ELF映射一致，符号化
+明确为DrainReadyCommandBuffers→CommandBufferCommit→CARenderer提交。
+first-fault-frames.json中高于cache的地址包含真实映射到IOAccelerator的
+0x28680c0a8，不能仅因大于常见cache范围认定是坏地址。
+
+反汇编确认IOSurface在请求错误时返回null，IOAccelerator自身分配4字节
+且写零作为追踪fallback。候选补充selector32严格无输入/一标量输出
+布局校验后返回kIOReturnUnsupported，不伪造Apple内核共享页，不跳过
+Apple完成handler，也不把所有未知selector改成成功。接下来定向Rust
+验证和同一ContentB控制；结果尚未取得。PID49918已明确force-stop成功。
+磁盘19GiB，仍守8GiB；失败包保留，不将它作为正常默认基线。
+
+
+selector32请求的实际target反汇编显示一标量输出，SDK IOReturn.h:109
+确认0xe00002c7=kIOReturnUnsupported。新增协议单测与既有limits测试2/2
+通过，负例输出count2保持不处理。小HSP14.166秒构建完成，冻结
+completion-notify-iokit/含源与SHA，未改cache/backend/guest输入。
+
+首轮采集器增加HarmoniosSignal造成标签11个，设备hilog只允许10个，
+原control-console/result因此失败，不能改写成自动通过。已保留false，
+工具删去本控制未使用的HarmoniosReport标签。随后独立读取同一PID54885
+的ManagedGuestState/RecoveryFrames/Signal日志，independent-control-result
+依据实际相同hash0x194bab7ffe1a76a5、1272x2860、session1000与running状态
+通过补充出帧/状态控制；这不是重新冷启或10/10。此PID完成通知1次，
+注册/实际invoke/dispose均2，句柄有效，fence1创建/1释放且poison=false。
+不能把supplemental控制写成旧采集器通过或扩大为双App验收。
+
+run_counter_bounded.py启动独占fixture160秒与单A观察100秒，定时取同PID
+内存并finally停止自己创建的进程/fixture，避免接续拖延而泄漏长跑。
+当前实验尚在进行，只有实际新帧、业务收据和资源趋势才能决定是否改善。
+
+
+单A PID56403最后保存98.31秒（100秒预算的最后轮询），61paint/0失败，
+62次真实scheduled/completed通知，124次完成handler注册/invoke/dispose
+全部匹配，124次均见有效Completed句柄。buffer2、CB1；texture65仍增长，
+因此完成通知纠正时序但并未修纹理增长。最后独立手机收据ticks65/seq135；
+正常duration-elapsed后按请求stop-after-observation明确停止，协调器看到
+PID已空，fixture也已SIGINT/wait。不能将时间预算写为guest自行终止。
+五次内存样本含启动阶段，最后PSS454258kB、GL201743kB；保留原始
+counter-memory-*.log，不把末两点接近当长期稳定。
+
+单A原始截图文字正向/圆角通过。verify_counter_button的--output实际是
+目录；此次命名counter-button.json仍是目录，结果在其result.json，曾
+误按文件读得到IsADirectoryError，仅修正读取路径，不改截图/判定。
+IOKit完整13项通过，managed观察谓词1项通过，py_compile/diff检查通过。
+当前完成通知在commit/wait/frame fence安全边界排空，尚未支持任意空闲
+调用者的独立异步通知线程；未设备验证backend错误分支，不能称完整Metal
+一致性。run_dual_bounded.py把150秒双App观察、显示、十次交叉点击和
+finally清理连在同一有界服务内，正在进行。
+
+
+## 完成通知同包双 App 设备回归完成（仍非完整goal）
+
+completion-notify-iokit/同一HSP、固定filled A/B，单宿主PID58408，
+150秒观察最后保存149.14秒，正常duration-elapsed，start-B/return-A
+都执行；没有因观察时间届满重启。随后display/result.json=true，
+A三个实际截图Timer120→124→129、B87→91→96，各有新的非重放native
+帧与独立新手机HTTP收据。input/result.json=true，五轮十次交叉点击
+全部目标+1/peer不变，两端clicks5；每步仍有两端新timer/HTTP收据。
+最后收据A ticks197/seq421、B151/323；这是后续display/input的总时间，
+不是仅150秒观察。两端最后显示截图文字正向/圆角独立复验均通过，
+button-A/result.json、button-B/result.json保留；不代表Liquid Glass。
+
+final-state-summary.json：A completed通知91/注册182/invoke182/dispose182，
+B88/176/176/176；scheduled两端注册/invoke/dispose分别91/91/91、
+88/88/88，无完成回调缺handle。每个输入步骤的已保存状态两端均
+scenePaintFailures0且poison=false。收尾额外读取时B正在下一帧：busy=true，
+poison=true，fence88创建/87释放、renderFrames87；源码render guard在
+每帧开始预置poison，成功后清零，所以此单点不证明持久fault，也不能
+声称最后那帧已完成。随后按协调脚本预定cleanup force-stop成功，没有
+以重启伪装持续通过。post-input-fault-log保留，未见新的stage9渲染故障。
+
+内存仍不合格：A texture95/B92、buffer各2；display后PSS648148kB、
+GL266188kB，input后PSS723075kB、GL331928kB。没有因此称已修纹理增长。
+双App实际计时/网络/输入/显示回归通过范围明确；原生生命周期、
+关闭/join/回收重开、resize、当前完整产物10次冷启动仍未验收。
+当前完成通知是正确时序子修正，不是完整异步Metal实现或总目标完成。
+
+恢复/复验入口：本目录runtime-1000041.hsp+manifest.json；
+verify_private_guest_frame.py按既有managed参数可安装小HSP和固定ContentB；
+run_counter_bounded.py、run_dual_bounded.py保存实际协调命令与清理。
+重跑须新建证据目录并修改脚本输出路径，不能覆盖此次false/true记录。
+两个脚本都已退出，dual-cleanup.json显示原PID58408已明确停止；最终
+pidof为空、TCP51098无listener，磁盘19GiB，main唯一研发目录，保留8GiB。

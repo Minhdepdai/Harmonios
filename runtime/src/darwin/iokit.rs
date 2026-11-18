@@ -280,6 +280,35 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 process
                     .iokit_open_count
                     .store(((size as u32) << 16) | selector, Ordering::Relaxed);
+                // IOSurface's IOAccelerator trace initialization requests one
+                // scalar (selector 32), with no inputs or inband/OOL output.
+                // This backend has no Apple kernel tracing shared page. Return
+                // a real IOKit error so IOSurface returns null and IOAccelerator
+                // uses its own zero-initialized tracing fallback allocation.
+                if selector == 32 {
+                    if size != 84
+                        || word(request, 0)? != 0x1513
+                        || request.get(24..32)? != NDR
+                        || a[5] as u32 != 0
+                        || word(request, 36)? != 0
+                        || word(request, 40)? != 0
+                        || quad(request, 44)? != 0
+                        || quad(request, 52)? != 0
+                        || word(request, 60)? != 0
+                        || word(request, 64)? != 1
+                        || quad(request, 68)? != 0
+                        || quad(request, 76)? != 0
+                    {
+                        return None;
+                    }
+                    let bytes = status_reply(id, local, 0xe000_02c7);
+                    if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) }
+                        != 0
+                    {
+                        return Some(0x10004008);
+                    }
+                    return Some(0);
+                }
                 if selector != 13 {
                     return None;
                 }
@@ -891,6 +920,52 @@ mod tests {
         }
         assert_eq!(message2(&process, &next), Some(0));
         assert_eq!(word(&memory, 32), Some(0xe00002c0));
+    }
+
+    #[test]
+    fn io_surface_trace_page_returns_iokit_unsupported() {
+        let mut memory = [0; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        memory.fill(0);
+        // The target IOSurface code requests selector 32 with one scalar
+        // output. Keep its packed IOConnectMethod wire format, not a fake
+        // pointer to host memory or a successful empty scalar response.
+        for (at, value) in [
+            (0, 0x1513),
+            (4, 84),
+            (8, main),
+            (12, local),
+            (20, 2865),
+            (32, 32),
+            (64, 1),
+        ] {
+            put(&mut memory, at, value);
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (84 << 32) | 0x1513,
+                ((local as u64) << 32) | main as u64,
+                2865 << 32,
+                (local as u64) << 32,
+                128,
+                0,
+            ],
+            ..Default::default()
+        };
+        let request = memory[..84].to_vec();
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), Some(36));
+        assert_eq!(word(&memory, 20), Some(2965));
+        assert_eq!(word(&memory, 32), Some(0xe000_02c7));
+        assert_eq!(word(&memory, 40), Some(8));
+        memory[..84].copy_from_slice(&request);
+        put(&mut memory, 64, 2);
+        assert_eq!(message2(&process, &frame), None);
+        assert_eq!(word(&memory, 20), Some(2865));
     }
 
     #[test]

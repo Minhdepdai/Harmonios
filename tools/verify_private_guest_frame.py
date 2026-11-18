@@ -73,7 +73,7 @@ def verify(device,output,install=True,private=True,runtime_hsp=None,guest_hap=No
     while time.monotonic()-start<90:
         processes=call('processes','shell','ps','-A','-o','PID,ARGS')
         pid=next((line.split()[0] for line in processes.splitlines() if line.split()[1:]==[BUNDLE]),pid)
-        text=call('hilog-snapshot','shell','hilog','-x','-T','Harmonios,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,RecoveryFrames,AppRunner,HarmoniosLoad,HarmoniosReport,PrivateGuestState,ManagedGuestState')
+        text=call('hilog-snapshot','shell','hilog','-x','-T','Harmonios,HarmoniosGuest,HarmoniosScene,HarmoniosSignal,HarmoniosCARenderer,RecoveryFrames,AppRunner,HarmoniosLoad,PrivateGuestState,ManagedGuestState')
         for line in text.splitlines():
             if not pid or len(line.split())<3 or line.split()[2]!=pid:continue
             lines[line]=None

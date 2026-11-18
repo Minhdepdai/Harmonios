@@ -1085,6 +1085,21 @@ bool EnsureFacades()
         Renderer().runtimeError = "NSObject is unavailable in the guest";
         return false;
     }
+    void *commandBase = GetClass("_MTLCommandBuffer");
+    const char *notificationNames[] = {"didScheduleWithStartTime:endTime:error:", "didCompleteWithStartTime:endTime:error:"};
+    for (unsigned n = 0; n < 2; ++n) {
+        void *sel = Selector(notificationNames[n]);
+        void *method = commandBase ? Renderer().runtime.class_getInstanceMethod(commandBase, sel) : nullptr;
+        const char *types = method ? Renderer().runtime.method_getTypeEncoding(method) : nullptr;
+        if (!types || std::strcmp(types, "v40@0:8Q16Q24@32")) {
+            Renderer().runtimeError = "unsupported Metal command-buffer notification ABI";
+            return false;
+        }
+        auto function = CodePointer<decltype(Renderer().entries.notifyScheduled)>(reinterpret_cast<uintptr_t>(
+            Renderer().runtime.class_getMethodImplementation(commandBase, sel)));
+        if (n == 0) Renderer().entries.notifyScheduled = function;
+        else Renderer().entries.notifyCompleted = function;
+    }
     for (size_t i = 0; i < kFacadeCount; ++i) {
         const char *name = g_facadeNames[i];
         void *cls = GetClass(name);
@@ -2186,20 +2201,133 @@ void CommandBufferAddHandler(void *self, void *selector, void *block)
     }
 }
 
+void *CommandBufferBackendError(uint64_t handle)
+{
+    char message[2048] {};
+    if (hm_metal_objc_command_buffer_error(handle, message, sizeof(message)) != 0) return nullptr;
+    void *description = CallObjects(GetClass("NSString"), "stringWithUTF8String:",
+        const_cast<char *>(message[0] ? message : "GPU command buffer failed"));
+    void *key = CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>("NSLocalizedDescription"));
+    void *domain = CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>("HarmoniosMetalBackend"));
+    void *info = description && key ? CallObjects(GetClass("NSDictionary"), "dictionaryWithObject:forKey:", description, key) : nullptr;
+    return domain ? CallObjects(GetClass("NSError"), "errorWithDomain:code:userInfo:", domain,
+        reinterpret_cast<void *>(uintptr_t(1)), info) : nullptr;
+}
+
+bool DrainReadyCommandBuffers()
+{
+    std::vector<std::pair<uint64_t, void *>> pending;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        for (const auto &item : Renderer().handles)
+            if (item.second.kind == FacadeKind::CommandBuffer && item.second.committed && !item.second.completedNotified)
+                pending.emplace_back(item.second.commitSequence, item.first);
+    }
+    std::sort(pending.begin(), pending.end());
+    // The commit reference keeps the snapshot alive. Take transient references
+    // before any callbacks, since a callback can recursively wait on another CB.
+    for (const auto &item : pending) CallObject(item.second, "retain");
+    bool ok = true;
+    for (const auto &item : pending) {
+        void *buffer = item.second;
+        const uint64_t handle = Handle(buffer);
+        const int32_t status = hm_metal_objc_command_buffer_status(handle);
+        const bool complete = status == kCompleted;
+        const bool failed = status == 5;
+        void *error = failed ? CommandBufferBackendError(handle) : nullptr;
+        if (failed && !error) {
+            Log("ERROR", "could not bridge command-buffer failure");
+            ok = false;
+            CallVoid(buffer, "release");
+            continue;
+        }
+        bool scheduled = false, completed = false;
+        if (status == 3 || complete || failed) {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            auto found = Renderer().handles.find(buffer);
+            if (found != Renderer().handles.end()) {
+                scheduled = !found->second.scheduledNotified;
+                completed = (complete || failed) && !found->second.completedNotified;
+                found->second.scheduledNotified = true;
+                if (completed) found->second.completedNotified = true;
+            }
+        } else if (status < 0) {
+            Log("ERROR", "command-buffer completion status: " + BridgeError());
+            ok = false;
+        }
+        // No Apple call is made with handleMutex held or the guest gate dropped.
+        // Zero timestamps leave GPU timing unavailable rather than fabricate it.
+        if (scheduled) {
+            Renderer().scheduledNotifications.fetch_add(1, std::memory_order_relaxed);
+            Renderer().entries.notifyScheduled(buffer, Selector("didScheduleWithStartTime:endTime:error:"), 0, 0, error);
+        }
+        if (completed) {
+            Renderer().completedNotifications.fetch_add(1, std::memory_order_relaxed);
+            Renderer().entries.notifyCompleted(buffer, Selector("didCompleteWithStartTime:endTime:error:"), 0, 0, error);
+            bool release = false;
+            {
+                std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+                auto found = Renderer().handles.find(buffer);
+                if (found != Renderer().handles.end()) {
+                    release = found->second.completionRetain;
+                    found->second.completionRetain = false;
+                }
+            }
+            if (release) CallVoid(buffer, "release");
+        }
+        CallVoid(buffer, "release");
+    }
+    return ok;
+}
+
 void CommandBufferCommit(void *self, void *)
 {
     const auto handle = Handle(self);
-    GraphicsWaitScope wait;
-    if (hm_metal_objc_command_buffer_commit(handle) != 0)
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found == Renderer().handles.end() || found->second.completionRetain || found->second.committed) {
+            Log("ERROR", "refusing duplicate or invalid command-buffer commit");
+            return;
+        }
+    }
+    CallObject(self, "retain");
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto &entry = Renderer().handles.at(self);
+        entry.completionRetain = true;
+        entry.commitSequence = Renderer().commandBufferCommitSequence.fetch_add(1) + 1;
+    }
+    int result;
+    {
+        GraphicsWaitScope wait;
+        result = hm_metal_objc_command_buffer_commit(handle);
+    }
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto &entry = Renderer().handles.at(self);
+        entry.committed = result == 0;
+        if (result != 0) entry.completionRetain = false;
+    }
+    if (result != 0) {
         Log("ERROR", "command buffer commit: " + BridgeError());
+        CallVoid(self, "release");
+        return;
+    }
+    DrainReadyCommandBuffers();
 }
 
 void CommandBufferWait(void *self, void *)
 {
     const auto handle = Handle(self);
-    GraphicsWaitScope wait;
-    if (hm_metal_objc_command_buffer_wait(handle, 60000) != 0)
+    int result;
+    {
+        GraphicsWaitScope wait;
+        result = hm_metal_objc_command_buffer_wait(handle, 60000);
+    }
+    if (result != 0)
         Log("ERROR", "command buffer wait: " + BridgeError());
+    else DrainReadyCommandBuffers();
 }
 
 void CommandBufferWaitScheduled(void *self, void *)
@@ -3841,6 +3969,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             return fail("layer fence commit/wait failed: " + BridgeError());
     }
     MTLRegion region {{0, 0, 0}, {targetWidth, targetHeight, 1}};
+    if (!DrainReadyCommandBuffers()) return fail("could not deliver completed command-buffer notifications");
     void *getBytes = Lookup(target.texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
     if (!getBytes) return fail("layer texture readback is unavailable");
     t_facadeError.clear();

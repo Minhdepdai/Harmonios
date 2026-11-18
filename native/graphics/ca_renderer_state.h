@@ -69,6 +69,9 @@ struct HandleEntry {
     void *parent = nullptr;
     std::vector<uint32_t> responsibleTaskIds {};
     RenderGeometry geometry {};
+    uint64_t commitSequence = 0;
+    bool committed = false, completionRetain = false;
+    bool scheduledNotified = false, completedNotified = false;
 };
 
 struct EntryPoints {
@@ -103,6 +106,8 @@ struct EntryPoints {
     void *(*createLineWithAttributedString)(void *) = nullptr;
     void (*lineDraw)(void *, void *) = nullptr;
     void *(*bitmapContextCreateImage)(void *) = nullptr;
+    void (*notifyScheduled)(void *, void *, uint64_t, uint64_t, void *) = nullptr;
+    void (*notifyCompleted)(void *, void *, uint64_t, uint64_t, void *) = nullptr;
 };
 
 // Used only on the guest render thread; atomics below expose read-only counters
@@ -152,6 +157,8 @@ struct RendererSessionState {
     void *registeredDevice = nullptr, *defaultDevice = nullptr;
     uint64_t devicesBeforeRegistration = 0;
     std::atomic<uint64_t> commandBufferDisposals {0};
+    std::atomic<uint64_t> commandBufferCommitSequence {0};
+    std::atomic<uint64_t> scheduledNotifications {0}, completedNotifications {0};
     std::atomic<uint64_t> textureCreationAudits {0};
     std::atomic<uint64_t> resourceHeapQueries {0};
     std::atomic<uint64_t> completedHandlerRegistrations {0}, scheduledHandlerRegistrations {0};

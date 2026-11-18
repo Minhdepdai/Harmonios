@@ -3,6 +3,33 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-18 完成通知修正（最新）
+
+main实施真实backend状态驱动Metal scheduled/completed通知，在commit/
+wait/frame fence安全边界、guest gate重获且map锁外执行，commit持有
+self并防重入重复通知。非任意idle调用者的完整异步Metal实现，错误分支
+尚未设备验收。先读当日专题最后三节。
+
+首轮completion-notify因IOSurface追踪页selector32未处理失败；后补
+严格布局校验返回真实Unsupported，Apple使用自身fallback，不伪造页。
+IOKit13项、managed谓词1项通过。completion-notify-iokit/冻结小HSP与源码。
+控制采集增加标签曾11个超限，false保留；工具改10标签。同PID54885
+独立日志证明正确ContentB hash、两次有效handler，补充控制通过。
+
+单A PID56403约98秒保存61paint、124完成handler全部有效调用/释放，
+texture65仍增长。同包双App PID58408约149秒观察、六张动态截图、
+十次交叉点击均通过，两端Clicks5、后台timer/HTTP继续。最终handler
+A182/B176均有效并释放，scheduled亦匹配；按钮文字正向/圆角再通过。
+额外末采样B正处帧内busy/poison预置、fence88/87，不能称该帧已完成或
+持久fault；各输入步骤保存时poison=false。计划force-stop后PID为空、
+fixture已退出，未留下泄漏测试长跑。磁盘19GiB，守8GiB，不新建target。
+
+资源未修：双端texture95/92、buffer各2；PSS648148→723075kB，
+GL266188→331928kB。原生生命周期、关闭回收重开、resize、新10次冷启、
+完整Liquid Glass仍待验证，goal active。下一步可基于及时通知后的真实
+context完成序号再定位纹理owner/清理等待，禁止沿用旧失败周期retire。
+下面“尚未实施/工作区干净”等为较早检查点，以上面与Git为准。
+
 ## 2026-11-18 午后续接（最新）
 
 先看当日专题最后几节，本轮heap/handler统计/observer修正已提交main；

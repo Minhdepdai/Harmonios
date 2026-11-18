@@ -193,6 +193,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()
        <<",\"metalCommandBufferDisposals\":"<<session.renderer->commandBufferDisposals.load()
+       <<",\"metalScheduledNotifications\":"<<session.renderer->scheduledNotifications.load()
+       <<",\"metalCompletedNotifications\":"<<session.renderer->completedNotifications.load()
        <<",\"metalResourceHeapQueries\":"<<session.renderer->resourceHeapQueries.load()
        <<",\"metalCompletedHandlerRegistrations\":"<<session.renderer->completedHandlerRegistrations.load()
        <<",\"metalScheduledHandlerRegistrations\":"<<session.renderer->scheduledHandlerRegistrations.load()
