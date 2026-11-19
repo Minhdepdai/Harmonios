@@ -7,23 +7,40 @@
 
 先读single-host-multiguest-2026-11-19.md，再看18日末尾。用户明确要求
 掉帧、切换时green轨道矩形clip、系统默认Liquid Glass三项修复。当前
-main已提交b278673。性能/资源marker修正按独立提交保留，图形只读探针不提交；
-先看当日记录末尾。frame_diagnostics独立-O2实测present中位162.54→
-73.567ms、total310.499→186.127ms；有限采样，非60FPS验收。
-手机基础circular/continuous圆角纯CALayer都通过，Toggle动态矩形仍未
-修；不要强制clip/改radius掩盖。新发现默认Solarium因缺FeatureFlags
-为0；补同固件4原件22KB后变1，生成_UILiquidLensView与63×28新
-外形，但第一触摸libswiftCore cache+0x1cab4b0/address4终止。
-同固件24A437 CoreUI原件对照同样失败，不能称Glass/输入通过。
-matched-ui-resources/PID2956原终态保留；swift-access-audit/PID5266
-新冷启只读scene entry/exit均TLS head0，简单longjmp遗留假设未证实。
-接续正在加touch/paint边界读证，不清TLS/关闭exclusivity检查。
-工作树还有SysrootManifest contentId失效修正（CLI等长文件更新测试
-1项通过、ArkTS构建/设备Staging16已验证）；原build-profile已恢复。
-原guest raw SHA/UUID不变。注意新增FeatureFlags会留在设备共享sysroot，
-复装旧HAP不会自动删除；如撤回须显式清理4条路径，恢复原manifest。
-当前matched UI HAP与诊断HSP仍在手机，先读实际PID与状态。磁盘12GiB
-守8GiB，未清理；复用唯一target/cache，无巨大包重打。goal active。
+main现为5ed37f1，前一提交0f8ea20分别保留资源marker失效修正与
+诊断CPU优化；后者present中位162.54→73.567ms、total310.499→
+186.127ms，有限采样，非60FPS通过。renderer2测试、直接-O2诊断
+测试、CLI等长资源更新1测试、真实ArkTS小HAP构建均通过。
+
+默认Solarium因缺FeatureFlags为0；加同固件4原件22KB后为1，生成
+_UILiquidLensView与63×28新外形。资源实验HAP还匹配24A437的8份
+CoreUI原件；原guest raw SHA/UUID不变。首次Up后libswiftCore
+cache+0x1cab4b0/address4仍终止，完整Glass/输入未通过，动态矩形也
+未修。普通circular/continuous CALayer对照都能圆角，禁止强制clip
+或改变guest样式遮掩。资源文件只在实验产物/设备，不提交Apple固件。
+
+Swift/TLS只读证据：scene/touch/paint返回边界head均0，Up后系统
+回调先在AnimationKit返回nil，旧signal恢复直接跳尾，之后才Swift
+访问链读4。真实模块/原始首故障已用同UUID完整只读挂载cache核对，
+不清TSD/关闭exclusivity。7份SDK/clip/阶段/TLS探针已保存patch并撤回。
+main另保留已验证的managed return frames日志（查message而非detail）；
+信号中撤掉AnimationKit跳尾与回调只读捕获仍是未提交候选。
+no-animation-bypass/PID25874原first-fault/address0x50已保存；下一轮
+animation-null-callback-resumed/只取回调身份，先看实际PID，不用
+观察超时重启。matched-ui-resources HAP仍安装；资源文件只在实验
+产物/设备。完整Glass/输入/动态clip尚未通过，单宿主goal active。
+
+10:03曾触发8GiB保护（free4.9~6.1GiB），未继续部署；11:17已经
+恢复约19GiB。清理仅旧SpringBoard分片模块Nov9/11的build/default/
+cache和intermediates，lsof无使用，保留libs/全部signed outputs、
+固件、基线和host-tools-target符号链接。另删本轮3个/tmp编译程序，
+源码/日志/SHA都保留。清理前空间已外部回升14GiB，不能把系统全部
+回升算成自有回收；清单看disk-cleanup-1008/。继续8GiB硬底线，
+唯一target/cache复用，无HTTP fixture/大cache重打包。
+
+注意FeatureFlags留在设备共享sysroot，复装旧HAP不自动删除；撤回
+须通过宿主显式清理4路径并还原manifest。contentId让同名同大小
+资源变更触发staging，不等于安装后逐字节readback。先读19日末尾。
 
 ## 2026-11-18 短点击与就绪调度（最新，待最终回归）
 

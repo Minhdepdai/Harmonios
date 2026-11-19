@@ -139,6 +139,12 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
                 (unsigned long long)record->id,result.status.c_str(),result.signal,
                 (unsigned long long)result.faultPc,(unsigned long long)result.faultAddress,
                 result.detail.substr(0,2048).c_str());
+            // Captured return frames live in message, separately from detail.
+            // Keep the bounded chain in its own identity-tagged log record.
+            const auto frames=result.message.find("return frames:");
+            if(frames!=std::string::npos) OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
+                "Managed root return frames handle=%{public}llu %{public}s",
+                (unsigned long long)record->id,result.message.substr(frames,1024).c_str());
             std::lock_guard<std::mutex> status(record->statusMutex);record->result=std::move(result);record->finished=true;
         });
     } catch(...) {registry.records.erase(record->id);error="guest-root-thread-create";return 0;}

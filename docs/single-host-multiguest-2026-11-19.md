@@ -225,3 +225,74 @@ main 0f8ea20提交诊断CPU优化、renderer包装校准与完整研发记录。
 资源marker提交仅包含可选manifest revision的生产/消费与回归测试；
 不提交Apple固件、生成HAP/HSP、密钥或一次性图形/TLS探针。该提交
 解决资源更新失效，不能当作默认Glass已稳定的承诺。
+
+## 触摸/绘制边界后的进一步排除
+
+main资源marker提交5ed37f1。swift-access-stages/PID7521约48.23秒
+首帧：scene entry/exit、首次paint entry/exit、Down/Up各touch entry/
+exit、Down后两次paint entry/exit均TSD head0。Up返回后约0.21秒才
+root在相同Swift位置读4退出，未进入下一次自有paint。因此不能称
+自有paint/scene longjmp遗留访问链，更不能靠复位TSD交付。下一步
+看真实RunLoop后续Swift调用的return frames。
+
+全套临时SDK/clip/阶段计时/TLS只读探针已以Git diff冻结在
+swift-access-stages/temporary-native-diagnostics.patch，并把7个native
+文件精确restore到main；无生产旁路新增。Managed root原日志
+只输出detail前2048字节；原先推测frames被长串挤掉，但后续核对
+结构体确认return frames实际在独立message字段，原来根本没有输出。
+首个root-return-frames候选误查detail，PID20987约50.7秒首帧后第一
+触摸同位置终止，未输出frames不代表链为空。该错误已修正为只查
+已有message并保留最多1024字节，不在故障后额外读guest内存；
+root-message-frames新清爽HSP待复现。旧PID7521已
+确定guest finished（宿主PID仍存活），新部署是保存终态后的计划
+冷启，不是观察超时重启。磁盘约12GiB，原goal active。
+
+09:52接续权威状态：main5ed37f1，工作树仅guest_registry日志候选与
+当日日志；旧7份探针已保存并撤回。设备原宿主20987仍存在但guest
+finished，已保留终态，后续是计划换候选而非等待超时重启。CLI优先，
+磁盘再查12GiB，无HTTP fixture、无新target/大cache打包。
+
+## 返回栈定位到更早的AnimationKit失败
+
+root-message-frames/PID22775约47.39秒首帧后第一触摸失败；正确读取
+message得到返回栈，UIKit _UIAfterCACommitQueue flush在后续commit
+处理时遇Swift访问链。该日志补全已设备验证，不再把缺栈当链为空。
+故障前0.116秒确实命中旧signal.cpp的0x1f13cdf0→0x1f13d2c4
+“UIKit animation nil”跳尾恢复。原来的模块注释不准确：使用已经
+挂载的完整固件cache（不复制），核对主UUID同55c72a0a0bfa3cd1b18ca83ff3411ac3，
+实际属于AnimationKit，函数起点preferred0x19f13ccb8。
+
+slim cache的cache-address遇缺页元数据失败、cache-info直接找缺失
+.01失败，不能因此恢复GB侧文件。改用/Volumes/Rave24A437.D28SystemCryptex/
+System/Library/Caches/com.apple.dyld/完整只读挂载读取，同UUID已冻结
+cache-source-identity.json。mounted .symbols仅mmap读取本地符号，
+无导出/复制全cache；确认UIKit后续栈含_UIAfterCACommitBlock run、
+_UIAfterCACommitQueue flush、CA::Transaction::run_commit_handlers。
+
+撤掉该跳尾恢复后no-animation-bypass/PID25874仍正常首帧，但第一
+触摸现在明确停在原AnimationKit cache+0x1f13cdf0/address0x50，
+x22=0；代码在闭包返回x0后赋给x22，先对x22+80做swift_beginAccess
+再LDR[x22+80]。跳尾恰跳过随后swift_endAccess，能解释之后残留
+栈访问记录；不通过清TSD/关闭检查修复。现在只读捕获数组里的
+回调函数/context，定位为何返回nil。删除恢复分支不是完整功能修复，
+仍须解决原始回调。原first-fault终态/返回栈都保留，没有隐式重启。
+
+## 10:03磁盘保护触发与安全回收
+
+animation-null-callback在8GiB guard处停止，尚未克隆HSP/安装/启动；
+空目录保留并补disk-guard-rejection.json，重试用新slug，不覆盖失败。
+实际df6.1→4.9GiB，swap已用12.5→13.6GiB；同时观察到nsh-base的
+Rust编译，父进程sccache，未结束任何外部进程，不能将系统增长全
+归因本轮。只读盘点本轮证据656MiB。随后df在本轮清理前已经回升
+约14GiB，这部分不能算本轮释放。
+
+精确检查11月9/11日旧SpringBoard分片实验，lsof +D无打开文件，
+libs输入和signed输出均还在。仅删除该模块build/default/cache和
+intermediates（各约4.2GiB账面量，APFS共享不等于实际释放量），
+保留build/default/outputs全部签名/unsigned/HAR、libs和唯一host
+缓存。另保存SHA后删除本轮/tmp两个60MB Mac探针程序及80KB native
+测试程序，源码/失败日志/设备产物均保留。inventory/result在
+visual-perf/disk-cleanup-1008/。11:17再查free20081131520字节（约19GiB）；
+系统空间同时变化，不声称从4.9到19全是本轮回收。恢复命令是进旧
+实验工程按原构建脚本重建，原源码/签名产物未删；当前main继续只
+构建小HSP，8GiB底线不变。
