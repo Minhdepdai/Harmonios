@@ -3,6 +3,21 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-19 3D纹理接入与设备终态（19:51）
+
+先读当日专题19:51。圆角case3排除单纯CAContext/renderer复用差异；
+同facade直接流程仍1532像素错误，native显式context0差异。trace确认
+单color/coverage0/generic已传入。0.2上游固定revision试验未修好，已
+恢复219f013与原Cargo.lock并重建基线库；不盲目升级。
+已将CA原先被拒的3D请求接到现有backend TextureDescriptor。真实GPU
+2×3×2跨平面/步长上传回读1pass，普通runtime255pass/2ignored；但
+图片case1仍错，未称clip/Glass修复，也未部署手机。小HSP构建证据
+visual-perf/chlorophyll-ca-compare/volume-hsp-build/；注意产物包含仍未
+提交的display/semaphore候选，不等于干净main产物。
+重要：pidof38570是host活着，guest实际finished=true/Signal5/abort地址，
+保留buffer1051条均终态，原退出时刻未知，勿当持续运行通过。
+cli-root-sampling/continued-*保存原文。未重启/安装，8GiB底线继续。
+
 ## 2026-11-19 开源探针已实际接入（19:28）
 
 先读当日专题末尾19:28。已固定Chlorophyll commit并实际复用七个

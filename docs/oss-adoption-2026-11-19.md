@@ -103,3 +103,14 @@ NOTICE与来源manifest，见tests/vendor/chlorophyll/；新命令
 尚未修复或在手机验证。全部操作/初次adapter过度release导致崩溃、
 缺session_state链接错误、正确恢复和磁盘情况记录于当日专题19:28。
 先用具体upstream实现检查附件/fetch/scissor，不继续从摘要推断根因。
+
+## 19:51 从探针进入已有后端能力复用
+
+实际descriptor对照排除了本例的MRT/coverage/context简单解释，详见
+当日专题19:51。0.2固定revision构建试验未解决像素错误，已恢复原
+219f013、原Cargo.lock和基线库，不将“更新上游”当作自动修复。
+本轮接通现有metal2vulkan的3D TextureDescriptor：保留真实type/depth，
+用既有分配、上传、回读实现，不另写一套GPU资源代码。真实GPU跨
+两个深度平面/不同步长测试已通过，图片采样/圆角/Glass仍失败；此
+边界必须保留。默认工具回收成功运行的host二进制，失败保留，固定
+源码与全部PPM/log继续保留。仍沿已复用场景追查桥和shader输入。

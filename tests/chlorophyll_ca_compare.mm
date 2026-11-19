@@ -5,9 +5,93 @@
 #define CHLOROPHYLL_SCENES_ONLY
 #include "vendor/chlorophyll/bgmtl_carenderer_probe.m"
 #include <vector>
+#import <objc/message.h>
 #ifdef HM_CHLOROPHYLL_FACADE
 #include "../native/graphics/ca_layer_renderer.h"
+#include "../native/graphics/ca_renderer_state.h"
+#include "../native/platform/execution_probe/session_state.h"
 extern "C" int hm_ca_renderer_probe(char *, size_t);
+
+// Optional descriptor tracing in this diagnostic process only. Delegate every
+// call unchanged; do not alter render state or install these hooks on a phone.
+static IMP originalPipeline;
+static IMP originalEncoder;
+static IMP originalSpecialized;
+static IMP originalLibraryFunction;
+static void TraceConstants(MTLFunctionDescriptor *descriptor)
+{
+    id values = descriptor.constantValues;
+    for (NSString *arraySelector in @[@"newIndexedConstantArray", @"newNamedConstantArray"]) {
+        NSArray *entries = [values performSelector:NSSelectorFromString(arraySelector)];
+        for (id entry in entries) {
+            NSUInteger type = ((NSUInteger (*)(id, SEL))objc_msgSend)(entry, NSSelectorFromString(@"dataType"));
+            const uint8_t *bytes = ((const uint8_t *(*)(id, SEL))objc_msgSend)(entry, NSSelectorFromString(@"data"));
+            if ([arraySelector isEqualToString:@"newIndexedConstantArray"])
+                fprintf(stdout, "TRACE constant function=%s index=%lu type=%lu firstByte=%u\n",
+                    descriptor.name.UTF8String,
+                    (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(entry, NSSelectorFromString(@"index")),
+                    (unsigned long)type, bytes ? bytes[0] : 0);
+            else
+                fprintf(stdout, "TRACE named constant function=%s name=%s type=%lu firstByte=%u\n",
+                    descriptor.name.UTF8String,
+                    [[entry performSelector:NSSelectorFromString(@"name")] UTF8String],
+                    (unsigned long)type, bytes ? bytes[0] : 0);
+        }
+        [entries release];
+    }
+}
+static id TraceSpecialized(id self, SEL selector, MTLFunctionDescriptor *descriptor,
+    id archive, id cache, NSError **error)
+{
+    TraceConstants(descriptor);
+    return ((id (*)(id, SEL, id, id, id, NSError **))originalSpecialized)(self, selector, descriptor, archive, cache, error);
+}
+static id TraceLibraryFunction(id self, SEL selector, MTLFunctionDescriptor *descriptor, id archive, NSError **error)
+{
+    TraceConstants(descriptor);
+    return ((id (*)(id, SEL, id, id, NSError **))originalLibraryFunction)(self, selector, descriptor, archive, error);
+}
+static id TracePipeline(id self, SEL selector, MTLRenderPipelineDescriptor *descriptor, NSError **error)
+{
+    fprintf(stdout, "TRACE pipeline vertex=%s fragment=%s coverage=%d alphaOne=%d raster=%d samples=%lu colors=",
+        descriptor.vertexFunction.name.UTF8String, descriptor.fragmentFunction.name.UTF8String,
+        descriptor.alphaToCoverageEnabled, descriptor.alphaToOneEnabled, descriptor.rasterizationEnabled,
+        (unsigned long)descriptor.rasterSampleCount);
+    for (NSUInteger i = 0; i < 8; ++i)
+        fprintf(stdout, "%lu:%lu,", (unsigned long)i,
+            (unsigned long)descriptor.colorAttachments[i].pixelFormat);
+    fprintf(stdout, "\n");
+    return ((id (*)(id, SEL, id, NSError **))originalPipeline)(self, selector, descriptor, error);
+}
+static id TraceEncoder(id self, SEL selector, MTLRenderPassDescriptor *descriptor)
+{
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *attachment = descriptor.colorAttachments[i];
+        if (!attachment.texture) continue;
+        fprintf(stdout, "TRACE pass color=%lu texture=%p format=%lu size=%lux%lu load=%lu store=%lu\n",
+            (unsigned long)i, attachment.texture, (unsigned long)attachment.texture.pixelFormat,
+            (unsigned long)attachment.texture.width, (unsigned long)attachment.texture.height,
+            (unsigned long)attachment.loadAction, (unsigned long)attachment.storeAction);
+    }
+    return ((id (*)(id, SEL, id))originalEncoder)(self, selector, descriptor);
+}
+static bool InstallDescriptorTrace()
+{
+    Method pipeline = class_getInstanceMethod(NSClassFromString(@"HarmoniosMetalDevice"),
+        @selector(newRenderPipelineStateWithDescriptor:error:));
+    Method encoder = class_getInstanceMethod(NSClassFromString(@"HarmoniosMetalCommandBuffer"),
+        @selector(renderCommandEncoderWithDescriptor:));
+    Method specialized = class_getInstanceMethod(NSClassFromString(@"HarmoniosMetalFunction"),
+        NSSelectorFromString(@"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:"));
+    Method libraryFunction = class_getInstanceMethod(NSClassFromString(@"HarmoniosMetalLibrary"),
+        NSSelectorFromString(@"newFunctionWithDescriptor:destinationArchive:error:"));
+    if (!pipeline || !encoder || !specialized || !libraryFunction) return false;
+    originalPipeline = method_setImplementation(pipeline, (IMP)TracePipeline);
+    originalEncoder = method_setImplementation(encoder, (IMP)TraceEncoder);
+    originalSpecialized = method_setImplementation(specialized, (IMP)TraceSpecialized);
+    originalLibraryFunction = method_setImplementation(libraryFunction, (IMP)TraceLibraryFunction);
+    return originalPipeline && originalEncoder && originalSpecialized && originalLibraryFunction;
+}
 #endif
 
 int main(int argc, char **argv)
@@ -36,6 +120,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "facade initialization: %s\n", baseline);
             return 2;
         }
+        if (getenv("HM_CA_TRACE_DESCRIPTOR") && !InstallDescriptorTrace()) return 2;
+        id<MTLDevice> device = (__bridge id)hm::probe::CurrentSession().renderer->defaultDevice;
         NSString *backend = @"harmonios-metal2vulkan";
 #else
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -67,13 +153,16 @@ int main(int argc, char **argv)
                 int result = 0;
                 char detail[1024] {};
 #ifdef HM_CHLOROPHYLL_FACADE
+                if (!getenv("HM_CA_DIRECT_RENDER")) {
                 id context = [NSClassFromString(@"CAContext") performSelector:NSSelectorFromString(@"localContext")];
                 [context performSelector:NSSelectorFromString(@"setLayer:") withObject:scene];
                 [CATransaction flush];
                 result = hm_ca_renderer_render_layer((__bridge void *)scene, (__bridge void *)context,
                     W, H, W, H, pixels.data(), pixels.size(), detail, sizeof(detail));
                 [context performSelector:NSSelectorFromString(@"setLayer:") withObject:nil];
-#else
+                } else
+#endif
+                {
                 MTLTextureDescriptor *td = [MTLTextureDescriptor
                     texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
                 td.storageMode = MTLStorageModeShared;
@@ -83,6 +172,11 @@ int main(int argc, char **argv)
                 CARenderer *renderer = [CARenderer rendererWithMTLTexture:texture
                     options:@{kCARendererMetalCommandQueue: queue}];
                 if (!renderer) return 2;
+                if (getenv("HM_CA_EXPLICIT_CONTEXT")) {
+                    id context = [NSClassFromString(@"CAContext") performSelector:NSSelectorFromString(@"localContext")];
+                    [context performSelector:NSSelectorFromString(@"setLayer:") withObject:scene];
+                    [renderer performSelector:NSSelectorFromString(@"setContext:") withObject:context];
+                }
                 renderer.layer = scene;
                 renderer.bounds = CGRectMake(0, 0, W, H);
                 [CATransaction flush];
@@ -101,7 +195,7 @@ int main(int argc, char **argv)
                 renderer.layer = nil;
                 [texture release];
                 [queue release];
-#endif
+                }
                 unsigned maximum = 0;
                 size_t nonzero = 0;
                 uint64_t sum = 0;
@@ -127,6 +221,8 @@ int main(int argc, char **argv)
             }
         }
         NSDictionary *report = @{@"backend": backend, @"scenes": rows,
+            @"directCARenderer": @(getenv("HM_CA_DIRECT_RENDER") != nullptr),
+            @"explicitContext": @(getenv("HM_CA_EXPLICIT_CONTEXT") != nullptr),
             @"fullGlassAcceptance": @NO, @"performanceAcceptance": @NO,
             @"note": @"Captured is not pixel correctness; compare the same scene on Apple Metal and the facade."};
         NSData *json = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:&error];

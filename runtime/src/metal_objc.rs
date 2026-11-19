@@ -10,8 +10,8 @@ use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
     BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, FunctionOptions,
     IndexType, PixelFormat, PrimitiveType, SamplerAddressMode, SamplerBorderColor,
-    SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode, TextureUsage, VertexFormat,
-    VertexStepFunction,
+    SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode, TextureType, TextureUsage,
+    VertexFormat, VertexStepFunction,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
@@ -438,8 +438,52 @@ fn new_2d_texture(
     usage: u32,
     pixel_format: u32,
 ) -> Result<u64, String> {
-    if width == 0 || height == 0 {
+    new_shaped_texture(device, width, height, 1, 2, usage, pixel_format)
+}
+
+/// Create a single-level, single-slice 2D or 3D texture using the backend's
+/// actual texture shape. The dimensions are never flattened to a 2D image.
+///
+/// # Safety
+/// `device` must be a live device handle.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_shaped_texture(
+    device: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    texture_type: u64,
+    usage: u32,
+    pixel_format: u64,
+) -> u64 {
+    protect(0, || {
+        let pixel_format = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
+        new_shaped_texture(
+            device,
+            width,
+            height,
+            depth,
+            texture_type,
+            usage,
+            pixel_format,
+        )
+    })
+}
+
+fn new_shaped_texture(
+    device: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    texture_type: u64,
+    usage: u32,
+    pixel_format: u32,
+) -> Result<u64, String> {
+    if width == 0 || height == 0 || depth == 0 {
         return Err("texture dimensions must be nonzero".into());
+    }
+    if !matches!(texture_type, 2 | 7) || (texture_type == 2 && depth != 1) {
+        return Err("only 2D and 3D texture shapes are supported".into());
     }
     let pixel_format = PixelFormat::try_from(pixel_format).map_err(|e| e.to_string())?;
     eprintln!(
@@ -451,6 +495,12 @@ fn new_2d_texture(
     );
     let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
     let mut descriptor = TextureDescriptor::texture_2d(pixel_format, width, height, false);
+    descriptor.texture_type = if texture_type == 7 {
+        TextureType::Type3D
+    } else {
+        TextureType::Type2D
+    };
+    descriptor.depth = depth;
     descriptor.usage = usage;
     descriptor.resource_options = ResourceOptions::new(
         StorageMode::Shared,
@@ -1331,7 +1381,10 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 {
     protect(1, || {
-        eprintln!("hm set pipeline begin encoder={} pipeline={}", encoder, pipeline);
+        eprintln!(
+            "hm set pipeline begin encoder={} pipeline={}",
+            encoder, pipeline
+        );
         let pipeline = unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? };
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_render_pipeline_state(pipeline)
@@ -1553,4 +1606,110 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
             .map_err(|e| e.to_string())?;
         Ok(0)
     })
+}
+
+#[cfg(test)]
+mod volume_texture_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
+    fn volume_texture_roundtrips_separate_depth_planes() {
+        struct Resources {
+            device: u64,
+            texture: u64,
+        }
+        impl Drop for Resources {
+            fn drop(&mut self) {
+                unsafe {
+                    hm_metal_objc_texture_release(self.texture);
+                    hm_metal_objc_device_release(self.device);
+                }
+            }
+        }
+        let mut owned = Resources {
+            device: hm_metal_objc_device_create(),
+            texture: 0,
+        };
+        assert_ne!(owned.device, 0, "a real Vulkan device is required");
+        unsafe {
+            // Invalid shape requests must not silently turn into 2D textures.
+            assert_eq!(
+                hm_metal_objc_device_new_shaped_texture(owned.device, 2, 3, 2, 2, 1, 70),
+                0
+            );
+            assert_eq!(
+                hm_metal_objc_device_new_shaped_texture(owned.device, 2, 3, 0, 7, 1, 70),
+                0
+            );
+            owned.texture =
+                hm_metal_objc_device_new_shaped_texture(owned.device, 2, 3, 2, 7, 1, 70);
+            assert_ne!(owned.texture, 0);
+            let mut info = HmMetalTextureInfo::default();
+            assert_eq!(hm_metal_objc_texture_info(owned.texture, &mut info), 0);
+            assert_eq!(
+                (info.texture_type, info.width, info.height, info.depth),
+                (7, 2, 3, 2)
+            );
+            let region = HmMetalRegion {
+                width: 2,
+                height: 3,
+                depth: 2,
+                ..Default::default()
+            };
+            let mut input = [0xa5u8; 96];
+            for z in 0..2 {
+                for y in 0..3 {
+                    for x in 0..2 {
+                        let offset = z * 48 + y * 12 + x * 4;
+                        input[offset..offset + 4].copy_from_slice(&[
+                            (50 * z + 10 * y + x + 1) as u8,
+                            2,
+                            3,
+                            255,
+                        ]);
+                    }
+                }
+            }
+            assert_eq!(
+                hm_metal_objc_texture_replace_region(
+                    owned.texture,
+                    input.as_ptr().cast(),
+                    input.len(),
+                    12,
+                    48,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            let mut output = [0xd3u8; 96];
+            assert_eq!(
+                hm_metal_objc_texture_get_bytes(
+                    owned.texture,
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                    12,
+                    48,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            for z in 0..2 {
+                for y in 0..3 {
+                    for x in 0..2 {
+                        let offset = z * 48 + y * 12 + x * 4;
+                        assert_eq!(
+                            &output[offset..offset + 4],
+                            &input[offset..offset + 4],
+                            "depth {z}, row {y}, column {x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

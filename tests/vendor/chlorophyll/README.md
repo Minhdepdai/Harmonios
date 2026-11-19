@@ -20,6 +20,15 @@ The output directory must be new. The script keeps commands, exit codes, source
 hashes, upstream revision, build logs, PPM captures and raw pixel differences.
 It reuses `artifacts/host-tools-target`, with a 9 GiB starting-space guard including
 the project's 8 GiB reserve. It does not install or restart anything on the phone.
+Successful runs remove their host executables after recording hashes; use
+`--keep-binaries` to retain them for debugging. Failed captures retain the binary.
+
+`--trace-descriptors` logs real facade pipeline/pass descriptors and supplied
+function constants, delegating calls unchanged. Mapping diagnostics compile only
+with `HM_CA_CONSTANT_AUDIT`; normal host and phone builds omit them.
+`--direct-render` uses the upstream one-shot CARenderer sequence with the same
+facade device. `--explicit-context` binds a CAContext in that sequence (including
+the native reference); these controls distinguish setup from bridge behavior.
 
 `captured` means only that rendering returned and produced nonzero bytes. It is
 not a correctness verdict. The CPU `renderInContext:` output does not implement

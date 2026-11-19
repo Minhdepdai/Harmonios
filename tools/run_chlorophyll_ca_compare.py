@@ -20,6 +20,10 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=["native", "facade", "both"], default="both")
     parser.add_argument("--scene", type=int, choices=range(7), help="isolate one original upstream scene")
+    parser.add_argument("--trace-descriptors", action="store_true", help="trace facade descriptors in this host process only")
+    parser.add_argument("--direct-render", action="store_true", help="isolate the facade using the upstream one-shot CARenderer call sequence")
+    parser.add_argument("--explicit-context", action="store_true", help="bind an explicit CAContext in the one-shot reference path")
+    parser.add_argument("--keep-binaries", action="store_true", help="retain host probe executables for debugger use")
     args = parser.parse_args()
     if shutil.disk_usage(ROOT).free < 9 * 1024**3:
         parser.error("9 GiB free required, including 8 GiB reserve")
@@ -29,6 +33,15 @@ def main():
     environment = os.environ.copy()
     environment["CARGO_PROFILE_DEV_DEBUG"] = "0"
     environment["CARGO_TARGET_DIR"] = str(ROOT / "artifacts/host-tools-target")
+    environment.setdefault("CARGO_INCREMENTAL", "0")
+    for key in ["HM_CA_TRACE_DESCRIPTOR", "HM_CA_DIRECT_RENDER", "HM_CA_EXPLICIT_CONTEXT"]:
+        environment.pop(key, None)
+    if args.trace_descriptors:
+        environment["HM_CA_TRACE_DESCRIPTOR"] = "1"
+    if args.direct_render:
+        environment["HM_CA_DIRECT_RENDER"] = "1"
+    if args.explicit_context:
+        environment["HM_CA_EXPLICIT_CONTEXT"] = "1"
     environment.setdefault("XDG_CACHE_HOME", "/tmp/harmonios-mac-cache")
     environment.setdefault("VK_ICD_FILENAMES", "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json")
     environment["PATH"] = "/opt/homebrew/opt/llvm/bin:" + environment["PATH"]
@@ -43,7 +56,11 @@ def main():
     manifest["metal2vulkanCommit"] = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT / "external_refs/metal2vulkan", text=True).strip()
     manifest["environment"] = {k: environment[k] for k in
-        ["CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "XDG_CACHE_HOME", "VK_ICD_FILENAMES"]}
+        ["CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "XDG_CACHE_HOME", "VK_ICD_FILENAMES"]}
+    manifest["descriptorTrace"] = args.trace_descriptors
+    manifest["directCARenderer"] = args.direct_render
+    manifest["explicitContext"] = args.explicit_context
+    manifest["keepBinaries"] = args.keep_binaries
 
     def run(command, label):
         record = {"argv": [str(x) for x in command], "log": label + ".log"}
@@ -67,6 +84,8 @@ def main():
         extra = [] if backend == "native" else ["-DHM_CA_HOST_NO_MAIN", "-DHM_CHLOROPHYLL_FACADE",
             "native/graphics/ca_renderer_probe.cpp", "native/platform/execution_probe/session_state.cpp",
             "tests/ca_renderer_mac_host.cpp", str(ROOT / "artifacts/host-tools-target/debug/libharmonios_runtime.a")]
+        if backend == "facade" and args.trace_descriptors:
+            extra += ["-DHM_CA_CONSTANT_AUDIT"]
         binary = output / (backend + "-probe")
         if not run(compiler + extra + ["tests/chlorophyll_ca_compare.mm"] + frameworks + ["-ldl", "-lpthread", "-o", str(binary)], backend + "-build"):
             return 1
@@ -74,6 +93,8 @@ def main():
         if not run([str(binary), str(output / backend)] + selected, backend + "-capture"):
             return 1
         manifest.setdefault("binarySHA256", {})[backend] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        if not args.keep_binaries:
+            binary.unlink()
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if args.backend == "both":
         rows = []

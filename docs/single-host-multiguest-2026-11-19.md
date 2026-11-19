@@ -672,3 +672,109 @@ Toggle刷新/clip/Glass/性能、goal生命周期/内存等仍未完成。
 验证guard-only适配反向去掉条件后与upstream原文完全相同，结果存
 upstream-adaptation-check.json。正式脚本全对照/独立scene3运行均exit0
 （捕获成功，像素错误如上）；py_compile与git diff --check通过。
+
+## 19:51 圆角归因对照、上游试验与真实3D纹理接入
+
+前轮为progress：实际复用了固定upstream七场景，独立确认圆角反例。
+本轮仍推进完整原goal，未把这项host诊断当作双App/网络/生命周期验收。
+
+### 排除的路径与不能扩大解释的证据
+
+正式探针增加可选descriptor trace，只在测试进程中拦截后原样转发
+facade的pipeline/pass/function创建，读取真实descriptor与named/indexed
+常量；没有修改guest样式。生产CPP的常量映射日志仅在显式编译
+HM_CA_CONSTANT_AUDIT时存在，普通HSP不编入。首个constant hook只拦截
+Function specialization没有捕捉到所有调用，后核对Library路径直接调用
+C++函数，补Library入口后才取得named常量，不以空日志推断没有常量。
+实际单独圆角case3只用colorAttachment0，coverage=0/alphaOne=0/
+raster=1/samples1；generic函数确有fc_generic=true，framebuffer_fetch=false，
+常量名字/index映射有真实named命中。因此不以MRT、coverage开关或
+“generic没打开”当作这份反例的根因。更复杂手机Glass未被这些排除。
+
+新增--direct-render：相同facade设备按upstream单次CARenderer流程，
+不经可复用layer renderer；输出与旧生产路径完全相同的PPM SHA
+ d06a72db34a3f12dea4137d339a1d564169950c96264708035f8e3a1f6df1f34，
+仍1532错误像素。新增--explicit-context给Apple Metal对照绑定CAContext，
+与无显式context原生图逐像素相同（0差异）。因此本例不是仅由可复用
+renderer或显式context引入。仍不能把macOS例直接称手机同根因。
+rounded-constant-trace一轮发生205504非零字节/严重颜色差异，其他多轮
+为262144非零字节/矩形，说明仍有运行波动；不要挑一张图作稳定证据。
+全部原图、日志与setup-and-version-comparison.json保留在
+visual-perf/chlorophyll-ca-compare/。
+
+### 设备终态与采集失败的正确解释
+
+前后pidof仍38570，但按本机hilog帮助重查ManagedGuestState后，保存的
+19:03:34到19:38:34共1051条全部running=false/finished=true；guest已
+终止，host存在不等于guest活跃。terminalSignal5，cache+0x7f78a08为
+此前确认的abort地址，validFrameCount4/scenePaints3，原goal未通过。
+实际退出时刻不在保留buffer内，不把最早保留终态当真实退出时刻。
+semaphoreSnapshotAvailable=false表示process已不存在，不能把wait/
+signal归零当作同步从未发生。未自动重启、安装或调用guest状态修改。
+
+采集错误：HDC shell cat /proc/38570/maps实际Operation not permitted；
+root wchan路径不存在，不能读出阻塞点。首次hilog命令误加-d，实际
+“option requires an argument: d”，尽管HDC退出0，不能当成功空日志。
+按帮助用hilog -x -P 38570 -T ManagedGuestState取得2.49MB日志，再
+按tag后首个{解析。结果与原始报错均在cli-root-sampling/continued-*。
+尚未符号化原采样，不把host libc+0x1c4ce0直接判为死锁。
+
+### 不盲目升级：metal2vulkan 0.2单场景试验
+
+先读nested AGENTS，确认external_refs/metal2vulkan无工作区修改；
+仅fetch64条metadata/所需blob，未增加worktree或target。临时detached
+checkout d9236a8a11d3b90a1aa27b54e2d74d3891c4d2e5，parent仍main，
+保存runtime/Cargo.lock原字节后在唯一host target构建0.2（1m35s）并
+运行同一case3。捕获退出0不代表正确：相对Apple图24669像素不同，
+max235，mean53.239；旧版某轮也有严重变色，故不将一次差异扩大为
+确定新版本回归。没有修好圆角，不接受整套升级。
+finally恢复219f01365dc4c8eb346816c405b5b17403793764、Cargo.lock完全
+原字节，并重新build基线库exit0；trial.json记restored=true及两次退出码。
+所有记录upstream-02-trial/，没有改手机安装物。上游源码工作区保持干净。
+
+### 复用现有后端的真实3D能力，避免另写纹理实现
+
+CA真实请求过textureType7/depth1，旧ObjC桥在调用backend之前拒绝。
+现有metal2vulkan TextureDescriptor/Texture已经支持3D创建与分平面
+上传/读取；本轮仅接通形状参数，不新写GPU分配/拷贝/shader代码。
+新增C ABI hm_metal_objc_device_new_shaped_texture，真实保存type与depth；
+原2D ABI保留，仍走depth1/type2。只开放单mip/单slice的2D/3D，拒绝
+零维和2D多depth；array/MSAA等仍不支持，未冒称完整Metal纹理。
+CPP仍按实际descriptor初始化ObjC资源，使用原后端分配；不把3D平铺
+成2D，也没有返回假texture。
+
+真实GPU测试volume_texture_roundtrips_separate_depth_planes：Apple M1
+Pro/MoltenVK，2×3×2 RGBA8，row stride12/image stride48，各z/y/x写入
+不同值后经公开C ABI上传/回读，12texel全部相同；query确为type7/depth2，
+非法2D-depth2与3D-depth0明确返回0，RAII释放资源。该测试默认显式
+ignored（需要ICD），本轮--ignored实跑1pass；普通runtime255pass/
+2ignored，其中另1个为原已有ignored。日志volume-gpu-test-corrected.log、
+volume-runtime-tests.log。初次命令覆盖PATH漏~/.cargo/bin，exit127，
+错误日志volume-gpu-test.log保留；补PATH后运行，未把未运行当通过。
+
+volume-texture-image-candidate真实ObjC type7已进入backend，旧缺失
+selector不再出现；同进程的严格scene0初始化成功。但case1图像依然
+错误：nonzero114688、CPU max255/mean89.825，不能称图片/clip/Glass
+修复，也不能凭3D roundtrip推出渲染采样或手机正确。此处是明确的
+纹理创建/上传能力接入；完整像素错误继续作为失败证据保存。
+
+正式工具成功后默认保存binary hash并删除本轮host可执行文件；
+--keep-binaries保留调试，失败不删除。清除继承的HM_CA_*诊断环境，
+manifest记录选项；final-native-context-control已验证成功删除流程。
+本轮五份已完成诊断probe lsof确认无使用后回收702145376B，清单
+ descriptor-probe-cleanup.json；保留主要对照/候选程序及全部PPM日志。
+空间约18GiB，继续9GiB起始保护（含8GiB底线），没有新Cargo target。
+小HSP仅构建检查，源码全量hash与未提交候选标记在volume-hsp-build/，
+不安装手机；结果完成后补记。单宿主goal依然active。
+
+19:56 小HSP实际build成功2m39.559s，arm64 native库确认新C ABI export存在，
+module.json仍hmruntime/version1000041。HSP SHA256为
+c4a33f9916a7febe31f35186b6b58b4139cff1fa4e2d5f11e326e6accd23f576，
+APFS clone保存在volume-hsp-build/runtime-1000041.hsp；installed=false。
+这份工作区包含旧display/semaphore候选，manifest逐文件hash和sources/
+保存，不能称干净main发布版。代码提交只收本轮纹理/探针/记录，旧候选
+仍单列未提交。没有任何手机安装/重启，设备持续运行仍未通过。
+本轮新/tmp no-checkout clone仅.git元数据152KB；首次按clean worktree
+检查遇到预期tracked删除而中止清理，随后确认目录确实只有.git，再保存
+pin/tree并移除自己的临时clone，raw原文件与来源保留。其他研究checkout
+和stable/target链接均未动；当前约18GiB，保留8GiB底线。

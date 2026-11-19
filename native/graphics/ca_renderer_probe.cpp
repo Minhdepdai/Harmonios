@@ -64,6 +64,8 @@ uint64_t hm_metal_objc_device_new_bgra8_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage);
 uint64_t hm_metal_objc_device_new_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage, uint64_t pixel_format);
+uint64_t hm_metal_objc_device_new_shaped_texture(uint64_t device, uint64_t width,
+    uint64_t height, uint64_t depth, uint64_t texture_type, uint32_t usage, uint64_t pixel_format);
 uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
 void hm_metal_objc_texture_release(uint64_t texture);
@@ -1213,10 +1215,11 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
         " samples=" + std::to_string(samples));
     if ((pixelFormat != kBGRA8Unorm && pixelFormat != kRGBA8Unorm &&
             pixelFormat != kRGBA16Unorm && pixelFormat != kBGRA10XR && pixelFormat != kA8Unorm) ||
-        textureType != kTextureType2D || depth != 1 || mipmaps != 1 ||
+        (textureType != kTextureType2D && textureType != 7) ||
+        (textureType == kTextureType2D && depth != 1) || depth == 0 || mipmaps != 1 ||
         arrayLength != 1 || samples != 1) {
         NoteUnimplemented(self, Selector("newTextureWithDescriptor:"));
-        t_facadeError = "only single-level, single-slice 2D A8/RGBA8/RGBA16/BGRA8/BGRA10_XR textures are implemented";
+        t_facadeError = "only single-level, single-slice 2D/3D A8/RGBA8/RGBA16/BGRA8/BGRA10_XR textures are implemented";
         return nullptr;
     }
     Log("INFO", "DeviceNewTexture: before width getter");
@@ -1237,8 +1240,8 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
         return nullptr;
     }
     Log("INFO", "DeviceNewTexture: before Rust create");
-    uint64_t texture = hm_metal_objc_device_new_texture(
-        Handle(self), width, height, static_cast<uint32_t>(usage), pixelFormat);
+    uint64_t texture = hm_metal_objc_device_new_shaped_texture(
+        Handle(self), width, height, depth, textureType, static_cast<uint32_t>(usage), pixelFormat);
     Log("INFO", "DeviceNewTexture: after Rust create");
     if (!texture) {
         t_facadeError = BridgeError();
@@ -1685,6 +1688,12 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 return nullptr;
             }
             const void *data = selected ? CallObject(selected, "data") : zeroes;
+#if defined(HM_CA_CONSTANT_AUDIT)
+            Log("INFO", std::string("TRACE constant mapping function=") + name +
+                " name=" + declarationName + " index=" + std::to_string(info.index) +
+                " source=" + (indexedEntry ? "indexed" : namedEntry ? "named" : "reset") +
+                " firstByte=" + std::to_string(data ? *static_cast<const uint8_t *>(data) : 0));
+#endif
             if (!data) {
                 CallVoid(namedArray, "release");
                 CallVoid(indexedArray, "release");
