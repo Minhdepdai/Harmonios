@@ -393,3 +393,107 @@ preferred0x1844d7d3c与AnimationKit0x19f154318。CA在addObject:处
 真实运行期（返回原exception，未处理/跳过它），在已绑定显示后安装，
 取真实reason后撤回临时探针。cache-disassemble初次size850未按4对齐
 被拒，改864成功；原失败log保留，未复制固件。磁盘20GiB。
+
+## 11:57异常观察器自身的重入陷阱
+
+display-exception-reason/PID8701约43.19秒首帧，点击后没有取得reason，
+反而在native ObserveSceneException调用previous处递归到guest栈下界。
+32个重复return PC0x6055a5212c，与冻结native符号ObserveSceneException
+0x7120d4+0x58相符（ELF base0x6055340000）；这次栈溢出是观察器
+引入/暴露的问题，不能当原AnimationKit故障。旧InstallExceptionObserver
+无已安装保护，scene重试能把自己保存为previous。新诊断补幂等安装
+与previous!=observer检查，仍透传真实exception，不吞错；验证候选
+为display-exception-chain。/proc/8701/maps只读查询已在计划换候选后，
+旧进程不存在，未得maps，不能声称读取了它。原失败产物/日志保留。
+
+## 11:59观察器生命周期校准
+
+display-exception-chain/PID10913恢复首帧和正常abort终态，已无重复
+native递归；但没有reason。核对renderer在首次绘制后明确RestoreException-
+Observer，因此“显示绑定后装一次”并未覆盖真实Up后的commit。
+下一次input-exception-origin在实际SceneEventReceived交付前安装幂等
+观察器，按现有行为透传exception；连续绘制路径本身不卸载它。
+不是通过预期推断没有异常，更不假设CADisplay=nil就是新throw原因。
+
+## 12:01真实presentation modifier异常已获证
+
+input-exception-origin/PID12304约45.97秒首帧，真实点击再次终态，
+但这次观察器输出NSInvalidArgumentException，reason为
+*** -[__NSArrayM insertObject:atIndex:]: object cannot be nil。
+前述同UUIDselector解析确认AnimationKit末调用addPresentationModifier:，
+QuartzCore实现向数组addObject:；nil是实际证据，不能将其改成忽略。
+下一只读探针对匹配return PC cache+0x1f154600的CA函数栈帧读取
+保存x22及owner+56 factory函数槽，用于定位真实创建失败原因。
+探针只在异常时读取，未改变guest参数/返回值，不提交为功能修复。
+原PID终态/输入false都保留，新modifier-factory-lookup为计划换候选。
+
+## 12:05从CALayer getter校正到modifier存储分配
+
+modifier-factory-lookup/PID13700首帧后首点仍NSInvalidArgumentException；
+读取owner+56函数slot得UIKit preferred0x1848aab74。进一步反汇编证明
+该slot是弱持有目标的CALayer getter，不能把它误称modifier创建函数。
+真实CAPresentationModifier来自前面的initWithKeyPath:initialValue:
+initialVelocity:additive:preferredFrameRateRangeMaximum:group:；同cache
+class/selector/IMP已解码（initializer preferred0x1844d7964）。
+
+initializer会调用CA存储分配0x1844d2b6c，后者mach_vm_allocate参数
+flags0x33000003，低位ANYWHERE|PURGABLE，tag0x33。生产callback
+cache_image.cpp只允许低位1，低位3直接46，因此该存储路径不受支持。
+这是基于同UUID指令与实际生产分支的定位；旧设备并未直接记录这次
+vm返回值，不能把推断写成采到syscall witness。
+参考Apple官方XNU vm_statistics.h和vm_purgable.h，PURGABLE0x2与
+NONVOLATILE初态0；不是把flags任意丢弃。新候选接受严格1或3，真
+实mmap零页、16KiB粒度、guest所有权和deallocate均沿用，记录eligible
+属性并在分割保留/回收清零；尚未实现/声称主动purge/volatile状态转换。
+遇控制请求仍须明确unsupported，不能回假成功。候选名purgeable-
+initial-allocation，设备结果待查，尚未交付为Glass修复。
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_purgable.h
+
+## 12:11分配越过nil，线程策略查询分支待复验
+
+purgeable-initial-allocation/PID15680约46秒首帧后第一次点击不再抛
+nil modifier异常，生成内容不同有效帧；随后真实停在mach_msg2_trap，
+id0xe22=3618、sendSize44、remote0x203/local0xa03。不能称Toggle通过。
+官方thread_act.defs按subsystem3600枚举确认thread_policy_get，属于
+AnimationKit调度查询，而非purgeable控制；此前只是排查选项，未实现
+或返回假的purgeable控制成功。
+
+首版thread-policy-unsupported/PID17860首帧46.03秒，仍同RPC退出，
+因为我将remote/local读反，目的线程是当前绑定主线程0x203而不是
+thread_objects集合的新建线程。首版测试只有对象集合不足以覆盖设备。
+新版本仅对此RPC允许真实Current TLS且owner为本process的thread port，
+不扩大terminate权限、不接受任意带send权限的普通port；MIG必须44字节/
+NDR正确/count<=1024/get_default<=1，reply至少36；不查询到真实策略
+就明确KERN_NOT_SUPPORTED46，不编造实时调度值。测试现在使用真实
+attach_thread与detach，校验36字节3718/46回复、过小reply、非法NDR/
+超大count/其他process/脱离后拒绝。runtime全249pass/1原有ignored。
+thread-policy-attached为新设备候选，仍待查。
+
+独立Mac native测试直接编译production cache_image.cpp，只stub未使用
+签名AOT reservation/deallocation（返回不属于AOT），不加载Apple固件。
+验证PURGABLE分配3页zero-fill/16KiB对齐、跨guest不能释放、释放中页
+保留两端内容与eligible、全部释放清metadata、普通slot复用不继承标志、
+未知flags拒绝、可执行保护拒绝。初次缺include/harmonios/runtime.h，
+误试runtime/include仍失败；核对CMake真实include目录后又缺getentropy
+声明，Mac加sys/random.h成功。三次失败编译log保留，最终程序通过。
+测试源码保存tests/native_vm_initial_allocation.cpp与converter tests/vm.rs，
+正式Cargo包装正在运行。只复用唯一host-tools-target，df约19GiB。
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/thread_act.defs
+
+## 12:14原生分配测试通过与主线程身份补充
+
+正式converter vm集成测试1pass。负例仅把production的flags检查恢复
+只接受1，其他实现/测试不变，编译成功后在首次PURGABLE分配断言以
+SIGABRT=-6明确拒绝；RLIMIT_CORE=0，无core磁盘产物，原源码/log/
+结果JSON在vm-old-flags-negative*。分配支持单独提交为初始非易失
+映射能力，不承诺volatile控制/压力回收/Glass功能通过。
+
+thread-policy-attached/PID19618真实首点仍同3618退出。再次核对
+Process.identity_ports证明主线程还可走固定mach_thread_self=0x203、
+没有CURRENT TLS；之前“覆盖全部真实主线程”判断不成立。补已存在
+的process-owned identity（同样须有实际send right），而不是放宽任意
+port。测试用真实Process.dispatch(-27)取得并建立该identity，再跑同
+MIG请求成功得到46；attached/detach/foreign拒绝仍保留，249pass/1ignore。
+新thread-policy-root部署待查，未按任何超时自动重启。只改格式不算
+新能力；输入仍尚未通过，不能把内容变帧合并成完整Toggle PASS。

@@ -70,6 +70,9 @@ struct Range {
 };
 constexpr char cachePath[] = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
 struct Anonymous {
+    // PURGABLE allocations start nonvolatile; no pages may be discarded until
+    // a supported state transition explicitly permits it.
+    bool purgeable = false;
     uint8_t *base = nullptr;
     uint64_t size = 0;
     // One GiB per region with a Darwin 16 KiB granule. Metadata is fixed
@@ -602,10 +605,11 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         }
         slot->size = rounded;
         std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
+        slot->purgeable = false;
         slot->base = mapped;
         return 0;
     }
-    if (userFlags != 1) return 46; // Only VM_FLAGS_ANYWHERE plus the user tag.
+    if (userFlags != 1 && userFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
     Anonymous *slot = nullptr;
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
     if (!slot) return 3;
@@ -624,6 +628,7 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
     slot->size = rounded;
     std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
+    slot->purgeable = (userFlags & 2) != 0;
     slot->base = reinterpret_cast<uint8_t *>(aligned);
     *addressPointer = aligned;
     return 0;
@@ -705,6 +710,7 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
         if (munmap(reinterpret_cast<void *>(address), rounded)) return 1;
         if (!prefix && !suffix) {
             region.base = nullptr;
+            region.purgeable = false;
             region.size = 0;
             region.permissions.fill(0);
         } else if (!prefix) {
@@ -724,6 +730,7 @@ extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address
                 suffixRegion->permissions.begin());
             std::fill(suffixRegion->permissions.begin() + suffixPages,
                 suffixRegion->permissions.end(), 0);
+            suffixRegion->purgeable = region.purgeable;
             suffixRegion->base = reinterpret_cast<uint8_t *>(end);
             suffixRegion->size = suffix;
             region.size = prefix;
