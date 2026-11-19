@@ -239,6 +239,11 @@ impl Process {
         Ok(())
     }
 
+    pub(crate) fn is_known_thread_port(&self, port: u32) -> bool {
+        threads::port(self) == Some(port)
+            || self.identity_ports.iter().any(|&(trap, name)| trap == -27 && name == port)
+    }
+
     pub fn new(pid: u32, parent_pid: u32, thread_id: u64) -> Self {
         Self {
             pid,

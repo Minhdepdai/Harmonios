@@ -417,7 +417,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let thread_running = a[3] as u32 == 0x103 && id == 3412 && request_size == 312;
     if !(matches!(
         request_size,
-        24 | 36 | 40 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
+        24 | 36 | 40 | 44 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
     ) || (restartable && (36..=1060).contains(&request_size))
         || registry_path
         || port_limits_rpc
@@ -456,6 +456,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
+        || (id == 3618 && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
         || (id == 2809 && known_io_main != 0 && remote == known_io_main)
@@ -2320,6 +2321,60 @@ mod tests {
         assert_eq!(message2(&process, &terminate), Some(0));
         assert_eq!(word(&memory, 32), 37);
         assert_eq!(process.ports.deallocate(thread), 0);
+    }
+
+    #[test]
+    fn thread_policy_get_reports_unsupported_for_owned_threads_only() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let thread = unsafe { super::super::threads::hm_process_attach_thread(&process,1,0) };
+        assert_ne!(thread,0);
+        let local = process.ports.construct(0x1000).unwrap();
+        let make = |memory: &mut [u8;128]| {
+            let mut frame = request(memory, local, 8);
+            memory[4..8].copy_from_slice(&44u32.to_le_bytes());
+            memory[8..12].copy_from_slice(&thread.to_le_bytes());
+            memory[20..24].copy_from_slice(&3618u32.to_le_bytes());
+            memory[24..32].copy_from_slice(&crate::mig::message::NDR);
+            memory[32..36].copy_from_slice(&4u32.to_le_bytes());
+            memory[36..40].copy_from_slice(&4u32.to_le_bytes());
+            memory[40..44].copy_from_slice(&0u32.to_le_bytes());
+            frame.arguments[2] = (44 << 32) | 0x1513;
+            frame.arguments[3] = ((local as u64) << 32) | u64::from(thread);
+            frame.arguments[4] = 3618 << 32;
+            frame
+        };
+        let mut frame = make(&mut memory);
+        frame.arguments[6] = 35;
+        assert_eq!(message2(&process, &frame), Some(0x10004004));
+        frame = make(&mut memory);
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3718,46));
+        frame = make(&mut memory);
+        memory[28] = 0; // Reject an invalid NDR without fabricating policy data.
+        assert_eq!(message2(&process, &frame), None);
+        frame = make(&mut memory);
+        memory[36..40].copy_from_slice(&1025u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), None);
+        let other = Process::new(2,0,3);
+        assert_eq!(message2(&other, &frame), None);
+        unsafe { super::super::threads::hm_process_detach_thread(&process) };
+        frame = make(&mut memory);
+        assert_eq!(message2(&process, &frame), None);
+        // The ordinary root uses Process's existing mach_thread_self identity
+        // without a dynamic TLS attachment. Exercise that production path too.
+        let mut identity = TrapFrame { number: -27, ..Default::default() };
+        assert!(process.dispatch(&mut identity));
+        let root = identity.result[0] as u32;
+        frame = make(&mut memory);
+        memory[8..12].copy_from_slice(&root.to_le_bytes());
+        frame.arguments[3] = ((local as u64) << 32) | u64::from(root);
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory,32),46);
+
     }
 
     #[test]

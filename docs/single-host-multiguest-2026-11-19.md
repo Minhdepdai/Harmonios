@@ -497,3 +497,25 @@ port。测试用真实Process.dispatch(-27)取得并建立该identity，再跑�
 MIG请求成功得到46；attached/detach/foreign拒绝仍保留，249pass/1ignore。
 新thread-policy-root部署待查，未按任何超时自动重启。只改格式不算
 新能力；输入仍尚未通过，不能把内容变帧合并成完整Toggle PASS。
+
+## 12:17线程查询已越过，contextId异常不能算通过
+
+thread-policy-root/PID21123首帧45.79秒，实际首点击越过3618，出现
+新的NSInvalidArgumentException：SwiftUIGestureRecognizerContainer不识别
+contextId。12秒无fresh valueChanged/呈现，native-input明确false。
+最后状态running=true/finished=false，但paint0/validFrameCount1、
+layerTargetPoisoned=true；没有前进，不能因为进程活着就称稳定。
+只读分析脚本又误把*-pid.log当数字排序，失败后按isdigit过滤重读，
+未影响guest。这是重复过的工具陷阱，后续应直接复用既有解析器。
+
+该异常是临时observer在RefreshEstablishedWindow的inspection scope里
+按旧scene行为longjmp，使后续无法从root得到完整throw栈。新临时
+采集仅首触摸后透传exception，不作scene longjmp；同时最多32return
+frames单条日志。旧owner+56 CALayer getter探针撤回并保存在前个
+候选。contextid-exception-frames为新HSP，只读回栈仍需实际验证；
+已保留PID21123的poison/无进展，随后计划换候选，非观察超时重启。
+
+MIG3618修正独立提交：明确不支持的真实失败响应、线程身份约束，
+249pass/1ignore并在设备越过同请求。它不是contextId/SwiftUI body/
+clip/Glass通过。主线已877856e，显示构造和临时异常探针仍未提交。
+vm测试wrapper1pass，负例SIGABRT证据保留；磁盘约19GiB守8GiB。
