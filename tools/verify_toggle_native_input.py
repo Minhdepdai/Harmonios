@@ -26,7 +26,8 @@ def read_evidence(text, pid, image_uuid):
         if len(parts) < 3 or parts[2] != str(pid):
             continue
         if 'ManagedGuestState:' in line:
-            state = json.loads(line.split('ManagedGuestState:', 1)[1])
+            tail = line.split('ManagedGuestState:', 1)[1]
+            state = json.loads(tail[tail.index('{'):])
             states[state['handle']] = state
         if 'RecoveryFrames: guest=' + GUEST + ' frames=' in line:
             frames.extend(json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))

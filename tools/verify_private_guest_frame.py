@@ -78,7 +78,7 @@ def verify(device,output,install=True,private=True,runtime_hsp=None,guest_hap=No
             if not pid or len(line.split())<3 or line.split()[2]!=pid:continue
             lines[line]=None
             if 'ManagedGuestState:' in line:
-                managed_state=json.loads(line.split('ManagedGuestState:',1)[1].strip())
+                tail=line.split('ManagedGuestState:',1)[1];managed_state=json.loads(tail[tail.index('{'):])
             if 'Private guest preparation failed:' in line or (managed and 'runApp error:' in line):reason=line
             if 'Private guest prepared ' in line:
                 match=re.search(r'cache=(0x[0-9a-f]+) originalCache=(0x[0-9a-f]+) bootstrap=(0x[0-9a-f]+) originalBootstrap=(0x[0-9a-f]+) target=(0x[0-9a-f]+) originalTarget=(0x[0-9a-f]+)',line)

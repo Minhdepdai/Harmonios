@@ -55,7 +55,7 @@ def verify(device,output):
             if len(fields)<3 or fields[2]!=pid:continue
             seen[line]=None
             if 'ManagedGuestState:' in line:
-                value=json.loads(line.split('ManagedGuestState:',1)[1].strip());states[value['handle']]=value
+                tail=line.split('ManagedGuestState:',1)[1];value=json.loads(tail[tail.index('{'):]);states[value['handle']]=value
             if 'RecoveryFrames:' in line:
                 match=re.search(r'guest=([^ ]+) frames=(.*)',line)
                 if match:frames[match[1]]=json.loads(match[2])

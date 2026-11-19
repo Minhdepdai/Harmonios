@@ -9,7 +9,7 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,HarmoniosTouch,AppRunner,HarmoniosSignal";
+const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosReport,HarmoniosTouch,AppRunner,HarmoniosSignal,ManagedGuestState,RecoveryFrames";
 const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
@@ -406,6 +406,46 @@ fn save_debug_evidence(device: Option<&str>, out: &Path, no_screenshot: bool) ->
     Ok(())
 }
 
+// Managed sessions do not write the legacy synchronous compat-report.json.
+// Bind native state to current host PID, guest bundle, module and Mach-O UUID;
+// matching an executable UUID alone is insufficient for ComponentMatrix apps.
+fn managed_report(log: &str, id: &str, module: &str, uuid: &str, pid: u64) -> Option<Value> {
+    let prefix = format!("guest={id} module={module} state=");
+    let mut state = None;
+    for line in log.lines() {
+        if line.split_whitespace().nth(2).and_then(|x| x.parse::<u64>().ok()) != Some(pid) { continue; }
+        let Some((_, tail)) = line.split_once("ManagedGuestState:") else { continue; };
+        let Some(raw) = tail.trim().strip_prefix(&prefix) else { continue; };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else { continue; };
+        if value["found"] == true && value["hostPid"] == pid && value["sourceImageUuid"] == uuid
+            && value["handle"].as_u64().is_some_and(|n| n > 0) { state = Some(value); }
+    }
+    let state = state?;
+    let count = state["validFrameCount"].as_u64().unwrap_or(0);
+    if count == 0 && state["finished"] != true { return None; }
+    let mut frames = j!({"recentFrames":[],"nativeValidFrameCount":count});
+    let frame_prefix = format!("guest={id} frames=");
+    for line in log.lines() {
+        if line.split_whitespace().nth(2).and_then(|x| x.parse::<u64>().ok()) != Some(pid) { continue; }
+        let Some((_, tail)) = line.split_once("RecoveryFrames:") else { continue; };
+        let Some(raw) = tail.trim().strip_prefix(&frame_prefix) else { continue; };
+        let Ok(value) = serde_json::from_str::<Value>(raw) else { continue; };
+        if value["recentFrames"].as_array().is_some_and(|rows| !rows.is_empty() &&
+            rows.iter().all(|row| row["guestSessionId"] == state["handle"])) {
+            frames = value;
+            frames["nativeValidFrameCount"] = j!(count);
+        }
+    }
+    Some(j!({"mode":"managed", "target":{"bundleId":id,"moduleName":module,"imageUuid":uuid},
+        "hostPid":pid,"managedGuestState":state,
+        "preflight":{"appExecuted":state["appExecuted"]},
+        "dyldBootstrap":{"status":state["status"],"signal":state["terminalSignal"],
+            "faultPc":state["terminalFaultPc"],"faultAddress":state["terminalFaultAddress"]},
+        "runtimeVerification":{"appExecuted":state["appExecuted"],"signal":state["terminalSignal"]},
+        "frameDiagnostics":frames,
+        "evidenceScope":"Native managed state and recorded frames; no legacy completion or input acceptance inferred"}))
+}
+
 fn poll_independent_report(
     id: &str,
     entry: &Value,
@@ -423,7 +463,24 @@ fn poll_independent_report(
     let partial_arg = partial.to_string_lossy().into_owned();
     let report_path = out.join("device-compat-report.json");
     let mut last_error;
+    let module = required_string(entry,"moduleName")?;
+    // A legacy report remains collectable even when its original local bundle
+    // is unavailable. Managed collection requires the stronger UUID binding.
+    let uuid = entry["cachedApp"].as_str().zip(entry["manifest"]["executable"].as_str())
+        .and_then(|(app, executable)| fs::read(Path::new(app).join(executable)).ok())
+        .and_then(|bytes| super::macho::uuid(&bytes).ok());
     loop {
+        if let (Some(uuid), Ok(raw_pid)) = (uuid.as_deref(), hdc_call(o.device.as_deref(), &["shell","pidof",&host])) {
+            if let Ok(pid) = raw_pid.trim().parse::<u64>() {
+                if let Ok(log) = hdc_call(o.device.as_deref(), &["shell","hilog","-x","-P",&pid.to_string(),"-T","ManagedGuestState,RecoveryFrames"]) {
+                    write(&out.join("managed-device.log"), &log)?;
+                    if let Some(report) = managed_report(&log,id,&module,uuid,pid) {
+                        write_json(&report_path,&report)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         match hdc_call(
             o.device.as_deref(),
             &["file", "recv", "-b", &host, &remote, &partial_arg],
@@ -745,13 +802,16 @@ fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) ->
     // e.g. Color.blue's green channel exceeds the blue-pixel cutoff).
     let red_pixels = valid.iter().filter_map(|f| f["redPixels"].as_u64()).max().unwrap_or(0);
     let blue_pixels = valid.iter().filter_map(|f| f["bluePixels"].as_u64()).max().unwrap_or(0);
-    let first_frame = !valid.is_empty();
+    let native_valid = report["frameDiagnostics"]["nativeValidFrameCount"].as_u64().unwrap_or(0);
+    let first_frame = !valid.is_empty() || (report["mode"] == "managed" && native_valid > 0);
     let summary = j!({
         "guest": guest,
         "firstFrame": first_frame,
         "redPixels": red_pixels,
         "bluePixels": blue_pixels,
         "validFrames": valid.len(),
+        "nativeValidFrameCount": native_valid,
+        "firstFrameEvidence": if !valid.is_empty() { "recorded pixels" } else if first_frame { "native managed valid-frame count" } else { "none" },
         "launchOverlayDismissed": first_frame,
         "status": report["dyldBootstrap"]["status"],
         "lifecycleStage": rv["lifecycleStage"],
@@ -794,6 +854,23 @@ mod tests {
     use super::*;
     fn options(s: &[&str]) -> Result<Options> {
         Options::parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn managed_debug_rejects_foreign_or_stale_identity_and_preserves_faults() {
+        let row = j!({"found":true,"hostPid":7,"handle":1000,"sourceImageUuid":"abc",
+            "validFrameCount":1,"running":true,"finished":false,"appExecuted":true,
+            "status":"running","terminalSignal":0});
+        let line = format!("11-20 00:01:02.123 7 8 I domain/ManagedGuestState: guest=org.example.a module=guest_a state={row}");
+        let report=managed_report(&line,"org.example.a","guest_a","abc",7).unwrap();
+        assert_eq!(report["frameDiagnostics"]["nativeValidFrameCount"],1);
+        assert!(managed_report(&line,"org.example.b","guest_a","abc",7).is_none());
+        assert!(managed_report(&line,"org.example.a","guest_b","abc",7).is_none());
+        assert!(managed_report(&line,"org.example.a","guest_a","other",7).is_none());
+        assert!(managed_report(&line,"org.example.a","guest_a","abc",9).is_none());
+        let mut fault=row.clone();fault["finished"]=j!(true);fault["terminalSignal"]=j!(5);
+        let line=format!("{line}\n11-20 00:01:03.123 7 8 I domain/ManagedGuestState: guest=org.example.a module=guest_a state={fault}");
+        let report=managed_report(&line,"org.example.a","guest_a","abc",7).unwrap();
+        assert!(verify_report_fault(&report).is_err());
     }
     #[test]
     fn forwards_screenshot_suppression_to_device_collection() {

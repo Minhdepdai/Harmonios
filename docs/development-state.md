@@ -1,7 +1,50 @@
-# 开发续接入口（更新至2026-11-19）
+# 开发续接入口（更新至2026-11-20）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+## 2026-11-20 当前优先：Rust安装器
+
+先读installer-2026-11-20.md。用户要求install IPA/.app后用run/debug，
+不要Python安装流程。已有AbilityStage占位符修正已复核并编进真实CLI；
+又修runtime变化盲升版本/强制重包cache、profile丢旧guest记录。
+原Navigation.app与同内容IPA均用Rust CLI安装成功；手机前后1000041、
+原10模块全部保留只增Navigation，未重打cache。run成功，默认debug
+出真实首帧，debug collect同PID28135成功；旧65秒报告超时原样保留。
+Rust managed采集绑定bundle/module/UUID/PID/handle；65项CLI测试通过。
+证据artifacts/installer-20261120/，小包/CLI已APFS冻结。Navigation点击、
+布局、Glass/性能未验；手机留该会话，不为工具收尾force-stop。
+空间约12GiB，继续唯一target/8GiB底线。19日完整goal仍active。
+
+## 2026-11-19 send-once回归通过与提交（最新）
+
+先读当日专题末尾。Apple MIG生成真实wire对照与Mac原生send-once
+reference已落地，214ee88；设备抓到3215实际是MAKE_SEND_ONCE(21)，
+随后44809a3增加每guest独立一次性名字、消费/失败回滚/drop通知，
+trap-11真实unsupported返回保留worker。main提交范围已从旧候选分离，
+index导出runtime253pass/2ignored，完整dirty候选259pass/2ignored。
+
+手机同一HSP9d9cd83f…、PID12120：150.529秒双Counter后台timer/HTTP、
+六张OCR动态截图、十次交叉点击均通过；A/B最终clicks5，收据432/318。
+证据visual-perf/send-once-dual/。该HSP含未提交display/semaphore/policy
+等候选，不能称干净44809a3小包已设备通过。全部验证后planned cleanup
+已停止host和fixture，下次先查真实状态。内存PSS675586kB、纹理90/89
+仍增长；生命周期/关闭重开/长时回收/10冷启动/clip/Glass/流畅度仍未验。
+完整goal active。工具/文档与日志边界修正构建状态看当日末尾；16GiB
+可用，继续唯一target和8GiB保护，不新建worktree或完整cache打包。
+
+## 2026-11-19 OSS后续实验与双App失败（20:27）
+
+先读当日专题“20:27 后续实验与失败续接”。五篇1900行阅读已完成，
+SHA复核未变。Chlorophyll探针已接入；Apple原生specialization送回同一
+Vulkan后端仍是1532像素圆角反例，未修clip/Glass。普通runtime256pass/
+2ignored不等于设备通过。当前双Counter候选回归失败；trap-11返回明确
+unsupported后worker跨过，但A root因MIG3215 mach_port_extract_right
+终止。请求正文/disposition尚未知；下一步复用Apple MIG生成wire对照，
+不要误诊为需要完整VM purge模型。证据visual-perf/purge-control-dual/。
+PID64415失败host保留；先检查实际状态，不因超时自动重启。coordinator
+一次host-changed报错与后续相同PID矛盾，尚不能称宿主重启。新小HSP
+构建工具已测试，9GiB起始/8GiB底线；末次空间16GiB。单宿主目标active。
 
 ## 2026-11-19 3D纹理接入与设备终态（19:51）
 

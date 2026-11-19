@@ -22,6 +22,22 @@ const CACHE_DATA: &str = "artifacts/ios27-data/cache-data.pack";
 const CACHE_MANIFEST: &str = "artifacts/ios27-data/cache-data.pack.json";
 const IOS_ROOT: &str = "/Library/Developer/CoreSimulator/Volumes/iOS_24A434/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.0.simruntime/Contents/Resources/RuntimeRoot";
 
+/// Every placeholder the guest installer substitutes and the template file that
+/// must carry it. The ability stage is deliberately absent: it no longer needs
+/// the module name, and keeping a stale substitution there broke
+/// `harmonios install` once the shared-host refactor simplified the stage.
+const GUEST_TEMPLATE_SUBSTITUTIONS: &[(&str, &str)] = &[
+    ("src/main/module.json5", "__HM_MODULE_NAME__"),
+    ("src/main/module.json5", "__HM_ABILITY_NAME__"),
+    ("src/main/module.json5", "__HM_GUEST_METADATA_JSON__"),
+    ("oh-package.json5", "__HM_MODULE_NAME__"),
+    ("src/main/ets/pages/AppRunner.ets", "__HM_MODULE_NAME__"),
+    (
+        "src/main/resources/base/element/string.json",
+        "__HM_APP_NAME__",
+    ),
+];
+
 fn command(args: &[String], log: &Path) -> Result<String> {
     let mut command = Command::new(&args[0]);
     command.args(&args[1..]).current_dir(root());
@@ -198,6 +214,23 @@ fn module_name(manifest: &Value) -> Result<String> {
         &hash[..8]
     ))
 }
+// This marked region is generated as JSON objects (the surrounding profile
+// is JSON5). Merge its previous entries before regenerating it from the registry.
+fn merge_profile_modules(data: &mut Value, region: &str) -> Result<()> {
+    let entries: Vec<Value> = serde_json::from_str(&format!("[{}]", region.trim().trim_end_matches(',')))
+        .map_err(|e| format!("invalid generated guest module region: {e}"))?;
+    for entry in entries {
+        let name = entry["name"].as_str().ok_or("generated module missing name")?;
+        let src = entry["srcPath"].as_str().ok_or("generated module missing srcPath")?;
+        if !name.starts_with("guest_") || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            || src != format!("./apps/{name}") {
+            return Err(format!("invalid generated guest module {name}"));
+        }
+        data["modules"][name] = j!({"srcPath":src});
+    }
+    Ok(())
+}
+
 fn update_modules(module: &str) -> Result<()> {
     let path = root().join("apps/modules.json");
     let mut data = if path.exists() {
@@ -220,6 +253,9 @@ fn update_modules(module: &str) -> Result<()> {
         .find(end)
         .map(|v| start + v)
         .ok_or("missing generated module end")?;
+    merge_profile_modules(&mut data, &text[start + begin.len()..finish])?;
+    fs::write(&path, serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
     let mut entries = String::new();
     if let Some(modules) = data["modules"].as_object() {
         let mut names: Vec<_> = modules.keys().collect();
@@ -257,6 +293,13 @@ fn create_guest(target: &Path) -> Result<Value> {
         }
     }
     let module = module_name(&target_manifest)?;
+    for &(relative, placeholder) in GUEST_TEMPLATE_SUBSTITUTIONS {
+        let source = root().join("templates/apphost").join(relative);
+        let text = fs::read_to_string(&source).map_err(|e| e.to_string())?;
+        if !text.contains(placeholder) {
+            return Err(format!("missing template placeholder {placeholder} in {}; existing module was preserved", source.display()));
+        }
+    }
     let destination = root().join(format!("apps/{module}"));
     if destination.exists() {
         if !destination.join(".harmonios-generated").is_file() {
@@ -335,41 +378,18 @@ fn create_guest(target: &Path) -> Result<Value> {
         &format!("{:x}", Sha256::digest(bundle.as_bytes()))[..8]
     );
     let metadata = j!({"name":target_manifest["name"],"bundleId":bundle,"moduleName":module,"abilityName":ability,"version":target_manifest.get("version").and_then(Value::as_str).unwrap_or("1.0")});
-    replace(
-        &destination.join("src/main/module.json5"),
-        "__HM_MODULE_NAME__",
-        &module,
-    )?;
-    replace(
-        &destination.join("src/main/module.json5"),
-        "__HM_ABILITY_NAME__",
-        &ability,
-    )?;
-    replace(
-        &destination.join("src/main/module.json5"),
-        "__HM_GUEST_METADATA_JSON__",
-        &serde_json::to_string(&metadata.to_string()).map_err(|e| e.to_string())?,
-    )?;
-    replace(
-        &destination.join("oh-package.json5"),
-        "__HM_MODULE_NAME__",
-        &module,
-    )?;
-    replace(
-        &destination.join("src/main/ets/pages/AppRunner.ets"),
-        "__HM_MODULE_NAME__",
-        &module,
-    )?;
-    replace(
-        &destination.join("src/main/ets/abilitystage/GuestAbilityStage.ets"),
-        "__HM_MODULE_NAME__",
-        &module,
-    )?;
-    replace(
-        &destination.join("src/main/resources/base/element/string.json"),
-        "__HM_APP_NAME__",
-        target_manifest["name"].as_str().unwrap_or("App"),
-    )?;
+    let metadata_json = serde_json::to_string(&metadata.to_string()).map_err(|e| e.to_string())?;
+    let app_name = target_manifest["name"].as_str().unwrap_or("App");
+    for &(relative, placeholder) in GUEST_TEMPLATE_SUBSTITUTIONS {
+        let value = match placeholder {
+            "__HM_MODULE_NAME__" => module.as_str(),
+            "__HM_ABILITY_NAME__" => ability.as_str(),
+            "__HM_GUEST_METADATA_JSON__" => metadata_json.as_str(),
+            "__HM_APP_NAME__" => app_name,
+            other => return Err(format!("unknown guest template placeholder {other}")),
+        };
+        replace(&destination.join(relative), placeholder, value)?;
+    }
     update_modules(&module)?;
     Ok(
         j!({"moduleName":module,"abilityName":ability,"hap":destination.join(format!("build/default/outputs/default/{module}-default-signed.hap"))}),
@@ -591,45 +611,6 @@ fn sha256_file(path: &Path) -> Result<String> {
 /// Increment and persist the bundle versionCode. bm install only re-extracts
 /// native libraries on a real version change, so a runtime payload change
 /// must move this forward before the packages are built.
-fn bump_bundle_version(log: &Path) -> Result<()> {
-    let counter_path = root().join("artifacts/cli/bundle-version");
-    let counter: u64 = fs::read_to_string(&counter_path)
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(1000000);
-    let app_json5 = root().join("AppScope/app.json5");
-    let text = fs::read_to_string(&app_json5)
-        .map_err(|e| format!("cannot read {}: {e}", app_json5.display()))?;
-    let configured = text.lines().find(|line| line.contains("\"versionCode\""))
-        .and_then(|line| line.split_once(':')).and_then(|(_, value)| value.trim().trim_end_matches(',').parse::<u64>().ok())
-        .ok_or("cannot read configured versionCode")?;
-    let next = counter.max(configured).checked_add(1).ok_or("bundle version overflow")?;
-    let mut replaced = false;
-    let updated = text
-        .lines()
-        .map(|line| {
-            if line.contains("\"versionCode\"") {
-                replaced = true;
-                let indent = line.len() - line.trim_start().len();
-                format!("{}\"versionCode\": {},", " ".repeat(indent), next)
-            } else {
-                line.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !replaced {
-        return Err(format!("no versionCode line in {}", app_json5.display()));
-    }
-    if let Some(parent) = counter_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    fs::write(&counter_path, next.to_string()).map_err(|e| e.to_string())?;
-    fs::write(&app_json5, format!("{updated}\n")).map_err(|e| e.to_string())?;
-    let _ = fs::write(log, format!("versionCode {counter} -> {next}\n"));
-    Ok(())
-}
-
 fn install_packages(
     device: &str,
     packages: Vec<(PathBuf, &str)>,
@@ -737,17 +718,10 @@ pub fn install(
         "assembleHap",
         &output.join(format!("build-{module}.log")),
     )?;
-    // Bundle Manager keeps a same-version module's previously extracted
-    // native libraries even when the replacement payload carries different
-    // .so files, and extracted copies survive bundle uninstalls. HAP modules
-    // (guests, launcher) force re-extraction through a per-module uninstall,
-    // but shared HSPs cannot be uninstalled individually ("uninstall missing
-    // installed module"). The supported lever for an HSP change is therefore
-    // a real version upgrade: bump the bundle versionCode so bm install
-    // replaces and re-extracts every payload at the new version. Detection
-    // hashes the freshly built native library; the versionCode lives in the
-    // package metadata, not the .so, so the packages are rebuilt after the
-    // bump to embed it. The stamp records what was actually installed.
+    // Updating the runtime must not force a bundle-wide version upgrade or
+    // rebuild the unchanged multi-gigabyte ioscache. Same-version HSP updates
+    // are supported by bm replacement; a running process keeps its old mappings
+    // until it exits. The existing device regressions exercise this path.
     let native_sha = native_runtime_sha()?;
     let stamp = root().join("artifacts/cli/runtime-module.sha256");
     let previous = fs::read_to_string(&stamp).unwrap_or_default();
@@ -756,25 +730,6 @@ pub fn install(
     let launcher_stamp_path = root().join("artifacts/cli/launcher-module.sha256");
     let launcher_previous = fs::read_to_string(&launcher_stamp_path).unwrap_or_default();
     let launcher_refresh = launcher_previous.trim() != launcher_sha;
-    if runtime_refresh {
-        bump_bundle_version(&output.join("bump-version.log"))?;
-        build(
-            "hmruntime",
-            "assembleHsp",
-            &output.join("rebuild-hmruntime.log"),
-        )?;
-        build(
-            "harmonios",
-            "assembleHap",
-            &output.join("rebuild-launcher.log"),
-        )?;
-        assert_launcher_excludes_runtime()?;
-        build(
-            &module,
-            "assembleHap",
-            &output.join(format!("rebuild-{module}.log")),
-        )?;
-    }
     let device = device.unwrap_or(DEVICE);
     let dumped = hdc(
         device,
@@ -794,7 +749,7 @@ pub fn install(
         (root().join(RUNTIME_HSP), "runtime"),
         (root().join(LAUNCHER_HAP), "launcher"),
     ];
-    if !cache_reused || runtime_refresh {
+    if !cache_reused {
         build(
             "ioscache",
             "assembleHsp",
@@ -966,5 +921,56 @@ mod tests {
     fn package_install_replaces_existing_module_payload() {
         let args = package_install_args(&["/data/local/tmp/guest.hap".into()]);
         assert_eq!(&args[..6], ["shell", "bm", "install", "-r", "-d", "-p"]);
+    }
+    #[test]
+    fn generated_profile_migration_preserves_old_guests() {
+        let mut data = j!({"modules":{"guest_new_1234":{"srcPath":"./apps/guest_new_1234"}}});
+        merge_profile_modules(&mut data, r#"
+            {"name":"guest_old_5678","srcPath":"./apps/guest_old_5678","targets":[]},
+            {"name":"guest_other_abcd","srcPath":"./apps/guest_other_abcd","targets":[]},
+        "#).unwrap();
+        assert_eq!(data["modules"].as_object().unwrap().len(),3);
+        assert_eq!(data["modules"]["guest_old_5678"]["srcPath"],"./apps/guest_old_5678");
+        assert!(merge_profile_modules(&mut data,r#"{"name":"guest_bad","srcPath":"../../elsewhere"},"#).is_err());
+    }
+    #[test]
+    fn guest_template_placeholders_match_installer_substitutions() {
+        fn collect(dir: &Path, found: &mut BTreeSet<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, found);
+                } else if let Ok(text) = fs::read_to_string(&path) {
+                    let mut rest = text.as_str();
+                    while let Some(start) = rest.find("__HM_") {
+                        let tail = &rest[start..];
+                        let Some(end) = tail[5..].find("__") else {
+                            break;
+                        };
+                        let token = &tail[..5 + end + 2];
+                        found.insert(token.to_string());
+                        rest = &tail[5 + end + 2..];
+                    }
+                }
+            }
+        }
+        let template = root().join("templates/apphost");
+        let mut found = BTreeSet::new();
+        collect(&template, &mut found);
+        let handled: BTreeSet<String> = GUEST_TEMPLATE_SUBSTITUTIONS
+            .iter()
+            .map(|(_, placeholder)| (*placeholder).to_string())
+            .collect();
+        assert_eq!(
+            found, handled,
+            "templates/apphost and GUEST_TEMPLATE_SUBSTITUTIONS disagree"
+        );
+        for &(relative, placeholder) in GUEST_TEMPLATE_SUBSTITUTIONS {
+            let text = fs::read_to_string(template.join(relative)).unwrap();
+            assert!(
+                text.contains(placeholder),
+                "{relative} must contain {placeholder}"
+            );
+        }
     }
 }

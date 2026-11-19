@@ -362,9 +362,9 @@ struct AppRunner {
         });
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
-        hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
+        hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         this.managedStateTimer = setInterval(() => {
-          hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
+          hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         }, 2000);
         return;
       }
