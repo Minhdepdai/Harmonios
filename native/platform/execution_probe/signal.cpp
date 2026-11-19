@@ -493,8 +493,10 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && state.pc == gBase + 0x7f78a08ULL) {
-            // abort() called: recover by returning to lr
+        if (gBase && state.pc == gBase + 0x7f78a08ULL &&
+                hm_pac_strip_instruction(state.regs[30]) != state.pc) {
+            // A self-return cannot recover: leave the fault to normal reporting.
+            // Preserve the legacy return only when it actually leaves abort.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30]);

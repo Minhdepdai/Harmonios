@@ -296,3 +296,100 @@ visual-perf/disk-cleanup-1008/。11:17再查free20081131520字节（约19GiB）�
 系统空间同时变化，不声称从4.9到19全是本轮回收。恢复命令是进旧
 实验工程按原构建脚本重建，原源码/签名产物未删；当前main继续只
 构建小HSP，8GiB底线不变。
+
+## 显示配置成为原始nil的直接上游
+
+animation-null-callback-resumed/PID52644约45.85秒首帧，Up后只读
+捕获实际闭包getter preferred0x19f13d2f4；这是AnimationKit显示管理器
+查找，而非普通按钮target。animation-manager-lookup/PID55073的正常
+root栈事后读取确认generic metadata/witness与weak/default字段偏移，
+协议lookup/fallback指向UIKit preferred0x18490e060/0x18490e414。
+原UIKit显示配置断言跳尾在真正nil前连触发5次；反汇编与selector
+解析确认UIScreen.displayConfiguration为nil，随后访问CADisplay。
+因此先补真实显示模型，不能把任意非nil AnimationManager塞给控件。
+
+使用ipsw class-dump同UUID完整只读固件，限定FBSDisplayConfiguration/
+Identity/Mode/PixelDensity/MutableSceneSettings与CADisplay类；首轮
+--re缺-V被CLI拒绝，补-V成功，Go内存软限512MiB、并行2，未复制
+cache侧文件。ABI接口和地址在animation-manager-lookup/*interfaces.txt。
+确认FBS有官方virtual配置工厂、Mode的尺寸/scale/Hz复制方法，以及
+完整配置初始化器；CADisplay仍为真实OS显示实例，不能用伪造getter
+替代。
+
+当前新display.cpp候选在Probe早期仅当UIScreen缺配置时创建来宾虚拟
+显示：surface实际像素尺寸、process实际scale、OH原生display ID/Hz
+查询（不可用则失败），其余虚拟属性来自Apple原虚拟配置原型。
+多参数/HFA/混合栈初始化器通过Apple NSInvocation与运行时真实签名
+传参，逐参数NSGetSizeAndAlignment核对大小；避免重犯Darwin栈参数
+打包错误。构造后读回pixelSize、bounds、pointScale、refreshRate，
+与实际宿主值相等才附到UIScreen。不调用控件样式/强改框架getter。
+
+两个危险跳尾（AnimationKit nil和UIScreen displayConfiguration断言）
+均撤掉；旧abort/ObjC等其他历史旁路未宣称已清除。前述只读callback/
+metadata探针保存patch后撤回，当前只剩显示候选与这两处删除。
+首次C++小HSP6.234秒成功，第二轮撤显示断言分支后的最终小HSP
+完成再部署；构建成功不代表显示/Glass/clip已通过。nativeBounds的
+虚拟坐标与构造的实际效果也须在设备检查，不能靠初始化器不报错
+推断正确。磁盘约20GiB，仍仅main小HSP，无新target/巨大包重打。
+
+## 11:49显示配置构造实际失败，继续查校验
+
+host-virtual-display/PID62062约45.197秒首帧，真实native-input首点后
+明确finished，首故障现在为UIKit cache+0x490e2bc/SIGTRAP；移除
+两个跳尾后保留了真正的缺displayConfiguration断言，没有再用后续
+Swift读4掩盖它。native-input/result.json为false，不能称Glass通过。
+
+第一轮未看见HarmoniosDisplay日志并不等于helper未执行。补阶段日志
+后host-display-stages/PID64962约46.39秒出帧；OH实际查询1272×2860、
+scale3.5、displayId0、60Hz成功，FBS官方virtual原型与mode复制成功。
+完整initializer的NSInvocation却返回nil。host-display-signatures/
+PID1331进一步核对signature实为23参数（含self/selector）、返回8字节，
+21个显式参数的大小检查全过，最终仍nil，不是selector拼错或签名缺失。
+初次hilog命令误用-d/-t，help确认正确只读命令hilog -x -T TAG；失败
+命令输出保留，后续使用正确参数。查询过早会没有新PID记录，须按
+日志PID/时间核对，不从空日志推断无调用。
+
+完整固件cache只读反汇编initializer，发现它验证identity类型及必需
+的tags。首候选自行写tags0不可靠；下一轮改为保留官方virtual原型
+真实tags/overscanCompensation，同时读description，仍保留validityCheck
+验证模式1，不能切到跳过校验模式2。host-display-tags是实验候选，
+构建/设备结果待查；源码尚未交付为显示修复。旧PID未作输入通过声明。
+磁盘仍20GiB，只有小HSP增量构建，无新target/固件复制。
+
+## 11:53虚拟配置已构造，早期绑定和输入仍失败
+
+host-display-tags/PID3307读取官方prototype.tags=65536；保留它后
+initializer返回真实对象，pixelSize1272×2860、bounds363.429×817.143、
+pointScale3.5、refreshRate60校验通过，CADisplay=nil（官方虚拟类型）。
+但Probe早期绑定改变scene初始化，后续只到stage24、delegate.window=nil，
+98.2秒无帧；保留失败，不能当显示初始化通过。不因观察预算到期
+自动重启。随后为新候选作明确计划停止/部署，将绑定移到InspectWindow
+已建立实际windowScene.screen后，原CADisplay可用路径优先。
+
+window-display-config/PID4902恢复真实首帧（before.jpeg），相同原guest。
+真实点击Down/Up有2callbacks、4有效帧，但没有valueChanged；随后
+abort BRK cache+0x7f78a08，LR恰等于PC。旧signal旁路把PC设为LR，
+于是无穷自循环，每秒数万重复日志。native输入工具因日志环被刷掉
+原帧报no real frame，false与11.8MB原log保留，不能当图形PASS。
+取证后计划force-stop停止CPU/log风暴，不让手机长跑；不是修复或
+自动重试。下一候选仅拒绝abort的self-return（PAC strip后比较），
+保留其他旧abort旁路行为，令正常故障报告返回真正栈，禁止再次
+以running代替guest有进展。display-abort-origin待查。
+
+同轮rg读取不存在的entry目录和zsh tools/debug*、entryability/*.ets
+glob失败，未发生构建或状态更改；正确源目录为harmonios/templates/
+apphost。后续文件搜索用rg --files再定位，不依赖未知glob。
+
+## 11:55 abort自循环保护设备验证
+
+display-abort-origin/PID6436约46.15秒首帧，原guest真实点击再次失败，
+这次正确进入finished/dyld-execution-fault SIGTRAP cache+0x7f78a08，
+保存全部return frames，未再刷abort旁路日志。self-return保护已设备
+验证，独立提交；它是失败诊断/资源保护，不是Toggle或Glass修复。
+完整cache逐帧符号定位为libc++abi终止链、ObjC throw、QuartzCore
+preferred0x1844d7d3c与AnimationKit0x19f154318。CA在addObject:处
+抛异常；尚未获exception.name/reason，不推测必为nil或CADisplay。
+新的display-exception-reason仅扩展既有单次exception observer到
+真实运行期（返回原exception，未处理/跳过它），在已绑定显示后安装，
+取真实reason后撤回临时探针。cache-disassemble初次size850未按4对齐
+被拒，改864成功；原失败log保留，未复制固件。磁盘20GiB。

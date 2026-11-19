@@ -7,7 +7,7 @@
 
 先读single-host-multiguest-2026-11-19.md，再看18日末尾。用户明确要求
 掉帧、切换时green轨道矩形clip、系统默认Liquid Glass三项修复。当前
-main现为5ed37f1，前一提交0f8ea20分别保留资源marker失效修正与
+main现为07c2e9f，前一提交0f8ea20分别保留资源marker失效修正与
 诊断CPU优化；后者present中位162.54→73.567ms、total310.499→
 186.127ms，有限采样，非60FPS通过。renderer2测试、直接-O2诊断
 测试、CLI等长资源更新1测试、真实ArkTS小HAP构建均通过。
@@ -24,9 +24,9 @@ Swift/TLS只读证据：scene/touch/paint返回边界head均0，Up后系统
 访问链读4。真实模块/原始首故障已用同UUID完整只读挂载cache核对，
 不清TSD/关闭exclusivity。7份SDK/clip/阶段/TLS探针已保存patch并撤回。
 main另保留已验证的managed return frames日志（查message而非detail）；
-信号中撤掉AnimationKit跳尾与回调只读捕获仍是未提交候选。
+信号中撤掉AnimationKit及显示断言跳尾、新display.cpp仍是未提交候选。
 no-animation-bypass/PID25874原first-fault/address0x50已保存；下一轮
-animation-null-callback-resumed/只取回调身份，先看实际PID，不用
+先读当日末尾11:49：host-display-tags显示构造实验待查，先看实际PID，不用
 观察超时重启。matched-ui-resources HAP仍安装；资源文件只在实验
 产物/设备。完整Glass/输入/动态clip尚未通过，单宿主goal active。
 
