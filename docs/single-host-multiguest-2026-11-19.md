@@ -778,3 +778,199 @@ APFS clone保存在volume-hsp-build/runtime-1000041.hsp；installed=false。
 检查遇到预期tracked删除而中止清理，随后确认目录确实只有.git，再保存
 pin/tree并移除自己的临时clone，raw原文件与来源保留。其他研究checkout
 和stable/target链接均未动；当前约18GiB，保留8GiB底线。
+
+
+## 20:27 后续实验与失败续接（OSS 优先）
+
+五篇 OSS 报告共1900行已全文阅读，当前重新核对SHA与
+oss-adoption-2026-11-19.md表一致；报告本身未变化。以下是阅读后
+实际实验，不能和报告中的上游能力混为设备验收。
+
+### 复用 Apple specialization 的对照结果
+
+按 Chlorophyll bgmtl 的路径，macOS 测试专用 provider 使用 Apple
+Metal 加载 QuartzCore metallib、specialize function，再把产生的 AIR
+送回同一个 metal2vulkan 后端。OHOS 不编入此 provider；没有改用
+Apple GPU 绘制来充当 facade 成功。探针由 --apple-specialization 开启。
+首次将 raw AIR 送入 metallib API 报 BadMagic；改用已有 Library::from_air
+后，原函数名又因 specialized entry 改名而 EntryNotFound。正确恢复
+是要求唯一 AIR entry 并按实际名字加载，不能猜原名字或忽略失败。
+早期失败轮构建期间改过声明，早期manifest不能充当最终源码冻结证据。
+
+最终 apple-specialized-rounded-entry/ 成功捕获，specialized functions
+remainingConstants=0，但圆角case3仍1532像素不同，PPM SHA仍为
+ d06a72db34a3f12dea4137d339a1d564169950c96264708035f8e3a1f6df1f34。
+因此“单独换成原生 specialization 即修复本例”已被反例否定；不扩大
+成所有 function constants 语义都正确。此前3D真实GPU roundtrip也
+不能推出裁剪/图片采样/Glass通过。原始日志、失败程序均保留在
+visual-perf/chlorophyll-ca-compare/ 对应子目录。
+
+### 当前候选未保住双 App 业务推进
+
+明确替换已保存终态的旧host后，current-dual-regression/ 对同两份
+冻结Counter小HAP运行150秒。PID58301虽有两guest/两窗口/两帧，
+独立HTTP收据A仅21条、last ticks6；B80条、last ticks38，持续推进
+门槛失败，不能按running字段判通过。两guest workqueue均有未知
+Mach trap -11退出，XNU定义确认它是purgable_control。
+
+增加窄的实验分支：仅当前task0x103返回KERN_NOT_SUPPORTED(46)，
+不读写state、不模拟回收成功，外部task保持未处理。新测试验证全部
+control的状态不被改写、carry清除、后续getpid仍可用；runtime普通
+测试256pass/2ignored。native日志仅有界记录参数/返回，无guest内存读取。
+这仍是候选，不能称恢复后台推进。
+
+新 tools/build_runtime_candidate.py 在9GiB起始/8GiB运行底线下构建
+唯一小HSP，记录源码hash/dirty patch/PID/退出码，完成后复核源码
+未变，保存版本/module/hash与APFS clone；它不安装或停止应用。
+purge-control-reply/ 本次13.13秒构建成功，HSP SHA为
+bcfc88917f4f7bcafa4ed405d9a7131ffc7cb8823eaf6c8b97e01998dd3b2767。
+包含旧display/semaphore候选，不能称干净main产物。
+
+purge-control-dual/ 真实安装并启动PID64415；20:27:16 trap -11日志
+确为result46/dispatched0，worker跨过此处，但A根线程紧接着因未知
+MIG0xc8f(3215)、size40终止，status=dyld-needs-darwin-call/signal5。
+A仅23条收据、ticks7，B尚无收据，未进入显示/交叉输入验收。
+根据SDK官方mach_port表，3215是mach_port_extract_right；不能误判
+成purge state拒绝导致root退出，更不应据此立即扩展完整VM回收模型。
+尚未取得name/disposition的请求正文，不猜COPY_SEND/MAKE_SEND。
+下一步优先从现有 /tmp/amig 固定来源生成官方wire对照，再接现有
+port所有权与copyout回滚，不继续猜MIG布局。此步骤尚未实现。
+
+coordinator曾报采样时“host changed”，但后续pid-after-failure.log
+仍为64415；原始异常不能当作确定重启。需保存原始PID输出并复查
+瞬态读取。当前失败host保留，未因观察超时自动重启。fixture结束后
+才停止自建HTTP服务，不能把之后网络停止算作guest自身证据。复验
+先检查真实设备状态；新的候选准备妥当后方有意替换失败host。
+所有设备原始日志/收据/manifest/cleanup位于上述两个独立目录，
+不得覆盖成PASS。单宿主多guest目标仍未完成。
+
+本轮继续CLI、main、唯一host-tools-target；没有新增完整固件/target。
+末次df约16GiB可用，继续保留8GiB。未清理用户原有研究文档、基线、
+安装包或失败证据；所有未提交候选保持分离，不为提交而一并收录。
+
+
+## 20:42 MIG生成对照、真实请求与send-once候选
+
+上一轮完成阅读与文档属于有产出进展；本轮继续完整单宿主目标。
+先复核入口/当日记录、main脏工作区与17GiB空间；get_goal仍active。
+实际pidof64415确认旧失败host尚在。没有因超时自行重启。
+
+### 实际复用Apple MIG
+
+复用现有hermeticbuild/apple_mig checkout，固定commit
+ace2b84201d22a6a6f7bfeced344078ff8a13f04。新增CLI
+`python3 tools/run_apple_mig_oracle.py --mig-root /tmp/amig --output <新目录>`，
+从固定源码/已提交parser与lexer编译小migcom，再从本机MacOSX27 SDK
+mach_port.defs截取完整extract_right声明，保留原文件声明，生成真实
+server/user/header，编译tests/mig_extract_right_oracle.c并执行server。
+不发送内核Mach消息、不安装设备；生成源码只留artifacts，manifest
+记录pin/SDK defs SHA/工具源SHA/命令/退出码/生成文件SHA。成功后仅删
+本次两个已记录hash的可执行程序；无新Cargo target/网络clone。
+首次手动截取错误用参数首个分号作结尾，MIG syntax error；保留日志，
+正确方式是完整routine结束的');'。重复工具用正确边界，实际成功。
+
+结果不是猜测：request40、name offset32/disposition36；成功reply40，
+一个port descriptor offset28，没有普通NDR/RetCode正文；失败reply36。
+对24种错误size、complex request、未知ID均实跑拒绝，callback未被调用。
+证据visual-perf/mig-extract-oracle/及mig-extract-reproducible/。
+生成器只验证wire；固定callback不是Mach权利实现，不以此冒称服务通过。
+
+### 先抓设备正文，避免猜COPY_SEND
+
+仅新增root终态已捕获Mach request的有界日志，不读失效guest指针。
+小诊断HSP SHA cd7bb049766c5f61552ccc852de7b5e17a0245a81b9967d9fb27e04791b8bb43，
+构建成功后有意替换已保存MIG3215失败的PID64415；两Counter HAP/UUID
+未重建。mig-request-dual/ PID7495约49.29秒又真实终止A，原状态保留。
+request原文：
+`131500002800000003010000030a0000000000008f0c00000000000001000000130e000015000000`
+据生成layout，name=0xe13，disposition=21 MAKE_SEND_ONCE，之前COPY_SEND/
+MAKE_SEND仅猜测，现已排除。-11仍result46，全部worker摘要normal park。
+coordinator改用精确ps行并保存每次raw poll，不能把单次pidof空值写成重启。
+本轮observer按真实finished退出；finally只停自建fixture、保留失败host。
+
+### 复用本地队列，补真实一次性权利候选
+
+原生Mac Mach小reference实跑allocate/extract/send/receive：alias与receive
+名字不同，type18、rights1<<18；一次发送成功、第二次INVALID_DEST，
+接收header bits18<<8。源码tests/mach_send_once_reference.c，原结果在
+mig-extract-oracle/native-reference.json；未把原生Mac结果当手机结果。
+
+候选在每guest Space内增加固定send-once目标表，目标含generation；
+独立名字不合并到receive，不能acquire普通send ref。MIG3215仅支持
+实际观察到的MAKE_SEND_ONCE，其他disposition明确unsupported；失败
+不造权利，reply copyout失败撤回未发布名字。inline send-only消费一次
+后进入已有local FIFO；copyin失败、队列满、busy均不消费，旧receive
+销毁/重用不能把alias重定向到新对象。释放live send-once生成真实
+MACH_NOTIFY_SEND_ONCE(71)/24字节kernel sender消息，dead target只释放。
+复杂descriptor/reply/voucher transfer明确拒绝，尚不是完整Mach transport。
+
+runtime新增设备fixture端到端、原生header对照、guest namespace隔离、
+失败copyout后容量、满队列重试、drop通知/失效目标测试。
+首轮257pass/1fail/2ignored：测试用了local FIFO拒绝的address0，测试
+改成非零64后258pass；新增满队列/坏copyin后259pass/2ignored，原失败
+日志保留。py_compile两工具、git diff --check通过。send-once-candidate/
+小HSP已启动构建，构建时不再编辑源文件；尚未部署这份候选，不宣称
+手机恢复。旧display/semaphore/policy候选仍混于本地构建并明确标记。
+
+
+原生reference现已纳入MIG工具：实际执行自建端口的drop notification/
+dead target检查，结果71/24字节与dead name(1<<20)，全部断言通过。
+codec callback本身不发送内核消息；native reference会向自己的新端口
+发真实消息，不能把“codec不发送”扩大成整个工具不发送。结果
+mig-extract-native-reference/，新编译程序成功后已按SHA记录并删除。
+当前send-once候选HSP已构建/安装，SHA
+9d9cd83f589aabc2c613b91bf5ac7a99eb01d33253b4d512728cd2985294578e，
+PID12120观察中。根终态日志有界截取的prefix边界在构建后发现少1，
+已将硬编码15改为sizeof(prefix)-1；此日志修正尚不在手机候选中，
+不影响权利实现，但若候选再终止日志可能只有prefix，须如实区分。
+无需为此在观察过程中重启手机；原始诊断包的完整请求已保存。
+
+
+## send-once设备回归通过与main提交（最新）
+
+同一候选、同一原始PID12120，观察150.529秒，两次前后台阶段完成，
+A/B均running且未finished。独立手机HTTP收据A432条/ticks0→195，
+B318条/ticks0→147；跨阶段后台仍持续，不能只看running。显示工具
+各三张真实截图，A OCR timer119/124/129、B85/89/93，与新native帧/
+同期收据对应，liveDisplayAcceptance=true。十次交叉点击A/B各五次，
+各自最终clicks5，另一guest不被加值且两端有新收据，
+inputBusinessAcceptance=true。证据send-once-dual/summary.json、
+display/result.json、input/result.json，原false目录保持不变。
+
+最终sample A/B liveMetalTextures90/89，validFrameCount94/93；
+末次hidumper Total PSS675586kB。纹理仍增长，不能称内存/泄漏验收通过。
+cleanup先核对ownedPid=observedPid=12120且全部子门槛true，再有意
+force-stop和SIGINT自建fixture；回执记录planned coordinator cleanup。
+下次不能假定12120仍在。fullGoalAcceptance保留false，关闭重开、
+生命周期、长时资源回收、当前产物10次冷启动与完整Glass/性能尚未验。
+
+main已提交214ee88（可重复Apple MIG/原生Mach对照），44809a3（owned
+send-once、unsupported purge-control错误回复、终态已捕获请求日志）。
+为避免把旧候选自动混入提交，使用index只暂存本次范围，并将index
+中的82个runtime跟踪输入导出到send-once-staged-check/，复用唯一Cargo
+缓存、现有backend symlink和原测试fixture，实际253pass/2ignored。
+完整dirty候选是259pass/2ignored，差异来自仍未提交的semaphore/policy
+等测试。不能把手机dirty候选验收说成干净44809a3 HSP已验证；小包
+source manifest记录了这一区别，旧候选工作区均保留未撤销。
+
+正确重跑：先确认设备地址/空闲空间，在main比较两Counter小HAP的
+SHA/UUID与send-once-dual/dual/packages.json一致；有意安装冻结
+send-once-candidate/runtime-1000041.hsp（上述9d9cd83f…），不要重编guest
+或重包cache。创建全新证据目录并复制send-once-dual/run_dual_bounded.py
+到其中，在仓库根运行副本；脚本按自身目录写结果，不覆盖本轮。
+它仍会有意冷启动同bundle并复装原两个模块，不能对正在验收的原host
+重复运行。失败保留原host与false证据，瞬态PID查询先看保存raw poll。
+FeatureFlags/CoreUI共享sysroot依然是之前安装的版本；复装旧HAP不会
+自动清除这些路径，不能据此把环境差异误判为源码二分结果。
+
+构建工具另补全CMake/Cargo/C/ObjC输入类型，并对所列源码类型的所有跟踪输入哈希，
+只复制dirty输入；以前仅hash修改文件的方式不能发现构建期间修改
+原先干净源码。仍只用唯一缓存和9GiB起始/8GiB保护；日志prefix修正
+的本地小HSP构建检查进行中（send-once-log-build-check/），不安装，
+不把它沿用9d9…设备验收。工具/文档稍后独立提交，原goal继续active。
+
+
+补记：send-once-log-build-check实际成功，HSP SHA
+0df4ce6be508ebb13e08bf6572a443e9a78e9ff5d31529bed26ae44b1eb221d0，
+仅本地构建，未部署/未沿用9d9…设备结论。用户随后优先修Rust安装器，
+新进展从docs/installer-2026-11-20.md续接；未暂停或缩小原goal。

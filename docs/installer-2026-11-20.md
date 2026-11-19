@@ -102,3 +102,6 @@ size/version/module，CLI和小HAP/HSP已APFS clone到frozen/，未复制
 py_compile通过；普通用户install/run/debug仍不调用这些Python脚本。
 CLI转换器的65项测试和实际IPA/default-debug/same-PID-collect均在新
 身份格式上验证，不把旧JSON-only日志错误接受为其他App的目标报告。
+
+安装器/managed debug修正已提交main：fea8448。构建profile中的本机生成
+模块清单仍保持本机状态，不把未跟踪的guest资源/签名/产物提交进Git。

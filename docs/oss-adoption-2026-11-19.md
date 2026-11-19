@@ -114,3 +114,25 @@ NOTICE与来源manifest，见tests/vendor/chlorophyll/；新命令
 两个深度平面/不同步长测试已通过，图片采样/圆角/Glass仍失败；此
 边界必须保留。默认工具回收成功运行的host二进制，失败保留，固定
 源码与全部PPM/log继续保留。仍沿已复用场景追查桥和shader输入。
+
+
+## 20:27 阅读复核与采用边界
+
+再次核对五篇全文SHA均与上表一致，共1900行。采用已进入实际对照，
+不是仅列项目：Chlorophyll七场景已接入；3D纹理复用既有后端并通过
+独立GPU上传回读；Apple function specialization对照仍未修复圆角。
+双App设备回归失败，trap-11窄错误回复后暴露MIG3215；下一步按第3项
+使用Apple MIG生成精确wire对照，尚未实现，不猜端口disposition。
+完整操作、失败、正确恢复和产物位置见当日专题20:27节。当前clip、
+流畅度、完整Liquid Glass与这份候选的双App持续推进均未通过。
+
+
+## Apple MIG已实际复用，并恢复双Counter子门槛
+
+214ee88提供固定来源的MIG生成/运行工具及原生Mach行为reference；
+实际解析设备3215请求为MAKE_SEND_ONCE，44809a3接入现有Space与本地
+FIFO，而非自建另一套IPC。codec对照验证40字节成功reply与36字节
+错误reply；权利语义另外用原生Mach测试。生成器不代替服务语义。
+手机dirty候选同PID通过150秒后台timer/HTTP、六张动态图和十次交叉
+点击；完整证据/精确HSP/清理回执/干净提交与dirty产物区别见当日专题
+末尾。旧失败保留，完整goal、资源回收与Glass/性能仍未完成。
