@@ -519,3 +519,156 @@ MIG3618修正独立提交：明确不支持的真实失败响应、线程身份�
 249pass/1ignore并在设备越过同请求。它不是contextId/SwiftUI body/
 clip/Glass通过。主线已877856e，显示构造和临时异常探针仍未提交。
 vm测试wrapper1pass，负例SIGABRT证据保留；磁盘约19GiB守8GiB。
+
+## 12:23另一路到semaphore_wait：不能继续沿contextId猜测
+
+contextid-exception-frames/PID22789约45.11秒首帧，真实首点这次没有
+contextId异常，而在semaphore_wait_trap(-36) port0xc03退出。说明
+contextId并非所有运行的唯一下一故障，不能以一份栈当确定全局次序。
+原guest仍有内容变化新帧，但输入false/终态保留，没有伪造成功。
+MIG3418已经返回semaphore端口，但既有semaphore_service只存一个
+AtomicU32单例，不读policy/count，没有Mach -33/-36的真实实现。
+这是真实同步缺口，不能用return0“恢复”。
+
+新owned-semaphore候选替换单例为每process 32个独立端口/计数的固定
+池，每对象16个等待记录；支持FIFO0/LIFO2授予，其他策略/负count
+明确invalid，满池/队列resource shortage；只实现观察到的wait(-36)/
+signal(-33)，其他Mach semaphore操作仍未支持。等待令牌仅由初值或
+真实signal消耗，单独记录已授予等待者，取消会退还已授予令牌，不让
+未来等待偷走FIFO授予。无gate hooks时不能阻塞，明确unsupported。
+无限等待经既有epoch条件变量，释放guest gate后等待，spurious/
+无关notify只重查；进程stop额外发notify，返回KERN_ABORTED14而非
+成功。没有等待周期里假计时/自动signal。任务MIG创建检查真实NDR/
+policy/count，reply空间先查，copyout失败abandon已创建对象/端口。
+
+253pass/1原有ignored：真实wire创建两对象验证不同端口及初始count，
+未signal的对象不能成功；独立计数/外guest拒绝/FIFO和LIFO/取消授予
+退还/无关notify不唤醒/真实signal唤醒/gate平衡/stop取消均覆盖。
+还未验semaphore_destroy或timedwait/signal_all，不能称完整Mach同步。
+owned-semaphore小HSP构建/部署中，结果待查；main仍f0b9982，候选未
+提交。完整Glass/clip/性能均尚未通过，用户原goal保持active。
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/semaphore.defs
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/sync_policy.h
+
+## 12:36 semaphore真实等待已证，生产者退出才是下一界限
+
+owned-semaphore/PID25666首帧46.32秒，真实点击后12秒没有valueChanged/
+fresh呈现，false保留；非终态，但paint3/valid4、poison=false，无进一步
+进展。为区分等不到signal与丢wake，加入每process固定8word同锁快照：
+live/queued/granted/tokens/wait calls/signal calls/last wait/last signal。
+Rust不调用guest；native getter持guestTouchMutex保护g_activeProcess，
+SetSessionProcess(nullptr)先于destroy，避免状态查询UAF。process缺失
+时Available=false，不能把全0误解为无等待。输出容量<8不写数组测试
+已覆盖，同一快照含真实5次wait/1次signal和端口，253pass/1ignore。
+
+semaphore-observed/PID29660首帧44.85秒，真实首点仍12秒失败，但
+同锁快照available=true/live3/queued1/granted0/tokens0/waits1/signals0，
+lastWait16643(0x4103)，lastSignal0。因此本次还没有真实signal；不按
+丢wake或mutex忙猜测。原生worker日志显示slot0先SIGSEGV，随后用户
+Up附近slot1在-47 Mach RPC退出；主线程等待libdispatch semaphore，
+同UUID调用链为libdispatch preferred0x1aeaf1850/0x1aeaf1eb4与
+AnimationKit0x19f168940（直接读cache无固件复制）。不声称它必为
+RenderServer同步；该猜测未采用。新animation-producer-fault只增加
+动态worker异常退出后的既有LR/8args/最多16returnframes，-47请求最多
+96字节只读，发生在正常host栈、guest gate已重获且线程栈未释放时。
+每次dynamic entry清旧args/frameCount防串证据；没有在signal handler
+新增读取/内存分配，没有自动signal/绕过等待。待看实际PID/首点证据。
+
+还发现RunDynamic当前是一个native线程逐个执行guest动态线程，未
+证明多个永久运行的guest pthread能并发；不能把普通workqueue4workers
+当作完整pthread模型。此项仅记录后续架构边界，尚未盲目加线程池。
+当前新增semaphore/快照与display/两处跳尾删除/临时observer仍未提交；
+main f0b9982。仅小HSP、唯一Cargo缓存，df约19GiB守8GiB，无HTTP fixture。
+
+## OSS 优先与五篇全文阅读续接
+
+用户要求优先缝合开源，并阅读整个 artifacts/oss-survey-2026-11-19。
+五篇1900行已全部逐段读完，逐篇用途、采用次序、证据边界和报告需
+纠正的判断见 docs/oss-adoption-2026-11-19.md。本轮只 CLI 阅读/写文档，
+无新 clone/构建/部署/手机重启；df可用约19GiB，8GiB底线继续。
+当前候选未撤销或合并为已验收；下一步先取 Chlorophyll 的真实 CA
+探针源码与来源声明，以既有渲染路径做对照，减少自定义实现扩张。
+
+此前 thread-policy-family 已使生产者越过3616/3617：同端口16643的
+真实wait/signal各1，native isOn=true，但绿像素比例仍0，paint3/valid4
+没有首个callback之后的新帧，不能称Toggle通过。动态worker0故障
+仍在。cli-root-sampling小HAP SHA为
+d8a945cb36f959613522a3d6f47dae005582c4642153c25593879ac7dfd0d755，
+保留原guest/resources，加入same-bundle Want一次性root采样；此前
+PID38570首帧47.743秒。sample-request返回成功，随后日志解析器误把
+含ManagedGuestState的非JSON行当JSON导致JSONDecodeError，未证明
+采样失败。续接先读 visual-perf/cli-root-sampling/sample-poll-0.log，
+修payload筛选并核对实际PID；本轮未查询当前设备，不假定仍为38570。
+详细安装/资源比对/失败结果均在该artifact目录，不因读日志失败重启。
+
+## 19:28 首次实际复用 Chlorophyll：独立圆角反例已保存
+
+前一轮属于 progress：完成用户要求的五篇全文阅读并改变采用顺序。
+本轮继续原完整 goal，不以图形探针代替双真实 App 的验收。
+全程 CLI，main=f0b9982，未安装、停止或重启设备。
+hdc 当前仍连接10.0.0.140:37269，前后两次 pidof=38570。
+原 sample-poll-0.log 实有51份无前缀 JSON，另有 hilog `[hex hex hex]`
+trace 前缀；按标签后首个 `{` 解析成功，保存 root-sample.json。
+sampleCount=1/consistent=true，rootTid38795，PC在host libc+0x1c4ce0；
+这只确认实际采样完成，不将libc栈直接定性为死锁，下一步仍需符号化。
+
+固定 upstream Chlorophyll commit
+787338fc7c297f54e2000bca02f4fa36f1154c5a，raw取回7个目标文件约44KB，
+随后另取src/bgmtl.m 109147B供具体依赖核对；没有clone整个驱动或固件。
+源URL/每文件SHA在 artifacts/oss-survey-2026-11-19/chlorophyll-source/
+source-manifest.json。核对文件SPDX MIT与LICENSE.hackios-userland、NOTICE。
+实际引入 tests/vendor/chlorophyll/ 中原始CARenderer探针及声明；
+只给upstream main加SCENES_ONLY条件，七个场景和PPM writer保持原样。
+新增 tests/chlorophyll_ca_compare.mm 适配Apple Metal与生产
+hm_ca_renderer_render_layer，不移植freedreno或替换既有后端。
+新增 tools/run_chlorophyll_ca_compare.py 固定来源/源hash/命令/退出码/
+backend revision/二进制hash，复用唯一host-tools-target，开始要求9GiB
+含8GiB底线。--scene可独立运行某个场景。脚本只记录捕获和原始像素差异，
+`captured`/exit0不是pixel/Glass/App验收，不设置容差放行。
+
+失败与正确恢复：
+- 初版原生adapter误release工厂返回的autoreleased CARenderer，scene0后
+  exit139；lldb保存objc_release fault。删除该多余release后七场景正常
+  跑完。首份native-lldb.log保留；不修改原场景或吞异常。
+- 初次facade链接缺CurrentSession，因为旧mac脚本未带session_state.cpp。
+  显式链接该生产文件后成功，不新建fallback session或自定义假状态。
+- facade首次冷编译/运行耗时约几十秒。首次执行仍活跃时ps=98.8%CPU；
+  sample命令执行时程序已经正常完成，返回“no longer running”，随后
+  原exec句柄exit0确认终态。未因观测超时杀进程或启动替代实例。
+- host Rust库在唯一既有target增量build成功4.55秒；没有新target。
+
+证据目录 artifacts/multiguest-20261119/visual-perf/chlorophyll-ca-compare/：
+第一组apple-metal与harmonios-metal2vulkan各七场景，第二组
+reproducible-pair/由正式脚本完整重跑，第三组isolated-rounded-clip/
+由正式脚本在新进程单跑scene3。完整stdout、JSON和原始PPM均保留。
+第三组两侧capture exit0，但原生圆角与facade矩形相差1532像素，
+max RGB差201，mean2.539754。点(41,41)原生RGB34/35/66背景，
+facade235/190/31黄色；点(210,210)原生背景，facade216/54/146子层。
+(230,180)两侧均背景，说明本例矩形边界裁剪有效，圆角覆盖不同。
+clip-witness.json和rounded-clip-comparison.png记录实证。问题在独立
+scene3也出现，不依赖先前图片/文字场景；仍不能将macOS结果直接认定
+为手机Toggle的同一根因。scene4 mask及5/6 blur/backdrop也有大偏差。
+
+两次facade的scene0/2存在波动：第一组接近CPU，第二组scene0 max128、
+scene2 max221；不能再称纯色/文字对照稳定。原始CATextLayer上下方向
+也保留，Apple Metal同样倒置，不把这个探针的原始坐标当产品修复。
+CPU renderInContext不支持全部私有filter，不能拿它给blur判PASS。
+
+上游FIXES明确记录圆角黑楔涉及framebuffer fetch、多颜色附件、scissor
+和DontCare附件初始化，提供比“没开源裁剪可用”更具体的检查路径。
+本地DeviceNewRenderPipeline目前只读colorAttachment0、DeviceNewTexture
+只接受单层2D，且首组图片实际请求type7被拒；可作为后续与上游代码
+逐项对照的输入，尚未宣称根因或改完。暂不为了匹配截图强制圆角。
+
+当前磁盘约18GiB，新增主要占用是本轮host probe二进制；保留源/manifest/
+日志/截图后可回收本轮重复probe，不能删除基线HAP/HSP/Apple cache或
+host-tools-target链接。本轮仅源码测试复用，无设备新包验收；完整
+Toggle刷新/clip/Glass/性能、goal生命周期/内存等仍未完成。
+
+19:30 空间整理：仅本轮已结束的第一组/reproducible-pair两个native与
+两个facade探针，共281015744B；lsof逐一确认无使用后删除，SHA/大小/
+清单在redundant-probe-cleanup.json。保留最新isolated-rounded-clip
+二进制、全部PPM/日志/manifest和重建命令，没有动HAP/HSP/固件/缓存。
+验证guard-only适配反向去掉条件后与upstream原文完全相同，结果存
+upstream-adaptation-check.json。正式脚本全对照/独立scene3运行均exit0
+（捕获成功，像素错误如上）；py_compile与git diff --check通过。

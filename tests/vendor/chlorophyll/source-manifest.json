@@ -1,0 +1,25 @@
+{
+  "revision": "787338fc7c297f54e2000bca02f4fa36f1154c5a",
+  "files": [
+    {
+      "path": "LICENSE.hackios-userland",
+      "bytes": 1371,
+      "sha256": "f6cfd96f40e34d3679e037e1192d24a3794e41aa196ca6df76c0826ed6cd60c5",
+      "url": "https://raw.githubusercontent.com/ry-diffusion/Chlorophyll/787338fc7c297f54e2000bca02f4fa36f1154c5a/LICENSE.hackios-userland"
+    },
+    {
+      "path": "NOTICE.md",
+      "bytes": 1722,
+      "sha256": "67246c83eec3c692812dc2f52c3cb8299031e24bf618e02446c7b62448457788",
+      "url": "https://raw.githubusercontent.com/ry-diffusion/Chlorophyll/787338fc7c297f54e2000bca02f4fa36f1154c5a/NOTICE.md"
+    },
+    {
+      "path": "test/bgmtl_carenderer_probe.m",
+      "bytes": 11105,
+      "sha256": "b4024fade269dab84c3260c9318d188fe0d117d47090b29b4cfe9f39f87809a8",
+      "url": "https://raw.githubusercontent.com/ry-diffusion/Chlorophyll/787338fc7c297f54e2000bca02f4fa36f1154c5a/test/bgmtl_carenderer_probe.m"
+    }
+  ],
+  "adaptation": "Add CHLOROPHYLL_SCENES_ONLY guard around upstream main; scenes and PPM writer unchanged.",
+  "adaptedSha256": "72287a83063c42f4213deddb4e5d13db7fd114ff5e3191cbf4a98a3090ddf936"
+}

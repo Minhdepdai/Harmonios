@@ -3,11 +3,39 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-19 开源探针已实际接入（19:28）
+
+先读当日专题末尾19:28。已固定Chlorophyll commit并实际复用七个
+CALayer场景，入口 tools/run_chlorophyll_ca_compare.py，来源/声明在
+ tests/vendor/chlorophyll/。Apple Metal和现有facade两轮七场景均捕获，
+再以--scene 3独立进程复现圆角失效：1532像素不同，角点由背景变填色；
+矩形边界仍有效。两次纯色/文字facade有波动，不能称稳定；这些是macOS
+对照，非手机Toggle或Glass验收。证据 visual-perf/chlorophyll-ca-compare/。
+下一步按Chlorophyll FIXES核对多附件/framebuffer fetch/scissor与真实
+Metal桥，不盲目添加内核RPC。原设备未重启，当前pidof仍38570；既有
+root采样已成功解析并保存root-sample.json，host libc+0x1c4ce0待符号化。
+本轮空间约18GiB；只用唯一Cargo缓存，继续8GiB底线。
+
+## 2026-11-19 OSS 全文复核（最新方向）
+
+用户要求优先复用开源，并完整阅读 oss-survey-2026-11-19。五篇已全部
+读完；先读 [OSS 采用记录](oss-adoption-2026-11-19.md)，包含逐篇用途、
+采用顺序、报告中需纠正的绝对结论与固定阅读 SHA。先复用 Chlorophyll
+CA 对照探针、darling-metal guest 测试，再以 Apple MIG 减少手写协议；
+尚未引入源码/设备验证，不称已修好 clip/Glass。保留现有真实框架和
+Metal→Vulkan 主路，单宿主目标不变。此次仅 CLI 阅读/文档，空间约19GiB。
+
+上一轮设备续接已推进到 thread-policy-family 与 cli-root-sampling，
+旧12:36待查指引已过时：真实 semaphore wait/signal 各1、isOn=true，
+但后续绿底/新呈现未通过。采样请求发出后 JSON 解析失败，先读已存
+sample-poll-0.log 修解析，不重新安装/重启；PID38570仅为上次记录。
+AppRunner one-shot 采样、display/semaphore 等仍是未提交候选。
+
 ## 2026-11-19 当前用户优先项
 
 先读single-host-multiguest-2026-11-19.md，再看18日末尾。用户明确要求
 掉帧、切换时green轨道矩形clip、系统默认Liquid Glass三项修复。当前
-main现为877856e，前一提交0f8ea20分别保留资源marker失效修正与
+main现为f0b9982，前一提交0f8ea20分别保留资源marker失效修正与
 诊断CPU优化；后者present中位162.54→73.567ms、total310.499→
 186.127ms，有限采样，非60FPS通过。renderer2测试、直接-O2诊断
 测试、CLI等长资源更新1测试、真实ArkTS小HAP构建均通过。
@@ -26,7 +54,7 @@ Swift/TLS只读证据：scene/touch/paint返回边界head均0，Up后系统
 main另保留已验证的managed return frames日志（查message而非detail）；
 信号中撤掉AnimationKit及显示断言跳尾、新display.cpp仍是未提交候选。
 no-animation-bypass/PID25874原first-fault/address0x50已保存；下一轮
-先读当日末尾12:17：contextid-exception-frames实验待查，先看实际PID，不用
+先读当日末尾12:36：animation-producer-fault实验待查，先看实际PID，不用
 观察超时重启。matched-ui-resources HAP仍安装；资源文件只在实验
 产物/设备。完整Glass/输入/动态clip尚未通过，单宿主goal active。
 
