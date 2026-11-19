@@ -24,6 +24,7 @@ pub struct Space {
     queue_limits: [AtomicU32; CAPACITY],
     next_generation: [AtomicU32; CAPACITY],
     receive_cursors: [AtomicU32; CAPACITY],
+    send_once_targets: [AtomicU32; CAPACITY],
 }
 
 impl Default for Space {
@@ -38,6 +39,7 @@ impl Default for Space {
             queue_limits: std::array::from_fn(|_| AtomicU32::new(5)),
             next_generation: std::array::from_fn(|_| AtomicU32::new(3)),
             receive_cursors: std::array::from_fn(|_| AtomicU32::new(0)),
+            send_once_targets: std::array::from_fn(|_| AtomicU32::new(0)),
         };
         // Kernel-backed objects are available before the first self trap.
         // Each self trap creates a new user reference to its send right.
@@ -103,6 +105,12 @@ impl Space {
         let value = self.slots.get(index).ok_or(15u32)?.load(Ordering::Acquire);
         if value == 0 || value & 255 != (name & 255) as u64 {
             return Err(15);
+        }
+        if value == u64::from(name & 255) {
+            let target = self.send_once_targets[index].load(Ordering::Acquire);
+            if target != 0 {
+                return Ok(if self.has_receive(target) { 1 << 18 } else { 1 << 20 });
+            }
         }
         let rights = (if value & PORT_SET != 0 { 1 << 19 } else { 0 })
             | (if value & RECEIVE != 0 { 1 << 17 } else { 0 })
@@ -226,6 +234,45 @@ impl Space {
         self.allocate_slot(RECEIVE)
     }
 
+    /// A send-once right has its own name, never merged with the receive name.
+    /// The target includes its generation, so destroying/reusing a receive slot
+    /// cannot redirect an old right to a different object.
+    pub fn make_send_once(&self, receive: u32) -> Result<u32, u32> {
+        self.port_type(receive)?;
+        if !self.has_receive(receive) { return Err(17); }
+        let name = self.allocate_slot(0).ok_or(6u32)?;
+        self.send_once_targets[(name >> 8) as usize - 1].store(receive, Ordering::Release);
+        Ok(name)
+    }
+
+    pub fn send_once_target(&self, name: u32) -> Option<u32> {
+        let target = self.send_once_object(name)?;
+        self.has_receive(target).then_some(target)
+    }
+
+    pub fn send_once_object(&self, name: u32) -> Option<u32> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let slot = self.slots.get(index)?;
+        if slot.load(Ordering::Acquire) != u64::from(name & 255) { return None; }
+        let target = self.send_once_targets[index].load(Ordering::Acquire);
+        (target != 0).then_some(target)
+    }
+
+    /// Called only after a local queue slot and all message bytes are ready.
+    /// Failed enqueue/copyin leaves the one-shot right available for retry.
+    pub fn consume_send_once(&self, name: u32, target: u32) -> bool {
+        if self.send_once_target(name) != Some(target) { return false; }
+        self.discard_send_once(name)
+    }
+
+    /// Roll back an unpublished extract reply without generating a drop notice.
+    pub fn discard_send_once(&self, name: u32) -> bool {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else { return false; };
+        self.send_once_targets[index].load(Ordering::Acquire) != 0 &&
+            slot.compare_exchange(u64::from(name & 255), 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
     /// A user send right to an object backed by a compatibility service.
     /// Its receiver is not a user receive right in this task's namespace.
     pub fn construct_send(&self) -> Option<u32> {
@@ -270,6 +317,7 @@ impl Space {
                 .map(|_| {
                     self.queue_limits[index].store(5, Ordering::Release);
                     self.receive_cursors[index].store(0, Ordering::Release);
+                    self.send_once_targets[index].store(0, Ordering::Release);
                     (((index + 1) as u32) << 8) | generation
                 })
             })
@@ -559,6 +607,7 @@ impl Space {
     pub fn acquire_send(&self, name: u32) -> bool {
         let index = (name >> 8).wrapping_sub(1) as usize;
         self.slots.get(index).is_some_and(|slot| {
+            if self.send_once_targets[index].load(Ordering::Acquire) != 0 { return false; }
             slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 (old != 0
                     && old & DEAD_NAME == 0

@@ -1551,6 +1551,10 @@ impl Process {
             -12 if frame.arguments[0] == 0x103 => self.vm_deallocate.map(|deallocate| unsafe {
                 deallocate(self.host_context, frame.arguments[1], frame.arguments[2]) as u64
             }),
+            // Recognize XNU's purge-control trap without claiming volatile
+            // transitions or reclaim. An unsupported operation must return a
+            // real Mach error, not terminate the calling workqueue upcall.
+            -11 if frame.arguments[0] == 0x103 => Some(KERN_NOT_SUPPORTED),
             -15 if frame.arguments[0] == 0x103 => self.map_guest(
                 frame.arguments[1],
                 frame.arguments[2],
@@ -1593,7 +1597,9 @@ impl Process {
             }
             -43 => activity::generate(self, frame).map(u64::from),
             -18 if frame.arguments[0] == 0x103 => {
-                let result = self.ports.deallocate(frame.arguments[1] as u32);
+                let name = frame.arguments[1] as u32;
+                let result = xpc::drop_send_once(self, name)
+                    .unwrap_or_else(|| self.ports.deallocate(name));
                 self.iokit.reap(self);
                 Some(result as u64)
             }
@@ -2185,6 +2191,32 @@ mod tests {
         } else {
             0
         }
+    }
+
+    #[test]
+    fn unsupported_purge_control_returns_mach_error_without_writing_state() {
+        let process = Process::new(91, 0, 2);
+        let mut state = 0xaabbccddu32;
+        for control in [0, 1, 2, 3, u32::MAX] {
+            let mut frame = TrapFrame {
+                number: -11,
+                arguments: [0x103, 0x60000000, u64::from(control),
+                    (&mut state as *mut u32) as u64, 0, 0, 0, 0],
+                nzcv: CARRY,
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result, [KERN_NOT_SUPPORTED, 0]);
+            assert_eq!(frame.nzcv & CARRY, 0);
+            assert_eq!(state, 0xaabbccdd);
+        }
+        assert_eq!(process.unsupported.load(Ordering::Relaxed), 0);
+        let mut next = TrapFrame { number: 20, ..Default::default() };
+        assert!(process.dispatch(&mut next));
+        assert_eq!(next.result[0], 91);
+        let mut foreign = TrapFrame { number: -11,
+            arguments: [0x203, 0, 1, 0, 0, 0, 0, 0], ..Default::default() };
+        assert!(!process.dispatch(&mut foreign));
     }
 
     #[test]

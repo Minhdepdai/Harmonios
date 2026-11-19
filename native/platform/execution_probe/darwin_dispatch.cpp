@@ -383,6 +383,17 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    if (frame.number == -11) {
+        static thread_local unsigned purgeControlNotices = 0;
+        if (purgeControlNotices < 4) {
+            ++purgeControlNotices;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+                "Purge control reply: task=0x%{public}llx address=0x%{public}llx control=%{public}llu state=0x%{public}llx result=%{public}llu dispatched=%{public}d",
+                (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
+                (unsigned long long)frame.arguments[2], (unsigned long long)frame.arguments[3],
+                (unsigned long long)frame.result[0], dispatched);
+        }
+    }
     if (dynamicGuest && dynamicSyscallLogCount < 64) {
         ++dynamicSyscallLogCount;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

@@ -158,10 +158,15 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || local != (a[3] >> 32) as u32
         || voucher != a[4] as u32
         || id != (a[4] >> 32) as u32
-        || !process.ports.has_send(remote)
+        || (!process.ports.has_send(remote) &&
+            !(word(&message, 0) & 255 == 18 && process.ports.send_once_target(remote).is_some()))
         || (voucher != 0 && !process.ports.has_send(voucher))
     {
         return Some(0x10000003); // MACH_SEND_INVALID_DEST
+    }
+    if word(&message, 0) & 255 == 18 {
+        return Some(super::xpc::send_local_with_auxiliary(process, frame, quad(&vectors, 0),
+            message_size as usize, &auxiliary[..auxiliary_size]));
     }
     let sent = super::xpc::send(process, frame, quad(&vectors, 0), message_size as usize);
     if sent.is_some() || !process.ports.has_receive(remote) {
@@ -211,6 +216,9 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
         send_frame.arguments[2] = ((message_size as u64) << 32) | u64::from(word(&header, 0));
         send_frame.arguments[3] = u64::from(word(&header, 8));
         send_frame.arguments[4] = u64::from(word(&header, 16));
+        if word(&header, 0) & 255 == 18 && a[1] & MACH_RCV_MSG == 0 {
+            return Some(super::xpc::send_local(process, &send_frame, a[0], message_size));
+        }
         let sent = super::xpc::send(process, &send_frame, a[0], message_size);
         if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
             return sent;
@@ -273,6 +281,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let hi = (a[2] >> 32) as usize;
     let lo = (a[2] & 0xffff_ffff) as usize;
     let request_size = if (24..=4096).contains(&hi) { hi } else { lo };
+    if a[1] & MACH_SEND_MSG != 0 && a[1] & MACH_RCV_MSG == 0 && (24..=4096).contains(&request_size) {
+        if let Some(read) = process.copy_in {
+            let mut header = [0u8; 24];
+            if unsafe { read(process.host_context, a[0], header.as_mut_ptr(), header.len()) } == 0
+                && word(&header, 0) & 255 == 18 {
+                return Some(super::xpc::send_local(process, frame, a[0], request_size));
+            }
+        }
+    }
     // libdispatch uses the mach_msg2 message-queue fast path for local
     // send-only notifications. Compatibility services keep their handlers;
     // process-owned receive destinations use the real local FIFO below.
@@ -407,7 +424,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let port_limits_rpc = a[3] as u32 == 0x103
-        && matches!(id, 3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232)
+        && matches!(id, 3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232)
         && (36..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
     let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
@@ -453,7 +470,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3201 | 3205 | 3206 | 3214 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
+                3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 3618 && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
@@ -579,6 +596,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
+        if id == 3215 && is_complex {
+            process.ports.discard_send_once(word(&reply,28));
+        }
         if matches!(id, 3411 | 3412) && is_complex {
             // The newly created thread was never delivered to the guest. Roll
             // back its registry entry and send right instead of leaking it.
@@ -801,6 +821,118 @@ mod tests {
             ..Default::default()
         }
     }
+    // The request body is the device-captured MIG3215 request, with only
+    // namespace-specific names redirected. Reply layout is Apple-MIG checked.
+    fn extract_once(process: &Process, memory: &mut [u8; 128], receive: u32, local: u32) -> u32 {
+        memory.fill(0);
+        let captured = hex("131500002800000003010000030a0000000000008f0c00000000000001000000130e000015000000");
+        memory[..40].copy_from_slice(&captured);
+        for (at, value) in [(12,local),(32,receive)] {
+            memory[at..at+4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame { number:-47, arguments:[0,0x2_0000_0003,
+            (40 << 32)|0x1513, (u64::from(local)<<32)|0x103,
+            3215 << 32,u64::from(local)<<32,128,0], ..Default::default() };
+        assert_eq!(message2(process,&frame),Some(0));
+        assert_eq!((word(memory,0),word(memory,4),word(memory,20)),(0x8000_1200,40,3315));
+        assert_eq!(word(memory,24),1);
+        assert_eq!(&memory[32..40], &[0,0,0,0,0,0,18,0]);
+        word(memory,28)
+    }
+
+    #[test]
+    fn extracted_send_once_is_owned_consumed_and_delivered_like_native_mach() {
+        let mut process=Process::new(1,0,2);
+        let mut memory=[0u8;128];
+        process.host_context=memory.as_mut_ptr().cast();
+        process.copy_in=Some(read);process.copy_out=Some(write);
+        assert!(process.ports.acquire_send(0x103));
+        let receive=process.ports.construct(0).unwrap();
+        let local=process.ports.construct(0x1000).unwrap();
+        let alias=extract_once(&process,&mut memory,receive,local);
+        assert_ne!(alias,receive);
+        assert_eq!(process.ports.port_type(alias),Ok(1<<18));
+        assert!(!process.ports.has_send(receive) && !process.ports.has_send(alias));
+        assert!(!process.ports.acquire_send(alias));
+        let other=Process::new(2,0,3);
+        assert_eq!(other.ports.send_once_target(alias),None);
+        memory.fill(0);
+        for (at,value) in [(0,18u32),(4,24),(8,alias),(20,123)] {
+            memory[64+at..68+at].copy_from_slice(&value.to_le_bytes());
+        }
+        let send=TrapFrame {number:-47,arguments:[64,0x4_0000_0001,(24<<32)|18,
+            u64::from(alias),123<<32,0,0,0],..Default::default()};
+        assert_eq!(message2(&process,&send),Some(0));
+        assert_eq!(process.ports.port_type(alias),Err(15));
+        assert_eq!(message2(&process,&send),Some(0x10000003));
+        let recv=TrapFrame {number:-47,arguments:[64,0x102,0,0,0,
+            u64::from(receive)<<32,128,0],..Default::default()};
+        assert_eq!(message2(&process,&recv),Some(0));
+        assert_eq!((word(&memory[64..],0),word(&memory[64..],8),word(&memory[64..],12),word(&memory[64..],20)),
+            (18<<8,0,receive,123));
+        let alias=process.ports.make_send_once(receive).unwrap();
+        assert_eq!(crate::darwin::xpc::drop_send_once(&process,alias),Some(0));
+        assert_eq!(message2(&process,&recv),Some(0));
+        assert_eq!((word(&memory[64..],4),word(&memory[64..],12),word(&memory[64..],20)),(24,receive,71));
+        let alias=process.ports.make_send_once(receive).unwrap();
+        assert_eq!(process.ports.destroy(receive),0);
+        assert_eq!(process.ports.port_type(alias),Ok(1<<20));
+        assert_eq!(crate::darwin::xpc::drop_send_once(&process,alias),Some(0));
+        assert_eq!(process.ports.port_type(alias),Err(15));
+    }
+
+    #[test]
+    fn send_once_failed_copyin_and_full_queue_do_not_consume_right() {
+        let mut process=Process::new(1,0,2);
+        let mut memory=[0u8;128];
+        process.host_context=memory.as_mut_ptr().cast();
+        process.copy_in=Some(read);process.copy_out=Some(write);
+        let receive=process.ports.construct(0).unwrap();
+        for index in 0..9 {
+            let alias=process.ports.make_send_once(receive).unwrap();
+            memory.fill(0);
+            for (at,value) in [(0,18u32),(4,24),(8,alias),(20,123)] {
+                memory[64+at..68+at].copy_from_slice(&value.to_le_bytes());
+            }
+            let send=TrapFrame {number:-47,arguments:[64,0x4_0000_0001,(24<<32)|18,
+                u64::from(alias),123<<32,0,0,0],..Default::default()};
+            assert_eq!(crate::darwin::xpc::send_local(&process,&send,120,24),0x10000002);
+            assert_eq!(process.ports.send_once_target(alias),Some(receive));
+            if index<8 { assert_eq!(message2(&process,&send),Some(0)); }
+            else {
+                assert_eq!(message2(&process,&send),Some(0x10000004));
+                assert_eq!(process.ports.send_once_target(alias),Some(receive));
+                let recv=TrapFrame {number:-47,arguments:[96,0x102,0,0,0,
+                    u64::from(receive)<<32,32,0],..Default::default()};
+                assert_eq!(message2(&process,&recv),Some(0));
+                assert_eq!(message2(&process,&send),Some(0));
+                assert_eq!(process.ports.port_type(alias),Err(15));
+            }
+        }
+    }
+
+    #[test]
+    fn extract_send_once_copyout_failure_rolls_back_name() {
+        let mut process=Process::new(1,0,2);
+        let mut memory=[0u8;128];
+        process.host_context=memory.as_mut_ptr().cast();
+        process.copy_in=Some(read);process.copy_out=Some(write_failure);
+        process.ports.acquire_send(0x103);
+        let receive=process.ports.construct(0).unwrap();
+        let local=process.ports.construct(0x1000).unwrap();
+        let mut frame=request(&mut memory,local,0);
+        memory[8..12].copy_from_slice(&0x103u32.to_le_bytes());
+        memory[20..24].copy_from_slice(&3215u32.to_le_bytes());
+        memory[32..36].copy_from_slice(&receive.to_le_bytes());
+        memory[36..40].copy_from_slice(&21u32.to_le_bytes());
+        frame.arguments[3]=(u64::from(local)<<32)|0x103;
+        frame.arguments[4]=3215<<32;
+        assert_eq!(message2(&process,&frame),Some(0x10004008));
+        let mut available=0;
+        while process.ports.allocate_receive().is_some() { available+=1; }
+        assert_eq!(available,251); // 256 minus three reserved and two owned.
+    }
+
     #[test]
     fn set_port_limits_rpc_updates_state_and_reports_kernel_errors() {
         let mut process = Process::new(1, 0, 2);

@@ -141,6 +141,13 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
                 result.detail.substr(0,2048).c_str());
             // Captured return frames live in message, separately from detail.
             // Keep the bounded chain in its own identity-tagged log record.
+            if(result.message.rfind("mach_msg2 send: ",0)==0) {
+                // Already captured bytes only: no terminal-time guest reads.
+                const auto end=result.message.find(' ',sizeof("mach_msg2 send: ")-1);
+                OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
+                    "Managed root Mach request handle=%{public}llu %{public}s",
+                    (unsigned long long)record->id,result.message.substr(0,std::min<size_t>(end,271)).c_str());
+            }
             const auto frames=result.message.find("return frames:");
             if(frames!=std::string::npos) OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
                 "Managed root return frames handle=%{public}llu %{public}s",

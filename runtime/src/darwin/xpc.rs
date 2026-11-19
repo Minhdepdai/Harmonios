@@ -118,6 +118,7 @@ struct LocalMessage {
     port: u32,
     auxiliary: [u8; 128],
     auxiliary_length: usize,
+    sender: ReplySender,
 }
 
 impl Default for LocalMessage {
@@ -128,6 +129,7 @@ impl Default for LocalMessage {
             port: 0,
             auxiliary: [0; 128],
             auxiliary_length: 0,
+            sender: ReplySender::LocalProcess,
         }
     }
 }
@@ -825,9 +827,19 @@ pub(super) fn send_local_with_auxiliary(
     {
         return INVALID_DATA;
     }
-    let Some(port) = word(&header, 8) else {
+    let Some(destination) = word(&header, 8) else {
         return INVALID_DATA;
     };
+    let send_once = word(&header, 0).unwrap_or(0) & 255 == 18;
+    let port = if send_once {
+        // Inline send-only messages. Descriptor/reply/voucher transfers need
+        // their own copyin transaction, not a silently discarded header field.
+        if word(&header, 0) != Some(18) || word(&header, 12) != Some(0) || word(&header, 16) != Some(0) {
+            return INVALID_DATA;
+        }
+        let Some(target) = process.ports.send_once_target(destination) else { return SEND_INVALID_DEST; };
+        target
+    } else { destination };
     if !process.ports.has_receive(port) {
         return SEND_INVALID_DEST;
     }
@@ -850,6 +862,7 @@ pub(super) fn send_local_with_auxiliary(
         slot.auxiliary.fill(0);
         slot.auxiliary[..auxiliary.len()].copy_from_slice(auxiliary);
         slot.auxiliary_length = auxiliary.len();
+        slot.sender = ReplySender::LocalProcess;
         if unsafe {
             read(
                 process.host_context,
@@ -865,9 +878,19 @@ pub(super) fn send_local_with_auxiliary(
         // Validate the destination port only. The header's msgh_size field may be
         // 0 for mach_msg2 messages (the real length comes from the trap's a[2]),
         // so comparing it against message_size would wrongly reject valid sends.
-        if word(&slot.bytes, 8) != Some(port) {
+        if slot.bytes[..24] != header {
             *slot = LocalMessage::default();
             return SEND_INVALID_DEST;
+        }
+        if send_once {
+            if !process.ports.consume_send_once(destination, port) {
+                *slot = LocalMessage::default();
+                return SEND_INVALID_DEST;
+            }
+            // Native Mach reference: consumed send-once destination is reported
+            // as the receiver's local name with local disposition PORT_SEND_ONCE.
+            put(&mut slot.bytes, 0, 18 << 8);
+            put(&mut slot.bytes, 8, 0);
         }
         buffers.local_message_count += 1;
         0
@@ -880,6 +903,38 @@ pub(super) fn send_local_with_auxiliary(
     // A nested/concurrent trap cannot safely alias the transport buffers. Do
     // not turn that temporary inability to enqueue into a successful send.
     result.unwrap_or(SEND_TIMED_OUT)
+}
+
+/// Dropping a live send-once right delivers MACH_NOTIFY_SEND_ONCE. Merely
+/// clearing its name would lose a real notification on which clients can wait.
+pub(super) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
+    let target = process.ports.send_once_object(name)?;
+    if !process.ports.has_receive(target) {
+        return Some(if process.ports.discard_send_once(name) { 0 } else { 15 });
+    }
+    let result = process.xpc.with(|buffers| {
+        if buffers.local_message_count == LOCAL_MESSAGE_CAPACITY { return 6; }
+        let slot = &mut buffers.local_messages[buffers.local_message_count];
+        *slot = LocalMessage::default();
+        slot.port = target;
+        slot.length = 24;
+        slot.sender = ReplySender::Kernel;
+        for (index, value) in [18 << 8, 24, 0, target, 0, 71].into_iter().enumerate() {
+            put(&mut slot.bytes, index * 4, value);
+        }
+        if !process.ports.consume_send_once(name, target) {
+            *slot = LocalMessage::default();
+            return 15;
+        }
+        buffers.local_message_count += 1;
+        0
+    }).unwrap_or(6);
+    if result == 0 {
+        process.workqueue.machport_message_arrived(target);
+        process.workqueue.dispatch_manager_message_arrived();
+        process.xpc.notify();
+    }
+    Some(result)
 }
 
 fn encode_trailer(
@@ -1097,7 +1152,7 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             &mut message.bytes,
             length,
             trailer,
-            ReplySender::LocalProcess,
+            message.sender,
         );
         if unsafe {
             write(
