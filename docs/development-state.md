@@ -20,18 +20,17 @@ hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启�
 时钟诊断 PID44734 已保存。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
 持续运行，调度参数三项为0，guest Mach时钟正常。真机配置
 CADisplay=nil，Apple代码在无显示对象时发布零tick。详见导航专题末尾。
-最新真机 PID46883 保留。无旧 state 覆写，原 Toggle 两帧通过。
-通知 check-in/内屏标识 main 82a954e、aa59b44，263项Rust通过。
-通知 check-in 已在真实启动通过 Mach 入口，但 pipe 仍在 index20
-变为state2，早于 index3632首次显示枚举。原生 lookup 返回0x20，
-无自动 CASGetDisplays，场景 CADisplay=nil。详见导航专题末尾。
-下一轮记录 phase1/2 时 pipe 对象是否相同，及两个 Mach 样本之间
-的其他 trap/线程。局部原生 lookup 成功的旧签名包仍可复查。
+最新真机 PID54900 保留。worker 的0x40000388导致同一 pipe 失效，
+现已在 main 26b82c0、7ecb920、3ad2186支持真实查询与短缓冲重收。
+264项Rust通过。无旧 state 覆写，原 Toggle 自动0x9d27 获56字节
+显示列表。下一步处理0x9d28 DisplayInfo 与0x9d29 EDR state。
+当前实验包 UIKit 因 nil scene displayConfiguration 建窗失败，
+有效帧0。之前能连续出帧的签名包仍保留。
 Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
-未验收 Toggle 动画/Glass。最新空间约7.2GiB，暂停大写入。
-继续守9GiB构建起始和8GiB硬底线。
+未验收 Toggle 动画/Glass。从可校验旧 SpringBoard 产物回收约
+4.1GiB，可用约11GiB。继续守9GiB构建起始和8GiB硬底线。
 双App生命周期候选独立偏移 0xb49，IOKit 短属性名修复 f6cd08b，
 Rust实测通过，带生命周期和短属性名的组合仍待真机。
 

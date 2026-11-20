@@ -991,3 +991,98 @@ _xpc_pipe_routine_forward。另一处属于 listener 类型。尚未证明
 posted/consumed=4/2，pendingTouches=1，无值回调，guest 仍活。
 保存 short-tap-state.log，手机留 PID46883。联合验收仍未通过。
 终态磁盘约7.6GiB，低于8GiB保护线，保留当前 HSP 和原始日志。
+
+## 启动期 pipe 身份取证与磁盘回收
+
+开始时 PID46883 在线，main 无换 worktree。系统可用空间最低约6.2GiB。
+确认现行和恢复目录的 cache-data.pack 均为2329690112字节，SHA-256
+完全一致；通过 clonefile(2) 复核后原子替换恢复目录的文件句柄，
+路径、权限、mtime 和内容均保留，实际可用空间基本未增加。两个
+同大小 signed HSP 的 SHA 不同，均原样保留。
+
+只回收旧 SpringBoard 实验的三份生成 shard ELF。当前签名 HSP、
+源码和映射清单原样保留。逐段读签名包内对应的三个 ZIP 条目，
+确认 shard2 完全相同，shard0 和 shard1 分别仅差104和4字节。
+保留精确差异后，独立流式重建三份输出并校验原 SHA-256，
+成功后才退役本地重复生成物。磁盘约从6.4GiB升到10.6GiB。
+证据及恢复工具在 toggle-bootstrap-pipe-identity/，文件名
+springboard-shard-delta.json、springboard-shard-restore-verification.log
+和 springboard-shard-delta.py。恢复流程见 SpringBoard 专题。
+
+在原启动探针上扩展观测，读取 libxpc pipe 指针和状态，记录首次
+进入 state2 之前最后12条真实 trap，含非 Mach 与 worker；缓存
+UUID 保护并限制单线程的开机窗口。候选仍撤掉旧状态覆写，功能源码
+沿用 main。签名 SHA
+9cd6bf733ad42eda76cfc7d5d0d495b1c570795bec00ffa6720a7f03448cac4d，
+构建、安装路径及源码清单保留。命令行正常启动原 Toggle，观察会话
+22121，证据 toggle-bootstrap-pipe-identity/pipe-startup.log。
+
+会话22121退出0。PID50195 的主线程和 worker 读取到同一个 pipe
+0x61d8995340，前后指针不变。worker TID50485 的第497条 trap 送
+44字节 RPC 0x40000388 到0x503，回 MACH_SEND_INVALID_DEST。
+下一条 trap 已读到 state2，主线程稍后才观察到变化。这解释了
+上一轮主线程跟踪为何把最近一次 notify 事务误当作相邻原因。
+冷启两帧通过，无旧 state 覆写。
+
+实用 cache 的 libxpc 反汇编将904定位到
+_xpc_user_sessions_info_routine，回复读取 enabled、foreground_uid、
+session_uid。macOS 27.0.1 上尝试调用同导出符号，Apple 实现在发
+Mach 消息之前进入 _xpc_api_misuse，不能用作该 iOS 操作的成功
+参考。保留 mac-native-user-sessions.log；回复按目标 cache 消费
+契约只报告 enabled=false。当前 compat guest 无 launchd 管理的
+多用户会话，不填没有来源的 UID。只接受本地 bootstrap 端口上的
+已见空字典请求，返回原生 pipe reply ID，保持接收端健康。Rust
+264 pass / 3 ignored，main 26b82c0。样本 SDK、cache、原 guest
+与安装入口不变，冻结候选
+3d06c956a8db4e2b661cc2333d3f1bbb3e1f0c999a00a943567d61ac5299518e，
+观察会话16737，证据 toggle-bootstrap-user-sessions-device/。
+
+会话16737观察超时，有同 PID51976 的明确阶段证据，未把超时当
+成崩溃。原生0x40000388不再得到 INVALID_DEST，先返回
+MACH_RCV_TOO_LARGE，随后重试超时。shared pipe 保持 state1 至
+首次枚举。首次自动0x9d27使用 nativePort0x403 并获56字节回复
+0x9d8b，之前必须显式走本地端口。UIKit 集成继续发0x9d28和0x9d29，
+仍收36字节 MIG错误；异常为原生 UIWindowScene 不接受 nil
+displayConfiguration。真实句柄仍 running，window=0，validFrame=0，
+故这份自动发现候选是出帧回归，不能用作已恢复基线。保留
+toggle-bootstrap-user-sessions-device/retained-state.log。
+
+对照仓库 XNU osfmk/ipc/mach_msg.c，MACH_RCV_LARGE 必须保持
+消息在队列并在接收缓冲头回写不含 trailer 的 msgh_size。为已排队
+的标量服务回复补该契约，同时遵循 identity/stack 选项。实际
+IPC单测覆盖44字节接收、报告60字节、以112字节重收及合法XPC
+布尔正文字段。264 pass / 3 ignored，main 7ecb920。固化带精确
+重收选项日志的签名包
+f8adf87b13d5ecd6083d2501a1197117fc9ad72343c2fff561c61143dba57d55，
+观察会话10690，证据 toggle-bootstrap-large-reply-device/。
+
+0x9d28 已对齐 QuartzCore __CASGetDisplayInfo 和 __XGetDisplayInfo。
+原 request 36字节，成功 client 期待复杂 reply、6 descriptors、
+消息本体在520至1096字节范围。现有固定512字节队列也不足以承载
+其成功 reply。将回复正文和每个描述符与实际 host 几何/时序对齐
+后再接入；当前只获得静态契约，不能说显示详情或动画已恢复。
+相关反汇编见 toggle-bootstrap-user-sessions-device/。
+
+会话10690退出0，表示捕获失败证据。PID53721 原生短接收44字节后
+确实读到60并按112（含52字节 audit trailer）重收，重收选项
+0x403110202、a2=0x3c00131513。即使只收，libxpc 仍保留原发送
+header 的 bits 和新 msgh_size。旧 Rust 过早要求 a2=0，误报
+MACH_RCV_TIMED_OUT。改为仅用 scalar 的接收标志判定，vector
+仍校验数量；同一回归单测用精确选项和参数，264 pass / 3 ignored。
+main 3ad2186。独立签名 SHA
+a82ac60d622a8fee12924ae75e3eee1b767b431374694904829a2f434d473b04
+在 PID54900 的真实112字节重收返回0，再次自动查询0x9d27
+并收到56字节成功回复。证据 toggle-bootstrap-receive-retry-device/
+display-startup.log。probe 只在合并 send/receive 时打印回复头，
+所以重收成功行的 reply=0/size=0 是日志未读取，并非回复为空。
+
+0x9d29 已由 client 的40333回复检查、函数符号
+edr_state_for_display 和 _XGetDisplayEDRState 服务端布局交叉
+确认。成功 client 期待56字节 complex、一个发送权和共享状态
+映射；不可用时目前返回 MIG 错误。反汇编保留
+toggle-bootstrap-large-reply-device/cas-display-edr-*/。
+PID54900 仍重复发两种属性请求，UIKit 同样报告 nil
+displayConfiguration，window=0、validFrameCount=0。手机现场
+保持运行，无触摸验收。实验日志和冻结源码保留，临时 native probe
+和对旧覆写的实验性禁用均从工作树撤回。目标继续，待完成真实
+DisplayInfo、EDR/时序及有效 FBS scene 配置。当前空间约11GiB。

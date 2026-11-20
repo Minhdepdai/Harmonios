@@ -233,3 +233,19 @@ this initializer, not dyld entry, package installation, or the platform-binary
 check. No SpringBoard UI frame is claimed. Temporary path-inspection branches
 were removed before the final runtime HSP was installed; the documented NSException
 observer remains non-invasive and reads the two NSException ivars directly.
+
+## 2026-11-20 缓存分片的本地恢复
+
+磁盘空间不足时移除了 `artifacts/springboard-firmware/cache-shards/`
+中三份可逐字节恢复的 `libhm_ioscache_shard_*.so` 生成文件。
+保留现有签名 HSP、实验源码和映射清单。恢复工具先验证签名包的
+SHA-256，用对应 ZIP 条目和固定差异重建输出，再按原 SHA-256
+验收。差异为104、4和0字节。三份原文件移除前均完成流式重建校验。
+
+从仓库根目录运行以下命令。增加 `--shard libhm_ioscache_shard_0.so`
+可单独恢复一份。恢复写入尊重8GiB保留空间，并检查目标路径。
+
+```sh
+python3 artifacts/navigation-20261120/toggle-bootstrap-pipe-identity/springboard-shard-delta.py verify
+python3 artifacts/navigation-20261120/toggle-bootstrap-pipe-identity/springboard-shard-delta.py restore
+```
