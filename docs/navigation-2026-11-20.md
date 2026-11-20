@@ -756,3 +756,46 @@ CARenderServerGetServerPort 与 _CASGetDisplays（0x9d27），还存在
 wire。继续沿该原生入口复用显示发现和真实时序，避免写调度器私有
 字段或伪造渲染成功。未部署此项功能。末次磁盘8.4GiB，低于
 9GiB构建起始线，仍高于8GiB硬底线；保留证据与最近可重建包。
+
+## QuartzCore 原生显示查询到达路径
+
+本轮接续初始 PID44734 在线，前轮定性属于进展。沿冻结 cache 的
+客户端 _CASGetDisplays 与服务端 _XGetDisplays 对照：请求
+0x9d27、36 字节；成功回复 0x9d8b、56 字节，complex 且含一个
+OOL 描述，长度在 descriptor+12 和消息+52 同值。原生服务端使用
+CFPropertyListCreateData(format=200)，QuartzCore 客户端使用
+CFPropertyListCreateWithData；解码项校验 kCADisplayName、
+kCADisplayDeviceName、kCADisplayId 及可选 systemIdentifiers。
+这些是从同 UUID 指令/重定位读取的契约，尚未从手机拿到成功回复。
+没有用测试 CADisplay 或替代私有调度字段。
+
+符号探针在已有 guest 主 RunLoop 第一帧后调用一次原生查询。
+a48435aa… PID50206 先后两帧；原生 server port 为0，显式使用
+现有 process-local port1027 查询返回0x10000002，无数据。
+fbefde19… PID51792 定向记录了真实请求：
+trap -47、flags 0x400000003、发送尺寸36、bits 0x131513、
+header.msgh_size=0，remote/reply/voucher=1027/2563/3843，
+id 0x9d27。证据 toggle-cas-wire-device/display-query.log。
+这证明原检查在服务前拒绝，不能从旧日志缺失断言未查询。
+
+XNU 的 ipc_kmsg_get 使用实际发送尺寸填内核消息头。Rust 传输
+对原始缓冲的其它 packed header 字段仍要求一致，仅在私有副本
+规范化零 msgh_size，矛盾的非零长度仍拒绝。原请求形状经实际
+IPC 入口得到真实 MIG_BAD_ID，说明进入现有服务处理；262项 Rust
+通过、3 ignored。main edb5077。第一次 HSP 触发9GiB起始保护。
+回收本轮可重建 Rust 测试程序和从未部署的错误 initializer 探针 HSP，
+约158 MB，保留 SHA、原包源码和日志，不清共享缓存。
+之后构建冻结 SHA 904dcf14… 并按计划换装，设备证据
+toggle-cas-transport-device/，观察会话18707。此包只验证传输，
+仍欠原生 render-server 端口正常发现、显示列表回复与显示时序。
+
+会话18707结束，PID53600 原生同一查询已从0x10000002前进至
+服务端真正的 MIG_BAD_ID=-304，nativePort仍0、localPort1027、
+length=0。真实相同请求和结果在
+toggle-cas-transport-device/display-query.log，签名产物保留。
+额外捕获的 render-port-trace.log 说明旧尝试写入了 CA 缓存 port，
+但 bootstrap_look_up(CARenderServer) 返回5，不能称自动发现通过。
+仅撤回本轮一次性 CAS 调用与 wire log，未撤回 edb5077。
+检查仍为同工具安装、Rust run --fast、原 guest 无改动，手机保留
+PID53600；没有再测试 Toggle 状态。完整目标保持 active，末次
+磁盘约8.8GiB。

@@ -17,10 +17,13 @@
 _UILiquidLensView，但仅 Down 被分发，未收到 valueChanged。已存
 hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启。
 原 ingress 时间戳及延后 host snapshot 候选也在 Up 前停滞。
-最新 PID44734 保留。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
+时钟诊断 PID44734 已保存。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
 持续运行，调度参数三项为0，guest Mach时钟正常。真机配置
 CADisplay=nil，Apple代码在无显示对象时发布零tick。详见导航专题末尾。
-只读时钟探针已撤回，签名候选保留。Chlorophyll scene3 对照确认
+最新真机 PID53600 保留。原生 CASGetDisplays 的 36 字节请求
+已越过传输层并返回服务端 MIG_BAD_ID，main edb5077。仍需解决
+QuartzCore 正常端口发现及显示列表和时序。探针签名候选和失败保留。
+Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
 未验收 Toggle 动画/Glass。空间约9GiB，守8GiB。
