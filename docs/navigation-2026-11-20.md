@@ -681,3 +681,78 @@ PrototypeTools 和 Swift 访问登记栈。后续先查这条更新序列的实�
 空间约8.7 GiB，继续8/9 GiB guard。额外只回收旧圆角 probe、
 本轮已结束测试 binary 与从未部署的第一份 visibility HSP；
 输出、hash、构建命令均保留。
+
+## Toggle 目标重设与唤醒计数定位
+
+用户要求继续直到修复。验收目标在 development-state.md 顶部，
+覆盖真实短点、SwiftUI 内容刷新、动态裁剪、滑块位置、长按玻璃、
+交互时延与已有能力回归。调用 create_goal 提交此目标时，当前
+对话原目标仍为 usageLimited 且属未结束，接口拒绝覆盖。没有
+改旧目标为完成，继续按本节推进。
+
+保留态查到 PID37016 在 15:33:29 仍在，主线程 TID37247 为 R，
+CPU 已继续增长。把上轮栈中 10 多个地址定界到只读同 UUID cache。
+UpdateCycle DriverCore::continueProcessing 的确按 UIKit 回调
+返回的 continuation 继续调用。UIKit 栈出现 updateFlex、
+modelTime、addSample:withTimestamp:，并在初始化路径解析出
+UIViewSpringAnimationBehaviorSettings，具体字节与 selector
+在 toggle-update-cycle/。这是动作，尚未证明续排条件异常。
+
+加入每 guest 的只读 scene Mach 唤醒投递/消费 generation 与
+输入队列深度。generation 按消费后投递顺序读取，新普通唤醒
+无法让快照出现已消费 generation 超前。按 process 生命周期
+锁读取，不安装额外 producer 或修改触摸。Rust scene_event
+现有两项测试通过，包含 copyout 失败不推进消费和同时投递保留。
+小包 SHA 6473b5fdc003ed15987eab1049e57a28cad3fa366930686688b4ccafc2a5bb85，
+toggle-wake-counters-build/。保存 PID37016 后有意换签名 HSP，
+同一原版 Toggle 用 Rust run --fast 启动 PID40342。证据
+toggle-wake-counters-device/，会话48761，等待真机输入结果。
+
+PID40342 的首帧和第二帧通过，但短点再次只分发 Down。设备快照从
+posted/consumed=1/1、队列0变到4/2、队列1；消费者回调2，帧4。
+这次清楚证明 Up 的 wake 仍未消费，不能称唤醒消息丢失。
+计数器独立拆分提交 main f20ced2，保留其它 Mach 兼容工作树改动。
+
+同 UUID 私有 cache 的真实 _UIVelocityIntegrator 方法代理只透传
+原实参，并稀疏记录数据。签名包 379e7bc7… 在 PID42444 正常出两帧。
+短点后主线程在约11秒间从采样1到256，每次记录的 modelTime=0，
+但宿主 CLOCK_MONOTONIC 明确增长。证据
+toggle-model-clock-device/clock-after.log。源域和事件队列数据
+保持真实。源码/ABI依据与其余反汇编在 toggle-update-cycle/。
+
+UIUpdateInfo 的 modelTime getter 只读初始化时转换过的值。已核实
+initWithUpdateParameters: 是直接调用（x0=self，x1=参数，且走
+objc_direct），不采用常规 selector swizzle；首个做法的 HSP
+toggle-update-ticks-build/ 只构建，未部署。改为在原速度采样点用
+guest vm copy-in 读 UIKit 自己的 action-list scheduler 参数槽，
+同时读 guest mach_absolute_time。匹配目标 cache UUID，只读，
+不会替换 tick。最终探针 HSP 73f81b74… 在装后冷启 PID44734，
+原 App 不变，证据 toggle-update-context-device/，会话95141。
+
+会话95141退出0表示成功取证。PID44734 原 Toggle 的两张首帧后，
+真实 Down/Up 入队，仍只有 Down 到达。主线程速度采样1→256中
+rawValid=1、phase=1，ticks、deadline、presentation 全为0，
+而 mach_absolute_time 从449287388166115到449297889281272。
+Mach 与宿主 monotonic 在同一1:1纳秒域，读数差约70–95微秒。
+因此零值出在 UIKit 提供的 tick，早于 UCTimeToSeconds 转换。
+手机保留这一进程；临时 Objective-C 速度采样代理已从工作树撤回，
+精确部署包和冻结源码仍在。
+
+同 PID 的 HarmoniosDisplay 真机日志记录虚拟配置几何1272×2860、
+scale3.5、60Hz，CADisplay=nil。反汇编进一步确认 UIKit
+schedulerModeScheduling 查询场景 _effectiveSettings 的
+displayConfiguration 和 CADisplay；构造 tick 的 helper 若没有
+显示调度对象，显式写三项零值。FrontBoardServices 的
+FBSDisplayConfiguration.CADisplay 对 isVirtualized=true 明确
+返回 nil，不能靠再次写已有虚拟配置解决。这条链解释为何虚拟
+UIScreen 的几何 readback 正常仍缺动画时间。资料包括
+no-display-ticks/、fbs-display-selectors.log、clock-after.log。
+
+QuartzCore 的 ensure_displays -> query_displays 走现有
+CARenderServerGetServerPort 与 _CASGetDisplays（0x9d27），还存在
+原生服务端 _XGetDisplays。仓库已有 CoreAnimationRenderService，
+目前所有同步请求都回 MIG_BAD_ID。静态入口及客户端布局已保存，
+此 PID 尚未采到真实 CASGetDisplays 请求，不把它写成已复现
+wire。继续沿该原生入口复用显示发现和真实时序，避免写调度器私有
+字段或伪造渲染成功。未部署此项功能。末次磁盘8.4GiB，低于
+9GiB构建起始线，仍高于8GiB硬底线；保留证据与最近可重建包。

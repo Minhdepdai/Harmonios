@@ -5,13 +5,22 @@
 
 ## 2026-11-20 当前优先：Toggle 与共用裁剪
 
+此次验收以原版 Toggle 为端到端门槛。两次冷启动各连续短点十次，
+原回调和 SwiftUI 内容必须交替，保留动画中间帧验证轨道圆角与滑块
+居中，并对长按默认原生玻璃保留像素和框架证据。报告触摸到首张
+新画面耗时及过渡帧间隔。图形修复用独立圆角场景对照，并复验同一
+可安装产物的 Navigation push 和单宿主双 Counter 后台计时、HTTP
+及交叉点击。保留原 guest、签名包、小日志与空间 guard。
+
 用户优先修原版 SwiftUI Toggle。先读 navigation-2026-11-20.md
 末尾的 Toggle 小节。冻结 rehit 包设备 PID29628 出帧，短点命中
 _UILiquidLensView，但仅 Down 被分发，未收到 valueChanged。已存
 hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启。
 原 ingress 时间戳及延后 host snapshot 候选也在 Up 前停滞。
-最新 PID37016 保留，375 个主线程样本集中在 UpdateCycle/UIKit 更新
-序列，未看到根线程空等。试改已撤回。Chlorophyll scene3 对照确认
+最新 PID44734 保留。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
+持续运行，调度参数三项为0，guest Mach时钟正常。真机配置
+CADisplay=nil，Apple代码在无显示对象时发布零tick。详见导航专题末尾。
+只读时钟探针已撤回，签名候选保留。Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
 未验收 Toggle 动画/Glass。空间约9GiB，守8GiB。
