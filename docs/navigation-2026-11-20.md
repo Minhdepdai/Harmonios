@@ -505,3 +505,27 @@ retained-states.log。已装 A 模块的生成代码没有 sampleRoot Want
 处理，未尝试为了采样重装 A。后续优先利用现有 host 活体状态定位 A，
 并核对宿主 visibility 消息与 guest 事件循环，不能凭旧回执重跑验收。
 入口仍是原完整 goal，Navigation push 子项已实测，返回未通过。
+
+## 保留同一宿主复测停滞
+
+HDC 确认 PID59111 仍在，A 已回前台、B 在后台。只重开原
+Mac LAN 地址 10.0.0.2:51098 的独立 fixture，运行 55 秒。
+未重装、切换页面或重启宿主。retained-http-restart.jsonl 共
+115 份手机回执，全部来自 B，B 由 tick288 持续推进。A 为 0。
+同一条件下 B 在后台仍有计时和 socket 进展，A 在回前台后仍未恢复。
+
+两次读 /proc/59111/task/{60373,60855}/stat，间隔 31 秒，
+证据 retained-thread-before.log 和 retained-thread-after.log。
+A root 60373 两次都是 S，utime/stime 均为 2880/2764，缺页不变。
+B root 60855 utime/stime 从 7132/6822 增至 7601/7302。
+A session 的 signal 数仍增长，不能将 session 合计视为 root 活动。
+A 于 10:34:33.245 隐藏，计时持续到 tick61，最后 HTTP 在
+10:35:30.599，接近 B 首次出帧和 socket 就绪，距离 A 隐藏近一分钟。
+切回 A 后 surfaceVisible 已更新且有第六帧，但 sceneEventCallbacks
+仍为 1。此时 A 的 RunLoop 停在何处仍待采样。
+
+hilog 的 -x 与 -z 组合报 -31，改为按 PID 和 tags 取快照，再在
+Mac 本地 tail -400，得到 retained-hilog-current.log。手机不暴露
+task syscall，内核 stack 和 processdump 对 shell 权限拒绝，
+详情 retained-root-block.log。现有产物继续保留。磁盘约 11 GiB，
+本轮只增加小日志，HTTP 服务到时自动退出。
