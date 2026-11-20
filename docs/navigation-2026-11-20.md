@@ -302,3 +302,26 @@ en0=10.0.0.2，启动 DualGuestAcceptance/server.py --max-seconds 330，
 hilog；接着按成功门槛运行现有画面和交叉点击验证，输入轮数 5。
 证据 rollback-dual-counter/，统一执行 session96644。若日志读取超时，
 先查原执行与设备 PID，保留失败结果。当前尚未验收这次双开。
+
+## 同一恢复包的双 Counter 回归
+
+session96644 退出 0。PID39667 保持不变，guest 1000/1001 观察约
+150 秒，均 running 且未 finished，成功启动 B 和切回 A。B 就绪后
+32.77 秒后台观察，A 的 HTTP 成功计数 122→185。两边各有三张
+同期新帧截图，OCR 计时 A 113/118/122，B 73/78/82，画面验收通过。
+十次交叉点击全部通过，A/B 各 5 次，独立电话 HTTP 回执最终
+456/336 条，guest ticks 205/152。验收完成后宿主仍在；本机测试
+HTTP 监听已结束。末次 PSS 672582 kB，未测长时回收或关闭重开。
+证据在 artifacts/navigation-20261120/rollback-dual-counter/。
+该 HSP 包含工作树候选，不能将真机结果归为单独 641fbae 构建。
+
+另用同版本 cache-disassemble/cache-selector 确定 UIKit 的原生分支。
+createContextForBindable:withSubstrate: 从 _bindingDescription 结构
+读取 UIWindow 的 _shouldUseRemoteContext。该 getter 取 UIApplication
+的 rendersLocally 并反转。这个 cache 的 UIApplication 默认返回 NO，
+而 UIKit 自己有 localContextWithOptions: 的实际分支。相关小反汇编
+在 uikit-create-bindable-context/、uikit-window-binding-description/、
+uikit-should-use-remote/、uikit-renders-locally/。接续时可验证只对
+宿主本地呈现的 guest 采用已有本地分支，并且先核 owner 与实际
+CAContext 创建/呈现，再测生命周期和 Navigation。当前未改此策略。
+空间约 10 GiB，继续 8 GiB 底线。
