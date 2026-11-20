@@ -428,3 +428,80 @@ _addTouch:forDelayedDelivery: 读 _responder，因此不应重复填一次
 responder 来试运气。优先查 UIKit 在真实触摸流中如何解析初始手势
 container，再对照原 NavigationLink。当前轮未复验临时诊断包的双
 Counter，继续以上轮真实回归作为恢复锚点。可用空间约 10 GiB。
+
+## 原生手势容器命中测试
+
+在 a6f5044 后续接。读取同一 cache 范围，确认 UIView 的三参数
+_hitTest 最终仍调用普通 hitTest:withEvent:。另找到 UITouch 的
+objc_direct _rehitTestWithEvent:constrainingToCurrentWindow:，其
+ABI 用 x0=self、x1=event、x2=bool，无 SEL。它调用 UIKit 自带
+UIHitTestGestureContainer，内部 _performHitTest 还会检查 UIView
+的 _hitTestWithContext:，这是上一轮直接把 UIView 当手势容器的差异。
+用既有 UUID 校验的 guest 符号桥解析该方法，偏移 0x5ea7010，仅
+managed/PAC-stripped guest 的 Down 调用，限制为本 guest 当前窗口。
+若返回非空 responder，沿 UIKit 原生绑定方法、原 UITouch、原 sendEvent
+继续。未改框架触摸状态、SwiftUI 绑定或导航动作。保留最小日志记录
+命中对象与原 UIView 是否相同、容器类和手势绑定数。
+
+候选 native-touch-rehit-build SHA
+b145393ba162879f610a5d186edeb464cc31e95729cea5eec26425e8d438c48c。
+Rust setup 成功，debug session95025，设备 PID56038，待首帧与点击。
+设备仍使用原 Nav guest，空间约 10 GiB，未重打 cache。
+
+PID56038 建窗和出帧通过。原 Nav 按钮短点实际命中
+SwiftUIGestureRecognizerContainer（与原 hosting view 地址不同），
+原生绑定数 2。第一次点击采集在 10:29:04 停在 Up，继后同一 PID
+重读捕获 10:29:06.875 navigationArrived，callbacks=1。实际截图
+native-touch-rehit-detail.jpeg 显示绿色 Detail reached。没有改 guest、
+手动调用 push 或写 SwiftUI 状态。此轮首次真实 push 成功。
+尝试从内容左边缘 (90,1120) 向右划到 (720,1120)，手势数量为 0，
+页面仍停在详情，返回未通过。
+
+同次输入的 host 入队两相距约 101ms，guest 分发相距约 2319ms。
+新增在入队时用与 Darwin guest 同域的 CLOCK_MONOTONIC 记录 ns，
+保存到队列和合并的 Move 记录，用于 UITouch 与 Harmony 上的 HID
+时间戳。保留原 Down 的 responder，后续 view 为空也不会覆盖既有
+responder。现有 session probe 已更新 API 与非零时间戳判定，
+C++ syntax-only 检查通过。此时间戳改动未用于前述 PID56038。
+native-touch-ingress-time-build SHA
+8757e7ddd84171df579ee9b451c4e3501f4377cb8998a864c123de1d34aed0dc，
+Rust setup 成功，PID58565，原 debug session14908 仍待结果。
+
+PID58565 第二次冷启动首帧通过。部署的签名 HSP 与冻结哈希一致。
+同一短点真实命中 SwiftUIGestureRecognizerContainer，两个识别器，
+guest 用入队时间差 100.063437ms，分发墙钟时间差约 1 秒。UIKit
+在后续日志中把 responder 改成 hosting view，未由本桥强制恢复。
+10:32:57.100 原 guest 再次记录 navigationArrived。第一张截图抓
+在换帧前（仍红/白），同 PID 再抓的
+native-touch-ingress-time-detail-stable.jpeg 已是绿色 Detail reached。
+空白导航区域 (158,549) 的对照命中外层 hosting view，未验证返回。
+用户报告的 Push detail 无响应已在两次原 App 冷启动得到正向复验，
+仍有约数秒的点击到画面延迟。
+
+输入改动已拆分提交 main 5409e82，包括 UUID 限定的原生命中测试、
+入队时间戳和现有测试签名。真机 HSP 还含工作树 HID/本地 scene 等
+候选，因此不能将整包结果归给干净 main。最小恢复产物在
+native-touch-ingress-time-build/runtime-1000041.hsp。
+同包双 Counter 回归 evidence native-touch-ingress-dual/，session33087。
+使用已安装模块，HDC 显式有意停止 Navigation 后启动 A，HTTP fixture
+360秒，observe-existing 170秒，正常产出后复验六截图/十次交叉点击。
+等待原进程，不因观察时限自动重启。
+
+## 同包双 Counter 回归失败，保留现场
+
+session33087 退出 1。PID59111 同宿主，观察约 170 秒，A/B 出帧、
+HTTP 启动、B 前台后切回 A 两阶段均有证据，但同一设备独立 HTTP
+回执显示，B 首次就绪至返回 A 的窗口内 A 新回执为 0，B 为 56，
+A 的 guest network 计数保持在 126。A 最后一份 guest 计时日志
+ticks=60，最终独立回执 ticks=61，B 继续增长。画面工具因缺少
+双 guest 新回执而退出，未进入交叉点击。没有观察到此窗口有新触摸，
+不能把停滞归因于本轮新增的手势命中或时间戳代码。也不能依据
+running=true 判为持续运行通过。旧 uikit-local-context 包仍是此前
+双 Counter 验收锚点，未宣称这次候选可替代该锚点。
+
+失败宿主 PID59111 仍在，fixture 退出。保存 retained-host.log、
+retained-threads-verbose.log、retained-memory.log（PSS 602111 kB）、
+retained-states.log。已装 A 模块的生成代码没有 sampleRoot Want
+处理，未尝试为了采样重装 A。后续优先利用现有 host 活体状态定位 A，
+并核对宿主 visibility 消息与 guest 事件循环，不能凭旧回执重跑验收。
+入口仍是原完整 goal，Navigation push 子项已实测，返回未通过。
