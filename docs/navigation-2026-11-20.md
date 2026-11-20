@@ -855,3 +855,70 @@ trap/选项/发收 envelope 与返回值，之后再按协议分支修正。
 指纹共用，下一次 Cargo 重编了这些库，抵消了部分回收。以后先用
 当前目标的 Rust 编译参数/指纹确认使用的 rlib，只回收已验证的
 可重建输出。末次可用空间低于8GiB；不启动下一轮构建。
+
+## libxpc 原生 bootstrap 回复与描述符校准
+
+工作区 main 保留，未复用旧 worktree。启动前 PID31892 仍在线，
+磁盘约6.5GiB。检查现行 host CLI、签名 HSP 与实际 CMake 路径，
+确认 tools/converter/target 和 runtime/target 是独立的重复 Cargo
+输出。先 APFS 克隆另一个版本的 release CLI，再用带绝对 target
+路径的 cargo clean 回收约2.16GiB 缓存。保留 artifacts/bin/harmonios、
+host-tools-target 和手机 .cxx 现用缓存。记录
+toggle-bootstrap-native/disk.log，测试仍用唯一 host target。
+
+重新对照目标 libxpc 反汇编和 ipc.rs 已有真机通知中心请求样本。
+操作207 确实是 Mach ID 0x400000cf；同 MAC 路径只接受回复
+0x20000000。仅对本地 bootstrap/pipe 使用该回复 ID，存在与缺失
+服务均覆盖。遗留裸207和常规 XPC 仍走原路径。第一次测试指出
+通知中心真机请求测试仍期待旧 ID，改为按原生契约检查两类回复后
+262 pass / 3 ignored，main d96c52b。冻结 runtime HSP SHA
+28cddd887d808f41a77d22cc4a9631fedf45404741d066fef12dcb72de95cb24。
+按计划换装后 PID36089 两帧通过。真机 CARenderServer 请求
+204字节、flags 0x403114207、dest 0x503、rc=0、reply ID
+0x20000000，原生 bootstrap_look_up 仍回5。无 CASGetDisplays。
+证据 toggle-bootstrap-native/device-display-verified.log。
+
+macOS 27.0.1 用小型原生 bootstrap_look_up 程序取通知中心服务，
+CLI LLDB 在自己启动的进程中于 mach_msg2_trap 读发送和回复，
+保留 native-bootstrap-wire.c 与 mac-native-bootstrap-lldb.log。
+OS 原生回复为116字节、complex、一个端口描述符、XPC v5，
+结尾 d000 标签后没有索引。旧 Rust 编码器多写4字节索引。
+编码与解码统一读取无正文标签，测试固定116字节及空 tag body，
+262 pass / 3 ignored，main cc94ec0。
+
+同工具换装 SHA
+4b27cbf437b1090735715a7d28bc3f79662578ea42d50f5fb915d36c39a263d0。
+PID38454 的 CARenderServer 请求收到116字节、bits 0x80001200、
+ID 0x20000000；同 TID 同时刻，原生 bootstrap_look_up 从5变到0，
+返回0x403。既有调试步骤在调用前把 libxpc connection 的 state2
+改到1，不能称无该步骤的自动发现通过。该 PID 的场景仍用 host
+虚拟配置，CADisplay=nil，无自动 CASGetDisplays；原 Toggle
+正常两帧。证据 toggle-bootstrap-port-tag-device/，签名包与
+源码清单同时冻结。现有 CARenderServerGetServerPort 日志会把
+符号解析失败报成0，单凭该行不能推断实际函数返回。
+
+为区分真实函数门控与日志歧义，临时按同 cache UUID 补原生入口，
+在既有直接 bootstrap 查询前后调用。没有改返回值或显示时钟。
+签名包 SHA
+0deed874fd16f42797ace6145e4af885d37da15fa449cc0a3cdf03b5838ebfa3
+已冻结，计划取证换装至 PID39973。证据
+toggle-quartz-native-port-device/，观察会话91650。
+
+会话91650已退出0。PID39973 的 UUID 限定函数地址非空，真实
+CARenderServerGetServerPort 在查找前为0。旧探针把 libxpc
+state2 恢复为1后，显式 bootstrap_look_up 成功，函数随后的
+真实调用也经第二次 204 字节 bootstrap RPC 返回0x403。证明
+QuartzCore getter 可接受新回复。仍未观察到后续自动0x9d27，
+场景实际走1272×2860、3.5倍、60Hz虚拟配置，CADisplay=nil。
+有效帧1、2分别在21:56:12.667和21:56:15.314。相同 PID 短点后
+phase0命中 _UILiquidLensView，计数帧3、posted/consumed=4/2、
+pendingTouches=1，无 valueChanged，进程仍在。证据
+toggle-quartz-native-port-device/short-tap-state.log。
+本轮 probe 插入和额外日志均撤回，仅冻结签名包保留该诊断行为。
+截止空间9.9GiB，仍用绝对路径限制生成目录和签名包。
+
+下一步追启动期 libxpc pipe state2 的首次转换，关联原始 Mach
+返回码及首次 CADisplay 枚举。证据显示两个独立问题仍待解。
+真实 getter 的端口已可用，但晚于诊断恢复，不能推出 QuartzCore
+曾在端口可用时重新枚举。先验证首次枚举到达顺序，再实现真实
+时序及 scene 配置。不要用私有调度器时间槽的写入伪造验收。

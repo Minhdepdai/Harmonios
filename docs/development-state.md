@@ -20,15 +20,18 @@ hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启�
 时钟诊断 PID44734 已保存。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
 持续运行，调度参数三项为0，guest Mach时钟正常。真机配置
 CADisplay=nil，Apple代码在无显示对象时发布零tick。详见导航专题末尾。
-最新真机 PID31892 保留。原 Toggle 首帧和第二帧通过；
-显式本地 CASGetDisplays 返回0，guest 读回281字节显示列表。
-正常自动端口仍为0，短点后投递4/消费2、队列Up 1，无值回调。
-显示回复提交 f3b7d8b、MIG状态修正 10086a9。下一段核实 libxpc
-操作207的真机请求和回复，随后验 CADisplay 与显示时序。
+最新真机 PID39973 保留。原 Toggle 首帧和第二帧通过。
+local CASGetDisplays 先前已回281字节；本轮原生 bootstrap_look_up
+与 QuartzCore getter 均已按实际代码返回0x403，但依赖旧探针把
+libxpc state2 恢复为1。修复提交 d96c52b、cc94ec0。
+未采到自动 CASGetDisplays，场景 CADisplay=nil；短点后投递4/
+消费2、队列Up 1，无值回调。继续查启动期 pipe 失效以及 QuartzCore
+首次枚举时机。不要把此诊断性恢复当作持久修复。
 Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
-未验收 Toggle 动画/Glass。空间降至8GiB硬底线以下，暂停大写入。
+未验收 Toggle 动画/Glass。回收重复 Cargo 缓存后约9.9GiB，
+继续守9GiB构建起始和8GiB硬底线。
 双App生命周期候选独立偏移 0xb49，IOKit 短属性名修复 f6cd08b，
 Rust实测通过，带生命周期和短属性名的组合仍待真机。
 
