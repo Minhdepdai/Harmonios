@@ -799,3 +799,59 @@ toggle-cas-transport-device/display-query.log，签名产物保留。
 检查仍为同工具安装、Rust run --fast、原 guest 无改动，手机保留
 PID53600；没有再测试 Toggle 状态。完整目标保持 active，末次
 磁盘约8.8GiB。
+
+## QuartzCore 显示列表已由 guest 收取
+
+原生 CAS 客户端校验 complex、一个 LP64 OOL descriptor、
+56 字节消息和两份相同的数据长度。服务端拒绝非零 selector，
+成功时把 CF plist 作为 OOL 数据返回。复用仓库 XNU
+ipc_kmsg_copyout_ool_descriptor 的 descriptor 布局。Rust 用现有
+guest VM 接口在接收时映射一页。缓冲过小不分配，copyout 失败回收
+并保留队列，成功后交由 guest vm_deallocate。只有设置了默认显示
+面几何时才列出该面。列表当前只有兼容层分配的显示名称、设备名称
+及 ID，几何、刷新率和硬件时序尚未由此列表发布。macOS plutil
+实际解析本地 plist。测试经 IPC message2 入口覆盖 63 字节接收、
+无效目的地址回滚、接收重试和单次消费，262 pass / 3 ignored。
+主线 f3b7d8b。历史探针里的 -304 文案写成 MIG_BAD_ID 有误，
+按仓库 XNU mig_errors.h 修为 -303 未知 ID、-304 参数非法，
+主线 10086a9，Rust 再次 262 pass / 3 ignored。
+
+构建首次因诊断 probe 的会话字段没有随函数插入而失败。日志保留
+toggle-cas-ool-build/build.log。补齐三个文件对应的临时改动后，
+第二次因小包 9GiB 起始保护提前退出。回收旧 host 静态库后通过
+同一工具构建并冻结 55073264c90bc5a2b0ae749dac1afbfe7850361f210136a1b388d8564fe75c4c
+（toggle-cas-ool-retry-build/）。此候选包含其他工作树变更及临时
+查询探针，部署版基于 f3b7d8b。
+
+HDC 记录 PID53600，按计划停止，仅安装签名 runtime HSP，再用 Rust
+CLI run --fast 启动原 Toggle PID31892。首轮采集误用 hilog -d -P，
+手机回 Too many arguments。保留失败采集，改用 hilog -x -P 并
+限定 tag，在同 PID 继续，未重启。有效首帧 21:41:28.107，原生
+CASGetDisplays 21:41:29.178 返回 status=0、localPort=1027、
+nativePort=0、length=281，guest copy-in 成功，XML 前缀匹配。
+连续第二帧 21:41:31.056。临时诊断探针已从工作树撤回，签名包、
+精确源码清单和有效日志仍可复查。证据 toggle-cas-ool-device/
+的 verified-display-query.log、filtered-runtime.log。
+
+同 PID 按 (945,973) 短点。Down 到 _UILiquidLensView，第三帧
+出帧，但 Up 仍在队列，posted/consumed=4/2，pendingTouches=1，
+未见 valueChanged。short-tap-runtime.log 保存原证据；PID31892
+现场保持运行。未验证长按、动画帧间隔、裁剪及同包联合回归。
+
+下一处分叉仍是自动端口发现。QuartzCore 走 libxpc bootstrap
+操作207，目标 cache 把操作码合入 Mach ID（带上 0x40000000
+或 0x10000000），接收分支 0x1805d50e8 比对 0x20000000。
+当前通用 Rust XPC builder 写 0x30000000；测试只覆盖合成的裸
+207 发送。真机现存日志仅见 lookup 返回5，不能据此确定是
+回复 ID 不符还是消息更早被拒。优先捕获这次原生 lookup 的
+trap/选项/发收 envelope 与返回值，之后再按协议分支修正。
+相关小范围反汇编在 toggle-update-cycle/bootstrap-*。
+另已记录 display-state-server 的独立请求入口，列表成功不代表
+共享时序页就绪。未修改 UIKit 私有时间槽。
+
+空间记录在 toggle-cas-ool-device/reclaimed-cache.log。始终共用
+已有 Cargo target，未新增 worktree 或复制完整 cache。清理名单里
+一组被以为是旧 revision 的五个 Cargo 产物实际与现行 host 测试
+指纹共用，下一次 Cargo 重编了这些库，抵消了部分回收。以后先用
+当前目标的 Rust 编译参数/指纹确认使用的 rlib，只回收已验证的
+可重建输出。末次可用空间低于8GiB；不启动下一轮构建。

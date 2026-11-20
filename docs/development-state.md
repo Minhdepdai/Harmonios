@@ -20,13 +20,15 @@ hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启�
 时钟诊断 PID44734 已保存。真机唤醒投递4/消费2/队列Up 1，UIKit更新序列
 持续运行，调度参数三项为0，guest Mach时钟正常。真机配置
 CADisplay=nil，Apple代码在无显示对象时发布零tick。详见导航专题末尾。
-最新真机 PID53600 保留。原生 CASGetDisplays 的 36 字节请求
-已越过传输层并返回服务端 MIG_BAD_ID，main edb5077。仍需解决
-QuartzCore 正常端口发现及显示列表和时序。探针签名候选和失败保留。
+最新真机 PID31892 保留。原 Toggle 首帧和第二帧通过；
+显式本地 CASGetDisplays 返回0，guest 读回281字节显示列表。
+正常自动端口仍为0，短点后投递4/消费2、队列Up 1，无值回调。
+显示回复提交 f3b7d8b、MIG状态修正 10086a9。下一段核实 libxpc
+操作207的真机请求和回复，随后验 CADisplay 与显示时序。
 Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
-未验收 Toggle 动画/Glass。空间约9GiB，守8GiB。
+未验收 Toggle 动画/Glass。空间降至8GiB硬底线以下，暂停大写入。
 双App生命周期候选独立偏移 0xb49，IOKit 短属性名修复 f6cd08b，
 Rust实测通过，带生命周期和短属性名的组合仍待真机。
 
