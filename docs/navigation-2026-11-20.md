@@ -374,3 +374,57 @@ B 63/68/73，十次交叉点击全通过，最终 A/B 各5次。独立 HTTP 回�
 下一步只读核对本轮原始 Down/Up 的窗口分发、事件时间戳与手势状态，
 保持原 SwiftUI NavigationLink。一次 zsh 命令误用特殊变量 path，
 导致后续 rg/head 失去 PATH，输出文件已生成，改用原环境复核。
+
+## UIWindow 触摸入口对照
+
+从 74aceef 续接，使用上次通过初始 active 和双 Counter 的本地
+context 源码。对 managed guest 私有 ObjC cache 的 UIWindow
+_sendTouchesForEvent: 加有界旁路日志，原 IMP 原参数只调用一次。
+仅记录当前合成事件，最多 12 个。记录入口前的窗口数、触摸数、
+事件/触摸时间戳及 HID 指针，再记录原 UIWindow 实现进入/返回和
+手势绑定数量。诊断不发送额外事件或改 recognizer/navigation state。
+原样保留调试前的运行时冻结包。
+
+读取同源 UIKit 的小段 _dispatchWindows、_addTouch、setWindow:
+反汇编，_dispatchWindows 转到 _allWindows。同一 window 的
+setWindow: 具有相等快速路径，因此没有证据说每次 Up 设同一 window
+会重置触摸。仅用 cache-disassemble/cache-selector，未拆大 cache。
+uikit-touch-audit-build SHA
+94a899e8c67609e6ba2cf8d4071b57845b0949ed3c69472100f12040afb819dd，
+Rust setup 成功，debug session27245，设备 PID50165。
+
+PID50165 首帧和 active 均通过。短点 575/975 得到一组 Down/Up。
+两次 `UIApplication sendEvent:` 前各有一个窗口和一个触摸，HID 非空，
+事件与触摸时间戳差小于 1 ms。两次均进入并返回原 UIWindow
+_sendTouchesForEvent:，同一 window，前后 UITouch.gestureRecognizers
+均为 0。尚无 navigationArrived。原文 uikit-touch-audit-click.log。
+这证明窗口分发正常执行，但没有证据说 SwiftUI 收到了能识别的点击。
+
+同 cache 的 UIWindow.sendEvent: 有到 UIGestureEnvironment
+_updateForEvent:window: 的直接调用。该方法消费事件原生的
+_gestureRecognizersForWindow: 列表。UIKit 另提供 UITouchesEvent
+_addGestureRecognizersFromContainer:toTouch:，且 UIView 实现
+_parentGestureRecognizerContainer。将该绑定只加在 Down（原
+hit view、原 touch）并让 Up 沿同一 touch 走原 sendEvent，保留
+审计做因果对照。未声称已复原 Apple 完整硬件输入前置过程。
+第一次反汇编 gesture environment 用 size1250 未对齐，改 1248 成功。
+uikit-gesture-bind-build SHA
+d31c8cb438098f647e692094018b15852122f4c2ddce570a866c0d2ee37e23ce。
+setup/debug 同一执行 session44615，先看原会话，未重打 cache。
+
+绑定候选 PID52727 首帧通过。确认 Push detail 区域与上一张截图一致
+后，执行相同短点。两个窗口分发均正常返回，绑定列表仍是 0，
+Probe 未记录 navigationArrived，点击前后截图的 App 区域逐像素一致。
+故直接从 hit UIView 收集手势的实验未修复此问题。诊断 hook 与此次
+绑定改动均撤回工作树，原有其他改动保留，两份小 HSP/source manifest
+和截图原样冻结。设备仍运行绑定诊断包 PID52727，恢复可用上轮
+uikit-local-context-build/runtime-1000041.hsp，只装小 runtime。
+
+接下来定位 UIKit 的事件语义。UIScene、
+UIApplication、UIWindow 的接收链已分别有真机证据。UIKit 存在
+SwiftUIGestureRecognizerContainer，与命中 UIView 不是同一实体的
+可能性必须用同源方法与实际日志验证。已确认 setView: 转发 _setResponder:，
+_addTouch:forDelayedDelivery: 读 _responder，因此不应重复填一次
+responder 来试运气。优先查 UIKit 在真实触摸流中如何解析初始手势
+container，再对照原 NavigationLink。当前轮未复验临时诊断包的双
+Counter，继续以上轮真实回归作为恢复锚点。可用空间约 10 GiB。

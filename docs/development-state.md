@@ -21,8 +21,11 @@ UIKit Failed to create remote render context。已撤回设置更新实验，
 新 UIKit 本地 context 候选 PID43804 解决初次 foreground 更新异常，
 真实 appState0/sceneState0、首帧通过；Navigation 点击仍无详情回调。
 同候选双Counter PID45040约149秒、六截图及十次交叉点击通过。
-证据 uikit-local-context-dual/，宿主仍在，fixture已停。继续检查
-sendEvent 内部触摸路由和实际前后台 lifecycle。约10GiB、守8GiB。
+证据 uikit-local-context-dual/。真机 PID50165/52727 确认两次
+UIWindow触摸分发有入口/正常返回，但gesture绑定为0。直接从命中
+UIView收集仍无详情页，已撤回实验，设备仍是PID52727诊断包。
+先读navigation专题末尾，查实际原生手势container与真实前后台
+lifecycle。完整goal active，约10GiB、守8GiB。
 
 ## 2026-11-20 当前优先：Rust安装器
 
