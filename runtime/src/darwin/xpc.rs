@@ -786,6 +786,97 @@ pub(super) fn local_message_waiting(process: &Process, port: u32) -> bool {
         .unwrap_or(false)
 }
 
+/// Complete EVFILT_MACHPORT using the same local FIFO as mach_msg.
+/// XNU ipc_pset.c:filt_machportprocess returns a receive result in fflags,
+/// never the registration's MACH_RCV_* options. With no output area, a
+/// zero-sized buffer reports TOO_LARGE and leaves the message for userspace.
+pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -> bool {
+    let ident = u64::from_le_bytes(event[0..8].try_into().unwrap()) as u32;
+    let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
+    let address = u64::from_le_bytes(event[40..48].try_into().unwrap());
+    let capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+    process
+        .xpc
+        .with(|buffers| {
+            let Some(index) = (0..buffers.local_message_count).find(|i| {
+                let member = buffers.local_messages[*i].port;
+                member == ident || process.ports.port_set_contains(ident, member)
+            }) else {
+                return false;
+            };
+            let message = &mut buffers.local_messages[index];
+            if options & 2 == 0 {
+                event[32..40].copy_from_slice(&u64::from(message.port).to_le_bytes());
+                return true;
+            }
+            let length = message.length;
+            let trailer = requested_trailer(u64::from(options));
+            let mut result = RCV_TOO_LARGE;
+            let mut received = false;
+            if let Some(trailer) = trailer {
+                let needed = length + trailer + message.auxiliary_length;
+                if address != 0 && capacity >= needed as u64 {
+                    message.bytes[12..16].copy_from_slice(&message.port.to_le_bytes());
+                    encode_trailer(process, &mut message.bytes, length, trailer, message.sender);
+                    result = RCV_INVALID_DATA;
+                    if let Some(write) = process.copy_out {
+                        let body_ok = unsafe {
+                            write(
+                                process.host_context,
+                                address,
+                                message.bytes.as_ptr(),
+                                length + trailer,
+                            )
+                        } == 0;
+                        let aux_ok = message.auxiliary_length == 0
+                            || (body_ok
+                                && unsafe {
+                                    write(
+                                        process.host_context,
+                                        address + (length + trailer) as u64,
+                                        message.auxiliary.as_ptr(),
+                                        message.auxiliary_length,
+                                    )
+                                } == 0);
+                        if body_ok && aux_ok {
+                            result = 0;
+                            received = true;
+                        }
+                    }
+                }
+            } else {
+                result = RCV_INVALID_DATA;
+            }
+            let size = if received {
+                length + trailer.unwrap()
+            } else if result == RCV_TOO_LARGE {
+                length
+            } else {
+                0
+            };
+            let port = if result == RCV_TOO_LARGE && options & 8 != 0 {
+                message.port
+            } else {
+                0
+            };
+            event[24..28].copy_from_slice(&result.to_le_bytes());
+            event[32..40].copy_from_slice(&u64::from(port).to_le_bytes());
+            event[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+            event[56..64].fill(0); // No message QoS override in the local FIFO.
+            event[64..72].copy_from_slice(&(message.auxiliary_length as u64).to_le_bytes());
+            // XNU consumes a dequeued message even when copyout fails. A
+            // too-small buffer is a peek and must leave it queued for retry.
+            if received || result == RCV_INVALID_DATA {
+                buffers.remove_local_message(index);
+                process
+                    .workqueue
+                    .dispatch_manager_message_consumed(buffers.local_message_count == 0);
+            }
+            true
+        })
+        .unwrap_or(false)
+}
+
 /// Enqueue an ordinary send-only Mach message to a receive right owned by this
 /// process. Known XPC services are attempted by the caller first; this FIFO is
 /// for local producers such as libdispatch's main-queue RunLoop wakeup.

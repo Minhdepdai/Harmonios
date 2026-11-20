@@ -438,7 +438,7 @@ impl State {
         0
     }
 
-    fn pop_machport(&self, workloop: u64, output: *mut u8) -> bool {
+    fn pop_machport(&self, process: &Process, workloop: u64, output: *mut u8) -> bool {
         if self.machport_leased(workloop) {
             return false;
         }
@@ -469,10 +469,8 @@ impl State {
             let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
                 & !(EV_ADD | EV_DELETE | EV_RECEIPT | EV_DISABLE);
             bytes[10..12].copy_from_slice(&flags.to_le_bytes());
-            if u32::from_le_bytes(bytes[24..28].try_into().unwrap()) & 2 == 0 {
-                // Without direct-receive options, data names the actual member
-                // whose queue became ready (including a port-set member).
-                write_u64(&mut bytes, 32, registration.ident.load(Ordering::Acquire));
+            if !super::xpc::complete_machport_event(process, &mut bytes) {
+                continue;
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
             self.machport_leases[lease].store(workloop, Ordering::Release);
@@ -983,9 +981,8 @@ pub unsafe extern "C" fn hm_process_finish_manager(process: *const Process) {
 
 /// Pop one real EVFILT_MACHPORT readiness record and lease its workloop until
 /// `hm_process_finish_workloop`. The 72-byte event keeps its port/port-set ident.
-/// This is readiness,
-/// not a completed direct receive: fflags/ext message delivery remains the
-/// native upcall layer's responsibility and must not be inferred from this API.
+/// MACH_RCV_MSG registrations complete local FIFO receipt, or return the real
+/// receive error/size/identity; readiness-only registrations leave it queued.
 /// # Safety
 /// The process is live and output points to 72 writable bytes. Call only while
 /// holding the native guest execution gate for `workloop`.
@@ -1001,7 +998,7 @@ pub unsafe extern "C" fn hm_process_pop_machport_event(
     if output.is_null() || workloop == 0 {
         return false;
     }
-    process.workqueue.pop_machport(workloop, output)
+    process.workqueue.pop_machport(process, workloop, output)
 }
 
 #[cfg(test)]
@@ -1463,6 +1460,68 @@ mod tests {
     }
 
     #[test]
+    fn machport_direct_receive_matches_native_buffer_failures() {
+        let mut memory = Memory(vec![0u8; 0x800]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let mut note = manager_note(EV_ADD | EV_ENABLE, 0x0300_000e);
+        note.filter = EVFILT_MACHPORT;
+        note.ident = port as u64;
+        assert_eq!(send_local_message(&process, &mut memory, port, 93), 0);
+        for (address, capacity, expected) in [
+            (0, 0, 0x1000_4004u32),
+            (0xdead, 128, 0x1000_4008),
+            (BASE + 0x400, 128, 0),
+        ] {
+            if expected == 0 {
+                assert_eq!(send_local_message(&process, &mut memory, port, 93), 0);
+            }
+            write_event(&mut memory, 0, note);
+            write_u64(&mut memory.0, 40, address);
+            write_u64(&mut memory.0, 48, capacity);
+            let mut trap = frame(BASE, 1, BASE + 0x100, 1, 0x403);
+            trap.number = 375;
+            trap.arguments[0] = 0x4000;
+            assert!(process.dispatch(&mut trap));
+            assert_eq!(trap.result, [0, 0]);
+            let mut event = [0u8; 72];
+            unsafe {
+                assert!(hm_process_pop_machport_event(
+                    &process,
+                    0x4000,
+                    event.as_mut_ptr()
+                ));
+            }
+            assert_eq!(
+                u32::from_le_bytes(event[24..28].try_into().unwrap()),
+                expected
+            );
+            if expected == 0x1000_4004 {
+                assert_eq!(read_u64(&event, 32), u64::from(port));
+                assert_eq!(read_u64(&event, 48), 24);
+            }
+            if expected == 0 {
+                assert_eq!(read_u64(&event, 48), 76);
+                assert_eq!(
+                    u32::from_le_bytes(memory.0[0x414..0x418].try_into().unwrap()),
+                    93
+                );
+                assert_eq!(
+                    u32::from_le_bytes(memory.0[0x40c..0x410].try_into().unwrap()),
+                    port
+                );
+            }
+            assert_eq!(
+                super::super::xpc::local_message_waiting(&process, port),
+                expected == 0x1000_4004
+            );
+            unsafe {
+                hm_process_finish_workloop(&process, 0x4000);
+            }
+        }
+    }
+
+    #[test]
     fn machport_registration_and_matching_send_produce_real_readiness() {
         let mut memory = Memory(vec![0u8; 0x400]);
         let process = process(&mut memory);
@@ -1709,7 +1768,9 @@ mod tests {
         assert_eq!(receiver.join().unwrap(), Some(0));
         let mut event = [0u8; KEVENT_QOS_SIZE];
         unsafe {
-            assert!(hm_process_pop_machport_event(
+            // The competing receiver already consumed the message. XNU
+            // suppresses this stale readiness instead of delivering a ghost.
+            assert!(!hm_process_pop_machport_event(
                 &*process,
                 workloop,
                 event.as_mut_ptr()
