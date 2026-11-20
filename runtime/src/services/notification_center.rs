@@ -73,8 +73,9 @@ impl SystemService for NotificationCenterService {
         put(reply_buf, 32, result as u32);
         if result == 0 {
             put(reply_buf, 36, IPC_VERSION);
-            // The notification service runs inside this guest process.
-            put(reply_buf, 40, process.pid);
+            // Libnotify only installs a process-exit watch for a nonzero
+            // server PID. This endpoint has no independently running daemon.
+            put(reply_buf, 40, 0);
         }
         Some(MachServiceResult::Reply(length))
     }

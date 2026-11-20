@@ -2194,6 +2194,7 @@ mod tests {
         assert_eq!(word(memory, 60), Some(8));
         let length = word(memory, 40).unwrap() as usize;
         let payload = std::str::from_utf8(&memory[4096..4096 + length]).unwrap();
+        assert!(payload.contains("<key>kCADisplayName</key><string>Internal</string>"));
         assert!(payload.contains("<key>kCADisplayId</key><integer>1</integer>"));
     }
 
@@ -2239,7 +2240,7 @@ mod tests {
             if expected_status == 0 {
                 assert_eq!(word(&memory, 4), Some(48));
                 assert_eq!(word(&memory, 36), Some(3));
-                assert_eq!(word(&memory, 40), Some(42));
+                assert_eq!(word(&memory, 40), Some(0));
                 assert_eq!(word(&memory, 44), Some(0));
             } else {
                 assert_eq!(word(&memory, 4), Some(36));

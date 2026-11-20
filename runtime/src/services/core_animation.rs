@@ -10,7 +10,7 @@ const CAS_DISPLAY_REPLY_SIZE: usize = 56;
 const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 const DISPLAY_LIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><array><dict>
-<key>kCADisplayName</key><string>org.harmonios.host-display</string>
+<key>kCADisplayName</key><string>Internal</string>
 <key>kCADisplayDeviceName</key><string>Harmonios Host Display</string>
 <key>kCADisplayId</key><integer>1</integer>
 </dict></array></plist>"#;
