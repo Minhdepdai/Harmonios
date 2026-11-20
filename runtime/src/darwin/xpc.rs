@@ -25,6 +25,9 @@ const SEND_TIMED_OUT: u32 = 0x10000004;
 const RCV_TOO_LARGE: u32 = 0x10004004;
 const RCV_INVALID_DATA: u32 = 0x10004008;
 const RCV_BODY_VM_SPACE: u32 = 0x1000400c | 0x1000;
+const RCV_LARGE: u64 = 0x4;
+const RCV_LARGE_IDENTITY: u64 = 0x8;
+const RCV_STACK: u64 = 0x2000;
 const GUEST_PAGE_SIZE: u64 = 0x4000;
 const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = 0x4000_00cf;
 const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = 0x4000_0388;
@@ -1498,7 +1501,28 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let index = (0..buffers.reply_count).find(|index| buffers.replies[*index].port == port)?;
         let trailer = requested_trailer(a[1])?;
         let length = buffers.replies[index].length;
-        if (a[6] as u32 as usize) < length + trailer {
+        let capacity = a[6] as u32 as usize;
+        if capacity < length + trailer {
+            // XNU leaves the message queued with MACH_RCV_LARGE and writes
+            // only the message size, excluding the requested trailer.
+            if a[1] & RCV_LARGE != 0 && a[1] & RCV_STACK == 0 && capacity >= 16 {
+                let Some(size_address) = a[0].checked_add(4) else {
+                    return Some(RCV_INVALID_DATA);
+                };
+                let bytes = (length as u32).to_le_bytes();
+                if unsafe { write(process.host_context, size_address, bytes.as_ptr(), 4) } != 0 {
+                    return Some(RCV_INVALID_DATA);
+                }
+                if a[1] & RCV_LARGE_IDENTITY != 0 {
+                    let Some(port_address) = a[0].checked_add(12) else {
+                        return Some(RCV_INVALID_DATA);
+                    };
+                    let bytes = port.to_le_bytes();
+                    if unsafe { write(process.host_context, port_address, bytes.as_ptr(), 4) } != 0 {
+                        return Some(RCV_INVALID_DATA);
+                    }
+                }
+            }
             return Some(RCV_TOO_LARGE);
         }
         let reply = &mut buffers.replies[index];
@@ -2288,7 +2312,7 @@ mod tests {
         ].into_iter().enumerate() {
             put(&mut memory, index * 4, value);
         }
-        let frame = TrapFrame {
+        let mut frame = TrapFrame {
             number: -47,
             arguments: [
                 0,
@@ -2297,7 +2321,7 @@ mod tests {
                 (u64::from(reply) << 32) | u64::from(bootstrap),
                 (u64::from(id) << 32) | u64::from(voucher),
                 u64::from(reply) << 32,
-                128,
+                44,
                 0,
             ],
             ..Default::default()
@@ -2306,6 +2330,13 @@ mod tests {
         put(&mut memory, 40, 1);
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(INVALID_DATA));
         put(&mut memory, 40, 0);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(RCV_TOO_LARGE));
+        let required_size = word(&memory, 4).unwrap();
+        assert_eq!(required_size, 60);
+        assert_eq!(word(&memory, 20), Some(id));
+        frame.arguments[1] &= !1;
+        frame.arguments[2] = 0;
+        frame.arguments[6] = u64::from(required_size) + 52;
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
         assert_eq!(word(&memory, 12), Some(reply));
         assert_eq!(word(&memory, 20), Some(0x2000_0000));
