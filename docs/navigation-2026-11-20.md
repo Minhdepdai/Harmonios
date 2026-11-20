@@ -922,3 +922,72 @@ toggle-quartz-native-port-device/short-tap-state.log。
 真实 getter 的端口已可用，但晚于诊断恢复，不能推出 QuartzCore
 曾在端口可用时重新枚举。先验证首次枚举到达顺序，再实现真实
 时序及 scene 配置。不要用私有调度器时间槽的写入伪造验收。
+
+## 启动期通知 check-in 与原生首次枚举
+
+开始 PID39973 在线，main 未切工作树，可用9.9GiB。临时在 UUID
+限定的主线程 Mach 回调内观察 libxpc pipe state 与 QuartzCore
+首次枚举位，最多4096次，读取真实 guest 内存，不改两个标志。
+基准签名 SHA
+b7ba7b8b2f8cf06849ab565e29014077c389f25f19c8dc58d40f5e13cab4c199
+冷启 PID42269，保留 toggle-bootstrap-startup-trace-device/bootstrap.log。
+
+index12 的通知中心 bootstrap RPC 成功；随后向存活端口0x1003
+发送0x3ff/0x404共六次，全部得到 MACH_SEND_INVALID_DEST。
+index20 首次观察到 pipe state2，枚举位仍为0。index3632 才首次
+观察到枚举位1，上一调用是0x3f4注册 check，仍为
+MACH_SEND_INVALID_DEST。此顺序确定失败发生在首次显示枚举前，
+仅有时间相邻尚不能单独证明哪条指令写了 state2。随后旧调试恢复
+经 bootstrap 查到0x403，但已晚于首次枚举。该包原 Toggle 两帧
+通过。手机未因观察结束而重启。
+
+参考 Apple [Libnotify 固定源码](https://github.com/apple-oss-distributions/Libnotify/tree/715d461778f6b93c821d99390a0078bd6f6d8c04)。
+下载小体积 notify_ipc.defs 与 notify_client.c，以 Xcode 自带 MIG
+生成用户端和服务端文件。0x3ff=1023、0x404=1028，两种 check-in
+请求都只含24字节头，成功回复48字节，依次为 NDR、RetCode、
+version、server_pid、status。0x3f4=1012 是 register_check_2。
+未拷贝完整上游树，未加入另一个 daemon。
+
+主线 82a954e 提供 check-in 和明确 MIG 错误。含暂时删除旧 state
+覆写的签名包 713b3380… 冷启 PID44555，主线程止于首次枚举前，
+有效帧0。CLI collect 在同 PID 取证，compat-report 尚未写出，14秒
+观察超时而保留 runtime.log。日志中 guest 真实终态 signal5，
+libdispatch cache+0x2eb13830，错误0x2d，syscall374。反汇编及字符串
+确认 Unexpected error from kevent。填 guest PID 触发 Libnotify
+给独立 daemon 使用的进程退出监听，这是首版 check-in 的错误。
+源码允许 server_pid=0，此处确实无独立通知 daemon。后续候选使用0，
+真实注册仍返回 MIG_BAD_ID。Rust 263 pass / 3 ignored。
+
+同 UUID QuartzCore query_displays 的主屏选择分支调用
+-name 与 -hasPrefix:，从 cache 的 CFString rebase 验得允许
+Internal/LCD 前缀。列表内屏改用 Internal，设备描述字符串不动。
+文件 toggle-update-cycle/query-displays-selector/。
+两项修正提交 main aa59b44。构建间磁盘瞬降到8GiB附近时未降低
+保护阈值；仅只读扫描历史大文件，五组约60MiB重复，不值得改旧证据。
+外部空间回升后按原 9GiB起始、8GiB硬底线继续小包构建。
+
+PID46883 冷启签名包
+dfeb56af2abcb23b0b1bd5369046d8a82eba566631b8f25e7e3e19cc2ac3a8c1，
+冻结候选未执行旧调试 state 覆写。首帧22:08:35.463，持续第二帧
+22:08:38.559。0x3ff 真实 Mach 返回0，继达0x401 common port，
+目前仅有 MIG_BAD_ID。index19 仍为state1，index20 仍变为state2，
+此时前一事务是0x401而且 Mach rc=0。故之前错误投递的 notify
+check-in 并非 state2 的充分解释，不盲目补全部 notify 注册。
+0x3f4 后续的 vector+同时发收仍另有传输缺口。首次枚举位在
+index3632才变1，没有自动0x9d27。无修复探针下 bootstrap
+lookup 返回十六进制0x20，FBS仍用虚拟配置且 CADisplay=nil。
+见 toggle-in-process-notify-device/bootstrap.log。
+
+在同 UUID libxpc 文本段扫描显式写2的 pipe 槽，记录四处候选，
+内含 __xpc_pipe_routine、__xpc_pipe_simpleroutine、
+_xpc_pipe_routine_forward。另一处属于 listener 类型。尚未证明
+执行的是这些指令中的哪一条，也未排除 pipe 指针被替换。下一次
+冷启追踪原指针/新指针及 index19→20 间其他 syscall 和 worker，
+不要把这一顺序当作因果链。相关原始切片、状态赋值点反汇编与符号
+在 toggle-in-process-notify-device/。临时 trace 已撤回；工作树
+恢复预先存在的调试语句，冻结包仍包含不写 state 的对照版本。
+
+同 PID 的短点(945,973)送达 _UILiquidLensView 的 Down，帧3，
+posted/consumed=4/2，pendingTouches=1，无值回调，guest 仍活。
+保存 short-tap-state.log，手机留 PID46883。联合验收仍未通过。
+终态磁盘约7.6GiB，低于8GiB保护线，保留当前 HSP 和原始日志。
