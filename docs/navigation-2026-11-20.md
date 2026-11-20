@@ -529,3 +529,48 @@ Mac 本地 tail -400，得到 retained-hilog-current.log。手机不暴露
 task syscall，内核 stack 和 processdump 对 shell 权限拒绝，
 详情 retained-root-block.log。现有产物继续保留。磁盘约 11 GiB，
 本轮只增加小日志，HTTP 服务到时自动退出。
+
+## 固定中间包复验，准备原生生命周期切换
+
+对比三份冻结 manifest。已通过 Counter 的 uikit-local-context 包与
+首次真实 Navigation push 的 native-touch-rehit 包，在已记录源文件中
+只差 scene_render.cpp 和 scene_runtime.cpp。rehit 与停滞包相差
+input.cpp、scene_render.cpp、internal.h、session_state.h 和 session.cpp。
+这是定位范围，单次结果还不能确定是哪处修改引起停滞。
+
+保存旧现场后有意停止 PID59111，只用 HDC install -r 安装 SHA
+b145393ba162879f610a5d186edeb464cc31e95729cea5eec26425e8d438c48c
+的冻结 rehit HSP。A/B 沿用原安装模块，Mac en0=10.0.0.2。
+HDC aa start 启 A，fixture --max-seconds 415，观察工具参数
+--observe-existing --start-second --seconds 185。证据在
+native-touch-rehit-dual/，执行会话 29350。PID64726 中，B 就绪到
+返回 A 的区间，A/B 分别有 70/59 份手机 HTTP 回执。A ticks60→91，
+B ticks1→33，A guest network 计数 133→201。A-only 和双开 PSS
+分别 405752/611421 kB；.so PSS 90893→94301 kB，属于整个进程的
+库分类汇总。shell 读 /proc/64726/maps 和 smaps 被拒绝。
+代码使用同一签名文件和 offset 建私有文件映射，可共享干净文件页，
+各 guest 的写入页保持私有；本次内存统计不能单独归因到 Apple cache。
+
+rehit 观察中每个 guest 初次启动报告两次 active，切换没有 background。
+现有 HDC 切换会设置 surface.visible 并发 guest 自己的 scene Mach 唤醒，
+但回调原先只处理输入。候选复用已用于首启动的 FBS updateSettings，
+仅在该 guest root 收到唤醒时同步请求。继续使用真实 UIKit 生命周期，
+删除 managed 本地渲染路径的启动手工前台和 active 回调。嵌套
+RunLoop 若消费新唤醒，外层回调结束后重投递，绘制延后到 before-waiting。
+两个候选均编译通过，带重投递的最终冻结 HSP SHA
+77facd968586612483d5ca14c55d6285d0074f9e9f4acb87c0bf416a4835e59a，
+目录 guest-scene-visibility-rearm-build/。与停滞包的 manifest 只差
+这组 scene 源和 owner 状态字段，仍需设备验证。
+
+rehit 会话 29350 退出 0。PID64726 六张带真实新帧/HTTP 的截图
+OCR 计时 A 145/149/154、B 100/105/110，十次交叉点击均通过。
+结束时独立回执 A/B 486/344 条，ticks 217/159，clicks 各 5。
+同一冻结包兼有原 Navigation push 与双 Counter 计时、网络、输入
+证据，可按上文 HDC install -r 恢复。它尚无切换原生生命周期证据。
+
+部署生命周期候选前确认保存所有 rehit 验收证据，再有意停止 PID64726。
+同样只安装冻结 31 MiB HSP，原 A/B 模块不重新安装，沿用相同观察、
+截图、点击步骤。执行会话 71015，证据目录 guest-scene-visibility-dual/。
+独立核对每个 guest 在切换前后发出的 active / background，不能用
+surfaceVisible 或 HSP 构建成功代替。此时磁盘约 10 GiB。未复制 Apple
+cache、未重建整个工具链。

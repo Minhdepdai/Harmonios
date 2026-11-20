@@ -27,8 +27,10 @@ navigationArrived和绿色详情画面。返回未验收，点击仍延迟数秒
 输入改动提交main 5409e82。完整HSP含其他工作树候选。新双Counter
 PID59111验收失败：B前台窗内A无回执，B有56。保留原现场，详见
 native-touch-ingress-dual/。同PID仅重开HTTP后B有115份回执，A为0。
-A主线程两次CPU采样不变，进程级signal计数仍涨。旧通过包仍是恢复点。
-完整goal active，约11GiB、守8GiB。
+A主线程两次CPU采样不变，进程级signal计数仍涨。
+冻结 rehit 包不仅可 push，PID64726 同宿主后台计时/网络、六截图和
+十次交叉点击也通过，可作联合恢复点。原生生命周期候选正在复测，
+详见 navigation-2026-11-20.md。完整goal active，约10GiB、守8GiB。
 
 ## 2026-11-20 当前优先：Rust安装器
 
