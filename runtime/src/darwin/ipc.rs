@@ -400,6 +400,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let restartable = a[3] as u32 == 0x103 && id == 8000;
     let registry_path =
         id == 2809 && (44..=552).contains(&request_size) && request_size.is_multiple_of(4);
+    // The empty/default plane occupies one aligned slot, followed by a
+    // variable-length io_name_t (2..=128 bytes including the NUL).
+    let registry_property =
+        id == 2889 && (76..=200).contains(&request_size) && request_size.is_multiple_of(4);
     // Receive-only operations cannot block the host signal/trap thread. Known
     // process ports currently have no queued reply, so report Darwin's real
     // MACH_RCV_TIMED_OUT and let the guest event loop continue.
@@ -437,6 +441,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         24 | 36 | 40 | 44 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
     ) || (restartable && (36..=1060).contains(&request_size))
         || registry_path
+        || registry_property
         || port_limits_rpc
         || bootstrap_lookup
         || thread_running)
@@ -1682,6 +1687,44 @@ mod tests {
             u64::from_le_bytes(memory[36..44].try_into().unwrap()),
             20_210_810
         );
+    }
+
+    #[test]
+    fn iokit_short_optional_property_returns_not_found() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let registry = io_registry_service(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        // UIKit's ui-pip query on its background transition, with the
+        // request port names and caller buffer remapped to the test process.
+        let request = hex("131500005000000003220000030a000000000000490b00000000000001000000000000000100000000000000000000000700000075692d706970000000000000e8bd6e805b0000000008000000000000");
+        memory[..request.len()].copy_from_slice(&request);
+        memory[8..12].copy_from_slice(&registry.to_le_bytes());
+        memory[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[64..72].copy_from_slice(&96u64.to_le_bytes());
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (80 << 32) | 0x1513,
+                ((local as u64) << 32) | u64::from(registry),
+                2889 << 32,
+                (local as u64) << 32,
+                128,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!((word(&memory, 0), word(&memory, 4)), (0x1200, 36));
+        assert_eq!((word(&memory, 12), word(&memory, 20)), (local, 2989));
+        assert_eq!(&memory[24..32], &crate::mig::message::NDR);
+        assert_eq!(word(&memory, 32), 0xe000_02f0);
+        assert_eq!(&memory[96..], &[0; 32]);
     }
 
     #[test]

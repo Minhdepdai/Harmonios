@@ -113,8 +113,7 @@ impl MigSubsystem for IOKitSubsystem {
                 })
             }
             2889 => {
-                if !matches!(request.size, 84 | 88 | 92 | 96 | 100 | 104) || !request.has_ndr_at(24)
-                {
+                if request.size < 76 || !request.has_ndr_at(24) {
                     return None;
                 }
                 // io_registry_entry_get_property_bin_buf: optional empty plane,
