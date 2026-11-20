@@ -2080,7 +2080,7 @@ mod tests {
             let reply = &buffers.replies[0];
             assert_eq!(reply.port, reply_port);
             assert_eq!(word(&reply.bytes, 20), Some(0x1234 + 100));
-            assert_eq!(word(&reply.bytes, 32), Some((-304i32) as u32));
+            assert_eq!(word(&reply.bytes, 32), Some((-303i32) as u32));
         });
     }
 

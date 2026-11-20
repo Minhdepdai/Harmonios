@@ -3,8 +3,8 @@ use crate::darwin::Process;
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const MIG_BAD_ID: i32 = -304;
-const MIG_BAD_ARGUMENTS: i32 = -300;
+const MIG_BAD_ID: i32 = -303;
+const MIG_BAD_ARGUMENTS: i32 = -304;
 const CAS_GET_DISPLAYS: u32 = 0x9d27;
 const CAS_DISPLAY_REPLY_SIZE: usize = 56;
 const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
