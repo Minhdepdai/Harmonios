@@ -136,6 +136,7 @@ void hm_process_set_code_signature(HmProcess *process, HmCodeSignatureBlob callb
 typedef uint32_t (*HmResolveFileId)(const void *, uint64_t, uint64_t, uint8_t *, size_t *);
 void hm_process_set_resolve_file_id(HmProcess *process, HmResolveFileId callback);
 void hm_process_set_wait_hooks(HmProcess *process, void (*leave)(void), void (*enter)(void));
+bool hm_process_scene_event_generations(const HmProcess *, uint64_t *, size_t);
 void hm_process_stop_threads(const HmProcess *process);
 void hm_process_destroy(HmProcess *process);
 int32_t hm_darwin_dispatch(const HmProcess *process, HmDarwinTrap *frame);

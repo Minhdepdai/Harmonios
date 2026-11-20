@@ -194,6 +194,16 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
          const auto kind=static_cast<size_t>(item.second.kind);
          if(kind<facadeCounts.size())++facadeCounts[kind];
      }}
+    uint64_t sceneGenerations[2] {};
+    bool sceneGenerationsAvailable = false;
+    size_t pendingTouches = 0;
+    {
+        std::lock_guard<std::mutex> lock(session.guestTouchMutex);
+        pendingTouches = session.guestTouchQueue.size();
+        if (session.g_activeProcess)
+            sceneGenerationsAvailable =
+                hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
+    }
     std::ostringstream out;
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
        <<",\"sourceImageUuid\":\""<<record->sourceImageUuid<<"\""
@@ -201,6 +211,9 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
        <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
+       <<",\"sceneEventGenerationsAvailable\":"<<(sceneGenerationsAvailable?"true":"false")
+       <<",\"sceneEventPosted\":"<<sceneGenerations[0]<<",\"sceneEventConsumed\":"<<sceneGenerations[1]
+       <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()

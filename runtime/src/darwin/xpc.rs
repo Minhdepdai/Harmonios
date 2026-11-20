@@ -1158,6 +1158,14 @@ pub(super) fn post_scene_event(process: &Process) -> bool {
     true
 }
 
+pub(super) fn scene_event_generations(process: &Process) -> [u64; 2] {
+    // Sample consumption first so a concurrent producer cannot make the
+    // reported consumed generation newer than the posted generation.
+    let received = process.xpc.scene_received.load(Ordering::Acquire);
+    let sent = process.xpc.scene_sent.load(Ordering::Acquire);
+    [sent, received]
+}
+
 fn receive_scene_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let port = process.xpc.scene_port.load(Ordering::Acquire);
     let receiver = (frame.arguments[5] >> 32) as u32;
@@ -1458,8 +1466,10 @@ mod tests {
         frame.arguments[6] = 512;
         frame.arguments[0] = 8190;
         assert_eq!(receive_scene_once(&process, &frame), Some(RCV_INVALID_DATA));
+        assert_eq!(scene_event_generations(&process), [10000, 0]);
         frame.arguments[0] = 4096;
         assert_eq!(receive_scene_once(&process, &frame), Some(0));
+        assert_eq!(scene_event_generations(&process), [10000, 10000]);
         assert_eq!(word(&memory[4096..], 0), Some(17 << 8));
         assert_eq!(word(&memory[4096..], 4), Some(24));
         assert_eq!(word(&memory[4096..], 8), Some(0));

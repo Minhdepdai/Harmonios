@@ -1796,6 +1796,21 @@ pub unsafe extern "C" fn hm_process_post_scene_event(process: *const Process) ->
     process.as_ref().is_some_and(xpc::post_scene_event)
 }
 
+/// Read the posted and consumed generations for the guest scene port.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_scene_event_generations(
+    process: *const Process,
+    output: *mut u64,
+    capacity: usize,
+) -> bool {
+    let Some(process) = process.as_ref() else { return false };
+    if output.is_null() || capacity < 2 {
+        return false;
+    }
+    output.copy_from_nonoverlapping(xpc::scene_event_generations(process).as_ptr(), 2);
+    true
+}
+
 /// Return the local CoreAnimation render-server port for explicit client binding.
 /// Return the task's bootstrap port name. libxpc caches it in its per-task
 /// object; CARenderServerGetServerPort requires a live (non-null, non-dead)
