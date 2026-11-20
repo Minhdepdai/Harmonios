@@ -12,7 +12,7 @@ use crate::services::CfprefsdService;
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
-use crate::xpc::{XpcDecoder, XpcEncoder};
+use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
 use std::cell::UnsafeCell;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -27,6 +27,7 @@ const RCV_INVALID_DATA: u32 = 0x10004008;
 const RCV_BODY_VM_SPACE: u32 = 0x1000400c | 0x1000;
 const GUEST_PAGE_SIZE: u64 = 0x4000;
 const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = 0x4000_00cf;
+const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = 0x4000_0388;
 const XPC_PIPE_REPLY: u32 = 0x2000_0000;
 const REPLY_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_CAPACITY: usize = 8;
@@ -580,12 +581,34 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return None;
         }
         let payload = request.get(24..)?;
+        let remote_dest = frame.arguments[3] as u32;
+        let bootstrap_endpoint = remote_dest != 0
+            && (remote_dest == process.bootstrap_port.load(Ordering::Acquire)
+                || remote_dest == buffers.pipe_port);
+        if id == BOOTSTRAP_USER_SESSIONS_REQUEST && bootstrap_endpoint {
+            if reply_port == 0
+                || word(request, 0)? & 0x8000_ffff != 0x1513
+                || !XpcDecoder::parse_root(payload).is_some_and(|root| root.count == 0)
+            {
+                return Some(INVALID_DATA);
+            }
+            if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
+                let mut reply_builder = XpcReplyBuilder::new_simple(reply, reply_port).unwrap();
+                // No launchd-managed user sessions exist inside a guest.
+                reply_builder.put_bool(b"enabled", false).unwrap();
+                let length = reply_builder.finish().unwrap();
+                put(reply, 20, XPC_PIPE_REPLY);
+                length
+            }) {
+                return Some(SEND_TIMED_OUT);
+            }
+            process.workqueue.machport_message_arrived(reply_port);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+            return Some(0);
+        }
         if let Some(name) = bootstrap_lookup_name(payload) {
-            let destination = frame.arguments[3] as u32;
-            let is_pipe_lookup = id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
-                && destination != 0
-                && (destination == process.bootstrap_port.load(Ordering::Acquire)
-                    || destination == buffers.pipe_port);
+            let is_pipe_lookup = id == BOOTSTRAP_LOOKUP_PIPE_REQUEST && bootstrap_endpoint;
             let name_str =
                 std::str::from_utf8(name.strip_suffix(b"\0").unwrap_or(name)).unwrap_or("");
             if let Some(console) = process.console {
@@ -692,7 +715,6 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return None;
         }
 
-        let remote_dest = frame.arguments[3] as u32;
         for service in process.bootstrap_namespace.all_services() {
             let mut temp_reply = [0u8; 512];
             let (reply_len, out_of_line) = match service.handle_mach(
@@ -2247,6 +2269,51 @@ mod tests {
             }
             assert!(process.ports.has_send(remote));
         }
+    }
+
+    #[test]
+    fn bootstrap_user_sessions_reply_keeps_the_pipe_alive() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
+        let reply = process.ports.construct(0x1000).unwrap();
+        let voucher = process.ports.construct(0x10).unwrap();
+        let bits = 0x13_1513;
+        let id = 0x4000_0388;
+        for (index, value) in [
+            bits, 44, bootstrap, reply, voucher, id, 0x4058_5043, 5, 0xf000, 4, 0,
+        ].into_iter().enumerate() {
+            put(&mut memory, index * 4, value);
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x4_0311_4207,
+                (44 << 32) | u64::from(bits),
+                (u64::from(reply) << 32) | u64::from(bootstrap),
+                (u64::from(id) << 32) | u64::from(voucher),
+                u64::from(reply) << 32,
+                128,
+                0,
+            ],
+            ..Default::default()
+        };
+        // Malformed dictionaries must not be treated as the observed query.
+        put(&mut memory, 40, 1);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(INVALID_DATA));
+        put(&mut memory, 40, 0);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 12), Some(reply));
+        assert_eq!(word(&memory, 20), Some(0x2000_0000));
+        let length = word(&memory, 4).unwrap() as usize;
+        let dictionary = XpcDecoder::parse_root(&memory[24..length]).unwrap();
+        let enabled = dictionary_get(dictionary, b"enabled").unwrap();
+        assert_eq!((enabled.kind, enabled.body), (0x2000, &[0; 4][..]));
+        assert_eq!(word(&memory, length + 40), Some(1)); // launchd audit PID
     }
 
     #[test]
