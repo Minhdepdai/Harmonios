@@ -2374,6 +2374,8 @@ mod tests {
         let root = value(&reply, &mut cursor, 0, &mut 256).unwrap();
         let port = dictionary_get(root, b"port").unwrap();
         assert_eq!(port.kind, 0xd000);
+        assert!(port.body.is_empty());
+        assert_eq!(length, 116); // Native XPC v5 notification-center reply size.
         assert_eq!(integer(dictionary_get(root, b"req_pid").unwrap()), Some(77));
         assert_eq!(
             integer(dictionary_get(root, b"rec_execcnt").unwrap()),

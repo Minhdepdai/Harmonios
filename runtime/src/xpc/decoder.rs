@@ -41,7 +41,7 @@ impl XpcDecoder {
         let mut count = 0;
         let start = *cursor;
         let body = match kind {
-            XPC_TYPE_NULL => &bytes[start..start],
+            XPC_TYPE_NULL | XPC_TYPE_MACH_SEND => &bytes[start..start],
             XPC_TYPE_BOOL => {
                 if Self::word(bytes, start)? > 1 {
                     return None;
@@ -51,10 +51,6 @@ impl XpcDecoder {
             }
             XPC_TYPE_INT64 | XPC_TYPE_UINT64 => {
                 *cursor += 8;
-                bytes.get(start..*cursor)?
-            }
-            XPC_TYPE_MACH_SEND => {
-                *cursor += 4;
                 bytes.get(start..*cursor)?
             }
             XPC_TYPE_UUID => {

@@ -142,12 +142,11 @@ impl<'a> XpcReplyBuilder<'a> {
 
     pub fn put_mach_send(&mut self, key: &[u8]) -> Option<()> {
         self.write_key(key)?;
-        if self.cursor.checked_add(8)? > self.buf.len() {
+        if self.cursor.checked_add(4)? > self.buf.len() {
             return None;
         }
+        // The receiver consumes the next Mach port descriptor for this tag.
         XpcEncoder::put_word(self.buf, self.cursor, XPC_TYPE_MACH_SEND);
-        self.cursor += 4;
-        XpcEncoder::put_word(self.buf, self.cursor, 0);
         self.cursor += 4;
         self.dict_entry_count += 1;
         Some(())
