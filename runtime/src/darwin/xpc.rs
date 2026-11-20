@@ -362,9 +362,10 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         {
             return Some(INVALID_DATA);
         }
-        let request = &buffers.request[..size];
+        let request = &mut buffers.request[..size];
+        let header_size = word(request, 4)?;
         if word(request, 0)? != frame.arguments[2] as u32
-            || word(request, 4)? != size as u32
+            || (header_size != 0 && header_size != size as u32)
             || word(request, 8)? != frame.arguments[3] as u32
             || word(request, 12)? != (frame.arguments[3] >> 32) as u32
             || word(request, 16)? != frame.arguments[4] as u32
@@ -372,6 +373,10 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         {
             return Some(INVALID_DATA);
         }
+        // Scalar MIG stubs can leave msgh_size zero. The kernel takes the
+        // length from the send arguments and presents a populated header
+        // to the receiver. Normalize only our private copy.
+        put(request, 4, size as u32);
         let id = word(request, 20)?;
         if let Some(console) = process.console {
             let mut writer = FixedWriter::<512>::new();
@@ -2024,6 +2029,51 @@ mod tests {
             assert_eq!(word(&reply.bytes, 20), Some(0x1234 + 100));
             assert_eq!(word(&reply.bytes, 32), Some((-304i32) as u32));
         });
+    }
+
+    #[test]
+    fn render_server_receives_a_scalar_request_with_zero_header_size() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let render_server = process
+            .bootstrap_namespace
+            .get_service_by_name("com.apple.CARenderServer")
+            .unwrap()
+            .bootstrap_port(&process)
+            .unwrap();
+        let reply_port = process.ports.construct(0x1000).unwrap();
+        let voucher = process.ports.construct(0x10).unwrap();
+        let id = 0x9d27; // QuartzCore CASGetDisplays
+        let bits = 0x131513;
+        for (i, word) in [bits, 0, render_server, reply_port, voucher, id].into_iter().enumerate() {
+            put(&mut memory, i * 4, word);
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x4_0000_0003,
+                (36 << 32) | u64::from(bits),
+                (u64::from(reply_port) << 32) | u64::from(render_server),
+                (u64::from(id) << 32) | u64::from(voucher),
+                u64::from(reply_port) << 32,
+                64,
+                0,
+            ],
+            ..Default::default()
+        };
+        // A different nonzero header size still fails before the service.
+        put(&mut memory, 4, 40);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(INVALID_DATA));
+        put(&mut memory, 4, 0);
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), Some(36));
+        assert_eq!(word(&memory, 12), Some(reply_port));
+        assert_eq!(word(&memory, 20), Some(id + 100));
+        assert_eq!(word(&memory, 32), Some((-304i32) as u32));
     }
 
     #[test]
