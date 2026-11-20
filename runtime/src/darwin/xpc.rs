@@ -1160,7 +1160,7 @@ struct ReceiveLayout {
 fn local_receive_layout(process: &Process, frame: &TrapFrame) -> Option<ReceiveLayout> {
     let a = frame.arguments;
     if a[1] & 0x1_0000_0000 == 0 {
-        return (a[2] == 0).then_some(ReceiveLayout {
+        return Some(ReceiveLayout {
             address: a[0],
             capacity: a[6] as u32 as usize,
             auxiliary_address: 0,
@@ -1420,11 +1420,9 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     process.copy_out?;
     let a = frame.arguments;
     let vector = a[1] & 0x1_0000_0000 != 0;
-    if a[1] & 3 != 2
-        || (!vector && a[2] != 0)
-        || (vector && a[2] >> 32 != 2)
-        || requested_trailer(a[1]).is_none()
-    {
+    // The scalar receive-only ABI ignores the packed send header. Libxpc
+    // keeps those words when retrying a MACH_RCV_LARGE receive.
+    if a[1] & 3 != 2 || (vector && a[2] >> 32 != 2) || requested_trailer(a[1]).is_none() {
         return None;
     }
     if vector && !local_receive_layout(process, frame).is_some_and(|layout| layout.address != 0) {
@@ -1492,7 +1490,7 @@ fn copy_out_of_line(process: &Process, write: super::CopyOut, bytes: &[u8]) -> R
 
 fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
-    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 || a[2] != 0 {
+    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 {
         return None;
     }
     let port = (a[5] >> 32) as u32;
@@ -2334,8 +2332,8 @@ mod tests {
         let required_size = word(&memory, 4).unwrap();
         assert_eq!(required_size, 60);
         assert_eq!(word(&memory, 20), Some(id));
-        frame.arguments[1] &= !1;
-        frame.arguments[2] = 0;
+        frame.arguments[1] = 0x4_0311_0202;
+        frame.arguments[2] = (u64::from(required_size) << 32) | u64::from(bits);
         frame.arguments[6] = u64::from(required_size) + 52;
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
         assert_eq!(word(&memory, 12), Some(reply));
