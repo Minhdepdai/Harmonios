@@ -1,9 +1,15 @@
-use super::system_service::{SystemService, XpcMessage};
+use super::system_service::{MachServiceResult, SystemService};
 use crate::darwin::Process;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Default)]
 pub struct NotificationCenterService;
+
+// Apple Libnotify notify_ipc.defs, subsystem 1000.
+const CHECK_IN: u32 = 1023;
+const FILTERED_CHECK_IN: u32 = 1028;
+const IPC_VERSION: u32 = 3;
+const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 
 impl SystemService for NotificationCenterService {
     fn name(&self) -> &'static str {
@@ -30,7 +36,46 @@ impl SystemService for NotificationCenterService {
         }
     }
 
-    fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {
-        None
+    fn handle_mach(
+        &self,
+        request: &[u8],
+        remote_dest: u32,
+        process: &Process,
+        reply_buf: &mut [u8; 512],
+    ) -> Option<MachServiceResult> {
+        if remote_dest == 0 || process.notification_center_port.load(Ordering::Acquire) != remote_dest {
+            return None;
+        }
+        use crate::darwin::xpc::{put, word};
+        let reply_port = word(request, 12)?;
+        if reply_port == 0 {
+            return None;
+        }
+        let id = word(request, 20)?;
+        let request_bits = word(request, 0)?;
+        let disposition = match (request_bits >> 8) & 0xff {
+            18 | 21 => 18,
+            17 | 19 | 20 => 17,
+            _ => return None,
+        };
+        let result = match id {
+            CHECK_IN | FILTERED_CHECK_IN if request.len() == 24 && request_bits >> 31 == 0 => 0,
+            CHECK_IN | FILTERED_CHECK_IN => -304i32, // MIG_BAD_ARGUMENTS
+            _ => -303i32, // MIG_BAD_ID
+        };
+        let length = if result == 0 { 48 } else { 36 };
+        reply_buf[..length].fill(0);
+        put(reply_buf, 0, disposition << 8);
+        put(reply_buf, 4, length as u32);
+        put(reply_buf, 12, reply_port);
+        put(reply_buf, 20, id.wrapping_add(100));
+        reply_buf[24..32].copy_from_slice(&NDR);
+        put(reply_buf, 32, result as u32);
+        if result == 0 {
+            put(reply_buf, 36, IPC_VERSION);
+            // The notification service runs inside this guest process.
+            put(reply_buf, 40, process.pid);
+        }
+        Some(MachServiceResult::Reply(length))
     }
 }

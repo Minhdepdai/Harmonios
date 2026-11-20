@@ -2198,6 +2198,57 @@ mod tests {
     }
 
     #[test]
+    fn notification_center_mig_checkin_preserves_the_service_port() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let service = process.bootstrap_namespace
+            .get_service_by_name("com.apple.system.notification_center")
+            .unwrap();
+        let remote = service.bootstrap_port(&process).unwrap();
+        let reply = process.ports.construct(0x1000).unwrap();
+        let voucher = process.ports.construct(0x10).unwrap();
+        let bits = 0x131513;
+        for (id, request_length, expected_status) in [
+            (1023, 24, 0), (1028, 24, 0), (1023, 28, -304i32), (1012, 24, -303),
+        ] {
+            for (index, word) in [bits, 0, remote, reply, voucher, id].into_iter().enumerate() {
+                put(&mut memory, index * 4, word);
+            }
+            let frame = TrapFrame {
+                number: -47,
+                arguments: [
+                    0,
+                    0x4_0031_4003,
+                    (request_length << 32) | u64::from(bits),
+                    (u64::from(reply) << 32) | u64::from(remote),
+                    (u64::from(id) << 32) | u64::from(voucher),
+                    u64::from(reply) << 32,
+                    56,
+                    0,
+                ],
+                ..Default::default()
+            };
+            assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+            assert_eq!(word(&memory, 0), Some(0x1200));
+            assert_eq!(word(&memory, 12), Some(reply));
+            assert_eq!(word(&memory, 20), Some(id + 100));
+            assert_eq!(word(&memory, 32), Some(expected_status as u32));
+            if expected_status == 0 {
+                assert_eq!(word(&memory, 4), Some(48));
+                assert_eq!(word(&memory, 36), Some(3));
+                assert_eq!(word(&memory, 40), Some(42));
+                assert_eq!(word(&memory, 44), Some(0));
+            } else {
+                assert_eq!(word(&memory, 4), Some(36));
+            }
+            assert!(process.ports.has_send(remote));
+        }
+    }
+
+    #[test]
     fn xpc_bootstrap_pipe_returns_native_reply_id() {
         let mut process = Process::new(42, 1, 99);
         let mut memory = [0u8; 8192];
