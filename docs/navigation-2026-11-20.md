@@ -1,0 +1,304 @@
+# 2026-11-20 Navigation交互诊断
+
+用户指出Push detail无反应；保留安装器/首帧验收，不能外推导航交互通过。
+先读development-state与installer-2026-11-20，确认main、13GiB空间。
+原host PID28135仍存在，先debug collect原会话，不冷启动。
+
+## 原会话证据
+
+源fixture使用NavigationStack/NavigationLink，成功条件为真实
+navigationArrived回调、Detail reached内容与绿色页面，不直接调用push
+或改SwiftUI绑定来凑通过。guest原始.app/IPA未重编，UUID不变。
+
+before收据：root running、原有效帧41、scene callbacks40。手机实际
+覆盖控制中心，第一次自动点击发生在系统面板上，不得计入App的失败
+或成功。已保存before/after-tap截图和命令输出，未操作网络/系统开关。
+普通Back收起面板、同一CLI run回前台（不重启），foreground.jpeg确认
+实际Push detail页面后再点(575,975)。该点映射为guest(164.286,278.571)，
+与fixture自报primary(164,278)/rect[24,168,280,220]吻合。
+
+valid-tap内的真实Down/Up分别00:41:12.150和.367进入Navigation hosting
+view，没有Touch event dispatch caught、没有未知MIG或root退出。
+单独读取HarmoniosProbe标签后，原fixture事件只有launch/view/geometry/
+onAppear/target/canvasDraw，尚无navigationArrived。最初CLI runtime.log
+不含HarmoniosProbe标签，不能仅据那个文件中搜不到回调就下结论；本轮
+probe-only.log已补正确原始证据。旧普通CLI debug仅声明首帧，不声明
+页面交互通过，原false/系统面板试验目录保持原样。
+
+## 有界诊断候选
+
+native scene_render.cpp临时加每root线程前8个touch的before/after
+recognizer state、touch数、enabled，以及applicationState/sceneState；
+只读，不调用recognizer action、不改guest变量、不写固定ivar新值。
+本轮不把诊断负担下的耗时当生产性能；用它确定实际停止层，再撤掉。
+小包gesture-audit-build/构建成功6.659秒，SHA
+8e95a9042f13b32755e2d553712899fabbc3ac81a7dcc981ce1f04e8aafbd3b7。
+完整source manifest/patch保留，仍含旧未提交runtime候选，非干净发布版。
+
+诊断已准备好才有意替换旧会话：使用Rust CLI setup runtime --force
+成功，不重包cache；随后debug默认冷启动进行中，不因观察超时自动
+重启。实际setup包签名可能不同于前一独立build，后续需保存真实HSP
+hash。不会改原guest的NavigationLink或手动push来掩盖运行时缺口。
+全部证据artifacts/navigation-20261120/；完整goal继续active。
+
+
+## 手势与生命周期读数（尚未修好）
+
+gesture-audit候选PID34031真实出帧，点击(575,975)的Down/Up均派发。
+原生读数applicationState=2(background)，windowScene activationState=0。
+view祖先仅观测到UIKitHoverGestureRecognizer和两Nav边缘Pan，全部
+numberOfTouches0/state0；这说明可见识别器未进入识别，不能仅凭公开
+recognizers列表断言SwiftUI所有内部事件路径均未收到事件。
+正确Probe标签仍只有九个初始化事件，无navigationArrived。
+
+随后lifecycle-methods只读候选构建成功6.866秒，SHA
+ d6e78018ebb7e64f66a34c3c3488b8e3b7b94a743edbfdc67a5081842c9e0284。
+setup runtime成功；默认debug原handle持续观察到首帧，PID36441，
+没有为启动超过通常时长而重启。首触摸时复用既有DumpGuestConnectionClass
+读取UIApplication真实方法：_setApplicationState:、
+_sendDidBecomeActiveCallbacks、_sendDidEnterBackgroundCallbacks均不存在；
+_sendWillEnterForegroundCallbacks存在，encoding v16@0:8，cache+0x49f8c60。
+不存在的setter从未调用，不猜写ivar。原文application-methods.log。
+
+使用现有Rust cache-disassemble读取同源cache的0x1849f8c60/768B，
+只产生小slice/汇编，确认其有真实delegate/notification/flags工作，
+不是可以假定无副作用的getter；没有复制整cache或下载固件。
+will-enter-foreground/保留原始disassembly。部分rg命令使用了不存在的
+shell glob而报zsh no matches found；随后改为查真实目录/--glob，不能
+把这些报错当源码不存在的证据。
+
+当前foreground-callback是明确的干预对照：仅首触摸且appState2时调用
+已核对ABI的真实_sendWillEnterForegroundCallbacks，记录实际返回后的
+applicationState，再正常sendEvent。不是最终“在点击时进入前台”的
+架构，也不是手动push或改NavigationLink状态；如有收益，必须迁移到
+真实前后台会话事件并去诊断后复验。小包SHA
+7e55185f8f1456fc04c41cab4636b95841ea16b34897503336d1dccd7f49c7d7，
+setup/debug进行中。若仍失败，不能把applicationState差异当已证实根因。
+所有候选只替换小runtime，通过Rust CLI部署，原guest输入未重编。
+
+
+## 排除单个foreground callback，定位更早HID构造错误
+
+foreground-callback PID42754首帧通过，但两次有效点仍无
+navigationArrived，回调后applicationState依旧2。该干预及全部gesture
+临时日志已从scene_render.cpp撤回，保存源码到foreground-callback-
+scene_render.cpp，不把未奏效的调用留在正式输入路径。当前设备替换
+计划有新候选才执行，不因为timeout自动重启。
+
+复用本机ipsw 3.1.739的dyld macho --objc/--symbols读取既有只读完整
+24A437 cache（/Volumes/Rave24A437.D28SystemCryptex/System/Library/Caches/
+com.apple.dyld/dyld_shared_cache_arm64e），没有解包/复制整cache。
+UIKitCore ObjC与symbols输出、BackBoardServices/BackBoardHIDEventFoundation
+元数据固定在本轮目录；现有Rust小范围反汇编继续使用同源cache。
+ipsw disass按符号默认试图生成21051993条全局符号a2s缓存，因只读
+volume退出1；日志ipsw-application-state.stderr。没有改挂载为可写，
+没有用写出巨大cache绕过；用已获symbol地址配合Rust读256B小slice完成。
+先前artifacts/ios27-system/cache路径实际上缺失，Rust工具自动走HSP
+fallback；这次显式使用完整挂载路径，不误称原路径文件存在。
+
+源码与真实binary定位了更早的失败链：
+- 首个stage6/25 fault的函数为BKHIDEventDeliveryManager.init，preferred
+  0x22abff624。原native启动代码两处都用[[... alloc] init]；该方法的
+  本机实现会记录错误后brk0，无正常返回路径。正确构造入口是
+  initWithObserverService:，不是跳过断言。
+- 后续BKSHIDEventDeliveryManager._initWithConnectionFactory:forTesting:
+  在0x18a1030d8失败，再到makeKeyWindow时，sharedInstance的dispatch
+  lock报告“BUG IN CLIENT OF LIBDISPATCH: trying to lock recursively”。
+  原sceneWillConnect没有完整返回；fixture未记录windowMadeKeyAndVisible。
+  这比“应用state2所以强行改0”更具体，应先修最初的HID构造和服务链。
+- UIApplication.applicationState实际转发到_UISceneLifecycleMultiplexer，
+  单发willEnterForeground并不会将它变active，已保存getter/stub/metadata。
+
+## designated initializer候选（待设备结果）
+
+新增CreateAppleHidDeliveryManager复用Apple实际ObserverServer→
+ObserverService(initWithServer:)→Manager(initWithObserverService:)链，
+不传nil observer/domain server凑对象。ObserverServer已有真实domain
+service server。增加deliveryObserverServiceForAuditToken: provider，
+selector由现有cache-selector解码其实际调用stub0x23002ba10确认。
+复用现有guest audit PID校验与原manager provider/rule authority；外部
+client不能取得此guest的service。provider被Apple弱引用，必须由guest
+owner持有，observer server/manager也按guest留存，而非全局共享指针。
+没有新增Navigation专用动作、没有直接push/改binding。
+
+scene.cpp两处旧default init改为该helper。helper先复用已创建manager
+防重复构造；回收/失败中途构造对象的完整生命周期仍需后续核验，不能
+称资源回收完成。编译8.353秒成功，小HSP SHA
+badd28049619e118b71d040c39e910a572816aea264eb1f9d3309c151b107d5d，
+manifest固定源码，CLI setup/runtime与debug正在执行。新guest仍原IPA。
+
+另修CLI采集遗漏：DEBUG_LOG_TAGS原有10项未包含HarmoniosProbe，改用
+该标签替换已另外单独采集的HarmoniosReport，仍满足hilog最多10tag；
+apps针对性单元测试通过、CLI已重建。此修正只改善证据，不当作导航修复。
+
+## ManualSession域与真实客户端连接（续接）
+
+designated-init PID49063不再执行不可用init，但BoardServices报告找不到
+BKSHIDServices域。使用既有ipsw macho dump从只读挂载backboardd的
+__TEXT.__info_plist读取服务域声明，原件只保留artifact，不提交固件。
+第一次动态域声明固定MachName，PID53678实际断言dynamic domains may
+not specify a mach name；撤去后PID56232实际断言Start必须ManualSession。
+两次失败原样保留hid-domain-*、hid-dynamic-domain-*，不当成功。
+
+最新声明只包含两项本地HID服务，Start ManualSession，调用真实
+registerDynamicDomainsFromPlist与activateManualDomain并按owner持有。
+hid-manual-session-build SHA
+072c1c7c968bb06faee262511e0ca1f2b434c5e88da746b8ef146849c6258b92；
+Rust setup成功，原debug session80604完成首帧，PID58923。
+日志确认registration/domain、provider/observerServer/observer/manager
+都非nil，早期init故障消失。但是UIKit BKSHID客户端connection仍nil，
+其sharedInstance故障后，makeKeyWindow仍遭dispatch递归锁断言，
+没有windowMadeKeyAndVisible/navigationArrived，不能算导航修复。
+
+现有Rust cache-disassemble读取BKSHIDServiceConnectionFactory：它用
+endpointForMachName:service:instance:请求固定backboard Mach名；动态
+ManualSession没有该固定名。准备一项有界transport对照：只把该Mach名
+下的两个已实现服务解析为Apple实际本地listener.endpoint，其余请求
+转原实现；保留原Apple factory/initWithEndpoint:options:/编码与处理。
+不构造假endpoint、不直接push、不改guest绑定。新增对象仍guest owner
+持有。hid-local-endpoint-build编译进行中，尚无设备通过证据。
+空间11GiB，唯一target，8GiB保护；没有整cache复制或大包重建。
+
+## 本地endpoint连通，暴露Machport交付协议缺口
+
+hid-local-endpoint SHA38f70b993f78fcadaaa4c5ad3207832c855763797d1e5b8af6aebb2eb3305b42，
+Rust setup成功；PID61773实际listener.endpoint非nil，Apple
+BKSHIDEventDeliveryManager.sharedInstance首次正常返回0x61da998640。
+但willConnect期间worker65536 SIGTRAP退出，首帧未生成，原100秒debug
+超时保留，不反复重启。root running=true不代表worker健康；本轮没有
+导航成功证据。所有原文hid-local-endpoint-*；全tag日志较大但有限。
+
+正确换算workerPC=0x60872033fc，cache=0x60586d8000：preferred
+0x1aeb2b3fc，libdispatch BRK1。首次手算误写1aeb8b3fc，得到无关
+AuthenticationServices反汇编，随后用整数运算纠正；两份输出保留，
+不可沿用错误模块。真正字符串：BUG IN LIBDISPATCH: Unexpected error
+from mach recv。原worker的65537后续拒绝trap是stopping的后果。
+
+优先复用Apple OSS核对协议，下载小源码到artifact而非解包固件：
+https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_pset.c
+的filt_machportprocess、bsd/sys/event.h，及
+https://github.com/apple-oss-distributions/libdispatch/blob/main/src/event/event_kevent.c
+的_dispatch_kevent_has_machmsg_rcv_error/_dispatch_kevent_mach_msg_drain。
+fflags注册时是MACH_RCV_*选项，交付时必须为真实mach_msg返回码；
+原实现直接复用选项，确定会被libdispatch当非法结果。零输出缓冲区须
+返回TOO_LARGE、实际大小和（LARGE_IDENTITY时）实际接收端口，消息留
+队列供userspace分配后receive；不能将fflags清零伪造接收成功。
+
+现新增本地FIFO接收实现，按真实容量复制消息、trailer及aux；不足/
+copyout失败保留队列，成功才移除。没有输出data-area时零长返回真实
+TOO_LARGE，不伪造消息内容。端口集合readiness返回实际member。
+新增端到端测试顺序覆盖零容量→错误地址→有效copyout，保消息ID/port。
+首轮24项kevent测试23过1失败：并发receive先消费消息后，旧测试仍
+要求交付过期readiness；对照XNU timed-out分支应不交付，已修断言并
+保留gate平衡检查。全runtime测试260pass/2原有ignored。
+hid-mach-receive-build session16447正在构建，还没有设备结果。
+
+## Mach接收候选设备复验与UIKit工厂对照
+
+hid-mach-receive-build SHA6f10134718737e93a4d79f73286616ab2b87d7a7d884ee4b584cdb986897c279，
+Rust setup成功，PID65056。真实manager singleton返回；原BRK1接收故障
+未再出现，fixture首次windowMadeKeyAndVisible(sequence3)，willConnect
+完整返回，_finishSceneConnection done、Requested UIKit session activation。
+首帧与连续第二帧真实呈现，Rust debug正常结束。初次截图仍launch overlay，
+随后ready截图已确认Push detail页面，才执行575/975短点与longClick。
+Down/Up均送达hosting view，但两者仍无navigationArrived，不算导航通过。
+
+另有dynamic worker slot0于01:41:04 SIGSEGV，libdispatch preferred
+0x1aeb069c4（base60591b8000）；相同slot0故障在旧PID58923也存在。
+不能把它误当新HID接收故障或无证据认定为点击根因，原诊断/frames保留。
+
+下一项只对照scene构造顺序：现有代码优先手动initWithSession，只有nil
+才走UIKit _sceneForFBSScene:create:withSession:connectionOptions:。
+以现有真实UIKit工厂优先，让框架执行自己的scene关联/注册；返回nil才
+保留原init fallback，并只读记录connectedScenes/applicationState/
+activationState。未直接写activation或state/binding，无手动push。
+uikit-factory-build session99386正在构建，设备结果尚未取得。
+
+## 原生Machport对照与无效scene setter
+
+编译并运行小型Mac原生kevent64对照（machport-native-reference.c/.log）：
+同样24字节消息，audit trailer，零长结果10004004/size24/实际port且仍
+queued；错误地址结果10004008/size0且消息已消费；有效地址结果0/
+size76，id93/localport正确。此前候选保留copyout失败消息与原生不符，
+已改为INVALID_DATA时消费；测试同步校准并重跑完整runtime260pass/2ignored。
+零长仍保留，不能把两种失败混为一谈；旧候选哈希不改写为新源码。
+编译仅两条mach_port_destroy deprecated警告，实际exit0，未下载固件。
+
+uikit-factory PID3411首帧通过，connectedScenes=1，appState2，sceneState=-1。
+正常工厂还实际连接了observer endpoint，但有效短点仍无navigationArrived。
+无设备成功证据，原试验不当最终修复。小候选包/原始记录保存。
+
+进一步用ipsw读取同源FrontBoardServices metadata/symbols与小段函数，
+发现旧scene.cpp的_applySettings:/applySettings:/setSettings:在FBSScene
+均不存在，故构造的generic settings从未应用。实际updateSettings:接受
+block，ABI由反汇编确认：回调(block,mutableSettings,transition)，随后
+由FBSScene自己的updater更新。这个入口支持既有FBSPseudoSceneUpdater。
+
+host-scene-settings候选改用此真实block，不再盲试不存在selector。由
+owner surface.visible提供foreground/occluded，前台清deactivationReasons，
+复用原几何/方向，并回读settings.isForeground；UIKit原工厂仍优先。
+这是宿主向guest提供真实前台状态，非改UIApplication ivar/SwiftUI binding。
+新候选含刚校准的Mach接收行为，session65871构建中，尚待设备结果。
+
+host-scene-settings首轮编译退出1：scene_runtime.cpp只见GuestSurfaceState
+前向声明，不能访问mutex/visible。已补现有harmony_surface_state.h包含，
+未安装失败产物；重新构建新目录host-scene-settings-build-2/session21889。
+旧failed build.log/manifest保留，不覆盖成成功记录。
+
+## 设置更新的时机对照与提交
+
+host-scene-settings-build-2 构建成功，SHA
+8452d82792964101fc8ab9f5839b80cbd479b58dd86a5afa7cda1be68332e929。
+Rust setup 成功，原 debug 结果显示首帧，设备仍是 PID6303。恢复时旧
+exec handle 92978 已不可用，改查已落盘 verdict 和设备 PID。
+日志回读 visible=1/foreground=1，但随后 stage24 退出工厂路径，缺
+windowMadeKeyAndVisible 和 finishSceneConnection 证据。确认截图上的
+按钮后点 575/975，Down/Up 均到 hosting view，未捕获到详情回调。
+
+把同一个 updateSettings block 移到 _finishSceneConnection 返回后，
+测试时机差异。connected-scene-settings-build SHA
+5c37d7dd1f1d89224c59edcd3332b24ce8c77bd1112b9612ddd3ce4d319d6b23，
+setup 成功，debug session68381，观测 PID34607，等待同一进程验证。
+现有渲染兜底还会直接写 lifecycle monitor 字段，所以晚于该兜底的
+activationState=0 不能作为真实生命周期证据。
+
+已在 main 独立提交 Mach FIFO 接收和回归测试，641fbae。完整 runtime
+套件在当前工作树重跑 260 通过、2 原有忽略。提交只含 kevent.rs 和
+xpc.rs。HID 和 scene 候选仍在工作树及冻结产物，未合入该提交。
+使用唯一 Cargo target，未重打 cache。可用空间约 11 GiB。
+
+PID34607 到达 windowMadeKeyAndVisible，_finishSceneConnection 返回。
+随后设置更新把 1272×2860 物理像素写成 UIKit point frame，同次
+stage29 触发 NSInternalInconsistencyException，原因 Failed to create
+remote render context，debug 100 秒超时。使用 PID 日志和同一 cache
+base 映射到 UIKitCore _UIContextBinder _contextForBindable: 与
+__UIKIT_IS_REQUESTING_A_CACONTEXT_FROM_COREANIMATION，调用由
+FrontBoardServices 的设置更新回调进入。完整异常在
+connected-scene-settings-exception.log。
+
+只更新可见性的构建 SHA1839999a771a5be158b318dfb94d7c0f1f841bd280cf7b58501d8bfb5c66b792。
+PID36677 同样完整建窗、finish 返回后立即重现相同异常，排除物理
+像素写入是异常的必要条件。未点未确认可用的按钮。撤回两个失败候选
+的设置更新代码，小包和源码冻结记录保留。不要通过更改 transition
+state 或异常返回值绕开这个渲染失败。后续从 UIKit context binder
+要求的创建选项与 guest-local CAContext 接入查起。
+
+恢复构建目录 rollback-visibility-build，原生 HID/Mach 与 UIKit 工厂
+对照保留，去掉失败的 updateSettings。恢复只使用 CLI setup runtime
+--force，不重打 cache。设备成功恢复之后按双 Counter 记录复验计时、
+HTTP、显示、交叉点击，再补独立 guest 的生命周期切换、关闭重开。
+
+撤回可见性实验后，恢复包构建 SHA
+15048a84ec4a5ebee6c2668ebee9ee13d1f83d18d7f46ad04e00631f55e8c5bc。
+setup 成功，PID39097，原 Navigation 首帧与连续第二帧均呈现，debug
+正常退出。尚无详情页证据。这也恢复了测试前的出帧能力。
+
+随后有意停止 Navigation 宿主，使用当前同一个小 HSP 开始双 Counter
+回归。两个本地 signed HAP SHA 与 19 日记录匹配，查了设备模块存在，
+不重新安装 guest；设备模块存在不能作为安装字节回读。先确认 Mac
+en0=10.0.0.2，启动 DualGuestAcceptance/server.py --max-seconds 330，
+用 HDC aa start 已装 A。现有 observe_dualcounter.py 使用
+--observe-existing --start-second --seconds 150，避免重新安装与清全局
+hilog；接着按成功门槛运行现有画面和交叉点击验证，输入轮数 5。
+证据 rollback-dual-counter/，统一执行 session96644。若日志读取超时，
+先查原执行与设备 PID，保留失败结果。当前尚未验收这次双开。

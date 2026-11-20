@@ -3,6 +3,24 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-20 当前优先：Navigation交互
+
+先读navigation-2026-11-20.md最新末尾。HID正确designated初始化+
+ManualSession域+两个本地listener endpoint已实际连通；Machport交付
+原来误把接收选项当返回码，复用Apple OSS并用Mac原生kevent64校准后
+修本地FIFO direct receive。runtime260pass/2ignored，原失败证据保留。
+PID65056首次windowMadeKeyAndVisible/完整willConnect，首帧通过，
+但短点/长按仍不push。UIKit工厂优先PID3411也出帧但点击无回调，
+connected1/appState2/sceneState-1；发现原三项settings setter都不存在。
+Mach FIFO修复已独立提交main 641fbae。PID6303更新FBS设置回读前台，
+但早于UIKit连接导致stage24退出工厂路径，首帧通过、点击无回调。
+连接后更新与只更新可见性分别在PID34607/36677完成建窗后触发
+UIKit Failed to create remote render context。已撤回设置更新实验，
+保留冻结产物。恢复包PID39097的原Navigation已出首帧及连续第二帧。
+同包双Counter回归session96644进行中，证据rollback-dual-counter/。
+优先保留该会话证据，随后查context binder。导航仍未验，goal active。
+继续CLI、唯一缓存、8GiB底线。当前约11GiB可用。
+
 ## 2026-11-20 当前优先：Rust安装器
 
 先读installer-2026-11-20.md。用户要求install IPA/.app后用run/debug，
