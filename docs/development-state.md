@@ -17,10 +17,12 @@ Mach FIFO修复已独立提交main 641fbae。PID6303更新FBS设置回读前台�
 连接后更新与只更新可见性分别在PID34607/36677完成建窗后触发
 UIKit Failed to create remote render context。已撤回设置更新实验，
 保留冻结产物。恢复包PID39097的原Navigation已出首帧及连续第二帧。
-同包双Counter PID39667约150秒同PID后台计时/HTTP、六截图、十交叉
-点击通过，证据rollback-dual-counter/。已定位UIKit自带本地context
-分支，导航仍未修，关闭重开/生命周期/长时回收未验，goal active。
-继续CLI、唯一缓存、8GiB底线。当前约10GiB可用。
+恢复包双Counter PID39667同PID后台计时/HTTP、六截图、十交叉点击通过。
+新 UIKit 本地 context 候选 PID43804 解决初次 foreground 更新异常，
+真实 appState0/sceneState0、首帧通过；Navigation 点击仍无详情回调。
+同候选双Counter PID45040约149秒、六截图及十次交叉点击通过。
+证据 uikit-local-context-dual/，宿主仍在，fixture已停。继续检查
+sendEvent 内部触摸路由和实际前后台 lifecycle。约10GiB、守8GiB。
 
 ## 2026-11-20 当前优先：Rust安装器
 

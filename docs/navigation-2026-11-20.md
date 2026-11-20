@@ -325,3 +325,52 @@ uikit-should-use-remote/、uikit-renders-locally/。接续时可验证只对
 宿主本地呈现的 guest 采用已有本地分支，并且先核 owner 与实际
 CAContext 创建/呈现，再测生命周期和 Navigation。当前未改此策略。
 空间约 10 GiB，继续 8 GiB 底线。
+
+## UIKit 本地上下文对照
+
+在 62c5f10 后继续。原双 Counter 宿主 PID39667 当时还在，原
+150 秒回归已经正常结束。保留恢复小 HSP 和验收记录，本轮有意用
+新小包做 Navigation 冷启动对照。原 guest 输入未重新安装。
+
+以 managed guest 私有 ObjC cache 内的 UIApplication rendersLocally
+方法选择 UIKit 自带的 localContextWithOptions:。只在 managed 及
+已剥 PAC 路径安装，先回读 selector，再在完成 scene connection
+后发布 surface.visible 对应的 foreground/occluded。沿用真实
+FBSScene updateSettings:block，无尺寸写入。当前只验证初次连接，
+未接入宿主后续 visibility 通知。观测须同时检查真实异常、首帧、
+guest 回调、详情画面与返回，不能凭 rendersLocally 回读判定成功。
+
+uikit-local-context-build SHA
+05fa80d6dba2c25be8e71dc5ce8c04056bdfc96133cc72ba75493ab05da06f6f。
+原 setup/debug 执行 session62379，产物未重打 cache，空间约 10 GiB。
+
+setup/debug 正常退出，PID43804。实际 rendersLocally=1，原 guest
+windowMadeKeyAndVisible、_finishSceneConnection 均返回，随后同一
+真实 FBS 设置更新成功，回读 foreground=1、connectedScenes=1、
+applicationState=0、scene activationState=0。此处在旧渲染兜底之前。
+原 36677 的远程渲染异常没有重现，原 Navigation 首帧通过。
+短点 575/975 的 Down/Up 到同一 hosting view，候选点击前后两张
+截图仍是 Push detail，Probe 无 navigationArrived。没有执行返回，
+因为未进入 Detail。初次 active 恢复属独立结果，导航仍待修。
+
+另用同一个已安装 runtime 复验双 Counter，证据 uikit-local-context-dual/。
+使用已经安装的 A、B HAP，不更新 guest。fixture 330 秒，按原命令
+--observe-existing --start-second --seconds 150，随后检查实时画面和
+十次交叉点击。session41137 运行中。前一恢复包的双 Counter 结果
+不能用于宣称此候选通过。若要恢复前包，使用冻结 rollback-visibility-build
+runtime-1000041.hsp 或按其 source manifest 重建，只装小 runtime。
+
+session41137 正常结束。PID45040 同一宿主观察 149.2 秒，两个 guest
+均完成初次前台设置更新、回读 active，并各自有新帧。B 就绪后
+32.73 秒后切回 A，A 的业务网络计数 127→200。画面 OCR A 110/115/120，
+B 63/68/73，十次交叉点击全通过，最终 A/B 各5次。独立 HTTP 回执
+607/463，末次 ticks 284/223。测试 HTTP 服务已停，宿主仍 PID45040。
+两者初始 active 不能证明后续可见性切换到 UIKit 后台。当前代码只发布
+初始设置，真实前后台 lifecycle、关闭重开及资源回收仍待验证。
+
+另存 UIApplication sendEvent: 的小片段 uikit-touch-routing/。现有
+触摸日志位于 sendEvent 入口之前，不能证明 UIWindow 或手势收到。
+真实实现先调用 handleEvent:withNewEvent:，再读 _dispatchWindows。
+下一步只读核对本轮原始 Down/Up 的窗口分发、事件时间戳与手势状态，
+保持原 SwiftUI NavigationLink。一次 zsh 命令误用特殊变量 path，
+导致后续 rg/head 失去 PATH，输出文件已生成，改用原环境复核。
