@@ -9,7 +9,9 @@
 末尾的 Toggle 小节。冻结 rehit 包设备 PID29628 出帧，短点命中
 _UILiquidLensView，但仅 Down 被分发，未收到 valueChanged。已存
 hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启。
-已故意换装原 ingress 时间戳候选复测。Chlorophyll scene3 对照确认
+原 ingress 时间戳及延后 host snapshot 候选也在 Up 前停滞。
+最新 PID37016 保留，375 个主线程样本集中在 UpdateCycle/UIKit 更新
+序列，未看到根线程空等。试改已撤回。Chlorophyll scene3 对照确认
 Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
 多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
 未验收 Toggle 动画/Glass。空间约9GiB，守8GiB。

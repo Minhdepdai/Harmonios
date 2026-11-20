@@ -653,3 +653,31 @@ main 713b4a4。重跑 scene3 的 facade 仍只选择 slot0，原圆角 1532
 像素差值仍在，因此颜色附件桥是图形能力进展，未交付圆角修复。
 新代码尚未在手机部署。冻结 ingress HSP 已按计划替换旧测试包，
 同原 Toggle 通过 Rust run --fast 启动 PID34947，待下一次输入证据。
+
+原 ingress PID34947 同一原版 Toggle 两张原生帧，输入仍失败。
+HDC 记录 Down/Up 入队相距约98ms，只有 Down 到
+_UILiquidLensView，Up 未进 guest 回调。随后 snapshot 多一帧并
+开始新 BSD thread。时间戳更正没有靠自己修复此问题。
+
+为测试 host snapshot 是否在 Up 前触发阻塞，短暂让已有
+before-waiting 绘制在队首已有 Up/Cancel 时延后。未改变事件内容
+或 SwiftUI 控件。候选包同时含既有 lifecycle、IOKit短属性名与
+多颜色附件桥，按 manifest 保存所有输入。签名 HSP SHA
+045c79d8b5d29859993cb906cdc5bedbecb588f79d58a82205c738bf66c278c9，
+toggle-release-first-build/ 构建通过。经 HDC 只换小 HSP，原
+Toggle HAP 没换，通过 CLI run --fast 冷启 PID37016。两张首帧后，
+Down/Up 仍都入队，Down 命中 3 个识别器；前台帧停在2，仍无
+Up 分发和 valueChanged。延后 host snapshot 不足以修复，已撤回
+这一个小改动，冻结包、真实输入日志、失败结果仍保留。
+
+保留 PID37016、root TID37247。hiperf 捕获375样本，同 UUID
+cache 符号映射见 toggle-release-first-device/root-stack-symbols.json。
+其中371份含 CFRunLoop Source0 和 UpdateCycle DriverCore
+continueProcessing，354份含 UIKit _UIUpdateSequenceRunNext。
+在禁掉那次 host snapshot 后仍见相同 UIKit/AnimationKit/
+PrototypeTools 和 Swift 访问登记栈。后续先查这条更新序列的实际
+执行和 scene Mach port 是否已有消费，根据证据修复；不再重复测试
+改控件外形，也不把符号采样当作单一故障函数证明。手机未重启。
+空间约8.7 GiB，继续8/9 GiB guard。额外只回收旧圆角 probe、
+本轮已结束测试 binary 与从未部署的第一份 visibility HSP；
+输出、hash、构建命令均保留。
