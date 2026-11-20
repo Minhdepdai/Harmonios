@@ -574,3 +574,82 @@ OCR 计时 A 145/149/154、B 100/105/110，十次交叉点击均通过。
 独立核对每个 guest 在切换前后发出的 active / background，不能用
 surfaceVisible 或 HSP 构建成功代替。此时磁盘约 10 GiB。未复制 Apple
 cache、未重建整个工具链。
+
+生命周期候选会话 71015 退出 1。PID4200 的 A 初次只报告一次
+active，UIKit lifecycle readback 为 connected=1 appState=0
+sceneState=0，首帧和真实 HTTP 都出现。B 启动后，A 主线程
+4410 在其原生 sceneDidEnterBackground: 报告 background
+（10:48:49.505，tick4），随后 10:48:49.735 出现未处理 MIG
+0xb49，大小 80，dyld-needs-darwin-call，A 退出。B 已启动但尚未
+出帧，未继续验收。观察工具保留现场，测试 fixture 已结束。
+
+原请求为 io_registry_entry_get_property_bin_buf，名称 ui-pip
+（含 NUL 7 字节），默认 plane，调用方容量 2048。对照本地
+external_refs/darwin-xnu/osfmk/device/device.defs 与
+iokit/Kernel/IOUserClient.cpp，属性名是长度可变的 io_name_t，
+缺失属性时 XNU 返回 kIOReturnNotFound。当前 dispatcher 已实现
+缺失属性返回，但只接收至少 84 字节的同类请求。改为按名字实际
+长度、NDR、对齐、末尾偏移及既有 service port 验证。测试用真实
+80 字节请求，检查 reply、错误码及输出 buffer 未改写。ui-pip
+能力没有用伪属性值开启。继续本次生命周期试验前，先验证 Rust
+用例和冻结新签名 HSP。
+
+IOKit 80 字节用例通过，独立提交 main f6cd08b。生命周期组合还未
+重试，用户改为优先修 Toggle。保留 PID4200 的原始失败与包。
+
+## Toggle 原版真机与共享图形路径
+
+15:10 查询手机在线、PID4200 已不存在，不能沿用上午状态，未尝试
+在预期 PID 校验失败后 force-stop。Mac 此时只有 7.5 GiB。回收
+本轮误用 runtime/target 产生的 272 个新增 Cargo 文件（排除
+lsof 打开的输出，1,293,103,104 分配字节），后续统一使用
+artifacts/host-tools-target 指向 stable 的缓存。回收 3 个已结束
+旧 Chlorophyll probe 可执行文件（456,018,688 字节，保留 SHA、
+命令和输出）。后续一次 capability 追踪得到空帧，保留失败日志
+与 PPM 及重建命令后回收对应 140 MiB 量级 probe。清单在
+toggle-rehit/*cleanup.json。实际空间还受外部变化影响，过程中
+9 GiB 构建 guard 拦过一次，不降低 guard。未清理 Apple 固件、
+签名包、用户研究目录或 stable 的唯一共享 target。
+
+用 HDC 安装冻结 rehit HSP，运行已有 CLI
+harmonios debug org.harmonios.components.swiftui.toggle --timeout 115。
+原 Toggle 与原 Navigation 使用相同主可执行 UUID，验收还需要
+bundle/module 和 caseId。PID29628 的 Toggle 有两张有效帧，真实
+设备截图保存在 toggle-rehit/debug/harmonios-latest.jpeg。
+debug 等旧 ArkTS compat-report.json 超时，native 帧和截图仍可查，
+不能据 exit 1 判没有出帧。verify_toggle_native_input.py 使用截图
+测到的物理坐标 (945,973)；Down 实际命中 _UILiquidLensView，
+Native hit-test 绑定 3 个识别器，但 Up 未分发，无 valueChanged。
+当前系统实际构造 Liquid Lens 视图，完整长按呈现、SwiftUI 内容刷新
+及动态绿底裁剪均未验收。未为测试更改原 guest。
+
+保留同 PID 的触摸现场。root TID29959，第三帧后回调计数卡在1，
+真实 semaphore wait/signal 各1。HDC shell hiperf record
+-t 29959 -f 99 -d 2 -m 32 -s fp 成功得384样本。report 的 -s
+是 call stack flag，排序应写 --sort dso,func；Apple cache 的 .plt
+报告不可信，按原始 callchain 与当前 guest cache base 复核。
+部分真正的 guest 栈进入 libswiftCore 的访问登记、UIKit、
+AnimationKit 与 PrototypeTools，尚不能从单点断言哪个出错。
+旧 Toggle HAP 有 sampleRoot Want，按原 ability 同 PID 执行
+--ps bundleId org.harmonios.components.swiftui.toggle --pb sampleRoot true，
+确认 sampleCount1/consistent。取设备的 2.2 MB libc，native 样本
++0x1c4ce0 反汇编确认为 sigprocmask 的 svc 返回边界。不能用此点
+认定 semaphore 死锁；原样本和符号证据均已保存。
+
+共享圆角：复用固定 Chlorophyll scene3，原样追踪两端实际 Metal
+render pass 与 pipeline。Apple Metal 是 BGRA8Unorm、RGBA16Float、
+R32Float 三个 color slots，带 CA framebuffer-fetch 路径，深度和
+stencil 均无。facade 只有 BGRA8Unorm slot0 和 fixed_frag_lph_cpf。
+原生单独不报告 raster order groups 后仍是三附件，PPM完全相同；
+因此单改这项能力不足以选择该路径。实测资料在 shared-clip-descriptors/
+和 native-no-raster-order/，另一次附加 capability tracing 的
+facade 给空帧，已保留失败证据。
+
+复用原 metal2vulkan 的 pipeline/pass 颜色数组，在 C++/Rust 传递
+八个 slots、各自格式/混合、load/store/clear，稀疏位置不压缩。
+在 MoltenVK 真 GPU 上验证 slots 0/2 各自清红/绿并读回；全 runtime
+261 pass、3 个 GPU/既有 ignored（本轮相关 GPU 项已显式运行通过）。
+main 713b4a4。重跑 scene3 的 facade 仍只选择 slot0，原圆角 1532
+像素差值仍在，因此颜色附件桥是图形能力进展，未交付圆角修复。
+新代码尚未在手机部署。冻结 ingress HSP 已按计划替换旧测试包，
+同原 Toggle 通过 Rust run --fast 启动 PID34947，待下一次输入证据。

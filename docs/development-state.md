@@ -3,6 +3,19 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-20 当前优先：Toggle 与共用裁剪
+
+用户优先修原版 SwiftUI Toggle。先读 navigation-2026-11-20.md
+末尾的 Toggle 小节。冻结 rehit 包设备 PID29628 出帧，短点命中
+_UILiquidLensView，但仅 Down 被分发，未收到 valueChanged。已存
+hiperf 主线程 384 个样本和同 PID Want 单次采样，未用超时重启。
+已故意换装原 ingress 时间戳候选复测。Chlorophyll scene3 对照确认
+Apple Metal 三色附件，当前 CA 路径单附件。真实 Vulkan GPU
+多附件桥通过，已提交 main 713b4a4；圆角仍差 1532 像素，
+未验收 Toggle 动画/Glass。空间约9GiB，守8GiB。
+双App生命周期候选独立偏移 0xb49，IOKit 短属性名修复 f6cd08b，
+Rust实测通过，带生命周期和短属性名的组合仍待真机。
+
 ## 2026-11-20 当前优先：Navigation交互
 
 先读navigation-2026-11-20.md最新末尾。HID正确designated初始化+
