@@ -50,7 +50,7 @@ pub trait SystemService: Send + Sync + Debug {
         _request: &[u8],
         _remote_dest: u32,
         _process: &Process,
-        _reply_buf: &mut [u8; 512],
+        _reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
         None
     }

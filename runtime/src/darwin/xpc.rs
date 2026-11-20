@@ -33,6 +33,8 @@ const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = 0x4000_00cf;
 const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = 0x4000_0388;
 const XPC_PIPE_REPLY: u32 = 0x2000_0000;
 const REPLY_CAPACITY: usize = 8;
+// QuartzCore's DisplayInfo MIG reply has a 1096-byte maximum body.
+const MACH_SERVICE_REPLY_CAPACITY: usize = 1096;
 const LOCAL_MESSAGE_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
 const MAX_TRAILER_SIZE: usize = 68;
@@ -99,7 +101,7 @@ enum ReplySender {
 
 #[derive(Clone, Copy)]
 struct PendingReply {
-    bytes: [u8; 512],
+    bytes: [u8; MACH_SERVICE_REPLY_CAPACITY + MAX_TRAILER_SIZE],
     length: usize,
     port: u32,
     sender: ReplySender,
@@ -109,7 +111,7 @@ struct PendingReply {
 impl Default for PendingReply {
     fn default() -> Self {
         Self {
-            bytes: [0; 512],
+            bytes: [0; MACH_SERVICE_REPLY_CAPACITY + MAX_TRAILER_SIZE],
             length: 0,
             port: 0,
             sender: ReplySender::LocalProcess,
@@ -242,6 +244,18 @@ impl Buffers {
         sender: ReplySender,
         build: impl FnOnce(&mut [u8; 512]) -> usize,
     ) -> bool {
+        self.push_mach_reply(port, sender, None, |bytes| {
+            build(bytes.first_chunk_mut().unwrap())
+        })
+    }
+
+    fn push_mach_reply(
+        &mut self,
+        port: u32,
+        sender: ReplySender,
+        out_of_line: Option<&'static [u8]>,
+        build: impl FnOnce(&mut [u8]) -> usize,
+    ) -> bool {
         if self.reply_count == self.replies.len() {
             return false;
         }
@@ -249,8 +263,8 @@ impl Buffers {
         reply.bytes.fill(0);
         reply.port = port;
         reply.sender = sender;
-        reply.out_of_line = None;
-        reply.length = build(&mut reply.bytes);
+        reply.out_of_line = out_of_line;
+        reply.length = build(&mut reply.bytes[..MACH_SERVICE_REPLY_CAPACITY]);
         self.reply_count += 1;
         true
     }
@@ -719,7 +733,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         }
 
         for service in process.bootstrap_namespace.all_services() {
-            let mut temp_reply = [0u8; 512];
+            let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
             let (reply_len, out_of_line) = match service.handle_mach(
                 request,
                 remote_dest,
@@ -743,14 +757,17 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             if reply_len > temp_reply.len() {
                 return Some(INVALID_DATA);
             }
-            let index = buffers.reply_count;
-            if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                reply_len
-            }) {
+            if !buffers.push_mach_reply(
+                reply_port,
+                ReplySender::LocalProcess,
+                out_of_line,
+                |reply| {
+                    reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
+                    reply_len
+                },
+            ) {
                 return Some(SEND_TIMED_OUT);
             }
-            buffers.replies[index].out_of_line = out_of_line;
             process.workqueue.machport_message_arrived(reply_port);
             process.workqueue.dispatch_manager_message_arrived();
             process.xpc.notify();
@@ -2108,6 +2125,44 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn maximum_mach_service_reply_survives_a_short_receive() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+        let port = process.ports.construct(0x10).unwrap();
+        let length = MACH_SERVICE_REPLY_CAPACITY;
+        assert_eq!(
+            process.xpc.with(|buffers| {
+                buffers.push_mach_reply(port, ReplySender::LocalProcess, None, |reply| {
+                    put(reply, 4, length as u32);
+                    put(reply, 12, port);
+                    put(reply, 20, 0x9d8c);
+                    reply[length - 4..].copy_from_slice(b"tail");
+                    length
+                })
+            }),
+            Some(true)
+        );
+
+        let mut receive = TrapFrame {
+            arguments: [
+                4096, 2 | RCV_LARGE | (7 << 24), 0, 0, 0, u64::from(port) << 32, 512, 0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(receive_once(&process, &receive), Some(RCV_TOO_LARGE));
+        assert_eq!(word(&memory[4096..], 4), Some(length as u32));
+        receive.arguments[6] = (length + MAX_TRAILER_SIZE) as u64;
+        assert_eq!(receive_once(&process, &receive), Some(0));
+        let message = &memory[4096..];
+        assert_eq!(word(message, 20), Some(0x9d8c));
+        assert_eq!(&message[length - 4..length], b"tail");
+        assert_eq!(word(message, length + 4), Some(MAX_TRAILER_SIZE as u32));
+        assert_eq!(receive_once(&process, &receive), None);
     }
 
     #[test]

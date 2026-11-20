@@ -41,7 +41,7 @@ impl SystemService for NotificationCenterService {
         request: &[u8],
         remote_dest: u32,
         process: &Process,
-        reply_buf: &mut [u8; 512],
+        reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
         if remote_dest == 0 || process.notification_center_port.load(Ordering::Acquire) != remote_dest {
             return None;
@@ -64,7 +64,7 @@ impl SystemService for NotificationCenterService {
             _ => -303i32, // MIG_BAD_ID
         };
         let length = if result == 0 { 48 } else { 36 };
-        reply_buf[..length].fill(0);
+        reply_buf.get_mut(..length)?.fill(0);
         put(reply_buf, 0, disposition << 8);
         put(reply_buf, 4, length as u32);
         put(reply_buf, 12, reply_port);

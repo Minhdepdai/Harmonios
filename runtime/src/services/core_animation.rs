@@ -72,9 +72,11 @@ impl SystemService for CoreAnimationRenderService {
         request: &[u8],
         remote_dest: u32,
         process: &Process,
-        reply_buf: &mut [u8; 512],
+        reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
-        if self.port.load(Ordering::Acquire) != remote_dest || request.len() < 24 {
+        if self.port.load(Ordering::Acquire) != remote_dest || request.len() < 24
+            || reply_buf.len() < CAS_DISPLAY_REPLY_SIZE
+        {
             return None;
         }
         let id = Self::word(request, 20)?;
