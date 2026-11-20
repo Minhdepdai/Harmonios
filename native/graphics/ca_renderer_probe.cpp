@@ -125,11 +125,14 @@ struct HmMetalColorAttachmentInfo {
     uint64_t alpha_blend_operation;
     uint64_t write_mask;
 };
-struct HmMetalRenderPassInfo {
+struct HmMetalRenderPassColorInfo {
     uint64_t texture;
     uint64_t level, slice, depth_plane;
     uint64_t load_action, store_action, store_action_options;
     double clear_red, clear_green, clear_blue, clear_alpha;
+};
+struct HmMetalRenderPassInfo {
+    HmMetalRenderPassColorInfo colors[8];
     uint64_t render_target_array_length;
     uint64_t render_target_width, render_target_height;
     uint64_t default_raster_sample_count;
@@ -1419,23 +1422,27 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
     void *vertex = CallObject(descriptor, "vertexFunction");
     void *fragment = CallObject(descriptor, "fragmentFunction");
     void *attachments = CallObject(descriptor, "colorAttachments");
-    void *attachment = attachments ? CallObjects(attachments, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0)) : nullptr;
-    if (!vertex || !fragment || !attachment) {
-        t_facadeError = "render pipeline requires vertex, fragment and color attachment 0";
+    if (!vertex || !fragment || !attachments) {
+        t_facadeError = "render pipeline requires vertex and fragment functions and color descriptors";
         Log("ERROR", t_facadeError);
         return nullptr;
     }
-    HmMetalColorAttachmentInfo info {
-        CallUint(attachment, "pixelFormat"),
-        static_cast<uint64_t>(CallBool(attachment, "isBlendingEnabled")),
-        CallUint(attachment, "sourceRGBBlendFactor"),
-        CallUint(attachment, "destinationRGBBlendFactor"),
-        CallUint(attachment, "rgbBlendOperation"),
-        CallUint(attachment, "sourceAlphaBlendFactor"),
-        CallUint(attachment, "destinationAlphaBlendFactor"),
-        CallUint(attachment, "alphaBlendOperation"),
-        CallUint(attachment, "writeMask"),
-    };
+    std::array<HmMetalColorAttachmentInfo, 8> colors {};
+    for (uint64_t index = 0; index < colors.size(); ++index) {
+        void *attachment = CallObjects(attachments, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
+        const auto format = attachment ? CallUint(attachment, "pixelFormat") : 0;
+        if (!format) continue;
+        colors[index] = {
+            format, static_cast<uint64_t>(CallBool(attachment, "isBlendingEnabled")),
+            CallUint(attachment, "sourceRGBBlendFactor"),
+            CallUint(attachment, "destinationRGBBlendFactor"),
+            CallUint(attachment, "rgbBlendOperation"),
+            CallUint(attachment, "sourceAlphaBlendFactor"),
+            CallUint(attachment, "destinationAlphaBlendFactor"),
+            CallUint(attachment, "alphaBlendOperation"),
+            CallUint(attachment, "writeMask"),
+        };
+    }
     Log("INFO", "DeviceNewRenderPipeline: blend descriptor read");
     std::vector<HmMetalVertexAttributeInfo> vertexAttributes;
     std::vector<HmMetalVertexLayoutInfo> vertexLayouts;
@@ -1467,6 +1474,7 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
     }
     Log("INFO", "DeviceNewRenderPipeline: vertex attributes=" +
         std::to_string(vertexAttributes.size()) + " layouts=" + std::to_string(vertexLayouts.size()));
+    const auto &info = colors[0];
     Log("INFO", "render pipeline colorFormat=" + std::to_string(info.pixel_format) +
         " blend=" + std::to_string(info.blending_enabled) +
         " rgb=" + std::to_string(info.source_rgb_blend_factor) + '/' +
@@ -1478,7 +1486,7 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         " depthFormat=" + std::to_string(CallUint(descriptor, "depthAttachmentPixelFormat")) +
         " stencilFormat=" + std::to_string(CallUint(descriptor, "stencilAttachmentPixelFormat")));
     uint64_t pipeline = hm_metal_objc_device_new_render_pipeline(
-        Handle(self), Handle(vertex), Handle(fragment), &info,
+        Handle(self), Handle(vertex), Handle(fragment), colors.data(),
         vertexAttributes.empty() ? nullptr : vertexAttributes.data(), vertexAttributes.size(),
         vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size());
     if (!pipeline) {
@@ -2402,41 +2410,48 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         return nullptr;
     }
     void *attachments = CallObject(descriptor, "colorAttachments");
-    void *attachment = attachments ? CallObjects(attachments,
-        "objectAtIndexedSubscript:", reinterpret_cast<void *>(0)) : nullptr;
-    void *texture = attachment ? CallObject(attachment, "texture") : nullptr;
-    if (!attachment || !texture || Kind(texture) != FacadeKind::Texture) {
-        t_facadeError = "scene-0 render pass requires a real color attachment 0 texture";
-        Log("ERROR", t_facadeError);
-        return nullptr;
-    }
-    for (uint64_t index = 1; index < 8; ++index) {
-        void *extra = CallObjects(attachments, "objectAtIndexedSubscript:",
-            reinterpret_cast<void *>(index));
-        if (extra && CallObject(extra, "texture")) {
-            t_facadeError = "multiple color attachments are not implemented by this scene-0 bridge";
-            Log("ERROR", t_facadeError);
-            return nullptr;
-        }
-    }
     void *depth = CallObject(descriptor, "depthAttachment");
     void *stencil = CallObject(descriptor, "stencilAttachment");
-    if ((depth && CallObject(depth, "texture")) || (stencil && CallObject(stencil, "texture")) ||
-        CallObject(attachment, "resolveTexture")) {
-        t_facadeError = "depth, stencil and multisample resolve attachments are not implemented by this scene-0 bridge";
+    if ((depth && CallObject(depth, "texture")) || (stencil && CallObject(stencil, "texture"))) {
+        t_facadeError = "depth and stencil attachments are not implemented by this bridge";
         Log("ERROR", t_facadeError);
         return nullptr;
     }
-    const MTLClearColor clear = CallClearColor(attachment, "clearColor");
     HmMetalRenderPassInfo info {
-        Handle(texture),
-        CallUint(attachment, "level"), CallUint(attachment, "slice"),
-        CallUint(attachment, "depthPlane"), CallUint(attachment, "loadAction"),
-        CallUint(attachment, "storeAction"), CallUint(attachment, "storeActionOptions"),
-        clear.red, clear.green, clear.blue, clear.alpha,
+        {},
         CallUint(descriptor, "renderTargetArrayLength"), CallUint(descriptor, "renderTargetWidth"),
         CallUint(descriptor, "renderTargetHeight"), CallUint(descriptor, "defaultRasterSampleCount"),
     };
+    void *firstTexture = nullptr;
+    for (uint64_t index = 0; attachments && index < std::size(info.colors); ++index) {
+        void *attachment = CallObjects(attachments, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
+        if (!attachment) continue;
+        if (CallObject(attachment, "resolveTexture")) {
+            t_facadeError = "multisample resolve attachments are not implemented by this bridge";
+            Log("ERROR", t_facadeError);
+            return nullptr;
+        }
+        void *texture = CallObject(attachment, "texture");
+        if (!texture) continue;
+        if (Kind(texture) != FacadeKind::Texture) {
+            t_facadeError = "render pass requires real color attachment textures";
+            Log("ERROR", t_facadeError);
+            return nullptr;
+        }
+        if (!firstTexture) firstTexture = texture;
+        const auto clear = CallClearColor(attachment, "clearColor");
+        info.colors[index] = {
+            Handle(texture), CallUint(attachment, "level"), CallUint(attachment, "slice"),
+            CallUint(attachment, "depthPlane"), CallUint(attachment, "loadAction"),
+            CallUint(attachment, "storeAction"), CallUint(attachment, "storeActionOptions"),
+            clear.red, clear.green, clear.blue, clear.alpha,
+        };
+    }
+    if (!firstTexture) {
+        t_facadeError = "render pass requires a real color attachment texture";
+        Log("ERROR", t_facadeError);
+        return nullptr;
+    }
     uint64_t encoder = hm_metal_objc_command_buffer_render_encoder(Handle(self), &info);
     if (!encoder) {
         t_facadeError = BridgeError();
@@ -2447,7 +2462,7 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encoder, self);
     if (facade) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(facade).geometry = Renderer().handles.at(texture).geometry;
+        Renderer().handles.at(facade).geometry = Renderer().handles.at(firstTexture).geometry;
     }
     return Autorelease(facade);
 }

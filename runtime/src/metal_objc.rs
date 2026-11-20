@@ -70,7 +70,7 @@ pub struct HmMetalRegion {
 /// than silently discarded.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HmMetalRenderPassInfo {
+pub struct HmMetalRenderPassColorInfo {
     pub texture: u64,
     pub level: u64,
     pub slice: u64,
@@ -82,6 +82,12 @@ pub struct HmMetalRenderPassInfo {
     pub clear_green: f64,
     pub clear_blue: f64,
     pub clear_alpha: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalRenderPassInfo {
+    pub colors: [HmMetalRenderPassColorInfo; 8],
     pub render_target_array_length: u64,
     pub render_target_width: u64,
     pub render_target_height: u64,
@@ -1045,37 +1051,43 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
         if attachment_info.is_null() {
             return Err("null render pipeline color attachment".into());
         }
-        let info = unsafe { *attachment_info };
         let vertex = unsafe { handle_ref::<Function>(vertex, "vertex function")? };
         let fragment = unsafe { handle_ref::<Function>(fragment, "fragment function")? };
         fn raw(value: u64) -> Result<u32, String> {
             u32::try_from(value).map_err(|e| e.to_string())
         }
-        let pixel_format =
-            PixelFormat::try_from(raw(info.pixel_format)?).map_err(|e| e.to_string())?;
-        let mut color = ColorAttachmentDescriptor::new(pixel_format);
-        color.blending_enabled = info.blending_enabled != 0;
-        color.source_rgb_blend_factor =
-            BlendFactor::try_from(raw(info.source_rgb_blend_factor)?).map_err(|e| e.to_string())?;
-        color.destination_rgb_blend_factor =
-            BlendFactor::try_from(raw(info.destination_rgb_blend_factor)?)
-                .map_err(|e| e.to_string())?;
-        color.rgb_blend_operation =
-            BlendOperation::try_from(raw(info.rgb_blend_operation)?).map_err(|e| e.to_string())?;
-        color.source_alpha_blend_factor =
-            BlendFactor::try_from(raw(info.source_alpha_blend_factor)?)
-                .map_err(|e| e.to_string())?;
-        color.destination_alpha_blend_factor =
-            BlendFactor::try_from(raw(info.destination_alpha_blend_factor)?)
-                .map_err(|e| e.to_string())?;
-        color.alpha_blend_operation = BlendOperation::try_from(raw(info.alpha_blend_operation)?)
-            .map_err(|e| e.to_string())?;
-        color.write_mask =
-            ColorWriteMask::try_from(raw(info.write_mask)?).map_err(|e| e.to_string())?;
         let mut descriptor =
             RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
         descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
-        descriptor.color_attachments[0] = Some(color);
+        // The facade supplies all eight Metal slots, including unused gaps.
+        let attachments = unsafe { std::slice::from_raw_parts(attachment_info, 8) };
+        for (slot, info) in descriptor.color_attachments.iter_mut().zip(attachments) {
+            if info.pixel_format == 0 {
+                continue;
+            }
+            let pixel_format =
+                PixelFormat::try_from(raw(info.pixel_format)?).map_err(|e| e.to_string())?;
+            let mut color = ColorAttachmentDescriptor::new(pixel_format);
+            color.blending_enabled = info.blending_enabled != 0;
+            color.source_rgb_blend_factor =
+                BlendFactor::try_from(raw(info.source_rgb_blend_factor)?).map_err(|e| e.to_string())?;
+            color.destination_rgb_blend_factor =
+                BlendFactor::try_from(raw(info.destination_rgb_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.rgb_blend_operation =
+                BlendOperation::try_from(raw(info.rgb_blend_operation)?).map_err(|e| e.to_string())?;
+            color.source_alpha_blend_factor =
+                BlendFactor::try_from(raw(info.source_alpha_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.destination_alpha_blend_factor =
+                BlendFactor::try_from(raw(info.destination_alpha_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.alpha_blend_operation = BlendOperation::try_from(raw(info.alpha_blend_operation)?)
+                .map_err(|e| e.to_string())?;
+            color.write_mask =
+                ColorWriteMask::try_from(raw(info.write_mask)?).map_err(|e| e.to_string())?;
+            *slot = Some(color);
+        }
         if attribute_count != 0 {
             if attributes.is_null() || (layout_count != 0 && layouts.is_null()) {
                 return Err("null vertex descriptor array".into());
@@ -1340,24 +1352,26 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
         }
         let info = unsafe { *pass_info };
         let mut pass = RenderPassDescriptor::new();
-        let color = &mut pass.color_attachments[0];
-        if info.texture != 0 {
+        for (color, slot) in pass.color_attachments.iter_mut().zip(info.colors) {
+            if slot.texture == 0 {
+                continue;
+            }
             color.texture =
-                Some(unsafe { handle_ref::<Texture>(info.texture, "texture")? }.clone());
+                Some(unsafe { handle_ref::<Texture>(slot.texture, "texture")? }.clone());
+            color.level = slot.level;
+            color.slice = slot.slice;
+            color.depth_plane = slot.depth_plane;
+            color.load_action = LoadAction::from_raw(slot.load_action).map_err(|e| e.to_string())?;
+            color.store_action = StoreAction::from_raw(slot.store_action).map_err(|e| e.to_string())?;
+            color.store_action_options =
+                StoreActionOptions::from_raw(slot.store_action_options).map_err(|e| e.to_string())?;
+            color.clear_color = ClearColor::new(
+                slot.clear_red,
+                slot.clear_green,
+                slot.clear_blue,
+                slot.clear_alpha,
+            );
         }
-        color.level = info.level;
-        color.slice = info.slice;
-        color.depth_plane = info.depth_plane;
-        color.load_action = LoadAction::from_raw(info.load_action).map_err(|e| e.to_string())?;
-        color.store_action = StoreAction::from_raw(info.store_action).map_err(|e| e.to_string())?;
-        color.store_action_options =
-            StoreActionOptions::from_raw(info.store_action_options).map_err(|e| e.to_string())?;
-        color.clear_color = ClearColor::new(
-            info.clear_red,
-            info.clear_green,
-            info.clear_blue,
-            info.clear_alpha,
-        );
         pass.render_target_array_length = info.render_target_array_length;
         pass.render_target_width = info.render_target_width;
         pass.render_target_height = info.render_target_height;
@@ -1611,6 +1625,54 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
 #[cfg(test)]
 mod volume_texture_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
+    fn render_pass_keeps_sparse_color_slots_and_independent_clears() {
+        struct DeviceHandle(u64);
+        impl Drop for DeviceHandle {
+            fn drop(&mut self) {
+                unsafe { hm_metal_objc_device_release(self.0) };
+            }
+        }
+        let handle = DeviceHandle(hm_metal_objc_device_create());
+        let device = unsafe { handle_ref::<Device>(handle.0, "device") }.unwrap();
+        let queue = device.new_command_queue().unwrap();
+        let command = queue.command_buffer().unwrap();
+        let mut descriptor = TextureDescriptor::texture_2d(PixelFormat::BGRA8Unorm, 2, 2, false);
+        descriptor.usage = TextureUsage::try_from(4).unwrap(); // MTLTextureUsageRenderTarget
+        let first = device.new_texture(&descriptor).unwrap();
+        let third = device.new_texture(&descriptor).unwrap();
+        let mut info = HmMetalRenderPassInfo::default();
+        for (slot, texture, red, green) in [(0, &first, 1.0, 0.0), (2, &third, 0.0, 1.0)] {
+            info.colors[slot] = HmMetalRenderPassColorInfo {
+                texture: texture as *const Texture as u64,
+                load_action: LoadAction::Clear.raw(),
+                store_action: StoreAction::Store.raw(),
+                clear_red: red,
+                clear_green: green,
+                clear_alpha: 1.0,
+                ..Default::default()
+            };
+        }
+        let command_handle = &command as *const CommandBuffer as u64;
+        let encoder = unsafe { hm_metal_objc_command_buffer_render_encoder(command_handle, &info) };
+        assert_ne!(encoder, 0);
+        assert_eq!(unsafe { hm_metal_objc_encoder_end(encoder) }, 0);
+        assert_eq!(unsafe { hm_metal_objc_command_buffer_commit(command_handle) }, 0);
+        assert_eq!(unsafe { hm_metal_objc_command_buffer_wait(command_handle, 2000) }, 0);
+        let region = HmMetalRegion { width: 2, height: 2, depth: 1, ..Default::default() };
+        for (texture, pixel) in [(&first, [0, 0, 255, 255]), (&third, [0, 255, 0, 255])] {
+            let mut bytes = [0u8; 16];
+            assert_eq!(unsafe {
+                hm_metal_objc_texture_get_bytes(
+                    texture as *const Texture as u64, bytes.as_mut_ptr().cast(), bytes.len(),
+                    8, 16, &region, 0, 0,
+                )
+            }, 0);
+            assert!(bytes.chunks_exact(4).all(|actual| actual == pixel));
+        }
+    }
 
     #[test]
     #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
