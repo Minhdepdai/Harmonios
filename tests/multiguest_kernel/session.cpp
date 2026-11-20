@@ -8,7 +8,7 @@
 #include <cmath>
 #include <sstream>
 using namespace hm::probe;
-namespace hm::probe { bool PopGuestTouch(int32_t &,double &,double &); }
+namespace hm::probe { bool PopGuestTouch(GuestTouchEvent &); }
 std::string RunGuestSessionProbe() {
     GuestSessionState a,b;
     auto *pa=hm_process_create(701,1,1701),*pb=hm_process_create(702,1,1702);
@@ -45,8 +45,8 @@ std::string RunGuestSessionProbe() {
                 CurrentSession().g_rsBootstrapSlot=marker+7;
                 CurrentSession().appCodeWitnessPc=marker+i;
                 if (!DispatchSessionTouch(session,0,marker+i,marker+2*i)) passed=false;
-                int32_t type=-1;double x=0,y=0;
-                if (!PopGuestTouch(type,x,y)||type!=0||x!=marker+i||y!=marker+2*i||CurrentSession().g_activeProcess!=session.g_activeProcess) passed=false;
+                GuestTouchEvent touch {};
+                if (!PopGuestTouch(touch)||touch.type!=0||touch.x!=marker+i||touch.y!=marker+2*i||!touch.timestampNs||CurrentSession().g_activeProcess!=session.g_activeProcess) passed=false;
                 if (CurrentSession().g_establishedWindow!=marker||CurrentSession().g_rsBootstrapSlot!=marker+7) passed=false;
                 if (renderer.defaultDevice!=reinterpret_cast<void *>(marker)||renderer.entries.rendererQueueKey!=reinterpret_cast<void *>(marker+8)||renderer.facadeClasses[0]!=reinterpret_cast<void *>(marker+16)||renderer.handles.size()!=1||renderer.handles.at(renderer.defaultDevice).handle!=marker||renderer.runtimeError!=std::to_string(marker)) passed=false;
                 GuestWaitLeave();
@@ -61,8 +61,8 @@ std::string RunGuestSessionProbe() {
     if (DispatchSessionTouch(b,-1,0,0)||DispatchSessionTouch(b,0,NAN,0)) passed=false;
     CancelGuestSession(a);
     bool cancelIsolated=!a.g_guestTouchPending&&a.g_establishedWindow==0&&b.g_guestTouchPending&&b.g_establishedWindow==20000;
-    {GuestSessionScope scope(a);int32_t t;double x,y;if(PopGuestTouch(t,x,y))passed=false;}
-    {GuestSessionScope scope(b);int32_t t;double x,y;if(!PopGuestTouch(t,x,y)||t!=0||x!=21||y!=22)passed=false;}
+    {GuestSessionScope scope(a);GuestTouchEvent touch {};if(PopGuestTouch(touch))passed=false;}
+    {GuestSessionScope scope(b);GuestTouchEvent touch {};if(!PopGuestTouch(touch)||touch.type!=0||touch.x!=21||touch.y!=22||!touch.timestampNs)passed=false;}
     {GuestSessionScope scope(a);SetSessionProcess(nullptr);}
     {GuestSessionScope scope(b);CancelGuestSession(b);SetSessionProcess(nullptr);}
     hm_process_destroy(pa);hm_process_destroy(pb);

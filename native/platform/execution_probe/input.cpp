@@ -1,5 +1,6 @@
 #include "internal.h"
 #include <cmath>
+#include <ctime>
 
 namespace hm::probe {
 
@@ -8,7 +9,7 @@ bool HasPendingGuestTouch()
     return CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
 }
 
-bool PopGuestTouch(int32_t &type, double &x, double &y)
+bool PopGuestTouch(GuestTouchEvent &event)
 {
     std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
     if (CurrentSession().guestTouchQueue.empty()) {
@@ -16,11 +17,8 @@ bool PopGuestTouch(int32_t &type, double &x, double &y)
         if (CurrentSession().g_activeProcess) hm_process_set_touch_pending(CurrentSession().g_activeProcess, false);
         return false;
     }
-    const auto ev = CurrentSession().guestTouchQueue.front();
+    event = CurrentSession().guestTouchQueue.front();
     CurrentSession().guestTouchQueue.pop_front();
-    type = ev.type;
-    x = ev.x;
-    y = ev.y;
     const bool hasMore = !CurrentSession().guestTouchQueue.empty();
     CurrentSession().g_guestTouchPending.store(hasMore, std::memory_order_release);
     if (!hasMore && CurrentSession().g_activeProcess) hm_process_set_touch_pending(CurrentSession().g_activeProcess, false);
@@ -63,15 +61,18 @@ extern "C" void hm_graphics_wait_enter()
 extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
 {
     if (type < 0 || type > 3 || !std::isfinite(x) || !std::isfinite(y)) return false;
+    timespec now {};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
+    const GuestTouchEvent event {type, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
     std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
         "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f process=%{public}p",
         type, x, y, CurrentSession().g_activeProcess);
     if (type == 2 && !CurrentSession().guestTouchQueue.empty() && CurrentSession().guestTouchQueue.back().type == 2) {
-        CurrentSession().guestTouchQueue.back() = {type, x, y};
+        CurrentSession().guestTouchQueue.back() = event;
     } else {
         if (CurrentSession().guestTouchQueue.size() >= 64) CurrentSession().guestTouchQueue.pop_front();
-        CurrentSession().guestTouchQueue.push_back({type, x, y});
+        CurrentSession().guestTouchQueue.push_back(event);
     }
     CurrentSession().g_guestTouchPending.store(true, std::memory_order_release);
     if (CurrentSession().g_activeProcess) {

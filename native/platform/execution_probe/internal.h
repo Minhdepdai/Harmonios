@@ -221,7 +221,7 @@ extern thread_local size_t keventCallCount;
 extern thread_local size_t keventCallDropped;
 extern thread_local UiSnapshot uiSnapshot;
 bool HasPendingGuestTouch();
-bool PopGuestTouch(int32_t &type, double &x, double &y);
+bool PopGuestTouch(GuestTouchEvent &event);
 extern thread_local bool inspectingUiSnapshot;
 extern thread_local bool appearanceForwarded;
 extern thread_local uint64_t faultVolatile[11];

@@ -31,6 +31,8 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
     }
     if (!std::strcmp(name, "_method_setImplementation")) return base + 4394028ULL;
     return 0;
+    // UIKit's objc_direct hit-test method is outside the selector table.
+    if (!std::strcmp(name, "UITouch.rehitTest")) return base + 0x5ea7010ULL;
 }
 
 // Minimal Objective-C call bridge used by the workspace configuration block.

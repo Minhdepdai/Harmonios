@@ -12,7 +12,7 @@ struct HmProcess;
 namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; }
 namespace hm::probe {
 struct GuestWorkers;
-struct GuestTouchEvent { int32_t type; double x, y; };
+struct GuestTouchEvent { int32_t type; double x, y; uint64_t timestampNs; };
 struct XpcServiceNameAudit {
     char name[256] {};
     uint8_t request[512] {}, vectors[48] {};

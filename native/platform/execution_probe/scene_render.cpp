@@ -66,9 +66,9 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
     if (!touchClass) return;
 
 
-    int32_t type = 0;
-    double touchX = 0, touchY = 0;
-    while (PopGuestTouch(type, touchX, touchY)) {
+    GuestTouchEvent input {};
+    while (PopGuestTouch(input)) {
+        const auto [type, touchX, touchY, timestampNs] = input;
         long long phase = 0;
         switch (type) {
             case 0: phase = 0; break; // Began
@@ -121,7 +121,8 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         // A pressed switch can change its hit-test geometry; retargeting Up
         // loses the recognizers that received Down.
         void *targetView = phase == 0 ? nullptr : callObject(touch, "view");
-        if (!targetView) {
+        void *boundResponder = phase == 0 ? nullptr : callObject(touch, "_responder");
+        if (!targetView && !boundResponder) {
             if (hitTestImp) {
                 targetView = reinterpret_cast<HitTestFn>(hitTestImp)(window, selector("hitTest:withEvent:"), touchX, touchY, event);
             }
@@ -142,14 +143,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             reinterpret_cast<SetTapFn>(setTapImp)(touch, selector("setTapCount:"), 1ULL);
         }
 
-        timespec nowTs {};
-        double nowSec = 0.0;
-        if (!clock_gettime(CLOCK_MONOTONIC, &nowTs)) {
-            nowSec = nowTs.tv_sec + nowTs.tv_nsec * 1e-9;
-        }
+        const double touchTime = static_cast<double>(timestampNs) * 1e-9;
         void *setTsImp = lookup(touch, "setTimestamp:");
         if (setTsImp) {
-            reinterpret_cast<SetTsFn>(setTsImp)(touch, selector("setTimestamp:"), nowSec);
+            reinterpret_cast<SetTsFn>(setTsImp)(touch, selector("setTimestamp:"), touchTime);
         }
 
         if (phase == 0 && lookup(touch, "_setIsFirstTouchForView:")) {
@@ -158,7 +155,12 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         void *handEvent = nullptr;
         if (createDigitizer && createFinger && setInteger && appendEvent && machAbs) {
+            // On Harmony, Darwin's guest timebase is one tick per nanosecond.
+#if defined(__APPLE__)
             const uint64_t mTime = machAbs();
+#else
+            const uint64_t mTime = timestampNs;
+#endif
             const uint32_t mask = (phase == 1) ? 4 : (1 | 2);
             const bool isTouching = phase != 3 && phase != 4;
 #if !defined(__APPLE__)
@@ -188,6 +190,19 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         if (event) {
             callObject(event, "_clearTouches");
+            if (phase == 0 && CurrentSession().logicalPid && hm_guest_pac_is_stripped()) {
+                using Rehit = void *(*)(void *, void *, bool);
+                const auto rehit = reinterpret_cast<Rehit>(GuestObjcRuntimeSymbol("UITouch.rehitTest"));
+                void *container = rehit ? rehit(touch, event, true) : nullptr;
+                if (container) {
+                    callObjects(touch, "_setResponder:", container);
+                    callObjects(event, "_addGestureRecognizersFromContainer:toTouch:", container, touch);
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                    "Native hit-test: responder=%{public}p class=%{public}s view=%{public}p gestures=%{public}lu",
+                    container, container ? getClassName(getObjectClass(container)) : "nil",
+                    targetView, callCount(callObject(touch, "gestureRecognizers"), "count"));
+            }
             void *addTouchImp = lookup(event, "_addTouch:forDelayedDelivery:");
             if (addTouchImp) {
                 reinterpret_cast<AddTouchFn>(addTouchImp)(event, selector("_addTouch:forDelayedDelivery:"), touch, false);
@@ -195,6 +210,9 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 callObjects(event, "_addTouch:", touch);
             }
 
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                "Touch source time: phase=%{public}lld ns=%{public}llu responder=%{public}p",
+                phase, (unsigned long long)timestampNs, callObject(touch, "_responder"));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
                 type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
