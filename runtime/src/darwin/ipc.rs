@@ -1562,6 +1562,7 @@ mod tests {
         assert_eq!(message2(&process, &frame), Some(0));
         let failed = &memory[message_address..];
         assert_eq!(word(failed, 0), 0x1200);
+        assert_eq!(word(failed, 20), 0x2000_0000);
         assert_eq!(&failed[44..50], b"error\0");
         assert_eq!(word(failed, 52), 0x3000); // signed int64 ESRCH
         assert_eq!(quad(failed, 56), 3);
@@ -1572,7 +1573,7 @@ mod tests {
         let result = &memory[message_address..];
         let size = word(result, 4) as usize;
         assert_eq!(word(result, 12), reply);
-        assert_eq!(word(result, 20), 0x3000_0000);
+        assert_eq!(word(result, 20), 0x2000_0000);
         assert_eq!(word(result, 24), 1); // complex Mach body, one descriptor
         assert!(process.ports.has_send(word(result, 28)));
         assert_eq!(word(result, 36), 17 << 16);

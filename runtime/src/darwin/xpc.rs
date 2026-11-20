@@ -26,6 +26,8 @@ const RCV_TOO_LARGE: u32 = 0x10004004;
 const RCV_INVALID_DATA: u32 = 0x10004008;
 const RCV_BODY_VM_SPACE: u32 = 0x1000400c | 0x1000;
 const GUEST_PAGE_SIZE: u64 = 0x4000;
+const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = 0x4000_00cf;
+const XPC_PIPE_REPLY: u32 = 0x2000_0000;
 const REPLY_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
@@ -579,6 +581,11 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         }
         let payload = request.get(24..)?;
         if let Some(name) = bootstrap_lookup_name(payload) {
+            let destination = frame.arguments[3] as u32;
+            let is_pipe_lookup = id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
+                && destination != 0
+                && (destination == process.bootstrap_port.load(Ordering::Acquire)
+                    || destination == buffers.pipe_port);
             let name_str =
                 std::str::from_utf8(name.strip_suffix(b"\0").unwrap_or(name)).unwrap_or("");
             if let Some(console) = process.console {
@@ -609,7 +616,11 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                     }
                 }
                 if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                    bootstrap_lookup_error(reply, reply_port, process)
+                    let length = bootstrap_lookup_error(reply, reply_port, process);
+                    if is_pipe_lookup {
+                        put(reply, 20, XPC_PIPE_REPLY);
+                    }
+                    length
                 }) {
                     return Some(SEND_TIMED_OUT);
                 }
@@ -645,13 +656,17 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             if let Some(service) = matched_service {
                 if let Some(service_port) = service.bootstrap_port(process) {
                     if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
-                        bootstrap_service_reply(
+                        let length = bootstrap_service_reply(
                             reply,
                             reply_port,
                             service_port,
                             process.pid,
                             process.thread_id as u32,
-                        )
+                        );
+                        if is_pipe_lookup {
+                            put(reply, 20, XPC_PIPE_REPLY);
+                        }
+                        length
                     }) {
                         return Some(SEND_TIMED_OUT);
                     }
@@ -2183,10 +2198,11 @@ mod tests {
     }
 
     #[test]
-    fn xpc_bootstrap_lookup_207_resolves_the_render_server_alias() {
+    fn xpc_bootstrap_pipe_returns_native_reply_id() {
         let mut process = Process::new(42, 1, 99);
         let mut memory = [0u8; 8192];
         process.copy_in = Some(read);
+        process.copy_out = Some(write);
         process.host_context = memory.as_mut_ptr().cast();
         let reply_port = process.ports.construct(0x1000).unwrap();
         let service = process
@@ -2194,21 +2210,48 @@ mod tests {
             .get_service_by_name("com.apple.CARenderServer")
             .unwrap();
         let service_port = service.bootstrap_port(&process).unwrap();
-        let mut payload = [0x4058_5043u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
-        payload.extend(dict(&[
-            ("name", text("com.apple.CARenderServer")),
-            ("flags", number(0)),
-        ]));
         let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
-        let frame = vector(&mut memory, bootstrap, reply_port, 207, 0x1513, &payload);
-        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
-        process.xpc.with(|buffers| {
-            assert_eq!(buffers.reply_count, 1);
-            let reply = &buffers.replies[0];
-            assert_eq!(reply.port, reply_port);
-            assert_eq!(word(&reply.bytes, 28), Some(service_port));
-            assert_eq!(word(&reply.bytes, 36), Some(17 << 16));
-        });
+        for (name, id, expected_id, lookup_succeeds) in [
+            ("com.apple.CARenderServer", 0x4000_00cf, 0x2000_0000, true),
+            ("missing.service", 0x4000_00cf, 0x2000_0000, false),
+            ("com.apple.CARenderServer", 207, 0x3000_0000, true),
+        ] {
+            let mut payload = [0x4058_5043u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
+            payload.extend(dict(&[("name", text(name)), ("flags", number(0))]));
+            let bits = 0x1513;
+            let request_size = 24 + payload.len();
+            for (index, value) in [bits, 0, bootstrap, reply_port, 0, id].into_iter().enumerate() {
+                put(&mut memory, index * 4, value);
+            }
+            memory[24..request_size].copy_from_slice(&payload);
+            let frame = TrapFrame {
+                number: -47,
+                arguments: [
+                    0,
+                    0x4_0300_4207,
+                    ((request_size as u64) << 32) | u64::from(bits),
+                    (u64::from(reply_port) << 32) | u64::from(bootstrap),
+                    u64::from(id) << 32,
+                    u64::from(reply_port) << 32,
+                    256,
+                    0,
+                ],
+                ..Default::default()
+            };
+            assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
+            assert_eq!(word(&memory, 12), Some(reply_port));
+            assert_eq!(word(&memory, 20), Some(expected_id));
+            let length = word(&memory, 4).unwrap() as usize;
+            assert_eq!(word(&memory, length + 4), Some(52));
+            if lookup_succeeds {
+                assert_eq!(word(&memory, 24), Some(1));
+                assert_eq!(word(&memory, 28), Some(service_port));
+                assert_eq!(word(&memory, 36), Some(17 << 16));
+            } else {
+                let reply = value(&memory[..length], &mut 32, 0, &mut 256).unwrap();
+                assert_eq!(integer(dictionary_get(reply, b"error").unwrap()), Some(3));
+            }
+        }
     }
 
     #[test]
