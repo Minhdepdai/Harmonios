@@ -24,6 +24,8 @@ const SEND_INVALID_DEST: u32 = 0x10000003;
 const SEND_TIMED_OUT: u32 = 0x10000004;
 const RCV_TOO_LARGE: u32 = 0x10004004;
 const RCV_INVALID_DATA: u32 = 0x10004008;
+const RCV_BODY_VM_SPACE: u32 = 0x1000400c | 0x1000;
+const GUEST_PAGE_SIZE: u64 = 0x4000;
 const REPLY_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_CAPACITY: usize = 8;
 const LOCAL_MESSAGE_BODY_CAPACITY: usize = 4096;
@@ -95,6 +97,7 @@ struct PendingReply {
     length: usize,
     port: u32,
     sender: ReplySender,
+    out_of_line: Option<&'static [u8]>,
 }
 
 impl Default for PendingReply {
@@ -104,6 +107,7 @@ impl Default for PendingReply {
             length: 0,
             port: 0,
             sender: ReplySender::LocalProcess,
+            out_of_line: None,
         }
     }
 }
@@ -239,6 +243,7 @@ impl Buffers {
         reply.bytes.fill(0);
         reply.port = port;
         reply.sender = sender;
+        reply.out_of_line = None;
         reply.length = build(&mut reply.bytes);
         self.reply_count += 1;
         true
@@ -675,25 +680,41 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
         let remote_dest = frame.arguments[3] as u32;
         for service in process.bootstrap_namespace.all_services() {
             let mut temp_reply = [0u8; 512];
-            match service.handle_mach(request, remote_dest, process, &mut temp_reply) {
+            let (reply_len, out_of_line) = match service.handle_mach(
+                request,
+                remote_dest,
+                process,
+                &mut temp_reply,
+            ) {
                 Some(MachServiceResult::Accepted) => return Some(0),
-                Some(MachServiceResult::Reply(reply_len)) => {
-                    if reply_len > temp_reply.len() {
+                Some(MachServiceResult::Reply(length)) => (length, None),
+                Some(MachServiceResult::ReplyWithOutOfLine(length, payload)) => {
+                    if length < 44
+                        || payload.is_empty()
+                        || payload.len() as u64 > GUEST_PAGE_SIZE
+                        || !process.ports.has_receive(reply_port)
+                    {
                         return Some(INVALID_DATA);
                     }
-                    if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                        reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                        reply_len
-                    }) {
-                        return Some(SEND_TIMED_OUT);
-                    }
-                    process.workqueue.machport_message_arrived(reply_port);
-                    process.workqueue.dispatch_manager_message_arrived();
-                    process.xpc.notify();
-                    return Some(0);
+                    (length, Some(payload))
                 }
-                None => {}
+                None => continue,
+            };
+            if reply_len > temp_reply.len() {
+                return Some(INVALID_DATA);
             }
+            let index = buffers.reply_count;
+            if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
+                reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
+                reply_len
+            }) {
+                return Some(SEND_TIMED_OUT);
+            }
+            buffers.replies[index].out_of_line = out_of_line;
+            process.workqueue.machport_message_arrived(reply_port);
+            process.workqueue.dispatch_manager_message_arrived();
+            process.xpc.notify();
+            return Some(0);
         }
         if id != 0x4000_0000 && id != 207 || word(request, 0)? & 0x8000_ffff != 0x1513 {
             return None;
@@ -1412,6 +1433,23 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
 }
 
+fn copy_out_of_line(process: &Process, write: super::CopyOut, bytes: &[u8]) -> Result<u64, u32> {
+    let (Some(map), Some(deallocate)) = (process.vm_map, process.vm_deallocate) else {
+        return Err(RCV_BODY_VM_SPACE);
+    };
+    let mut address = 0;
+    // Allocate in the recipient's own map. The guest can now release it using
+    // its normal vm_deallocate call.
+    if unsafe { map(process.host_context, &mut address, GUEST_PAGE_SIZE, GUEST_PAGE_SIZE - 1, 1, 3) } != 0 {
+        return Err(RCV_BODY_VM_SPACE);
+    }
+    if unsafe { write(process.host_context, address, bytes.as_ptr(), bytes.len()) } != 0 {
+        unsafe { deallocate(process.host_context, address, GUEST_PAGE_SIZE) };
+        return Err(RCV_INVALID_DATA);
+    }
+    Ok(address)
+}
+
 fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 || a[2] != 0 {
@@ -1426,13 +1464,28 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         if (a[6] as u32 as usize) < length + trailer {
             return Some(RCV_TOO_LARGE);
         }
-        {
-            let sender = buffers.replies[index].sender;
-            let reply = &mut buffers.replies[index].bytes;
-            encode_trailer(process, reply, length, trailer, sender);
-            if unsafe { write(process.host_context, a[0], reply.as_ptr(), length + trailer) } != 0 {
-                return Some(RCV_INVALID_DATA);
+        let reply = &mut buffers.replies[index];
+        let mut mapping = None;
+        if let Some(payload) = reply.out_of_line {
+            match copy_out_of_line(process, write, payload) {
+                Ok(address) => {
+                    reply.bytes[28..36].copy_from_slice(&address.to_le_bytes());
+                    mapping = Some(address);
+                }
+                Err(RCV_BODY_VM_SPACE) => {
+                    buffers.remove_reply(index);
+                    return Some(RCV_BODY_VM_SPACE);
+                }
+                Err(error) => return Some(error),
             }
+        }
+        encode_trailer(process, &mut reply.bytes, length, trailer, reply.sender);
+        if unsafe { write(process.host_context, a[0], reply.bytes.as_ptr(), length + trailer) } != 0 {
+            if let (Some(address), Some(deallocate)) = (mapping, process.vm_deallocate) {
+                unsafe { deallocate(process.host_context, address, GUEST_PAGE_SIZE) };
+                reply.bytes[28..36].fill(0);
+            }
+            return Some(RCV_INVALID_DATA);
         }
         buffers.remove_reply(index);
         Some(0)
@@ -2033,11 +2086,40 @@ mod tests {
 
     #[test]
     fn render_server_receives_a_scalar_request_with_zero_header_size() {
+        #[repr(C)]
+        struct Host {
+            memory: [u8; 8192],
+            maps: u32,
+            unmaps: u32,
+        }
+        unsafe extern "C" fn map(
+            context: *const c_void, address: *mut u64, size: u64, mask: u64,
+            flags: u32, protection: u32,
+        ) -> u32 {
+            assert_eq!((size, mask, flags, protection), (0x4000, 0x3fff, 1, 3));
+            (*(context as *mut Host)).maps += 1;
+            *address = 0x4000;
+            0
+        }
+        unsafe extern "C" fn deallocate(context: *const c_void, address: u64, size: u64) -> u32 {
+            assert_eq!((address, size), (0x4000, 0x4000));
+            (*(context as *mut Host)).unmaps += 1;
+            0
+        }
+        unsafe extern "C" fn write_mapped(
+            context: *const c_void, address: u64, data: *const u8, size: usize,
+        ) -> u32 {
+            write(context, if address == 0x4000 { 4096 } else { address }, data, size)
+        }
         let mut process = Process::new(42, 1, 99);
-        let mut memory = [0u8; 8192];
+        let mut host = Host { memory: [0; 8192], maps: 0, unmaps: 0 };
         process.copy_in = Some(read);
-        process.copy_out = Some(write);
-        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write_mapped);
+        process.vm_map = Some(map);
+        process.vm_deallocate = Some(deallocate);
+        process.host_context = (&mut host as *mut Host).cast();
+        process.display_width = 1272;
+        process.display_height = 2860;
         let render_server = process
             .bootstrap_namespace
             .get_service_by_name("com.apple.CARenderServer")
@@ -2049,7 +2131,7 @@ mod tests {
         let id = 0x9d27; // QuartzCore CASGetDisplays
         let bits = 0x131513;
         for (i, word) in [bits, 0, render_server, reply_port, voucher, id].into_iter().enumerate() {
-            put(&mut memory, i * 4, word);
+            put(&mut host.memory, i * 4, word);
         }
         let frame = TrapFrame {
             number: -47,
@@ -2066,14 +2148,38 @@ mod tests {
             ..Default::default()
         };
         // A different nonzero header size still fails before the service.
-        put(&mut memory, 4, 40);
+        put(&mut host.memory, 4, 40);
         assert_eq!(super::super::ipc::message2(&process, &frame), Some(INVALID_DATA));
-        put(&mut memory, 4, 0);
-        assert_eq!(super::super::ipc::message2(&process, &frame), Some(0));
-        assert_eq!(word(&memory, 4), Some(36));
-        assert_eq!(word(&memory, 12), Some(reply_port));
-        assert_eq!(word(&memory, 20), Some(id + 100));
-        assert_eq!(word(&memory, 32), Some((-304i32) as u32));
+        put(&mut host.memory, 4, 0);
+        let mut too_small = frame;
+        too_small.arguments[6] = 63;
+        assert_eq!(super::super::ipc::message2(&process, &too_small), Some(RCV_TOO_LARGE));
+        assert_eq!(host.maps, 0);
+
+        let mut receive = too_small;
+        receive.arguments[1] = 2;
+        receive.arguments[2] = 0;
+        receive.arguments[6] = 64;
+        receive.arguments[0] = 8190;
+        assert_eq!(receive_once(&process, &receive), Some(RCV_INVALID_DATA));
+        assert_eq!((host.maps, host.unmaps), (1, 1));
+        receive.arguments[0] = 0;
+        assert_eq!(receive_once(&process, &receive), Some(0));
+        assert_eq!((host.maps, host.unmaps), (2, 1));
+        assert_eq!(receive_once(&process, &receive), None);
+        let memory = &host.memory;
+        assert_eq!(word(memory, 0), Some(0x8000_1200));
+        assert_eq!(word(memory, 4), Some(56));
+        assert_eq!(word(memory, 12), Some(reply_port));
+        assert_eq!(word(memory, 20), Some(id + 100));
+        assert_eq!(word(memory, 24), Some(1));
+        assert_eq!(u64::from_le_bytes(memory[28..36].try_into().unwrap()), 0x4000);
+        assert_eq!(&memory[36..40], &[1, 1, 0, 1]);
+        assert_eq!(word(memory, 40), word(memory, 52));
+        assert_eq!(word(memory, 60), Some(8));
+        let length = word(memory, 40).unwrap() as usize;
+        let payload = std::str::from_utf8(&memory[4096..4096 + length]).unwrap();
+        assert!(payload.contains("<key>kCADisplayId</key><integer>1</integer>"));
     }
 
     #[test]

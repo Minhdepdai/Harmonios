@@ -20,6 +20,8 @@ pub enum MachServiceResult {
     Accepted,
     /// Queue this many bytes as the service's real reply message.
     Reply(usize),
+    /// Queue a reply with one 64-bit out-of-line memory descriptor.
+    ReplyWithOutOfLine(usize, &'static [u8]),
 }
 
 pub trait SystemService: Send + Sync + Debug {
