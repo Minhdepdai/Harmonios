@@ -111,3 +111,26 @@ cache。以下目录仍相对于 `artifacts/navigation-20261122/fbs-mode-reverse
 不再把单独调用 `updateDisplays` 或关闭动画作为修复。两个临时源改动均已
 撤回；HDC 已重新安装原 `tsd-source-aligned` HSP，恢复回执在
 `cadisplay-refresh-control/restore-install.log`，恢复后未再次启动 guest。
+
+## QuartzCore 原生显示登记对照
+
+同 cache 的 `query_displays()` 在 `0x1844ea824` 调用 Mach 客户端后自行解析
+plist，区别于仅收取字节的 `CASGetDisplays`。候选以原初始化函数使用的
+锁包裹这次调用，限定到匹配 cache UUID；两个候选都保留了动画。
+
+- `cadisplay-registry-query/`：窗口配置前调用，PID 30337。HSP SHA-256
+  `bf56c716055692a8ca2f06460c45ae2c05619ca6dc812cfaeeafbfd309ebfe21`。
+  调用返回，首帧通过；原生配置仍 0×0、0 Hz，回退虚拟配置。未点验。
+- `cadisplay-late-registry/`：首帧后的正常 before-waiting 中，确认原生端口
+  1027 后调用，PID 32148。HSP SHA-256
+  `b3152c3003740fd82d09bc299d7fa71776558a950bd29db553ba2aed41bb0078`。
+  `registry.log` 显示列表数 1，main display ID 1，`currentMode` 读回
+  0×0；原生 Mach 客户端仍返回 263 字节。没有有效 DisplayInfo 回复
+  的日志。独立短点有 `valueChanged(true)`，12 秒内无回调后帧，状态条
+  仍为全红，见 `tap/result.json`。
+
+这把差异收窄到已能识别 ID 后的模式填充；需要区分详情请求是否发送、
+是否到达服务，以及 QuartzCore 是否消费回复。不要再用列表长度或显示 ID
+推断时序就绪。两项临时改动均撤回，手机再次装回 `tsd-source-aligned`，
+同包恢复安装回执见 `cadisplay-late-registry/restore-install.log`。本轮只
+增量构建 `hmruntime@default`，固定 guest/cache，未重启恢复包。
