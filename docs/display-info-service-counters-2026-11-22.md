@@ -54,3 +54,55 @@ Disk remained about 76 GiB free, above the 9 GiB build start threshold and 8 GiB
 hard floor. The diagnostic HSP remains installed in a live host PID; preserve
 that process until its current state and logs have been collected. Do not clean
 the worktree or rebuild the cache.
+
+## QuartzCore mode decoding and native scene configuration
+
+The old diagnostic host PID 46463 was still live with 9/9/9/9 and frame 4;
+its state was saved before replacement. All subsequent paths below are under
+`artifacts/navigation-20261122/fbs-mode-reverse/`. Each build replaced only
+`hmruntime@default` and reused the installed Toggle guest and cache.
+
+- `display-mode-consumption/`, PID 50480: QuartzCore listed display ID 1,
+  but current and preferred modes were 0x0 at 0 Hz and available modes was
+  empty. The service counters showed 12/12/12/12 after the getter reads.
+  The original cache shard links were broken; small disassembly windows
+  were instead read from the existing `libhm_ioscache.so` with
+  `harmonios cache-disassemble`, without copying the file.
+- `display-mode-update/`, PID 57321: an explicit `-[CADisplay update]`
+  returned; the available-mode list remained empty and rate 0 Hz.
+- `display-rate-length/`, PID 59522: the client check at `0x1845ba558`
+  compared descriptor length at message offset 88 with its inline copy at
+  offset 312 for this string layout. The fourth OOL descriptor was 24 bytes
+  while the inline copy was zero. Both now derive from the same 24-byte
+  rate record. The focused Rust IPC test passed, and on device current,
+  preferred and available modes all read back as 1272x2860 at 60 Hz. FBS
+  still rejected the native configuration because its scale was 2.0 vs.
+  the host's 3.5. The first animated short tap produced a callback, then
+  timed out waiting for a new frame.
+- `display-native-scale/`, PID 61651: FBS's mode override and copy methods
+  held onto the real CADisplay and adopted scale 3.5. Passing logical bounds
+  to `nativeBounds:` divided them by 3.5 a second time, so the debug build
+  rejected the resulting 103.837x233.469 bounds. No tap was tested.
+- `display-native-pixel-bounds/`, PID 63161: passing native pixel bounds
+  produced the expected 363.429x817.143 logical bounds, scale 3.5, and a
+  non-null CADisplay. The screen reported that it shared the configuration,
+  and the window had matching geometry. Cold first frame passed. The first
+  isolated tap produced `valueChanged(true)`, consumed scene events 3/3 and
+  drained touches, but frame 4 was still the last frame after the 12-second
+  gate and the state swatch was red. The verifier stopped on the first
+  failure, so this is not a ten-toggle result. See `display-mode.log` and
+  `tap/result.json` in the candidate directory.
+
+The final candidate HSP SHA-256 is
+`bcca0fb72818230ef92d322ff37fb7a44f86cff86e04320bed8d06a81b11fd40`.
+PID 63161 was left running. The rate-length fix and native configuration
+candidate remain in the worktree along with the temporary getter probe;
+no other staged edits were changed. In this build a usable native display
+mode and the geometry override are insufficient to animate the Toggle.
+Next compare actual scheduler timing inputs against the old zero-tick
+trace. `timingsControl` itself just returns an embedded object's address;
+its existence is not proof of live timing samples. No full acceptance or
+same-package Navigation/Counter retest was performed on this build.
+
+Space remained about 76 GiB free; no cache repack or additional Cargo
+target was needed.
