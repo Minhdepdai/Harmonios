@@ -21,6 +21,7 @@ CASE = 'swiftui.toggle'
 
 def read_evidence(text, pid, image_uuid):
     states, frames, events = {}, [], {}
+    latest_callback = None
     for line in text.splitlines():
         parts = line.split()
         if len(parts) < 3 or parts[2] != str(pid):
@@ -29,14 +30,18 @@ def read_evidence(text, pid, image_uuid):
             tail = line.split('ManagedGuestState:', 1)[1]
             state = json.loads(tail[tail.index('{'):])
             states[state['handle']] = state
-        if 'RecoveryFrames: guest=' + GUEST + ' frames=' in line:
-            frames.extend(json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
         if 'HarmoniosScene:' in line and 'Continuous frame guest=' in line and ' frames=' in line:
-            frames.extend(json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
+            frames.extend((frame, latest_callback) for frame in
+                          json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
+        if 'RecoveryFrames: guest=' + GUEST + ' frames=' in line:
+            # A periodic report can repeat a frame logged before the callback.
+            frames.extend((frame, None) for frame in
+                          json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
         if '[HarmoniosProbe] {' in line:
             event = json.loads(line.split('[HarmoniosProbe] ', 1)[1])
             if event.get('caseId') == CASE and event.get('event') == 'valueChanged':
                 events[event['sequence']] = event
+                latest_callback = event['sequence']
     candidates = [s for s in states.values() if s.get('sourceImageUuid') == image_uuid
                   and s.get('surfaceVisible')]
     if len(candidates) != 1:
@@ -44,11 +49,24 @@ def read_evidence(text, pid, image_uuid):
     state = candidates[0]
     if not state.get('running') or state.get('finished') or state.get('stopRequested'):
         raise RuntimeError('guest terminal or stopping; preserve original process')
-    valid = [f for f in frames if f.get('guestSessionId') == state['handle'] and f.get('presented')
+    valid = [(f, callback) for f, callback in frames
+             if f.get('guestSessionId') == state['handle'] and f.get('presented')
              and not f.get('replayed') and f.get('source') == 'guest-layer-snapshot']
     if not valid:
         raise RuntimeError('no real frame for the selected guest')
-    return state, [events[k] for k in sorted(events)], max(valid, key=lambda f: f['sequenceNumber'])
+    frame = max((f for f, _ in valid), key=lambda f: f['sequenceNumber'])
+    post_callback = {}
+    for f, callback in valid:
+        if callback is None:
+            continue
+        # Continuous logs can contain a frame history. The guest fixture and
+        # OHOS frame recorder both read the host monotonic clock.
+        callback_uptime = events[callback].get('uptime')
+        if (callback_uptime is not None
+                and f.get('timestampNs', 0) > round(callback_uptime * 1_000_000_000)
+                and f['sequenceNumber'] > post_callback.get(callback, 0)):
+            post_callback[callback] = f['sequenceNumber']
+    return state, [events[k] for k in sorted(events)], frame, post_callback
 
 
 def color_fractions(path, region):
@@ -122,7 +140,7 @@ def main():
         return path
 
     try:
-        state, events, frame = evidence('initial')
+        state, events, frame, _ = evidence('initial')
         result['initial'] = {'state': state, 'frame': frame}
         previous_frame = frame['sequenceNumber']
         previous_count = state['validFrameCount']
@@ -146,23 +164,38 @@ def main():
             start = time.monotonic()
             poll = 0
             while True:
-                state, events, frame = evidence(name + '-poll-' + str(poll))
+                state, events, frame, post_callback = evidence(name + '-poll-' + str(poll))
                 poll += 1
                 fresh = [e for e in events if e['sequence'] > sequence]
                 if fresh:
                     if len(fresh) != 1 or bool(fresh[0]['isOn']) != expected:
                         raise RuntimeError('duplicate or incorrect native valueChanged')
-                    if frame['sequenceNumber'] > previous_frame and state['validFrameCount'] > previous_count:
+                    if (post_callback.get(fresh[0]['sequence'], 0) > previous_frame
+                            and state['validFrameCount'] > previous_count):
                         break
                 if time.monotonic() - start >= 12:
-                    raise RuntimeError('short tap lacks a fresh callback and presented frame')
+                    picture = shot(name + '-timeout')
+                    result['timeout'] = {'events': fresh, 'state': state, 'frame': frame,
+                                         'screenshot': picture.name,
+                                         'trackFractions': color_fractions(picture, args.track),
+                                         'stateSwatchFractions': color_fractions(picture, args.state_swatch)
+                                         if args.state_swatch else None}
+                    raise RuntimeError('short tap lacks a presented frame after its callback')
                 time.sleep(.5)
             # Capture a settled real frame, not only the structured callback.
             time.sleep(1)
             picture = shot(name)
-            state, settled, frame = evidence(name + '-settled')
+            state, settled, frame, post_callback = evidence(name + '-settled')
             if [e for e in settled if e['sequence'] > sequence] != fresh:
                 raise RuntimeError('late duplicate callback or rotated evidence; preserve logs')
+            if post_callback.get(fresh[0]['sequence'], 0) <= previous_frame:
+                result['steps'].append({'expectedOn': expected, 'event': fresh[0],
+                    'greenFraction': None, 'screenshot': picture.name,
+                    'stateSwatchFractions': None, 'swiftUIBodyPassed': False,
+                    'state': state, 'frame': frame,
+                    'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
+                    'postCallbackFrame': False, 'passed': False})
+                raise RuntimeError('callback arrived, but no post-callback frame was presented')
             fraction = color_fractions(picture, args.track)['green']
             passed = (fraction > .15) == expected
             swatch = color_fractions(picture, args.state_swatch) if args.state_swatch else None
@@ -170,18 +203,18 @@ def main():
             result['steps'].append({'expectedOn': expected, 'event': fresh[0],
                                     'greenFraction': fraction, 'screenshot': picture.name,
                                     'stateSwatchFractions': swatch, 'swiftUIBodyPassed': body_passed,
-                                    'state': state, 'frame': frame,
+                                    'state': state, 'frame': frame, 'postCallbackFrame': True,
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
                                     'passed': passed})
             if not passed:
                 raise RuntimeError('callback changed but native pixels did not')
+            if body_passed is False:
+                raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
             sequence, current = fresh[0]['sequence'], expected
             previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
         result['nativeToggleInputAcceptance'] = True
         if args.state_swatch:
-            result['swiftUIBodyAcceptance'] = all(step['swiftUIBodyPassed'] for step in result['steps'])
-            if not result['swiftUIBodyAcceptance']:
-                raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
+            result['swiftUIBodyAcceptance'] = True
     except Exception as error:
         result['failure'] = str(error)
         raise
