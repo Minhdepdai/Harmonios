@@ -84,3 +84,30 @@ before-waiting，而 Navigation 能再次进入并呈现。不要重复尝试已
 全程使用命令行。起始可用空间约 76 GiB，未新建 worktree、Cargo target，
 未复制共享 cache 或清理用户产物；后续仍守 9 GiB 构建起始线与 8 GiB
 硬底线。现有未提交实验留在工作区，不与验收工具提交混合。
+
+## 动画开关对照
+
+只构建 `hmruntime@default` 的小签名 HSP，未换原 Toggle HAP 或重建
+cache。以下目录仍相对于 `artifacts/navigation-20261122/fbs-mode-reverse/`。
+
+- `uiview-animation-control/`：在第一次正常 before-waiting 中调用
+  `UIView.setAnimationsEnabled(false)`。签名 HSP SHA-256
+  `d35005b4364003bb6ab9ef73cd3f045a3b86da95f1331d95e60941282c5bd0ea`。
+  冷启 PID 24494，原 Toggle 首帧正常，真机 `areAnimationsEnabled=0`。
+  `tap/result.json` 与 `tap-repeat/result.json` 合计连续十次真实短点，
+  回调、回调后新呈现帧、绿轨道和 SwiftUI 红蓝状态条均交替。只跑了
+  一次冷启动，这是诊断对照，没有动画圆角、滑块轨迹或玻璃验收价值。
+- `cadisplay-refresh-control/`：撤回关闭动画，在读取 `CADisplay.mainDisplay`
+  前调用其自身的 `updateDisplays`。签名 HSP SHA-256
+  `882f8938b33de393e87dcd11c92ddd1fc6562107f14a1ff8cdd5da3bb9bce6f5`。
+  PID 26852 日志确认调用返回，但未记录有效 DisplayInfo 回复；原生
+  configuration 仍 0×0/0 Hz，并回退到 `CADisplay=nil` 的虚拟配置。
+  首帧通过，隔离短点触发 `valueChanged(true)`，队列为零；12 秒内无
+  回调后新帧，截图状态条仍 100% 红。详见 `display.log` 和 `tap/result.json`。
+
+对照把阻塞收窄至启用 UIKit 动画后才走的更新路径，尚不能证明具体哪个
+时钟或对象失效。结合既有三项 UIKit tick 持续为零的证据，下一步追踪
+实际 scheduler 选择显示时钟的分支及其生产者，并用动画保持开启的包验证。
+不再把单独调用 `updateDisplays` 或关闭动画作为修复。两个临时源改动均已
+撤回；HDC 已重新安装原 `tsd-source-aligned` HSP，恢复回执在
+`cadisplay-refresh-control/restore-install.log`，恢复后未再次启动 guest。
