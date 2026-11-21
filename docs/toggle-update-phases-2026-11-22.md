@@ -144,6 +144,30 @@ PID 27404 首点通过，第二点两次补投递及原生手势更新均到达�
 tap 的状态、active touches 与命中对象，区分手势没有再次开始、没有结束，
 和手势已结束但开关拒绝切换。不要用额外更新或改触点替代这项取证。
 
+## 原生识别器时序
+
+`native-switch-recognizer-trace-v2/` HSP SHA-256
+`39ab37b5405400a29b0324c6a0da8e0310e24090d9ce3ccc89f67631e6dbda7b`。
+初版构建失败：当前编译器不允许 lambda 捕获结构化绑定。v2 显式传入
+源时间戳，仅记录 `sendEvent:` 前后识别器状态与触摸数。
+
+PID 29692 第一组输入的源时间间隔约 97 ms，但从客体按下到抬手记录
+相隔约 2.41 秒，抬手前长按识别器从 Possible 变为 Began，随后才有
+`valueChanged(true)` 和蓝色状态条。旧工具将这一步记作通过，不能把它
+当作真正短点。第二组源时间间隔约 106 ms，客体相隔约 154 ms，按下后
+同一识别器有一条活动触摸，抬手前仍为 Possible，无反向回调。
+随后不重启同一 PID，执行 `uitest uiInput longClick 965 973`。源时间
+间隔约 1.506 秒，客体相隔约 1.332 秒，抬手前识别器仍为 Possible，
+未见新增回调。该实验没有持按期间的玻璃像素验收，不能把它计入长按通过。
+
+短点验收新增 `--require-short-recognizer-trace`：冻结包含
+`HarmoniosGesture` 的诊断包后使用，两端记录缺失或抬手前识别器不为
+Possible 均拒绝。用保存的 `tap-order.log` 验证拒绝第一点和残缺记录，
+识别出单独的第二点仍为 Possible（仍缺回调）。实际 `long-order.log`
+表明单纯增加按住时长不能恢复该路径；下一步检查连续 UIKit 更新期间
+原生长按定时器是否注册并得到投递，并避免首次按下与已排队抬手之间的
+全屏读取。当前设备保留 PID 29692，未做同包其他回归。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见

@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import time
 from PIL import Image
@@ -90,6 +91,31 @@ def swatch_agrees(fractions, on):
     return fractions[expected] > .8 and fractions[opposite] < .05
 
 
+def short_press_trace(text, pid, callback_ns, previous_ns):
+    pattern = re.compile(r'HarmoniosGesture: stage=before touch=(\S+) ns=(\d+) '
+                         r'phase=([03]) class=UILongPressGestureRecognizer '
+                         r'recognizer=(\S+) state=(\d+)')
+    contacts = {}
+    for line in text.splitlines():
+        fields = line.split(maxsplit=3)
+        if len(fields) < 4 or fields[2] != str(pid):
+            continue
+        match = pattern.search(line)
+        if not match:
+            continue
+        touch, ns, phase, recognizer, state = match.groups()
+        timestamp = int(ns)
+        if previous_ns < timestamp <= callback_ns:
+            contacts.setdefault((touch, recognizer), {})[phase] = (timestamp, int(state))
+    if not contacts or any(set(phases) != {'0', '3'} for phases in contacts.values()):
+        raise RuntimeError('missing or incomplete long-press recognizer trace')
+    ended_ns = max(phases['3'][0] for phases in contacts.values())
+    states = [phases['3'][1] for phases in contacts.values()]
+    observation = {'endedSourceNs': ended_ns, 'longPressStatesBeforeRelease': states,
+                   'stayedPossible': all(state == 0 for state in states)}
+    return observation
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', required=True)
@@ -104,6 +130,8 @@ def main():
     parser.add_argument('--y', type=int, required=True)
     parser.add_argument('--initial-state', choices=['off', 'on'], required=True)
     parser.add_argument('--rounds', type=int, default=4)
+    parser.add_argument('--require-short-recognizer-trace', action='store_true',
+                        help='require that the native long-press recognizer stayed Possible before release')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20:
         parser.error('rounds must be 1..20')
@@ -125,12 +153,17 @@ def main():
             raise RuntimeError('HDC failure; inspect saved response')
         return text
 
+    latest_log = ''
+
     def evidence(name):
+        nonlocal latest_log
         if h(name + '-pid', 'shell', 'pidof', HOST).strip() != str(args.pid):
             raise RuntimeError('original host changed; no automatic restart')
-        return read_evidence(h(name, 'shell', 'hilog', '-x', '-P', args.pid, '-T',
-                               'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios'),
-                             args.pid, args.image_uuid)
+        tags = 'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios'
+        if args.require_short_recognizer_trace:
+            tags += ',HarmoniosGesture'
+        latest_log = h(name, 'shell', 'hilog', '-x', '-P', args.pid, '-T', tags)
+        return read_evidence(latest_log, args.pid, args.image_uuid)
 
     def shot(name):
         remote = '/data/local/tmp/harmonios-toggle-input-' + name + '.jpeg'
@@ -156,6 +189,7 @@ def main():
             if not swatch_agrees(fractions, current):
                 raise RuntimeError('initial SwiftUI swatch disagrees with requested setup')
         sequence = max((e['sequence'] for e in events), default=0)
+        previous_callback_ns = max((round(e['uptime'] * 1_000_000_000) for e in events), default=0)
         for index in range(args.rounds):
             name = 'tap-' + str(index + 1)
             h(name + '-input', 'shell', 'uitest', 'uiInput', 'click',
@@ -206,11 +240,21 @@ def main():
                                     'state': state, 'frame': frame, 'postCallbackFrame': True,
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
                                     'passed': passed})
+            callback_ns = round(fresh[0]['uptime'] * 1_000_000_000)
+            if args.require_short_recognizer_trace:
+                step = result['steps'][-1]
+                step['passed'] = False
+                trace = short_press_trace(latest_log, args.pid, callback_ns, previous_callback_ns)
+                step['shortPressTrace'] = trace
+                if not trace['stayedPossible']:
+                    raise RuntimeError('guest began a long press before releasing the short tap')
+                step['passed'] = passed
             if not passed:
                 raise RuntimeError('callback changed but native pixels did not')
             if body_passed is False:
                 raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
             sequence, current = fresh[0]['sequence'], expected
+            previous_callback_ns = callback_ns
             previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
         result['nativeToggleInputAcceptance'] = True
         if args.state_swatch:
