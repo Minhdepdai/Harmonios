@@ -102,7 +102,9 @@ mode and the geometry override are insufficient to animate the Toggle.
 Next compare actual scheduler timing inputs against the old zero-tick
 trace. `timingsControl` itself just returns an embedded object's address;
 its existence is not proof of live timing samples. No full acceptance or
-same-package Navigation/Counter retest was performed on this build.
+same-package Navigation/Counter retest was performed on this build. The
+subsequent tick, update phase, and same-package regression evidence is in
+`toggle-update-phases-2026-11-22.md`.
 
 Space remained about 76 GiB free; no cache repack or additional Cargo
 target was needed.
