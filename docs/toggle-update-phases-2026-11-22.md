@@ -122,6 +122,28 @@ y 均为 2。客体已创建 CABackdropLayer、CASDFLayer、CASDFElementLayer
 修改 guest HAP，空余约 75 GiB。新候选未进入 Navigation、双 App 或
 长按验收，旧包的同包回归结果不外推。
 
+## 重复点击：坐标与手势更新对照
+
+同一已安装 HSP、PID 24349 保持运行，将反向点从 `(965,973)` 改为
+贴近滑块模型中心的 `(1015,973)`。`model-center-control/tap` 对应的新
+取证目录 `native-switch-repeat-phase/model-center-control/` 显示队列
+归零、第 7 帧真实呈现，仍无新 `valueChanged`、状态条保持全蓝。
+该实验排除了单纯点错左右位置，不能断言每个识别器均接收了事件。
+
+从现有 cache 读取小型代码窗，确认 UIKit `__UIGestureEnvironmentUpdate`
+在 `0x18565ea70` 接收手势环境对象，调用 `_runTouchContinuationActions`
+并检查 `_hasGesturesNeedingUpdate`。对象方法的非日志分支以同一对象尾调
+该函数，见 `native-switch-repeat-phase/gesture-force-tail/`。
+`native-switch-gesture-update/` HSP SHA-256
+`810095ff1069d93db678decb6a00dcb48f01e72649b3cb4b8e58f97421e5a8cb`，
+只在匹配 cache UUID 的 guest 更新结束时，每次抬手补一次原生更新。
+PID 27404 首点通过，第二点两次补投递及原生手势更新均到达，队列归零、
+第 6 帧真实呈现，但无反向回调，状态条仍全蓝。原始证据在候选目录
+`tap-order.log` 与 `tap/result.json`。额外调用已从源码撤回；设备仍保留
+该诊断 PID。下一步在 `sendEvent:` 边界逐个观察 pan、long press 和
+tap 的状态、active touches 与命中对象，区分手势没有再次开始、没有结束，
+和手势已结束但开关拒绝切换。不要用额外更新或改触点替代这项取证。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见
