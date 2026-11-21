@@ -2,8 +2,8 @@
 """Tap an already installed original Toggle and verify callbacks and native pixels.
 
 Does not install, launch, restart, or mutate guest state directly. Coordinates
-are physical display pixels measured for the selected fixture. SwiftUI body
-refresh and Liquid Glass remain separate acceptance dimensions.
+are physical display pixels measured for the selected fixture. Use the state
+swatch to check SwiftUI body refresh independently of the native switch.
 """
 import argparse
 import hashlib
@@ -51,15 +51,25 @@ def read_evidence(text, pid, image_uuid):
     return state, [events[k] for k in sorted(events)], max(valid, key=lambda f: f['sequenceNumber'])
 
 
-def green_fraction(path, track):
+def color_fractions(path, region):
     with Image.open(path) as image:
-        x, y, width, height = track
+        x, y, width, height = region
         if width <= 0 or height <= 0 or not (0 <= x < x + width <= image.width
                                            and 0 <= y < y + height <= image.height):
-            raise ValueError('track must lie inside screenshot')
+            raise ValueError('sample region must lie inside screenshot')
         pixels = image.convert('RGB').crop((x, y, x + width, y + height)).tobytes()
-    triples = zip(pixels[0::3], pixels[1::3], pixels[2::3])
-    return sum(g > 100 and g > r + 40 and g > b + 40 for r, g, b in triples) / (len(pixels) // 3)
+    red = green = blue = 0
+    for r, g, b in zip(pixels[0::3], pixels[1::3], pixels[2::3]):
+        red += r > 100 and r > g + 40 and r > b + 40
+        green += g > 100 and g > r + 40 and g > b + 40
+        blue += b > 100 and b > r + 40 and b > g + 40
+    count = len(pixels) // 3
+    return {'red': red / count, 'green': green / count, 'blue': blue / count}
+
+
+def swatch_agrees(fractions, on):
+    expected, opposite = ('blue', 'red') if on else ('red', 'blue')
+    return fractions[expected] > .8 and fractions[opposite] < .05
 
 
 def main():
@@ -69,6 +79,8 @@ def main():
     parser.add_argument('--image-uuid', required=True)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--track', nargs=4, type=int, required=True)
+    parser.add_argument('--state-swatch', nargs=4, type=int,
+                        help='interior of the original SwiftUI red/blue state rectangle')
     parser.add_argument('--off-x', type=int, required=True)
     parser.add_argument('--on-x', type=int, required=True)
     parser.add_argument('--y', type=int, required=True)
@@ -79,10 +91,11 @@ def main():
         parser.error('rounds must be 1..20')
     args.output.mkdir(parents=True, exist_ok=False)
     result = {'hostPid': args.pid, 'steps': [], 'nativeToggleInputAcceptance': False,
-              'swiftUIBodyAcceptance': None, 'liquidGlassAcceptance': None,
+              'swiftUIBodyAcceptance': False if args.state_swatch else None,
+              'liquidGlassAcceptance': None,
               'transitionClipAcceptance': None, 'framePacingAcceptance': None,
               'fullGoalAcceptance': False,
-              'scope': 'original Toggle callback and native switch pixels; not SwiftUI body or Glass'}
+              'scope': 'original Toggle callback, switch pixels, and optional SwiftUI state swatch'}
 
     def h(name, *command):
         response = subprocess.run([HDC, '-t', args.device, *map(str, command)],
@@ -97,7 +110,7 @@ def main():
     def evidence(name):
         if h(name + '-pid', 'shell', 'pidof', HOST).strip() != str(args.pid):
             raise RuntimeError('original host changed; no automatic restart')
-        return read_evidence(h(name, 'shell', 'hilog', '-x', '-T',
+        return read_evidence(h(name, 'shell', 'hilog', '-x', '-P', args.pid, '-T',
                                'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios'),
                              args.pid, args.image_uuid)
 
@@ -116,8 +129,14 @@ def main():
         current = args.initial_state == 'on'
         if events and bool(events[-1]['isOn']) != current:
             raise RuntimeError('initial callback state disagrees with requested setup')
-        if (green_fraction(shot('initial'), args.track) > .15) != current:
+        initial_picture = shot('initial')
+        if (color_fractions(initial_picture, args.track)['green'] > .15) != current:
             raise RuntimeError('initial native pixels disagree with requested setup')
+        if args.state_swatch:
+            fractions = color_fractions(initial_picture, args.state_swatch)
+            result['initial']['stateSwatchFractions'] = fractions
+            if not swatch_agrees(fractions, current):
+                raise RuntimeError('initial SwiftUI swatch disagrees with requested setup')
         sequence = max((e['sequence'] for e in events), default=0)
         for index in range(args.rounds):
             name = 'tap-' + str(index + 1)
@@ -144,10 +163,13 @@ def main():
             state, settled, frame = evidence(name + '-settled')
             if [e for e in settled if e['sequence'] > sequence] != fresh:
                 raise RuntimeError('late duplicate callback or rotated evidence; preserve logs')
-            fraction = green_fraction(picture, args.track)
+            fraction = color_fractions(picture, args.track)['green']
             passed = (fraction > .15) == expected
+            swatch = color_fractions(picture, args.state_swatch) if args.state_swatch else None
+            body_passed = swatch_agrees(swatch, expected) if swatch is not None else None
             result['steps'].append({'expectedOn': expected, 'event': fresh[0],
                                     'greenFraction': fraction, 'screenshot': picture.name,
+                                    'stateSwatchFractions': swatch, 'swiftUIBodyPassed': body_passed,
                                     'state': state, 'frame': frame,
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
                                     'passed': passed})
@@ -156,6 +178,10 @@ def main():
             sequence, current = fresh[0]['sequence'], expected
             previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
         result['nativeToggleInputAcceptance'] = True
+        if args.state_swatch:
+            result['swiftUIBodyAcceptance'] = all(step['swiftUIBodyPassed'] for step in result['steps'])
+            if not result['swiftUIBodyAcceptance']:
+                raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
     except Exception as error:
         result['failure'] = str(error)
         raise
