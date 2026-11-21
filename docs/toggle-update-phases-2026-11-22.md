@@ -91,6 +91,37 @@ presentation layer 几何、mask，并与同一帧像素比较，定位圆角裁
 偏移出现于客体生成还是 CARenderer/Metal 回读。第十轮的一次全屏快照只是
 定位手段，不能作为流畅过渡实现。
 
+## 图层、回调与重复输入
+
+`native-switch-layer-audit/` HSP SHA-256
+`1271f1f4731aee32a935eab050d1ee608b4ca70b22210b1f73f134198566412e`。
+结构化 console 镜像现在逐条读同次写入中的完整 JSON 行。PID 20115
+冷启后，首点同时取得 `valueChanged(true)` sequence 11、第 5 帧和全蓝
+SwiftUI 状态条。验收使用 `--track 830 910 250 140`，绿占比 35.7%。
+这是功能短点通过；没有证明圆角、滑块轨迹或玻璃通过，也不能仅据此断定
+上一包丢行的原因。该包第二点积压两条触摸（Mach posted 5 / consumed 3）。
+
+同一次呈现前的 `HarmoniosSwitch` 图层记录：轨道图像的容器在模型与呈现
+树上均为 63×28、`cornerRadius=14`、`masksToBounds=1`，画出来仍是
+尖角矩形。`_UILiquidLensView` 模型从 x=2 移到 x=24，呈现层仍在 x=2，
+y 均为 2。客体已创建 CABackdropLayer、CASDFLayer、CASDFElementLayer
+及 ClearGlassView；这些对象存在不证明玻璃像素正确。以后优先比较独立
+圆角裁剪场景与同一路 CARenderer 像素，并继续追踪模型到呈现的动画更新。
+
+`native-switch-input-phase/`（`314f3f7af25c915642babe7b6dfd71fdc819970aae31da0727b9b5005d3af16e`）
+注册 UIKit `beforeEventDispatch`，PID 22388 出首帧，但第一点停在第 4 帧，
+无回调、状态仍红。没有观察到该阶段实际投递触摸，不能归因于投递函数；已撤回该入口。
+`native-switch-repeat-phase/`（`ab802f2fb101ed270bf9fd01c397f4971102297326bac36604fd784e9c0383d2`）
+改为只在首点取帧之后，从 `afterUpdateComplete` 投递待处理触摸，复用原
+输入函数并保留正常 Mach 入口。PID 24349 第一短点通过。第二短点按下和
+抬起均命中 `_UILiquidLensView`，更新阶段两次补投递、队列归零，并有新
+快照，但无 `valueChanged(false)`，状态条仍蓝。当前不满足连续两点；下次
+检查原生手势结束与动画呈现状态，避免重试已证实能清空队列的逻辑。
+
+设备保留 PID 24349 和最后一份诊断 HSP。三份候选只增量替换 HSP，未
+修改 guest HAP，空余约 75 GiB。新候选未进入 Navigation、双 App 或
+长按验收，旧包的同包回归结果不外推。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见
