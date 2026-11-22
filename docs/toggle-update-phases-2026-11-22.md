@@ -1000,3 +1000,30 @@ TLS 值、累计计数和输入顺序。PID 48864 同样冷启后执行
 继续通过删诊断或调整补帧时刻猜测。临时源码已撤，候选目录保留源码及
 `after.log`。按哈希校验并恢复 `ios-snapshot-bitmap-publish`，成功回执
 见 `restore-install.log`。复用原缓存，未换 guest，未复验完整目标。
+
+### 首次按压的连续调用栈
+
+沿用手机上的 `ios-snapshot-bitmap-publish`，未换包。`hold-stack/`
+的单次 `sampleRoot` 请求在 PID 50778 返回 `sampleError=0`，但即时
+状态无已完成样本；原始信号日志有同一 root TID 的宿主信号处理现场，
+没有完整的按压调用链。不要把请求返回值当成采样内容。
+
+`hold-profile/` 冷启 PID 51967、root TID 53737，等两张真帧后运行
+`hiperf record -t 53737 -d 4 -f 350 -s fp`，约 0.5 秒后输入
+`uitest uiInput longClick 920 973`。记录 1714 个样本、零丢样，保留
+`hiperf.data` 与 `dump.log`，删除手机临时采样文件。首个约
+0.752 秒的动作窗口以单调时间 625524850000000 为分析起点、以实际
+Up 源时间 625525602372365 为上界。319 条 sample 记录中，205 条
+含 `_updateDisplayAnimated:`，156 条含
+`actuallySetLifted:animated:alongsideAnimations:completion:`，210 条
+含同一宿主信号边界地址 `0x5acbdba46c`。这些集合重叠，不能相加或
+当作排他耗时。
+
+按本进程 cache 基址 `0x60584f8000` 和 preferred base `0x180000000`
+换算并用 `ipsw dyld a2f` 查证，样本链包含 `Gestures` → UIKit
+`_sendActionWithGestureRecognizer:` → `_handleLongPressWithGestureLocationInBounds:gestureState:`
+→ `_updateDisplayAnimated:` → `_transitionKnobToPressed:on:animated:`
+→ `setLifted` → `actuallySetLifted`，内侧还能见到相邻 UIKit 函数与
+`performWithoutAnimation:`。下一步应量化 `setLifted` 内侧的冷路径和
+信号往返，不能根据采样占比跳过原生效果或直接归因于 TLS。此次没有
+验证回调后画面或按住玻璃像素，完整验收不变。
