@@ -793,3 +793,26 @@ PID 53908 首点状态通过；第四帧前从滑块取 `presentationModifiers`�
 两个签名包用现有缓存构建，源码和日志均已冻结，临时改动已撤。校验原包
 哈希后只覆盖安装 `ios-snapshot-late-frame`，回执见第二候选目录，未重装
 guest 或重打 cache。本轮未运行完整联合验收。
+
+### 位置写入后未发布，原生发布使滑块落位
+
+`ios-snapshot-modifier-payload/` HSP SHA-256
+`eb39b2a9a4b92c82ca4f02a248fb338ea8a38e23749a269427b0f359b03644d8`。
+PID 57978 首点状态通过。`post-tap.log` 证明发布端、读取端的 Shmem
+对象和数据地址均相同。第四帧前 slot 0 的位置中心在 bank 0 写入
+`(42.5,14)`，但 header 低位仍选 bank 1，后者和渲染槽 bank 2 都是
+`(20.5,14)`。`PresentationModifier::fetch` 按 header 低位读取，
+`apply` 读取第三槽；不需要修复两端共享映射。
+
+`ios-snapshot-modifier-publish/` HSP SHA-256
+`5cc98d6ce494db37e16cca64e185bff81c488d7b65eed424532b53e23fdb647f`。
+PID 60340 首点状态通过。仅第四帧前对原有组调用原生
+`flushWithTargetTime:`，没有写滑块坐标。header 低位切到 bank 0，
+后续形变链和最终屏幕 6/48 索引绘制从旧 x=245 移到 x=267，呈现哈希
+为 `0xc4c2b7e30712256f`。这是单点落位的因果对照，未证明过渡或长按。
+
+下一步沿 `flushWithTransactionAndTargetTime:` 查正常发布：该入口依
+组 local context ID 选择路径，非零时还可加入事务命令 27。应核对真机
+实际选择及上下文消费；不要把第四帧硬编码发布当作产品修复。临时探针、
+源码及构建记录保存在冻结目录；两包复用现有缓存。手机校验哈希后恢复
+安装 `ios-snapshot-late-frame`，回执见第二候选的 `restore-install.log`。
