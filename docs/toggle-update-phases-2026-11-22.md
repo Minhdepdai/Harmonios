@@ -298,6 +298,20 @@ PID 35817 冷启后首点通过回调、时序和 SwiftUI 更新，未出现上�
 可用的裁剪路径，不能再通过调高附件上限启用无法执行的 shader。
 未在该签名包复跑两轮、Navigation 或双 App。磁盘仍约 75 GiB。
 
+续接把场景 7 的门槛扩展到完整圆角区域。在理论胶囊边界两侧各留 2px
+供抗锯齿差异，分别计数内部漏填与外部漏裁。用同一组已保存的 PPM 重判：
+原生及原生的单附件回退均为 0/0；旧桥接矩形漏裁 584px，报告实际 Vulkan
+上限后的桥接虽然角点通过，但内部漏填 796px，新门槛仍失败。以 y=98、105、
+112、120 为例，桥接左侧绿色边界依次是 x=77、70、63、55，接近直线倒角；
+原生对应 x=68、57、52、49。此前的角点通过只能证明方角消失。
+
+macOS `CA_DISABLE_GENERIC_SHADERS=1` 对照仍选桥接的 `fixed_frag_lph_cpf`，
+漏填仍为 796px；原生 `CA_FORCE_GENERIC_SHADERS=1` 选择 `A3Xghfc`，
+像素判定仍通过。证据在 `rounded-clip-disable-generic/` 和
+`rounded-clip-force-generic-native/`。这两个开关不能作为修复；下次沿圆弧
+边界的覆盖计算追踪，使用全区域计数判断。对照工具开始在 manifest 记录
+这两个环境变量。本轮未更换手机包，未新增设备验收。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见
