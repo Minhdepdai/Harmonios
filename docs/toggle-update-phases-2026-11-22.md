@@ -565,3 +565,32 @@ stage 9、PC `0x6058920f30` 访问异常并退出。仅凭时间先后不能把�
 用 `build_runtime_candidate.py` 冻结新目录并确认 Ninja 编译定义实际命中。
 下一步符号化异常栈，并区分图形记录、缓存数据页和 UIKit 后续事务；不要把
 记录 draw 当成完成呈现。剩余约 77 GiB，完整联合验收未通过。
+
+### 真机绘制后崩溃与协议查询
+
+以 PID 5612 的 cache base `0x60584e8000` 计算，fault PC
+`0x6058920f30` 对应 `objc_copyProtocolList+0xa4`，回溯经 CoreFoundation
+的 forwarding 到 QuartzCore `capture_backdrop+0x1a68`。用只读挂载
+24A437 cache 的 `cache-address --runtime-base`、`ipsw dyld a2f` 和小范围
+反汇编核对。staged sysroot 与 headers cache-view 都缺可用的 `.01`，
+相关命令应指向现有挂载卷，无需再提取整个 cache。QuartzCore 虚表
+`0x1e90052f0` 的地址点加 16 字节后，槽 `+0x3a8` 是
+`MetalContext::update_texture_ownership`。其中调用 `setResponsibleProcess:`。
+
+`ios-snapshot-texture-label/` 先补纹理 `label/setLabel:`。PID 11252
+仍在同一相对地址崩溃，说明标签方法本身不足以恢复。随后将
+`methodSignatureForSelector:` 从全进程枚举改为按具体 Metal facade
+查询命名协议，保留已有方法优先，并记录找不到的选择器。
+`ios-snapshot-protocol-scope/` HSP SHA-256
+`cd480b27d772a48d9413e0bdd2592616a9f39019abeaa9c4ebdff74856c2e365`，
+PID 13994 先出两帧，短点后绑定附件副本，`setResponsibleProcess:` 通过
+协议签名进入现有的零返回转发（没有实际更改纹理归属）。原崩溃未复现，
+第 3 帧真实呈现，之后 guest 仍 running。该帧约在回调后 4.18 秒出现。
+
+原 `tap/result.json` 保留失败；补采 `settled/harmonios-latest.jpeg`
+确认状态条 100% 蓝、绿轨两端呈圆角。旧 ROI `(865,956,95,32)` 在新图
+落在白色滑块，不能拿该区域的绿色比例判新轨道未出现。裁剪图
+`settled/track.png` 也显示滑块仍停在左侧，轨道边角有背景瑕疵。未验证
+中间帧、连续切换、长按 Glass 或同包回归。设备保留 PID 13994，临时
+CMake 开关已撤，冻结源码和日志仍可复现。继续以实际轨道和滑块位置
+验收，不把状态条或单张圆角图当作动画通过。

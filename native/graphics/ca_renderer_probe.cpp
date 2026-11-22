@@ -598,6 +598,19 @@ void NoteUnimplemented(void *receiver, void *selector)
     Log("INFO", key + ": unimplemented selector; forwarding a zero return");
 }
 
+constexpr const char *kFacadeProtocols[kFacadeCount][3] = {
+    {"MTLDeviceSPI", "MTLDevice", nullptr},
+    {"MTLTexture", "MTLTextureImplementation", "MTLResource"},
+    {"MTLCommandQueue", nullptr, nullptr},
+    {"MTLCommandBuffer", nullptr, nullptr},
+    {"MTLLibrary", nullptr, nullptr},
+    {"MTLFunction", nullptr, nullptr},
+    {"MTLRenderPipelineState", nullptr, nullptr},
+    {"MTLBuffer", "MTLResource", nullptr},
+    {"MTLRenderCommandEncoder", "MTLCommandEncoder", nullptr},
+    {"MTLSamplerState", "MTLAllocation", nullptr},
+};
+
 void *MethodSignatureForSelector(void *self, void *, void *selector)
 {
     void *cls = Renderer().runtime.object_getClass(self);
@@ -607,27 +620,26 @@ void *MethodSignatureForSelector(void *self, void *, void *selector)
         if (types) return CallObjects(GetClass("NSMethodSignature"),
             "signatureWithObjCTypes:", const_cast<char *>(types));
     }
-    // All facade classes implement only MTL* protocols. Restrict fallback to
-    // those declarations, as Chlorophyll does, instead of swallowing arbitrary
-    // NSObject messages with fabricated signatures. This also covers inherited
-    // MTLResource and MTLAllocation declarations.
-    unsigned count = 0;
-    void **all = Renderer().runtime.objc_copyProtocolList(&count);
-    void *signature = nullptr;
-    for (unsigned i = 0; i < count && !signature; ++i) {
-        const char *candidate = Renderer().runtime.protocol_getName(all[i]);
-        if (!candidate || std::strncmp(candidate, "MTL", 3) != 0) continue;
-        for (int required = 1; required >= 0 && !signature; --required) {
+    // Avoid walking unrelated protocol lists in the guest dyld cache.
+    const auto &classes = Renderer().facadeClasses;
+    const auto *found = std::find(classes.begin(), classes.end(), cls);
+    if (found == classes.end()) return nullptr;
+    for (const char *name : kFacadeProtocols[found - classes.begin()]) {
+        if (!name) continue;
+        void *protocol = Renderer().runtime.objc_getProtocol(name);
+        if (!protocol) continue;
+        for (int required = 1; required >= 0; --required) {
             ObjcMethodDescription description = Renderer().runtime.protocol_getMethodDescription(
-                all[i], selector, required != 0, true);
+                protocol, selector, required != 0, true);
             if (description.name && description.types) {
-                signature = CallObjects(GetClass("NSMethodSignature"),
+                return CallObjects(GetClass("NSMethodSignature"),
                     "signatureWithObjCTypes:", const_cast<char *>(description.types));
             }
         }
     }
-    if (all) Renderer().runtime.guest_free(all);
-    return signature;
+    const char *name = Renderer().runtime.sel_getName(selector);
+    Log("INFO", std::string("Metal facade missing signature: ") + (name ? name : "<unknown>"));
+    return nullptr;
 }
 
 void ForwardInvocation(void *self, void *, void *invocation)
@@ -842,6 +854,8 @@ void *BufferDevice(void *self, void *);
 uint64_t BufferLength(void *self, void *);
 void *BufferContents(void *self, void *);
 void BufferSetLabel(void *self, void *, void *label);
+void TextureSetLabel(void *self, void *, void *label);
+void *TextureLabel(void *self, void *);
 void *BufferLabel(void *self, void *);
 void *TextureDevice(void *self, void *);
 uint64_t TextureWidth(void *self, void *);
@@ -981,6 +995,8 @@ bool EnsureFacades()
         {"arrayLength", reinterpret_cast<void *>(&TextureArrayLength), "Q16@0:8"},
         {"sampleCount", reinterpret_cast<void *>(&TextureSamples), "Q16@0:8"},
         {"pixelFormat", reinterpret_cast<void *>(&TexturePixelFormat), "Q16@0:8"},
+        {"setLabel:", reinterpret_cast<void *>(&TextureSetLabel), "v24@0:8@16"},
+        {"label", reinterpret_cast<void *>(&TextureLabel), "@16@0:8"},
         {"textureType", reinterpret_cast<void *>(&TextureType), "Q16@0:8"},
         {"usage", reinterpret_cast<void *>(&TextureUsage), "Q16@0:8"},
         {"API", reinterpret_cast<void *>(&TextureAPI), "Q16@0:8"},
@@ -1943,6 +1959,26 @@ void *BufferLabel(void *self, void *)
     std::lock_guard<std::mutex> lock(Renderer().handleMutex);
     auto found = Renderer().handles.find(self);
     return found != Renderer().handles.end() && found->second.kind == FacadeKind::Buffer
+        ? found->second.label : nullptr;
+}
+
+void TextureSetLabel(void *self, void *, void *label)
+{
+    void *retained = label ? CallObject(label, "copy") : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end() && found->second.kind == FacadeKind::Texture)
+            std::swap(retained, found->second.label);
+    }
+    if (retained) CallVoid(retained, "release");
+}
+
+void *TextureLabel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::Texture
         ? found->second.label : nullptr;
 }
 
