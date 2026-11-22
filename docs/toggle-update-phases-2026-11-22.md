@@ -1314,3 +1314,22 @@ owner `0x9247` 的 301 紧接着返回 `0x103`，两笔均由运行时处理。
 的 RunLoop mode、实际等待的 mode 和内核唤醒；仅凭 fireDate
 尚不能区分 mode 不匹配与同 mode 的唤醒缺失。保留诊断包并复用现有
 cache，普通长按及完整验收仍未通过。
+
+### 冷热长按定时器均注册在当前 mode
+
+`ios-snapshot-hold-mode-audit/` SHA-256
+`268f9e750822cbb637f1f0396d12e1e2123b12d0c5699dc7b1b75f4671e4199b`。
+探针用 `CFRunLoopCopyCurrentMode`、`CFRunLoopCopyAllModes` 和
+`CFRunLoopContainsTimer` 读取注册关系，不修改 timer 或 RunLoop。
+PID 45076 第二张有效帧后左侧普通长按，随后等开启回调，再在右侧
+`(1000,973)` 用五秒静止长按。冷、热 Down 后均在当前
+`kCFRunLoopDefaultMode` 和非当前 `UITrackingRunLoopMode` 找到该
+次的有效定时器。冷态触发 began；热态 Up 前两个 mode 中仍有同一个
+有效定时器，已逾期 3.687 秒，未触发 began。见 `warm-after.log`。
+
+`scene-after.log` 显示热态 Down/Up 之间有实际呈现（帧 6），累计
+Mach 计时器投递从 3 到 4；该计数不是目标定时器的身份，不能据此
+认定它已经唤醒。当前证据排除所测时点的 mode 注册不匹配；下一步
+比较冷、热 arm/cancel 的端口和单调时钟截止时间、port set 实际接收
+和 CFRunLoop 消费。记录需可区分主线程和 worker。手机保留此候选，
+未重打 cache，未通过按住视觉或完整验收。
