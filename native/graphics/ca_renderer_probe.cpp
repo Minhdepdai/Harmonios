@@ -1527,11 +1527,16 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     if (facade) {
         char name[128] {};
-        if (!hm_metal_objc_function_name(Handle(fragment), name, sizeof(name)) &&
-            std::strcmp(name, "hm_ca_fetch_snapshot") == 0) {
-            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-            Renderer().handles.at(facade).snapshotPipeline = true;
-        }
+        const bool snapshot = !hm_metal_objc_function_name(Handle(fragment), name, sizeof(name)) &&
+            std::strcmp(name, "hm_ca_fetch_snapshot") == 0;
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto &entry = Renderer().handles.at(facade);
+        entry.auditPositions = std::any_of(vertexLayouts.begin(), vertexLayouts.end(), [](const auto &l) {
+            return l.buffer_index == 1 && l.stride == 48 && l.step_function == 1;
+        }) && std::any_of(vertexAttributes.begin(), vertexAttributes.end(), [](const auto &a) {
+            return a.index == 0 && a.buffer_index == 1 && a.offset == 0 && a.format == 31;
+        });
+        entry.snapshotPipeline = snapshot;
     }
 #endif
     return facade;
@@ -2666,7 +2671,45 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
         t_facadeError = BridgeError();
         Log("ERROR", "set buffer offset: " + t_facadeError);
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    else if (!fragment && index == 1) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.at(self).auditVertexOffset = offset;
+    }
+#endif
 }
+
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+void AuditIndexedPositions(void *self, void *indexBuffer, uint64_t offset, uint64_t count)
+{
+    const auto frame = Renderer().layerTarget.frames.load(std::memory_order_relaxed);
+    if (!count || count > 96 || frame > 5) return;
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    const auto &entry = Renderer().handles.at(self);
+    if (!entry.auditPositions) return;
+    const auto vb = Renderer().handles.find(entry.auditVertexBuffer);
+    const auto ib = Renderer().handles.find(indexBuffer);
+    if (vb == Renderer().handles.end() || vb->second.kind != FacadeKind::Buffer ||
+        ib == Renderer().handles.end()) return;
+    const auto ilen = hm_metal_objc_buffer_length(ib->second.handle);
+    const auto vlen = hm_metal_objc_buffer_length(vb->second.handle);
+    const auto base = entry.auditVertexOffset;
+    if (offset > ilen || count * 2 > ilen - offset || base > vlen || vlen - base < 16) return;
+    const auto *indices = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(ib->second.handle));
+    const auto *vertices = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(vb->second.handle));
+    if (!indices || !vertices) return;
+    uint64_t hash = 14695981039346656037ULL;
+    for (uint64_t i = 0; i < count; ++i) {
+        uint16_t index;
+        std::memcpy(&index, indices + offset + i * 2, 2);
+        if (index * 48ULL > vlen - base - 16) return;
+        const auto *position = vertices + base + index * 48ULL;
+        for (unsigned j = 0; j < 16; ++j) hash = (hash ^ position[j]) * 1099511628211ULL;
+    }
+    Log("INFO", "CA vertex audit frame=" + std::to_string(frame) + " offset=" + std::to_string(offset) +
+        " count=" + std::to_string(count) + " positionHash=" + std::to_string(hash));
+}
+#endif
 
 void EncoderSetVertexBufferOffset(void *self, void *, uint64_t offset, uint64_t index)
 {
@@ -2688,6 +2731,7 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     }
     const auto encoder = Handle(self);
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (primitive == 3 && indexType == 0) AuditIndexedPositions(self, indexBuffer, indexOffset, count);
     bool snapshot = false, slotOccupied = false;
     uint64_t target = 0;
     {
@@ -2738,6 +2782,7 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
     else {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
+        Renderer().handles.at(self).auditPositions = Renderer().handles.at(pipeline).auditPositions;
     }
 #endif
 }
@@ -2758,6 +2803,14 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
         t_facadeError = BridgeError();
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    else if (!fragment && index == 1) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto &entry = Renderer().handles.at(self);
+        entry.auditVertexBuffer = buffer;
+        entry.auditVertexOffset = offset;
+    }
+#endif
 }
 
 void EncoderSetVertexBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index)

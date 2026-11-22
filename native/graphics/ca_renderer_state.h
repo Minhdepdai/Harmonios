@@ -76,6 +76,9 @@ struct HandleEntry {
     uint64_t snapshotTarget = 0;
     bool snapshotPipeline = false;
     bool slot31Bound = false;
+    void *auditVertexBuffer = nullptr;
+    uint64_t auditVertexOffset = 0;
+    bool auditPositions = false;
 #endif
 };
 
