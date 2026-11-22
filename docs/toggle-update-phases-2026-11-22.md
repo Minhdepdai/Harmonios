@@ -502,3 +502,21 @@ python3 tools/run_chlorophyll_ca_compare.py --scene 7 --apple-specialization \
 仍未确认手机 Vulkan 驱动启用了 `dualSrcBlend`，也未在手机执行重写变体。
 探针不改变真机运行时。下一步确认设备特性，再决定接双源路径还是实现
 目标纹理快照；真机完整联合验收保持未通过状态。
+
+### 真机双源混合能力
+
+独立探针用 DevEco SDK 编译成约 16 KiB 的命令行程序，但手机拒绝执行
+`/data/local/tmp` 内上传的程序（`Permission denied`）；已删除手机临时文件。
+改在签名运行时创建 Vulkan 逻辑设备后记录已启用的能力，不覆盖任何能力位。
+`vulkan-blend-runtime/runtime-1000041.hsp` SHA-256
+`091c8310a8fbfa3092f2638b29d52c431a82f4c1192ca5243e3b843cbe90c4ae`。
+安装后运行原版 Toggle，`pid-61972-observed.log` 在 PID 61972 记录
+`Vulkan enabled dualSrcBlend=0`，随后同进程保持运行且 `validFrameCount=2`。
+这里确认的是应用实际逻辑设备配置；独立探针未能证明物理设备报告值。
+本轮未点击或更换 guest，也未完成同包回归；设备保留上述诊断 HSP。
+
+当前设备配置不能接 Mac 双源混合方案。后端 `texture/attached_reads.rs`
+与 `render/shadows.rs` 已支持拆分 pass 后复制附件、为只读取自身像素的
+shader 缩小复制范围。优先复用该路径，为已确认的单附件 `dest_0` 提供
+上一段绘制完成后的目标色，再在原 shader 中完成 RGBA 混合。不能在同一次
+draw 存在同像素重叠时把任意 framebuffer fetch 等同于 draw 前快照。

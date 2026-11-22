@@ -2871,6 +2871,8 @@ bool EnsureScene1EntryPoints()
 
 
 
+extern "C" bool hm_metal_objc_device_dual_source_blend(uint64_t device);
+
 bool RegisterDefaultDevice(std::string &error)
 {
     if (Renderer().defaultDevice && Kind(Renderer().defaultDevice) == FacadeKind::Device) return true;
@@ -2886,6 +2888,8 @@ bool RegisterDefaultDevice(std::string &error)
     }
     Renderer().registeredDevice = Renderer().defaultDevice; // Keep the direct device alive for this offscreen probe.
     Renderer().devicesBeforeRegistration = 0;
+    Log("INFO", std::string("Vulkan enabled dualSrcBlend=") +
+        (hm_metal_objc_device_dual_source_blend(handle) ? "1" : "0"));
     return true;
 }
 

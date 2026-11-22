@@ -298,6 +298,18 @@ pub extern "C" fn hm_metal_objc_device_create() -> u64 {
     })
 }
 
+/// Return the logical device's enabled dual-source blending capability.
+///
+/// # Safety
+/// `device` must be a live device handle.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_dual_source_blend(device: u64) -> bool {
+    protect(false, || {
+        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        Ok(device.compile_device().profile().fragment().dual_src_blend)
+    })
+}
+
 /// Clone (retain) a device handle. Returns zero on failure.
 ///
 /// # Safety
