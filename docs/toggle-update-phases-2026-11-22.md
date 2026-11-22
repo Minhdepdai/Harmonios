@@ -768,3 +768,28 @@ PID 48581 短点状态通过。以 `CALayerGetRenderId` 关联滑块和父层，
 临时宏和地址探针已撤回；冻结源码、构建及设备日志均在候选目录。
 校验原 HSP 哈希后已恢复安装 `ios-snapshot-late-frame`，回执见
 `restore-install.log`。未重装 guest，未重跑完整联合验收。
+
+### 呈现修饰器与本地发布对照
+
+`ios-snapshot-layer-timing/` 签名 HSP SHA-256
+`e525b58cb818cf5c2b8cb752cce9c6be43bf27725ae63225ccbe5bf5cdd71096`。
+PID 51797 首点状态通过。QuartzCore 的 `Updater::prepare_layer0`
+分别读取普通动画和 `PresentationModifier`，先调用后者的 `fetch`，
+再调用 `apply` 及动画求值。按同一渲染 ID 在采帧前检查滑块和五层祖先：
+第二帧可读取，均无普通动画或呈现修饰器；第三、四帧滑块有 4 个呈现
+修饰器，普通动画仍为 0，五层祖先两类均为 0。第四帧屏幕最终绘制仍从
+全局 x=245 开始。UIKit 的 `animationKeys=0` 不涵盖这类修饰器。
+
+`ios-snapshot-local-modifier-flush/` SHA-256
+`1f9a9219bdac5f0f5ca4737e4b8ab63053ffc8d9c66ef23bd36f68bbf37ab3a5`。
+PID 53908 首点状态通过；第四帧前从滑块取 `presentationModifiers`，
+去重后对一个组调用 `flushLocallyWithTargetTime:`，参数是真实采帧时间。
+`post-tap.log` 确认调用返回并呈现第四帧，但最后两笔绘制范围仍是
+`(245,266)–(282,290)`，哈希仍为 `0x3ac26866347e3aeb`。仅调用本地
+发布不够。续查组 `shmem` 与渲染修饰器 `fetch` 的 backing 是否共享，
+并对比 slot、发布序号和 position 的 payload；仍未证明共享映射失效或
+就是修饰器造成坐标停滞。保留真实动画，不移除修饰器作为产品修复。
+
+两个签名包用现有缓存构建，源码和日志均已冻结，临时改动已撤。校验原包
+哈希后只覆盖安装 `ios-snapshot-late-frame`，回执见第二候选目录，未重装
+guest 或重打 cache。本轮未运行完整联合验收。
