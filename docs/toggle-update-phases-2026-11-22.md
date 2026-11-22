@@ -409,3 +409,21 @@ python3 tools/run_chlorophyll_ca_compare.py --scene 7 --backend facade \
 已有拆 pass 后复制的路径，可作无互锁方案参考，但尚未接到隐式目标读取。
 本次不提高手机附件通告、不改 HSP。整轮复用现有 host Cargo 目录，约 75 GiB
 可用；原生 Glass、过渡滑块居中和同包真机回归仍未验收。
+
+### 冷帧专用管线对照
+
+在上一节命令增加 `CA_DISABLE_GENERIC_SHADERS=1`，专用圆角管线在第 1 帧
+就实际绑定。两次独立 Mac 进程的三帧均 0 漏填、0 漏裁，逐字节等于原生；
+见 `rounded-clip-cold-specialized/`、`rounded-clip-cold-specialized-repeat/`。
+同一命令加 `--color-attachment-limit 1` 也三帧通过，但 Mac 后端仍具有原有
+设备能力，该参数只改变 QuartzCore 查询值。加 `--color-attachment-limit 0`
+则三帧各漏裁 584px，日志未创建 `TbdsXc_Icir_Isrc`，替换未触发。手机当前
+因无有序附件访问及像素互锁而采用 0，之前报告 1 又触发 fetch 不支持；不能
+直接移植 Mac 开关或把附件上限改为 1。
+
+手工修改 AIR 已改为可重跑的本机步骤：先用探针的 `--dump-specialized-air`
+取本机圆角 shader，再用 `python3 tools/prepare_ca_corner_blend.py <原始AIR>
+<新AIR>` 生成对照。脚本只接受指定的非 fetch 圆角入口和唯一的最终混合匹配；
+生成结果与已验证的手工版字节一致，原生 fetch 入口被拒绝。未重新签名或安装，
+HDC 能发现手机，本轮未做真机输入。下一步验证设备所用 iOS shader 组合中，
+怎样在不通告完整 fetch 的情况下生成角区绘制，再接入后端。
