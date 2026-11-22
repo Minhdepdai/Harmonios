@@ -364,3 +364,48 @@ python3 tools/run_chlorophyll_ca_compare.py --scene 7 --trace-draws \
 未过圆角像素门槛。继承 `artifacts/host-tools-target`，不创建 worktree、
 不重打 cache、不装新 HSP。约 74 GiB 可用。候选设备验收仍见前文各自 HSP，
 不能跨包合并，也不能把桌面读回结果当成原生 Glass 或真机通过。
+
+## 圆角裁剪：角区混合与管线预热
+
+`rounded-clip-skip-corners/` 用 `--scene 7 --skip-corner-draw
+--disable-memoryless-targets --capture-intermediate` 在两端各跳过第三个 pass
+的第二笔索引绘制。两张结果逐字节一致，均为矩形。恢复这一笔后，原生改变
+1,012 个像素，含抗锯齿；桥接把 2,048 个角区像素全部写成黑色，留下直线倒角。
+
+用 `--dump-specialized-air` 保存单场景的本机 shader。原生
+`rounded-clip-native-air/native-air/008-TbdsXhfc_Icir_Isrc.air` 使用经
+`air.render_target` 传入的 `dest_0`；桥接当前能力选择的 `TbdsXc_Icir_Isrc`
+把它替换为 half NaN (`0x7e00`)。两者都计算圆形距离和 `fwidth`，并按结果
+混合采样色与目标色；两端提交的 `texcoord0` 和 slot 3 变换参数一致。原生
+关闭 memoryless 并将附件上限设 0 时，Metal 在首笔管线创建断言失败，不能作
+像素对照；桥接同条件能采集但漏裁 584px。不要把上限 0 当作原生回退路径。
+
+Mac 探针的 `corner-blend.air` 仅替换专用片元 shader 最末的混合：原计算的
+覆盖权重记为 `w`，输出 `sample.rgb × (1-w)`，以 `1-w` 作为源 alpha；
+固定功能 RGB 混合为 `One / OneMinusSourceAlpha`，由硬件贡献 `dest.rgb × w`。
+本探针保留目标 alpha，不能当成任意透明附件或任意 framebuffer fetch 的实现。
+在冷帧试图输出权重灰度、常量洋红以及启用上述混合，三次 RGB 都不变。查证
+实际绑定的是通用 `Xgc` 管线，专用 `TbdsXc_Icir_Isrc` 在绘制之后才创建，
+所以这三次不能判定专用 shader 修改是否有效。
+
+复用同一 `CARenderer` 重绘两次后，专用管线实际被绑定。未替换的热帧仍漏填
+796px；替换后帧 2、3 均 0 漏填/0 漏裁，PPM 与单附件原生 Metal 完全一致，
+SHA-256 `e101013d1ca287929a686ed56c6727077f2a90b2cb62389cad768bc6d9589271`。
+帧 1 仍漏填 796px，逐帧验收会返回 1。复现时复用本机小型实验产物：
+
+```sh
+HM_CA_WARM_RENDER=1 \
+HM_CA_CORNER_BLEND_AIR="$PWD/artifacts/navigation-20261122/rounded-clip-corner-air/corner-blend.air" \
+python3 tools/run_chlorophyll_ca_compare.py --scene 7 --backend facade \
+  --apple-specialization --trace-draws --disable-memoryless-targets \
+  --require-rounded-clip --output artifacts/navigation-20261122/rounded-clip-warm-repeat
+```
+
+逐帧原始证据 `rounded-clip-warm-per-frame/` 中的 `rounded-clip-frame-verdicts.json`
+和 `facade/warm-frame-*.ppm`。修改前后 llvm IR 与组装产物在
+`rounded-clip-corner-air/` 下，仅保存在本机 artifacts，不进 Git。
+下一步做通用管线和专用管线都可用的降级。在 `metal2vulkan-runtime`
+中，`render/snapshot.rs` 的快速路径仍需要像素互锁；`texture/attached_reads.rs`
+已有拆 pass 后复制的路径，可作无互锁方案参考，但尚未接到隐式目标读取。
+本次不提高手机附件通告、不改 HSP。整轮复用现有 host Cargo 目录，约 75 GiB
+可用；原生 Glass、过渡滑块居中和同包真机回归仍未验收。

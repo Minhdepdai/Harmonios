@@ -70,10 +70,12 @@ def main():
     parser.add_argument("--trace-descriptors", action="store_true", help="trace Metal descriptors in the host probes")
     parser.add_argument("--trace-draws", action="store_true", help="trace pass, pipeline, and bounded draw inputs")
     parser.add_argument("--capture-intermediate", action="store_true", help="read back the offscreen target from scene 7")
+    parser.add_argument("--skip-corner-draw", action="store_true", help="omit the last indexed draw in scene 7's single-attachment route")
     parser.add_argument("--direct-render", action="store_true", help="isolate the facade using the upstream one-shot CARenderer call sequence")
     parser.add_argument("--explicit-context", action="store_true", help="bind an explicit CAContext in the one-shot reference path")
     parser.add_argument("--keep-binaries", action="store_true", help="retain host probe executables for debugger use")
     parser.add_argument("--apple-specialization", action="store_true", help="host diagnostic: import Apple's specialized AIR, keeping the Vulkan backend")
+    parser.add_argument("--dump-specialized-air", action="store_true", help="retain small host probe shader inputs for disassembly")
     parser.add_argument("--disable-native-raster-order", action="store_true", help="test the native CA path without advertised raster order groups")
     parser.add_argument("--device-feature-profile", type=int, choices=range(9),
                         help="override the device profile only in the host diagnostic")
@@ -81,7 +83,7 @@ def main():
                         help="cap advertised Apple GPU families in the host diagnostic")
     parser.add_argument("--disable-programmable-blending", action="store_true",
                         help="disable the programmable blending query in the host diagnostic")
-    parser.add_argument("--color-attachment-limit", type=int, choices=range(1, 9),
+    parser.add_argument("--color-attachment-limit", type=int, choices=range(9),
                         help="override maxColorAttachments in the host diagnostic")
     parser.add_argument("--disable-memoryless-targets", action="store_true",
                         help="disable the memoryless render target query in the host diagnostic")
@@ -96,6 +98,14 @@ def main():
         parser.error("--require-rounded-clip needs --scene 7")
     if args.capture_intermediate and (args.scene != 7 or not args.disable_memoryless_targets):
         parser.error("--capture-intermediate needs --scene 7 --disable-memoryless-targets")
+    if args.skip_corner_draw and (args.scene != 7 or not args.disable_memoryless_targets):
+        parser.error("--skip-corner-draw needs --scene 7 --disable-memoryless-targets")
+    if args.dump_specialized_air and (args.scene is None or (args.backend != "native" and not args.apple_specialization)):
+        parser.error("--dump-specialized-air needs one scene, and --apple-specialization when capturing the facade")
+    if os.getenv("HM_CA_WARM_RENDER") and (args.scene != 7 or args.backend != "facade" or args.direct_render or args.skip_corner_draw):
+        parser.error("HM_CA_WARM_RENDER needs the reusable facade renderer in scene 7")
+    if os.getenv("HM_CA_CORNER_BLEND_AIR") and (args.scene != 7 or args.backend != "facade" or not args.apple_specialization):
+        parser.error("HM_CA_CORNER_BLEND_AIR needs scene 7, --backend facade, and --apple-specialization")
     if shutil.disk_usage(ROOT).free < 9 * 1024**3:
         parser.error("9 GiB free required, including 8 GiB reserve")
     output = args.output.resolve()
@@ -109,9 +119,14 @@ def main():
         environment.pop(key, None)
     environment.pop("HM_CA_TRACE_DRAWS", None)
     environment.pop("HM_CA_CAPTURE_INTERMEDIATE", None)
-    if args.trace_descriptors or args.trace_draws or args.capture_intermediate or args.apple_family_limit is not None:
+    environment.pop("HM_CA_SKIP_CORNER_DRAW", None)
+    environment.pop("HM_CA_DUMP_SPECIALIZED_AIR", None)
+    if args.skip_corner_draw:
+        environment["HM_CA_SKIP_CORNER_DRAW"] = "1"
+    if (args.trace_descriptors or args.trace_draws or args.skip_corner_draw or args.capture_intermediate
+            or args.dump_specialized_air or args.apple_family_limit is not None):
         environment["HM_CA_TRACE_DESCRIPTOR"] = "1"
-    if args.trace_draws:
+    if args.trace_draws or args.skip_corner_draw:
         environment["HM_CA_TRACE_DRAWS"] = "1"
     if args.capture_intermediate:
         environment["HM_CA_CAPTURE_INTERMEDIATE"] = "1"
@@ -151,13 +166,20 @@ def main():
     manifest["quartzCoreShaderOverrides"] = {key: environment[key] for key in
         ("CA_DISABLE_GENERIC_SHADERS", "CA_FORCE_GENERIC_SHADERS", "CA_DISABLE_INPLACE_SHADERS") if key in environment}
     manifest["descriptorTrace"] = "HM_CA_TRACE_DESCRIPTOR" in environment
-    manifest["drawTrace"] = args.trace_draws
+    manifest["drawTrace"] = "HM_CA_TRACE_DRAWS" in environment
+    manifest["skipCornerDraw"] = args.skip_corner_draw
     manifest["captureIntermediate"] = args.capture_intermediate
     manifest["opaqueClearProbe"] = "HM_CA_PROBE_OPAQUE_CLEAR" in environment
+    manifest["warmRenderProbe"] = "HM_CA_WARM_RENDER" in environment
+    if "HM_CA_CORNER_BLEND_AIR" in environment:
+        corner_air = Path(environment["HM_CA_CORNER_BLEND_AIR"])
+        manifest["cornerAIR"] = {"path": str(corner_air), "sha256": hashlib.sha256(corner_air.read_bytes()).hexdigest(),
+                                 "showWeight": "HM_CA_SHOW_CORNER_WEIGHT" in environment}
     manifest["directCARenderer"] = args.direct_render
     manifest["explicitContext"] = args.explicit_context
     manifest["keepBinaries"] = args.keep_binaries
     manifest["appleFunctionSpecialization"] = args.apple_specialization
+    manifest["dumpSpecializedAir"] = args.dump_specialized_air
     manifest["nativeRasterOrderDisabled"] = args.disable_native_raster_order
     manifest["deviceFeatureProfileOverride"] = args.device_feature_profile
     manifest["appleFamilyLimit"] = args.apple_family_limit
@@ -183,6 +205,10 @@ def main():
     compiler = ["xcrun", "clang++", "-std=c++17", "-Wno-deprecated-declarations", "-Wno-unused-function"]
     backends = ["native", "facade"] if args.backend == "both" else [args.backend]
     for backend in backends:
+        if args.dump_specialized_air:
+            dump_dir = output / (backend + "-air")
+            dump_dir.mkdir()
+            environment["HM_CA_DUMP_SPECIALIZED_AIR"] = str(dump_dir)
         if backend == "facade" and not run(["cargo", "build", "--manifest-path", "runtime/Cargo.toml", "--lib"], "runtime-build"):
             return 1
         extra = [] if backend == "native" else ["-DHM_CA_HOST_NO_MAIN", "-DHM_CHLOROPHYLL_FACADE",
@@ -197,6 +223,8 @@ def main():
         selected = [] if args.scene is None else [str(args.scene)]
         if not run([str(binary), str(output / backend)] + selected, backend + "-capture"):
             return 1
+        if args.skip_corner_draw and (output / (backend + "-capture.log")).read_text().count("DRAW skipped pass=3 draw=2\n") != 1:
+            parser.error(f"{backend}: expected to skip exactly one draw")
         manifest.setdefault("binarySHA256", {})[backend] = hashlib.sha256(binary.read_bytes()).hexdigest()
         if not args.keep_binaries:
             binary.unlink()
@@ -228,7 +256,13 @@ def main():
         evidence = {backend: rounded_clip_pixels(read_rgb(output / backend / "scene7.ppm"))
                     for backend in backends}
         (output / "rounded-clip-verdict.json").write_text(json.dumps(evidence, indent=2) + "\n")
-        return 0 if all(row["passed"] for row in evidence.values()) else 1
+        all_frames_passed = True
+        if manifest["warmRenderProbe"]:
+            frames = [rounded_clip_pixels(read_rgb(output / "facade" / f"warm-frame-{i}.ppm"))
+                      for i in range(1, 4)]
+            (output / "rounded-clip-frame-verdicts.json").write_text(json.dumps(frames, indent=2) + "\n")
+            all_frames_passed = all(row["passed"] for row in frames)
+        return 0 if all_frames_passed and all(row["passed"] for row in evidence.values()) else 1
     return 0
 
 

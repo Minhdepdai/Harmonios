@@ -8,6 +8,16 @@
 #include <algorithm>
 #include <unordered_map>
 #import <objc/message.h>
+static void DumpFunctionAIR(id function, NSString *name)
+{
+    const char *directory = getenv("HM_CA_DUMP_SPECIALIZED_AIR");
+    if (!directory || ![function respondsToSelector:NSSelectorFromString(@"bitcodeData")]) return;
+    NSData *data = [function performSelector:NSSelectorFromString(@"bitcodeData")];
+    static unsigned sequence;
+    NSString *file = [NSString stringWithFormat:@"%03u-%@.air", ++sequence, name];
+    NSString *path = [[NSString stringWithUTF8String:directory] stringByAppendingPathComponent:file];
+    if (![data writeToFile:path atomically:YES]) fprintf(stderr, "failed to dump specialized AIR\n");
+}
 #ifdef HM_CHLOROPHYLL_FACADE
 #include "../native/graphics/ca_layer_renderer.h"
 #include "../native/graphics/ca_renderer_state.h"
@@ -32,6 +42,13 @@ static void *AppleFunctionProvider(void *rawDescriptor)
     fprintf(stdout, "APPLE_SPECIALIZATION function=%s bytes=%lu remainingConstants=%lu\n",
         descriptor.name.UTF8String, (unsigned long)[data length],
         (unsigned long)[[function functionConstantsDictionary] count]);
+    DumpFunctionAIR(function, descriptor.name);
+    if (const char *path = getenv("HM_CA_CORNER_BLEND_AIR")) {
+        if ([[function name] isEqualToString:@"TbdsXc_Icir_Isrc"]) {
+            data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+            fprintf(stdout, "CORNER_BLEND patched bytes=%lu\n", (unsigned long)[data length]);
+        }
+    }
     void *imported = hm_ca_probe_import_function((const uint8_t *)[data bytes], [data length], descriptor.name.UTF8String);
     [function release];
     return imported;
@@ -105,6 +122,10 @@ static IMP originalPipelineWithOptions;
 #endif
 static void TracePipelineDescriptor(MTLRenderPipelineDescriptor *descriptor)
 {
+#ifndef HM_CHLOROPHYLL_FACADE
+    DumpFunctionAIR(descriptor.vertexFunction, descriptor.vertexFunction.name);
+    DumpFunctionAIR(descriptor.fragmentFunction, descriptor.fragmentFunction.name);
+#endif
     fprintf(stdout, "TRACE pipeline vertex=%s fragment=%s coverage=%d alphaOne=%d raster=%d samples=%lu colors=",
         descriptor.vertexFunction.name.UTF8String, descriptor.fragmentFunction.name.UTF8String,
         descriptor.alphaToCoverageEnabled, descriptor.alphaToOneEnabled, descriptor.rasterizationEnabled,
@@ -115,9 +136,25 @@ static void TracePipelineDescriptor(MTLRenderPipelineDescriptor *descriptor)
     fprintf(stdout, " depth=%lu stencil=%lu\n",
         (unsigned long)descriptor.depthAttachmentPixelFormat,
         (unsigned long)descriptor.stencilAttachmentPixelFormat);
+    auto color = descriptor.colorAttachments[0];
+    fprintf(stdout, "TRACE color0 blend=%d rgb=%lu/%lu/%lu alpha=%lu/%lu/%lu mask=%lu\n",
+        color.blendingEnabled, (NSUInteger)color.sourceRGBBlendFactor, (NSUInteger)color.destinationRGBBlendFactor,
+        (NSUInteger)color.rgbBlendOperation, (NSUInteger)color.sourceAlphaBlendFactor,
+        (NSUInteger)color.destinationAlphaBlendFactor, (NSUInteger)color.alphaBlendOperation, (NSUInteger)color.writeMask);
 }
 static id TracePipeline(id self, SEL selector, MTLRenderPipelineDescriptor *descriptor, NSError **error)
 {
+#ifdef HM_CHLOROPHYLL_FACADE
+    if (getenv("HM_CA_CORNER_BLEND_AIR") && !getenv("HM_CA_SHOW_CORNER_WEIGHT") &&
+            [descriptor.fragmentFunction.name isEqualToString:@"TbdsXc_Icir_Isrc"]) {
+        auto color = descriptor.colorAttachments[0];
+        color.blendingEnabled = YES;
+        color.sourceRGBBlendFactor = MTLBlendFactorOne;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorZero;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+    }
+#endif
     TracePipelineDescriptor(descriptor);
     id result = ((id (*)(id, SEL, id, NSError **))originalPipeline)(self, selector, descriptor, error);
     if (traceDraws) fprintf(stdout, "DRAW pipeline-created state=%p\n", result);
@@ -213,6 +250,7 @@ static id TracePipelineWithOptions(id self, SEL selector, MTLRenderPipelineDescr
 struct DrawBinding { id<MTLBuffer> buffer = nil; NSUInteger offset = 0; };
 struct DrawState {
     unsigned pass;
+    unsigned draw = 0;
     id pipeline = nil;
     DrawBinding vertex[31];
 };
@@ -259,13 +297,14 @@ static void DrawOffset(id self, SEL sel, NSUInteger offset, NSUInteger slot)
     reinterpret_cast<void (*)(id, SEL, NSUInteger, NSUInteger)>(drawOffset)(self, sel, offset, slot);
 }
 
-static void LogDraw(id self, MTLPrimitiveType primitive, NSUInteger count, NSUInteger start,
+static bool LogDraw(id self, MTLPrimitiveType primitive, NSUInteger count, NSUInteger start,
     NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance,
     id<MTLBuffer> index = nil, MTLIndexType type = MTLIndexTypeUInt16, NSUInteger offset = 0)
 {
     auto it = drawStates.find(self);
-    if (it == drawStates.end()) return;
-    const auto &state = it->second;
+    if (it == drawStates.end()) return false;
+    auto &state = it->second;
+    ++state.draw;
     fprintf(stdout, "DRAW pass=%u state=%p prim=%lu count=%lu start=%lu instances=%lu baseVertex=%ld baseInstance=%lu indexed=%d indexType=%lu\n",
         state.pass, state.pipeline, (NSUInteger)primitive, count, start, instances, baseVertex, baseInstance,
         index != nil, (NSUInteger)type);
@@ -273,12 +312,16 @@ static void LogDraw(id self, MTLPrimitiveType primitive, NSUInteger count, NSUIn
         std::min(count, NSUInteger(128)) * (type == MTLIndexTypeUInt16 ? 2 : 4));
     for (NSUInteger slot = 0; slot < 31; ++slot)
         DumpDrawBytes("vertex", slot, state.vertex[slot].buffer, state.vertex[slot].offset, slot == 1 ? 768 : 128);
+    const bool skip = state.pass == 3 && state.draw == 2 && index && count == 24 &&
+        getenv("HM_CA_SKIP_CORNER_DRAW");
+    if (skip) fprintf(stdout, "DRAW skipped pass=3 draw=2\n");
+    return skip;
 }
 
 static void DrawIndexed(id self, SEL sel, MTLPrimitiveType primitive, NSUInteger count,
     MTLIndexType type, id index, NSUInteger offset)
 {
-    LogDraw(self, primitive, count, 0, 1, 0, 0, index, type, offset);
+    if (LogDraw(self, primitive, count, 0, 1, 0, 0, index, type, offset)) return;
     reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger)>(drawIndexed)(
         self, sel, primitive, count, type, index, offset);
 }
@@ -286,7 +329,7 @@ static void DrawIndexed(id self, SEL sel, MTLPrimitiveType primitive, NSUInteger
 static void DrawIndexedFull(id self, SEL sel, MTLPrimitiveType primitive, NSUInteger count,
     MTLIndexType type, id index, NSUInteger offset, NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance)
 {
-    LogDraw(self, primitive, count, 0, instances, baseVertex, baseInstance, index, type, offset);
+    if (LogDraw(self, primitive, count, 0, instances, baseVertex, baseInstance, index, type, offset)) return;
     reinterpret_cast<void (*)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, id, NSUInteger,
         NSUInteger, NSInteger, NSUInteger)>(drawIndexedFull)(
         self, sel, primitive, count, type, index, offset, instances, baseVertex, baseInstance);
@@ -434,6 +477,13 @@ static bool SaveIntermediate(const char *directory, id<MTLDevice> device)
     return [[NSData dataWithBytes:pixels.data() length:pixels.size()] writeToFile:path atomically:YES];
 }
 
+static void SaveWarmFrame(const char *directory, unsigned frame, const std::vector<uint8_t> &pixels)
+{
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/warm-frame-%u.ppm", directory, frame);
+    write_ppm(path, pixels.data());
+}
+
 static CALayer *MakeRoundedClipScene(bool useShapeMask)
 {
     CALayer *root = [CALayer layer];
@@ -548,6 +598,16 @@ int main(int argc, char **argv)
                 [CATransaction flush];
                 result = hm_ca_renderer_render_layer((__bridge void *)scene, (__bridge void *)context,
                     W, H, W, H, pixels.data(), pixels.size(), detail, sizeof(detail));
+                if (getenv("HM_CA_WARM_RENDER")) {
+                    if (!result) SaveWarmFrame(argv[1], 1, pixels);
+                    for (unsigned i = 0; !result && i < 2; ++i) {
+                        usleep(250000);
+                        fprintf(stdout, "DRAW warm frame=%u\n", i + 2);
+                        result = hm_ca_renderer_render_layer((__bridge void *)scene, (__bridge void *)context,
+                            W, H, W, H, pixels.data(), pixels.size(), detail, sizeof(detail));
+                        if (!result) SaveWarmFrame(argv[1], i + 2, pixels);
+                    }
+                }
                 [context performSelector:NSSelectorFromString(@"setLayer:") withObject:nil];
                 } else
 #endif
