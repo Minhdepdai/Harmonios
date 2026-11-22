@@ -1493,3 +1493,21 @@ PID 4204 于 20:19:12.016 进入，约 7ms 后识别器已为 Began；原生
 返回到正常手势派发。临时代码已撤，三个源码文件与实验前冻结副本
 一致，手机已校验并恢复 `ios-snapshot-hold-loop-activities`，回执见
 后一候选的 `restore-install.log`。未更换 guest 或重打 cache；完整验收未通过。
+
+### 原生派发入口对照未证实实际调用
+
+在 24A437 的 UIKitCore 符号中核对 `_sendActions`（`0x184e41e9c`）
+和 `__UIGestureEnvironmentUpdate`（`0x18565ea70`）为不同入口，
+小范围反汇编保存在 `ios-snapshot-hold-overdue-action/`。`_sendActions`
+有状态分支，最终可调用 `__UIGestureRecognizerSendActions`。
+
+`ios-snapshot-hold-send-actions/` SHA-256
+`3e67b4f399ddd9cd59d96310dc66e3231249f16342fa41299bd1e8337ffef330`。
+用原生 `_sendActions` 的动态查找替换上一对照的手势环境更新。PID
+9692、TID 9928 第二次右侧五秒按住时，原生定时器约 8ms 推进到
+Began，但无 `sendActions enter`，不能判定 lookup 未命中还是输入
+守卫跳过，也不能据此否定该入口。源 Up `635988640217990ns` 投递后
+才进入 began 动作，随后收到一次关闭回调。下次若复测，须分别记录
+方法解析结果和输入守卫，确认确实调用后再比较是否重复派发。
+临时源码已撤，手机校验恢复 `ios-snapshot-hold-loop-activities`；
+证据见 `warm-after.log` 和 `restore-install.log`，完整验收未通过。
