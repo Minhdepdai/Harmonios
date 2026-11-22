@@ -1333,3 +1333,28 @@ Mach 计时器投递从 3 到 4；该计数不是目标定时器的身份，不�
 比较冷、热 arm/cancel 的端口和单调时钟截止时间、port set 实际接收
 和 CFRunLoop 消费。记录需可区分主线程和 worker。手机保留此候选，
 未重打 cache，未通过按住视觉或完整验收。
+
+### 热态触点期间未观测到主线程重设 Mach 定时器
+
+`ios-snapshot-hold-mach-timer/` SHA-256
+`0b9d5b34e4ab5f544f9c8ac8b1a1125c146fe4c6035b009cb30e2bf51327d6c4`。
+原候选加主线程触点窗口内的 Mach timer trap 和标量、向量接收审计，
+不改等待。PID 47898、TID 48162。冷态第一次按下成功 arm `0x2103`
+和 `0x1c03`，截止 `633161914942747ns`；主线程从 set `0x1a03`
+收到 `0x1c03` 的 48 字节 timer 消息，而后 UIKit 进入 began。
+同 PID 右侧五秒长按，Foundation timer 仍有效，Up 前逾期 4.258 秒；
+触点窗口未记到主线程 timer arm，反复从 `0xd03` 收到
+`MACH_RCV_TIMED_OUT`。证据见 `warm-after.log`。探针不覆盖按下前或
+worker 的 arm，不能据此断言没有既存截止时间。`0xd03` 在冷态也有
+超时，单独出现不能解释热态失败。
+
+仍在相同 PID 再按五秒，在接触期间用 `hiperf record -t 48162 -d 2
+-f 100 -s fp` 采样，375 条、零丢失；又复现 `0xd03` 超时而没有
+began。326 条栈含 UIKit `updateFlex` 返回点，354 条含
+`_schedulerStepScheduledMainSectionContinue`，373 条含 CoreFoundation
+Source0 回调边界。这说明主线程大量时间在 UIKit 更新路径内；采样
+尚不能把某个 `0xd03` 超时绑定到 `updateFlex`。下一步比较触点前后的
+主线程 arm/cancel、CF 的下一次到期时间，以及 UIKit 更新返回到
+CF timer 消费的顺序。保留 `warm-profile-{dump,symbols,after}.log`；
+已删除设备临时采样和 Mac 可重建符号索引。设备保留候选，未重打
+cache、未换 guest，完整验收仍未通过。
