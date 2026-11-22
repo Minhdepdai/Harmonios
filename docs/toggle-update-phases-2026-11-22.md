@@ -1193,3 +1193,32 @@ PID 16583、root TID 16843 冷启，在 `(920,973)` 执行
 恢复 `ios-snapshot-bitmap-publish`，SHA-256 校验和安装回执见后一
 候选的 `restore-sha.log`、`restore-install.log`。未另建 worktree、
 未重打缓存、未改 guest；两份签名 HSP 各约 32 MiB。
+
+### 移出 Mach 回调仍卡在同一事务提交链
+
+以 PID 19682 的 cache 基址 `0x60584f8000` 和 24A437 的首选基址
+`0x180000000` 解析原始栈。QuartzCore 的 `Transaction::flush` 进入
+`Transaction::commit`、`Context::commit_transaction` 和提交处理器；
+其内可见 AnimationKit 的 `InProcessAnimationManager.startAdvancing`、
+libdispatch 同步 barrier、Foundation `NSRunLoop.performBlock:`，
+再到 CoreFoundation `_CFRunLoopPerformBlock` 的 pthread firstfit
+互斥锁等待。未确定这把锁的持有者或阻塞原因。原始符号输出见
+`ios-snapshot-backdrop-audit/stall-symbols-{writable,nested}.log`。
+`ipsw dyld a2f` 的批量地址模式默认在只读 cache 旁写索引而失败；
+指定 `-c <可写路径>` 后完成，保留小日志并删除约 1.5 GiB 的可重建索引。
+
+`ios-snapshot-hold-observer/`，SHA-256
+`ac8f34529e262392a0717a394f225d8a2a8fc56763916fc8f7283bc33f3ccbd1`。
+保留 action 返回后的 Mach 唤醒，但 Mach 回调只处理输入；由下一次
+`BeforeSources` 或 `BeforeWaiting` 消费原触点的采帧请求，仍执行
+显式 flush。PID 27523 有效帧 2 后执行八秒静止长按。18:59:41.111
+唤醒提交，10ms 后 `BeforeSources`（activity 4）进入采样；宿主在
+18:59:46.250 收到 Up，但窗口中没有客体 Up 投递或新帧。root TID
+27821 的两秒 `hiperf` 有 378 条样本，375 条经过
+`RefreshEstablishedWindow+0x800`，并复现上面的提交与互斥锁栈。
+因此 Mach port 回调不是这个 stall 的必要条件。继续查锁的持有者、
+以及原生提交处理器的执行上下文，避免反复移动同步 flush。
+
+已撤回观察器对照，保留原事件探针。已核验并重新安装
+`ios-snapshot-bitmap-publish`，回执在观察器候选目录；已清理设备
+临时截图和采样文件。未改 guest 或重打 cache，也未取得新包视觉通过。
