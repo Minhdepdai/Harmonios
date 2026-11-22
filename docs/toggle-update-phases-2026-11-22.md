@@ -1134,3 +1134,62 @@ action 同步执行刷新不可用。续查 action 外的主线程提交/调度�
 
 校验哈希后已恢复安装 `ios-snapshot-bitmap-publish`，回执在 8 秒
 候选证据目录。两轮手机临时截图均已删除。
+
+### 经 scene 事件在源端 Up 前呈现原生形变
+
+`ios-snapshot-hold-event/` 签名 HSP SHA-256 为
+`830ac298ccdae87acd089a9a18276cbed9883d9bbb9d7bbe656bff67804b5b08`。
+began action 返回后经现有 scene Mach 端口请求补帧；事件回调先送
+输入，仅在原触点仍按住且没有排队输入时进入采样。源文件和工作区补丁
+随候选冻结；`HM_CA_HOLD_EVENT_PROBE` 暂不作为正式修复。
+
+PID 16583、root TID 16843 冷启，在 `(920,973)` 执行
+`uinput -T -d 920 973 -i 8000 -u 920 973`。唤醒提交于 18:37:47.195，
+约 11ms 后开始采样。原生 `displacement_map_lph` 绘制已扩至
+`(245,267)–(303,304)`。第 5 帧实际呈现时间 `629386999088927ns`，
+哈希 `0x59d52510854bfe23`，比源端 Up `629390937202365ns` 早
+3.938 秒；采样耗时约 1.79 秒。Up 投递后有一次开启回调。原始日志
+为 `after.log`。`hold-comparison.png` 的下排实拍可见红色矩形和黑区
+溢出；这是按住呈现的时序证据，玻璃外观仍未通过。不能把八秒诊断输入
+当作普通长按，也没有在本包复验两个冷启及其他 guest。
+
+同一帧的索引绘制记录显示先从最终目标取背景到 64×64 纹理，原生形变
+用该背景和另一张 64×64 的 RGBA16Float 纹理，随后把结果合回最终目标。
+最终目标为 1272×2860，桥接提交的 viewport 日志为 4452×10010；
+64×64 通道的 viewport 保持 64×64。需要把原始 viewport、裁剪、
+附件参数与每次绘制关联，再判断是重复缩放还是原有的点到像素映射。
+未重建缓存或新建 worktree；复核所在分支为 `main`，可用空间约 76 GiB。
+
+### 按住时的事务提交与采样对照
+
+`ios-snapshot-backdrop-audit/`，SHA-256
+`ec0ab1ed6558c0be50596378507626a4d9b8a5a1874d48ca58af50758170a60c`。
+在原事件探针上加附件、原始 viewport、scissor 和三个 64×64 纹理的
+读回。原始最终 viewport 为 1272×2860；轨道 scissor `(243,264,63,28)`
+经过点到像素映射为 `(850,924,221,98)`。早期正常出帧也有相同
+4452×10010 的桥接 viewport，不能仅凭该值归因。首轮输入早于有效帧，
+不计结果。`aa start` 回执也可能早于 `pidof`；必须确认 PID 是数字，
+并用该 PID 的 `presented=true` 第二帧作为进场条件。
+
+等有效帧后，PID 19588 和冷启 PID 19682 均在 `event hold sample start`
+之后卡住，未进入 CARenderer。后者 root TID 20927 的 `hiperf record -t
+20927 -d 2 -f 100 -s fp -o /data/local/tmp/hm-hold-audit.data` 用
+`hiperf dump -i <路径>` 展开；直接给文件名在该版本报参数错误。380 条
+样本中 379 条经过 `RefreshEstablishedWindow+0x800`，匹配此次 ELF
+调用点 `0x726f04` 与字符串 `flush`，即 `[CATransaction flush]`。
+原始证据在 `stall-profile-dump.log`，设备临时采样文件已删除。
+
+`ios-snapshot-backdrop-hold-no-flush/`，SHA-256
+`4e6fb900764daf5194da3113011e727f53806c683f1e87f5ce5ec85dff5658e0`。
+仅按住的 Mach 事件采样跳过显式 flush。PID 23489 中这次采样约
+197ms，帧 5 于 `630209937212365ns` 呈现，比源端 Up 早 5.463 秒；
+但无 `displacement_map_lph` 绘制。Up 后才有开启回调、原生形变 draw
+以及三张 64×64 纹理读回。两张 BGRA 纹理均无红色像素，只能作为
+**松手后**的对照，不能解释先前按住时的红色溢出。
+
+下一步把事务提交与取样分开，追踪原生 flush 的阻塞栈与首次成功样本
+之间的分叉；仅跳过 flush 会取到旧内容。两份候选、源码和日志均已
+冻结，新增临时探针已撤，保留此前事件探针。通过 HDC `install -r`
+恢复 `ios-snapshot-bitmap-publish`，SHA-256 校验和安装回执见后一
+候选的 `restore-sha.log`、`restore-install.log`。未另建 worktree、
+未重打缓存、未改 guest；两份签名 HSP 各约 32 MiB。
