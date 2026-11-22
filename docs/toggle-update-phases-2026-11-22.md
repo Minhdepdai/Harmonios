@@ -982,3 +982,21 @@ TLS 钩子一致。这些计数支持优先分析 CPU 与信号路径，但不�
 两个候选的源码与 `after.log` 均已冻结。临时探针已撤，校验原哈希后
 重新安装 `ios-snapshot-bitmap-publish`，回执见 CPU 候选目录。未换
 guest 或重打 cache，未复验完整目标。
+
+### 关闭信号站点统计的耗时对照
+
+`ios-snapshot-hold-no-trap-table/` 签名 HSP SHA-256
+`7b04d9774c57982ee765b94fc460c570a7416ffd4dcc6c6a9778a4fc1e93ec93`。
+只关闭 `ProbeSignal` 中的站点表扫描及其首次命中日志，保留信号处理、
+TLS 值、累计计数和输入顺序。PID 48864 同样冷启后执行
+`uitest uiInput longClick 920 973`。首次原生按压过渡耗时 1.830 秒，
+线程 CPU 1.604 秒，会话新增 38,347 次 TLS trap；第二次同入口约
+39ms、903 次。对照带站点表的 1.844 秒、1.609 秒及 38,449 次，
+没有可用的延迟改善。Up 源事件在首次过渡开始后 588ms 已发生，随后仍有
+一次开启回调。没有在按住窗口呈现 Glass 的证据。
+
+此实验只对照用户态站点表，不能量化信号往返或 TLS 模拟的总成本。
+下一步应采首次原生按压过渡的调用栈，或用独立微基准量化每次 trap，避免
+继续通过删诊断或调整补帧时刻猜测。临时源码已撤，候选目录保留源码及
+`after.log`。按哈希校验并恢复 `ios-snapshot-bitmap-publish`，成功回执
+见 `restore-install.log`。复用原缓存，未换 guest，未复验完整目标。
