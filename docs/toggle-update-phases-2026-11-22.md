@@ -1424,3 +1424,25 @@ Default mode 最早项在 Up 前已逾期约 9.531 秒。见 `warm-after.log`。
 的调用栈，确认何处反复等待，以及何时才能回到 Default mode 的接收。
 两次均只重建小 HSP，未换 guest 或重打 cache；设备保留后一个包。
 普通长按视觉和完整同包验收仍未通过。
+
+### 热态超时绑定到 sendEvent 内的日志配置刷新
+
+`ios-snapshot-hold-wait-stack/` SHA-256
+`2f331558b96feb6544ece5caba972097872db74a11d9da286683571452c3fb2a`。
+仅对旧截止仍有效的跨端口超时取前三条客体栈。PID 60410、TID 60727
+的 `0xd03` 超时发生于 `ObserveUpdatePhase<2>` → `DispatchPendingTouches`
+→ `[UIApplication sendEvent:]` → `_os_log_type_enabled` →
+`_os_trace_prefs_and_mode_refresh_slow` → Mach receive。客体解析见
+`wait-symbols.log`，宿主按该构建的 ELF 解析；可重建符号索引已移除。
+该栈证明这些超时的调用来源，但不证明日志刷新是全部热态延迟。
+
+`ios-snapshot-hold-scene-down/` SHA-256
+`74d856446b74a909c51652e96b046840a10f6a9bdd00b039d2ca9ab7690141be`。
+对照仅在 scene 事件源就绪时，把 `afterUpdateComplete` 内新的 Down
+留给 scene 事件源，保留进行中触点的投递。PID 62389 首次普通长按
+仍回调；第二次五秒输入宿主记录了 Down 与 Up，期间 UIKit 更新继续，
+但两次都未进入客体触摸投递，见 `warm-after.log`。已撤回这项调度
+改动并校验恢复前一个包，见 `restore-sha.log` 和 `restore-install.log`。
+下一步核对日志配置服务的请求与回复，以及更新期间 scene 源的调度；
+不能把新 Down 移出更新回调作为已通过的修复。未换 guest 或重打 cache，
+完整验收未通过。
