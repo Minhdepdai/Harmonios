@@ -1027,3 +1027,25 @@ Up 源时间 625525602372365 为上界。319 条 sample 记录中，205 条
 `performWithoutAnimation:`。下一步应量化 `setLifted` 内侧的冷路径和
 信号往返，不能根据采样占比跳过原生效果或直接归因于 TLS。此次没有
 验证回调后画面或按住玻璃像素，完整验收不变。
+
+### 抬升内部的两条路径
+
+复用 `hold-profile/dump.log`，以原始 callchain 为准，每个位置在同一
+sample 中仅计一次。156 条 `actuallySetLifted` 栈中，53 条包含
+`UIView _addSubview:positioned:relativeTo:`，50 条包含 `UIWindow
+safeAreaInsets`；另外 40 条包含 `+[PTDomain rootSettings]`。插入
+子视图和读取设置的样本没有重叠，不能把初始化设置误判为安全区计算。
+两条路径分别从 `0x1863d5570` 和 `0x1863d5590` 附近进入。设置路径
+还包含 `+[PTDomain _sharedInstance]`；仅凭这次采样无法区分首次配置
+初始化的成本与后续调用成本。下一步分别测这两条路径的首次、再次调用，
+优先验证设置是否可在首帧后独立预热，保留原生视图插入与动画行为。
+
+```sh
+python3 tools/analyze_toggle_lift_profile.py \
+  artifacts/navigation-20261122/ios-snapshot-bitmap-publish/hold-profile/dump.log \
+  --cache-base 0x60584f8000 --start-ns 625524850000000 --end-ns 625525602372365
+```
+
+地址仅适用于 24A437；纯地址反汇编用 `ipsw dyld disass --quiet`，默认
+符号增强模式试图在只读卷写 `.a2s` 并失败，未生成全缓存索引。本轮只
+重分析已有采样，未换包或取得新的视觉通过证据。
