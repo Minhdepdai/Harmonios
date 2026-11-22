@@ -838,3 +838,30 @@ PID 65408 两次短点均通过状态检查。每次新组先走
 
 下一步优先定位 UIKit 更新阶段中实际执行最终 `write` 的调用者，确认其
 发布责任和写入时序。避免在 `markWritten:` 热路径做对象查找或容器分配。
+
+### 按待写标记发布，两个方向均落位
+
+`ios-snapshot-bitmap-publish/` 签名 HSP SHA-256
+`44a09d03cdfc1d6c12dbd57356b4b27e95419b0664e4b7b452c748e7299431d3`。
+不用热路径插桩；采帧前从根层去重修饰器组，仅在原生写入标记包含有效
+槽时调用 `flushWithTargetTime:`。PID 8164 首次开、关均有回调和新帧。
+两次首次采帧均未补发；后续帧各发布一组，最终滑块范围分别从 x=245
+移到 267、从 x=267 回到 245。地址检查仅针对已核对的 24A437，代码
+保留在 `HM_CA_PENDING_BITMAP_PROBE` 下；普通构建默认关闭。复现时从
+候选 `sources/` 恢复临时 CMake 定义，使用原附件副本头与构建脚本。
+
+同一安装的 HSP，PID 8301、10188 分别冷启动并各切换十次。两份
+`cold-*/result.json` 均通过 SwiftUI 状态、回调和真实帧检查。在
+`tap-*.jpeg` 上取 y=973 的最长白色连续区（RGB 均 ≥249），两轮开启
+中心 x=998.5–1000，关闭 x=918.5–924。该检查证明落位左右交替，
+未证明纵向对齐、过渡圆角或长按 Glass；`fullGoalAcceptance=false`。
+
+同包 Navigation PID 11324 收到 `navigationArrived`。首次截图 OCR
+未找到正文；稍后第三张有效帧的 `nav/late-detail.jpeg` 可直接看到绿色
+`Detail reached`，返回未验收。双 Counter 同包 PID 14157，六张动态
+画面与十次交叉点击均通过。独立回执表明十个点击窗口内，后台 App 每次
+推进 2–3 tick，HTTP 序号每次前进 3–6。125 秒观察器仅记录启动 B，
+未完成计划中的 30 秒后台窗口后自动切回 A；此缺口仍保留。
+
+手机保留上述候选，未重装 guest 或重打 cache；有界 HTTP 服务已停止。
+下一步用同包采过渡帧与长按，再校验后台长窗口和 Navigation 返回。

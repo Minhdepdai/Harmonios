@@ -4223,6 +4223,51 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
     const double frameTime = Renderer().entries.currentMediaTime();
+#ifdef HM_CA_PENDING_BITMAP_PROBE
+    // Diagnostic for the audited 24A437 QuartzCore build only.
+    const auto ref = StripCode(reinterpret_cast<uintptr_t>(Renderer().entries.currentMediaTime));
+    const auto at = [&](uintptr_t vm) { return ref + (vm - 0x1843fcde0ULL); };
+    uint32_t markCall = 0, publishLoad = 0;
+    std::memcpy(&markCall, reinterpret_cast<const void *>(at(0x1844c8e64)), 4);
+    std::memcpy(&publishLoad, reinterpret_cast<const void *>(at(0x18451d9f8)), 4);
+    if (markCall == 0x94f1c9e3 && publishLoad == 0xf9400d08) {
+        const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
+        std::set<void *> groups;
+        unsigned visited = 0;
+        const auto visit = [&](auto &self, void *layer, unsigned depth) -> void {
+            if (!layer || depth > 24 || ++visited > 512) return;
+            auto *modifiers = CallObject(layer, "presentationModifiers");
+            for (uint64_t i = 0, n = std::min<uint64_t>(CallUint(modifiers, "count"), 64); i < n; ++i) {
+                auto *modifier = CallObjects(modifiers, "objectAtIndex:", reinterpret_cast<void *>(i));
+                if (auto *group = CallObject(modifier, "group")) groups.insert(group);
+            }
+            auto *children = CallObject(layer, "sublayers");
+            for (uint64_t i = 0, n = CallUint(children, "count"); i < n && visited <= 512; ++i)
+                self(self, CallObjects(children, "objectAtIndex:", reinterpret_cast<void *>(i)), depth + 1);
+        };
+        visit(visit, rootLayer, 0);
+        unsigned published = 0;
+        for (auto *group : groups) {
+            const auto count = CallUint(group, "count");
+            if (!count || count > 256) continue;
+            const auto *words = bitmap(group);
+            if (!words) continue;
+            bool dirty = false;
+            for (uint64_t i = 0; i < count; i += 32) {
+                const auto bits = std::min<uint64_t>(count - i, 32);
+                dirty |= (words[i / 32] & ((uint64_t{1} << bits) - 1)) != 0;
+            }
+            if (!dirty) continue;
+            const auto flush = reinterpret_cast<void (*)(void *, void *, double)>(Lookup(group, "flushWithTargetTime:"));
+            if (flush) {
+                flush(group, Selector("flushWithTargetTime:"), frameTime);
+                ++published;
+            }
+        }
+        if (!groups.empty()) Log("INFO", "CA bitmap audit frame=" + std::to_string(target.frames.load()) +
+            " groups=" + std::to_string(groups.size()) + " published=" + std::to_string(published));
+    }
+#endif
     if (target.frames.load(std::memory_order_relaxed) < 16)
         Log("INFO", "reusable layer frame mediaTime=" + std::to_string(frameTime));
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"), frameTime, nullptr);
