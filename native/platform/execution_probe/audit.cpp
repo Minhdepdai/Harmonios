@@ -88,11 +88,25 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
     // A bounded structured probe channel survives the startup-console cap.
     // This is diagnostic transport only; it does not schedule or render views.
     constexpr char probePrefix[] = "[HarmoniosProbe] ";
-    if (size <= 2048 && size >= sizeof(probePrefix) - 1 &&
-            !std::memcmp(bytes, probePrefix, sizeof(probePrefix) - 1) &&
-            CurrentSession().probeConsoleMirrors.fetch_add(1, std::memory_order_relaxed) < 128) {
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosProbe",
-            "%{public}.*s", static_cast<int>(size), reinterpret_cast<const char *>(bytes));
+    constexpr char dualGuestPrefix[] = "DUAL_GUEST_JSON ";
+    auto &probeMirrors = CurrentSession().probeConsoleMirrors;
+    const auto *line = reinterpret_cast<const char *>(bytes);
+    const auto *end = line + size;
+    while (line < end && probeMirrors.load(std::memory_order_relaxed) < 128) {
+        const auto *newline = static_cast<const char *>(std::memchr(line, '\n', end - line));
+        if (!newline) break;
+        const auto length = static_cast<size_t>(newline - line);
+        constexpr size_t prefixLength = sizeof(probePrefix) - 1;
+        const bool dualGuest = length > prefixLength + sizeof(dualGuestPrefix) - 1 &&
+            !std::memcmp(line + prefixLength, dualGuestPrefix, sizeof(dualGuestPrefix) - 1);
+        const size_t jsonOffset = prefixLength + (dualGuest ? sizeof(dualGuestPrefix) - 1 : 0);
+        if (length > jsonOffset && length <= 2048 && line[jsonOffset] == '{' &&
+                newline[-1] == '}' && !std::memcmp(line, probePrefix, prefixLength) &&
+                probeMirrors.fetch_add(1, std::memory_order_relaxed) < 128) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosProbe",
+                "%{public}.*s", static_cast<int>(length), line);
+        }
+        line = newline + 1;
     }
     const auto mirror = CurrentSession().guestConsoleMirrors.fetch_add(1, std::memory_order_relaxed);
     if (mirror < 256) {

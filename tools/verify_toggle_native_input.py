@@ -94,7 +94,7 @@ def swatch_agrees(fractions, on):
 def short_press_trace(text, pid, callback_ns, previous_ns):
     pattern = re.compile(r'HarmoniosGesture: stage=before touch=(\S+) ns=(\d+) '
                          r'phase=([03]) class=UILongPressGestureRecognizer '
-                         r'recognizer=(\S+) state=(\d+)')
+                         r'recognizer=(\S+) state=(\d+) touches=\d+ events=\d+ dispatchNs=(\d+)')
     contacts = {}
     for line in text.splitlines():
         fields = line.split(maxsplit=3)
@@ -103,17 +103,21 @@ def short_press_trace(text, pid, callback_ns, previous_ns):
         match = pattern.search(line)
         if not match:
             continue
-        touch, ns, phase, recognizer, state = match.groups()
+        touch, ns, phase, recognizer, state, dispatch_ns = match.groups()
         timestamp = int(ns)
         if previous_ns < timestamp <= callback_ns:
-            contacts.setdefault((touch, recognizer), {})[phase] = (timestamp, int(state))
+            contacts.setdefault((touch, recognizer), {})[phase] = (timestamp, int(state), int(dispatch_ns))
     if not contacts or any(set(phases) != {'0', '3'} for phases in contacts.values()):
         raise RuntimeError('missing or incomplete long-press recognizer trace')
-    ended_ns = max(phases['3'][0] for phases in contacts.values())
-    states = [phases['3'][1] for phases in contacts.values()]
-    observation = {'endedSourceNs': ended_ns, 'longPressStatesBeforeRelease': states,
-                   'stayedPossible': all(state == 0 for state in states)}
-    return observation
+    samples = []
+    for began, ended in ((phases['0'], phases['3']) for phases in contacts.values()):
+        source_ns, guest_ns = ended[0] - began[0], ended[2] - began[2]
+        if not began[2] or not ended[2] or not 0 < source_ns <= 200_000_000 or guest_ns < 0:
+            raise RuntimeError('missing timing or source contact exceeds the short tap window')
+        samples.append({'sourceDurationNs': source_ns, 'guestDurationNs': guest_ns,
+                        'longPressStateBeforeRelease': ended[1]})
+    return {'contacts': samples, 'timely': all(
+        s['guestDurationNs'] <= s['sourceDurationNs'] + 150_000_000 for s in samples)}
 
 
 def main():
@@ -131,7 +135,7 @@ def main():
     parser.add_argument('--initial-state', choices=['off', 'on'], required=True)
     parser.add_argument('--rounds', type=int, default=4)
     parser.add_argument('--require-short-recognizer-trace', action='store_true',
-                        help='require that the native long-press recognizer stayed Possible before release')
+                        help='require matching guest and host touch timing evidence')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20:
         parser.error('rounds must be 1..20')
@@ -246,8 +250,8 @@ def main():
                 step['passed'] = False
                 trace = short_press_trace(latest_log, args.pid, callback_ns, previous_callback_ns)
                 step['shortPressTrace'] = trace
-                if not trace['stayedPossible']:
-                    raise RuntimeError('guest began a long press before releasing the short tap')
+                if not trace['timely']:
+                    raise RuntimeError('guest delivery stretched the short tap by more than 150 ms')
                 step['passed'] = passed
             if not passed:
                 raise RuntimeError('callback changed but native pixels did not')

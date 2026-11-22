@@ -168,6 +168,97 @@ Possible 均拒绝。用保存的 `tap-order.log` 验证拒绝第一点和残缺
 原生长按定时器是否注册并得到投递，并避免首次按下与已排队抬手之间的
 全屏读取。当前设备保留 PID 29692，未做同包其他回归。
 
+## 触摸投递与定时器
+
+`native-touch-before-readback/` HSP SHA-256
+`f9ac70ae68afe48be3d7bbbcb0e1e7b287ddc9f23b0a457ae228510eefb8eaa3`。
+让已排队触摸先于全屏读回，并允许 `afterUpdateComplete` 投递已开始的触摸。
+PID 44843 首点客体按下到抬手仍约 3.44 秒，其间没有新呈现帧。实际等待
+跨越 UIKit 的第一次提交。旧验收器拒绝这一点，最终确有回调和蓝帧。
+
+`native-touch-pair/` HSP SHA-256
+`37a34565afe1d9302748fbc5269281675c9e370a09543836d9fbeb9772e57075`。
+源时间差在 160 毫秒以内且已排队的静止按下和抬手在同一投递窗口交给
+UIKit。PID 46975 的实际间隔降到约 171 毫秒，队列归零，但无回调，
+状态条仍红。随后同进程用 `longClick 1015 973` 维持约 1.505 秒，
+原生识别器在抬手前已进入 Began。按住期间尝试采集的 `hold.jpeg` 显示
+灰轨道和白滑块，未证实玻璃像素。截图通过 HDC 取回，手机临时文件已删除。
+
+静态代码显示原生开关设置了 0.01 秒的 `minimumPressDuration` 常量。
+因此验收器不再把 Began 单独视作长按。`UIHeldAction` 由
+`UIDelayedAction` 初始化，依序读取当前 RunLoop、建立 NSTimer 并调用
+`addTimer:forMode:`。独立的 select 识别器还设置 `allowedPressTypes` 和
+`allowedTouchTypes`，目前没有把它强行装到普通触摸路径。
+
+`native-touch-timestamp/` HSP SHA-256
+`472e67d34ca1606ddf8dd68f846e6bd83b820e41c9d8757a3ac38e02069a0f53`。
+真机 PID 51063 首点的源间隔 95.6ms，客体间隔 177.6ms，无反向事务
+或状态回调，状态条仍红。新验收使用客体和宿主单调时钟，接受原生
+识别器进入 Began，同时拒绝源触摸超过 200ms 或客体被额外拉长超过
+150ms。这两个阈值仅用来防止误报短点，不作为帧率验收。用构造日志确认
+接受及时的 Began，拒绝过慢的投递和错误 PID。设备保留 PID 51063。
+
+`native-touch-timer-pass/` HSP SHA-256
+`07377445a862db58f6de337232c70e6d00df03b65b87c591adf6c63f1fa33d28`。
+在已排队的短点之间，对当前模式调用一次嵌套 `CFRunLoopRunInMode`
+（请求 16ms）。PID 54929 首帧正常，短点按下已投递，但超过两分钟仍未
+从嵌套调用返回，抬手留在队列里。该调用已从源码撤回。`hiperf` 两秒采样
+无样本。用已安装模块实际入口 `Guest_2d2f4efdAbility` 发 `sampleRoot`，
+同 PID 成功留下栈。初次误用模块后缀推导 Ability 名称，系统返回 10104001。
+读取 `apps/guest_swiftui_toggle_56353a56/src/main/module.json5` 可恢复正确入口。
+栈末 `0x6086ffb718` 映射到 libdispatch `__dispatch_kq_poll`。该返回地址前的
+调用经跳板到 Darwin 374 (`kevent_qos`)。证据见 `sample-state.log` 与
+`dispatch-kq-trap/`。还需采集此次调用的 flags、返回码与线程等待位置，
+才能区分内核语义缺口和宿主 gate 等待。当前手机保留该 PID。
+
+用对应构建的未剥离 ELF 解析，运行时基址 `0x6055340000` 下的
+`0x6055a6a68c` 是 `GuestWaitEnter` 内 `pthread_mutex_lock` 的返回地址，
+上一帧是 `DispatchDarwinTrap` 中 `kevent_qos` 返回后的主动让步。
+`native-touch-timer-gate`（`22e956d3…1b75f9`）跳过该让步后，嵌套循环
+处理一个 source 返回 4，抬手送达但无回调。`native-touch-timer-window`
+（`76b88f53…8973a1`）让循环等至超时，抬手前识别器为 Began，仍无回调。
+`native-touch-timer-update`（`c43eddda…166c9d`）另补手势环境更新，首点
+仍无回调；同 PID 改点滑块中心后积压两条触摸。
+`native-touch-timer-end-gate`（`852a581e…16d7fc2`）的栈显示另有空 Mach
+receive 返回后的锁重取。两处都保护后，`native-touch-timer-idle-gate`
+（`6c84e459…3fcfe57`）的首点通过，第二点在嵌套 UIKit 更新中触发
+QuartzCore `CA::Transaction::finish_frame` 的 `s->_frame_depth` 断言。
+见各包 `tap-order.log`、根线程采样及 idle-gate 的 `terminal/`。
+
+## 两次冷启动的输入对照
+
+`native-touch-timer-isolated` 签名 HSP SHA-256
+`208de96233024b441d29a99b63085b455803374b7b7564261edc3be7112e1780`。
+只把 UIKit 已创建的有效手势计时器临时加入隔离 RunLoop 模式，到期后
+由原生路径处理，不重入整个 UIKit 更新循环。HSP 安装一次，两次冷启
+PID 9415、11142 均十次通过；`tap/result.json` 与 `tap-cold2/result.json`
+记录 20 次交替回调、回调后真实帧、SwiftUI 红蓝状态和触摸时序。
+同包 PID 12949 Navigation 有 `navigationArrived` 和绿底详情截图，
+未验证返回。过渡圆角、滑块和原生玻璃未通过：开启态截图仍是方角绿轨
+与偏左滑块；第二次冷启后的 1.5 秒长按未进入 Began 或呈现可验收玻璃。
+
+同包第一次双 Counter 观察未启动 B：日志镜像漏接 `DUAL_GUEST_JSON`，
+独立服务却持续收到 A 的回执。修复镜像后的签名包
+`native-touch-timer-dual-log`（`76c24b63bda05f4d0107aa53a2835417db2d7ebc3844897e7fb152dbc4515060`）
+PID 18056 启动 B 并切回 A。B 就绪到切回 A 约 32.18 秒，工具中 A HTTP
+计数仍为 113，B 由 2 增至 61。166.76 秒观察内两个 guest 都还在运行，
+但画面验证缺新回执；重启临时 HTTP 服务而保留原进程后，只收到 B 的
+新回执。未执行交叉点击，不能判双 App 回归通过。这两份不同签名包的
+证据不能合并，修复日志的包尚未复跑 Toggle 两轮及 Navigation。
+
+## 独立圆角图层对照
+
+复用仓库的 Chlorophyll 对照工具，保留上游场景，增加场景 7/8 分别测
+`cornerRadius + masksToBounds` 和显式 `CAShapeLayer` mask。场景 7
+的真实像素 (50,98) 在 Apple Metal 为黑，Harmonios facade 为绿，
+共 1012 像素不同。把 Apple 专门化结果交给现有后端仍为绿；Apple Metal
+关闭 raster-order 通告仍能裁剪。原生走三个颜色附件与圆角 shader，
+facade 走一个颜色附件。这是已复现的路径差异，还不能直接归因于特定
+能力位。显式 mask 也不等价，两端相差 9484 像素，不能作为替代修复。
+证据在 `artifacts/navigation-20261122/rounded-clip-compare/`、
+`rounded-clip-apple-shader/`、`rounded-clip-native-fallback/` 和
+`rounded-shape-mask/`。本轮仍复用原构建目录，空余约 75 GiB。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见
