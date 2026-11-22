@@ -695,3 +695,30 @@ PID 38434 保留旧实例到进程退出，仅第四帧新建 renderer，复用�
 HSP 哈希后，仅 force-stop 宿主并用 HDC `install -r` 覆盖 runtime，
 回执见 `ios-snapshot-fresh-retained/restore-install.log`；未重新运行，
 也没有直接读取安装后原始字节。本轮未验收过渡、长按或新包的整组回归。
+
+### 采样时间与补帧负对照
+
+`ios-snapshot-sample-time/` 签名 HSP SHA-256
+`52f11afbc1f1e210fbb5c495e6b01420913fa8e2e8c4cc20beb3396cea5d754f`。
+PID 40979 首点状态通过。通过 `convertRect:toLayer:nil` 分别读取模型和
+呈现层全局矩形。第三张呈现图之前模型 x=267、呈现 x=245；第四张之前
+两者均 x=267，y=266、宽 37、高 24 不变。第四张的 `beginFrameAtTime`
+时间比 `CACurrentMediaTime` 大 1 秒；最终 6/48 索引范围仍从 x=245
+开始，输出哈希 `0x3ac26866347e3aeb`。`nextFrameTime` 在静态首帧为
+无限，首点后两次均等于输入采样时间，表示渲染器仍请求后续刷新。
+
+`ios-snapshot-sample-burst/` 签名 HSP SHA-256
+`5c21abda44f92bf106a20e64634e9901813e945318d25585e08dcd207b5b9d82`。
+恢复真实媒体时间、单次输入，在原有更新倒数 32/0 之间加 24/16/8。
+PID 42675 首点状态通过，五张点击后帧均出图，连续呈现序号 3–7，像素
+哈希全为 `0x3ac26866347e3aeb`；第 4–7 张前的呈现层全局 x 均已为
+267，记录范围内的最后屏幕绘制仍为 x=245。原始 `post-tap.log` 保留
+时序。补几帧或仅调大 `beginFrameAtTime` 参数都未纠正位置，但还不能
+排除渲染树中持续存在的动画或另一个本地时钟。续查位置及动画属性从
+模型传入 CAContext 渲染树的提交过程；避免把固定次数补帧用作修复。
+
+两个候选以同一附件副本头文件生成，复用已有构建缓存。从 `sources/`
+和 `worktree.patch` 可恢复临时宏和采样点。已撤回源码实验；HDC 按
+`restore-sha256.log` 校验后重新安装 `ios-snapshot-late-frame`，成功
+回执见 `ios-snapshot-sample-burst/restore-install.log`。未重装 guest，
+未在两个诊断包上跑完整联合验收。
