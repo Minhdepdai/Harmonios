@@ -76,8 +76,12 @@ struct HandleEntry {
     uint64_t snapshotTarget = 0;
     bool snapshotPipeline = false;
     bool slot31Bound = false;
-    void *auditVertexBuffer = nullptr;
-    uint64_t auditVertexOffset = 0;
+    std::array<void *, 3> auditVertexBuffers {};
+    std::array<uint64_t, 3> auditVertexOffsets {};
+    std::array<char, 128> auditPipelineName {};
+    std::array<uint64_t, 32> auditFragmentTextures {};
+    uint64_t auditTargetHandle = 0;
+    uint64_t auditTargetWidth = 0, auditTargetHeight = 0;
     bool auditPositions = false;
 #endif
 };

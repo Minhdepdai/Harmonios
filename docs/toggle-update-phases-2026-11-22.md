@@ -642,3 +642,56 @@ PID 29488 首次短点通过状态检查。`post-tap.log` 中，第 3 张呈现�
 提交数据一致，也尚未单独标记滑块所属 draw。下一步按管线与渲染目标区分
 滑块/轨道，记录变换矩阵，并检查 QuartzCore 的渲染树与呈现层是否同步。
 诊断包仍安装，临时 CMake 开关已撤，两个冷启动和同包回归证据仍归原 HSP。
+
+### 追踪滑块离屏纹理到屏幕
+
+前一轮 `ios-snapshot-transform-audit/` 签名 HSP SHA-256 为
+`f89c41b9210765d53a38ae8c91aae1dd8eddb31b70771cc521df1c14a3f9b972`。
+PID 32074 首点状态通过；第 3、4 张呈现图哈希同为 `0x3ac26866347e3aeb`。
+`post-tap.log` 对齐的 9 笔 draw 中，slot 2 的 64 字节、slot 3 的
+16 字节哈希不变，多数顶点前 40 字节哈希变化。因此位置字段相同不代表
+所有顶点输入相同。后帧省略多数 64×64 中间绘制。
+
+`ios-snapshot-texture-flow/` 签名 HSP SHA-256 为
+`e639bca1febf05a6e48e533cf41801b5a434d3f8649e1f07237a45fc0f3c13cd`。
+用同一候选头文件与 `tools/build_runtime_candidate.py --output <新目录>`
+构建。HDC `install -r` 仅覆盖 runtime HSP，通过 `aa start -b
+fun.oboard.hamintosh -m guest_swiftui_toggle_56353a56 -a Guest_2d2f4efdAbility`
+冷启，等待该 PID 有有效帧后运行 `verify_toggle_native_input.py`。本次未
+传 `--rounds`，工具默认四次；PID 34488 四次状态均通过，结果明确保留
+`fullGoalAcceptance=false`。未重装 guest 或重打 cache，磁盘余约 78 GiB。
+
+新增已知布局的顶点 XY 范围、目标句柄和当前 fragment 绑定句柄。绑定
+表示 encoder 当前状态，不保证 shader 实际读取。`draw-pair.log` 按句柄
+串起 backdrop → displacement → downsample → blur → 64×64 纹理
+`392689054560` → 屏幕目标末尾 6/48 索引绘制。首次切到开启，两张图均
+执行了效果链，哈希不同，但最后两笔的范围始终是 `(245,266)–(282,290)`；
+这与截图白块 x≈858..985 对应。其间 UIKit 滑块呈现 x 已从 2 变为 24。
+反向切换，后两张屏幕合成的范围均为 `(267,266)–(304,290)`，即保持在
+此前开启位置，尽管 UIKit 呈现 x 已从 24 回到 2。这里观察到坐标落后一
+次切换。它在最终 GPU 合成之前就存在，单独重算离屏纹理没有纠正位置；
+仍需区分 CARenderer 局部状态与上游 CAContext 已提交渲染树。
+
+### 第四帧重建 CARenderer 的负对照
+
+`ios-snapshot-fresh-renderer/` SHA-256
+`7d9eb6e9abd7bb94c2dba694f9b8cb7e4a90a3e0eb727eb9a593a6e7374bd9d0`。
+PID 36896 首点通过状态检查。释放旧 renderer 后再创建的路径停在第四帧
+开头；`late-render.log` 中仍是 running、三张有效帧、无终止信号，且没有
+释放后的标记。不能由此判断新 renderer 是否纠正坐标。
+
+`ios-snapshot-fresh-retained/` SHA-256
+`34deb442825f722df7adfcb6f9edc18cc1560c051d71a42e7f594a81ddbd125c`。
+PID 38434 保留旧实例到进程退出，仅第四帧新建 renderer，复用队列和输出
+纹理，并重绑真实 context/root。首点通过状态检查。`post-tap.log` 确认
+重新创建、以新离屏纹理重跑 Glass 链并呈现第四帧，哈希为
+`0x3ac26866347e3aeb`。最终 6/48 索引绘制仍是 `(245,266)–(282,290)`，
+此时模型和呈现层 x 均为 24。替换 CARenderer 实例和离屏纹理仍不足以消除
+滞后；续查同一次采帧中图层动画的时钟、祖先变换和 CAContext 提交给渲染树
+的几何。不要把保留旧 renderer 合入产品，也不要改最终顶点来掩盖问题。
+
+三份诊断产物用共享构建目录生成，共约 120 MiB。临时开关和重建实验代码
+已撤，其他既有变更保留。重新计算并校验 `ios-snapshot-late-frame/` 的
+HSP 哈希后，仅 force-stop 宿主并用 HDC `install -r` 覆盖 runtime，
+回执见 `ios-snapshot-fresh-retained/restore-install.log`；未重新运行，
+也没有直接读取安装后原始字节。本轮未验收过渡、长按或新包的整组回归。

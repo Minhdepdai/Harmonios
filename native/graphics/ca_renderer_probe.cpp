@@ -1485,9 +1485,10 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         const uint64_t format = attribute ? CallUint(attribute, "format") : 0;
         if (!format) continue;
         const uint64_t buffer = CallUint(attribute, "bufferIndex");
+        const auto offset = CallUint(attribute, "offset");
         Log("INFO", "vertex attribute index=" + std::to_string(index) + " format=" +
-            std::to_string(format) + " buffer=" + std::to_string(buffer));
-        vertexAttributes.push_back({index, format, CallUint(attribute, "offset"), buffer});
+            std::to_string(format) + " buffer=" + std::to_string(buffer) + " offset=" + std::to_string(offset));
+        vertexAttributes.push_back({index, format, offset, buffer});
         usedBuffers.insert(buffer);
     }
     for (uint64_t buffer : usedBuffers) {
@@ -1527,8 +1528,8 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     if (facade) {
         char name[128] {};
-        const bool snapshot = !hm_metal_objc_function_name(Handle(fragment), name, sizeof(name)) &&
-            std::strcmp(name, "hm_ca_fetch_snapshot") == 0;
+        const bool named = !hm_metal_objc_function_name(Handle(fragment), name, sizeof(name));
+        const bool snapshot = named && std::strcmp(name, "hm_ca_fetch_snapshot") == 0;
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(facade);
         entry.auditPositions = std::any_of(vertexLayouts.begin(), vertexLayouts.end(), [](const auto &l) {
@@ -1537,6 +1538,7 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
             return a.index == 0 && a.buffer_index == 1 && a.offset == 0 && a.format == 31;
         });
         entry.snapshotPipeline = snapshot;
+        if (named) std::memcpy(entry.auditPipelineName.data(), name, sizeof(name));
     }
 #endif
     return facade;
@@ -2583,6 +2585,9 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         entry.geometry = Renderer().handles.at(firstTexture).geometry;
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
         entry.snapshotTarget = snapshotTarget;
+        entry.auditTargetHandle = color.texture;
+        entry.auditTargetWidth = textureInfo.width;
+        entry.auditTargetHeight = textureInfo.height;
 #endif
     }
     return Autorelease(facade);
@@ -2672,9 +2677,9 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
         Log("ERROR", "set buffer offset: " + t_facadeError);
     }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    else if (!fragment && index == 1) {
+    else if (!fragment && index >= 1 && index <= 3) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(self).auditVertexOffset = offset;
+        Renderer().handles.at(self).auditVertexOffsets[index - 1] = offset;
     }
 #endif
 }
@@ -2687,27 +2692,63 @@ void AuditIndexedPositions(void *self, void *indexBuffer, uint64_t offset, uint6
     std::lock_guard<std::mutex> lock(Renderer().handleMutex);
     const auto &entry = Renderer().handles.at(self);
     if (!entry.auditPositions) return;
-    const auto vb = Renderer().handles.find(entry.auditVertexBuffer);
+    const auto vb = Renderer().handles.find(entry.auditVertexBuffers[0]);
     const auto ib = Renderer().handles.find(indexBuffer);
     if (vb == Renderer().handles.end() || vb->second.kind != FacadeKind::Buffer ||
         ib == Renderer().handles.end()) return;
     const auto ilen = hm_metal_objc_buffer_length(ib->second.handle);
     const auto vlen = hm_metal_objc_buffer_length(vb->second.handle);
-    const auto base = entry.auditVertexOffset;
+    const auto base = entry.auditVertexOffsets[0];
     if (offset > ilen || count * 2 > ilen - offset || base > vlen || vlen - base < 16) return;
     const auto *indices = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(ib->second.handle));
     const auto *vertices = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(vb->second.handle));
     if (!indices || !vertices) return;
     uint64_t hash = 14695981039346656037ULL;
+    uint64_t vertexHash = hash;
+    bool fullVertex = true;
+    std::array<float, 2> minimum {}, maximum {};
+    bool finitePositions = true;
     for (uint64_t i = 0; i < count; ++i) {
         uint16_t index;
         std::memcpy(&index, indices + offset + i * 2, 2);
         if (index * 48ULL > vlen - base - 16) return;
         const auto *position = vertices + base + index * 48ULL;
+        std::array<float, 2> xy;
+        std::memcpy(xy.data(), position, sizeof(xy));
+        for (size_t axis = 0; axis < xy.size(); ++axis) {
+            if (!std::isfinite(xy[axis])) finitePositions = false;
+            minimum[axis] = i ? std::min(minimum[axis], xy[axis]) : xy[axis];
+            maximum[axis] = i ? std::max(maximum[axis], xy[axis]) : xy[axis];
+        }
         for (unsigned j = 0; j < 16; ++j) hash = (hash ^ position[j]) * 1099511628211ULL;
+        if (vlen - base - index * 48ULL < 48) fullVertex = false;
+        else for (unsigned j = 0; j < 40; ++j) vertexHash = (vertexHash ^ position[j]) * 1099511628211ULL;
     }
+    const auto constantHash = [&](size_t slot, uint64_t size) -> std::string {
+        const auto it = Renderer().handles.find(entry.auditVertexBuffers[slot - 1]);
+        if (it == Renderer().handles.end() || it->second.kind != FacadeKind::Buffer) return "-";
+        const auto length = hm_metal_objc_buffer_length(it->second.handle);
+        const auto start = entry.auditVertexOffsets[slot - 1];
+        if (start > length || size > length - start) return "-";
+        const auto *bytes = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(it->second.handle));
+        if (!bytes) return "-";
+        uint64_t value = 14695981039346656037ULL;
+        for (uint64_t i = 0; i < size; ++i) value = (value ^ bytes[start + i]) * 1099511628211ULL;
+        return std::to_string(value);
+    };
+    std::ostringstream inputs;
+    for (size_t slot = 0; slot < entry.auditFragmentTextures.size(); ++slot) {
+        if (const auto texture = entry.auditFragmentTextures[slot]) inputs << slot << ':' << texture << ',';
+    }
+    std::ostringstream bounds;
+    if (count && finitePositions) bounds << minimum[0] << ',' << minimum[1] << ':' << maximum[0] << ',' << maximum[1];
     Log("INFO", "CA vertex audit frame=" + std::to_string(frame) + " offset=" + std::to_string(offset) +
-        " count=" + std::to_string(count) + " positionHash=" + std::to_string(hash));
+        " count=" + std::to_string(count) + " positionHash=" + std::to_string(hash) +
+        " vertex40Hash=" + (fullVertex ? std::to_string(vertexHash) : "-") +
+        " slot2Hash=" + constantHash(2, 64) + " slot3Hash=" + constantHash(3, 16) +
+        " target=" + std::to_string(entry.auditTargetWidth) + "x" + std::to_string(entry.auditTargetHeight) +
+        " fragment=" + entry.auditPipelineName.data() + " xy=" + bounds.str() +
+        " targetHandle=" + std::to_string(entry.auditTargetHandle) + " boundTextures=" + inputs.str());
 }
 #endif
 
@@ -2783,6 +2824,7 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
         Renderer().handles.at(self).auditPositions = Renderer().handles.at(pipeline).auditPositions;
+        Renderer().handles.at(self).auditPipelineName = Renderer().handles.at(pipeline).auditPipelineName;
     }
 #endif
 }
@@ -2804,11 +2846,11 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
     }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    else if (!fragment && index == 1) {
+    else if (!fragment && index >= 1 && index <= 3) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(self);
-        entry.auditVertexBuffer = buffer;
-        entry.auditVertexOffset = offset;
+        entry.auditVertexBuffers[index - 1] = buffer;
+        entry.auditVertexOffsets[index - 1] = offset;
     }
 #endif
 }
@@ -2825,22 +2867,25 @@ void EncoderSetFragmentBuffer(void *self, void *, void *buffer, uint64_t offset,
 
 void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index)
 {
-#ifdef HM_CA_SNAPSHOT_CANDIDATE
-    if (index == 31) {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(self).slot31Bound = texture != nullptr;
-    }
-#endif
     if (texture && Kind(texture) != FacadeKind::Texture) {
         t_facadeError = "fragment texture binding received a non-texture object";
         Log("ERROR", t_facadeError);
         return;
     }
-    if (hm_metal_objc_encoder_set_fragment_texture(Handle(self), Handle(texture), index) != 0) {
+    const auto textureHandle = Handle(texture);
+    if (hm_metal_objc_encoder_set_fragment_texture(Handle(self), textureHandle, index) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
         return;
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto &entry = Renderer().handles.at(self);
+        if (index == 31) entry.slot31Bound = texture != nullptr;
+        if (index < entry.auditFragmentTextures.size()) entry.auditFragmentTextures[index] = textureHandle;
+    }
+#endif
     HmMetalTextureInfo tinfo {};
     if (GetTextureInfo(texture, tinfo)) {
         Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index) +
