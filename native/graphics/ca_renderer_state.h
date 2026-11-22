@@ -72,6 +72,11 @@ struct HandleEntry {
     uint64_t commitSequence = 0;
     bool committed = false, completionRetain = false;
     bool scheduledNotified = false, completedNotified = false;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    uint64_t snapshotTarget = 0;
+    bool snapshotPipeline = false;
+    bool slot31Bound = false;
+#endif
 };
 
 struct EntryPoints {

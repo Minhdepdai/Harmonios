@@ -67,8 +67,9 @@ uint64_t hm_metal_objc_device_new_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage, uint64_t pixel_format);
 uint64_t hm_metal_objc_device_new_shaped_texture(uint64_t device, uint64_t width,
     uint64_t height, uint64_t depth, uint64_t texture_type, uint32_t usage, uint64_t pixel_format);
-#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE) || defined(HM_CA_SNAPSHOT_CANDIDATE)
 uint64_t hm_metal_objc_probe_function_with_air(uint64_t, const uint8_t *, size_t);
+int32_t hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
 #endif
 uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
@@ -222,6 +223,9 @@ constexpr uint64_t kRGBA16Unorm = 110;
 constexpr uint64_t kBGRA10XR = 115;
 constexpr uint64_t kTextureType2D = 2;
 constexpr uint64_t kTextureUsageShaderRead = 0x1;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+#include HM_CA_SNAPSHOT_CANDIDATE
+#endif
 constexpr uint64_t kTextureUsageRenderTarget = 0x4;
 constexpr uint64_t kCompleted = 4;
 // Native Apple CARenderer scene-0 reference (tests/ca_renderer_scene0.m).
@@ -746,6 +750,9 @@ void Dealloc(void *self, void *)
             Renderer().handles.erase(found);
     }
     ReleaseRustHandle(entry.kind, entry.handle);
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (entry.snapshotTarget) hm_metal_objc_texture_release(entry.snapshotTarget);
+#endif
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
 }
@@ -1500,7 +1507,18 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         Log("ERROR", "newRenderPipelineStateWithDescriptor: " + t_facadeError);
         return nullptr;
     }
-    return MakeFacade(FacadeKind::Pipeline, pipeline);
+    auto *facade = MakeFacade(FacadeKind::Pipeline, pipeline);
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (facade) {
+        char name[128] {};
+        if (!hm_metal_objc_function_name(Handle(fragment), name, sizeof(name)) &&
+            std::strcmp(name, "hm_ca_fetch_snapshot") == 0) {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            Renderer().handles.at(facade).snapshotPipeline = true;
+        }
+    }
+#endif
+    return facade;
 }
 
 void *DeviceNewSampler(void *self, void *, void *descriptor)
@@ -1636,6 +1654,9 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     std::vector<std::string> constantNames;
     void *namedArray = nullptr;
     void *indexedArray = nullptr;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    bool snapshotMatch = std::strcmp(name, "fixed_frag_lph_cpf") == 0 && constantValues;
+#endif
     if (constantValues) {
         namedArray = CallObject(constantValues, "newNamedConstantArray");
         indexedArray = CallObject(constantValues, "newIndexedConstantArray");
@@ -1648,6 +1669,9 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         }
         static const uint8_t zeroes[64] {};
         const uint64_t declared = hm_metal_objc_function_constant_count(Handle(self));
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+        snapshotMatch &= declared == std::size(kSnapshotConstants);
+#endif
         const char *reflectionError = hm_metal_objc_last_error();
         if (reflectionError && *reflectionError) {
             CallVoid(namedArray, "release");
@@ -1707,6 +1731,14 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 return nullptr;
             }
             const void *data = selected ? CallObject(selected, "data") : zeroes;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+            if (snapshotMatch) {
+                const auto *match = std::find_if(std::begin(kSnapshotConstants), std::end(kSnapshotConstants),
+                    [&](const auto &item) { return std::strcmp(item.name, declarationName) == 0; });
+                snapshotMatch = match != std::end(kSnapshotConstants) && data && match->type == type &&
+                    match->size == size && std::memcmp(match->bytes, data, size) == 0;
+            }
+#endif
 #if defined(HM_CA_CONSTANT_AUDIT)
             Log("INFO", std::string("TRACE constant mapping function=") + name +
                 " name=" + declarationName + " index=" + std::to_string(info.index) +
@@ -1736,9 +1768,17 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
             }
         }
     }
-    uint64_t function = hm_metal_objc_library_new_function_descriptor(Handle(library), name,
+    uint64_t function =
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+        snapshotMatch ? hm_metal_objc_probe_function_with_air(
+            Handle(Renderer().defaultDevice), kSnapshotAir, sizeof(kSnapshotAir)) :
+#endif
+        hm_metal_objc_library_new_function_descriptor(Handle(library), name,
         CallUint(descriptor, "options"), constantValues ? 1 : 0,
         constants.empty() ? nullptr : constants.data(), constants.size());
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (snapshotMatch) Log("INFO", "CA snapshot candidate matched captured constants");
+#endif
     if (namedArray) CallVoid(namedArray, "release");
     if (indexedArray) CallVoid(indexedArray, "release");
     if (!function) {
@@ -1782,7 +1822,11 @@ uint64_t DeviceMaxBufferLength(void *self, void *)
 
 uint64_t DeviceMaxColorAttachments(void *self, void *)
 {
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    return 1;
+#else
     return hm_metal_objc_device_max_color_attachments(Handle(self));
+#endif
 }
 
 uint64_t DevicePrivateCount(void *self, void *selector)
@@ -2481,8 +2525,24 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     Log("INFO", "real renderCommandEncoderWithDescriptor opened");
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encoder, self);
     if (facade) {
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+        uint64_t snapshotTarget = 0;
+        const auto &color = info.colors[0];
+        HmMetalTextureInfo textureInfo {};
+        if (color.texture && GetTextureInfo(firstTexture, textureInfo) &&
+            textureInfo.pixel_format == 80 && textureInfo.sample_count == 1 &&
+            color.store_action == 1 && !color.level && !color.slice && !color.depth_plane &&
+            info.render_target_array_length <= 1 &&
+            std::none_of(std::begin(info.colors) + 1, std::end(info.colors), [](const auto &slot) { return slot.texture; })) {
+            snapshotTarget = hm_metal_objc_texture_clone(color.texture);
+        }
+#endif
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(facade).geometry = Renderer().handles.at(firstTexture).geometry;
+        auto &entry = Renderer().handles.at(facade);
+        entry.geometry = Renderer().handles.at(firstTexture).geometry;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+        entry.snapshotTarget = snapshotTarget;
+#endif
     }
     return Autorelease(facade);
 }
@@ -2590,12 +2650,38 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
         Log("ERROR", t_facadeError);
         return;
     }
-    if (hm_metal_objc_encoder_draw_indexed(Handle(self), primitive, count, indexType,
-            Handle(indexBuffer), indexOffset, 1, 0, 0) != 0) {
+    const auto encoder = Handle(self);
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    bool snapshot = false, slotOccupied = false;
+    uint64_t target = 0;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        const auto &entry = Renderer().handles.at(self);
+        snapshot = entry.snapshotPipeline;
+        target = entry.snapshotTarget;
+        slotOccupied = entry.slot31Bound;
+    }
+    if (snapshot) {
+        if (!target || slotOccupied || primitive != 3 || count > 96 || indexType != 0 ||
+            hm_metal_objc_probe_bind_target_copy(encoder, target) != 0) {
+            t_facadeError = "CA snapshot candidate rejected indexed draw";
+            Log("ERROR", t_facadeError);
+            return;
+        }
+        Log("INFO", "CA snapshot candidate bound target copy indices=" + std::to_string(count));
+    }
+#endif
+    const int result = hm_metal_objc_encoder_draw_indexed(encoder, primitive, count, indexType,
+            Handle(indexBuffer), indexOffset, 1, 0, 0);
+    if (result != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawIndexedPrimitives: " + t_facadeError);
-        return;
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (snapshot && hm_metal_objc_encoder_set_fragment_texture(encoder, 0, 31) != 0)
+        t_facadeError = BridgeError();
+#endif
+    if (result != 0) return;
     std::ostringstream debug;
     debug << "real drawIndexedPrimitives primitive=" << primitive << " indices=" << count
           << " indexType=" << indexType << " indexOffset=" << indexOffset;
@@ -2612,6 +2698,12 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
         t_facadeError = BridgeError();
         Log("ERROR", "setRenderPipelineState: " + t_facadeError);
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    else {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
+    }
+#endif
 }
 
 void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index, bool fragment)
@@ -2644,6 +2736,12 @@ void EncoderSetFragmentBuffer(void *self, void *, void *buffer, uint64_t offset,
 
 void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index)
 {
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (index == 31) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        Renderer().handles.at(self).slot31Bound = texture != nullptr;
+    }
+#endif
     if (texture && Kind(texture) != FacadeKind::Texture) {
         t_facadeError = "fragment texture binding received a non-texture object";
         Log("ERROR", t_facadeError);

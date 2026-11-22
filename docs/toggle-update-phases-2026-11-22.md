@@ -539,3 +539,29 @@ Mac 探针在该 fragment pipeline 的绘制前记录 render-target barrier，
 同工具已从 `ios-fetch-audit/failed-fragment.air` 组装 `snapshot.air`，
 但只验证了组装；实际像素结果来自 Mac 圆角场景。下一步封装真机候选时要
 匹配已采集的完整常量组合、确认附件与绘制的适用条件，再测首点和冷启动。
+
+### 真机附件副本候选
+
+`prepare_ca_snapshot_candidate.py` 将同 PID、同失败句柄的 60 项常量和
+本机生成的副本读取 AIR 组合为本地头文件。候选匹配全部常量，绘制前核对
+单附件 BGRA8、单采样、无子资源偏移和 slot 31 未占用。该实验不证明任意
+重叠几何与 draw 前快照等价。头文件和哈希留在 artifacts，不提交 Apple AIR。
+
+首包 `ios-snapshot-runtime/` 在 PID 3661 打开首个 encoder 后停住，0 帧。
+原因是持有 `handleMutex` 时通过 `GetTextureInfo` 再取同一锁。将查询移到
+锁外后，`ios-snapshot-runtime-v2/` SHA-256
+`e001b707e621aaff809f164897086cf51c658a2ca1db5fb39613c59ade1e67ca`
+在 PID 5612 出两帧。短点后出现 `valueChanged(true)`、完整常量匹配、绑定
+附件副本、`drawIndexedPrimitives` 成功记录（24 个索引）。这一步没有旧的
+`FramebufferFetch` 管线拒绝，但还没呈现回调后帧：随后 guest 在 scene
+stage 9、PC `0x6058920f30` 访问异常并退出。仅凭时间先后不能把此异常
+归因于 shader 或 GPU。原始 `post-tap.log` 与首点验收目录保留。
+
+恢复时 force-stop 后仅重新安装 `vulkan-blend-runtime` HSP，安装成功见
+`restore-install.log`。未卸载 guest、未重建 cache。复现实验源码见 v2
+的 `sources/` 与 `worktree.patch`；本轮的 CMake 临时开关已移除，避免普通
+构建复用候选。要重做候选，按冻结 CMake 恢复局部开关并把
+`HM_CA_SNAPSHOT_CANDIDATE` 指向 `ios-fetch-audit/snapshot-candidate.h`，
+用 `build_runtime_candidate.py` 冻结新目录并确认 Ninja 编译定义实际命中。
+下一步符号化异常栈，并区分图形记录、缓存数据页和 UIKit 后续事务；不要把
+记录 draw 当成完成呈现。剩余约 77 GiB，完整联合验收未通过。
