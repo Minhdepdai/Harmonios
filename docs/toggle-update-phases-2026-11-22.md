@@ -1511,3 +1511,26 @@ Began，但无 `sendActions enter`，不能判定 lookup 未命中还是输入
 方法解析结果和输入守卫，确认确实调用后再比较是否重复派发。
 临时源码已撤，手机校验恢复 `ios-snapshot-hold-loop-activities`；
 证据见 `warm-after.log` 和 `restore-install.log`，完整验收未通过。
+
+### 原生派发对照提前呈现，但留下重复动作
+
+`ios-snapshot-hold-send-guard/` SHA-256
+`889578324bec782bcf0e51c78e1e73d255d6b73aebfcc5238522e81cb5de652a`。
+PID 12699 第二次右侧五秒长按，隔离 timer 返回后记录 `state=1`
+`resolved=0 pending=0`。跳过调用是动态方法查找未命中，非输入守卫。
+
+`ios-snapshot-hold-send-entry/` SHA-256
+`3753e35910d770621eef0a3ada01d02237b96fa562e779831bac6bcfb1036242`。
+仅对精确的 `UILongPressGestureRecognizer` 类在 PAC stripped 模式下
+核对已审计的 24A437 函数入口四条指令，再调用原生 `_sendActions`。
+PID 14592 热态五秒长按，20:36:07.510 进入 Began 动作，耗时约
+1.136 秒。形变几何扩至 `(267,266)–(325,304)`，第 6 帧实际呈现于
+`636489071129084ns`，比源 Up `636489141524865ns` 早约 70.4ms，
+哈希 `0x100d46b09214c2fa`。未采到该帧截图，不能通过玻璃外观验收。
+Up 投递后 UIKit 再次派发 Began，随后派发 Ended 并收到一次关闭回调；
+一次状态回调并不代表没有重复动作。见 `warm-after.log`。
+
+该对照证明热态按住时可以触发并呈现原生形变，但没有消费 UIKit
+原有的待派发动作，不能作为修复。已撤回临时改动，手机校验并恢复
+`ios-snapshot-hold-loop-activities`，见后一候选的 `restore-install.log`。
+仅重建小 HSP，未重打 cache 或更换 guest。普通长按和完整同包验收未通过。
