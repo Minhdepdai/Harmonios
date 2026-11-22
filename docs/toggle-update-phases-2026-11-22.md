@@ -1446,3 +1446,26 @@ Default mode 最早项在 Up 前已逾期约 9.531 秒。见 `warm-after.log`。
 下一步核对日志配置服务的请求与回复，以及更新期间 scene 源的调度；
 不能把新 Down 移出更新回调作为已通过的修复。未换 guest 或重打 cache，
 完整验收未通过。
+
+### 区分日志轮询与 UIKit 更新期间的 RunLoop 饥饿
+
+对 24A437 `__os_trace_prefs_and_mode_refresh_slow`（`0x18e89c1e0`）
+用 `ipsw dyld disass --quiet` 核实：该函数从单调时间设置约一秒的
+下次轮询门槛，接收位置 `0x18e89c294` 的 options 为 `0x04000102`，
+timeout 参数为 0。`0xd03` 每秒一次是非阻塞探测频率，不能据此推断
+主线程在日志配置服务里阻塞一秒。未改日志服务或 Mach 超时语义。
+
+`ios-snapshot-hold-loop-activities/` SHA-256
+`beed3b49ba7ca10ac4531358bca4da07677583e6a1f9f09006f8c9a1baf26027`。
+在现有观察器加入 `BeforeTimers` 和 `AfterWaiting`，同时记录已有的
+`BeforeSources` 与 `BeforeWaiting`。PID 1165、TID 1536 冷启到有效
+帧 2 后，左侧普通长按记录到 BeforeTimers/BeforeSources/BeforeWaiting，
+随后进入原生 began；动作返回时 Up 已积压，松手后开启。
+
+同 PID 开启后右侧五秒长按，Down `20:13:56.346`、Up `20:14:00.775`
+均投递。期间 UIKit 三段更新回调的计数经过 16、32、64，但四类
+RunLoop 观察点无记录；其冷态计数低于采样限额，不是抽样漏掉第一笔。
+Default mode 最早项到 Up 前逾期 5.888 秒，识别器仍为 Possible。
+见 `warm-after.log`。下一步查 UpdateCycle 维持 Source0 更新的条件，
+验证它能让主 RunLoop 按时服务 timer，同时保住后续触摸和呈现。
+设备保留诊断包，仅重建小 HSP；普通长按及完整同包验收仍未通过。
