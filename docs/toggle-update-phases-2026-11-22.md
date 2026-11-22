@@ -960,3 +960,25 @@ action 内部的耗时，找出为什么返回时源端触点已结束；保留 
 两个实验的原始日志和源码均已冻结，临时探针已撤。重新校验哈希后只
 覆盖安装 `ios-snapshot-bitmap-publish`，成功回执见第二候选目录；
 未重打缓存、未换 guest、未复验完整目标。
+
+### 首次按压过渡占用客体线程
+
+`ios-snapshot-hold-timing/` HSP SHA-256
+`2d767a2f418d40b82dcca0b7f1f05bb35a532100d0b46a835535dc7015f1780d`。
+PID 40983 用原长按命令；探针只读单调时钟，不插入绘制。began action
+耗时 2.001 秒，第一次原生滑块过渡占 1.880 秒，紧随的同入口调用仅
+39ms。Up 源时间在 action 开始后 634ms，返回后 96ms 投递。
+
+`ios-snapshot-hold-cpu/` HSP SHA-256
+`6fdd321cde018edc47a08f46f429ebfbd6820707484e25149e8786fb88f107e6`。
+PID 44002 同条件复现：began action 1.964 秒；第一次滑块过渡 1.844 秒，
+线程实际 CPU 时间 1.609 秒，会话级 TLS trap 增量 38,449；第二次同入口
+约 40ms、903 次。Up 源时间在 action 开始后 634ms，返回时已排队。
+频繁的 libobjc、libsystem_platform 与 libsystem_pthread 站点和历史
+TLS 钩子一致。这些计数支持优先分析 CPU 与信号路径，但不能直接把
+1.609 秒全归到 TLS。续查首次过渡的调用链及 trap 热点，分别量化 UIKit
+工作量与每次 trap 的成本。改采帧点或继续延后 Up 不能增加真实按住窗口。
+
+两个候选的源码与 `after.log` 均已冻结。临时探针已撤，校验原哈希后
+重新安装 `ios-snapshot-bitmap-publish`，回执见 CPU 候选目录。未换
+guest 或重打 cache，未复验完整目标。
