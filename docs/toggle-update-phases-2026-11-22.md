@@ -722,3 +722,26 @@ PID 42675 首点状态通过，五张点击后帧均出图，连续呈现序号 
 `restore-sha256.log` 校验后重新安装 `ios-snapshot-late-frame`，成功
 回执见 `ios-snapshot-sample-burst/restore-install.log`。未重装 guest，
 未在两个诊断包上跑完整联合验收。
+
+### CAContext 身份与提交编号
+
+`ios-snapshot-context-audit/` 签名 HSP SHA-256
+`365c11bb0f0fe824e0a175ff7e4c3b34db33ab33932c867db80980935fd8fe61`。
+该包仅增加 `beginFrameAtTime` 前的只读上下文记录，保留真实媒体时间和
+原两帧采样。PID 45411 首点状态通过。`post-tap.log` 的四次采帧中，
+绑定对象、根层 `context` 与 CARenderer `context` 始终是同一个对象，
+`contextId`、`layer` 和 `renderContext` 也一致；`commitId` 依次
+为 2、3、8、10。第四张图前滑块呈现 x=24，屏幕最后两笔的范围仍从
+全局 x=245 开始，像素哈希 `0x3ac26866347e3aeb`。这排除了在这些帧
+读错 CAContext 或提交编号停滞，但未证明第 10 次提交包含滑块的新位置。
+
+用现有 `fbs-mode-reverse/QuartzCore` 的符号表和小范围反汇编核对：
+`beginFrameAtTime:timeStamp:` 调用 `CA::Render::Update::add_context`；
+`commitId` 读的是 `CA::Context` 上的计数，不能当作单层属性回执。
+下一步以 `CALayerGetRenderId` 关联滑块，核对 `Render::Context` 对象
+查找方法的 ABI 与对象寿命，再只读比较提交后的几何和采样属性。未调用
+未核实签名的归档函数，也未重提取系统缓存。
+
+候选源码已冻结，临时宏和日志已从工作区撤回。HDC 校验旧基线哈希后
+重新安装 `ios-snapshot-late-frame`，成功回执见候选目录的
+`restore-install.log`；未重装 guest，未重跑完整验收。
