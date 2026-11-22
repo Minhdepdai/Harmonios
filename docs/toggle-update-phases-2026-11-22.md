@@ -447,3 +447,28 @@ LLVM 元数据确认历史真机错误的 arg 36 是颜色附件 0 的 `half4 de
 但不能把两者等同。历史日志只记录索引 3 (`fc_vertex_layout`) 和 53
 (`fc_texcoord_count0`)，尚缺真机失败 draw 的完整常量组。下一步记录并离线
 重放那组常量，验证能否只对等价混合降级。本轮复用原缓存和 iOS 库，未改设备。
+
+### 真机失败管线的常量重放
+
+`ios-fetch-audit/` 的签名 HSP (`650017c1f7b047d576bb10772cef1ca2f11f932e9da143833c9f993c0e4d32b1`)
+临时报告附件上限至少 1，并记录 `fixed_frag_lph_cpf` 的完整常量、失败管线的
+函数句柄。PID 55015 先出一帧；点击后原生 `valueChanged(true)` 到达，随后
+句柄 `392683246720` 两次报 framebuffer fetch 不支持，guest 停止。短点验收
+因此退出；`pid-after-tap.log` 保存失败及同 PID 的 60 项常量。关键区别为
+`fc_framebuffer_fetch=1`、`fc_dest_count=1`、`fc_image_function0=11`；Mac
+圆角对照的 image function 是 10。`fc_has_attachment_0=0` 仍会读取 `dest_0`。
+
+```sh
+p=artifacts/navigation-20261122/ios-fetch-audit
+swift tools/replay_ca_fetch_audit.swift \
+  artifacts/staged-sysroot/System/Library/Frameworks/QuartzCore.framework/default.metallib \
+  "$p/pid-after-tap.log" 55015 392683246720 "$p/replayed.air"
+/opt/homebrew/opt/llvm/bin/llvm-dis "$p/replayed.air" -o -
+```
+
+正确重放生成 8,496 字节。类型编号 50/52 是 uchar2/uchar4，不能当成
+ushort/uint；无匹配失败的旧日志被拒绝。生成的 `failed-fragment.ll` 保留真机
+专用的形状计算，最终唯一返回值来自 `mix(sample, dest_0, w)`。下一步保留
+这套几何计算，处理末端混合；不可直接替换成 Mac 圆形 shader，也不可假定
+保留目标 alpha 与原运算对透明附件等价。临时源码已撤回，设备已重新安装
+`native-zero-fetch-limit` 并重新启动 Toggle（PID 56619）。未执行同包联合验收。
