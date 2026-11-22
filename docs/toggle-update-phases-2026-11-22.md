@@ -909,3 +909,33 @@ PID 22924 的额外帧序号 4，识别器为 began，呈现时刻
 临时改动已撤，证据和源码冻结在候选目录；校验哈希后恢复安装
 `ios-snapshot-bitmap-publish`，见 `restore-install.log`。此次未重跑
 同包完整验收。
+
+### 原生按压动作之后没有及时采帧
+
+从现有挂载 cache 用 `ipsw dyld sym -i UIKitCore` 定位
+`_handleLongPress:` 和 `_transitionKnobToPressed:on:animated:`，未提取
+完整 UIKitCore。`ios-snapshot-hold-action/` 签名 HSP SHA-256
+`1ed104739dd599f254f1d9189826c24ee07d63501f1b83a447881ff25dbc8845`。
+PID 28705 原样调用 UIKit，仅记录入口参数。按住时第 3、4 张图分别在
+16:42:36.141、36.355 呈现；真正的 action began 到 36.369，随后
+36.396 调用 `pressed=1 on=0 animated=1`。此前两张按住帧均早于
+按压过渡，不能用来判断该效果已经绘制。Up 在 38.454 投递，此后才
+再次出图，并收到开启回调与最终落位帧。
+
+`ios-snapshot-hold-action-frame/` SHA-256
+`8bd0dd22ab74c3ddd3f767a949db9d5760efb8cb8ffdc54a35274655c8cb53a1`。
+PID 30599 在按压过渡返回后只置 `sceneNeedsFrame`；`after.log` 里
+按住帧仍早于 action，之后第一张形变绘制与呈现均晚于 Up，八张
+并行截图不能给出 Glass 通过证据。
+
+`ios-snapshot-hold-post-commit/` SHA-256
+`37fe6471e8cd3a42b41337c7256eec9a142872073d01764bde8e290a2f98226d`。
+PID 32285 改为让 `afterUpdateComplete` 消费按压采帧请求。
+16:48:48.158 原生按压过渡进入，49.739 投递 Up，下一次记录到
+`afterUpdateComplete` 已在 52.140，本次未触发按住采帧分支。续查
+原生过渡返回后的调度与提交点；只设置等待标志或等待下一次 UIKit
+更新不足以在按住时获得画面。不要把识别器状态当作效果已提交。
+
+三个临时签名实验复用现有缓存，源码及严格时序已冻结，未重装 guest。
+探针已撤并按哈希重新安装 `ios-snapshot-bitmap-publish`，回执见最后
+一个候选目录。未复验完整目标。
