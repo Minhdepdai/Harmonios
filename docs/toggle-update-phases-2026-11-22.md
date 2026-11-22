@@ -816,3 +816,25 @@ PID 60340 首点状态通过。仅第四帧前对原有组调用原生
 实际选择及上下文消费；不要把第四帧硬编码发布当作产品修复。临时探针、
 源码及构建记录保存在冻结目录；两包复用现有缓存。手机校验哈希后恢复
 安装 `ios-snapshot-late-frame`，回执见第二候选的 `restore-install.log`。
+
+### 原生发布发生在状态回调之前
+
+`ios-snapshot-native-publish-trace/` HSP SHA-256
+`7bca9cf8d154f69628bd5ce7493cfee1a8f58f638857d1aab77aebbd6900e70b`。
+PID 65408 两次短点均通过状态检查。每次新组先走
+`flushLocallyWithTargetTime:`，槽位保持 0，再走 `flushWithTargetTime:`，
+槽位 0→1。两次发布分别早于 `valueChanged` 约 796、558 毫秒；回调后
+未见三个已挂接入口再发布，首点后的第四帧仍从 x=245 绘制。没有观察到
+`flushWithTransactionAndTargetTime:`，不能据此认定事务命令 27 丢失。
+
+`ios-snapshot-pending-publish/` HSP SHA-256
+`a2b86da7ef6626949364d8fbf3ed839fccb36383dbc616c6fe200670613b5bdd`。
+尝试用 `markWritten:` 按线程记录待发布组，下一次采帧前只处理仍在图层树
+上的匹配组。PID 3174 首帧通过；短点的 Down、Up 到达，但 Up 前已见
+长按识别器进入 began，随后只见原生组首次发布，未见 `valueChanged`
+或新呈现帧。验收退出 1；未观察到补发分支执行。此结果未区分插桩开销
+与本来就存在的输入时序波动。临时诊断已撤回，保留冻结包、源码及日志；
+已校验并重新安装原基线，回执见此候选 `restore-install.log`。
+
+下一步优先定位 UIKit 更新阶段中实际执行最终 `write` 的调用者，确认其
+发布责任和写入时序。避免在 `markWritten:` 热路径做对象查找或容器分配。
