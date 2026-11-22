@@ -745,3 +745,26 @@ PID 42675 首点状态通过，五张点击后帧均出图，连续呈现序号 
 候选源码已冻结，临时宏和日志已从工作区撤回。HDC 校验旧基线哈希后
 重新安装 `ios-snapshot-late-frame`，成功回执见候选目录的
 `restore-install.log`；未重装 guest，未重跑完整验收。
+
+### 滑块已提交的渲染树矩形
+
+`ios-snapshot-render-tree/` 签名 HSP SHA-256
+`10c81f156e181e3cc105661d4f5a7daa7795abcbcb4b5c85b04832cef7669a2f`。
+PID 48581 短点状态通过。以 `CALayerGetRenderId` 关联滑块和父层，在
+`beginFrameAtTime` 前用与原生采帧相同的渲染上下文锁查找两个对象，读取
+`CA::Render::Layer::frame(parent)`；私有调用只在冻结诊断候选中启用。
+从已有 QuartzCore 反汇编确认，内部 `lookup_object` 的调用约定先传
+哈希桶和掩码，再传 ID、generation、type 和 error，不能按 C++ 符号
+表面签名直接调用；矩形通过四个浮点寄存器返回。
+
+`post-tap.log` 中第一帧前尚无对象（error=1）；第二帧前矩形为
+`(2,2,37,24)`，第三、四帧前同一 render ID 的矩形均为
+`(24,2,37,24)`。第四帧前 UIKit 的模型、呈现层也均为 x=24，但
+最终 6/48 索引屏幕绘制仍从全局 x=245 开始。新位置已经进入已提交的
+渲染层。下一步在同一 render ID 上分辨渲染侧动画采样与绘制节点几何，
+可从 `CA::Render::Animation::map_time` 和 `Updater::prepare_layer0`
+定位；当前证据不证明具体是动画或下游几何缓存。
+
+临时宏和地址探针已撤回；冻结源码、构建及设备日志均在候选目录。
+校验原 HSP 哈希后已恢复安装 `ios-snapshot-late-frame`，回执见
+`restore-install.log`。未重装 guest，未重跑完整联合验收。
