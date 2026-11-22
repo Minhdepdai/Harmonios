@@ -1049,3 +1049,24 @@ python3 tools/analyze_toggle_lift_profile.py \
 地址仅适用于 24A437；纯地址反汇编用 `ipsw dyld disass --quiet`，默认
 符号增强模式试图在只读卷写 `.a2s` 并失败，未生成全缓存索引。本轮只
 重分析已有采样，未换包或取得新的视觉通过证据。
+
+### Flex 设置预热的真机对照
+
+沿设置读取分支核对 `0x186112610`，其元数据对应 UIKit 的
+`_TtC5UIKit32_UIFlexInteractionSettingsDomain`。`ios-snapshot-flex-warm/`
+签名 HSP SHA-256 为
+`887a3680f5dc5c4ae12e9d6c07553c5c9bf65b890357d05fa7d00d52ba5dae96`。
+首帧后、无触摸时连续调用两次原生 `rootSettings`，并保持原生滑块
+过渡和输入顺序，仅记录首个按压过渡的耗时。
+
+同一个候选冷启 PID 64789 和 65016，设置冷读分别耗时 359ms、376ms，
+热读分别耗时 0.95ms、0.90ms，两次读取在各自进程返回同一对象。
+随后首次按压过渡分别耗时 1.502 秒、1.394 秒，较先前约 1.84 秒的
+对照缩短约 0.34–0.45 秒。两轮 Up 源事件分别在过渡开始后约 595ms、
+565ms 发生，仍早于过渡返回。证据在 `after.log`、`repeat-after.log`；
+没有新增按住时 Glass 像素通过证据。
+
+此对照把部分设置初始化移到了首帧之后，也给该空闲点增加约 0.36 秒工作。
+暂不将预热接入默认路径；下一步测量原生子视图插入和安全区计算的成本。
+临时源码已撤，已校验并恢复安装 `ios-snapshot-bitmap-publish`，回执见
+`restore-install.log`。未换 guest 或重打 cache，未复验完整目标。
