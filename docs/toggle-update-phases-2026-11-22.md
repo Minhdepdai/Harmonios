@@ -594,3 +594,34 @@ PID 13994 先出两帧，短点后绑定附件副本，`setResponsibleProcess:` 
 中间帧、连续切换、长按 Glass 或同包回归。设备保留 PID 13994，临时
 CMake 开关已撤，冻结源码和日志仍可复现。继续以实际轨道和滑块位置
 验收，不把状态条或单张圆角图当作动画通过。
+
+### 补帧与两轮冷启动
+
+`ios-snapshot-late-frame/` 签名 HSP SHA-256
+`3c20c182b8693e0ef839ed18288f1ec949c21f92794e0b9cec7c3ee0a8ba1050`。
+保留附件副本和协议查询修复，在短点后第 10、42 次 UIKit 更新各采一帧。
+PID 17198 首点的第 3 帧前，`_UILiquidLensView` 模型 x=24、呈现 x=2；
+第 4 帧前二者都是 x=24。两帧有独立的绘制、呈现记录和时间戳，却有相同的
+像素哈希 `0x3ac26866347e3aeb`。仅增加更新周期无法让像素跟上呈现树；
+下一步对同一帧追踪滑块 draw 的实际顶点，与呈现树及读回对照。
+
+同包 PID 17198 反向短点和热进程十次通过。之后不重装 HSP，显式停止宿主两次，
+PID 18008 与 20059 各从关闭态冷启并完成 10 次短点，所有回调和 SwiftUI
+红蓝状态条均交替。`cold-1/result.json` 与 `cold-2/result.json` 均保留功能通过
+及 `fullGoalAcceptance=false`。轨道颜色使用宽 ROI `(840,920,230,115)`，
+不以受滑块遮挡的窄框判断开关状态。开启态截图中心扫描线 y=973 上，白色
+滑块主要范围仍为 x=858..985（中心 921.5），不足以通过位置验收。原生 Glass、
+动画过渡和帧节奏也未由此证明。上一轮轮询被中止后续接了同一会话，没有重跑或
+覆盖两轮冷启动结果。
+
+同一安装包的 Navigation PID 22190 在首轮等待窗口内未出帧；保留进程后
+从 `nav/late-ready.log` 确认有效帧数变为 2。点击 `(575,975)` 后，日志有
+`navigationArrived`，截图 `nav/detail/harmonios-latest.jpeg` 显示绿色
+`Detail reached`。本轮通过 Push 和详情呈现，未测返回。
+
+同一 HSP 启动双 Counter，PID 23929。B 就绪至切回 A 的 34.2 秒内，
+guest 的 HTTP 成功计数 A 107→172、B 3→65；独立服务的 `dual/http.jsonl`
+保留手机实际请求和 tick。两个 guest 保持运行，`dual/display/result.json`
+的动态画面检查和 `dual/input/result.json` 的十次交叉点击均通过，A、B
+各五次。未换包、重打缓存或覆盖旧报告。临时 CMake 嵌入开关已撤，候选
+仍以冻结包和 `sources/` 为准；可用空间约 78 GiB。
