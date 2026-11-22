@@ -939,3 +939,24 @@ PID 32285 改为让 `afterUpdateComplete` 消费按压采帧请求。
 三个临时签名实验复用现有缓存，源码及严格时序已冻结，未重装 guest。
 探针已撤并按哈希重新安装 `ios-snapshot-bitmap-publish`，回执见最后
 一个候选目录。未复验完整目标。
+
+### 长按 action 返回时 Up 已排队
+
+`ios-snapshot-hold-direct/` HSP SHA-256
+`8a2ec1160407ddaf033926b436da2af8c9cac90d8ef8f8a744a2b38860dd4c07`。
+仅在原生 `_handleLongPress:` 的 began 调用返回后尝试采帧；仍按住、
+非重入且无待投递触点才执行。PID 35562 未到达采帧分支；并行采集
+八张截图，轨道框内仍仅右缘 6px 有变化。该包未记录跳过原因。
+
+`ios-snapshot-hold-direct-guard/` HSP SHA-256
+`cb77bd130c48c049e3a3723248368b4b4ad5934a6f6e7cdcae7b966f5c621f8c`。
+PID 37695 证实探针已装，began action 返回时 held=1、painting=0、
+snapshot=0、pending=1，随后 92ms 内客体投递 Up。此前第 4 张帧在
+`623437963726740ns` 呈现；Up 的源时间为 `623438597891427ns`。
+因此直接采样没有实际执行，不能判定按压效果是否已经提交。续查 began
+action 内部的耗时，找出为什么返回时源端触点已结束；保留 Up 的输入
+优先级，不能通过延迟投递把松手后画面算成长按通过。
+
+两个实验的原始日志和源码均已冻结，临时探针已撤。重新校验哈希后只
+覆盖安装 `ios-snapshot-bitmap-publish`，成功回执见第二候选目录；
+未重打缓存、未换 guest、未复验完整目标。
