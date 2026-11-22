@@ -1469,3 +1469,27 @@ Default mode 最早项到 Up 前逾期 5.888 秒，识别器仍为 Possible。
 见 `warm-after.log`。下一步查 UpdateCycle 维持 Source0 更新的条件，
 验证它能让主 RunLoop 按时服务 timer，同时保住后续触摸和呈现。
 设备保留诊断包，仅重建小 HSP；普通长按及完整同包验收仍未通过。
+
+### 隔离投递让热态识别器进入 Began，动作仍晚于松手
+
+`ios-snapshot-hold-overdue-mode/` SHA-256
+`90964eea6df47d25b49db5fa90bed1c107a5a2a191c668b524a900da5743dd1f`。
+同一进程首次普通长按开启，再右侧 `(1000,973)` 按住五秒。仅在
+UIKit 更新完成、原触点仍在且无待投递输入时，把已到期的原生 timer
+加入隔离 mode，一次运行请求 1ms，然后移除。不改 UIKit 手势阈值。
+PID 4204 于 20:19:12.016 进入，约 7ms 后识别器已为 Began；原生
+长按动作直到 Up 投递后才进入，松手后有一次关闭回调。
+
+`ios-snapshot-hold-overdue-action/` SHA-256
+`4bc3e26cbe953f5964933e1e35436a834e8f24e8c3dea2d36513febfcb0a7dcd`。
+同样运行定时器，再对仍按住且无待处理输入的 Began 调用既有手势环境
+更新入口。PID 6101 再现约 7ms 进入 Began；源 Up 为
+`635608419406115ns`，Up 投递后才进入原生 began 动作。两包都在
+按住时呈现帧 6，但哈希都是 `0xc4c2b7e30712256f`，缺少原生按压动作
+已在该帧生效的证据，不能将形变 draw 计为按住玻璃通过。
+
+两组完整日志见各自 `warm-after.log`。本次确认能单独恢复定时器到
+识别器的状态转换；下一步查 UIKit 待派发动作如何从 UpdateCycle
+返回到正常手势派发。临时代码已撤，三个源码文件与实验前冻结副本
+一致，手机已校验并恢复 `ios-snapshot-hold-loop-activities`，回执见
+后一候选的 `restore-install.log`。未更换 guest 或重打 cache；完整验收未通过。
