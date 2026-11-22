@@ -538,10 +538,15 @@ int main(int argc, char **argv)
 #ifdef HM_CA_APPLE_SPECIALIZATION_PROBE
         if (getenv("HM_CA_APPLE_SPECIALIZATION")) {
             id<MTLDevice> nativeDevice = MTLCreateSystemDefaultDevice();
-            nativeFunctionLibrary = [nativeDevice newLibraryWithFile:
-                @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib" error:&error];
+            const char *libraryPath = getenv("HM_CA_SPECIALIZATION_LIBRARY");
+            NSString *path = libraryPath ? [NSString stringWithUTF8String:libraryPath] :
+                @"/System/Library/Frameworks/QuartzCore.framework/Resources/default.metallib";
+            nativeFunctionLibrary = [nativeDevice newLibraryWithFile:path error:&error];
             [nativeDevice release];
-            if (!nativeFunctionLibrary) return 2;
+            if (!nativeFunctionLibrary) {
+                fprintf(stderr, "Apple specialization library: %s\n", error.description.UTF8String);
+                return 2;
+            }
             hm_ca_probe_set_function_provider(AppleFunctionProvider);
         }
 #endif

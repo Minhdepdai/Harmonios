@@ -75,6 +75,7 @@ def main():
     parser.add_argument("--explicit-context", action="store_true", help="bind an explicit CAContext in the one-shot reference path")
     parser.add_argument("--keep-binaries", action="store_true", help="retain host probe executables for debugger use")
     parser.add_argument("--apple-specialization", action="store_true", help="host diagnostic: import Apple's specialized AIR, keeping the Vulkan backend")
+    parser.add_argument("--specialization-library", type=Path, help="use a local metallib for Apple specialization")
     parser.add_argument("--dump-specialized-air", action="store_true", help="retain small host probe shader inputs for disassembly")
     parser.add_argument("--disable-native-raster-order", action="store_true", help="test the native CA path without advertised raster order groups")
     parser.add_argument("--device-feature-profile", type=int, choices=range(9),
@@ -102,6 +103,8 @@ def main():
         parser.error("--skip-corner-draw needs --scene 7 --disable-memoryless-targets")
     if args.dump_specialized_air and (args.scene is None or (args.backend != "native" and not args.apple_specialization)):
         parser.error("--dump-specialized-air needs one scene, and --apple-specialization when capturing the facade")
+    if args.specialization_library and (not args.apple_specialization or args.backend == "native" or not args.specialization_library.is_file()):
+        parser.error("--specialization-library needs a local file, --apple-specialization, and a facade capture")
     if os.getenv("HM_CA_WARM_RENDER") and (args.scene != 7 or args.backend != "facade" or args.direct_render or args.skip_corner_draw):
         parser.error("HM_CA_WARM_RENDER needs the reusable facade renderer in scene 7")
     if os.getenv("HM_CA_CORNER_BLEND_AIR") and (args.scene != 7 or args.backend != "facade" or not args.apple_specialization):
@@ -121,6 +124,9 @@ def main():
     environment.pop("HM_CA_CAPTURE_INTERMEDIATE", None)
     environment.pop("HM_CA_SKIP_CORNER_DRAW", None)
     environment.pop("HM_CA_DUMP_SPECIALIZED_AIR", None)
+    environment.pop("HM_CA_SPECIALIZATION_LIBRARY", None)
+    if args.specialization_library:
+        environment["HM_CA_SPECIALIZATION_LIBRARY"] = str(args.specialization_library.resolve())
     if args.skip_corner_draw:
         environment["HM_CA_SKIP_CORNER_DRAW"] = "1"
     if (args.trace_descriptors or args.trace_draws or args.skip_corner_draw or args.capture_intermediate
@@ -179,6 +185,9 @@ def main():
     manifest["explicitContext"] = args.explicit_context
     manifest["keepBinaries"] = args.keep_binaries
     manifest["appleFunctionSpecialization"] = args.apple_specialization
+    if args.specialization_library:
+        manifest["specializationLibrary"] = {"path": environment["HM_CA_SPECIALIZATION_LIBRARY"],
+                                             "sha256": hashlib.sha256(args.specialization_library.read_bytes()).hexdigest()}
     manifest["dumpSpecializedAir"] = args.dump_specialized_air
     manifest["nativeRasterOrderDisabled"] = args.disable_native_raster_order
     manifest["deviceFeatureProfileOverride"] = args.device_feature_profile

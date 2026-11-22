@@ -427,3 +427,23 @@ python3 tools/run_chlorophyll_ca_compare.py --scene 7 --backend facade \
 生成结果与已验证的手工版字节一致，原生 fetch 入口被拒绝。未重新签名或安装，
 HDC 能发现手机，本轮未做真机输入。下一步验证设备所用 iOS shader 组合中，
 怎样在不通告完整 fetch 的情况下生成角区绘制，再接入后端。
+
+### 使用设备 sysroot 的 metallib
+
+Host 探针新增 `--specialization-library`，通过本机 Metal API 打开现有
+`artifacts/staged-sysroot/System/Library/Frameworks/QuartzCore.framework/default.metallib`，
+并在 manifest 记录实际库路径和 SHA-256。该库在 Mac 上可被加载和专门化。
+`rounded-clip-ios-library/` 使用附件上限 1、关闭 memoryless 和通用 shader，
+未替换的 iOS `TbdsXc_Icir_Isrc` 仍每帧漏填 796px。使用脚本从该目录的
+`facade-air/007-fixed_frag_lph_cpf.air` 生成 iOS 固定混合版本，复验目录
+`rounded-clip-ios-library-blend/` 的三帧均零漏填、零漏裁，与原生图逐字节一致。
+仍是 Mac QuartzCore 选择的函数常量组合；不是手机实际提交的管线。
+
+初次按纯 MTLB 读取失败：原库为 `CAFEBABE` 多架构容器。选 `0x01000017`
+的 AIR slice 后，用函数表 `OFFT/MDSZ/HASH` 取 `fixed_frag_lph_cpf` 并校验
+SHA-256 `1dd30c9171b09adfaf798e6f2dd4d44a8b175be1f51b5bab64ef28ad4e2c964c`。
+LLVM 元数据确认历史真机错误的 arg 36 是颜色附件 0 的 `half4 dest_0`，
+由派生谓词 `has_dest_0` 门控；公开常量 `fc_has_attachment_0` 为索引 12，
+但不能把两者等同。历史日志只记录索引 3 (`fc_vertex_layout`) 和 53
+(`fc_texcoord_count0`)，尚缺真机失败 draw 的完整常量组。下一步记录并离线
+重放那组常量，验证能否只对等价混合降级。本轮复用原缓存和 iOS 库，未改设备。
