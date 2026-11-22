@@ -1556,3 +1556,24 @@ TID 18772 热态右侧五秒长按，`warm-after.log` 样本 2 来自提前
 已撤回临时代码、删除可重建符号索引，并校验恢复
 `ios-snapshot-hold-loop-activities`，见 `restore-install.log`。
 未换 guest 或重打 cache，普通长按和同包完整验收未通过。
+
+### Began 后 UIKit 环境未报告待更新手势
+
+`ios-snapshot-hold-graph-needs/` SHA-256
+`311ee8688ca208f5210bb323ce2276260e9e567c1429733af9eb9efe7c41a5e5`。
+PID 23402 在隔离 mode 投递热态长按 timer 后进入 Began，但环境的
+`_hasGesturesNeedingUpdate` 动态查找未命中，三次读数均为哨兵 `-1`。
+
+`ios-snapshot-hold-graph-entry/` SHA-256
+`a09cf3ada1bd2df07f1d4ffde90fec0c099729b38be3bd893130553621aca811`。
+仅在匹配的环境类与 PAC 模式下核验 24A437 查询入口指令，再调用
+原生只读查询。PID 25426、TID 25637 首次普通长按后，在右侧静止
+按住五秒。隔离 timer 约 6ms 返回，识别器为 Began；同一环境在
+timer 前、后和调用环境更新后都返回 `0`。原生 Began 动作仍到
+Up 投递后才执行，随后收到一次关闭回调。见两包 `warm-after.log`。
+
+这解释了为什么简单调用环境更新没有消费该动作，但查询只反映
+UIKit 环境所见，不能推断 Gestures 图中没有待办。续查节点调度
+与 `setGestureNeedsUpdate:` 的关系。临时探针已撤，手机校验恢复
+`ios-snapshot-hold-loop-activities`，见后一包的 `restore-install.log`。
+未修改 guest 或重打 cache；完整验收仍未通过。
