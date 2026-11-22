@@ -4087,6 +4087,14 @@ extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len)
 
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
 extern "C" int hm_metal_objc_probe_blit_128(uint64_t, uint8_t *);
+extern "C" int hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
+extern "C" int hm_ca_probe_bind_target_copy(void *encoder, void *texture)
+{
+    if (Kind(encoder) != FacadeKind::RenderEncoder || Kind(texture) != FacadeKind::Texture) return 1;
+    int result = hm_metal_objc_probe_bind_target_copy(Handle(encoder), Handle(texture));
+    if (result) Log("ERROR", "probe target copy: " + BridgeError());
+    return result;
+}
 extern "C" int hm_ca_probe_blit_128(void *texture, uint8_t *output)
 {
     if (Kind(texture) != FacadeKind::Texture) return 1;

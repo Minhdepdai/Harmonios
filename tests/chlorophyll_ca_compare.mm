@@ -27,6 +27,7 @@ extern "C" int hm_ca_renderer_probe(char *, size_t);
 extern "C" void hm_ca_probe_set_function_provider(void *(*)(void *));
 extern "C" void *hm_ca_probe_import_function(const uint8_t *, size_t, const char *);
 extern "C" int hm_ca_probe_blit_128(void *, uint8_t *);
+extern "C" int hm_ca_probe_bind_target_copy(void *, void *);
 static id<MTLLibrary> nativeFunctionLibrary;
 static void *AppleFunctionProvider(void *rawDescriptor)
 {
@@ -62,6 +63,7 @@ static IMP originalPipeline;
 static IMP originalEncoder;
 static bool traceDraws;
 static id<MTLTexture> intermediate;
+static id snapshotPipeline;
 static IMP originalSupportsFamily;
 static IMP originalSupportsFeatureSet;
 static long appleFamilyLimit;
@@ -144,6 +146,8 @@ static void TracePipelineDescriptor(MTLRenderPipelineDescriptor *descriptor)
 }
 static id TracePipeline(id self, SEL selector, MTLRenderPipelineDescriptor *descriptor, NSError **error)
 {
+    const bool usesSnapshot = getenv("HM_CA_CORNER_BLEND_AIR") &&
+        [descriptor.fragmentFunction.name isEqualToString:@"hm_ca_fetch_snapshot"];
 #ifdef HM_CHLOROPHYLL_FACADE
     if (getenv("HM_CA_CORNER_BLEND_AIR") &&
             [descriptor.fragmentFunction.name isEqualToString:@"hm_ca_fetch_dual"]) {
@@ -165,6 +169,10 @@ static id TracePipeline(id self, SEL selector, MTLRenderPipelineDescriptor *desc
 #endif
     TracePipelineDescriptor(descriptor);
     id result = ((id (*)(id, SEL, id, NSError **))originalPipeline)(self, selector, descriptor, error);
+    if (usesSnapshot) {
+        snapshotPipeline = result;
+        fprintf(stdout, "DRAW snapshot pipeline=%p\n", result);
+    }
     if (traceDraws) fprintf(stdout, "DRAW pipeline-created state=%p\n", result);
     return result;
 }
@@ -260,6 +268,7 @@ struct DrawState {
     unsigned pass;
     unsigned draw = 0;
     id pipeline = nil;
+    id<MTLTexture> target = nil;
     DrawBinding vertex[31];
 };
 static std::unordered_map<void *, DrawState> drawStates;
@@ -323,6 +332,12 @@ static bool LogDraw(id self, MTLPrimitiveType primitive, NSUInteger count, NSUIn
     const bool skip = state.pass == 3 && state.draw == 2 && index && count == 24 &&
         getenv("HM_CA_SKIP_CORNER_DRAW");
     if (skip) fprintf(stdout, "DRAW skipped pass=3 draw=2\n");
+#if defined(HM_CHLOROPHYLL_FACADE) && defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+    if (snapshotPipeline && state.pipeline == snapshotPipeline && !skip) {
+        if (hm_ca_probe_bind_target_copy((__bridge void *)self, (__bridge void *)state.target)) abort();
+        fprintf(stdout, "DRAW bound target copy pass=%u draw=%u\n", state.pass, state.draw);
+    }
+#endif
     return skip;
 }
 
@@ -406,7 +421,11 @@ static id TraceEncoder(id self, SEL selector, MTLRenderPassDescriptor *descripto
     fprintf(stdout, "TRACE pass depth=%p stencil=%p\n",
         descriptor.depthAttachment.texture, descriptor.stencilAttachment.texture);
     id encoder = ((id (*)(id, SEL, id))originalEncoder)(self, selector, descriptor);
-    if (traceDraws) BeginDrawTrace(encoder);
+    if (traceDraws) {
+        BeginDrawTrace(encoder);
+        if (auto it = drawStates.find(encoder); it != drawStates.end())
+            it->second.target = descriptor.colorAttachments[0].texture;
+    }
     return encoder;
 }
 static bool InstallDescriptorTrace(id<MTLDevice> device)

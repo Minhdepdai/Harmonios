@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 
-def lower(ir):
+def lower(ir, snapshot=False):
     def one(pattern, text=ir):
         matches = list(re.finditer(pattern, text, re.M))
         if len(matches) != 1:
@@ -33,6 +33,29 @@ def lower(ir):
         r'  ret <\{ <4 x half> \}> \4\n\Z', body)
     _, sample, weight, _ = tail.groups()
     one(rf'^  {weight} = shufflevector <4 x half> %\d+, <4 x half> undef, <4 x i32> <i32 3, i32 3, i32 3, i32 3>$', body)
+    if snapshot:
+        position = one(r'^!\d+ = !\{i32 0, !"air.position", [^\n]+, !"air.arg_unused"\}$')
+        if re.search(r'!"air.texture", !"air.location_index", i32 31,', ir):
+            raise ValueError('snapshot texture slot already occupied')
+        lookup = (
+            '  %snapshot.xy = shufflevector <4 x float> %0, <4 x float> poison, <2 x i32> <i32 0, i32 1>\n'
+            '  %snapshot.coord = call <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float> %snapshot.xy)\n'
+            '  %snapshot.sampler = call ptr addrspace(2) @air.get_read_sampler()\n'
+            f'  %snapshot.texel = call {{ <4 x half>, i8 }} @air.read_texture_2d.v4f16(ptr addrspace(1) %{slot}, ptr addrspace(2) %snapshot.sampler, <2 x i32> %snapshot.coord, <2 x i32> zeroinitializer, i32 0, i32 1)\n'
+            '  %snapshot.color = extractvalue { <4 x half>, i8 } %snapshot.texel, 0\n'
+        )
+        args[slot] = f'ptr addrspace(1) %{slot}'
+        patched = body[:tail.start()] + lookup + tail[0].replace(f'<4 x half> %{slot},', '<4 x half> %snapshot.color,', 1)
+        replacement = f'define <{{ <4 x half> }}> @hm_ca_fetch_snapshot({", ".join(args)}) {attrs} {{\n{patched}}}'
+        ir = ir[:entry.start()] + replacement + ir[entry.end():]
+        ir = ir.replace(position[0], position[0].replace(', !"air.arg_unused"', ''), 1)
+        ir = ir.replace(dest[0], f'!{node} = !{{i32 {slot}, !"air.texture", !"air.location_index", i32 31, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<half, read>", !"air.arg_name", !"snapshot"}}', 1)
+        ir = ir.replace(f'!{{ptr @{name}, ', '!{ptr @hm_ca_fetch_snapshot, ', 1)
+        return ir + (
+            '\ndeclare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)\n'
+            'declare ptr addrspace(2) @air.get_read_sampler()\n'
+            'declare { <4 x half>, i8 } @air.read_texture_2d.v4f16(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)\n'
+        )
     output_type = '<{ <4 x half>, <4 x half> }>'
     body = body[:tail.start()] + (
         f'  %blend.color = insertvalue {output_type} undef, <4 x half> {sample}, 0\n'
@@ -76,13 +99,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--snapshot', action='store_true', help='read destination from texture slot 31')
     parser.add_argument('--llvm-bin', type=Path, default=Path('/opt/homebrew/opt/llvm/bin'))
     args = parser.parse_args()
     if args.output.exists():
         parser.error('output already exists')
     ir = subprocess.check_output([args.llvm_bin / 'llvm-dis', args.input, '-o', '-'], text=True)
     try:
-        rewritten = lower(ir)
+        rewritten = lower(ir, args.snapshot)
     except ValueError as error:
         parser.error(str(error))
     with tempfile.TemporaryDirectory(prefix='harmonios-dual-', dir=args.output.parent) as temp:

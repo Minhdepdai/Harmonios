@@ -520,3 +520,22 @@ python3 tools/run_chlorophyll_ca_compare.py --scene 7 --apple-specialization \
 shader 缩小复制范围。优先复用该路径，为已确认的单附件 `dest_0` 提供
 上一段绘制完成后的目标色，再在原 shader 中完成 RGBA 混合。不能在同一次
 draw 存在同像素重叠时把任意 framebuffer fetch 等同于 draw 前快照。
+
+### 附件副本通过 Mac 像素对照
+
+`prepare_ca_fetch_dual_blend.py --snapshot` 把已审计的 `dest_0` 改成
+texture slot 31，按片元坐标读取目标色，保留原 `mix` 和覆盖计算。
+Mac 探针在该 fragment pipeline 的绘制前记录 render-target barrier，
+把当前颜色附件交给 metal2vulkan 已有的附件读取路径，不使用双源混合。
+初版使用错误的编码器枚举名，未成功编译；随后宏名拼错使绑定分支未编入，
+半透明像素检查失败。最终日志明确记录 `DRAW bound target copy pass=3 draw=2`。
+
+`rounded-clip-snapshot-alpha-v4/` 的 65,536 个像素 BGRA 四通道误差均为 0；
+`rounded-clip-snapshot-opaque/` 漏填和漏裁均为 0，PPM 与原生字节相同。
+复现时沿用上一节双源命令，将生成步骤加 `--snapshot`，并把 `HM_CA_CORNER_BLEND_AIR`
+指向生成的副本读取 AIR。不透明对照去掉 `HM_CA_TRANSPARENT_CLIP` 并加
+`--require-rounded-clip`。两个结果均用已有 host Cargo 缓存，未部署新 HSP。
+
+同工具已从 `ios-fetch-audit/failed-fragment.air` 组装 `snapshot.air`，
+但只验证了组装；实际像素结果来自 Mac 圆角场景。下一步封装真机候选时要
+匹配已采集的完整常量组合、确认附件与绘制的适用条件，再测首点和冷启动。

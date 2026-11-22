@@ -1565,6 +1565,19 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_set_fragment_texture(
     })
 }
 
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_probe_bind_target_copy(encoder: u64, texture: u64) -> i32 {
+    use metal2vulkan::metal::{BarrierScope, RenderStages};
+    protect(1, || {
+        let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "encoder")? };
+        encoder.memory_barrier_with_scope(BarrierScope::RENDER_TARGETS, RenderStages::FRAGMENT, RenderStages::FRAGMENT);
+        encoder.set_fragment_texture(Some(texture), 31).map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
 /// Bind or unbind a real fragment sampler state.
 ///
 /// # Safety
