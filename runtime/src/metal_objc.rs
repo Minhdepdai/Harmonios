@@ -364,6 +364,30 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_buffer_length(device: u64) -> 
     })
 }
 
+/// Return the attachment limit for the QuartzCore Objective-C bridge.
+///
+/// # Safety
+/// `device` must be a live device handle.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_max_color_attachments(device: u64) -> u64 {
+    protect(0, || {
+        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        let profile = device.compile_device().profile();
+        let limits = profile.limits();
+        let fragment = profile.fragment();
+        // Even a reported limit of one can select CA shaders that read the
+        // destination. Zero preserves the legacy path until fetch is available.
+        if !fragment.rasterization_order_color_access && !fragment.pixel_interlock {
+            return Ok(0);
+        }
+        Ok(u64::from(
+            limits.max_color_attachments
+                .min(limits.max_fragment_output_attachments)
+                .min(8),
+        ))
+    })
+}
+
 /// Return an Apple private numeric MTLDevice property when metal2vulkan has a
 /// device-backed answer. Unknown properties and Apple-only reference values
 /// remain errors rather than impersonating the host GPU.

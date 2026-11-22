@@ -278,6 +278,26 @@ facade 四角全为 `(0,249,0)`、失败。应沿渲染器构造时的设备上�
 继续追查实际路径选择；不要用这些单项能力覆盖作为手机修复。对照工具
 改动留在工作区；本次未安装新 HSP，也未更换原 guest 或复验双 App。
 
+后续定位到 `new_metal_context` 读取 `maxColorAttachments`，并把值截到
+最多 3。原生关闭 memoryless 后走单附件及中间纹理，仍保留正确圆角；
+桥接单独打开 memoryless 则未完成捕获。桥接同时实验性打开 memoryless
+和上限 3 时建立多附件请求，但得到空帧。保持 memoryless 不变、单独
+把桥接上限从 0 改为 3 后，场景 7 的采样门槛通过。改用实际 Vulkan
+颜色附件和 fragment output 上限后，两边同样通过采样；全图仍有 1284
+像素差异，不能视作逐像素对齐。证据在 `rounded-clip-facade-mrt-only/`
+和 `rounded-clip-guarded-limit/`。对照只修改 macOS 测试进程。
+
+真机无条件通告上限的包 `1932a965…1fd828`（PID 30934）和无有序读取时
+通告 1 的包 `30b9caaa…79d2be`（PID 33741）都出首帧，短点回调后均
+被 metal2vulkan 拒绝：`fixed_frag_lph_cpf` 的 Color(0) framebuffer fetch
+需要 Vulkan 有序颜色附件访问或像素互锁。后者的 guard 已改为在两项
+都缺失时保持原来返回 0 的行为。`native-zero-fetch-limit/` HSP SHA-256
+`84cfe8a524d81857cf64a752faa19bd1d8faf1dea421cd3addf63be8bd5a2bcb`，
+PID 35817 冷启后首点通过回调、时序和 SwiftUI 更新，未出现上述错误。
+真机圆角仍未验证通过。下一步是给缺少这两项 Vulkan 能力的设备验证
+可用的裁剪路径，不能再通过调高附件上限启用无法执行的 shader。
+未在该签名包复跑两轮、Navigation 或双 App。磁盘仍约 75 GiB。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见

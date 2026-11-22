@@ -59,6 +59,7 @@ void hm_metal_objc_device_release(uint64_t device);
 int32_t hm_metal_objc_device_name(uint64_t device, char *output, size_t output_len);
 uint64_t hm_metal_objc_device_registry_id(uint64_t device);
 uint64_t hm_metal_objc_device_max_buffer_length(uint64_t device);
+uint64_t hm_metal_objc_device_max_color_attachments(uint64_t device);
 uint64_t hm_metal_objc_device_private_count(uint64_t device, const char *name);
 uint64_t hm_metal_objc_device_new_bgra8_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage);
@@ -790,6 +791,7 @@ uint64_t DeviceRegistryID(void *self, void *);
 uint64_t DeviceFeatureProfile(void *, void *) { return 1; }
 uint64_t DeviceMaxBufferLength(void *self, void *);
 uint64_t DevicePrivateCount(void *self, void *selector);
+uint64_t DeviceMaxColorAttachments(void *self, void *);
 bool DeviceSupportsVertexAmplification(void *, void *, uint64_t) { return false; }
 void *DeviceNewDepthStencil(void *self, void *, void *descriptor);
 void *DeviceNewLibraryURL(void *self, void *, void *url, void **error);
@@ -917,6 +919,7 @@ bool EnsureFacades()
         {"currentAllocatedSize", reinterpret_cast<void *>(&ResourceSizeAudit), "Q16@0:8"},
         {"featureProfile", reinterpret_cast<void *>(&DeviceFeatureProfile), "Q16@0:8"},
         {"maxBufferLength", reinterpret_cast<void *>(&DeviceMaxBufferLength), "Q16@0:8"},
+        {"maxColorAttachments", reinterpret_cast<void *>(&DeviceMaxColorAttachments), "Q16@0:8"},
         {"gpuCoreCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxVertexAmplificationCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"deviceLinearTextureAlignmentBytes", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
@@ -1763,6 +1766,11 @@ uint64_t DeviceRegistryID(void *self, void *)
 uint64_t DeviceMaxBufferLength(void *self, void *)
 {
     return hm_metal_objc_device_max_buffer_length(Handle(self));
+}
+
+uint64_t DeviceMaxColorAttachments(void *self, void *)
+{
+    return hm_metal_objc_device_max_color_attachments(Handle(self));
 }
 
 uint64_t DevicePrivateCount(void *self, void *selector)
