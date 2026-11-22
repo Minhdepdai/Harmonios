@@ -1294,3 +1294,23 @@ owner `0x9247` 的 301 紧接着返回 `0x103`，两笔均由运行时处理。
 状态回调。见 `warm-after.log`。下一步分别查首次动作冷路径和开启
 后识别器是否重置，不能延迟 Up 来满足普通长按的呈现时限。设备保留
 此候选；仅重建小 HSP，未重打 cache 或换 guest，未通过视觉或同包回归。
+
+### 热态长按定时器已设定但未投递
+
+动作候选 PID 39706 的 `recognizer.log` 和 `warm-five-after.log`
+显示，同一个 `UILongPressGestureRecognizer` 在后两次 Down 前回到
+`Possible`、零触点；Down 后有一个触点和事件。把开启后右侧接触延长
+到 5.044 秒，Up 前仍为 `Possible`。识别器既已重置也已接收输入。
+
+`ios-snapshot-hold-timer-audit/` SHA-256
+`a22d9448ea02a80aeed01843909f26d46015fdfb512d6e5e075fc4396b7ee1bc`。
+只读 UIKit `_enoughTimeElapsed` 延时动作的 `m_timer`、有效位和
+`fireDate.timeIntervalSinceNow`；未改 timer 或投递顺序。PID 42848
+冷启后左侧普通长按，Down 投递完成时 timer 有效且已逾期约 44ms；
+随后触发原生 began，动作耗时 1.820 秒，Up 待投递，松手后开启。
+同 PID 右侧五秒长按，Down 后创建了不同的有效 timer（约逾期
+46ms），到 Up 前同一 timer 仍有效，已逾期 3.490 秒，无 began。
+原始记录见 `cold-after.log` 和 `warm-after.log`。续查定时器注册
+的 RunLoop mode、实际等待的 mode 和内核唤醒；仅凭 fireDate
+尚不能区分 mode 不匹配与同 mode 的唤醒缺失。保留诊断包并复用现有
+cache，普通长按及完整验收仍未通过。
