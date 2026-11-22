@@ -1534,3 +1534,25 @@ Up 投递后 UIKit 再次派发 Began，随后派发 Ended 并收到一次关闭
 原有的待派发动作，不能作为修复。已撤回临时改动，手机校验并恢复
 `ios-snapshot-hold-loop-activities`，见后一候选的 `restore-install.log`。
 仅重建小 HSP，未重打 cache 或更换 guest。普通长按和完整同包验收未通过。
+
+### 区分提前派发与手势图的正常派发
+
+`ios-snapshot-hold-action-stack/` SHA-256
+`93c4bf0f3fca699a508e68d68658a1aaaf04cb7c9837ac217343f08146f572dc`。
+在提前派发对照上，只在 Began 入口读取客体调用栈。PID 18516、
+TID 18772 热态右侧五秒长按，`warm-after.log` 样本 2 来自提前
+调用，样本 3 来自 Up 之后的正常派发。两者都经过
+`__UIGestureRecognizerSendActions`、`__UIGestureRecognizerSendTargetActions`
+和 `-[UIGestureRecognizerTarget _sendActionWithGestureRecognizer:]`。
+样本 3 的上游另有 `UIApplication/ UIWindow sendEvent:`、
+`UIGestureEnvironment _updateForEvent:window:`、Gestures 的
+`updateWithNodes:reason:updateHandler:`、`gestureNode:didUpdatePhase:`
+和 `_updateGestureForActiveEvents`。已符号化至 `action-symbols.log`。
+
+复测的形变帧 6 实际呈现于 `636990465405646ns`，比源端 Up
+`636990392969709ns` 晚约 72.4ms；与上轮提前约 70.4ms 的结果分处
+截止线两侧，不能视为稳定按住呈现。Up 后仍有重复 Began 和一次关闭
+回调。下一步沿手势图的阶段更新追踪原生唤醒，避免补调用目标方法。
+已撤回临时代码、删除可重建符号索引，并校验恢复
+`ios-snapshot-hold-loop-activities`，见 `restore-install.log`。
+未换 guest 或重打 cache，普通长按和同包完整验收未通过。
