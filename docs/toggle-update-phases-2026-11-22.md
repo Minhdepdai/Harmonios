@@ -1222,3 +1222,34 @@ libdispatch 同步 barrier、Foundation `NSRunLoop.performBlock:`，
 已撤回观察器对照，保留原事件探针。已核验并重新安装
 `ios-snapshot-bitmap-publish`，回执在观察器候选目录；已清理设备
 临时截图和采样文件。未改 guest 或重打 cache，也未取得新包视觉通过。
+
+### 真机确认 firstfit 等待被 ENOSYS 卡住
+
+`ios-snapshot-hold-psynch-audit/`，SHA-256
+`f18d48337362e81c3287ee78be5202f7d7adb7dfcc2022f220c34b766a090a54`。
+原 Mach 事件探针上只加每线程至多 16 条的 301/302 结果日志。两轮
+八秒长按在源 Up 前分别约 2.847、3.468 秒重现形变帧，哈希均为
+`0x59d52510854bfe23`，没有 301/302。第三轮 PID 31635、root TID
+32503 卡在补帧，对同一互斥地址 `0x61db4a4c10`、`mgen=0x102`、
+`ugen=0` 连续返回 78（`ENOSYS`）。初始 owner `0x7ef9` 对应当轮
+新建动态 pthread 的线程 ID（记录的宿主 TID 32508 属于承载线程）；
+随后 owner 字段变为 0，等待仍重试，未观测到 302。原始证据在
+`cold-3-after.log`。不能由 owner 字段变化推断发生了唤醒。
+
+参考 Apple libpthread `42d026df5b07825070f60134b980a1ec2552dfee`
+的 `kern/kern_synch.c` 和 `src/pthread_mutex.c`，目前候选为进程私有
+firstfit 加入独立队列、单个唤醒、预发唤醒及阻塞期间 guest gate 让出。
+共享与其他策略保留 `ENOSYS`；不宣称覆盖 XNU 所有代际和重初始化语义。
+`cargo test --manifest-path runtime/Cargo.toml --lib psynch` 三项通过。
+首版跨线程测试直接共享 `Process`，编译器拒绝其裸指针字段；最终测试
+共享实际等待用到的同步状态和钩子，验证阻塞到唤醒的时序。
+
+真机签名候选 `ios-snapshot-hold-psynch-firstfit/` SHA-256
+`465ed6e39eda37df511a6f4f9a640da6b87eb427a123f0651dfce9f6cbb8e0f8`。
+PID 34656 和 34987 各冷启到有效帧 2，再执行八秒静止长按。两轮补帧
+分别用时约 2.544、2.059 秒，呈现分别早于源端 Up 2.458、3.048 秒，
+松手后各一次开启回调。两次帧哈希仍为 `0x59d52510854bfe23`。
+均未触发 301/302，不能验收竞争修复，也未取得按住视觉通过。
+手机保留该包；此包冻结于补第三项主机测试及对应等待函数参数整理之前。
+本轮复用 cache，未改 guest；继续用同类冷启验证真实 301/302 唤醒，
+同时保留逐帧几何、普通长按及最终同包回归的完整验收门槛。
