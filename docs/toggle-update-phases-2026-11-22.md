@@ -319,3 +319,48 @@ HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <gues
 设备操作均用 CLI。工作区为 main，已有暂存和未暂存实验均保留。可用空间
 约 76 GiB，复用 Cargo target 和已有共享 cache，不重建大产物。Rust
 `render_server_delivers_host_display_info` 定向回归通过，`git diff --check` 通过。
+
+## 圆角裁剪：绘制输入与中间纹理
+
+沿用上轮原始场景和后端。`rounded-clip-ordered-apple-specialization/`
+把 Apple 专门化的 AIR 交给桥接执行。输出 PPM 与 `rounded-clip-guarded-limit/`
+逐字节一致，SHA-256 `e924a309d986018353ef1d5aa9ad624afdc463d964657e5025c3fa3d7a3ffce2`，
+仍漏填 796px、外部漏裁 0。由此排除桥接的常量专门化是唯一原因。
+
+加入仅供 Mac 对照的 `--trace-draws` 和 `--capture-intermediate`。原生关闭
+memoryless，桥接也显式关闭，分别得到三个单附件 pass。四次提交的索引
+字节一致（索引数依次为 24、24、6、24）；按 slot 1 每顶点 48 字节、前
+16 字节为位置核对，四次的 52 个位置一致。该结果不比较固定 shader 的额外
+参数和纹理绑定。原生中间 pass 用 `TimgXhfc_Isrc`，最终角区合成用
+`TbdsXhfc_Icir_Isrc`；桥接两处用 `fixed_frag_lph_cpf`。关闭 in-place shader
+仍然是原生圆角通过、桥接漏填 796px。日志见 `rounded-clip-draw-trace/`、
+`rounded-clip-draw-facade/`、`rounded-clip-no-inplace/`。
+
+第一次纹理读回把全零判成未采集；随后以前置哨兵区分未写入与实际全零。
+最终 `rounded-clip-intermediate-blit/` 对 128×128 中间纹理用独立 GPU blit：
+桥接 CPU/GPU 两份 65,536 字节均为零，哈希相同。在场景绘制的左上
+68×68 范围内，原生有 4,492 个不透明黑像素和 132 个透明像素，桥接 4,624
+个全部透明。不要比较原生纹理未绘制的其余区域；pass 为 DontCare，未绘制
+数据不稳定。原生与桥接最终图均和各自不读中间纹理的对照哈希相同。
+这是合成前已经存在的差异；还不能断言中间纹理是全部漏填的唯一原因。
+`rounded-clip-alpha-report/intermediate-alpha.json` 保存最新自动统计；
+其中 `cpuMatchesBlit=true`，最终像素判定仍单独保存在同目录。
+
+`rounded-clip-opaque-clear/` 为单变量对照：在上述命令加
+`--backend facade` 并设置 `HM_CA_PROBE_OPAQUE_CLEAR=1`，只把主纹理第一个
+pass 改为不透明黑清屏。第一笔的 16 个顶点在两端原本就携带相同的
+不透明黑色，清屏后第二个 pass 的有效范围改为 4,624 个不透明黑像素，
+却没有复现原生的 132 个透明像素。最终 RGB 图哈希完全未变。因此补初始
+alpha 可改变中间纹理，但不能修复圆角。下一步追踪第二个 pass 的源采样
+和最终角区 shader 的圆形覆盖输入，用同一场景分别验证两阶段。
+
+```sh
+python3 tools/run_chlorophyll_ca_compare.py --scene 7 --trace-draws \
+  --capture-intermediate --disable-memoryless-targets --require-rounded-clip \
+  --output artifacts/navigation-20261122/rounded-clip-intermediate-blit-repeat
+```
+
+输出目录须为新路径。预期当前两端 probe 均成功采集，脚本总退出码 1 是桥接
+未过圆角像素门槛。继承 `artifacts/host-tools-target`，不创建 worktree、
+不重打 cache、不装新 HSP。约 74 GiB 可用。候选设备验收仍见前文各自 HSP，
+不能跨包合并，也不能把桌面读回结果当成原生 Glass 或真机通过。
