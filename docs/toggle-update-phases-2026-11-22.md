@@ -259,6 +259,25 @@ facade 走一个颜色附件。这是已复现的路径差异，还不能直接�
 `rounded-clip-apple-shader/`、`rounded-clip-native-fallback/` 和
 `rounded-shape-mask/`。本轮仍复用原构建目录，空余约 75 GiB。
 
+续接在 macOS 对照进程逐项改变设备通告和绑定方式，未改手机产物：
+
+- `rounded-clip-native-profile1/`：原生 `featureProfile` 为 8，覆盖为 1
+  后仍建立三附件 pass，但渲染未完成。反向对照 `rounded-clip-facade-profile8/`
+  把桥接 profile 从 1 改为 8，仍单附件且角部漏色。
+- `rounded-clip-native-context/` 和 `rounded-clip-facade-direct/`：交换
+  `CAContext` 绑定方式，两份输出仍分别与各自原始 PPM 哈希完全一致。
+- `rounded-clip-native-family1/`：限制原生 `supportsFamily:` 的 Apple
+  family 上限为 1001，仍用三附件。`rounded-clip-native-no-progblend/`
+  单独关闭 `supportsProgrammableBlending` 结果相同；两次输出哈希
+  均与原来的原生 PPM 一致。单项通告没有定位到路径分叉。
+
+命令 `python3 tools/run_chlorophyll_ca_compare.py --scene 7 --require-rounded-clip --output <新目录>`
+要求四角和容器外为黑、轨道内部为绿，排除空图误通过。用现有后端实跑，
+`rounded-clip-pixel-gate/rounded-clip-verdict.json` 显示 Apple Metal 通过，
+facade 四角全为 `(0,249,0)`、失败。应沿渲染器构造时的设备上下文
+继续追查实际路径选择；不要用这些单项能力覆盖作为手机修复。对照工具
+改动留在工作区；本次未安装新 HSP，也未更换原 guest 或复验双 App。
+
 续接用 `tools/build_runtime_candidate.py --output <新目录>` 冻结包及源清单，
 HDC 明确结束旧宿主，仅安装冻结 HSP，再执行 `harmonios run <guest> --fast`
 与 `harmonios debug <guest> collect`。Toggle 的坐标和案例 UUID 见
