@@ -1070,3 +1070,22 @@ python3 tools/analyze_toggle_lift_profile.py \
 暂不将预热接入默认路径；下一步测量原生子视图插入和安全区计算的成本。
 临时源码已撤，已校验并恢复安装 `ios-snapshot-bitmap-publish`，回执见
 `restore-install.log`。未换 guest 或重打 cache，未复验完整目标。
+
+### 首次按压的视图插入耗时
+
+`ios-snapshot-insert-timing/` 签名 HSP SHA-256
+`6f0e7db3d6815dca985bec1a0c4e1d847fa8ac7a1c36755d6151d361a16c1a56`。
+不加 Flex 预热；仅在原生滑块的按压过渡调用范围内，统计最外层
+`UIView _addSubview:positioned:relativeTo:` 和 `UIWindow safeAreaInsets`，
+保持原始方法、返回值和输入顺序。PID 6658 冷启出两帧后，在 `(920,973)`
+执行 HDC `uitest uiInput longClick`。原始计时见 `after.log`。
+
+首次过渡共 1782.9ms，其中五次最外层插入合计 335.4ms；两次窗口安全区
+查询合计 107.9ms，全部包含在插入时间内。约 1447.5ms 在所测插入调用
+之外。紧随的同入口过渡耗时 36.3ms，无插入或安全区查询；Up 源事件在
+首次过渡开始后 581.4ms 已发生，松手后收到一次开启回调。未采视觉通过
+证据。仅优化安全区不能覆盖剩余延迟，需继续查抬升在视图插入之外的工作。
+
+临时探针已撤，冻结源码及复现参数在候选目录。校验原 HSP 哈希后已恢复
+安装 `ios-snapshot-bitmap-publish`，回执见 `restore-install.log`。
+未换 guest 或重打缓存，未复验完整目标。
