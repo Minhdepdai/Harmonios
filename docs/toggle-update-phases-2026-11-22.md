@@ -472,3 +472,33 @@ ushort/uint；无匹配失败的旧日志被拒绝。生成的 `failed-fragment.
 这套几何计算，处理末端混合；不可直接替换成 Mac 圆形 shader，也不可假定
 保留目标 alpha 与原运算对透明附件等价。临时源码已撤回，设备已重新安装
 `native-zero-fetch-limit` 并重新启动 Toggle（PID 56619）。未执行同包联合验收。
+
+### 双源混合验证透明度
+
+`tools/prepare_ca_fetch_dual_blend.py` 将已专门化的最后一步
+`mix(sample, dest_0, w)` 改为两个输出：原采样 RGBA、四通道相同的权重 `w`。
+源和目标因子分别为 `OneMinusSource1Alpha` 和 `Source1Alpha`，对 RGB 与
+alpha 相同。工具拒绝目标色在其他地方被使用或权重不是同一标量的组合；
+不把这种改写推广到其他 framebuffer fetch 用法。
+
+工具能组装 `ios-fetch-audit/failed-fragment.air` 的变体，保留真机的形状计算；
+实际 GPU 像素对照使用 Mac 场景对应的原生 `TbdsXhfc_Icir_Isrc` 变体。
+`rounded-clip-dual-host/` 的不透明场景与原生 PPM 字节一致，圆角门槛通过。
+`rounded-clip-dual-alpha-verdict/` 的半透明场景逐像素比较原始 BGRA：65536
+像素的四通道最大误差均为 0；两端背景 alpha=64，轨道内部 alpha=159。
+复现命令（从仓库根目录执行，选择新输出目录）：
+
+```sh
+p=artifacts/navigation-20261122/rounded-clip-native-air
+python3 tools/prepare_ca_fetch_dual_blend.py \
+  "$p/native-air/008-TbdsXhfc_Icir_Isrc.air" "$p/dual-replay.air"
+HM_CA_TRANSPARENT_CLIP=1 CA_DISABLE_GENERIC_SHADERS=1 \
+HM_CA_CORNER_BLEND_AIR="$PWD/$p/dual-replay.air" \
+python3 tools/run_chlorophyll_ca_compare.py --scene 7 --apple-specialization \
+  --trace-draws --disable-memoryless-targets --color-attachment-limit 1 \
+  --output artifacts/navigation-20261122/rounded-clip-dual-alpha-repeat
+```
+
+仍未确认手机 Vulkan 驱动启用了 `dualSrcBlend`，也未在手机执行重写变体。
+探针不改变真机运行时。下一步确认设备特性，再决定接双源路径还是实现
+目标纹理快照；真机完整联合验收保持未通过状态。

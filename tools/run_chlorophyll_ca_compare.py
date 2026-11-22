@@ -107,8 +107,10 @@ def main():
         parser.error("--specialization-library needs a local file, --apple-specialization, and a facade capture")
     if os.getenv("HM_CA_WARM_RENDER") and (args.scene != 7 or args.backend != "facade" or args.direct_render or args.skip_corner_draw):
         parser.error("HM_CA_WARM_RENDER needs the reusable facade renderer in scene 7")
-    if os.getenv("HM_CA_CORNER_BLEND_AIR") and (args.scene != 7 or args.backend != "facade" or not args.apple_specialization):
-        parser.error("HM_CA_CORNER_BLEND_AIR needs scene 7, --backend facade, and --apple-specialization")
+    if os.getenv("HM_CA_CORNER_BLEND_AIR") and (args.scene != 7 or args.backend == "native" or not args.apple_specialization):
+        parser.error("HM_CA_CORNER_BLEND_AIR needs scene 7, a facade capture, and --apple-specialization")
+    if os.getenv("HM_CA_TRANSPARENT_CLIP") and (args.scene != 7 or args.require_rounded_clip):
+        parser.error("HM_CA_TRANSPARENT_CLIP needs scene 7 without the opaque pixel gate")
     if shutil.disk_usage(ROOT).free < 9 * 1024**3:
         parser.error("9 GiB free required, including 8 GiB reserve")
     output = args.output.resolve()
@@ -177,6 +179,7 @@ def main():
     manifest["captureIntermediate"] = args.capture_intermediate
     manifest["opaqueClearProbe"] = "HM_CA_PROBE_OPAQUE_CLEAR" in environment
     manifest["warmRenderProbe"] = "HM_CA_WARM_RENDER" in environment
+    manifest["transparentClipProbe"] = "HM_CA_TRANSPARENT_CLIP" in environment
     if "HM_CA_CORNER_BLEND_AIR" in environment:
         corner_air = Path(environment["HM_CA_CORNER_BLEND_AIR"])
         manifest["cornerAIR"] = {"path": str(corner_air), "sha256": hashlib.sha256(corner_air.read_bytes()).hexdigest(),
@@ -261,6 +264,18 @@ def main():
             cpu = gpu.with_name("scene7-intermediate-cpu.bgra")
             evidence["facade"]["cpuMatchesBlit"] = cpu.read_bytes() == gpu.read_bytes()
         (output / "intermediate-alpha.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    if manifest["transparentClipProbe"] and args.backend == "both":
+        native, facade = [(output / backend / "scene7.bgra").read_bytes() for backend in backends]
+        if len(native) != len(facade) or len(native) != 256 * 256 * 4:
+            raise ValueError("unexpected transparent capture dimensions")
+        errors = [max(abs(a - b) for a, b in zip(native[i::4], facade[i::4])) for i in range(4)]
+        # Require distinct interior and background alpha to reject blank references.
+        alpha = {key: [int(image[(y * 256 + x) * 4 + 3]) for x, y in [(0, 0), (128, 128)]]
+                 for key, image in zip(backends, (native, facade))}
+        passed = not any(errors) and all(0 < low < high < 255 for low, high in alpha.values())
+        (output / "transparent-clip-verdict.json").write_text(json.dumps(
+            {"maxBGRAError": errors, "backgroundAndInteriorAlpha": alpha, "passed": passed}, indent=2) + "\n")
+        return 0 if passed else 1
     if args.require_rounded_clip:
         evidence = {backend: rounded_clip_pixels(read_rgb(output / backend / "scene7.ppm"))
                     for backend in backends}

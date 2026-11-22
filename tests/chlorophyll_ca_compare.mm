@@ -145,7 +145,15 @@ static void TracePipelineDescriptor(MTLRenderPipelineDescriptor *descriptor)
 static id TracePipeline(id self, SEL selector, MTLRenderPipelineDescriptor *descriptor, NSError **error)
 {
 #ifdef HM_CHLOROPHYLL_FACADE
-    if (getenv("HM_CA_CORNER_BLEND_AIR") && !getenv("HM_CA_SHOW_CORNER_WEIGHT") &&
+    if (getenv("HM_CA_CORNER_BLEND_AIR") &&
+            [descriptor.fragmentFunction.name isEqualToString:@"hm_ca_fetch_dual"]) {
+        auto color = descriptor.colorAttachments[0];
+        color.blendingEnabled = YES;
+        color.sourceRGBBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorSource1Alpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorOneMinusSource1Alpha;
+        color.destinationAlphaBlendFactor = MTLBlendFactorSource1Alpha;
+    } else if (getenv("HM_CA_CORNER_BLEND_AIR") && !getenv("HM_CA_SHOW_CORNER_WEIGHT") &&
             [descriptor.fragmentFunction.name isEqualToString:@"TbdsXc_Icir_Isrc"]) {
         auto color = descriptor.colorAttachments[0];
         color.blendingEnabled = YES;
@@ -488,7 +496,8 @@ static CALayer *MakeRoundedClipScene(bool useShapeMask)
 {
     CALayer *root = [CALayer layer];
     root.frame = CGRectMake(0, 0, W, H);
-    CGColorRef black = CGColorCreateGenericRGB(0, 0, 0, 1);
+    const bool alphaProbe = getenv("HM_CA_TRANSPARENT_CLIP") != nullptr;
+    CGColorRef black = CGColorCreateGenericRGB(0, 0, 0, alphaProbe ? 0.25 : 1);
     root.backgroundColor = black;
     CGColorRelease(black);
     CALayer *clip = [CALayer layer];
@@ -506,7 +515,7 @@ static CALayer *MakeRoundedClipScene(bool useShapeMask)
     }
     CALayer *fill = [CALayer layer];
     fill.frame = CGRectInset(clip.bounds, -16, -16);
-    CGColorRef green = CGColorCreateGenericRGB(0, 1, 0, 1);
+    CGColorRef green = CGColorCreateGenericRGB(0, 1, 0, alphaProbe ? 0.5 : 1);
     fill.backgroundColor = green;
     CGColorRelease(green);
     [clip addSublayer:fill];
@@ -666,6 +675,11 @@ int main(int argc, char **argv)
                 char path[4096];
                 snprintf(path, sizeof(path), "%s/scene%d.ppm", argv[1], n);
                 write_ppm(path, pixels.data());
+                if (n == 7 && getenv("HM_CA_TRANSPARENT_CLIP")) {
+                    NSString *raw = [outdir stringByAppendingPathComponent:@"scene7.bgra"];
+                    if (![[NSData dataWithBytes:pixels.data() length:pixels.size()] writeToFile:raw atomically:YES])
+                        return 2;
+                }
                 snprintf(path, sizeof(path), "%s/ref%d.ppm", argv[1], n);
                 write_ppm(path, reference.data());
                 [rows addObject:@{@"scene": @(n), @"renderResult": @(result),
