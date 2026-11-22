@@ -1271,3 +1271,26 @@ owner `0x9247` 的 301 紧接着返回 `0x103`，两笔均由运行时处理。
 920 973`，源 Down/Up 相差约 1.505 秒，有 Up 投递，但这次未见
 新的按住唤醒、采样或状态回调；见 `warm-ordinary-after.log`。
 争用路径本次真机通过，普通长按、切换过渡的画面及同包回归仍须验证。
+
+### 普通长按的左右滑块与动作时限
+
+上一轮开启后仍按 `(920,973)` 的输入命中 `UIView`，不能代表右侧
+滑块手势。`warm-target.jpeg` 确认开启后的实际滑块位置；同一 PID
+改按 `(1000,973)`，命中 `_UILiquidLensView`，约 1.503 秒后 Up
+已投递，但无按住补帧或状态回调。见 firstfit 候选的
+`warm-thumb-ordinary-after.log`。
+
+新签名包 `ios-snapshot-hold-action-deadline/` SHA-256
+`372c6e721a00855e0c595d0f66db6708ff4d335ae6543f3ae6739bb947782ee2`。
+在原生动作前后记录阶段、是否同一触点、待送达输入；保持原动作和
+输入优先级。PID 39706 冷启到第二张有效帧，`uitest uiInput longClick
+920 973` 命中 `_UILiquidLensView`。
+源 Down/Up 相差 1.498 秒。19:24:20.538 进入 began，22.432
+返回（1.894 秒），同一触点且 Up 已等待；未发按住采样请求。Up
+随后正常投递，并有一次开启回调。见 `after.log`。
+
+同 PID 开启后按右侧 `(1000,973)`，命中同一 `_UILiquidLensView`，
+源接触约 1.505 秒；有 Down/Up，没有新的动作入口记录、按住采样或
+状态回调。见 `warm-after.log`。下一步分别查首次动作冷路径和开启
+后识别器是否重置，不能延迟 Up 来满足普通长按的呈现时限。设备保留
+此候选；仅重建小 HSP，未重打 cache 或换 guest，未通过视觉或同包回归。
