@@ -67,6 +67,9 @@ uint64_t hm_metal_objc_device_new_texture(
     uint64_t device, uint64_t width, uint64_t height, uint32_t usage, uint64_t pixel_format);
 uint64_t hm_metal_objc_device_new_shaped_texture(uint64_t device, uint64_t width,
     uint64_t height, uint64_t depth, uint64_t texture_type, uint32_t usage, uint64_t pixel_format);
+#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+uint64_t hm_metal_objc_probe_function_with_air(uint64_t, const uint8_t *, size_t);
+#endif
 uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
 void hm_metal_objc_texture_release(uint64_t texture);
@@ -1610,6 +1613,11 @@ size_t FunctionConstantSize(uint64_t type)
 void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive,
     void *cache, void **)
 {
+#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+    extern void *(*g_probeFunctionProvider)(void *);
+    if (g_probeFunctionProvider && descriptor && !archive && !cache)
+        return g_probeFunctionProvider(descriptor);
+#endif
     if (!descriptor || archive || cache) {
         t_facadeError = "specialized function archives/caches are not implemented by this scene-0 bridge";
         Log("ERROR", t_facadeError);
@@ -1743,6 +1751,10 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     Log("INFO", "specialized function facade returned");
     return facade;
 }
+
+#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+void *(*g_probeFunctionProvider)(void *) = nullptr;
+#endif
 
 void *PipelineDevice(void *, void *) { return Renderer().defaultDevice; }
 void *PipelineLabel(void *, void *)
@@ -4068,3 +4080,32 @@ extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len)
 {
     return RunProbeEntry(json, len, 3);
 }
+
+#if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
+extern "C" int hm_metal_objc_probe_blit_128(uint64_t, uint8_t *);
+extern "C" int hm_ca_probe_blit_128(void *texture, uint8_t *output)
+{
+    if (Kind(texture) != FacadeKind::Texture) return 1;
+    const int result = hm_metal_objc_probe_blit_128(Handle(texture), output);
+    if (result) Log("ERROR", "probe blit: " + BridgeError());
+    return result;
+}
+
+// Host diagnostic only: compare a function provider without changing the GPU
+// backend. No provider hook or raw-function importer enters Harmony builds.
+extern "C" void hm_ca_probe_set_function_provider(void *(*provider)(void *))
+{
+    g_probeFunctionProvider = provider;
+}
+
+extern "C" void *hm_ca_probe_import_function(const uint8_t *bytes, size_t length, const char *name)
+{
+    const uint64_t functionHandle = hm_metal_objc_probe_function_with_air(
+        Handle(Renderer().defaultDevice), bytes, length);
+    if (!functionHandle) {
+        Log("ERROR", std::string("probe AIR function ") + name + ": " + BridgeError());
+        return nullptr;
+    }
+    return MakeFacade(FacadeKind::Function, functionHandle);
+}
+#endif

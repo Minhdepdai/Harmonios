@@ -13,18 +13,89 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+PPM_HEADER = b"P6\n256 256\n255\n"
+
+
+def read_rgb(path):
+    data = path.read_bytes()
+    if not data.startswith(PPM_HEADER) or len(data) != len(PPM_HEADER) + 256 * 256 * 3:
+        raise ValueError(f"unexpected capture format: {path}")
+    return data[len(PPM_HEADER):]
+
+
+def rounded_clip_pixels(rgb):
+    def pixel(x, y):
+        offset = (y * 256 + x) * 3
+        return list(rgb[offset:offset + 3])
+
+    # Sample well away from the antialiased edge and require real interior fill.
+    corners = [pixel(x, y) for x, y in [(50, 98), (205, 98), (50, 157), (205, 157)]]
+    interior = [pixel(x, y) for x, y in [(55, 128), (128, 102), (128, 128), (200, 128), (128, 153)]]
+    outside = [pixel(x, y) for x, y in [(47, 128), (208, 128), (128, 95), (128, 160)]]
+    # Scene 7 is a 160 x 64 capsule with radius 32. Ignore a two-pixel
+    # band around its analytic boundary so AA and quantization can differ.
+    # Checking the whole interior catches over-clipping between the probes.
+    underfill = bleed = 0
+    for y in range(256):
+        for x in range(256):
+            dx = max(80 - (x + 0.5), 0, (x + 0.5) - 176)
+            dy = y + 0.5 - 128
+            distance_sq = dx * dx + dy * dy
+            r, g, b = pixel(x, y)
+            if distance_sq < 30 * 30 and (g < 230 or r > 8 or b > 8):
+                underfill += 1
+            if distance_sq > 34 * 34 and max(r, g, b) > 8:
+                bleed += 1
+    return {"corners": corners, "interior": interior, "outside": outside,
+            "underfilledPixels": underfill, "bleedingPixels": bleed,
+            "passed": not underfill and not bleed and all(max(p) <= 8 for p in corners + outside)
+            and all(g >= 230 and r <= 8 and b <= 8 for r, g, b in interior)}
+
+
+def intermediate_alpha(path):
+    data = path.read_bytes()
+    if len(data) != 128 * 128 * 4:
+        raise ValueError(f"unexpected intermediate capture size: {path}")
+    # QuartzCore only draws into the top-left 68 x 68 with DontCare load.
+    alpha = [data[(y * 128 + x) * 4 + 3] for y in range(68) for x in range(68)]
+    return {"transparent": alpha.count(0), "opaque": alpha.count(255),
+            "partial": sum(0 < value < 255 for value in alpha)}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--backend", choices=["native", "facade", "both"], default="both")
-    parser.add_argument("--scene", type=int, choices=range(7), help="isolate one original upstream scene")
-    parser.add_argument("--trace-descriptors", action="store_true", help="trace facade descriptors in this host process only")
+    parser.add_argument("--scene", type=int, choices=range(9), help="isolate an upstream scene, rounded clip (7), or shape mask (8)")
+    parser.add_argument("--trace-descriptors", action="store_true", help="trace Metal descriptors in the host probes")
+    parser.add_argument("--trace-draws", action="store_true", help="trace pass, pipeline, and bounded draw inputs")
+    parser.add_argument("--capture-intermediate", action="store_true", help="read back the offscreen target from scene 7")
     parser.add_argument("--direct-render", action="store_true", help="isolate the facade using the upstream one-shot CARenderer call sequence")
     parser.add_argument("--explicit-context", action="store_true", help="bind an explicit CAContext in the one-shot reference path")
     parser.add_argument("--keep-binaries", action="store_true", help="retain host probe executables for debugger use")
+    parser.add_argument("--apple-specialization", action="store_true", help="host diagnostic: import Apple's specialized AIR, keeping the Vulkan backend")
+    parser.add_argument("--disable-native-raster-order", action="store_true", help="test the native CA path without advertised raster order groups")
+    parser.add_argument("--device-feature-profile", type=int, choices=range(9),
+                        help="override the device profile only in the host diagnostic")
+    parser.add_argument("--apple-family-limit", type=int, choices=range(1000, 1010),
+                        help="cap advertised Apple GPU families in the host diagnostic")
+    parser.add_argument("--disable-programmable-blending", action="store_true",
+                        help="disable the programmable blending query in the host diagnostic")
+    parser.add_argument("--color-attachment-limit", type=int, choices=range(1, 9),
+                        help="override maxColorAttachments in the host diagnostic")
+    parser.add_argument("--disable-memoryless-targets", action="store_true",
+                        help="disable the memoryless render target query in the host diagnostic")
+    parser.add_argument("--enable-memoryless-targets", action="store_true",
+                        help="enable the memoryless render target query in the host diagnostic")
+    parser.add_argument("--require-rounded-clip", action="store_true",
+                        help="fail unless the rounded bounds fixture (scene 7) clips its corners")
     args = parser.parse_args()
+    if args.enable_memoryless_targets and args.disable_memoryless_targets:
+        parser.error("choose at most one memoryless target override")
+    if args.require_rounded_clip and args.scene != 7:
+        parser.error("--require-rounded-clip needs --scene 7")
+    if args.capture_intermediate and (args.scene != 7 or not args.disable_memoryless_targets):
+        parser.error("--capture-intermediate needs --scene 7 --disable-memoryless-targets")
     if shutil.disk_usage(ROOT).free < 9 * 1024**3:
         parser.error("9 GiB free required, including 8 GiB reserve")
     output = args.output.resolve()
@@ -34,14 +105,34 @@ def main():
     environment["CARGO_PROFILE_DEV_DEBUG"] = "0"
     environment["CARGO_TARGET_DIR"] = str(ROOT / "artifacts/host-tools-target")
     environment.setdefault("CARGO_INCREMENTAL", "0")
-    for key in ["HM_CA_TRACE_DESCRIPTOR", "HM_CA_DIRECT_RENDER", "HM_CA_EXPLICIT_CONTEXT"]:
+    for key in ["HM_CA_TRACE_DESCRIPTOR", "HM_CA_DIRECT_RENDER", "HM_CA_EXPLICIT_CONTEXT", "HM_CA_APPLE_SPECIALIZATION", "HM_CA_NATIVE_NO_RASTER_ORDER", "HM_CA_DEVICE_FEATURE_PROFILE", "HM_CA_APPLE_FAMILY_LIMIT", "HM_CA_NO_PROGRAMMABLE_BLEND", "HM_CA_COLOR_ATTACHMENT_LIMIT", "HM_CA_MEMORYLESS_TARGETS"]:
         environment.pop(key, None)
-    if args.trace_descriptors:
+    environment.pop("HM_CA_TRACE_DRAWS", None)
+    environment.pop("HM_CA_CAPTURE_INTERMEDIATE", None)
+    if args.trace_descriptors or args.trace_draws or args.capture_intermediate or args.apple_family_limit is not None:
         environment["HM_CA_TRACE_DESCRIPTOR"] = "1"
+    if args.trace_draws:
+        environment["HM_CA_TRACE_DRAWS"] = "1"
+    if args.capture_intermediate:
+        environment["HM_CA_CAPTURE_INTERMEDIATE"] = "1"
     if args.direct_render:
         environment["HM_CA_DIRECT_RENDER"] = "1"
     if args.explicit_context:
         environment["HM_CA_EXPLICIT_CONTEXT"] = "1"
+    if args.apple_specialization:
+        environment["HM_CA_APPLE_SPECIALIZATION"] = "1"
+    if args.disable_native_raster_order:
+        environment["HM_CA_NATIVE_NO_RASTER_ORDER"] = "1"
+    if args.device_feature_profile is not None:
+        environment["HM_CA_DEVICE_FEATURE_PROFILE"] = str(args.device_feature_profile)
+    if args.apple_family_limit is not None:
+        environment["HM_CA_APPLE_FAMILY_LIMIT"] = str(args.apple_family_limit)
+    if args.disable_programmable_blending:
+        environment["HM_CA_NO_PROGRAMMABLE_BLEND"] = "1"
+    if args.color_attachment_limit is not None:
+        environment["HM_CA_COLOR_ATTACHMENT_LIMIT"] = str(args.color_attachment_limit)
+    if args.enable_memoryless_targets or args.disable_memoryless_targets:
+        environment["HM_CA_MEMORYLESS_TARGETS"] = "1" if args.enable_memoryless_targets else "0"
     environment.setdefault("XDG_CACHE_HOME", "/tmp/harmonios-mac-cache")
     environment.setdefault("VK_ICD_FILENAMES", "/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json")
     environment["PATH"] = "/opt/homebrew/opt/llvm/bin:" + environment["PATH"]
@@ -57,10 +148,23 @@ def main():
         ["git", "rev-parse", "HEAD"], cwd=ROOT / "external_refs/metal2vulkan", text=True).strip()
     manifest["environment"] = {k: environment[k] for k in
         ["CARGO_TARGET_DIR", "CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL", "XDG_CACHE_HOME", "VK_ICD_FILENAMES"]}
-    manifest["descriptorTrace"] = args.trace_descriptors
+    manifest["quartzCoreShaderOverrides"] = {key: environment[key] for key in
+        ("CA_DISABLE_GENERIC_SHADERS", "CA_FORCE_GENERIC_SHADERS", "CA_DISABLE_INPLACE_SHADERS") if key in environment}
+    manifest["descriptorTrace"] = "HM_CA_TRACE_DESCRIPTOR" in environment
+    manifest["drawTrace"] = args.trace_draws
+    manifest["captureIntermediate"] = args.capture_intermediate
+    manifest["opaqueClearProbe"] = "HM_CA_PROBE_OPAQUE_CLEAR" in environment
     manifest["directCARenderer"] = args.direct_render
     manifest["explicitContext"] = args.explicit_context
     manifest["keepBinaries"] = args.keep_binaries
+    manifest["appleFunctionSpecialization"] = args.apple_specialization
+    manifest["nativeRasterOrderDisabled"] = args.disable_native_raster_order
+    manifest["deviceFeatureProfileOverride"] = args.device_feature_profile
+    manifest["appleFamilyLimit"] = args.apple_family_limit
+    manifest["programmableBlendingDisabled"] = args.disable_programmable_blending
+    manifest["colorAttachmentLimit"] = args.color_attachment_limit
+    manifest["memorylessTargetsDisabled"] = args.disable_memoryless_targets
+    manifest["memorylessTargetsEnabled"] = args.enable_memoryless_targets
 
     def run(command, label):
         record = {"argv": [str(x) for x in command], "log": label + ".log"}
@@ -82,6 +186,7 @@ def main():
         if backend == "facade" and not run(["cargo", "build", "--manifest-path", "runtime/Cargo.toml", "--lib"], "runtime-build"):
             return 1
         extra = [] if backend == "native" else ["-DHM_CA_HOST_NO_MAIN", "-DHM_CHLOROPHYLL_FACADE",
+            "-DHM_CA_APPLE_SPECIALIZATION_PROBE",
             "native/graphics/ca_renderer_probe.cpp", "native/platform/execution_probe/session_state.cpp",
             "tests/ca_renderer_mac_host.cpp", str(ROOT / "artifacts/host-tools-target/debug/libharmonios_runtime.a")]
         if backend == "facade" and args.trace_descriptors:
@@ -98,23 +203,32 @@ def main():
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if args.backend == "both":
         rows = []
-        for n in (range(7) if args.scene is None else [args.scene]):
+        for n in (range(9) if args.scene is None else [args.scene]):
             a = output / "native" / f"scene{n}.ppm"
             b = output / "facade" / f"scene{n}.ppm"
             if not a.exists() or not b.exists():
                 rows.append({"scene": n, "status": "missing-capture"})
                 continue
-            header = b"P6\n256 256\n255\n"
-            first, second = a.read_bytes(), b.read_bytes()
-            assert first.startswith(header) and second.startswith(header)
-            first, second = first[len(header):], second[len(header):]
-            assert len(first) == len(second) == 256 * 256 * 3
+            first, second = read_rgb(a), read_rgb(b)
             diffs = [abs(x - y) for x, y in zip(first, second)]
             rows.append({"scene": n, "status": "compared", "maxChannelDifference": max(diffs),
                          "meanChannelDifference": sum(diffs) / len(diffs),
                          "differentPixels": sum(any(diffs[i:i+3]) for i in range(0, len(diffs), 3))})
         (output / "comparison.json").write_text(json.dumps({"scenes": rows,
             "note": "Raw RGB differences; no automatic correctness tolerance or Glass acceptance."}, indent=2) + "\n")
+    if args.capture_intermediate:
+        evidence = {backend: intermediate_alpha(output / backend / "scene7-intermediate.bgra")
+                    for backend in backends}
+        if "facade" in evidence:
+            gpu = output / "facade" / "scene7-intermediate.bgra"
+            cpu = gpu.with_name("scene7-intermediate-cpu.bgra")
+            evidence["facade"]["cpuMatchesBlit"] = cpu.read_bytes() == gpu.read_bytes()
+        (output / "intermediate-alpha.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    if args.require_rounded_clip:
+        evidence = {backend: rounded_clip_pixels(read_rgb(output / backend / "scene7.ppm"))
+                    for backend in backends}
+        (output / "rounded-clip-verdict.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        return 0 if all(row["passed"] for row in evidence.values()) else 1
     return 0
 
 

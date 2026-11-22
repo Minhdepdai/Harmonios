@@ -682,6 +682,41 @@ pub unsafe extern "C" fn hm_metal_objc_texture_get_bytes(
     })
 }
 
+/// Read the host probe's offscreen target directly via GPU blit.
+/// The texture must be live and output must cover 128 * 128 * 4 bytes.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_probe_blit_128(texture: u64, output: *mut u8) -> i32 {
+    use metal2vulkan_runtime::{BlitOption, Origin, Size};
+    protect(1, || {
+        const LEN: usize = 128 * 128 * 4;
+        let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        if output.is_null() || texture.width() != 128 || texture.height() != 128 {
+            return Err("invalid offscreen target for the probe".into());
+        }
+        let device = texture.device();
+        let options = ResourceOptions::from_raw(0).map_err(|e| e.to_string())?;
+        let staging = device.new_buffer(LEN as u64, options).map_err(|e| e.to_string())?;
+        let queue = device.new_command_queue().map_err(|e| e.to_string())?;
+        let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        let mut blit = cmd.blit_command_encoder().map_err(|e| e.to_string())?;
+        blit.copy_from_texture_to_buffer(
+            texture, 0, 0, Origin::new(0, 0, 0), Size::new(128, 128, 1),
+            &staging, 0, 128 * 4, LEN as u64, BlitOption::None,
+        ).map_err(|e| e.to_string())?;
+        blit.end_encoding().map_err(|e| e.to_string())?;
+        cmd.commit().map_err(|e| e.to_string())?;
+        cmd.wait_until_completed_for(Duration::from_secs(5))
+            .map_err(|_| "probe blit timed out".to_string())?;
+        if cmd.status() != CommandBufferStatus::Completed {
+            return Err(command_buffer_failure(&cmd));
+        }
+        let contents = staging.contents().ok_or_else(|| "probe staging has no CPU contents".to_string())?;
+        unsafe { ptr::copy_nonoverlapping(contents.as_ptr().cast::<u8>(), output, LEN) };
+        Ok(0)
+    })
+}
+
 /// Upload real caller-owned texels through `Texture::replace_region` (Metal
 /// `replaceRegion`). The runtime consumes the bytes synchronously; no pointer
 /// is retained after this call.
@@ -907,6 +942,41 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
             .new_library_with_data(bytes)
             .map_err(|e| e.to_string())?;
         Ok(owned_handle(library))
+    })
+}
+
+/// Host diagnostic importer for already-specialized AIR. Unlike Metal's
+/// `newLibraryWithData:`, this uses the translator's explicit raw-AIR API.
+///
+/// # Safety
+/// `device` must be live; `data` must address `data_len` readable bytes.
+#[cfg(target_os = "macos")]
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_probe_function_with_air(
+    device: u64,
+    data: *const u8,
+    data_len: usize,
+) -> u64 {
+    protect(0, || {
+        if data.is_null() || data_len == 0 {
+            return Err("probe AIR is empty".into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
+        let compiled =
+            metal2vulkan::library::Library::from_air(bytes).map_err(|e| e.to_string())?;
+        let library = unsafe { handle_ref::<Device>(device, "device")? }
+            .new_library_with_compile_library(compiled);
+        let names = library.function_names();
+        if names.len() != 1 {
+            return Err(format!(
+                "specialized AIR must contain one entry, got {}",
+                names.len()
+            ));
+        }
+        let function = library
+            .new_function_with_name(&names[0])
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(function))
     })
 }
 
