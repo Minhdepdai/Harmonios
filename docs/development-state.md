@@ -15,7 +15,9 @@ Counter 候选恢复文字方向，但 OCR 计时仍滞后，源码候选已撤�
 BGRA8 拒绝颜色附件用途。RGBA8 窗口缓冲实际导入、GPU 三色写入、
 屏幕合成和颜色方向已用独立签名诊断包通过，见 runtime 专题末尾。
 同一 metal2vulkan VkDevice 已将窗口图像包装为 Metal 纹理，
-真机 Metal 清屏与合成像素通过；下一步接入 CARenderer。
+真机 Metal 清屏与合成像素通过。单次 CARenderer 真实内容也已
+直写并呈现，随后进程发生未处理 SIGTRAP，连续帧和输入尚未通过；
+见 runtime 专题末尾。下一步复现终止并验证缓冲复用及同步。
 手机恢复测量 HSP，采集模式和 NativeBuffer 探针均改回 off。
 
 最新 `ios-snapshot-hold-event` 真机证据：八秒按住时，action 返回后经

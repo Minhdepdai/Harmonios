@@ -956,3 +956,32 @@ runtime 实际 family 列表的 concurrent sharing 后通过。设备诊断只
 临时桥接 API 与人工 4 秒暂停。恢复命令为关闭 private 控制文件后
 安装 `artifacts/performance-20261124/build/runtime-1000041.hsp`，
 回执见 `metal-visible-control/disable.log` 和 `restore.log`。
+
+### CARenderer 写入同一设备的 NativeBuffer 窗口图像
+
+单次候选 `native-buffer-window-20261124/carender-build/`，HSP SHA-256
+`e5347b37e41b1541ca025265bb2dbc1e07ed054c4b3cd47b3567509639703242`。
+原始源快照及 patch 在构建目录。选择实际 `CARenderer` 的 metal2vulkan
+Device 与 queue，将窗口 RGBA8 buffer 导入该设备，包成 facade texture；
+等待 acquire fence、提交外部队列获取屏障后调用 `setDestination:`、
+`beginFrame`、`render`、`endFrame` 和队列完成 fence，再恢复原目标并
+释放给窗口。窗口截图由 `carender-observe/` 依 PID 49113 抓取，
+可见真实 Toggle、红色状态区与开关；buffer 三采样点为 `ff383cff`、
+`ffffffff`、`ffffffff`。该次阶段输出 `stage=presented vk=0`，
+单次 GPU 所有权屏障加 CARenderer 同步路径 2259.418ms。该数字包含
+一次管线准备和实测同步路径，不代表稳定帧成本。
+
+注意第一次 `carender-control/probe.log` 是旧 PID 46138 残留日志，
+关联的截图不是本次 CARenderer 证据。正确 `carender-observe/` 按
+当前 PID 筛选。PID 49113 在 probe 截图后、正常异步 presenter 启动
+约 0.26s 后 worker 发生未处理 SIGTRAP（`ProbeSignal entry: signo=5`，
+`activeProbe=(nil)`），宿主变为 PID 49386；后续 `TOUCH-FAIL`。
+现有证据不能判断崩溃是否由纹理释放、renderer 目标切换或此前已知
+偶发陷阱引起。候选包含诊断暂停 4 秒及额外强制渲染，既没有连续帧
+性能数据，也没有通过 2×10 与 Navigation/Counter 回归。手机关闭
+控制文件、停止候选并恢复性能测量 HSP，见 `carender-observe/` 下
+`disable.log`、`stop.log` 和 `restore.log`。
+
+下一步移除人为暂停和重复帧，按 session 保存原生 window buffer 的
+所有权与 GPU 纹理；先复现与符号化 SIGTRAP，再测试队列家族同步、
+窗口隐藏及 buffer 重用。仍需在同包测绘制节奏和 2×10 像素验收。
