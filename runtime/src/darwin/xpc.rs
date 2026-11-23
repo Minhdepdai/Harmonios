@@ -5,7 +5,7 @@
 use super::{Process, TrapFrame};
 #[cfg(test)]
 use crate::services::runningboard::RbsRequestKind;
-use crate::services::system_service::MachServiceResult;
+use crate::services::system_service::{MachOutOfLine, MachServiceResult};
 #[cfg(test)]
 use crate::services::CfprefsdService;
 #[cfg(test)]
@@ -105,7 +105,7 @@ struct PendingReply {
     length: usize,
     port: u32,
     sender: ReplySender,
-    out_of_line: Option<&'static [u8]>,
+    out_of_line: Option<MachOutOfLine>,
 }
 
 impl Default for PendingReply {
@@ -253,7 +253,7 @@ impl Buffers {
         &mut self,
         port: u32,
         sender: ReplySender,
-        out_of_line: Option<&'static [u8]>,
+        out_of_line: Option<MachOutOfLine>,
         build: impl FnOnce(&mut [u8]) -> usize,
     ) -> bool {
         if self.reply_count == self.replies.len() {
@@ -744,8 +744,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 Some(MachServiceResult::Reply(length)) => (length, None),
                 Some(MachServiceResult::ReplyWithOutOfLine(length, payload)) => {
                     if length < 44
-                        || payload.is_empty()
-                        || payload.len() as u64 > GUEST_PAGE_SIZE
+                        || !payload.is_valid_for(length, GUEST_PAGE_SIZE as usize)
                         || !process.ports.has_receive(reply_port)
                     {
                         return Some(INVALID_DATA);
@@ -768,6 +767,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             ) {
                 return Some(SEND_TIMED_OUT);
             }
+            service.mach_reply_queued(id);
             process.workqueue.machport_message_arrived(reply_port);
             process.workqueue.dispatch_manager_message_arrived();
             process.xpc.notify();
@@ -1252,8 +1252,24 @@ pub(super) fn scene_event_generations(process: &Process) -> [u64; 2] {
 fn receive_scene_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let port = process.xpc.scene_port.load(Ordering::Acquire);
     let receiver = (frame.arguments[5] >> 32) as u32;
-    if port == 0 || !process.ports.has_receive(port) ||
-        (receiver != port && !process.ports.port_set_contains(receiver, port)) {
+    let delivered = port != 0
+        && process.ports.has_receive(port)
+        && (receiver == port || process.ports.port_set_contains(receiver, port));
+    if !delivered {
+        // A posted event that no receive call can deliver is a stall, not an
+        // idle poll. Record the receiver identity so the two causes separate:
+        // no line at all means the guest stopped calling mach_msg.
+        let sent = process.xpc.scene_sent.load(Ordering::Acquire);
+        let received = process.xpc.scene_received.load(Ordering::Acquire);
+        if sent != received {
+            static UNDELIVERED: AtomicU32 = AtomicU32::new(0);
+            if UNDELIVERED.fetch_add(1, Ordering::Relaxed) < 24 {
+                console_line(process, format_args!(
+                    "SceneReceive undeliverable receiver=0x{receiver:x} port=0x{port:x} sent={sent} received={received} hasReceive={} setHas={}",
+                    process.ports.has_receive(port),
+                    process.ports.port_set_contains(receiver, port)));
+            }
+        }
         return None;
     }
     let layout = local_receive_layout(process, frame)?;
@@ -1541,27 +1557,50 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(RCV_TOO_LARGE);
         }
         let reply = &mut buffers.replies[index];
-        let mut mapping = None;
+        let mut mappings = [None; 2];
+        let mut mapping_count = 0;
         if let Some(payload) = reply.out_of_line {
-            match copy_out_of_line(process, write, payload) {
-                Ok(address) => {
-                    reply.bytes[28..36].copy_from_slice(&address.to_le_bytes());
-                    mapping = Some(address);
+            for segment in payload.segments().iter().flatten() {
+                match copy_out_of_line(process, write, segment.data.bytes()) {
+                    Ok(address) => {
+                        let field = segment.descriptor_address_offset;
+                        reply.bytes[field..field + 8].copy_from_slice(&address.to_le_bytes());
+                        mappings[mapping_count] = Some((field, address));
+                        mapping_count += 1;
+                    }
+                    Err(error) => {
+                        if let Some(deallocate) = process.vm_deallocate {
+                            for (field, address) in mappings[..mapping_count].iter().flatten() {
+                                unsafe {
+                                    deallocate(process.host_context, *address, GUEST_PAGE_SIZE);
+                                }
+                                reply.bytes[*field..*field + 8].fill(0);
+                            }
+                        }
+                        if error == RCV_BODY_VM_SPACE {
+                            buffers.remove_reply(index);
+                        }
+                        return Some(error);
+                    }
                 }
-                Err(RCV_BODY_VM_SPACE) => {
-                    buffers.remove_reply(index);
-                    return Some(RCV_BODY_VM_SPACE);
-                }
-                Err(error) => return Some(error),
             }
         }
         encode_trailer(process, &mut reply.bytes, length, trailer, reply.sender);
         if unsafe { write(process.host_context, a[0], reply.bytes.as_ptr(), length + trailer) } != 0 {
-            if let (Some(address), Some(deallocate)) = (mapping, process.vm_deallocate) {
-                unsafe { deallocate(process.host_context, address, GUEST_PAGE_SIZE) };
-                reply.bytes[28..36].fill(0);
+            if let Some(deallocate) = process.vm_deallocate {
+                for (field, address) in mappings[..mapping_count].iter().flatten() {
+                    unsafe {
+                        deallocate(process.host_context, *address, GUEST_PAGE_SIZE);
+                    }
+                    reply.bytes[*field..*field + 8].fill(0);
+                }
             }
             return Some(RCV_INVALID_DATA);
+        }
+        if matches!(reply.sender, ReplySender::LocalProcess)
+            && word(&reply.bytes, 20) == Some(0x9d8c)
+        {
+            process.core_animation_reply_deliveries.fetch_add(1, Ordering::AcqRel);
         }
         buffers.remove_reply(index);
         Some(0)
@@ -2196,6 +2235,89 @@ mod tests {
             assert_eq!(word(&reply.bytes, 20), Some(0x1234 + 100));
             assert_eq!(word(&reply.bytes, 32), Some((-303i32) as u32));
         });
+    }
+
+    #[test]
+    fn render_server_delivers_host_display_info() {
+        static MAP_CALLS: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "C" fn map_mode(
+            _context: *const c_void, address: *mut u64, size: u64, mask: u64,
+            flags: u32, protection: u32,
+        ) -> u32 {
+            assert_eq!((size, mask, flags, protection), (0x4000, 0x3fff, 1, 3));
+            *address = match MAP_CALLS.fetch_add(1, Ordering::SeqCst) {
+                0 => 6000,
+                1 => 7000,
+                _ => return 1,
+            };
+            0
+        }
+        unsafe extern "C" fn unmap_mode(
+            _context: *const c_void, _address: u64, _size: u64,
+        ) -> u32 {
+            0
+        }
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.vm_map = Some(map_mode);
+        process.vm_deallocate = Some(unmap_mode);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.display_width = 1272;
+        process.display_height = 2860;
+        process.display_scale = 3.5;
+        process.display_refresh_hz = 120;
+        MAP_CALLS.store(0, Ordering::SeqCst);
+        let server = process.bootstrap_namespace
+            .get_service_by_name("com.apple.CARenderServer").unwrap()
+            .bootstrap_port(&process).unwrap();
+        let reply_port = process.ports.construct(0x1000).unwrap();
+
+        let mut request = [0; 12];
+        put(&mut request, 8, 1);
+        let send = vector(&mut memory, server, reply_port, 0x9d28, 0x1513, &request);
+        assert_eq!(super::super::ipc::message2(&process, &send), Some(0));
+        let service = process.bootstrap_namespace
+            .get_service_by_name("com.apple.coreanimation.render-server").unwrap();
+        assert_eq!(service.mach_diagnostics(0x9d28), [1, 1, 1]);
+        let receive = TrapFrame {
+            number: -47,
+            arguments: [4096, 2, 0, 0, 0, u64::from(reply_port) << 32, 1104, 0],
+            ..Default::default()
+        };
+        assert_eq!(super::super::ipc::message2(&process, &receive), Some(0));
+        let reply = &memory[4096..];
+        assert_eq!(word(reply, 0), Some(0x8000_1200));
+        assert_eq!(word(reply, 4), Some(532));
+        assert_eq!(word(reply, 20), Some(0x9d8c));
+        assert_eq!(process.core_animation_reply_deliveries.load(Ordering::Acquire), 1);
+        assert_eq!(word(reply, 24), Some(6));
+        assert_eq!([reply[39], reply[55], reply[71], reply[87], reply[115]], [1; 5]);
+        assert_eq!(reply[102], 17);
+        assert_eq!(word(reply, 28), Some(6000));
+        assert_eq!(word(reply, 40), Some(8));
+        assert_eq!(word(reply, 76), Some(7000));
+        assert_eq!(word(reply, 88), Some(24));
+        assert_eq!(word(reply, 312), word(reply, 88));
+        assert_eq!(word(reply, 316), Some(1));
+        assert_eq!(reply[102..104], [17, 0]);
+        assert_eq!([word(reply, 140), word(reply, 152), word(reply, 164)], [Some(1); 3]);
+        let mode = u64::from_le_bytes(reply[192..200].try_into().unwrap());
+        assert_eq!(&memory[6000..6008], &mode.to_le_bytes());
+        assert_eq!(word(&memory, 7016), Some(120 << 16));
+        let line_time = f32::from_le_bytes(memory[7012..7016].try_into().unwrap());
+        assert!((line_time - 1.0 / (2860.0 * 120.0)).abs() < 1e-9);
+        assert_eq!(word(reply, 172), Some(8));
+        assert_eq!(word(reply, 184), Some(1));
+        assert_eq!(mode & 0x3fff, 1272);
+        assert_eq!((mode >> 14) & 0x3fff, 2860);
+        assert_eq!((mode >> 29) & 0xffff, 120 * 256);
+        assert_eq!(word(reply, 228), Some(1272));
+        assert_eq!(word(reply, 232), Some(2860));
+        assert_eq!(word(reply, 276), Some(3.5f32.to_bits()));
+        assert_eq!(f64::from_le_bytes(reply[352..360].try_into().unwrap()), 1.0 / 120.0);
+        assert_eq!(word(reply, 536), Some(8));
     }
 
     #[test]

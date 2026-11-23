@@ -1,6 +1,7 @@
 #include "scene.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
+#include <ctime>
 #include <sys/syscall.h>
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
@@ -14,14 +15,363 @@ struct MachPortContext {
     void (*release)(const void *);
     void *(*copyDescription)(const void *);
 };
+}
+
+// Display-query probe (restored from the 2026-11-20 wire-verified build):
+// with rendersLocally, CA never queries the render server for the display
+// list on its own, so CA::Display timing stays empty and the animation
+// progress computation divides by zero — the update-cycle pump then never
+// converges after a tap. Calling QuartzCore's own CASGetDisplays makes CA
+// perform the whole mach transaction internally and fill CA::Display.
+void ProbeRenderServerDisplayQuery(GuestSessionState &session)
+{
+    if (session.displayQueryProbeAttempted || !hm_guest_pac_is_stripped()) return;
+    session.displayQueryProbeAttempted = true;
+    using GetPort = uint32_t (*)(uint32_t);
+    using GetDisplays = int32_t (*)(uint32_t, void **, uint32_t *);
+    uint64_t getPortAddr = GuestObjcRuntimeSymbol("CARenderServerGetServerPort");
+    uint64_t getDisplaysAddr = GuestObjcRuntimeSymbol("CASGetDisplays");
+    const auto base = session.g_guestBegin;
+    if (!getPortAddr && base) getPortAddr = base + 0x43ff1e0ULL;
+    if (!getDisplaysAddr && base) getDisplaysAddr = base + 0x441232cULL;
+    const auto getPort = reinterpret_cast<GetPort>(getPortAddr);
+    const auto getDisplays = reinterpret_cast<GetDisplays>(getDisplaysAddr);
+    if (!getPort || !getDisplays) return;
+    const uint32_t queriedPort = getPort(0);
+    const uint32_t localPort = hm_process_core_animation_port(session.g_activeProcess);
+    const uint32_t destination = queriedPort ? queriedPort : localPort;
+    if (!destination) return;
+    void *bytes = nullptr;
+    uint32_t length = 0;
+    const int32_t result = getDisplays(destination, &bytes, &length);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "QuartzCore display query guest=%{public}llu nativePort=%{public}u localPort=%{public}u rc=%{public}d length=%{public}u",
+        (unsigned long long)session.logicalPid, queriedPort, localPort, result, length);
+    GuestSceneCalls calls;
+    using DoubleMethod = double (*)(void *, void *);
+    const auto number = [&](void *object, const char *selector) {
+        const auto method = calls.lookup(object, selector);
+        return method ? reinterpret_cast<DoubleMethod>(method)(object, calls.selector(selector)) : 0.0;
+    };
+    auto *displayClass = calls.getClass("CADisplay");
+    auto *displays = calls.callObject(displayClass, "displays");
+    const auto displayCount = std::min<unsigned long>(calls.callCount(displays, "count"), 4);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+        "QuartzCore registry displays=%{public}lu", displayCount);
+    for (unsigned long index = 0; index < displayCount; ++index) {
+        auto *display = calls.callObjects(displays, "objectAtIndexedSubscript:",
+            reinterpret_cast<void *>(index));
+        if (index == 0 && display && calls.lookup(display, "update")) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "QuartzCore display update begin id=%{public}lu",
+                calls.callCount(display, "displayId"));
+            calls.callObject(display, "update");
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "QuartzCore display update end");
+        }
+        auto *current = calls.callObject(display, "currentMode");
+        auto *preferred = calls.callObject(display, "preferredMode");
+        auto *modes = calls.callObject(display, "availableModes");
+        const auto modeCount = std::min<unsigned long>(calls.callCount(modes, "count"), 4);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+            "QuartzCore display id=%{public}lu current=%{public}lux%{public}lu@%{public}.3f preferred=%{public}lux%{public}lu@%{public}.3f modes=%{public}lu displayRate=%{public}.3f virtual=%{public}lu",
+            calls.callCount(display, "displayId"), calls.callCount(current, "width"),
+            calls.callCount(current, "height"), number(current, "refreshRate"),
+            calls.callCount(preferred, "width"), calls.callCount(preferred, "height"),
+            number(preferred, "refreshRate"), modeCount, number(display, "refreshRate"),
+            calls.callCount(current, "isVirtual"));
+        for (unsigned long modeIndex = 0; modeIndex < modeCount; ++modeIndex) {
+            auto *mode = calls.callObjects(modes, "objectAtIndexedSubscript:",
+                reinterpret_cast<void *>(modeIndex));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "QuartzCore mode index=%{public}lu size=%{public}lux%{public}lu scale=%{public}lu rate=%{public}.3f virtual=%{public}lu word=0x%{public}llx",
+                modeIndex, calls.callCount(mode, "width"), calls.callCount(mode, "height"),
+                calls.callCount(mode, "preferredScale"), number(mode, "refreshRate"),
+                calls.callCount(mode, "isVirtual"),
+                (unsigned long long)calls.callCount(mode, "internalRepresentation"));
+        }
+    }
+    if (bytes && length) {
+        char prefix[9]{};
+        const auto copied = hm_guest_copy_in(session.g_activeGuest, reinterpret_cast<uint64_t>(bytes),
+            reinterpret_cast<uint8_t *>(prefix), sizeof(prefix) - 1);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "QuartzCore display OOL copy=%{public}u prefix=%{public}s", copied, prefix);
+        using Dlsym = void *(*)(void *, const char *);
+        using Deallocate = int32_t (*)(uint32_t, uintptr_t, uintptr_t);
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+        void *const scope = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        if (dlsym) {
+            const auto task = static_cast<const uint32_t *>(dlsym(scope, "mach_task_self_"));
+            const auto deallocate = reinterpret_cast<Deallocate>(hm_pac_strip_instruction(
+                reinterpret_cast<uint64_t>(dlsym(scope, "vm_deallocate"))));
+            if (task && deallocate) deallocate(*task, reinterpret_cast<uintptr_t>(bytes), length);
+        }
+    }
+}
+
+namespace {
+
+bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
+{
+    if (!HasPendingGuestTouch()) return false;
+    auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    auto *application = calls.callObject(calls.getClass("UIApplication"), "sharedApplication");
+    if (!window || !application) return false;
+    InstallExceptionObserver();
+    calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
+    if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = 60;
+    session.sceneNeedsFrame.store(true, std::memory_order_release);
+    return true;
+}
+
+template <unsigned Phase>
+void ObserveUpdatePhase(void *, void *, void *, void *)
+{
+    auto &session = CurrentSession();
+    if (guestWorker || session.rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid))) return;
+    const uint64_t count = ++session.sceneUpdatePhaseHits[Phase];
+    if (count <= 8 || (count & (count - 1)) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+            "UIKit update phase guest=%{public}llu phase=%{public}u count=%{public}llu snapshot=%{public}d paints=%{public}llu",
+            (unsigned long long)session.logicalPid, Phase, (unsigned long long)count,
+            int(inspectingUiSnapshot), (unsigned long long)session.scenePaints.load(std::memory_order_relaxed));
+    }
+    if constexpr (Phase == 2) {
+        if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
+            session.stopRequested.load(std::memory_order_acquire)) return;
+        if ((session.persistentTouch || session.sceneUpdatePaintedAfterInput) && HasPendingGuestTouch()) {
+            session.sceneEventDispatching = true;
+            GuestSceneCalls calls;
+            const bool delivered = DispatchSceneTouches(session, calls);
+            session.sceneEventDispatching = false;
+            if (delivered) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                "UIKit update dispatched pending input guest=%{public}llu", (unsigned long long)session.logicalPid);
+            return;
+        }
+        if (!session.sceneUpdatePaintCountdown) return;
+        const auto remaining = --session.sceneUpdatePaintCountdown;
+        // Paint at EVERY update while the countdown runs: the toggle
+        // transition animates for ~0.3s and the user-facing frame rate is
+        // the update cadence (~26/s). Idle (countdown 0) paints nothing,
+        // so background CPU stays near zero. Keep the two original
+        // capture points as diagnostic logs.
+        session.scenePainting = true;
+        const bool painted = GuestSceneCalls{}.RefreshEstablishedWindow();
+        session.scenePainting = false;
+        session.sceneUpdatePaintedAfterInput |= painted;
+        if (remaining == 32 || remaining == 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                "UIKit post-update sample guest=%{public}llu ok=%{public}d remaining=%{public}u",
+                (unsigned long long)session.logicalPid, int(painted), unsigned(remaining));
+        }
+    }
+}
+
+void InstallUpdatePhaseProbe(GuestSessionState &session)
+{
+    if (session.sceneUpdateProbeAttempted || !hm_guest_pac_is_stripped()) return;
+    session.sceneUpdateProbeAttempted = true;
+    GuestSceneCalls calls;
+    auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    auto *controller = calls.callObject(window, "rootViewController");
+    auto *view = calls.callObject(controller, "view");
+    auto *linkClass = calls.getClass("UIUpdateLink");
+    auto *phaseClass = calls.getClass("UIUpdateActionPhase");
+    using Allocate = void *(*)(void *, const char *, size_t);
+    using Add = bool (*)(void *, void *, void *, const char *);
+    using Register = void (*)(void *);
+    using Associate = void (*)(void *, const void *, void *, uintptr_t);
+    const auto allocate = reinterpret_cast<Allocate>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto add = reinterpret_cast<Add>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto reg = reinterpret_cast<Register>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(GuestObjcRuntimeSymbol("_dlsym"));
+    auto *global = reinterpret_cast<void *>(intptr_t(-2));
+    const auto dispose = dlsym ? reinterpret_cast<Register>(dlsym(global, "objc_disposeClassPair")) : nullptr;
+    const auto associate = dlsym ? reinterpret_cast<Associate>(dlsym(global, "objc_setAssociatedObject")) : nullptr;
+    if (!view || !linkClass || !phaseClass || !allocate || !add || !reg || !dispose || !associate) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosClock",
+            "UIKit update phase unavailable: view=%{public}p linkClass=%{public}p phaseClass=%{public}p classOps=%{public}d dispose=%{public}d associate=%{public}d",
+            view, linkClass, phaseClass, int(allocate && add && reg), int(bool(dispose)), int(bool(associate)));
+        return;
+    }
+    constexpr const char *className = "HMUpdatePhaseProbe";
+    constexpr const char *phaseNames[] = {"beforeCATransactionCommit", "afterCATransactionCommit", "afterUpdateComplete"};
+    constexpr const char *methods[] = {"hmBeforeCommit:info:", "hmAfterCommit:info:", "hmAfterUpdate:info:"};
+    const decltype(&ObserveUpdatePhase<0>) callbacks[] = {&ObserveUpdatePhase<0>, &ObserveUpdatePhase<1>, &ObserveUpdatePhase<2>};
+    auto *cls = calls.getClass(className);
+    if (!cls) {
+        cls = allocate(calls.getClass("NSObject"), className, 0);
+        if (!cls) return;
+        for (unsigned i = 0; i < std::size(methods); ++i) {
+            if (!add(cls, calls.selector(methods[i]), reinterpret_cast<void *>(callbacks[i]), "v@:@@")) {
+                dispose(cls);
+                return;
+            }
+        }
+        reg(cls);
+    }
+    auto *target = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    auto *link = calls.callObjects(linkClass, "updateLinkForView:", view);
+    const auto install = reinterpret_cast<void (*)(void *, void *, void *, void *, void *)>(
+        calls.lookup(link, "addActionToPhase:target:selector:"));
+    const auto enable = reinterpret_cast<void (*)(void *, void *, bool)>(calls.lookup(link, "setEnabled:"));
+    if (target && install && enable) {
+        unsigned attached = 0;
+        for (unsigned i = 0; i < std::size(methods); ++i) {
+            auto *phase = calls.callObject(phaseClass, phaseNames[i]);
+            if (!phase) continue;
+            install(link, calls.selector("addActionToPhase:target:selector:"), phase, target, calls.selector(methods[i]));
+            ++attached;
+        }
+        static const char linkKey = 0, targetKey = 0;
+        associate(view, &linkKey, link, 1);
+        associate(view, &targetKey, target, 1);
+        enable(link, calls.selector("setEnabled:"), true);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+            "UIKit update phases installed guest=%{public}llu count=%{public}u continuous=%{public}lu",
+            (unsigned long long)session.logicalPid, attached, calls.callCount(link, "requiresContinuousUpdates"));
+    } else {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosClock",
+            "UIKit update phase attachment rejected: target=%{public}p link=%{public}p methods=%{public}d",
+            target, link, int(install && enable));
+    }
+    calls.callObject(target, "release");
+}
+
+struct VelocityPoint { double x, y; };
+using VelocitySample = void (*)(void *, void *, VelocityPoint, double);
+
+void ObserveVelocitySample(void *receiver, void *selector, VelocityPoint point, double modelTime)
+{
+    auto &session = CurrentSession();
+    const auto original = reinterpret_cast<VelocitySample>(session.velocitySampleOriginal);
+    const auto count = session.velocitySampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 4 || (count & (count - 1)) == 0) {
+        timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const auto hostNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+        uint64_t context = 0, raw[4] {};
+        uint32_t phase = 0;
+        const auto *guest = session.g_activeGuest;
+        const bool valid = guest && !guestWorker && session.g_guestBegin &&
+            !hm_guest_copy_in(guest, session.g_guestBegin + 0x66f800b8ULL,
+                reinterpret_cast<uint8_t *>(&context), sizeof(context)) && context &&
+            !hm_guest_copy_in(guest, context + 568, reinterpret_cast<uint8_t *>(&phase), sizeof(phase)) &&
+            !hm_guest_copy_in(guest, context + 576, reinterpret_cast<uint8_t *>(raw), sizeof(raw));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+            "Velocity clock guest=%{public}llu count=%{public}llu model=%{public}.9f hostNs=%{public}llu rawValid=%{public}d phase=%{public}u ticks=%{public}llu deadline=%{public}llu presentation=%{public}llu",
+            (unsigned long long)session.logicalPid, (unsigned long long)count, modelTime,
+            (unsigned long long)hostNs, int(valid), phase, (unsigned long long)raw[0],
+            (unsigned long long)raw[2], (unsigned long long)raw[3]);
+    }
+    original(receiver, selector, point, modelTime);
+}
+
+#ifdef HM_CA_HOLD_EVENT_PROBE
+using HoldAction = void (*)(void *, void *, void *);
+HoldAction originalHoldAction = nullptr;
+
+void RequestHoldFrame(void *self, void *selector, void *recognizer)
+{
+    auto &session = CurrentSession();
+    auto *touch = session.persistentTouch;
+    const auto phase = GuestSceneCalls{}.callCount(recognizer, "state");
+    const bool began = phase == 1;
+    if (touch) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
+        "hold action enter phase=%{public}lu", phase);
+    originalHoldAction(self, selector, recognizer);
+    const bool pending = HasPendingGuestTouch();
+    if (touch) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
+        "hold action return phase=%{public}lu sameTouch=%{public}d pending=%{public}d",
+        phase, int(session.persistentTouch == touch), int(pending));
+    if (!began || !touch || session.persistentTouch != touch || guestWorker ||
+            session.stopRequested.load(std::memory_order_acquire) || pending) return;
+    session.sceneHoldFrameTouch = touch;
+    const bool posted = hm_process_post_scene_event(session.g_activeProcess);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold", "hold wake posted=%{public}d", int(posted));
+}
+
+void InstallHoldEventProbe()
+{
+    if (originalHoldAction || !hm_guest_pac_is_stripped()) return;
+    using MethodOperation = void *(*)(void *, void *);
+    const auto find = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto replace = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    GuestSceneCalls calls;
+    auto *cls = calls.getClass("UISwitchModernVisualElement");
+    auto *sel = calls.selector("_handleLongPress:");
+    auto *method = cls && find ? find(cls, sel) : nullptr;
+    if (!method || !replace) return;
+    originalHoldAction = reinterpret_cast<HoldAction>(hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(calls.getImplementation(cls, sel))));
+    if (originalHoldAction) replace(method, reinterpret_cast<void *>(&RequestHoldFrame));
+}
+#endif
+
+void InstallVelocityClockProbe()
+{
+    auto &session = CurrentSession();
+    if (session.velocitySampleOriginal || !hm_guest_pac_is_stripped()) return;
+    using MethodOperation = void *(*)(void *, void *);
+    const auto find = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto replace = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!find || !replace) return;
+    GuestSceneCalls calls;
+    const auto cls = calls.getClass("_UIVelocityIntegrator");
+    const auto selector = calls.selector("addSample:withTimestamp:");
+    const auto method = cls ? find(cls, selector) : nullptr;
+    if (!method) return;
+    session.velocitySampleOriginal = hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(calls.getImplementation(cls, selector)));
+    if (session.velocitySampleOriginal)
+        replace(method, reinterpret_cast<void *>(&ObserveVelocitySample));
+}
 
 void SceneBeforeWaiting(void *, uint64_t activity, void *info)
 {
     auto *session = static_cast<GuestSessionState *>(info);
-    if (!session || activity != (1ULL << 5) || &CurrentSession() != session || guestWorker ||
+    constexpr uint64_t beforeSources = 1ULL << 2;
+    constexpr uint64_t beforeWaiting = 1ULL << 5;
+#ifdef HM_CA_HOLD_EVENT_PROBE
+    if (session && &CurrentSession() == session && !guestWorker && session->persistentTouch) {
+        static thread_local unsigned counts[64] {};
+        if (activity < std::size(counts)) {
+            const auto count = ++counts[activity];
+            if (count <= 8 || (count & (count - 1)) == 0)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
+                    "hold runloop activity=%{public}llu count=%{public}u painting=%{public}d dispatching=%{public}d",
+                    (unsigned long long)activity, count, int(session->scenePainting), int(session->sceneEventDispatching));
+        }
+    }
+#endif
+    if (!session || (activity != beforeWaiting && activity != beforeSources) ||
+            &CurrentSession() != session || guestWorker ||
             session->rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid)) ||
             session->stopRequested.load(std::memory_order_acquire) || inspectingUiSnapshot ||
-            session->scenePainting || !session->renderer->layerTarget.frames.load(std::memory_order_acquire)) return;
+            session->sceneEventDispatching || session->scenePainting ||
+            !session->renderer->layerTarget.frames.load(std::memory_order_acquire)) return;
+    if (activity == beforeSources && !session->guestTapCompleted.load(std::memory_order_acquire)) return;
+    if (activity == beforeSources) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+            "Post-input beforeSources guest=%{public}llu", (unsigned long long)session->logicalPid);
+    }
+    // Display-query probe: with rendersLocally, CA never queries the render
+    // server for the display list on its own, so CA::Display timing stays
+    // empty and the animation-progress computation divides by zero — the
+    // update-cycle pump then never converges after a tap. Call QuartzCore's
+    // own CASGetDisplays once (the 2026-11-20 wire-verified path): CA
+    // performs the whole mach transaction internally and fills CA::Display.
+    if (activity == beforeWaiting) {
+        ProbeRenderServerDisplayQuery(*session);
+        InstallUpdatePhaseProbe(*session);
+    }
+    // Preserve the one-shot post-input layout until the native update phase.
+    if (activity == beforeSources && session->sceneUpdatePaintCountdown) return;
+    // A queued release must reach UIKit before synchronous GPU readback.
+    // Leave the frame request armed for the next pass.
+    if (HasPendingGuestTouch()) return;
     const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
     const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
     session->sceneLastTimerDelivery = deliveries;
@@ -49,22 +399,46 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     }
     uint32_t id = 0;
     if (message && size >= 24) std::memcpy(&id, static_cast<uint8_t *>(message) + 20, sizeof(id));
-    if (id != 0x484d0001 || session->stopRequested.load(std::memory_order_acquire) ||
-            session->sceneEventDispatching) return;
+    if (id != 0x484d0001 || session->stopRequested.load(std::memory_order_acquire)) return;
+    if (session->sceneEventDispatching) {
+        session->sceneEventDeferred = true;
+        return;
+    }
     session->sceneEventCallbacks.fetch_add(1, std::memory_order_relaxed);
     session->sceneEventDispatching = true;
     GuestSceneCalls calls;
-    void *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
-    void *application = calls.callObject(calls.getClass("UIApplication"), "sharedApplication");
-    if (window && application && HasPendingGuestTouch()) {
-        calls.DispatchPendingTouches(window, application, session->g_activeGuest, session->g_guestBegin);
-        session->sceneNeedsFrame.store(true, std::memory_order_release);
-        // The coalesced wake may have covered several ingress events. Re-arm
-        // it for the remaining queue after delivering exactly one event.
-        if (HasPendingGuestTouch()) hm_process_post_scene_event(session->g_activeProcess);
+    if (session->sceneVisibilityTarget) {
+        bool visible;
+        {
+            std::lock_guard<std::mutex> lock(session->surface->mutex);
+            visible = session->surface->visible;
+        }
+        if (visible != session->scenePublishedVisible &&
+                PublishGuestVisibility(calls, session->sceneVisibilityTarget, visible)) {
+            session->scenePublishedVisible = visible;
+        }
     }
-    // Paint only at the normal before-waiting observer, after input returns.
+    const bool delivered = DispatchSceneTouches(*session, calls);
     session->sceneEventDispatching = false;
+#ifdef HM_CA_HOLD_EVENT_PROBE
+    if (auto *touch = session->sceneHoldFrameTouch;
+            touch && !session->scenePainting && !inspectingUiSnapshot) {
+        session->sceneHoldFrameTouch = nullptr;
+        if (!delivered && session->persistentTouch == touch && !HasPendingGuestTouch()) {
+            session->scenePainting = true;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold", "event hold sample start");
+            const bool painted = calls.RefreshEstablishedWindow();
+            session->scenePainting = false;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold", "event hold sample end ok=%{public}d", int(painted));
+        }
+    }
+#endif
+    // A nested RunLoop may already have consumed a new wake. Re-arm it
+    // after the outer callback, or when another input remains in the queue.
+    if (session->sceneEventDeferred || (delivered && HasPendingGuestTouch())) {
+        session->sceneEventDeferred = false;
+        hm_process_post_scene_event(session->g_activeProcess);
+    }
 }
 } // namespace
 
@@ -118,7 +492,8 @@ void InstallGuestSceneEventSource()
         std::lock_guard<std::mutex> lock(session.guestTouchMutex);
         hm_process_set_touch_pending(session.g_activeProcess, false);
         session.sceneEventSourceReady.store(true, std::memory_order_release);
-        if (HasPendingGuestTouch()) hm_process_post_scene_event(session.g_activeProcess);
+        if (HasPendingGuestTouch() || session.sceneVisibilityTarget)
+            hm_process_post_scene_event(session.g_activeProcess);
     }
     using ObserverCallback = void (*)(void *, uint64_t, void *);
     using CreateObserver = void *(*)(void *, uint64_t, uint8_t, int64_t, ObserverCallback, MachPortContext *);
@@ -130,7 +505,11 @@ void InstallGuestSceneEventSource()
     if (createObserver && addObserver && containsObserver) {
         const auto observerCallback = reinterpret_cast<ObserverCallback>(hm_pac_sign_pointer(
             reinterpret_cast<uint64_t>(&SceneBeforeWaiting), 0, 0));
-        session.sceneFrameObserver = createObserver(nullptr, 1ULL << 5, 1, 0, observerCallback, &context);
+        uint64_t activities = (1ULL << 5) | (1ULL << 2);
+#ifdef HM_CA_HOLD_EVENT_PROBE
+        activities |= (1ULL << 1) | (1ULL << 6);
+#endif
+        session.sceneFrameObserver = createObserver(nullptr, activities, 1, 0, observerCallback, &context);
         if (session.sceneFrameObserver) {
             addObserver(loop, session.sceneFrameObserver, *commonModes);
             session.sceneFrameObserverReady.store(
@@ -140,6 +519,10 @@ void InstallGuestSceneEventSource()
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Guest main event source ready guest=%{public}llu port=%{public}u",
         (unsigned long long)session.logicalPid, getPort(session.sceneEventPortObject));
+    InstallVelocityClockProbe();
+#ifdef HM_CA_HOLD_EVENT_PROBE
+    InstallHoldEventProbe();
+#endif
 }
 } // namespace hm::probe
 #endif

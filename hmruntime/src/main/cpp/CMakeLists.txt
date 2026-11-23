@@ -48,6 +48,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/darwin_dispatch.cpp"
     "${HM_ROOT}/native/platform/execution_probe/execute.cpp"
     "${HM_ROOT}/native/platform/execution_probe/input.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/display.cpp"
     "${HM_ROOT}/native/platform/execution_probe/render_server.cpp"
     "${HM_ROOT}/native/platform/execution_probe/result.cpp"
     "${HM_ROOT}/native/platform/execution_probe/scene.cpp"
@@ -164,6 +165,9 @@ add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
 set_source_files_properties("${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
+if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
+    target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_PENDING_BITMAP_PROBE HM_CA_HOLD_EVENT_PROBE)
+endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1)
 endif()

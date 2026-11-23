@@ -1086,3 +1086,58 @@ displayConfiguration，window=0、validFrameCount=0。手机现场
 保持运行，无触摸验收。实验日志和冻结源码保留，临时 native probe
 和对旧覆写的实验性禁用均从工作树撤回。目标继续，待完成真实
 DisplayInfo、EDR/时序及有效 FBS scene 配置。当前空间约11GiB。
+
+## 场景显示配置：窗口与首帧恢复（23:59）
+
+目标：UIKit 报 `Providing a UIWindowScene with a nil displayConfiguration`
+导致 Toggle 无法建窗。本轮尝试把真实屏幕参数送进场景，而不是先补
+0x9d28 的 MIG 回复。
+
+失败路径（均在同一伪场景上实测，脚本各自单独捕获信号）：
+
+- 直接对 `[FBSScene settings]` 调 `setDisplayConfiguration:`：故障，
+  快照不可变。
+- `mutableCopy` 后 `[FBSScene updateSettings:]`：`UIMutableApplicationSceneSettings`
+  设置成功，但 updateSettings 故障（伪场景无 host 连接）。
+- `FBSMutableSceneParameters` + `setDisplay:` + `[FBSScene configureParameters:]`：
+  setter 存在，configureParameters 仍故障。
+
+可行路径：`FBSSettings` 的 `_mutable` 实例变量存在（`class_copyIvarList`
+按名查找，`_ivar_getOffset` 取偏移）。把该字节置 1 后，对**当前** settings
+快照调用 `setDisplayConfiguration:` 成功，随后 `displayConfiguration`
+读回 0x61dadb8200。生成的配置来自
+`_virtualDisplayConfigurationWithIdentifier:` +
+`_copyWithOverrideSize:scale:refreshRate:`，像素 1272×2860、scale 3.5、
+60Hz、`CADisplay=nil`。
+
+关键补充：把**同一个** FBSDisplayConfiguration 对象同时设到
+`UIScreen.mainScreen`，`traitCollection` 非空且 `same=1`。
+`Missing screen trait collection for window scene` 消失。
+
+实测结果（PID 44296，签名 HSP SHA
+`9774e0d19651468f169bdf2df8595a921aafa02ed8d36274f0fe29e54798e0fc`）：
+
+- `Final window: 0x61da210930`，HostingView 挂接成功，
+  rootVC=`ComponentMatrix.FixtureController`，windowScene 为
+  `NSKVONotifying_UIWindowScene`，几何 363.428558×817.142883。
+- 首帧：序号 1、`guest-layer-snapshot`、1272×2860、
+  hash `0x1c8d378ee809a3e5`、presented=true。
+- 截图可见红色顶栏、Enable 文本、关闭态 Toggle。
+- `uitest uiInput click 363 367`（逻辑坐标，非物理 945,973）
+  触发 `valueChanged isOn:true`，sequence 11。
+
+未通过：点击后**没有第二帧**，截图与点击前逐像素相同，说明状态变了但
+SwiftUI 内容未重绘；`CADisplay` 仍为 nil，因为 `__XGetDisplayInfo`
+(0x9d28) 仍返回 36 字节 MIG 错误，CADisplay 由 0x9d27 建立但几何为
+0×0（`initWithCADisplay:` 得到 pixels=0.0×0.0、rate=0.0，未采用）。
+因此过渡动画、圆角、滑块居中、Liquid Glass、两次冷启动各十次切换均
+未验收。EDR 0x9d29 同样未实现。
+
+下一步：按 `__CASGetDisplayInfo` 客户端反汇编（回复必须 complex、
+6 个 descriptor、body 520–1096 字节、body 尺寸随 OOL 长度变化）补
+0x9d28，让 CADisplay 带真实几何与刷新率，再验证第二帧与动画。
+
+证据：`artifacts/navigation-20261120/scene-shared-display-device/`，
+含 install/launch、`scene.log`、`scene2.log`、`app.log`、
+`frames-on.log`、`after-tap.log`、`frame1.jpeg`、`on.jpeg`。
+临时探针与 `_mutable` 写入均为实验候选，未提交。

@@ -1,0 +1,356 @@
+//! Owned, bounded Mach semaphores. Tokens and FIFO/LIFO grants are real;
+//! the guest gate is released only while waiting for an actual notification.
+use super::{Process, TrapFrame};
+use std::sync::{atomic::Ordering, Mutex};
+
+const LIMIT: usize = 32;
+const WAITERS: usize = 16;
+#[derive(Clone, Copy, Default)]
+struct Waiter {
+    id: u64,
+    state: u8,
+}
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    name: u32,
+    count: u32,
+    policy: u32,
+    next: u64,
+    waiters: [Waiter; WAITERS],
+}
+struct Pool {
+    entries: [Entry; LIMIT],
+    waits: u64,
+    signals: u64,
+    last_wait: u32,
+    last_signal: u32,
+}
+pub(crate) struct State(Mutex<Pool>);
+impl Default for State {
+    fn default() -> Self {
+        Self(Mutex::new(Pool {
+            entries: [Entry::default(); LIMIT],
+            waits: 0,
+            signals: 0,
+            last_wait: 0,
+            last_signal: 0,
+        }))
+    }
+}
+impl State {
+    pub(crate) fn create(&self, process: &Process, policy: u32, count: i32) -> Result<u32, u32> {
+        if !matches!(policy, 0 | 2) || count < 0 {
+            return Err(4);
+        }
+        let name = process.ports.construct_send().ok_or(6u32)?;
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = pool.entries.iter_mut().find(|e| e.name == 0) else {
+            process.ports.discard_unpublished(name);
+            return Err(6);
+        };
+        *entry = Entry {
+            name,
+            count: count as u32,
+            policy,
+            ..Entry::default()
+        };
+        Ok(name)
+    }
+    pub(crate) fn abandon(&self, process: &Process, name: u32) {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = pool.entries.iter_mut().find(|e| e.name == name) {
+            *entry = Entry::default();
+        }
+        drop(pool);
+        process.ports.discard_unpublished(name);
+        process.xpc.notify();
+    }
+    fn contains(&self, name: u32) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .any(|e| e.name == name && name != 0)
+    }
+    fn grant(entry: &mut Entry) -> u32 {
+        let next = if entry.policy == 2 {
+            entry
+                .waiters
+                .iter_mut()
+                .filter(|w| w.state == 1)
+                .max_by_key(|w| w.id)
+        } else {
+            entry
+                .waiters
+                .iter_mut()
+                .filter(|w| w.state == 1)
+                .min_by_key(|w| w.id)
+        };
+        if let Some(waiter) = next {
+            waiter.state = 2;
+            0
+        } else if entry.count < i32::MAX as u32 {
+            entry.count += 1;
+            0
+        } else {
+            6
+        }
+    }
+    fn signal(&self, name: u32) -> u32 {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.signals += 1;
+        pool.last_signal = name;
+        pool.entries
+            .iter_mut()
+            .find(|e| e.name == name)
+            .map_or(4, Self::grant)
+    }
+    fn begin(&self, name: u32) -> Result<u64, u32> {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.waits += 1;
+        pool.last_wait = name;
+        let entry = pool
+            .entries
+            .iter_mut()
+            .find(|e| e.name == name)
+            .ok_or(4u32)?;
+        if entry.count != 0 {
+            entry.count -= 1;
+            return Ok(0);
+        }
+        let waiter = entry
+            .waiters
+            .iter_mut()
+            .find(|w| w.state == 0)
+            .ok_or(6u32)?;
+        entry.next = entry.next.checked_add(1).ok_or(6u32)?;
+        *waiter = Waiter {
+            id: entry.next,
+            state: 1,
+        };
+        Ok(waiter.id)
+    }
+    fn poll(&self, name: u32, id: u64, cancel: bool) -> Option<u32> {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = pool.entries.iter_mut().find(|e| e.name == name) else {
+            return Some(37);
+        };
+        let Some(index) = entry
+            .waiters
+            .iter()
+            .position(|w| w.id == id && w.state != 0)
+        else {
+            return Some(4);
+        };
+        let granted = entry.waiters[index].state == 2;
+        if granted || cancel {
+            entry.waiters[index] = Waiter::default();
+            if cancel && granted {
+                Self::grant(entry);
+            }
+            Some(if cancel { 14 } else { 0 }) // KERN_ABORTED / success
+        } else {
+            None
+        }
+    }
+}
+
+pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    if !matches!(frame.number, -33 | -36) {
+        return None;
+    }
+    let name = frame.arguments[0] as u32;
+    if frame.arguments[0] != u64::from(name)
+        || !process.ports.has_send(name)
+        || !process.semaphores.contains(name)
+    {
+        return Some(4);
+    }
+    if frame.number == -33 {
+        let result = process.semaphores.signal(name);
+        process.xpc.notify();
+        return Some(result);
+    }
+    let id = match process.semaphores.begin(name) {
+        Ok(id) => id,
+        Err(e) => return Some(e),
+    };
+    if id == 0 {
+        return Some(0);
+    }
+    let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
+        process.semaphores.poll(name, id, true);
+        return None;
+    };
+    loop {
+        let observed = process.xpc.notification_epoch();
+        if let Some(result) =
+            process
+                .semaphores
+                .poll(name, id, process.stopping.load(Ordering::Acquire))
+        {
+            return Some(result);
+        }
+        unsafe { leave() };
+        process.xpc.wait_for_notification(observed, None);
+        unsafe { enter() };
+    }
+}
+
+/// # Safety
+/// Caller holds the process lifetime and supplies eight writable words.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_semaphore_snapshot(
+    process: *const Process,
+    out: *mut u64,
+    capacity: usize,
+) -> usize {
+    let Some(process) = process.as_ref() else {
+        return 0;
+    };
+    if out.is_null() || capacity < 8 {
+        return 0;
+    }
+    let pool = process
+        .semaphores
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut words = [0u64; 8];
+    for entry in pool.entries.iter().filter(|e| e.name != 0) {
+        words[0] += 1;
+        words[3] += u64::from(entry.count);
+        words[1] += entry.waiters.iter().filter(|w| w.state == 1).count() as u64;
+        words[2] += entry.waiters.iter().filter(|w| w.state == 2).count() as u64;
+    }
+    words[4] = pool.waits;
+    words[5] = pool.signals;
+    words[6] = u64::from(pool.last_wait);
+    words[7] = u64::from(pool.last_signal);
+    std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len());
+    words.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, time::Duration};
+    thread_local! { static GATES:Cell<(u32,u32)>=const {Cell::new((0,0))}; }
+    unsafe extern "C" fn leave() {
+        GATES.with(|s| {
+            let (a, b) = s.get();
+            s.set((a + 1, b));
+        });
+    }
+    unsafe extern "C" fn enter() {
+        GATES.with(|s| {
+            let (a, b) = s.get();
+            s.set((a, b + 1));
+        });
+    }
+    fn frame(number: i64, name: u32) -> TrapFrame {
+        TrapFrame {
+            number,
+            arguments: [u64::from(name), 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn independent_counts_and_owned_ports_do_not_alias() {
+        let process = Process::new(1, 0, 1);
+        let other = Process::new(2, 0, 2);
+        let a = process.semaphores.create(&process, 0, 2).unwrap();
+        let b = process.semaphores.create(&process, 0, 0).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(dispatch(&process, &frame(-36, a)), Some(0));
+        assert_eq!(dispatch(&process, &frame(-36, a)), Some(0));
+        assert_eq!(dispatch(&process, &frame(-36, a)), None); // no gate: no fake wake
+        assert_eq!(dispatch(&other, &frame(-33, a)), Some(4));
+        assert_eq!(dispatch(&process, &frame(-33, b)), Some(0));
+        assert_eq!(dispatch(&process, &frame(-36, b)), Some(0));
+        assert_eq!(dispatch(&process, &frame(-36, a)), None);
+        let mut counts = [99u64; 8];
+        assert_eq!(
+            unsafe { hm_process_semaphore_snapshot(&process, counts.as_mut_ptr(), 7) },
+            0
+        );
+        assert_eq!(counts, [99u64; 8]);
+        assert_eq!(
+            unsafe { hm_process_semaphore_snapshot(&process, counts.as_mut_ptr(), 8) },
+            8
+        );
+        assert_eq!(counts[..6], [2, 0, 0, 0, 5, 1]);
+        assert_eq!((counts[6], counts[7]), (u64::from(a), u64::from(b)));
+        assert_eq!(process.semaphores.create(&process, 1, 0), Err(4));
+        assert_eq!(process.semaphores.create(&process, 0, -1), Err(4));
+    }
+    #[test]
+    fn ordered_grants_and_cancelled_waiters_preserve_tokens() {
+        let process = Process::new(1, 0, 1);
+        for policy in [0, 2] {
+            let name = process.semaphores.create(&process, policy, 0).unwrap();
+            let a = process.semaphores.begin(name).unwrap();
+            let b = process.semaphores.begin(name).unwrap();
+            let (first, last) = if policy == 0 { (a, b) } else { (b, a) };
+            assert_eq!(process.semaphores.signal(name), 0);
+            assert_eq!(process.semaphores.poll(name, last, false), None);
+            assert_eq!(process.semaphores.poll(name, first, true), Some(14));
+            assert_eq!(process.semaphores.poll(name, last, false), Some(0));
+            let queued = process.semaphores.begin(name).unwrap();
+            assert_ne!(queued, 0);
+            assert_eq!(process.semaphores.poll(name, queued, true), Some(14));
+            assert_eq!(process.semaphores.signal(name), 0);
+            assert_eq!(process.semaphores.begin(name), Ok(0));
+        }
+    }
+    #[test]
+    fn wait_balances_gate_and_ignores_unrelated_notifications() {
+        let mut process = Process::new(1, 0, 1);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let name = process.semaphores.create(&process, 0, 0).unwrap();
+        let completed = std::sync::atomic::AtomicBool::new(false);
+        GATES.with(|s| s.set((0, 0)));
+        std::thread::scope(|scope| {
+            let address = &process as *const Process as usize;
+            let completed = &completed;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(3));
+                let process = unsafe { &*(address as *const Process) };
+                process.xpc.notify();
+                std::thread::sleep(Duration::from_millis(3));
+                assert!(!completed.load(Ordering::Acquire));
+                assert_eq!(dispatch(process, &frame(-33, name)), Some(0));
+            });
+            assert_eq!(dispatch(&process, &frame(-36, name)), Some(0));
+            completed.store(true, Ordering::Release);
+        });
+        GATES.with(|s| {
+            let (left, entered) = s.get();
+            assert!(left > 0);
+            assert_eq!(left, entered);
+        });
+    }
+    #[test]
+    fn stop_notifies_real_waiter_and_returns_aborted() {
+        let mut process = Process::new(1, 0, 1);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let name = process.semaphores.create(&process, 0, 0).unwrap();
+        GATES.with(|s| s.set((0, 0)));
+        std::thread::scope(|scope| {
+            let address = &process as *const Process as usize;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(3));
+                unsafe { super::super::hm_process_stop_threads(address as *const Process) };
+            });
+            assert_eq!(dispatch(&process, &frame(-36, name)), Some(14));
+        });
+        GATES.with(|s| {
+            let (left, entered) = s.get();
+            assert!(left > 0);
+            assert_eq!(left, entered);
+        });
+    }
+}

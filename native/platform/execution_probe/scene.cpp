@@ -1,5 +1,6 @@
 #include "scene.h"
 #include "harmony_surface.h"
+#include "harmony_surface_state.h"
 #include "render_server.h"
 
 extern "C" unsigned hm_iokit_rejected_tokens(unsigned char *, unsigned);
@@ -317,7 +318,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 void *path = callObjects(getClass("NSString"), "stringWithUTF8String:",
                     const_cast<char *>(framework));
                 if (guestDlopen && path) guestDlopen(reinterpret_cast<const char *>(callObject(path, "UTF8String")), 2);
-                void *manager = callObject(callObject(getClass("BKHIDEventDeliveryManager"), "alloc"), "init");
+                void *manager = CreateAppleHidDeliveryManager(*this);
                 using AllocateClass = void *(*)(void *, const char *, size_t);
                 using RegisterClass = void (*)(void *);
                 using AddMethod = bool (*)(void *, void *, void *, const char *);
@@ -340,6 +341,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     void *server = callObjects(callObject(serverClass, "alloc"),
                         "initWithDeliveryManagerProvider:ruleChangeAuthority:", adapter, adapter);
                     uiSnapshot.appleHidServer = reinterpret_cast<uint64_t>(server);
+                    CurrentSession().appleHidManagerServer.store(reinterpret_cast<uint64_t>(server), std::memory_order_release);
                     if (server && lookup(server, "activate")) {
                         callObject(server, "activate");
                         uiSnapshot.appleHidServerActivated = true;
@@ -475,7 +477,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             if (guestDlopen && path) guestDlopen(reinterpret_cast<const char *>(callObject(path, "UTF8String")), 2);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Apple HID: framework dlopen returned");
                             void *serverClass = getClass("BKHIDEventDeliveryManagerServer");
-                            void *manager = callObject(callObject(getClass("BKHIDEventDeliveryManager"), "alloc"), "init");
+                            void *manager = CreateAppleHidDeliveryManager(*this);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Apple HID: manager=%{public}p serverClass=%{public}p", manager, serverClass);
                             using AllocateClass = void *(*)(void *, const char *, size_t);
@@ -504,6 +506,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                     "Apple HID: server=%{public}p, activating", server);
                                 uiSnapshot.appleHidServer = reinterpret_cast<uint64_t>(server);
+                    CurrentSession().appleHidManagerServer.store(reinterpret_cast<uint64_t>(server), std::memory_order_release);
                                 if (server && lookup(server, "activate")) {
                                     callObject(server, "activate");
                                     uiSnapshot.appleHidServerActivated = true;
@@ -687,30 +690,196 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "BKSHIDEventDeliveryManager sharedInstance=%{public}p", bksDelivery);
                 if (fbsScene) {
-                    uint32_t surfW = 390, surfH = 844;
-                    hm_harmony_surface_get_geometry(&surfW, &surfH);
-                    void *settingsClass = getClass("FBSMutableSceneSettings");
-                    void *settings = settingsClass ? callObject(settingsClass, "settings") : nullptr;
-                    if (!settings && settingsClass) settings = callObject(callObject(settingsClass, "alloc"), "init");
-                    if (settings) {
-                        const char *setFrameName = "setFrame:";
-                        const auto setFrameSelector = selector(setFrameName);
-                        const auto setFrameImpl = lookup(settings, setFrameName);
-                        using SetFrame = void (*)(void *, void *, double, double, double, double);
-                        if (setFrameImpl) {
-                            reinterpret_cast<SetFrame>(setFrameImpl)(settings, setFrameSelector, 0.0, 0.0, static_cast<double>(surfW), static_cast<double>(surfH));
-                        }
-                        callObjects(settings, "setInterfaceOrientation:", reinterpret_cast<void *>(1));
-                        if (respondsToSelector(getObjectClass(fbsScene), selector("_applySettings:"))) {
-                            callObjects(fbsScene, "_applySettings:", settings);
-                        } else if (respondsToSelector(getObjectClass(fbsScene), selector("applySettings:"))) {
-                            callObjects(fbsScene, "applySettings:", settings);
-                        } else if (respondsToSelector(getObjectClass(fbsScene), selector("setSettings:"))) {
-                            callObjects(fbsScene, "setSettings:", settings);
-                        }
-                    }
+                    const bool rendersLocally = InstallGuestLocalRendering(*this);
                     void *checkSettings = callObject(fbsScene, "settings");
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "fbsScene settings check: %{public}p", checkSettings);
+                    // The pseudo scene starts without any display configuration, so
+                    // UIKit refuses to attach a window scene. Populate the real host
+                    // panel geometry, scale and refresh rate on the scene settings.
+                    void *sceneDisplay = checkSettings ? callObject(checkSettings, "displayConfiguration") : nullptr;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "fbsScene displayConfiguration=%{public}p", sceneDisplay);
+                    if (!sceneDisplay && checkSettings) {
+                        bool hostDisplayValid = false;
+                        void *hostDisplay = CreateGuestDisplayConfiguration(*this, &hostDisplayValid);
+                        const bool setter = lookup(checkSettings, "setDisplayConfiguration:") != nullptr;
+                        const char *settingsType = getClassName(getObjectClass(checkSettings));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Host scene display=%{public}p valid=%{public}d setter=%{public}d class=%{public}s",
+                            hostDisplay, hostDisplayValid ? 1 : 0, setter ? 1 : 0,
+                            settingsType ? settingsType : "null");
+                        if (hostDisplay) {
+                            // The live settings object is an immutable snapshot, so
+                            // edit a mutable copy and hand it back through the scene
+                            // host update path instead of mutating it in place.
+                            // Each step is isolated so a fault names its own stage
+                            // instead of hiding the next call.
+                            void *mutableSettings = nullptr;
+                            {
+                                sigjmp_buf stepJump;
+                                auto *previousStepProbe = activeProbe;
+                                if (sigsetjmp(stepJump, 1) == 0) {
+                                    activeProbe = &stepJump;
+                                    mutableSettings = lookup(checkSettings, "mutableCopy") ?
+                                        callObject(checkSettings, "mutableCopy") : nullptr;
+                                    activeProbe = previousStepProbe;
+                                } else {
+                                    activeProbe = previousStepProbe;
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                        "Scene settings mutableCopy faulted pc=0x%{public}llx",
+                                        (unsigned long long)uiSnapshot.faultPc);
+                                }
+                            }
+                            if (mutableSettings) {
+                                const char *mutableType = getClassName(getObjectClass(mutableSettings));
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Scene mutable settings=%{public}p class=%{public}s",
+                                    mutableSettings, mutableType ? mutableType : "null");
+                                sigjmp_buf stepJump;
+                                auto *previousStepProbe = activeProbe;
+                                if (sigsetjmp(stepJump, 1) == 0) {
+                                    activeProbe = &stepJump;
+                                    callObjects(mutableSettings, "setDisplayConfiguration:", hostDisplay);
+                                    activeProbe = previousStepProbe;
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Scene mutable display set");
+                                } else {
+                                    activeProbe = previousStepProbe;
+                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                        "Scene mutable display set faulted pc=0x%{public}llx",
+                                        (unsigned long long)uiSnapshot.faultPc);
+                                }
+                                // A pseudo scene has no host connection, so update
+                                // APIs fault. The live settings snapshot still owns
+                                // its keyed store; flip its immutability bit and let
+                                // the normal setter record the host display, then
+                                // read the value back through the public getter.
+                                {
+                                    using CopyIvars = void **(*)(void *, unsigned int *);
+                                    using IvarName = const char *(*)(void *);
+                                    using IvarGetOffset = long (*)(void *);
+                                    using GetSuperclass = void *(*)(void *);
+                                    auto copyIvars = reinterpret_cast<CopyIvars>(
+                                        GuestObjcRuntimeSymbol("_class_copyIvarList"));
+                                    auto ivarName = reinterpret_cast<IvarName>(
+                                        GuestObjcRuntimeSymbol("_ivar_getName"));
+                                    auto ivarGetOffset = reinterpret_cast<IvarGetOffset>(
+                                        GuestObjcRuntimeSymbol("_ivar_getOffset"));
+                                    auto getSuperclass = reinterpret_cast<GetSuperclass>(
+                                        GuestObjcRuntimeSymbol("_class_getSuperclass"));
+                                    void *mutableIvar = nullptr;
+                                    void *searchClass = getObjectClass(checkSettings);
+                                    for (int depth = 0; copyIvars && ivarName && !mutableIvar &&
+                                            searchClass && depth < 6; ++depth) {
+                                        unsigned int count = 0;
+                                        void **ivars = copyIvars(searchClass, &count);
+                                        for (unsigned int i = 0; ivars && i < count; ++i) {
+                                            const char *name = ivarName(ivars[i]);
+                                            if (name && std::strcmp(name, "_mutable") == 0) {
+                                                mutableIvar = ivars[i];
+                                                break;
+                                            }
+                                        }
+                                        searchClass = getSuperclass ? getSuperclass(searchClass) : nullptr;
+                                    }
+                                    if (!ivarGetOffset) mutableIvar = nullptr;
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Scene settings mutable ivar=%{public}p", mutableIvar);
+                                    if (mutableIvar && lookup(checkSettings, "setDisplayConfiguration:")) {
+                                        auto *flag = reinterpret_cast<unsigned char *>(
+                                            reinterpret_cast<uintptr_t>(checkSettings) + ivarGetOffset(mutableIvar));
+                                        const unsigned char previous = *flag;
+                                        *flag = 1;
+                                        sigjmp_buf mutableJump;
+                                        auto *previousMutableProbe = activeProbe;
+                                        if (sigsetjmp(mutableJump, 1) == 0) {
+                                            activeProbe = &mutableJump;
+                                            callObjects(checkSettings, "setDisplayConfiguration:", hostDisplay);
+                                            activeProbe = previousMutableProbe;
+                                            void *applied = callObject(checkSettings, "displayConfiguration");
+                                            OH_LOG_Print(LOG_APP, applied ? LOG_INFO : LOG_WARN, 0x484d,
+                                                "HarmoniosScene",
+                                                "Scene settings display applied=%{public}p previousMutable=%{public}u",
+                                                applied, (unsigned)previous);
+                                        } else {
+                                            activeProbe = previousMutableProbe;
+                                            *flag = previous;
+                                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                                "Scene settings display set faulted pc=0x%{public}llx",
+                                                (unsigned long long)uiSnapshot.faultPc);
+                                        }
+                                    }
+                                }
+                                // FBSMutableSceneParameters carries the display field
+                                // that the scene host normally applies before the
+                                // client scene is created.
+                                void *parameters = lookup(getClass("FBSSceneParameters"),
+                                    "parametersForSpecification:") ?
+                                    callObjects(getClass("FBSSceneParameters"),
+                                        "parametersForSpecification:", specification) : nullptr;
+                                void *mutableParameters = parameters && lookup(parameters, "mutableCopy") ?
+                                    callObject(parameters, "mutableCopy") : nullptr;
+                                const bool parameterSetter = mutableParameters &&
+                                    lookup(mutableParameters, "setDisplay:") != nullptr;
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Scene parameters=%{public}p mutable=%{public}p setter=%{public}d",
+                                    parameters, mutableParameters, parameterSetter ? 1 : 0);
+                                if (parameterSetter) {
+                                    sigjmp_buf parameterJump;
+                                    auto *previousParameterProbe = activeProbe;
+                                    if (sigsetjmp(parameterJump, 1) == 0) {
+                                        activeProbe = &parameterJump;
+                                        callObjects(mutableParameters, "setDisplay:", hostDisplay);
+                                        if (lookup(fbsScene, "configureParameters:")) {
+                                            callObjects(fbsScene, "configureParameters:", mutableParameters);
+                                        }
+                                        activeProbe = previousParameterProbe;
+                                        void *applied = callObject(callObject(fbsScene, "settings"),
+                                            "displayConfiguration");
+                                        OH_LOG_Print(LOG_APP, applied ? LOG_INFO : LOG_WARN, 0x484d,
+                                            "HarmoniosScene",
+                                            "Scene display configuration applied=%{public}p", applied);
+                                    } else {
+                                        activeProbe = previousParameterProbe;
+                                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                            "Scene configureParameters faulted pc=0x%{public}llx",
+                                            (unsigned long long)uiSnapshot.faultPc);
+                                    }
+                                }
+                                if (mutableParameters) callObject(mutableParameters, "release");
+                                // The screen feeds UIWindowScene its trait collection.
+                                // Populate it with the same host panel before the
+                                // scene is constructed.
+                                void *uiScreenClass = getClass("UIScreen");
+                                void *mainScreen = uiScreenClass ?
+                                    callObject(uiScreenClass, "mainScreen") : nullptr;
+                                if (mainScreen) {
+                                    // Reuse the exact configuration object the scene
+                                    // settings hold: the screen registry matches
+                                    // displays by identity, not by value.
+                                    void *applied = callObject(checkSettings, "displayConfiguration");
+                                    if (applied && lookup(mainScreen, "setDisplayConfiguration:")) {
+                                        callObjects(mainScreen, "setDisplayConfiguration:", applied);
+                                    } else {
+                                        EnsureGuestDisplayConfiguration(*this, mainScreen);
+                                    }
+                                    void *screenConfiguration =
+                                        callObject(mainScreen, "displayConfiguration");
+                                    void *screenTraits = lookup(mainScreen, "traitCollection") ?
+                                        callObject(mainScreen, "traitCollection") : nullptr;
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Screen display=%{public}p traits=%{public}p same=%{public}d",
+                                        screenConfiguration, screenTraits,
+                                        screenConfiguration == applied ? 1 : 0);
+                                }
+                                callObject(mutableSettings, "release");
+                            } else if (setter) {
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "No mutable scene settings; keeping nil displayConfiguration");
+                            }
+                            callObject(hostDisplay, "release");
+                        }
+                    }
                     void *transitionClass = callObject(specification, "transitionContextClass");
                     void *transition = transitionClass ? callObject(transitionClass, "new") : nullptr;
                     void *actions = callObject(getClass("NSSet"), "set");
@@ -768,7 +937,15 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     uiSnapshot.stage = 24;
                     InstallExceptionObserver();
                     void *scene = nullptr;
-                    if (uiSnapshot.sceneConfiguration) {
+                    if (!scene) {
+                        using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
+                        const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
+                        const auto createSelector = selector(createName);
+                        const auto createImplementation = lookup(uiSceneClass, createName);
+                        scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
+                            uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
+                    }
+                    if (!scene && uiSnapshot.sceneConfiguration) {
                         void *targetSceneClass = callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "sceneClass");
                         if (!targetSceneClass) targetSceneClass = getClass("UIWindowScene");
                         if (targetSceneClass) {
@@ -782,14 +959,6 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                     sceneAlloc, initSessionSelector, session, options);
                             }
                         }
-                    }
-                    if (!scene) {
-                        using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
-                        const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
-                        const auto createSelector = selector(createName);
-                        const auto createImplementation = lookup(uiSceneClass, createName);
-                        scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
-                            uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
                     }
                     if (scene && fbsScene) {
                         callObjects(scene, "_setFBSScene:", fbsScene);
@@ -846,16 +1015,31 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                 "Invoking scene delegate directly on the main guest thread");
                             callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
                         }
-                        if (lookup(curDelegate, "sceneWillEnterForeground:")) {
+                        if (!rendersLocally && lookup(curDelegate, "sceneWillEnterForeground:")) {
                             callObjects(curDelegate, "sceneWillEnterForeground:", scene);
                         }
-                        if (lookup(curDelegate, "sceneDidBecomeActive:")) {
+                        if (!rendersLocally && lookup(curDelegate, "sceneDidBecomeActive:")) {
                             callObjects(curDelegate, "sceneDidBecomeActive:", scene);
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling _finishSceneConnection");
                         uiSnapshot.stage = 29;
                         callObject(scene, "_finishSceneConnection");
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_finishSceneConnection done");
+                        if (rendersLocally) {
+                            auto &owner = CurrentSession();
+                            bool visible;
+                            {
+                                std::lock_guard<std::mutex> lock(owner.surface->mutex);
+                                visible = owner.surface->visible;
+                            }
+                            if (PublishGuestVisibility(*this, fbsScene, visible)) {
+                                owner.sceneVisibilityTarget = fbsScene;
+                                owner.scenePublishedVisible = visible;
+                            }
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Scene lifecycle readback: connected=%{public}lu appState=%{public}lu sceneState=%{public}lu",
+                            callCount(callObject(application,"connectedScenes"),"count"),callCount(application,"applicationState"),callCount(scene,"activationState"));
                         // iOS 27's pseudo-scene activateWithCompletion path traps
                         // before component initialization (failureStage 2901).
                         // Keep normal scene/session activation instead of aborting

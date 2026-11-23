@@ -106,6 +106,7 @@ struct Index {
 
   private runtime?: RuntimeExports;
   private cacheMigrationStarted: boolean = false;
+  @State liquidGlassEnabled: boolean = false;
   private handledNetworkProbeRequest: number = 0;
   private networkProbeInFlight: boolean = false;
 
@@ -116,6 +117,7 @@ struct Index {
 
   aboutToAppear(): void {
     this.appendLog('system', 'Harmonios runtime initializing...');
+    this.loadLiquidGlassSetting();
     // Do not launch a hidden guest behind the launcher. Open must be the only
     // entry that starts an app; otherwise the first Open becomes a slow second
     // runtime boot and presents a black surface while the old run is cancelled.
@@ -123,6 +125,28 @@ struct Index {
     this.migrateSharedCacheData();
     this.appendLog('system', `Vulkan preflight: ${this.ensureRuntime().vulkanPreflight()}`);
     this.runStoredNetworkProbe();
+  }
+
+  private loadLiquidGlassSetting(): void {
+    this.liquidGlassEnabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
+    this.applyLiquidGlassSetting(this.liquidGlassEnabled);
+  }
+
+  private applyLiquidGlassSetting(enabled: boolean): void {
+    try {
+      const applied = this.ensureRuntime().setLiquidGlassEnabled(enabled);
+      hilog.info(0x484d, 'Harmonios', 'Liquid Glass set to %{public}s (applied=%{public}s)',
+        String(enabled), String(applied));
+    } catch (error) {
+      hilog.error(0x484d, 'Harmonios', 'Liquid Glass apply failed: %{public}s', String(error));
+    }
+  }
+
+  private onLiquidGlassToggle(enabled: boolean): void {
+    this.liquidGlassEnabled = enabled;
+    AppStorage.setOrCreate('liquidGlassEnabled', enabled);
+    this.applyLiquidGlassSetting(enabled);
+    this.appendLog('system', `Liquid Glass ${enabled ? 'enabled' : 'disabled (default)'}`);
   }
 
   private onNetworkProbeRequest(): void {
@@ -1080,6 +1104,44 @@ struct Index {
       this.topHeader('Settings')
 
       List({ space: 16, scroller: this.settingsListScroller }) {
+        // Group 0: Liquid Glass switch (default OFF for render performance)
+        ListItem() {
+          Column({ space: 8 }) {
+            Text('Rendering')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
+              .margin({ left: 4 })
+
+            Row() {
+              Column({ space: 4 }) {
+                Text('Liquid Glass 玻璃材质')
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text('关闭时剥离玻璃滤镜链，提升渲染帧率（默认关闭）')
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.liquidGlassEnabled })
+                .selectedColor($r('app.color.text_primary'))
+                .onChange((enabled: boolean) => {
+                  this.onLiquidGlassToggle(enabled);
+                })
+            }
+            .width('100%')
+            .padding(16)
+            .backgroundColor($r('app.color.card_background'))
+            .borderRadius(16)
+            .border({ width: 0.5, color: $r('app.color.border_subtle') })
+            .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
+          }
+          .width('100%')
+        }
+
         // Group 1: Probe Gate Overview
         ListItem() {
           Column({ space: 8 }) {

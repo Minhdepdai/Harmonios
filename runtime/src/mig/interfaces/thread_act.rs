@@ -10,7 +10,7 @@ impl MigSubsystem for ThreadActSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3600 | 3618)
+        matches!(id, 3600 | 3616 | 3617 | 3618)
     }
 
     fn dispatch(
@@ -23,12 +23,32 @@ impl MigSubsystem for ThreadActSubsystem {
             return None;
         }
         if !process.thread_objects.contains(request.remote)
-            && !(request.id == 3618 && process.is_known_thread_port(request.remote))
+            && !(matches!(request.id, 3616 | 3617 | 3618)
+                && process.is_known_thread_port(request.remote))
         {
             return None;
         }
         if (frame.arguments[6] as u32) < 36 {
             return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+        }
+        if request.id == 3616 {
+            // Legacy thread_policy: NDR, policy, base count/data, set_limit.
+            let count = request.word(36)? as usize;
+            if !request.has_ndr_at(24)
+                || count > 16
+                || request.size != 44 + 4 * count
+                || request.word(40 + 4 * count)? > 1
+            {
+                return None;
+            }
+            return Some(MigReply::failure(46));
+        }
+        if request.id == 3617 {
+            let count = request.word(36)? as usize;
+            if !request.has_ndr_at(24) || count > 16 || request.size != 40 + 4 * count {
+                return None;
+            }
+            return Some(MigReply::failure(46));
         }
         if request.id == 3618 {
             // thread_act.defs: NDR, flavor, output capacity, get_default.

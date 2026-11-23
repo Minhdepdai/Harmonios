@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include "../graphics/harmony_surface.h"
@@ -25,3 +26,8 @@ HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t,bool);
 bool hm_guest_registry_detach_surface(uint64_t);
 bool hm_guest_registry_surface_attached(uint64_t);
 void hm_guest_registry_safe_area(uint64_t,double,double,double,double);
+
+// Liquid Glass opt-out switch (host Settings tab, default OFF). When false
+// the guest render path strips glass/backdrop filters from the layer tree
+// so QuartzCore never builds the multi-pass effect chain.
+extern std::atomic<bool> hm_liquidGlassEnabled;

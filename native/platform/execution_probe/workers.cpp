@@ -336,6 +336,7 @@ void GuestWorkers::RunDynamic() {
             dynamicNormalExit = false;
             dynamicSyscallLogCount = 0;
             faultPc = faultAddress = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
+            faultFrameCount=0;std::fill(std::begin(faultArguments),std::end(faultArguments),0);
             trapTraceCount = trapTraceNext = 0; guestConsoleSize = 0;
             machSendRequestSize = machRequestSize = 0; capturedSendVectors = false;
             uint32_t kport = 0;
@@ -371,6 +372,25 @@ void GuestWorkers::RunDynamic() {
                     "Dynamic worker exit: slot=%{public}u first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
                     slot, dynamicPrimaryFault ? 1 : 0, caughtSignal,
                     (long long)lastSyscall, (unsigned long long)faultPc);
+                std::ostringstream faultDetails;
+                faultDetails << "lr=0x" << std::hex << faultLr << " args=";
+                for (auto argument:faultArguments) faultDetails << " 0x" << argument;
+                faultDetails << " frames=";
+                for(size_t frame=0;frame<std::min<size_t>(faultFrameCount,16);++frame)
+                    faultDetails << " 0x" << faultFrames[frame];
+                if (lastSyscall==-47 && (faultArguments[1]&1)) {
+                    const auto bytes=std::min<uint64_t>(faultArguments[2]>>32,96);
+                    uint8_t request[96] {};
+                    if(bytes && !hm_guest_copy_in(cache,faultArguments[0],request,bytes)) {
+                        static constexpr char hex[]="0123456789abcdef";
+                        faultDetails << " request=";
+                        for(size_t byte=0;byte<bytes;++byte)
+                            faultDetails << hex[request[byte]>>4] << hex[request[byte]&15];
+                    }
+                }
+                OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"HarmoniosGuest",
+                    "Dynamic worker details slot=%{public}u %{public}s",slot,faultDetails.str().c_str());
+
             }
             hm_process_finish_dynamic_thread(process, slot);
             GuestWaitLeave();

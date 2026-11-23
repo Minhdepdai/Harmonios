@@ -1,4 +1,6 @@
 #include "internal.h"
+
+#include <dlfcn.h>
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -400,14 +402,66 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
                 insn, activeProbe);
         }
+        // A trap storm that repeats one site hides behind the capped-entry log.
+        // Record each distinct guest offset once so the loop can be named.
+        // The table lives in the session and is cleared when the first touch
+        // arms it, so boot traps do not consume the storm's slots.
+        if (auto &siteSession = CurrentSession(); siteSession.dataFaultTableArmed.load(std::memory_order_relaxed)) {
+            if (const uint64_t base = guestBegin ? guestBegin : siteSession.g_guestBegin) {
+                auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+                const uint64_t offset = state.pc - base;
+                const uint64_t returnOffset = state.regs[30] - base;
+                const unsigned seenCount = siteSession.trapSiteCount.load(std::memory_order_relaxed);
+                bool known = false;
+                unsigned slot = 0;
+                for (; slot < seenCount && slot < 64; ++slot)
+                    if (siteSession.trapSiteOffsets[slot].load(std::memory_order_relaxed) == offset) { known = true; break; }
+                if (known)
+                    siteSession.trapSiteHits[slot].fetch_add(1, std::memory_order_relaxed);
+                else if (seenCount < 64) {
+                    siteSession.trapSiteOffsets[seenCount].store(offset, std::memory_order_relaxed);
+                    siteSession.trapSiteHits[seenCount].store(1, std::memory_order_relaxed);
+                    siteSession.trapSiteCount.store(seenCount + 1, std::memory_order_relaxed);
+                    uint32_t insn = 0;
+                    if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                        "ProbeSignal site: signo=%{public}d offset=0x%{public}llx lrOffset=0x%{public}llx insn=0x%{public}08x",
+                        number, (unsigned long long)offset, (unsigned long long)returnOffset, insn);
+                }
+            }
+        }
     }
 #endif
     if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
         errno = savedErrno;
-        CurrentSession().lastFaultLoaded.store(loaded?1:0,std::memory_order_relaxed);
-        CurrentSession().lastPagerError.store(hm_cache_data_error(activeGuest),std::memory_order_relaxed);
+        auto &faultSession = CurrentSession();
+        faultSession.lastFaultLoaded.store(loaded?1:0,std::memory_order_relaxed);
+        faultSession.lastPagerError.store(hm_cache_data_error(activeGuest),std::memory_order_relaxed);
+        // Storm visibility: the entry log caps out, so keep cumulative
+        // counters and distinct guest-relative fault addresses here. A
+        // 16-entry scan per fault is negligible next to the pager fault
+        // itself and stays bounded under a sustained storm.
+        faultSession.dataFaultRequests.fetch_add(1,std::memory_order_relaxed);
+        (loaded?faultSession.dataFaultLoaded:faultSession.dataFaultFailed).fetch_add(1,std::memory_order_relaxed);
+        if (const uint64_t base = guestBegin ? guestBegin : faultSession.g_guestBegin) {
+            const uint64_t offset = reinterpret_cast<uintptr_t>(info->si_addr) - base;
+            faultSession.lastFaultAddressOffset.store(offset,std::memory_order_relaxed);
+            if (faultSession.dataFaultTableArmed.load(std::memory_order_relaxed)) {
+                const unsigned count = faultSession.dataFaultAddressCount.load(std::memory_order_relaxed);
+                unsigned slot = 0;
+                for (; slot < count && slot < 16; ++slot)
+                    if (faultSession.dataFaultAddressOffsets[slot].load(std::memory_order_relaxed) == offset) break;
+                if (slot < 16) {
+                    if (slot == count) {
+                        faultSession.dataFaultAddressCount.store(count + 1,std::memory_order_relaxed);
+                        faultSession.dataFaultAddressOffsets[slot].store(offset,std::memory_order_relaxed);
+                    }
+                    faultSession.dataFaultAddressHits[slot].fetch_add(1,std::memory_order_relaxed);
+                } else faultSession.dataFaultAddressOverflow.fetch_add(1,std::memory_order_relaxed);
+            }
+        }
         if (loaded) return;
     }
     if (DispatchSwiftValueWitnessAddress(number, context)) return;
@@ -461,15 +515,6 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && state.pc == gBase + 0x1f13cdf0ULL) {
-            // UIKit view state/animation update nil object dereference -> jump to epilogue
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "UIKit view animation nil state recovered, jumped to epilogue pc=0x%{public}llx",
-                (unsigned long long)state.pc);
-            state.pc = gBase + 0x1f13d2c4ULL;
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
         if (gBase && state.pc == gBase + 0x43ec808ULL) {
             // QuartzCore render_layer nil pointer dereference -> jump to function exit (returns 0)
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
@@ -483,15 +528,30 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
-        if (gBase && state.pc == gBase + 0x490e2bcULL) {
-            // UIKit assertion at 0x18490e2bc: displayConfiguration was nil on UIScreen mainScreen.
-            // Jump directly to the real function epilogue at 0x18490e260 to cleanly restore registers and return!
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "UIKit displayConfiguration assertion cleanly jumped to epilogue pc=0x%{public}llx",
-                (unsigned long long)state.pc);
-            state.pc = gBase + 0x490e260ULL;
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return;
+        constexpr uint64_t fbsModeInitializerAssertOffset = 0x27ce290cULL;
+        if (gBase && state.pc >= gBase &&
+            state.pc - gBase == fbsModeInitializerAssertOffset && state.regs[19]) {
+            uint8_t object[80] {};
+            if (!hm_guest_copy_in(activeGuest, state.regs[19], object, sizeof(object))) {
+                uint64_t width = 0, height = 0, preferredScale = 0;
+                uint64_t scaleOverrideBits = 0, refreshRateBits = 0;
+                uint64_t gamut = 0, hdr = 0, rotation = 0;
+                std::memcpy(&width, object + 8, sizeof(width));
+                std::memcpy(&height, object + 16, sizeof(height));
+                std::memcpy(&preferredScale, object + 24, sizeof(preferredScale));
+                std::memcpy(&scaleOverrideBits, object + 32, sizeof(scaleOverrideBits));
+                std::memcpy(&refreshRateBits, object + 40, sizeof(refreshRateBits));
+                std::memcpy(&gamut, object + 48, sizeof(gamut));
+                std::memcpy(&hdr, object + 56, sizeof(hdr));
+                std::memcpy(&rotation, object + 64, sizeof(rotation));
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "FBSModeSnapshot object=0x%{public}llx width=%{public}llu height=%{public}llu preferredScale=%{public}llu scaleOverrideBits=0x%{public}llx refreshRateBits=0x%{public}llx gamut=%{public}llu hdr=%{public}llu rotation=%{public}llu virtual=%{public}u",
+                    (unsigned long long)state.regs[19], (unsigned long long)width,
+                    (unsigned long long)height, (unsigned long long)preferredScale,
+                    (unsigned long long)scaleOverrideBits, (unsigned long long)refreshRateBits,
+                    (unsigned long long)gamut, (unsigned long long)hdr,
+                    (unsigned long long)rotation, static_cast<unsigned>(object[72]));
+            }
         }
         if (gBase && state.pc == gBase + 0x7f78a08ULL &&
                 hm_pac_strip_instruction(state.regs[30]) != state.pc) {
@@ -729,6 +789,112 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         return;
     }
     inForwarding = false;
+}
+
+// ---------------------------------------------------------------------------
+// PC sampler: a logging-only SIGUSR2 handler driven by a CPU-burn watchdog.
+// Unlike ProbeSignal this never mutates registers, never longjmps, and never
+// routes to previous handlers; it only records where the sampled thread is
+// executing so a pure-compute spin loop (no traps, no syscalls) can be named.
+// ---------------------------------------------------------------------------
+static void SampleSignalHandler(int, siginfo_t *, void *context)
+{
+#if defined(__aarch64__)
+    if (!context) return;
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const uint64_t pc = state.pc;
+    const uint64_t lr = state.regs[30];
+    const uint64_t base = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+    // Cache offsets are well below 8 GiB into the mapping; anything above
+    // that is host code and is logged as an offset into the runtime module.
+    const bool guestPc = base && pc >= base && pc - base < (1ULL << 33);
+    if (guestPc) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "SamplePC offset=0x%{public}llx lrOffset=0x%{public}llx sp=0x%{public}llx",
+            (unsigned long long)(pc - base), (unsigned long long)(lr - base),
+            (unsigned long long)state.sp);
+    } else {
+        static uintptr_t moduleBase = 0;
+        if (!moduleBase) {
+            Dl_info info {};
+            if (dladdr(reinterpret_cast<void *>(&InstallSampleSignalHandler), &info) && info.dli_fbase)
+                moduleBase = reinterpret_cast<uintptr_t>(info.dli_fbase);
+        }
+        if (moduleBase && pc >= moduleBase) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "SamplePC hostOffset=0x%{public}llx pc=0x%{public}llx lr=0x%{public}llx sp=0x%{public}llx",
+                (unsigned long long)(pc - moduleBase), (unsigned long long)pc,
+                (unsigned long long)lr, (unsigned long long)state.sp);
+        } else {
+            // The PC belongs to another loaded module (e.g. the relinked
+            // Apple cache ELF). dladdr names it and gives its base so the
+            // sample becomes a stable file offset.
+            Dl_info pcInfo {};
+            const bool named = dladdr(reinterpret_cast<const void *>(pc), &pcInfo);
+            // The lr is PAC-signed; the low 48 bits carry the caller address.
+            const uint64_t lrStripped = lr & 0x0000FFFFFFFFFFFFULL;
+            Dl_info lrInfo {};
+            const bool lrNamed = dladdr(reinterpret_cast<const void *>(lrStripped), &lrInfo);
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "SamplePC host pc=0x%{public}llx lr=0x%{public}llx gBase=0x%{public}llx module=%{public}s pcOffset=0x%{public}llx lrStripped=0x%{public}llx lrModule=%{public}s lrOffset=0x%{public}llx",
+                (unsigned long long)pc, (unsigned long long)lr,
+                (unsigned long long)base,
+                named && pcInfo.dli_fname ? pcInfo.dli_fname : "?",
+                (unsigned long long)(named ? pc - reinterpret_cast<uintptr_t>(pcInfo.dli_fbase) : 0),
+                (unsigned long long)lrStripped,
+                lrNamed && lrInfo.dli_fname ? lrInfo.dli_fname : "?",
+                (unsigned long long)(lrNamed ? lrStripped - reinterpret_cast<uintptr_t>(lrInfo.dli_fbase) : 0));
+        }
+    }
+    // Walk the frame-pointer chain (up to 8 frames, bounded to the stack
+    // region above sp) so the whole loop is visible, not just its inner
+    // site. The storm burns inside guest cache code (objc/swiftCore TLS
+    // hooks), so this must run for guest PCs too, not only host PCs.
+    // Frames above sp are mapped stack; memcpy there is safe.
+    const uint64_t gBase = base; // guest cache base for offset decoding
+    // The instruction at the hot site names the loop kind: our syscall
+    // hook is 0xd42909a0 (brk #0x484d), TLS hooks are 0xd42940xx.
+    const auto readInsn = [](uint64_t address) -> uint32_t {
+        // Only safe for the executing pc (guaranteed mapped); reading a
+        // stale lr could fault inside the handler.
+        uint32_t word = 0;
+        std::memcpy(&word, reinterpret_cast<const void *>(address), sizeof(word));
+        return word;
+    };
+    const uint32_t pcInsn = readInsn(pc);
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+        "SampleInsn pcInsn=0x%{public}08x", pcInsn);
+    const uint64_t sp = state.sp;
+    uint64_t fp = state.regs[29];
+    for (int frame = 0; frame < 8 && fp > sp && fp < sp + (1ULL << 20); ++frame) {
+        uint64_t saved[2] {};
+        std::memcpy(saved, reinterpret_cast<const void *>(fp), sizeof(saved));
+        const uint64_t returnPc = saved[1];
+        if (!returnPc) break;
+        const uint64_t stripped = returnPc & 0x0000FFFFFFFFFFFFULL;
+        Dl_info frameInfo {};
+        const bool frameNamed = dladdr(reinterpret_cast<const void *>(stripped), &frameInfo);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "SampleFrame %d raw=0x%{public}llx pc=0x%{public}llx pcOffset=0x%{public}llx gOffset=0x%{public}llx frameModule=%{public}s",
+            frame + 1, (unsigned long long)returnPc, (unsigned long long)stripped,
+            (unsigned long long)(frameNamed ? stripped - reinterpret_cast<uintptr_t>(frameInfo.dli_fbase) : 0),
+            (unsigned long long)(gBase && stripped >= gBase ? stripped - gBase : 0),
+            frameNamed && frameInfo.dli_fname ? frameInfo.dli_fname : "?");
+        if (saved[0] <= fp) break;
+        fp = saved[0];
+    }
+#endif
+}
+
+void InstallSampleSignalHandler()
+{
+    struct sigaction action {};
+    action.sa_sigaction = SampleSignalHandler;
+    // SA_RESTART so an in-flight host syscall interrupted by the sample
+    // resumes transparently; the guest spin is user-space compute anyway.
+    action.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR2, &action, nullptr);
 }
 
 } // namespace hm::probe

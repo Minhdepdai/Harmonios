@@ -4,6 +4,9 @@
 
 namespace hm::probe {
 
+// Defined in scene_refresh.cpp: joins the asynchronous presenter thread.
+void StopPresentWorker(GuestSessionState &session);
+
 bool HasPendingGuestTouch()
 {
     return CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
@@ -65,6 +68,22 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
     const GuestTouchEvent event {type, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
     std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
+    // First touch arms the pager-fault address table: boot already fills
+    // the 16 slots with one-shot page faults, so clear them here to make
+    // the table and overflow counter describe the touch-triggered phase.
+    if (!CurrentSession().dataFaultTableArmed.exchange(true, std::memory_order_acq_rel)) {
+        for (unsigned i = 0; i < 16; ++i) {
+            CurrentSession().dataFaultAddressOffsets[i].store(0, std::memory_order_relaxed);
+            CurrentSession().dataFaultAddressHits[i].store(0, std::memory_order_relaxed);
+        }
+        CurrentSession().dataFaultAddressCount.store(0, std::memory_order_relaxed);
+        CurrentSession().dataFaultAddressOverflow.store(0, std::memory_order_relaxed);
+        for (unsigned i = 0; i < 64; ++i) {
+            CurrentSession().trapSiteOffsets[i].store(0, std::memory_order_relaxed);
+            CurrentSession().trapSiteHits[i].store(0, std::memory_order_relaxed);
+        }
+        CurrentSession().trapSiteCount.store(0, std::memory_order_relaxed);
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
         "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f process=%{public}p",
         type, x, y, CurrentSession().g_activeProcess);
@@ -100,6 +119,8 @@ bool DispatchSessionTouch(GuestSessionState &session,int32_t type,double x,doubl
     GuestSessionScope scope(session);return hm_dispatch_guest_touch(type,x,y);
 }
 void CancelGuestSession(GuestSessionState &session) {
+    // Join the presenter before the surface goes away.
+    StopPresentWorker(session);
     GuestSessionScope scope(session);hm_cancel_execution_probe();
 }
 } // namespace hm::probe

@@ -48,6 +48,7 @@ extern "C" void hm_process_finish_manager(const HmProcess *);
 extern "C" void hm_scene_trampoline();
 extern "C" uint64_t hm_scene_probe_from_guest();
 extern "C" uint64_t hm_darwin_debug_port(void *, uint32_t);
+extern "C" uint64_t hm_darwin_debug_timer_deadline(void *, uint32_t, uint32_t);
 extern "C" uint32_t hm_darwin_debug_iokit_open(void *);
 extern "C" int hm_boot_stack_probe_entry();
 extern "C" uint64_t hm_hardware_pac_sign_pointer(uint64_t pointer, uint64_t modifier, uint32_t key) asm("hm_pac_sign_pointer");
@@ -271,6 +272,8 @@ bool InAppCode(uintptr_t address);
 void MarkAppCodeExecuted(uintptr_t address);
 bool DispatchDarwinTrap(int number, void *context);
 void ProbeSignal(int number, siginfo_t *info, void *context);
+// Logging-only SIGUSR2 PC sampler for pure-compute spin loops (no traps).
+void InstallSampleSignalHandler();
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 void RestoreExceptionObserver();

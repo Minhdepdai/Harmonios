@@ -64,9 +64,6 @@ pub(crate) fn io_display_service(process: &Process) -> Option<u32> {
     service_port(process, &process.io_display_service_port)
 }
 
-pub(crate) fn semaphore_service(process: &Process) -> Option<u32> {
-    service_port(process, &process.semaphore_port)
-}
 
 fn write_value(reply: &mut [u8], at: usize, value: u32) {
     reply[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -478,7 +475,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
-        || (id == 3618 && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
+        || (matches!(id,3616 | 3617 | 3618) && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
         || (id == 2809 && known_io_main != 0 && remote == known_io_main)
@@ -603,6 +600,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     {
         if id == 3215 && is_complex {
             process.ports.discard_send_once(word(&reply,28));
+        }
+        if id == 3418 && is_complex {
+            process.semaphores.abandon(process,word(&reply,28));
         }
         if matches!(id, 3411 | 3412) && is_complex {
             // The newly created thread was never delivered to the guest. Roll
@@ -2554,6 +2554,56 @@ mod tests {
     }
 
     #[test]
+    fn legacy_thread_policy_rejects_changes_without_fabricating_priority() {
+        let mut process=Process::new(1,0,2);
+        let mut memory=[0u8;128];
+        process.host_context=memory.as_mut_ptr().cast();process.copy_in=Some(read);process.copy_out=Some(write);
+        let mut identity=TrapFrame {number:-27,..Default::default()};
+        assert!(process.dispatch(&mut identity));let thread=identity.result[0] as u32;
+        let local=process.ports.construct(0x1000).unwrap();
+        let make=|memory:&mut [u8;128]| {
+            let mut f=request(memory,local,8);
+            for (at,value) in [(4,48u32),(8,thread),(20,3616),(32,1),(36,1),(40,53),(44,1)] {
+                memory[at..at+4].copy_from_slice(&value.to_le_bytes());
+            }
+            memory[24..32].copy_from_slice(&crate::mig::message::NDR);
+            f.arguments[2]=(48<<32)|0x1513;f.arguments[3]=((local as u64)<<32)|u64::from(thread);
+            f.arguments[4]=3616<<32;f
+        };
+        let f=make(&mut memory);assert_eq!(message2(&process,&f),Some(0));
+        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3716,46));
+        let f=make(&mut memory);memory[36..40].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(message2(&process,&f),None);
+        let f=make(&mut memory);memory[44..48].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(message2(&process,&f),None);
+        let mut f=make(&mut memory);f.arguments[6]=35;
+        assert_eq!(message2(&process,&f),Some(0x10004004));
+    }
+
+    #[test]
+    fn thread_policy_set_reports_unsupported_for_real_wire_request() {
+        let mut process=Process::new(1,0,2);
+        let mut memory=[0u8;128];process.host_context=memory.as_mut_ptr().cast();
+        process.copy_in=Some(read);process.copy_out=Some(write);
+        let thread=process.thread_objects.create(&process).unwrap();
+        let local=process.ports.construct(0x1000).unwrap();
+        let mut frame=request(&mut memory,local,8);
+        // Actual AnimationKit producer request, with its owned names replaced.
+        let bytes=hex("131500002c000000170e00000344000000000000210e00000000000001000000010000000100000000000000");
+        memory[..bytes.len()].copy_from_slice(&bytes);
+        memory[8..12].copy_from_slice(&thread.to_le_bytes());
+        memory[12..16].copy_from_slice(&local.to_le_bytes());
+        frame.arguments[2]=(44<<32)|0x1513;
+        frame.arguments[3]=((local as u64)<<32)|u64::from(thread);frame.arguments[4]=3617<<32;
+        assert_eq!(message2(&process,&frame),Some(0));
+        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3717,46));
+        memory[..bytes.len()].copy_from_slice(&bytes);
+        memory[8..12].copy_from_slice(&thread.to_le_bytes());memory[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[36..40].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(message2(&process,&frame),None);
+    }
+
+    #[test]
     fn thread_create_copyout_failure_rolls_back_the_unpublished_object() {
         let mut process = Process::new(1, 0, 2);
         let mut memory = [0u8; 128];
@@ -2877,7 +2927,19 @@ mod tests {
         assert_eq!(word(&memory, 0), 0x8000_1200);
         assert_eq!(word(&memory, 24), 1);
         assert_eq!(word(&memory, 36), 17 << 16);
-        assert!(process.ports.has_send(word(&memory, 28)));
+        let first=word(&memory,28);
+        assert!(process.ports.has_send(first));
+        for (i,value) in [0x1513,40,0x103,local,0,3418,0,1,0,1].into_iter().enumerate() {
+            memory[i*4..i*4+4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(message2(&process,&frame),Some(0));
+        let second=word(&memory,28);
+        assert_ne!(first,second);
+        let mut wait=TrapFrame {number:-36,arguments:[u64::from(second),0,0,0,0,0,0,0],..Default::default()};
+        assert!(process.dispatch(&mut wait));
+        assert_eq!(wait.result[0],0); // Initial count from the actual MIG request.
+        wait.arguments[0]=u64::from(first);
+        assert!(!process.dispatch(&mut wait)); // First semaphore was not signaled.
     }
 
     unsafe extern "C" fn vm_map(

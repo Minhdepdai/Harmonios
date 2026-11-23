@@ -2,12 +2,118 @@
 #include "harmony_surface.h"
 #include "bgra_frame.h"
 #include "ca_layer_renderer.h"
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
+#include <sys/syscall.h>
 
 namespace hm::probe {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+// ---------------------------------------------------------------------------
+// Spin sampler. A touch-ended spin loop runs as pure guest compute: no traps,
+// no syscalls, no render-service traffic, so nothing logs while it burns the
+// delivery thread. A watchdog tracks that thread's CPU time in
+// /proc/self/task/<tid>/stat and, on sustained burn, sends logging-only
+// SIGUSR2 PC samples (SampleSignalHandler in signal.cpp).
+// ---------------------------------------------------------------------------
+namespace {
+std::atomic<pid_t> gSamplerTid {0};
+std::atomic<bool> gSamplerRunning {false};
+
+uint64_t SamplerThreadTicks(pid_t tid)
+{
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE *file = fopen(path, "r");
+    if (!file) return 0;
+    char line[512] {};
+    const size_t nread = fread(line, 1, sizeof(line) - 1, file);
+    fclose(file);
+    // utime+stime are fields 14/15. Field 2 (comm) may contain spaces and
+    // field 3 (state) is a letter, so parse the numeric tokens after ')'
+    // and skip the state letter: the numeric tokens that follow are fields
+    // 4, 5, ... in order.
+    const char *cursor = static_cast<const char *>(memchr(line, ')', nread));
+    if (!cursor) return 0;
+    ++cursor;
+    while (*cursor == ' ') ++cursor;
+    if (!*cursor) return 0;
+    ++cursor; // skip the single-character state field
+    unsigned field = 3; // the field number the next numeric token maps to
+    uint64_t utime = 0, stime = 0;
+    while (*cursor) {
+        while (*cursor == ' ') ++cursor;
+        if (!*cursor) break;
+        unsigned long long value = 0;
+        if (sscanf(cursor, "%llu", &value) != 1) break;
+        if (field == 14) utime = value;
+        if (field == 15) { stime = value; break; }
+        ++field;
+        const char *next = static_cast<const char *>(memchr(cursor, ' ', strlen(cursor)));
+        if (!next) break;
+        cursor = next;
+    }
+    return utime + stime;
+}
+
+void SamplerWatchdog()
+{
+    gSamplerRunning.store(true, std::memory_order_release);
+    uint64_t previousTicks = 0;
+    int incidentSamples = 0;
+    for (;;) {
+        usleep(700 * 1000);
+        const pid_t tid = gSamplerTid.load(std::memory_order_acquire);
+        if (!tid) continue;
+        const uint64_t ticks = SamplerThreadTicks(tid);
+        if (!ticks) continue;
+        const uint64_t delta = ticks > previousTicks ? ticks - previousTicks : 0;
+        previousTicks = ticks;
+        // 100 ticks/s: sustained burn over a 700 ms window is ~50%+ CPU.
+        // Normal touch handling paints twice and returns to the run loop
+        // wait well inside this budget. A sustained trap storm burns for
+        // minutes; keep sampling ~1.4/s for 90 samples (~2 minutes) so the
+        // loop's frame chain is visible over time, not just at its start.
+        if (delta > 35) {
+            // Quantify the storm cost split: ticks per watchdog window vs
+            // the trap counters in the same window. Logged every ~3.5 s
+            // while the burn persists.
+            if (incidentSamples % 5 == 0)
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "StormCPU tid=%{public}d windowTicks=%{public}llu totalTicks=%{public}llu",
+                    tid, (unsigned long long)delta, (unsigned long long)ticks);
+            if (incidentSamples < 90) {
+                syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
+                ++incidentSamples;
+            }
+        } else {
+            incidentSamples = 0;
+        }
+    }
+}
+
+void StartSamplerWatchdog()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        InstallSampleSignalHandler();
+        std::thread(SamplerWatchdog).detach();
+    });
+}
+} // namespace
+
 void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, const HmCacheImage *, uint64_t)
 {
     if (!window || !application) return;
+    // Track the delivery thread so the CPU-burn watchdog knows where to look.
+    // The delivery thread is stable across events; the watchdog samples its
+    // PC via SIGUSR2 when it burns CPU without returning to the run loop.
+    StartSamplerWatchdog();
+    gSamplerTid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
     // Bootstrap/geometry snapshots may also encounter the touch queue. Once
     // the source is installed, only its normal main-RunLoop callback may drain
     // it; a legacy scene trampoline must not reenter UIKit to deliver input.
@@ -217,7 +323,70 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
                 type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
 
+            const auto auditGestures = [&](const char *stage, uint64_t sourceNs) {
+                timespec now {};
+                const uint64_t dispatchNs = clock_gettime(CLOCK_MONOTONIC, &now) == 0
+                    ? uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec : 0;
+                auto *recognizers = callObject(touch, "gestureRecognizers");
+                const auto count = callCount(recognizers, "count");
+                for (unsigned long i = 0; i < count && i < 8; ++i) {
+                    auto *recognizer = callObjects(recognizers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (!recognizer) continue;
+                    auto *events = callObject(recognizer, "_activeEvents");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                        "stage=%{public}s touch=%{public}p ns=%{public}llu phase=%{public}lld class=%{public}s recognizer=%{public}p state=%{public}lu touches=%{public}lu events=%{public}lu dispatchNs=%{public}llu",
+                        stage, touch, (unsigned long long)sourceNs, phase,
+                        getClassName(getObjectClass(recognizer)), recognizer, callCount(recognizer, "state"),
+                        callCount(recognizer, "numberOfTouches"), callCount(events, "count"), (unsigned long long)dispatchNs);
+#ifdef HM_CA_HOLD_EVENT_PROBE
+                    auto *longPress = getClass("UILongPressGestureRecognizer");
+                    if (!dlsym || !longPress || !callObjects(recognizer, "isKindOfClass:", longPress)) continue;
+                    auto *global = reinterpret_cast<void *>(intptr_t(-2));
+                    const auto find = reinterpret_cast<void *(*)(void *, const char *)>(dlsym(global, "class_getInstanceVariable"));
+                    const auto read = reinterpret_cast<void *(*)(void *, void *)>(dlsym(global, "object_getIvar"));
+                    auto *delayed = getClass("UIDelayedAction");
+                    auto *actionIvar = find ? find(longPress, "_enoughTimeElapsed") : nullptr;
+                    auto *timerIvar = find && delayed ? find(delayed, "m_timer") : nullptr;
+                    auto *action = read && actionIvar ? read(recognizer, actionIvar) : nullptr;
+                    auto *timer = action && timerIvar ? read(action, timerIvar) : nullptr;
+                    auto *date = callObject(timer, "fireDate");
+                    const auto until = reinterpret_cast<double (*)(void *, void *)>(lookup(date, "timeIntervalSinceNow"));
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
+                        "hold timer stage=%{public}s phase=%{public}lld action=%{public}p timer=%{public}p valid=%{public}lu remaining=%{public}.6f",
+                        stage, phase, action, timer, callCount(timer, "isValid"),
+                        until ? until(date, selector("timeIntervalSinceNow")) : 0.0);
+                    if (timer && cfRelease) {
+                        const auto current = reinterpret_cast<void *(*)()>(dlsym(global, "CFRunLoopGetCurrent"));
+                        const auto modes = reinterpret_cast<void *(*)(void *)>(dlsym(global, "CFRunLoopCopyAllModes"));
+                        const auto currentMode = reinterpret_cast<void *(*)(void *)>(dlsym(global, "CFRunLoopCopyCurrentMode"));
+                        const auto contains = reinterpret_cast<bool (*)(void *, void *, void *)>(dlsym(global, "CFRunLoopContainsTimer"));
+                        const auto nextFire = reinterpret_cast<double (*)(void *, void *)>(dlsym(global, "CFRunLoopGetNextTimerFireDate"));
+                        const auto absolute = reinterpret_cast<double (*)()>(dlsym(global, "CFAbsoluteTimeGetCurrent"));
+                        const auto equal = reinterpret_cast<bool (*)(void *, void *)>(dlsym(global, "CFEqual"));
+                        if (!current || !modes || !currentMode || !contains || !equal) continue;
+                        auto *loop = current();
+                        auto *active = currentMode(loop);
+                        auto *registered = modes(loop);
+                        const auto modeCount = callCount(registered, "count");
+                        for (unsigned long j = 0; j < modeCount && j < 16; ++j) {
+                            auto *mode = callObjects(registered, "objectAtIndex:", reinterpret_cast<void *>(j));
+                            if (!mode) continue;
+                            const bool isCurrent = active && equal(active, mode);
+                            const bool hasTimer = contains(loop, timer, mode);
+                            if (isCurrent || hasTimer) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
+                                "hold mode stage=%{public}s phase=%{public}lld timer=%{public}p mode=%{public}s current=%{public}d contains=%{public}d nextDelta=%{public}.6f",
+                                stage, phase, timer, static_cast<const char *>(callObject(mode, "UTF8String")), int(isCurrent), int(hasTimer),
+                                nextFire && absolute ? nextFire(loop, mode) - absolute() : 0.0);
+                        }
+                        if (registered) cfRelease(registered);
+                        if (active) cfRelease(active);
+                    }
+#endif
+                }
+            };
+            if (phase != 1) auditGestures("before", timestampNs);
             callObjects(application, "sendEvent:", event);
+            if (phase != 1) auditGestures("after", timestampNs);
             // UIApplication owns window, responder and gesture delivery.
             // Replaying the same touch through each of those layers creates
             // duplicate began sequences and corrupts recognizer touch counts.
@@ -230,13 +399,71 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         if (phase == 3 || phase == 4) {
             CurrentSession().persistentTouch = nullptr;
+            // Control callbacks that mutate SwiftUI state run here; ask the
+            // hosting view to lay out once the touch has fully ended.
+            CurrentSession().guestTapCompleted.store(true, std::memory_order_release);
+            // Paint the transition: every UIKit update for the next 60
+            // cycles renders a frame. Setting the countdown HERE covers
+            // both delivery paths (inline sendEvent and the phase-2
+            // pending-input dispatch) — run1 showed the phase-2 path never
+            // runs when the inline path wins the race, so paints starved.
+            CurrentSession().sceneUpdatePaintCountdown = 60;
         }
 
         activeProbe = prevProbe;
-        // Return to the normal RunLoop between queued input events. Native
-        // gesture recognition can schedule a timer/observer after Began;
-        // draining Ended in the same source callback prevents that work.
-        if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) break;
+        if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) {
+            // A short contact may already have ended on the host. Deliver
+            // that queued Ended before UIKit enters a potentially slow first
+            // update cycle. Longer and moving contacts keep normal pacing.
+            auto &session = CurrentSession();
+            {
+                std::lock_guard<std::mutex> lock(session.guestTouchMutex);
+                const auto &queue = session.guestTouchQueue;
+                if (phase != 0 || queue.empty() || queue.front().type != 1 ||
+                    queue.front().timestampNs < timestampNs ||
+                    queue.front().timestampNs - timestampNs > 160000000ULL) break;
+            }
+            if (dlsym && cfRelease && session.sceneEventDispatching) {
+                auto *global = reinterpret_cast<void *>(intptr_t(-2));
+                const auto findIvar = reinterpret_cast<void *(*)(void *, const char *)>(dlsym(global, "class_getInstanceVariable"));
+                const auto getIvar = reinterpret_cast<void *(*)(void *, void *)>(dlsym(global, "object_getIvar"));
+                const auto currentLoop = reinterpret_cast<void *(*)()>(dlsym(global, "CFRunLoopGetCurrent"));
+                const auto addTimer = reinterpret_cast<void (*)(void *, void *, void *)>(dlsym(global, "CFRunLoopAddTimer"));
+                const auto removeTimer = reinterpret_cast<void (*)(void *, void *, void *)>(dlsym(global, "CFRunLoopRemoveTimer"));
+                const auto runMode = reinterpret_cast<int (*)(void *, double, bool)>(dlsym(global, "CFRunLoopRunInMode"));
+                auto *longPress = getClass("UILongPressGestureRecognizer");
+                auto *heldAction = getClass("UIDelayedAction");
+                auto *actionIvar = findIvar && longPress ? findIvar(longPress, "_enoughTimeElapsed") : nullptr;
+                auto *timerIvar = findIvar && heldAction ? findIvar(heldAction, "m_timer") : nullptr;
+                if (getIvar && actionIvar && timerIvar && currentLoop && addTimer && removeTimer && runMode) {
+                    auto *recognizers = callObject(touch, "gestureRecognizers");
+                    const auto count = callCount(recognizers, "count");
+                    for (unsigned long i = 0; i < count && i < 8; ++i) {
+                        auto *recognizer = callObjects(recognizers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                        if (!recognizer || !callObjects(recognizer, "isKindOfClass:", longPress)) continue;
+                        auto *action = getIvar(recognizer, actionIvar);
+                        auto *timer = action ? getIvar(action, timerIvar) : nullptr;
+                        if (!timer || !callCount(timer, "isValid")) continue;
+                        auto *mode = callObjects(getClass("NSString"), "stringWithUTF8String:",
+                            const_cast<char *>("org.harmonios.touch-timer"));
+                        auto *loop = currentLoop();
+                        if (!mode || !loop) continue;
+                        callObject(timer, "retain");
+                        addTimer(loop, timer, mode);
+                        const int result = runMode(mode, 0.016, false);
+                        removeTimer(loop, timer, mode);
+                        callObject(timer, "release");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "Isolated touch timer returned %{public}d state=%{public}lu", result, callCount(recognizer, "state"));
+                    }
+                }
+                using Update = void (*)(void *);
+                const auto update = reinterpret_cast<Update>(GuestObjcRuntimeSymbol("UIGestureEnvironment.update"));
+                auto *environment = callObject(application, "_gestureEnvironment");
+                if (update && environment) update(environment);
+            }
+
+        }
     }
 }
 
@@ -731,6 +958,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Populated [UIScreen setDisplayConfiguration:] with %{public}p", dispConfig);
             }
         }
+        if (screen && !callObject(screen,"displayConfiguration"))
+            EnsureGuestDisplayConfiguration(*this,screen);
         auto assigned = readRect(screen, "bounds");
         {
             uint32_t pixelWidth = 0, pixelHeight = 0;

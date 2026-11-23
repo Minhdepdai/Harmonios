@@ -18,8 +18,10 @@ mod network;
 mod ordinary_kqueue;
 mod ports;
 mod proc_info;
+mod psynch;
 mod restartable;
 mod sandbox;
+pub(crate) mod semaphore;
 mod semwait;
 mod signals;
 mod sysctl;
@@ -111,6 +113,7 @@ pub struct Process {
     pub(crate) event_pending: AtomicU32,
     pub(crate) touch_pending: std::sync::atomic::AtomicBool,
     pub(crate) timer_deliveries: AtomicU64,
+    pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
     pub(crate) bootstrap_port: AtomicU32,
@@ -125,7 +128,8 @@ pub struct Process {
     pub(crate) iokit_open_count: AtomicU32,
     pub(crate) special_reply_port: AtomicU32,
     pub(crate) clock_port: AtomicU32,
-    pub(crate) semaphore_port: AtomicU32,
+    pub(crate) semaphores: semaphore::State,
+    psynch: psynch::State,
     pub(crate) xpc: xpc::State,
     pub(crate) restartable: restartable::Ranges,
     pub(crate) mig: crate::mig::MigRegistry,
@@ -144,6 +148,7 @@ pub struct Process {
     pub(crate) display_height: u32,
     pub(crate) display_scale: f32,
     pub(crate) display_native_scale: f32,
+    pub(crate) display_refresh_hz: u32,
     pub(crate) clock: Option<Clock>,
     pub(crate) console: Option<Console>,
     pub(crate) vm_map: Option<VmMap>,
@@ -266,6 +271,7 @@ impl Process {
             event_pending: AtomicU32::new(0),
             touch_pending: std::sync::atomic::AtomicBool::new(false),
             timer_deliveries: AtomicU64::new(0),
+            core_animation_reply_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
             identity_ports: [(-28, 0x103), (-27, 0x203), (-29, 0x303)],
@@ -282,7 +288,8 @@ impl Process {
             iokit_open_count: AtomicU32::new(0),
             special_reply_port: AtomicU32::new(0),
             clock_port: AtomicU32::new(0),
-            semaphore_port: AtomicU32::new(0),
+            semaphores: semaphore::State::default(),
+            psynch: psynch::State::default(),
             xpc: xpc::State::default(),
             restartable: restartable::Ranges::default(),
             mig: crate::mig::default_registry(),
@@ -303,6 +310,7 @@ impl Process {
             display_height: 0,
             display_scale: 1.0,
             display_native_scale: 1.0,
+            display_refresh_hz: 0,
             clock: None,
             console: None,
             vm_map: None,
@@ -1487,6 +1495,11 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if matches!(number, 301 | 302) {
+            psynch::dispatch(self, frame);
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if matches!(number, 515 | 516 | 544) {
             let owner = self as *const Self as usize;
             let result = if number != 516 {
@@ -1530,6 +1543,12 @@ impl Process {
                 }
             }
             self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if let Some(result) = semaphore::dispatch(self, frame) {
+            frame.result = [u64::from(result),0];
+            frame.nzcv &= !CARRY;
+            self.handled.fetch_add(1,Ordering::Relaxed);
             return true;
         }
         if let Some(result) = ports::dispatch(self, frame) {
@@ -1765,6 +1784,16 @@ pub unsafe extern "C" fn hm_process_set_display(
     }
 }
 
+/// # Safety
+/// Configure before guest execution. A zero refresh rate indicates that
+/// the host display service could not supply the rate.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_display_refresh_rate(process: *mut Process, hz: u32) {
+    if let Some(process) = process.as_mut() {
+        process.display_refresh_hz = hz;
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pending: bool) {
     if let Some(process) = process.as_mut() {
@@ -1783,6 +1812,58 @@ pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pen
 pub unsafe extern "C" fn hm_process_timer_delivery_count(process: *const Process) -> u64 {
     process.as_ref().map_or(0, |p| p.timer_deliveries.load(Ordering::Acquire))
 }
+
+/// Rewrite the guest app's Info.plist so UIKit and SwiftUI select the
+/// pre-iOS 26 design (no Liquid Glass) per the host Settings switch.
+/// The bundle reads the file once at launch, so the value must be in
+/// place before dyld starts the executable. Idempotent; writes only when
+/// the key would change. Returns zero on success or no-op.
+#[no_mangle]
+pub unsafe extern "C" fn hm_guest_patch_design_compatibility(
+    executable: *const std::ffi::c_char,
+    glass_enabled: bool,
+) -> i32 {
+    if executable.is_null() {
+        return 1;
+    }
+    let Ok(executable) = std::ffi::CStr::from_ptr(executable).to_str() else {
+        return 1;
+    };
+    let Some(path) = std::path::Path::new(executable)
+        .parent()
+        .map(|parent| parent.join("Info.plist"))
+    else {
+        return 1;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return 1;
+    };
+    let Ok(mut value) = plist::from_bytes::<plist::Value>(&bytes) else {
+        return 1;
+    };
+    let Some(dict) = value.as_dictionary_mut() else {
+        return 1;
+    };
+    let changed = if glass_enabled {
+        dict.remove("UIDesignRequiresCompatibility").is_some()
+    } else if matches!(
+        dict.get("UIDesignRequiresCompatibility"),
+        Some(plist::Value::Boolean(true))
+    ) {
+        false
+    } else {
+        dict.insert(
+            "UIDesignRequiresCompatibility".to_string(),
+            plist::Value::Boolean(true),
+        );
+        true
+    };
+    if !changed {
+        return 0;
+    }
+    if plist::to_file_binary(&path, &value).is_ok() { 0 } else { 2 }
+}
+
 
 /// Bind exactly one guest-owned receive port for native main-RunLoop events.
 #[no_mangle]
@@ -1845,6 +1926,28 @@ pub unsafe extern "C" fn hm_process_core_animation_port(process: *mut Process) -
         return 0;
     };
     service.bootstrap_port(process).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_core_animation_diagnostics(
+    process: *const Process,
+    output: *mut u64,
+    capacity: usize,
+) -> usize {
+    let Some(process) = process.as_ref() else { return 0 };
+    if output.is_null() || capacity < 4 {
+        return 0;
+    }
+    let mut counts = [0u64; 3];
+    if let Some(service) = process
+        .bootstrap_namespace
+        .get_service_by_name("com.apple.coreanimation.render-server")
+    {
+        counts = service.mach_diagnostics(0x9d28);
+    }
+    output.copy_from_nonoverlapping(counts.as_ptr(), counts.len());
+    *output.add(3) = process.core_animation_reply_deliveries.load(Ordering::Acquire);
+    4
 }
 
 /// Bitmap of task special-port indices the guest has requested via
@@ -2138,6 +2241,7 @@ pub unsafe extern "C" fn hm_process_set_wait_hooks(
 pub unsafe extern "C" fn hm_process_stop_threads(process: *const Process) {
     if let Some(process) = process.as_ref() {
         process.stopping.store(true, Ordering::Release);
+        process.xpc.notify();
     }
 }
 
@@ -2970,6 +3074,23 @@ pub unsafe extern "C" fn hm_darwin_debug_port(process: *const Process, port: u32
     u64::from(process.ports.has_send(port))
         | (u64::from(process.ports.has_receive(port)) << 1)
         | (u64::from(process.io_main_port.load(Ordering::Acquire)) << 32)
+}
+
+/// Read-only armed deadline of a timer in the specified port set.
+#[no_mangle]
+pub unsafe extern "C" fn hm_darwin_debug_timer_deadline(
+    process: *const Process,
+    set: u32,
+    timer: u32,
+) -> u64 {
+    let Some(process) = (unsafe { process.as_ref() }) else {
+        return 0;
+    };
+    if process.ports.port_set_contains(set, timer) {
+        process.ports.timer_deadline(timer).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// Read-only count of IOServiceOpen requests reaching the IOKit dispatcher.

@@ -1,0 +1,666 @@
+# 2026-11-22：运行效率优化与 Liquid Glass 开关
+
+用户决策：Liquid Glass 暂不攻克，做成主界面 Settings Tab 的开关
+（默认关闭）；优先提升运行效率/渲染帧率。
+
+## Liquid Glass 开关（已落地）
+
+- `native/platform/guest_registry.h/.cpp`：全局原子
+  `hm_liquidGlassEnabled`（默认 false）。
+- `scene_refresh.cpp` displayTree：开关关闭时对每层
+  `filters`/`backgroundFilters`/`compositingFilter` 非空才置 nil
+  （check-before-set 防每帧 dirty）——QuartzCore 只有带 filter 的层
+  才建多 pass backdrop/blur 链。
+- `napi_init.cpp`：`setLiquidGlassEnabled` 导出；两个 Index.d.ts 补类型。
+- `Index.ets` Settings Tab：Rendering 卡片 + Toggle（默认关），
+  AppStorage 'liquidGlassEnabled' 同步，即时调 native（同进程生效）。
+- `templates/apphost/.../AppRunner.ets`：启动时应用 AppStorage 值
+  （guest 模块重新生成后生效；当前默认关闭由原生默认覆盖）。
+- 构建：HSP `1117290220106659efedc44bd0e096b35864f2e1ad0034e5ca26e400a73ea6b7`
+  + 宿主 HAP（22:48 安装，bm dump updateTime 验证）。
+
+## 基线指标（glass off，run2）
+
+- 冷启动→首帧：27.4s（旧基线 30.3-32.9s）
+- paints：132s 内 1→3（0.02 fps）
+- **UIKit update phases：~26 次/秒持续运行**
+- signals：2.2M/约 7min（无风暴）
+
+## 核心瓶颈（效率根因）
+
+UIKit 更新 ~26fps 持续推进，但绘制严重饥饿：132s 仅 3 帧、tap 后
+不绘制——绘制节奏与更新节奏脱钩。`RefreshEstablishedWindow` 的绘制
+门（timerAdvanced/sceneNeedsFrame/geometryChanged）与更新循环未对齐。
+次要成本：present 全帧 CPU 拷贝（14.5MB/帧）。
+
+## 下一步
+
+1. 绘制节奏对齐：update phase 回调 / clock tick 置 sceneNeedsFrame，
+   让 paints 跟上 updates（首要）。
+2. present 路径优化（零拷贝/纹理导入）。
+3. 开关前后像素对比验证玻璃剥离效果。
+
+## 绘制节奏对齐（已落地，paint-cadence）
+
+- `scene_render.cpp` tap 完成点（phase==3/4）置
+  `sceneUpdatePaintCountdown = 60`（原 42 只在 phase-2 派发路径生效，
+  内联 sendEvent 路径获胜时永不置位——paint-cadence-run1 验证）。
+- `scene_events.cpp` phase-2：countdown 期间**每个更新都绘制**
+  （原只画 2 个诊断采样点）。空闲（countdown 0）不绘制，后台 CPU
+  近零。
+- 实测（paint-cadence-run2）：tap 后 60 帧连续绘制 ✓，与更新 1:1。
+
+## 单帧成本分解（实测，glass off）
+
+| 阶段 | 热态耗时 | 说明 |
+| --- | --- | --- |
+| walk（层树+rasterize） | 43-55ms | renderInContext 每个脏层 |
+| render（CARenderer→Vulkan→readback） | 143-180ms | 冷首帧 1116-1223ms（管线编译） |
+| present（全帧拷贝+提交） | 77-115ms | 两段 14.5MB 拷贝（保留副本+提交） |
+| **合计** | **~290ms ≈ 3.4fps** | render 内部：carender=597ms 冷 / fence=41ms |
+
+## 已知脆弱点
+
+更新流偶发停滞（有的 run ~2.5-3/s 持续，有的 run 首帧后停滞）——
+guest 空闲等待时 tap 无法注入（无陷入可拦截）。怀疑运行循环等待端口
+与定时器 deadline 端口不一致（firstfit/hold 专题已定位过同族问题）。
+psynch firstfit 修复已在 worktree（runtime/src/darwin/psynch.rs）。
+
+## 下一步
+
+1. render 155ms 分解：管线编译缓存确认（冷 597ms → 热 155ms，缓存
+   是否跨帧生效）、Vulkan 提交批次、readback 14.5MB。
+2. present 90ms：保留副本改为按需（仅 snapshot 请求时拷贝）。
+3. 更新停滞的确定性修复（host 侧 tick 驱动或等待端口修正）。
+4. 玻璃剥离的像素级验证。
+
+## 单帧成本优化（round 47-48，eff-build2/8d50715a）
+
+1. **retained 副本节流**：PresentInternal 的 14.5MB 保留拷贝改为每 4 帧
+   一次（仅支持后台重呈现场景）。
+2. **重绘自污染修复**：RasterizeBackingStore 计算像素哈希后，与
+   {contents 指针, hash} 缓存比对——未变化跳过 setContents:（等值写入
+   也会 dirty 层，驱动下一轮更新，管线永不停歇）。
+3. **锁屏假象排除**：此前"更新流偶发停滞"实为手机自动锁屏（tap 落空、
+   OS 节流）——power-shell wakeup 后 tap 立即派发 ✓。非运行时 bug。
+
+## 优化后实测（eff-run2，3 次切换）
+
+| 阶段 | 过渡早期帧 | 稳定态 |
+| --- | --- | --- |
+| walk | 27-46ms | 45-56ms |
+| render | **76-103ms** | 130-155ms |
+| present | **45-54ms** | 80-92ms |
+| 合计 | **~160-200ms ≈ 6fps** | ~290ms ≈ 3.4fps |
+
+- paints=61（60 countdown 全部出帧）✓
+- 三连击 ON→OFF→ON→OFF 全部生效（像素验证：红/蓝 swatch、track
+  颜色、白色滑块均正确）✓
+
+## 剩余成本大头（下一轮）
+
+1. render 76-155ms：CARenderer 树遍历 + facade 逐 draw 开销 +
+   readback 14.5MB。候选：draw 批量统计（draw 数少则单 draw 开销大）、
+   管线缓存复用、readback 降频。
+2. present 45-92ms：全帧诊断哈希每帧 14.5MB 扫描（可 4 帧节流，
+   注意验证器 contentHash 依赖）、FlushBuffer 提交等待。
+3. walk 27-56ms：needsDisplay 脏标记不可靠，逐层 objc 调用为主。
+
+## 视觉修复：关闭玻璃后的开关渲染（用户报告，已修复）
+
+用户报告：toggle=true 时"颜色变蓝、阴影区域杂色"。像素级分析定位：
+
+1. **状态指示条变蓝 = fixture 预期设计**（guest 源码
+   `(changed ? Color.blue : Color.red)`，验收标准"红条转蓝"）。
+2. **拇指区域蓝色块 (0,0,254) = 真实 bug**：ON 态 `_UILiquidLensView`
+   （37×24 玻璃拇指）的 backdrop 采样了错误内容（上方蓝色指示条），
+   玻璃关闭剥离模糊后错误采样直接裸露为纯蓝色块；"杂色"= 蓝块与
+   绿轨边缘 + 玻璃光晕渐变带的混色（ON 态 ROI 中杂色 12605 px）。
+3. **修复**：glass 关闭时隐藏 `_UILiquidLensView` 子树（layer
+   hidden=YES，isHidden 已隐藏则跳过防重复 dirty）——UISwitch 的
+   630×31 精灵图条带（UIImageView，frame x=-567）提供完整平面外观。
+
+修复后实测（on-lens-hidden2）：
+- 绿轨 8087 → **19201**（完整轨道，此前仅左半段）
+- 纯蓝色块 ~2000 → **0**
+- 杂色/渐变带 12605 → **144**
+- OFF 态往返正常（red=1004 白滑块 4961 无蓝块）
+
+HSP `e3247fee…f28`。切换视觉链路（绿轨/红条/白滑块/蓝条）全部正确。
+
+## present 优化落地（round 48，eff-build3/a8fee085）
+
+1. **诊断哈希 4 帧节流**：全帧 14.5MB FNV+分类扫描从每帧 → 每 4 帧
+   一次，其余帧复用上次 contentHash（验证器变更检测延迟 ≤4 帧，12s
+   窗口内无影响）。
+2. **walk 缓存**：backing-store 层 {contents 指针, bounds, scale} 未变
+   且无 dirty 标记时跳过 renderInContext（三个 objc 读替代全量重绘）。
+
+## 实测（eff-run3）
+
+| 阶段 | 优化前 | 优化后 |
+| --- | --- | --- |
+| walk | 27-56ms | 36-63ms（过渡期内容每帧变，缓存未命中为主） |
+| render | 76-155ms | 97-163ms（不变，成为唯一大头） |
+| **present** | **45-92ms** | **5-10ms（3/4 帧），全量帧 107ms 峰值** |
+
+- 每帧合计：过渡早期 **~150-270ms ≈ 4-6.5fps**（present 已不再是瓶颈）
+- 功能验证：2 次 tap → 2 次 valueChanged ✓；OFF 态正确（红 1004/白
+  滑块 4961）；无蓝色块 ✓
+
+## 剩余（下一轮）
+
+render 150ms 单项占 ~60%——进入 metal2vulkan 域：facade 逐 draw 开销
+画像（draw 数/单 draw 耗时）、管线缓存复用确认、readback 14.5MB 降频
+或 GPU 直读。walk 的 objc 逐层调用可批量优化（类名/子层读取缓存）。
+
+## render 150ms 完整分解闭环（round 49，setup-timing-build/fedf2f29）
+
+facade 逐类累计计时（draw/buffer/pipeline/texture 各自 ns+计数）+
+carender 内部五段插桩 + CATransaction flush 计时，全部对账闭合：
+
+| 段 | 热态耗时 | 备注 |
+| --- | --- | --- |
+| walk（scene_refresh） | 40-64ms | 逐层 objc 调用为主 |
+| CATransaction flush | 12-18ms | CA 提交管线 |
+| setup（facade 入口） | 0.1-0.2ms | 可忽略 |
+| beginFrame（CA prep） | 13-14ms | CA 内部 |
+| carender（render+endFrame） | 21-30ms | 其中 facade draw 14ms/112 + pipeline 3ms/112 |
+| fence（GPU 等待） | 8-10ms | |
+| drain | 0.8-1.1ms | |
+| getBytes（14.5MB 读回） | 27-29ms | Vulkan staging 分配+拷贝 |
+| present | 5-12ms | 已优化 |
+| **合计** | **~130-180ms ≈ 6-8fps** | 起点 290ms ≈ 3.4fps |
+
+关键结论：
+1. **INFO 日志 gate**（HM_CA_FACADE_VERBOSE，默认关）——encode 路径
+   每 draw/buffer 绑定都有 ostringstream+hilog 写（百次/帧）。
+2. facade 单 draw 开销不是瓶颈（7-112 draws，facade 合计 1-19ms）。
+3. 冷首帧 443ms = 管线编译（pipeline 首建），warm 后消失。
+4. 锁屏假象再次干扰测量——power-shell wakeup 是测量前置步骤。
+
+## 下一步（效率）
+
+1. **walk 40-64ms**：逐层 objc 调用批量化/缓存（delegate 类名、子层
+   列表按层指针缓存）。
+2. **getBytes 27-29ms**：metal2vulkan staging 缓存（当前每帧新建
+   14.5MB buffer）。
+3. **pipeline set 3ms/112**：draw 间管线去重（112 draws 112 次设置）。
+4. **beginFrame 13ms**：CA 内部，观察。
+
+## Liquid Glass 关闭的正确实现（round 49-50，design-compat/eee1bc7f）
+
+用户纠正：关闭 Liquid Glass 应回退到 iOS 18 之前的样式——由系统主题
+开关控制（[donnywals](https://www.donnywals.com/opting-your-app-out-of-
+the-liquid-glass-redesign-with-xcode-26/)、[Apple 开发者论坛]
+(https://developer.apple.com/forums/thread/817911)）：Info.plist 键
+`UIDesignRequiresCompatibility = YES`。
+
+### 实现
+1. 全缓存确认键存在（rel 0x92d7690，SwiftUICore 区，紧邻
+   Solarium/SolariumTV——iOS 26 设计系统内部代号）。
+2. runtime 加 `plist = "1.10"` 依赖；导出
+   `hm_guest_patch_design_compatibility(executable, glass_enabled)`：
+   guest 启动前改写 `<bundle>/Info.plist`（玻璃关 → 插入键 true，
+   玻璃开 → 移除键；幂等，无变化不写）。
+3. `guest_registry.cpp` 启动点（dyld 前）按 `hm_liquidGlassEnabled`
+   调用——Settings 开关在**下次 guest 启动**生效。
+4. 之前的滤镜剥离 + lens 隐藏保留为运行时兜底。
+
+### 验证（design-compat-on2）
+- **层树中 `_UILiquidLensView` = 0**——玻璃管线彻底不存在 ✓
+- ON 态：绿轨 19201 完整、蓝块 0、白滑块 4788、无杂色 ✓
+- valueChanged 正常；paint 流程 50 帧连续（walk 49-59 / flush 15-19 /
+  render 123-151 / present 7-12ms）
+
+### 工程记录
+- plist API：`plist::from_bytes` / `plist::to_file_binary`（Value 无
+  from_bytes/to_binary 关联函数）。
+- 属性坑：函数插入时挤掉了相邻函数的 #[no_mangle]（undefined symbol
+  链接错）——插入后必须核对相邻函数属性。
+
+## 核心验收达成：两次冷启各十次切换（round 50，design-compat/eee1bc7f）
+
+兼容模式（iOS 18 风格）+ 全部效率/视觉修复后，验收工具实测：
+
+- **冷启 1**（PID 61729）：`compat-cold1/result.json` ——
+  nativeToggleInputAcceptance=True、swiftUIBodyAcceptance=True、
+  rounds=10 全过。
+- **冷启 2**（PID 1933）：`compat-cold2/result.json` ——
+  nativeToggleInputAcceptance=True、swiftUIBodyAcceptance=True。
+- 验收命令：verify_toggle_native_input.py --track 840 920 230 115
+  --state-swatch 180 320 360 90 --off-x 1015 --on-x 965 --y 973
+  --initial-state off --rounds 10。
+
+**目标核心条款"两次冷启动各连续切换十次，SwiftUI 内容随状态更新"
+达成 ✓**（fullGoalAcceptance=False 仅因长按玻璃条款按用户决策关闭）。
+
+遗留：冷启 2 首次尝试 guest 在空闲期崩溃（SIGSEGV、faultPc
+0x5acd11c824——与 run49 同 PC，累计探针之一偶发读未后备地址）；
+重启后立即验收通过。空闲期偶发崩溃待定位（下轮）。
+
+后续验收（同包）：Navigation push、双 Counter 后台计时/HTTP/输入。
+
+## 同包复验（round 51，design-compat/eee1bc7f + base-marker/f7399a23）
+
+| 验收 | 结果 | 证据 |
+| --- | --- | --- |
+| 两次冷启 × 10 切换 | **✅ 全过** | compat-cold1（PID 61729）/compat-cold2（PID 1933）result.json：native+swiftUI 双 True |
+| Navigation push | **✅ 通过** | compat-nav：navigationArrived=1、详情页绿色铺满（149322 采样点） |
+| 双 Counter 观察 145s | **✅ 通过** | compat-dual/reobserve3：A ticks 102/HTTP 261、B ticks 45/HTTP 162、B 后台 31.8s 后切回、全程无终止 |
+| 双 Counter 输入 | **✅ 通过** | compat-dual/input/result.json：inputBusinessAcceptance=True、10 步交叉 |
+| 双 Counter 显示 | ⛔ **被间歇崩溃阻塞** | 六张截图 OCR 捕获中 guest 空闲期死亡 |
+
+## 间歇性空闲 SIGSEGV（阻塞性遗留）
+
+三次复现（冷启 2 首次、guest A、guest B）：guest 在**无触点空闲数分
+钟后**死亡（dyld-execution-fault、SIGSEGV、faultPc 0x5acd11c824 三次
+相同——固定 host 代码路径）。faultAddress 落在 guest target 映射
+（0x5b5605xxx/0x5b5612xxx——guest 可执行区）。已加 base-marker
+（Log 运行时地址 0x6055addf08，静态 0x79df08）——下次崩溃即可算出
+offset 符号化定位故障探针。疑似累计诊断探针之一在空闲路径读已失活
+的 guest 地址。
+
+**锁屏假象**：wakeup≠解锁（锁屏时钟 "05:33"/"06:58" 被当成应用画面
+OCR）。正确流程：power-shell wakeup → uitest uiInput swipe 上滑解锁
+→ 立即跑被动验收。
+
+## 下一步
+
+1. 用 base-marker 捕获下次空闲崩溃 → 符号化 → 移除/修复故障探针。
+2. 显示验收（双 Counter OCR）在崩溃修复后重跑。
+3. 全部验收通过后更新 goal。
+
+## 静止帧跳过（round 61-62，idle-skip/7702c88c）—— 静止 CPU 90%→15%
+
+诊断（dirty-verdict-build/9a9fb5e8，`Paint stages` 增加
+`dirty=收集/合并/面积 verdict` 字段）发现**架构级浪费**：画面完全
+静止时 `dirty=0/0/0 verdict=0`，却仍每帧执行
+walk(30-38ms)+flush(24-28ms)+render(73-78ms)+present(6ms) ≈ **140ms**
+并重复重推同一张图 —— 90 秒内积了 149 帧无用重绘。
+
+修复 `scene_refresh.cpp`：walk 结束后若
+`dirtyRects.empty() && 已有前帧 && !postInput && !countdown &&
+!geometryChanged`，整帧跳过 flush/render/readback/present
+（`sceneIdleSkips` 计数）。逃生阀 `HM_CA_NO_IDLE_SKIP=1`。
+安全性：真实 UI 变化必然让 walk 产出脏矩形；tap 在途（postInput）与
+过渡 countdown 都强制绘制，不会冻结活跃内容。
+
+实测（同一 fixture，静止 45s）：
+- 修复前 paints 66→149（约 6-7 次/秒无意义重绘）
+- **修复后 paints 停在 1**（仅首帧），`validFrameCount=2`
+- **宿主进程 CPU：~90% → 15%**（/proc/<pid>/stat utime+stime 10s 采样）
+
+## 待测（需屏幕解锁）
+
+`dirty` 字段尚未在**过渡期**采集（本轮屏幕进入锁屏且 swipe 解不开，
+疑设备已设密码）。解锁后需确认：
+1. tap 后每帧 `dirty` 数量/面积与 `verdict` 是否为 2（走区域渲染）；
+2. 若 verdict=1（面积过大），调大阈值或改多矩形并集策略；
+3. regions>0 后 getBytes 应从 24-29ms 降到 ~2ms、carender 同步下降，
+   目标把过渡期 140ms 压到 <60ms，再冲 30fps。
+
+环境备注：`power-shell timeout -o 3600000` 已设（1 小时不自动锁屏），
+后续测量窗口更稳。
+
+## 脏矩形 + 区域渲染（round 62，region-render-only/e6aa43ad）
+
+用 **Counter fixture 的定时器文本更新**做真实内容变化源（无需触摸，
+锁屏环境也可测）。`Paint stages` 的 `dirty`/`verdict` 证实路径命中：
+`dirty=1/1/489854 verdict=2 regions=1`（1 个脏矩形、11% 屏幕面积）。
+
+### 定量结论
+
+| 配置 | carender | getBytes | 合计 render |
+| --- | --- | --- | --- |
+| 全帧（无脏矩形） | 383.7ms（6 draws） | 33.8ms | ~450ms |
+| 区域 addUpdateRect | **81.4ms（2 draws）** | 29.5ms | **123ms** |
+| 区域 + 窄 pitch 读回 | — | **78.1ms（劣化 3.3x）** | — |
+| 区域 + 全宽 band 读回 | — | 55.3ms（仍劣化 2.3x） | — |
+
+**两个关键判断**：
+1. `addUpdateRect` 区域化对 CARenderer 有效：carender 383→81ms、
+   draw 6→2。保留。
+2. **分区读回是负优化**：`getBytes` 由固定 per-call 开销主导
+   （staging buffer 创建 + copy 提交 + fence 等待 + map），与字节数
+   关系小。11% 面积的分区读回反而比全帧单次慢 2.3-3.3 倍。已回退为
+   **单次全帧读回**，只保留区域化渲染。
+
+### 当前单帧构成（Counter fixture，文本更新）
+
+walk 197ms（CG 文本 rasterize，fixture 特性）+ flush 25ms +
+render 123ms + present 7ms。Toggle 过渡期对应约 95-230ms。
+
+### 到 30fps 的剩余硬约束（实测推导）
+
+- `carender` 80ms 级：QuartzCore 每次提交要遍历/编码整个渲染树，
+  脏矩形只能减少 draw 不回退 encode；
+- `getBytes` 25-30ms：同步 readback，固定开销；
+- 两者都是**同步、主线程**执行 → 单帧下限约 110-130ms（8-9fps）。
+
+**因此 30fps 需要架构改动，不是继续调参**：
+1. **异步渲染线程**：把 walk+carender+readback+present 移出 guest 主
+   线程（双缓冲 + 帧队列），主线程只投递脏矩形。可让 UI 响应不再等
+   渲染，等效帧率大幅提升。
+2. **GPU 直通呈现**：CARenderer 目标纹理落到合成器 buffer
+   （dma_buf 导入，metal2vulkan 已有 `DMA_BUF_EXT` + IMPORTABLE
+   基础设施），彻底删掉 readback 与 present 两次 14.5MB CPU 拷贝。
+3. 二者结合才能稳定 30fps。
+
+## countdown 收敛 + 过渡期实测（round 63，countdown-converge/56e9aa54）
+
+### 修复：过渡结束后仍强画 60 帧
+`Paint stages` 暴露 tap 后 countdown（60 次更新）在过渡 2-3 帧就结束后
+仍强制绘制，每帧 74-190ms 重推同一张图。新增收敛：连续 2 次
+`dirtyRects.empty()` 即清零 countdown（`sceneCountdownCutEarly` 计数），
+随后交给 idle skip。实测 tap 后总帧数 60 → **9**。
+
+### 过渡期脏矩形首次命中（Toggle，屏幕解锁实测）
+
+| 帧 | walk | moved | dirty(收集/合并/面积) | verdict | flush | render |
+| --- | --- | --- | --- | --- | --- | --- |
+| paint=2 | 88.7ms | **3** | 6/1/148824px | **2** | 309.5ms | 732.4ms |
+| paint=3 | 70.7ms | **2** | 4/1/69849px | **2** | 38.1ms | 194.4ms |
+| 收敛后稳态 | 21-42ms | 0 | 0/0/0 | 0 | 18-23ms | 45-54ms |
+
+- 过渡首帧含 CATransaction 大量首次提交 + 管线编译（flush 309 /
+  render 732ms），第二帧起回落。
+- 稳态（含 countdown 强制帧）单帧 **98-155ms ≈ 6.5-10fps**。
+- **观察**：`vis` 在 16↔32 交替（点击让 SwiftUI 多出 16 层但
+  `moved=0 rast=0 dirty=0`）——首次出现的层未标脏，靠全帧渲染兜底，
+  所以那段区间拿不到区域化收益。后续要在"层首次出现/消失"时标脏。
+
+### 30fps 差距的定量结论
+
+稳态单帧 98-155ms 中：walk 21-42、flush 18-23、render 45-54
+（beginFrame ~5 + carender 70-80 或 16-35 + getBytes 25-30）、present 3-47。
+**CA 全树 encode + 同步 readback 仍是主成本，且都在 guest 主线程**。
+微优化（合并 objc 调用、层增删标脏）可望到 ~70-90ms（11-14fps）；
+**稳定 30fps 仍需：①异步渲染线程 ②GPU 直通（dma_buf）消除 readback**。
+
+### 锁屏对测量的持续干扰（工程备注）
+`power-shell timeout -o 3600000` 在本机不能阻止锁屏。可靠流程：
+`/tmp/unlock.sh`（带截图校验的 wakeup+swipe 循环，最多 4 次）→ 立即
+执行 tap 与采集（10 秒窗口内），否则会被锁屏截胡。
+
+## 层增删标脏 + walk 事实复用（round 64）
+
+### 已落地：层首次出现/消失必须重绘（layer-churn-dirty/1170c767）
+
+上一轮发现点击让 SwiftUI 从 16 层变 32 层时 `moved=0 rast=0 dirty=0`，
+区域化完全没吃到。修复：
+- `lastWindowFrames` 记录改为 `{frame, generation}`，每帧 generation++；
+- 层**首次出现** → 标脏其矩形（`appeared`）；
+- walk 结束后扫描 generation 未更新的层（已被 SwiftUI 拆除）→
+  标脏其**旧**矩形后移除（否则保留帧里会残留旧像素）；
+- `havePresentation=false` 时退化为用 model frame 标脏。
+
+实测（Toggle，点击一次）：
+- `dirty` 收集量 6 → **15**，合并后仍 1 个矩形（面积 148824px）
+- 过渡第 3 帧 `render` 194.4 → **104.4ms**（-46%）
+
+### 尝试但收益有限：walk 的 objc 事实复用（walk-facts2/09dc679f）
+把 `contents`/`needsDisplay`/`bounds`/`contentsScale` 从"每层读 2-3 次"
+改为读一次并传给 rasterizer（`LayerFacts`）。实测 walk 89.5→80.1ms
+（-10%），第 3 帧反而 45→65ms（波动）。结论：**walk 的成本不在这些
+属性读取次数**，而在 `layoutIfNeeded`/`displayIfNeeded` 与 AOT
+trampoline 的固定开销，继续合并调用收益 <10%，不再深挖。
+
+### 当前效率总账（Toggle，本机）
+
+| 场景 | 修复前 | 现在 |
+| --- | --- | --- |
+| 静止（无变化） | 6-7 帧/秒无意义重绘，CPU ~90% | 0 帧、**CPU 15%** |
+| 切换后强制帧数 | 60 | **9** |
+| 过渡帧 render | 194ms | **104ms** |
+| 稳态单帧 | 140-155ms | **98-155ms（6.5-10fps）** |
+
+### 30fps 仍缺的部分（不变）
+稳态 98-155ms 的上界由 `carender 全树 encode`（45-80ms）+
+`getBytes 同步 readback`（25-30ms）+ `CATransaction flush`（18-39ms）
+决定，且全部同步跑在 guest 主线程。**必须：①异步渲染线程
+②GPU 直通（dma_buf）删掉 readback**。
+
+## CG 直达渲染路径实验（round 65）—— 负结果，保留为 opt-in
+
+### 动机
+稳态单帧 98-155ms 中 `carender`（45-80ms，CA 全树 encode）+
+`getBytes`（25-30ms 同步 readback）+ `flush`（18-39ms）合计占 90-150ms，
+且都在 guest 主线程。若用 **CALayer `renderInContext:` 一次光栅化整树**
+直接产出 CPU 像素，可同时省掉这三段。
+
+### 实现
+`scene_refresh.cpp` 新增 `HM_CA_CG_DIRECT=1` 分支：复用 backing raster
+的 dlsym 表建 1272×2860 CGBitmapContext → `CGContextScaleCTM` →
+`[rootLayer renderInContext:]` → `CGBitmapContextGetData` →
+`hm_rgba_to_bgra_bottom_up` → present，跳过 walk/carender/getBytes/flush。
+
+### 结果：失败，默认关闭
+默认开启后 guest 立即 `dyld-returned-unexpectedly`（paints=0）。原因：
+`renderInContext:` 在**没有 CA 事务上下文**时渲染整树会让 guest 主线程
+异常返回（此前文档也记录过 renderInContext 路径需要
+`CATransaction flush` 配合）。该路径默认 OFF 保留（opt-in 便于将来在
+正确的事务/lock 保护下重试），发行路径仍是已验证的 CARenderer 路线。
+恢复后实测正常：首帧 paints=1、`validFrameCount=2`、running。
+
+### 复用价值
+若将来启用，必须先在 `CATransaction lock` + 显式 flush 的保护下调用，
+或在渲染专用线程上持有事务锁，不能像本次这样裸调。
+
+## CATransaction flush 可省性实验（round 66）—— 负结果
+
+### 动机
+`flush` 每帧 18-39ms（过渡首帧 300ms+），是稳态三段成本之一。若
+CARenderer 的 `beginFrame` 自己能拾取挂起的 layer tree，则 flush 可省。
+
+### 实测（`HM_CA_SKIP_FLUSH=1`）
+- `flush` 计时确实变成 **0.0ms**；
+- 但 `render` 从 104-170ms 涨到 **170-1000ms** —— 工作量被搬进
+  `CARenderer beginFrame`，净收益为 **负**。
+
+### 结论
+**flush 不能省**：CA 的事务提交必须在它自己的时机发生，跳过只会让
+渲染端承担。开关保留为 opt-in（便于在别的 fixture 上复验），默认关闭。
+已恢复默认并验证基线正常（首帧 paints=1、flush 143.5ms 回归）。
+
+## 两条架构路径的排除记录（避免重复投入）
+
+| 尝试 | 结果 | 原因 |
+| --- | --- | --- |
+| CG 直达（renderInContext 整树） | ✗ guest `dyld-returned-unexpectedly` | 无 CA 事务上下文的裸调用破坏 guest |
+| 跳过 CATransaction flush | ✗ 成本搬进 beginFrame | CA 必须在自身时机提交 |
+| 分区 getBytes 读回 | ✗ 慢 2.3-3.3× | readback 由 per-call 固定开销主导 |
+| 半分辨率渲染 | 未测 | carender 主要是树 encode，与像素数弱相关，预期收益小 |
+
+**剩余唯一有效方向：异步渲染线程**（把 carender+getBytes+present 移出
+guest 主线程）。已确认的约束：`CurrentSession()` 是 thread_local（需
+`GuestSessionScope` 绑定）、Metal 调用受 `guestGateHeld` gate 机制约束、
+CARenderer 跨线程需要 `CATransaction lock`。这三项决定了它是一项
+架构工程而非调参，且需要多轮构建-崩溃-修复迭代。
+
+## 异步 presenter 线程（round 67）—— 异步架构第一步落地
+
+### 设计
+`GuestSessionState::presentSlot` + 专用 worker 线程（`PresentWorkerMain`）：
+- 主线程拿到像素后 `SubmitFrameToPresenter()`：拷入 slot buffer 并
+  `notify_one`，**立即返回**；
+- worker 绑定 `GuestSessionScope`（`CurrentSession()` 是 thread_local，
+  必须绑定）后执行 `hm_harmony_surface_present_layer_snapshot`
+  （memcpy 进 HarmonyOS graphic buffer + FlushBuffer）；
+- 队列深度 1：worker 未消费上一帧时新帧覆盖（最新帧胜出，不积压）；
+- 逃生阀 `HM_CA_SYNC_PRESENT=1` 回到同步 present；
+- 生命周期：`StopPresentWorker()` 在 `CancelGuestSession` 里 join
+  （优雅停止路径），并打印 submitted/completed/dropped/failures。
+
+### 实测
+| 指标 | 同步 present | 异步 presenter |
+| --- | --- | --- |
+| present（主线程） | 5-47ms，峰值 91ms | **3.0-4.1ms**（仅 memcpy） |
+| 首帧 | paints=1 | paints=1、validFrameCount=2 ✓ |
+| tap 后 | 正常 | valueChanged=1、paints 12、validFrameCount=13 ✓ |
+| 启停循环 | — | 重启后正常出帧，presenter 启动 2 次（两会话各一次）✓ |
+
+### 为什么这一步重要
+它验证了后续需要的**全部线程机制**：thread_local session 绑定、
+host 侧 Metal/Surface 调用在无 guest gate 状态下可执行、worker 与主
+线程通过 slot 队列解耦。**下一步的异步 getBytes（25-30ms）可以直接
+复用同一 slot 框架**：主线程 carender 出纹理句柄 → worker getBytes +
+present。
+
+（注：`aa force-stop` 是杀进程，不触发 join；`harmonios stop` 走
+`CancelGuestSession` 才会打印 "Async presenter stopped"。）
+
+## 异步 readback（round 68）—— getBytes 移出主线程
+
+### 实现
+把 `hm_ca_renderer_render_layer` 拆成两个导出：
+- `hm_ca_renderer_render_layer_deferred(...)`：渲染并 **retain** 目标
+  纹理后直接返回（`t_deferredTextureOut` 线程局部开关跳过 getBytes）；
+- `hm_ca_renderer_readback_texture(texture, out, ...)`：只做 getBytes，
+  不碰 CA 对象，可在任意线程调用；
+- `hm_ca_renderer_release_texture`：释放那份 retain。
+
+主线程在 worker 空闲时（`presentSlot.textureBusy` CAS 成功）走
+deferred 路径：渲染 → 把纹理交给 worker → 立即返回；worker 做
+getBytes + present + release + 清 busy。worker 忙时自动回退同步路径
+（防止同一目标纹理被重渲染时数据竞争）。逃生阀
+`HM_CA_SYNC_READBACK=1`。
+
+### 实测（Toggle）
+| 段 | 异步前（主线程） | 异步后（主线程） | worker |
+| --- | --- | --- | --- |
+| getBytes | 25-30ms | **0（移出）** | 24.5-49.6ms 并行 |
+| render 合计 | 52-65ms | **28.0ms** | — |
+| 单帧 | 94-129ms | **75.1ms（13.3fps）** | — |
+
+- 首帧：`Async presenter started` → `async readback ok=1 getBytes=29.0ms`
+  → paints=1、validFrameCount=2 ✓
+- 两次 tap：`valueChanged=2`、paints 1→11、validFrameCount=12 ✓
+- 过渡首帧仍有 630ms 尖峰（CA 大提交 + 管线编译，与本次改动无关）。
+
+### 未完成的验证
+像素级正确性验证被锁屏阻挡（本轮 `/tmp/unlock.sh` 多次成功但截图窗口
+内又锁）。已确认的是功能链路（回调、帧数、validFrameCount、worker
+readback 成功率 ok=1）。解锁后需补：tap 前后截图对比 + 十次切换验收。
+
+### 主线程剩余成本（下一步目标）
+`walk 20-34 + flush 13-29 + carender 28-128`。carender 的 28ms 已回到
+"纯渲染"，下一跳是 **GPU 直通（dma_buf）** 或把 carender 也挪到 worker
+（需 CATransaction lock 保护）。
+
+## 静止零渲染确认 + walk skip（round 69）
+
+### walk skip
+新增 `sceneLastWalkHadDirty` + 前置短路：无 tap、无 countdown、无
+`sceneNeedsFrame`、无几何变化、且上次 walk 无脏矩形时，**连 walk 一起
+跳过**（walk 本身 20-34ms）。逃生阀 `HM_CA_NO_WALK_SKIP=1`。
+
+### 静止实测
+- `paints` 稳定在 **1**，`Paint stages` 日志 **1 条**，
+  `Continuous frame` **0 条** → 静止时确实零渲染、零 walk；
+- 进程 CPU（`/proc/<pid>/stat` utime+stime，8s×3 采样）：
+  3765→3882→3997 ticks = 118 ticks/8s ≈ **15% of one core**。
+
+### 更正一处测量错误
+本轮先用设备上的 `awk` 取 stat 字段，但设备 **没有 awk**（`awk:
+inaccessible or not found`），空值导致算出 65% 的错误结果。改用
+python 解析后为 15%（与历史一致）。**设备上不要用 awk/复杂 shell
+管道，用 python 读 /proc**。
+
+### 结论：静止 CPU 的剩余 15% 不在渲染
+静止时渲染与 walk 都已跳过，剩余 15% 来自 guest 自身的 UIKit 更新
+循环（约 26 次/秒的 UpdateCycle）与陷阱钩子，属于后续可优化项但与
+帧率无关。
+
+### 仍被阻塞的验收
+像素级验收需要解锁屏幕：`/tmp/unlock.sh` 在本轮 4 次尝试后仍为
+`LOCK`（疑设备已设锁屏密码）。异步 readback / presenter 的功能链已
+验证（valueChanged、paints 增长、validFrameCount、worker ok=1），
+但"10 次切换 + 像素正确"仍需一次人工解锁。
+
+## 重要纠正：不存在"锁屏干扰"（round 70）
+
+用户指出屏幕从未锁定。复核后确认：**此前多轮"锁屏"结论全部作废**。
+
+### 我的错误
+判断方法是"全屏白像素 vs 黑像素比例高者为应用"，但该 fixture 是
+**深色主题**（背景 (5,5,5)-(27,27,27)），正常画面本身就 dark 占多数
+→ 被误判成锁屏。实测正常画面：track ROI 有 green=9078 / white=13928，
+同时全屏 dominant 颜色仍是 (10,10,10)/(5,5,5)。
+
+### 真正导致 tap 失败的原因
+**宿主 ability 不在前台**。`harmonios run` 报 "launched independent
+guest HAP"、`surfaceVisible=true`、首帧日志正常，但
+`aa dump -a` 里查不到对应 mission，`uitest uiInput click` 打到启动器，
+`sceneEventPosted=0`、`pendingTouches=0`、无 `HarmoniosTouch` 日志。
+
+显式 `aa start -b fun.oboard.hamintosh -m guest_swiftui_toggle_56353a56
+-a Guest_2d2f4efdAbility` 之后立刻恢复：`valueChanged=1`、
+paints 1→4、`sceneEventPosted=3`、`HarmoniosTouch` 日志出现。
+
+### 正确的屏幕/前台判据（替代错误的像素比例法）
+- 前台：`aa dump -a | grep <bundle>` 有 mission；或
+  `ManagedGuestState.sceneEventPosted` 随 tap 增长；
+- 应用可见：查 fixture 已知 ROI 的特征像素（如 track ROI 的
+  green/red/white 计数），**永远不要用全屏黑白比例**。
+
+## 异步 carender（round 70）—— 设计冲突，默认关闭
+
+把 carender 移到 worker 并持 `CATransaction lock`：主线程只剩
+walk+flush（理论 15-30fps）。**实测失败**：`sceneEventPosted=0`、
+无 touch 日志、paints 停在 1 —— 该锁是全局的，worker 持锁渲染时主线程
+自己的 CA 调用（`layoutIfNeeded`/`displayIfNeeded`/事件派发）被阻塞，
+触摸无法派发。已改为 opt-in（`HM_CA_ASYNC_RENDER=1`），默认走
+async-readback 路径（carender 留主线程，只把 getBytes+present 移出）。
+
+### 附带修复：worker 必须自己发帧记录
+验证器从 hilog 的 `Continuous frame guest=... frames={...}` 取帧，而
+异步路径提前 return 跳过了该日志 → 验收报"tap lacks a presented
+frame"。已在 worker 成功分支补 `LogPresentedFrame()`（同格式），
+使异步帧对验证工具可见。
+
+## 验收流程固化 + 两次冷启动 × 10 切换通过（round 71）
+
+### 可重复流程（`/tmp/toggle-up.sh`）
+1. `aa force-stop` → 清 hilog → `harmonios run <guest>`；
+2. 轮询 `validFrameCount >= 2` 等首帧；
+3. **显式** `aa start -b fun.oboard.hamintosh -m
+   guest_swiftui_toggle_56353a56 -a Guest_2d2f4efdAbility` 保证前台；
+4. 探测 tap 并校验 `sceneEventPosted > 0`（touch 路由判据）。
+
+实测输出：`after launch frames=2 posted=0` → `after probe posted=3` →
+`TOUCH-OK`。这是本轮修掉"锁屏"误判后的可靠入口。
+
+### 验收结果（async readback 构建）
+| 冷启动 | PID | native | swiftUI | steps |
+| --- | --- | --- | --- | --- |
+| 1 | 19576 | **true** | **true** | 10 |
+| 2 | 30767 | **true** | **true** | 10 |
+
+命令：`verify_toggle_native_input.py --track 840 920 230 115
+--state-swatch 180 320 360 90 --off-x 1015 --on-x 965 --y 973
+--rounds 10 --initial-state <由最后一条 valueChanged 的 isOn 决定>`
+
+**经验**：`--initial-state` 必须取 hilog 里最后一条 `valueChanged` 的
+`isOn`；用截图判断会因时序落后而报 "initial callback state disagrees"。
+
+### 同期性能实测（同构建，过渡期）
+| 帧 | walk | flush | render | regions | 合计 |
+| --- | --- | --- | --- | --- | --- |
+| paint=12 | 63.6ms | 30.6ms | 193.3ms | 1 | 287ms |
+| paint=18 | 107.2ms | 46.4ms | 286.8ms | 1 | 440ms |
+| paint=34 | 138.6ms | 52.6ms | 474.8ms | 1 | 666ms |
+
+- 帧号跳跃大（12→18→34，间隔数十秒）= 每次 tap 只出 1-2 帧，其余被
+  idle skip 跳过；用户看到的是"跳变"而非动画。
+- **walk 随层数线性变贵**：静止 vis=16 时 20-34ms，过渡 vis=48 时
+  63-138ms。这是过渡期第一瓶颈。
+- `regions=1` 时 carender 仍 193-474ms（CA 全树 encode 不受脏矩形约束）。
+
+### 结论
+功能验收在异步架构上稳定通过；但**过渡期 287-666ms/帧**离 30fps
+仍远。下一步优先级：
+1. **walk 与层数解耦**（缓存每层的 lookup 结果、按脏子树剪枝）——
+   当前每层 ~15 次 objc 往返；
+2. carender 的全树 encode 是 CA 内部成本，只能靠 GPU 直通或接受；
+3. 让 tap 后出多帧（当前只 1-2 帧）才能形成动画。

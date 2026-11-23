@@ -9,6 +9,7 @@
 // no private method signature is guessed.
 
 #include <algorithm>
+#include <chrono>
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
 #include "../platform/execution_probe/session_state.h"
@@ -246,8 +247,29 @@ constexpr uint64_t kScene3AppleReferenceFnv1a64 = 0x1ff8a71d36a1d74cULL;
 constexpr uint64_t kScene3BackendReferenceFnv1a64 = 0xf30c0f733e400003ULL;
 constexpr size_t kMaxLoggedSelectors = 32;
 
+void Log(const char *level, const std::string &message);
+
+// One-time: log a known function's runtime address so a crash PC in this
+// library can be symbolized against the local .so without /proc access.
+static const bool facadeBaseLogged = [] {
+#if defined(HM_CA_HAS_HILOG)
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+        "facade base marker: Log=%{public}p", reinterpret_cast<const void *>(&Log));
+#endif
+    return true;
+}();
+
 void Log(const char *level, const std::string &message)
 {
+    // INFO diagnostics are off by default: the encode path logs per draw
+    // and per buffer binding (hundreds of hilog writes per frame cost
+    // 30-150ms of the ~150ms render stage). Enable with
+    // HM_CA_FACADE_VERBOSE=1 for per-call traces; errors always emit.
+    static const bool verbose = [] {
+        const char *flag = getenv("HM_CA_FACADE_VERBOSE");
+        return flag && flag[0] == '1';
+    }();
+    if (!verbose && std::strcmp(level, "ERROR") != 0) return;
 #if defined(HM_CA_HAS_HILOG)
     OH_LOG_Print(LOG_APP, std::strcmp(level, "ERROR") == 0 ? LOG_ERROR : LOG_INFO,
         0x484d, "HarmoniosCARenderer", "%{public}s: %{public}s", level, message.c_str());
@@ -255,6 +277,49 @@ void Log(const char *level, const std::string &message)
     std::fprintf(stderr, "HarmoniosCARenderer %s: %s\n", level, message.c_str());
 #endif
 }
+
+// Per-frame facade call accounting: accumulated per category and sampled
+// (and reset) by the render-stage diagnostics so the CARenderer render
+// cost can be attributed to draw calls, buffer/pipeline/texture bindings
+// or other encoder work.
+struct FacadeProfile {
+    std::mutex mutex;
+    uint64_t nsDraw = 0, nsBuffer = 0, nsPipeline = 0, nsTexture = 0, nsOther = 0;
+    uint64_t draws = 0, buffers = 0, pipelines = 0, textures = 0, others = 0;
+    void add(int slot, uint64_t ns) {
+        std::lock_guard<std::mutex> lock(mutex);
+        switch (slot) {
+            case 0: nsDraw += ns; ++draws; break;
+            case 1: nsBuffer += ns; ++buffers; break;
+            case 2: nsPipeline += ns; ++pipelines; break;
+            case 3: nsTexture += ns; ++textures; break;
+            default: nsOther += ns; ++others; break;
+        }
+    }
+    std::string sample() {
+        std::lock_guard<std::mutex> lock(mutex);
+        std::string out = "draw=" + std::to_string(nsDraw / 1000) + "us/" + std::to_string(draws) +
+            " buffer=" + std::to_string(nsBuffer / 1000) + "us/" + std::to_string(buffers) +
+            " pipeline=" + std::to_string(nsPipeline / 1000) + "us/" + std::to_string(pipelines) +
+            " texture=" + std::to_string(nsTexture / 1000) + "us/" + std::to_string(textures) +
+            " other=" + std::to_string(nsOther / 1000) + "us/" + std::to_string(others);
+        nsDraw = nsBuffer = nsPipeline = nsTexture = nsOther = 0;
+        draws = buffers = pipelines = textures = others = 0;
+        return out;
+    }
+};
+static FacadeProfile g_facadeProfile;
+
+class FacadeSlotTimer {
+public:
+    explicit FacadeSlotTimer(int slot) : slot_(slot), start_(std::chrono::steady_clock::now()) {}
+    ~FacadeSlotTimer() { g_facadeProfile.add(slot_,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start_).count()); }
+private:
+    int slot_;
+    std::chrono::steady_clock::time_point start_;
+};
 
 uint64_t StripCode(uint64_t pointer)
 {
@@ -2765,6 +2830,7 @@ void EncoderSetFragmentBufferOffset(void *self, void *, uint64_t offset, uint64_
 void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset)
 {
+    FacadeSlotTimer profileTimer(0);
     if (Kind(indexBuffer) != FacadeKind::Buffer) {
         t_facadeError = "indexed draw received an invalid index buffer";
         Log("ERROR", t_facadeError);
@@ -2811,6 +2877,7 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
 
 void EncoderSetPipeline(void *self, void *, void *pipeline)
 {
+    FacadeSlotTimer profileTimer(2);
     Log("INFO", "encoder setRenderPipelineState");
     const int result = Kind(pipeline) != FacadeKind::Pipeline ? 1 :
         hm_metal_objc_encoder_set_pipeline(Handle(self), Handle(pipeline));
@@ -2831,6 +2898,7 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
 
 void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index, bool fragment)
 {
+    FacadeSlotTimer profileTimer(1);
     std::ostringstream debug;
     debug << "encoder " << (fragment ? "setFragmentBuffer" : "setVertexBuffer")
           << " index=" << index << " offset=" << offset;
@@ -2867,6 +2935,7 @@ void EncoderSetFragmentBuffer(void *self, void *, void *buffer, uint64_t offset,
 
 void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index)
 {
+    FacadeSlotTimer profileTimer(3);
     if (texture && Kind(texture) != FacadeKind::Texture) {
         t_facadeError = "fragment texture binding received a non-texture object";
         Log("ERROR", t_facadeError);
@@ -2926,18 +2995,21 @@ void EncoderDrawCall(void *self, uint64_t primitive, uint64_t start, uint64_t co
 
 void EncoderDraw(void *self, void *, uint64_t primitive, uint64_t start, uint64_t count)
 {
+    FacadeSlotTimer profileTimer(0);
     EncoderDrawCall(self, primitive, start, count, 1, 0);
 }
 
 void EncoderDrawInstances(void *self, void *, uint64_t primitive, uint64_t start,
     uint64_t count, uint64_t instances)
 {
+    FacadeSlotTimer profileTimer(0);
     EncoderDrawCall(self, primitive, start, count, instances, 0);
 }
 
 void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t start,
     uint64_t count, uint64_t instances, uint64_t baseInstance)
 {
+    FacadeSlotTimer profileTimer(0);
     EncoderDrawCall(self, primitive, start, count, instances, baseInstance);
 }
 
@@ -4106,6 +4178,18 @@ int WriteResult(char *json, size_t len, const ProbeReport &report)
 
 } // namespace
 
+// Dirty-region render support: the caller may supply physical-pixel
+// rects so CARenderer only re-renders those areas (addUpdateRect) and
+// the readback only fetches those areas — the rest of the output buffer
+// keeps the previous frame's bytes. NULL/zero count = full frame.
+struct LayerRenderRegion { uint32_t x, y, w, h; };
+static thread_local const LayerRenderRegion *t_layerRegions = nullptr;
+static thread_local uint32_t t_layerRegionCount = 0;
+// Deferred-readback handoff: when non-null, the render call skips getBytes
+// and stores a RETAINED facade pointer to the rendered texture. The caller
+// then reads it back on another thread via hm_ca_renderer_readback_texture.
+static thread_local void **t_deferredTextureOut = nullptr;
+
 extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
     double logicalWidth, double logicalHeight, uint8_t *output, size_t outputSize, char *error, size_t errorSize)
 {
@@ -4118,6 +4202,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         Log("ERROR", "real layer render: " + message);
         return 1;
     };
+    const auto renderEntry = std::chrono::steady_clock::now();
     if (!rootLayer || !output || !width || !height || !std::isfinite(logicalWidth) ||
             !std::isfinite(logicalHeight) || logicalWidth <= 0 || logicalHeight <= 0 ||
             !std::isfinite(width / logicalWidth) || !std::isfinite(height / logicalHeight) ||
@@ -4219,6 +4304,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             return fail("could not set the renderer bounds");
         target.logicalWidth = logicalWidth; target.logicalHeight = logicalHeight;
     }
+    const auto setupDone = std::chrono::steady_clock::now();
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
     using BeginFrame = void (*)(void *, void *, double, void *);
@@ -4271,9 +4357,25 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     if (target.frames.load(std::memory_order_relaxed) < 16)
         Log("INFO", "reusable layer frame mediaTime=" + std::to_string(frameTime));
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"), frameTime, nullptr);
-    if (!SetRect(renderer, "addUpdateRect:", {{0, 0}, {logicalWidth, logicalHeight}}) ||
-        !CallVoid(renderer, "render") || !CallVoid(renderer, "endFrame"))
+    const auto beginFrameDone = std::chrono::steady_clock::now();
+    const auto carenderStart = std::chrono::steady_clock::now();
+    const double pxScale = std::isfinite(width / logicalWidth) && logicalWidth > 0 ? width / logicalWidth : 1.0;
+    if (t_layerRegions && t_layerRegionCount) {
+        bool rectsSet = true;
+        for (uint32_t i = 0; i < t_layerRegionCount && rectsSet; ++i) {
+            const auto &r = t_layerRegions[i];
+            const CGRect logical {
+                {r.x / pxScale, r.y / pxScale},
+                {r.w / pxScale, r.h / pxScale}};
+            rectsSet = SetRect(renderer, "addUpdateRect:", logical);
+        }
+        if (!rectsSet || !CallVoid(renderer, "render") || !CallVoid(renderer, "endFrame"))
+            return fail("CARenderer frame sequence failed");
+    } else if (!SetRect(renderer, "addUpdateRect:", {{0, 0}, {logicalWidth, logicalHeight}}) ||
+        !CallVoid(renderer, "render") || !CallVoid(renderer, "endFrame")) {
         return fail("CARenderer frame sequence failed");
+    }
+    const auto carenderDone = std::chrono::steady_clock::now();
     const uint64_t fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
     if (!fence) return fail("could not create the layer completion fence");
     target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
@@ -4285,6 +4387,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             target.fencesReleased.fetch_add(1, std::memory_order_relaxed);
         }
     } fenceRelease {fence, target};
+    const auto fenceStart = std::chrono::steady_clock::now();
     {
         // No Apple calls while the guest gate is released for the GPU wait.
         GraphicsWaitScope wait;
@@ -4294,13 +4397,49 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             return fail("layer fence commit/wait failed: " + BridgeError());
     }
     MTLRegion region {{0, 0, 0}, {targetWidth, targetHeight, 1}};
+    const auto drainStart = std::chrono::steady_clock::now();
     if (!DrainReadyCommandBuffers()) return fail("could not deliver completed command-buffer notifications");
+    const auto drainDone = std::chrono::steady_clock::now();
     void *getBytes = Lookup(target.texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
     if (!getBytes) return fail("layer texture readback is unavailable");
     t_facadeError.clear();
     using GetBytes = void (*)(void *, void *, void *, uint64_t, MTLRegion, uint64_t);
-    reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-        output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
+    const auto fenceDone = std::chrono::steady_clock::now();
+    // Readback stays ONE whole-frame call even when the update rects were
+    // restricted: getBytes is dominated by fixed per-call cost (staging
+    // buffer, copy submit, fence wait, map), not by bytes. Measured on the
+    // counter fixture (11%-area dirty rect):
+    //   full frame, 1 call     : 23.5ms
+    //   region, narrow pitch   : 78.1ms
+    //   region, full-width band: 55.3ms
+    // Per-region reads are therefore a net loss; the win from dirty rects
+    // is on the CARenderer side (carender 365ms -> 69.5ms, draws 6 -> 2).
+    if (t_deferredTextureOut) {
+        // Hand the rendered texture to the caller's worker thread. The
+        // fence above already completed, so its contents are final; the
+        // worker owns this retain until it releases it.
+        void *kept = CallObject(target.texture, "retain");
+        *t_deferredTextureOut = kept;
+    } else {
+        reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+            output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
+    }
+    const auto readbackDone = std::chrono::steady_clock::now();
+    {
+        using Ms = std::chrono::duration<double, std::milli>;
+        const auto frames = target.frames.load(std::memory_order_relaxed);
+        static unsigned renderStageLogs = 0;
+        if (renderStageLogs < 12 || (frames & 0xF) == 2) {
+            ++renderStageLogs;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock", "render stages frame=%{public}llu setup=%{public}.1fms beginFrame=%{public}.1fms carender=%{public}.1fms fence=%{public}.1fms drain=%{public}.1fms getBytes=%{public}.1fms %{public}s",
+                (unsigned long long)frames, Ms(setupDone - renderEntry).count(),
+                Ms(beginFrameDone - setupDone).count(),
+                Ms(carenderDone - carenderStart).count(),
+                Ms(fenceDone - fenceStart).count(),
+                Ms(drainDone - drainStart).count(), Ms(readbackDone - fenceDone).count(),
+                g_facadeProfile.sample().c_str());
+        }
+    }
     if (!t_facadeError.empty()) return fail(t_facadeError);
     if (target.frames.load(std::memory_order_relaxed) < 16) {
         std::vector<void *> textures;
@@ -4325,6 +4464,67 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     target.poisoned.store(false, std::memory_order_release);
     if (error && errorSize) error[0] = 0;
     return 0;
+}
+
+/// Region-limited layer render: same as hm_ca_renderer_render_layer but
+/// `regions` (physical-pixel x,y,w,h quadruples) limits both the CARenderer
+/// update rects and the texture readback. The output buffer must still be
+/// a full frame; untouched bytes keep their previous content.
+/// Renders the layer tree and returns a RETAINED texture instead of copying
+/// pixels out. The caller must pass the handle to
+/// hm_ca_renderer_readback_texture and release it afterwards.
+extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    char *error, size_t errorSize, void **outTexture)
+{
+    if (!outTexture) return 1;
+    *outTexture = nullptr;
+    uint8_t dummy = 0;
+    t_deferredTextureOut = outTexture;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
+    t_deferredTextureOut = nullptr;
+    if (result != 0 && *outTexture) {
+        CallVoid(*outTexture, "release");
+        *outTexture = nullptr;
+    }
+    return result;
+}
+
+/// Releases a retain taken by hm_ca_renderer_render_layer_deferred.
+extern "C" void hm_ca_renderer_release_texture(void *texture)
+{
+    if (texture) CallVoid(texture, "release");
+}
+
+/// Copies a texture produced by hm_ca_renderer_render_layer_deferred into
+/// BGRA rows. Runs on any thread (no CA objects are touched).
+extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
+    size_t outputSize, uint32_t width, uint32_t height)
+{
+    if (!texture || !output || !width || !height ||
+            outputSize < static_cast<size_t>(width) * height * 4) return 1;
+    void *getBytes = Lookup(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
+    if (!getBytes) return 1;
+    const MTLRegion region {{0, 0, 0}, {width, height, 1}};
+    using GetBytes = void (*)(void *, void *, void *, uint64_t, MTLRegion, uint64_t);
+    reinterpret_cast<GetBytes>(getBytes)(texture,
+        Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
+        output, static_cast<uint64_t>(width) * 4, region, 0);
+    return t_facadeError.empty() ? 0 : 1;
+}
+
+extern "C" int hm_ca_renderer_render_layer_region(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
+    double logicalWidth, double logicalHeight, uint8_t *output, size_t outputSize, char *error, size_t errorSize,
+    uint32_t regionCount, const uint32_t *regions)
+{
+    t_layerRegions = reinterpret_cast<const LayerRenderRegion *>(regions);
+    t_layerRegionCount = regions ? regionCount : 0;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, output, outputSize, error, errorSize);
+    t_layerRegions = nullptr;
+    t_layerRegionCount = 0;
+    return result;
 }
 
 static int RunProbeEntry(char *json, size_t len, int scene)

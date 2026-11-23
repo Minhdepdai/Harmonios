@@ -874,6 +874,23 @@ napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
 }
 napi_value PrivateDiagnosticState(napi_env env,napi_callback_info) {return Text(env,hm_private_guest_diagnostic_state());}
 
+// Liquid Glass switch (host Settings tab). Default OFF; applies to the
+// guest render path on the next frame without restarting the guest.
+napi_value SetLiquidGlassEnabled(napi_env env,napi_callback_info info) {
+    size_t argc=1; napi_value args[1];
+    if(napi_get_cb_info(env,info,&argc,args,nullptr,nullptr)!=napi_ok||argc!=1) {
+        napi_throw_type_error(env,nullptr,"Expected enabled boolean"); return nullptr;
+    }
+    bool enabled=false;
+    if(napi_get_value_bool(env,args[0],&enabled)!=napi_ok) {
+        napi_throw_type_error(env,nullptr,"Expected enabled boolean"); return nullptr;
+    }
+    hm_liquidGlassEnabled.store(enabled,std::memory_order_relaxed);
+    napi_value result;
+    napi_get_boolean(env,enabled,&result);
+    return result;
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -889,6 +906,7 @@ napi_value Init(napi_env env, napi_value exports)
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"setLiquidGlassEnabled",nullptr,SetLiquidGlassEnabled,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

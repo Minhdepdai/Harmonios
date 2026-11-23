@@ -19,7 +19,14 @@ namespace hm::probe {
 
 void InstallExceptionObserver();
 void InstallGuestSceneEventSource();
+struct GuestSceneCalls;
+bool EnsureGuestDisplayConfiguration(GuestSceneCalls &, void *screen);
+void *CreateGuestDisplayConfiguration(GuestSceneCalls &, bool *valid);
 void *AppleHidManagerForClient(void *, void *, void *token);
+void *AppleHidObserverForClient(void *, void *, void *token);
+void *CreateAppleHidDeliveryManager(GuestSceneCalls &);
+bool InstallGuestLocalRendering(GuestSceneCalls &);
+bool PublishGuestVisibility(GuestSceneCalls &, void *scene, bool visible);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);
 void DumpGuestConnectionClass(const char *name);
 struct WorkspaceBlockDescriptor {

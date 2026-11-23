@@ -32,10 +32,17 @@ void ConfigureHostDisplay(HmProcess *process)
     if (!library) return;
     using GetInt = NativeDisplayManager_ErrorCode (*)(int32_t *);
     using GetFloat = NativeDisplayManager_ErrorCode (*)(float *);
+    using GetRate = NativeDisplayManager_ErrorCode (*)(uint32_t *);
     auto getWidth = reinterpret_cast<GetInt>(dlsym(library, "OH_NativeDisplayManager_GetDefaultDisplayWidth"));
     auto getHeight = reinterpret_cast<GetInt>(dlsym(library, "OH_NativeDisplayManager_GetDefaultDisplayHeight"));
     auto getScale = reinterpret_cast<GetFloat>(
         dlsym(library, "OH_NativeDisplayManager_GetDefaultDisplayVirtualPixelRatio"));
+    auto getRate = reinterpret_cast<GetRate>(
+        dlsym(library, "OH_NativeDisplayManager_GetDefaultDisplayRefreshRate"));
+    uint32_t refreshRate = 0;
+    if (getRate && getRate(&refreshRate) == DISPLAY_MANAGER_OK) {
+        hm_process_set_display_refresh_rate(process, refreshRate);
+    }
     int32_t width = 0, height = 0;
     float scale = 0.0f;
     if (getWidth && getHeight && getScale &&

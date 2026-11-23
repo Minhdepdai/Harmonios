@@ -1,9 +1,400 @@
-# 开发续接入口（更新至2026-11-20）
+# 开发续接入口（更新至2026-11-22）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+最新 `ios-snapshot-hold-event` 真机证据：八秒按住时，action 返回后经
+scene Mach 事件采样，原生形变帧在源端 Up 前 3.938 秒真正呈现。
+截图有红色矩形和黑区溢出。续测定位到按住补帧可能阻塞在显式
+`CATransaction.flush()`；跳过它虽能及时呈现，却缺少按压形变。
+已恢复手机的 `ios-snapshot-bitmap-publish` 基线，保留原事件探针和
+两份新对照。移到 RunLoop `BeforeSources` 仍卡在同一提交链；继续追
+AnimationKit 提交处理器内的客体互斥锁。真机证实 Darwin 301 返回
+`ENOSYS` 后原生线程持续重试，已新增私有 firstfit 等待与唤醒候选。
+设备目前保留 firstfit 诊断包；第三次冷启抓到同一互斥地址的真实
+302 唤醒和 301 成功返回，八秒诊断长按的形变帧在 Up 前呈现。
+普通长按新对照：冷启命中镜片并进入动作，但动作约 1.89 秒，返回时
+Up 已排队；开启后再按右侧滑块虽命中镜片，同一观测窗内未进入动作。
+热态识别器已重置并收到触点；新定时器有效，但五秒松手前已逾期
+3.49 秒仍未投递。新对照确认冷、热两次都注册在当前 Default mode；
+热态 Up 前仍有效且逾期 3.69 秒。手机保留 `ios-snapshot-hold-mode-audit`；
+Mach 对照中冷态有 arm 和接收，热态触点期间主线程未见重新 arm，
+并反复从另一端口超时。新对照把热态两个 mode 的最早到期项关联到
+按下前已设的 Mach 截止时间；该项一直逾期。手机保留
+`ios-snapshot-hold-dequeue-audit`。跨触点接收追踪只看到 worker 的
+`0x5003` 定时器出队，未看到主线程旧端口出队。动态探针证实热态旧
+截止时间仍在原 port set，主线程却反复等另一端口。设备保留
+`ios-snapshot-hold-wait-stack`。超时栈来自 UIKit 更新回调内投递新触点，
+其 `sendEvent:` 进入系统日志配置刷新。仅交给 scene 事件源会使第二次
+触摸积压，已撤回。日志配置接收是每秒限频的零超时轮询。新对照中热态
+UIKit 更新持续推进，却没有外层 RunLoop 的定时器和等待回调。手机保留
+`ios-snapshot-hold-loop-activities`。隔离 mode 能让热态识别器在 Up 前
+进入 Began，但原生动作仍到 Up 后才派发；额外更新手势环境也未提前。
+动态查找 `_sendActions` 未命中；经入口字节校验的原生调用在热态五秒
+按住时提前呈现约 70ms，但松手后 UIKit 重复派发 Began。临时方案已撤，
+新栈把松手后的派发定位到 Gestures 图更新与 UIKit 的节点阶段回调；
+提前调用绕过了这段路径，复测呈现晚于源 Up 约 72ms。热态定时器
+触发后，UIKit 环境的原生待更新查询仍为 0；继续查 Gestures 节点
+调度与环境待更新集合之间的关系，见专题末尾。
+普通长按、过渡几何及完整同包回归仍未通过。
+【11-22 22:30 lead 复核】最新 `ios-snapshot-hold-graph-mark-abi`：
+隔离 mode timer 后显式 `setGestureNeedsUpdate:` resolved=1 但
+`_hasGesturesNeedingUpdate` before/after/updated 全 0，原生动作仍到
+Up 后才派发——显式标记手势图无效，该路径关闭。已补记
+toggle-update-phases-2026-11-22.md 末尾。
+【11-22 22:55 用户决策转向】Liquid Glass 暂不攻克：Settings Tab 开关
+（默认关）已落地（全局原子+渲染剥离+NAPI+UI 卡片+模板接线，HSP
+11172902…+HAP 已装）。效率基线：冷启 27.4s、paints 132s 仅 3 帧
+（0.02fps）、**UIKit updates ~26fps 持续但绘制饥饿——节奏脱钩是根因**。
+详见 docs/runtime-efficiency-2026-11-22.md。
+【11-22 23:25 绘制节奏对齐已落地】tap 完成点置 countdown=60（覆盖
+内联与 phase-2 两条派发路径——run1 证明 phase-2 路径会输竞态）+
+countdown 期间每更新绘制。实测 tap 后 60 帧连续出帧 ✓。单帧成本分解
+（新增 walk/render/present + carender/fence 分段计时）：walk 45ms +
+render 155ms（冷首帧 1116ms 管线编译）+ present 90ms ≈ 290ms ≈
+3.4fps。已知脆弱点：更新流偶发停滞（guest 空闲时 tap 无法注入）。
+下一步：render 分解（管线缓存/提交批次/readback）、present 保留副本
+按需化、更新停滞确定性修复。
+【11-23 00:30 视觉修复】用户报告 ON 态"变蓝+阴影杂色"：指示条变蓝为
+fixture 设计（红条转蓝）；拇指蓝色块 (0,0,254) = lens backdrop 采样错
+误内容裸露。修复：glass 关闭时隐藏 _UILiquidLensView 子树（精灵图条
+带呈现完整开关）。实测：绿轨 19201（完整）、蓝块 0、杂色 12605→144、
+OFF 往返正常。
+【11-23 00:45 present 优化落地】诊断哈希 4 帧节流 + walk 缓存
+（contents/bounds/scale 未变跳过 renderInContext）。实测 present
+45-92ms → **5-10ms（3/4 帧）**，全量帧峰值 107ms；每帧合计 ~150-270ms
+≈ 4-6.5fps。功能验证 2 tap/2 回调/OFF 态/无蓝块 ✓。
+【11-23 01:40 render 分解闭环】facade 逐类计时 + carender 五段插桩 +
+flush 计时全部对账闭合：walk 40-64 + flush 12-18 + setup 0.2 +
+beginFrame 13-14 + carender 21-30（facade 19ms/112 draws）+ fence 8-10
++ drain 1 + getBytes 27-29 + present 5-12 ≈ **130-180ms ≈ 6-8fps**
+（起点 290ms/3.4fps）。INFO 日志 gate（HM_CA_FACADE_VERBOSE）。
+下一轮：walk objc 批量化、getBytes staging 缓存、pipeline 去重。
+【11-24 02:00 验收流程固化 + 两次冷启 10 切换通过】固化
+/tmp/toggle-up.sh：force-stop → run → 轮询 validFrameCount≥2 → **显式
+aa start 到 guest ability** → 探测 tap 校验 sceneEventPosted>0
+（实测 posted 0→3）。async readback 构建两次冷启动各 10 次切换全部
+通过（PID 19576 / 30767，native+swiftUI 双 true）。经验：
+--initial-state 必须取 hilog 最后一条 valueChanged 的 isOn（截图判断
+会时序落后）。同期性能：过渡帧 walk 63-138 + flush 30-52 + render
+193-474 = **287-666ms/帧**；帧号跳跃说明每次 tap 只出 1-2 帧（其余被
+idle skip），视觉是跳变不是动画。第一瓶颈是 **walk 随层数线性变贵**
+（vis 16→48 时 20-34ms→63-138ms）。下一步：walk 与层数解耦（缓存
+lookup、脏子树剪枝）+ 让 tap 后多出帧。
+【11-24 01:00 重要纠正：不存在"锁屏干扰"】用户指出屏幕从未锁定，复核
+确认此前多轮"锁屏"结论全部作废——我的判据是"全屏白/黑像素比例"，但该
+fixture 是深色主题（背景 (5,5,5)），正常画面本身 dark 占多数。
+**真实原因：宿主 ability 不在前台**（harmonios run 后 aa dump 无
+mission、sceneEventPosted=0、无 HarmoniosTouch 日志）；显式
+`aa start -b fun.oboard.hamintosh -m guest_swiftui_toggle_56353a56
+-a Guest_2d2f4efdAbility` 后立即恢复（valueChanged=1、paints 1→4、
+posted=3）。正确判据：前台看 aa dump mission / sceneEventPosted 增长，
+可见性看 fixture ROI 特征像素，**禁用全屏黑白比例**。
+另：异步 carender（worker 持 CATransaction lock）实测失败——锁是全局
+的，阻塞主线程 CA 调用致触摸无法派发（posted=0），已改 opt-in
+HM_CA_ASYNC_RENDER，默认走 async readback。并修复异步路径不打印
+"Continuous frame" 导致验证器看不到帧的问题（worker 补 LogPresentedFrame）。
+【11-24 00:00 静止零渲染 + walk skip】新增 `sceneLastWalkHadDirty`
+前置短路：无 tap/countdown/sceneNeedsFrame/几何变化且上次无脏矩形时连
+walk 一起跳过（省 20-34ms）。静止实测 paints 稳定 1、Paint stages 1
+条、Continuous frame 0 条 = 零渲染零 walk；进程 CPU 经 python 解析
+/proc stat 为 **15%**（此前用设备不存在的 awk 误得 65%，已更正；设备
+上请用 python 读 /proc）。静止 CPU 剩余 15% 来自 guest 自身 UIKit
+更新循环（26 次/秒）与陷阱钩子，与帧率无关。像素级验收仍被锁屏阻塞
+（unlock.sh 4 次仍 LOCK，疑有密码）。
+【11-23 23:00 异步 readback 落地】把 render 拆成
+`render_layer_deferred`（渲染+retain 纹理，跳过 getBytes）与
+`readback_texture`（纯 getBytes，任意线程），主线程在 worker 空闲时
+（textureBusy CAS）走 deferred 并立即返回，worker 做 getBytes+present+
+release；worker 忙时回退同步（防目标纹理竞争）。逃生阀
+HM_CA_SYNC_READBACK=1。实测主线程 getBytes 25-30ms→**0**、
+render 52-65→**28.0ms**、单帧 94-129→**75.1ms(13.3fps)**；worker
+并行 getBytes 24.5-49.6ms。功能链验证：valueChanged=2、paints 1→11、
+validFrameCount=12、async readback ok=1。像素级验证被锁屏阻挡待补。
+下一步：GPU 直通（dma_buf）或 carender 移入 worker（需 CATransaction lock）。
+【11-23 22:00 异步 presenter 落地（异步架构第一步）】新增
+`presentSlot` + worker 线程：主线程 `SubmitFrameToPresenter` 拷贝后立即
+返回，worker 绑定 `GuestSessionScope` 执行 present；队列深度 1（最新帧
+胜出）；逃生阀 HM_CA_SYNC_PRESENT=1；`StopPresentWorker` 在
+CancelGuestSession 里 join。实测 present **5-47ms（峰 91）→ 3.0-4.1ms**，
+首帧/tap/启停循环均正常（paints=1、valueChanged=1、validFrameCount=13
+、重启后正常）。该步验证了 thread_local 绑定、无 gate 的 host 调用、
+slot 队列三项机制——**下一步异步 getBytes（25-30ms）可复用同一框架**。
+【11-23 21:00 flush 可省性实验（负结果）】`HM_CA_SKIP_FLUSH=1` 实测：
+flush 降到 0.0ms 但 render 从 104-170ms 涨到 170-1000ms——工作量搬进
+CARenderer beginFrame，净收益为负。**flush 不能省**。开关保留 opt-in、
+默认关闭，已恢复并验证基线正常（首帧 paints=1、flush 143.5ms）。
+已排除的架构路径：CG 直达（guest 异常）、跳过 flush（成本搬移）、
+分区 getBytes（固定开销主导）。剩余唯一有效方向 = 异步渲染线程；
+约束：CurrentSession thread_local（需 GuestSessionScope）、Metal 受
+guestGateHeld gate、CARenderer 跨线程需 CATransaction lock。
+【11-23 20:00 CG 直达渲染实验（负结果）】尝试用 CALayer
+`renderInContext:` 一次光栅化整树，绕过 carender(45-80)+getBytes(25-30)
++flush(18-39) 三段同步成本。实现为 `HM_CA_CG_DIRECT=1` opt-in。默认
+开启后 guest 立即 `dyld-returned-unexpectedly`（无 CA 事务上下文的裸
+renderInContext 会让主线程异常返回）。已恢复默认 OFF 并验证正常
+（首帧 paints=1、running）。将来若重试必须在 CATransaction lock +
+显式 flush 保护下调用。
+【11-23 19:00 层增删标脏（+46% 过渡帧改善）】修复层首次出现/消失不
+标脏：`lastWindowFrames` 改为带 generation，首次出现标脏、walk 后扫描
+未更新层标旧矩形并移除。实测 dirty 收集 6→15、过渡第 3 帧 render
+194→**104ms**。另尝试 walk 的 objc 事实复用（LayerFacts），仅 -10%，
+说明 walk 成本在 layoutIfNeeded/displayIfNeeded 与 trampoline 固定
+开销，不再深挖。效率总账：静止 0 帧 CPU 15%、切换后 9 帧（原 60）、
+过渡 render 104ms、稳态 98-155ms(6.5-10fps)。30fps 仍需异步渲染
+线程 + GPU 直通。
+【11-23 18:00 countdown 收敛 + 过渡期实测】修复"过渡结束仍强画 60 帧"
+（连续 2 次无脏矩形即清零 countdown），tap 后总帧数 60→9。过渡期
+脏矩形首次命中：paint2 moved=3 dirty=6/1/148824 verdict=2、paint3
+moved=2 4/1/69849 verdict=2。收敛后稳态单帧 walk 21-42 + flush 18-23
++ render 45-54 + present 3-47 = **98-155ms ≈ 6.5-10fps**。发现"层首次
+出现（16→32）未标脏"导致该区间无区域化收益，需补标脏。30fps 结论：
+微优化可到 70-90ms(11-14fps)，稳定 30fps 必须异步渲染线程 + GPU 直通。
+锁屏干扰：timeout 设置无效，用 /tmp/unlock.sh（带校验）后 10 秒内采集。
+【11-23 17:00 脏矩形+区域渲染定量结论】用 Counter 定时器文本更新
+（无需触摸）验证脏矩形命中：dirty=1/1/489854 verdict=2 regions=1。
+`addUpdateRect` 区域化有效：carender 383→81ms、draw 6→2，保留。
+**分区读回是负优化**（getBytes 固定 per-call 开销主导：全帧 23.5ms vs
+窄 pitch 78ms vs 全宽 band 55ms），已回退为单次全帧读回。
+到 30fps 的硬约束：carender 80ms（CA 全树 encode）+ getBytes 25-30ms
+均为同步主线程，单帧下限 110-130ms(8-9fps)。**必须架构改动**：
+①异步渲染线程（walk+carender+readback+present 移出主线程、双缓冲）
+②GPU 直通呈现（dma_buf 导入，删掉两次 14.5MB 拷贝）。
+【11-23 16:00 静止帧跳过（效率重大修复）】`Paint stages` 新增
+dirty 诊断后发现：画面静止时 dirty=0 却仍每帧重跑
+walk+flush+render+present≈140ms（90 秒 149 帧无用重绘）。修复：
+walk 后无脏矩形且已有前帧、非 postInput/countdown 时整帧跳过
+（`sceneIdleSkips`，逃生阀 HM_CA_NO_IDLE_SKIP）。实测静止
+paints 66→149 变为**停在 1**，**宿主 CPU 90%→15%**。待测：过渡期
+dirty/verdict（当前屏幕锁屏 swipe 解不开，疑设备有密码，需解锁后
+采集）；regions>0 后 getBytes 24-29ms→~2ms，目标过渡期 140ms→<60ms
+再冲 30fps。
+【11-23 07:30 同包复验】Navigation ✅（navigationArrived=1+绿详情）、
+双 Counter 观察 ✅（145s 双活 A ticks102/HTTP261 B 45/162 后台31.8s）、
+双 Counter 输入 ✅（10 交叉）。显示验收 ⛔ 被间歇性空闲 SIGSEGV 阻塞
+（三次同 PC 0x5acd11c824，guest 空闲数分钟后死）。已加 base-marker
+（Log=0x6055addf08/静态 0x79df08）待下次崩溃符号化。锁屏假象排除
+（wakeup 后需上滑解锁）。
+【11-23 03:20 Liquid Glass 关闭的正确实现】用户纠正：应回退 iOS 18
+样式（系统主题开关）。落地：Info.plist 键 UIDesignRequiresCompatibility
+（缓存 rel 0x92d7690 SwiftUICore 区确认存在）——runtime 加 plist 依赖
+导出 hm_guest_patch_design_compatibility，guest 启动前按 Settings 开关
+改写 Info.plist（幂等）。验证：层树 _UILiquidLensView=0（玻璃管线彻底
+不存在）、绿轨 19201 完整、无蓝块无杂色、回调正常。兼容模式即 iOS 18
+风格渲染路径——玻璃性能问题从源头消失。
+【11-23 04:30 核心验收达成 ✓】design-compat 构建（eee1bc7f）两次冷启
+各十次切换：compat-cold1（PID 61729）与 compat-cold2（PID 1933）
+nativeToggleInputAcceptance=True + swiftUIBodyAcceptance=True 全过
+（verify_toggle_native_input.py --rounds 10）。遗留：冷启 2 首次尝试
+空闲期崩溃（0x5acd11c824，累计探针偶发，重启后通过）。待办：同包
+Navigation + 双 Counter 复验。
+
+最新附件副本候选 `ios-snapshot-late-frame` 已在同一签名 HSP 上通过 Toggle
+两次独立冷启各十次状态更新、Navigation Push、双 Counter 后台计时、HTTP、
+动态画面及十次交叉输入。滑块呈现树到达正确位置后，重复渲染的像素仍停在
+左侧；过渡圆角和长按原生玻璃未通过。见 `toggle-update-phases-2026-11-22.md`
+末尾“补帧与两轮冷启动”。
+
+后续真机追踪已把滑块离屏纹理串到屏幕合成：开/关两方向的合成坐标都落后
+一次切换。第四帧新建 CARenderer 并重跑离屏链仍复现。已恢复安装上述同包
+基线；续查图层动画时钟、祖先变换与 CAContext 提交，见同专题末尾。
+
+采样时间对照：滑块模型与呈现层的全局位置均已到位；CARenderer 采样
+时间加 1 秒仍失败。恢复真实时钟后，一次点击的五张呈现图同哈希，补帧
+也未恢复。已恢复同包基线，续查位置和动画向 CAContext 渲染树的提交。
+
+CAContext 真机对照：绑定、根层和 CARenderer 三者读取同一上下文，
+首点后提交编号 8→10 仍停在旧滑块坐标。已恢复基线；下一步按滑块
+render ID 读取单层的渲染树几何，见同专题末尾。
+
+已按 render ID 证实新坐标进入渲染树：首点后渲染矩形 x=24，第四帧
+最终绘制仍从旧全局 x=245 开始。已恢复基线；续查渲染侧动画采样与绘制
+节点几何，见同专题末尾。
+
+首点后渲染树仅滑块出现 4 个呈现修饰器；滑块和五层祖先无普通动画。
+第四帧前发布修饰器组未改变旧坐标，已恢复安装基线。续查修饰器发布端和
+读取端的共享内存与位置值，见同专题末尾。
+
+已定位滑块滞后到修饰器的发布：两端共享内存相同，新位置只写入待发布
+槽。第四帧调用原生发布后，真机绘制从 x=245 移到 x=267。下一步修复
+正常发布路径；单点对照不等于完整验收。见同专题末尾。
+
+真机原生发布跟踪：两次原生组发布都早于状态回调，回调后未见再次发布。
+按写入补发候选的短点进入长按识别，未到达回调或补发验证；已恢复基线。
+续查最终写入者和发布时序，见同专题末尾。
+
+`ios-snapshot-bitmap-publish` 同包两次冷启各十次状态更新通过，截图
+滑块左右落位；Navigation Push、双 App 动态画面与十次交叉输入通过，
+独立 HTTP 回执证实每次交叉输入期间后台计时继续。手机保留此候选。
+过渡圆角、长按、Navigation 返回及后台长窗口待验，见同专题末尾。
+
+同包长按已触达 UIKit 识别器；松手前两张呈现图未显示可验证的玻璃变化。
+短点关闭连拍只采到两种轨道像素。后台证据补核了 B 就绪后 30 秒窗内
+两边计时与 HTTP，自动返回仍无回执。下一步查按住期间的更新与呈现。
+
+识别器 began 后、Up 前的有界补帧确实呈现，但滑块矩形和核心像素仍未
+显示 Glass。已恢复 bitmap 发布候选；续查 UIKit 识别器 action 和按压
+状态写入，见同专题末尾。
+
+已确认按住时 UIKit 执行真实 `pressed=1`，但先前按住帧早于此动作。
+仅请求 RunLoop 或等待 UIKit 更新结束均未在松手前采到后续帧。已恢复
+bitmap 发布候选；续查按压过渡返回后的调度，见同专题末尾。
+
+直接采样对照确认长按 began action 返回时 Up 已进入待投递队列，
+因此采帧没有执行。已恢复 bitmap 发布候选；续查 action 内的耗时，
+见同专题末尾。
+
+真机复现首次滑块按压过渡 1.84–1.88 秒，其中第二次实测线程 CPU
+1.61 秒、会话 TLS trap 增加 38,449 次。已恢复 bitmap 发布候选；续查
+首次过渡调用链和 TLS 成本，见同专题末尾。
+
+关闭信号站点表后首次按压过渡仍约 1.83 秒、线程 CPU 1.60 秒。
+已恢复 bitmap 发布候选。该对照排除站点表是主要瓶颈，但未量化信号
+往返；续查首次原生过渡的调用栈与 TLS 实际成本。
+
+同包连续采样已定位首次按压进入 UIKit `setLifted` 与 `actuallySetLifted`，
+并记录宿主信号边界。原始采样和时间窗见同专题末尾；续查该路径冷启动
+工作与信号往返成本，完整视觉验收仍未通过。
+
+重分析真机栈将抬升内部分为子视图插入/安全区路径与 PrototypeTools
+设置读取路径。两者栈样本不重叠；使用同专题末尾的工具复现统计，
+下一步分别测量首次和再次调用。
+
+真机两次冷启验证原生 Flex 设置预热将首次按压过渡缩短至 1.39–1.50 秒，
+仍晚于 Up；默认路径未启用预热，手机已恢复 bitmap 发布包。续测子视图
+插入和安全区计算，见同专题末尾。
+
+首次按压实测 1783ms：视图插入 335ms，内含安全区查询 108ms；约
+1448ms 在所测插入之外。已恢复签名基线，下一步查抬升剩余开销。
+
+同包 HDC `uinput` 五秒静止长按确认实际接触 5.041 秒，最后按住帧到
+Up 仍有 4.327 秒无新帧，形变 draw 晚于 Up。需独立验证首次过渡返回与
+按住刷新时机；原始截图和日志见同专题末尾。
+
+直接采帧候选在五秒对照中进入原生形变绘制，但完整呈现晚于源端 Up
+约 70ms；八秒对照卡在直接刷新，积压触摸。已恢复 bitmap 发布包。
+续查 action 外的提交与调度点，详见同专题末尾。
+
+最新同包复验读 `toggle-candidate-2026-11-22.md`。上一轮 TSD 签名候选
+的 Toggle 短点再次回调但无新帧；同包 Navigation push 已呈现绿色详情。
+同包双 Counter 同 PID 后台计时、HTTP、六张动态画面与十次交叉点击通过。
+新增动画对照：关闭 UIView 动画后单次冷启十次短点均更新内容；恢复动画
+并先调用 CADisplay.updateDisplays 仍失败。两个实验已撤回，设备装回
+同包回归候选。日志、哈希及复现细节见同记录末尾。
+原生登记入口在首帧后能读到显示 ID 1，但 currentMode 还是 0×0，
+动画开启的 Toggle 仍无回调后帧。临时探针已撤回，续查模式填充而非列表发现。
+本轮请求侧证据与尚缺的服务端确认见 `display-info-wire-2026-11-22.md`。
+服务端计数现在确认请求、有效回复构造、入队与 guest 收取四阶段均完成；
+回调后仍未呈现新帧。下一步核对 QuartzCore 消费的 mode/rate 字段，见
+`display-info-service-counters-2026-11-22.md`。
+已修正 24 字节 rate OOL 描述符与正文长度不匹配；真机 QuartzCore 读回
+1272×2860、60 Hz，FBS 采用保留 CADisplay 的 3.5 倍配置。PID 63161
+仍复现回调后停帧，继续查实际调度 tick；证据和包哈希见同文档末尾。
+后续续接已看到 Toggle 回调后 UIKit 时钟仍以约 60 Hz 推进；
+`BeforeSources` 只增加回调前帧。`native-before-sources` 同包 Navigation
+push 到绿色详情页，双 Counter 后台计时、HTTP 和十次交叉点击通过。
+较新的 `native-post-update-layout` 真机已在动画开启时呈现蓝色 SwiftUI 状态条，
+轨道仍为尖角、滑块未到位且缺单条回调记录。最新证据、包哈希和续接命令见
+`toggle-update-phases-2026-11-22.md`。
+
+最新 Mac 圆角对照已确认四次 draw 的索引和 52 个顶点位置一致；原生
+与桥接在合成前的中间纹理已分叉，桥接 GPU blit 与 CPU 读回均全零。
+原生通过全区域门槛，桥接仍漏填 796px。复现与下一步见同专题末尾。
+未改设备安装，Toggle 完整门槛和同一新包的回归仍未验收。
+
+更新：跳过角区 draw 后两端为相同矩形。原生角区 shader 读取目标色，
+无 fetch 的桥接版本以 NaN 取代。Mac 专用 shader 改用固定混合后，热帧
+与原生像素完全一致；冷帧仍走 `Xgc` 并漏填 796px。续查覆盖冷帧的降级，
+复现与负对照见同专题末尾，未生成真机候选。
+
+## 2026-11-21 恢复基线复核
+
+重新计算两份签名包 SHA-256，均与原记录一致。联合恢复点是
+`artifacts/navigation-20261120/native-touch-rehit-build/runtime-1000041.hsp`
+（`b145393ba162879f610a5d186edeb464cc31e95729cea5eec26425e8d438c48c`）。
+此包已有真机 Navigation push 回调与绿色详情页，还有单宿主双 Counter
+后台计时、HTTP 和十次交叉点击。Navigation 返回仍未通过，Toggle 也
+未完成。恢复命令和双 App 证据见 navigation-2026-11-20.md 的 rehit
+段。场景恢复实验包 `scene-shared-display-build`（`9774e0d1…e0fc`）
+单独保留，已有 Toggle 建窗和原生回调证据。
+
+实验记录末尾是 run67，磁盘另有 run68–70。按 PID 核对原始日志，
+run68、69 各有一次 `valueChanged isOn:true`。run70 日志中 PID 53793
+有四帧、40 条待处理触摸，未见切换回调。恢复 HDC 连接后，读取同一
+PID 的设备状态，Toggle 仍保留四帧与 40 条待处理触摸，前台 Navigation
+有效帧为 0。此次只读取现场，未替换安装包。run67 的客体崩溃和 run70
+的输入积压支持将直接改写时钟槽、调度入口的实验留在候选区。
+显示时序与 ImageQueue 的关系仍需观察实际调用和画面变化，字符串、
+计数下降和写回读值不足以证明动画能完成。
+
+续接已从 run70 日志确认，延迟时序写入的地址实际是
+`_UILiquidLensView`。保留实验产物并冻结新对照，移除 UIKit 对象、
+时钟槽和 stub 的实验写入。对照首帧和 263 字节原生显示查询复现。
+触摸仍会积压，首轮混入先到的触摸，按同 PID 日志排除作短点验收。
+同包冷启动对照和截图判定见 toggle-input-2026-11-21.md 开头。
+第二次冷启 PID 56133 的隔离短点已完成，Down/Up 均送达，原生回调
+为 true，队列归零。两张触摸后帧均早于回调，回调后 SwiftUI 状态条
+和轨道未变。已按同一 PID 保留截图、日志和主线程采样。
+
+本轮续接复核：设备 `10.0.0.140:37269` 在线；开始时可用磁盘约81GiB，
+结束时约76GiB，Rust `runtime/target` 现为1.4GiB并保留复用。工作区
+仍在 main 且有大量既存暂存/未暂存改动，未清理或覆盖。8字节
+DisplayInfo mode descriptor 的签名包 `bb9827cd…c14f0eba` 启动后在首帧
+前终止，fault PC `0x60801ca90c`，`validFrameCount=0`。以 cache 基址
+`0x60584e8000` 换算后精确命中 `FBSDisplayMode` initializer 的显式断言
+`0x1a7ce290c`；长度修正未解决。服务日志没有打印 0x9d28 应答，输入来源仍需
+独立确认。geometry-only 包曾成功出帧但未验证状态更新。下一步追踪
+initializer 实参，再核对 QuartzCore 消费路径和字段映射，勿盲试位编码。
+细节见 `toggle-input-2026-11-21.md` 的“后续续接复核”一节。
+
+继续逆向确认 `FBSDisplayMode` 完整 initializer 由
+`_initWithCADisplayMode:scale:rotation:` 调用，参数来自 CADisplayMode
+width/height/preferredScale/refreshRate/colorGamut/hdrMode 加调用方
+scale/rotation；严格校验后在 `0x1a7ce290c` 断言。仅提取 1.4MiB
+FrontBoardServices Mach-O，未复制 cache；QuartzCore 小代码窗显示 HDR 从
+mode word bits 55..59 解码，`0x1080...` 为 SDR 编码。设备 fault 日志未有
+initializer 寄存器值，具体越界项仍未确定。下一步采集该入口实参并关联
+0x9d28 reply。详见同一实验记录的“静态调用链复核”。
+
+当前 main 提交为 `4a8ae3a`，多份实验源仍在预暂存区。复用原 Cargo
+目标目录，含 DisplayInfo OOL 回归的 Rust 测试 266 通过、3 忽略。
+当前可用空间约 82 GiB。显示模式 HSP 两次触发 FrontBoardServices
+断言，禁止作为恢复包。将 descriptor 长度从页长 16384 改为实际
+载荷 8 字节后，新 HSP `bb9827cd…c14f0eba` 已安装。手机锁屏，启动
+返回 10106102，因此不宣称修复已通过设备验证。完整经过见
+toggle-input-2026-11-21.md 的 DisplayInfo 真机对照末尾。该旧状态已由本轮
+设备日志更新：屏幕不再只是锁定启动拒绝，后续候选运行到 FBS initializer
+并在首帧前断言退出。
+
 ## 2026-11-20 当前优先：Toggle 与共用裁剪
+
+## 2026-11-22 最新续接：FBS rate reply 可出帧，Toggle 回调后无帧
+
+新 rate OOL 候选对相同 Toggle guest 连续两次冷启动均出有效首帧。每次
+单点均到达 `valueChanged(true)`，触摸队列归零、scene events 消费；但
+12 秒内无 callback 后新帧，状态条红、轨道未变。不要重复点满十次制造
+无效负载，本轮完整 Toggle、Navigation 点击、双 App 后台和网络验收均未通过。
+验收脚本 `tools/verify_toggle_native_input.py` 已修复，现按同一 hilog
+顺序检查 valueChanged 之后的真实呈现帧，不能让前序帧通过。
+
+主线程采样确认 UIKit UpdateSequence/RunLoop Source0 持续运行；CA query
+虽返回 263 字节，首帧配置仍是 CADisplay=nil 的 geometry-only virtual
+display。详细 SHA、设备 PID、帧哈希、失败输入、脚本回归和恢复步骤读
+`toggle-input-2026-11-21.md` 的“FBS rate OOL 候选”小节。可用空间约77GiB，
+当前产物可复用，不需重建 cache。
+
+随后两个调度试验均未修复 callback 后显示：立即刷新会捕获 SwiftUI callback
+前约349ms 的原生中间层；CFRunLoop 嵌套泵返回 RunFinished；额外 scene
+Mach wake 保持 posted 4 / consumed 3。native 调度改动已撤回。后续真正取得
+PID48674/root TID48919采样，符号化调用链到 UIKit `_UIUpdateSequenceRunNext`
+和 UpdateCycle `DriverCore::continueProcessing`，确认主线程没有离开Source0更新循环。
+`CASGetDisplays`提前到CADisplay创建前仍出0x0/0Hz CADisplay，假设不通过。
+TSD hotpath/cache候选首次触摸仍无回调后帧；Hiperf raw cache addresses
+已对齐到UIKit UpdateSequence/UpdateCycle/CFRunLoop Source0，`.plt`只是packed
+cache的通用符号标签。direct-signal分流和提前CAS查询都已撤回，TSD cache保留，
+其 invalidation 还需继续核对。详细样本、失败回调帧和候选包SHA见
+`toggle-input-2026-11-21.md` 的“继续推进”节。设备当前 PID16128 运行与源码
+对齐的 `tsd-source-aligned` HSP，首帧正常，未做重复点击；可用空间仍77GiB。
 
 此次验收以原版 Toggle 为端到端门槛。两次冷启动各连续短点十次，
 原回调和 SwiftUI 内容必须交替，保留动画中间帧验证轨道圆角与滑块
@@ -11,6 +402,127 @@
 新画面耗时及过渡帧间隔。图形修复用独立圆角场景对照，并复验同一
 可安装产物的 Navigation push 和单宿主双 Counter 后台计时、HTTP
 及交叉点击。保留原 guest、签名包、小日志与空间 guard。
+
+23:59 已恢复 Toggle 建窗与首帧：场景 settings 的 `_mutable` 置位后写入
+真实屏幕配置（1272×2860、3.5、60Hz），并把同一配置对象设到 UIScreen，
+`nil displayConfiguration` 与 `Missing screen trait collection` 均消失；
+PID44296 window 0x61da210930，首帧 hash 0x1c8d378ee809a3e5。详见
+navigation-2026-11-20.md 末尾“场景显示配置”一节，证据
+artifacts/navigation-20261120/scene-shared-display-device/。
+
+**2026-11-21 更正该节两处结论**（详见 toggle-input-2026-11-21.md）：
+
+- “点击后无第二帧”是未观测。after-tap.log 末行 00:00:06.387，
+  valueChanged 在 00:00:06.747，日志先结束 360 ms。
+- 点击后确实重绘：paints 1→3，帧序 3、4，且三次独立进程的
+  contentHash 完全一致（`0xcca53fe8b189755b`、`0xce0ba502fb2c7f4b`），
+  渲染确定、哈希可作内容身份。
+- “(363,367) 命中 Toggle”不成立：该点访客坐标为 (103.7,104.9)，
+  落在 state 指示条内。Toggle 实际在 (290,278) 才命中
+  `_UILiquidLensView`。
+
+当前真实卡点：抬手（`phase==3`）投递后，访客主线程（同投递线程）
+不回到 RunLoop beforeWaiting。**07:00 重大突破——display 查询修复，
+boot 期风暴消除**：方案 A 实施（探针恢复：符号表缺 → **偏移回退
+0x43ff1e0/0x441232c**，来自 11/20 wire-verified 构建同 cache UUID）
+→ **QuartzCore display query rc=0 length=263 OOL copy=0**（CA 内部
+完成整个 displays mach 事务）→ **点击前 signals 速率 = 0.0k/s（boot
+期风暴完全消除，判据 1 达成）**。点击后：valueChanged isOn:true 触发
+（sequence 11 ✓）、paints 1→3，但**点击后风暴恢复（23.6-24k/s）**——
+弹簧动画的收敛环（display LIST 查询成功但 **DisplayInfo/0x9d28 时序
+仍缺** → 动画进度除零恢复）。画面仍红条/Toggle 关闭（动画收敛前
+SwiftUI 不重求值）。点击后 trapSites 与 boot 期相同（同环恢复）；
+CAS 客户端入口（QuartzCore+0x1D32A0）通用（消息 id 经 x1）——0x9d28
+调用同入口。背景：runtime 服务端 0x9d27 应答全链可用
+（xpc.rs 测试）；时序除零嫌疑（05:40）：UK2 时间计算 fdiv——时序全
+0 → NaN 进度 → 每轮重排。timing 注入 v2 负结果（05:00）：泵字段
+补丁成功但风暴不收敛。pacing 实验（04:40）：signals 24k/s →
+2.7-9.4k/s（限流缓解但不收敛）。自延续闭环（04:40）：UCb pending==0
+→ UC+0x9b58 → stub → QuartzCore+0x20ecd8 → 非零 → UCn 重新武装 →
+泵继续。状态机模型（04:00）：armed(bit31)+pending(+72)+时钟回调槽
+(+1224)+deadline(+80/88)。断点（19:40）：[CADisplay mainDisplay] 非
+nil 但 CA::Display 空 → initWithCADisplay: valid=0 → 虚拟配置
+valid=1 采用但 CADisplay=(nil) → 弹簧时序无源 → settings 获取无限
+重试（类名 pack fixup 三跳解码验证）。混合路径实验未命中。时钟槽
+清零实验否定开关假说（23:50）。成本：陷阱 ~15% CPU，环内真实计算
+~36%。**0x9d28 已否决**（作为被动等待；runtime/guest 主动查询可行
+——0x9d27 已验证）。**备用信号栈三次回归**（build11/22 探针栈缓冲
+压破 → 全部 static 修复）。探针教训：栈帧匹配窗口不可靠改无条件
+转储固定地址；指针范围须对准 guest 地址量级；SB sub-cache 与 heap
+copy_in 限制（heap 用 memcpy、SB 栈帧匹配）；pending fn 是堆
+activity 对象需链式转储；**UC 区 pack 可读（离线管线
+`rel = so偏移 − 节偏移 + 节addr − 0x18000`）；UIKitCore 布局簇批量
+活体窗**；换算纪律：所有地址构造/换算必须过 python。
+`valueChanged isOn:true` 已能触发，paints 1→3 有重绘帧但内容不变
+（红条、关闭态）。修复判据：signals 增速回落到每秒千级以下（boot 期
+已达成 0.0k/s）、出现内容变化的第二帧（contentHash 变化）、红条转蓝。
+**08:00 探针纪律强化**：run49 死于 TSDWin 新增 RSP 窗（QuartzCore
+text 在 ELF 覆盖间隙无后备 → copy_in 嵌套 fault）；build50 恢复
+run37 窗口集后稳定。**TSDWin 窗口必须限于 pack∧ELF 双覆盖区域，
+添加窗口前先查两者**。**08:40 TSDTimingV3 首次命中 + timing 假说战略评估**：v3 过滤
+（libobjc pc + UK2 lr）首次命中正确对象（obj=0x61db9c1680、
+offEnd=112/offStart=104、时序全零——除零直接证据成立）；memcpy 补丁
+无 patched 日志（未确认生效），风暴照常。**3 轮 timing 实验（v2 假
+阳性、v3 命中正确对象但不收敛）总结：时序除零可能真实但不唯一/不是
+驱动**——或时序字段每轮被上游重置。**08:20 stub 改写生效——风暴消除（判据 1 达成！）**：runtime 改写
+UC+0x9b58 的 bl 目标 stub（0x1380BA130）为"返回 0"（门关闭）→
+**signals 速率 = 0.00k/s（连续三窗全零）**、paints 稳定 1（泵停转）。
+valueChanged 触发 ✓ 但**画面仍红条/Toggle 关闭**——泵停转后动画不
+运行（需要节拍重武装）。**修复完整方案**：stub 改写（消除忙转）+
+渲染帧 present 后重新武装（copy_out pending=2/armed → 泵单轮执行）
+= **泵变 host 节拍执行器** → 动画每帧推进 → 弹簧完成 → 视觉更新 →
+判据 2/3。详见 toggle-input-2026-11-21.md "09:40 补记"。证据
+artifacts/navigation-20261121/fault-counter-run1..57/。
+**09:40 stub 改写禁用实验**：禁用 stub 改写（保留 display 查询）→
+风暴恢复 24.23k/s——**CA::Display 存在不充分**，需 0x9d28 DisplayInfo
+时序数据。stub 改写必要（短期缓解）。**10:00 UC 泵对象发现——5 种
+方法均未命中**（数据页扫描 512B→12KB、UC frame chase、TLS trap x19、
+timing injection v2/v3、clock slot 清零）——泵对象可能通过 C++ 虚表
+链存储。剩余修复：CA::Display C++ 对象链逆向、hook CADisplayLink
+fire、或 UCb armed CAS 返回路径注入 tick。**10:40 时钟槽写入实验**：时钟槽
+写 2 触发 UCb 时钟回调路径 ✓（机制验证）但 guest 死亡（SIGBUS——
+泵槽陈旧指针）。**完整 beat driver = stub 改写 ✓ + 时钟槽写 ✓ +
+泵槽重填（仍需泵对象地址）**；短期安全态 = 仅 stub 改写。**11:00 session 收尾**：iOS26 头文件核对
+（CADisplay _impl 单指针，C++ 布局需深度 RE）。本 session 成果：boot
+期风暴消除 ✓、stub 改写消除全部 CPU 风暴 ✓、UC 机制链全图闭合 ✓、
+CAS 客户端入口通用 ✓、AnimationKit 定性 ✓、时序除零确认 ✓、传输假
+说否定 ✓。剩余三路径：CA::Display C++ 布局逆向（时钟注入）、0x9d28
+wire 格式逆向（服务端响应）、UC 泵对象发现补充方案（vtable 链）。
+详见 fault-counter-run58/SESSION-SUMMARY.md。
+**11:40 机制最终图完整**：时钟槽写 UC+0x99f4（合法回调，guest 存活）
+→ 风暴恢复 24.7k/s——**时钟路径 = 第二个重武装机制**（返回 2 →
+stub2 → 调度下一次 tick → 无限 tick 循环）。stub 改写只挡路径 A
+（0x9b58）。**definitive：唯一根治 = CA 时序数据**（0x9d28 wire 格式
+逆向 / CA::Display C++ 布局逆向 / UC 泵对象发现三路径）。证据
+fault-counter-run1..60/。
+**12:20 CAImageQueue 时序机制发现**：CA 时序真正来源 = ImageQueue
+timestamp 通知（非 CAS DisplayInfo）。字符串证据：timestamp/
+i.renderNotification/ready/displayRefreshRate/sampleDisplayInterval/
+sampleHostMachTime/samplePresentaitonMachTime/IQDidComposite（rel
+0x4829293-0x48293bb）；CAImageQueue 是 C 结构体（mach 层）。实现三步：
+①服务名/端口发现 ②timestamp 消息格式 ③present 后发送（挂 Metal
+completed 路径）。**13:00 传输机制确认**：IQDidPresent 通知名族 +
+CAXPCImageQueueReceiver/Sample/SampleFinish XPC 消息 + shmem 元数据
+（shmemPort/shmemOffset/iosurfacePort）——帧时间戳经共享内存传输
+（CAImageQueue.cpp 源文件确认）。CA_LOG_IMAGE_QUEUE_FRAMES 环境变量
+可激活帧日志调试。**14:00 完整修复链首次全部触发 ✓**：AnimationKit
+构造器锚点捕获（每 pass 可靠）→ stub re-block（**memcpy 直写**——
+信号处理器内 copy_out EFAULT）→ **Timing patch backEnd=1.000000**
+（时序补丁落地+读回验证）→ stub re-open + tick scheduled → signals
+0.00k/s ✓。**剩余唯一缺口**：评估 pass 未产生重绘——UC 定时器机制
+（泵的 run loop 调度入口）待逆向。**15:00 双击验证失败**：ctor 捕获
+在 phase=0 静默存储 boot 对象（非 tap 动画对象）、UK2 偏移不适用于
+ctor 对象 → 补丁跳过；tap2 后 guest 死亡（SIGSEGV）。下一 session：
+捕获仅 phase==1、UK2 对象类偏移确认、死亡排查。修复链各环节已单独
+验证（stub 切换 ✓/ctor 捕获 ✓/patch 落地 ✓ run66 backEnd=1.0/风暴
+消除 ✓ 0.00k/s）；剩余 = 对象捕获时机 + 评估 pass 调度 + 视觉更新。
+**09:40 当前状态**：boot 期风暴已消除（display 查询修复 ✓）；点击期
+风暴仍存在（弹簧动画收敛环需 CA 时钟 tick 源）。UC 泵对象发现尝试
+（UC 数据页扫描）未命中——泵对象在堆上。剩余修复：CA::Display 链
+找 UC pump、hook CADisplayLink fire、或 UCb armed CAS 返回路径插
+tick 检查。
+另：本轮曾跌破 8GiB 硬底线（1.4GiB），经确认清理 Xcode iOS
+DeviceSupport 两个可再生目录 16.4GiB 后恢复 29GiB，固件/基线未动。
 
 用户优先修原版 SwiftUI Toggle。先读 navigation-2026-11-20.md
 末尾的 Toggle 小节。冻结 rehit 包设备 PID29628 出帧，短点命中

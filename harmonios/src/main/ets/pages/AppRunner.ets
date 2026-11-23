@@ -117,6 +117,11 @@ struct AppRunner {
     const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
     if (this.launchStarted && nextBundle === this.bundleId) {
       this.appName = nextName;
+      // Explicit CLI diagnostic request; sample this existing guest once.
+      if (parameters?.sampleRoot === true && this.managedHandle > 0) {
+        hilog.info(0x484d, 'ManagedGuestState', '%{public}s',
+          this.ensureRuntime().getGuestSessionState(this.managedHandle, true));
+      }
       return;
     }
     this.appName = nextName;
@@ -148,6 +153,19 @@ struct AppRunner {
     return this.runtime;
   }
 
+  private applyLiquidGlassSetting(): void {
+    // AppStorage is the process-wide store shared by the launcher Settings
+    // tab and this runner. Default OFF: rendering runs the flat path.
+    const enabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
+    try {
+      const applied = this.ensureRuntime().setLiquidGlassEnabled(enabled);
+      hilog.info(0x484d, 'AppRunner', 'Liquid Glass applied=%{public}s (requested=%{public}s)',
+        String(applied), String(enabled));
+    } catch (error) {
+      hilog.error(0x484d, 'AppRunner', 'Liquid Glass apply failed: %{public}s', String(error));
+    }
+  }
+
   aboutToAppear(): void {
     if (this.currentWant?.parameters?.appName) {
       this.appName = String(this.currentWant.parameters.appName);
@@ -159,6 +177,8 @@ struct AppRunner {
     try {
       hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
       hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
+      AppStorage.setOrCreate('liquidGlassEnabled', false);
+      this.applyLiquidGlassSetting();
     } catch (error) {
       this.rendererStatus = `Runtime unavailable: ${String(error)}`;
       hilog.error(0x484d, 'AppRunner', 'Runtime bring-up failed: %{public}s', String(error));

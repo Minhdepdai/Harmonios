@@ -30,9 +30,10 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
         if (!std::strcmp(name, symbol.name)) return base + symbol.offset;
     }
     if (!std::strcmp(name, "_method_setImplementation")) return base + 4394028ULL;
-    return 0;
     // UIKit's objc_direct hit-test method is outside the selector table.
     if (!std::strcmp(name, "UITouch.rehitTest")) return base + 0x5ea7010ULL;
+    if (!std::strcmp(name, "UIGestureEnvironment.update")) return base + 0x565ea70ULL;
+    return 0;
 }
 
 // Minimal Objective-C call bridge used by the workspace configuration block.
@@ -79,6 +80,73 @@ void WorkspaceDefinitionInvoke(WorkspaceDefinitionBlock *block, void *definition
 }
 
 
+// This method is installed in the managed guest's private Objective-C cache.
+static bool GuestRendersLocally(void *, void *)
+{
+    return CurrentSession().logicalPid != 0;
+}
+
+bool InstallGuestLocalRendering(GuestSceneCalls &calls)
+{
+    if (!CurrentSession().logicalPid || !hm_guest_pac_is_stripped()) return false;
+    void *applicationClass = calls.getClass("UIApplication");
+    if (!applicationClass) return false;
+
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return false;
+
+    void *selector = calls.selector("rendersLocally");
+    void *method = getMethod(calls.getObjectClass(applicationClass), selector);
+    if (!method) return false;
+    setImplementation(method, reinterpret_cast<void *>(GuestRendersLocally));
+    const bool rendersLocally = calls.callCount(applicationClass, "rendersLocally") != 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "UIKit local rendering: guest=%{public}llu rendersLocally=%{public}d",
+        (unsigned long long)CurrentSession().logicalPid, rendersLocally);
+    return rendersLocally;
+}
+
+struct VisibilitySettingsBlock {
+    void *isa;
+    uint32_t flags, reserved;
+    void (*invoke)(VisibilitySettingsBlock *, void *, void *);
+    WorkspaceBlockDescriptor *descriptor;
+    bool visible;
+};
+
+static void SetGuestVisibility(VisibilitySettingsBlock *block, void *settings, void *)
+{
+    GuestSceneCalls calls;
+    using SetBool = void (*)(void *, void *, bool);
+    auto set = [&](const char *name, bool value) {
+        if (auto imp = calls.lookup(settings, name))
+            reinterpret_cast<SetBool>(imp)(settings, calls.selector(name), value);
+    };
+    set("setForeground:", block->visible);
+    set("setOccluded:", !block->visible);
+}
+
+bool PublishGuestVisibility(GuestSceneCalls &calls, void *scene, bool visible)
+{
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym || !calls.lookup(scene, "updateSettings:")) return false;
+    void *isa = dlsym(reinterpret_cast<void *>(intptr_t(-2)), "_NSConcreteStackBlock");
+    if (!isa) return false;
+    WorkspaceBlockDescriptor descriptor {0, sizeof(VisibilitySettingsBlock)};
+    VisibilitySettingsBlock block {isa, 0, 0, SetGuestVisibility, &descriptor, visible};
+    calls.callObjects(scene, "updateSettings:", &block);
+    void *settings = calls.callObject(scene, "settings");
+    const auto foreground = calls.callCount(settings, "isForeground");
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Guest scene visibility: guest=%{public}llu requested=%{public}d foreground=%{public}lu",
+        (unsigned long long)CurrentSession().logicalPid, visible, foreground);
+    return calls.lookup(settings, "isForeground") && bool(foreground) == visible;
+}
+
 bool IsLocalHidClient(void *token)
 {
     if (!token) return false;
@@ -94,6 +162,126 @@ bool IsLocalHidClient(void *token)
 void *AppleHidManagerForClient(void *, void *, void *token)
 {
     return IsLocalHidClient(token) ? reinterpret_cast<void *>(CurrentSession().appleHidDeliveryManager.load(std::memory_order_acquire)) : nullptr;
+}
+void *AppleHidObserverForClient(void *, void *, void *token)
+{
+    if (!IsLocalHidClient(token)) return nullptr;
+    auto *manager = reinterpret_cast<void *>(CurrentSession().appleHidDeliveryManager.load(std::memory_order_acquire));
+    return CallGuestObject(manager,"observerService");
+}
+
+// UIKit asks for backboardd's fixed Mach name. Our two services live in a
+// guest-owned ManualSession domain, so resolve these names to the real local
+// listener endpoints while leaving Apple's client/serialization code intact.
+static void *LocalHidEndpoint(void *self, void *cmd, void *mach, void *service, void *instance)
+{
+    GuestSceneCalls calls;
+    const auto *machName = static_cast<const char *>(calls.callObject(mach,"UTF8String"));
+    const auto *serviceName = static_cast<const char *>(calls.callObject(service,"UTF8String"));
+    auto &session = CurrentSession();
+    if (machName && serviceName && !std::strcmp(machName,"com.apple.backboard.hid-services.xpc") && !instance) {
+        void *server = nullptr;
+        if (!std::strcmp(serviceName,"BKHIDEventDeliveryManager"))
+            server = reinterpret_cast<void *>(session.appleHidManagerServer.load(std::memory_order_acquire));
+        else if (!std::strcmp(serviceName,"BKHIDEventDeliveryObserver"))
+            server = reinterpret_cast<void *>(session.appleHidObserverServer.load(std::memory_order_acquire));
+        if (server) {
+            auto key = [&](const char *name) { return calls.callObjects(calls.getClass("NSString"),"stringWithUTF8String:",const_cast<char *>(name)); };
+            void *domainServer = calls.lookup(server,"domainServiceServer") ? calls.callObject(server,"domainServiceServer") : calls.callObjects(server,"valueForKey:",key("server"));
+            void *listener = calls.callObjects(domainServer,"valueForKey:",key("connectionListener"));
+            void *endpoint = calls.callObject(listener,"endpoint");
+            OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"HarmoniosScene",
+                "Apple HID local endpoint: service=%{public}s server=%{public}p listener=%{public}p endpoint=%{public}p",serviceName,server,listener,endpoint);
+            if (endpoint) return endpoint;
+        }
+    }
+    const auto original = session.appleHidOriginalEndpointImp.load(std::memory_order_acquire);
+    using Endpoint = void *(*)(void *,void *,void *,void *,void *);
+    return original ? reinterpret_cast<Endpoint>(hm_pac_sign_pointer(hm_pac_strip_instruction(original),0,0))(self,cmd,mach,service,instance) : nullptr;
+}
+
+void *CreateAppleHidDeliveryManager(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    if (auto existing = session.appleHidDeliveryManager.load(std::memory_order_acquire))
+        return reinterpret_cast<void *>(existing);
+    if (!session.appleHidDomainRegistration.load(std::memory_order_acquire)) {
+        // The host application is not backboardd. Declare only the two local
+        // services implemented below, using BoardServices' own domain parser
+        // and registration lifetime. Never alter the guest's Info.plist.
+        // Dynamic domains use BoardServices' in-process registration rather
+        // than claiming backboardd's fixed system Mach service name.
+        static constexpr char domains[] = R"({"BKSHIDServices":{"Start":"ManualSession","Services":{"BKHIDEventDeliveryManager":{},"BKHIDEventDeliveryObserver":{}}}})";
+        void *text=calls.callObjects(calls.getClass("NSString"),"stringWithUTF8String:",const_cast<char *>(domains));
+        void *data=calls.callObjects(text,"dataUsingEncoding:",reinterpret_cast<void *>(4));
+        void *plist=calls.callObjects(calls.getClass("NSJSONSerialization"),"JSONObjectWithData:options:error:",data);
+        void *registration=calls.callObjects(calls.getClass("BSServicesConfiguration"),"registerDynamicDomainsFromPlist:",plist);
+        void *configuration=calls.callObject(registration,"configuration");
+        void *identifier=calls.callObjects(calls.getClass("NSString"),"stringWithUTF8String:",const_cast<char *>("BKSHIDServices"));
+        void *domain=calls.callObjects(configuration,"domainForIdentifier:",identifier);
+        OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"HarmoniosScene",
+            "Apple HID local domain: registration=%{public}p configuration=%{public}p domain=%{public}p",registration,configuration,domain);
+        if(!registration || !domain) {
+            calls.callObject(registration,"invalidate");
+            return nullptr;
+        }
+        calls.callObject(registration,"retain");
+        session.appleHidDomainRegistration.store(reinterpret_cast<uint64_t>(registration),std::memory_order_release);
+        void *activation=calls.callObjects(calls.getClass("BSServicesConfiguration"),"activateManualDomain:",identifier);
+        if(!activation) {
+            calls.callObject(registration,"invalidate");
+            calls.callObject(registration,"release");
+            session.appleHidDomainRegistration.store(0,std::memory_order_release);
+            return nullptr;
+        }
+        calls.callObject(activation,"retain");
+        session.appleHidDomainActivation.store(reinterpret_cast<uint64_t>(activation),std::memory_order_release);
+    }
+    // This cache explicitly traps in BKHIDEventDeliveryManager's default init.
+    // Use Apple's observer server/service and its designated manager initializer;
+    // do not skip that assertion and later poison the client singleton lock.
+    using AllocateClass = void *(*)(void *, const char *, size_t);
+    using RegisterClass = void (*)(void *);
+    using AddMethod = bool (*)(void *, void *, void *, const char *);
+    void *providerClass = calls.getClass("HarmoniosHIDLocalClientProvider");
+    if (!providerClass) {
+        providerClass = reinterpret_cast<AllocateClass>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"))(
+            calls.getClass("NSObject"),"HarmoniosHIDLocalClientProvider",0);
+        const auto add = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        if (!providerClass || !add(providerClass,calls.selector("deliveryManagerForAuditToken:"),
+                reinterpret_cast<void *>(AppleHidManagerForClient),"@24@0:8@16") ||
+            !add(providerClass,calls.selector("permittedRuleChangeMaskForAuditToken:"),
+                reinterpret_cast<void *>(AppleHidPermittedRules),"Q24@0:8@16") ||
+            !add(providerClass,calls.selector("deliveryObserverServiceForAuditToken:"),
+                reinterpret_cast<void *>(AppleHidObserverForClient),"@24@0:8@16")) return nullptr;
+        reinterpret_cast<RegisterClass>(GuestObjcRuntimeSymbol("_objc_registerClassPair"))(providerClass);
+    }
+    void *provider = calls.callObject(calls.callObject(providerClass,"alloc"),"init");
+    void *server = calls.callObjects(calls.callObject(calls.getClass("BKHIDEventDeliveryObserverServer"),"alloc"),
+        "initWithDeliveryObserverServiceProvider:",provider);
+    void *observer = server ? calls.callObjects(calls.callObject(calls.getClass("BKHIDEventDeliveryObserverService"),"alloc"),
+        "initWithServer:",server) : nullptr;
+    void *manager = observer ? calls.callObjects(calls.callObject(calls.getClass("BKHIDEventDeliveryManager"),"alloc"),
+        "initWithObserverService:",observer) : nullptr;
+    OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"HarmoniosScene",
+        "Apple HID designated init: provider=%{public}p observerServer=%{public}p observer=%{public}p manager=%{public}p",
+        provider,server,observer,manager);
+    if (!manager) return nullptr;
+    // The provider is weakly referenced by Apple's incoming handler. Keep all
+    // published endpoints with their guest owner, not in a process-wide slot.
+    session.appleHidObserverProvider.store(reinterpret_cast<uint64_t>(provider),std::memory_order_release);
+    session.appleHidObserverServer.store(reinterpret_cast<uint64_t>(server),std::memory_order_release);
+    session.appleHidDeliveryManager.store(reinterpret_cast<uint64_t>(manager),std::memory_order_release);
+    calls.callObject(server,"activate");
+    if (!session.appleHidOriginalEndpointImp.load(std::memory_order_acquire)) {
+        using GetMethod = void *(*)(void *,void *);
+        using SetImp = void *(*)(void *,void *);
+        const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+        const auto setImp = reinterpret_cast<SetImp>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+        void *method = getMethod(calls.getObjectClass(calls.getClass("BSServiceConnectionEndpoint")),calls.selector("endpointForMachName:service:instance:"));
+        if (method) session.appleHidOriginalEndpointImp.store(reinterpret_cast<uint64_t>(setImp(method,reinterpret_cast<void *>(LocalHidEndpoint))),std::memory_order_release);
+    }
+    return manager;
 }
 uint64_t AppleHidPermittedRules(void *, void *, void *token)
 {
@@ -154,12 +342,13 @@ void RestoreExceptionObserver()
 void *ObserveSceneException(void *exception)
 {
     const auto previous = CurrentSession().previousExceptionPreprocessor;
-    if (inspectingUiSnapshot) RestoreExceptionObserver();
-    if (previous) {
+    RestoreExceptionObserver();
+    if (previous && hm_pac_strip_instruction(previous) !=
+            hm_pac_strip_instruction(reinterpret_cast<uint64_t>(ObserveSceneException))) {
         using Preprocessor = void *(*)(void *);
         exception = reinterpret_cast<Preprocessor>(hm_pac_auth_function(previous))(exception);
     }
-    if (!inspectingUiSnapshot || !exception) return exception;
+    if (!exception) return exception;
     uiSnapshot.exceptionObject = reinterpret_cast<uint64_t>(exception);
     using RegisterSelector = void *(*)(const char *);
     using GetClass = void *(*)(void *);
@@ -196,7 +385,13 @@ void *ObserveSceneException(void *exception)
     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosException",
         "ObserveSceneException: name=%{public}s reason=%{public}s",
         uiSnapshot.exceptionName, uiSnapshot.exceptionReason);
-    if (activeProbe && inspectingUiSnapshot) {
+    std::ostringstream observedFrames;
+    for (size_t index=0;index<uiSnapshot.exceptionFrameCount;++index)
+        observedFrames << " 0x" << std::hex << uiSnapshot.exceptionFrames[index];
+    OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"HarmoniosException",
+        "Exception frames:%{public}s",observedFrames.str().c_str());
+
+    if (activeProbe && inspectingUiSnapshot && CurrentSession().sceneEventCallbacks.load()==0) {
         RestoreExceptionObserver();
         siglongjmp(*activeProbe, 1);
     }
@@ -205,6 +400,7 @@ void *ObserveSceneException(void *exception)
 
 void InstallExceptionObserver()
 {
+    if (CurrentSession().exceptionObserverInstalled) return;
     using SetPreprocessor = uint64_t (*)(uint64_t);
     const auto observer = hm_pac_sign_pointer(reinterpret_cast<uint64_t>(ObserveSceneException), 0, 0);
     CurrentSession().previousExceptionPreprocessor = reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(observer);

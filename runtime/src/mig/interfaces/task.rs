@@ -1,4 +1,4 @@
-use crate::darwin::ipc::{bootstrap_service, semaphore_service};
+use crate::darwin::ipc::bootstrap_service;
 use crate::darwin::{DynamicThreadState, Process, TrapFrame};
 use crate::mig::encoder::MigEncoder;
 use crate::mig::message::{MachMessage, MigReply, MACH_RCV_TOO_LARGE, MACH_SEND_INVALID_DEST, NDR};
@@ -216,16 +216,21 @@ impl MigSubsystem for TaskSubsystem {
                 })
             }
             3418 => {
-                if request.size != 40 || !request.has_ndr_at(24) {
+                if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
-                let Some(service) = semaphore_service(process) else {
-                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
-                };
                 let size = 40;
                 if (a[6] as u32) < size {
                     return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
                 }
+                let service = match process.semaphores.create(
+                    process,
+                    request.word(32)?,
+                    request.word(36)? as i32,
+                ) {
+                    Ok(name) => name,
+                    Err(error) => return Some(MigReply::failure(error)),
+                };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
                 MigEncoder::write_word(&mut reply, 28, service);

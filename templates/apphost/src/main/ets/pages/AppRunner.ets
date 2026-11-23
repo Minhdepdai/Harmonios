@@ -117,6 +117,11 @@ struct AppRunner {
     const nextBundle = parameters?.bundleId ? String(parameters.bundleId) : this.bundleId;
     if (this.launchStarted && nextBundle === this.bundleId) {
       this.appName = nextName;
+      // Explicit CLI diagnostic request; sample this existing guest once.
+      if (parameters?.sampleRoot === true && this.managedHandle > 0) {
+        hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId,
+          this.ensureRuntime().getGuestSessionState(this.managedHandle, true));
+      }
       return;
     }
     this.appName = nextName;
@@ -161,6 +166,17 @@ struct AppRunner {
     try {
       hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
       hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
+      // Liquid Glass switch (host Settings tab). AppStorage is the
+      // process-wide store; default OFF strips the glass filter chain so
+      // QuartzCore never builds the multi-pass backdrop/blur effect.
+      try {
+        const enabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
+        const applied = this.ensureRuntime().setLiquidGlassEnabled(enabled);
+        hilog.info(0x484d, 'AppRunner', 'Liquid Glass applied=%{public}s (requested=%{public}s)',
+          String(applied), String(enabled));
+      } catch (glassError) {
+        hilog.error(0x484d, 'AppRunner', 'Liquid Glass apply failed: %{public}s', String(glassError));
+      }
     } catch (error) {
       this.rendererStatus = `Runtime unavailable: ${String(error)}`;
       hilog.error(0x484d, 'AppRunner', 'Runtime bring-up failed: %{public}s', String(error));

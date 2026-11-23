@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
 #include <memory>
 #include <deque>
@@ -45,15 +46,77 @@ struct GuestSessionState {
     std::atomic<uint64_t> entryWitnessTrapCount {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     std::atomic<bool> g_guestTouchPending {0};
+    // Set when the design-compatibility Info.plist patch ran: UIKit then
+    // never builds Liquid Glass layers, so per-layer filter stripping in
+    // the render walk is dead work and is skipped.
+    std::atomic<bool> designCompatActive {false};
+    // Walk diagnostics for the dirty-rect decision (rate-limited logging).
+    std::atomic<uint32_t> walkVisited {0};
+    std::atomic<uint32_t> walkPresentation {0};
+    std::atomic<uint32_t> walkMoved {0};
+    std::atomic<uint32_t> walkRasterized {0};
+    // Dirty-region decision telemetry: rects collected/merged, their pixel
+    // area, and the verdict (0 none, 1 too large, 2 region render).
+    std::atomic<uint32_t> dirtyRectsCollected {0};
+    std::atomic<uint32_t> dirtyRectsMerged {0};
+    std::atomic<uint64_t> dirtyAreaPixels {0};
+    std::atomic<int> dirtyVerdict {0};
+    std::atomic<uint64_t> sceneIdleSkips {0};
+    std::atomic<uint32_t> sceneIdleDirtyStreak {0};
+    std::atomic<uint64_t> sceneCountdownCutEarly {0};
+    // True when the previous refresh ended with at least one dirty rect.
+    // With no touch, no post-tap countdown, no geometry change and no
+    // external frame request, a false value means nothing has asked for a
+    // repaint since, so the whole walk can be skipped (it costs 20-34ms).
+    std::atomic<bool> sceneLastWalkHadDirty {true};
+    std::atomic<uint64_t> sceneWalkSkips {0};
     std::atomic<bool> sceneEventSourceReady {false};
     bool sceneEventInstallAttempted = false, sceneEventDispatching = false;
+    bool sceneEventDeferred = false;
     std::atomic<bool> sceneFrameObserverReady {false}, sceneNeedsFrame {false};
+    // A completed guest tap can change SwiftUI state without the hosting view
+    // ever being told to lay out; consume this once on the next refresh.
+    std::atomic<bool> guestTapCompleted {false};
     void *sceneFrameObserver = nullptr;
     uint64_t sceneLastTimerDelivery = 0;
     bool scenePainting = false;
     std::vector<uint8_t> sceneFramePixels;
+    // Asynchronous present: the worker thread owns the memcpy into the
+    // HarmonyOS graphic buffer and FlushBuffer (5-90ms when the compositor
+    // stalls). The guest main thread hands over a full frame and returns;
+    // depth is one frame (newest wins) so no backlog builds up.
+    struct PresentSlot {
+        std::mutex mutex;
+        std::condition_variable ready;
+        std::vector<uint8_t> buffer;
+        uint32_t width = 0, height = 0;
+        bool pending = false, stop = false, started = false;
+        // Deferred-readback mode: the worker receives a retained texture
+        // and does getBytes + present itself. textureBusy guards the single
+        // CARenderer target texture against being re-rendered while the
+        // worker still reads it.
+        void *texture = nullptr;
+        std::atomic<bool> textureBusy {false};
+        // Full render job: the worker owns beginFrame/render/endFrame (under
+        // a CATransaction lock) plus readback and present, so the guest main
+        // thread only walks the tree and commits the transaction.
+        void *renderLayer = nullptr;   // retained root layer
+        uint32_t renderWidth = 0, renderHeight = 0;
+        double renderLogicalWidth = 0, renderLogicalHeight = 0;
+        bool renderJob = false;
+        std::atomic<uint64_t> renderJobs {0};
+        pthread_t thread {};
+        std::atomic<uint64_t> submitted {0};
+        std::atomic<uint64_t> completed {0};
+        std::atomic<uint64_t> dropped {0};
+        std::atomic<uint64_t> failures {0};
+    };
+    PresentSlot presentSlot;
     std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
+    // The connected UIKit scene owns this FBS scene. Access only on the guest root.
+    void *sceneVisibilityTarget = nullptr;
+    bool scenePublishedVisible = false;
     std::atomic<uint64_t> sceneEventCallbacks {0}, sceneEventWrongOwner {0};
     std::atomic<bool> appCodeExecuted {0};
     std::atomic<bool> applicationEstablished {0};
@@ -79,6 +142,42 @@ struct GuestSessionState {
     std::atomic<uint64_t> sampleSequence {0};
     std::atomic<uint64_t> lastFaultLoaded {0};
     std::atomic<const char *> lastPagerError {""};
+    // Cumulative pager-fault accounting for the guest SIGSEGV/SIGBUS data
+    // path. The per-thread ProbeSignal entry log caps at 50, so during a
+    // trap storm these counters are the only durable record of the fault
+    // stream. Fault addresses are stored as guest-base-relative offsets in
+    // a small distinct-value table so the storm's read targets can be
+    // classified offline against the cache image map (dyld fixup chains
+    // vs elsewhere) without hardcoding image bounds in the signal path.
+    std::atomic<uint64_t> dataFaultRequests {0}, dataFaultLoaded {0}, dataFaultFailed {0};
+    std::atomic<uint64_t> dataFaultAddressOffsets[16] {};
+    std::atomic<uint64_t> dataFaultAddressHits[16] {};
+    std::atomic<unsigned> dataFaultAddressCount {0};
+    std::atomic<uint64_t> dataFaultAddressOverflow {0}, lastFaultAddressOffset {0};
+    // Boot faults thousands of distinct pages once each, filling the table
+    // before any interaction. Arm it at first touch so the table describes
+    // the touch-triggered phase (the storm) only.
+    std::atomic<bool> dataFaultTableArmed {false};
+    // Trap-site offsets for the touch-triggered phase, cleared together with
+    // the fault table at first touch. Distinct storm sites otherwise hide
+    // behind boot traffic and the per-thread entry log cap.
+    std::atomic<uint64_t> trapSiteOffsets[64] {};
+    std::atomic<uint64_t> trapSiteHits[64] {};
+    std::atomic<unsigned> trapSiteCount {0};
+    // TLS fast-path accounting: traps handled without the gate guard and
+    // trace record. Also drives the rate-limited drain-caller stack scan.
+    std::atomic<uint64_t> tlsFastTraps {0};
+    // Display-query probe: one-shot guard (QuartzCore CASGetDisplays).
+    bool displayQueryProbeAttempted = false;
+    uint64_t velocitySampleOriginal = 0;
+    bool sceneUpdateProbeAttempted = false;
+    uint64_t sceneUpdatePhaseHits[3] {};
+    unsigned sceneUpdatePaintCountdown = 0;
+    bool sceneUpdatePaintedAfterInput = false;
+#ifdef HM_CA_HOLD_EVENT_PROBE
+    void *sceneHoldFrameTouch = nullptr;
+#endif
+    std::atomic<uint64_t> velocitySampleCount {0};
     std::atomic<uint64_t> signalCount {0},lastSignalPc {0},lastSignalLr {0},lastSignalAddress {0},lastSignalNumber {0};
     std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
     XpcServiceNameAudit xpcServiceNames[32] {};
@@ -104,6 +203,12 @@ struct GuestSessionState {
     uint64_t previousExceptionPreprocessor=0;
     bool exceptionObserverInstalled=false;
     std::atomic<uint64_t> appleHidDeliveryManager {0};
+    std::atomic<uint64_t> appleHidObserverServer {0};
+    std::atomic<uint64_t> appleHidManagerServer {0};
+    std::atomic<uint64_t> appleHidOriginalEndpointImp {0};
+    std::atomic<uint64_t> appleHidObserverProvider {0};
+    std::atomic<uint64_t> appleHidDomainRegistration {0};
+    std::atomic<uint64_t> appleHidDomainActivation {0};
     bool appleHidSetupFaulted=false,bksDeliveryProbeFaulted=false;
     bool fbsMethodsDumped=false,sceneConnectionMethodsDumped=false;
     bool hostingMethodsDumped=false,symbolClassesDumped=false,bitmapFormatProbeDone=false;

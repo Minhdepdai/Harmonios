@@ -1577,3 +1577,25 @@ UIKit 环境所见，不能推断 Gestures 图中没有待办。续查节点调�
 与 `setGestureNeedsUpdate:` 的关系。临时探针已撤，手机校验恢复
 `ios-snapshot-hold-loop-activities`，见后一包的 `restore-install.log`。
 未修改 guest 或重打 cache；完整验收仍未通过。
+
+### 手势图显式标记对照（另一会话补充记录）
+
+`ios-snapshot-hold-graph-mark/` 与 `ios-snapshot-hold-graph-mark-abi/`
+（HSP 见各自 manifest；abi 版本对 mark 入口补 ABI 校验）在隔离 mode
+timer 进入 Began 后调用 `setGestureNeedsUpdate:` 显式标记识别器：
+
+- PID 31907、TID 32085，21:08:50.460 逾期 timer 进入，return=3
+  state=1（Began）。
+- `overdue graph mark resolved=1 needs=0`：标记调用解析成功，但
+  `_hasGesturesNeedingUpdate` before=0、after=0、updated=0。
+- 原生 Began 动作仍在 Up 投递后（21:08:54.620 phase=3 → 54.671
+  hold action enter phase=1）才执行；valueChanged(false) 正常到达。
+
+结论：显式标记手势图不改变环境对待更新的判断——待派发动作只由
+事件驱动路径（Up → `_updateForEvent:` → gestureNode didUpdatePhase）
+消费。该路径已关闭；持有期间提前派发只剩两条已验证可行但有副作用的
+方案（原生 `_sendActions` 提前呈现约 70ms 但留重复动作；firstfit
+唤醒候选在诊断长按已实现 Up 前呈现）。
+
+临时探针已撤（worktree.patch 冻结在两目录）；手机按 restore 日志
+恢复基线 HSP。未换 guest、未重打 cache；完整验收未通过。

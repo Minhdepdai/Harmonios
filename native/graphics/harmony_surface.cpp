@@ -105,10 +105,17 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t
     if(hm::probe::CurrentSession().logicalPid) {
         const uint64_t bytes=uint64_t(width)*height*4;
         if(bytes>(64ULL<<20))return {false,"retained-frame-budget"};
-        surface.lastPixels.resize(bytes);
-        for(uint32_t row=0;row<height;++row)
-            std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);
-        surface.lastWidth=width;surface.lastHeight=height;surface.lastStride=width*4;surface.lastSource=source;
+        // The retained copy only supports re-present after backgrounding.
+        // Copy every 4th frame (and always the first): a full 14.5MB row
+        // copy per present cost ~7ms of the ~90ms present budget.
+        static uint64_t retainedCount=0;
+        ++retainedCount;
+        if((retainedCount&0x3)==1||surface.lastPixels.size()!=bytes) {
+            surface.lastPixels.resize(bytes);
+            for(uint32_t row=0;row<height;++row)
+                std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);
+            surface.lastWidth=width;surface.lastHeight=height;surface.lastStride=width*4;surface.lastSource=source;
+        }
         if(!surface.visible||!surface.window) {
             hm_frame_diagnostics_record_visibility(source,width,height,stride,width*4,
                 NATIVEBUFFER_PIXEL_FMT_BGRA_8888,pixels,size,false,false);

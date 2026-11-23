@@ -1,4 +1,5 @@
 #include "guest_registry.h"
+#include "harmonios.h"
 #include "../graphics/ca_renderer_state.h"
 #include "guest_session_owner.h"
 #include "target_image.h"
@@ -7,7 +8,18 @@
 #include "../graphics/frame_diagnostics.h"
 #include "../graphics/harmony_surface_state.h"
 #include <atomic>
+
+// Rust export (darwin.rs): rewrites the guest bundle's Info.plist with
+// UIDesignRequiresCompatibility per the Liquid Glass switch so UIKit and
+// SwiftUI select the pre-iOS 26 design before dyld launches the app.
+extern "C" int hm_guest_patch_design_compatibility(const char *executable, bool glass_enabled);
+
+// Default OFF per product decision (2026-11-22): Liquid Glass is behind
+// an explicit Settings switch and rendering runs the flat path.
+std::atomic<bool> hm_liquidGlassEnabled{false};
 #include <algorithm>
+#include <utility>
+#include <vector>
 #include <cerrno>
 #include <iterator>
 #include <cstring>
@@ -131,7 +143,14 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         record->root=std::thread([record] {
             auto &owner=*record->owner;owner.session.rootTid.store(gettid());owner.executionActive=true;
             HmProbeResult result;
-            try {result=hm_start_prepared_dyld(owner.cache,owner.descriptor.image,owner.executable,owner.sysroot,owner.session);}
+            // The guest bundle reads Info.plist once at launch. Per the host
+        // Settings switch (default OFF), revert the design to the
+        // pre-iOS 26 appearance so no Liquid Glass pipeline is built.
+        const bool glassWanted = hm_liquidGlassEnabled.load(std::memory_order_relaxed);
+        const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
+        owner.session.designCompatActive.store(!glassWanted && patchResult == 0,
+            std::memory_order_relaxed);
+        try {result=hm_start_prepared_dyld(owner.cache,owner.descriptor.image,owner.executable,owner.sysroot,owner.session);}
             catch(...) {result.status="guest-root-host-exception";}
             owner.executionActive=false;
             OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
@@ -194,15 +213,22 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
          const auto kind=static_cast<size_t>(item.second.kind);
          if(kind<facadeCounts.size())++facadeCounts[kind];
      }}
+    uint64_t semaphore[8] {};bool semaphoreAvailable=false;
     uint64_t sceneGenerations[2] {};
     bool sceneGenerationsAvailable = false;
+    uint64_t coreAnimationDiagnostics[4] {};
+    bool coreAnimationDiagnosticsAvailable = false;
     size_t pendingTouches = 0;
     {
         std::lock_guard<std::mutex> lock(session.guestTouchMutex);
         pendingTouches = session.guestTouchQueue.size();
-        if (session.g_activeProcess)
+        if (session.g_activeProcess) {
+            semaphoreAvailable = hm_process_semaphore_snapshot(session.g_activeProcess,semaphore,8)==8;
             sceneGenerationsAvailable =
                 hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
+            coreAnimationDiagnosticsAvailable = hm_process_core_animation_diagnostics(
+                session.g_activeProcess,coreAnimationDiagnostics,4)==4;
+        }
     }
     std::ostringstream out;
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
@@ -213,6 +239,11 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
        <<",\"sceneEventGenerationsAvailable\":"<<(sceneGenerationsAvailable?"true":"false")
        <<",\"sceneEventPosted\":"<<sceneGenerations[0]<<",\"sceneEventConsumed\":"<<sceneGenerations[1]
+       <<",\"coreAnimationDiagnosticsAvailable\":"<<(coreAnimationDiagnosticsAvailable?"true":"false")
+       <<",\"displayInfoRequestsReceived\":"<<coreAnimationDiagnostics[0]
+       <<",\"displayInfoRepliesPrepared\":"<<coreAnimationDiagnostics[1]
+       <<",\"displayInfoRepliesQueued\":"<<coreAnimationDiagnostics[2]
+       <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
@@ -248,9 +279,21 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"layerFencesCreated\":"<<session.renderer->layerTarget.fencesCreated.load()
        <<",\"layerFencesReleased\":"<<session.renderer->layerTarget.fencesReleased.load()
        <<",\"layerTargetPoisoned\":"<<(session.renderer->layerTarget.poisoned.load()?"true":"false")
+       <<",\"machSemaphoreSnapshotAvailable\":"<<(semaphoreAvailable?"true":"false")
+       <<",\"machSemaphores\":"<<semaphore[0]<<",\"machSemaphoreQueued\":"<<semaphore[1]
+       <<",\"machSemaphoreGranted\":"<<semaphore[2]<<",\"machSemaphoreTokens\":"<<semaphore[3]
+       <<",\"machSemaphoreWaits\":"<<semaphore[4]<<",\"machSemaphoreSignals\":"<<semaphore[5]
+       <<",\"machSemaphoreLastWait\":"<<semaphore[6]<<",\"machSemaphoreLastSignal\":"<<semaphore[7]
        <<",\"validFrameCount\":"<<frames.validCount<<",\"rootTid\":"<<session.rootTid.load()<<",\"running\":"<<(owner.executionActive.load()?"true":"false")
        <<",\"finished\":"<<(record->finished?"true":"false")<<",\"stopRequested\":"<<(session.stopRequested.load()?"true":"false")
        <<",\"appExecuted\":"<<(session.appCodeExecuted.load()?"true":"false")<<",\"signals\":"<<session.signalCount.load()
+       <<",\"dataFaultRequests\":"<<session.dataFaultRequests.load(std::memory_order_relaxed)
+       <<",\"dataFaultLoaded\":"<<session.dataFaultLoaded.load(std::memory_order_relaxed)
+       <<",\"dataFaultFailed\":"<<session.dataFaultFailed.load(std::memory_order_relaxed)
+       <<",\"dataFaultOverflow\":"<<session.dataFaultAddressOverflow.load(std::memory_order_relaxed)
+       <<",\"dataFaultTableArmed\":"<<(session.dataFaultTableArmed.load()?"true":"false")
+       <<",\"tlsFastTraps\":"<<session.tlsFastTraps.load(std::memory_order_relaxed)
+       <<",\"lastFaultAddressOffset\":\"0x"<<std::hex<<session.lastFaultAddressOffset.load(std::memory_order_relaxed)<<"\""<<std::dec
        <<",\"sampleRequested\":"<<(sampleRoot?"true":"false")<<",\"sampleError\":"<<sampleError<<",\"sampleCount\":"<<samples<<",\"sampleConsistent\":"<<(consistent?"true":"false")
        <<",\"samplePc\":"<<pc<<",\"sampleLr\":"<<lr<<",\"sampleSp\":"<<sp<<",\"sampleFp\":"<<fp
        <<",\"sampleModule\":\""<<(sampleMapped&&sampleInfo.dli_fname?sampleInfo.dli_fname:"")<<"\",\"sampleModuleOffset\":"
@@ -259,8 +302,53 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<"\",\"bootstrap\":\"0x"<<reinterpret_cast<uintptr_t>(owner.cache.bootstrapBase)<<"\",\"target\":\"0x"<<reinterpret_cast<uintptr_t>(owner.descriptor.image)
        <<"\",\"status\":\""<<(record->finished?record->result.status:"running")<<"\",\"sampleFrames\":[";
     for(unsigned i=0;i<count;++i){if(i)out<<',';out<<'"'<<"0x"<<sampledFrames[i]<<'"';}
+    out<<"],\"dataFaultAddresses\":[";
+    {const unsigned faultSlots=session.dataFaultAddressCount.load(std::memory_order_relaxed);
+     const unsigned faultCap=faultSlots<16?faultSlots:16;
+     for(unsigned i=0;i<faultCap;++i){if(i)out<<',';
+        out<<"{\"offset\":\"0x"<<std::hex<<session.dataFaultAddressOffsets[i].load(std::memory_order_relaxed)
+           <<"\",\"hits\":"<<std::dec<<session.dataFaultAddressHits[i].load(std::memory_order_relaxed)<<'}';}}
+    out<<"],\"trapSites\":[";
+    {// hilog truncates a single line at ~4 KiB, so rank by hits and keep the
+     // top 12: storm sites repeat and sort first, one-shot boot sites do not
+     // need to appear in every dump.
+     std::vector<std::pair<uint64_t,uint64_t>> ranked;
+     const unsigned siteSlots=session.trapSiteCount.load(std::memory_order_relaxed);
+     const unsigned siteCap=siteSlots<64?siteSlots:64;
+     for(unsigned i=0;i<siteCap;++i)
+         ranked.emplace_back(session.trapSiteOffsets[i].load(std::memory_order_relaxed),
+                             session.trapSiteHits[i].load(std::memory_order_relaxed));
+     std::stable_sort(ranked.begin(),ranked.end(),[](const auto&a,const auto&b){return a.second>b.second;});
+     if(ranked.size()>12)ranked.resize(12);
+     for(size_t i=0;i<ranked.size();++i){if(i)out<<',';
+        out<<"{\"offset\":\"0x"<<std::hex<<ranked[i].first<<"\",\"hits\":"<<std::dec<<ranked[i].second<<'}';}}
     out<<"],\"terminalSignal\":"<<std::dec<<record->result.signal<<",\"terminalFaultPc\":"<<record->result.faultPc
-       <<",\"terminalFaultAddress\":"<<record->result.faultAddress<<",\"fullTwoAppAcceptance\":false}";
+       <<",\"terminalFaultAddress\":"<<record->result.faultAddress;
+    // Identify the mapped module containing the terminal fault PC: the
+    // host process can read its own maps at state-query time (the guest
+    // is stopped but the process alive), giving the module path and the
+    // pc offset without /proc access from the outside.
+    if(record->result.faultPc){
+        bool located=false;
+        std::ifstream maps("/proc/self/maps");
+        std::string line;
+        while(std::getline(maps,line)){
+            unsigned long long lo=0,hi=0;
+            if(std::sscanf(line.c_str()," %llx-%llx",&lo,&hi)!=2) continue;
+            if(record->result.faultPc>=lo&&record->result.faultPc<hi){
+                const size_t pathPos=line.find(" /");
+                out<<",\"terminalPcModule\":\"";
+                if(pathPos!=std::string::npos) out<<line.substr(pathPos+1);
+                out<<"\",\"terminalPcModuleOffset\":\"0x\""<<std::hex
+                   <<(record->result.faultPc-lo)<<"\"";
+                located=true;
+                break;
+            }
+        }
+        if(!located) out<<",\"terminalPcModule\":\"unmapped\"";
+        out<<std::dec;
+    }
+    out<<",\"fullTwoAppAcceptance\":false}";
     return out.str();
 }
 
