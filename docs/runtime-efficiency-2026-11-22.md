@@ -1423,3 +1423,28 @@ x=995.5。PID 15316 的 group 追踪显示多个新 group 在 dirty=0 时被
 不是修复，候选源码已撤。原始失败结果在
 `eager-bitmap-cold1/`、`bitmap-group-control/`，不能放宽截图时序来
 绕过它。控制文件需写回 0；测试后恢复 `direct-no-audit-build`。
+
+### 待写位与强制倒计时对照
+
+`bitmap-word-build/` SHA-256
+`2d0466dc7bae7af11f40c746d48deafd976ac0bbac4aa5bc4099682e3b4ee9fd`，
+仅在 dirty 组发布前打印首个 bitmap 字和媒体时间。PID 20227 冷启
+后第一次探测点击回调开启、绿轨出现，但 `bitmap-word-control/initial.jpeg`
+白色滑块仍在左 x=917.5；严格验收在初始态失败。该观察窗有多个呈现帧，
+但没有 dirty 组日志。未对 bitmap 结构做超出原探针的解释。
+
+对照包 `countdown-bitmap-ab-build/` SHA-256
+`f76f6fe05f71a50b7d4929a6daf9024e359026e93decd5b336d9944d1c504e4f`：
+私有控制 1 时阻止连续两次无脏区提前结束 countdown，维持原上限 60 次；
+并非最终方案。PID 22444 首次开启后 frame 5 发现 dirty word
+`fffff801` 并调用原组发布，最终截图白色中心 x=998.0。日志从首次
+探测切换产生 61 个独立帧时间，其中 58 个相邻间隔小于 1 秒的中位数
+约 168ms（这只是提交时间口径，不是屏幕刷新率）。同进程再四次
+切换，回调、颜色及滑块左右通过，Up 到回调约 3.42–4.65s；结果和
+日志位于 `countdown-bitmap-control/`、`countdown-bitmap-toggles/`。
+单个强制重绘成功不能证明上述失败一定因为提前收敛；更不能以额外
+60 帧、低速和几秒点击延迟作为效率修复。圆角、过渡、手指和同包
+回归仍未通过。临时控制和日志代码已撤，控制文件写回并读回 0，
+force-stop 后重装 `direct-no-audit-build` 成功。下一步应在 UIKit 实际
+写入时可靠触发一次后续提交，避免无脏帧永久停止，也避免无条件重复
+绘制；需先证明写入与发布的线程、生命周期及 dirty 事件的因果关系。
