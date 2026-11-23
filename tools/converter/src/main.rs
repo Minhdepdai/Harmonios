@@ -21,6 +21,7 @@ Usage:
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
     harmonios apps
+    harmonios performance [configure|record|report] [options]
     debug also supports: frames, threads, memory, crashes (see harmonios debug --help)
 
     run/debug options: --device ID --bundle HOST_ID --output DIR --timeout SECONDS
@@ -193,6 +194,17 @@ fn main() {
             cmd_convert(Path::new(&args[2]), out)
         }
         "install" | "run" | "debug" | "setup" | "apps" => toolkit::app_command(&args[1..]),
+        "performance" => {
+            let status = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(include_str!("../../performance.py"))
+                .args(&args[2..])
+                .status();
+            match status {
+                Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+                Err(error) => Err(format!("performance requires Python 3: {error}")),
+            }
+        }
         "list" => {
             let mut device_opt = None;
             if args.len() >= 4 && args[2] == "--device" {

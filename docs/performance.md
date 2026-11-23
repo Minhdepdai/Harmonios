@@ -1,5 +1,9 @@
 # Harmonios performance profiling
 
+Use `harmonios performance` with a host build from `tools/build_host_tools.sh`.
+The command runs on Python 3.10 or later. The same implementation is available
+as `python3 tools/performance.py` for worktrees with an older host binary.
+
 The offline report compares render timings and CPU callchains across captures.
 Use the instrumented runtime HSP with the original debug guest HAPs. The mode
 control is in the debug bundle's shared private files. The runtime reads it
@@ -8,7 +12,7 @@ once per host process, so each mode needs a cold host start.
 ```sh
 python3 tools/build_runtime_candidate.py --output artifacts/perf-build
 hdc install -r artifacts/perf-build/runtime-1000041.hsp
-python3 tools/performance.py configure baseline
+harmonios performance configure baseline
 ```
 
 Launch your guest as usual, bring its ability to the foreground with
@@ -18,15 +22,15 @@ for a single guest thread, repeat it for multiple, or use `--pid` to include
 the host's other threads. Keep the original capture, raw dump and marker log.
 
 ```sh
-python3 tools/performance.py record --tid 12345 --seconds 18 \
+harmonios performance record --tid 12345 --seconds 18 \
   --tap 965 973 --tap 1015 973 --repeat 4 --interval 1.5 \
   --output artifacts/perf-baseline
 
-python3 tools/performance.py configure skip-layer-layout
+harmonios performance configure skip-layer-layout
 # Restart the host and repeat the same workload with its new rootTid.
-python3 tools/performance.py configure skip-layer-display
+harmonios performance configure skip-layer-display
 # Restart the host and repeat the same workload with its new rootTid.
-python3 tools/performance.py configure off
+harmonios performance configure off
 ```
 
 Each treatment omits one call inside the per-layer walk. Layout at the window
@@ -43,7 +47,7 @@ dyld cache, with accessible subcaches. Use a different ipsw index for each
 cache build. Produce the table with `harmonios cache-info <cache>`. The index is rebuildable and may exceed 1 GiB.
 
 ```sh
-python3 tools/performance.py report artifacts/perf-baseline artifacts/perf-layout \
+harmonios performance report artifacts/perf-baseline artifacts/perf-layout \
   artifacts/perf-display --cache-info path/to/cache-info.json \
   --dyld-cache path/to/dyld_shared_cache_arm64e \
   --symbol-index /private/tmp/harmonios-perf-build.a2s \
@@ -59,7 +63,10 @@ begin-frame, fence, readback and present. The report keeps samples outside the
 instrumented phases, including other threads, and shows zero-overlap captures.
 Samples use frame-pointer unwinding and reflect CPU sampling, while phase
 durations are wall-clock time. Image attribution uses the innermost captured
-guest frame. An unresolved libobjc address stays unresolved. Its next caller
+guest frame. `objc_msgSend_samples` counts dispatch symbols at that attribution
+point, including guest stubs. The group also counts samples with a dispatch
+symbol anywhere in the captured stack. An unresolved libobjc address stays
+unresolved. Its next caller
 is taken from the next distinct frame captured by hiperf, which can omit inlined or unwound frames.
 The optional async CARenderer worker and the legacy first-snapshot path have
 no continuous-refresh phase markers.

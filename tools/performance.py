@@ -11,6 +11,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -20,6 +21,7 @@ BUNDLE = 'fun.oboard.hamintosh'
 CONTROL = 'data/storage/el2/base/files/harmonios-performance'
 MODES = ('off', 'baseline', 'skip-layer-layout', 'skip-layer-display')
 PHASES = ('prepare', 'walk', 'flush', 'carender')
+OBJC_MSGSEND = re.compile(r'objc_msgSend(?:\w*)\b')
 CALLCHAIN = re.compile(r'^\s+\d+:(0x[\da-f]+)\s*:\s*(.*?)@([^@]+):\d+$')
 
 
@@ -155,7 +157,7 @@ def invoke_symbolizer(addresses, args):
 
 
 def objc_kind(name):
-    if re.search(r'objc_msgSend(?:\w*)\b', name):
+    if OBJC_MSGSEND.search(name):
         return 'objc_msgSend'
     if re.search(r'(?:retain|release|autorelease|dealloc)', name, re.I):
         return 'retain/release'
@@ -217,19 +219,23 @@ def analyze(folder, args, info):
         names = [symbols.get(addr, (lib, f'{addr:#x}' if addr is not None else name))
                  for lib, addr, name in chain]
         groups[group]['leaf:' + names[0][0]] += 1
+        if any(OBJC_MSGSEND.search(name) for _, name in names):
+            groups[group]['objc_msgSend on stack'] += 1
         guest_index = next((index for index, (_, address, _) in enumerate(chain) if address is not None), None)
         if guest_index is not None:
             library, symbol = names[guest_index]
             groups[group]['guest:' + library] += 1
+            if OBJC_MSGSEND.search(symbol):
+                groups[group]['objc_msgSend_samples'] += 1
+                if frame in in_capture:
+                    row = in_capture[frame]
+                    row['objc_msgSend_samples'] += 1
             if library == 'libobjc.A.dylib':
                 kind = objc_kind(symbol) if chain[guest_index][1] in symbols else 'unresolved libobjc'
                 groups[group][kind] += 1
                 caller = next((item for item in names[guest_index + 1:] if item != (library, symbol)),
                               ('?', 'unwound stack ended'))
                 callers[group][(kind, symbol, *caller)] += 1
-                if kind == 'objc_msgSend' and frame in in_capture:
-                    row = in_capture[frame]
-                    row['objc_msgSend_samples'] = row.get('objc_msgSend_samples', 0) + 1
         stacks[group][tuple(f'{lib} · {name}' for lib, name in names)] += 1
     return {'label': str(folder.name), 'all_samples': len(all_samples),
             'matched_samples': sum(count['samples'] for (_, phase), count in groups.items() if phase in PHASES),
@@ -245,7 +251,7 @@ def analyze(folder, args, info):
 def html_report(runs):
     """Produce one offline report with native disclosure controls and inline bars."""
     def table(headers, rows):
-        return ('<div class="table"><table><thead><tr>' +
+        return ('<div class="table" tabindex="0"><table><thead><tr>' +
                 ''.join(f'<th scope="col">{header}</th>' for header in headers) +
                 '</tr></thead><tbody>' + ''.join('<tr>' + ''.join(f'<td>{cell}</td>' for cell in row) +
                                                 '</tr>' for row in rows) + '</tbody></table></div>')
@@ -269,7 +275,8 @@ def html_report(runs):
         stacks = ''.join(f'<details><summary>{count} × {escape(stack[0])}</summary><pre>' +
                          escape('\n'.join(stack)) + '</pre></details>' for stack, count in group['stacks'][:40])
         obj_counts = ', '.join(f'{name} {counts.get(name, 0)}' for name in
-                               ('objc_msgSend', 'retain/release', 'allocation', 'other libobjc', 'unresolved libobjc'))
+                               ('objc_msgSend_samples', 'objc_msgSend on stack', 'retain/release',
+                                'allocation', 'other libobjc', 'unresolved libobjc'))
         return (f'<details class="group"><summary>TID {group["tid"]} · {escape(group["phase"])} · '
                 f'{counts["samples"]} samples</summary><p>PID {group["pid"]} · {obj_counts}</p>' +
                 (table(['Innermost guest image', 'Samples', 'Of group', 'Share'], distribution) if distribution
@@ -280,8 +287,6 @@ def html_report(runs):
     overview = []
     phase_rows = []
     sections = []
-    max_ms = max((sum(frame.get(phase + '_ns', 0) for phase in PHASES) / 1e6
-                  for run in runs for frame in run['frames']), default=1) or 1
     for run in runs:
         frames = run['frames']
         completed = [frame for frame in frames if 'carender_ns' in frame]
@@ -296,8 +301,7 @@ def html_report(runs):
         for phase in PHASES:
             value = median(phase + '_ns', 1e6)
             if value != '—':
-                phase_rows.append([escape(run['label']), phase, value,
-                                   f'<meter min="0" max="{max_ms}" value="{value}">{value} ms</meter>'])
+                phase_rows.append([escape(run['label']), phase, value])
         rows = [[frame['frame_id'], frame['tid'], MODES[frame['mode']], *frame_stages(frame),
                  frame['layoutIfNeeded_count'], duration(frame['layoutIfNeeded_total_ns']),
                  frame['displayIfNeeded_count'], duration(frame['displayIfNeeded_total_ns']),
@@ -309,6 +313,9 @@ def html_report(runs):
                         table(['Frame', 'TID', 'Mode', *PHASES, 'Layout calls', 'Layout ms', 'Display calls',
                                'Display ms', 'objc_msgSend samples'], rows) + '</details><h3>Stages and stacks</h3>' +
                         ''.join(group_report(group) for group in run['groups']) + '</section>')
+    max_ms = max((float(row[-1]) for row in phase_rows), default=1) or 1
+    timing_chart = [row + [f'<meter min="0" max="{max_ms}" value="{row[-1]}">{row[-1]} ms</meter>']
+                    for row in phase_rows]
     return ('''<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Harmonios Performance</title>
@@ -320,10 +327,13 @@ section {padding: 1rem; margin: 1rem 0; background: white; border: 1px solid #d8
 .table, pre {overflow-x: auto}
 table {border-collapse: collapse; width: 100%; text-align: left; font-variant-numeric: tabular-nums}
 td, th {padding: .45rem .65rem; border-bottom: 1px solid #d8e1ec; overflow-wrap: anywhere}
-th {background: #e8eff7}
+th {background: #e8eff7; white-space: nowrap}
+td:first-child {white-space: nowrap}
+.table:focus-visible {outline: 2px solid #176590}
 summary {cursor: pointer; padding: .45rem; color: #044578}
 details details {margin-left: .75rem}
 meter {width: 7em; accent-color: #176590}
+meter::-webkit-meter-optimum-value {background: #176590}
 pre {background: #f1f5f9; padding: 1rem}
 </style><body>
 <header><h1>Harmonios Performance</h1>
@@ -335,7 +345,7 @@ Guest image shares use the innermost captured guest frame as the attribution poi
 ''' + table(['Capture', 'Render attempts', 'Matched / total', *PHASES, 'Layout calls', 'Layout ms',
              'Display calls', 'Display ms'], overview) +
             '<details open><summary>Median phase durations</summary>' +
-            table(['Capture', 'Phase', 'Milliseconds', 'Common time scale'], phase_rows) +
+            table(['Capture', 'Phase', 'Milliseconds', 'Common time scale'], timing_chart) +
             '</details></section>' + ''.join(sections) + '</body></html>\n')
 
 
@@ -351,7 +361,8 @@ def report(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="harmonios performance" if sys.argv[0] == "-c" else None, description=__doc__)
     parser.add_argument('--hdc', default=HDC)
     parser.add_argument('--device')
     commands = parser.add_subparsers(required=True)
