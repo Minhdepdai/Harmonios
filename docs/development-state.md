@@ -17,7 +17,10 @@ BGRA8 拒绝颜色附件用途。RGBA8 窗口缓冲实际导入、GPU 三色写�
 同一 metal2vulkan VkDevice 已将窗口图像包装为 Metal 纹理，
 真机 Metal 清屏与合成像素通过。单次 CARenderer 真实内容也已
 直写并呈现，随后进程发生未处理 SIGTRAP，连续帧和输入尚未通过；
-见 runtime 专题末尾。下一步复现终止并验证缓冲复用及同步。
+见 runtime 专题末尾。随后定位 presenter 后台线程进入客体 ObjC
+且未设 trap guard，已改为只持有后端句柄；最终签名包两次冷启各
+10 次 Toggle/SwiftUI 稳定态通过，未见该无保护 trap。下一步复测
+直写候选并验证缓冲复用及同步。
 手机恢复测量 HSP，采集模式和 NativeBuffer 探针均改回 off。
 
 最新 `ios-snapshot-hold-event` 真机证据：八秒按住时，action 返回后经

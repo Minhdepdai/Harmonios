@@ -985,3 +985,31 @@ Device 与 queue，将窗口 RGBA8 buffer 导入该设备，包成 facade textur
 下一步移除人为暂停和重复帧，按 session 保存原生 window buffer 的
 所有权与 GPU 纹理；先复现与符号化 SIGTRAP，再测试队列家族同步、
 窗口隐藏及 buffer 重用。仍需在同包测绘制节奏和 2×10 像素验收。
+
+### presenter 线程 guest trap 修正
+
+CARenderer 候选 PID 49113 的 SIGTRAP 位于 presenter TID 50001，
+`activeProbe=(nil)`。查代码发现默认 deferred readback 交给 worker
+的是 guest facade 对象，worker 的 `Lookup`、guest `getBytes:` 和
+`release` 实际进入了客体运行时。线程只有 `GuestSessionScope`，
+没有 guest trap 防护。修正是 root 线程克隆 backend texture handle，
+worker 直接调用 Rust 后端读回和释放，取消跨线程 Objective-C 调用。
+关闭 worker 时释放尚未消费的后端纹理。默认关闭的实验性异步
+CARender 仍会在 worker 调客体方法，不在这次修正的验证范围。
+
+第一版 HSP SHA-256 `f2f24614c60b0a6ed569db53d28b637e96723e0fb842f7506c139e3b4735767e`。
+启动探测点击的回调晚于脚本读取状态，原验收以 `initial callback
+state disagrees` 退出，证据在 `performance-20261124/host-readback-cold1-toggle/`。
+按实际最后回调状态在同 PID 53433 重跑十次，native、SwiftUI 和
+稳定态像素通过，见 `native-buffer-window-20261124/host-readback-cold1-retry/`。
+日志包含 52 条连续帧、10 条成功异步读回，没有无保护 trap。
+最终 HSP 增加停止时未消费句柄释放，SHA-256
+`19d3b289a6de98a359ad01de371f3d71d5a9e12b9d9fb148a6c4bdf92ee177f0`。
+需要按该包的两次冷启验收结果和设备日志判断有效性。
+
+最终包两次独立冷启 PID 56151、56603 各十次切换，native 和 SwiftUI
+稳定态像素均通过。日志分别有 59、54 条连续帧记录，各有 10 条
+成功异步读回，未见 `DispatchDarwinTrap unhandled: activeProbe=(nil)`。
+结果位于 `native-buffer-window-20261124/host-final-{1,2}-toggle/` 和
+对应 `host-final-{1,2}-hilog.log`。采样窗口和日志条数不证明长期无
+崩溃；过渡几何、帧率及该包 Navigation/双 Counter 仍未验收。

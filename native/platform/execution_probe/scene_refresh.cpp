@@ -517,9 +517,8 @@ bool EnsurePresentWorker(GuestSessionState &session)
     return true;
 }
 
-// Hands a retained texture to the worker, which performs getBytes and the
-// present. Returns false when the worker is still reading the previous
-// texture (the caller must then fall back to the synchronous path).
+// Hands an owned host backend texture handle to the presenter. The caller
+// retains ownership on failure and releases it after synchronous fallback.
 bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint32_t width, uint32_t height)
 {
     if (!texture) return false;
@@ -604,6 +603,11 @@ void StopPresentWorker(GuestSessionState &session)
     }
     slot.ready.notify_all();
     pthread_join(slot.thread, nullptr);
+    if (slot.texture) {
+        hm_ca_renderer_release_texture(slot.texture);
+        slot.texture = nullptr;
+        slot.textureBusy.store(false, std::memory_order_release);
+    }
     slot.started = false;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Async presenter stopped guest=%{public}llu submitted=%{public}llu completed=%{public}llu dropped=%{public}llu failures=%{public}llu",

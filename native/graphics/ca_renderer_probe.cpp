@@ -4244,9 +4244,8 @@ int WriteResult(char *json, size_t len, const ProbeReport &report)
 struct LayerRenderRegion { uint32_t x, y, w, h; };
 static thread_local const LayerRenderRegion *t_layerRegions = nullptr;
 static thread_local uint32_t t_layerRegionCount = 0;
-// Deferred-readback handoff: when non-null, the render call skips getBytes
-// and stores a RETAINED facade pointer to the rendered texture. The caller
-// then reads it back on another thread via hm_ca_renderer_readback_texture.
+// Deferred readback hands the presenter an owned backend texture handle.
+// The worker never invokes guest Objective-C or releases a guest facade.
 static thread_local void **t_deferredTextureOut = nullptr;
 
 extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
@@ -4480,11 +4479,12 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     // Per-region reads are therefore a net loss; the win from dirty rects
     // is on the CARenderer side (carender 365ms -> 69.5ms, draws 6 -> 2).
     if (t_deferredTextureOut) {
-        // Hand the rendered texture to the caller's worker thread. The
-        // fence above already completed, so its contents are final; the
-        // worker owns this retain until it releases it.
-        void *kept = CallObject(target.texture, "retain");
-        *t_deferredTextureOut = kept;
+        // Clone the host backend handle while the guest execution context is
+        // active. The present worker can read and release it without calling
+        // guest Objective-C from a thread with no guest trap guard.
+        const uint64_t kept = hm_metal_objc_texture_clone(Handle(target.texture));
+        if (!kept) return fail("could not retain the deferred texture: " + BridgeError());
+        *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
     } else {
         reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
             output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
@@ -4531,13 +4531,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     return 0;
 }
 
-/// Region-limited layer render: same as hm_ca_renderer_render_layer but
-/// `regions` (physical-pixel x,y,w,h quadruples) limits both the CARenderer
-/// update rects and the texture readback. The output buffer must still be
-/// a full frame; untouched bytes keep their previous content.
-/// Renders the layer tree and returns a RETAINED texture instead of copying
-/// pixels out. The caller must pass the handle to
-/// hm_ca_renderer_readback_texture and release it afterwards.
+/// Render the layer tree and return an owned backend texture handle instead
+/// of copying pixels out. Read it back and release it through the functions
+/// below. The opaque value is not a guest Objective-C object.
 extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
     char *error, size_t errorSize, void **outTexture)
@@ -4550,7 +4546,7 @@ extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *scene
         logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
     t_deferredTextureOut = nullptr;
     if (result != 0 && *outTexture) {
-        CallVoid(*outTexture, "release");
+        hm_metal_objc_texture_release(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*outTexture)));
         *outTexture = nullptr;
     }
     return result;
@@ -4559,24 +4555,20 @@ extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *scene
 /// Releases a retain taken by hm_ca_renderer_render_layer_deferred.
 extern "C" void hm_ca_renderer_release_texture(void *texture)
 {
-    if (texture) CallVoid(texture, "release");
+    if (texture) hm_metal_objc_texture_release(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texture)));
 }
 
 /// Copies a texture produced by hm_ca_renderer_render_layer_deferred into
-/// BGRA rows. Runs on any thread (no CA objects are touched).
+/// BGRA rows. Runs on any thread using only the host backend handle.
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height)
 {
     if (!texture || !output || !width || !height ||
             outputSize < static_cast<size_t>(width) * height * 4) return 1;
-    void *getBytes = Lookup(texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
-    if (!getBytes) return 1;
-    const MTLRegion region {{0, 0, 0}, {width, height, 1}};
-    using GetBytes = void (*)(void *, void *, void *, uint64_t, MTLRegion, uint64_t);
-    reinterpret_cast<GetBytes>(getBytes)(texture,
-        Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
-        output, static_cast<uint64_t>(width) * 4, region, 0);
-    return t_facadeError.empty() ? 0 : 1;
+    const HmMetalRegion region {0, 0, 0, width, height, 1};
+    return hm_metal_objc_texture_get_bytes(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texture)), output, outputSize,
+        static_cast<uint64_t>(width) * 4, 0, &region, 0, 0);
 }
 
 extern "C" int hm_ca_renderer_render_layer_region(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
