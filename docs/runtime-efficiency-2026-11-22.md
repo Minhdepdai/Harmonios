@@ -931,3 +931,28 @@ artifact 的 manifest/worktree.patch 与 sources；未合入生产渲染路径�
 下一步需要在 metal2vulkan 同一 VkDevice 中导入 buffer，包装为
 RGBA8 Metal 纹理，按窗口缓冲生命周期和 acquire/release 同步交给
 CARenderer，确保失败路径退回原有 presenter。
+
+### 同一 metal2vulkan 设备包装真实窗口图像
+
+`native-buffer-window-20261124/metal-visible-build/` 的签名诊断包
+SHA-256 `e2fd1ba15dc9c5358eb080a97b1e7ce29df0d23abe4afd5568b0b82e93654a4d`。
+候选使 metal2vulkan 的 Device 可选启用 OHOS external memory 和 foreign
+queue 扩展，在该设备上导入 RGBA8 窗口缓冲，调用
+`Device::new_texture_with_vk_image` 包装。通过同一个 Metal command
+queue 取得外部队列所有权，用 Metal render encoder 清成紫色，等待
+命令完成并释放回 foreign queue。设备日志 PID 46138 显示
+`metal-wrap=ok`、三个采样点 `ff00ffff`、`stage=presented vk=0`。
+三处屏幕截图像素均为 `(255,0,254)`。证据在
+`metal-visible-control/probe.log` 与 `shot-1.jpeg`，实际 GPU 提交及
+等待 7.282ms，诊断总耗时 12.588ms，仅为一次清屏。
+
+同一包装接口也在 Mac 上经真实 Vulkan 图像、Metal 清屏、buffer blit
+及逐字节读回通过。第一次 host 测试报 `WrappedImage(QueueFamily)`，
+原因是该设备有多个 runtime queue family，独占图像不满足契约；改用
+runtime 实际 family 列表的 concurrent sharing 后通过。设备诊断只
+证明了该设备、该格式、一次提交，生产代码还需检查队列族集合、
+窗口缓冲循环复用、失败回退、重放和资源生命周期。候选源码及构建
+快照已冻结在 `metal-visible-build/`，当前工作树没有保留未接入的
+临时桥接 API 与人工 4 秒暂停。恢复命令为关闭 private 控制文件后
+安装 `artifacts/performance-20261124/build/runtime-1000041.hsp`，
+回执见 `metal-visible-control/disable.log` 和 `restore.log`。
