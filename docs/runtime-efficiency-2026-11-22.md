@@ -1463,3 +1463,18 @@ presentation modifier group，核对原已审计指令签名；发现原生待�
 其他后续写入，也不能称为通用兼容实现。候选带额外遍历，未做开销
 或其他 guest 回归，不应作为效率优化。临时观察和代码均已撤，
 设备已 force-stop 并重装 `direct-no-audit-build`，未更换 guest。
+
+### 回调延迟验收门槛
+
+`verify_toggle_native_input.py` 增加可选 `--max-callback-ms`，严格按
+唯一源 Up 和 `valueChanged` 的单调时间配对，超过阈值或证据缺失/
+不唯一时失败；未指定阈值保持原先仅记录、不判断的行为。每一步记录
+`callbackLatencyPassed`，整轮记录 `callbackLatencyAcceptance` 与
+使用的门槛。此指标不替代帧率、动画、圆角或实际手指验收。
+
+PID 29483 使用已安装的 `direct-no-audit-build`，一次 uitest 的状态
+色块、轨道颜色及滑块左右通过，但源 Up 到回调 2986.03ms。仅为测试
+门槛机制设置 1000ms，脚本按预期退出非零，结果在
+`native-buffer-window-20261124/latency-gate-device/result.json`。
+1000ms 不是用户批准的性能达标目标。函数边界等于门槛、超过门槛、
+缺失及多 Up 的定向验证均通过；未修改 runtime。目标仍未完成。

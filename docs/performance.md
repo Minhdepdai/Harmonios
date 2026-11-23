@@ -70,3 +70,11 @@ unresolved. Its next caller
 is taken from the next distinct frame captured by hiperf, which can omit inlined or unwound frames.
 The optional async CARenderer worker and the legacy first-snapshot path have
 no continuous-refresh phase markers.
+
+For a separate touch-response gate, the Toggle verifier accepts an explicit
+`--max-callback-ms` limit. It compares the unique source release timestamp
+with `valueChanged` on the monotonic clock. A missing or ambiguous release
+fails the requested gate; without the option latency remains reported but
+unjudged. The threshold is chosen for the experiment and does not define a
+frame-rate or transition-quality target. Color, thumb position, SwiftUI body,
+frame pacing, and transition clipping remain separate checks.

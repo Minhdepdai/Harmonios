@@ -165,6 +165,13 @@ def callback_latency(text, pid, previous_ns, callback_ns):
     return {'sourceReleaseNs': releases[0], 'callbackLatencyNs': callback_ns - releases[0]}
 
 
+def callback_latency_verdict(latency, maximum_ms):
+    """Return None for missing evidence; never equate it with a passing value."""
+    if maximum_ms is None or latency.get('callbackLatencyNs') is None:
+        return None
+    return latency['callbackLatencyNs'] <= maximum_ms * 1_000_000
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', required=True)
@@ -179,16 +186,22 @@ def main():
     parser.add_argument('--y', type=int, required=True)
     parser.add_argument('--initial-state', choices=['off', 'on'], required=True)
     parser.add_argument('--rounds', type=int, default=4)
+    parser.add_argument('--max-callback-ms', type=float,
+                        help='fail if source release to valueChanged exceeds this limit or lacks evidence')
     parser.add_argument('--require-short-recognizer-trace', action='store_true',
                         help='require matching guest and host touch timing evidence')
     args = parser.parse_args()
     if not 1 <= args.rounds <= 20:
         parser.error('rounds must be 1..20')
+    if args.max_callback_ms is not None and not 0 < args.max_callback_ms < float('inf'):
+        parser.error('max-callback-ms must be finite and positive')
     args.output.mkdir(parents=True, exist_ok=False)
     result = {'hostPid': args.pid, 'steps': [], 'nativeToggleInputAcceptance': False,
               'swiftUIBodyAcceptance': False if args.state_swatch else None,
               'liquidGlassAcceptance': None,
               'transitionClipAcceptance': None, 'framePacingAcceptance': None,
+              'callbackLatencyLimitMs': args.max_callback_ms,
+              'callbackLatencyAcceptance': False if args.max_callback_ms is not None else None,
               'fullGoalAcceptance': False,
               'scope': 'original Toggle callback, switch pixels, and optional SwiftUI state swatch'}
 
@@ -297,6 +310,8 @@ def main():
             callback_ns = round(fresh[0]['uptime'] * 1_000_000_000)
             result['steps'][-1]['callbackLatency'] = callback_latency(
                 latest_log, args.pid, previous_callback_ns, callback_ns)
+            latency_passed = callback_latency_verdict(result['steps'][-1]['callbackLatency'], args.max_callback_ms)
+            result['steps'][-1]['callbackLatencyPassed'] = latency_passed
             if args.require_short_recognizer_trace:
                 step = result['steps'][-1]
                 step['passed'] = False
@@ -309,12 +324,16 @@ def main():
                 raise RuntimeError('callback changed but native pixels did not')
             if body_passed is False:
                 raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
+            if args.max_callback_ms is not None and latency_passed is not True:
+                raise RuntimeError('callback latency exceeds limit or lacks unique release evidence')
             sequence, current = fresh[0]['sequence'], expected
             previous_callback_ns = callback_ns
             previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
         result['nativeToggleInputAcceptance'] = True
         if args.state_swatch:
             result['swiftUIBodyAcceptance'] = True
+        if args.max_callback_ms is not None:
+            result['callbackLatencyAcceptance'] = True
     except Exception as error:
         result['failure'] = str(error)
         raise
