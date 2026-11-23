@@ -908,3 +908,26 @@ HTTP 4/4，而独立服务已收到 ticks 16、seq 36。UIKit 更新、计时业
 UILabel 背存失效与真实呈现请求，不再用倒置修正或计时网络替代动态
 像素结果。手机恢复本轮原性能测量 HSP 并读回 `off`，见
 `counter-phase2-control/restore.log` 和 `cleanup-final.log`。
+
+### 11-24 RGBA8 窗口缓冲实际导入和显示
+
+使用独立签名诊断包 `native-buffer-window-20261124/visible-build/`
+（SHA-256 `3702cbe20a98dea38da7130c29a5950b6563b40b41a4c8fb7fc7051a3020e336`）。
+在真实窗口申请 RGBA8 缓冲，等待 acquire fence，将其导入独立 Vulkan
+设备，绑定 dedicated image，通过 render pass 写三色图。GPU queue 完成后
+释放给外部队列，再交给窗口，日志 `stage=presented vk=0`。
+输出缓冲在设备上 map 后得到左上 `00ff00ff`、左下 `ff0000ff`、右侧
+`0000ffff`，屏幕截图对应 `(0,255,1)`、`(254,0,0)`、`(0,0,254)`。
+截图 `visible-control/shot-1.jpeg` 验证 RenderService 实际呈现的颜色与
+上下方向。该次 GPU submit+wait 4.095ms，包含单次设备及图像创建的
+探针总耗时 32.882ms；不是连续帧或 CARenderer 的性能结果。
+
+先前 `control/` 在 guest 准备界面下提交，截图被启动遮罩盖住，
+不能作为合成像素证据。`pixel-control/` 证明 GPU 写入的缓冲字节，
+`visible-control/` 才证明实际窗口显示。该原型采用独立 Vulkan
+设备、同步 wait、一次性窗口格式切换和 CPU 取样，供诊断用。
+已将控制文件写回 `0`，随后恢复性能测量 HSP。源码和签名包保存在
+artifact 的 manifest/worktree.patch 与 sources；未合入生产渲染路径。
+下一步需要在 metal2vulkan 同一 VkDevice 中导入 buffer，包装为
+RGBA8 Metal 纹理，按窗口缓冲生命周期和 acquire/release 同步交给
+CARenderer，确保失败路径退回原有 presenter。
