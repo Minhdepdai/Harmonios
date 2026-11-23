@@ -91,6 +91,35 @@ def swatch_agrees(fractions, on):
     return fractions[expected] > .8 and fractions[opposite] < .05
 
 
+def thumb_position(path, region, on):
+    """Measure the white thumb on the track's horizontal centre line.
+
+    The fixture has a white background, so reject runs touching either ROI
+    edge rather than mistaking the background for the thumb.
+    """
+    x, y, width, height = region
+    with Image.open(path) as image:
+        row = image.convert('RGB').crop((x, y + height // 2, x + width, y + height // 2 + 1))
+        pixels = list(row.getdata())
+    runs = []
+    start = None
+    for i, pixel in enumerate(pixels + [(0, 0, 0)]):
+        if min(pixel) >= 245:
+            if start is None:
+                start = i
+        elif start is not None:
+            if start > 0 and i < width and width * .25 <= i - start <= width * .75:
+                runs.append((start, i))
+            start = None
+    if not runs:
+        return {'passed': False, 'reason': 'no enclosed white thumb run'}
+    start, end = max(runs, key=lambda run: run[1] - run[0])
+    center = (start + end - 1) / 2
+    passed = center > width * .54 if on else center < width * .46
+    return {'centerX': x + center, 'runWidth': end - start,
+            'trackMidX': x + width / 2, 'passed': passed}
+
+
 def short_press_trace(text, pid, callback_ns, previous_ns):
     pattern = re.compile(r'HarmoniosGesture: stage=before touch=(\S+) ns=(\d+) '
                          r'phase=([03]) class=UILongPressGestureRecognizer '
@@ -187,6 +216,9 @@ def main():
         initial_picture = shot('initial')
         if (color_fractions(initial_picture, args.track)['green'] > .15) != current:
             raise RuntimeError('initial native pixels disagree with requested setup')
+        result['initial']['thumb'] = thumb_position(initial_picture, args.track, current)
+        if not result['initial']['thumb']['passed']:
+            raise RuntimeError('initial thumb position disagrees with requested setup')
         if args.state_swatch:
             fractions = color_fractions(initial_picture, args.state_swatch)
             result['initial']['stateSwatchFractions'] = fractions
@@ -235,11 +267,13 @@ def main():
                     'postCallbackFrame': False, 'passed': False})
                 raise RuntimeError('callback arrived, but no post-callback frame was presented')
             fraction = color_fractions(picture, args.track)['green']
-            passed = (fraction > .15) == expected
+            thumb = thumb_position(picture, args.track, expected)
+            passed = (fraction > .15) == expected and thumb['passed']
             swatch = color_fractions(picture, args.state_swatch) if args.state_swatch else None
             body_passed = swatch_agrees(swatch, expected) if swatch is not None else None
             result['steps'].append({'expectedOn': expected, 'event': fresh[0],
                                     'greenFraction': fraction, 'screenshot': picture.name,
+                                    'thumb': thumb,
                                     'stateSwatchFractions': swatch, 'swiftUIBodyPassed': body_passed,
                                     'state': state, 'frame': frame, 'postCallbackFrame': True,
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),

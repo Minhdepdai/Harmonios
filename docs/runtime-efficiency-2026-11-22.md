@@ -1013,3 +1013,127 @@ state disagrees` 退出，证据在 `performance-20261124/host-readback-cold1-to
 结果位于 `native-buffer-window-20261124/host-final-{1,2}-toggle/` 和
 对应 `host-final-{1,2}-hilog.log`。采样窗口和日志条数不证明长期无
 崩溃；过渡几何、帧率及该包 Navigation/双 Counter 仍未验收。
+
+### 11-24 多帧探针与滑块验收纠正
+
+诊断包 `native-buffer-window-20261124/carender-repeat-build/` SHA-256
+`ecca7ccf0e60edc0bbf00d24be6cb3b86346ce24492af7f665249475a1978ddb`，
+PID 63746 完成 10 次窗口直写探针和 4 次开关回调。后八次额外直写
+27–38ms；原读回路径仍另行执行，不能将此作为实际帧率或零拷贝结果。
+源码和签名包已冻结，不作为生产实现。使用 `hdc file send/recv -b`
+将 `harmonios-native-buffer-probe` 写回并读回 `0`。
+
+用户指出滑块方向不对，检查该轮 `toggle/tap-1.jpeg`（关）和
+`tap-2.jpeg`（开）：前者灰轨但白色滑块中心 x=998.5，后者绿轨但
+中心 x=917.5，落后状态一次；绿色轨道还呈矩形。之前的验收只检查
+绿色比例，故此前 native 通过结论不包含正确滑块位置或圆角。验收
+脚本现增加实际截图白色滑块中心位置，历史错误图两张均能检出；
+旧 `ios-snapshot-bitmap-publish` 的两张对应正确状态均通过该检查。
+该规则仅限测试 fixture 的截图，不控制运行时组件。
+
+正在重新实验通用图层呈现修饰器的待写槽补发：历史实现是
+`HM_CA_PENDING_BITMAP_PROBE`，只在对应 QuartzCore 指令校验通过时
+启用，不是自绘或替换 Toggle。该内部接口与地址依赖特定系统版本，
+仅作诊断，不能直接认定为通用兼容实现。候选
+`thumb-publish-retest-build/` SHA-256
+`dd1678e6a866a5360038a87db808e09ae6e0666569b1ecd136ed62c5e792dbde`，
+另含关闭状态的直写探针，正在验证。失败时 force-stop 后重装
+`host-readback-final-build/runtime-1000041.hsp`，不能把不同包的结果
+合并成同包验收。
+
+### 用户追问后的真机复核
+
+`thumb-publish-retest-control/` PID 4134 四次切换的状态、SwiftUI 色块
+和新加的滑块左右检查通过：关 x=921.5，开 x=998.0。但开态绿轨仍
+为方角，且采样的连续 Paint stages 相隔约 200–340ms；仅为局部诊断，
+未通过过渡或两次冷启验收。通用修饰器补发仅针对校验过的 cache 构建，
+不包含组件特判。
+
+独立候选 `thumb-clip-retest-build/` SHA-256
+`437884323f107a925bf4b9651f97b272e100fe891ab8a932a09a1167cd34986b`
+叠加特定常量的附件副本着色器实验。PID 7366 四次滑块左右检查通过，
+`thumb-clip-retest-control/initial.jpeg` 中轨道轮廓圆了，但角外出现
+黑色和蓝色，仍然不是正确的背景合成。采样 Paint stages 中 render
+125–259ms，不能作为性能优化或完整 clip 修复，候选未合入默认。
+这些验收采用设备 uitest 短点，不能证明用户手指点击有效。用户报告
+手指点击没有状态变化；本轮脚本启动前清过 hilog，未保存该次真实手指
+事件，不能推断它是没有送达、没有回调还是画面没有更新。下一轮须保留
+AppRunner onTouch、scene 投递、valueChanged 和呈现时间，覆盖真实手指。
+
+黑边复核：ComponentMatrix 的 `FixtureController.viewDidLayoutSubviews`
+确实把 SwiftUI child 放在 x=24、y=80、宽不超过 280、高 500 的区域；
+但 `loadView` 指定外围父视图为白色。截图中外围是黑色，不能解释为
+fixture 明确指定了黑底；需对照真实 iOS 画面及检查根层背景合成。
+状态条和系统导航区域另属宿主系统区域，不能把它们当作 guest 像素。
+
+### NativeBuffer 单次真实呈现首次对照
+
+`direct-frame-first-build/` SHA-256
+`cf7a544595675e45ba13153e66c3c335dd2043423301cacc8a7cf56c44353fb9`。
+控制文件值 2 启用实验：在修饰器补发后申请 RGBA8 窗口缓冲，导入
+同一 metal2vulkan 设备，CARenderer 向该纹理渲染一次并提交窗口，成功
+后跳过原纹理的第二次渲染和 CPU 读回。失败则继续原始路径。该试验
+不记录或伪造 CPU 像素 hash；因此原依赖 validFrameCount 的验收器不能
+直接用于它。模式 0 为关闭，1 为此前额外探针，2 为单次直写对照。
+
+PID 15152 真机回调 true/false 各一次，`direct-frame-first-control/`
+保存同 PID 日志与两张窗口截图。开态绿轨方角且滑块下有蓝色，关态
+滑块下有红色，不能通过像素验收。首个交互帧 renderPresent 1419ms；
+后续三帧 walk+flush+renderPresent 分别约 241、163、114ms。第二次
+交互四帧约 264、283、300、223ms；这些只是各阶段和，不包含间隙，
+不能据此宣称帧率达标。当前每帧创建/销毁导入资源、同步等待并切换
+窗口格式，未实现 buffer 复用、无阻塞 fence、可靠回退、前后台与
+resize 管理；截图色块也必须追查。不能将候选作为默认或性能突破。
+原脚本等待 `validFrameCount >= 2` 会因无 CPU 诊断记录而等待，因此
+中断脚本后显式前台启动并手动发两次 uitest；没有误报自动验收。
+
+对照结束后把控制文件写回并读回 `0`，force-stop，重装
+`host-readback-final-build/runtime-1000041.hsp`，安装成功。设备没有
+保留直写实验进程。未曾声称手指输入已通过。后续应设计和测量资源
+复用、窗口可见性/所有权及失败时纹理内容一致性，再修图形裁剪；
+同包的两次 10 次切换与 Navigation、双 Counter 等回归仍全部待做。
+
+### 直写细分计时
+
+`direct-frame-stages-build/` SHA-256
+`0ef846c0a9ad0dc3e17780c9a32164617e7f7ab6346294a7facf5e0ee38aec32`，
+PID 18397，模式 2，真机两次 uitest 回调；详细日志
+`direct-frame-stages-control/pid.log`。首次缓冲请求约 7.6–8.6ms，
+其后七帧请求 0.38–0.47ms、acquire fence 0.06–0.08ms；格式切换
+每次约 0.003–0.006ms。设备导入、包装、销毁及窗口提交总计相对同步
+GPU 子段多约 3–5ms；热态 acquire 所有权约 1.0–1.6ms，release
+约 0.6–2.3ms，CARenderer 和其完成等待 45–109ms。该口径的
+CARenderer 包括目标切换、编码、fence 和恢复；不是纯 GPU 时间。
+
+直写函数整个 renderPresent 比窗口总时间多约 50–88ms，另有 walk
+与 CATransaction flush。下一步对待写槽遍历直接计时，确认重复客体
+遍历的占比；不能以节省每次几毫秒的导入缓存声称解决帧率。
+本轮没有采集过渡图或真实手点，也不构成完整验收。
+
+### 每帧误运行的开关审计
+
+细分包 `direct-bitmap-stages-build/` SHA-256
+`9c56eb11274b24eaa396150f56482d366710fe9070ec7cd97e2dfb418802adc4`，
+PID 20422，待写槽发布遍历热态约 4.9–6.0ms，不足以解释整个差值。
+检查 `RefreshEstablishedWindow` 发现审计条件 `session.scenePainting`
+在正常绘制期间为真，使 `AuditSwitchLayers` 每帧执行；该函数读取图层
+并打印日志，非渲染所需。短暂交互日志共出现 210 条 `HarmoniosSwitch`。
+
+改为 `HM_CA_SWITCH_AUDIT=1` 显式开启并限频。对照包
+`direct-no-audit-build/` SHA-256
+`e0a4746eb19a3fffd383bce171d5aaa45763580719bda920c392001eec3a3b34`，
+PID 22115；两包均为直写、同一种设备与待写槽补发，独立冷启且未控
+温，故为探索性对照。热帧中 `renderPresent - window total` 原先约
+50–88ms，关审计后约 6–10ms。两次回调和截图的红蓝状态色块、绿轨
+比例、滑块中心（开 x=999、关 x=923）匹配；截图仍有方角及杂色，
+不通过视觉验收。两包原始日志分别为 `direct-bitmap-stages-control/`
+和 `direct-no-audit-control/`。改动没有声称支持任何组件替代绘制。
+当前正在该包关闭直写，复验原 readback 路径及十次稳定态切换。
+
+`direct-no-audit-build` 将 NativeBuffer 控制文件写回并读回 0 后，
+独立冷启 PID 22239，`no-audit-readback-cold1/result.json` 十次
+uitest 回调、SwiftUI 状态色块、绿轨比例和滑块左右位置通过。
+截图仍有方角，故不是完整视觉或过渡验收，也未覆盖真人手点。该包
+仍带受控待写槽诊断与关闭的直写代码；不能把这次单轮结果推广到
+其他包。日志在同目录 `final-pid.log`。关闭审计后依然有 walk、flush
+和 CARenderer 成本，未达到目标帧率。

@@ -1060,12 +1060,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }
     const auto flushDone = std::chrono::steady_clock::now();
     const auto priorPaints = session.scenePaints.load(std::memory_order_relaxed);
-    // The switch audit walks the layer tree with model+presentation
-    // rect reads per switch layer (~40-120ms) — a diagnostic, not part
-    // of the frame. Run it on the first paint after a tap and every 16th
-    // paint; continuous post-tap painting would otherwise pay it 60×.
-    if ((!priorPaints || session.scenePainting) ||
-            (postInput && session.scenePaints.load(std::memory_order_relaxed) % 16 == 1)) {
+    // Diagnostics must be explicitly enabled: scenePainting is true during
+    // normal refresh and cannot be used as a signal to run this tree walk.
+    static const bool auditSwitch = [] {
+        const char *flag = std::getenv("HM_CA_SWITCH_AUDIT");
+        return flag && flag[0] == '1';
+    }();
+    if (auditSwitch && (!priorPaints || (postInput && priorPaints % 16 == 1))) {
         AuditSwitchLayers(*this, layer, priorPaints + 1);
     }
     const size_t size = static_cast<size_t>(width) * height * 4;
