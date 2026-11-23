@@ -1405,3 +1405,21 @@ x=995.5 仍在右侧，验收器正确失败，日志显示回调之后有多个
 重装 `direct-no-audit-build` 成功，不更换 guest 或重打 cache。
 继续追缺陷帧的呈现修饰器发布与 UI 动画收敛，不能用放宽截图时序
 或隐藏原错误作为通过。
+
+### 待写呈现组 eager flush 失败对照
+
+`bitmap-audit-build/` SHA-256 `1108bb72f04a2e36e1ac83a41b40108eed59572aebf34e9718abaf3b2e6ed076`
+和 `eager-bitmap-build/` SHA-256
+`d327103c1d8159c0d07566ff96a93d3b1b6c7078851fff0ad6edb2fe2fc27a08`
+分别增加了待写呈现组数量/dirty 状态日志，并在控制文件值 1 时尝试
+对所有已发现 group 调用 `flushWithTargetTime:`。PID 8909 的正常
+dirty 发布记录显示状态改变后 group 可能先被发现但 dirty=0，之后才
+出现 dirty=1；这解释了为什么发布时序会落后一轮。
+
+PID 10851 的 eager 4 次短点颜色、SwiftUI 和滑块左右通过，但 PID
+12464 的十次对照在第 3 次关闭时仍出现灰轨、白色滑块在右侧
+x=995.5。PID 15316 的 group 追踪显示多个新 group 在 dirty=0 时被
+提前 flush，后续仍未稳定呈现新位置。eager flush 可能清掉待发布状态，
+不是修复，候选源码已撤。原始失败结果在
+`eager-bitmap-cold1/`、`bitmap-group-control/`，不能放宽截图时序来
+绕过它。控制文件需写回 0；测试后恢复 `direct-no-audit-build`。
