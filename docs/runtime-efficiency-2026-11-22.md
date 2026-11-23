@@ -1448,3 +1448,18 @@ x=995.5。PID 15316 的 group 追踪显示多个新 group 在 dirty=0 时被
 force-stop 后重装 `direct-no-audit-build` 成功。下一步应在 UIKit 实际
 写入时可靠触发一次后续提交，避免无脏帧永久停止，也避免无条件重复
 绘制；需先证明写入与发布的线程、生命周期及 dirty 事件的因果关系。
+
+### 有界待写位观察候选
+
+`bitmap-watch-build/` SHA-256
+`fa494cbf1edb228692bc5cfcce0912230769b9bc23cf1b40c04c6b8d3133e09f`。
+仅作 24A437 特定诊断：短点后在正常更新结束阶段有限次只读遍历
+presentation modifier group，核对原已审计指令签名；发现原生待写
+位才重新请求绘制，避免无条件连续绘制。PID 26096 两次记录
+`HarmoniosBitmapWatch pending`，证明观察到待写位并请求后续帧；
+`bitmap-watch-control/result.json` 前八次色块/滑块通过，第九次
+关闭仍为灰轨、白色中心 x=995.5。具体输出在同目录 `final.log`。
+检测 dirty 并请求一次帧并不足以保证稳定落位；不能据此证明没有
+其他后续写入，也不能称为通用兼容实现。候选带额外遍历，未做开销
+或其他 guest 回归，不应作为效率优化。临时观察和代码均已撤，
+设备已 force-stop 并重装 `direct-no-audit-build`，未更换 guest。
