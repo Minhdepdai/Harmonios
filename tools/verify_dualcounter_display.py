@@ -92,7 +92,8 @@ def verify(device, receipts, output):
                 if match and int(match[1]) == handle:
                     report = json.loads(match[4])
                     for frame in report['recentFrames']:
-                        if frame.get('guestSessionId') == handle and frame.get('presented') and not frame.get('replayed'):
+                        if (frame.get('guestSessionId') == handle and frame.get('presented') and
+                                not frame.get('replayed') and frame.get('pixelMetricsSampled') is True):
                             frames.append(frame)
             same_pid = call(name + '-pid', 'shell', 'pidof', HOST).strip() == pid
             # Normalize only zero-shaped OCR glyphs in known numeric fields.

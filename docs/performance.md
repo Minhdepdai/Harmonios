@@ -78,3 +78,10 @@ fails the requested gate; without the option latency remains reported but
 unjudged. The threshold is chosen for the experiment and does not define a
 frame-rate or transition-quality target. Color, thumb position, SwiftUI body,
 frame pacing, and transition clipping remain separate checks.
+
+Frame reports include `pixelMetricsSampled`. A false value means that frame's
+hash and pixel counts were not measured; the zero fields are placeholders,
+not evidence of a black or unchanged frame. Sampling is independent per guest.
+`validFrameCount` counts sampled, visible, nonempty Apple frames, not every
+presented frame. Consumers comparing content hashes must require
+`pixelMetricsSampled: true` and should not infer a frame rate from that count.

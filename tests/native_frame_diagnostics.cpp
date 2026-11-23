@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 int main()
@@ -209,6 +210,53 @@ int main()
     assert(hm_frame_diagnostics_retained_valid_count() == 0);
     assert(hm_frame_diagnostics_progress_since(0).validCount == 0);
     assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 0);
+    // Large concurrent submissions may be sampled, but a skipped frame must
+    // never borrow another session's hash, colors, or visibility evidence.
+    constexpr uint32_t side = 130, stride = side * 4;
+    std::vector<uint8_t> bigRed(side * stride), bigBlue(side * stride);
+    for (size_t i = 0; i < bigRed.size(); i += 4) {
+        bigRed[i+2] = bigRed[i+3] = 255;
+        bigBlue[i] = bigBlue[i+3] = 255;
+    }
+    auto submit = [&](hm::probe::GuestSessionState &session, const std::vector<uint8_t> &pixels) {
+        hm::probe::GuestSessionScope scope(session);
+        for (int i = 0; i < 24; ++i)
+            hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, side, side, stride, stride, 20, pixels.data(), pixels.size());
+    };
+    std::thread ta(submit, std::ref(a), std::cref(bigRed));
+    std::thread tb(submit, std::ref(b), std::cref(bigBlue));
+    ta.join(); tb.join();
+    snapshot = hm_frame_diagnostics_snapshot(64);
+    assert(snapshot.size() == 48);
+    int sampledA=0, sampledB=0, unsampled=0;
+    for (const auto &record : snapshot) {
+        if (!record.pixelMetricsSampled) {
+            ++unsampled;
+            assert(record.contentHash == 0 && record.nonBlackPixels == 0 &&
+                record.nonTransparentPixels == 0 && record.redPixels == 0 && record.bluePixels == 0);
+        } else if (record.guestSessionId == 1000) {
+            ++sampledA; assert(record.redPixels == side*side && record.bluePixels == 0);
+        } else {
+            assert(record.guestSessionId == 1001);
+            ++sampledB; assert(record.bluePixels == side*side && record.redPixels == 0);
+        }
+    }
+    assert(sampledA == 7 && sampledB == 7 && unsampled == 34);
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 7);
+    assert(hm_frame_diagnostics_progress_for_session(1001).validCount == 7);
+    assert(hm_frame_diagnostics_for_session(1000).find("\"totalFrames\":24") != std::string::npos);
+    const auto report = hm_frame_diagnostics_to_json(64);
+    assert(report.find("\"pixelMetricsSampled\":false") != std::string::npos);
+    hm_frame_diagnostics_reset();
+    { hm::probe::GuestSessionScope scope(a);
+      hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, side, side, stride, stride, 20, bigRed.data(), bigRed.size() - 1); }
+    assert(!hm_frame_diagnostics_snapshot()[0].pixelMetricsSampled);
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 0);
+    hm_frame_diagnostics_reset();
+    { hm::probe::GuestSessionScope scope(a);
+      hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, side, side, stride, stride, 20, bigRed.data(), bigRed.size()); }
+    assert(hm_frame_diagnostics_snapshot()[0].pixelMetricsSampled);
+    hm_frame_diagnostics_reset();
     std::cout << "Frame diagnostics: recording, provenance, hashing, JSON and bounded history passed\n";
     return 0;
 }
