@@ -1249,3 +1249,39 @@ uitest/回调/稳定态色块及滑块左右通过。每次按相同源 Up 时�
 本轮验证结束后 force-stop 并重装 `direct-no-audit-build` 成功；动画
 A/B 文件读回 0，性能采样为 off、NativeBuffer 为 0。没有重装 guest 或
 重建 cache。新证据不改变同包 Navigation、双 App 与过渡尚未验收的状态。
+
+### sendEvent 线程 CPU 与时间窗调用栈
+
+诊断包 `send-event-cpu-build/` SHA-256
+`072f8a5e9e852e2aa9fe2efdde48eec73821f67baad585d2867da98c011b888a`；
+在 Up 的 `sendEvent:` 前后同时读取单调墙钟、线程 CPU 时钟和 session
+累计 TLS trap 计数。PID 48205、四次 uitest 状态、SwiftUI 色块和
+滑块左右通过；`send-event-cpu-control/final-pid.log` 和 result 为证。
+
+| 次数 | sendEvent 墙钟 ms | 线程 CPU ms | session TLS trap 增量 |
+| --- | ---: | ---: | ---: |
+| 1 | 2152.1 | 1944.3 | 45418 |
+| 2 | 2414.0 | 2259.6 | 49185 |
+| 3 | 2643.3 | 2462.1 | 54399 |
+| 4 | 2791.7 | 2599.2 | 59564 |
+
+CPU 时间占 90% 以上，不能将这段主要解释为线程阻塞。trap 是整个
+session 的累计增量，可能包含其他线程；不能把 CPU 全算作信号开销。
+这与之前动画开关 A/B 方向一致，但仍不是 TLS 替换的正确性证明。
+
+同 PID 第六次切换，在 29Hz hiperf 下实测 sendEvent 窗口
+`747933277326584..747937165524709ns`，墙钟 3.888s、线程 CPU
+3.606s、session TLS 增量 67428。按真实时间窗及 TID 过滤原始样本、
+以该 PID cache 基址符号化后，447 个样本中 340 个完整栈包含
+`_transitionKnobToPressed:on:animated:`，284 个包含 AnimationKit
+`InProcessAnimationHost.animate`，274 个包含 Gestures。集合重叠，
+不可相加或作为排他 CPU 百分比；低频采样仍可能扰动执行。完整栈、
+过滤窗、符号、原始 dump 和状态日志在 `performance-20261124/
+send-event-window-profile/event-window.json` 及同目录，避免把整个
+采集窗口误归到事件内。临时计时源码已撤回。下一步优先研究将
+客体只读线程寄存器访问从同步 trap 安全移出热路径的可行性，同时
+维持线程/guest 隔离；不能通过禁用原生动画或特判 Toggle 规避。
+
+采集后 force-stop 并重新安装 `direct-no-audit-build` 成功；采样临时
+perf 文件由工具清理。动画 A/B 文件保持 0，性能采样控制 off，原生
+缓冲直写控制 0。没有更换 guest、重建 cache 或声称完成像素验收。
