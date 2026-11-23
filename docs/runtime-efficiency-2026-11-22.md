@@ -1548,3 +1548,22 @@ worker 05:18:01.291 才结束人工等待；另一次等待中 root 又两次
 在读回前释放）和后台重放仍需统一所有权设计。临时计时/延迟代码
 已撤，控制文件写回并读回 0，force-stop 重装 `direct-no-audit-build`
 成功；没有将未经回归的修复合入。继续向目标推进。
+
+### 目标纹理排他候选与重试风暴
+
+`target-owner-ab-build/` SHA-256
+`a2a1b00e8abcf461b185b0bc1ee8363700a842b7fe8755cd2162a1387058e488`。
+控制 1 时 root 在消费 input/dirty 前用 compare-exchange 取得纹理所有权，
+忙时请求下一次更新，成功排队后交给 presenter；同步失败走 RAII 释放。
+实验性 async render worker 也改为读回及呈现后释放。另一个控制文件
+让 worker 读回前延迟 350ms，专门覆盖忙态而非测性能。
+
+PID 46543 `target-owner-stress-control/` 四次回调、色块、轨道颜色及
+滑块左右通过，但日志出现 1201 次 busy retry，四次 Up 到回调约
+3.35、3.68、4.01、4.27 秒。保留 sceneNeedsFrame 与 countdown 的
+轮询造成大量无用更新；不能将其作为正确、高效的所有权解决方案。
+本轮没有验证排队帧顺序、停止/取消、失败、背景、双 guest 与圆角；
+无法声称排除了所有竞争或解决错位。临时代码已撤、两个控制文件
+写回并读回 0，force-stop 后重装 `direct-no-audit-build` 成功。
+下一步需由 worker 完成事件有界唤醒 root 并合并重试，同时保证交接、
+取消和时序；不能在每次 UIKit 更新循环中主动重试。
