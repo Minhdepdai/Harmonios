@@ -794,8 +794,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
             }
         }
-        void *delegate = callObject(current, "delegate");
-        void *text = delegate && lookup(delegate, "text") ? callObject(delegate, "text") : nullptr;
+        // delegate/text are only used by the rate-limited text audit below;
+        // reading them unconditionally cost 2-3 objc round trips per layer
+        // per frame (~0.2ms each) for a 16-shot diagnostic.
+        const bool auditThisLayer = session.sceneLayerAudits.load(std::memory_order_relaxed) < 16;
+        void *delegate = auditThisLayer ? callObject(current, "delegate") : nullptr;
+        void *text = (auditThisLayer && delegate && lookup(delegate, "text"))
+            ? callObject(delegate, "text") : nullptr;
         using NeedsDisplay = bool (*)(void *, void *);
         const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
         const bool dirty = needs && needs(current, selector("needsDisplay"));

@@ -664,3 +664,39 @@ frame"。已在 worker 成功分支补 `LogPresentedFrame()`（同格式），
    当前每层 ~15 次 objc 往返；
 2. carender 的全树 encode 是 CA 内部成本，只能靠 GPU 直通或接受；
 3. 让 tap 后出多帧（当前只 1-2 帧）才能形成动画。
+
+## walk 审计读取门控 + 渲染成本归属（round 72）
+
+### 改进
+`delegate`/`text` 原本每层每帧都读（只为服务 16 次上限的文本审计）。
+移入审计条件后：过渡期 walk **85-138ms → 72-87ms（-25%）**。
+
+### render 内部实测（过渡期，async readback 生效）
+| 帧 | beginFrame | carender | fence | drain | getBytes | facade draw |
+| --- | --- | --- | --- | --- | --- | --- |
+| 3 | 21.8ms | 84.0ms | 20.5ms | 2.0 | **0.0** | 13.9ms/35 |
+| 4 | 24.5ms | 167.2ms | 17.2ms | 1.2 | **0.0** | 15.0ms/37 |
+| 5 | 17.2ms | 66.7ms | 11.2ms | 0.7 | **0.0** | 12.9ms/35 |
+
+- `getBytes` 已是 **0.0ms**（异步彻底生效）。
+- `carender` 66-167ms，其中 facade 自身只占 13-15ms/35 draws →
+  **其余 50-150ms 是 QuartzCore 内部遍历/encode 整个渲染树**，
+  随层数线性增长（过渡 vis=48 vs 静止 vis=16）。
+
+### 最终成本归属（当前架构）
+| 项 | 过渡期 | 可控性 |
+| --- | --- | --- |
+| walk | 45-87ms | 部分（已降 25%，仍随层数线性） |
+| CATransaction flush | 30-35ms | 否（CA 时机要求） |
+| carender（CA encode） | 50-150ms | **否（CA 内部实现）** |
+| fence（GPU 等待） | 11-20ms | 否 |
+| readback / present | **0 / 0**（已异步） | 已优化 |
+
+单帧 170-392ms；**30fps 需要 <33ms，差 5-12 倍**。
+
+### 结论：CARenderer 路径已到极限
+getBytes、present、空闲重绘、walk 重复读全部优化完毕；剩余
+`carender`（CA 全树 encode）+ `flush` + `fence` 是 QuartzCore 内部
+成本，无法通过本仓库调参降低。**要做 30fps 必须换渲染路径**：
+自己遍历 CALayer 树并用 Metal/Vulkan 绘制（绕过 CARenderer），或
+降低渲染分辨率/减少参与合成的层。
