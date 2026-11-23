@@ -289,13 +289,15 @@ def html_report(runs):
     sections = []
     for run in runs:
         frames = run['frames']
-        completed = [frame for frame in frames if 'carender_ns' in frame]
+        completed = [frame for frame in frames if all(phase + '_ns' in frame for phase in PHASES)]
+        total = [sum(frame[phase + '_ns'] for phase in PHASES) for frame in completed]
         def median(key, divisor=1):
             values = [frame[key] for frame in completed if key in frame]
             return f'{statistics.median(values) / divisor:.2f}' if values else '—'
         overview.append([escape(run['label']), len(completed),
                          f'{run["matched_samples"]} / {run["all_samples"]}',
                          *[median(phase + '_ns', 1e6) for phase in PHASES],
+                         duration(statistics.median(total)) if total else '—',
                          median('layoutIfNeeded_count'), median('layoutIfNeeded_total_ns', 1e6),
                          median('displayIfNeeded_count'), median('displayIfNeeded_total_ns', 1e6)])
         for phase in PHASES:
@@ -339,10 +341,10 @@ pre {background: #f1f5f9; padding: 1rem}
 <header><h1>Harmonios Performance</h1>
 <p>Render timings in milliseconds and CPU samples grouped by device monotonic time and thread ID.</p></header>
 <section><h2>Capture comparison</h2>
-<p>Timing columns are medians of attempts that reached CARenderer. An attempt may still fail to present.
+<p>Timing columns are medians of attempts whose four measured phases overlap the capture window. The combined column sums those phases before taking the median. These timings exclude the gaps between phases and do not measure presentation success.
 Matched samples have an explicit phase on the same PID and TID. Samples outside those windows include input, UIKit updates, other render stages and threads without markers.
 Guest image shares use the innermost captured guest frame as the attribution point. Symbol lookup requires the corresponding Apple cache. The HTML lists up to 40 callchains per group. <a href="report.json">JSON data</a> contains all groups and complete callchains.</p>
-''' + table(['Capture', 'Render attempts', 'Matched / total', *PHASES, 'Layout calls', 'Layout ms',
+''' + table(['Capture', 'Measured attempts', 'Matched / total', *PHASES, 'Combined ms', 'Layout calls', 'Layout ms',
              'Display calls', 'Display ms'], overview) +
             '<details open><summary>Median phase durations</summary>' +
             table(['Capture', 'Phase', 'Milliseconds', 'Common time scale'], timing_chart) +
