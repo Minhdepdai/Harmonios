@@ -1285,3 +1285,32 @@ send-event-window-profile/event-window.json` 及同目录，避免把整个
 采集后 force-stop 并重新安装 `direct-no-audit-build` 成功；采样临时
 perf 文件由工具清理。动画 A/B 文件保持 0，性能采样控制 off，原生
 缓冲直写控制 0。没有更换 guest、重建 cache 或声称完成像素验收。
+
+### 高热点符号和宿主 TLS 布局可行性
+
+动画 A/B 两个组内累计站点增量最大的 `0x1cab8c8/0x1cab530` 经
+24A437 cache 和独立 a2s 索引解析，分别为 libswiftCore 的
+`__swift_getExclusivityTLSImpl` / `__swift_setExclusivityTLSImpl`。
+反汇编确认两者均为 `mrs x8,tpidrro_el0`、从 `[x8,#0x358]` 读或写、
+`ret` 三条指令。其他常见站点分别落在 libobjc autorelease、
+libsystem_platform unfair lock 和 libsystem_pthread 栈检查，不限于
+Toggle。站点累计数量是跨整个会话的指标，不是某次 sendEvent 专属成本。
+
+对照前查阅 `toggle-input-2026-11-21.md` TLS 章节：客体 TSD 是每线程、
+可变，真实 Darwin syscall 后既有 C++ trap 缓存会失效。不能替换成
+常量，也不能破坏 host musl TLS。诊断包 `tls-layout-probe-build/`
+SHA-256 `08e4d0868e00b1fad4bb4fd95d196ac5e69d8493864578117a758fdd6010b070`，
+只在每个 host 线程第一次进入 session scope 时测 C++ `selectedSession`
+地址与 host thread pointer 的差（不读取或修改 host TCB）。设备 PID
+55637，记录了 10 个线程，偏移从约 -27.6GiB 到 +2.5GiB 且各不相同；
+全部 8 字节对齐。完整值在 `tls-layout-probe-control/log.txt`。这说明
+当前动态装入运行库的该 TLS 对象不具有跨线程固定的 TP 相对偏移，
+不能将它作为统一立即数加载槽。此结果不排除应用启动时静态预留 TLS、
+可签名跳板或其他安全设计；也未实测 TLS trap 替代或性能收益。
+
+第一次 `ipsw dyld disass` 未传 `--cache`，尝试向只读系统镜像写索引
+失败；重新使用 `--cache /private/tmp/hm-perf-a2s` 得到指令。该失败
+没有修改镜像。诊断源码已撤回，手机恢复步骤见本节后续记录。
+
+实测后有意 force-stop 并重装 `direct-no-audit-build` 成功，未更换 guest
+或重打 cache；临时 TLS 布局读取不在工作树。完整目标仍未通过。
