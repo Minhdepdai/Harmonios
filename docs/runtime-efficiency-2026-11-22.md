@@ -762,3 +762,149 @@ retain/release 抖动）、AnimationKit（弹簧动画求值）和 Swift 运行�
 真正的大头是我们无法绕开的 UIKit 布局与 SwiftUI/AnimationKit 求值。
 下一步应改用 `perf` 的**调用栈聚合**确认 UIKitCore 那 37% 具体在做什么
 （是否是我们每帧重复触发的 `layoutIfNeeded`/`displayIfNeeded`）。
+
+## 11-24 设备性能工具与零拷贝路线核对
+
+可重复采集入口见 [Performance profiling](performance.md)。
+`HarmoniosPerf` 记录连续刷新尝试的单调时间、PID/TID、frame ID、
+阶段和显式布局/显示调用成本。用同一签名 HSP 独立冷启切换
+`baseline`、`skip-layer-layout`、`skip-layer-display`。
+包 SHA-256 为
+`93a07a91623cabbbe3c4e18f51390938c8bcd131bd98dec794ab4ed10f06db82`，
+原始证据在 `artifacts/performance-20261124/`。HDC 安装回执成功。
+设备模式文件实际写入/读回须用 `hdc file send/recv -b` 和
+`data/storage/el2/base/files/harmonios-performance`。短路径
+`files/…` 和直接对物理沙盒路径写入均失败。
+
+首轮采样碰到两个采集问题。hiperf 仅在结束时才把 Start Profiling
+输出转发给 HDC，等待该文本会误报启动失败。调整后通过时钟重叠
+报告实际覆盖。已空闲的 Toggle 在随后八次输入时没有新绘制，
+该次 7,537 条记录和零重叠报告保留。改在独立冷启动、显式启前台
+后的像素验收期间并行采样，获得有效重叠。
+同包 baseline 的两个冷启动 PID 9886、11530 各十次 native callback、
+新呈现、静止轨道状态和 SwiftUI 红蓝状态像素均通过。此验收器的
+过渡圆角、滑块居中、帧速率栏仍为空，须使用过渡帧证据单独验证。
+
+冷启 1 的 26 秒采集共 11,881 样本，1,498 落入标记阶段。
+UIKitCore 按最内层 guest 帧归因共 2,668 样本，其中 2,525 在标记外
+（包含 UIKit 更新、触摸派发、未标记的渲染阶段）。在已标记阶段中，
+UIKitCore 为 prepare 27、walk 113、flush 3、carender 0。
+walk 中 QuartzCore 448/634，flush 中 219/232，carender 中 146/359。
+到达 carender 的 15 次刷新，walk 68.47ms、flush 35.53ms、carender
+70.33ms（各自中位数）。显式 layout 每次刷新中位 33 次/10.79ms，
+display 31 次/2.36ms。
+
+### 用户建议的 NativeBuffer 直写路线
+
+华为的 [Vulkan external memory 指南](https://developer.huawei.com/consumer/en/doc/harmonyos-references/vulkan-oh-external-memory-guidelines/)
+包含 OHNativeWindow 产生的缓冲作为 `OH_NativeBuffer` 导入 Vulkan 的路径。
+[Khronos 扩展说明](https://docs.vulkan.org/refpages/latest/refpages/source/VK_OHOS_external_memory.html)
+列出 `VK_EXT_queue_family_foreign` 依赖。SDK 头文件中存在新旧两种 handle
+bit，先用当前设备的 BGRA8 格式与实际使用能力查询选定，不沿用旧常量。
+Apple [CARenderer](https://developer.apple.com/documentation/quartzcore/carenderer)
+提供 Metal 纹理构造与 `setDestination`，现有 CA facade 已在使用这两个入口。
+
+metal2vulkan 已有 `Device::raw`、`CommandQueue::with_vk_queue` 和
+`Device::new_texture_with_vk_image`。包装外部图像需要 private 纹理，
+调用方负责图像和分配的生命周期，且图像要覆盖实际 attachment、
+sampled 和 transfer usages。现有 Cpu present 窗口已配置 BGRA8 与
+HW_RENDER/HW_TEXTURE。实际改造点是用同一个 VkDevice 导入窗口
+取出的 OH_NativeBuffer，包装为 facade 纹理，在 acquire/release
+同步后交给窗口，再测 GPU 完成与提交耗时。第一版验证应全帧绘制，
+因为轮换出的窗口缓冲未必含上一帧。变更还必须验证旋转/尺寸、前后台
+重放、双色像素方向，以及错误时归还已获取的窗口缓冲。
+现有异步路径移出了主线程 getBytes，直写仍能移除 worker 的 GPU
+读回、窗口映射和 CPU 像素拷贝。CA walk/flush/encode 成本另计。
+
+独立的标准 SDK 能力查询编译通过，源码/日志保存于
+`native-buffer-probe/`。设备 shell 执行上传到 /data/local/tmp 的
+二进制返回 Permission denied，因此没有获得设备扩展、用法或导入
+结果。下一个有效验证入口是签名宿主中的 Vulkan 能力探针。
+
+### 三项实验的 Toggle 结果
+
+四次采集的比较页为 `artifacts/performance-20261124/report/index.html`，
+JSON 含每组完整聚合调用栈。表只统计四个标记阶段均与采样窗重叠的
+刷新尝试。合计列按每次刷新四段相加后取中位数，排除阶段之间的工作、
+fence、readback 和 present，因此只用于同口径比较。
+
+| 冷启动模式 | 完整采样尝试 | walk | flush | carender | 四段合计 | Toggle |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| baseline 1 | 15 | 68.47 ms | 35.53 ms | 70.33 ms | 181.02 ms | 10/10 |
+| baseline 2 | 14 | 71.50 ms | 36.52 ms | 74.58 ms | 181.66 ms | 10/10 |
+| skip-layer-layout | 13 | 72.93 ms | 37.89 ms | 69.99 ms | 193.22 ms | 4/4 |
+| skip-layer-display | 14 | 59.84 ms | 38.43 ms | 71.49 ms | 180.58 ms | 4/4 |
+
+关逐层 layout 后只剩窗口/根视图的布局，显式 layout 中位约
+2.88ms；walk 与四段合计没有改善。关逐层 display 后调用清零，
+walk 缩短约 9–12ms，四段合计仍约 181ms。这两个单次处理组都
+继续通过稳定态像素，但没有足够的端到端收益支持改默认。预算若
+跟随 26Hz UIKit 更新，每次约 38ms；当前仅四段即约该预算 4.7 倍。
+
+libobjc 基线 1 最内层归因的 1,714 样本中，1,371（80%）归为
+retain/release/autorelease、自动释放池；分配符号 1，其他 342。
+可符号化的 dispatch 叶帧 7 个，包含跨镜像 stub。常见调用链经过
+PrototypeTools 的设置树构建和 Foundation 的 weak 读取。采样没有
+原生 iOS 对照，不能定量归因到兼容层的放大效应。walk 的常见
+QuartzCore 栈包括 CALayer frame、layoutIfNeeded、内部事务线程标记、
+状态拷贝和 unlock；carender 可见 render_layers 和 MetalContext
+draw/start_render_encoder。不要沿用旧的 UIKitCore 37% 全部归入
+CARenderer 的推论。
+
+本次基线两轮从首条 ManagedGuestState 有效帧 0 到首次报告有效帧 2
+分别相隔约 50.0 和 52.0 秒。这个口径包含遥测轮询误差，不等同于
+真正显示首帧的时间，也不能直接和旧 27.4 秒口径比较。性能工具本次
+主要覆盖连续刷新阶段，尚未定位这段冷启动成本。当前默认异步路径
+计算脏矩形并在日志里打印数量，但调用 deferred renderer 时未传区域；
+实际送入 CARenderer 的区域需要单独验证。NativeBuffer 多缓冲路径
+不能直接假定能复用单个保留纹理的区域更新语义。
+
+### 11-24 同签名回归和 NativeBuffer 真机预检
+
+- Navigation 在两种 A/B 模式都收到 `navigationArrived` 且绿色详情
+  像素通过。基线首测回调已到、截图抢在首个后续呈现前，绿色像素
+  为 0。重启同包，等 `validFrameCount` 至少为 3 后截图，
+  `baseline-settled-navigation/result.json` 通过。三组都只验证
+  push 到详情页。
+- 同包 Counter PID 18506 两个 guest 同时存活，B 就绪后后台窗口
+  33.10 秒。独立服务收到 A 262 条、B 126 条手机 HTTP 回执，到
+  A ticks 109、B ticks 56。A 的动态显示门槛失败，实拍文字上下反射、
+  可见 Timer/HTTP 为 0。测试脚本在显示失败处停止，未运行交叉输入。
+- 同包另外一次 Toggle 冷启，两个方向实拍 76 张，滑块白色中心 X
+  只落在两个端点（约 922 和 999）。没有足够的中间像素证据通过
+  过渡轨道圆角和滑块居中。原始帧及统计见 `toggle-motion/`。
+
+设备 shell 不可运行诊断程序，改用签名宿主已有的 Vulkan preflight
+入口。候选 `native-buffer-probe/matrix-build/runtime-1000041.hsp`
+SHA-256 `8ddb3cfef368beba740b8eb0e5031df0486f956ee6fdb8f0be2ff6fd446774d2`，
+与上面的性能回归包独立。真机 PID 23788 公布 `VK_OHOS_external_memory`
+和 `VK_EXT_queue_family_foreign`。对 optimal tiling、2D 图像以及
+新旧两个 handle bit，真机回执一致：
+
+| 格式 | 颜色附件 | 颜色附件 + 采样 | 再加传输读写 |
+| --- | --- | --- | --- |
+| BGRA8 UNORM (44) | -11 | -11 | -11 |
+| RGBA8 UNORM (37) | 成功，features=7 | 成功，features=7 | 成功，features=7 |
+
+`-11` 为 `VK_ERROR_FORMAT_NOT_SUPPORTED`，7 包括 dedicated-only、
+exportable、importable。证据为 `native-buffer-probe/matrix-device.log`。
+设备窗口现用 BGRA8，不能将它原样交给该直写路径。后续可用 RGBA8
+窗口缓冲分配与实际导入绑定作为首个原型，测通道顺序、方向和 acquire/
+release 同步后，把格式匹配的 facade 纹理交给 CARenderer。格式查询
+没有执行内存导入、GPU 写入或 RenderService 提交。
+
+### Counter 显示恢复候选
+
+同包后台窗口的独立回执子集为 A ticks 55→88、81 条，B ticks 2→35、
+73 条。之后做了两个独立单 App 诊断包，未混入该同包结果。第一个把
+layout/display 之后的 backing store 事实交给 rasterizer，并保留
+触发刷新用的请求和几何标志。PID 23892 的倒置文字恢复可读，
+但三次 OCR 都为 Timer 1。第二个在 UIKit phase 2 额外检查 guest
+Mach timer 的投递计数。PID 25616 的三次 OCR 仍固定 Timer 2、
+HTTP 4/4，而独立服务已收到 ticks 16、seq 36。UIKit 更新、计时业务
+继续，显示仍未持续前进。两个候选包、源码和实拍分别冻结在
+`counter-refresh-build/`、`counter-refresh-control/` 以及
+`counter-phase2-build/`、`counter-phase2-control/`，未合并候选源码。续查
+UILabel 背存失效与真实呈现请求，不再用倒置修正或计时网络替代动态
+像素结果。手机恢复本轮原性能测量 HSP 并读回 `off`，见
+`counter-phase2-control/restore.log` 和 `cleanup-final.log`。

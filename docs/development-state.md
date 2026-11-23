@@ -1,7 +1,19 @@
-# 开发续接入口（更新至2026-11-22）
+# 开发续接入口（更新至2026-11-24）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+【11-24 当前续接】新增 `harmonios performance`、真机单调
+阶段计时与离线报告。先读 [用法](performance.md) 和
+[runtime 专题](runtime-efficiency-2026-11-22.md) 末尾 11-24 实验。
+同一性能 HSP 两次冷启各十次，Toggle native 和 SwiftUI 稳定态像素
+通过。76 张过渡采样仅见端点，圆角和滑块居中仍未验收。两种逐层
+调用 A/B 都不改默认，四段成本仍约 181ms；Navigation push 通过。
+双 Counter 后台计时、HTTP 通过，动态显示停滞，交叉输入未验。
+Counter 候选恢复文字方向，但 OCR 计时仍滞后，源码候选已撤并冻结。
+独立签名宿主上的 NativeBuffer 真机矩阵报告 RGBA8 支持导入，
+BGRA8 拒绝颜色附件用途。下一步验证 RGBA8 窗口缓冲实际绑定、GPU 写入、
+合成提交和像素方向。手机恢复测量 HSP，采集模式已改回 off。
 
 最新 `ios-snapshot-hold-event` 真机证据：八秒按住时，action 返回后经
 scene Mach 事件采样，原生形变帧在源端 Up 前 3.938 秒真正呈现。
