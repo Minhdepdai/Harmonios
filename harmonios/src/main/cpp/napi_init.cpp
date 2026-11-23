@@ -20,6 +20,7 @@
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <vulkan/vulkan_core.h>
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
 #endif
@@ -707,46 +708,105 @@ napi_value CancelDiagnostics(napi_env env, napi_callback_info)
 
 napi_value VulkanPreflight(napi_env env, napi_callback_info)
 {
-    using GetProc = void *(*)(void *, const char *);
-    using CreateInstance = int32_t (*)(const void *, const void *, void **);
-    using EnumDevices = int32_t (*)(void *, uint32_t *, void **);
-    using EnumDeviceExt = int32_t (*)(void *, const char *, uint32_t *, void *);
-    using DestroyInstance = void (*)(void *, const void *);
-    struct Extension { char name[256]; uint32_t spec; };
-    struct AppInfo { uint32_t type; const void *next; const char *name; uint32_t appVersion; const char *engine; uint32_t engineVersion; uint32_t apiVersion; };
-    struct InstanceInfo { uint32_t type; const void *next; uint32_t flags; const AppInfo *app; const char *const *layers; uint32_t layerCount; const char *const *extensions; uint32_t extensionCount; };
-    std::ostringstream result;
-    void *library = dlopen("libvulkan.so", RTLD_NOW);
-    if (!library) {
-        result << "{\"error\":\"" << dlerror() << "\"}";
-        return Text(env, result.str());
-    }
-    auto get = reinterpret_cast<GetProc>(dlsym(library, "vkGetInstanceProcAddr"));
+    std::unique_ptr<void, decltype(&dlclose)> library(dlopen("libvulkan.so", RTLD_NOW), dlclose);
+    if (!library) return Text(env, "{\"error\":\"libvulkan.so unavailable\"}");
+    const auto get = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(library.get(), "vkGetInstanceProcAddr"));
     if (!get) return Text(env, "{\"error\":\"vkGetInstanceProcAddr missing\"}");
-    AppInfo app {1, nullptr, "hm-preflight", 1, "hm", 1, 1u << 22};
-    InstanceInfo info {2, nullptr, 0, &app, nullptr, 0, nullptr, 0};
-    auto create = reinterpret_cast<CreateInstance>(get(nullptr, "vkCreateInstance"));
-    void *instance = nullptr;
-    if (!create || create(&info, nullptr, &instance) != 0 || !instance) return Text(env, "{\"error\":\"vkCreateInstance failed\"}");
-    auto enumDevices = reinterpret_cast<EnumDevices>(get(instance, "vkEnumeratePhysicalDevices"));
+    const auto create = reinterpret_cast<PFN_vkCreateInstance>(get(nullptr, "vkCreateInstance"));
+    const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        get(nullptr, "vkEnumerateInstanceVersion"));
+    uint32_t loaderVersion = VK_API_VERSION_1_0;
+    if (enumerateVersion && enumerateVersion(&loaderVersion) != VK_SUCCESS) loaderVersion = VK_API_VERSION_1_0;
+    const uint32_t apiVersion = loaderVersion >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
+    const VkApplicationInfo app {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr, "hm-preflight", 1, "hm", 1, apiVersion};
+    const VkInstanceCreateInfo info {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, nullptr, 0, &app};
+    VkInstance instance = VK_NULL_HANDLE;
+    if (!create || create(&info, nullptr, &instance) != VK_SUCCESS)
+        return Text(env, "{\"error\":\"vkCreateInstance failed\"}");
+    const auto destroy = reinterpret_cast<PFN_vkDestroyInstance>(get(instance, "vkDestroyInstance"));
+    struct InstanceScope {
+        VkInstance instance;
+        PFN_vkDestroyInstance destroy;
+        ~InstanceScope() { if (destroy) destroy(instance, nullptr); }
+    } scope {instance, destroy};
+    const auto enumDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get(instance, "vkEnumeratePhysicalDevices"));
+    const auto enumExtensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        get(instance, "vkEnumerateDeviceExtensionProperties"));
+    const auto queryFormat = reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+        get(instance, "vkGetPhysicalDeviceImageFormatProperties2"));
     uint32_t deviceCount = 0;
-    if (enumDevices) enumDevices(instance, &deviceCount, nullptr);
-    std::vector<void *> devices(deviceCount);
-    if (deviceCount) enumDevices(instance, &deviceCount, devices.data());
-    auto enumDeviceExt = reinterpret_cast<EnumDeviceExt>(get(instance, "vkEnumerateDeviceExtensionProperties"));
+    if (!enumDevices || enumDevices(instance, &deviceCount, nullptr) != VK_SUCCESS)
+        return Text(env, "{\"error\":\"vkEnumeratePhysicalDevices failed\"}");
+    std::vector<VkPhysicalDevice> devices(deviceCount);
+    if (deviceCount && enumDevices(instance, &deviceCount, devices.data()) != VK_SUCCESS)
+        return Text(env, "{\"error\":\"vkEnumeratePhysicalDevices changed\"}");
+    const auto flag = [](bool value) { return value ? "true" : "false"; };
     bool timeline = false;
-    for (void *device : devices) {
+    std::ostringstream caps;
+    for (uint32_t index = 0; index < deviceCount; ++index) {
+        const auto device = devices[index];
         uint32_t count = 0;
-        if (enumDeviceExt) enumDeviceExt(device, nullptr, &count, nullptr);
-        std::vector<Extension> extensions(count);
-        if (count && enumDeviceExt) enumDeviceExt(device, nullptr, &count, extensions.data());
-        for (const auto &extension : extensions) {
-            if (!std::strcmp(extension.name, "VK_KHR_timeline_semaphore")) timeline = true;
+        const bool counted = enumExtensions && enumExtensions(device, nullptr, &count, nullptr) == VK_SUCCESS;
+        std::vector<VkExtensionProperties> extensions(count);
+        const bool enumerated = counted &&
+            (!count || enumExtensions(device, nullptr, &count, extensions.data()) == VK_SUCCESS);
+        bool nativeMemory = false, foreignQueue = false;
+        if (enumerated) {
+            for (uint32_t n = 0; n < count; ++n) {
+                const char *name = extensions[n].extensionName;
+                timeline |= std::strcmp(name, "VK_KHR_timeline_semaphore") == 0;
+                nativeMemory |= std::strcmp(name, "VK_OHOS_external_memory") == 0;
+                foreignQueue |= std::strcmp(name, "VK_EXT_queue_family_foreign") == 0;
+            }
         }
+        if (index) caps << ',';
+        caps << "{\"extensionsRead\":" << flag(enumerated)
+             << ",\"ohosExternalMemory\":" << flag(nativeMemory)
+             << ",\"foreignQueue\":" << flag(foreignQueue)
+             << ",\"targets\":[";
+        if (nativeMemory && queryFormat) {
+            const VkExternalMemoryHandleTypeFlagBits types[] = {
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OH_NATIVE_BUFFER_BIT_OHOS,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OHOS_NATIVE_BUFFER_BIT_OHOS,
+            };
+            const VkFormat formats[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM};
+            const VkImageUsageFlags color = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            const VkImageUsageFlags sampled = color | VK_IMAGE_USAGE_SAMPLED_BIT;
+            const VkImageUsageFlags usages[] = {
+                color, sampled, sampled | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            };
+            bool first = true;
+            for (const auto type : types) {
+                const VkPhysicalDeviceExternalImageFormatInfo external {
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, nullptr, type};
+                for (const auto format : formats) {
+                    if (!first) caps << ',';
+                    first = false;
+                    caps << "{\"handleType\":" << type << ",\"format\":" << format
+                         << ",\"queries\":[";
+                    for (size_t n = 0; n < std::size(usages); ++n) {
+                        const VkPhysicalDeviceImageFormatInfo2 input {
+                            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &external,
+                            format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usages[n], 0};
+                        VkExternalImageFormatProperties properties {
+                            VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES};
+                        VkImageFormatProperties2 output {
+                            VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &properties};
+                        const auto status = queryFormat(device, &input, &output);
+                        const auto &memory = properties.externalMemoryProperties;
+                        if (n) caps << ',';
+                        caps << '[' << usages[n] << ',' << status << ','
+                             << memory.externalMemoryFeatures << ']';
+                    }
+                    caps << "]}";
+                }
+            }
+        }
+        caps << "]}";
     }
-    auto destroy = reinterpret_cast<DestroyInstance>(get(instance, "vkDestroyInstance"));
-    if (destroy) destroy(instance, nullptr);
-    result << "{\"physicalDevices\":" << deviceCount << ",\"timelineSemaphore\":" << (timeline ? "true" : "false") << "}";
+    std::ostringstream result;
+    result << "{\"physicalDevices\":" << deviceCount << ",\"timelineSemaphore\":" << flag(timeline)
+           << ",\"nativeBufferDevices\":[" << caps.str() << "]}";
     return Text(env, result.str());
 }
 
