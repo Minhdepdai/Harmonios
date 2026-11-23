@@ -700,3 +700,65 @@ getBytes、present、空闲重绘、walk 重复读全部优化完毕；剩余
 成本，无法通过本仓库调参降低。**要做 30fps 必须换渲染路径**：
 自己遍历 CALayer 树并用 Metal/Vulkan 绘制（绕过 CARenderer），或
 降低渲染分辨率/减少参与合成的层。
+
+## carender 的 50–150ms 到底花在哪：QuartzCore 计算 vs 转接（round 76）
+
+### 方法
+在 `ca_renderer_probe.cpp` 增加三类独立计时，避免再混算：
+- `lookup`：`Lookup()` 内的 selector 解析、`object_getClass`、
+  `class_respondsToSelector`、`class_getMethodImplementation`；
+- `backend`：真正进入 `hm_metal_objc_encoder_*`（→ Rust/metal2vulkan →
+  Vulkan）的调用，按 draw/buffer/pipeline/texture 分桶；
+- `facade`：原有 `FacadeSlotTimer`（含我们自己的 C++ 胶水：
+  `Kind()`/`Handle()`/`ostringstream`/mutex/日志）。
+
+同一帧三个口径同时打印，直接对账。构建
+`artifacts/navigation-20261123/bridge-phase-build2`（HSP
+`5675170c…`），采自 Toggle 过渡期。
+
+### 结果（单帧 carender ≈ 95–118ms）
+
+| 项 | 每帧耗时 | 占 carender |
+| --- | --- | --- |
+| IMP / selector 解析（`lookup`） | **0.8–1.7ms**（1450–6900 次） | ~1–2% |
+| 真正后端调用（`hm_metal_objc_*`→Vulkan） | **3–7ms** | ~3–7% |
+| 我们的 C++ 胶水（facade 减去上面两项） | **~7ms** | ~6% |
+| **"Apple 侧"合计** | **~80–100ms** | **~85–90%** |
+
+结论：**桥接（转接）只占 carender 的 10–15%（约 11–15ms）**，
+不是主要成本。此前交接文档写的"其余全是 QuartzCore 内部 encode"
+**也不准确**——需要看 Apple 侧内部构成。
+
+### Apple 侧内部构成（hiperf 采样，2846 样本，Toggle 连点期间）
+
+按每个样本的最内层 cache 帧归因到具体镜像：
+
+| 组件 | 样本占比 |
+| --- | --- |
+| UIKitCore | 37.2% |
+| **QuartzCore** | **16.5%** |
+| libobjc | 14.1% |
+| AnimationKit | 9.8% |
+| libswiftCore | 9.0% |
+| libswiftObservation | 4.7% |
+| Foundation | 3.3% |
+| SwiftUICore | 1.3% |
+| FrontBoardServices / Gestures / CoreFoundation | 各 ≤1.2% |
+
+即：**QuartzCore 自己的计算只占 Apple 侧的约 1/6**（≈15–20ms/帧）；
+大头是 UIKitCore（图层属性/布局/绘制准备）、libobjc（msgSend 与
+retain/release 抖动）、AnimationKit（弹簧动画求值）和 Swift 运行时。
+
+### 需要纠正的两处旧结论
+1. 交接文档"其余 50–150ms 全是 QuartzCore 遍历/encode"→ 错，
+   QuartzCore 仅约 1/6，且桥接只有 10–15%。
+2. 采样里 77% 帧被判为 `.plt@libhm_ioscache.so` 是重链接 ELF 的
+   **粗符号化标签**，不是 PLT 抖动；用真实 24A437 cache 的镜像表
+   重算后才有上表。
+
+### 对 30fps 的含义（变了）
+既然成本主要在 UIKitCore/objc/AnimationKit 而非 CA encode，
+"自绘 CALayer 树绕开 CARenderer"能省下的其实只有 CA 的 ~15–20ms；
+真正的大头是我们无法绕开的 UIKit 布局与 SwiftUI/AnimationKit 求值。
+下一步应改用 `perf` 的**调用栈聚合**确认 UIKitCore 那 37% 具体在做什么
+（是否是我们每帧重复触发的 `layoutIfNeeded`/`displayIfNeeded`）。

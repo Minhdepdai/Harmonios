@@ -321,6 +321,52 @@ private:
     std::chrono::steady_clock::time_point start_;
 };
 
+struct BridgePhaseProfile {
+    uint64_t lookupNs = 0;
+    uint64_t lookupCalls = 0;
+    uint64_t backendNs[4] = {};
+    uint64_t backendCalls[4] = {};
+    static thread_local BridgePhaseProfile instance;
+};
+thread_local BridgePhaseProfile BridgePhaseProfile::instance;
+
+// Separate Objective-C IMP resolution (Lookup + selector/runtime work)
+// from the actual hm_metal_objc_* -> Rust/Vulkan backend calls. Without
+// these buckets, "facade" mixes our C++ glue with Apple's own guest work
+// and cannot answer where carender is really going.
+class BridgePhaseTimer {
+public:
+    explicit BridgePhaseTimer(int phase) : phase_(phase), start_(std::chrono::steady_clock::now()) {}
+    ~BridgePhaseTimer() {
+        auto &p = BridgePhaseProfile::instance;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start_).count();
+        if (phase_ < 0) {
+            p.lookupNs += elapsed;
+            ++p.lookupCalls;
+        } else {
+            p.backendNs[phase_] += elapsed;
+            ++p.backendCalls[phase_];
+        }
+    }
+private:
+    int phase_;
+    std::chrono::steady_clock::time_point start_;
+};
+
+static std::string BridgePhaseSample()
+{
+    auto &p = BridgePhaseProfile::instance;
+    std::string out = "lookup=" + std::to_string(p.lookupNs / 1000) + "us/" + std::to_string(p.lookupCalls) +
+        " backend[draw=" + std::to_string(p.backendNs[0] / 1000) + "us/" + std::to_string(p.backendCalls[0]) +
+        " buffer=" + std::to_string(p.backendNs[1] / 1000) + "us/" + std::to_string(p.backendCalls[1]) +
+        " pipeline=" + std::to_string(p.backendNs[2] / 1000) + "us/" + std::to_string(p.backendCalls[2]) +
+        " texture=" + std::to_string(p.backendNs[3] / 1000) + "us/" + std::to_string(p.backendCalls[3]) + "]";
+    p.lookupNs = p.lookupCalls = 0;
+    for (int i = 0; i < 4; ++i) p.backendNs[i] = p.backendCalls[i] = 0;
+    return out;
+}
+
 uint64_t StripCode(uint64_t pointer)
 {
 #if defined(__aarch64__)
@@ -470,6 +516,7 @@ void *GetClass(const char *name)
 
 void *Lookup(void *receiver, const char *name)
 {
+    BridgePhaseTimer bridgePhaseTimer(-1);
     if (!receiver || !name) return nullptr;
     void *selector = Selector(name);
     void *cls = Renderer().runtime.object_getClass(receiver);
@@ -2858,8 +2905,11 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
         Log("INFO", "CA snapshot candidate bound target copy indices=" + std::to_string(count));
     }
 #endif
-    const int result = hm_metal_objc_encoder_draw_indexed(encoder, primitive, count, indexType,
+    const int result = [&] {
+        BridgePhaseTimer backendTimer(0);
+        return hm_metal_objc_encoder_draw_indexed(encoder, primitive, count, indexType,
             Handle(indexBuffer), indexOffset, 1, 0, 0);
+    }();
     if (result != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawIndexedPrimitives: " + t_facadeError);
@@ -2879,8 +2929,10 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
 {
     FacadeSlotTimer profileTimer(2);
     Log("INFO", "encoder setRenderPipelineState");
-    const int result = Kind(pipeline) != FacadeKind::Pipeline ? 1 :
-        hm_metal_objc_encoder_set_pipeline(Handle(self), Handle(pipeline));
+    const int result = Kind(pipeline) != FacadeKind::Pipeline ? 1 : [&] {
+        BridgePhaseTimer backendTimer(2);
+        return hm_metal_objc_encoder_set_pipeline(Handle(self), Handle(pipeline));
+    }();
     Log("INFO", "encoder setRenderPipelineState returned " + std::to_string(result));
     if (result != 0) {
         t_facadeError = BridgeError();
@@ -2908,8 +2960,11 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
         Log("ERROR", t_facadeError);
         return;
     }
-    if (hm_metal_objc_encoder_set_buffer(Handle(self), Handle(buffer), offset, index,
-            fragment ? 1 : 0) != 0) {
+    if ([&] {
+        BridgePhaseTimer backendTimer(1);
+        return hm_metal_objc_encoder_set_buffer(Handle(self), Handle(buffer), offset, index,
+            fragment ? 1 : 0);
+    }() != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
     }
@@ -2942,7 +2997,10 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         return;
     }
     const auto textureHandle = Handle(texture);
-    if (hm_metal_objc_encoder_set_fragment_texture(Handle(self), textureHandle, index) != 0) {
+    if ([&] {
+        BridgePhaseTimer backendTimer(3);
+        return hm_metal_objc_encoder_set_fragment_texture(Handle(self), textureHandle, index);
+    }() != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
         return;
@@ -4437,7 +4495,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 Ms(carenderDone - carenderStart).count(),
                 Ms(fenceDone - fenceStart).count(),
                 Ms(drainDone - drainStart).count(), Ms(readbackDone - fenceDone).count(),
-                g_facadeProfile.sample().c_str());
+                (g_facadeProfile.sample() + " " + BridgePhaseSample()).c_str());
         }
     }
     if (!t_facadeError.empty()) return fail(t_facadeError);
