@@ -1137,3 +1137,58 @@ uitest 回调、SwiftUI 状态色块、绿轨比例和滑块左右位置通过�
 仍带受控待写槽诊断与关闭的直写代码；不能把这次单轮结果推广到
 其他包。日志在同目录 `final-pid.log`。关闭审计后依然有 walk、flush
 和 CARenderer 成本，未达到目标帧率。
+
+同一 `direct-no-audit-build`、控制文件保持 0，再次冷启动 PID 25394，
+`no-audit-readback-cold2/result.json` 十次回调、SwiftUI 状态色块、
+绿色比例及滑块左右通过。两轮独立 PID 的对应 screenshot、日志和结果
+均保留；依旧不证明圆角、过渡、真实手指、稳定帧率及同包其他回归。
+首轮和第二轮为带特定 cache 待写槽补发的诊断包，不能套用至仅含
+`e451d78` 的未构建包。探针对照里连续呈现窗口间隔小样本中位数，
+审计开 322ms（4 间隔），审计关 256.5ms（8 间隔，含第二次切换）；
+非受控基准，也不能换算为目标帧率已经达标。
+
+设备当前安装 `direct-no-audit-build`，控制文件为 0，第二次验证 PID
+25394 可能仍在；不可将其当成正式直写包。重试前重新核对实际 PID。
+需要恢复旧测量包时，先 force-stop，再安装
+`host-readback-final-build/runtime-1000041.hsp`；该旧包没有包含
+本次审计修复，不得引用本次包的验证结果。
+
+### 回调延迟与采样干扰复核
+
+两轮无 hiperf 的 10 次验收，按同一单调时钟配对源 Up 到对应
+`valueChanged`，PID 22239 中位 4.91s（3.33–6.50s），PID 25394
+中位 4.26s（2.99–5.51s）。每轮均精确匹配 10 个 Up 与 10 个回调，
+数字、各次时间和纹理数保存在 `native-buffer-window-20261124/
+callback-latency-comparison.json`；对应 `final-pid.log` 为源证据。
+之前只通过回调与最终像素，不构成低延迟通过，足以解释用户为何感觉
+点击没有变化，但没有保存用户手点事件，不能断言这就是用户那次原因。
+
+同签名包复测 hiperf：350Hz、八次短点 `no-audit-current/` 和 99Hz、
+四次 `no-audit-low-rate/` 的采样窗内都有回调但没有相交的刷新阶段；
+触点和渲染出现长延时，报告正确列为零重叠。350Hz outside 10275
+样本中 6146 的完整栈含 AnimationKit；99Hz outside 4407 中 3032
+含 AnimationKit。它们并非阶段成本，也不能证实采样和延迟的因果。
+29Hz 单点 `no-audit-single-rate29/` 捕获四个刷新尝试（196 个阶段
+样本）；前两次 CARenderer 阶段 380.89、366.39ms，outside 1397 个
+样本中 905 栈含 AnimationKit，均受采样扰动。详情和可视化分别为
+`no-audit-report/index.html`、`no-audit-low-rate-report/index.html`、
+`no-audit-single-rate29-report/index.html`。已把性能控制模式写回并
+读回 off，下次进程启动生效。
+
+发现每次触摸前后默认遍历手势识别器并记录状态。将其按需化的实验包
+`no-gesture-audit-build/` SHA-256
+`ccaa2d4f10dbf8dc6c909a95f1503f6f1056bf2d563a2078e13b4064893177c7`，
+PID 31715 十次最终回调、色块及滑块左右通过，但 Up 到回调中位
+4.35s（2.96–5.47s），与上两轮没有明显改善。候选源码已撤回，
+不将它作为性能修复。三轮的 `liveMetalTextures` 在十次切换中分别
+从 13 增到 39、38、41；同时回调延迟上升，但这只是相关性。续查
+UIKit/AnimationKit 提交及纹理/动画对象所有权，不能靠该相关性定因。
+
+验收脚本现额外保存每次唯一来源 Up 到 callback 的延迟，缺失或多 Up
+时明确标记不确定，不影响既有状态判据。现场 `latency-verifier-control/`
+的单次读取到 6.624s，与同 PID `HarmoniosTouch` 和 callback 时间一致；
+该状态通过不代表交互及时。真正的手点和圆角、过渡仍未完成。
+
+本轮结束明确 force-stop 后重装 `direct-no-audit-build` 成功；性能模式
+读回 `off`，NativeBuffer 模式读回 `0`。该包仍是待写槽诊断包，且旧
+候选 `no-gesture-audit-build` 不再保留安装。未卸载 guest 或重打 cache。

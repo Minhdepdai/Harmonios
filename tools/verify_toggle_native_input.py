@@ -149,6 +149,22 @@ def short_press_trace(text, pid, callback_ns, previous_ns):
         s['guestDurationNs'] <= s['sourceDurationNs'] + 150_000_000 for s in samples)}
 
 
+def callback_latency(text, pid, previous_ns, callback_ns):
+    """Join a callback to exactly one source touch release on the monotonic clock."""
+    releases = []
+    for line in text.splitlines():
+        fields = line.split(maxsplit=3)
+        if len(fields) < 4 or fields[2] != str(pid):
+            continue
+        match = re.search(r'HarmoniosTouch: Touch source time: phase=3 ns=(\d+)', line)
+        if match and previous_ns < int(match[1]) <= callback_ns:
+            releases.append(int(match[1]))
+    if len(releases) != 1:
+        return {'sourceReleaseNs': None, 'callbackLatencyNs': None,
+                'reason': 'missing or ambiguous release'}
+    return {'sourceReleaseNs': releases[0], 'callbackLatencyNs': callback_ns - releases[0]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', required=True)
@@ -192,7 +208,7 @@ def main():
         nonlocal latest_log
         if h(name + '-pid', 'shell', 'pidof', HOST).strip() != str(args.pid):
             raise RuntimeError('original host changed; no automatic restart')
-        tags = 'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios'
+        tags = 'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosSignal,Harmonios,HarmoniosTouch'
         if args.require_short_recognizer_trace:
             tags += ',HarmoniosGesture'
         latest_log = h(name, 'shell', 'hilog', '-x', '-P', args.pid, '-T', tags)
@@ -279,6 +295,8 @@ def main():
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
                                     'passed': passed})
             callback_ns = round(fresh[0]['uptime'] * 1_000_000_000)
+            result['steps'][-1]['callbackLatency'] = callback_latency(
+                latest_log, args.pid, previous_callback_ns, callback_ns)
             if args.require_short_recognizer_trace:
                 step = result['steps'][-1]
                 step['passed'] = False
