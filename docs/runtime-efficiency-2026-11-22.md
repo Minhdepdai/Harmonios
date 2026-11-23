@@ -1354,3 +1354,30 @@ PID 62218 实际启动并收到一次 Toggle 回调；线程记录中 root 和�
 
 验证完成后 force-stop 并重新安装 `direct-no-audit-build`，安装成功。
 未改变 guest、cache 或要求的动画默认行为。完整性能和像素目标仍未完成。
+
+### 宿主 TLS 访问微基准
+
+`tls-bench-build/` SHA-256
+`26d58e82a851f6c03c1413dbe433ade584e20f4e50bd6e815cc10ac86fac70a2`。
+两个独立编译单元各提供 noinline 函数，递增各自的 volatile 线程局部
+计数；同样 `-O2`，一个默认 emutls、另一个 `-fno-emulated-tls`
+生成 TLSDESC。`llvm-readelf -r` 实际核对前者调用
+`__emutls_get_address`、后者含 `R_AARCH64_TLSDESC_*`。每个进入
+session scope 的线程先热身一次，再各执行 100,000 次，用线程 CPU
+时间计量；每个计数第一次必须为 1、结束为 100001，以检查跨线程
+未串值。PID 65096 共 10 线程全部满足该局部检查；guest 已出两帧，
+探测点击实际收到一次 valueChanged。原始日志 `tls-bench-control/log.txt`。
+
+各线程每次调用中位：emutls 13.43ns、TLSDESC 10.05ns，包含 noinline
+调用和递增，非纯访问延迟。顺序固定为先 emutls 后 TLSDESC，线程
+频率和负载未控制，结果只是数量级证据。两者差约 3.4ns，与历史
+估计的单次 trap 微秒级成本口径不同，不能把这个差直接乘成应用收益。
+它不证明异步信号安全、递归初始化、线程销毁、相同线程切换多个 guest、
+不同装载顺序或全应用正确性。TLS 模型的局部替换无法替代消除 guest
+trap 的架构设计，且两种模式混编须严格隔离不同变量和访问 ABI。
+
+临时计时代码及测试源已撤，恢复包步骤见本节后。不要把此微基准
+误记成 Toggle 帧率或低延迟已经改善；完整目标依旧未完成。
+
+对照后 force-stop 并重装 `direct-no-audit-build` 成功，未更换 guest
+或重建 cache，微基准源码留在签名构建证据目录，不留在工作树。
