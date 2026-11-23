@@ -1192,3 +1192,60 @@ UIKit/AnimationKit 提交及纹理/动画对象所有权，不能靠该相关性
 本轮结束明确 force-stop 后重装 `direct-no-audit-build` 成功；性能模式
 读回 `off`，NativeBuffer 模式读回 `0`。该包仍是待写槽诊断包，且旧
 候选 `no-gesture-audit-build` 不再保留安装。未卸载 guest 或重打 cache。
+
+### UIKit 动画 A/B：延迟增长与纹理增长分离
+
+同一签名实验包 `animation-ab-verified-build/` SHA-256
+`1931ba053aa65b758dcd8ecb93f971897c8ada3a02f8ab1cbae870d0d8a5e312`，
+分别控制文件 1/0、各独立冷启动一次。控制 1 在首次场景刷新时调用
+UIKit `+[UIView setAnimationsEnabled:NO]`，PID 37505 日志证实查询
+`areAnimationsEnabled=0`；控制 0 不改系统动画设置，PID 39292。
+该修改只用于诊断，不符合最终要求，不能当作性能修复或默认实现。
+两组每次等前次回调和截图后再点，均无 hiperf，十次回调、SwiftUI 色块、
+绿色比例、滑块左右均通过，圆角和过渡仍未通过。原始结果及日志为
+`animation-disabled-control/` 与 `animation-enabled-control/`。
+
+| 模式 | 十次源 Up 到回调 | 中位数 | 十次观测活纹理 |
+| --- | --- | ---: | --- |
+| UIKit 动画关闭 | 2.046–2.138s | 2.066s | 10→38 |
+| 原始动画设置 | 2.933–5.503s，逐次上升 | 4.241s | 13→42 |
+
+两组按每次完成后的会话 TLS trap 累计数差分，九个间隔中位数分别为
+71,221 和 216,162；采集间隔、画帧数及其他线程活动不同，这不是每次
+切换的独立 trap 计数，也不能将时间全归因信号路径。两组纹理仍增长，
+只有启用动画组的回调延迟明显逐次增长：动画开关影响该现象，纹理计数
+本身不足以解释增长。开关关闭仍约 2 秒，仍有独立瓶颈。样本各一轮、
+未控热状态；`areAnimationsEnabled` 已证明关闭组状态，未测所有 Core
+Animation 显式动画被关闭。不能将它推广为所有 guest 的因果结论。
+
+控制文件已经写回并读回 `0`；临时源码已撤回，实验包/源码及日志冻结。
+下一步应在动画保留情况下追 UIKit/AnimationKit 状态及兼容层的 TLS
+trap 热路径，避免删动画或通过清空纹理伪造性能改善。目标未完成。
+
+### 抬手事件与回调分段
+
+`send-event-timing-build/` SHA-256
+`92f21b503fe658021bf08b880bfad1ab3eb9fd71333babd1ec63e1484e4c46eb`，
+保留动画、待写槽探针和原读回，控制文件 0；只在 Up 的
+`UIApplication sendEvent:` 前后读单调时钟。PID 44302，四次实际
+uitest/回调/稳定态色块及滑块左右通过。每次按相同源 Up 时间关联
+`sendEvent` 与 callback，单位 ms：
+
+| 次数 | Up 到 sendEvent 入口 | sendEvent 本身 | 返回到回调 |
+| --- | ---: | ---: | ---: |
+| 1 | 250.6 | 2251.6 | 1036.7 |
+| 2 | 253.6 | 2257.0 | 1118.0 |
+| 3 | 252.8 | 2419.0 | 1142.4 |
+| 4 | 313.2 | 2777.9 | 1120.8 |
+
+原始日志及结构化结果在 `send-event-timing-control/`。回调发生在
+`sendEvent` 返回之后，不能把 3–4 秒全部解释为事件排队或渲染开销。
+该分段含访客 UIKit 实际工作与桥接开销，尚未拆出二者；单轮四次不
+代表所有机型。只有入口/出口两个计时点和一条日志，仍可能有观测
+开销。下一步分别在 `sendEvent` 内和后续 UIKit/AnimationKit 阶段
+找真实等待、对象增长及动态调用成本，必须保留真实原生动画。
+临时计时源码已撤回，不将诊断包作为修复。
+
+本轮验证结束后 force-stop 并重装 `direct-no-audit-build` 成功；动画
+A/B 文件读回 0，性能采样为 off、NativeBuffer 为 0。没有重装 guest 或
+重建 cache。新证据不改变同包 Navigation、双 App 与过渡尚未验收的状态。
