@@ -6,6 +6,8 @@
 #include "ca_renderer_state.h"
 #include "bgra_frame.h"
 #include "frame_diagnostics.h"
+#include "render_performance.h"
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 
@@ -26,6 +28,53 @@ extern "C" void hm_ca_renderer_release_texture(void *texture);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 namespace {
+using namespace hm::graphics;
+
+RenderPerformanceMode ScenePerformanceMode()
+{
+    // The tool writes this control in the debug app's shared private files.
+    // Read once per process so each cold run uses a single experiment mode.
+    static const auto mode = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-performance", "r");
+        if (!file) return RenderPerformanceMode::off;
+        char value[32] {};
+        const int read = std::fscanf(file, "%31s", value);
+        std::fclose(file);
+        if (read != 1) return RenderPerformanceMode::off;
+        if (std::strcmp(value, "baseline") == 0) return RenderPerformanceMode::baseline;
+        if (std::strcmp(value, "skip-layer-layout") == 0) return RenderPerformanceMode::skipLayerLayout;
+        if (std::strcmp(value, "skip-layer-display") == 0) return RenderPerformanceMode::skipLayerDisplay;
+        return RenderPerformanceMode::off;
+    }();
+    return mode;
+}
+
+struct ScenePerformanceScope {
+    RenderPerformanceFrame *previous = activeRenderPerformance;
+    RenderPerformanceFrame frame;
+
+    explicit ScenePerformanceScope(const GuestSessionState &session)
+        : frame {session.logicalPid, session.g_guestBegin, 0, ScenePerformanceMode()}
+    {
+        if (frame.mode == RenderPerformanceMode::off) return;
+        static std::atomic<unsigned long long> nextId {1};
+        frame.id = nextId.fetch_add(1, std::memory_order_relaxed);
+        activeRenderPerformance = &frame;
+    }
+
+    ~ScenePerformanceScope()
+    {
+        activeRenderPerformance = previous;
+        if (!frame.id) return;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPerf",
+            "frame_id=%{public}llu pid=%{public}d tid=%{public}ld guest=%{public}llu cache_base=%{public}llx mode=%{public}d layoutIfNeeded_count=%{public}llu layoutIfNeeded_total_ns=%{public}llu displayIfNeeded_count=%{public}llu displayIfNeeded_total_ns=%{public}llu",
+            frame.id, getpid(), syscall(SYS_gettid), (unsigned long long)frame.guest,
+            (unsigned long long)frame.cacheBase, static_cast<int>(frame.mode),
+            (unsigned long long)frame.layoutCount, (unsigned long long)frame.layoutNs,
+            (unsigned long long)frame.displayCount, (unsigned long long)frame.displayNs);
+    }
+};
+
 const char preparedImageKey = 0;
 const char preparedImageHashKey = 0;
 
@@ -590,6 +639,27 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         ~Pool() { if (object) calls.callObject(object, "drain"); }
     } pool {*this, callObject(callObject(getClass("NSAutoreleasePool"), "alloc"), "init")};
     if (!pool.object) return false;
+    ScenePerformanceScope performance(session);
+    const auto updateLayer = [&](void *target, bool layout) {
+        if (!target) return;
+        const char *method = layout ? "layoutIfNeeded" : "displayIfNeeded";
+        auto &frame = performance.frame;
+        if (!frame.id) {
+            callObject(target, method);
+            return;
+        }
+        const auto start = RenderPerformanceNow();
+        callObject(target, method);
+        const auto elapsed = RenderPerformanceNow() - start;
+        if (layout) {
+            ++frame.layoutCount;
+            frame.layoutNs += elapsed;
+        } else {
+            ++frame.displayCount;
+            frame.displayNs += elapsed;
+        }
+    };
+    RenderPerformancePhase prep("prepare");
     void *controller = callObject(window, "rootViewController");
     void *view = controller ? callObject(controller, "view") : nullptr;
     void *layer = callObject(view ? view : window, "layer");
@@ -606,8 +676,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (view) { assign(view, "setFrame:"); assign(view, "setBounds:"); }
         assign(layer, "setFrame:"); assign(layer, "setBounds:");
     }
-    callObject(window, "layoutIfNeeded");
-    if (view) callObject(view, "layoutIfNeeded");
+    updateLayer(window, true);
+    updateLayer(view, true);
     // A guest tap may have mutated SwiftUI state through a control callback.
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.
@@ -627,12 +697,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
             childTouched += relayout(child ? callObject(child, "view") : nullptr);
         }
-        callObject(window, "layoutIfNeeded");
-        if (view) callObject(view, "layoutIfNeeded");
+        updateLayer(window, true);
+        updateLayer(view, true);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Post-tap layout guest=%{public}llu root=%{public}d children=%{public}d/%{public}lu",
             (unsigned long long)session.logicalPid, rootTouched, childTouched, childCount);
     }
+    prep.finish();
     // ---- CG-direct fast path (opt-in: HM_CA_CG_DIRECT=1) -------------
     // Rasterizes the whole layer tree once into a CGBitmapContext instead
     // of walking per-layer, letting CARenderer encode the tree, reading the
@@ -741,6 +812,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+    RenderPerformancePhase walk("walk");
     bool backingReady = true;
     const auto paintStageStart = std::chrono::steady_clock::now();
     // Dirty-rect collection: physical-pixel rects of layers that moved or
@@ -820,8 +892,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             facts.scale = scaleMethod(current, selector("contentsScale"));
             facts.scaleValid = true;
         }
-        callObject(current, "layoutIfNeeded");
-        callObject(current, "displayIfNeeded");
+        if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
+            updateLayer(current, true);
+        if (performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
+            updateLayer(current, false);
         if (text && session.sceneLayerAudits.fetch_add(1, std::memory_order_relaxed) < 16) {
             using Dlsym = void *(*)(void *, const char *);
             const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -932,6 +1006,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
     }
     const auto walkDone = std::chrono::steady_clock::now();
+    walk.finish();
 
     // Idle skip: when the walk found no changed layer (frame diff, rasterize
     // or dirty rect) and the surface already holds a frame, the entire
@@ -975,7 +1050,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const char *flag = getenv("HM_CA_SKIP_FLUSH");
         return flag && flag[0] == '1';
     }();
-    if (!skipFlush) callObject(getClass("CATransaction"), "flush");
+    if (!skipFlush) {
+        RenderPerformancePhase flush("flush");
+        callObject(getClass("CATransaction"), "flush");
+    }
     const auto flushDone = std::chrono::steady_clock::now();
     const auto priorPaints = session.scenePaints.load(std::memory_order_relaxed);
     // The switch audit walks the layer tree with model+presentation

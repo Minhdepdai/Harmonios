@@ -12,6 +12,7 @@
 #include <chrono>
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
+#include "render_performance.h"
 #include "../platform/execution_probe/session_state.h"
 #include <array>
 #include <cinttypes>
@@ -4417,6 +4418,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"), frameTime, nullptr);
     const auto beginFrameDone = std::chrono::steady_clock::now();
     const auto carenderStart = std::chrono::steady_clock::now();
+#if HM_CA_HAS_HILOG
+    hm::graphics::RenderPerformancePhase performance("carender");
+#endif
     const double pxScale = std::isfinite(width / logicalWidth) && logicalWidth > 0 ? width / logicalWidth : 1.0;
     if (t_layerRegions && t_layerRegionCount) {
         bool rectsSet = true;
@@ -4434,6 +4438,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         return fail("CARenderer frame sequence failed");
     }
     const auto carenderDone = std::chrono::steady_clock::now();
+#if HM_CA_HAS_HILOG
+    performance.finish();
+#endif
     const uint64_t fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
     if (!fence) return fail("could not create the layer completion fence");
     target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
