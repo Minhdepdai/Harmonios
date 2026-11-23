@@ -1516,3 +1516,16 @@ CARenderer；目标仍为复用的原纹理，readback 仍整帧，未改变 pre
 候选只处理一个时间点检查，尚需设计原子所有权、同步回退、异常/停止、
 丢帧与重试测试后才能作为修复；不能声称解决本次错位。临时改动撤回，
 控制文件写回并读回 0，force-stop 后重装 `direct-no-audit-build`。
+
+### 强制覆盖异步忙态的诊断
+
+`busy-stress-build/` SHA-256
+`103c39ca90d70f8610aff34e6e334b3fc941f97655f77f4c575eedcc24308ec1`。
+仅控制文件 1 时让 worker 在读回前额外等待 350ms，并在主线程发现
+textureBusy 时延后、请求后续刷新；这是压力注入，不是性能结果或正式
+所有权协议。PID 39853 首次探测点击后日志明确记录两次忙态延后，
+但绿色开态截图白色滑块仍在左 x=917.5，验收在初始态失败，见
+`busy-stress-control/result.json` 和 `final.log`。未覆盖停止、失败、
+排队替换、多个 session 或输入期间帧顺序；该结果不能证明无竞争，
+也不能把错位归因或排除归因于读写竞争。临时注入及候选已撤回；
+控制文件写回并读回 0，force-stop 后重装 `direct-no-audit-build` 成功。
