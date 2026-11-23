@@ -1478,3 +1478,25 @@ PID 29483 使用已安装的 `direct-no-audit-build`，一次 uitest 的状态
 `native-buffer-window-20261124/latency-gate-device/result.json`。
 1000ms 不是用户批准的性能达标目标。函数边界等于门槛、超过门槛、
 缺失及多 Up 的定向验证均通过；未修改 runtime。目标仍未完成。
+
+本次没有重新安装或关闭设备进程；最后观察为 PID 29483，后续操作前
+须重新检查前台与 PID。诊断包和既有未提交 NativeBuffer 候选保持原状。
+
+### 异步读回路径区域渲染 A/B
+
+`deferred-region-ab-build/` SHA-256
+`192f8d2397e2323d8b01d6866c55e24e765720acf6c8c414145744981654835d`。
+同一签名包以私有控制文件选择是否将已有脏矩形传给 deferred
+CARenderer；目标仍为复用的原纹理，readback 仍整帧，未改变 presenter。
+模式 1 PID 32059 的日志明确两次 regions=1 且调用成功，但首次探测
+开启后绿轨出现、白色滑块仍在左 x=917.5，验收在初始态失败，见
+`deferred-region-ab-control/`。相同签名包模式 0、独立冷启 PID 32953
+四次色块与滑块左右通过（`deferred-region-baseline-control/`）；历史
+基线也曾偶发同类错误，所以不能断言区域渲染造成错位。
+
+模式 1 仅有两条区域帧 render 日志 116.9、36.4ms；模式 0 有八条
+中位 36.6ms，包含一次 112.6ms，不能在不相同 workload 或这么少的
+数据中认定提速。未验证背景保留、Counter、Navigation 和两次冷启；
+开关/日志/临时接口已撤，不更改默认。控制文件写回并读回 0；设备
+恢复旧诊断包。下一步须先解决呈现组落位可靠性，并验证异步目标纹理
+生命周期、区域覆盖完整性及动态内容，再考虑该优化。
