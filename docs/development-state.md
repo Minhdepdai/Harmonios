@@ -70,6 +70,17 @@ beginFrame 13-14 + carender 21-30（facade 19ms/112 draws）+ fence 8-10
 + drain 1 + getBytes 27-29 + present 5-12 ≈ **130-180ms ≈ 6-8fps**
 （起点 290ms/3.4fps）。INFO 日志 gate（HM_CA_FACADE_VERBOSE）。
 下一轮：walk objc 批量化、getBytes staging 缓存、pipeline 去重。
+【11-24 03:00 已提交两个里程碑 + 性能到达架构极限】git c4460ad
+"feat(runtime): halve frame cost, add design switch"（异步 present/
+readback、idle+walk skip、脏矩形、层增删标脏、facade 日志 gate、
+Liquid Glass 兼容键）+ 1b6e888 "perf(render): cut walk cost by gating
+audit reads"（walk 85-138→72-87ms）。render 内部分解：getBytes 已 0.0ms
+（异步彻底生效）、carender 66-167ms 中 facade 只占 13-15ms、
+**其余 50-150ms 是 QuartzCore 内部全树 encode**（随层数线性：
+过渡 vis=48 vs 静止 16）、flush 30-35ms、fence 11-20ms 均为 CA 内部
+时机/实现成本。单帧 170-392ms，30fps 需 <33ms（差 5-12 倍）。
+**结论：CARenderer 路径已到极限，30fps 必须换渲染途径**（自绘 layer
+树绕开 CARenderer，或降分辨率/减少合成层）——待用户决策方向。
 【11-24 02:00 验收流程固化 + 两次冷启 10 切换通过】固化
 /tmp/toggle-up.sh：force-stop → run → 轮询 validFrameCount≥2 → **显式
 aa start 到 guest ability** → 探测 tap 校验 sceneEventPosted>0
