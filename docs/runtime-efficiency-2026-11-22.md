@@ -1314,3 +1314,43 @@ SHA-256 `08e4d0868e00b1fad4bb4fd95d196ac5e69d8493864578117a758fdd6010b070`，
 
 实测后有意 force-stop 并重装 `direct-no-audit-build` 成功，未更换 guest
 或重打 cache；临时 TLS 布局读取不在工作树。完整目标仍未通过。
+
+### 原生 ELF TLS 与 emutls 对照
+
+上节测得的不同线程偏移还不足以判断 `initial-exec` 的行为。本次在
+动态加载的 `libharmonios.so` 中加仅诊断用 `thread_local` 槽：即使
+标注 `tls_model("initial-exec")`，默认 OHOS Clang 仍将它编译为
+`__emutls_get_address`（对象重定位已检查），PID 58254 多线程偏移
+各不相同；不能把它称为真正的 ELF initial-exec。实验包
+`tls-initial-exec-build/` SHA-256
+`d2c48db422241befa0e60f855acd7310069cad5dc23fe88c88297e8823599ecf`。
+
+独立小对象用 `-fno-emulated-tls` 时，`llvm-readelf` 确认出现真正的
+`R_AARCH64_TLSIE_*` 重定位。首先误把整个 `session_state.cpp` 改为
+原生 TLS，其他编译单元仍按 emutls 引用 `guestGateHeld`，链接报
+`undefined symbol __emutls_v...guestGateHeld`；失败日志保存在
+`tls-native-ie-build/`。改成独立测试源文件后构建成功，签名包
+`tls-native-ie-isolated-build/` SHA-256
+`078a97d43428308a39c7486c7a55dc40d69f98c5013442efabbaa381a524d843`。
+手机 PID 60652 的 `AppRunner` 明确报 `initial-exec TLS resolves to
+ dynamic definition in ...libharmonios.so`，运行库未能装载；原始回执
+和对象重定位保存在 `tls-native-ie-isolated-control/`。不能只改编译
+选项使用 initial-exec，必须解决宿主启动时加载及 TLS 所有权。
+
+另一独立对象采用 `-fno-emulated-tls` 的默认 TLS 描述符，确认对象
+出现 `R_AARCH64_TLSDESC_*`，签名包 `tls-native-dynamic-build/`
+SHA-256 `2d8803be4a404e989157f73e0c6ad5e5c2126cc912adc96b4c7644e56778c789`。
+PID 62218 实际启动并收到一次 Toggle 回调；线程记录中 root 和七个
+后建线程该槽相对 TP 为 +424，已有的两个线程分别为约 -2.96GiB 和
++24MiB。截图/日志 `tls-native-dynamic-control/`；创建时序据线程
+用途推断，不是生命周期仪器的严格证据。仅证明本设备和本次装载可
+使用 TLSDESC，不能假设固定偏移跨线程或跨启动，也未量化访问成本、
+验证同线程不同 guest 的切换，不能用于替换 guest TSD 指令。
+
+实验中编译环境和 TLS ABI 会共同影响链接；必须单独核对对象重定位，
+不能据声明或编译成功断言 TLS 模型。下一步可对真正 TLSDESC 与 emutls
+做同机微基准和重入/guest 切换验证，再研究签名跳板；不得只在 guest
+新线程碰巧为 +424 时直接使用该数字。两类诊断源码已撤，未作正式优化。
+
+验证完成后 force-stop 并重新安装 `direct-no-audit-build`，安装成功。
+未改变 guest、cache 或要求的动画默认行为。完整性能和像素目标仍未完成。
