@@ -1381,3 +1381,27 @@ trap 的架构设计，且两种模式混编须严格隔离不同变量和访问
 
 对照后 force-stop 并重装 `direct-no-audit-build` 成功，未更换 guest
 或重建 cache，微基准源码留在签名构建证据目录，不留在工作树。
+
+### 图像翻转只读查询顺序 A/B
+
+`image-walk-ab-build/` SHA-256
+`fba300a01835d5ef71aa20ef9b68729729a6c6a23552c58a2c9049d0838de96f`。
+同签名包、各冷启一轮：模式 0 先判断图层委托是否 UIImageView，再查
+`contentsAreFlipped`；模式 1 将只读 flip 查询提前，预期在大多数不
+翻转的层避免委托类型判断。两个模式的私有控制文件通过 hdc send/recv
+读回确认；该实验没有改状态、跳过 UIKit layout/display，也没有替换
+任何控件。各组只统计 13 条 `Paint stages` 日志的 walk 中位数：
+模式 0 为 55.1ms，模式 1 为 50.0ms。样本少、各只一次冷启、未控
+温、日志帧可能代表不同负载，该差不能认定为可重复收益。
+
+更重要的是模式 0 的 PID 3776 第三次切换失败：关态回调及轨道变灰，
+等待后实拍 `image-walk-ab-baseline/tap-3.jpeg` 中白色滑块中心
+x=995.5 仍在右侧，验收器正确失败，日志显示回调之后有多个帧；不能
+以两轮历史通过推断这个包永远正确。模式 1 的 PID 3980 四次色块、
+轨道颜色及滑块左右通过（`image-walk-ab-flip-first/result.json`），
+但不证明消除该间歇性问题；未验证圆角、过渡、Navigation、Counter。
+两组原始状态及 PID 日志均保留。模式 1 未达到可接受的性能与回归
+证据，不改默认；候选源码已撤。控制文件写回并读回 0，force-stop 后
+重装 `direct-no-audit-build` 成功，不更换 guest 或重打 cache。
+继续追缺陷帧的呈现修饰器发布与 UI 动画收敛，不能用放宽截图时序
+或隐藏原错误作为通过。
