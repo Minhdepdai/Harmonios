@@ -63,9 +63,13 @@ commit：`c4460ad`（性能+开关）、`1b6e888`（walk）、`c893db7`（文档
 | fence（等 GPU） | 11-20ms | 否 |
 | getBytes / present | **0 / 0** | 已优化掉 |
 
-`carender` 的关键实测：35-37 个 draw 里，**facade 自身只占 13-15ms**，
-其余 50-150ms 全是 QuartzCore 遍历并 encode 整棵渲染树，且随层数线性
-（静止 16 层 → 过渡 48 层）。
+`carender` 的拆分实测（99–118ms 单帧）：IMP/selector 解析 **0.8–1.7ms**，
+真正进入 Metal→Vulkan 后端 **3–7ms**，我们的 C++ 胶水 ~7ms，合计
+**桥接只有 10–15%（约 11–15ms）**；其余 85–90% 是 Apple 代码执行。
+按 hiperf 采样归因 Apple 侧：UIKitCore 37%、**QuartzCore 仅 16.5%**、
+libobjc 14%、AnimationKit 10%、libswiftCore 9%、swiftObservation 5%。
+即 QuartzCore 自身计算只占约 1/6（≈15–20ms/帧），大头是 UIKit 布局/
+绘制准备、objc 消息抖动与动画求值。
 
 **30fps 需要 <33ms/帧，当前差 5-12 倍。**
 
