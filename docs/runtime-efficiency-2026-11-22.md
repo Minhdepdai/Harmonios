@@ -3541,3 +3541,29 @@ fps）。对照实验确认是裁剪本身：同一台设备跑无裁剪的旧�
 至此延迟的四个可能来源都已排除：绘制量（限流无效）、绘制占空比、
 收敛帧数、以及呈现排队。剩余解释只有客体 `sendEvent` 内部的执行时间
 与 TLS trap 往返，与 hiperf 采样和 trap 计数推算一致。
+
+### 当前最大单项是 beginFrame + carender（39-88ms），不是 walk
+
+最新 render stages 采样（四次过渡）：
+
+| 采样 | beginFrame | carender | 合计 |
+| --- | ---: | ---: | ---: |
+| 1 | 24.0ms | 17.1ms | 41ms |
+| 2 | 53.4ms | 23.2ms | 77ms |
+| 3 | 65.5ms | 15.4ms | 81ms |
+| 4 | 48.0ms | 21.3ms | 69ms |
+
+**两者合计 41-81ms，超过 walk（25-45ms），是当前第一大成本**。
+
+这两个都在 Apple 的 CARenderer 内部：
+- `beginFrameAtTime:timeStamp:` 做帧间差分、提交层树快照
+- `render`/`endFrame` 编码 draw call（GPU 实际 draw 只有 <1ms，所以这里
+  的时间在 CPU 侧的编码与状态设置）
+
+此前测得 GPU draw 仅 0.5-1ms/次（7 次），说明 carender 的 15-23ms 是
+**CPU 编码开销**，不是 GPU。这是被 CARenderer 封装的部分，我们无法直接
+优化，除非换渲染路径（已确认 CG renderInContext 不可用）。
+
+**这也修正了此前的成本模型**：早前归给"客体更新 42ms"的部分，可能有一块
+实际是 beginFrame 的准备。帧间隔 138ms 的分解应以本表为准更新为：
+beginFrame+carender 41-81 + walk 25-45 + 呈现链 22 + 排队。
