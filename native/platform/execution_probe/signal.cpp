@@ -424,9 +424,22 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     siteSession.trapSiteCount.store(seenCount + 1, std::memory_order_relaxed);
                     uint32_t insn = 0;
                     if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
+                    // Resolve the trapping address to a loaded module so a
+                    // hot site can be named without an offline symbol table.
+                    // Every distinct site logs once (at most 64), so the
+                    // dladdr cost is irrelevant.
+                    Dl_info siteInfo {};
+                    const char *siteModule = "-";
+                    unsigned long long siteOffset = 0;
+                    if (dladdr(reinterpret_cast<void *>(state.pc), &siteInfo) && siteInfo.dli_fname) {
+                        siteModule = siteInfo.dli_fname;
+                        siteOffset = static_cast<unsigned long long>(
+                            state.pc - reinterpret_cast<uintptr_t>(siteInfo.dli_fbase));
+                    }
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                        "ProbeSignal site: signo=%{public}d offset=0x%{public}llx lrOffset=0x%{public}llx insn=0x%{public}08x",
-                        number, (unsigned long long)offset, (unsigned long long)returnOffset, insn);
+                        "ProbeSignal site: signo=%{public}d offset=0x%{public}llx lrOffset=0x%{public}llx insn=0x%{public}08x module=%{public}s+0x%{public}llx",
+                        number, (unsigned long long)offset, (unsigned long long)returnOffset, insn,
+                        siteModule, siteOffset);
                 }
             }
         }
