@@ -3,6 +3,10 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+【11-24 呈现帧不可省】presentationLayer 占 walk 25–28ms，三种门控
+（过渡期跳过 4/10、animationKeys 8/10、presentationModifiers 5/10）
+都在省 44ms 的同时破坏滑块，均已回退。它是脏区检测的必需输入。
+详见 runtime 专题末节。
 【11-24 Toggle 通过】倒计时提前终止阈值由 2 改为 4 后，滑块在两个方向
 正确落位。正式验收器两次独立冷启各十次全部通过（native 与 SwiftUI
 色块），关态 x=921.5、开态 x=998.0。顺带修复 ManagedGuestState 中
