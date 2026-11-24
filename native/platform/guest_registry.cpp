@@ -247,6 +247,12 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
+       // The paint-starvation question needs these: how often the walk and the
+       // paint are skipped for lack of work. Without them a starving fixture
+       // and an idle one look the same.
+       <<",\"sceneIdleSkips\":"<<session.sceneIdleSkips.load()
+       <<",\"sceneWalkSkips\":"<<session.sceneWalkSkips.load()
+       <<",\"sceneCountdownCutEarly\":"<<session.sceneCountdownCutEarly.load()
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()

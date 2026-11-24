@@ -3935,3 +3935,28 @@ return PresentInternal(pixels, size, width, height, stride, HM_FRAME_SOURCE_GUES
 全局主色。
 
 正式验收（PID 14765）：10/10，on 态 5/5 圆角。
+
+### "paints 饥饿"归因：不是我们跳过，是客体只请求 10 帧
+
+此前 `sceneIdleSkips`/`sceneWalkSkips`/`sceneCountdownCutEarly` 三个计数器
+**从未暴露到状态 JSON**，所以无法回答"paints 为何饥饿"。本轮把它们加进
+`ManagedGuestState`（可观测性问题，与性能无关但有诊断价值）。
+
+真机一次点击的增量（前后各取一次状态）：
+
+| 计数器 | 增量 |
+| --- | ---: |
+| `scenePaints` | **+10** |
+| `sceneIdleSkips` | +1 |
+| `sceneWalkSkips` | **+0** |
+| `sceneCountdownCutEarly` | +1 |
+
+**这排除了"我们的跳过逻辑造成 paints 饥饿"**：整次点击期间 walk 跳过 0 次、
+空闲跳过仅 1 次，每次更新回调都老老实实画了。是客体在这一轮过渡里**只请求
+约 10 次更新**，我们一次没落。
+
+因此目标里那句"UIKit updates ~26fps 但 paints 饥饿，132s 仅 3 帧"的真实
+含义是：**客体的更新回调本身就不密集**（更新节拍 130-150ms），不是我们漏画。
+
+配合此前已验证的帧率结论（渲染成本减半、帧数不变；减少绘制、帧数不变），
+三者一致指向同一结论：**帧数由客体请求次数决定，我们的管线没有丢帧**。
