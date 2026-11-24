@@ -3286,3 +3286,24 @@ walk 从不检查 `hidden`，而 SwiftUI 保留大量隐藏布局容器，理论
 可靠信号**，这与 `masksToBounds`/`cornerRadius` 情形类似——CALayer 的
 属性语义在 SwiftUI 的层树里不总是自洽。任何基于这些属性做剪枝/裁剪的
 通用优化都要先验证，不能假设。
+
+### 显示刷新驱动：paints 2→10 打通，但只有 2 帧上屏
+
+找到了上一轮 paints 不动的原因：`sceneNeedsFrame` 在本次回调更早的位置
+被消费，walkSkip 判定看到 `needsFrame=0`（诊断日志
+`walk skip: needsFrame=0` 直接证明）。改用倒计时
+（`sceneUpdatePaintCountdown=3`）——它是 walkSkip 的明确排除条件。
+
+真机结果显著改善：
+
+| 指标 | 修复前 | 修复后 |
+| --- | ---: | ---: |
+| sceneEventCallbacks | 413 | 381 |
+| **scenePaints** | **2** | **10** |
+| validFrameCount（真正上屏） | 2 | 2 |
+
+**进展**：timer 驱动的重绘通道彻底打通（paints 随回调累积）。
+**新问题**：`validFrameCount` 仍停在 2——绘制的帧没有全部提交到
+surface。截图确认屏幕正常（A 的深蓝背景 + 白色计数文字），所以是
+呈现/提交环节的过滤（可能是 asyncReadback 的 `inFlight` 限流或
+dirty-rect 判定丢弃）。下一个会话从这里继续。

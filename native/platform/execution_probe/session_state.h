@@ -67,6 +67,7 @@ struct GuestSessionState {
     // become due. The scene event hook arms a short countdown from it.
     std::atomic<bool> sceneRunloopWake {false};
     std::atomic<uint32_t> sceneRunloopWakeCountdown {0};
+    std::atomic<uint64_t> sceneDisplayDriverPosts {0};
     std::atomic<uint32_t> sceneIdleDirtyStreak {0};
     std::atomic<uint64_t> sceneCountdownCutEarly {0};
     // True when the previous refresh ended with at least one dirty rect.

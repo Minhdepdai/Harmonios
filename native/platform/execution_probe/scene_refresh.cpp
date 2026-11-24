@@ -828,6 +828,16 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             !session.sceneLastWalkHadDirty.load(std::memory_order_acquire) &&
             session.scenePaints.load(std::memory_order_relaxed) > 0) {
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
+        {
+            static std::atomic<unsigned> skipLogs {0};
+            if (skipLogs.fetch_add(1, std::memory_order_relaxed) < 6)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
+                    "walk skip: postInput=%{public}d countdown=%{public}u needsFrame=%{public}d geom=%{public}d lastDirty=%{public}d",
+                    int(postInput), unsigned(session.sceneUpdatePaintCountdown),
+                    int(session.sceneNeedsFrame.load(std::memory_order_acquire)),
+                    int(session.guestSurfaceGeometryChanged.load(std::memory_order_acquire)),
+                    int(session.sceneLastWalkHadDirty.load(std::memory_order_acquire)));
+        }
         return true;
     }
     RenderPerformancePhase walk("walk");
