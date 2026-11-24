@@ -3114,3 +3114,15 @@ wake 中断必须让路给触摸（触摸是交互优先），且频率要限流
 `sceneUpdatePaintedAfterInput` 为真才允许 wake 绘制）。
 `hm_scene_probe_from_guest` 的 wake 分支代码在
 artifacts/wake-20261125/arbitrated2-build/worktree.patch 可复用。
+
+### wake 门控版：一行门控不够，冲突更深层，已回退
+
+按上轮交接实现了 `sceneUpdatePaintedAfterInput` 门控。真机正式验收
+连续两次失败（`short tap lacks a presented frame` 与
+`initial thumb position disagrees`）——即使门控，wake 触发的
+trampoline 本身仍干扰场景建立早期状态。**wake-trampoline 方向需要
+专门会话处理**，本会话内不可达；补丁保留在
+`artifacts/wake-20261125/{arbitrated2,gated}-build/worktree.patch`。
+
+稳定构建最终验证 10/10（PID 52367），设备运行
+`5935775 + kevent 计数`（`f3cd71f`）。
