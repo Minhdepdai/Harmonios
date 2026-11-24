@@ -4212,3 +4212,42 @@ sendEvent=2326.5ms  traps=53797  trapsPerMs=23.1
 
 **当前结论**：trap 占延迟 68%，且高度集中在 6 个站点，但每一个都无法
 用单条指令替换。收益明确（最高约 68% 延迟），代价是 relinker 的块级分析。
+
+### 实测单次 trap 成本：39.6µs（比典型值高 10 倍）
+
+不再用估算，直接在 `ProbeSignal` 入口用 `CLOCK_THREAD_CPUTIME_ID` 每 2 万次
+trap 汇总一次：
+
+```
+trap cost 56.51us over 20000 traps   （启动期）
+trap cost 40.12us over 20000 traps
+trap cost 39.37us over 20000 traps
+trap cost 39.50us over 20000 traps
+trap cost 39.62us over 20000 traps   （稳态）
+```
+
+**稳态 39.5-40.1µs/次**，而 Linux 上典型的同步信号往返是 2-5µs。**慢约
+10 倍**。
+
+按这个实测值重算 sendEvent：
+
+| 项 | 数值 |
+| --- | ---: |
+| 每次 trap | 39.6µs |
+| 53,797 次 | **2130ms** |
+| sendEvent 总时长 | 2326ms |
+| **trap 占比** | **92%** |
+
+**trap 几乎就是 sendEvent 的全部耗时**。此前"8%"的估算（按 3-4µs）和
+"68%"的估算（按 CPU 态比例）都被这个直接测量取代。
+
+**收益推算**：若单次成本能降到正常的 5µs，同样的 53,797 次只需 269ms，
+延迟从 3-6 秒降到约 0.8-1.5 秒。
+
+**39.6µs 为什么这么贵**（待验证的假设）：
+- OHOS 内核的信号投递路径可能与 Linux 主线不同
+- 客体代码页是 `MAP_PRIVATE`，每次 `brk` 异常可能触发页表/COW 相关处理
+- 缺少 `sigaltstack` 时，内核在原栈上构造 sigframe 可能涉及栈扩展
+
+下一轮应验证这三条中的哪一条能解释 10 倍差距——如果是第三条，加
+`sigaltstack` 就能直接改善，**无需改 relinker**。
