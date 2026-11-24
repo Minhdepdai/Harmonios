@@ -2463,3 +2463,30 @@ CARenderer 在无锁快照上渲染是稳定的。这一步能否成立尚未验
 
 在此之前，任何只改 walk 内部 objc 往返或阶段计时的尝试，收益都被
 "回调里同步 63ms"这一结构限制锁死。
+
+### 无锁异步渲染同样不出帧：worker 无法调用客体 CARenderer
+
+上一节提出"walk 留客体线程、flush+render 移 worker 且不持锁"的假设。
+本轮实测：`harmonios-async-render=1` 且 `harmonios-render-lock=0`
+（worker 不调用 `CATransaction lock`），结果仍完全不出帧：
+`frames=1, paints=0, posted=0, consumed=0`。
+
+去掉 CATransaction 锁没有帮助，说明真正的障碍不是锁，而是 **worker
+线程没有客体 trap guard，无法执行客体 Objective-C 消息**
+（`hm_ca_renderer_render_layer_deferred` 内部要调 CARenderer 的 objc 方法）。
+这解释了为什么 `SubmitRenderJob` 从一开始就得靠 `CATransaction lock`
+配合特殊线程上下文——去掉锁只会让 objc 调用更直接地失败。
+
+两条异步路径都不通：
+
+- 持锁（原设计）：客体主线程与事件投递被全局锁挡死。
+- 不持锁（本轮）：worker 无法发客体 objc 消息，不出帧。
+
+因此"把 render 移出客体线程"在当前 runtime 的 TLS trap 架构下不可行。
+结合 walk 本身也必须在客体线程（要访问层树），**整个绘制链路都被
+绑定在客体主线程**，"绘制占住客体线程把 25fps 拖到 7fps"这一矛盾
+在当前架构下无解。
+
+能真正解开的方向只剩：让客体主线程能在一帧绘制途中让出执行权给
+更新回调（协作式调度），或让 SwiftUI 动画/布局本身变轻。两者都需要
+runtime 层的机制改动。本轮所有实验改动已回退，设备恢复在 `802d530`。
