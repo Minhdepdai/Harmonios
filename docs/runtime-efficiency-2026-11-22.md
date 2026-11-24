@@ -2662,3 +2662,17 @@ render 使用的是过期内容。所以 walk 不只是算脏区，还承担位�
 3.7-6.6 秒不变。
 
 同时保留了 `HarmoniosPublish` 诊断日志（前 60 帧）以便后续复查。
+
+### CG 直绘路径：从未真正跑通，启用即崩溃
+
+发现 CG-direct 快路径有一个从没被注意的逻辑 bug：`renderInContext:`
+是 void 方法，`callObjects` 返回恒为 nil，所以原来的 `cgOk` 判定永远为
+false——这条路在历史上从未成功执行过（与"CG direct path failed 回退
+CARenderer"的日志一致）。
+
+修好判定后再启用，客体直接挂掉（`running=false`，0 帧呈现）。说明
+`renderInContext:` 在这个运行时的客体层树上根本不可用（它内部要递归
+绘制整棵层树并大量使用 CoreGraphics，超出当前兼容层的能力）。
+
+已回退，设备恢复在 cut8 构建（`b30cd85`）。结论：CG 直绘不是可行的
+替代渲染路径，不要在这条路上再投入。
