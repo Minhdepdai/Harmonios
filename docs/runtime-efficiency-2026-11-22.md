@@ -3216,3 +3216,20 @@ stage 备份保留在 artifacts/dual-disp-20261125/。
 接口、事件回调、绘制路径），只差互斥与条件的精细调整。这是本会话内
 可预期的最后一层，补丁在
 `artifacts/refresh-20261125/{driver,driver2,driver3}-build/worktree.patch`。
+
+### 刷新驱动重试：驱动只在触摸后工作的限制
+
+重跑 driver3 补丁并加绘制结果诊断，发现更根本的限制：**双 App 只显示
+不触摸时，`sceneEventCallbacks` 恒为 0**——刷新驱动线程本身在跑，但
+`hm_process_post_scene_event` 的投递依赖场景 port 的接收端被 runloop
+调度，而这需要客体的 update link 已启用（触摸后才安装）。因此"无触摸
+的纯显示刷新"这条路径在当前架构下不可达。
+
+回退全部实验（工作区干净），稳定构建最终两次冷启各十次正式验收
+全通过（PID 41212、41430）。
+
+**本会话对双 App 动态显示的完整结论**：三层依赖串行缺失——
+①NSTimer 等待在客体 AOT 内部（syscall census 证明）
+②CADisplayLink 需宿主 refresh 驱动（未实现）
+③驱动通道又依赖触摸后才安装的 update link
+三者任一未解都无法推进。这是运行时功能开发项，不是配置或应用层改动。
