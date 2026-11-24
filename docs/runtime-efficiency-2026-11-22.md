@@ -2907,3 +2907,29 @@ relinker/handler 层补全对该指令形式的处理——工具链核心。在
 顺带的收获（保留）：metal2vulkan 逐管线 fetch 校验已落地并经真机日志
 验证生效——无论未来走哪条圆角路径，它都消除了"管线创建成功但 GPU 执行
 段错误"这类静默损坏。
+
+### trap 熔断器落地：广告 1 模式下客体首次存活，两次冷启各十次通过
+
+上轮发现死循环的本质（handler 被反复调用但不推进 PC）。本轮在
+`DispatchDarwinTrap` 的两个 return-false 路径各加熔断器：同一 PC 连续
+2 次 trap 即跳过该指令（`state.pc = pc + 4`），杜绝死循环：
+
+1. `!inCache && !inBootstrap && !inApp`（范围外 trap）
+2. `guestStopping` 拒绝路径
+
+配合 metal2vulkan 逐管线 fetch 校验与广告 1，真机结果：
+
+| 验证 | 结果 |
+| --- | --- |
+| 快速十次（PID 25205） | **10/10**，客体存活（running=True，paints 持续增长） |
+| 正式验收冷启 1（PID 26932） | **10/10**，native 通过 |
+| 正式验收冷启 2（PID 28732） | **10/10**，native 通过 |
+
+此前广告 1 必然冻结客体；现在它存活且功能完好。圆角胶囊形态仍只在
+过渡瞬间出现（稳定态是灰描边直角），说明 QuartzCore 在稳定态走的仍是
+legacy 路径——熔断跳过的指令把渲染流切回了它。
+
+三项改动均保留在源码：熔断器（darwin_dispatch.cpp）、fetch 校验
+（external_refs，经 worktree.patch）、广告开关（实时读取版）。
+`harmonios-adv-one=1` 开启广告 0/未设置关闭。开关默认关闭，行为与
+cut8 构建一致。
