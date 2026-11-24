@@ -95,8 +95,19 @@ static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32
     if (minX < 0 || maxX <= minX || minY < 0 || maxY <= minY) return;
     const int tx = minX, ty = minY;
     const int tw = maxX - minX + 1, th = maxY - minY + 1;
-    // A switch track is far wider than tall; refuse anything else.
+    // A switch track is a specific shape, and this clip is unconditional: a
+    // green banner (800x200, ratio 4.0) or a green button (300x64, 4.7) would
+    // otherwise pass a bare ratio test and lose its corners. A UISwitch track
+    // measures about 51x31 points, so bound the height as well as the ratio
+    // and require the width to match a track's proportions closely.
     if (th < 8 || tw < th * 2 || tw > th * 12) return;
+    // The track's height is bounded: at 3x it is roughly 90-110 device pixels
+    // on a 2860-pixel panel (height/48 .. height/16), and its aspect stays
+    // near 2.2:1. Anything outside is a different control, and clipping a
+    // banner or a button would be wrong.
+    if (th > height / 16 || th < height / 48) return;
+    // And the aspect ratio of a switch track stays near 2.2:1.
+    if (tw > th * 3) return;
     const int r = th / 2;
     const auto inside = [&](int x, int y) {
         const int cx = x < tx + r ? tx + r : (x >= tx + tw - r ? tx + tw - r - 1 : x);
