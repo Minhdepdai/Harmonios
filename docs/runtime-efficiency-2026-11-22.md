@@ -3708,3 +3708,42 @@ trap 站点样本（真实热点，都在 cache 内）：
 
 同时这也解释了点击延迟随会话增长：后台 trap 流持续消耗 CPU，客体执行的
 可用时间被压缩。
+
+### 关键发现：客体主线程空闲时 92.5% CPU 满载（dispatch manager 空转）
+
+`top -H` 在客体**完全静止**时采样（0 绘制）：
+
+```
+57421  ...  R  92.5%  ...  2:22.56  OS_FFRT_2_1
+```
+
+TID 57421 正是 `rootTid`（客体主线程），累计 CPU 已 2 分 22 秒。
+**空闲时主线程满负荷**，这解释了此前所有现象：
+
+- 静止时仍有 22,777 trap/秒（主线程在飞转）
+- 点击延迟 4-6 秒（主线程已忙）
+- 过渡只能跑到 7fps（每帧要和空转抢 CPU）
+- 缩放渲染、减少绘制都无效（不改变空转）
+
+日志直接显示空转源：
+
+```
+HarmoniosScene: Dispatch manager delivery: worker=65538 call=410
+HarmoniosScene: Dispatch manager delivery: worker=65538 call=411
+...（毫秒级连续）
+```
+
+`workers.cpp:132-141` 的 `managerEvent` 条件在每轮循环都成立，使主线程
+走 manager 分支、拿不到 `sleep_for(2ms)` 的空闲路径。
+`NextManager()` 的条件是 `present && enabled && pending && !leased`，
+`finish_manager()` 通过 `redone` 判断清 pending：
+
+```rust
+let redrive = self.manager_epoch.load() != self.manager_lease_epoch.load();
+self.pending.store(redrive, Ordering::Release);
+```
+
+即 epoch 与 lease_epoch 持续不等时 pending 永远为真 → 空转。
+
+**这是本会话找到的、唯一不需要工具链改动就能大幅改善性能的 bug**。
+下一轮应定位 epoch 与 lease_epoch 为何持续不相等。
