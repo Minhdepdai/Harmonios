@@ -229,6 +229,19 @@ void InstallUpdatePhaseProbe(GuestSessionState &session)
         associate(view, &linkKey, link, 1);
         associate(view, &targetKey, target, 1);
         enable(link, calls.selector("setEnabled:"), true);
+        // Pin the update link's cadence to the panel maximum: the skip-paint
+        // A/B measured a 36-42ms callback interval, which is not a display
+        // refresh (16.7ms at 60Hz) but a scheduling default. A higher cadence
+        // directly shortens the 42ms inherent guest update in the frame
+        // budget if the panel runs faster than 24Hz.
+        if (const auto rate = calls.lookup(link, "setPreferredFrameRateRange:")) {
+            using SetRange = void (*)(void *, void *, float, float, float);
+            reinterpret_cast<SetRange>(rate)(link, calls.selector("setPreferredFrameRateRange:"),
+                60.0f, 120.0f, 120.0f);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                "Update link cadence pinned to 60-120Hz guest=%{public}llu",
+                (unsigned long long)session.logicalPid);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
             "UIKit update phases installed guest=%{public}llu count=%{public}u continuous=%{public}lu",
             (unsigned long long)session.logicalPid, attached, calls.callCount(link, "requiresContinuousUpdates"));

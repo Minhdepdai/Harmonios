@@ -3022,3 +3022,20 @@ walk 24.9ms、flush 0.0ms。
 四项中只有 walk 是我们的代码，已从 62ms 压到 25ms。**30fps 需要 33ms
 间隔**——小于客体固有更新单项（42ms），数学上不可能在不动工具链
 （TLS trap）与客体调度的情况下达成。
+
+### 帧率轮四：更新链 cadence 钉 60-120Hz（中性，保留）
+
+skip-paint 实验测得的 36-42ms 回调间隔不是显示刷新率（60Hz=16.7ms），
+更像客体 runloop 的调度延迟。为排除显示刷新限制，在 UIUpdateLink 上
+调用 `setPreferredFrameRateRange:minimum:maximum:preferred:` 钉到
+60-120Hz（日志确认执行）。
+
+结果：帧间隔 130ms 持平——42ms 与显示刷新无关，是客体调度/恢复成本。
+8/8 正确、延迟无恶化，设置无害且语义正确（GPU 有余量时允许更高节拍），
+保留。
+
+应用层帧率优化的最终扫描至此覆盖：walk（lookup 缓存+display 跳过）、
+flush（deferred 跳过）、呈现链（双缓冲+对齐读回）、调度（背靠背/限流/
+双缓冲）、显示节拍（cadence 钉）。帧间隔 128-132ms 稳定（7.6-7.8fps），
+所有可动项已动。30fps 的差距（42ms 客体更新 + 34ms trap 干扰）锁定在
+工具链层。
