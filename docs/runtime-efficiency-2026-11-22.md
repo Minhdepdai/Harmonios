@@ -1773,3 +1773,33 @@ raster 3.7ms，而 **presentationLayer 一项占 25–28ms**。该调用每次�
 presentationModifiers 5/10、粘性标记 10/10 但零收益）共同说明：
 `presentationLayer` 的开销只能从"让单次调用更便宜"或"减少出帧次数"
 下手，不能从"少查某些层"下手。
+
+### 冷启动实测：48 秒到首帧，成本在客体初始化
+
+目标是"降低冷启动成本"，先量出真实数字。一次完整冷启（force-stop 后
+`harmonios run`，每秒读 `ManagedGuestState`）时间线：
+
+| 相对时间 | 事件 |
+| --- | --- |
+| 0.0s | 宿主进程启动，Metal 探针通过（Maleoon 920C） |
+| 0.6s | `harmonios run` 返回 |
+| 1.9s | 出现第一条 `ManagedGuestState` |
+| 约 19s | 客体 dyld/框架初始化阶段，宿主侧几乎无日志 |
+| 约 24s | 场景、字体、FBSScene、HID 就绪；显示配置完成 |
+| 约 37s | 首次 CARenderer 渲染（setup 478ms、beginFrame 106ms）与
+  `renderInContext` 快照（约 1.2s） |
+| **47.9s** | 首帧 `PresentInternal` 成功，`First valid guest frame visible` |
+| 49s | UIKit update phases 安装，连续刷新开始 |
+
+拆解后的主要空闲段有两处：启动后约 19 秒（客体初始化，期间启动
+`DfxSignalHandler` 记录了 **18,732 条信号**），以及显示配置完成到
+第一帧之间约 13 秒（场景激活 + 首帧渲染/快照）。
+
+同一时段 TLS trap 日志（`ProbeSignal entry ... insn=0xd42909`）由
+`signal.cpp` 自身限流为每线程 50 条，不是日志放大；18,732 条来自系统
+崩溃处理器对**每次信号投递**的记录。因此这段成本与"每条 `mrs
+tpidrro_el0` 被改写成陷阱指令、每次 TLS 读取要走一次信号往返"是同一
+根因，和此前测到的单次点击 4.5–6 万次 trap 一致。
+
+本轮只做了测量，未改动冷启动路径。记录的基线可用于后续判断任何
+优化是否真的缩短了这 48 秒。
