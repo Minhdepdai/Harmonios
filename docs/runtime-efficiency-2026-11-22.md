@@ -2624,3 +2624,15 @@ hiperf 显示 trap 处理是主要 CPU 成本，于是针对 `ProbeSignal` 的�
 可能承担着宿主/客体同步副作用，删掉成功路径的调用破坏了引导。
 
 已回退。`open` 日志不应再作为冷启动优化目标。
+
+### 仅 render 分支：动画推进了但 SwiftUI 色块没更新，已回退
+
+一个此前忽略的机制：待写呈现组发布（推进动画）在
+`hm_ca_renderer_render_layer` 内部。之前"完全跳过绘制"失败，是因为连
+render 都不调用，动画根本没推进。于是试中间分支：跳过 34ms walk +
+17ms flush，只保留 12ms render，让动画推进但省掉两大阶段。
+
+结果失败：`native Toggle changed but the SwiftUI state swatch did not`。
+walk 里的 `setContents:` 负责把 SwiftUI 视图的位图准备到层上，跳过它
+render 使用的是过期内容。所以 walk 不只是算脏区，还承担位图准备，
+不能跳过。已回退。
