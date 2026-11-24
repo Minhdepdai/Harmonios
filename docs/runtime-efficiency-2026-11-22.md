@@ -2099,3 +2099,30 @@ phase 0/1/2，以及 SwiftUI 布局本身），而不是我们的 walk/flush/car
 30fps。已修正记录，避免后续按错误前提推进。
 
 打点已回退，设备恢复在自举门控版本（`f6a381e`）。
+
+### 直写窗口缓冲：实现未跑通，已回退
+
+针对目标里点名的"present 全帧拷贝成本"，尝试让 GPU 读回（`getBytes`）
+直接写进已映射的窗口缓冲，省掉 14.5MB 的中间缓冲与一次 `memcpy`。
+设想的路径是：
+
+1. `RequestBuffer` 并映射缓冲，拿到 `handle->stride`
+2. `hm_ca_renderer_readback_texture_strided` 以窗口 stride 直接写进去
+3. `FlushBuffer`
+
+为此新增了 `hm_harmony_surface_present_via_writer`（带 `extern "C"`，
+签名与链接都对上），并在 worker 里用 `harmonios-direct-present` 开关
+启用。
+
+**结果未跑通**：开启后 `scenePaints=17` 但 `validFrameCount=1`，验收器
+在第一步就失败，报 `short tap lacks a presented frame after its
+callback`。也就是说窗口没有收到新帧。可能原因包括 worker 线程里
+`Surface().visible` 判定、写入函数与 `getBytes` 的行跨度约定不一致，
+或提前 `continue` 跳过了驱动下一帧所必需的簿记。未进一步定位。
+
+三个文件的改动已全部回退，设备恢复到自举门控版本（`f6a381e`），
+`harmonios-direct-present` 控制文件已删除。
+
+这一节是失败记录：直写路径本身是正确方向（能省一次全帧拷贝），但
+需要先把"worker 线程能否安全请求并映射窗口缓冲"这件事单独验证，再谈
+性能收益。当前 present 成本仍是 getBytes 约 33ms + 一次全帧 memcpy。
