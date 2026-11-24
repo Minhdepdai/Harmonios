@@ -3307,3 +3307,26 @@ walk 从不检查 `hidden`，而 SwiftUI 保留大量隐藏布局容器，理论
 surface。截图确认屏幕正常（A 的深蓝背景 + 白色计数文字），所以是
 呈现/提交环节的过滤（可能是 asyncReadback 的 `inFlight` 限流或
 dirty-rect 判定丢弃）。下一个会话从这里继续。
+
+### 刷新驱动闭环：post 能置位但不能唤醒客体内部自旋的 runloop
+
+加存活日志后拿到闭环证据：驱动线程**持续投递 1800 次**（`driver post
+n=1800`），`post_scene_event` 全部返回成功，但 `paints` 恒为 10 ——
+**事件从未被消费**（`sceneEventCallbacks` 不再增长）。
+
+机制层面完全说清了：`post_scene_event` 只是置位 generation 并 notify；
+真正投递要求 guest runloop **主动调用 `receive_scene_once`**。而客体的
+runloop 此刻在 CoreFoundation 用户态自旋等待（syscall census 证明运行期
+零宿主 syscall），**不会被任何宿主 notify 唤醒**。
+
+因此三层依赖是硬闭环：
+
+1. `NSTimer`/`CFRunLoopTimer` 等待在客体 AOT 内部，宿主无观测点
+2. `CADisplayLink` 需要宿主 refresh 驱动，而驱动靠 `post_scene_event`
+3. `post_scene_event` 又需要客体主动 poll，客体不 poll
+
+**双 App 动态显示的修复必须实现宿主侧真正能中断客体自旋的机制**
+（例如给客体一个我们可写的时钟/唤醒页，或把客体 runloop 的等待改造成
+mach_msg），属运行时架构改动。
+
+实验代码已全部回退，设备恢复 `nohash-build`（6/6 验证通过）。
