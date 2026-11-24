@@ -166,7 +166,14 @@ set_source_files_properties("${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
 if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
-    target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_PENDING_BITMAP_PROBE HM_CA_HOLD_EVENT_PROBE)
+    target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_HOLD_EVENT_PROBE)
+endif()
+# Publish pending presentation-modifier groups before each frame. The walk
+# only runs when a QuartzCore instruction signature matches, so other cache
+# builds stay on the untouched path and it never requests framebuffer fetch.
+# Opt-in until the off transition stops leaving the thumb at the old position.
+if(DEFINED ENV{HM_CA_TEST_PENDING_BITMAP})
+    target_compile_definitions(harmonios PRIVATE HM_CA_PENDING_BITMAP_PROBE)
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
     target_compile_definitions(harmonios PRIVATE HM_HAS_AOT_TARGET=1)
