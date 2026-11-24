@@ -2676,3 +2676,38 @@ CARenderer"的日志一致）。
 
 已回退，设备恢复在 cut8 构建（`b30cd85`）。结论：CG 直绘不是可行的
 替代渲染路径，不要在这条路上再投入。
+
+### 鸿蒙 Vulkan/Maleoon 官方优化对照：GPU 侧无问题
+
+按用户指示搜索了鸿蒙 Vulkan 优化文档（Maleoon GPU 最佳实践、
+VK_EXT_present_timing、OpenHarmony 渲染服务并行化 Spars 论文），逐条
+对照我们的链路：
+
+**官方建议中不适用的**：
+
+- `loadOp=DONT_CARE/storeOp=DONT_CARE` 省带宽：metal2vulkan 忠实映射
+  Metal 的 loadAction（render_target.rs），而 loadAction 由 Apple
+  CARenderer 决定，我们改不动。
+- subpass merge、VRS、lowp 精度：这些是 shader/app 层面的，CARenderer
+  生成的编码由客体控制。
+- VK_EXT_present_timing 帧步调：我们的呈现走 OHNativeWindow
+  FlushBuffer，不走 Vulkan swapchain，该扩展不适用。
+- Spars（渲染服务并行化）：需要改 OS 渲染服务本身，超出本仓库范围。
+
+**决定性数据**：一次点击后的 `render stages`：
+
+```
+beginFrame 7.4-50.3ms   ← 客体 CARenderer 内部，波动最大
+carender    6.3-13.5ms
+fence       3.0-6.2ms   ← GPU 提交等待
+GPU draw    512-1047us/7次（一次性 6004us/49次）
+```
+
+GPU 侧（draw、fence）合计不到 7ms，**GPU 完全不是瓶颈**；beginFrame
++ walk 才是。这排除了"Vulkan 层有优化空间"的假设——问题始终在客体
+CPU 侧（Apple 私有框架的 beginFrame + 我们必须做的 walk + TLS trap），
+任何 GPU/驱动层优化都作用不到真正花时间的地方。
+
+结论：官方文档确认了我们的 GPU 用法没有反模式可改（能改的都被
+CARenderer 封装）；帧率突破仍在工具链与调度层。本轮只做了对照测量，
+未改代码。
