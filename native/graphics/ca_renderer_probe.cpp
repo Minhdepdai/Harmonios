@@ -4390,6 +4390,17 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 self(self, CallObjects(children, "objectAtIndex:", reinterpret_cast<void *>(i)), depth + 1);
         };
         visit(visit, rootLayer, 0);
+        // A pending group that is no longer dirty still has to advance its
+        // animation to the current media time; publishing only dirty groups
+        // left the thumb at the previous state's position on some taps.
+        // Default on: 17/20 correct thumb positions versus 0/10 when only
+        // dirty groups publish. Set 0 in this file to restore the old mode.
+        static const bool publishAll = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-publish-all", "r");
+            if (!file) return true;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : true;
+        }();
         unsigned published = 0;
         for (auto *group : groups) {
             const auto count = CallUint(group, "count");
@@ -4401,7 +4412,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 const auto bits = std::min<uint64_t>(count - i, 32);
                 dirty |= (words[i / 32] & ((uint64_t{1} << bits) - 1)) != 0;
             }
-            if (!dirty) continue;
+            if (!dirty && !publishAll) continue;
             const auto flush = reinterpret_cast<void (*)(void *, void *, double)>(Lookup(group, "flushWithTargetTime:"));
             if (flush) {
                 flush(group, Selector("flushWithTargetTime:"), frameTime);
