@@ -3891,10 +3891,29 @@ Toggle 场景下唯一的候选是 217×97，三条约束全部通过：
 **这证明形状校验是活代码而非死分支**（如果它拦掉了真实轨道，日志会显示
 候选但 `accepted` 判定后无裁剪——实际裁剪成功，`green=0.424`）。
 
-同时发现一个覆盖范围的事实：**圆角裁剪只在 async worker 路径生效**。
-Navigation 场景实测 4 次 present 且 `HarmoniosShape` 无输出，说明它走的是
-同步 present 分支（`syncPresent` 或 fallback），那条路径不经过裁剪代码。
-对 Navigation 来说这没有影响（它没有 Toggle 轨道），但这是一个需要在文档
-里明确的边界。
+**修正**：上一段说"圆角裁剪只在 async worker 路径生效"是**错的**。
+`hm_harmony_surface_present_layer_snapshot` → `PresentInternal` →
+`SubmitLocked`，而裁剪就在 `SubmitLocked` 里，因此**所有 present 路径
+都经过它**。Navigation 场景 `HarmoniosShape` 无输出的真实原因是：它共只
+呈现 4 次帧，且没有绿色候选（绿色区域比例 1.27 被形状校验拒绝），
+不是路径不经过。
 
 日志已清理，6/6 恢复，`green=0.424` 圆角保持。
+
+### 撤销上一节的路径覆盖结论
+
+`hm_harmony_surface_present_layer_snapshot` 的实现是：
+
+```cpp
+return PresentInternal(pixels, size, width, height, stride, HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
+```
+
+`PresentInternal` 调用 `SubmitLocked`，裁剪就在 `SubmitLocked` 里。因此
+**async worker、同步 syncPresent、fallback 三条 present 路径都会经过
+裁剪**，不存在"只在 async 生效"这回事。
+
+上一节据此推断的"Navigation 走同步路径所以不裁剪"是**错的**。Navigation
+场景 `HarmoniosShape` 日志没有输出，真实原因只是该界面没有通过形状校验的
+绿色候选（详情页绿区比例 1.27 被拒）。
+
+结论修正为：**裁剪覆盖所有 present 路径，形状校验决定它是否实际动手。**
