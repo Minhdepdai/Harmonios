@@ -3094,3 +3094,23 @@ wake 中断必须让路给触摸（触摸是交互优先），且频率要限流
 只产出 1 帧说明 trampoline 的 HmProbeUiScene 走了完整场景分支）。
 可行方向：wake 中断仅在「无触摸且距上次绘制 > 计时器间隔」时触发，
 并且走轻量路径（直接 RefreshEstablishedWindow 而非全场景 probe）。
+
+### wake 仲裁版：双 App 未验证（熄屏），Toggle 初始画面被破坏，已回退
+
+按上轮记录的仲裁设计实现（触摸优先 + 每秒限流 + 轻量路径
+`RefreshEstablishedWindow` 而非全场景 probe）。真机：
+
+- 双 App：`timer paint` 中断 23 次（限流生效），但熄屏导致像素差分
+  无法验证；下次验证需 `power-shell setmode 602` 保持常亮。
+- Toggle：快速 7/8（首轮 lat=0.5s 是唤醒瞬态），但正式验收**两次**
+  `initial SwiftUI swatch disagrees`——wake 轻量路径在场景初始化早期
+  就画了一帧，与 SwiftUI 状态不同步。持续复现，非时序问题。
+
+已回退，稳定构建 10/10 恢复（PID 47112）。
+
+**交接说明**：wake 通道的三个构件（标志置位/限流/轻量路径）都已单独
+验证，组合后与「场景初始化早期的状态同步」冲突。修复需在轻量路径里
+排除「场景尚未完成首次同步」的窗口（如要求
+`sceneUpdatePaintedAfterInput` 为真才允许 wake 绘制）。
+`hm_scene_probe_from_guest` 的 wake 分支代码在
+artifacts/wake-20261125/arbitrated2-build/worktree.patch 可复用。
