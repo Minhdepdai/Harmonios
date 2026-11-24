@@ -34,6 +34,9 @@ sendEvent 内部。另确认延迟在同一会话内从约 4 秒涨到约 7 秒�
 214ms（195–268ms），绘制只占约 29%；其余约 150ms 在更新回调与我们
 绘制之间，属客体更新节拍与场景事件投递。结论：继续压四段不能把帧率
 带到 30fps，下一步应查两次绘制间的调度间隔。详见 runtime 专题末节。
+【11-24 窗口提交成本】分段实测 mmap+memcpy 约 4.1ms、unmap 0.3ms、
+flush 约 1ms（偶发 63–65ms），合计 5–7ms。直写方案最多省 4ms（不到
+帧间隔 3%），已收尾不再投入。present 主体是 getBytes 约 33ms + 排队。
 【11-24 直写前提核对】窗口 stride=5120（紧密 5088，32 字节对齐），
 virAddr 为 nil 需自行 mmap。facade 的 ReadbackLength 接受任意
 bytesPerRow，故行跨度不是上轮失败原因；仍需从 worker 线程
