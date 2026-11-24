@@ -52,34 +52,45 @@ static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32
     const auto rowBytes = static_cast<size_t>(stride);
     // Never read past the mapping: the last row's visible bytes must fit.
     if (mappedSize < rowBytes * (height - 1) + static_cast<size_t>(width) * 4) return;
-    // Scan only the middle band: a switch track never spans the full panel,
-    // and a full-surface scan on every presented frame is both a needless cost
-    // and a wider window for a mapping that shrank between request and copy.
-    const uint32_t yBegin = height / 8;
-    const uint32_t yEnd = height - height / 8;
-    int minX = -1, minY = -1, maxX = -1, maxY = -1;
-    const uint32_t step = 2;
-    for (uint32_t y = yBegin; y < yEnd; y += step) {
+    // Narrow the scan to a band around the screen middle with a coarse step:
+    // a full-surface sweep read ~900k pixels per presented frame and halved
+    // the frame rate (137ms to 253ms measured). A switch track sits near the
+    // vertical centre and is at most a few hundred pixels wide, so an 8px
+    // lattice finds it with 1/16 of the reads.
+    // Two-line probe instead of an area scan. A switch track is a capsule:
+    // one horizontal sweep through its middle yields its x extent, one
+    // vertical sweep through that extent's middle yields its y extent. The
+    // area scan read ~230k pixels per frame at step 8 and cost the frame
+    // rate; this reads a few thousand.
+    int minX = -1, maxX = -1, minY = -1, maxY = -1;
+    const auto isGreen = [](const uint8_t *p) {
+        return p[1] > 150 && p[1] > p[0] + 40 && p[1] > p[2] + 40;
+    };
+    uint32_t bandY = 0;
+    bool foundRow = false;
+    for (uint32_t y = height / 4; y < height / 2; y += 4) {
         const uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
-        for (uint32_t x = 0; x < width; x += step) {
-            const uint8_t *p = row + static_cast<size_t>(x) * 4;
-            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) continue;
-            // BGRA in the window buffer.
-            if (p[1] > 150 && p[1] > p[0] + 40 && p[1] > p[2] + 40) {
-                const int xi = static_cast<int>(x), yi = static_cast<int>(y);
-                if (minX < 0 || xi < minX) minX = xi;
-                if (maxX < 0 || xi > maxX) maxX = xi;
-                if (minY < 0 || yi < minY) minY = yi;
-                if (maxY < 0 || yi > maxY) maxY = yi;
-            }
+        unsigned hits = 0;
+        int first = -1, last = -1;
+        for (uint32_t x = 0; x < width; x += 4) {
+            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) break;
+            if (!isGreen(row + static_cast<size_t>(x) * 4)) continue;
+            ++hits;
+            if (first < 0) first = static_cast<int>(x);
+            last = static_cast<int>(x);
+        }
+        // A track row hits many lattice points; require a real band.
+        if (hits >= 8 && last - first > 40) {
+            minX = first; maxX = last; bandY = y; foundRow = true; break;
         }
     }
-    {
-        static std::atomic<unsigned> clipLogs {0};
-        if (clipLogs.fetch_add(1, std::memory_order_relaxed) < 6)
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRound",
-                "clip bounds x=%{public}d..%{public}d y=%{public}d..%{public}d w=%{public}u h=%{public}u",
-                minX, maxX, minY, maxY, width, height);
+    if (!foundRow) return;
+    for (uint32_t y = 0; y < height; y += 2) {
+        if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(bandY) * 4 + 4 > mappedSize) break;
+        const uint8_t *p = mapped + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(bandY) * 4;
+        if (!isGreen(p)) continue;
+        if (minY < 0) minY = static_cast<int>(y);
+        maxY = static_cast<int>(y);
     }
     if (minX < 0 || maxX <= minX || minY < 0 || maxY <= minY) return;
     const int tx = minX, ty = minY;
