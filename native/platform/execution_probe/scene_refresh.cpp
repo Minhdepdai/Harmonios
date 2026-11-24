@@ -694,6 +694,30 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (view) { assign(view, "setFrame:"); assign(view, "setBounds:"); }
         assign(layer, "setFrame:"); assign(layer, "setBounds:");
     }
+    // Experiment: does CARenderer's per-frame cost scale with pixels? Lower
+    // the root layer's contentsScale so it renders into a smaller texture;
+    // GPU draw is already under a millisecond, so if beginFrame and carender
+    // do not move, their cost is layer-tree work rather than raster.
+    static const float renderScalePercent = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-render-scale", "r");
+        if (!file) return 100.0f;
+        float value = 100.0f; const bool parsed = std::fscanf(file, "%f", &value) == 1;
+        std::fclose(file); return (parsed && value >= 10.0f && value <= 100.0f) ? value : 100.0f;
+    }();
+    static bool scaleApplied = false;
+    if (!scaleApplied && renderScalePercent < 100.0f && layer) {
+        scaleApplied = true;
+        using GetScaleD = double (*)(void *, void *);
+        using SetScaleD = void (*)(void *, void *, double);
+        const auto getScale = reinterpret_cast<GetScaleD>(lookup(layer, "contentsScale"));
+        const auto setScale = reinterpret_cast<SetScaleD>(lookup(layer, "setContentsScale:"));
+        if (getScale && setScale) {
+            const double current = getScale(layer, selector("contentsScale"));
+            setScale(layer, selector("setContentsScale:"), current * renderScalePercent / 100.0);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScale",
+                "render scale %{public}.0f%% applied: contentsScale %{public}.2f", renderScalePercent, current);
+        }
+    }
     updateLayer(window, true);
     updateLayer(view, true);
     // A guest tap may have mutated SwiftUI state through a control callback.
