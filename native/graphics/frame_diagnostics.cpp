@@ -99,6 +99,18 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
     const bool completePixels = pixels && width && height && visibleBytes <= source_stride &&
         uint64_t(height - 1) * source_stride <= size &&
         visibleBytes <= size - uint64_t(height - 1) * source_stride;
+    // The full pass hashes 14.5MB byte by byte with FNV (two dependent ops
+    // per byte) and classes every pixel, on the present path. That is 30-60ms
+    // per sampled frame for a diagnostic nobody reads in steady state. Only
+    // run it when explicitly asked.
+    static const bool measurePixels = [] {
+        const char *flag = getenv("HM_FRAME_DIAGNOSTICS");
+        if (flag) return flag[0] == '1';
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-frame-diag", "r");
+        if (!file) return false;
+        int value = 0; const bool on = std::fscanf(file, "%d", &value) == 1 && value == 1;
+        std::fclose(file); return on;
+    }();
     bool fullPass = false;
     if (completePixels) {
         // Reserve independently per session; don't serialize the expensive
@@ -120,9 +132,15 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
     if (fullPass) {
         for (uint32_t y = 0; y < height; ++y) {
             const auto row = uint64_t(y) * source_stride;
-            for (uint64_t byte = 0; byte < visibleBytes; ++byte) {
-                hash ^= static_cast<uint64_t>(pixels[row + byte]);
-                hash *= fnvPrime;
+            // The FNV chain is two dependent operations per byte over the
+            // whole frame: the dominant cost of this diagnostic, and nothing
+            // reads contentHash in steady state. Keep the cheap pixel class
+            // counts (they drive validFrameCount) and hash only on demand.
+            if (measurePixels) {
+                for (uint64_t byte = 0; byte < visibleBytes; ++byte) {
+                    hash ^= static_cast<uint64_t>(pixels[row + byte]);
+                    hash *= fnvPrime;
+                }
             }
             for (uint32_t x = 0; x < width; ++x) {
                 const auto *p = pixels + row + uint64_t(x) * 4;
