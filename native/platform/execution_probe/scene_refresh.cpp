@@ -825,7 +825,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // keep the previous frame. Empty set = nothing changed = skip paint.
     std::vector<std::array<uint32_t, 4>> dirtyRects;
     static std::mutex frameDiffMutex;
-    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; };
+    // `moving` is learned from the previous frame: a layer whose presentation
+    // frame differed from its model frame is queried again next frame. The
+    // first `bootstrapFrames` paints after a tap query everything so the flag
+    // gets seeded; without that seed a layer that starts moving while clean is
+    // skipped forever.
+    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
     static std::unordered_map<void *, FrameRecord> lastWindowFrames;
     static uint64_t frameGeneration = 0;
     const uint64_t thisGeneration = ++frameGeneration;
@@ -937,11 +942,37 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // moves, and the update rect must follow the pixels.
         float px = wx, py = wy, pw = ww, ph = wh;
         bool havePresentation = haveFrame;
+        static const bool presentationAlways = [] {
+            const char *flag = getenv("HM_CA_ALWAYS_PRESENTATION");
+            return flag && flag[0] == '1';
+        }();
+        static const unsigned bootstrapFrames = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-bootstrap-frames", "r");
+            if (!file) return 2u;
+            unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+            std::fclose(file); return parsed ? value : 2u;
+        }();
+        // Both places that arm the countdown (scene_events.cpp dispatch and
+        // scene_render.cpp) set it to 60; keep this in step with them.
+        const auto countdown = session.sceneUpdatePaintCountdown;
+        const unsigned totalCountdown = 60;
+        const bool bootstrapping = countdown != 0 && (totalCountdown - countdown) < bootstrapFrames;
+        bool wereMoving = false;
+        if (!presentationAlways && !bootstrapping) {
+            std::lock_guard<std::mutex> lock(frameDiffMutex);
+            const auto previousRecord = lastWindowFrames.find(current);
+            wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
+        }
+        const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving;
+        bool frameDiffersFromModel = false;
+        if (queryPresentation)
         if (const auto presentation = callObject(current, "presentationLayer")) {
             if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookup(presentation, "frame"))) {
                 const auto pf = pFrameMethod(presentation, selector("frame"));
                 const float cx = ox + pf.origin.x, cy = oy + pf.origin.y;
                 if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
+                    frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
+                        std::abs(pf.size.width - ww) > 0.5f || std::abs(pf.size.height - wh) > 0.5f;
                     px = cx; py = cy; pw = pf.size.width; ph = pf.size.height;
                 }
             }
@@ -962,10 +993,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                         std::abs(it->second.rect[2] - pw) > 0.5f ||
                         std::abs(it->second.rect[3] - ph) > 0.5f;
                     previous = it->second.rect;
-                    it->second = {key, thisGeneration};
+                    it->second = {key, thisGeneration, frameDiffersFromModel};
                 } else {
                     if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration});
+                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration, frameDiffersFromModel});
                     // A layer seen for the first time (SwiftUI inserted it,
                     // e.g. the tap that grows the tree 16 -> 32 layers) must
                     // repaint its area; without this the region render was
