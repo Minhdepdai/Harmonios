@@ -1130,6 +1130,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const char *flag = getenv("HM_CA_SYNC_READBACK");
         return !(flag && flag[0] == '1');
     }();
+    static const unsigned inFlightCap = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-inflight", "r");
+        if (!file) return 2u;
+        unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+        std::fclose(file); return parsed && value >= 1 ? value : 2u;
+    }();
     static const bool skipFlush = [] {
         const char *flag = getenv("HM_CA_SKIP_FLUSH");
         return flag && flag[0] == '1';
@@ -1144,7 +1150,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         std::fclose(file); return parsed ? value == 1 : true;
     }();
     if (!skipFlush && !(skipFlushDeferred && asyncReadback &&
-            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2)) {
+            session.presentSlot.inFlight.load(std::memory_order_acquire) < inFlightCap)) {
         RenderPerformancePhase flush("flush");
         callObject(getClass("CATransaction"), "flush");
     }
@@ -1255,7 +1261,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // frame N+1 renders into the second CARenderer target. inFlight caps
     // the pipeline at two so a slow readback cannot back up the main
     // thread behind three frames of stale animation.
-    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2 &&
+    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < inFlightCap &&
             !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
         session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
