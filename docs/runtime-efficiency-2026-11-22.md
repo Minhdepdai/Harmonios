@@ -3076,3 +3076,21 @@ runloop 等待**没有走 idleMachReceive 判定的两种形态**（-47/-31 的
 frame.number/args 分布），确认唤醒的真实形状后再接信号。
 
 改动保留（无害：Toggle 无回归，通道逻辑正确），默认即启用但当前不触发。
+
+### trampoline 复用打通双 App 显示但破坏 Toggle（冲突未解）
+
+按 wake 形态调查的结论，扩展了 TLS trap fast path 的 trampoline 触发
+条件（wake 标志 || 触摸）。真机结果**两极**：
+
+- **双 App 显示解冻**：`timer paint` 中断 16 次，paints 2→3，
+  截图像素差分 0.23%（计时器 label 区域 271-504,601-769 在变化）——
+  计时器数字首次在屏幕上走动。这是目标"paints 饥饿"问题的直接修复。
+- **Toggle 全灭**：8/8 全部失败（on=None，每次 26 秒超时）。wake 中断
+  失去了 `sceneEventSourceReady` 守卫并与触摸注入互相抢占，触摸投递
+  停摆。
+
+已回退到 b1d23cb（Toggle 恢复 6/6）。冲突的仲裁是明确的设计工作：
+wake 中断必须让路给触摸（触摸是交互优先），且频率要限流（16 次中断
+只产出 1 帧说明 trampoline 的 HmProbeUiScene 走了完整场景分支）。
+可行方向：wake 中断仅在「无触摸且距上次绘制 > 计时器间隔」时触发，
+并且走轻量路径（直接 RefreshEstablishedWindow 而非全场景 probe）。
