@@ -65,6 +65,11 @@ RequestBuffer/mmap 入手。另注意每次呈现都要 mmap+munmap 14.6MB，
 窗口缓冲。实现编译链接通过但真机不出帧（paints 17 / frames 1，验收报
 "no presented frame after callback"）。改动已全回退，设备在 f6a381e。
 方向正确，需先单独验证 worker 线程能否安全请求/映射窗口缓冲。
+【11-24 瓶颈反转】上节"客体只有 5-7Hz"是错误结论。决定性 A/B：
+跳过回调内绘制后，phase 2 回调从 146-200ms 恢复到 36-42ms（25fps）——
+是我们同步绘制占住客体主线程把自己拖慢到 7fps。异步渲染因全局
+CATransaction 锁不出帧（paints=0），已回退。下一步：缩短 walk 的 objc
+往返、或让 flush+render 不持锁在 worker 执行。详见专题末节。
 【11-24 帧周期更正】上节"绘制只占 29%"源自打点 bug（paintEnd 复用
 起始时间戳，恒为 0）。修正后：绘制约 76ms、回调间客体工作约 60ms、
 异步呈现链路约 78ms，合计约 214ms——三块各占约三分之一，不是绘制
