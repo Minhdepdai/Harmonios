@@ -4276,3 +4276,20 @@ trap cost 39.62us over 20000 traps   （稳态）
 路径确实比普通数据异常长，换成别的方式（例如故意访问一个未映射页触发
 SIGSEGV、用数据 abort 语义）可能更便宜。但这类替换要保证：（1）内核肯
 定把它转成我们注册的信号；（2）不会与客体真实的 fault 混淆。风险仍需评估。
+
+### 离线符号化不可行：源缓存已被清理
+
+试图把 trap 热点偏移映射到镜像名，走完了能走的路：
+
+1. `artifacts/cache-info-current.json` 的 `mappings` 能定位到**缓存分片**
+   （`0x4074f8` → `dyld_shared_cache_arm64e.01`），但不含镜像边界
+2. 读 `dyld_shared_cache_arm64e` 头部：`mappingCount=1`——这个文件是
+   dyld 本体（786KB），不是共享缓存
+3. `artifacts/ios27-headers-verified/cache-view/*.0x` 全是**悬空符号链接**，
+   指向 `artifacts/ios27-system/cache/`，而该目录已空
+
+**结论：源 dyld 缓存已被清理，离线符号化此路不通**。要拿模块名只能在
+运行时想办法（`dladdr` 对客体地址无效，已验证）。
+
+诊断探针（`signal.cpp` 的 `ReportTrapCost`）已清理，构建干净的最终包并
+验证：冷启 10/10，on 态 5/5 圆角。
