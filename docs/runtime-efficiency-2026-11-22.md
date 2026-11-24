@@ -2808,3 +2808,34 @@ x8/x9（固定两个）。自修正指令方案（宿主在首次 trap 后把 br
 （自建 mask/stencil 裁剪，或 metal2vulkan 里实现 CPU 侧回退）。这是
 渲染层的新能力开发，不是调参。本轮实验已回退，截图证据保存于
 /tmp/corner3.jpeg（圆角胶囊）与 /tmp/corner4.jpeg（崩溃后同一帧）。
+
+### 圆角崩溃的精确定位：metal2vulkan 的管线校验缺口
+
+重跑广告实验并抓全量日志，找到了真正的死因：
+
+```
+Dynamic worker exit: slot=0 signal=11 (SIGSEGV) pc=0x608706e9c4
+```
+
+不是优雅退出，是**段错误**。错误传播链验证结果：
+
+- 宿主 `DeviceNewRenderPipeline` 失败时正确返回 nil + error（Metal 语义）
+- 但 **fetch shader 的管线创建在 metal2vulkan 内部"成功"了**——它没有
+  在 `new_render_pipeline_state` 时校验 fragment 是否使用 framebuffer
+  fetch，生成了 GPU 上非法的 SPIR-V；真正执行 draw 时段错误。
+
+此前 `ProgrammableBlending` 行的 `(false,false) => refused` 判定没有拦住
+它，说明该判定只作用于能力查询（family row），不作用于逐管线校验——
+这是一个 metal2vulkan 的 bug 缺口（上游应拒绝含 subpassInput 的 fragment
+管线）。
+
+至此圆角问题的完整技术事实：
+
+1. 圆角 shader 路径存在（广告 1 触发，截图证实圆角胶囊）
+2. 该 shader 用 framebuffer fetch；设备无此能力
+3. metal2vulkan 未在管线创建时拒绝该 shader（bug），导致 GPU 段错误
+4. 广告 0 则 CARenderer 选无裁剪路径（方角但稳定）
+
+修复路径有二：上游 metal2vulkan 在管线创建时校验 fetch（消除崩溃，但
+结果仍是"无 fetch"——CARenderer 会不会退到 mask 路径未知）；或在我们
+的 facade 层实现 fetch-free 圆角。两者都是渲染层能力开发。
