@@ -2857,3 +2857,32 @@ Dynamic worker exit: slot=0 signal=11 (SIGSEGV) pc=0x608706e9c4
 
 **冷启动 47.9 秒的三段至此全部定性**：19 秒客体初始化（本项：懒绑定）
 + 13 秒场景激活/首帧渲染 + 首帧后 16 秒（此前测量的 setup/快照链）。
+
+### fetch 校验落地 + 崩溃源再定位： QuartzCore 查询路径在改写边界
+
+按 metal2vulkan 自身 AGENTS.md 的规则（"设备缺的能力要实现或仿真"、
+"Honest FALLBACK"），在其 runtime 的 `create_checked` 中加入了逐管线
+校验：`rasterization_order_attachment_access` 且设备两种有序 fetch 都
+没有时，管线创建返回 `internal(...)` 错误（cargo check 通过）。
+
+真机 A/B（广告 1 + 校验）：
+
+- 校验**生效**：日志出现两次
+  `newRenderPipelineStateWithDescriptor: unsupported: Unsupported { feature: FramebufferFetch }`
+- 但段错误**仍发生在更早**（21:20:25 vs 拒绝日志 21:20:40），pc 相同
+  （0x608706e9c4），且此刻**尚未创建任何 fetch 管线**。
+
+崩溃 pc 换算到缓存偏移 `0x2eb069c4`——正落在 relinker 专门改写的
+QuartzCore 区段（cache_pack.rs 对 `0x2eb28e60|b0|dc` 有 dispatch-void-stub
+处理）。即：广告 1 后，**QuartzCore 内部读目标缓冲的查询代码在改写边界
+上崩溃**，发生在管线创建之前。广告 0 时该路径不被触发。
+
+结论修正：崩溃不是（或不只是）fetch shader 执行——是 QuartzCore 自身
+代码在广告 1 激活的新路径上、经 relinker 改写后不稳定。这把圆角问题
+的层次再推深一层：即使实现 fetch-free 裁剪，若广告 1 才能激活圆角
+shader 路径，仍会先撞上这个改写崩溃。修复需在 relinker 的 QuartzCore
+区段（工具链核心）。
+
+已保留的正确改动：metal2vulkan 的逐管线 fetch 校验（外部依赖未被主仓
+git 跟踪，改动通过构建的 worktree.patch 快照生效）。广告开关已回退，
+设备恢复 cut8 构建。
