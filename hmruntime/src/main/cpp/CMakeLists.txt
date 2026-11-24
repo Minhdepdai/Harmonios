@@ -168,11 +168,13 @@ target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MO
 if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
     target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_HOLD_EVENT_PROBE)
 endif()
-# Publish pending presentation-modifier groups before each frame. The walk
-# only runs when a QuartzCore instruction signature matches, so other cache
-# builds stay on the untouched path and it never requests framebuffer fetch.
-# Opt-in until the off transition stops leaving the thumb at the old position.
-if(DEFINED ENV{HM_CA_TEST_PENDING_BITMAP})
+# Publish pending presentation-modifier groups before each frame. Without it
+# the switch thumb keeps the previous state's position: measured 0/10 correct
+# on the clean build versus 6/7 and 4/5 with this walk. It only runs when the
+# QuartzCore instruction signature matches, so other cache builds keep the
+# untouched path, and it never requests framebuffer fetch.
+# Set HM_CA_NO_PENDING_BITMAP=1 to build the former behaviour.
+if(NOT DEFINED ENV{HM_CA_NO_PENDING_BITMAP})
     target_compile_definitions(harmonios PRIVATE HM_CA_PENDING_BITMAP_PROBE)
 endif()
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")

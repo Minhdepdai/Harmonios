@@ -1621,3 +1621,41 @@ x≈998。对照未启用补发时开态滑块稳定停在左侧 x≈922。结�
 干净包：无黑蓝渗色、开关可通断（约 4–5 秒延迟）、方角、开启态滑块
 在左。这四项都是待修的真实缺陷；本轮没有产生可交付的修复，只有定位
 与把它与实验副作用区分开的证据。
+
+### 滑块方向的根因与验证
+
+上节把三个现象分开后，本节定位滑块问题并给出可验证的改进。
+
+清空日志后对同一 `clean-build` 做十次点击统计：`scenePaints` 每点只增加
+约 6 帧（倒计时提前终止生效），所以多秒延迟不在绘制量，而在 `sendEvent`
+内部的客体 CPU（此前实测 2.2–2.8s，含 4.5–6 万次 TLS trap）。
+用 `harmonios performance` 基线模式采 24–25 个刷新，四段中位为
+walk 54.7ms、flush 32.0ms、carender 10.6ms。
+
+给 `walk` 内部打点后（`split` 字段）得到真实分布：每个刷新约 50–55ms
+的 walk 中，layout 6.5ms、display 1.8ms、facts 0.4ms、glass 0.0ms、
+raster 3.7ms，而 **presentationLayer 一项占 25–28ms**。该调用每次会
+物化一份图层副本，而 `walkVisited` 只有 28–53 层，等于每层约 0.9ms。
+两次尝试直接减少它都失败：按 `dirty||animating` 逐层门控把开态滑块
+固定回左侧（0/10），按倒计时门控只得到 2/10；原因是 `moved` 判定依赖
+呈现帧，跳过它就无法识别滑块移动，脏区随之丢失。两次候选均已回退。
+
+真正有效的是打开仓库里既有的待写修饰器补发
+（`HM_CA_PENDING_BITMAP_PROBE`，在 `beginFrame` 前对 QuartzCore 的
+待写组调用 `flushWithTargetTime:`，且只在 24A437 指令签名匹配时执行、
+不请求 framebuffer fetch）。同一验收脚本的十次统计：
+
+| 构建 | 滑块方向正确次数 | 说明 |
+| --- | ---: | --- |
+| `clean-build`（未启用补发） | 0/10 | 关态滑块在右、开态在左，方向完全相反 |
+| `thumb-build`（启用补发） | 6/7 | 关 x≈921.5、开 x≈998，方向正确 |
+| 同上第二次冷启 | 4/5 | 同样方向正确 |
+| `thumb-default-build`（补发设为默认） | 6/10 | 方向正确，仍有 4 次停在旧位或无滑块 |
+
+因此该项从"默认关闭的实验"改为默认开启，用 `HM_CA_NO_PENDING_BITMAP=1`
+可构建回旧行为。剩余失败的形态是关态滑块停在 x≈935–1062（旧的开态位置）
+或整条轨道变绿无线圈（`green=1.000`），属于补发时序仍未稳定，不是方向错误。
+
+每帧仍是 walk 约 50 + flush 约 33 + carender 约 25 ≈ 108ms，间隔约
+190ms（约 5fps），点击到回调 3.8–6.8 秒。方角未解决。这些目标仍未达成。
+证据：`artifacts/toggle-fix-20261124/{clean-cold1,thumb-cold1,thumb-cold2b,thumb-default-build}`。
