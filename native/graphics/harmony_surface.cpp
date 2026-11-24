@@ -52,12 +52,18 @@ static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32
     const auto rowBytes = static_cast<size_t>(stride);
     // Never read past the mapping: the last row's visible bytes must fit.
     if (mappedSize < rowBytes * (height - 1) + static_cast<size_t>(width) * 4) return;
+    // Scan only the middle band: a switch track never spans the full panel,
+    // and a full-surface scan on every presented frame is both a needless cost
+    // and a wider window for a mapping that shrank between request and copy.
+    const uint32_t yBegin = height / 8;
+    const uint32_t yEnd = height - height / 8;
     int minX = -1, minY = -1, maxX = -1, maxY = -1;
     const uint32_t step = 2;
-    for (uint32_t y = 0; y < height; y += step) {
+    for (uint32_t y = yBegin; y < yEnd; y += step) {
         const uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
         for (uint32_t x = 0; x < width; x += step) {
             const uint8_t *p = row + static_cast<size_t>(x) * 4;
+            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) continue;
             // BGRA in the window buffer.
             if (p[1] > 150 && p[1] > p[0] + 40 && p[1] > p[2] + 40) {
                 const int xi = static_cast<int>(x), yi = static_cast<int>(y);
@@ -88,9 +94,12 @@ static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32
         return dx * dx + dy * dy <= static_cast<float>(r) * r;
     };
     for (int y = ty; y < ty + th; ++y) {
+        if (y < 0 || static_cast<uint32_t>(y) >= height) continue;
         uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
         for (int x = tx; x < tx + tw; ++x) {
+            if (x < 0 || static_cast<uint32_t>(x) >= width) continue;
             if (inside(x, y)) continue;
+            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) continue;
             uint8_t *p = row + static_cast<size_t>(x) * 4;
             p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;
         }

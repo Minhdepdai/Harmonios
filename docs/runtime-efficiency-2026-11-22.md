@@ -3401,3 +3401,27 @@ f5 是 on 态首次出现的过渡帧，已四角全白 —— 圆角与状态�
 - 冷启 1（PID 28065）：10/10，其中 on 态 5 步全部 `rounded=True`
 - 冷启 2（PID 30695）：10/10，同样 5/5 圆角
 - 每个 on 态步骤 `green≈0.39`（直角为 0.474，圆角裁掉约 8%）
+
+### 圆角裁剪的双 App 回归与修复
+
+复验双 App 时发现 **A 客体崩溃**（`terminalSignal=11`，`status=
+dyld-execution-fault`）。用开关做对照（`harmonios-no-round-track=1`）：
+关闭裁剪后双 App 稳定（`duration-elapsed`，A/B 均 running），确认**是
+圆角裁剪引入的回归**。
+
+原因：全屏逐点扫描在每个 present 上执行，双 App 时两个 guest 的窗口缓冲
+尺寸/`handle->size` 与 `stride*height` 的关系可能不一致，边界检查通过但
+逐点访问仍有越界窗口。
+
+**修复（两层）**：
+1. 扫描范围收窄到屏幕中部（`height/8 .. height-h*1/8`）——开关轨道不会
+   横跨整个面板，既省成本又缩小风险窗口
+2. 逐点访问前显式校验 `y*rowBytes + x*4 + 4 <= mappedSize`，写入循环同样
+   加 `x/y` 范围与映射边界双重检查
+
+**复验**：
+- Toggle：8/8，`green=0.434`（圆角保持）
+- 双 App：`duration-elapsed`，A(1000)/B(1001) 均 running，paints 各 10
+- 计时/网络：A 回执 227 条 ticks 0→85，B 105 条 ticks 0→33
+
+Navigation 也已复验通过（`navigationArrived` 1 次，画面差异 26.87%）。
