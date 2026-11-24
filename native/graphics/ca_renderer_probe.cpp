@@ -4571,6 +4571,19 @@ extern "C" void hm_ca_renderer_release_texture(void *texture)
 
 /// Copies a texture produced by hm_ca_renderer_render_layer_deferred into
 /// BGRA rows. Runs on any thread using only the host backend handle.
+extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
+    size_t outputSize, uint32_t width, uint32_t height, uint32_t rowStride)
+{
+    // An aligned row stride keeps the backend's per-row copy on whole words.
+    if (!texture || !output || !width || !height || rowStride < width * 4) return 1;
+    if (outputSize < static_cast<size_t>(rowStride) * (height - 1) + static_cast<size_t>(width) * 4)
+        return 1;
+    const HmMetalRegion region {0, 0, 0, width, height, 1};
+    return hm_metal_objc_texture_get_bytes(
+        static_cast<uint64_t>(reinterpret_cast<uintptr_t>(texture)), output, outputSize,
+        rowStride, 0, &region, 0, 0);
+}
+
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height)
 {

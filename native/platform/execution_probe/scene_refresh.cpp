@@ -19,6 +19,8 @@ extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *scene
     char *error, size_t errorSize, void **outTexture);
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
+extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
+    size_t outputSize, uint32_t width, uint32_t height, uint32_t rowStride);
 extern "C" void hm_ca_renderer_release_texture(void *texture);
 #include <mutex>
 #include <unordered_map>
@@ -460,13 +462,24 @@ void *PresentWorkerMain(void *argument)
             }
             continue;
         }
-        const size_t size = static_cast<size_t>(width) * height * 4;
+        // Align each readback row to 64 bytes: the tight 5088-byte rows are
+        // not word aligned, and the backend copies row by row.
+        static const bool alignRows = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-align-rows", "r");
+            if (!file) return true;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : true;
+        }();
+        const uint32_t tightStride = width * 4;
+        const uint32_t readStride = alignRows ? ((tightStride + 63u) & ~63u) : tightStride;
+        const size_t size = static_cast<size_t>(readStride) * (height - 1) + tightStride;
         bool ok = false;
         if (texture) {
             // Deferred readback: getBytes on the worker thread, then present.
             if (frame.size() != size) frame.resize(size);
             const auto readStart = std::chrono::steady_clock::now();
-            ok = hm_ca_renderer_readback_texture(texture, frame.data(), size, width, height) == 0;
+            ok = hm_ca_renderer_readback_texture_strided(texture, frame.data(), size, width, height,
+                readStride) == 0;
             const auto readDone = std::chrono::steady_clock::now();
             {
                 static unsigned readLogs = 0;
@@ -481,7 +494,7 @@ void *PresentWorkerMain(void *argument)
             }
             if (ok) {
                 const auto presented = hm_harmony_surface_present_layer_snapshot(
-                    frame.data(), size, width, height, width * 4);
+                    frame.data(), size, width, height, readStride);
                 ok = presented.success;
             }
             // Release the tenant keep and free the target texture for the
