@@ -3981,3 +3981,28 @@ return PresentInternal(pixels, size, width, height, stride, HM_FRAME_SOURCE_GUES
 
 **帧数不是瓶颈（11 帧接近原生的量级），每帧的 100ms 才是**。而每帧的
 100ms 已在别处定量归因（walk 25-45 + CARenderer 41-81 + 呈现 22）。
+
+### CARenderer 阶段耗时修正：中位 34ms，不是 41-81ms
+
+此前引用的"beginFrame 24-65ms + carender 15-23ms = 41-81ms"取自过渡初期
+少数帧。多次点击采集的分布：
+
+| 阶段 | min | 中位 | max |
+| --- | ---: | ---: | ---: |
+| beginFrame | 15.1ms | **17.1ms** | 24.8ms |
+| carender | 12.3ms | **17.3ms** | 20.4ms |
+| 合计 | — | **34.4ms** | — |
+
+**稳态中位 34.4ms，此前 41-81ms 是高值帧**（日志只记前 12 帧，容易采到
+启动期的慢帧）。
+
+修正后的每帧 100ms 分解：
+
+```
+walk 25-45 + CARenderer 34 + 呈现链 22 ≈ 81-101ms
+```
+
+与实测的每帧约 100ms 一致。CARenderer 仍是最大单项，但比之前认为的小。
+
+渲染缩放（50%）在本轮的小样本里没有显示优势（beginFrame 15.0 vs 13.2），
+与此前"缩放收益在噪声内"的结论一致。
