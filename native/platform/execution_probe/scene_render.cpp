@@ -407,7 +407,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             // both delivery paths (inline sendEvent and the phase-2
             // pending-input dispatch) — run1 showed the phase-2 path never
             // runs when the inline path wins the race, so paints starved.
-            CurrentSession().sceneUpdatePaintCountdown = 60;
+            CurrentSession().sceneUpdatePaintCountdown = 12;
         }
 
         activeProbe = prevProbe;

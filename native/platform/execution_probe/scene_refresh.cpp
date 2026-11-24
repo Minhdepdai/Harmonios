@@ -987,9 +987,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             std::fclose(file); return parsed ? value : 2u;
         }();
         // Both places that arm the countdown (scene_events.cpp dispatch and
-        // scene_render.cpp) set it to 60; keep this in step with them.
+        // scene_render.cpp) set it to 12; keep this in step with them.
         const auto countdown = session.sceneUpdatePaintCountdown;
-        const unsigned totalCountdown = 60;
+        const unsigned totalCountdown = 12;
         const bool bootstrapping = countdown != 0 && (totalCountdown - countdown) < bootstrapFrames;
         bool wereMoving = false;
         if (!presentationAlways && !bootstrapping) {

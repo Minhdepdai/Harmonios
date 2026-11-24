@@ -120,7 +120,9 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
     if (!window || !application) return false;
     InstallExceptionObserver();
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
-    if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = 60;
+    // Eight passes match the observed settle length (the early cut fires then
+        // anyway); a larger value only keeps the countdown armed longer.
+        if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = 12;
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     return true;
 }
