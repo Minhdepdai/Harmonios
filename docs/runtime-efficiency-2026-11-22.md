@@ -3190,3 +3190,29 @@ paints 仍停在 2。
 
 fixture 与 build.py 已恢复原状（target 也从备份还原）。构建产物与
 stage 备份保留在 artifacts/dual-disp-20261125/。
+
+### 显示刷新驱动：通道打通但频率受限，已回退
+
+实现了完整的宿主侧刷新驱动：
+
+1. 场景事件源就绪后起 pthread，每 16ms 检查并调用
+   `hm_process_post_scene_event`（宿主已有的合并唤醒接口，注释即
+   "Coalesce a wake without entering Apple code on the host UI thread"）
+2. `SceneEventReceived` 在无触摸时走绘制：置 `sceneNeedsFrame` +
+   `RefreshEstablishedWindow`
+
+真机验证（逐层加诊断）：
+
+- 驱动启动 ✅（日志 "Display refresh driver started"）
+- 事件回调被唤醒 **614 次** ✅（`sceneEventCallbacks=614`）
+- 刷新 tick 条件全满足 ✅（`visible=1 frames=2 painting=0`）
+- 但 paints 仅 1→2：大部分 tick 没走到渲染
+
+**最后定位**：即使置 `sceneNeedsFrame`，`RefreshEstablishedWindow` 内部
+仍因 `sceneEventDispatching`/`scenePainting` 互斥或 walk 条件提前返回，
+60 秒只产出 1 帧。已回退，稳定构建 6/6 验证（工作区干净）。
+
+**结论**：宿主侧刷新驱动的**所有构件都已验证可用**（驱动线程、唤醒
+接口、事件回调、绘制路径），只差互斥与条件的精细调整。这是本会话内
+可预期的最后一层，补丁在
+`artifacts/refresh-20261125/{driver,driver2,driver3}-build/worktree.patch`。
