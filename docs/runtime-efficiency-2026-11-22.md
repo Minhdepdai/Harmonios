@@ -3330,3 +3330,24 @@ runloop 此刻在 CoreFoundation 用户态自旋等待（syscall census 证明�
 mach_msg），属运行时架构改动。
 
 实验代码已全部回退，设备恢复 `nohash-build`（6/6 验证通过）。
+
+### 圆角 CPU 裁剪：插入点找错了（帧缓冲不是最终像素）
+
+第三次尝试轨道圆角，这次做对了坐标检测（内容扫描，不依赖 walk）和
+stride（用 readStride），但采样日志暴露了更根本的问题：
+
+```
+x=860:(255,255,255,255) x=950:(255,255,255,255) bounds=-1..-1
+```
+
+worker 里 `frame` 在 x=860/950（截图明确是绿色轨道的位置）读到的是**纯白
+255**。也就是说 **worker 的 `frame` 不是最终呈现像素**：它之后还要经
+`hm_harmony_surface_present_layer_snapshot` → `SubmitLocked` 的
+`hm_copy_bgra_frame` 做格式转换与行拷贝，真正的 BGRA 窗口数据在那之后
+才成型。
+
+**正确的插入点是 `native/graphics/harmony_surface.cpp` 的 `SubmitLocked`**
+（映射到窗口缓冲之后、`FlushBuffer` 之前），那里格式确定（BGRA）、
+坐标确定（窗口像素）、且是最终上屏内容。已记录，未实现。
+
+全部实验回退，6/6 恢复。
