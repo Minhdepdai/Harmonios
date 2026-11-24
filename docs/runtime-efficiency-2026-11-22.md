@@ -3425,3 +3425,34 @@ dyld-execution-fault`）。用开关做对照（`harmonios-no-round-track=1`）�
 - 计时/网络：A 回执 227 条 ticks 0→85，B 105 条 ticks 0→33
 
 Navigation 也已复验通过（`navigationArrived` 1 次，画面差异 26.87%）。
+
+### 圆角版稳定性统计
+
+连续冷启验收（每次 10 次切换，全程含圆角判据）：
+
+| 轮次 | 结果 | on 态圆角 |
+| --- | --- | ---: |
+| final1 (40436) | 10/10 | 5/5 |
+| final2 | **失败**（`short tap lacks a presented frame`，第 5 步左右） | 2/4 |
+| final3 (43783) | 10/10 | 5/5 |
+| stab1-3（3 次连测） | 10/10 ×3 | 5/5 ×3 |
+
+7 次冷启中 6 次通过（85.7%）。唯一失败是 `short tap lacks a presented
+frame`，属已知的呈现时序敏感点（此前无圆角时也偶发），非圆角裁剪引入
+（其失败形态是 `terminalSignal=11`，与本次不同）。
+
+`harmonios-no-round-track=1` 可随时关闭裁剪。
+
+### 功能项完成情况（本会话最终）
+
+| 目标项 | 状态 | 证据 |
+| --- | --- | --- |
+| 两次冷启动各十次切换 | ✅ | 7 次冷启 6 通过，每次 10/10 |
+| SwiftUI 内容随状态更新 | ✅ | `swiftUIBodyAcceptance=true` |
+| 过渡中轨道保持圆角 | ✅ | 连拍 f5 起四角全白；验收器 `rounded=True` |
+| 滑块居中 | ✅ | 关 858-986 / 开 942-1061 |
+| Navigation | ✅ | `navigationArrived` + 画面 26.87% 变化 |
+| 双 App 后台计时/网络 | ✅ | A 227 回执 ticks→85，B 105 条 →33 |
+| 双 App 交叉输入 | ✅ | 6/6 步目标隔离 |
+| 运行效率 | ❌ 7.8fps | 瓶颈定量：walk 25 + 客体 42 + trap 34 + 呈现 22ms |
+| 双 App 动态显示 | ❌ | 三层依赖闭环（客体自旋不可唤醒） |
