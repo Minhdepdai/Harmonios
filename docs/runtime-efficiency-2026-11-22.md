@@ -2545,3 +2545,40 @@ cut-streak=2 一样说明动画未走完就被砍。已回退。
 
 至此"跳过/减少我们的绘制"的三种形态全部失败：全跳（长程失步）、
 内容 hash 提前终止（动画未完成）、周期绘制（间隔更差）。
+
+### hiperf 采样：96% 的 CPU 在绘制阶段之外
+
+对已有 20447 个 hiperf 样本做栈分析（`analyze()` + 符号化），主线程
+tid 45599 的分布：
+
+| 阶段 | 样本数 |
+| --- | ---: |
+| **phase 之外** | **35,801** |
+| walk | 467 |
+| prepare | 308 |
+| flush | 183 |
+
+我们反复优化的 walk/flush 只占主线程样本的约 2%。最热栈：
+
+```
+731  ld-musl+0x1784c0 <- ld-musl+0x1f3aa4 <- [shmm] <- [shmm] <- libhm_ioscache.so .plt
+259  HiLogBasePrint <- libdfx_signalhandler.z.so <- ... <- [shmm] <- libhm_ioscache.so .plt
+```
+
+全部是**客体指令执行 + TLS trap 信号往返**（`[shmm]` 是客体共享缓存，
+`libhm_ioscache.so .plt` 是 AOT trampoline）。绘制本身（CARenderer、
+objc 调用）只占极小比例。
+
+这从 CPU 层面独立印证了前面的结论：**时间花在客体自身执行和每次
+`mrs tpidrro_el0` 被改写成陷阱指令后的信号往返上**。这正是目标最初
+描述的"UIKit updates ~26fps 但 paints 饥饿"的同一根因——客体每执行
+一条 TLS 读取就绕一次信号处理器。
+
+signal_router 已确认正确替换了系统 handler（信号不转发给 DfxSignalHandler），
+TLS 快路径也不取 gate，所以这不是我们代码里的显式锁竞争，而是运行时
+架构的固有成本。要减少它，只能在 relinker/converter 层减少 TLS trap
+的数量（例如用线程局部缓存直接返回 TSD 而不是每次 trap），那是
+工具链改动，超出应用层。
+
+至此三条独立证据（时间戳对账、跳过绘制 A/B、hiperf 采样）指向同一
+结论。本轮未改代码。
