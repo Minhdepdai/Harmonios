@@ -3168,3 +3168,25 @@ total=500  -14:116  202:72  -3:50  -15:44  -12:43  116:28
    deadline 注册信息，属运行时功能开发。
 
 census 工具保留在源码（total 阈值打印），供任何后续场景使用。
+
+### 双 App 显示冻结：CADisplayLink 也不行，是运行时显示驱动缺口
+
+按上轮记录的第一条修复路径改 fixture（NSTimer → CADisplayLink，
+`addToRunLoop` + QuartzCore 链接，已构建并 stage 进模块）。真机结果：
+paints 仍停在 2。
+
+原因：`CADisplayLink` 的回调由 **CA 的 display refresh 驱动**，而我们的
+运行时对 `CADisplayLink addToRunLoop:` 只做了注册（日志里那条
+"CADisplayLink addToRunLoop:forMode: impl=cache+0x44c2"），**没有驱动
+它的逐帧回调**。也就是说两种 timer 机制都依赖我们缺失的显示驱动：
+
+- `NSTimer`：runloop 等待在客体 AOT 内部，宿主在任何 trap 边界都看不到
+  （syscall census 证明运行期无宿主 syscall）
+- `CADisplayLink`：回调由宿主侧 display refresh 驱动，我们没实现
+
+因此"双 App 动态显示"的修复本质是**实现宿主侧 display refresh 驱动**
+（定期唤醒 guest 并触发 CADisplayLink 回调 + 我们的场景绘制）。这是一
+个明确的运行时功能项，不再是"找对开关"。
+
+fixture 与 build.py 已恢复原状（target 也从备份还原）。构建产物与
+stage 备份保留在 artifacts/dual-disp-20261125/。
