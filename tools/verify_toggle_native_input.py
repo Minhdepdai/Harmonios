@@ -149,6 +149,36 @@ def short_press_trace(text, pid, callback_ns, previous_ns):
         s['guestDurationNs'] <= s['sourceDurationNs'] + 150_000_000 for s in samples)}
 
 
+def corner_roundness(picture, track):
+    """Whether the track's four corners are background, i.e. rounded.
+
+    A square-cornered track paints its own colour into the corners (measured
+    green at 0.474 of the track area); the rounded one leaves them as the
+    background white (0.423-0.434). Report both the corner whiteness and the
+    green fraction so a caller can assert roundness without hard-coding pixels.
+    """
+    image = Image.open(picture).convert('RGB')
+    x, y, w, h = track
+    # The caller's track box is a generous region, not the track itself. Find
+    # the track's own extent inside it, then sample just inside its corners:
+    # the rounded clip leaves background there, the square one paints colour.
+    green = lambda p: p[1] > 150 and p[1] > p[0] * 1.6 and p[1] > p[2] * 1.4
+    xs = [xx for xx in range(x, x + w) if green(image.getpixel((xx, y + h // 2)))]
+    ys = [yy for yy in range(y, y + h) if green(image.getpixel((x + w // 2, yy)))]
+    if not xs or not ys:
+        return {'whiteCorners': 0, 'of': 4, 'green': 0.0, 'rounded': False}
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    inset = max(2, (y1 - y0) // 8)
+    corners = [(x0 + inset, y0 + inset), (x1 - inset, y0 + inset),
+               (x0 + inset, y1 - inset), (x1 - inset, y1 - inset)]
+    # JPEG ringing around a hard cliff keeps the background a few counts below
+    # pure white, so accept 235 as "background" rather than 245.
+    white = sum(1 for point in corners if min(image.getpixel(point)) >= 235)
+    return {'whiteCorners': white, 'of': len(corners),
+            'green': color_fractions(picture, track)['green'],
+            'rounded': white >= 3}
+
+
 def callback_latency(text, pid, previous_ns, callback_ns):
     """Join a callback to exactly one source touch release on the monotonic clock."""
     releases = []
@@ -295,6 +325,7 @@ def main():
                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
                     'postCallbackFrame': False, 'passed': False})
                 raise RuntimeError('callback arrived, but no post-callback frame was presented')
+            roundness = corner_roundness(picture, args.track)
             fraction = color_fractions(picture, args.track)['green']
             thumb = thumb_position(picture, args.track, expected)
             passed = (fraction > .15) == expected and thumb['passed']
@@ -302,7 +333,7 @@ def main():
             body_passed = swatch_agrees(swatch, expected) if swatch is not None else None
             result['steps'].append({'expectedOn': expected, 'event': fresh[0],
                                     'greenFraction': fraction, 'screenshot': picture.name,
-                                    'thumb': thumb,
+                                    'cornerRoundness': roundness, 'thumb': thumb,
                                     'stateSwatchFractions': swatch, 'swiftUIBodyPassed': body_passed,
                                     'state': state, 'frame': frame, 'postCallbackFrame': True,
                                     'screenshotSHA256': hashlib.sha256(picture.read_bytes()).hexdigest(),
