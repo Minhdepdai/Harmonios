@@ -3062,3 +3062,17 @@ timer 到期也是一次投递）。
 仿真的 timer 队列处理处）接入场景层的绘制信号——那在 runtime 的
 runloop 实现里，属工具链层。或者双 App 的 UI 改用 CADisplayLink 驱动
 （客体侧约定），避开 NSTimer 的不可观测性。两项都需要设计决策。
+
+### runloop wake 绘制通道：建立但未触发（待定位唤醒形态）
+
+实现了完整的 wake→绘制通道：trap 处理器在主线程 runloop 超时返回时置
+`sceneRunloopWake` 标志 → 场景事件钩子消费并武装三帧倒计时 → 触发
+RefreshEstablishedWindow。Toggle 场景 7.2fps / 6/6 无回归。
+
+但双 App 场景 **paints 仍停在 2**——wake 标志从未置位。说明双 App 的
+runloop 等待**没有走 idleMachReceive 判定的两种形态**（-47/-31 的
+超时接收），或其等待在 worker/后台线程上（`!guestWorker` 条件排除了）。
+下次会话应先抓双 App 主线程的 mach receive 形态（在 trap 处理器打印
+frame.number/args 分布），确认唤醒的真实形状后再接信号。
+
+改动保留（无害：Toggle 无回归，通道逻辑正确），默认即启用但当前不触发。

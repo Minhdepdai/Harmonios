@@ -62,6 +62,11 @@ struct GuestSessionState {
     std::atomic<uint64_t> dirtyAreaPixels {0};
     std::atomic<int> dirtyVerdict {0};
     std::atomic<uint64_t> sceneIdleSkips {0};
+    // Set on the guest main thread when a runloop wake times out (mach_msg
+    // with a deadline returning timed-out): the moment NSTimer callbacks
+    // become due. The scene event hook arms a short countdown from it.
+    std::atomic<bool> sceneRunloopWake {false};
+    std::atomic<uint32_t> sceneRunloopWakeCountdown {0};
     std::atomic<uint32_t> sceneIdleDirtyStreak {0};
     std::atomic<uint64_t> sceneCountdownCutEarly {0};
     // True when the previous refresh ended with at least one dirty rect.

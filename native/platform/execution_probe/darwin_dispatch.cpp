@@ -981,6 +981,7 @@ bool DispatchDarwinTrap(int number, void *context)
         frame.arguments[2], frame.arguments[4], frame.arguments[5], frame.result[0]);
     if (idleMachReceive) {
         ++idleMachReceiveCount;
+        if (!guestWorker) CurrentSession().sceneRunloopWake.store(true, std::memory_order_release);
         lastIdleMachReceivePort = static_cast<uint32_t>(frame.number == -47 ? (frame.arguments[5] >> 32) : frame.arguments[4]);
         lastIdleTrapCount = trapCount.load(std::memory_order_relaxed);
         lastIdleGuestWorker = guestWorker;

@@ -388,7 +388,18 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
     const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
     session->sceneLastTimerDelivery = deliveries;
-    if (!timerAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
+    // NSTimer callbacks become due on a runloop timeout wake, which the trap
+    // handler flags. Consume the flag and arm a three-frame countdown so
+    // timer-driven labels repaint without repainting every idle wake.
+    bool runloopWake = false;
+    if (session->sceneRunloopWake.exchange(false, std::memory_order_acq_rel)) {
+        runloopWake = true;
+        session->sceneRunloopWakeCountdown = 3;
+    }
+    if (session->sceneRunloopWakeCountdown) --session->sceneRunloopWakeCountdown;
+    const bool activityAdvanced = timerAdvanced || (runloopWake &&
+        session->sceneRunloopWakeCountdown > 0);
+    if (!activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
             !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lock(session->surface->mutex);
