@@ -3233,3 +3233,27 @@ stage 备份保留在 artifacts/dual-disp-20261125/。
 ②CADisplayLink 需宿主 refresh 驱动（未实现）
 ③驱动通道又依赖触摸后才安装的 update link
 三者任一未解都无法推进。这是运行时功能开发项，不是配置或应用层改动。
+
+### 网络调研与两个验证（trap 快速通道无收益、热点定位）
+
+按用户要求搜索了公开资料：
+- [HMS_FG 超帧插值](https://developer.huawei.com/consumer/cn/doc/HarmonyOS-Guides/graphics-accelerate-fg-interpolation-vulkan/)
+  ——需 HMS SDK 与 Vulkan swapchain，与我们 OHNativeWindow 路径不兼容
+- [DBT 上下文切换优化论文](https://arxiv.org/html/2402.09688v1) ——减少每次
+  切换的指令数与切换次数，与我们的 brk→signal 模型同理
+- [HarmonyOS 图形栈测试](https://www.harmonyos.com/resource/ppt/activity/sub-forum6/2021HDC-HarmonyOS-6-3.pdf)
+  ——GPU counters/systrace 方法论
+
+**验证一：TLS trap 用户态快速通道**。在 `ProbeSignal` 顶端内联完整的
+TLS 快路径（读指令→范围校验→写 TSD→推进 PC），绕过
+`DispatchDarwinTrap` 的调用链与重复判读。真机：131ms，与基线
+128-132ms 持平，6/6 正确。**结论：trap 的用户态处理不是瓶颈**，
+30k trap/帧的成本在内核 sigreturn 往返，用户态优化不掉。已回退。
+
+**验证二：trap 热点定位**。`trapSites` 显示 `0xb7ef7edc` 单点命中
+16,749 次（占样本 80%），地址不属 target(0x5b81…) 或
+cache(0x6059…) 区间，是第三方库内的自旋循环，我们无法改写。
+
+至此效率主线的所有可及层面都已验证：用户态 trap 处理、GPU、呈现链、
+walk、调度、显示驱动。**剩余的 30k trap/帧成本在内核信号往返**，
+只能通过减少 brk 改写点数量（工具链）或实现宿主侧替代 trap 机制解决。
