@@ -3126,3 +3126,17 @@ trampoline 本身仍干扰场景建立早期状态。**wake-trampoline 方向需
 
 稳定构建最终验证 10/10（PID 52367），设备运行
 `5935775 + kevent 计数`（`f3cd71f`）。
+
+### 双 App wake 修复：三个注入点都未命中，最终交接
+
+按"mach 超时唤醒点 post 场景事件"实现三个版本（等待循环 20ms 超时、
+`a[1]&0x100` 短路分支、两者加诊断日志），真机全部未触发——双 App 的
+receive 形态不经过这两个路径（可能走 `receive_ready` 直接返回 Some，
+或 wait_leave 为空的另一分支）。`receive` 的完整分支树已在
+runtime/src/darwin/xpc.rs 的 `receive()`（行 1455-1510），形态分布日志
+（HarmoniosMachShape，本会话已加、保留在 darwin_dispatch.cpp，每线程
+12 条）是下一次定位的工具。
+
+三个实验版补丁保留在
+`artifacts/wake-20261125/{idle-post,idle-post2,idle-post3,idle-post4}-build/worktree.patch`。
+稳定构建最终验证 6/6（PID 62228）。
