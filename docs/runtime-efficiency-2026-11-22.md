@@ -2582,3 +2582,15 @@ TLS 快路径也不取 gate，所以这不是我们代码里的显式锁竞争�
 
 至此三条独立证据（时间戳对账、跳过绘制 A/B、hiperf 采样）指向同一
 结论。本轮未改代码。
+
+### 减少 ProbeSignal 入口原子操作：验收时序失败，已回退
+
+hiperf 显示 trap 是主要成本，`ProbeSignal` 入口每个 trap 做 5 次原子
+store（诊断用）。试改为只在非 SIGTRAP 信号时记录，减少 TLS 快路径的
+原子操作。构建后验收报 `initial thumb position disagrees with requested
+setup`（两次，读到的回调状态均为 on 但画面不符）。可能是 toggle-up
+自身点击造成的状态时序问题，也可能与该字段被判定逻辑使用有关。
+未继续深究，已回退，设备恢复在 `802d530`。
+
+若要重试，须先确认 `lastSignalPc` / `signalCount` 是否被任何运行时判定
+读取（而非纯诊断），并用不经过 toggle-up 预设点击的冷启流程验收。
