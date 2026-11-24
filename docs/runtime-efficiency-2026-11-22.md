@@ -2490,3 +2490,15 @@ CARenderer 在无锁快照上渲染是稳定的。这一步能否成立尚未验
 能真正解开的方向只剩：让客体主线程能在一帧绘制途中让出执行权给
 更新回调（协作式调度），或让 SwiftUI 动画/布局本身变轻。两者都需要
 runtime 层的机制改动。本轮所有实验改动已回退，设备恢复在 `802d530`。
+
+### 三个低风险尝试均为负结果（本轮）
+
+- **animationKeys + 自举门控**：单测 animationKeys 曾得 8/10，但叠加自举
+  后仍失败（`callback changed but native pixels did not`）。回退。
+- **消除重复 selector 注册**：`callObject` 里 `selector()` 调两次，改为
+  `lookupWithSelector` 复用已注册的 SEL。帧间隔 148ms，与基线 140ms 在
+  噪声内——`sel_registerName` 在 objc runtime 内部已有缓存。回退。
+- **同时跳过 layoutIfNeeded 与 displayIfNeeded**：单测各省 8/20ms，组合
+  后 155ms 反而更差——跳过它们让脏区检测失效，触发更多整帧绘制。回退。
+
+三项已全部回退，设备恢复在 `802d530`。没有一项达到可提交标准。
