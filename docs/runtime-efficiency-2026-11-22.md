@@ -2992,3 +2992,33 @@ responds+getImplementation 四次客体往返；walk 每层约 8 次 lookup，
 当前帧间隔 132ms（7.6fps），walk 已从 62ms（三轮前）压到约 20-27ms。
 剩余帧间隔组成：walk 20-27 + 客体更新 42 + trap 干扰 34 + 呈现链 22，
 全部指向客体节拍与工具链。
+
+### 帧率轮三：lookup 缓存与 display 跳过提交后的边界确认
+
+尝试把 getBytes 的 24ms 走 host image copy（零 staging）加速：追到
+metal2vulkan 的启用链（`takes_host_copies` 需设备启用
+`VK_EXT_host_image_copy`，Maleoon 920C 未必列出），发现无法从我们侧
+强制——取决于驱动扩展。未改动。
+
+最终基线复测（去掉过渡瞬态采样噪声后）：**128ms 中位 ≈ 7.8fps**，
+walk 24.9ms、flush 0.0ms。
+
+### 应用层帧率优化的完整账目（四轮累计）
+
+| 轮 | 改动 | 帧间隔 |
+| --- | --- | ---: |
+| 起点 | — | 214ms (4.7fps) |
+| 一 | 自举门控（presentationLayer 分段复用） | 142ms (7.2fps) |
+| 二 | 双缓冲 + deferred 跳过 flush | 132ms |
+| 三 | lookup IMP 缓存 + 跳过 display | **128ms (7.8fps)** |
+
+累计 **+66%**。剩余 128ms 的构成已经压不动：
+
+- walk 25ms（presentationLayer 必需输入，四种门控+缓存穷尽）
+- 客体更新 42ms（skip-paint A/B 实测的固有成本）
+- trap 干扰 34ms（hiperf 采样确认的 TLS 往返）
+- 呈现链 22ms（getBytes 走 staging 由驱动扩展决定，fence 串行）
+
+四项中只有 walk 是我们的代码，已从 62ms 压到 25ms。**30fps 需要 33ms
+间隔**——小于客体固有更新单项（42ms），数学上不可能在不动工具链
+（TLS trap）与客体调度的情况下达成。
