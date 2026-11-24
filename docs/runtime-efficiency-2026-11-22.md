@@ -1857,3 +1857,44 @@ ticks 都在前进、HTTP 回执持续到达。`inputBusinessAcceptance=true`
 那一项没有。
 
 证据：`artifacts/dual-input-20261124/{http.jsonl,input/,input.log,observation/}`。
+
+### 圆角的 Vulkan 能力边界：rdna 拒绝而非降级
+
+真机 `maxColorAttachments backend=0` 的来源已确认。metal2vulkan 的
+`FeatureRow::ProgrammableBlending` 判定：
+
+```rust
+(false, false) => Some(refused(Unsupported::needs(
+    Feature::FramebufferFetch,
+    Capability::Feature(VkFeature::RasterizationOrderColorAttachmentAccess),
+))),
+```
+
+即设备既无 `rasterizationOrderColorAttachmentAccess`（input attachment
+按光栅顺序读）也无 `fragmentShaderPixelInterlock`（像素互锁按序写）时，
+运行库**拒绝**该管线，而不是降级成别的做法。这颗 Mali 设备两者都没有，
+所以 Core Animation 的圆角着色器建不起来，轨道退化成方角。
+
+因此圆角不是"参数没调对"，而是该路径在当前能力集下不存在。可行的
+兼容方向有两条，都不依赖 framebuffer fetch：
+
+1. **中间纹理 + 圆角遮罩合成**：把图层（或子树）渲染到离屏纹理，再用
+   圆角 alpha 遮罩合成到目标。
+2. **模板缓冲裁剪**：先把圆角矩形写入 stencil，再带 stencil 测试绘制。
+
+依据是文档已记录的对照：Apple 自身路径在关闭 memoryless 后走
+"单附件 + 中间纹理"，圆角仍然正确，说明存在不读当前帧缓冲的正确做法。
+这属于要在渲染层新增裁剪能力，不是调开关能解决的。本轮只做了定性确认，
+未实现，也未验证。
+
+### 帧率现状与剩余杠杆
+
+每帧四段中位：walk 62ms、flush 35ms、carender 12ms，合计 111ms；相邻
+提交约 190ms。walk 内 `presentationLayer` 占 25–28ms，四种门控尝试都
+因丢失移动检测而回退（见前节）。要继续降帧时间，只能从
+
+- 让 `presentationLayer` 单次更便宜（例如按层缓存呈现对象），或
+- 减少出帧次数（当前每次点击约 6 帧），或
+- 把 `walk` 中其它项压缩（layout 6.5ms、raster 3.7ms、facts 0.4ms）
+
+三者之一入手，而不是继续在"少查某些层"上试。
