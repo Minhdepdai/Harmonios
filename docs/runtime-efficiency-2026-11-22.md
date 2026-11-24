@@ -3769,3 +3769,24 @@ self.pending.store(redrive, Ordering::Release);
 
 下一轮应从 trap 热点反查：那三个偏移对应哪些客体函数，而不是从日志
 频率推测。
+
+### 主线程空转定位进展：采样已抓到，符号化待做
+
+按上节修正后的方法（从热点反查而非猜日志），这轮做到：
+
+1. **hiperf 采样成功**：`hiperf record -p <pid> --clockid monotonic -d 3 -f 1000`
+   拿到 3,684 个样本、0 丢失。
+2. **`hiperf dump` 无法符号化**：输出里 `SymbolFiles:0`，没有样本行，
+   `grep libharmonios` 为 0 命中。
+3. **cache 偏移映射受阻**：`artifacts/cache-info-current.json` 的 `files`
+   是一串 dyld cache 文件头（`path`/`uuid`/`size`/`mappings`），不是镜像
+   地址表，无法把 trap 偏移 `0x4074f8` 等直接映射到模块名。
+
+**下一轮的正确路径**（二选一）：
+- 用 `tools/performance.py` 的符号化流程（它接受 `--dyld-cache` 与
+  `--cache-info`，之前用它成功符号化过调用栈）
+- 或在 `ProbeSignal` 记录 trap 站点时，用 `dladdr` 直接把命中地址解析成
+  模块名打印出来（最直接，不依赖离线符号表）
+
+后者更可控：只需在已有的 `ProbeSignal site:` 日志里加一个 `dladdr` 查询，
+每次新站点记录一次（最多 64 次），开销可忽略。
