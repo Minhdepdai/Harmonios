@@ -2432,3 +2432,34 @@ cb=20 gap=146ms   cb=21 gap=167ms
 不是无的放矢。
 
 上一节"架构天花板"的结论作废；本节的跳过绘制 A/B 才是可信证据。
+
+### 解锁 25fps 所需改动的精确范围
+
+既然已确认"同步绘制占住客体主线程"是根因（跳过绘制回调恢复
+36-42ms），这里精确记录为何现有代码无法直接修复，以及真正需要什么。
+
+**约束**（来自源码与实测）：
+
+1. `RefreshEstablishedWindow()` 里的 walk 必须调用客体 Objective-C
+   方法（`frame`、`presentationLayer`、`sublayers`、`contents` 等，
+   经 AOT trampoline + TLS trap）。这些方法只能在持有客体 trap guard
+   的线程上跑，即客体主线程（`guestWorker` 只是一个 thread_local 标志，
+   用于 idle mach receive，不是可复用的绘制线程）。
+2. 把 render 交给 worker 并持全局 `CATransaction` 锁（`HM_CA_ASYNC_RENDER`）
+   实测 paints=0、posted=0：worker 持锁期间客体的布局与触摸投递全被
+   挡住，比同步绘制更糟。
+3. 跳过 `CATransaction flush` 只会把成本搬进 `beginFrame`（客体内部），
+   不能减少客体占用。
+
+**因此**唯一可行的结构是：客体回调里只做**必须访问层树的 walk**（约
+34ms），把 flush + render + readback + present（约 29ms + 24ms）彻底
+异步化，且**不持 CATransaction 锁**——需要在渲染前对层树做一次快照
+或 retain（等价于 `SubmitRenderJob` 的 layer retain，但不加锁），并确认
+CARenderer 在无锁快照上渲染是稳定的。这一步能否成立尚未验证，是
+解锁 25fps 的关键未知。
+
+**收益上限很明确**：若该结构成立，回调间隔可从 146ms 降到约 36-42ms
+（25fps），帧率约提升 3.5 倍。这是真实可测的目标，不是架构猜测。
+
+在此之前，任何只改 walk 内部 objc 往返或阶段计时的尝试，收益都被
+"回调里同步 63ms"这一结构限制锁死。
