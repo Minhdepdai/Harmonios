@@ -2951,3 +2951,25 @@ cut8 构建一致。
 on 态颜色/功能正确（green 0.474、滑块 942-1057），但轨道四角仍直角。
 要让轨道圆角，需要在我们的渲染层实现不依赖 fetch 的圆角裁剪（mask 或
 stencil），并让 CARenderer 的轨道层走到它——这是明确的下一项工作。
+
+### 帧率轮（用户要求直接优化）：双缓冲 + deferred 跳过 flush，7.2→7.6fps
+
+本轮按用户指示集中改代码，两改一退：
+
+**保留 1：延迟路径双缓冲**（`inFlight` 上限 2）。原单布尔 `textureBusy`
+让 worker 读回期间主线程被迫走同步路径阻塞；改为两个 CARenderer 目标
+交替，帧 N 读回时帧 N+1 可编码。单独测：146ms，中性（帧率限制不在
+worker 占用），逻辑更优，保留。
+
+**保留 2：deferred 模式跳过 CATransaction flush**。flush 的 17ms 是把
+层树提交给 render server，而 deferred 渲染直接读 retained 层树，不依赖
+该提交。真机：flush=0.0ms，render 只微涨（29-32ms），帧间隔
+139→**132ms（7.2→7.6fps）**，快速十次 10/10，两次冷启各十次正式验收
+全通过（PID 55232、57104）。
+
+**回退：倒计时尾段呈现矩形复用**。复用让 moved 判定失效（复用值等于
+上一帧记录）→ 脏区丢失 → 更多整帧渲染，228ms 反而更差。已回退。
+
+累计帧率轨迹：4.7fps（214ms）→ 7.2fps（142ms，自举门控）→ 7.6fps
+（132ms，本轮）。跳过 flush 的前提是 deferred 渲染（asyncReadback 默认
+开），同步回退路径仍 flush（`harmonios-skip-flush-deferred=0` 可关）。

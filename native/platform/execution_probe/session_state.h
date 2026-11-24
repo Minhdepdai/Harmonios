@@ -97,6 +97,11 @@ struct GuestSessionState {
         // worker still reads it.
         void *texture = nullptr;
         std::atomic<bool> textureBusy {false};
+        // Double-buffer the deferred path: one texture may still be read
+        // back while the main thread renders the next frame into the other
+        // CARenderer target. depth counts textures handed over but not yet
+        // released; inFlight counts renders whose readback is not done.
+        std::atomic<unsigned> inFlight {0};
         // Full render job: the worker owns beginFrame/render/endFrame (under
         // a CATransaction lock) plus readback and present, so the guest main
         // thread only walks the tree and commits the transaction.

@@ -501,6 +501,7 @@ void *PresentWorkerMain(void *argument)
             // next render pass.
             hm_ca_renderer_release_texture(texture);
             slot.textureBusy.store(false, std::memory_order_release);
+            slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
         } else {
             if (frame.size() != size) { slot.failures.fetch_add(1, std::memory_order_relaxed); continue; }
             const auto presented = hm_harmony_surface_present_layer_snapshot(
@@ -1105,11 +1106,25 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // ON: flush dropped to 0.0ms but CARenderer's own beginFrame absorbed
     // the work (render 170-1000ms), so the cost merely moved. Flush must
     // stay; the opt-in is kept only to re-check on other fixtures.
+    static const bool asyncReadback = [] {
+        const char *flag = getenv("HM_CA_SYNC_READBACK");
+        return !(flag && flag[0] == '1');
+    }();
     static const bool skipFlush = [] {
         const char *flag = getenv("HM_CA_SKIP_FLUSH");
         return flag && flag[0] == '1';
     }();
-    if (!skipFlush) {
+    // In deferred mode the worker renders the retained layer directly, so
+    // the transaction commit is not what feeds it; skip the flush there and
+    // see whether beginFrame absorbs the cost as before.
+    static const bool skipFlushDeferred = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-flush-deferred", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed ? value == 1 : true;
+    }();
+    if (!skipFlush && !(skipFlushDeferred && asyncReadback &&
+            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2)) {
         RenderPerformancePhase flush("flush");
         callObject(getClass("CATransaction"), "flush");
     }
@@ -1216,11 +1231,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Deferred readback: when the presenter worker is idle, render without
     // copying pixels out and let the worker do getBytes + present. This
     // takes the 25-30ms synchronous readback off the guest main thread.
-    static const bool asyncReadback = [] {
-        const char *flag = getenv("HM_CA_SYNC_READBACK");
-        return !(flag && flag[0] == '1');
-    }();
-    if (asyncReadback && !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
+    // Two concurrent targets: hand frame N's texture to the worker while
+    // frame N+1 renders into the second CARenderer target. inFlight caps
+    // the pipeline at two so a slow readback cannot back up the main
+    // thread behind three frames of stale animation.
+    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2 &&
+            !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
+        session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
         const int deferredResult = hm_ca_renderer_render_layer_deferred(layer, nullptr, width, height,
             logicalWidth, logicalHeight, error, sizeof(error), &renderedTexture);
@@ -1252,6 +1269,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // synchronous render below.
         if (renderedTexture) hm_ca_renderer_release_texture(renderedTexture);
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
+        session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
     const int renderResult = regionRender
         ? hm_ca_renderer_render_layer_region(layer, nullptr, width, height, logicalWidth, logicalHeight,
