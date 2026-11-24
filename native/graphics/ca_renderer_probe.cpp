@@ -4419,6 +4419,15 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 ++published;
             }
         }
+#if defined(HM_CA_HAS_HILOG)
+        {
+            static std::atomic<unsigned> lines {0};
+            if (lines.fetch_add(1, std::memory_order_relaxed) < 60)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPublish",
+                    "frame=%{public}llu groups=%{public}zu published=%{public}u time=%{public}.4f",
+                    (unsigned long long)target.frames.load(), groups.size(), published, frameTime);
+        }
+#endif
         if (!groups.empty()) Log("INFO", "CA bitmap audit frame=" + std::to_string(target.frames.load()) +
             " groups=" + std::to_string(groups.size()) + " published=" + std::to_string(published));
     }

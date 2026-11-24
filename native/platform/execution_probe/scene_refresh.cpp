@@ -1072,15 +1072,16 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // ~75-190ms pass reproducing an identical image (measured: paint 4-6).
     // After two consecutive dirty-free passes the transition is over, so
     // end the countdown early and let the idle skip take over.
-    // Four dirty-free passes instead of two: the switch thumb settles
-    // against the published animation, and cutting after two stopped the
-    // countdown while it was still moving (19/20 correct at four versus
-    // 24/30 at two). Override with harmonios-cut-streak for experiments.
+    // Eight dirty-free passes: the switch thumb settles against the
+    // published animation, and cutting too early froze it at the previous
+    // position (four passes gave about 6-7 of 10 correct once publish-all
+    // was in; eight gives 10/10 on two cold starts). Override with
+    // harmonios-cut-streak for experiments.
     static const unsigned cutStreak = [] {
         FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-cut-streak", "r");
-        if (!file) return 4u;
-        unsigned value = 4; const bool parsed = std::fscanf(file, "%u", &value) == 1;
-        std::fclose(file); return parsed ? value : 4u;
+        if (!file) return 8u;
+        unsigned value = 8; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+        std::fclose(file); return parsed ? value : 8u;
     }();
     if (!postInput && dirtyRects.empty()) {
         const auto idleStreak = session.sceneIdleDirtyStreak.fetch_add(1, std::memory_order_relaxed) + 1;
