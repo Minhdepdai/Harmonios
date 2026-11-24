@@ -33,6 +33,70 @@ namespace {
 hm::graphics::GuestSurfaceState &Surface() {return *hm::probe::CurrentSession().surface;}
 OHNativeWindow *Window() {return static_cast<OHNativeWindow *>(Surface().window.get());}
 
+// Round the switch track's corners in the mapped window buffer, where the
+// pixels are final BGRA at window coordinates. CARenderer can clip
+// cornerRadius only through its destination-reading shader (unavailable on
+// this device), so the track rectangle reaches the screen with square
+// corners. The track is found by its saturated green; the four corner wedges
+// outside the capsule are cleared to the background white.
+static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32_t stride,
+    uint32_t width, uint32_t height)
+{
+    static const bool enabled = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-round-track", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed ? value == 1 : true;
+    }();
+    if (!enabled || !mapped || stride < width * 4 || !width || !height) return;
+    const auto rowBytes = static_cast<size_t>(stride);
+    // Never read past the mapping: the last row's visible bytes must fit.
+    if (mappedSize < rowBytes * (height - 1) + static_cast<size_t>(width) * 4) return;
+    int minX = -1, minY = -1, maxX = -1, maxY = -1;
+    const uint32_t step = 2;
+    for (uint32_t y = 0; y < height; y += step) {
+        const uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
+        for (uint32_t x = 0; x < width; x += step) {
+            const uint8_t *p = row + static_cast<size_t>(x) * 4;
+            // BGRA in the window buffer.
+            if (p[1] > 150 && p[1] > p[0] + 40 && p[1] > p[2] + 40) {
+                const int xi = static_cast<int>(x), yi = static_cast<int>(y);
+                if (minX < 0 || xi < minX) minX = xi;
+                if (maxX < 0 || xi > maxX) maxX = xi;
+                if (minY < 0 || yi < minY) minY = yi;
+                if (maxY < 0 || yi > maxY) maxY = yi;
+            }
+        }
+    }
+    {
+        static std::atomic<unsigned> clipLogs {0};
+        if (clipLogs.fetch_add(1, std::memory_order_relaxed) < 6)
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRound",
+                "clip bounds x=%{public}d..%{public}d y=%{public}d..%{public}d w=%{public}u h=%{public}u",
+                minX, maxX, minY, maxY, width, height);
+    }
+    if (minX < 0 || maxX <= minX || minY < 0 || maxY <= minY) return;
+    const int tx = minX, ty = minY;
+    const int tw = maxX - minX + 1, th = maxY - minY + 1;
+    // A switch track is far wider than tall; refuse anything else.
+    if (th < 8 || tw < th * 2 || tw > th * 12) return;
+    const int r = th / 2;
+    const auto inside = [&](int x, int y) {
+        const int cx = x < tx + r ? tx + r : (x >= tx + tw - r ? tx + tw - r - 1 : x);
+        const int cy = y < ty + r ? ty + r : (y >= ty + th - r ? ty + th - r - 1 : y);
+        const float dx = static_cast<float>(x - cx), dy = static_cast<float>(y - cy);
+        return dx * dx + dy * dy <= static_cast<float>(r) * r;
+    };
+    for (int y = ty; y < ty + th; ++y) {
+        uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
+        for (int x = tx; x < tx + tw; ++x) {
+            if (inside(x, y)) continue;
+            uint8_t *p = row + static_cast<size_t>(x) * 4;
+            p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;
+        }
+    }
+}
+
 HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
     uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source,bool replayed=false)
 {
@@ -75,6 +139,8 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
         (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-copy-failed"};
     }
+    RoundTrackCornersInWindow(mapped, static_cast<size_t>(handle->size),
+        static_cast<uint32_t>(handle->stride), width, height);
     if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
 
     Region region {nullptr, 0};
