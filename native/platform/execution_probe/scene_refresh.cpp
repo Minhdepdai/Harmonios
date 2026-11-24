@@ -917,7 +917,17 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
             updateLayer(current, true);
-        if (performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
+        // displayIfNeeded redraws backing stores; the deferred renderer reads
+        // the committed tree, so skip it here and let the encode see the same
+        // content. Layout (geometry) stays.
+        static const bool skipDisplayDeferred = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-display", "r");
+            if (!file) return true;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : true;
+        }();
+        if (!skipDisplayDeferred &&
+                performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
             updateLayer(current, false);
         if (text && session.sceneLayerAudits.fetch_add(1, std::memory_order_relaxed) < 16) {
             using Dlsym = void *(*)(void *, const char *);

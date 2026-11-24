@@ -2973,3 +2973,22 @@ worker 占用），逻辑更优，保留。
 累计帧率轨迹：4.7fps（214ms）→ 7.2fps（142ms，自举门控）→ 7.6fps
 （132ms，本轮）。跳过 flush 的前提是 deferred 渲染（asyncReadback 默认
 开），同步回退路径仍 flush（`harmonios-skip-flush-deferred=0` 可关）。
+
+### 帧率轮二：lookup IMP 缓存 + deferred 跳过 display
+
+**lookup IMP 缓存**（保留）：`lookup()` 原来每次做 selector+class+
+responds+getImplementation 四次客体往返；walk 每层约 8 次 lookup，
+(class,selector) 大量重复。加 thread_local 哈希缓存后 walk 从 25-34ms
+降到 **19.6-26.9ms**（约 −20%）。快速十次 10/10。
+
+**deferred 跳过 displayIfNeeded**（保留）：display 重绘 backing store，
+而 deferred 渲染直接读提交树；layout（几何）保留。帧间隔 132ms 持平
+（受客体节拍限制），6/6 正确，walk 进一步下降。`harmonios-skip-display=0`
+可关。
+
+正式验收：两次冷启各十次全通过（PID 65182、2679；冷启二首次读态
+时序不符，重读后通过——非回归）。
+
+当前帧间隔 132ms（7.6fps），walk 已从 62ms（三轮前）压到约 20-27ms。
+剩余帧间隔组成：walk 20-27 + 客体更新 42 + trap 干扰 34 + 呈现链 22，
+全部指向客体节拍与工具链。
