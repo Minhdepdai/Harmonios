@@ -2782,3 +2782,29 @@ x8/x9（固定两个）。自修正指令方案（宿主在首次 trap 后把 br
 `ldr xN,[x28]`）理论上可行，但要求客体代码页可写（mprotect + 缓存
 一致性），而该系统对改动极其脆弱（open-log 实验先例），风险收益比
 不可接受。留给有授权的工具链工作。
+
+### 圆角机制的确认与硬约束（截图证据）
+
+广告 `maxColorAttachments=1`（设备缺 fetch 能力）后，**CARenderer 确实
+切换到了另一条渲染路径**：截图中轨道首次呈现为**圆角胶囊**（两端正圆
+弧、灰色描边、白色滑块），与之前所有构建的直角绿轨截然不同。
+
+但这不是可用的圆角：
+
+- 崩溃前的唯一一帧：点击后客体直接停止（`running=false`、paints 停在 1），
+  SwiftUI 状态颜色（绿色）完全丢失，后续点击无任何渲染。
+- on/off 两态图像相同（同一帧的重复呈现）。
+
+结论链现在完全闭合：
+
+1. `maxColorAttachments>=1` → CARenderer 选择"读目标缓冲"的圆角 shader
+   （胶囊描边+圆角）。**圆角路径存在且可被我们触发。**
+2. 该 shader 依赖 framebuffer fetch（有序颜色附件访问或像素互锁）。
+3. 本设备（Maleoon 920C 的 Vulkan）两者都缺，metal2vulkan 拒绝该管线
+   → 客体崩溃。
+4. `maxColorAttachments=0` → CARenderer 退到"无裁剪"路径 → 方角但稳定。
+
+因此圆角与稳定在本设备上互斥，除非实现一条不依赖 fetch 的圆角路径
+（自建 mask/stencil 裁剪，或 metal2vulkan 里实现 CPU 侧回退）。这是
+渲染层的新能力开发，不是调参。本轮实验已回退，截图证据保存于
+/tmp/corner3.jpeg（圆角胶囊）与 /tmp/corner4.jpeg（崩溃后同一帧）。
