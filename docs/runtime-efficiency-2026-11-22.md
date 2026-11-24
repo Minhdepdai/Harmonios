@@ -4053,3 +4053,36 @@ walk 25-45 + CARenderer 34 + 呈现链 22 ≈ 81-101ms
 ```
 1763ms（客体 sendEvent 到首帧）+ 约 1000ms（过渡 11 帧）+ 排队 ≈ 3-6 秒
 ```
+
+### 延迟的最终归因：sendEvent 同步执行 2072ms
+
+上一节测到"触摸到首帧 1763ms"。本轮在 `DispatchSceneTouches` 前后加时间戳，
+测得单次调用：
+
+```
+UIKit update dispatched pending input guest=1000 sendEvent=2072.0ms
+```
+
+**一次 `[window sendEvent:]` 同步执行 2072ms**。这就是延迟的主体。
+
+代码结构上无法规避：`DispatchSceneTouches` → `DispatchPendingTouches` →
+窗口 `sendEvent:`，全部同步在客体主线程。这 2 秒是客体 SwiftUI 处理触摸
+（状态变更 → 布局 → 动画启动）的执行时间。
+
+**这 2072ms 与 TLS trap 同源**：主线程在空闲时就有 20,323 trap/秒、100% CPU
+（已实证），有活干时每轮代码执行同样要付这笔信号往返成本，于是 2 秒的
+SwiftUI 工作被放大。
+
+**延迟的完整账目（终版）**：
+
+| 段 | 时间 | 归属 |
+| --- | ---: | --- |
+| 触摸 → `sendEvent` 返回 | **2072ms** | 客体 SwiftUI，受 trap 拖慢 |
+| 首帧呈现 → 过渡 11 帧 | 约 1000ms | 客体更新节拍 130-150ms |
+| 合计 | 3-6 秒 | — |
+
+我们这一侧没有可压缩的部分（绘制在 sendEvent 返回后才开始，且已优化）。
+
+**注意波动**：另一次采样的首帧在触摸后仅 0ms、帧间隔 90-150ms——当客体
+已处于活动状态时（无 2 秒 sendEvent 冷启动代价），延迟会小得多。这说明
+3-6 秒的延迟主要在"从空闲到响应"的第一次 sendEvent 上。
