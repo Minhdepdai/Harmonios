@@ -339,7 +339,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
                 const size_t pathPos=line.find(" /");
                 out<<",\"terminalPcModule\":\"";
                 if(pathPos!=std::string::npos) out<<line.substr(pathPos+1);
-                out<<"\",\"terminalPcModuleOffset\":\"0x\""<<std::hex
+                out<<"\",\"terminalPcModuleOffset\":\"0x"<<std::hex
                    <<(record->result.faultPc-lo)<<"\"";
                 located=true;
                 break;

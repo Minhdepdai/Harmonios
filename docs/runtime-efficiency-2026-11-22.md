@@ -1696,3 +1696,40 @@ raster 3.7ms，而 **presentationLayer 一项占 25–28ms**。该调用每次�
 时机在部分交互上仍未收敛，不是方向错误。方角、每帧 111ms（约 5fps）
 与 3.7–6.3 秒点击延迟都未改变。证据：
 `artifacts/toggle-fix-20261124/{publish-all-ab-build,publish-all-final-build}`。
+
+### 倒计时提前终止与滑块收敛（两次冷启动各十次通过）
+
+上一节把滑块修到 24/30 后，剩余失败仍是"停在旧位置"。定位到倒计时
+的提前终止条件：连续两次无脏区刷新就结束过渡绘制。而滑块要等发布
+的动画推进到目标位置才落位，两次不够。
+
+把阈值从 2 提到 4（`harmonios-cut-streak` 可覆盖）后：
+
+| 轮次 | 结果 |
+| --- | --- |
+| 覆盖测试（streak=4，PID 17719） | 9/10 |
+| 覆盖测试（streak=4，PID 19596） | 10/10 |
+| 默认构建无覆盖文件（PID 21713） | 10/10 |
+| 正式验收冷启 1（PID 24855） | **10/10**，SwiftUI 色块与滑块全通过 |
+| 正式验收冷启 2（PID 26916） | **10/10**，同上 |
+
+正式验收使用 `tools/verify_toggle_native_input.py`，十次往返中关态
+滑块中心 x=921.5、开态 x=998.0，`nativeToggleInputAcceptance` 与
+`swiftUIBodyAcceptance` 均为 true，无 failure。这解决了"开了之后关
+不了、滑块位置不对"的用户可见缺陷。
+
+### 顺带修掉的状态 JSON 语法错误
+
+验收器读 `ManagedGuestState` 时抛 `JSONDecodeError`。原因是
+`guest_registry.cpp` 输出 `"terminalPcModuleOffset":"0x"` 后多了一个
+引号，实际产生 `"0x"9824"`，任何解析该状态的工具都会失败。已修正为
+`"0x9824"`，设备上复验可正常解析。
+
+### 仍未达成
+
+- **方角**：轨道仍是矩形（设备 Vulkan 缺有序颜色附件访问，圆角着色器
+  走不了原生路径）。
+- **帧率**：每帧四段中位合计约 111ms，间隔约 190ms，约 5fps。
+- **点击延迟**：3.7–7.1 秒。
+- 过渡中的圆角与居中仍需单独的过渡帧证据；本轮验收基于稳定态像素。
+- 效率达标后的 Navigation 与双 App 复验尚未开始。
