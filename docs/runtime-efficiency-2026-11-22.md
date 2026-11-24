@@ -3140,3 +3140,31 @@ runtime/src/darwin/xpc.rs 的 `receive()`（行 1455-1510），形态分布日�
 三个实验版补丁保留在
 `artifacts/wake-20261125/{idle-post,idle-post2,idle-post3,idle-post4}-build/worktree.patch`。
 稳定构建最终验证 6/6（PID 62228）。
+
+### Syscall 普查定性：双 App runloop 等待完全在客体内部
+
+trap 分发顶层加了 syscall 普查（按频率排序，500/2k/5k/10k/20k/40k 阈值
+打印）。双 App 客体运行 75 秒后的分布：
+
+```
+total=500  -14:116  202:72  -3:50  -15:44  -12:43  116:28
+-47:8  74:8  -10:7  73:7  338:7  381:6  500:6  38:5 ...
+```
+
+- `mach_msg`(-47) 只 8 次——不是等待原语
+- 20 秒后 total 停在 500 不再增长：**客体稳定运行时几乎不走宿主
+  syscall 分发**
+
+结合 ticks 推进到 119/235：**NSTimer 的 runloop 等待完全在客体 AOT 代码
+内部**（CoreFoundation 用户态时钟读取/自旋），宿主在任何 trap 边界都
+观测不到。这就是"paints 饥饿"（132s 仅 3 帧）的最终定性，也解释了
+三轮注入（XPC timer / kevent timer / mach 超时）为何全部未命中。
+
+**双 App 显示冻结的修复只剩两条路**：
+1. 客体侧约定：fixture 改用 CADisplayLink（它挂在我们的场景事件源上，
+   可观测）——测试侧改动，最小。
+2. 运行时侧：拦截 CFRunLoop 的时钟读取（`mach_absolute_time` trap），
+   在时间跨过已知 timer deadline 时注入场景事件——需要 CFRunLoop 的
+   deadline 注册信息，属运行时功能开发。
+
+census 工具保留在源码（total 阈值打印），供任何后续场景使用。
