@@ -3039,3 +3039,26 @@ flush（deferred 跳过）、呈现链（双缓冲+对齐读回）、调度（�
 双缓冲）、显示节拍（cadence 钉）。帧间隔 128-132ms 稳定（7.6-7.8fps），
 所有可动项已动。30fps 的差距（42ms 客体更新 + 34ms trap 干扰）锁定在
 工具链层。
+
+### 双 App 显示冻结的根因与一次失败尝试
+
+双 App 验收暴露"paints 饥饿"的活体现：计时器 UI 只画 2 帧后冻结
+（guest 1001 paints 停在 2），而 ticks 持续推进到 119/235。根源链：
+
+1. `NSTimer` + `NSRunLoop` 的触发**不产生任何宿主可观测事件**——它既不是
+   XPC timer（`receive_timer_once` 已计数）也不是 kevent
+   EVFILT_TIMER（本轮补计了），是 CFRunLoop 内部调度。
+2. tick 触发 `updateLabel` → label 标脏，但**没人调用
+   RefreshEstablishedWindow**——绘制只由触摸与 timerAdvanced 触发。
+3. 尝试用 idleMachReceiveCount 作活动信号：回执确认 ticks 在涨但
+   paints 不动，说明 runloop 唤醒与 timer tick 没有被该计数覆盖；
+   强行用它触发绘制使 Toggle 帧率退步（132→174-186ms，多画无关帧），
+   已回退。
+
+kevent EVFILT_TIMER 计入 timer_deliveries 的改动保留（语义正确：kqueue
+timer 到期也是一次投递）。
+
+**双 App 显示冻结的修复路径**：需要在 CFRunLoopTimer 触发点（runloop
+仿真的 timer 队列处理处）接入场景层的绘制信号——那在 runtime 的
+runloop 实现里，属工具链层。或者双 App 的 UI 改用 CADisplayLink 驱动
+（客体侧约定），避开 NSTimer 的不可观测性。两项都需要设计决策。
