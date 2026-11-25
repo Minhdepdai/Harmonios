@@ -151,12 +151,11 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     // type check below still refuses anything that is not a CGImage, so a layer
     // with other contents is untouched.
     static std::atomic<unsigned> enterLogs {0};
-    const bool responds = calls.callCount(layer, "contentsAreFlipped") != 0;
     if (enterLogs.fetch_add(1, std::memory_order_relaxed) < 20)
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosImgPrep",
-            "PrepareGuestImageLayer responds=%{public}d imageView=%{public}d", responds ? 1 : 0,
+            "PrepareGuestImageLayer imageView=%{public}d",
             IsImageViewLayer(calls, layer) ? 1 : 0);
-    if (!responds) return true;
+    if (!calls.callCount(layer, "contentsAreFlipped")) return true;
     void *contents = calls.callObject(layer, "contents");
     if (!contents) return RememberPreparedGuestImage(calls, layer, nullptr);
     using Dlsym = void *(*)(void *, const char *);
