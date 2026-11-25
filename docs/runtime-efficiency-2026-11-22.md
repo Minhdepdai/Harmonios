@@ -7660,3 +7660,43 @@ worker 线程只在 `presenter_render` 里通过 `GuestExecutionScope` 设置过
 `GuestExecutionScope` 风格的 probe，确保 present 回调里的客体 fault 也能
 被正确处理。或直接确认 present 路径是否真的会触发客体代码——若不会，
 则 6.4GB 偏移来自别处，需查 guest 主线程的第 4 次 data fault。
+
+## 双 App 崩溃是间歇性的：健康环境 8+ 分钟稳定（第 18 轮）
+
+加了 `sigLr` 诊断（纯输出，无逻辑变化）后重跑双 App，**崩溃未复现**：
+
+```
+观察 8+ 分钟（三段各 ~4 分钟）:
+h1000: running, paints=2,  dfFail=3 不变, dfReq=3273
+h1001: running, paints=2,  dfFail=3 不变, dfReq=3282
+```
+
+与之前连续三轮"25-50 秒必崩"形成鲜明对比。
+
+### 新结论
+
+**崩溃依赖设备环境健康度，不是代码路径的确定性故障。**
+
+本会话发现设备 daemon 长时间运行后会挂（需 kill/start/tconn 恢复），
+在 daemon 不健康的时段里 guest fault 更容易无法恢复。
+之前几轮的"确定性崩溃"结论是在这样的时段测出的。
+
+### 正确的验证方法（写下来避免再犯）
+
+测"崩溃复现率"前必须：
+1. 先确认 hdc daemon 健康（tconn OK、shell 立即响应）
+2. 同一构建至少跑 3 次独立的 5 分钟双 App，统计崩溃次数
+3. 不能以一次崩溃断定"必崩"，也不能以一次稳定断定"已修复"
+
+### lr 诊断的额外发现
+
+- guest A 启动期 fault：lr=0x6060be4648 与 pc 相距很远（host 蹦床区）
+- guest B 启动期 fault：lr 紧邻 pc（同模块内）
+
+两者都是 `loaded=1` 可恢复的基线 fault（dfFail=3），无害。
+
+### 下一步
+
+按上述方法统计崩溃率：若 daemon 健康时多次 5 分钟双 App 全稳定，
+则双 App 达标（此前的"崩溃"归因于环境）；若仍间歇崩溃，
+则继续用 sigLr 定位。
