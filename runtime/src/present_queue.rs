@@ -23,12 +23,21 @@ use std::time::Duration;
 /// A render job handed from the main thread to the worker.
 #[derive(Debug)]
 pub struct RenderJob {
-    /// Retained root layer, opaque to this module.
+    /// Retained root layer, opaque to this module. Null when the job carries
+    /// pixels that are already rendered.
     pub root: *mut u8,
     pub width: u32,
     pub height: u32,
     pub logical_width: f64,
     pub logical_height: f64,
+    /// Pixels that are already rendered, or empty when the worker has to render
+    /// `root` itself.
+    ///
+    /// The queue owns this buffer outright rather than pointing at one the host
+    /// keeps: with the host holding it too, both sides touched the same memory
+    /// under different locks and frames were lost. One owner, moved in and out,
+    /// removes the question of who may write it.
+    pub pixels: Vec<u8>,
 }
 
 // The raw pointers are owned by the hand-off: the main thread retains the layer
@@ -264,7 +273,7 @@ pub struct PresentHandle {
 }
 
 fn job_from(root: *mut u8, width: u32, height: u32, lw: f64, lh: f64) -> RenderJob {
-    RenderJob { root, width, height, logical_width: lw, logical_height: lh }
+    RenderJob { root, width, height, logical_width: lw, logical_height: lh, pixels: Vec::new() }
 }
 
 #[no_mangle]
@@ -462,11 +471,190 @@ mod tests {
     }
 
     #[test]
+    fn a_pixel_job_releases_the_slot_immediately() {
+        let queue = PresentQueue::new();
+        queue.offer(RenderJob {
+            root: std::ptr::null_mut(),
+            width: 2,
+            height: 2,
+            logical_width: 0.0,
+            logical_height: 0.0,
+            pixels: vec![1, 2, 3, 4],
+        });
+        match queue.take_work(Duration::from_millis(10)) {
+            Work::Pixels { pixels, width, height } => {
+                assert_eq!(pixels, vec![1, 2, 3, 4]);
+                assert_eq!((width, height), (2, 2));
+            }
+            _ => panic!("expected pixels"),
+        }
+        assert!(!queue.busy(), "presenting pixels needs no held slot");
+    }
+
+    #[test]
+    fn a_render_job_keeps_the_slot_until_finished() {
+        let queue = PresentQueue::new();
+        queue.offer(job(9));
+        match queue.take_work(Duration::from_millis(10)) {
+            Work::Render { width, .. } => assert_eq!(width, 4),
+            _ => panic!("expected a render job"),
+        }
+        assert!(queue.busy(), "a render job holds the slot while it runs");
+    }
+
+    #[test]
+    fn an_idle_queue_reports_idle_not_a_job() {
+        let queue = PresentQueue::new();
+        assert!(matches!(queue.take_work(Duration::from_millis(5)), Work::Idle));
+    }
+
+    #[test]
     fn taking_from_an_idle_queue_returns_idle_rather_than_hanging() {
         let queue = PresentQueue::new();
         assert!(
             matches!(queue.take(Duration::from_millis(5)), Take::Idle),
             "an empty queue must honour the timeout, not spin forever"
         );
+    }
+}
+
+/// Offer a frame whose pixels are already rendered.
+///
+/// The bytes are copied into a buffer the queue owns, so the caller may reuse
+/// its own array as soon as this returns.
+///
+/// Returns 1 when accepted, 0 when the queue is stopping or the arguments are
+/// unusable.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `pixels` must point
+/// at `size` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_offer_pixels(
+    handle: *mut PresentHandle,
+    pixels: *const u8,
+    size: usize,
+    width: u32,
+    height: u32,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
+    if pixels.is_null() || size == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pixels, size) };
+    let job = RenderJob {
+        root: std::ptr::null_mut(),
+        width,
+        height,
+        logical_width: 0.0,
+        logical_height: 0.0,
+        pixels: slice.to_vec(),
+    };
+    i32::from(handle.queue.offer(job))
+}
+
+/// What the worker took.
+pub enum Work {
+    /// Pixels are already rendered; `pixels` holds them and the slot stays taken
+    /// until the host reports the presentation outcome.
+    Pixels { pixels: Vec<u8>, width: u32, height: u32 },
+    /// The worker must render `root` itself.
+    Render { root: *mut u8, width: u32, height: u32, logical_width: f64, logical_height: f64 },
+    /// Nothing to do.
+    Idle,
+    /// The queue is stopping.
+    Stop,
+}
+
+impl PresentQueue {
+    /// Take whatever is waiting, distinguishing ready pixels from a render job.
+    ///
+    /// Keeping this as one call matters: two separate takes would let the pixel
+    /// path consume a render job and lose it, which is a frame silently dropped.
+    pub fn take_work(&self, timeout: Duration) -> Work {
+        match self.take(timeout) {
+            Take::Stop => Work::Stop,
+            Take::Idle => Work::Idle,
+            Take::Job(taken) => {
+                if taken.job.pixels.is_empty() {
+                    let root = taken.job.root;
+                    let width = taken.job.width;
+                    let height = taken.job.height;
+                    let lw = taken.job.logical_width;
+                    let lh = taken.job.logical_height;
+                    // The slot must stay taken while the worker renders, so the
+                    // guard is leaked here and released through finish_taken by
+                    // the C ABI when the worker reports the outcome.
+                    std::mem::forget(taken);
+                    Work::Render { root, width, height, logical_width: lw, logical_height: lh }
+                } else {
+                    // Pixels are copied out and the slot is released at once:
+                    // presenting them needs no shared state.
+                    let pixels = taken.job.pixels.clone();
+                    let width = taken.job.width;
+                    let height = taken.job.height;
+                    taken.fail();
+                    Work::Pixels { pixels, width, height }
+                }
+            }
+        }
+    }
+}
+
+/// Take the next work item and describe it to the caller.
+///
+/// Returns 1 for pixels (copied into `out`, slot released), 2 for a render job
+/// (root and size filled, slot stays taken until `hm_present_finish`), 0 for idle
+/// or stopping, -2 when `out` is too small for the pixels.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `out` must have room
+/// for `capacity` bytes; all out-pointers must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_take_work(
+    handle: *mut PresentHandle,
+    timeout_ms: u64,
+    out: *mut u8,
+    capacity: usize,
+    root: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    logical_width: *mut f64,
+    logical_height: *mut f64,
+    size: *mut usize,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
+    if root.is_null() || width.is_null() || height.is_null() ||
+        logical_width.is_null() || logical_height.is_null() || size.is_null()
+    {
+        return 0;
+    }
+    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
+        Work::Stop | Work::Idle => 0,
+        Work::Render { root: r, width: w, height: h, logical_width: lw, logical_height: lh } => {
+            unsafe {
+                root.write(r);
+                width.write(w);
+                height.write(h);
+                logical_width.write(lw);
+                logical_height.write(lh);
+                size.write(0);
+            }
+            handle.taken_pending.store(true, Ordering::Release);
+            2
+        }
+        Work::Pixels { pixels, width: w, height: h } => {
+            if out.is_null() || pixels.len() > capacity {
+                return -2;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(pixels.as_ptr(), out, pixels.len());
+                width.write(w);
+                height.write(h);
+                size.write(pixels.len());
+                root.write(std::ptr::null_mut());
+            }
+            1
+        }
     }
 }

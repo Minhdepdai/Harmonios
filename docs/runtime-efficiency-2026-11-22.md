@@ -7028,3 +7028,46 @@ null-root 路径把"像素所有权"留在了 C++ 的 `slot.buffer`，而 Rust �
 
 这需要把 `SubmitFrameToPresenter` 的 `memcpy` 改为 move 进 Rust，
 是下一步要做的事。
+
+## present_queue 所有权方案：接入成功但性能不可接受，已回退
+
+### 所有权修复本身是对的
+
+上一节判断"null-root 路径把像素所有权留在 C++"，本轮按这个方案重做：
+
+- `RenderJob` 增加 `pixels: Vec<u8>` 字段，**队列独占像素**
+- 新增 `hm_present_offer_pixels`：把调用方的像素**复制进**队列
+- 新增统一入口 `hm_present_take_work`：一次调用返回"是像素还是渲染任务"，
+  避免两条 take 路径互相吞掉任务
+- 新增 3 个单测，`present_queue` 共 **9 个测试全过**
+
+**真机功能 6/6 通过，圆角保持。** 所有权方案确实解决了上轮的画面不更新。
+
+### 但性能不可接受
+
+| 配置 | 主线程单帧 |
+| --- | ---: |
+| t4（Rust presenter + Rust walk） | **75.0ms** |
+| Rust 队列（像素路径） | **141.6ms** |
+| Rust 队列 + 异步渲染 | **188.7ms** |
+
+**慢了近一倍。** 原因：`hm_present_offer_pixels` 内部执行
+`slice.to_vec()`——每帧**复制 14MB**（1272×2860×4）。这个复制在主线程上，
+直接违背了"降低 present 全帧拷贝成本"的目标。
+
+### 结论
+
+**复制不是所有权方案的必然代价，但当前 ABI 造成了它。** 正确做法是零拷贝
+地把缓冲交给队列：`hm_present_offer_pixels` 接受一个由 Rust 预先分配的
+buffer 句柄（`hm_present_alloc_buffer`），主线程直接渲染进那块内存，
+再把它 move 进队列。这样全程没有一次复制。
+
+已回退到 `artifacts/rust/t4`（4/4 通过）。
+
+### 环境问题的教训
+
+本轮和上一轮都出现"回退后测试仍失败"，而**重启桌面（`aa force-stop
+com.ohos.sceneboard`）+ 清理控制文件后立刻恢复**。设备在多次崩溃后会进入
+不稳定状态，表现为 `TOUCH-FAIL` 或启动即 `dyld-execution-fault`。
+
+**排查时先做环境重置，再判断代码**,否则会把环境问题误判成代码回归。
