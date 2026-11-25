@@ -6430,3 +6430,59 @@ int hm_ca_renderer_render_layer_deferred(...) {
 
 **这是本会话找到的最有价值的下一步**：不是优化渲染本身，而是把渲染
 挪出主线程，与客体更新重叠。
+
+## 异步渲染的两次尝试都失败，但查清了根因（第 251-252 轮）
+
+### 为什么渲染一直在主线程：`activeProbe` 是线程局部的信号恢复点
+
+```cpp
+extern thread_local sigjmp_buf * activeProbe;   // internal.h:173
+```
+
+只有在设置了它的线程上，客体代码里触发的 SIGSEGV/SIGILL/SIGTRAP 才能被
+捕获并 `siglongjmp` 回恢复点。`PresentWorkerMain` 用 `pthread_create` 创建，
+**从未设置 `activeProbe`**，所以：
+
+- 它调用 `hm_ca_renderer_render_layer_deferred` → 内部走客体 objc →
+  一旦触发任何信号，进程直接崩溃
+- 这就是"80.1ms 的 CARenderer 渲染必须留在主线程"的真正原因
+
+### 尝试 1：启用现成的 `HM_CA_ASYNC_RENDER`
+
+先把它改成文件开关（设备上无法设 env），结果：
+
+```
+paints +0，功能 0/3 失败
+日志: "Async presenter started guest=1000"  ← worker 起来了
+```
+
+worker 起来了但一帧都画不出——正是缺 `activeProbe`。
+
+### 尝试 2：给 worker 装 `activeProbe`
+
+按 `scene.cpp:311` 的标准模式在 render job 外包裹 `sigsetjmp` +
+`activeProbe = &workerJump`，失败时 `continue` 跳过该帧。
+
+结果：**0/4 失败**。`continue` 会跳过本次循环剩余的处理（包括队列状态
+复位），破坏了原本正常的路径。
+
+**已回退，4/4 恢复。**
+
+### 结论：这个方向可行，但需要仔细处理
+
+- `activeProbe` 方案在原理上是正确的（`scene.cpp` 里就是这个模式）
+- 失败原因是 `continue` 的位置不对，不是方案本身错
+- 需要把 guard 的作用域精确限制在**渲染调用**前后，而不是整个 job 块
+- 且失败恢复时必须正确复位 `textureBusy`/`inFlight` 并让该帧优雅失败
+
+**剩余轮次不足以安全完成这个改动**（涉及 worker 与主线程的队列协议），
+继续尝试的风险是破坏已验证的功能。
+
+### 给后续工作的明确交接
+
+1. 在 `PresentWorkerMain` 的 render 调用**前后**（而非整个 job）设置/恢复
+   `activeProbe`，用 `sigsetjmp` 捕获
+2. 捕获后：`textureBusy=false`、`inFlight--`、`failures++`，然后
+   继续正常的队列循环（**不要 `continue` 跳过复位**）
+3. 启用 `harmonios-async-render=1` 验证
+4. 预期：主线程帧耗时 122ms → 约 42ms，fps 4 → 约 24
