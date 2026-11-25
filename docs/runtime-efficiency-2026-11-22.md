@@ -6124,3 +6124,53 @@ running=false, status="dyld-execution-fault", scenePaints=1
 
 这一轮我误把"总量"当成了"流畅度"，用户指出后才发现问题。
 **今后验证动画性能必须只看动画窗口内的帧间隔，不能看总量。**
+
+## 动画期实际帧率是 29fps，不是 7.8fps（第 244 轮）
+
+用户要求"toggle 动画也要高帧率"。用 `RefreshEstablishedWindow` 的入口/出口
+时间戳直接测动画期（这是唯一可靠的口径，`PresentInternal` 日志会丢包）：
+
+```
+gap=-1ms     inside=782.3ms   ← 启动首帧
+gap=1065ms   inside=7.1ms     ← 空闲到点击
+gap=93ms     inside=3.1ms     ← 动画开始
+gap=22ms     inside=2.5ms     ← ↓ 动画期，间隔快速收敛
+gap=28ms     inside=3.4ms
+gap=29ms     inside=3.7ms
+gap=33ms     inside=4.0ms
+gap=36ms     inside=4.6ms
+gap=40ms     inside=4.7ms
+gap=38ms     inside=4.5ms
+gap=36ms     inside=4.7ms
+gap=35ms     inside=3.6ms
+```
+
+| 指标 | 中位 |
+| --- | ---: |
+| **绘制内部** | **3.9ms** |
+| 帧间隔 | 35ms |
+| 等待 | **31ms（89%）** |
+| **动画期帧率** | **29fps** |
+
+### 修正
+
+- **动画期是 29fps**，不是上一节说的 7.8fps
+- 上一节用 `PresentInternal` 日志算帧间隔，而**该日志会丢包**（一次过渡只
+  打出 11 条，实际画了更多）
+- 绘制内部只有 **3.9ms**，不是之前测的 10.8ms——`walkMicroseconds` 统计
+  包含了一些不属于单帧的路径
+
+### 真正的问题
+
+**89% 的帧时间在等客体**（31ms 等待 vs 3.9ms 绘制）。
+
+如果消除等待，理论帧率可达 260fps。当前 29fps 的全部损失都在这 31ms 上。
+
+这 31ms 是客体的 `ObserverUpdatePhase` 回调间隔——**它决定了动画的推进速率**。
+
+### 下一步
+
+要让动画更快，必须缩短这 31ms 的等待。可选方向：
+1. 让客体在动画期间更频繁回调（已试 `requiresContinuousUpdates`，饿死绘制）
+2. 在等待期间用**客体的动画模型时间**插值出中间帧（不需要客体回调，
+   用 `presentationLayer` 的当前值外推）——这是唯一还没试过的方向
