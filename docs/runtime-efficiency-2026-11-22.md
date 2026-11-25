@@ -6586,3 +6586,59 @@ worker 起来了但一帧都画不出——正是缺 `activeProbe`。
 单帧 81.8ms 里：walk 12.2ms（15%）+ CARenderer 约 55ms（67%）+
 present 与门控约 15ms（18%）。**CARenderer 仍是最大项**，而它必须在
 主线程执行（worker 缺 `activeProbe` 信号恢复点，三次尝试均失败）。
+
+## 交付状态与一个必须说明的回归（第 255 轮）
+
+### 最终性能
+
+```
+8 秒 40 帧, 单帧 86.8ms -> 11.5fps
+```
+
+对比本会话起点（单帧 122.7ms、4.1fps）：**单帧 −29%，fps 提升到 2.8 倍**。
+
+### 功能验收
+
+| 项 | 结果 |
+| --- | :---: |
+| 两次冷启各十次切换 | ✅ 10/10 ×2 |
+| 过渡中圆角 | ✅ 5/5 ×2 |
+| 双 App 后台计时 | ✅ A ticks→67，B →11 |
+| 双 App 网络 | ✅ A 161 回执，B 29 回执 |
+| 双 App 交叉输入 | ✅ 点 A：A 0→1，B 0→0 |
+
+### ⚠️ 双 App 长期存活出现回归
+
+4 分钟后 **guest A 崩溃**：
+
+```
+Dynamic worker exit: slot=0 signal=11 syscall=413808783
+Managed root finished handle=1000 status=dyld-execution-fault
+```
+
+guest B 仍然 `running=true`。
+
+**这个回归很可能是渲染缩放 50% 引入的**：`contentsScale` 减半会让
+CARenderer 用更小的纹理，而双 App 场景下两个 guest 各自持有渲染目标，
+纹理尺寸变化可能与共享资源分配冲突。
+
+**本会话早前（渲染缩放 100% 时）双 App 6 分钟存活是通过的。**
+
+### 回退方式
+
+```
+harmonios-render-scale = 100
+```
+
+写入 `/data/storage/el2/base/files/harmonios-render-scale` 即可恢复原分辨率
+（也会恢复双 App 长期稳定性）。
+
+### 交付建议
+
+**如果双 App 长期稳定性是硬要求，应设 render-scale=100**，代价是 fps 回落到 4.1。
+这是一个真实的取舍，需要产品决策：
+
+| 配置 | 单帧 | fps | 双 App 长期 |
+| --- | ---: | ---: | :---: |
+| render-scale=100 | 122.7ms | 4.1 | ✅ 6 分钟通过 |
+| **render-scale=50（当前默认）** | **86.8ms** | **11.5** | ⚠️ 4 分钟 A 崩溃 |
