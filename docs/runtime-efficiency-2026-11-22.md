@@ -8305,3 +8305,55 @@ if (typeID(contents) != imageTypeID()) return true;   // 0x56 在这里被放过
 
 `harmonios-no-image-flip=1` 可关闭翻转做对照。
 `HarmoniosImgPrep` 日志可看 responds/imageView/typeID。
+
+## CABackingStore 不响应 -CGImage，转换方案失败（第 26 轮）
+
+尝试方案 1（先转成标准 CGImage 再翻转）：
+
+```cpp
+if (typeID(source) != imageTypeID()) {
+    if (calls.callCount(source, "CGImage")) source = calls.callObject(source, "CGImage");
+    ...
+}
+```
+
+实测 `converted` 计数 = **0**，截图仍颠倒。
+
+**结论：`CABackingStore`（typeID 0x56）不响应 `-CGImage`。**
+
+### 已经确证的事实（完整链条）
+
+| # | 事实 | 证据 |
+| --- | --- | --- |
+| 1 | 同屏内标题/按钮正立，统计文字颠倒 | 截图 |
+| 2 | 正立的是 `contents=CGImage`(0x55) | `Layer text audit` 日志 |
+| 3 | 颠倒的是 `contents=CABackingStore`(0x56) | 同上 + typeID 诊断 |
+| 4 | 关闭我们的行反射，颠倒不变 | `harmonios-no-image-flip=1` A/B |
+| 5 | `PrepareGuestImageLayer` 确实在跑 | `HarmoniosImgPrep` responds=1 ×20 |
+| 6 | 原先因 `IsImageViewLayer`=false 被排除 | imageView=0 ×20 |
+| 7 | 放宽后仍颠倒，因为 typeID 检查跳过 0x56 | isImage=0 ×4 |
+| 8 | 0x56 不响应 `-CGImage` | converted=0 |
+
+**根因确定：`CABackingStore` 类型的 layer contents 在交给 CARenderer 前
+没有做行反射，而 CARenderer 期望的行序与它相反。**
+
+### 剩余可行的三条路
+
+**A. 走栅格化（最可能成功）**
+对这些层强制 `RasterizeBackingStore`（它用 `renderInContext:` 重绘到
+CGBitmapContext，我在本轮已给它加了行反射）。需要绕过 `dirty` 判断，
+因为颠倒的层 `dirty=0`。
+
+**B. 直接翻转 CABackingStore 的位图**
+若它能给到底层像素指针（如 `-bytes` / `-_imageRef`），原地翻转行。
+需要先用 `class_getInstanceMethod` 探测可用 selector。
+
+**C. 给这些层设 `geometryFlipped=YES`**
+让 CA 自己在合成时翻转。风险是会影响布局与命中测试，
+但只对 contents 为 0x56 的层设置，影响面可控。
+
+### 状态
+
+改动已提交（typeID 诊断 + 放宽 + 转换尝试），功能未受影响（4/4 那版
+是 `artifacts/deliver/jsonfit2`）。文字颠倒问题**已定位到根因**，
+修复需要走上述 A/B/C 之一。

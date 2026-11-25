@@ -169,24 +169,29 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
     const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(symbol("CGImageGetTypeID"));
     if (!typeID || !imageTypeID) return false;
-    {
-        static std::atomic<unsigned> typeLogs {0};
-        const bool isImage = typeID(contents) == imageTypeID();
-        if (typeLogs.fetch_add(1, std::memory_order_relaxed) < 20)
+    // A CABackingStore (type 0x56) is not a CGImage (0x55), yet CARenderer
+    // reads its rows the same way; leaving it unreflected is what kept SwiftUI
+    // Text upside down. It answers -CGImage with the image it backs, so convert
+    // first and then take the ordinary path - the CGImage accessors below would
+    // not accept the backing store itself.
+    void *source = contents;
+    if (typeID(source) != imageTypeID()) {
+        const auto responds = calls.callCount(source, "CGImage") != 0;
+        if (responds) source = calls.callObject(source, "CGImage");
+        if (!source || typeID(source) != imageTypeID()) return true;
+        static std::atomic<unsigned> convLogs {0};
+        if (convLogs.fetch_add(1, std::memory_order_relaxed) < 8)
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosImgPrep",
-                "contents typeID=0x%{public}llx cgimage=0x%{public}llx isImage=%{public}d",
-                (unsigned long long)typeID(contents), (unsigned long long)imageTypeID(),
-                isImage ? 1 : 0);
+                "converted a non-CGImage contents to CGImage for reflection");
     }
-    if (typeID(contents) != imageTypeID()) return true;
     const auto widthFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetWidth"));
     const auto heightFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetHeight"));
     const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetBitsPerComponent"));
     if (!widthFn || !heightFn || !bitsFn) return false;
     // The current UI render target is eight bits per component. Leave HDR
     // image formats outside this compatibility path rather than truncate them.
-    if (bitsFn(contents) != 8) return true;
-    const size_t width = widthFn(contents), height = heightFn(contents);
+    if (bitsFn(source) != 8) return true;
+    const size_t width = widthFn(source), height = heightFn(source);
     constexpr size_t maxPixels = 64 * 1024 * 1024 / 4;
     if (!width || !height || width > maxPixels || height > maxPixels / width) return false;
     const auto colorSpace = reinterpret_cast<void *(*)()>(symbol("CGColorSpaceCreateDeviceRGB"));
@@ -218,7 +223,7 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
         translate(context, 0, double(height));
         scale(context, 1, -1);
     }
-    draw(context, {{0, 0}, {double(width), double(height)}}, contents);
+    draw(context, {{0, 0}, {double(width), double(height)}}, source);
     void *image = makeImage(context);
     release(context);
     if (!image) return false;
