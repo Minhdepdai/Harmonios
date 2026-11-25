@@ -236,7 +236,6 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"surfaceVisible\":"<<(visible?"true":"false")<<",\"surfaceAttached\":"<<(attached?"true":"false")
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
-       <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
        <<",\"sceneEventGenerationsAvailable\":"<<(sceneGenerationsAvailable?"true":"false")
        <<",\"sceneEventPosted\":"<<sceneGenerations[0]<<",\"sceneEventConsumed\":"<<sceneGenerations[1]
        <<",\"coreAnimationDiagnosticsAvailable\":"<<(coreAnimationDiagnosticsAvailable?"true":"false")
@@ -246,18 +245,6 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
-       <<",\"msgFrameUs\":"<<session.msgFrame.load()
-       <<",\"msgContentsUs\":"<<session.msgContents.load()
-       <<",\"msgSublayersUs\":"<<session.msgSublayers.load()
-       <<",\"msgCountUs\":"<<session.msgCount.load()
-       <<",\"msgPresentationUs\":"<<session.msgPresentation.load()
-       <<",\"msgFrameDiffUs\":"<<session.msgFrameDiff.load()
-       <<",\"msgUpdateLayerUs\":"<<session.msgUpdateLayer.load()
-       <<",\"msgPrepareUs\":"<<session.msgPrepare.load()
-       <<",\"msgRasterUs\":"<<session.msgRaster.load()
-       <<",\"msgRecurseUs\":"<<session.msgRecurseUs.load()
-       <<",\"refreshNoVisible\":"<<session.refreshGateNoVisible.load()
-       <<",\"refreshNoFrames\":"<<session.refreshGateNoFrames.load()
        <<",\"walkPresentation\":"<<session.walkPresentation.load()
        <<",\"walkMoved\":"<<session.walkMoved.load()
        <<",\"walkRasterized\":"<<session.walkRasterized.load()

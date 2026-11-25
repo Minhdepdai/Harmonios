@@ -967,14 +967,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         } else {
             dirty = needs && needs(current, selector("needsDisplay"));
         }
-        { using Ms = std::chrono::duration<double, std::milli>;
-          const double ndUs = Ms(std::chrono::steady_clock::now() - ndStart).count() * 1000.0;
-          session.msgNeedsDisplayUs.fetch_add(uint64_t(ndUs), std::memory_order_relaxed);
-          session.ndAllCount.fetch_add(1, std::memory_order_relaxed);
-          if (ndUs > 200.0) {
-              session.ndSlowCount.fetch_add(1, std::memory_order_relaxed);
-              session.ndSlowUs.fetch_add(uint64_t(ndUs), std::memory_order_relaxed);
-          } }
+
         // Read the per-layer facts ONCE and hand them to the rasterizer:
         // each of these objc round trips costs ~0.2ms through the AOT
         // trampoline, and the walk used to read them 2-3 times per layer.
@@ -1003,14 +996,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             std::fclose(file); return parsed ? value == 1 : false;
         }();
         if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout &&
-                (layoutAllLayers || dirty)) {
-            const auto ulStart = std::chrono::steady_clock::now();
+                (layoutAllLayers || dirty))
             updateLayer(current, true);
-            using Ms = std::chrono::duration<double, std::milli>;
-            session.msgUpdateLayer.fetch_add(
-                uint64_t(Ms(std::chrono::steady_clock::now() - ulStart).count() * 1000.0),
-                std::memory_order_relaxed);
-        }
         // displayIfNeeded redraws backing stores; the deferred renderer reads
         // the committed tree, so skip it here and let the encode see the same
         // content. Layout (geometry) stays.
@@ -1089,12 +1076,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
         }
         const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving;
-        if (queryPresentation) {
-            if (presentationAlways) session.presByAlways.fetch_add(1, std::memory_order_relaxed);
-            else if (bootstrapping) session.presByBootstrap.fetch_add(1, std::memory_order_relaxed);
-            else if (dirty) session.presByDirty.fetch_add(1, std::memory_order_relaxed);
-            else session.presByMoving.fetch_add(1, std::memory_order_relaxed);
-        }
         bool frameDiffersFromModel = false;
         if (queryPresentation)
         if (const auto presentation = callObject(current, "presentationLayer")) {
@@ -1116,11 +1097,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (trackable) {
             std::array<float, 4> key {px, py, pw, ph};
             {
-                const auto fdStart = std::chrono::steady_clock::now();
-                struct FdTimer { std::chrono::steady_clock::time_point t; std::atomic<uint64_t> &b;
-                    ~FdTimer() { using Ms = std::chrono::duration<double, std::milli>;
-                        b.fetch_add(uint64_t(Ms(std::chrono::steady_clock::now() - t).count() * 1000.0),
-                            std::memory_order_relaxed); } } fdTimer {fdStart, session.msgFrameDiff};
                 std::lock_guard<std::mutex> lock(frameDiffMutex);
                 const auto it = lastWindowFrames.find(current);
                 if (it != lastWindowFrames.end()) {
@@ -1160,15 +1136,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         } else if ((appeared && trackable) || didRasterize) {
             markDirty(px, py, pw, ph);
         }
-        {
-            const auto rcStart = std::chrono::steady_clock::now();
-            for (unsigned long index = 0; index < count; ++index)
-                self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
-            using Ms = std::chrono::duration<double, std::milli>;
-            session.msgRecurseUs.fetch_add(
-                uint64_t(Ms(std::chrono::steady_clock::now() - rcStart).count() * 1000.0),
-                std::memory_order_relaxed);
-        }
+        for (unsigned long index = 0; index < count; ++index)
+            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
     };
     displayTree(displayTree, layer, 0, 0);
     if (!backingReady) return false;
@@ -1184,6 +1153,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
     }
     const auto walkDone = std::chrono::steady_clock::now();
+
     {
         using Ms = std::chrono::duration<double, std::milli>;
         session.walkMicroseconds.fetch_add(uint64_t(Ms(walkDone - paintStageStart).count() * 1000.0),
