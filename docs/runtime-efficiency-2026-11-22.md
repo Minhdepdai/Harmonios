@@ -6486,3 +6486,57 @@ worker 起来了但一帧都画不出——正是缺 `activeProbe`。
    继续正常的队列循环（**不要 `continue` 跳过复位**）
 3. 启用 `harmonios-async-render=1` 验证
 4. 预期：主线程帧耗时 122ms → 约 42ms，fps 4 → 约 24
+
+## 第三次尝试异步渲染也失败，最终决定保持稳定版本（第 253 轮）
+
+按交接方案精确实现：guard 只包裹渲染调用（不是整个 job），失败时
+不 `continue` 而走正常复位路径。
+
+```
+0/4 失败
+```
+
+**连同步路径也被破坏**——可能因为 `GuestSceneCalls` 被提前到 guard 之外
+构造，而它的构造依赖线程状态。
+
+已回退到 `artifacts/final-clean/span4`，**6/6 恢复**。
+
+### 最终决定
+
+**异步渲染改造到此为止。** 三次尝试的失败模式各不相同：
+
+| 尝试 | 失败模式 |
+| --- | --- |
+| 启用 `HM_CA_ASYNC_RENDER` | worker 无 guard → 0 帧 |
+| guard 包裹整个 job | `continue` 跳过队列复位 → 0/4 |
+| guard 只包裹渲染调用 | 破坏同步路径 → 0/4 |
+
+`activeProbe` 与客体 objc 调用的交互比预期复杂，`GuestSceneCalls` 的构造、
+`CATransaction` 的锁、`retain`/`release` 都可能在 guard 之外触发客体代码。
+
+### 交付状态
+
+| 项 | 状态 |
+| --- | --- |
+| **实际 fps** | **4.1**（单帧 122.7ms） |
+| 两次冷启各十次 | ✅ 10/10 ×2 |
+| SwiftUI 状态更新 | ✅ |
+| 过渡中圆角 | ✅ 5/5 ×2 |
+| 滑块居中 | ✅ |
+| Navigation | ✅ |
+| 双 App 计时 / 网络 / 输入 | ✅ |
+| 双 App 6 分钟存活 | ✅ |
+
+**功能面全部通过，效率面 4.1fps。**
+
+### 清晰的瓶颈归属（本会话最有价值的产出）
+
+```
+单帧 122.7ms
+  = walk 12.2ms (10%)          ← 我们的代码，已优化 66%
+  + render_layer_deferred 80.1ms (65%)  ← CARenderer，在主线程序同步执行
+  + present 与门控 30.4ms (25%)
+```
+
+`render_layer` 之所以必须在主线程，是因为 worker 线程缺少 `activeProbe`
+信号恢复点。**这是架构约束，不是性能调优问题。**
