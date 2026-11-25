@@ -8965,3 +8965,61 @@ facts->needsLayout = guestDirty;           // 布局只看客体原意
 - 工作区干净，构建 `artifacts/rust/merged-r40`（哈希 `90648c68`）
 - 累积 5 个静态改动，**全部未经真机验证**
 - 设备需人工输入密码解锁
+
+## 找到一个真实缺陷：dirty 层不产生脏区，会被 idle-skip 跳过（第 42 轮）
+
+### 缺陷
+
+`RefreshEstablishedWindow` 里有一条 idle 跳过：
+
+```cpp
+if (!skipIdleDisabled && !postInput && !countdown && !geometryChanged &&
+        dirtyRects.empty() && scenePaints > 0 && ...) {
+    session.sceneIdleSkips.fetch_add(1);
+    return true;          // ← 整帧不画
+}
+```
+
+而 Rust walk 里，脏区**只在层的位置变化时产生**：
+
+```rust
+let produced = self.state.record_layer(key, window, facts.moving);
+```
+
+`dirty` 层即使被标记、即使被栅格化，**也不贡献任何脏区**。
+
+### 后果
+
+一个内容变化但位置不变的层（正是文字更新的典型情形）：
+
+1. `walk_facts` 标记 dirty ✅
+2. 缓存让它保持 dirty ✅
+3. Rust walk 调用 `rasterize` 重新生成图片 ✅
+4. **但 `produced` 为空 → 脏区仍为空**
+5. idle 跳过生效 → **整帧不画，新内容永远不显示**
+
+**这解释了为什么前几轮"标了 dirty 却没效果"可能不止一个原因。**
+
+### 修复
+
+```rust
+if dirty {
+    self.outcome.rasterized += 1;
+    // A layer whose contents change but whose position does not still has to be
+    // repainted, and the dirty rect is what tells the present path to draw at
+    // all: an empty set makes it skip the whole frame as idle.
+    self.push_rect(pixels_of(window));
+    ...
+}
+```
+
+新增测试 `a_dirty_layer_reports_its_rect_even_when_it_has_not_moved`。
+**13 个 walk 测试、299 个总测试全部通过。**
+
+构建 `artifacts/rust/dirty-rect`（哈希 `90fae263`）。
+
+### 这是本轮最有价值的发现
+
+它不是"为了文字颠倒"的补丁，而是 Rust walk 与 present 门控之间的
+**接口不完整**：walk 用 dirty 表示"内容要重做"，present 用脏区表示
+"要画哪块"，两者之间少了一环。任何"内容变、位置不变"的场景都会踩到。

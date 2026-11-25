@@ -223,6 +223,11 @@ impl SmallRects {
     }
 }
 
+/// Convert a window-space rect to the device-pixel rect the presenter takes.
+fn pixels_of(raw: [f32; 4]) -> Rect {
+    to_pixels(raw)
+}
+
 fn to_pixels(raw: [f32; 4]) -> Rect {
     let x = raw[0].max(0.0) as u32;
     let y = raw[1].max(0.0) as u32;
@@ -618,6 +623,12 @@ impl Walker<'_> {
 
         if dirty {
             self.outcome.rasterized += 1;
+            // A layer whose contents change but whose position does not still has
+            // to be repainted, and the dirty rect is what tells the present path
+            // to draw at all: an empty set makes it skip the whole frame as idle.
+            // Reporting the rect here is what keeps that from swallowing the
+            // repaint.
+            self.push_rect(pixels_of(window));
             if !unsafe { (self.api.rasterize)(self.context, layer) } {
                 self.outcome.aborted = true;
                 return;
@@ -761,6 +772,24 @@ mod traversal_tests {
         LAYERS.with(|l| *l.borrow_mut() = layers);
         LAYOUTS.with(|c| *c.borrow_mut() = 0);
         RASTERS.with(|c| *c.borrow_mut() = 0);
+    }
+
+    #[test]
+    fn a_dirty_layer_reports_its_rect_even_when_it_has_not_moved() {
+        // The present path skips a frame outright when there are no dirty rects,
+        // so a layer whose contents change in place must contribute one. Without
+        // this a label whose text changes but whose position does not would be
+        // rasterised and then never drawn.
+        reset(vec![(0, 10.0, 10.0, 0.0, 0.0, false, true, 0)]);
+        let handle = hm_walk_create(4);
+        let mut out = [0u32; 16];
+        let mut outcome = WalkOutcome::default();
+        let n = unsafe {
+            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+        };
+        assert!(n >= 1, "a dirty layer must report at least one rect, got {n}");
+        assert_eq!(RASTERS.with(|c| *c.borrow()), 1, "and it must be rasterised");
+        unsafe { hm_walk_destroy(handle) };
     }
 
     #[test]
