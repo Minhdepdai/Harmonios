@@ -260,6 +260,23 @@ mod tests {
     }
 
     #[test]
+    fn a_host_flagged_dirty_layer_stays_dirty_across_passes() {
+        // The cache decides whether to ask the guest, never whether to believe an
+        // answer the host has already given. A layer the host marks dirty must
+        // stay dirty on every pass, or a mirrored backing store is installed once
+        // and then kept because the cache says nothing changed.
+        let mut walk = WalkState::new(WalkPolicy { needs_display_frames: 8 });
+        for _ in 0..5 {
+            walk.begin();
+            walk.set_needs_display(11, true);
+            assert!(
+                walk.needs_display_query(11),
+                "a host-dirty layer must be re-rasterised on every pass, not cached clean"
+            );
+        }
+    }
+
+    #[test]
     fn a_dirty_answer_is_never_cached() {
         let mut walk = WalkState::new(WalkPolicy::default());
         walk.begin();
