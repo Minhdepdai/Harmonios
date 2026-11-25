@@ -68,8 +68,18 @@ struct GuestSceneCalls {
     void *selector(const char *name) const {
         // Clang declares SEL's cross-language ABI with the "strip" policy
         // (__ptrauth_objc_sel_abi); IMP function pointers authenticate below.
-        return reinterpret_cast<void *>(hm_pac_strip_data(
+        // The names are literals, so the caller's pointer identifies the
+        // selector and the registered SEL can be cached: the walk asks for the
+        // same dozen names on every layer of every frame, and each miss is a
+        // guest call through the AOT trampoline plus a PAC strip.
+        static thread_local std::unordered_map<const void *, void *> cache;
+        const auto key = static_cast<const void *>(name);
+        const auto found = cache.find(key);
+        if (found != cache.end()) return found->second;
+        auto *resolved = reinterpret_cast<void *>(hm_pac_strip_data(
             reinterpret_cast<uint64_t>(registerSelector(name))));
+        cache.emplace(key, resolved);
+        return resolved;
     };
     GetMethodImplementation getImplementation =
         reinterpret_cast<GetMethodImplementation>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getMethodImplementation"), 0, 0));
