@@ -4607,3 +4607,27 @@ SyscallCensus total=500  -14:87 -12:64 202:58 -3:45 -15:44 -10:28 338:27 116:23 
 按目标里"降低冷启动成本"这一项，本轮结论是：**未见可安全实施的单点优化**。
 若要有实质改善，需要更细的逐阶段剖析（在 dyld 绑定循环内部插桩），
 属独立工程。
+
+### 环境事实：进程启用了两层 seccomp 过滤器
+
+```
+Seccomp: 2              （SECCOMP_MODE_FILTER，BPF 过滤）
+Seccomp_filters: 2      （两层叠加）
+TracerPid: 0            （无 ptrace 附加）
+Threads: 38
+SigQ: 0/35829
+```
+
+HarmonyOS 给应用进程装了两层 seccomp BPF 过滤器，**每次系统调用都要先过
+两层 BPF 判定**。这是理解内核态开销（冷启动时 stime 占 50%）的一个背景，
+但对本会话关心的 trap 成本**不是解释**：
+
+- `brk` 是**异常**（synchronous exception），不是系统调用，seccomp 不过滤它
+- 前面测的 6.1µs 纯信号基线（`raise` + 空处理器）**同样经过这两层 seccomp**，
+  所以 seccomp 的成本已经包含在那个基线里
+- 因此 `brk` 额外多的 31.7µs 不能用 seccomp 解释
+
+另外确认缺页也不是主因：`dataFaultRequests=3987`，比 2 万/秒的 trap 少两个
+数量级。
+
+**记录这条是为了避免后来者把内核态开销误归给 seccomp。**
