@@ -560,7 +560,17 @@ void InstallGuestSceneEventSource()
     // refresh) never fire and timer-driven UI stays frozen at its first
     // frame. Post one coalesced scene event at the panel cadence while a
     // window is visible and no touch is pending; the event callback paints.
-    {
+    // The driver posts about 60 times a second, and every post wakes the guest
+    // main thread for a full trap storm even when it paints nothing: measured
+    // 621 posts and 0 paints over ten idle seconds, which is where the idle
+    // CPU burn comes from. It is opt-in while its value is unproven.
+    static const bool displayDriverEnabled = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-display-driver", "r");
+        if (!file) return false;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed ? value == 1 : false;
+    }();
+    if (displayDriverEnabled) {
         struct DriverContext {
             GuestSessionState *session;
         };

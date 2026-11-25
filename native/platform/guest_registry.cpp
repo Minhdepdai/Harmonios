@@ -250,6 +250,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        // The paint-starvation question needs these: how often the walk and the
        // paint are skipped for lack of work. Without them a starving fixture
        // and an idle one look the same.
+       <<",\"sceneDisplayDriverPosts\":"<<session.sceneDisplayDriverPosts.load()
        <<",\"sceneIdleSkips\":"<<session.sceneIdleSkips.load()
        <<",\"sceneWalkSkips\":"<<session.sceneWalkSkips.load()
        <<",\"sceneCountdownCutEarly\":"<<session.sceneCountdownCutEarly.load()
