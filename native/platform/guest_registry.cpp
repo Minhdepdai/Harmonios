@@ -246,6 +246,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"walkMicroseconds\":"<<session.walkMicroseconds.load()
+       <<",\"walkPaintCount\":"<<session.walkPaintCount.load()
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
        // The paint-starvation question needs these: how often the walk and the
        // paint are skipped for lack of work. Without them a starving fixture

@@ -52,6 +52,10 @@ struct GuestSessionState {
     std::atomic<bool> designCompatActive {false};
     // Walk diagnostics for the dirty-rect decision (rate-limited logging).
     std::atomic<uint32_t> walkVisited {0};
+    // Cumulative main-thread walk time, in microseconds. Summed across frames
+    // because the per-frame log line is rate limited.
+    std::atomic<uint64_t> walkMicroseconds {0};
+    std::atomic<uint64_t> walkPaintCount {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};
     std::atomic<uint32_t> walkRasterized {0};

@@ -1101,6 +1101,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
     }
     const auto walkDone = std::chrono::steady_clock::now();
+    {
+        using Ms = std::chrono::duration<double, std::milli>;
+        session.walkMicroseconds.fetch_add(uint64_t(Ms(walkDone - paintStageStart).count() * 1000.0),
+            std::memory_order_relaxed);
+        session.walkPaintCount.fetch_add(1, std::memory_order_relaxed);
+    }
     walk.finish();
 
     // Idle skip: when the walk found no changed layer (frame diff, rasterize

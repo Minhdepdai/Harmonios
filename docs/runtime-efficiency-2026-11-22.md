@@ -4959,3 +4959,42 @@ validFrameCount  +19
 | 绘制内部 | 34.1ms |
 | 绘制间隙（等客体） | 19.2ms |
 | **帧总间隔** | **44.5ms ≈ 22.5fps** |
+
+## 真正的瓶颈定位：walk 占主线程绘制时间的 92%（第 212 轮）
+
+用 session 级累加器（`walkMicroseconds` / `walkPaintCount`，绕开限流的
+每帧日志）测得多帧平均：
+
+```
+walk 累计 406,452us / 13 次 = 31.3ms/次
+```
+
+对照 `HarmoniosSpan` 测得的绘制内部中位 **34.1ms**：
+
+| 项 | 耗时 | 占比 |
+| --- | ---: | ---: |
+| **walk（CALayer 遍历）** | **31.3ms** | **92%** |
+| 绘制内部其余部分（flush + 提交） | 2.8ms | 8% |
+
+**walk 是主线程的绝对瓶颈，而且完全在我们的代码里。**
+
+### 关键的结构修正：CARenderer 不在主线程关键路径上
+
+之前把 "CARenderer 34ms" 当作帧预算的一部分是错的。查代码确认：
+
+- 主线程：walk → flush → **提交到 present worker 队列** → 返回
+- worker 线程：`slot.ready.wait()` → `render_layer_deferred` → readback → present
+
+**CARenderer 的 34ms 在 worker 上并行执行**，只要它不比主线程的
+31.3ms 慢太多，就不会拖慢帧率。所以优化 CARenderer 对帧率无用，
+而优化 walk 直接有效。
+
+### 修正后的帧预算
+
+```
+帧间隔 44.5ms = 主线程 34.1ms（其中 walk 31.3ms）+ 等待客体 19.2ms（部分重叠）
+                └ worker 上的 render 34ms 与之并行
+```
+
+**目标 30fps 需要 33ms/帧**。当前 44.5ms，缺口 11.5ms；若 walk 能从
+31.3ms 压到 20ms，主线程降到 23ms，帧间隔约 33ms —— **即可达到 30fps**。
