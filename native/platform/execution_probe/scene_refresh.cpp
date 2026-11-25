@@ -394,6 +394,10 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     //   harmonios-reflect-owner=<substring>  reflect only layers whose delegate
     //                                        class contains this text
     //   harmonios-reflect-owner=none         reflect nothing
+    //   harmonios-reflect-owner=nil          reflect only layers with no delegate
+    //
+    // The file is read once per process, so a change takes effect when the guest
+    // is restarted.
     // "all" reflects every rasterised layer, which is the behaviour this path has
     // had since the reflection was added. Any other value reflects only layers
     // whose delegate class name contains it, and "none" reflects nothing - so the
@@ -414,7 +418,13 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     if (!reflectThis && !reflectOwner.empty() && reflectOwner != "none") {
         void *delegate = calls.callObject(layer, "delegate");
         const char *owner = delegate ? calls.getClassName(calls.getObjectClass(delegate)) : nullptr;
-        reflectThis = owner && std::strstr(owner, reflectOwner.c_str()) != nullptr;
+        if (reflectOwner == "nil" || reflectOwner == "(nil)") {
+            // A layer with no delegate at all: SwiftUI builds its layers directly,
+            // so this is a real case rather than a degenerate one.
+            reflectThis = owner == nullptr;
+        } else {
+            reflectThis = owner && std::strstr(owner, reflectOwner.c_str()) != nullptr;
+        }
     }
     if (reflectThis) {
         raster.translate(target->context, 0, double(height));
