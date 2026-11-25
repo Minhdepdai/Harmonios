@@ -8668,3 +8668,64 @@ bash /tmp/toggle-up.sh
 bash tools/verify_text_orientation.sh       # 期望：三带全 upright，退出码 0
 python3 /tmp/toggle-rate.py <pid> 4         # 期望：4/4
 ```
+
+## 文字颠倒：完整因果链与修复方案（第 31 轮，设备锁定期间整理）
+
+### 已知事实汇总
+
+| 观察 | 证据 |
+| --- | --- |
+| 标题 `Guest B`、按钮 `Add one click` 正立 | 截图 |
+| 统计行 `Clicks/Time/Left` 颠倒 | 截图 |
+| 正立层 `contents=CGImage`(typeID 0x55) | `Layer text audit` |
+| 颠倒层 `contents=CABackingStore`(typeID 0x56) | 同上 |
+| 关闭我们的行反射 → 颠倒不变 | `harmonios-no-image-flip=1` |
+| 给所有 CABackingStore 设 `geometryFlipped:1` → **全部翻倒** | 截图（含原本正立的） |
+| Rust walk 与 C++ walk 结果相同 | `harmonios-no-rust-walk=1` |
+| CABackingStore 不响应 `-CGImage` | converted=0 |
+| 颠倒层 `dirty=0`，不进栅格化 | `dirtyBefore=0 dirtyAfter=0` |
+| 栅格化路径**已有**行反射 | 代码 382-387 行 |
+
+### 因果链
+
+```
+SwiftUI 的 Text 渲染成 CABackingStore（typeID 0x56）
+    ↓
+CARenderer 合成时按 CGImage 的行序解释它 → 上下颠倒
+    ↓
+修复应该在栅格化路径里做行反射（已实现）
+    ↓
+但栅格化只对 dirty 层执行
+    ↓
+而 CABackingStore 层永远不 dirty
+    ↓
+∴ 栅格化里的反射永远不执行
+```
+
+### 两个已实施的修复
+
+**修复 1（第 30 轮）**：`walk_facts` 把 CABackingStore 标为 dirty
+→ 让它们进入栅格化路径
+
+**修复 2（第 30 轮）**：Rust walk 的缓存不再吞掉宿主给的 dirty
+→ 修复 1 的标记才能生效（这才是之前"标了也没用"的原因）
+
+### 一个残留风险
+
+`walk_facts` 每帧都返回 `dirty=true`，意味着这些文字层**每帧都重新栅格化**。
+成本估算：
+- 文字层约 3-6 个（Settings 界面）
+- 每层 bounds 通常 200×40 @2x ≈ 32KB
+- 每帧 6 次 `renderInContext:` ≈ 几次 objc 调用
+
+相对当前 90ms 的渲染，这部分可能增加 2-5ms。**如果实测发现明显变慢**，
+可改成"只在这些层的内容 hash 变化时才栅格化"（`rasterizedHashes` 已存在，
+但需要在 dirty 路径上也查它）。
+
+### 若要做得更精准（后续优化）
+
+`CABackingStore` 里正立与颠倒的层都是 0x56，区别**不在类型**。
+已加了 `HarmoniosLayerAudit` 输出 `contentsFormat`/`contentsScale`/
+`gravity`/`contentsAreFlipped`/`geometryFlipped`/`opaque`，
+设备解锁后看这些值，找真正区分条件。若是 `contentsFormat`，
+就能只对特定格式翻转，避免"全部翻倒"。
