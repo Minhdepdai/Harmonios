@@ -4879,3 +4879,47 @@ driverContext.session = &session;        // ← 每次安装都覆盖
 把 `contents` 判空提前到 `IsImageViewLayer` 之前（省每层 3 次 objc 往返）
 后，walk 28.9-39.9ms，与之前的 16.9-28.7ms 无差异。原因是这些往返只对
 "有 contents 的层"被省掉，而这类层本来就少。已回退。
+
+## 重大发现：绘制 99 次，只上屏 19 帧（第 210 轮）
+
+用 `RefreshEstablishedWindow` 的进入/退出时间戳做端到端测量（`HarmoniosSpan`），
+第一次拿到了"绘制内部"与"绘制间隙"的分离数据：
+
+| 指标 | 中位 | min | max |
+| --- | ---: | ---: | ---: |
+| 绘制内部耗时 | **34.1ms** | 2.4ms | 77.3ms |
+| 绘制间隙（等待客体） | **19.2ms** | 3.8ms | 23.8ms |
+| **帧总间隔** | **44.5ms** | 24.3ms | 98.1ms |
+
+**过渡期真实帧率约 22.5fps（最快 41fps），不是此前一直认为的 7.8fps。**
+
+### 此前"130ms/帧"的测量错在哪
+
+之前用 `PresentInternal` 的日志时间戳算间隔。但呈现是**异步**的（worker 线程 +
+双缓冲 + 异步读回），`PresentInternal` 打点的时间受到排队影响，反映的是
+"呈现完成的节奏"而不是"绘制开始的节奏"。改用绘制入口/出口打点后，真实
+节奏是 44.5ms。
+
+### 更关键的发现：绘制 99 次，只有 19 帧上屏
+
+一次完整过渡的计数：
+
+```
+scenePaints      +99
+validFrameCount  +19
+```
+
+**绘制了 99 次，只有 19 帧真正提交到屏幕。** 这才是目标里"paints 饥饿"
+的真实含义——不是没画，而是**画了但没上去**。
+
+`validFrameCount` 由 `hm_frame_diagnostics_record_visibility` 递增，只在
+`PresentInternal` 真正把帧交给 surface 时计数。99 → 19 说明约 **81% 的
+绘制结果被丢弃或覆盖**。
+
+可能原因（待查）：
+- 双缓冲 in-flight 限流导致后到的帧覆盖先到的
+- `sceneNeedsFrame` / 脏区判定的门控让部分绘制没有进入呈现
+- present worker 的 `textureBusy` 抢占
+
+**这是比 relinker 更值得攻击的点**：如果能把 99 次绘制中的大部分变成
+真实上屏帧，帧率会直接由 19/6s ≈ 3fps 提升到接近绘制速率。
