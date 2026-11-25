@@ -7318,3 +7318,56 @@ A/B 开关**（`harmonios-no-rent`，内容 0=禁用租用）直接对照：
 `harmonios-no-rent` 开关**初版用"文件存在即禁用"**，写内容 0 无效；而且
 该文件一旦存在，`rm` 在设备上因权限失败，必须靠**覆写内容**来控制。
 改成读内容后正常。这类控制文件最好一律读内容而不是看是否存在。
+
+## 零拷贝设为默认后：单 App 通过，双 App 5 分钟崩溃（第 10 轮）
+
+### 单 App 正式验收通过
+
+| 冷启 | 结果 | 圆角 |
+| --- | :---: | :---: |
+| 1 | **10/10** | **5/5** |
+| 2 | **10/10** | **5/5** |
+
+### 性能（干净环境下 5 个样本）
+
+```
+单帧 81.6 / 104.1 / 104.3 / 106.2 / 114.5 ms，中位 104.1ms
+渲染 62.5-71.8ms
+```
+
+### ⚠️ 双 App 5 分钟：guest B 崩溃
+
+```
+guest 1000: running=true
+guest 1001: running=false  status=dyld-execution-fault  signal=11
+A: 801 回执 ticks→308
+B: 561 回执 ticks→228（崩溃前）
+```
+
+**这是零拷贝引入的回归。** 单 App 稳定，双 App 一个 guest 崩。
+
+### 疑似原因（未验证）
+
+`hm_present_rent` 把 buffer 停在 `handle.rented: Mutex<Option<Vec<u8>>>`，
+主线程渲染完 `offer_rented` 取走。但**渲染是主线程串行进行的**，
+如果两个 guest 的 `RefreshEstablishedWindow` 交替执行，而 buffer 池的
+回收/复用时机与 worker 的 present 重叠，可能出现**一块 buffer 同时被
+下一个 frame 渲染覆盖、又被 worker 读取**——单 App 时帧率足够低不触发，
+双 App 时两个 guest 交替渲染就撞上了。
+
+### 已回退
+
+回到 `artifacts/rust/seg4`（零拷贝已生效但未设默认？实际是**租用生效前**的
+稳定版），单 App 3/3 通过。零拷贝默认化的改动保留在 git stash。
+
+### 结论
+
+**零拷贝移交功能正确、单 App 更快，但破坏双 App 会话隔离。**
+在解决 buffer 生命周期与多会话并发之前，不能设为默认。
+
+### 下一步
+
+复现路径明确：双 App + 零拷贝 + 5 分钟。需要：
+1. 给每个 session 的 buffer 池加**引用计数**，present 未完成前不回收
+2. 或让 worker 在自己的线程上渲染（真正异步），主线程完全交出 buffer
+3. 复验双 App 至少 5 分钟
