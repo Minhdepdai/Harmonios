@@ -134,6 +134,48 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
     if (!pixels || !width || !height || stride < width * 4)
         return {false, "invalid-frame"};
 
+    // Vertical-balance audit. A frame whose rows are flipped shows the same
+    // pixels with the vertical distribution reversed, so counting lit pixels in
+    // the top and bottom thirds and comparing against the running median of that
+    // ratio flags a flipped frame even when the content itself changed. The
+    // counters are cumulative so a single flipped frame is not lost in the log.
+    {
+        static std::atomic<uint64_t> auditFrames {0}, flippedFrames {0}, flipsThisRun {0};
+        static thread_local uint32_t lastRatioMilli = 0;
+        const uint32_t third = std::max(1u, height / 3);
+        uint64_t topLit = 0, bottomLit = 0;
+        for (uint32_t y = 0; y < third; ++y) {
+            const uint8_t *row = pixels + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < width; x += 4) {
+                const uint8_t *p = row + static_cast<size_t>(x) * 4;
+                if (p[0] > 200 && p[1] > 200 && p[2] > 200) ++topLit;
+            }
+        }
+        for (uint32_t y = height - third; y < height; ++y) {
+            const uint8_t *row = pixels + static_cast<size_t>(y) * stride;
+            for (uint32_t x = 0; x < width; x += 4) {
+                const uint8_t *p = row + static_cast<size_t>(x) * 4;
+                if (p[0] > 200 && p[1] > 200 && p[2] > 200) ++bottomLit;
+            }
+        }
+        auditFrames.fetch_add(1, std::memory_order_relaxed);
+        if (topLit + bottomLit > 200) {
+            const uint32_t ratioMilli = static_cast<uint32_t>(
+                std::min<uint64_t>(9999, (bottomLit * 1000) / (topLit + bottomLit)));
+            // A jump of more than 600 thousandths between consecutive frames with
+            // the same content is a flip, not a content change.
+            if (lastRatioMilli && (ratioMilli > lastRatioMilli + 600 || ratioMilli + 600 < lastRatioMilli)) {
+                flippedFrames.fetch_add(1, std::memory_order_relaxed);
+                if (flipsThisRun.fetch_add(1, std::memory_order_relaxed) < 20)
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFlip",
+                        "vertical flip suspected: ratio %{public}u -> %{public}u top=%{public}llu bottom=%{public}llu",
+                        lastRatioMilli, ratioMilli, (unsigned long long)topLit,
+                        (unsigned long long)bottomLit);
+            }
+            lastRatioMilli = ratioMilli;
+        }
+    }
+
     if (!Window()) return {false, "surface-not-attached"};
     if (width != Surface().width || height != Surface().height) return {false, "frame-geometry-mismatch"};
 

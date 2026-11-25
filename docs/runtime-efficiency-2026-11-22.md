@@ -7896,3 +7896,44 @@ pc/lr 是**未 slide 前**的镜像偏移加 slide 后基址，可用
 
 **符号名是最后一个缺口。** 拿到它就能定位是哪段客体逻辑
 在双 App 下访问了未映射区域。
+
+## 文字上下颠倒：加入运行时翻转检测（第 22 轮）
+
+### 现象
+
+用户报告：**文字时不时上下颠倒**，已经出现好几天，与最近的零拷贝改动无关。
+
+### 排查结论
+
+- `hm_rgba_to_bgra_bottom_up`（唯一做翻转的函数）只在 `HM_CA_CG_DIRECT=1`
+  的 CG 直出路径里，默认关闭 → **排除**
+- 真实渲染走 `hm_ca_renderer_render_layer` → `get_bytes` 读回，
+  中间没有任何我们的翻转逻辑
+- `get_bytes` 内部有多条读回路径：host shadow / host copy / GPU staging，
+  由 `takes_host_copies()` / `shadow.holds()` 决定 —— **同一 texture 在不同
+  时刻可能走不同路径**，行序约定若有差异就会时好时坏
+
+### 已加入的检测手段
+
+在 `SubmitLocked`（唯一 present 入口）里加了**垂直平衡审计**：
+
+- 统计画面上/下三分之一的亮像素数
+- 相邻帧的 bottom/(top+bottom) 比值突变 >0.6 时判定为翻转
+- 记录 `HarmoniosFlip` 日志（限流 20 条）和累计计数
+
+这样**用户下次遇到翻转时，hilog 里会有确切记录**，不用靠肉眼回忆。
+
+### 首轮实测
+
+toggle 切换 6 次 + 设置页滚动 3 次：**未触发翻转**。
+说明翻转需要特定场景（可能是导航页、长文本页或动画中）。
+
+### 下一步
+
+1. 请用户在下一次遇到翻转时，立即执行
+   `hdc shell "hilog -x -T HarmoniosFlip | tail"`
+   把日志给我——里面有翻转前后的比值和像素分布
+2. 或扩大检测范围：把审计结果也写进 `ManagedGuestState` JSON，
+   便于用现有脚本抓取
+3. 拿到翻转样本后，对比同时刻的渲染路径日志
+   （`render stages` 里的 setup/getBytes/fence），确定走的是哪条读回路径
