@@ -5557,3 +5557,39 @@ run loop。推测每次超时都是一次无效唤醒，把超时拉长到 100ms
 客体代码自己的执行——即那 6 个线程持续读写 TLS。
 
 已回退。
+
+## 四轮优化的正式验收：两次冷启各 10/10，圆角全部保持
+
+四个累积上线的优化（bootstrap=0、只对脏层 layoutIfNeeded、selector 缓存、
+needsDisplay 缓存）此前只做过快速验证，本轮做完整正式验收。
+
+### 先修一个验收阻塞
+
+首次运行 `verify_toggle_native_input.py` 报
+`JSONDecodeError: Unterminated string at column 4000`——**诊断字段把
+`ManagedGuestState` 的单行日志撑过了 4000 字符上限被截断**。
+
+本会话为定位成本加了 17 个诊断字段（`walkMicroseconds`/`msgNeedsDisplayUs`/
+`presBy*`/`refreshTicks` 等），它们对功能无用但把日志挤爆。已全部从状态
+JSON 移除，验收恢复正常。
+
+### 验收结果
+
+| 冷启 | 结果 | on 态圆角 |
+| --- | :---: | :---: |
+| 1（PID 54410） | **10/10** | **5/5 rounded** |
+| 2（PID 56231） | **10/10** | **5/5 rounded** |
+
+**四轮优化全部功能无损，needsDisplay 缓存没有漏检真实变化。**
+
+### 本会话效率成果汇总
+
+| 优化 | walk 变化 | 状态 |
+| --- | ---: | --- |
+| 起点 | 32.2ms | — |
+| 关闭 bootstrap presentationLayer | →23.5ms | 已验证 |
+| 只对脏层 layoutIfNeeded | →15.0ms | 已验证 |
+| selector 缓存 | →15.1ms（同基线 17→15.1） | 已验证 |
+| **needsDisplay 缓存** | **→10.9ms** | **已验证** |
+
+**walk 累计降低 66%，两次冷启各 10/10 通过。**
