@@ -5491,3 +5491,32 @@ needsDisplay 平均每次 254us
 
 要真正提升帧率，必须让客体的更新回调更密集——而驱动通道已证
 无法触发回调（`post_scene_event` 只唤醒 XPC，不发事件）。
+
+### 尝试：强制 requiresContinuousUpdates —— 绘制被饿死，已回退
+
+上节确认 `UIUpdateLink` 的 `requiresContinuousUpdates` 为 **false**
+（日志 `count=3 continuous=0`），这解释了为什么请求了 60-120Hz 却只拿到
+约 150ms 的更新节拍。
+
+尝试把它设为 true（`harmonios-no-continuous=1` 可关闭）：
+
+```
+更新阶段: count=3 continuous=1      ← 设置成功
+一次过渡:  2 帧，间隔 1319ms        ← 比改动前差得多
+功能:      0/4 通过，scenePaints=1   ← 绘制几乎停止
+```
+
+**持续更新让系统饱和，我们的绘制路径被饿死**，功能完全失效。已回退，
+恢复 6/6。
+
+### 为什么这条路不通
+
+`requiresContinuousUpdates=true` 会让 UIKit 每 8-16ms 就跑一次完整更新
+阶段，而每次更新都会触发我们的 walk + 渲染提交。在客体执行速度受限
+（大量 TLS trap 占用）的前提下，这个频率无法被消化，结果是更新阶段
+互相挤占，实际绘制帧反而更少。
+
+**这说明帧率的上限不是"客体不知道要更新"，而是"客体消化不了更快的更新"。**
+在当前客体执行效率下，150ms 的节拍是它能维持的节奏。
+
+已回退到 `fb8a1e2` 的构建（needsDisplay 缓存 + 三个此前优化）。
