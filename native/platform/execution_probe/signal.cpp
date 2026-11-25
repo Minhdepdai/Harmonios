@@ -384,6 +384,15 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;
         auto &session=CurrentSession();
         session.lastSignalPc.store(registers.pc,std::memory_order_relaxed);
+        // Offset of the faulting pc inside the app image, which is what maps to
+        // a symbol in the IPA. The guest-code base covers the shared cache; the
+        // app lives in its own mapping at targetBase.
+        if (activeGuest && activeGuest->targetBase) {
+            session.lastSignalTargetOffset.store(
+                registers.pc >= reinterpret_cast<uintptr_t>(activeGuest->targetBase)
+                    ? registers.pc - reinterpret_cast<uintptr_t>(activeGuest->targetBase) : ~0ULL,
+                std::memory_order_relaxed);
+        }
         session.lastSignalLr.store(registers.regs[30],std::memory_order_relaxed);
         session.lastSignalAddress.store(info?reinterpret_cast<uintptr_t>(info->si_addr):0,std::memory_order_relaxed);
         session.lastSignalNumber.store(number,std::memory_order_relaxed);

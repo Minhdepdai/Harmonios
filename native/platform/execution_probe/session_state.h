@@ -219,6 +219,8 @@ struct GuestSessionState {
 #endif
     std::atomic<uint64_t> velocitySampleCount {0};
     std::atomic<uint64_t> signalCount {0},lastSignalPc {0},lastSignalLr {0},lastSignalAddress {0},lastSignalNumber {0};
+    // pc minus the app-image base, for symbolising against the IPA.
+    std::atomic<uint64_t> lastSignalTargetOffset {~0ULL};
     std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
     XpcServiceNameAudit xpcServiceNames[32] {};
     size_t xpcServiceNameCount=0, xpcServiceNameDropped=0;

@@ -258,6 +258,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"segN\":"<<session.segN.load()
        <<",\"sigPc\":"<<session.lastSignalPc.load()
        <<",\"sigLr\":"<<session.lastSignalLr.load()
+       <<",\"tgtOff\":"<<session.lastSignalTargetOffset.load()
        <<",\"sigAddr\":"<<session.lastSignalAddress.load()
        <<",\"sigN\":"<<session.lastSignalNumber.load()
        <<",\"sigLoaded\":"<<session.lastFaultLoaded.load()
