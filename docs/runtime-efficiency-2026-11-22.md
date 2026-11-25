@@ -5108,3 +5108,28 @@ walk = 35 × 0.04ms = 1.4ms（当前 31.6ms）
 `walkRasterized` 恒为 0，说明 `bounds`+`contentsScale`+`contents` 三元组
 （约 3 次消息，19%）只用于一个从不成立的判断，可以把栅格化判定延后到
 确实需要时再做。
+
+### 尝试：延迟 bounds/scale/contents 读取 —— 无收益，已回退
+
+按上一节的推算，`bounds`+`contentsScale` 三元组每层约 2-3 次消息（占
+16 次里的 12-19%），且 `walkRasterized` 恒为 0 说明栅格化分支从不触发，
+理论上可以延迟读取。
+
+两次尝试：
+
+1. **给 `contents == nullptr` 的层加缓存快速路径**（跳过 bounds/scale 比对）
+2. **把 `bounds`/`contentsScale` 从 walk 的 facts 读取中移除**，让
+   `RasterizeBackingStore` 在缓存未命中时自行读取
+
+真机结果：**walk 仍为 31.5ms/次**（改动前 31.6ms），无改善。
+
+**结论：每层 0.04ms 的成本不是均摊在 16 次消息上的。** 省掉 2 次消息应该
+是 12.5%，但实测落在噪声内，说明成本集中在少数层或少数特定消息上
+（最可能是 `contents` 对大图层的引用计数，或 `sublayers`/`count` 对宽层
+数组的处理），而不是均匀分布。
+
+**下一步应测量单条消息的实际成本分布**，而不是继续按"消息条数"推算。
+可以给几个候选消息（`frame`/`contents`/`sublayers`/`count`/
+`presentationLayer`）各自加累计计时，找出真正的成本集中点。
+
+已回退，功能 4/4 通过。
