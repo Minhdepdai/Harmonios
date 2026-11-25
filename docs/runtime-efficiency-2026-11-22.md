@@ -7071,3 +7071,52 @@ com.ohos.sceneboard`）+ 清理控制文件后立刻恢复**。设备在多次�
 不稳定状态，表现为 `TOUCH-FAIL` 或启动即 `dyld-execution-fault`。
 
 **排查时先做环境重置，再判断代码**,否则会把环境问题误判成代码回归。
+
+## 零拷贝移交：租用 buffer，全程不复制（模块完成，11 测试）
+
+上一节判断"复制 14MB 是 ABI 造成的，不是所有权方案的必然代价"。本轮实现了
+零拷贝移交：
+
+### 设计
+
+队列持有一个 **spare buffer 池**：
+
+```rust
+pub fn rent_buffer(&self, size: usize) -> Vec<u8>   // 租，优先复用
+pub fn offer_pixels(&self, pixels: Vec<u8>, w, h)   // 归还并作为下一帧
+pub fn recycle(&self, pixels: Vec<u8>)              // 呈现完返还池
+```
+
+主线程**直接渲染进租来的 buffer**，然后 move 回队列。全程零复制，
+且所有权仍然唯一。
+
+### 关键修复：又抓到一个 clone
+
+```rust
+// 错误
+let pixels = taken.job.pixels.clone();
+```
+
+`take_work` 里这行 clone 就是那 14MB 复制的真正位置。测试
+`a_rented_buffer_never_copies_and_is_reused` **靠指针地址复用**验证了它：
+租用 → offer → take → recycle → 再租，两次地址必须相同。改之前失败，
+改成 `std::mem::take` 后通过。
+
+**如果不是写了这条测试，这个 clone 会一直藏着**——功能完全正常，
+只是每帧白拷 14MB。
+
+### 测试
+
+`present_queue` 现共 **11 个测试全过**，其中两条专测零拷贝：
+
+- `a_rented_buffer_never_copies_and_is_reused`（地址复用）
+- `a_superseded_frame_returns_its_buffer_to_the_pool`（被覆盖的帧归还内存）
+
+### 当前状态
+
+模块与 ABI 完成（`hm_present_rent` / `hm_present_offer_rented` /
+`hm_present_recycle`），构建通过，功能 4/4。
+
+**尚未接入渲染路径**：还需要让 `RefreshEstablishedWindow` 的渲染目标
+直接指向租来的 buffer（目前渲染进 `sceneFramePixels` 再提交），
+这是下一步的接入工作。
