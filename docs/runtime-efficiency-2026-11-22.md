@@ -7871,3 +7871,28 @@ B 的 vm 分配没有异常多发。
 3. 对比崩溃 B 与稳定 B 的 `vmCalls` 分布（107 是崩溃时的，稳定时是多少）
 
 **已排除**：匿名槽位耗尽（vmEx=0）。
+
+## 第 20 轮收尾：下一步的具体操作
+
+符号化崩溃 pc（0x6055a5f9e0）需要客体 AOT 镜像的符号表：
+
+```bash
+# 客体 IPA 的原始镜像在 artifacts/multiguest-20261117/ 或类似位置
+# 需要用包含 symtab 的原始 MachO（非 AOT 包装）建符号索引
+ipsw dyld a2f <dyld_cache> -i <addresses.txt> -c <symbol_index> -j
+```
+
+pc/lr 是**未 slide 前**的镜像偏移加 slide 后基址，可用
+`hm_guest_registry_state` 里的 `sourceImageUuid` 找到对应 IPA，
+解包后 `ipsw macho info --symbols` 建表，再按
+`pc - g_guestBegin` 查符号。
+
+**已确认的事实链**（防丢失）：
+1. 崩溃点固定（pc≈lr 差 0xB8），第 4 次 data fault 不可恢复
+2. 地址 = 客体基址 + ~0x17F000000，页对齐，8MB 步进
+3. 不在 pager 管理页（loaded=0），vm 分配正常（vmEx=0, calls=107 与 A 相同）
+4. 二元结局：B 启动窗口内定生死（~60 回执阈值），无中途崩溃
+5. 缓存已全部 per-session；基线（无零拷贝）也崩
+
+**符号名是最后一个缺口。** 拿到它就能定位是哪段客体逻辑
+在双 App 下访问了未映射区域。
