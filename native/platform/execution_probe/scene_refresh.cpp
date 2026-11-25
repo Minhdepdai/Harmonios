@@ -181,8 +181,21 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     if (!context) return false;
     // Reflect image rows only. Model geometry, cap insets, contentsRect,
     // contentsCenter and the UIKit-owned flip flags remain untouched.
-    translate(context, 0, double(height));
-    scale(context, 1, -1);
+    //
+    // A/B: harmonios-no-image-flip=1 draws without the reflection, which is how
+    // to tell whether a layer that arrives upside down was flipped here or
+    // upstream.
+    static const bool reflectRows = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-image-flip", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file);
+        return !(parsed && value == 1);
+    }();
+    if (reflectRows) {
+        translate(context, 0, double(height));
+        scale(context, 1, -1);
+    }
     draw(context, {{0, 0}, {double(width), double(height)}}, contents);
     void *image = makeImage(context);
     release(context);

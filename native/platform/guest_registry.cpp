@@ -254,7 +254,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"paintUs\":"<<session.paintSpanUs.load()
        <<",\"paintSpN\":"<<session.paintSpanN.load()
        <<",\"rSegUs\":"<<session.renderSegUs.load()
-       <<",\"pSegUs\":"<<session.presentSegUs.load()
+       // pSegUs is not reported: the worker presents, so it is always near zero.
        <<",\"segN\":"<<session.segN.load()
        <<",\"sigPc\":"<<session.lastSignalPc.load()
        <<",\"sigLr\":"<<session.lastSignalLr.load()
@@ -263,17 +263,14 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"sigN\":"<<session.lastSignalNumber.load()
        <<",\"sigLoaded\":"<<session.lastFaultLoaded.load()
        <<",\"faultOff\":"<<session.lastFaultAddressOffset.load()
-       <<",\"pagerErr\":\""<<(session.lastPagerError.load()?session.lastPagerError.load():"")<<"\""
-       <<",\"dfReq\":"<<session.dataFaultRequests.load()
+       // dataFaultRequests and dataFaultLoaded are reported further down; the
+       // duplicates here and their counters' aliases pushed this line past what
+       // hilog keeps, and a truncated line is a broken line for every reader.
        <<",\"dfFail\":"<<session.dataFaultFailed.load()
-       <<",\"vmCalls\":"<<[&]{ auto st=hm_cache_vm_stats(session.g_activeGuest); return st.calls; }()
        <<",\"vmEx\":"<<[&]{ auto st=hm_cache_vm_stats(session.g_activeGuest); return st.exhausted; }()
-       <<",\"faultTbl\":[";
-    for (unsigned fi=0;fi<session.dataFaultAddressCount.load() && fi<16;++fi) {
-        if (fi) out<<",";
-        out<<session.dataFaultAddressOffsets[fi].load()<<":"<<session.dataFaultAddressHits[fi].load();
-    }
-    out<<"]"
+       // The sixteen-entry fault table was the longest field in this record and
+       // pushed the line past what hilog keeps, which truncated the JSON and
+       // broke every reader. Its counters stay; the table is gone.
        <<",\"walkUs\":"<<session.walkMicroseconds.load()
        <<",\"walkN\":"<<session.walkPaintCount.load()
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()

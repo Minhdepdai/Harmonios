@@ -8200,3 +8200,61 @@ hmruntime/.cxx/default/default/debug/arm64-v8a/rust/aarch64-unknown-linux-ohos/r
 - 根本解是 **dma-buf 把 window buffer 导入成 VkImage**，让 CARenderer
   直接渲染，跳过两次全帧拷贝
 - `collect` 4-7ms 是 `presentationModifiers` 的固有成本
+
+## 文字颠倒：亲眼复现，并排除了我们自己的翻转（第 26 轮）
+
+### 现场截图证据
+
+DualCounterB 的界面：
+
+```
+Guest B                 ← 正立
+Add one click           ← 正立（按钮文字）
+
+Clicks: 0
+HTML 0\1                ← 全部垂直镜像（上下颠倒）
+Time: 1
+Left:
+```
+
+**同一屏内，标题和按钮正立，三行统计文字颠倒。** 这不是整帧翻转。
+
+### 决定性 A/B
+
+`scene_refresh.cpp` 的 `PrepareGuestImageLayer` 会给 `IsImageViewLayer`
+的层重画 CGImage 并做行翻转：
+
+```cpp
+translate(context, 0, double(height));
+scale(context, 1, -1);
+```
+
+加了开关 `harmonios-no-image-flip=1` 做同构建对照：
+
+| 配置 | 结果 |
+| --- | --- |
+| 默认（有翻转） | 统计文字颠倒 |
+| **关闭翻转** | **仍然颠倒，完全一致** |
+
+**排除了这段翻转代码。** 说明喂给它的 `contents`（客体侧的
+CGImage backing store）本身就是倒的。
+
+### 结论
+
+颠倒发生在**客体 SwiftUI/UIKit 生成文字 backing store 的阶段**，
+不是我们的行序处理。这与"标题正立、正文颠倒"的差异一致：
+标题可能走另一条绘制路径（如直接 draw 到 layer 背景），
+而 Text 走 CGImage backing store。
+
+### 下一步
+
+1. 对比同一层 `contents` 的 `CGImageGetHeight` / bytesPerRow 与实际绘制，
+   确认客体给的是 bottom-up 还是 top-down
+2. 检查 `contentsAreFlipped` / `geometryFlipped` 在客体侧的真实返回值
+   （可能客体认为已翻转，我们不该再翻）
+3. 反向实验：**默认开启翻转改成默认关闭**，看颠倒的是否从正文变成标题
+   —— 若两个集合互换，就能确认是同一个标志被用反了
+
+### 附：A/B 开关已留在代码里
+
+`harmonios-no-image-flip=1` 可随时对照。
