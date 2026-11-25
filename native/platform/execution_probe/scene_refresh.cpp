@@ -949,8 +949,26 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             facts.scale = scaleMethod(current, selector("contentsScale"));
             facts.scaleValid = true;
         }
-        if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
+        // layoutIfNeeded costs about 6us per layer and does nothing for a
+        // clean one, but the walk calls it on all 1042 of them: 6.4ms of the
+        // 23.5ms walk. Only a layer the guest marked dirty can have pending
+        // layout, so the rest can be skipped. Off by default so the change can
+        // be A/B'd with the same build.
+        static const bool layoutAllLayers = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-layout-all", "r");
+            if (!file) return false;
+            int value = 0; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : false;
+        }();
+        if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout &&
+                (layoutAllLayers || dirty)) {
+            const auto ulStart = std::chrono::steady_clock::now();
             updateLayer(current, true);
+            using Ms = std::chrono::duration<double, std::milli>;
+            session.msgUpdateLayer.fetch_add(
+                uint64_t(Ms(std::chrono::steady_clock::now() - ulStart).count() * 1000.0),
+                std::memory_order_relaxed);
+        }
         // displayIfNeeded redraws backing stores; the deferred renderer reads
         // the committed tree, so skip it here and let the encode see the same
         // content. Layout (geometry) stays.
@@ -1056,6 +1074,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (trackable) {
             std::array<float, 4> key {px, py, pw, ph};
             {
+                const auto fdStart = std::chrono::steady_clock::now();
+                struct FdTimer { std::chrono::steady_clock::time_point t; std::atomic<uint64_t> &b;
+                    ~FdTimer() { using Ms = std::chrono::duration<double, std::milli>;
+                        b.fetch_add(uint64_t(Ms(std::chrono::steady_clock::now() - t).count() * 1000.0),
+                            std::memory_order_relaxed); } } fdTimer {fdStart, session.msgFrameDiff};
                 std::lock_guard<std::mutex> lock(frameDiffMutex);
                 const auto it = lastWindowFrames.find(current);
                 if (it != lastWindowFrames.end()) {

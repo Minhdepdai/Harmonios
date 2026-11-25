@@ -260,6 +260,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"presByBootstrap\":"<<session.presByBootstrap.load()
        <<",\"presByDirty\":"<<session.presByDirty.load()
        <<",\"presByMoving\":"<<session.presByMoving.load()
+       <<",\"msgFrameDiffUs\":"<<session.msgFrameDiff.load()
+       <<",\"msgUpdateLayerUs\":"<<session.msgUpdateLayer.load()
        <<",\"walkPresentation\":"<<session.walkPresentation.load()
        <<",\"walkMoved\":"<<session.walkMoved.load()
        <<",\"walkRasterized\":"<<session.walkRasterized.load()

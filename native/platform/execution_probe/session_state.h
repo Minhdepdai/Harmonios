@@ -65,6 +65,9 @@ struct GuestSessionState {
     std::atomic<uint64_t> msgCount {0}, msgPresentation {0}, msgNeedsDisplay {0};
     // Why presentationLayer is queried: which guard term is true.
     std::atomic<uint64_t> presByAlways {0}, presByBootstrap {0}, presByDirty {0}, presByMoving {0};
+    // Time in the walk that is not a guest message: the frame-diff map under
+    // its mutex, and the layout/display update calls.
+    std::atomic<uint64_t> msgFrameDiff {0}, msgUpdateLayer {0}, msgTail {0};
     std::atomic<uint64_t> walkMessagesTotal {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};

@@ -5220,3 +5220,45 @@ inFlight、cut-streak、facts 缓存、contents 前置、延迟 bounds）全部�
 
 按此前测得的模型（帧间隔 ≈ walk + 19ms 客体节拍），walk 从 32ms 降到
 22.5ms 应带来约 10ms 的帧间隔改善。
+
+## 第二次成功优化：只对脏层调 layoutIfNeeded，walk 23.5→15.0ms（-36%）
+
+关闭 bootstrap 后的成本分解（`HarmoniosSpan` walk 总 23.5ms）：
+
+| 项 | 耗时/帧 | 占比 |
+| --- | ---: | ---: |
+| `presentationLayer` | **0.00ms** | 已优化掉 |
+| **`updateLayer`（`layoutIfNeeded`）** | **6.41ms** | 27% |
+| `contents` / `sublayers` / `count` | 0.00ms | — |
+| 帧差分（`frameDiffMutex` + map） | 0.00ms | — |
+| **未归因** | **17.12ms** | 73% |
+
+`layoutIfNeeded` 每层约 6µs，1042 层共 6.41ms——**对一个干净层它什么都不做，
+但 walk 对所有层都调了**。
+
+### 改动
+
+只在 `dirty`（`needsDisplay` 为真）时调 `layoutIfNeeded`。
+`harmonios-layout-all=1` 可恢复旧行为做 A/B。
+
+### 真机结果
+
+| 指标 | 上一版 | **本版** |
+| --- | ---: | ---: |
+| **walk 耗时** | 23.5ms | **15.0ms** |
+| `updateLayer` | 6.41ms | **0.05ms** |
+| 功能验证 | — | **6/6 通过**，圆角保持 |
+| 2 分钟存活 | — | `running=true` |
+
+### 累计效果
+
+| 版本 | walk |
+| --- | ---: |
+| 优化前 | **32.2ms** |
+| 关闭 bootstrap 后 | 23.5ms (-27%) |
+| **只对脏层布局后** | **15.0ms (-53%)** |
+
+**walk 累计降低 53%**，两处改动都是"跳过对无变化层无意义的调用"，
+且都是先测准成本分布再动，而不是按调用条数推算。
+
+剩余 17.12ms 尚未归因——这是下一个要拆开的部分。
