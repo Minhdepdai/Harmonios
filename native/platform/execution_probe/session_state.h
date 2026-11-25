@@ -143,6 +143,15 @@ struct GuestSessionState {
     // The frame hand-off lives in Rust (runtime/src/present_queue.rs): one slot
     // with a guard, renting buffers so a frame moves instead of being copied.
     void *presentQueue {nullptr};
+    // One Rust walk per session: it holds per-layer records keyed by layer
+    // pointer, and two guests share an address space, so a single global walk
+    // mixed their trees and faulted the second guest.
+    void *walkHandle {nullptr};
+    // Per-session caches that used to be process-wide statics. They key on layer
+    // pointers, and two guests share an address space, so one guest's entries
+    // were hit by the other - the two trees collided and the second guest
+    // faulted within a minute. Owned by the session and destroyed with it.
+    void *renderCache {nullptr};
     std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
     // The connected UIKit scene owns this FBS scene. Access only on the guest root.

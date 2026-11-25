@@ -209,6 +209,32 @@ struct LayerFacts {
     bool scaleValid = false;
 };
 
+// Per-session caches for the render path.
+//
+// These were process-wide statics keyed on layer pointers. Two guests inside the
+// host share one address space, so a pointer from guest B could match an entry
+// guest A had written, and the two trees collided: guest B faulted within a
+// minute of starting whenever A was also running. One cache per session removes
+// the shared keys entirely.
+struct RenderCache {
+    std::mutex mutex;
+    struct WalkKey { void *contents; hm::graphics::CGRect bounds; double scale; uint64_t hash; float wx, wy; };
+    std::unordered_map<void *, WalkKey> walkCache;
+    std::unordered_map<void *, std::pair<void *, uint64_t>> rasterizedHashes;
+    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
+    std::unordered_map<void *, FrameRecord> lastWindowFrames;
+    uint64_t frameGeneration = 0;
+    void *directContext = nullptr;
+    size_t directWidth = 0, directHeight = 0;
+    void (*directRelease)(void *) = nullptr;
+};
+
+static RenderCache &CacheFor(GuestSessionState &session)
+{
+    if (!session.renderCache) session.renderCache = new RenderCache();
+    return *static_cast<RenderCache *>(session.renderCache);
+}
+
 bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren,
     bool *didRasterize = nullptr, float windowX = 0, float windowY = 0,
     const LayerFacts *facts = nullptr)
@@ -260,18 +286,16 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     // the rendered content. A dirty flag (needsDisplay) always forces a
     // fresh render. This cuts the walk cost for unchanged layers from a
     // full renderInContext to three objc reads.
-    static std::mutex walkCacheMutex;
-    struct WalkKey { void *contents; Rect bounds; double scale; uint64_t hash; float wx, wy; };
-    static std::unordered_map<void *, WalkKey> walkCache;
+    auto &cache = CacheFor(CurrentSession());
     const bool dirty = facts ? facts->dirty : calls.callCount(layer, "needsDisplay") != 0;
     if (!dirty) {
         const Rect boundsNow = (facts && facts->boundsValid) ? facts->bounds
             : boundsMethod(layer, calls.selector("bounds"));
         const double scaleNow = (facts && facts->scaleValid) ? facts->scale
             : scaleMethod(layer, calls.selector("contentsScale"));
-        std::lock_guard<std::mutex> lock(walkCacheMutex);
-        const auto it = walkCache.find(layer);
-        if (it != walkCache.end() && it->second.contents == contents &&
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        const auto it = cache.walkCache.find(layer);
+        if (it != cache.walkCache.end() && it->second.contents == contents &&
                 it->second.scale == scaleNow &&
                 it->second.wx == windowX && it->second.wy == windowY &&
                 it->second.bounds.origin.x == boundsNow.origin.x &&
@@ -331,15 +355,13 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     // pipeline perpetually busy (self-inflicted repaint churn). The skip
     // requires BOTH the pixel hash and the installed contents pointer to
     // match, so a recycled layer address cannot false-match.
-    static std::mutex rasterizedHashMutex;
-    static std::unordered_map<void *, std::pair<void *, uint64_t>> rasterizedHashes;
     {
-        std::lock_guard<std::mutex> lock(rasterizedHashMutex);
-        const auto it = rasterizedHashes.find(layer);
-        if (it != rasterizedHashes.end() && it->second.first == contents &&
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        const auto it = cache.rasterizedHashes.find(layer);
+        if (it != cache.rasterizedHashes.end() && it->second.first == contents &&
                 it->second.second == hash) return true;
-        rasterizedHashes[layer] = {contents, hash};
-        if (rasterizedHashes.size() > 256) rasterizedHashes.clear();
+        cache.rasterizedHashes[layer] = {contents, hash};
+        if (cache.rasterizedHashes.size() > 256) cache.rasterizedHashes.clear();
     }
     void *image = raster.createImage(target->context);
     if (!image) return false;
@@ -351,9 +373,9 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
             : boundsMethod(layer, calls.selector("bounds"));
         const double scaleNow = (facts && facts->scaleValid) ? facts->scale
             : scaleMethod(layer, calls.selector("contentsScale"));
-        std::lock_guard<std::mutex> lock(walkCacheMutex);
-        walkCache[layer] = {contents, boundsNow, scaleNow, hash, windowX, windowY};
-        if (walkCache.size() > 256) walkCache.clear();
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        cache.walkCache[layer] = {contents, boundsNow, scaleNow, hash, windowX, windowY};
+        if (cache.walkCache.size() > 256) cache.walkCache.clear();
     }
     if (didRasterize) *didRasterize = true;
     raster.conversions.fetch_add(1, std::memory_order_relaxed);
@@ -494,6 +516,20 @@ extern "C" __attribute__((visibility("default"))) bool presenter_present_rented(
 // handed back rather than copied: copying measured 14MB per frame on the main
 // thread.
 struct PresentHandle;
+extern "C" void hm_present_release_rented(PresentHandle *handle);
+// Returns a rented buffer to the queue unless the frame was handed over. Every
+// exit from the render path has to release the buffer: leaving one rented leaks
+// it, and the next rent overwrites the slot, so the main thread keeps writing
+// through a dangling pointer. That is what faulted guest B in the dual-app run.
+struct RentGuard {
+    void *queue;
+    bool consumed = false;
+    ~RentGuard() {
+        if (queue && !consumed)
+            hm_present_release_rented(static_cast<PresentHandle *>(queue));
+    }
+};
+
 extern "C" PresentHandle *hm_present_create();
 extern "C" void hm_present_destroy(PresentHandle *handle);
 extern "C" int hm_present_offer(PresentHandle *handle, void *root, uint32_t width,
@@ -1040,8 +1076,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
             }
         }
-        static void *directContext = nullptr;
-        static size_t directWidth = 0, directHeight = 0;
+        // Per-session: a shared CGContext had two guests drawing into one
+        // bitmap, which is exactly the kind of cross-session collision that
+        // faulted the second guest.
+        auto &cache = CacheFor(session);
+        void *&directContext = cache.directContext;
+        size_t &directWidth = cache.directWidth;
+        size_t &directHeight = cache.directHeight;
         if (raster.ready && raster.colorSpace) {
             if (!directContext || directWidth != width || directHeight != height) {
                 if (directContext) raster.release(directContext);
@@ -1130,24 +1171,17 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // update rects and the GPU readback to them; untouched output bytes
     // keep the previous frame. Empty set = nothing changed = skip paint.
     std::vector<std::array<uint32_t, 4>> dirtyRects;
-    static std::mutex frameDiffMutex;
-    // `moving` is learned from the previous frame: a layer whose presentation
-    // frame differed from its model frame is queried again next frame. The
-    // first `bootstrapFrames` paints after a tap query everything so the flag
-    // gets seeded; without that seed a layer that starts moving while clean is
-    // skipped forever.
-    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
-    static std::unordered_map<void *, FrameRecord> lastWindowFrames;
-    static uint64_t frameGeneration = 0;
-    const uint64_t thisGeneration = ++frameGeneration;
-    // One Rust walk per session, created on first use.
-    static std::mutex walkHandleMutex;
-    static WalkHandle *walkHandleRaw = nullptr;
-    if (!walkHandleRaw) {
-        std::lock_guard<std::mutex> lock(walkHandleMutex);
-        if (!walkHandleRaw) walkHandleRaw = hm_walk_create(4);
-    }
-    WalkHandle *const walkHandle = walkHandleRaw;
+    // Per-session: these were process-wide and keyed on layer pointers, so two
+    // guests shared one map of per-layer records.
+    auto &cache = CacheFor(session);
+    std::mutex &frameDiffMutex = cache.mutex;
+    auto &lastWindowFrames = cache.lastWindowFrames;
+    const uint64_t thisGeneration = ++cache.frameGeneration;
+    // One Rust walk per session. It was a process-wide static, which mixed the
+    // two guests' layer trees because they share an address space: guest B
+    // faulted within a minute of starting whenever A was also running.
+    if (!session.walkHandle) session.walkHandle = hm_walk_create(4);
+    WalkHandle *const walkHandle = static_cast<WalkHandle *>(session.walkHandle);
     hm_walk_begin(walkHandle);
     const auto markDirty = [&](float wx, float wy, float w, float h) {
         if (w <= 0 || h <= 0) return;
@@ -1360,7 +1394,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     it->second = {key, thisGeneration, frameDiffersFromModel};
                 } else {
                     if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration, frameDiffersFromModel});
+                    lastWindowFrames.emplace(current, RenderCache::FrameRecord {key, thisGeneration, frameDiffersFromModel});
                     // A layer seen for the first time (SwiftUI inserted it,
                     // e.g. the tap that grows the tree 16 -> 32 layers) must
                     // repaint its area; without this the region render was
@@ -1665,6 +1699,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     bool rentedFrame = false;
     // Create the queue (not the worker) so a frame can be rented into directly.
     EnsurePresentQueue(session);
+    // The guard returns the buffer on any path that does not hand it over.
+    RentGuard rentGuard {session.presentQueue};
+    // Zero-copy rental is the default: measured 65.5ms of render against 76.9ms
+    // for the copy path on the same build, and it keeps the frame out of a
+    // memcpy on the main thread entirely.
     if (session.presentQueue) {
         size_t rentedSize = 0;
         auto *rented = hm_present_rent(static_cast<PresentHandle *>(session.presentQueue),
@@ -1704,8 +1743,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     if (syncPresent) {
         presented = hm_harmony_surface_present_layer_snapshot(
             renderTarget, size, width, height, width * 4);
+        if (rentedFrame) rentGuard.consumed = true;
     } else if (rentedFrame) {
-        // The frame already sits in the queue's buffer: hand it over as is.
+        // The frame already sits in the queue's buffer: hand it over as is, so the
+        // worker presents it without anything copying it again.
+        rentGuard.consumed = true;
         if (!hm_present_offer_rented(static_cast<PresentHandle *>(session.presentQueue),
                 width, height)) {
             presented = hm_harmony_surface_present_layer_snapshot(

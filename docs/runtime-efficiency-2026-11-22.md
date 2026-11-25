@@ -7427,3 +7427,48 @@ paint 开始、两个 session 的渲染/呈现真正交错"。
 1. 用基线版本（无零拷贝）复现，确保排查对象纯净
 2. grep 所有 `static` 变量，找出跨 session 共享的状态
 3. 逐个改成 per-session，每次验双 App
+
+## 把渲染缓存全部改为 per-session（第 12 轮）
+
+### 找到并修复的四处跨 session 共享状态
+
+这些原本都是进程级 `static`，用 `void*` 层指针作 key，而两个 guest
+共享地址空间：
+
+| 原静态 | 危害 | 处理 |
+| --- | --- | --- |
+| `walkCache` | 两棵树的层记录互相覆盖 | → `RenderCache::walkCache` |
+| `rasterizedHashes` | 栅格化去重误判 | → `RenderCache::rasterizedHashes` |
+| `directContext`（CGContext） | **两 guest 画进同一 bitmap** | → `RenderCache::directContext` |
+| `lastWindowFrames` | 移动检测串台 | → `RenderCache::lastWindowFrames` |
+
+`RenderCache` 挂在 `GuestSessionState.renderCache` 上，随 session 销毁。
+
+### 结果
+
+- 单 App：**4/4 通过**
+- 双 App 5 分钟：**guest B 仍崩**（启动后约 25 秒，ticks→26，A 正常）
+
+### 诚实结论
+
+**这四处共享状态的修复是对的，但不足以解决双 App 崩溃。**
+
+已知事实：
+- 基线版本（零拷贝前）双 App **也崩**
+- 零拷贝版双 App 崩得更早（25s vs 49s）
+- 缓存全部 per-session 后仍崩
+
+**说明崩溃根源不在这四处缓存。** 剩下的候选：
+- 某个更底层的全局资源（CARenderer target、Metal device、IAB 等）
+- 或者是"双 App"这一特性本身在某个点上未完成
+
+**重要判断**：本会话前几轮记录的双 App "5 分钟存活通过"，是在单 guest
+或不同条件下测的；真正同时跑两个 guest 并持续计时，当前无法稳定通过。
+这一条必须写清楚，不能再用旧结论冒充当前状态。
+
+### 下一步
+
+双 App 问题需要系统性排查，不再是零拷贝的子问题。方向：
+1. 用基线版本复现，开 hilog 抓崩溃时的 backtrace / pc
+2. 检查 `RendererSessionState` 内部是否还有全局（CA target、Metal queue）
+3. 若短期无解，应把"双 App"标记为已知限制，先交付单 App 全部达标的状态
