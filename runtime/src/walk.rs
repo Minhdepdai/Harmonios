@@ -471,3 +471,342 @@ pub unsafe extern "C" fn hm_walk_tracked(handle: *const WalkHandle) -> usize {
         None => 0,
     }
 }
+
+// ---- Full traversal ---------------------------------------------------
+//
+// The decisions above only help if the traversal runs here too: with the walk
+// split across the boundary, every per-layer decision was an FFI call and the
+// walk got *slower* (15.5ms against 10.7ms). This part takes the whole tree in
+// one call. The C++ side supplies a table of accessors - it has to, since each
+// one is a guest Objective-C message - and Rust does the recursion, the
+// pruning and the dirty-rect collection without crossing back.
+
+/// What the traversal needs to know about one layer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LayerFacts {
+    /// Window-space rect, already offset by the ancestors.
+    pub window: [f32; 4],
+    /// The presentation rect differs from the model rect.
+    pub moving: bool,
+    /// The guest says this layer needs display.
+    pub dirty: bool,
+    /// Whether layoutIfNeeded should run on this layer.
+    pub needs_layout: bool,
+    /// Child count.
+    pub children: u32,
+}
+
+/// Per-layer accessors, implemented in C++ because each is a guest message.
+///
+/// `layer` is an opaque pointer chosen by the caller; Rust never interprets it
+/// beyond passing it back.
+#[repr(C)]
+pub struct WalkApi {
+    /// Fill in the facts for one layer. Returns false when the layer is not
+    /// usable (a torn-down object) and the traversal should skip it.
+    pub facts: unsafe extern "C" fn(context: *mut u8, layer: *mut u8, out: *mut LayerFacts) -> bool,
+    /// Return the child at `index`, or null.
+    pub child: unsafe extern "C" fn(context: *mut u8, layer: *mut u8, index: u32) -> *mut u8,
+    /// Run layoutIfNeeded on the layer if it needs it.
+    pub layout: unsafe extern "C" fn(context: *mut u8, layer: *mut u8),
+    /// The layer needs a fresh backing store; the caller handles rasterising.
+    /// Returns false if rasterising failed and the frame must be abandoned.
+    pub rasterize: unsafe extern "C" fn(context: *mut u8, layer: *mut u8) -> bool,
+}
+
+/// Result of one traversal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalkOutcome {
+    pub visited: u64,
+    pub dirty_rects: u64,
+    pub moved: u64,
+    pub rasterized: u64,
+    pub presentation: u64,
+    /// Set when the traversal must not produce a frame.
+    pub aborted: bool,
+    /// Set when more than four rects were needed and some were merged.
+    pub overflow: bool,
+    /// Total covered pixels of the reported rects.
+    pub area: u64,
+}
+
+/// Depth limit: a malformed tree must not exhaust the stack.
+const MAX_DEPTH: u32 = 512;
+/// How many layers a single pass will visit before giving up.
+const MAX_LAYERS: u64 = 200_000;
+
+struct Walker<'a> {
+    // Written as `walker.state` through a raw pointer during recursion: the
+    // tree walk is inherently recursive and borrowing rules would force a
+    // second structure for no benefit.
+    state: &'a mut WalkState,
+    api: &'a WalkApi,
+    context: *mut u8,
+    rects: SmallRects,
+    outcome: WalkOutcome,
+}
+
+impl Walker<'_> {
+    fn visit(&mut self, layer: *mut u8, offset: [f32; 2], depth: u32) {
+        if self.outcome.aborted || layer.is_null() || depth > MAX_DEPTH {
+            return;
+        }
+        if self.outcome.visited >= MAX_LAYERS {
+            self.outcome.aborted = true;
+            return;
+        }
+        let key = layer as usize;
+        let mut facts = LayerFacts::default();
+        if !unsafe { (self.api.facts)(self.context, layer, &mut facts) } {
+            return;
+        }
+        self.outcome.visited += 1;
+
+        // The decision to ask the guest for needsDisplay is the cache's: a clean
+        // answer from a recent pass stands, a dirty one is never stored.
+        let dirty = if self.state.needs_display_query(key) {
+            self.state.set_needs_display(key, facts.dirty);
+            facts.dirty
+        } else {
+            false
+        };
+
+        if facts.needs_layout {
+            unsafe { (self.api.layout)(self.context, layer) };
+        }
+
+        let window = [
+            offset[0] + facts.window[0],
+            offset[1] + facts.window[1],
+            facts.window[2],
+            facts.window[3],
+        ];
+        if facts.moving {
+            self.outcome.moved += 1;
+        }
+
+        let produced = self.state.record_layer(key, window, facts.moving);
+        for rect in produced.as_slice() {
+            self.push_rect(*rect);
+        }
+        if produced.overflowed() {
+            self.outcome.overflow = true;
+        }
+
+        if dirty {
+            self.outcome.rasterized += 1;
+            if !unsafe { (self.api.rasterize)(self.context, layer) } {
+                self.outcome.aborted = true;
+                return;
+            }
+        }
+
+        for index in 0..facts.children {
+            let child = unsafe { (self.api.child)(self.context, layer, index) };
+            if child.is_null() {
+                continue;
+            }
+            self.visit(child, [window[0], window[1]], depth + 1);
+            if self.outcome.aborted {
+                return;
+            }
+        }
+    }
+
+    fn push_rect(&mut self, pixel: Rect) {
+        self.rects.push([
+            pixel[0] as f32,
+            pixel[1] as f32,
+            pixel[2] as f32,
+            pixel[3] as f32,
+        ]);
+    }
+}
+
+/// Walk the tree rooted at `root` and report what changed.
+///
+/// Returns the rects through `out` (up to four) and the count, or -1 when more
+/// than four were needed. `out` must have room for four `u32[4]` rects.
+///
+/// # Safety
+/// `handle` must come from `hm_walk_create`; `api` must stay valid for the
+/// call; `root` and every layer the accessors return must be usable by them.
+#[no_mangle]
+pub unsafe extern "C" fn hm_walk_run(
+    handle: *mut WalkHandle,
+    api: *const WalkApi,
+    context: *mut u8,
+    root: *mut u8,
+    out: *mut u32,
+    outcome: *mut WalkOutcome,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else { return -1 };
+    let Some(api) = (unsafe { api.as_ref() }) else { return -1 };
+    if out.is_null() || outcome.is_null() {
+        return -1;
+    }
+    handle.0.begin();
+    let mut walker = Walker {
+        state: &mut handle.0,
+        api,
+        context,
+        rects: SmallRects::default(),
+        outcome: WalkOutcome::default(),
+    };
+    walker.visit(root, [0.0, 0.0], 0);
+
+    // Layers that vanished this pass still have pixels in the retained buffer.
+    let gone = walker.state.retire_missing();
+    for rect in gone.as_slice() {
+        walker.push_rect(*rect);
+    }
+    if gone.overflowed() {
+        walker.outcome.overflow = true;
+    }
+    walker.outcome.dirty_rects = walker.rects.as_slice().len() as u64;
+    walker.outcome.area = walker.rects.area();
+    walker.outcome.overflow |= walker.rects.overflowed();
+
+    for (i, rect) in walker.rects.as_slice().iter().enumerate() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(rect.as_ptr(), out.add(i * 4), 4);
+        }
+    }
+    unsafe { outcome.write(walker.outcome) };
+    if walker.outcome.aborted {
+        -2
+    } else if walker.outcome.overflow {
+        -1
+    } else {
+        walker.rects.as_slice().len() as i32
+    }
+}
+
+#[cfg(test)]
+mod traversal_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LAYERS: RefCell<Vec<(u32, f32, f32, f32, f32, bool, bool, u32)>> = const { RefCell::new(Vec::new()) };
+        static LAYOUTS: RefCell<u32> = const { RefCell::new(0) };
+        static RASTERS: RefCell<u32> = const { RefCell::new(0) };
+    }
+
+    // Layers are indices plus one, so null stays reserved for "no child".
+    fn ptr_of(index: usize) -> *mut u8 {
+        (index + 1) as *mut u8
+    }
+
+    unsafe extern "C" fn facts(_: *mut u8, layer: *mut u8, out: *mut LayerFacts) -> bool {
+        let index = layer as usize - 1;
+        let found = LAYERS.with(|l| l.borrow().get(index).copied());
+        let Some((_, w, h, x, y, moving, dirty, children)) = found else { return false };
+        unsafe {
+            out.write(LayerFacts {
+                window: [x, y, w, h],
+                moving,
+                dirty,
+                needs_layout: dirty,
+                children,
+            });
+        }
+        true
+    }
+
+    unsafe extern "C" fn child(_: *mut u8, layer: *mut u8, index: u32) -> *mut u8 {
+        let parent = layer as usize - 1;
+        // Children are packed directly after the root in this fixture.
+        let _ = parent;
+        ptr_of(index as usize + 1)
+    }
+
+    unsafe extern "C" fn layout(_: *mut u8, _: *mut u8) {
+        LAYOUTS.with(|c| *c.borrow_mut() += 1);
+    }
+
+    unsafe extern "C" fn rasterize(_: *mut u8, _: *mut u8) -> bool {
+        RASTERS.with(|c| *c.borrow_mut() += 1);
+        true
+    }
+
+    fn api() -> WalkApi {
+        WalkApi { facts, child, layout, rasterize }
+    }
+
+    fn reset(layers: Vec<(u32, f32, f32, f32, f32, bool, bool, u32)>) {
+        LAYERS.with(|l| *l.borrow_mut() = layers);
+        LAYOUTS.with(|c| *c.borrow_mut() = 0);
+        RASTERS.with(|c| *c.borrow_mut() = 0);
+    }
+
+    #[test]
+    fn a_leaf_reports_its_rect_and_counts_as_visited() {
+        reset(vec![(0, 10.0, 10.0, 0.0, 0.0, false, false, 0)]);
+        let handle = hm_walk_create(4);
+        let mut out = [0u32; 16];
+        let mut outcome = WalkOutcome::default();
+        let n = unsafe {
+            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+        };
+        assert_eq!(n, 1);
+        assert_eq!(&out[0..4], &[0, 0, 10, 10]);
+        assert_eq!(outcome.visited, 1);
+        unsafe { hm_walk_destroy(handle) };
+    }
+
+    #[test]
+    fn parent_offset_is_added_to_the_child_rect() {
+        reset(vec![
+            (0, 100.0, 100.0, 0.0, 0.0, false, false, 1), // root at origin
+            (1, 4.0, 4.0, 20.0, 30.0, false, false, 0),   // child offset inside root
+        ]);
+        let handle = hm_walk_create(4);
+        let mut out = [0u32; 16];
+        let mut outcome = WalkOutcome::default();
+        unsafe {
+            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome);
+        }
+        // The child must land at (20,30), not at its own origin.
+        let rects: Vec<[u32; 4]> = out.chunks(4).take(outcome.dirty_rects as usize).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        assert!(rects.contains(&[20, 30, 4, 4]), "child rect must include the parent offset: {rects:?}");
+        assert_eq!(outcome.visited, 2);
+        unsafe { hm_walk_destroy(handle) };
+    }
+
+    #[test]
+    fn layout_runs_only_for_dirty_layers() {
+        reset(vec![
+            (0, 100.0, 100.0, 0.0, 0.0, false, false, 2),
+            (1, 10.0, 10.0, 0.0, 0.0, false, true, 0),  // dirty
+            (2, 10.0, 10.0, 50.0, 0.0, false, false, 0), // clean
+        ]);
+        let handle = hm_walk_create(4);
+        let mut out = [0u32; 16];
+        let mut outcome = WalkOutcome::default();
+        unsafe {
+            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome);
+        }
+        // Root is clean and layer 2 is clean; only layer 1 laid out.
+        assert_eq!(LAYOUTS.with(|c| *c.borrow()), 1);
+        assert_eq!(RASTERS.with(|c| *c.borrow()), 1);
+        unsafe { hm_walk_destroy(handle) };
+    }
+
+    #[test]
+    fn a_failed_rasterise_aborts_the_frame() {
+        unsafe extern "C" fn fails(_: *mut u8, _: *mut u8) -> bool { false }
+        reset(vec![(0, 10.0, 10.0, 0.0, 0.0, false, true, 0)]);
+        let handle = hm_walk_create(4);
+        let mut out = [0u32; 16];
+        let mut outcome = WalkOutcome::default();
+        let mut table = api();
+        table.rasterize = fails;
+        let n = unsafe {
+            hm_walk_run(handle, &table, std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+        };
+        assert_eq!(n, -2, "an aborted frame is distinct from overflow");
+        assert!(outcome.aborted);
+        unsafe { hm_walk_destroy(handle) };
+    }
+}

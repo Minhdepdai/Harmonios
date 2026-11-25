@@ -6869,3 +6869,63 @@ Rust 遍历时调用回调取数据，判定全在 Rust 内部完成。
 
 **当前状态**：功能通过、单测齐全，性能回退 45%。是否保留取决于下一步
 能否把遍历也搬进来——搬完后 FFI 次数从"每层两次"降到"每帧一次"。
+
+## Rust 重写第三批：遍历本身搬进 Rust（第 267 轮）
+
+### 结构
+
+`runtime/src/walk.rs` 新增 `hm_walk_run`：一次调用完成整棵树遍历。
+
+```rust
+#[repr(C)]
+pub struct WalkApi {
+    facts: extern "C" fn(ctx, layer, out) -> bool,
+    child: extern "C" fn(ctx, layer, index) -> *mut u8,
+    layout: extern "C" fn(ctx, layer),
+    rasterize: extern "C" fn(ctx, layer) -> bool,
+}
+```
+
+C++ 只提供这 4 个"读一层属性/操作一层"的回调，**递归、判定、脏区收集
+全在 Rust 内部**。FFI 次数从"每层 2-3 次判定调用"降到"每层 4 次读取回调"
+（这些无法避免，因为每次都是客体 objc）。
+
+### 新增 4 个遍历单测
+
+```
+a_leaf_reports_its_rect_and_counts_as_visited
+parent_offset_is_added_to_the_child_rect
+layout_runs_only_for_dirty_layers
+a_failed_rasterise_aborts_the_frame
+```
+
+`parent_offset_is_added_to_the_child_rect` 这条尤其重要——父层偏移量
+必须累加到子层矩形上，这是脏区定位最容易错的地方。
+
+### 第一次尝试失败：漏了 presentationLayer
+
+Rust 遍历初版 **0/4 全失败**。原因：SwiftUI 动画移动的是
+**presentation layer**，而 model layer 不动。原 C++ 遍历读
+`presentationLayer` 的 frame，我的 Rust 版本只读了 model frame，
+于是动画位置永远是起点。
+
+补上后 **4/4 通过**。
+
+**这是本会话第三次在 presentationLayer 上踩坑**（前两次：查询成本 0.94ms、
+读根层崩溃）。它确实是这条路径上最关键也最容易遗漏的东西。
+
+### 真机性能
+
+| 配置 | 主线程单帧 | walk |
+| --- | ---: | ---: |
+| C++（基线） | 78.3ms | **10.7ms** |
+| Rust 仅判定 | 85.7ms | 15.5ms |
+| **Rust 完整遍历** | **75.0ms** | 14.4ms |
+
+**主线程单帧 75.0ms，优于 C++ 基线的 78.3ms（-4%）。**
+walk 本身 14.4ms 仍高于 10.7ms，因为 4 个回调仍有跨边界成本，
+但整体帧预算改善了。
+
+### 保留双路径
+
+`harmonios-no-rust-walk=1` 可回退到 C++ 遍历做 A/B。

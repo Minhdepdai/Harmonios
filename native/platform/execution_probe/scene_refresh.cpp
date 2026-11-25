@@ -474,6 +474,123 @@ extern "C" __attribute__((visibility("default"))) bool presenter_present(void *,
     return presented.success;
 }
 
+// Accessors for the Rust layer traversal (runtime/src/walk.rs, hm_walk_run).
+//
+// The traversal itself lives in Rust so that the per-layer decisions do not
+// each cross the boundary; what cannot move is reading a layer's properties,
+// because every read is a guest Objective-C message. These five callbacks are
+// that boundary, called once per layer per frame rather than once per decision.
+// Mirrors the Rust structures in runtime/src/walk.rs.
+struct WalkApiTable {
+    bool (*facts)(void *, void *, void *);
+    void *(*child)(void *, void *, uint32_t);
+    void (*layout)(void *, void *);
+    bool (*rasterize)(void *, void *);
+};
+struct WalkOutcomeTable {
+    uint64_t visited;
+    uint64_t dirtyRects;
+    uint64_t moved;
+    uint64_t rasterized;
+    uint64_t presentation;
+    bool aborted;
+    bool overflow;
+    uint64_t area;
+};
+extern "C" int hm_walk_run(WalkHandle *handle, const WalkApiTable *api, void *context,
+    void *root, uint32_t *out, WalkOutcomeTable *outcome);
+
+struct WalkContext {
+    GuestSceneCalls *calls;
+    GuestSessionState *session;
+    uint64_t paintStart;
+    bool backingReady;
+};
+
+extern "C" bool walk_facts(void *raw, void *layer, void *out)
+{
+    auto *context = static_cast<WalkContext *>(raw);
+    auto &calls = *context->calls;
+    struct Facts {
+        float window[4];
+        bool moving;
+        bool dirty;
+        bool needsLayout;
+        uint32_t children;
+    };
+    auto *facts = static_cast<Facts *>(out);
+    if (!layer) return false;
+    using GetRect = hm::graphics::CGRect (*)(void *, void *);
+    const auto frameMethod = reinterpret_cast<GetRect>(calls.lookup(layer, "frame"));
+    if (!frameMethod) return false;
+    const auto frame = frameMethod(layer, calls.selector("frame"));
+    facts->window[0] = frame.origin.x;
+    facts->window[1] = frame.origin.y;
+    facts->window[2] = frame.size.width;
+    facts->window[3] = frame.size.height;
+    using NeedsDisplay = bool (*)(void *, void *);
+    const auto needs = reinterpret_cast<NeedsDisplay>(calls.lookup(layer, "needsDisplay"));
+    facts->dirty = needs && needs(layer, calls.selector("needsDisplay"));
+    facts->needsLayout = facts->dirty;
+    // SwiftUI animates by moving the presentation layer while the model layer
+    // stays put, so the on-screen rect has to come from the presentation copy.
+    // Without this the walk reports the model position and the transition never
+    // shows - the first Rust traversal failed every check for exactly that
+    // reason.
+    facts->moving = false;
+    if (auto *presentation = calls.callObject(layer, "presentationLayer")) {
+        const auto pFrameMethod = reinterpret_cast<GetRect>(calls.lookup(presentation, "frame"));
+        if (pFrameMethod) {
+            const auto pf = pFrameMethod(presentation, calls.selector("frame"));
+            if (std::isfinite(pf.origin.x) && std::isfinite(pf.origin.y) &&
+                    pf.size.width > 0 && pf.size.height > 0) {
+                facts->moving = std::fabs(pf.origin.x - frame.origin.x) > 0.5f ||
+                    std::fabs(pf.origin.y - frame.origin.y) > 0.5f ||
+                    std::fabs(pf.size.width - frame.size.width) > 0.5f ||
+                    std::fabs(pf.size.height - frame.size.height) > 0.5f;
+                facts->window[0] = pf.origin.x;
+                facts->window[1] = pf.origin.y;
+                facts->window[2] = pf.size.width;
+                facts->window[3] = pf.size.height;
+            }
+        }
+    }
+    auto *children = static_cast<void *>(calls.callObject(layer, "sublayers"));
+    facts->children = children ? static_cast<uint32_t>(calls.callCount(children, "count")) : 0;
+    return true;
+}
+
+extern "C" void *walk_child(void *raw, void *layer, uint32_t index)
+{
+    auto *context = static_cast<WalkContext *>(raw);
+    auto &calls = *context->calls;
+    auto *children = static_cast<void *>(calls.callObject(layer, "sublayers"));
+    if (!children) return nullptr;
+    return calls.callObjects(children, "objectAtIndexedSubscript:",
+        reinterpret_cast<void *>(static_cast<uintptr_t>(index)));
+}
+
+extern "C" void walk_layout(void *raw, void *layer)
+{
+    auto *context = static_cast<WalkContext *>(raw);
+    auto &calls = *context->calls;
+    calls.callObject(layer, "layoutIfNeeded");
+}
+
+extern "C" bool walk_rasterize(void *raw, void *layer)
+{
+    auto *context = static_cast<WalkContext *>(raw);
+    auto &calls = *context->calls;
+    bool didRasterize = false;
+    if (!PrepareGuestImageLayer(calls, layer)) { context->backingReady = false; return false; }
+    if (!RasterizeBackingStore(calls, layer, false, &didRasterize, 0.0f, 0.0f, nullptr)) {
+        context->backingReady = false;
+        return false;
+    }
+    if (didRasterize) context->session->walkRasterized.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void *PresentWorkerMain(void *argument)
 {
     auto *session = static_cast<GuestSessionState *>(argument);
@@ -1232,8 +1349,31 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         for (unsigned long index = 0; index < count; ++index)
             self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
     };
-    displayTree(displayTree, layer, 0, 0);
-    if (!backingReady) return false;
+    // Rust traversal, on by default. The C++ one stays as the fallback while
+    // the two are compared: harmonios-no-rust-walk=1 selects it.
+    static const bool rustWalk = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-rust-walk", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return !(parsed ? value == 1 : true);
+    }();
+    if (rustWalk) {
+        static const WalkApiTable api {
+            &walk_facts, &walk_child, &walk_layout, &walk_rasterize };
+        WalkContext context { this, &session,
+            static_cast<uint64_t>(paintStageStart.time_since_epoch().count()), true };
+        uint32_t rects[16] {};
+        WalkOutcomeTable outcome {};
+        const int produced = hm_walk_run(walkHandle, &api, &context, layer, rects, &outcome);
+        if (produced == -2 || !context.backingReady) return false;
+        for (int i = 0; i < (produced > 0 ? produced : 0); ++i)
+            dirtyRects.push_back({rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3]});
+        session.walkVisited.fetch_add(static_cast<uint32_t>(outcome.visited), std::memory_order_relaxed);
+        if (outcome.moved) session.walkMoved.fetch_add(static_cast<uint32_t>(outcome.moved), std::memory_order_relaxed);
+    } else {
+        displayTree(displayTree, layer, 0, 0);
+        if (!backingReady) return false;
+    }
     {
         // Layers that disappeared this pass (SwiftUI tore them down) leave
         // their pixels behind in the retained buffer, so repaint the area
