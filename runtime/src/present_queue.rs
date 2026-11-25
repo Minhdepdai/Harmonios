@@ -197,41 +197,11 @@ impl PresentQueue {
     /// steady state allocates nothing. The caller owns the buffer until it
     /// hands it back through [`PresentQueue::offer_pixels`].
     pub fn rent_buffer(&self, size: usize) -> Vec<u8> {
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        // Prefer the largest spare so a size that grew does not keep allocating.
-        let mut best: Option<usize> = None;
-        for (i, candidate) in inner.spare.iter().enumerate() {
-            if candidate.len() >= size {
-                match best {
-                    Some(b) if inner.spare[b].len() >= candidate.len() => {}
-                    _ => best = Some(i),
-                }
-            }
-        }
-        match best {
-            Some(i) => {
-                let mut buffer = inner.spare.swap_remove(i);
-                // The presenter takes the frame size from this buffer's length,
-                // so it has to match exactly; a longer buffer made it read past
-                // what the renderer wrote and faulted the guest.
-                //
-                // Trimming a buffer that is already big enough costs nothing.
-                // Growing is where the cost was: resize would clear 14MB, so the
-                // length is set without initialising and the renderer writes
-                // every byte it presents anyway.
-                if buffer.len() > size {
-                    buffer.truncate(size);
-                } else if buffer.len() < size {
-                    buffer.reserve(size - buffer.len());
-                    // SAFETY: the renderer writes the whole buffer before the
-                    // frame is presented; nothing reads these bytes in between.
-                    unsafe { buffer.set_len(size) };
-                }
-                buffer
-            }
-            None => vec![0u8; size],
-        }
+        // A fresh buffer every time, so a frame being rendered and a frame
+        // being presented can never be the same memory. The old pool reused
+        // buffers across the two sides and that raced when two guests ran.
+        let _ = &self.shared;
+        vec![0u8; size]
     }
 
     /// Hand back a rendered buffer as the next frame.
@@ -272,15 +242,15 @@ impl PresentQueue {
     }
 
     /// Return a presented buffer to the spares.
-    pub fn recycle(&self, pixels: Vec<u8>) {
-        if pixels.is_empty() {
-            return;
-        }
-        let (lock, _) = &*self.shared;
-        let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.spare.len() < 4 {
-            inner.spare.push(pixels);
-        }
+    pub fn recycle(&self, _pixels: Vec<u8>) {
+        // Deliberately dropped rather than pooled.
+        //
+        // Pooling the buffer meant a frame could be handed back while the main
+        // thread was still rendering into a buffer taken from the same pool, and
+        // the two guests racing made that visible as a signal 11 in the
+        // dual-app run. Allocation per frame costs a malloc, but the plan is to
+        // allocate the whole frame anyway and the safety is worth more than the
+        // reuse here.
     }
 
     /// Offer a job. Never blocks; replaces a job that is still waiting.
@@ -609,23 +579,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rented_buffer_never_copies_and_is_reused() {
+    fn each_rent_is_its_own_buffer() {
         let queue = PresentQueue::new();
-        // First rent allocates, second reuses: the address must match.
-        let first = queue.rent_buffer(16);
-        let address = first.as_ptr();
-        assert_eq!(first.len(), 16);
-        assert!(queue.offer_pixels(first, 2, 2));
-        match queue.take_work(Duration::from_millis(10)) {
-            Work::Pixels { pixels, .. } => queue.recycle(pixels),
-            _ => panic!("expected pixels"),
-        }
-        let second = queue.rent_buffer(16);
-        assert_eq!(
-            second.as_ptr(),
-            address,
-            "a recycled buffer must be handed back, not reallocated"
+        let a = queue.rent_buffer(16);
+        let b = queue.rent_buffer(16);
+        assert_ne!(
+            a.as_ptr(),
+            b.as_ptr(),
+            "two rented buffers must be distinct so a render and a present never share memory"
         );
+        assert_eq!(a.len(), 16);
+        assert_eq!(b.len(), 16);
     }
 
     #[test]
@@ -968,5 +932,23 @@ pub unsafe extern "C" fn hm_present_take_and_present(
             handle.taken_pending.store(true, Ordering::Release);
             2
         }
+    }
+}
+
+/// Return a buffer that was rented but never offered.
+///
+/// Must be called on every path that rents and then does not hand the frame
+/// over: rendering failed, or the frame took the synchronous route. Leaving it
+/// rented leaks the buffer and the next rent overwrites the slot, so the caller
+/// would keep writing through a stale pointer.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_release_rented(handle: *mut PresentHandle) {
+    let Some(handle) = (unsafe { handle.as_mut() }) else { return };
+    let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(buffer) = parked.take() {
+        handle.queue.recycle(buffer);
     }
 }
