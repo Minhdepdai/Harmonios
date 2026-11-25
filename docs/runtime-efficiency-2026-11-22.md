@@ -6988,3 +6988,43 @@ present_queue 6 个测试全过（0.01s）
 
 **这正是把这段搬进 Rust 的意义**：不是为了跑得更快，而是让这类错误
 在测试里暴露，而不是在设备上变成"偶发崩溃"或"帧数不动"。
+
+## present_queue 接入尝试：功能失败，已回退（第 2 轮）
+
+把 Rust 队列接到实际路径时遇到两条路径分裂的问题：
+
+1. **第一次**：只改了 `SubmitRenderJob`（render job 路径），
+   `SubmitFrameToPresenter`（buffer 路径）仍用旧的 `slot.pending` +
+   `notify_one`，而 worker 已不再等那个条件变量 → buffer 路径的帧被丢弃。
+   结果 2/4（on 态不更新）。
+
+2. **第二次**：把两条路径都改成走 Rust 队列（null root 表示"像素已在
+   buffer 里"）。结果仍 3/6，on 态画面完全不更新（green 恒 0.000）。
+
+`present_queue.rs` 本身 6 个单测全过，问题在**接入**：
+worker 取到 null-root 的 job 时，读取 `slot.buffer` 的时序与主线程
+写入没有同步保证——`hm_present_offer` 只传了指针，buffer 内容
+仍靠 `slot.mutex` 保护，而两侧的加锁顺序不明确。
+
+**已回退到 `artifacts/rust/t4`（Rust presenter + Rust walk，4/4 通过）。**
+
+### 当前已生效的 Rust 化
+
+| 模块 | 状态 | 单测 |
+| --- | --- | ---: |
+| presenter（渲染线程契约） | ✅ 生效 | 5 |
+| walk（判定 + 遍历） | ✅ 生效 | 11 |
+| present_queue（交接队列） | ⚠️ 模块完成，**未接入** | 6 |
+
+### 接入前必须先解决的设计问题
+
+null-root 路径把"像素所有权"留在了 C++ 的 `slot.buffer`，而 Rust 队列
+只管理 job 生命周期。两侧对同一块 buffer 的访问没有统一的所有权规则，
+这正是 C++ 版本反复出错的地方。
+
+**正确做法**：让 Rust 队列持有 buffer 本身（`Vec<u8>`），
+`offer` 时把像素 move 进去，worker 取出的就是完整的一帧数据，
+不需要再回读 C++ 的 buffer。这样所有权唯一，不存在两侧竞争。
+
+这需要把 `SubmitFrameToPresenter` 的 `memcpy` 改为 move 进 Rust，
+是下一步要做的事。
