@@ -4375,6 +4375,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     std::memcpy(&markCall, reinterpret_cast<const void *>(at(0x1844c8e64)), 4);
     std::memcpy(&publishLoad, reinterpret_cast<const void *>(at(0x18451d9f8)), 4);
     if (markCall == 0x94f1c9e3 && publishLoad == 0xf9400d08) {
+        const auto collectStart = std::chrono::steady_clock::now();
         const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
         std::set<void *> groups;
         unsigned visited = 0;
@@ -4390,6 +4391,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 self(self, CallObjects(children, "objectAtIndex:", reinterpret_cast<void *>(i)), depth + 1);
         };
         visit(visit, rootLayer, 0);
+        const auto collectDone = std::chrono::steady_clock::now();
         // A pending group that is no longer dirty still has to advance its
         // animation to the current media time; publishing only dirty groups
         // left the thumb at the previous state's position on some taps.
@@ -4436,6 +4438,17 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                     (unsigned long long)target.frames.load(), groups.size(), published, frameTime);
         }
 #endif
+        {
+            using Ms = std::chrono::duration<double, std::milli>;
+            const auto collectDone2 = std::chrono::steady_clock::now();
+            static std::atomic<unsigned> collectLogs {0};
+            if (collectLogs.fetch_add(1, std::memory_order_relaxed) < 8)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCollect",
+                    "group collect=%{public}.1fms flush=%{public}.1fms layers=%{public}u groups=%{public}zu published=%{public}u",
+                    Ms(collectDone - collectStart).count(),
+                    Ms(collectDone2 - collectDone).count(),
+                    visited, groups.size(), published);
+        }
         if (!groups.empty()) Log("INFO", "CA bitmap audit frame=" + std::to_string(target.frames.load()) +
             " groups=" + std::to_string(groups.size()) + " published=" + std::to_string(published));
     }
