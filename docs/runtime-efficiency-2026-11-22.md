@@ -8729,3 +8729,43 @@ CARenderer 合成时按 CGImage 的行序解释它 → 上下颠倒
 `gravity`/`contentsAreFlipped`/`geometryFlipped`/`opaque`，
 设备解锁后看这些值，找真正区分条件。若是 `contentsFormat`，
 就能只对特定格式翻转，避免"全部翻倒"。
+
+## 一个被拒绝的"优化"：用 contents 指针跳过重绘（第 32 轮）
+
+### 想做什么
+
+`walk_facts` 让 CABackingStore 层每帧 dirty → 每帧都执行
+`renderInContext:`（昂贵）。想加个守卫：contents 指针没变就跳过重绘。
+
+### 为什么拒绝
+
+**`contents` 指针不变，不代表内容不变。** `CABackingStore` 是原地更新
+像素的对象——UIKit 重画文字时会直接写进同一个 backing store，
+指针完全不变。用指针判断"内容没变"会**永久冻结画面**。
+
+另外它还会和已有的 `rasterizedHashes` 冲突：那个 map 的 value 是
+`(contents, 像素hash)`，我若在绘制前写入 `(contents, 宽高杂凑)`，
+同一个 key 会有两套语义，后续判断全部错乱。
+
+**已回退，代码未变。**
+
+### 真正安全的做法（留给后续）
+
+`renderInContext:` 之后再算像素 hash（现有 408 行的做法），
+在 dirty 强制路径上先做一次廉价预判：
+
+- 若 `contents` 指针变了 → 一定重绘（新 backing store）
+- 若指针没变 → **仍要重绘**，但重绘后若 hash 相同，跳过 `setContents`
+  （现有逻辑已做）
+
+也就是说：**每帧重绘无法避免，但 `setContents` 的抖动可以避免**——
+这正是现有代码的现状。所以我的"优化"没有安全空间，
+除非能廉价地检测 CABackingStore 的内容变化（例如它自己的
+`-isDirty` 或 `-version`，需先探测是否响应）。
+
+### 代价与取舍
+
+每帧重绘 3-6 个文字层的成本仍在。若解锁后实测发现明显变慢
+（对比 `walkRasterized` 计数与渲染耗时），再考虑：
+1. 探测 CABackingStore 是否有内容版本号可用
+2. 或改用 `geometryFlipped` + 精确的层筛选条件（需 `HarmoniosLayerAudit` 的数据）
