@@ -143,7 +143,20 @@ bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image
 
 bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
 {
-    if (!IsImageViewLayer(calls, layer) || !calls.callCount(layer, "contentsAreFlipped")) return true;
+    // Any layer whose contents is a CGImage, not only a UIImageView's.
+    //
+    // Limiting this to UIImageView left SwiftUI's Text upside down: a label's
+    // backing store is a CGImage on a plain CALayer, so the reflection that
+    // makes CGImage rows read the way CARenderer wants never ran for it. The
+    // type check below still refuses anything that is not a CGImage, so a layer
+    // with other contents is untouched.
+    static std::atomic<unsigned> enterLogs {0};
+    const bool responds = calls.callCount(layer, "contentsAreFlipped") != 0;
+    if (enterLogs.fetch_add(1, std::memory_order_relaxed) < 20)
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosImgPrep",
+            "PrepareGuestImageLayer responds=%{public}d imageView=%{public}d", responds ? 1 : 0,
+            IsImageViewLayer(calls, layer) ? 1 : 0);
+    if (!responds) return true;
     void *contents = calls.callObject(layer, "contents");
     if (!contents) return RememberPreparedGuestImage(calls, layer, nullptr);
     using Dlsym = void *(*)(void *, const char *);
@@ -156,6 +169,15 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
     const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(symbol("CGImageGetTypeID"));
     if (!typeID || !imageTypeID) return false;
+    {
+        static std::atomic<unsigned> typeLogs {0};
+        const bool isImage = typeID(contents) == imageTypeID();
+        if (typeLogs.fetch_add(1, std::memory_order_relaxed) < 20)
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosImgPrep",
+                "contents typeID=0x%{public}llx cgimage=0x%{public}llx isImage=%{public}d",
+                (unsigned long long)typeID(contents), (unsigned long long)imageTypeID(),
+                isImage ? 1 : 0);
+    }
     if (typeID(contents) != imageTypeID()) return true;
     const auto widthFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetWidth"));
     const auto heightFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetHeight"));
@@ -349,6 +371,14 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     target->used = ++raster.epoch;
     raster.clear(target->context, {{0, 0}, {double(width), double(height)}});
     raster.save(target->context);
+    // A CGBitmapContext's origin is bottom left, so what it draws lands in the
+    // rows CARenderer reads as the bottom of the layer. Image layers were already
+    // reflected for that reason in PrepareGuestImageLayer; a rasterized
+    // CABackingStore was not, which left the Text of a SwiftUI label upside down
+    // while its CGImage-drawn siblings read normally. Reflect here so both
+    // content kinds arrive in the same row order.
+    raster.translate(target->context, 0, double(height));
+    raster.scale(target->context, 1, -1);
     raster.scale(target->context, scale, scale);
     raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
     calls.callObjects(layer, "renderInContext:", target->context);

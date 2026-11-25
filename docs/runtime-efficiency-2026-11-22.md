@@ -8258,3 +8258,50 @@ CGImage backing store）本身就是倒的。
 ### 附：A/B 开关已留在代码里
 
 `harmonios-no-image-flip=1` 可随时对照。
+
+## 文字颠倒根因锁定：contents 类型 0x56 ≠ CGImage（第 26 轮）
+
+### 完整证据链
+
+1. **同屏对比**：`Guest B`（正立）、`Add one click`（正立）都是
+   `contents=CGImage`；`Clicks/Time/Left`（颠倒）是 `contents=CABackingStore`
+2. **A/B 排除我们的翻转**：`harmonios-no-image-flip=1` 关闭
+   `PrepareGuestImageLayer` 的行反射后，颠倒**完全不变**
+3. **确认函数在跑**：`HarmoniosImgPrep` 日志 `responds=1 imageView=0` 出现 20 次
+   —— 函数被调用、`contentsAreFlipped` 响应正常，但原本因
+   `IsImageViewLayer` 为 false 而被排除（已放宽）
+4. **决定性**：加了 typeID 诊断后
+
+```
+typeID=0x55  cgimage=0x55  isImage=1   （8 次，走翻转）
+typeID=0x56  cgimage=0x55  isImage=0   （4 次，被 return true 跳过）★
+```
+
+**颠倒的那些层，contents 的类型是 `0x56`，不是 CGImage 的 `0x55`。**
+
+### 根因
+
+`CABackingStore` 不是标准 `CGImage`（typeID 0x55 vs 0x56）。当前代码：
+
+```cpp
+if (typeID(contents) != imageTypeID()) return true;   // 0x56 在这里被放过
+```
+
+所以 CABackingStore 的内容**从未被翻转**，而它对 CARenderer 的行序要求
+与 CGImage 相同 → 文字上下颠倒。
+
+### 下一步（需要谨慎）
+
+后续代码用 `CGImageGetWidth/Height/BitsPerComponent`、`CGContextDrawImage`，
+这些只接受标准 CGImage，直接把 0x56 传进去可能崩溃。两种安全做法：
+
+1. **先取 CGImage**：若 `CABackingStore` 响应 `-CGImage` 或
+   `-createImage`，先转成标准 CGImage 再走原逻辑
+2. **换一条路径**：对 0x56 类型不重画，而是改用它自己的绘制方式
+   （如 `renderInContext:`）并加行反射（已在本轮给 RasterizeBackingStore 加了，
+   但那些层 `dirty=0` 不会走栅格化）
+
+### 诊断开关
+
+`harmonios-no-image-flip=1` 可关闭翻转做对照。
+`HarmoniosImgPrep` 日志可看 responds/imageView/typeID。
