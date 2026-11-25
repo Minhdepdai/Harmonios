@@ -1391,9 +1391,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             const int flipped = readBool("contentsAreFlipped");
             const int geo = readBool("geometryFlipped");
             const int opaque = readBool("isOpaque");
+            // Which UIKit class owns the layer is the other candidate: a label
+            // drawn by UIKit and a label drawn by SwiftUI reach the renderer by
+            // different routes, and one of them comes out mirrored.
+            void *delegate = callObject(current, "delegate");
+            const char *owner = delegate
+                ? getClassName(getObjectClass(delegate)) : "nil";
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLayerAudit",
-                "guest=%{public}llu contents=%{public}s text=%{public}.40s contentsFormat=%{public}.0f contentsScale=%{public}.2f gravity=%{public}s contentsAreFlipped=%{public}d geometryFlipped=%{public}d opaque=%{public}d",
-                (unsigned long long)session.logicalPid, kind ? kind : "unknown",
+                "guest=%{public}llu owner=%{public}s contents=%{public}s text=%{public}.40s contentsFormat=%{public}.0f contentsScale=%{public}.2f gravity=%{public}s contentsAreFlipped=%{public}d geometryFlipped=%{public}d opaque=%{public}d",
+                (unsigned long long)session.logicalPid, owner ? owner : "nil", kind ? kind : "unknown",
                 value ? value : "nil", fl, cs, gravity ? gravity : "nil", flipped, geo, opaque);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Layer text audit guest=%{public}llu dirtyBefore=%{public}d dirtyAfter=%{public}d contents=%{public}s text=%{public}.160s",

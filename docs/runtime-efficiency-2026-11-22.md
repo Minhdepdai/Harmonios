@@ -8821,3 +8821,51 @@ bash /tmp/verify-all.sh
 
 **风险**：dirty 强制后文字层每帧重新栅格化，可能 +2-5ms。
 `walkRasterized` 计数可以量化这个成本。
+
+## 新假设：SwiftUI Text 与 UIKit Label 走不同绘制路径（第 36 轮）
+
+### 从截图量出来的事实
+
+在 `flipA.jpeg` 上精确测量每个文字块的尺寸：
+
+| 文字 | 宽 | 方向 |
+| --- | ---: | --- |
+| `Guest B` | 340 | 正立 |
+| `Clicks: 0` | 252 | 颠倒 |
+| `Time: 1` | 334 | 颠倒 |
+| `Add one click` | 978 | 正立 |
+
+**尺寸上没有规律**：正立的 `Guest B`（340）和颠倒的 `Time`（334）几乎一样宽。
+
+### 那么差别在哪
+
+从截图可直接观察到的更本质差别是**控件来源**：
+
+- `Guest B`（标题）、`Add one click`（按钮文字）→ **UIKit 控件**
+  （UILabel / UIButton），SwiftUI 通过 representable 或 UIKit 桥接绘制
+- `Clicks / Time / Left` → **SwiftUI 原生 Text**
+
+两者的 backing store 生成时机与坐标系可能不同，导致行序一个对、
+一个错。这也能解释为什么"给所有 CABackingStore 设 geometryFlipped"
+会把原本正立的也翻倒——它们都是 CABackingStore，但来源不同。
+
+### 已加的诊断
+
+`HarmoniosLayerAudit` 增加 `owner=` 字段，输出层的 `delegate` 类名：
+
+```
+owner=_UILabelLayer contents=CABackingStore text="Guest B" ...
+owner=<SwiftUI 的类>  contents=CABackingStore text="Clicks: 0" ...
+```
+
+**如果两类的 owner 不同**，就直接得到区分条件，可以只对那一类做行反射，
+不会波及正立的层。
+
+### 解锁后的验证顺序
+
+```bash
+bash /tmp/toggle-up.sh
+hdc shell "hilog -x -T HarmoniosLayerAudit | tail -20"
+```
+
+看 `owner=` 是否能把正立/颠倒两组分开。
