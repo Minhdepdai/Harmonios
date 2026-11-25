@@ -4805,3 +4805,31 @@ A/B 均 running"只覆盖了 120-130 秒的窗口，**没有发现更长时间�
 两个 guest 无法共同长期存活。
 
 **这一项从"已通过"降级为"有缺陷"**，需要进一步定位。
+
+### 修复：显示驱动的 static 上下文被多个 session 共享
+
+上一节记录"双 App 4-8 分钟后两个 guest 都崩溃"。定位到具体缺陷：
+
+```cpp
+struct DriverContext { GuestSessionState *session; };
+static DriverContext driverContext {};   // ← 全局唯一
+driverContext.session = &session;        // ← 每次安装都覆盖
+```
+
+`driverContext` 是 `static`，但每次 `InstallGuestSceneEventSource` 都把当时的
+`session` 写进去。双 App 时第二个 guest 安装会**覆盖第一个的 session 指针**，
+使前一个驱动线程开始驱动错误的 session。同时该线程永不退出。
+
+**修复**：改为每个 session 用 `new` 分配独立的 `DriverContext`，线程退出时
+自行释放；驱动开关恢复默认开启（关闭会导致 90 秒内崩溃，见前文）。
+
+**真机验证**：
+
+| 场景 | 修复前 | 修复后 |
+| --- | --- | --- |
+| 单 App 90 秒 | running | running（6/6 Toggle 通过） |
+| **双 App 6 分钟** | **两个 guest 均崩溃** | **A running paints=61，B running paints=250** |
+| 双 App 回执 | — | A 1107 条 ticks→436，B 1116 条 ticks→381 |
+
+**双 App 长期共存问题解决**，这是目标里"双 App"这一项从"有缺陷"回到
+"通过"的关键修复。

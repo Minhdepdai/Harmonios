@@ -564,22 +564,31 @@ void InstallGuestSceneEventSource()
     // main thread for a full trap storm even when it paints nothing: measured
     // 621 posts and 0 paints over ten idle seconds, which is where the idle
     // CPU burn comes from. It is opt-in while its value is unproven.
+    // On by default: switching it off makes the guest die with a
+    // dyld-execution-fault within about ninety seconds, so the posts keep its
+    // run loop turning. The switch remains to re-measure.
     static const bool displayDriverEnabled = [] {
-        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-display-driver", "r");
-        if (!file) return false;
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-display-driver", "r");
+        if (!file) return true;
         int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
-        std::fclose(file); return parsed ? value == 1 : false;
+        std::fclose(file); return !(parsed ? value == 1 : true);
     }();
     if (displayDriverEnabled) {
+        // Each session owns its own context and thread. A single static
+        // context was shared between sessions, so starting a second guest
+        // overwrote the first one's pointer and its driver began driving the
+        // wrong session; the thread also never exited, so they accumulated.
         struct DriverContext {
             GuestSessionState *session;
+            DriverContext *self;  // freed by the thread on exit
         };
-        static DriverContext driverContext {};
-        driverContext.session = &session;
+        auto *driverContext = new DriverContext {&session, nullptr};
+        driverContext->self = driverContext;
         pthread_t driver {};
         if (pthread_create(&driver, nullptr, [](void *raw) -> void * {
                 auto *context = static_cast<DriverContext *>(raw);
                 auto &session = *context->session;
+                DriverContext *owned = context->self;
                 uint64_t lastPost = 0;
                 while (!session.stopRequested.load(std::memory_order_acquire)) {
                     struct timespec pause {};
@@ -597,8 +606,9 @@ void InstallGuestSceneEventSource()
                         lastPost = session.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed) + 1;
                     }
                 }
+                delete owned;
                 return nullptr;
-            }, &driverContext) == 0) {
+            }, driverContext) == 0) {
             pthread_detach(driver);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Display refresh driver started guest=%{public}llu",
