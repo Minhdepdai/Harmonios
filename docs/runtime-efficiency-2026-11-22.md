@@ -4490,3 +4490,28 @@ SamplePC offset=0x1cab8cc  lrOffset=0x1cab490
 **注意**：关闭后主线程空闲 CPU 仍是 96.2%——这印证了上一节的结论：
 空闲空转来自客体自身反复执行 `brk`，与驱动无关。驱动只是**额外的**
 浪费，不是空转的成因。
+
+### 开关审计：其余 7 个默认值都指向已验证的最佳配置
+
+上节发现驱动线程"记录为回退、实际在跑"。据此把全部 9 个文件开关审了一遍：
+
+| 开关 | 默认值 | 与已验证结论一致 |
+| --- | --- | :---: |
+| `harmonios-bootstrap-frames` | 2 | ✅ |
+| `harmonios-cut-streak` | 8 | ✅（4 会失败，6/8 等效，取保守 8） |
+| `harmonios-inflight` | 2 | ✅（2/4/8 无差异） |
+| `harmonios-no-align-rows` | 对齐开启 | ✅ |
+| `harmonios-render-scale` | 100 | ✅（50% 收益在噪声内） |
+| `harmonios-skip-display` | 跳过开启 | ✅ |
+| `harmonios-skip-flush-deferred` | 跳过开启 | ✅ |
+| `harmonios-display-driver` | **关闭**（本次改） | ✅ |
+| `harmonios-performance` | 未设置 | — |
+
+**除驱动线程外没有第二处"记录了回退但仍在跑"的情况**。
+
+另外确认两个后台线程不是浪费源：
+- `timer`（workers.cpp）：只在 `diagnosticTimeoutSeconds` 有值时工作，否则阻塞
+- `SamplerWatchdog`：700ms 检查一次，只在 CPU 长期高时才发 SIGUSR2 采样，
+  实测只发了 10-12 次
+
+正式验收（PID 450）：10/10，on 态 5/5 圆角。
