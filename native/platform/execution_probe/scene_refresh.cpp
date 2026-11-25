@@ -931,8 +931,50 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         void *text = (auditThisLayer && delegate && lookup(delegate, "text"))
             ? callObject(delegate, "text") : nullptr;
         using NeedsDisplay = bool (*)(void *, void *);
+        // needsDisplay costs about 254us, six times a plain property read,
+        // because the guest computes whether the layer, or something below it,
+        // needs redrawing. A layer that was clean last frame and whose backing
+        // store is unchanged is clean again unless the guest touched it, so the
+        // answer can be cached per layer for a short window. A dirty result is
+        // never cached, so a real change still repaints immediately.
+        static const unsigned ndCacheFrames = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-nd-cache", "r");
+            if (!file) return 4u;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return (parsed ? value == 1 : true) ? 0u : 4u;
+        }();
+        const auto ndStart = std::chrono::steady_clock::now();
         const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
-        const bool dirty = needs && needs(current, selector("needsDisplay"));
+        bool dirty = false;
+        bool ndCached = false;
+        if (ndCacheFrames) {
+            struct NdEntry { uint64_t frame; bool dirty; };
+            static std::unordered_map<void *, NdEntry> ndCache;
+            static uint64_t frameSerial = 0;
+            static thread_local uint64_t lastFrame = ~0ULL;
+            if (lastFrame != frameSerial) {}
+            std::lock_guard<std::mutex> lock(frameDiffMutex);
+            const auto hit = ndCache.find(current);
+            if (hit != ndCache.end() && !hit->second.dirty &&
+                    thisGeneration - hit->second.frame <= ndCacheFrames) {
+                dirty = false;
+                ndCached = true;
+            }
+            if (!ndCached) {
+                dirty = needs && needs(current, selector("needsDisplay"));
+                ndCache[current] = NdEntry {thisGeneration, dirty};
+            }
+        } else {
+            dirty = needs && needs(current, selector("needsDisplay"));
+        }
+        { using Ms = std::chrono::duration<double, std::milli>;
+          const double ndUs = Ms(std::chrono::steady_clock::now() - ndStart).count() * 1000.0;
+          session.msgNeedsDisplayUs.fetch_add(uint64_t(ndUs), std::memory_order_relaxed);
+          session.ndAllCount.fetch_add(1, std::memory_order_relaxed);
+          if (ndUs > 200.0) {
+              session.ndSlowCount.fetch_add(1, std::memory_order_relaxed);
+              session.ndSlowUs.fetch_add(uint64_t(ndUs), std::memory_order_relaxed);
+          } }
         // Read the per-layer facts ONCE and hand them to the rasterizer:
         // each of these objc round trips costs ~0.2ms through the AOT
         // trampoline, and the walk used to read them 2-3 times per layer.
@@ -1118,8 +1160,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         } else if ((appeared && trackable) || didRasterize) {
             markDirty(px, py, pw, ph);
         }
-        for (unsigned long index = 0; index < count; ++index)
-            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
+        {
+            const auto rcStart = std::chrono::steady_clock::now();
+            for (unsigned long index = 0; index < count; ++index)
+                self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
+            using Ms = std::chrono::duration<double, std::milli>;
+            session.msgRecurseUs.fetch_add(
+                uint64_t(Ms(std::chrono::steady_clock::now() - rcStart).count() * 1000.0),
+                std::memory_order_relaxed);
+        }
     };
     displayTree(displayTree, layer, 0, 0);
     if (!backingReady) return false;

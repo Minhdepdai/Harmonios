@@ -68,6 +68,15 @@ struct GuestSessionState {
     // Time in the walk that is not a guest message: the frame-diff map under
     // its mutex, and the layout/display update calls.
     std::atomic<uint64_t> msgFrameDiff {0}, msgUpdateLayer {0}, msgTail {0};
+    std::atomic<uint64_t> msgPrepare {0}, msgRaster {0};
+    std::atomic<uint64_t> msgNeedsDisplayUs {0}, msgLookupUs {0}, msgRecurseUs {0};
+    // Layers whose needsDisplay call exceeds a threshold: the cost is not
+    // spread evenly, so the slow ones need naming.
+    std::atomic<uint64_t> ndSlowCount {0}, ndSlowUs {0}, ndAllCount {0};
+    std::atomic<uint64_t> msgGlassUs {0};
+    // Refresh-tick gate accounting.
+    std::atomic<uint64_t> refreshTicks {0}, refreshGateNoVisible {0}, refreshGateNoFrames {0};
+    std::atomic<uint64_t> refreshGateNotVisible {0};
     std::atomic<uint64_t> walkMessagesTotal {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};
