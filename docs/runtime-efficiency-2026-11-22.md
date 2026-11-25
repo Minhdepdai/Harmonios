@@ -5044,3 +5044,27 @@ walk 累计 406,452us / 13 次 = 31.3ms/次
 下一步：找出这 359 层里哪些子树是"完全无变化"的，在父层就整棵跳过。
 注意本会话曾尝试"跳过 hidden 层"导致全黑（SwiftUI 的容器层会标 hidden
 但子树仍要画），所以剪枝必须基于**子树内容是否变化**，而不是 hidden 标志。
+
+### 核实：359 层是真实层树规模，不是重复遍历或诊断开销
+
+担心 359 层来自重复遍历，逐项排除：
+
+1. **只有两处递归**：`displayTree`（主 walk，第 1088 行）和
+   `AuditSwitchLayers`（开关层诊断，第 117 行）
+2. **`AuditSwitchLayers` 是默认关闭的诊断**：需要
+   `HM_CA_SWITCH_AUDIT=1`，且上限 128 层、只在特定 paint 计数时运行
+3. 所以 **359 层就是 SwiftUI 的真实层树规模**，每层约 16 次属性访问
+   （`frame`/`needsDisplay`/`bounds`/`contentsScale`/`sublayers`/`count`/
+   `presentationLayer`/`contents`/`delegate` 等），乘以 0.04ms/层 = 31.6ms
+
+### 优化判断
+
+既然同一次采样显示 **0 层移动、0 层重栅格化、只有 0.5 层有
+presentationLayer**，说明这一帧整棵树可证明无变化，理论上整帧的 walk
+结果与上一帧相同。正确做法是**缓存 walk 结果并在无失效时复用**，而不是
+逐层减少消息数（后者收益有限，16 次消息里每个都只省 0.04/16 ms）。
+
+下一轮实现：给 walk 结果加"失效条件"——任一层的 frame 变化、contents
+变化或 needsDisplay 为真时整体失效，否则复用上一帧的 dirty rect 集合与
+层帧记录。这需要谨慎，因为本会话曾有"跳过 hidden 层导致全黑"的教训，
+所以失效条件必须保守。
