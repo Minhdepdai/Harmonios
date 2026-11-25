@@ -386,8 +386,40 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     // CABackingStore was not, which left the Text of a SwiftUI label upside down
     // while its CGImage-drawn siblings read normally. Reflect here so both
     // content kinds arrive in the same row order.
-    raster.translate(target->context, 0, double(height));
-    raster.scale(target->context, 1, -1);
+    //
+    // Whether every layer wants this is not yet settled: turning it on for every
+    // backing store flipped the labels that had been correct. Until the audit says
+    // which class needs it, the choice is a file switch so both readings can be
+    // measured on the device without a rebuild.
+    //   harmonios-reflect-owner=<substring>  reflect only layers whose delegate
+    //                                        class contains this text
+    //   harmonios-reflect-owner=none         reflect nothing
+    // "all" reflects every rasterised layer, which is the behaviour this path has
+    // had since the reflection was added. Any other value reflects only layers
+    // whose delegate class name contains it, and "none" reflects nothing - so the
+    // three readings can be compared on the device without a rebuild.
+    static const std::string reflectOwner = [] {
+        std::string value("all");
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-reflect-owner", "r");
+        if (!file) return value;
+        char buffer[128] {};
+        if (std::fgets(buffer, sizeof(buffer), file)) {
+            value.assign(buffer);
+            while (!value.empty() && (value.back() == '\n' || value.back() == '\r')) value.pop_back();
+        }
+        std::fclose(file);
+        return value;
+    }();
+    bool reflectThis = reflectOwner == "all";
+    if (!reflectThis && !reflectOwner.empty() && reflectOwner != "none") {
+        void *delegate = calls.callObject(layer, "delegate");
+        const char *owner = delegate ? calls.getClassName(calls.getObjectClass(delegate)) : nullptr;
+        reflectThis = owner && std::strstr(owner, reflectOwner.c_str()) != nullptr;
+    }
+    if (reflectThis) {
+        raster.translate(target->context, 0, double(height));
+        raster.scale(target->context, 1, -1);
+    }
     raster.scale(target->context, scale, scale);
     raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
     calls.callObjects(layer, "renderInContext:", target->context);

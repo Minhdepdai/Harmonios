@@ -8869,3 +8869,46 @@ hdc shell "hilog -x -T HarmoniosLayerAudit | tail -20"
 ```
 
 看 `owner=` 是否能把正立/颠倒两组分开。
+
+## 加了 owner 过滤开关，避免以后再靠重建试错（第 38 轮）
+
+### 问题
+
+前几轮每次验证"翻转该不该加"都要改代码 + 重建 + 装包（约 15 分钟一轮），
+而结论往往是"还是颠倒"或"过度翻转"。
+
+### 做法
+
+`RasterizeBackingStore` 的行反射改为可配置：
+
+```
+/data/storage/el2/base/files/harmonios-reflect-owner
+  不存在   → "all"（默认，与现有行为一致）
+  all      → 所有栅格化层都反射
+  none     → 都不反射
+  <子串>   → 只反射 delegate 类名包含该子串的层
+```
+
+改文件即可切换，**不用重建**。解锁后可以直接：
+
+```bash
+# 1. 先看审计，知道有哪些 owner
+hdc shell "hilog -x -T HarmoniosLayerAudit | tail -20"
+
+# 2. 试"只反射 SwiftUI 那一类"
+echo -n "SwiftUI" > /tmp/o && hdc file send ... harmonios-reflect-owner
+
+# 3. 用工具判定，不用看图
+bash tools/verify_text_orientation.sh
+```
+
+### 安全默认
+
+文件不存在时取 `"all"`，**与当前已部署行为完全一致**，不会因为忘记
+创建文件而悄悄改变渲染。
+
+### 设备仍是锁定状态
+
+`authState=0 / screenLocked=true`，`aa start` 返回 10106102。
+从 Round 28 起累计 11 轮无设备。所有改动均为静态实施 + 单测覆盖，
+**没有一条经过真机验证**。
