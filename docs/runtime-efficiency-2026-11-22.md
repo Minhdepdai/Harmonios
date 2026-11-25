@@ -7793,3 +7793,42 @@ present 回调期间未设置的缺口。
 2. 在信号处理器加诊断：输出 `CurrentSession().logicalPid` 与
    fault guest 的 handle 是否一致，直接验证"session 选错"假设
 3. 若确认，修复方案是让 present 回调也在 scope 内执行
+
+## 崩溃前的信号链：蹦床区往返（第 19 轮续）
+
+崩溃后立即抓 `/proc/PID/maps` 被权限拒绝（非 root）。
+但 `HarmoniosSignal` 的限流日志给了崩溃前的信号序列（hostPid 8342）：
+
+```
+signo=5 pc=0x6298d46854 lr=0x5b56718814   ← lr 在 0x5b 段（蹦床/桩区）
+signo=5 pc=0x6298d45918 lr=0x6298d4686c
+signo=5 pc=0x6298d49e38 lr=0x5b56718890
+signo=5 pc=0x6298d3f78c lr=0x5b5671889c
+...（全部可恢复，dfFail 基线的一部分）
+```
+
+**客体代码（0x62 段）与蹦床区（0x5b 段）来回往返**是启动期 AOT 执行的
+正常形态（每条 objc 消息经蹦床）。
+
+### 当前证据全景
+
+| 证据 | 值 | 含义 |
+| --- | --- | --- |
+| 崩溃 pc/lr | 0x6055a5f9e0/...a98（差 0xB8） | 固定指令 |
+| faultOff | 恒 ≈0x17F000000，**8MB 步进** | mmap 分配器地址计算 |
+| 崩溃时 dfFail | 3→4 | 第 4 次 data fault 不可恢复 |
+| 崩溃时刻 | B 启动后 ~78 秒（本次），前两次更早 | 启动窗口内 |
+| /proc maps | 权限拒绝 | 无法直接看映射 |
+
+### 关于 8MB 步进的推测（待验证）
+
+8MB 是 AOT 镜像 chunk 粒度。faultOff = 0x17F3A2000 / 0x17FBA2000 的
+低 3 位都是 2000——很像"**某个 8MB 对齐的映射区 + 固定 0x2000 偏移**"。
+
+若客体把它当作"下一个 chunk 的基址"访问，而那个 chunk 在双 App 场景下
+**没有映射**（单 App 会映射），就完全符合"二元结局"：
+A 先占了那个 chunk → B 访问失败崩；A 没占 → B 活。
+
+**下一步**：在信号处理器输出 `si_code` 和崩溃时的映射查询
+（hm_cache_data_fault 的内部错误码已存在：lastPagerError——但它为空，
+需要看 hm_cache_data_error 的实现来理解"空"意味着什么）。
