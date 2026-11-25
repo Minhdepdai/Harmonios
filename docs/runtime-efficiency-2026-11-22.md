@@ -8357,3 +8357,48 @@ CGBitmapContext，我在本轮已给它加了行反射）。需要绕过 `dirty`
 改动已提交（typeID 诊断 + 放宽 + 转换尝试），功能未受影响（4/4 那版
 是 `artifacts/deliver/jsonfit2`）。文字颠倒问题**已定位到根因**，
 修复需要走上述 A/B/C 之一。
+
+## 强制栅格化也无效，且 C++ 路径同样颠倒（第 27 轮）
+
+按方案 A 做了三次尝试：
+
+| 尝试 | 结果 |
+| --- | --- |
+| `RasterizeBackingStore` 里豁免缓存 | 仍颠倒（Rust walk 只对 dirty 层调栅格化，函数内部豁免执行不到） |
+| `walk_facts` 把 CABackingStore 标为 dirty | 仍颠倒；`dirtyAfter=0` 说明标记未生效 |
+| 关掉 Rust walk 走 C++ 遍历 | **仍然颠倒** |
+
+### 关键排除
+
+**两条遍历路径（Rust 和 C++）都颠倒** → 问题不在遍历/脏区/dirty 标记，
+而在**更底层的内容来源或行序**。
+
+`Layer text audit` 显示 `contents=CGImage`（对 `Add one click`，正立）,
+但颠倒的层在审计里显示 `contents=CABackingStore`。
+
+而 `Backing pixels audit` 只有 4 次，说明栅格化极少发生——
+那些颠倒的层**根本没走栅格化**。
+
+### 现在的理解
+
+颠倒层的 `contents` 是一个 `CABackingStore` 对象（typeID 0x56），
+它既不是 CGImage、也不响应 `-CGImage`、也没被栅格化覆盖。
+CARenderer 直接合成它时用了它的原生行序，而那个行序与本项目
+`translate(0,h)+scale(1,-1)` 的约定相反。
+
+**这可能不是"我们漏了翻转"，而是"CABackingStore 被 CARenderer
+按错误的方向解释"** —— 需要看 metal2vulkan 或 CA 对
+backing store 的采样/纹理上传方向。
+
+### 状态
+
+- 功能未受影响（4/4）
+- 三次尝试全部回退（保留 `alwaysRasterize` 与 `walk_facts` 的 dirty 标记为
+  未生效的实验，已确认为无效路径）
+- 设备控制文件已归零
+
+### 下一步
+
+查 `CA::Render::BackingStore` 在 `hm_ca_renderer_render_layer` 里如何
+进入 Metal 纹理——若是通过 `contents` 直接采样，则方向由 CA 决定，
+我们能改的只有上传时的 flip 标志；若有独立路径，可在此处翻转。
