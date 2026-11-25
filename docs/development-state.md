@@ -1452,3 +1452,63 @@ CARenderer资源不释放与frame history无界；不得盲开循环snapshot。�
 一节。冻结timer新HSP、Rust/source hash与两个未改Counter IPA都在main
 artifacts/multiguest-20261117/mach-timer-portset/。不能将后台timer+HTTP
 子门槛true当作完整goal通过；最新B输入与连续显示、生命周期仍未通过。
+
+## 2026-11-26 续接：Rust 化 + 双 App 崩溃确诊
+
+工作区已提交到 `9521445`（干净）。设备 `10.0.0.140:37269`，
+hdc daemon 长时间运行会挂，失联时执行
+`$HDC kill; $HDC start; $HDC tconn 10.0.0.140:37269` 恢复。
+
+### 本轮已完成（Rust 化）
+
+- `runtime/src/presenter.rs`：渲染线程契约，`GuestThread` 是 `!Send`/`!Sync`，
+  无 guard 无法渲染 —— 5 单测
+- `runtime/src/walk.rs`：层遍历 + needsDisplay 缓存 + 脏区，11 单测
+- `runtime/src/present_queue.rs`：交接队列，每帧独立 buffer，12 单测
+- 全部 291 Rust 测试通过
+- 渲染缓存（walkCache/rasterizedHashes/directContext/lastWindowFrames）
+  全部改为 per-session
+- 两次冷启各 10/10 切换、圆角 5/5 ×2 通过
+
+### 交付包
+
+`artifacts/rust/faulttbl/runtime-1000041.hsp`（含全部诊断字段）
+或 `artifacts/rust/psess3/`（per-session 缓存）。单 App 4/4。
+
+### ⚠️ 未解决：双 App 崩溃（已确诊特征，未修复）
+
+两个 guest 同时跑，其中一个（通常 B）在启动后约 25 秒 ~ 9 分钟崩溃：
+
+```
+status  = dyld-execution-fault
+sigN    = 11 (SIGSEGV)
+sigPc   = 客体代码地址
+sigAddr = 页对齐, pagerErr 空
+faultOff ≈ 0x17F000000 (约 6.4GB, 相对客体基址)
+dfFail  : 崩溃时从 3 → 4
+```
+
+关键事实：
+- **与绘制次数无关**（paints=2 也会崩，153 也会崩）
+- 基线（零拷贝前）也崩 → 不是零拷贝引入
+- 缓存 per-session 后仍崩 → 不是缓存串台
+- `dfFail=3` 是启动基线，第 4 次 data fault 落在 6.4GB 偏移时无法恢复
+- `dataFaultTableArmed=false`（guest B 无触摸），fault 表空
+
+**明确排除**：客体代码 bug 本身、零拷贝、层缓存共享。
+
+**下一步嫌疑**：worker 线程的 thread_local（guestBegin/activeGuest/activeProbe）
+只在 render 时通过 `GuestExecutionScope` 设置，present 回调阶段没有；
+或客体的第 4 次 data fault 触发了未映射页访问。
+
+### 性能（诚实说明）
+
+设备波动极大（同构建 62-260ms），单次测量不可靠。
+A/B 同构建对照：零拷贝渲染段 65.5ms vs 拷贝 76.9ms（快 15%）。
+必须用中位数 + 同构建 A/B，禁止单次下结论。
+
+### 教训（重复踩过）
+
+1. 任何"某改动导致某回归"必须先用基线对照，否则不成立
+2. 优化是否生效先看代码路径日志，不要看总耗时猜
+3. 性能必须多次取样取中位
