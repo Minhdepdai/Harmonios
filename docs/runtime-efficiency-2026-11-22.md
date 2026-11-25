@@ -9077,3 +9077,67 @@ if (produced < 0) {
 看起来像渲染没触发，实际是脏区丢了。
 
 两处都已修复并有测试保护。
+
+## 完整因果：两级跳过如何锁死画面（第 44 轮）
+
+刨到最后一层，文字不动有两个串联的跳过门，它们互相加强成死锁。
+
+### 门 1：walk 跳过（scene_refresh.cpp:1284）
+
+```cpp
+if (!postInput && !countdown && !needsFrame && !geometryChanged &&
+        !sceneLastWalkHadDirty &&                // ← 上一次 walk 无脏区
+        scenePaints > 0) {
+    session.sceneWalkSkips.fetch_add(1);
+    return true;                                  // 连层树都不走
+}
+```
+
+而 `sceneLastWalkHadDirty` 在 walk 结束时这样设置：
+
+```cpp
+session.sceneLastWalkHadDirty.store(!dirtyRects.empty(), ...);
+```
+
+**循环依赖**：某次 walk 没有产生脏区 → 下次连 walk 都跳过 → 永远
+不会再有机会产生脏区。
+
+### 门 2：idle 跳过（scene_refresh.cpp:1688）
+
+即使走过门 1，`dirtyRects.empty()` 又会让整帧不画。
+
+### 而脏区从哪来
+
+Rust walk 里只有两处产生脏区：
+
+1. `record_layer` —— **位置变化**时
+2. 本轮修复 —— `dirty` 层
+
+`record_layer` 对静止的文字层永远不触发。所以**文字层不产生脏区这件事，
+同时喂养了门 1 和门 2**。
+
+### 三个修复如何打断它
+
+| 修复 | 作用 |
+| --- | --- |
+| `walk_facts` 标 CABackingStore 为 dirty | 让文字层进入栅格化 |
+| Rust 缓存不覆盖宿主 dirty | 保证标记真的到 Rust |
+| **dirty 层推送自己的 rect** | **产生脏区，同时解开两道门** |
+
+第三条是关键：有了脏区，`sceneLastWalkHadDirty=true`（门 1 打开），
+`dirtyRects` 非空（门 2 打开）。
+
+### 这解释了本会话反复出现的现象
+
+- "paints 饥饿，132s 仅 3 帧" —— 门 1 让 walk 根本不被调用
+- "标了 dirty 却没效果" —— 门 2 让栅格化结果不显示
+- "文字不动" —— 两层门叠加
+
+### 仍然待验证
+
+`sceneUpdatePaintCountdown` 为 0 也是两道门的条件之一。它由触摸/事件
+重置，静止时会归零。**如果修完 dirty 后文字仍不动**，下一个怀疑目标
+就是这里：需要让"内容变化"也能重置倒计时，而不只是输入事件。
+
+这条留给设备验证后决定，不要盲改——倒计时为 0 正是省电的核心机制，
+贸然让它常开会把帧率问题变成功耗问题。
