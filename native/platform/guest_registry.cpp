@@ -259,6 +259,16 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"sigAddr\":"<<session.lastSignalAddress.load()
        <<",\"sigN\":"<<session.lastSignalNumber.load()
        <<",\"sigLoaded\":"<<session.lastFaultLoaded.load()
+       <<",\"faultOff\":"<<session.lastFaultAddressOffset.load()
+       <<",\"pagerErr\":\""<<(session.lastPagerError.load()?session.lastPagerError.load():"")<<"\""
+       <<",\"dfReq\":"<<session.dataFaultRequests.load()
+       <<",\"dfFail\":"<<session.dataFaultFailed.load()
+       <<",\"faultTbl\":[";
+    for (unsigned fi=0;fi<session.dataFaultAddressCount.load() && fi<16;++fi) {
+        if (fi) out<<",";
+        out<<session.dataFaultAddressOffsets[fi].load()<<":"<<session.dataFaultAddressHits[fi].load();
+    }
+    out<<"]"
        <<",\"walkUs\":"<<session.walkMicroseconds.load()
        <<",\"walkN\":"<<session.walkPaintCount.load()
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
