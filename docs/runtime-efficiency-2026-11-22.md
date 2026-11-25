@@ -8159,3 +8159,74 @@ hmruntime/.cxx/default/default/debug/arm64-v8a/rust/aarch64-unknown-linux-ohos/r
 **双缓冲 staging**（交替使用两个，避免同一块被连续使用）。
 
 `carend=832ms` 也提示复用后命令缓冲排队方式变了，需要一并检查。
+
+## collect 微优化 + staging 复用的正确做法（第 25 轮）
+
+### 找到一个小的浪费并修掉
+
+group 收集循环对每层都无条件调用 `[nil count]`：
+
+```cpp
+auto *modifiers = CallObject(layer, "presentationModifiers");
+for (... CallUint(modifiers, "count") ...)          // modifiers 常是 nil
+auto *children = CallObject(layer, "sublayers");
+for (... CallUint(children, "count") ...)           // children 也可能是 nil
+```
+
+改为 nil 短路后：
+
+```
+修改前: collect=4.0 / 6.4 / 7.9 / 5.0 ms
+修改后: collect=3.6 / 3.7 / 4.5 / 5.8 / 7.0 ms
+```
+
+略有改善但**不显著**。28 层仍要 4-7ms，即每层 0.16-0.25ms——
+`presentationModifiers` 本身就是昂贵调用（读 CA 内部动画状态），
+这是固有成本。功能 4/4 通过。
+
+### staging 复用上次为什么坏
+
+看了 `Placement` 的定义后清楚了：
+
+```rust
+pub(super) struct Placement {
+    block: Option<usize>,
+    memory: vk::DeviceMemory,
+    mapped: Option<Mapped>,
+    dma_buf: Option<Arc<DmaBufPages>>,     // ← Arc 引用计数
+    ram_chunk: Option<Arc<RamChunk>>,     // ← Arc 引用计数
+    ...
+}
+```
+
+我上次用 `ptr::read` + `forget` 做所有权转移，**对含 `Arc` 的类型是错的**：
+浅拷贝复制了 Arc 指针，但原值被 forget、副本进池，一旦有第三条路径
+（如 device lost 清理）再 drop 一次就是 double-free 或 UAF。
+这解释了 `carend=832ms` 和功能全废。
+
+### 正确的两种做法
+
+**方式 A：正式池化 API（推荐）**
+在 `memory.rs` 里加 `MemoryPool::acquire(len)` / `release(placement)`，
+由 memory 模块自己管理 `Placement` 的移动（它知道 `Holds`/`Arc` 语义）。
+`Staging::new` 改为 `staging_pool.get(device, len)`。
+这需要改 memory 模块，但类型安全。
+
+**方式 B：不缓存 Placement，只缓存 VkBuffer**
+每次 `Staging::new` 重新 `allocate`（fast path 命中已有 block，很快），
+只复用 `VkBuffer` 对象。收益小一些但风险低。
+
+### getBytes 的根本出路
+
+两次全帧拷贝（GPU→CPU 14MB，再 CPU→window buffer）才是 40ms 的本质。
+
+metal2vulkan 已有 **dma-buf 导入**（`texture.rs` 的 `DmaBufPages`），
+可以把 HarmonyOS 的 window graphic buffer 直接导入成 `VkImage`，
+让 CARenderer 直接渲染到它，**彻底跳过 CPU 中转**。
+
+这需要：
+1. `OH_NativeWindow_GetBufferHandleFromNative` → `handle->fd`
+2. `VkImportMemoryFdInfoKHR` 导入为 `VkImage`
+3. CARenderer 以它为 render target
+
+这是本目标"降低 present 全帧拷贝成本"的**根本解**，但工程量大。
