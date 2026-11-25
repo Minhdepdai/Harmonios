@@ -212,7 +212,22 @@ impl PresentQueue {
         match best {
             Some(i) => {
                 let mut buffer = inner.spare.swap_remove(i);
-                buffer.resize(size, 0);
+                // The presenter takes the frame size from this buffer's length,
+                // so it has to match exactly; a longer buffer made it read past
+                // what the renderer wrote and faulted the guest.
+                //
+                // Trimming a buffer that is already big enough costs nothing.
+                // Growing is where the cost was: resize would clear 14MB, so the
+                // length is set without initialising and the renderer writes
+                // every byte it presents anyway.
+                if buffer.len() > size {
+                    buffer.truncate(size);
+                } else if buffer.len() < size {
+                    buffer.reserve(size - buffer.len());
+                    // SAFETY: the renderer writes the whole buffer before the
+                    // frame is presented; nothing reads these bytes in between.
+                    unsafe { buffer.set_len(size) };
+                }
                 buffer
             }
             None => vec![0u8; size],
@@ -562,6 +577,38 @@ mod tests {
     }
 
     #[test]
+    fn take_and_present_hands_the_buffer_straight_to_the_host() {
+        thread_local! {
+            static SEEN: std::cell::Cell<(*const u8, usize)> = const { std::cell::Cell::new((std::ptr::null(), 0)) };
+        }
+        unsafe extern "C" fn record(_: *mut u8, pixels: *const u8, size: usize, _: u32, _: u32) -> bool {
+            SEEN.with(|s| s.set((pixels, size)));
+            true
+        }
+        let handle = hm_present_create();
+        // Rent, fill and offer: the buffer's address must be the one the host
+        // sees, which is what proves the frame was never copied.
+        let mut len = 0usize;
+        let rented = unsafe { hm_present_rent(handle, 8, &mut len) };
+        assert!(!rented.is_null());
+        unsafe {
+            for i in 0..8 { rented.add(i).write(i as u8) };
+        }
+        assert_eq!(unsafe { hm_present_offer_rented(handle, 2, 1) }, 1);
+        let mut root: *mut u8 = std::ptr::null_mut();
+        let (mut w, mut h, mut lw, mut lh) = (0u32, 0u32, 0.0f64, 0.0f64);
+        let result = unsafe {
+            hm_present_take_and_present(handle, 10, record, std::ptr::null_mut(),
+                &mut root, &mut w, &mut h, &mut lw, &mut lh)
+        };
+        assert_eq!(result, 1, "a pixel job should present");
+        let (seen, size) = SEEN.with(|s| s.get());
+        assert_eq!(size, 8);
+        assert_eq!(seen, rented, "the host must see the rented buffer itself");
+        unsafe { hm_present_destroy(handle) };
+    }
+
+    #[test]
     fn a_rented_buffer_never_copies_and_is_reused() {
         let queue = PresentQueue::new();
         // First rent allocates, second reuses: the address must match.
@@ -864,5 +911,62 @@ pub unsafe extern "C" fn hm_present_recycle(
     drop(parked);
     if let Some(buffer) = taken {
         handle.queue.recycle(buffer);
+    }
+}
+
+/// Take the next job and, when it carries pixels, present them through the host
+/// callback without copying them anywhere.
+///
+/// This is the whole point of renting: the frame never leaves the buffer the
+/// queue owns, so a 14MB memcpy per frame disappears from the main thread.
+///
+/// `present` is called with the buffer and the frame size; its return value
+/// decides the recorded outcome.
+///
+/// Returns 1 when a frame was presented, 2 when the job needs rendering through
+/// `hm_present_take_work`, 0 when idle or stopping.
+///
+/// # Safety
+/// `handle` must be a live handle from `hm_present_create`; `present` must be a
+/// valid function pointer.
+#[no_mangle]
+pub unsafe extern "C" fn hm_present_take_and_present(
+    handle: *mut PresentHandle,
+    timeout_ms: u64,
+    present: unsafe extern "C" fn(context: *mut u8, pixels: *const u8, size: usize,
+        width: u32, height: u32) -> bool,
+    context: *mut u8,
+    root: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+    logical_width: *mut f64,
+    logical_height: *mut f64,
+) -> i32 {
+    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
+    if root.is_null() || width.is_null() || height.is_null() ||
+        logical_width.is_null() || logical_height.is_null()
+    {
+        return 0;
+    }
+    match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
+        Work::Stop | Work::Idle => 0,
+        Work::Pixels { pixels, width: w, height: h } => {
+            let presented = unsafe { present(context, pixels.as_ptr(), pixels.len(), w, h) };
+            // The buffer goes back to the pool, so the next rent allocates
+            // nothing.
+            handle.queue.recycle(pixels);
+            i32::from(presented)
+        }
+        Work::Render { root: r, width: w, height: h, logical_width: lw, logical_height: lh } => {
+            unsafe {
+                root.write(r);
+                width.write(w);
+                height.write(h);
+                logical_width.write(lw);
+                logical_height.write(lh);
+            }
+            handle.taken_pending.store(true, Ordering::Release);
+            2
+        }
     }
 }

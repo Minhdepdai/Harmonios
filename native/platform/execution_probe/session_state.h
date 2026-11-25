@@ -136,6 +136,9 @@ struct GuestSessionState {
         std::atomic<uint64_t> failures {0};
     };
     PresentSlot presentSlot;
+    // The frame hand-off lives in Rust (runtime/src/present_queue.rs): one slot
+    // with a guard, renting buffers so a frame moves instead of being copied.
+    void *presentQueue {nullptr};
     std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
     // The connected UIKit scene owns this FBS scene. Access only on the guest root.

@@ -474,12 +474,38 @@ extern "C" __attribute__((visibility("default"))) bool presenter_present(void *,
     return presented.success;
 }
 
+// Present callback handed to the Rust queue: it presents the rented buffer
+// directly, so the frame is never copied out of the queue's memory.
+extern "C" __attribute__((visibility("default"))) bool presenter_present_rented(
+    void *, const uint8_t *pixels, size_t size, uint32_t width, uint32_t height)
+{
+    const auto presented = hm_harmony_surface_present_layer_snapshot(
+        pixels, size, width, height, width * 4);
+    return presented.success;
+}
+
 // Accessors for the Rust layer traversal (runtime/src/walk.rs, hm_walk_run).
 //
 // The traversal itself lives in Rust so that the per-layer decisions do not
 // each cross the boundary; what cannot move is reading a layer's properties,
 // because every read is a guest Objective-C message. These five callbacks are
 // that boundary, called once per layer per frame rather than once per decision.
+// The Rust frame hand-off (runtime/src/present_queue.rs). Buffers are rented and
+// handed back rather than copied: copying measured 14MB per frame on the main
+// thread.
+struct PresentHandle;
+extern "C" PresentHandle *hm_present_create();
+extern "C" void hm_present_destroy(PresentHandle *handle);
+extern "C" int hm_present_offer(PresentHandle *handle, void *root, uint32_t width,
+    uint32_t height, double logicalWidth, double logicalHeight);
+extern "C" uint8_t *hm_present_rent(PresentHandle *handle, size_t size, size_t *outLen);
+extern "C" int hm_present_offer_rented(PresentHandle *handle, uint32_t width, uint32_t height);
+extern "C" int hm_present_take_and_present(PresentHandle *handle, uint64_t timeoutMs,
+    bool (*present)(void *, const uint8_t *, size_t, uint32_t, uint32_t), void *context,
+    void **root, uint32_t *width, uint32_t *height, double *logicalWidth, double *logicalHeight);
+extern "C" void hm_present_finish(PresentHandle *handle, int ok);
+extern "C" void hm_present_stop(PresentHandle *handle);
+
 // Mirrors the Rust structures in runtime/src/walk.rs.
 struct WalkApiTable {
     bool (*facts)(void *, void *, void *);
@@ -603,23 +629,28 @@ void *PresentWorkerMain(void *argument)
         void *renderLayer = nullptr;
         double logicalWidth = 0, logicalHeight = 0;
         bool renderJob = false;
-        {
-            std::unique_lock<std::mutex> lock(slot.mutex);
-            slot.ready.wait(lock, [&] { return slot.pending || slot.stop; });
+        // Ask the Rust queue for the next job. A job that already carries pixels
+        // is presented inside that call, straight out of the queue's own buffer,
+        // so nothing is copied on this thread.
+        texture = nullptr;
+        void *takenRoot = nullptr;
+        const int kind = session->presentQueue
+            ? hm_present_take_and_present(static_cast<PresentHandle *>(session->presentQueue), 50,
+                &presenter_present_rented, nullptr, &takenRoot, &width, &height,
+                &logicalWidth, &logicalHeight)
+            : 0;
+        if (kind == 0) {
             if (slot.stop) break;
-            width = slot.width;
-            height = slot.height;
-            texture = slot.texture;
-            renderLayer = slot.renderLayer;
-            logicalWidth = slot.renderLogicalWidth;
-            logicalHeight = slot.renderLogicalHeight;
-            renderJob = slot.renderJob;
-            slot.texture = nullptr;
-            slot.renderLayer = nullptr;
-            slot.renderJob = false;
-            if (!texture && !renderLayer) frame.swap(slot.buffer);
-            slot.pending = false;
+            continue;
         }
+        if (kind == 1) {
+            // Already presented by the call above.
+            slot.completed.fetch_add(1, std::memory_order_relaxed);
+            LogPresentedFrame(*session);
+            continue;
+        }
+        renderLayer = takenRoot;
+        renderJob = true;
         if (renderJob && renderLayer) {
             // Render through the Rust presenter contract. It publishes this
             // thread's recovery point before any guest call and releases it on
@@ -720,6 +751,10 @@ bool EnsurePresentWorker(GuestSessionState &session)
     auto &slot = session.presentSlot;
     if (slot.started) return true;
     slot.stop = false;
+    if (!session.presentQueue) {
+        session.presentQueue = hm_present_create();
+        if (!session.presentQueue) return false;
+    }
     if (pthread_create(&slot.thread, nullptr, PresentWorkerMain, &session) != 0) return false;
     slot.started = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1617,13 +1652,25 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
         session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
+    // Render straight into a buffer rented from the Rust queue so the frame
+    // reaches the presenter without a copy.
+    uint8_t *renderTarget = session.sceneFramePixels.data();
+    bool rentedFrame = false;
+    if (session.presentQueue) {
+        size_t rentedSize = 0;
+        if (auto *rented = hm_present_rent(static_cast<PresentHandle *>(session.presentQueue),
+                size, &rentedSize); rented && rentedSize >= size) {
+            renderTarget = rented;
+            rentedFrame = true;
+        }
+    }
     const auto syncRenderStart = std::chrono::steady_clock::now();
     const int renderResult = regionRender
         ? hm_ca_renderer_render_layer_region(layer, nullptr, width, height, logicalWidth, logicalHeight,
-            session.sceneFramePixels.data(), size, error, sizeof(error),
+            renderTarget, size, error, sizeof(error),
             static_cast<uint32_t>(regions.size() / 4), regions.data())
         : hm_ca_renderer_render_layer(layer, nullptr, width, height, logicalWidth, logicalHeight,
-            session.sceneFramePixels.data(), size, error, sizeof(error));
+            renderTarget, size, error, sizeof(error));
     { using Ms = std::chrono::duration<double, std::milli>;
       session.syncRenderUs.fetch_add(
           uint64_t(Ms(std::chrono::steady_clock::now() - syncRenderStart).count() * 1000.0),
@@ -1643,7 +1690,14 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     HmRenderSurfaceResult presented {true, "present-queued"};
     if (syncPresent) {
         presented = hm_harmony_surface_present_layer_snapshot(
-            session.sceneFramePixels.data(), size, width, height, width * 4);
+            renderTarget, size, width, height, width * 4);
+    } else if (rentedFrame) {
+        // The frame already sits in the queue's buffer: hand it over as is.
+        if (!hm_present_offer_rented(static_cast<PresentHandle *>(session.presentQueue),
+                width, height)) {
+            presented = hm_harmony_surface_present_layer_snapshot(
+                renderTarget, size, width, height, width * 4);
+        }
     } else if (!SubmitFrameToPresenter(session, width, height)) {
         presented = hm_harmony_surface_present_layer_snapshot(
             session.sceneFramePixels.data(), size, width, height, width * 4);

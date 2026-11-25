@@ -7120,3 +7120,54 @@ let pixels = taken.job.pixels.clone();
 **尚未接入渲染路径**：还需要让 `RefreshEstablishedWindow` 的渲染目标
 直接指向租来的 buffer（目前渲染进 `sceneFramePixels` 再提交），
 这是下一步的接入工作。
+
+## 零拷贝移交：模块与测试完成，接入后性能回退
+
+### 做到的
+
+`present_queue` 现在支持租用而非复制：
+
+- `rent_buffer(size)` → 主线程**直接渲染进租来的 buffer**
+- `offer_rented` → move 回队列，零复制
+- `take_and_present` → worker 取出时**直接 present**，数据不离开队列内存
+- `recycle` → 呈现完归还池，下次租用零分配
+
+**12 个测试全过**，其中 `take_and_present_hands_the_buffer_straight_to_the_host`
+用**指针地址比对**证明：host 收到的指针就是租出去的那块内存，
+全程没有任何复制。
+
+### 功能正常
+
+真机 6/6 通过，圆角保持，worker 线程确实承担了 present
+（`Async presenter started` + 276 次 present 成功）。
+
+### 性能回退（诚实记录）
+
+| 配置 | 样本 | 中位 |
+| --- | --- | ---: |
+| 基线（t4） | 62.8 / 64.6 / 67.5 / 86.6 / 88.3 / 122.4 | **77ms** |
+| 零拷贝接入 | 113.4 / 125.2 / 131.4 | **125ms** |
+
+**慢了 62%。**
+
+### 这轮学到的两件事
+
+**1. 我一度把噪声当回退，也一度把回退当噪声。**
+基线自身在 62.8-122.4ms 之间波动（近 2 倍），单次测量完全无法区分
+75ms 和 125ms。**必须多次取样取中位**——这是本会话第五次在测量方法上
+出错。
+
+**2. 去 memset 的尝试导致崩溃。**
+`resize(size, 0)` 每帧会在扩容时清零 14MB；我改成 `set_len` 跳过清零，
+结果 buffer 长度与实际帧尺寸不符，present 时越界读，客体
+`dyld-execution-fault`。**这个 unsafe 判断是错的**：presenter 从
+`pixels.len()` 推导帧大小，长度必须精确。
+
+### 当前状态
+
+零拷贝路径**功能正确、零复制、测试完备**，但性能未达标。
+回退到 `artifacts/rust/zero-copy-module`（模块完成、未接入）。
+工作区保留完整实现以便继续。
+
+下一步要查明 125ms 的来源：怀疑 `rent` 的锁与 worker 的 present 争用，
+需要把 buffer 池改成主线程独占（无需加锁）再看。
