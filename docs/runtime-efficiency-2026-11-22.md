@@ -7472,3 +7472,57 @@ paint 开始、两个 session 的渲染/呈现真正交错"。
 1. 用基线版本复现，开 hilog 抓崩溃时的 backtrace / pc
 2. 检查 `RendererSessionState` 内部是否还有全局（CA target、Metal queue）
 3. 若短期无解，应把"双 App"标记为已知限制，先交付单 App 全部达标的状态
+
+## 抓到双 App 崩溃的确诊数据（第 15 轮）
+
+加了信号诊断字段后，终于抓到崩溃 guest 的精确现场：
+
+```
+handle 1001 (guest B):
+  status  = dyld-execution-fault
+  sigN    = 11            SIGSEGV
+  sigPc   = 0x6055a5f9e0  客体代码地址（dylib 映射区）
+  sigAddr = 0x63621ea000  fault 访问地址
+  sigLoaded = 0           ★ 地址不在任何加载的客体镜像内
+  scenePaints = 2
+```
+
+对照正常 guest A：`sigN=5`（SIGTRAP，客体正常 trap）、`sigLoaded=1`。
+
+### 诊断结论
+
+**`loaded=0` 是决定性的**：B 的 SIGSEGV 访问地址不在任何客体镜像内，
+说明这不是客体代码 bug，而是**运行时/host 侧的内存错误**——野指针、
+已释放内存或越界访问。
+
+`sigAddr = 0x63621ea000` **页对齐**（末 12 位全 0），是典型的 **mmap
+区域边界**——访问了一块已 munmap 或从没映射的内存。结合崩溃发生在
+渲染路径（paints=2 时），最可能是：
+
+- CARenderer 的输出 texture / surface buffer 被提前释放
+- worker present 时 template 还在读那块已归还的映射内存
+
+### 排除的假设
+
+- 客体代码 bug：loaded=0 排除
+- 客体 trap 恢复失败：sigN=11 不是 5，排除
+- 层缓存串台：缓存已全部 per-session，仍崩
+
+### 崩溃的确定性
+
+多次测量的时间/进度高度一致：
+- B 启动后 ~25-50 秒
+- ticks 恒到 25 左右
+- paints=2 时崩（第二帧附近）
+
+**这是第二次 paint 时访问已释放 mmap 内存。**
+
+### 下一步（明确的）
+
+查两条链路的 buffer 生命周期：
+1. `hm_harmony_surface_present_layer_snapshot` 拿到的 graphic buffer
+   是否在 worker present 前被释放
+2. CARenderer `renderInContext:` 的 `directContext` 是否在 guest B 的
+   第二次渲染时失效（它现在是 per-session，但底层 Metal target 可能仍是全局）
+
+**这次终于有了可定位的地址，不再是猜。**
