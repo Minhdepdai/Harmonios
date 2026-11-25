@@ -4422,3 +4422,43 @@ pub(super) fn tsd(process: &Process) -> u64 {
 | 加 sigaltstack | 反而慢 17% |
 | 运行时 patch 成固定值 | TSD 线程局部，41 线程，不可行 |
 | 改 relinker 换触发机制 | **唯一可行**，需重打包 cache |
+
+### 空闲 100% CPU 的唯一来源已确认：就是那些 brk 指令
+
+此前 `manager 限流`实验失败后，我判断"空转源不在 manager 分支，另有来源"。
+本轮用已有的采样看门狗（SIGUSR2 采 PC + frame chain）在空闲 30 秒里抓到：
+
+```
+SamplePC offset=0x409924   lrOffset=0x1d157ac
+SamplePC offset=0xc378398  lrOffset=0xa44442e4
+SamplePC offset=0x409924   lrOffset=0x40b654
+SamplePC offset=0x42f208   lrOffset=0xa444423c
+SamplePC offset=0x407f0c   lrOffset=0x4a568c0
+SamplePC offset=0x1cab8cc  lrOffset=0x1cab490
+```
+
+**这些 PC 与 `trapSites` 记录的偏移一一对应**，且恰好是 trap 站点 +4
+（`brk` 执行完的下一条指令）：
+
+| 采样 PC | 对应 trap 站点 |
+| --- | --- |
+| `0x407f0c` | `0x407f08` |
+| `0x409924` | `0x409920` |
+| `0x42f208` | `0x42f204` |
+| `0x1cab8cc` | `0x1cab8c8` |
+| `0xc378398` | `0xc378394` |
+
+**结论：空闲时主线程 100% CPU 就是在反复执行这些 `brk`，没有第二个空转源。**
+之前"另有空转源"的判断是错的——manager 限流失败只是因为它动的是另一条
+不相关的路径。
+
+这也把整条因果链闭合了：
+
+```
+客体空闲 runloop 反复读 TLS（同几个地址，每秒 2 万次）
+  → 每次 brk 触发信号，39.6µs（其中 80% 是内核 brk 异常路径）
+  → 主线程 100% CPU
+  → 客体执行慢 → sendEvent 2072ms → 点击延迟 3-6 秒、过渡 1.1 秒
+```
+
+**唯一的断点仍在 `brk` 这个触发机制上**，与其他任何模块无关。
