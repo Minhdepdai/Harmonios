@@ -1357,6 +1357,32 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *description = contents && typeID && describe ? describe(typeID(contents)) : nullptr;
             const char *kind = description ? reinterpret_cast<const char *>(callObject(description, "UTF8String")) : "nil";
             const char *value = reinterpret_cast<const char *>(callObject(text, "UTF8String"));
+            // The extra facts separate a label that renders the right way up
+            // from one that comes out mirrored: both carry a CABackingStore, so
+            // the difference has to be in how the layer is configured rather than
+            // in the content type. Reading them here costs nothing extra once a
+            // frame is being audited.
+            const auto readDouble = [&](const char *sel) -> double {
+                using Fn = double (*)(void *, void *);
+                const auto fn = reinterpret_cast<Fn>(lookup(current, sel));
+                return fn ? fn(current, selector(sel)) : -1.0;
+            };
+            const auto readBool = [&](const char *sel) -> int {
+                using Fn = bool (*)(void *, void *);
+                const auto fn = reinterpret_cast<Fn>(lookup(current, sel));
+                return fn && fn(current, selector(sel)) ? 1 : 0;
+            };
+            const double fl = readDouble("contentsFormat");
+            const double cs = readDouble("contentsScale");
+            const auto *gravity = reinterpret_cast<const char *>(callObject(
+                callObject(current, "contentsGravity"), "UTF8String"));
+            const int flipped = readBool("contentsAreFlipped");
+            const int geo = readBool("geometryFlipped");
+            const int opaque = readBool("isOpaque");
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosLayerAudit",
+                "guest=%{public}llu contents=%{public}s text=%{public}.40s contentsFormat=%{public}.0f contentsScale=%{public}.2f gravity=%{public}s contentsAreFlipped=%{public}d geometryFlipped=%{public}d opaque=%{public}d",
+                (unsigned long long)session.logicalPid, kind ? kind : "unknown",
+                value ? value : "nil", fl, cs, gravity ? gravity : "nil", flipped, geo, opaque);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Layer text audit guest=%{public}llu dirtyBefore=%{public}d dirtyAfter=%{public}d contents=%{public}s text=%{public}.160s",
                 (unsigned long long)session.logicalPid, dirty ? 1 : 0,

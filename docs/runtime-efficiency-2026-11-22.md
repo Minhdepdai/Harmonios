@@ -8456,3 +8456,53 @@ TOUCH-FAIL
 3. 再用"区分两类 CABackingStore"的思路继续修文字颠倒：
    对比正立层与颠倒层的 `bounds`/`contentsScale`/`contentsRect`/
    `isOpaque`/`contentsFormat` 等属性，找出真正的区别
+
+## 第 28 轮：设备需人工解锁；准备好属性对比诊断
+
+### 设备阻塞（需要人工操作）
+
+重启后设备停在锁屏，提示「**重启后需要输入密码**」：
+
+```
+error: failed to start ability.
+Error Code: 10106102
+The device screen is locked during the application launch, unlock screen failed.
+The current mode is developer mode, and the screen cannot be unlocked automatically
+```
+
+`uitest uiInput keyEvent 205` / `swipe` / `power-shell wakeup` 都无法解除，
+因为重启后要求输入锁屏密码。**必须人工在设备上输入密码解锁。**
+
+解锁后无需其它操作，直接跑：
+```
+bash /tmp/toggle-up.sh          # 启动 guest
+python3 /tmp/toggle-rate.py <pid> 4
+```
+
+### 已准备好的诊断：区分正立与颠倒的层
+
+上一轮确认「正立和颠倒的层都是 CABackingStore」，所以区别一定在
+**层的配置**而不是内容类型。新增 `HarmoniosLayerAudit` 日志，一次输出
+这些属性（每帧审计最多 16 个文字层）：
+
+```
+contents=  (CGImage / CABackingStore)
+text=      (图层文字内容)
+contentsFormat=    ← 像素格式，可能区分两者
+contentsScale=
+gravity=   (contentsGravity)
+contentsAreFlipped=   ← 客体自己认为是否需要翻转
+geometryFlipped=
+opaque=
+```
+
+**关键假设**：正立层的 `contentsAreFlipped` 可能为 0 而非 1（或反之），
+若两者在这项上分属不同值，就直接给出修复条件——
+"只对 `contentsAreFlipped==1` 的 backing store 做反射"。
+
+构建：`artifacts/rust/layer-audit`（哈希 `6d7657e4`），含全部既有功能。
+
+### 本轮状态
+
+- 代码已提交，交付包仍是 `artifacts/deliver/jsonfit2`（03:15 确认 4/4）
+- 设备锁定，无法验证
