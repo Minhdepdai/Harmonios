@@ -5697,3 +5697,21 @@ walk 降到 10.7ms 后，再拆一层：
 帧间隔约 44ms = 绘制约 11-15ms + **等待客体更新约 22ms**。
 等待部分由客体自己的更新节拍决定，已试过强制 `requiresContinuousUpdates`
 但会饿死绘制。**这是当前架构下的实际上限。**
+
+### 诊断代码清理
+
+本会话加了大量成本定位探针，在完成归因后统一清理：
+
+- `session_state.h`：移除 `walkTotalUs`/`walkLayers`/`walkSublayerUs`/
+  `msgFrame`/`msgContents`/`msgSublayers`/`msgCount`/`msgPresentation`/
+  `msgNeedsDisplay`/`msgPrepare`/`msgRaster`/`msgUpdateLayer`/`msgFrameDiff`/
+  `msgNeedsDisplayUs`/`msgLookupUs`/`msgRecurseUs`/`ndSlow*`/`ndAllCount`/
+  `presBy*`/`refreshTicks`/`refreshGate*` 全部字段定义
+- `scene_refresh.cpp`：移除对应的计时块与累加
+- `guest_registry.cpp`：移除全部对应 JSON 字段
+
+**保留的探针**（有长期诊断价值）：
+`walkMicroseconds`/`walkPaintCount` 之外的功能计数、`trapSites`、
+`sceneWalkSkips`、`presentDropped`/`presentSubmitted`/`presentFailures`。
+
+清理后构建并验证：**8/8 通过，圆角保持**（`green=0.424`）。
