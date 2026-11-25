@@ -46,6 +46,10 @@ std::string hm_prepare_cache_data(HmCacheImage &image);
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address);
 uint64_t hm_cache_data_pages(const HmCacheImage *image = nullptr);
 const char *hm_cache_data_error(const HmCacheImage *image = nullptr);
+// Guest vm allocation counters: calls into the anonymous-region allocator and
+// how many failed because the sixty-four-slot table was full.
+struct HmCacheVmStats { uint64_t calls; uint64_t exhausted; };
+HmCacheVmStats hm_cache_vm_stats(const HmCacheImage *image = nullptr);
 extern "C" uint32_t hm_guest_resolve_file_id(const void *context, uint64_t device,
     uint64_t inode, uint8_t *path, size_t *size);
 bool hm_bootstrap_rebase_witness(const HmCacheImage &image);

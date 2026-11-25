@@ -3,6 +3,7 @@
 #include "../graphics/ca_renderer_state.h"
 #include "guest_session_owner.h"
 #include "target_image.h"
+#include "cache_image.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "../graphics/frame_diagnostics.h"
@@ -264,6 +265,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"pagerErr\":\""<<(session.lastPagerError.load()?session.lastPagerError.load():"")<<"\""
        <<",\"dfReq\":"<<session.dataFaultRequests.load()
        <<",\"dfFail\":"<<session.dataFaultFailed.load()
+       <<",\"vmCalls\":"<<[&]{ auto st=hm_cache_vm_stats(session.g_activeGuest); return st.calls; }()
+       <<",\"vmEx\":"<<[&]{ auto st=hm_cache_vm_stats(session.g_activeGuest); return st.exhausted; }()
        <<",\"faultTbl\":[";
     for (unsigned fi=0;fi<session.dataFaultAddressCount.load() && fi<16;++fi) {
         if (fi) out<<",";

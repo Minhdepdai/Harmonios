@@ -7832,3 +7832,42 @@ A 先占了那个 chunk → B 访问失败崩；A 没占 → B 活。
 **下一步**：在信号处理器输出 `si_code` 和崩溃时的映射查询
 （hm_cache_data_fault 的内部错误码已存在：lastPagerError——但它为空，
 需要看 hm_cache_data_error 的实现来理解"空"意味着什么）。
+
+## 槽位耗尽假设被否定：vmEx=0（第 20 轮）
+
+给 `hm_guest_vm_map` 加了计数器（calls / exhausted），抓到崩溃现场：
+
+```
+h1000: vmCalls=107 vmEx=0
+h1001: vmCalls=107 vmEx=0   ← 64 槽位远未耗尽，与 A 完全相同
+```
+
+**匿名区域 64 槽位假设被否定。** vmCalls=107 两 guest 相同也说明
+B 的 vm 分配没有异常多发。
+
+### 重要的机制澄清
+
+`HmDataPager::Fault` 的 `Find()` 只覆盖 **cache-data.pack 管理的镜像页**。
+客体的堆/栈/匿名映射不归它管——它们靠 `anonymousRegions` 表 +
+内核按需分页（不需要我们的 pager）。
+
+所以 `loaded=0` 的准确含义是：**该地址既不在 pager 管理的镜像页内**。
+处理器随后走一系列 pc 模式匹配的恢复规则（signal.cpp ~488-540 行），
+都不匹配时进程终止。崩溃 pc（0x6055a5f9e0）没有匹配任何规则。
+
+### 当前最精确的描述
+
+客体 B 在固定指令处访问 `B.base + 0x17FBB0000`（页对齐），
+该地址不在 pager 管理范围，也不匹配任何恢复规则 → 终止。
+两 guest 的 vm 分配行为无差异（calls 相同、无耗尽）。
+
+### 剩余方向
+
+1. **找出 0x6055a5f9e0 是哪个函数**：dump 客体镜像的符号表，
+   把 pc/lr 映射到函数名——这一步之后才能知道是哪段逻辑在算这个地址
+2. 检查 `hm_guest_vm_map` ANYWHERE 分支的 hint 逻辑：`hint = *addressPointer`
+   直接用调用方给的地址做 mmap hint，若调用方（客体 malloc 初始化）
+   在双 App 场景传了互相冲突的 hint，mmap 可能落在错误区域
+3. 对比崩溃 B 与稳定 B 的 `vmCalls` 分布（107 是崩溃时的，稳定时是多少）
+
+**已排除**：匿名槽位耗尽（vmEx=0）。
