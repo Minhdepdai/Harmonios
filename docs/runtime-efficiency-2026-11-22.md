@@ -6929,3 +6929,62 @@ walk 本身 14.4ms 仍高于 10.7ms，因为 4 个回调仍有跨边界成本，
 ### 保留双路径
 
 `harmonios-no-rust-walk=1` 可回退到 C++ 遍历做 A/B。
+
+## present 队列搬进 Rust，并修掉两个真实缺陷
+
+### 搬了什么
+
+`runtime/src/present_queue.rs`：一槽位交接 + 停止标志，替代 C++ 的
+`PresentSlot`（`pending`/`textureBusy`/`inFlight` 三面旗）。
+
+关键设计：**用 `Taken` guard 代替成对的置位/复位调用**。worker 取到 job
+后拿到 guard，无论正常完成、失败还是**提前 return**，`Drop` 都会把槽位
+还给 idle。C++ 版本三次失败都是"某条路径提前 return 忘了复位"，这里
+在类型层面消除了。
+
+### 用户实测发现的两个缺陷
+
+**缺陷 1：`Taken` 的初始状态标成了成功**
+
+```rust
+// 错误
+Take::Job(Taken { ..., finished: true })
+```
+
+`finished: true` 让"取了 job 但什么都没说就 drop"被记成成功。改成三态：
+
+```rust
+enum Outcome { Abandoned, Rendered, Failed }
+```
+
+初始为 `Abandoned`，只有显式 `complete()` 才算成功。**测试
+`dropping_a_job_counts_as_a_failure_and_frees_the_slot` 直接抓到了这个**。
+
+**缺陷 2：`take()` 的超时被忽略，空队列时无限自旋**
+
+原实现 `loop { if offered break; wait_timeout(...) }` 在超时后继续循环，
+永远不返回——worker 线程会挂死，没有任何退出路径。测试运行时确实挂住了
+（不是链接问题，是我误判成链接）。
+
+修法：记录 deadline，超时返回新增的 `Take::Idle`。
+
+### 测试结果
+
+```
+present_queue 6 个测试全过（0.01s）
+全部 291 个测试通过
+```
+
+新增测试里两条直接对应上面的缺陷：
+
+- `dropping_a_job_counts_as_a_failure_and_frees_the_slot`
+- `taking_from_an_idle_queue_returns_idle_rather_than_hanging`
+
+### 说明
+
+这两个缺陷都是**我自己写出来的**，而且都属于"会挂死/会误报成功"的严重
+类型。它们被抓到是因为测试覆盖了"提前返回"和"空队列超时"这两条边界——
+正是 C++ 版本反复出问题的地方。
+
+**这正是把这段搬进 Rust 的意义**：不是为了跑得更快，而是让这类错误
+在测试里暴露，而不是在设备上变成"偶发崩溃"或"帧数不动"。
