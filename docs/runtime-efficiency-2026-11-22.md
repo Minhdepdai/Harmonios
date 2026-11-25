@@ -8560,3 +8560,48 @@ python3 tools/check_text_orientation.py shot.jpeg --box 60 600 400 70
 1. 跑 `HarmoniosLayerAudit` 对比正立/颠倒层的属性
 2. 找到区分条件后修复
 3. 用本工具自动验证
+
+## 一键判定脚本（第 29 轮）
+
+`tools/verify_text_orientation.sh`：截屏 + 判定三个带，一次给出结论。
+
+```bash
+bash tools/verify_text_orientation.sh            # 自动截屏
+bash tools/verify_text_orientation.sh shot.jpeg  # 用已有截图
+SKIP_CAPTURE=1 bash tools/verify_text_orientation.sh /tmp/flipA.jpeg
+```
+
+输出示例（当前状态）：
+
+```
+title          upright        (expected upright)
+stat line 1    UPSIDE DOWN    (expected upright)
+stat line 2    UPSIDE DOWN    (expected upright)
+statistic labels are still mirrored
+→ 退出码 1
+```
+
+**同时检查标题（已知正立）是关键设计**：如果标题也被判成颠倒，
+说明判定坐标或截图本身出了问题，而不是修复失败——避免又一次误判。
+
+退出码：`0` = 全正立（修好了）｜`1` = 统计文字仍颠倒｜`2` = 截图失败｜`3` = 墨迹不足（坐标漂移）
+
+### 设备解锁后的完整验证流程
+
+```bash
+# 1. 启动 guest
+bash /tmp/toggle-up.sh
+
+# 2. 看层属性，找区分正立/颠倒的配置项
+hdc shell "hilog -x -T HarmoniosLayerAudit | tail -20"
+
+# 3. 按找到的条件改代码、构建、安装
+
+# 4. 自动判定文字方向
+bash tools/verify_text_orientation.sh
+
+# 5. 确认 toggle 功能未被破坏
+python3 /tmp/toggle-rate.py <pid> 4
+```
+
+设备仍锁屏，需人工输入密码。
