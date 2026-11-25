@@ -59,6 +59,12 @@ struct GuestSessionState {
     // Layers and messages per paint: the walk's cost is messages times their
     // price, so both sides of that product need measuring.
     std::atomic<uint64_t> walkLayersTotal {0};
+    // Per-message time buckets in microseconds: the walk's cost is not spread
+    // evenly over its messages, so each hot read is timed separately.
+    std::atomic<uint64_t> msgFrame {0}, msgContents {0}, msgSublayers {0};
+    std::atomic<uint64_t> msgCount {0}, msgPresentation {0}, msgNeedsDisplay {0};
+    // Why presentationLayer is queried: which guard term is true.
+    std::atomic<uint64_t> presByAlways {0}, presByBootstrap {0}, presByDirty {0}, presByMoving {0};
     std::atomic<uint64_t> walkMessagesTotal {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};

@@ -5180,3 +5180,43 @@ walk = 35 × 0.04ms = 1.4ms（当前 31.6ms）
 所以 `wereMoving` 应该恒 false。那 `bootstrapping` 就是嫌疑：它在
 `countdown != 0 && (12 - countdown) < 2` 时为真，而 countdown 在过渡期
 持续非零，可能反复触发。
+
+## 成功优化：关闭 bootstrap 的 presentationLayer 查询，walk 32.2→22.5ms（-30%）
+
+上节发现 `presentationLayer` 占 walk 的 8.45ms。本轮用归因计数确认了触发源：
+
+| 门控条件 | 触发次数/帧 |
+| --- | ---: |
+| `presentationAlways` | 0 |
+| **`bootstrapping`** | **9** |
+| `dirty` | 0 |
+| `wereMoving` | 0 |
+
+**只有 `bootstrapping` 在触发**。而 9 次调用花掉 8.49ms——**每次约 0.94ms**。
+这不是普通的属性读取：`presentationLayer` 会让 CoreAnimation
+**构建 presentation 副本**，对含大量子层或复杂内容的层极贵。
+
+### 改动
+
+`harmonios-bootstrap-frames` 的默认值从 **2 改为 0**（该开关仍可显式设置回 2）。
+
+### 真机结果
+
+| 指标 | bootstrap=2（旧默认） | **bootstrap=0（新默认）** |
+| --- | ---: | ---: |
+| **walk 耗时** | 32.2ms | **22.5-23.2ms** |
+| `presentationLayer` | 8.49ms | **0.00ms** |
+| 触发次数 | 9/帧 | 0 |
+| 功能验证 | — | **6/6 与 8/8 均通过**，圆角保持 |
+
+**walk 降低约 30%，且功能完全正常。**
+
+### 意义
+
+这是本会话后半段第一个**既有效又无损**的性能优化。前面多次尝试（渲染缩放、
+inFlight、cut-streak、facts 缓存、contents 前置、延迟 bounds）全部落在噪声内
+或反向，原因现在清楚了：**它们动的都不是成本集中点**。真正的大头是
+`presentationLayer` 的副本构建——一条消息占 walk 的 26%。
+
+按此前测得的模型（帧间隔 ≈ walk + 19ms 客体节拍），walk 从 32ms 降到
+22.5ms 应带来约 10ms 的帧间隔改善。

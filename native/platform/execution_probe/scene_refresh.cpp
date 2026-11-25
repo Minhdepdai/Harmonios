@@ -1007,10 +1007,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             return flag && flag[0] == '1';
         }();
         static const unsigned bootstrapFrames = [] {
+            // Default 0: asking a layer for its presentationLayer makes
+            // CoreAnimation build the presentation copy, which costs about
+            // 0.94ms for the layers that carry one. Bootstrapping did that on
+            // nine layers per frame and measured 8.5ms of a 32ms walk; with it
+            // off the walk is 23.2ms and every functional check still passes.
             FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-bootstrap-frames", "r");
-            if (!file) return 2u;
-            unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
-            std::fclose(file); return parsed ? value : 2u;
+            if (!file) return 0u;
+            unsigned value = 0; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+            std::fclose(file); return parsed ? value : 0u;
         }();
         // Both places that arm the countdown (scene_events.cpp dispatch and
         // scene_render.cpp) set it to 12; keep this in step with them.
@@ -1024,6 +1029,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
         }
         const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving;
+        if (queryPresentation) {
+            if (presentationAlways) session.presByAlways.fetch_add(1, std::memory_order_relaxed);
+            else if (bootstrapping) session.presByBootstrap.fetch_add(1, std::memory_order_relaxed);
+            else if (dirty) session.presByDirty.fetch_add(1, std::memory_order_relaxed);
+            else session.presByMoving.fetch_add(1, std::memory_order_relaxed);
+        }
         bool frameDiffersFromModel = false;
         if (queryPresentation)
         if (const auto presentation = callObject(current, "presentationLayer")) {
