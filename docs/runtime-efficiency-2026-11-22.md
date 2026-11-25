@@ -8159,3 +8159,44 @@ hmruntime/.cxx/default/default/debug/arm64-v8a/rust/aarch64-unknown-linux-ohos/r
 **双缓冲 staging**（交替使用两个，避免同一块被连续使用）。
 
 `carend=832ms` 也提示复用后命令缓冲排队方式变了，需要一并检查。
+
+## collect 的 nil 短路优化破坏了功能，已回退（第 25 轮）
+
+改法：`presentationModifiers` / `sublayers` 为 nil 时跳过 `count` 查询。
+
+```
+改后 collect: 3.6 / 3.7 / 4.5 / 5.8 / 7.0 ms   （略有改善）
+功能: 4/4 通过（第一次测）
+```
+
+但换包重测后 **0/4 全失败**（lat 25.7s、画面不动），清理设备状态、重启桌面
+后仍 0/4。回退该改动 → 立即恢复 4/4。
+
+**结论：这个"优化"确实破坏了动画推进。**
+
+可能原因：某层返回的不是 nil 而是"非 nil 但需要走 count 才触发"
+的代理对象；或 `CallUint(nil, ...)` 在我们的 objc 桥里本身有必要的
+副作用（比如触发某次初始化）。无论哪种，**在没搞清语义前不能省这个调用**。
+
+### 本轮的净结果
+
+- 三次尝试（staging 复用、双缓冲池、collect 短跑）**全部回退**
+- 唯一保留的是**诊断能力**：`HarmoniosCollect`（collect/flush 分项）、
+  `HarmoniosFlip`（垂直翻转检测）、以及 `tgtOff`/`sigLr` 信号字段
+- 功能 4/4，构建 `artifacts/deliver/r25b`，哈希 `993c6da6`
+
+### 从这轮学到的
+
+1. **性能优化必须以功能验证为门槛，且要重复验证**。collect 优化第一次
+  跑出 4/4 就差点被当成成功——重测才发现 0/4。
+2. **`external_refs` 的改动不触发重建**，必须手动删除
+   `hmruntime/.cxx/.../rust/*/release/libharmonios_runtime.a`。
+3. **`Placement` 含 `Arc`，不能 `ptr::read` 转移**（double-free 风险）。
+4. 设备状态会污染结论：**必须清理环境后重测才能定性**。
+
+### 仍然成立的分析（供后续）
+
+- `getBytes` 40ms = 每帧新建并释放 14MB Vulkan staging buffer
+- 根本解是 **dma-buf 把 window buffer 导入成 VkImage**，让 CARenderer
+  直接渲染，跳过两次全帧拷贝
+- `collect` 4-7ms 是 `presentationModifiers` 的固有成本
