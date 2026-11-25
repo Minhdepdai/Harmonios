@@ -7627,3 +7627,36 @@ pager 无法加载，触发未恢复的 SIGSEGV。**
 1. 用客体的 AOT 镜像布局算出这个 offset 落在哪个段
 2. 在 `dataFaultAddressOffsets[16]` 里的历史记录中看这个 offset 是否反复出现
 3. 检查是不是 `sceneFramePixels` 尺寸 / surface stride 传错导致客体越界访问
+
+## 第三层修正：崩溃与绘制次数无关，faultOff 恒 6.4GB（第 16 轮续）
+
+新数据推翻了"与绘制次数相关"的判断：
+
+```
+崩溃时 paints=2（不是之前以为的 153）
+dfFail 恒从 3 → 4
+faultOff = 6429483008 ≈ 0x17F000000（6.4GB）
+dataFaultTableArmed=false → faultTbl=[]
+```
+
+### 准确描述
+
+- `dfFail=3` 是两个 guest 启动后的**基线**（3 次可恢复的启动期 data fault）
+- 第 4 次 data fault 若落在 6.4GB 偏移，就**无法恢复 → 崩溃**
+- 这个故障**与触摸/绘制无关**（fault 表在首次触摸才武装，B 从未触摸）
+
+### 新的关键怀疑：线程局部状态缺失
+
+`guestBegin`/`activeProbe`/`activeGuest` 都是 **thread_local**。
+worker 线程只在 `presenter_render` 里通过 `GuestExecutionScope` 设置过它们；
+但 present 阶段（`take_and_present` 的回调）**没有**这个 scope。
+
+若客体代码在 present 回调里被触发 fault，worker 线程的 `activeGuest=null`，
+信号处理器会走不同分支，可能导致：
+- faultOff 用错基址（算出 6.4GB 这种荒谬偏移）
+- 或 fault 无法被 pager 恢复
+
+**下一步**：给 worker 的整个生命周期（而非仅 render 调用）安装
+`GuestExecutionScope` 风格的 probe，确保 present 回调里的客体 fault 也能
+被正确处理。或直接确认 present 路径是否真的会触发客体代码——若不会，
+则 6.4GB 偏移来自别处，需查 guest 主线程的第 4 次 data fault。
