@@ -7734,3 +7734,62 @@ guest A 的启动期 fault 链每次都含 `lr=0x6060484648`（host 蹦床区，
    说明是 B 初始化时被宿主跳板调用的某段代码在 A 占用资源时失败
 3. 竞态候选：`EnsurePresentWorker` 的 pthread_create 与 B 首帧渲染的竞争、
    或 B 启动时 A 的 present worker 正持有某全局锁
+
+## 崩溃现场三层分析：pc≈lr、8MB 步进、错误 session（第 19 轮）
+
+轮询抓到崩溃瞬间的完整现场：
+
+```
+guest B 崩溃:
+  pc  = 0x6055a5f9e0
+  lr  = 0x6055a5fa98   ← 与 pc 仅差 0xB8，同一小段代码
+  addr= 0x6362bea000   页对齐
+  off = 6437871616 = 0x17FBB0000
+  loaded=0, dfFail=4
+```
+
+### 三个决定性发现
+
+**1. pc ≈ lr（仅差 0xB8）**
+
+崩溃点固定在一条指令附近，不是随机的。与 guest A 的崩溃链
+（lr 在 host 蹦床区）完全不同。
+
+**2. faultOff 是 8MB 的倍数**
+
+```
+上次崩溃 off = 0x17F3A2000
+本次崩溃 off = 0x17FBA2000
+差值         = 0x800000  (8MB)
+```
+
+8MB 是常见的 AOT 镜像 chunk / 大块 mmap 的分配粒度。fault 地址
+= 动态基址 + 8MB 整数倍 → **这是某个 mmap 分配器的地址计算**，
+不是访问固定数据结构。
+
+**3. faultOff 的基址指向错误的 session**
+
+用 addr - off 推算出的"基址"（0x61e3048000）为负偏移——说明
+信号处理器计算 faultOff 时用的 `g_guestBegin` **不是 B 的代码基址**，
+很可能取到了 A 的 session。
+
+这与上轮怀疑一致：**B 崩溃时 `CurrentSession()` 返回了 A 的 session**，
+导致 faultOff 用错基址（算出 6.4GB 荒谬值），且该 fault 无法被 B 的
+pager 处理 → `loaded=0` → 终止。
+
+### 收窄后的根因
+
+**信号处理器/session 选择在跨线程时选错 session**：
+崩溃指令固定、地址模式固定（8MB 步进）、session 选择错误——
+三者共同指向：B 的某个线程在 fault 时，`thread_local` 的
+`selectedSession` 没有指向 B。
+
+这正是 `GuestExecutionScope` 只在 render 调用期间设置、
+present 回调期间未设置的缺口。
+
+### 下一步
+
+1. 给 worker 线程**整个生命周期**安装 session 上下文（不止 render 调用）
+2. 在信号处理器加诊断：输出 `CurrentSession().logicalPid` 与
+   fault guest 的 handle 是否一致，直接验证"session 选错"假设
+3. 若确认，修复方案是让 present 回调也在 scope 内执行
