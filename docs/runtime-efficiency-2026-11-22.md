@@ -8044,3 +8044,51 @@ const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
 
 `publish-all` 保持默认开启（否则动画不动）。功能 4/4。
 **32ms 的收益待修复 dirty 判定后即可获得。**
+
+## 重要更正：publish-all 不是掩盖 bug，是动画推进机制（第 22 轮）
+
+上一节说 `publish-all` 掩盖了 dirty 标记 bug，**这个判断不准确**。
+代码里原本就有记录：
+
+```cpp
+// A pending group that is no longer dirty still has to advance its animation
+// to the current media time; publishing only dirty groups left the thumb at
+// the previous state's position on some taps.
+// Default on: 17/20 correct thumb positions versus 0/10 when only dirty
+// groups publish.
+```
+
+**之前的人已经踩过这个坑并做了 A/B**：只发布 dirty group →
+滑块 0/10 正确；全都发布 → 17/20 正确。
+
+我这次实测 0/6 失败，与注释里的 0/10 完全一致。
+
+### 所以 32ms 的性质变了
+
+它不是"可以靠修 bug 拿回"的浪费，而是**当前动画实现方式的固有成本**：
+
+- CA 的 pending animation group 即使 `dirty=0` 也必须 `flushWithTargetTime:`
+  才能把动画推进到当前 media time
+- 不 flush 就没有插值 → 滑块不动
+
+**结论：不能靠"只发布 dirty group"省这 32ms。**
+
+### 那 32ms 还能怎么省
+
+方向从"省掉 flush"变成"**减少 flush 的代价**"：
+
+1. **减少 group 数量**：`groups=4` 每帧都 flush。若能把多个 group 合并，
+   或让不活跃的 group 提前 purge，flush 次数会下降
+2. **减少 draw 调用**：`draw=112 次` 说明每个 group 内的 draw 次数多；
+   这部分可能在 `flushWithTargetTime:` 内部的渲染，属于 CA 内部成本
+3. **跳过完全静止的 group**：若 group 的动画已经结束（`beginTime +
+   duration < now`）且不 dirty，理论上可以跳过——但需要能读到这些属性
+4. **降低 getBytes 成本（25-29ms）**：这是另一块大项，且更可控
+
+### 修正后的优化优先级
+
+| 项 | 耗时 | 可行性 |
+| --- | ---: | --- |
+| getBytes 全帧回读 | 25-29ms | **高**（我们的代码，可用区域回读） |
+| carender | 22-25ms | 中（CA 内部） |
+| beginFrame + draw | 32ms | 低（动画机制固有） |
