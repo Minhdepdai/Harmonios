@@ -55,6 +55,8 @@ struct GuestSessionState {
     // Cumulative main-thread walk time, in microseconds. Summed across frames
     // because the per-frame log line is rate limited.
     std::atomic<uint64_t> walkMicroseconds {0};
+    std::atomic<uint64_t> paintSpanUs {0}, paintSpanN {0};
+    std::atomic<uint64_t> syncRenderUs {0}, syncRenderN {0};
     std::atomic<uint64_t> walkPaintCount {0};
     // Layers and messages per paint: the walk's cost is messages times their
     // price, so both sides of that product need measuring.

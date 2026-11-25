@@ -633,6 +633,20 @@ void StopPresentWorker(GuestSessionState &session)
 bool GuestSceneCalls::RefreshEstablishedWindow()
 {
     auto &session = CurrentSession();
+    // Whole-paint wall time, accumulated rather than logged: the per-frame log
+    // line is rate limited to the first samples, so it cannot answer "how long
+    // does one frame take" once the run is warm.
+    struct PaintClock {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        GuestSessionState &s;
+        ~PaintClock() {
+            using Ms = std::chrono::duration<double, std::milli>;
+            s.paintSpanUs.fetch_add(
+                uint64_t(Ms(std::chrono::steady_clock::now() - start).count() * 1000.0),
+                std::memory_order_relaxed);
+            s.paintSpanN.fetch_add(1, std::memory_order_relaxed);
+        }
+    } paintClock {std::chrono::steady_clock::now(), session};
     void *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
     if (!window || guestWorker || session.stopRequested.load(std::memory_order_acquire)) return false;
     uint32_t width = 0, height = 0;
@@ -1384,12 +1398,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
         session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
+    const auto syncRenderStart = std::chrono::steady_clock::now();
     const int renderResult = regionRender
         ? hm_ca_renderer_render_layer_region(layer, nullptr, width, height, logicalWidth, logicalHeight,
             session.sceneFramePixels.data(), size, error, sizeof(error),
             static_cast<uint32_t>(regions.size() / 4), regions.data())
         : hm_ca_renderer_render_layer(layer, nullptr, width, height, logicalWidth, logicalHeight,
             session.sceneFramePixels.data(), size, error, sizeof(error));
+    { using Ms = std::chrono::duration<double, std::milli>;
+      session.syncRenderUs.fetch_add(
+          uint64_t(Ms(std::chrono::steady_clock::now() - syncRenderStart).count() * 1000.0),
+          std::memory_order_relaxed);
+      session.syncRenderN.fetch_add(1, std::memory_order_relaxed); }
     if (renderResult != 0) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
             "Continuous render failed guest=%{public}llu regions=%{public}zu error=%{public}s",
