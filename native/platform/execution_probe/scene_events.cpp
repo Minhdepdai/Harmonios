@@ -128,9 +128,13 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
 // than we consume.
         static const unsigned paintCountdown = [] {
             FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-countdown", "r");
-            if (!file) return 12u;
-            unsigned value = 12; const bool parsed = std::fscanf(file, "%u", &value) == 1;
-            std::fclose(file); return parsed ? value : 12u;
+            // Swept on device: 12 gives 11 frames per fifteen seconds, 200
+            // gives 58, and 400 and 1000 give 53 and 57 - saturated. Two
+            // hundred is past the guest's own update cadence, so raising it
+            // further only wastes paints on an unchanged screen.
+            if (!file) return 200u;
+            unsigned value = 200; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+            std::fclose(file); return parsed ? value : 200u;
         }();
         if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = paintCountdown;
     session.sceneNeedsFrame.store(true, std::memory_order_release);
