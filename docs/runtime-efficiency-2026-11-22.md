@@ -4515,3 +4515,33 @@ SamplePC offset=0x1cab8cc  lrOffset=0x1cab490
   实测只发了 10-12 次
 
 正式验收（PID 450）：10/10，on 态 5/5 圆角。
+
+### 冷启动 47.4s 的阶段定位：bootstrap_look_up(CARenderServer) 占 21.5s
+
+按目标里"降低冷启动成本"，本轮首次把启动阶段拉出来：
+
+```
+08:35:29.790  启动第一条日志（RS bootstrap slot 0 填充）
+08:35:51.310  bootstrap_look_up(CARenderServer)=0 返回   ← +21.5s
+08:36:17.167  首帧 render stages frame=0                 ← 再 +25.9s
+```
+
+**总 47.4 秒**（与此前记录的 47.9s 一致），其中：
+
+| 阶段 | 耗时 | 占比 |
+| --- | ---: | ---: |
+| 到 `bootstrap_look_up(CARenderServer)` 返回 | **21.5s** | 45% |
+| 到首帧 | 25.9s | 55% |
+
+**关键排除**：这 21.5 秒里的日志统计显示只有 **250 次 ProbeSignal**，
+说明**信号（trap）不是冷启动的主因**（与运行期的 2 万/秒形成鲜明对比）。
+同期有 256 条 `guest stderr` 输出、96 条 RunLoop 候选栈日志、48 条
+`open-attempt` 文件探测日志。
+
+也就是说：**冷启动的瓶颈不是 trap，而是客体 dyld 的绑定/初始化工作本身**
+（含大量文件系统探测和符号解析）。这与运行期的问题性质不同，需要单独
+分析和单独优化。
+
+这修正了此前"冷启动 19s 客体懒绑定 + 13s 场景激活 + 16s 首帧链"的粗分
+——`bootstrap_look_up(CARenderServer)` 这一个调用就吃掉 21.5 秒，是单项
+最大的可攻击点。
