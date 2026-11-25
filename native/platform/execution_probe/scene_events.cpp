@@ -122,7 +122,17 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
     // Eight passes match the observed settle length (the early cut fires then
         // anyway); a larger value only keeps the countdown armed longer.
-        if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = 12;
+        // Countdown length: each decrement paints one frame. If the guest asks for
+// more updates than this, the extra ones are dropped; if fewer, the counter
+// simply expires. Raise it to see whether the guest is offering more frames
+// than we consume.
+        static const unsigned paintCountdown = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-countdown", "r");
+            if (!file) return 12u;
+            unsigned value = 12; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+            std::fclose(file); return parsed ? value : 12u;
+        }();
+        if (session.guestTapCompleted.load(std::memory_order_acquire)) session.sceneUpdatePaintCountdown = paintCountdown;
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     return true;
 }
