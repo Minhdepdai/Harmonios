@@ -7990,3 +7990,57 @@ beginFrame −57%，draw 调用从 112 次降到 7 次，渲染段 88-114ms → 
 3. 是否漏了某个标记路径（如 `setNeedsCommit`、transaction 状态）
 
 修好它 → beginFrame 回到 17ms、draw 回到 0.8ms，帧时间可降约 30%。
+
+## 找到 32ms 的根因：dirty 位图偏移读错（第 22 轮）
+
+### 决定性证据
+
+```
+HarmoniosPublish: frame=55 groups=4 published=0
+HarmoniosPublish: frame=56 groups=4 published=0
+（连续所有帧都是 groups=4 published=0）
+```
+
+**4 个 animation group，dirty 位图读出来永远是 0，一个都不算 dirty。**
+
+所以必须靠 `publishAll` 强制发布全部 group 才能让动画动——
+这就是每帧多花 20ms beginFrame + 12ms draw 的原因。
+
+### 为什么会读错
+
+```cpp
+const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
+```
+
+`0x18813b5f0` 是**硬编码在 dyld 共享缓存里的符号地址**，用来取
+`CA::Render::AnimationGroup` 的 dirty bits 位图。这个偏移对应某个
+特定 iOS 版本的结构布局；当前镜像上它读不到真实 dirty 状态，
+返回的全是 0。
+
+### 这笔账
+
+| 项 | 值 |
+| --- | --- |
+| 每帧浪费的 beginFrame | 20-23ms |
+| 每帧浪费的 draw | 12-13ms（112 次调用 vs 7 次） |
+| **合计** | **约 32ms / 帧，占渲染 90ms 的 35%** |
+
+这是本会话找到的**最大一块单点收益**。
+
+### 修复方向（明确）
+
+1. **找对符号**：在 `artifacts/.../*.dsc`（或设备的共享缓存）里查
+   `CA::Render::AnimationGroup` 相关符号的真实偏移，替换硬编码值
+2. **或绕开位图**：改用公开 API 判断动画是否需要推进，例如
+   - `CARenderer` 的 `updateBounds` / 观察 `transaction` 的
+     `animationDuration`
+   - 或对每个 group 调 `group->count()` 之后读它自己的
+     `needsFlush` / 时间比较（若 group 暴露这些 selector）
+3. **最小可行验证**：先加诊断，对每个 group 打印
+   `[group description]` 或 `count`／`beginTime`／`duration`，
+   看能否从中判断"这个 group 需要推进"
+
+### 当前状态
+
+`publish-all` 保持默认开启（否则动画不动）。功能 4/4。
+**32ms 的收益待修复 dirty 判定后即可获得。**
