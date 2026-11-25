@@ -4778,3 +4778,30 @@ trap，但客体能在这种条件下长期存活。
 官方验证器需要修正：它假设 `aa start` 切前台后 2 秒内就有新鲜回执，
 但冷启动 47 秒的实际情况不满足这个假设。修正方式是先确保两个 guest
 都已启动并稳定发回执，再开始逐步验证。
+
+### 重要发现：双 App 场景下两个 guest 最终都会崩溃
+
+重做交叉输入验证时发现：**双 App 同时运行约 4-8 分钟后，两个 guest 都会
+`dyld-execution-fault`**：
+
+```
+09:20:18  Managed root finished handle=1001 status=dyld-execution-fault signal=11 pc=0x6...
+09:24:39  Managed root finished handle=1000 status=dyld-execution-fault signal=11 pc=0x6...
+```
+
+B 崩溃时 `paints=79`，说明它不是启动失败，而是**运行一段时间后崩溃**。
+
+**这修正了此前对双 App 场景的判断**：第 152/199 轮报告的"`duration-elapsed`、
+A/B 均 running"只覆盖了 120-130 秒的窗口，**没有发现更长时间的崩溃**。
+双 App 的稳定性实际上有缺陷。
+
+**与单 App 的对比**：单 App 运行 6 分钟以上稳定（已验证），说明崩溃需要
+两个 guest 同时存在才触发。可能原因：
+- 两个 guest 共享的某处资源（端口、纹理、bootstrap 槽位）被复用后冲突
+- 各自的空闲 trap 风暴叠加，CPU 饱和导致某处超时
+- 驱动线程以 60Hz 向"当前活动 guest"投递，切换前台时投递目标错乱
+
+**这是目标里"双 App"这一项的真实状态**：计时和网络在短窗口内正常，但
+两个 guest 无法共同长期存活。
+
+**这一项从"已通过"降级为"有缺陷"**，需要进一步定位。
