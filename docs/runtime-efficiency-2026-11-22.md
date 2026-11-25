@@ -8402,3 +8402,57 @@ backing store 的采样/纹理上传方向。
 查 `CA::Render::BackingStore` 在 `hm_ca_renderer_render_layer` 里如何
 进入 Metal 纹理——若是通过 `contents` 直接采样，则方向由 CA 决定，
 我们能改的只有上传时的 flip 标志；若有独立路径，可在此处翻转。
+
+## 第 27 轮收尾：设备进入不可用状态
+
+### 本轮的实验结论（全部有效，但都没修好文字颠倒）
+
+| 尝试 | 结果 | 学到什么 |
+| --- | --- | --- |
+| `RasterizeBackingStore` 豁免缓存 | 仍颠倒 | Rust walk 只对 dirty 层调栅格化，函数内豁免执行不到 |
+| `walk_facts` 标 CABackingStore 为 dirty | 仍颠倒 | `dirtyAfter=0`，标记未生效 |
+| 关 Rust walk 走 C++ 遍历 | **仍颠倒** | **两条遍历路径都颠倒 → 问题在内容来源，不在遍历** |
+| `CABackingStore` 调 `-CGImage` 转换 | converted=0 | 它不响应这个 selector |
+| 对这些层设 `setGeometryFlipped:1` | **全部文字都翻转了** | **指令确实生效！但范围过宽** |
+
+### 最有价值的一条
+
+`setGeometryFlipped:1` 让`Guest B`、`Add one click` **也翻了过来**（原本正立）。
+这证明：
+
+1. 翻转指令在这条路径上**确实起作用**
+2. 但 `CABackingStore` 不是判断"需不需要翻转"的**正确依据**
+3. 正立与颠倒的层**都是 CABackingStore**，区别在别的地方
+
+**这是一个有信息量的负结果**：它把搜索空间从"如何施加翻转"缩小到
+"如何区分这两类 CABackingStore"。
+
+### 设备状态
+
+04:10 之后设备进入不可用状态：
+
+```
+status = dyld-returned-unexpectedly    （多数）
+status = dyld-execution-fault
+FBSScene creation faulted at stage 29
+TOUCH-FAIL
+```
+
+多次 `aa force-stop` + `power-shell setmode 602` + 重启 sceneboard +
+把全部控制文件归零，都无法恢复。**同一个 HSP（`artifacts/deliver/jsonfit2`）
+在 03:15 还是 4/4 通过**，所以这不是构建回归，是设备侧客体温室损坏。
+
+### 工作区状态
+
+- 代码已回退到 `98d6766`（文字颠倒的根因分析版）
+- 交付包：`artifacts/deliver/jsonfit2`（最后确认 4/4 的版本）
+- 控制文件全部为 0
+
+### 下一步
+
+1. **先恢复设备**：可能需要重启设备本体（`hdc shell reboot`）或
+   重新安装 HSP 触发完整重装
+2. 恢复后重跑 toggle 验收确认 4/4
+3. 再用"区分两类 CABackingStore"的思路继续修文字颠倒：
+   对比正立层与颠倒层的 `bounds`/`contentsScale`/`contentsRect`/
+   `isOpaque`/`contentsFormat` 等属性，找出真正的区别
