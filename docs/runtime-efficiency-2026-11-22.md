@@ -4372,3 +4372,16 @@ walk 的 `LayerFacts` 已经读了 `contents`，紧接着的诊断审计块又�
 真机：walk 16.9-28.7ms（此前 25-45ms），4/4 正确，圆角保持。
 这是微优化，量级在毫秒，但方向正确——walk 里的每一次 objc 往返都是
 0.2ms 级，累积起来才是 25-45ms 的量级。
+
+### selector 缓存：无收益，已回退
+
+`selector(name)` 每次调用都会走客体的 `sel_registerName` 加 PAC 剥离。理论上
+按字符串字面量指针缓存可以省掉这次 guest 调用。
+
+实测：walk 27.4-28.0ms，与改动前 16.9-28.7ms 无区别。原因是
+`sel_registerName` 在客体内部本身就是哈希查找、开销很小，缓存省下的是
+一次廉价的内部查表。
+
+已回退。这与之前"facts 复用缓存反而更慢"形成对照：walk 里的 objc **消息
+发送**（0.2ms 级，要过 AOT trampoline）值得省，但**已注册 selectors 的查找**
+不值得——两者开销差两个数量级。
