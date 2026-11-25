@@ -5365,3 +5365,36 @@ run loop 保持活性。这解释了为什么：
 
 **当前实际帧率 22.9fps，绘制 22.0ms + 等待 22.3ms。若绘制降到 10ms，
 帧间隔约 32ms（31fps）——这是可达的下一个目标。**
+
+### walk 剩余成本的分解（16.2ms）
+
+| 项 | 耗时/帧 | 占比 |
+| --- | ---: | ---: |
+| **未归因** | **12.85ms** | **79%** |
+| `PrepareGuestImageLayer` | **2.75ms** | 17% |
+| `RasterizeBackingStore` | 0.57ms | 4% |
+| `updateLayer` | 0.01ms | — |
+| `presentationLayer` | 0.00ms | — |
+| 其他消息 | 0.00ms | — |
+
+**79% 的成本仍未归因**。已排除的：`frame`/`contents`/`sublayers`/
+`count`/`presentationLayer`/`updateLayer`/`frameDiff`/`Prepare`/`Rasterize`。
+
+剩下的候选（每条每层都执行）：
+- `needsDisplay` 调用（`callCount(current, "needsDisplay")`）
+- `callObjects(current, "setHidden:")` 相关
+- `lookup()` 的哈希查找本身（每层约 16 次 × unordered_map 查找）
+- `selector()` 调用
+- 递归函数调用本身的开销（1042 层 × 栈帧）
+
+### 尝试：contents 判空前置 —— 无收益，已回退
+
+把 `PrepareGuestImageLayer` 里的 `contents` 判空提到 `IsImageViewLayer`
+之前，理论上能省掉容器层的三次消息。实测 `prepare` 仍为 2.80ms
+（改动前 2.75ms），walk 16.4ms（改动前 16.2ms）。
+
+原因：`contents` 本来就要读一次，只是换了顺序，总数不变；而
+`IsImageViewLayer` 的 `delegate`/`isKindOfClass:` 对**有 contents 的层**
+仍然要执行，那些层才是成本主体。
+
+已回退，功能 4/4 通过。
