@@ -677,6 +677,10 @@ extern "C" bool walk_facts(void *raw, void *layer, void *out)
     using NeedsDisplay = bool (*)(void *, void *);
     const auto needs = reinterpret_cast<NeedsDisplay>(calls.lookup(layer, "needsDisplay"));
     facts->dirty = needs && needs(layer, calls.selector("needsDisplay"));
+    // What the guest itself asked for, kept before this function forces a repaint
+    // below: a layer forced dirty for its row order has no pending layout, so
+    // layoutIfNeeded must not run for it (about six microseconds a layer).
+    const bool guestDirty = facts->dirty;
     // A CABackingStore's rows arrive the opposite way round from a CGImage's.
     // The rasterising path reflects them, but it only runs for a dirty layer, and
     // a SwiftUI label whose text has not changed never marks itself dirty: its
@@ -713,7 +717,9 @@ extern "C" bool walk_facts(void *raw, void *layer, void *out)
             if (backingStore) facts->dirty = true;
         }
     }
-    facts->needsLayout = facts->dirty;
+    // Layout and repaint are separate decisions: only the guest's own dirty flag
+    // means there is layout to do.
+    facts->needsLayout = guestDirty;
     // SwiftUI animates by moving the presentation layer while the model layer
     // stays put, so the on-screen rect has to come from the presentation copy.
     // Without this the walk reports the model position and the transition never
