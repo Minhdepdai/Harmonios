@@ -7526,3 +7526,49 @@ handle 1001 (guest B):
    第二次渲染时失效（它现在是 per-session，但底层 Metal target 可能仍是全局）
 
 **这次终于有了可定位的地址，不再是猜。**
+
+## 交付状态（第 15 轮）
+
+### 已验证通过
+
+| 项 | 结果 |
+| --- | :---: |
+| 两次冷启动各十次切换 | ✅ **10/10 × 2** |
+| 过渡中圆角 | ✅ **5/5 × 2** |
+| SwiftUI 状态更新 | ✅ |
+| Rust 队列单测 | ✅ **12 passed** |
+| 全 Rust 测试 | ✅ **291 passed** |
+
+### 未达标 / 已知限制
+
+| 项 | 状态 |
+| --- | --- |
+| **双 App 同时存活** | ❌ guest B 约 25 秒后 SIGSEGV（已确诊为 host 侧未映射内存访问，`loaded=0`） |
+| **性能** | ⚠️ 设备波动 62-260ms，单次不可靠；A/B 显示零拷贝比拷贝快约 12% |
+
+### 本会话 Rust 化最终清单
+
+| 模块 | 状态 | 单测 |
+| --- | --- | ---: |
+| presenter（渲染线程契约） | ✅ 生效 | 5 |
+| walk（判定 + 遍历） | ✅ 生效 | 11 |
+| present_queue（交接队列） | ✅ 生效（每帧独立 buffer） | 12 |
+| 渲染缓存 per-session | ✅ 生效 | — |
+| 信号诊断字段 | ✅ 生效 | — |
+
+### 关键遗留问题（明确交接）
+
+双 App 崩溃已确诊但**未修复**：
+
+```
+sigN=11 (SIGSEGV), sigPc=0x6055a5f9e0 (客体代码),
+sigAddr=0x63621ea000 (页对齐, loaded=0 → 不在客体镜像内)
+```
+
+**方向**：host 侧访问了已释放/未映射的 mmap 内存，发生在第二次 paint
+（paints=2、ticks≈25）。优先排查：
+1. CARenderer output texture 的生命周期
+2. `OH_NativeWindow_GetBufferHandleFromNative` 返回的 `virAddr` 是否被提前释放
+3. 两个 guest 的 surface/window 是否意外共享
+
+**不要再把原因归到零拷贝或层缓存**——这些都已用基线对照排除。
