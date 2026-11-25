@@ -5133,3 +5133,50 @@ walk = 35 × 0.04ms = 1.4ms（当前 31.6ms）
 `presentationLayer`）各自加累计计时，找出真正的成本集中点。
 
 已回退，功能 4/4 通过。
+
+## 消息成本分布：presentationLayer 一条占 8.45ms（第 217 轮）
+
+给 walk 的 5 条热点消息各自加累计计时（`msgFrameUs`/`msgContentsUs`/
+`msgSublayersUs`/`msgCountUs`/`msgPresentationUs`）：
+
+| 消息 | 耗时/帧 | 占比 |
+| --- | ---: | ---: |
+| **`presentationLayer`** | **8.45ms** | **26%** |
+| `contents` | 0.04ms | 0.1% |
+| `sublayers` | 0.04ms | 0.1% |
+| `count` | 0.01ms | 0.03% |
+| `frame` | ~0ms | — |
+| 合计 | 8.54ms | 27% |
+| walk 总计 | 32.2ms | 100% |
+
+**`presentationLayer` 一条消息就占 8.45ms，比其他消息慢约 200 倍。**
+
+### 反推：每层都在调它
+
+```
+8.45ms / 8.1µs每次 = 1043 次调用
+每帧层数             = 1042
+```
+
+**调用次数等于层数——门控完全没有生效，每层都在查询。**
+
+`queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving`
+中，尝试去掉 `dirty` 后 8.49ms 不变，说明触发源是 `wereMoving` 或
+`bootstrapping` 恒真。
+
+### 为什么 presentationLayer 这么贵
+
+它不只是查指针：对每个层，CoreAnimation 要检查是否有活动动画、必要时
+**创建** presentation 副本。SwiftUI 的层树有 1000+ 层，每层都走这条路径
+就是 8.45ms。
+
+### 收益与下一步
+
+若能让它只在真正动画的层上调用（估计 30 层），这条消息从 8.45ms 降到
+约 0.25ms，walk 从 32.2ms 降到 24ms，帧率约 25fps。
+
+但要先查清为何门控没生效——`wereMoving` 的 `moving` 字段只在首次插入时
+由 `frameDiffersFromModel` 赋值，而首次插入必然是 false，之后没有更新点，
+所以 `wereMoving` 应该恒 false。那 `bootstrapping` 就是嫌疑：它在
+`countdown != 0 && (12 - countdown) < 2` 时为真，而 countdown 在过渡期
+持续非零，可能反复触发。
