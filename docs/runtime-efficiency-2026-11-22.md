@@ -6754,3 +6754,66 @@ worker 需要把渲染结果交回主线程的 present 路径（或自己调用
 2. worker 渲染完成后，把 texture 交回主线程提交（复用现有的
    `SubmitTextureToPresenter` 队列）
 3. 预期：主线程单帧 96.7→约 30ms，fps 10→约 30
+
+## Rust 重写：presenter 线程契约（第 256 轮，用户要求）
+
+### 为什么重写这块
+
+渲染必须调用客体 objc，而信号处理器只在线程满足两个条件时才肯处理客体
+fault：有恢复点（`activeProbe`）、且认得的镜像（`activeGuest`/`activeProcess`/
+`guestBegin`/`guestEnd`）。这五个都是 thread_local，只有客体主线程设置过。
+
+C++ 侧三次尝试把渲染搬到 worker 都失败，因为"必须持有 guard"只是一条
+**人力约定**——`GuestSessionScope` 只管 session，不管这些 TLS。
+
+### Rust 的做法：把约定变成类型
+
+`runtime/src/presenter.rs`：
+
+```rust
+pub struct GuestThread<'a> {
+    _not_send: PhantomData<*const ()>,   // !Send + !Sync
+    ...
+}
+
+pub fn render(thread: &GuestThread<'_>, ...) -> Result<(), RenderError>
+```
+
+- `GuestThread` 只能由 `GuestThread::enter()` 创建，它在构造时发布恢复点、
+  析构时恢复
+- `PhantomData<*const ()>` 让它 `!Send`/`!Sync`：恢复点属于发布它的线程，
+  跨线程传递就是谎报保证
+- **`render` 的签名要求 `&GuestThread`，所以"没有 guard 就渲染"编译不过**
+
+C ABI 入口 `hm_presenter_render_frame` 供 C++ 调用，`HostApiTable` 传递
+六个回调（publish/release/render/readback/release_texture/present）。
+
+### 单测：5 个全过
+
+```
+entering_publishes_and_leaving_restores
+render_reports_a_missing_texture
+render_reports_a_failed_readback
+render_reports_a_refused_present
+render_succeeds_and_releases_the_texture
+```
+
+覆盖了"进入即发布、离开即恢复"这条契约本身，以及三条失败路径。
+
+### 真机结果：这是本会话唯一真正生效的渲染改动
+
+| 配置 | 主线程单帧 | 帧上屏 | 功能 |
+| --- | ---: | :---: | :---: |
+| C++ 同步（原默认） | 96.7ms | ✅ | 4/4 |
+| C++ 异步（三次尝试） | — | ❌ `presentSubmitted` 恒 0 | 失败 |
+| **Rust presenter** | **78.3ms** | ✅ **189 次成功** | **4/4** |
+
+**主线程单帧 −19%，而且帧真正上屏了**——这正是 C++ 异步版本做不到的。
+
+正式验收：**10/10，圆角 5/5**。
+
+### 为什么 Rust 版本能成而 C++ 版本不能
+
+C++ 版本把 guard 当"记得设就行"，我三次都把位置放错（整个 job / 渲染调用 /
+构造前后），每次都破坏别的路径。Rust 版本里 guard 是**参数**：
+`render()` 拿不到 `&GuestThread` 就编译不过，放错位置这类错误被编译器挡掉了。

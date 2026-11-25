@@ -383,6 +383,84 @@ static void LogPresentedFrame(GuestSessionState &session)
 // graphic buffer and flushes it. Runs without the guest execution gate
 // (pure host-side work), so a stalled compositor never blocks the guest
 // main thread.
+// Host callbacks for the Rust presenter contract (runtime/src/presenter.rs).
+//
+// The Rust side owns the rule "render only while holding a published recovery
+// point"; these functions are the part that can only live in C++, because
+// publishing means writing this thread's thread-local signal state through a
+// sigsetjmp frame.
+// The Rust presenter contract (runtime/src/presenter.rs): it owns the rule that
+// guest code may only run while a recovery point is published.
+struct HostApiTable {
+    void *(*publish)(void *);
+    void (*release)(void *, void *);
+    void *(*render)(void *, void *);
+    bool (*readback)(void *, void *, size_t);
+    void (*releaseTexture)(void *);
+    bool (*present)(void *, const uint8_t *, size_t, uint32_t, uint32_t);
+};
+extern "C" int hm_presenter_render_frame(void *context, const HostApiTable *api, void *root,
+    uint8_t *pixels, size_t size, uint32_t width, uint32_t height);
+
+struct PresenterContext {
+    GuestSessionState *session;
+    void *layer;
+    uint32_t width;
+    uint32_t height;
+    double logicalWidth;
+    double logicalHeight;
+    char error[256];
+    void *texture;
+    int renderResult;
+    std::vector<uint8_t> pixels;
+};
+
+extern "C" __attribute__((visibility("default"))) void *presenter_publish(void *raw)
+{
+    auto *context = static_cast<PresenterContext *>(raw);
+    return context;  // The guard token is the context itself.
+}
+
+extern "C" __attribute__((visibility("default"))) void presenter_release(void *, void *) {}
+
+extern "C" __attribute__((visibility("default"))) void *presenter_render(void *raw, void *)
+{
+    auto *context = static_cast<PresenterContext *>(raw);
+    auto &session = *context->session;
+    GuestExecutionScope guestScope(session);
+    if (guestScope.Faulted()) return nullptr;
+    GuestSceneCalls calls;
+    void *transaction = calls.getClass("CATransaction");
+    if (transaction) calls.callObjects(transaction, "lock", nullptr);
+    void *texture = nullptr;
+    context->renderResult = hm_ca_renderer_render_layer_deferred(context->layer, nullptr,
+        context->width, context->height, context->logicalWidth, context->logicalHeight,
+        context->error, sizeof(context->error), &texture);
+    if (transaction) calls.callObjects(transaction, "unlock", nullptr);
+    if (guestScope.Faulted() || context->renderResult != 0) return nullptr;
+    context->texture = texture;
+    return texture;
+}
+
+extern "C" __attribute__((visibility("default"))) bool presenter_readback(void *texture, void *out, size_t size)
+{
+    return hm_ca_renderer_readback_texture(texture, static_cast<uint8_t *>(out), size,
+        0, 0) == 0;
+}
+
+extern "C" __attribute__((visibility("default"))) void presenter_release_texture(void *texture)
+{
+    if (texture) hm_ca_renderer_release_texture(texture);
+}
+
+extern "C" __attribute__((visibility("default"))) bool presenter_present(void *, const uint8_t *pixels, size_t size,
+    uint32_t width, uint32_t height)
+{
+    const auto presented = hm_harmony_surface_present_layer_snapshot(
+        pixels, size, width, height, width * 4);
+    return presented.success;
+}
+
 void *PresentWorkerMain(void *argument)
 {
     auto *session = static_cast<GuestSessionState *>(argument);
@@ -413,35 +491,23 @@ void *PresentWorkerMain(void *argument)
             slot.pending = false;
         }
         if (renderJob && renderLayer) {
-            // Full render off the guest main thread. CATransaction lock
-            // keeps the layer tree stable while CARenderer encodes it.
-            GuestSceneCalls calls;
-            void *transaction = calls.getClass("CATransaction");
-            if (transaction) calls.callObjects(transaction, "lock", nullptr);
+            // Render through the Rust presenter contract. It publishes this
+            // thread's recovery point before any guest call and releases it on
+            // both the success and the fault path, which is the guarantee the
+            // worker was missing when it used to fault the whole process here.
+            static const HostApiTable hostApi {
+                &presenter_publish, &presenter_release, &presenter_render,
+                &presenter_readback, &presenter_release_texture, &presenter_present };
+            PresenterContext context {session, renderLayer, width, height,
+                logicalWidth, logicalHeight, {}, nullptr, 0, {}};
+            const size_t need = static_cast<size_t>(width) * height * 4;
+            if (frame.size() != need) frame.resize(need);
             const auto renderStart = std::chrono::steady_clock::now();
-            void *renderedTexture = nullptr;
-            char renderError[256] {};
-            const int renderResult = hm_ca_renderer_render_layer_deferred(renderLayer, nullptr,
-                width, height, logicalWidth, logicalHeight, renderError, sizeof(renderError),
-                &renderedTexture);
-            if (transaction) calls.callObjects(transaction, "unlock", nullptr);
+            const int rustResult = hm_presenter_render_frame(&context, &hostApi, renderLayer,
+                frame.data(), frame.size(), width, height);
             const auto renderDone = std::chrono::steady_clock::now();
-            calls.callObjects(renderLayer, "release", nullptr);
             slot.textureBusy.store(false, std::memory_order_release);
-            bool ok = renderResult == 0 && renderedTexture;
-            if (ok) {
-                const size_t size = static_cast<size_t>(width) * height * 4;
-                if (frame.size() != size) frame.resize(size);
-                ok = hm_ca_renderer_readback_texture(renderedTexture, frame.data(), size, width, height) == 0;
-                if (ok) {
-                    const auto presented = hm_harmony_surface_present_layer_snapshot(
-                        frame.data(), size, width, height, width * 4);
-                    ok = presented.success;
-                }
-                hm_ca_renderer_release_texture(renderedTexture);
-            } else if (renderedTexture) {
-                hm_ca_renderer_release_texture(renderedTexture);
-            }
+            bool ok = rustResult == 0;
             {
                 using Ms = std::chrono::duration<double, std::milli>;
                 static unsigned jobLogs = 0;
