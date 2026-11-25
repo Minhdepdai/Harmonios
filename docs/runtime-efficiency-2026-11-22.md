@@ -4385,3 +4385,40 @@ walk 的 `LayerFacts` 已经读了 `contents`，紧接着的诊断审计块又�
 已回退。这与之前"facts 复用缓存反而更慢"形成对照：walk 里的 objc **消息
 发送**（0.2ms 级，要过 AOT trampoline）值得省，但**已注册 selectors 的查找**
 不值得——两者开销差两个数量级。
+
+### 运行时热补丁方案不可行：TSD 基址是线程局部的
+
+想法：客体代码页是 `MAP_PRIVATE`（可写），而 trap 80% 的成本在 `brk`
+异常路径。若在运行时把 `brk` 就地改写成"直接产生 TSD 基址"的指令，就能
+完全消除 trap，**不需要重打包 dyld cache**。
+
+验证后**不可行**，原因是 `runtime/src/darwin/threads.rs` 的实现：
+
+```rust
+thread_local! {
+    static CURRENT: Cell<Current> = const { Cell::new(...) };
+}
+pub(super) fn tsd(process: &Process) -> u64 {
+    get(process).map_or_else(
+        || process.tsd_base.load(Ordering::Acquire),
+        |state| state.tsd,   // ← 线程局部
+    )
+}
+```
+
+**TSD 基址是每个线程各自的值**，不是进程级常量。实测该进程有 **41 个
+线程**。把 `brk` 改成推送某个固定常量，多线程场景下会立刻数据错乱或崩溃。
+
+即使退一步假设"只有主线程读 TLS"，也无法保证——41 个线程中任何一个都
+可能在客体运行中被唤醒并执行 TLS 读取。
+
+**结论：消除 trap 只能靠 relinker 改变触发机制（重打包 cache），运行时
+热补丁这条路封死。**
+
+至此，降低 trap 成本的所有途径已穷尽：
+| 途径 | 结论 |
+| --- | --- |
+| 加快用户态处理器 | 只占 4.5%，已试，无收益 |
+| 加 sigaltstack | 反而慢 17% |
+| 运行时 patch 成固定值 | TSD 线程局部，41 线程，不可行 |
+| 改 relinker 换触发机制 | **唯一可行**，需重打包 cache |
