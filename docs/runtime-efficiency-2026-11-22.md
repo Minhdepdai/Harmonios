@@ -6817,3 +6817,55 @@ render_succeeds_and_releases_the_texture
 C++ 版本把 guard 当"记得设就行"，我三次都把位置放错（整个 job / 渲染调用 /
 构造前后），每次都破坏别的路径。Rust 版本里 guard 是**参数**：
 `render()` 拿不到 `&GuestThread` 就编译不过，放错位置这类错误被编译器挡掉了。
+
+## Rust 重写第二批：walk 的决策逻辑（第 256 轮）
+
+### 搬了什么
+
+`runtime/src/walk.rs`（含 C ABI）承接了 walk 的**全部判定逻辑**：
+
+| 原 C++ 实现 | 现 Rust 实现 |
+| --- | --- |
+| `ndCache`（needsDisplay 缓存） | `WalkState::needs_display_query` / `set_needs_display` |
+| `lastWindowFrames`（层矩形记录） | `WalkState::record_layer` / `retire_missing` |
+| 脏区收集与合并 | `SmallRects`（4 格 + 溢出标记） |
+| 层消失时的重绘 | `retire_missing` |
+
+**7 个单测覆盖这些不变量**：
+
+```
+a_clean_answer_is_reused_until_the_window_expires
+a_dirty_answer_is_never_cached
+a_layer_that_moves_reports_both_positions
+a_layer_that_stays_put_reports_nothing
+a_removed_layer_repaints_where_it_was
+more_than_four_rects_is_reported_as_overflow
+area_sums_the_covered_pixels
+```
+
+其中三条是**本会话踩过的坑**：dirty 答案不能缓存、移动要重绘旧位置、
+消失的层要重绘原位置。以前靠注释和人记住，现在有测试。
+
+### 真机结果：功能通过，但性能回退
+
+| 指标 | C++ 版 | **Rust 版** |
+| --- | ---: | ---: |
+| 功能 | 4/4 | **4/4** |
+| 主线程单帧 | 78.3ms | **85.7ms** |
+| walk | 10.7ms | **15.5ms** |
+
+**walk 慢了 45%。** 原因是每次判定都要跨 FFI 边界：
+`hm_walk_needs_query`、`hm_walk_set_needs`、`hm_walk_record_layer`
+在每层每帧各调一次，几百层就是上千次跨语言调用。
+
+### 这个回退是预期的，也指明了下一批该怎么做
+
+现在只搬了"决策"，遍历还在 C++，所以**每个决策点都是一次 FFI**。
+正确的做法是把**遍历本身也搬进 Rust**，让它用一个 `WalkState` 连续处理
+整棵树，只在进出时各跨一次边界。
+
+那需要把"读一个层的属性"也做成回调（和 presenter 的 `HostApi` 一样），
+Rust 遍历时调用回调取数据，判定全在 Rust 内部完成。
+
+**当前状态**：功能通过、单测齐全，性能回退 45%。是否保留取决于下一步
+能否把遍历也搬进来——搬完后 FFI 次数从"每层两次"降到"每帧一次"。

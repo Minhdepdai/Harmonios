@@ -399,6 +399,19 @@ struct HostApiTable {
     void (*releaseTexture)(void *);
     bool (*present)(void *, const uint8_t *, size_t, uint32_t, uint32_t);
 };
+// The Rust walk owns the change decisions: when to ask the guest for
+// needsDisplay, what counts as a move, which rects to repaint.
+struct WalkHandle;
+extern "C" WalkHandle *hm_walk_create(uint64_t needsDisplayFrames);
+extern "C" void hm_walk_destroy(WalkHandle *handle);
+extern "C" uint64_t hm_walk_begin(WalkHandle *handle);
+extern "C" int hm_walk_needs_query(const WalkHandle *handle, size_t layer);
+extern "C" void hm_walk_set_needs(WalkHandle *handle, size_t layer, int dirty);
+extern "C" int hm_walk_record_layer(WalkHandle *handle, size_t layer, float x, float y,
+    float w, float h, int moving, uint32_t *out);
+extern "C" int hm_walk_retire(WalkHandle *handle, uint32_t *out);
+extern "C" size_t hm_walk_tracked(const WalkHandle *handle);
+
 extern "C" int hm_presenter_render_frame(void *context, const HostApiTable *api, void *root,
     uint8_t *pixels, size_t size, uint32_t width, uint32_t height);
 
@@ -968,6 +981,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     static std::unordered_map<void *, FrameRecord> lastWindowFrames;
     static uint64_t frameGeneration = 0;
     const uint64_t thisGeneration = ++frameGeneration;
+    // One Rust walk per session, created on first use.
+    static std::mutex walkHandleMutex;
+    static WalkHandle *walkHandleRaw = nullptr;
+    if (!walkHandleRaw) {
+        std::lock_guard<std::mutex> lock(walkHandleMutex);
+        if (!walkHandleRaw) walkHandleRaw = hm_walk_create(4);
+    }
+    WalkHandle *const walkHandle = walkHandleRaw;
+    hm_walk_begin(walkHandle);
     const auto markDirty = [&](float wx, float wy, float w, float h) {
         if (w <= 0 || h <= 0) return;
         const uint32_t x0 = static_cast<uint32_t>(std::max(0.0, std::floor(wx * scale) - 4));
@@ -1029,29 +1051,14 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
             std::fclose(file); return (parsed ? value == 1 : true) ? 0u : 4u;
         }();
-        const auto ndStart = std::chrono::steady_clock::now();
         const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
+        // Whether to ask the guest at all is the Rust walk's decision: it owns
+        // the cache, the window and the never-cache-a-dirty-answer rule.
+        const auto layerKey = reinterpret_cast<size_t>(current);
         bool dirty = false;
-        bool ndCached = false;
-        if (ndCacheFrames) {
-            struct NdEntry { uint64_t frame; bool dirty; };
-            static std::unordered_map<void *, NdEntry> ndCache;
-            static uint64_t frameSerial = 0;
-            static thread_local uint64_t lastFrame = ~0ULL;
-            if (lastFrame != frameSerial) {}
-            std::lock_guard<std::mutex> lock(frameDiffMutex);
-            const auto hit = ndCache.find(current);
-            if (hit != ndCache.end() && !hit->second.dirty &&
-                    thisGeneration - hit->second.frame <= ndCacheFrames) {
-                dirty = false;
-                ndCached = true;
-            }
-            if (!ndCached) {
-                dirty = needs && needs(current, selector("needsDisplay"));
-                ndCache[current] = NdEntry {thisGeneration, dirty};
-            }
-        } else {
+        if (hm_walk_needs_query(walkHandle, layerKey)) {
             dirty = needs && needs(current, selector("needsDisplay"));
+            hm_walk_set_needs(walkHandle, layerKey, dirty ? 1 : 0);
         }
 
         // Read the per-layer facts ONCE and hand them to the rasterizer:
