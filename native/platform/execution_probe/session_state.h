@@ -252,6 +252,42 @@ public:
 private:
     GuestSessionState *previous_;
 };
+// Makes the calling thread able to run guest code safely.
+//
+// The signal handlers refuse to touch guest state unless this thread has a
+// recovery point (`activeProbe`) and agrees on which image the guest is
+// (`activeGuest`, `activeApp`, `activeProcess`). Only the guest main thread
+// ever set those, so any other thread that called guest Objective-C - the
+// presenter worker rendering the layer tree, for instance - faulted the whole
+// process instead of failing one frame.
+//
+// Construct one of these around guest work on a non-guest thread. It installs
+// every thread-local the handlers need and a sigsetjmp recovery point, and a
+// fault inside the scope unwinds to Faulted() instead of killing the process.
+class GuestExecutionScope {
+public:
+    explicit GuestExecutionScope(GuestSessionState &session) noexcept;
+    ~GuestExecutionScope();
+    GuestExecutionScope(const GuestExecutionScope &)=delete;
+    GuestExecutionScope &operator=(const GuestExecutionScope &)=delete;
+
+    /// True when the guest faulted inside this scope; the caller should fail
+    /// the work item and carry on.
+    bool Faulted() const noexcept { return faulted_; }
+    /// Clears the fault so the scope can be reused for the next work item.
+    void Reset() noexcept { faulted_ = false; }
+
+private:
+    GuestSessionState *previousSession_;
+    void *jump_;
+    void *previousProbe_;
+    const void *previousGuest_;
+    const void *previousApp_;
+    HmProcess *previousProcess_;
+    uintptr_t previousBegin_, previousEnd_;
+    bool faulted_;
+};
+
 void SetSessionProcess(HmProcess *process);
 bool DispatchSessionTouch(GuestSessionState &,int32_t type,double x,double y);
 void CancelGuestSession(GuestSessionState &);

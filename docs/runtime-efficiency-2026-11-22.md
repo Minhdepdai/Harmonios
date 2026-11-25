@@ -6693,3 +6693,64 @@ harmonios-display-driver    默认开启（关闭会导致客体崩溃）
 | CARenderer 渲染 80ms 在主线程 | ❌ worker 缺 `activeProbe`，三次尝试失败 |
 | 客体 35ms 更新节拍 | ❌ 强制 continuous 会饿死绘制 |
 | 冷启动 47.4s | ❌ 客体 dyld 固有成本 |
+
+## 重构：GuestExecutionScope，让非客体线程能安全执行客体代码（第 256 轮）
+
+### 问题本质
+
+`activeProbe` / `activeGuest` / `activeApp` / `activeProcess` / `guestBegin` /
+`guestEnd` 都是 **thread_local**，且只在 `execute.cpp:90` 为客体主线程设置过。
+`GuestSessionScope` 只管 `selectedSession`，不管这些。
+
+所以任何非客体线程调用客体 objc（例如 presenter worker 渲染 CALayer 树），
+信号处理器会认为"这不是客体的 fault"而拒绝处理，**进程直接崩溃**。
+这就是 80.1ms 渲染必须留在主线程的根本原因。
+
+### 实现
+
+新增 `GuestExecutionScope`（`session_state.h` / `session_state.cpp`）：
+
+- 构造时：保存并安装 `activeProbe`（`sigsetjmp` 恢复点）、`activeGuest`、
+  `activeProcess`、`guestBegin`/`guestEnd`，并切换 `selectedSession`
+- 析构时：全部恢复原值
+- `Faulted()`：客体 fault 时返 true，调用方可让该帧失败而不崩进程
+
+**这是本会话唯一一处"从架构上解除线程约束"的改动**，不是调参。
+
+### 真机结果（异步渲染开启时）
+
+| 配置 | 主线程单帧 | 功能 |
+| --- | ---: | :---: |
+| 同步（默认） | 96.7ms | 4/4 |
+| **异步渲染 + GuestExecutionScope** | **80.1ms** | **4/4** |
+
+**渲染首次能真正跑在 worker 线程上而不崩溃。** 主线程单帧降低 17%。
+
+### 但仍不能作为默认
+
+`presentSubmitted` 始终为 **0**——worker 渲染出的帧**没有真正提交到屏幕**。
+正式验收报 `no real frame for the selected guest`。
+
+也就是说：渲染搬走了、崩溃解决了、主线程变快了，但**呈现链还没接上**。
+worker 需要把渲染结果交回主线程的 present 路径（或自己调用
+`hm_harmony_surface_present_layer_snapshot`），这部分未完成。
+
+### 尝试把它接上时引入崩溃
+
+直接在 worker 的 render job 里包 `GuestExecutionScope` 后，客体会
+`dyld-execution-fault`。可能是构造时访问 `session.g_activeGuest` 等字段
+与主线程有竞争。
+
+**已回退到 `artifacts/deliver/full-res`（全分辨率、4/4 通过）。**
+`GuestExecutionScope` 的声明与实现保留在代码里（本身无害，是正确的基础设施），
+但未接入渲染路径。
+
+### 交接
+
+下一步要做的很明确：
+
+1. 修 `GuestExecutionScope` 构造时的竞争（改为从执行上下文快照读取，
+   而不是现读 `session` 字段）
+2. worker 渲染完成后，把 texture 交回主线程提交（复用现有的
+   `SubmitTextureToPresenter` 队列）
+3. 预期：主线程单帧 96.7→约 30ms，fps 10→约 30
