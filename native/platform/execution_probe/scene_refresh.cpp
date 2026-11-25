@@ -1389,6 +1389,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             dirty = needs && needs(current, selector("needsDisplay"));
             hm_walk_set_needs(walkHandle, layerKey, dirty ? 1 : 0);
         }
+        // This path must agree with walk_facts: a CABackingStore's rows arrive the
+        // opposite way round and only the rasterising path reflects them, so it has
+        // to be treated as dirty here too. Without this the two traversals render
+        // differently, and switching to the C++ one would bring the mirrored text
+        // back - which is exactly how this was missed before.
+        if (!dirty) {
+            void *contentsNow = callObject(current, "contents");
+            if (contentsNow) {
+                const char *name = getClassName(getObjectClass(contentsNow));
+                if (name && !std::strcmp(name, "CABackingStore")) dirty = true;
+            }
+        }
 
         // Read the per-layer facts ONCE and hand them to the rasterizer:
         // each of these objc round trips costs ~0.2ms through the AOT
