@@ -1512,3 +1512,76 @@ A/B 同构建对照：零拷贝渲染段 65.5ms vs 拷贝 76.9ms（快 15%）。
 1. 任何"某改动导致某回归"必须先用基线对照，否则不成立
 2. 优化是否生效先看代码路径日志，不要看总耗时猜
 3. 性能必须多次取样取中位
+
+## 2026-11-26 05:00 续接状态：设备锁定，17 轮静态工作待验证
+
+### 立即要做的第一件事
+
+**设备停在锁屏，`authState=0`、`strongAuth=100`，必须人工输入密码。**
+hdc 通过 TCP 连接（`10.0.0.140:37269`，型号 MRT-AL10），无 USB 可重授权。
+`power-shell` 只有 setmode/wakeup/suspend/timeout/help，没有解锁命令；
+`uitest uiInput` 的 swipe/click/dircFling 在锁屏下全部被丢弃
+（截图 MD5 不变）；`aa start` 返回 10106102。
+
+解锁后：
+```bash
+bash /tmp/verify-all.sh
+```
+
+### 这段做了什么（全部未经真机验证）
+
+起点是用户在 Round 22 报的**「文字时不时上下颠倒」**。排查后发现问题
+远超预期，牵出一组互相关联的缺陷：
+
+| 编号 | 缺陷 | 位置 | 性质 |
+| --- | --- | --- | --- |
+| 1 | needsDisplay 缓存覆盖宿主 dirty | `walk.rs` | 逻辑缺陷 |
+| 2 | dirty 层不产生脏区 | `walk.rs` | **接口缺陷** |
+| 3 | 脏区溢出（-1）时丢弃全部 | `scene_refresh.cpp` | **接口缺陷** |
+| 4 | 强制 dirty 连带触发 layoutIfNeeded | `scene_refresh.cpp` | 性能 |
+| 5 | contents 类型判定无缓存（且用 static 会跨 session 串台） | `scene_refresh.cpp` | 性能/正确性 |
+
+**其中 2 和 3 是最有价值的发现**：它们都属于"错误路径上什么都不做，
+导致内容永不显示"，不崩溃、不报错，只表现为"画面不对"，极难定位。
+
+### 完整因果链（为什么文字不动）
+
+两道跳过门互相加强成死锁：
+
+```
+walk 跳过（line 1284）: !sceneLastWalkHadDirty → 连层树都不走
+        ↑
+sceneLastWalkHadDirty = !dirtyRects.empty()   ← 上一次 walk 结束设置
+        ↑
+dirty 层不产生脏区（缺陷 2）→ dirtyRects 为空 → lastWalkHadDirty=false
+        ↓
+idle 跳过（line 1688）: dirtyRects.empty() → 整帧不画
+```
+
+这也解释了目标里的原始观察"**paints 饥饿，132s 仅 3 帧**"——
+门 1 让 walk 根本不被调用。
+
+### 验证顺序（verify-all.sh 已写好）
+
+1. 启动 guest
+2. toggle 4 次（期望 4/4）
+3. **文字方向自动判定**（`tools/verify_text_orientation.sh`，退出码 0 = 修好）
+4. `owner=` 类名（若仍颠倒，用来找区分条件）
+5. 栅格化成本（`walkRasterized` 计数）
+6. 若仍颠倒 → 用 `harmonios-reflect-owner` 文件按 owner 类名筛选翻转
+
+### 仍未解决的
+
+- **文字颠倒是否修好**：需设备验证
+- **`sceneUpdatePaintCountdown` 为 0 是两道门的第三个条件**：
+  它由触摸重置，静止归零。若修完 dirty 后文字仍不动，下一个目标是它。
+  **但没有盲改**——倒计时归零正是省电机制，贸然常开会把帧率问题
+  变成功耗问题。
+- **双 App 崩溃**（`sigAddr` 页对齐、`faultOff≈6.4GB`、dfFail 3→4）：
+  已确诊特征但未修复
+- **性能**：`getBytes` 40ms = 每帧新建 14MB staging；根本解是 dma-buf
+  直通，但两次尝试均因所有权问题回退
+
+### 单测状态
+
+`299 passed, 0 failed`（含本轮新增的 8 个 walk 测试）。
