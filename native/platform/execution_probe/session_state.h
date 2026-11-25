@@ -55,6 +55,10 @@ struct GuestSessionState {
     // Cumulative main-thread walk time, in microseconds. Summed across frames
     // because the per-frame log line is rate limited.
     std::atomic<uint64_t> walkMicroseconds {0};
+    // Rust queue hand-off cost, and the render/present split, to tell a slower
+    // render from a longer wait.
+    std::atomic<uint64_t> rentUs {0}, rentN {0}, offerUs {0}, offerN {0};
+    std::atomic<uint64_t> renderSegUs {0}, presentSegUs {0}, segN {0};
     std::atomic<uint64_t> paintSpanUs {0}, paintSpanN {0};
     std::atomic<uint64_t> syncRenderUs {0}, syncRenderN {0};
     std::atomic<uint64_t> walkPaintCount {0};

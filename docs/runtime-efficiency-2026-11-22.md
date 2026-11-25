@@ -7215,3 +7215,56 @@ buffer 与 worker present 同一块内存时的带宽争用，但未验证。
 
 **下一步该做的是测量而不是继续改**：给渲染阶段和 present 阶段分别计时，
 看多出来的是渲染变慢（带宽争用）还是等待变长（worker 完成时间）。
+
+## 找到了：零拷贝路径此前从未真正生效（第 7-8 轮）
+
+### 根因
+
+`RefreshEstablishedWindow` 在渲染**之前**就要租 buffer，但队列只在
+`EnsurePresentWorker`（第一次提交时）才创建。所以整个零拷贝接入从未激活，
+一直在跑 fallback 拷贝路径。
+
+**这意味着前两轮测到的"零拷贝版 125ms/103.7ms"其实是拷贝路径的性能**，
+零拷贝的真实表现从未被测到。这也解释了为什么 rent/offer 计时全是 0。
+
+### 修复
+
+把队列创建从 worker 创建里拆出来：
+
+```cpp
+static bool EnsurePresentQueue(GuestSessionState &session);   // 只建队列
+bool EnsurePresentWorker(GuestSessionState &session);        // 建队列 + 起线程
+```
+
+渲染路径在租 buffer 前调用 `EnsurePresentQueue`（**不启动 worker**，
+避免破坏 guest trap guard）。
+
+### 确认激活
+
+日志证明租用真的发生了：
+
+```
+HarmoniosRent: rented frame buffer size=14551680 ptr=0x61e0510f00  (连续 3 帧同一地址)
+```
+
+同一指针复用说明 buffer 池工作正常、零分配。
+
+### 真实性能（4 次取样）
+
+```
+86.4 / 104.9 / 116.1 / 136.9 ms，中位 110.5ms
+基线中位 77ms
+```
+
+**零拷贝真的生效了，但主线程反而慢 43%。**
+
+### 现在的假设（待验证）
+
+buffer 由 Rust `Vec` 持有（地址在共享库空间）。主线程渲染进这块内存、
+worker 同时 present 同一块内存，**可能形成带宽争用或跨页访问开销**。
+
+对比：`sceneFramePixels` 是进程常规堆内存，访问更快。
+
+**下一步必须测量**：给渲染段单独计时（`renderSegUs`），
+对比"渲染进共享库内存"与"渲染进常规堆"的实际耗时差，
+而不是继续猜。

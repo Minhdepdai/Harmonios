@@ -746,15 +746,22 @@ void *PresentWorkerMain(void *argument)
 }
 
 
+// Create the Rust queue without starting the worker. The main thread needs the
+// queue as soon as it wants to rent a buffer, which is before the first submit
+// would have created it.
+static bool EnsurePresentQueue(GuestSessionState &session)
+{
+    if (session.presentQueue) return true;
+    session.presentQueue = hm_present_create();
+    return session.presentQueue != nullptr;
+}
+
 bool EnsurePresentWorker(GuestSessionState &session)
 {
     auto &slot = session.presentSlot;
     if (slot.started) return true;
     slot.stop = false;
-    if (!session.presentQueue) {
-        session.presentQueue = hm_present_create();
-        if (!session.presentQueue) return false;
-    }
+    if (!EnsurePresentQueue(session)) return false;
     if (pthread_create(&slot.thread, nullptr, PresentWorkerMain, &session) != 0) return false;
     slot.started = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1656,10 +1663,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // reaches the presenter without a copy.
     uint8_t *renderTarget = session.sceneFramePixels.data();
     bool rentedFrame = false;
+    // Create the queue (not the worker) so a frame can be rented into directly.
+    EnsurePresentQueue(session);
     if (session.presentQueue) {
         size_t rentedSize = 0;
-        if (auto *rented = hm_present_rent(static_cast<PresentHandle *>(session.presentQueue),
-                size, &rentedSize); rented && rentedSize >= size) {
+        auto *rented = hm_present_rent(static_cast<PresentHandle *>(session.presentQueue),
+            size, &rentedSize);
+        if (rented && rentedSize >= size) {
             renderTarget = rented;
             rentedFrame = true;
         }
@@ -1683,6 +1693,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         return false;
     }
     const auto renderDone = std::chrono::steady_clock::now();
+    { using Ms = std::chrono::duration<double, std::milli>;
+      session.renderSegUs.fetch_add(
+          uint64_t(Ms(renderDone - syncRenderStart).count() * 1000.0), std::memory_order_relaxed); }
     static const bool syncPresent = [] {
         const char *flag = getenv("HM_CA_SYNC_PRESENT");
         return flag && flag[0] == '1';
@@ -1703,6 +1716,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             session.sceneFramePixels.data(), size, width, height, width * 4);
     }
     const auto presentDone = std::chrono::steady_clock::now();
+    { using Ms = std::chrono::duration<double, std::milli>;
+      session.presentSegUs.fetch_add(
+          uint64_t(Ms(presentDone - renderDone).count() * 1000.0), std::memory_order_relaxed);
+      session.segN.fetch_add(1, std::memory_order_relaxed); }
     {
         using Ms = std::chrono::duration<double, std::milli>;
         const auto paints = session.scenePaints.load(std::memory_order_relaxed) + 1;
