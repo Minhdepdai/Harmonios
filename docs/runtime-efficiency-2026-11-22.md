@@ -5262,3 +5262,49 @@ inFlight、cut-streak、facts 缓存、contents 前置、延迟 bounds）全部�
 且都是先测准成本分布再动，而不是按调用条数推算。
 
 剩余 17.12ms 尚未归因——这是下一个要拆开的部分。
+
+## 优化后端到端数据：绘制不再是最慢的一环（第 220 轮）
+
+两处优化（关闭 bootstrap 的 presentationLayer、只对脏层 layoutIfNeeded）
+之后的端到端测量：
+
+| 指标 | 优化前 | **优化后** |
+| --- | ---: | ---: |
+| 绘制内部 | 34.1ms | **22.0ms**（-35%） |
+| 等待间隙 | 19.2ms | **22.3ms** |
+| **帧总间隔** | 44.5ms | **43.6ms（不变）** |
+| 帧率 | 22.5fps | 22.9fps |
+
+**绘制快了 35%，但帧率没变**——因为省下的时间被等待间隙吃掉了。
+
+**结论：瓶颈已经转移到客体更新节拍（约 22ms，对应 45fps 上限），
+不再是我们的绘制代码。** 这与优化前的判断相反。
+
+### 驱动投递的真相：620 次全部落空
+
+空闲 10 秒的计数：
+
+```
+sceneDisplayDriverPosts   +620
+refreshTicks              +0     ← 绘制分支从未进入
+scenePaints               +10
+```
+
+**驱动线程每秒 62 次投递，一次都没有进入绘制分支**（`refreshTicks` 为 0
+说明 `SceneEventReceived` 的 refresh 路径根本没被走到）。
+
+实际那 10 帧来自 `ObserverUpdatePhase` 的倒计时路径
+（`scene_events.cpp:162`，`sceneUpdatePaintCountdown` 从 12 递减）。
+
+但**驱动仍然不能关**：之前验证过关闭后客体 90 秒内 `dyld-execution-fault`。
+它起的作用不是"触发绘制"，而是维持客体 run loop 的活性。
+
+### 要突破 22ms 节拍
+
+需要让客体更快请求下一帧。当前每次点击后 countdown 只有 12 帧，
+且更新由客体的 `ObserverUpdatePhase` 驱动。可能的路径：
+
+1. 提高倒计时的初值，让过渡期多画几帧（但客体节拍不变，只是多等）
+2. 让驱动投递真正触达绘制分支（需查 `refreshTicks=0` 的原因——
+   `delivered`/`guestWorker`/`scenePainting` 哪个条件在拦）
+3. 客体侧的更新频率本身（受 trap 影响，但已证 trap 只占约 4ms/帧）
