@@ -1610,8 +1610,16 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         WalkOutcomeTable outcome {};
         const int produced = hm_walk_run(walkHandle, &api, &context, layer, rects, &outcome);
         if (produced == -2 || !context.backingReady) return false;
-        for (int i = 0; i < (produced > 0 ? produced : 0); ++i)
-            dirtyRects.push_back({rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3]});
+        if (produced < 0) {
+            // -1 means more rectangles than the array holds: the walk saw more
+            // changes than it could report. Drawing nothing because the list was
+            // truncated would leave those changes on screen never updated, so the
+            // whole frame is repainted instead.
+            dirtyRects.push_back({0, 0, width, height});
+        } else {
+            for (int i = 0; i < produced; ++i)
+                dirtyRects.push_back({rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3]});
+        }
         session.walkVisited.fetch_add(static_cast<uint32_t>(outcome.visited), std::memory_order_relaxed);
         if (outcome.moved) session.walkMoved.fetch_add(static_cast<uint32_t>(outcome.moved), std::memory_order_relaxed);
     } else {
