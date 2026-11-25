@@ -8912,3 +8912,56 @@ bash tools/verify_text_orientation.sh
 `authState=0 / screenLocked=true`，`aa start` 返回 10106102。
 从 Round 28 起累计 11 轮无设备。所有改动均为静态实施 + 单测覆盖，
 **没有一条经过真机验证**。
+
+## 第 40 轮：累积改动的相互一致性审查
+
+设备仍锁定（第 13 轮无设备）。这轮做静态审查，确认 5 个累积改动
+协同工作、无冲突。
+
+### 审查结果
+
+**dirty 判定链路（scene_refresh.cpp `walk_facts`）**
+
+```cpp
+facts->dirty = needs && needs(...);        // 客体答案
+const bool guestDirty = facts->dirty;      // 保存原始值
+if (!facts->dirty) {                       // 只对客体的"干净"层做类型检查
+    ...查 contents 类，若 CABackingStore → facts->dirty = true
+}
+facts->needsLayout = guestDirty;           // 布局只看客体原意
+```
+
+- 已经 dirty 的层跳过类型检查 → 无影响，它们本来就会进入栅格化
+- 缓存 key 是 `(layer, class指针)`，class 不变时判断正确（判断依据是
+  类不是对象，UIKit 换 backing store 对象不影响结论）
+
+**锁的作用域（同一把 `CacheFor().mutex`）**
+
+前一个 `lock_guard` 在 `{}` 内析构，第二个才创建，**不会自死锁**。
+`getClassName()` 在锁外调用（它是 objc 调用，不该持锁）。
+
+**脏区收集不受影响**
+
+`record_layer` 依据位置变化而非 dirty，所以强制 dirty **不会**扩大到
+整帧重绘。这一条很关键——否则性能会崩。
+
+### 验证脚本已更新
+
+`/tmp/verify-all.sh` 现在包含 6 步，第 6 步是引导式排查：
+
+```
+1. 启动 guest
+2. toggle 4 次
+3. 文字方向（自动判定）
+4. owner 类名（找区分条件）
+5. 栅格化成本
+6. 若仍颠倒 → 提示用 harmonios-reflect-owner 只反射一类
+```
+
+第 6 步会把具体命令打印出来，包括从第 4 步结果里选哪个 owner。
+
+### 状态
+
+- 工作区干净，构建 `artifacts/rust/merged-r40`（哈希 `90648c68`）
+- 累积 5 个静态改动，**全部未经真机验证**
+- 设备需人工输入密码解锁
