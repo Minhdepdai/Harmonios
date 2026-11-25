@@ -262,6 +262,11 @@ struct RenderCache {
     std::unordered_map<void *, std::pair<void *, uint64_t>> rasterizedHashes;
     struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
     std::unordered_map<void *, FrameRecord> lastWindowFrames;
+    /// Whether a layer's contents is a CABackingStore, keyed by the layer with
+    /// the class pointer it was decided with. Per session: two guests share an
+    /// address space, so a process-wide map would let one guest's layer answer
+    /// for the other's.
+    std::unordered_map<void *, std::pair<void *, bool>> contentsKind;
     uint64_t frameGeneration = 0;
     void *directContext = nullptr;
     size_t directWidth = 0, directHeight = 0;
@@ -647,10 +652,33 @@ extern "C" bool walk_facts(void *raw, void *layer, void *out)
     // what routes them through the reflection. A handful of text layers costs far
     // less than shipping upside-down text.
     if (!facts->dirty) {
+        // Asking each layer for its contents and class costs two guest messages,
+        // and the walk sees well over a hundred layers a frame. A layer's class
+        // does not change, so the answer is remembered per layer once and reused;
+        // a recycled address is caught because the record also keeps the class
+        // pointer it was decided with.
+        auto &kindCache = CacheFor(*context->session);
         void *contentsNow = calls.callObject(layer, "contents");
         if (contentsNow) {
-            const char *name = calls.getClassName(calls.getObjectClass(contentsNow));
-            if (name && !std::strcmp(name, "CABackingStore")) facts->dirty = true;
+            void *kind = calls.getObjectClass(contentsNow);
+            bool backingStore = false;
+            bool known = false;
+            {
+                std::lock_guard<std::mutex> lock(kindCache.mutex);
+                const auto it = kindCache.contentsKind.find(layer);
+                if (it != kindCache.contentsKind.end() && it->second.first == kind) {
+                    backingStore = it->second.second;
+                    known = true;
+                }
+                if (!known && kindCache.contentsKind.size() > 4096) kindCache.contentsKind.clear();
+            }
+            if (!known) {
+                const char *name = calls.getClassName(kind);
+                backingStore = name && !std::strcmp(name, "CABackingStore");
+                std::lock_guard<std::mutex> lock(kindCache.mutex);
+                kindCache.contentsKind[layer] = {kind, backingStore};
+            }
+            if (backingStore) facts->dirty = true;
         }
     }
     facts->needsLayout = facts->dirty;
