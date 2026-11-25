@@ -4923,3 +4923,39 @@ validFrameCount  +19
 
 **这是比 relinker 更值得攻击的点**：如果能把 99 次绘制中的大部分变成
 真实上屏帧，帧率会直接由 19/6s ≈ 3fps 提升到接近绘制速率。
+
+### 撤销上一节"99 绘制只上屏 19"的结论：validFrameCount 不可靠
+
+上一节据 `scenePaints +99 / validFrameCount +19` 断定"81% 的绘制被丢弃"。
+本轮换了硬指标后证明**这个结论是错的**：
+
+一次过渡（6 秒窗口）的三个计数：
+
+| 指标 | 增量 | 可信度 |
+| --- | ---: | --- |
+| `scenePaints` | +10 | 绘制次数 |
+| **`PresentInternal` 成功日志** | **+11** | **真实上屏，硬指标** |
+| `validFrameCount` | +2 | **诊断计数，不可靠** |
+
+`presentSubmitted +10`、`presentDropped +0`、`presentFailures +0`——提交全部
+成功，无一丢弃。
+
+**结论：绘制 10 次、上屏 11 次，没有 81% 丢失。** 上一节的判断作废，
+原因是把 `validFrameCount` 当成了上屏计数，而它由
+`hm_frame_diagnostics_record_visibility` 驱动，在实际运行中明显少记
+（11 次 present 只记了 2 次），可能与其 session progress 的查找或
+`Add()` 的调用路径有关。
+
+**今后衡量帧率应以 `PresentInternal` 成功次数为准**，不要用
+`validFrameCount`。这也意味着本会话此前多次引用 `validFrameCount`
+得出的结论（例如"冷启首帧 frames=1"）都需要重新审视。
+
+### 上表中仍成立的结论
+
+`HarmoniosSpan` 测得的端到端数据不受影响，仍然有效：
+
+| 指标 | 中位 |
+| --- | ---: |
+| 绘制内部 | 34.1ms |
+| 绘制间隙（等客体） | 19.2ms |
+| **帧总间隔** | **44.5ms ≈ 22.5fps** |
