@@ -8605,3 +8605,66 @@ python3 /tmp/toggle-rate.py <pid> 4
 ```
 
 设备仍锁屏，需人工输入密码。
+
+## 找到缓存覆盖 dirty 的真正阻断点（第 30 轮）
+
+### 前几轮为什么 dirty 标记"没生效"
+
+`walk_facts` 报了 dirty 也没用，因为 Rust walk 里这一行把它吃掉了：
+
+```rust
+let dirty = if self.state.needs_display_query(key) {
+    self.state.set_needs_display(key, facts.dirty);
+    facts.dirty
+} else {
+    false          // ← 缓存说"不必再问"，就把 facts.dirty 直接丢掉
+};
+```
+
+**needsDisplay 缓存的作用应该是"要不要再问客体"，而不是
+"覆盖宿主已经给出的答案"。** 原来的写法让一个过期缓存项否定了
+`walk_facts` 的判定，于是：
+
+1. CABackingStore 层被标 dirty（正确）
+2. 但缓存说"这层最近问过，干净"
+3. `dirty` 变 false
+4. Rust walk 不调 `rasterize`
+5. 栅格化里的行翻转永远不执行
+6. 文字保持颠倒
+
+### 修复
+
+```rust
+let dirty = if facts.dirty {
+    self.state.set_needs_display(key, true);
+    true
+} else if self.state.needs_display_query(key) {
+    self.state.set_needs_display(key, false);
+    false
+} else {
+    false
+};
+```
+
+宿主说脏就是脏，缓存只在"宿主还没给答案"时决定要不要去问。
+
+11 个 walk 单测全过。构建 `artifacts/rust/dirty-fix`（哈希 `0424f362`）。
+
+### 这是一个真实缺陷，不只是为了文字颠倒
+
+缓存吞掉 host 的 dirty 答案，意味着**任何**由 `walk_facts` 主动标记
+需要重绘的层都会被跳过。之前只有 CABackingStore 用到了这个能力，
+所以问题只表现为文字颠倒；但这是一条应该修好的路径。
+
+### 设备仍是锁定状态
+
+```
+Error Code: 10106102  The device screen is locked
+```
+
+解锁后按这个顺序验证：
+```bash
+bash /tmp/toggle-up.sh
+bash tools/verify_text_orientation.sh       # 期望：三带全 upright，退出码 0
+python3 /tmp/toggle-rate.py <pid> 4         # 期望：4/4
+```

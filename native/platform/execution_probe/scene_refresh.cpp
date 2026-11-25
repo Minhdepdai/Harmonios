@@ -641,6 +641,19 @@ extern "C" bool walk_facts(void *raw, void *layer, void *out)
     using NeedsDisplay = bool (*)(void *, void *);
     const auto needs = reinterpret_cast<NeedsDisplay>(calls.lookup(layer, "needsDisplay"));
     facts->dirty = needs && needs(layer, calls.selector("needsDisplay"));
+    // A CABackingStore's rows arrive the opposite way round from a CGImage's.
+    // The rasterising path reflects them, but it only runs for a dirty layer, and
+    // a SwiftUI label whose text has not changed never marks itself dirty: its
+    // mirrored image is installed once and kept. Reporting these layers dirty is
+    // what routes them through the reflection. A handful of text layers costs far
+    // less than shipping upside-down text.
+    if (!facts->dirty) {
+        void *contentsNow = calls.callObject(layer, "contents");
+        if (contentsNow) {
+            const char *name = calls.getClassName(calls.getObjectClass(contentsNow));
+            if (name && !std::strcmp(name, "CABackingStore")) facts->dirty = true;
+        }
+    }
     facts->needsLayout = facts->dirty;
     // SwiftUI animates by moving the presentation layer while the model layer
     // stays put, so the on-screen rect has to come from the presentation copy.

@@ -562,11 +562,17 @@ impl Walker<'_> {
         }
         self.outcome.visited += 1;
 
-        // The decision to ask the guest for needsDisplay is the cache's: a clean
-        // answer from a recent pass stands, a dirty one is never stored.
-        let dirty = if self.state.needs_display_query(key) {
-            self.state.set_needs_display(key, facts.dirty);
-            facts.dirty
+        // The cache only decides whether the guest has to be asked again; it must
+        // not overrule an answer the host has already given. A layer whose facts
+        // arrive dirty is dirty, and skipping that is what kept a mirrored
+        // backing store on screen: the cache said "nothing changed" and the
+        // rasterising pass that would have reflected it never ran.
+        let dirty = if facts.dirty {
+            self.state.set_needs_display(key, true);
+            true
+        } else if self.state.needs_display_query(key) {
+            self.state.set_needs_display(key, false);
+            false
         } else {
             false
         };
