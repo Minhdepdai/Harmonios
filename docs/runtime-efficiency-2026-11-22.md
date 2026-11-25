@@ -4362,3 +4362,13 @@ baseline signal round trip 6.10us over 50000 raises
 **唯一可行动方向**：换掉 `brk` 这个触发机制（需改 relinker + 重打包 cache）。
 若换成普通信号投递水平的机制，每次从 39.6µs 降到约 6-8µs，sendEvent 内
 53,797 次从 2130ms 降到约 350-430ms。
+
+### 去掉 walk 里一次重复的 contents 读取
+
+walk 的 `LayerFacts` 已经读了 `contents`，紧接着的诊断审计块又独立调了
+一次 `callObject(current, "contents")`。通过 AOT trampoline 每次约 0.2ms，
+前 16 层各多付一次。改为复用 `facts.contents`。
+
+真机：walk 16.9-28.7ms（此前 25-45ms），4/4 正确，圆角保持。
+这是微优化，量级在毫秒，但方向正确——walk 里的每一次 objc 往返都是
+0.2ms 级，累积起来才是 25-45ms 的量级。

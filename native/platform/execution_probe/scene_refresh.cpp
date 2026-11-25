@@ -970,7 +970,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
             const auto describe = reinterpret_cast<void *(*)(uint64_t)>(symbol("CFCopyTypeIDDescription"));
             const auto release = reinterpret_cast<void (*)(void *)>(symbol("CFRelease"));
-            void *contents = callObject(current, "contents");
+            // The facts above already read contents; a second round trip per
+            // audited layer buys nothing.
+            void *contents = facts.contents;
             void *description = contents && typeID && describe ? describe(typeID(contents)) : nullptr;
             const char *kind = description ? reinterpret_cast<const char *>(callObject(description, "UTF8String")) : "nil";
             const char *value = reinterpret_cast<const char *>(callObject(text, "UTF8String"));
