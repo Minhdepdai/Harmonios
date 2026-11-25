@@ -6289,3 +6289,51 @@ presentationLayer 的值在两次客体回调之间确实在推进。写了探�
 
 要把动画推到 60fps，必须把客体的 31ms 降到 16ms 以内——那需要客体自身的
 更新链路变快（layout/动画求值/状态更新），与我们的绘制无关。
+
+## 重要发现：`present=async` 是硬编码字符串，异步提交路径从未使用
+
+本轮想确认"31ms 等待"的归属，发现关键事实：
+
+```
+scenePaints            +20
+layerRenderFrames      +20
+presentSubmitted       +0     ← 异步提交计数器从未递增
+```
+
+而日志却显示 `present=async success=1` 39 次。查代码：
+
+```cpp
+OH_LOG_Print(..., "Paint stages ... render=async ... present=async success=1",
+```
+
+**`present=async` 和 `success=1` 都是硬编码的日志字符串**，不是实际状态的反映。
+
+### 这意味着什么
+
+**`SubmitTextureToPresenter` 从未被调用**，即异步提交路径完全没用上。所有帧走的是
+`scene_refresh.cpp:1387` 之后的**同步渲染路径**（`render_layer_region` /
+`render_layer` + 读回 + `PresentInternal`）。
+
+### 我此前被这条日志误导的判断
+
+| 此前的判断 | 依据 | 实际 |
+| --- | --- | --- |
+| "present=async 说明异步呈现在工作" | 日志字符串 | ❌ 硬编码 |
+| "帧间隔受异步排队影响" | 同上 | ❌ 不存在排队 |
+| "`inside=3.9ms` 是异步提交后立即返回" | 同上 | ❌ 是同步渲染的真实耗时 |
+
+### 数据矛盾与待查
+
+`inside=3.9ms` 与"20 帧全部同步渲染"矛盾——3.9ms 装不下完整渲染链。
+可能原因：
+
+1. `HarmoniosSpan` 的日志只记了前 24 条，且采样集中在快帧上
+2. 有部分帧在 `inFlight`/`textureBusy` 满时被跳过，但 `layerRenderFrames` 仍计数
+
+**下一轮应加 `paintSpanUs`/`paintSpanN` 累加器**（不受日志限流影响）测定
+单帧真实耗时。本轮尝试加该累加器时因 `PaintSpan` 结构已被回退而失败。
+
+### 教训
+
+**永远不要把日志里的固定字符串当作状态观测。** 本会话有多次因为相信
+日志里的文字（`present=async`、`frames=1`、`trapSites`）而得出错误结论。
