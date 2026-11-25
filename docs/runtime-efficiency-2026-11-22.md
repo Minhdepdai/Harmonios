@@ -5308,3 +5308,60 @@ scenePaints               +10
 2. 让驱动投递真正触达绘制分支（需查 `refreshTicks=0` 的原因——
    `delivered`/`guestWorker`/`scenePainting` 哪个条件在拦）
 3. 客体侧的更新频率本身（受 trap 影响，但已证 trap 只占约 4ms/帧）
+
+## 驱动投递的机制彻底查清：它不投递事件，只唤醒 XPC 等待（第 221 轮）
+
+上一节记录"驱动每秒 62 次投递但 refreshTicks=0"。本轮查到根因：
+
+空闲 10 秒的增量：
+
+```
+sceneDisplayDriverPosts  +620     ← 驱动调用了 post_scene_event
+sceneEventCallbacks      +0       ← 但回调从未被调用
+sceneEventWrongOwner     +0       ← 不是被 owner 检查拦掉
+refreshTicks             +0
+scenePaints              +0
+```
+
+**回调根本没触发**，不是被门控拦掉。查 `post_scene_event` 的实现：
+
+```rust
+pub(super) fn post_scene_event(process: &Process) -> bool {
+    let port = process.xpc.scene_port.load(Ordering::Acquire);
+    if process.stopping.load(Ordering::Acquire) || port == 0 || !process.ports.has_receive(port) {
+        return false;
+    }
+    process.xpc.scene_sent.fetch_add(1, Ordering::AcqRel);
+    process.xpc.notify();
+    true
+}
+```
+
+**它根本不向 Mach 端口发消息**——只是递增一个 generation 计数器并
+`notify()` 唤醒 XPC 的等待者。
+
+### 所以驱动线程的真实作用
+
+不是"投递事件触发绘制"，而是**周期性唤醒客体的 XPC 等待**，让它的
+run loop 保持活性。这解释了为什么：
+
+- 关掉驱动 → 客体 90 秒内 `dyld-execution-fault`（run loop 死掉）
+- 开着驱动 → 620 次"投递"全落空，但客体活着
+
+### 对提升帧率的意义
+
+**这条路走不通**：驱动不能让客体更快请求下一帧，因为它不发事件。
+真正驱动更新的只有客体自己的 `ObserverUpdatePhase` 回调，而那个节拍
+（约 22ms）由客体内部决定。
+
+### 帧率提升的正确方向（重新评估）
+
+现在绘制已优化到 22.0ms，客体节拍约 22.3ms，两者相当。要再快需要：
+
+1. 继续压绘制到远低于 22ms（当前 22.0ms，还有 17ms 未归因可拆）
+2. 让客体节拍变快——需要改客体的更新机制（`CADisplayLink` 需要宿主
+   refresh 驱动，而驱动通道依赖 `post_scene_event`，已证无效）
+3. 降低单帧绘制成本到 16ms 以下，让 60fps 的客体节拍不被我们拖慢
+
+**当前实际帧率 22.9fps，绘制 22.0ms + 等待 22.3ms。若绘制降到 10ms，
+帧间隔约 32ms（31fps）——这是可达的下一个目标。**
