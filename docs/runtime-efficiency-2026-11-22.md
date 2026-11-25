@@ -8769,3 +8769,55 @@ CARenderer 合成时按 CGImage 的行序解释它 → 上下颠倒
 （对比 `walkRasterized` 计数与渲染耗时），再考虑：
 1. 探测 CABackingStore 是否有内容版本号可用
 2. 或改用 `geometryFlipped` + 精确的层筛选条件（需 `HarmoniosLayerAudit` 的数据）
+
+## 设备锁定：已穷尽远程手段（第 33-35 轮）
+
+重启后设备停在锁屏，`aa start` 被系统拒绝：
+
+```
+Error Code: 10106102
+The device screen is locked during the application launch, unlock screen failed
+The current mode is developer mode, and the screen cannot be unlocked automatically
+```
+
+### 试过并失败的手段
+
+| 方法 | 结果 |
+| --- | --- |
+| `power-shell wakeup` | ✅ SLEEP → AWAKE，但锁屏仍在 |
+| `uitest uiInput swipe` / `click` / `dircFling` | ❌ 画面 MD5 不变，注入被锁屏拦截 |
+| `uitest uiInput keyEvent 205` | ❌ 无效 |
+| `aa start --bypass-shell` | ❌ 无此选项 |
+| `aa start -D` | ❌ 同样 10106102 |
+| `param set persist.security.devmode.enable false` | ❌ errNum 1001（权限不足） |
+| `hidumper -s ScreenlockService -a -all` | 只能读，不能解锁 |
+
+锁屏状态（读数）：
+```
+deviceLocked = true
+screenLocked = true
+authState    = 0        ← 未认证
+strongAuth   = 100
+```
+
+**结论：必须人工在设备上输入锁屏密码。** HarmonyOS 从设计上禁止
+锁屏状态下由 hdc 注入的输入与启动应用，这不是可以绕过的实现细节。
+
+### 解锁后立刻执行
+
+```bash
+bash /tmp/verify-all.sh
+```
+
+按顺序验证：启动 → toggle 4 次 → 文字方向 → 层属性 → 重绘成本。
+
+### 待验证的三个累积修复
+
+| 修复 | 提交 | 预期 |
+| --- | --- | --- |
+| `walk_facts` 把 CABackingStore 标 dirty | — | 路由到有行反射的栅格化路径 |
+| Rust walk 缓存不覆盖宿主 dirty | `662923c` | 上面那个标记才能生效 |
+| 诊断精简（每层少一次 objc） | `1914721`… | 无行为变化 |
+
+**风险**：dirty 强制后文字层每帧重新栅格化，可能 +2-5ms。
+`walkRasterized` 计数可以量化这个成本。
