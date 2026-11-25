@@ -6386,3 +6386,47 @@ paint 调用 33 次, 总 3366ms
 
 这是本会话在同一类错误上的第四次：前三次分别是 `validFrameCount` 少记、
 `present=async` 硬编码、`walkUs` 含首帧。
+
+## 91ms 的归属已查明：deferred render 占 65%（第 250 轮）
+
+用阶段累加器（不受日志限流影响）拆解单帧 122.7ms：
+
+| 阶段 | 耗时 | 占比 |
+| --- | ---: | ---: |
+| walk | 12.2ms | 10% |
+| flush | 0.0ms | 0% |
+| **`hm_ca_renderer_render_layer_deferred`** | **80.1ms** | **65%** |
+| 其他（present + 门控） | 30.4ms | 25% |
+
+### 关键：`deferred` 名不符实
+
+```cpp
+int hm_ca_renderer_render_layer_deferred(...) {
+    t_deferredTextureOut = outTexture;
+    const int result = hm_ca_renderer_render_layer(...);  // 完整渲染，同步
+    ...
+}
+```
+
+**`deferred` 只是把 `render_layer` 包了一层**，实际是完整的 CARenderer
+渲染（beginFrame + encode + fence），而且**在主线程上同步执行**。
+
+### 这解释了整个会话的矛盾
+
+| 之前的判断 | 真实情况 |
+| --- | --- |
+| "89% 时间在等客体更新" | ❌ 80.1ms 在主线程的 CARenderer 渲染上 |
+| "我们的绘制只占 3.9ms" | ❌ 日志限流只记到快帧，真实 102-122ms |
+| "29fps 是客体上限" | ❌ 实际 4fps，瓶颈是我们自己的渲染 |
+
+### 优化方向（下一步，未实施）
+
+80.1ms 的 CARenderer 渲染在主线程，而架构里**本来就有 presenter worker**。
+把整个 `render_layer` 调用搬到 worker 线程，主线程的帧耗时可以从 122ms
+降到约 42ms（walk 12 + present 30），fps 从 4 提到约 24。
+
+代码里已有 `SubmitRenderJob`（异步渲染任务）但**从未被启用**——它需要
+`HM_CA_ASYNC_RENDER=1`。这是现成的、未经测试的加速路径。
+
+**这是本会话找到的最有价值的下一步**：不是优化渲染本身，而是把渲染
+挪出主线程，与客体更新重叠。
