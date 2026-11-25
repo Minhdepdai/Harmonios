@@ -4395,6 +4395,14 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         // left the thumb at the previous state's position on some taps.
         // Default on: 17/20 correct thumb positions versus 0/10 when only
         // dirty groups publish. Set 0 in this file to restore the old mode.
+        // On by default, and it cannot be turned off yet.
+        //
+        // Publishing only dirty groups looked like a large win - draw fell from
+        // 112 calls in 13ms to 7 in 0.8ms and beginFrame from 35ms to 17ms - but
+        // the toggle then never repaints at all (zero of six checks), because
+        // the groups are not marked dirty when they should be. The win was the
+        // cost of not drawing. Until the dirty marking is fixed, every group
+        // publishes.
         static const bool publishAll = [] {
             FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-publish-all", "r");
             if (!file) return true;

@@ -7937,3 +7937,56 @@ toggle 切换 6 次 + 设置页滚动 3 次：**未触发翻转**。
    便于用现有脚本抓取
 3. 拿到翻转样本后，对比同时刻的渲染路径日志
    （`render stages` 里的 setup/getBytes/fence），确定走的是哪条读回路径
+
+## publish-all 不能关：那是"不画东西换来快"（第 22 轮）
+
+### 先看渲染内部构成（第一次拿到细账）
+
+`render stages` 日志给了渲染 90ms 的分解：
+
+| 阶段 | 耗时 | 占比 |
+| --- | ---: | ---: |
+| **beginFrame** | **35-40ms** | 40% |
+| carender | 22-25ms | 26% |
+| **getBytes** | **25-29ms** | 30% |
+| fence / drain / setup | ~2ms | 4% |
+
+### 看似巨大的一笔：关掉 publish-all
+
+`publish-all` 让每个 animation group 都 flush，而不是只 flush dirty 的。
+关掉后仪器上非常漂亮：
+
+```
+开启: beginFrame=35-40ms  draw=13000us/112 次
+关闭: beginFrame=16-17ms  draw=  825us/7 次
+```
+
+beginFrame −57%，draw 调用从 112 次降到 7 次，渲染段 88-114ms → 71-82ms。
+
+### 但功能全废
+
+**toggle 6 次全部失败（0/6）**，lat 26s 超时、画面完全不动。
+
+原因：**group 在该 dirty 的时候没有被标记 dirty**。关闭 publish-all
+后没有任何 group 被 flush，动画根本不推进。
+
+**"快"是因为什么都没画，不是优化。**
+
+已回退默认开启，功能恢复 4/4。代码里写清了为什么不能关。
+
+### 这暴露的真正问题
+
+`publish-all` 是一个**掩盖 bug 的开关**：它靠"每次都全量重发"绕过了
+"dirty 标记不可靠"的问题。代价是每帧多 20ms beginFrame + 12ms draw。
+
+**如果能修好 dirty 标记**，就能拿回这 32ms——这是本会话找到的
+**最大一块可优化收益**（占渲染 90ms 的 35%）。
+
+### 下一步
+
+查 group 的 dirty 判定来源（`CallUint(group, "count")` 前面那段）：
+1. `dirty` 变量是怎么算出来的
+2. 为什么 SwiftUI toggle 动画的 group 不算 dirty
+3. 是否漏了某个标记路径（如 `setNeedsCommit`、transaction 状态）
+
+修好它 → beginFrame 回到 17ms、draw 回到 0.8ms，帧时间可降约 30%。
