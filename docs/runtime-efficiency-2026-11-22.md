@@ -8092,3 +8092,70 @@ const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
 | getBytes 全帧回读 | 25-29ms | **高**（我们的代码，可用区域回读） |
 | carender | 22-25ms | 中（CA 内部） |
 | beginFrame + draw | 32ms | 低（动画机制固有） |
+
+## getBytes 40ms 的原因：每帧新建 14MB staging（第 24 轮）
+
+### 渲染内部再拆一层
+
+给 `beginFrame` 前的 group 收集加了独立计时：
+
+```
+group collect=4-8ms  flush=0.0ms  layers=28  groups=2
+```
+
+- 收集（28 层 × 2 次 objc）= 4-8ms，占 beginFrame 的 40-60%
+- **flush 本身 0.0ms** —— 之前怀疑的"发布成本"其实不在这里
+
+同期最大的项变成 **getBytes 36-42ms**。
+
+### getBytes 的根因
+
+`texture.rs` 的 readback 路径每帧执行：
+
+```rust
+let mut staging = Staging::new(device, host.packed_len())?;   // 新建 14MB VkBuffer + 分配 + 绑定
+...
+// Drop 时释放
+```
+
+**每帧新建并释放一个 14MB 的 Vulkan staging buffer**，这才是
+"getBytes 主要由固定开销主导"的实际来源（不是字节拷贝）。
+
+### 尝试复用：测出 23.6/22.1ms，但功能全废
+
+补丁做法：线程本地保留一个同尺寸 spare，Drop 时不释放而是存入 spare。
+
+```
+getBytes: 40-42ms → 23.6/22.1ms   （−45%）
+但 carend 出现 832.4ms 异常值
+toggle 检查 0/4 全失败
+```
+
+**必须回退。** 复用 staging 引入了严重错误——很可能是因为
+`submit_copy` 到下一次复用的时序没有真正隔离，
+上一帧的 GPU 拷贝与下一帧的写入重叠了。
+
+### 一个重要的构建陷阱
+
+改 `external_refs/metal2vulkan` **不会触发重建**：
+
+```cmake
+file(GLOB_RECURSE HM_RUST_SOURCES "${HM_ROOT}/runtime/src/*.rs")   # 不含 external_refs
+```
+
+而构建脚本的源码哈希也用 `git ls-files`（`external_refs` 在 .gitignore 里）。
+所以补丁改了、哈希没变、.so 里没变。
+
+**要生效必须删除**：
+```
+hmruntime/.cxx/default/default/debug/arm64-v8a/rust/aarch64-unknown-linux-ohos/release/libharmonios_runtime.a
+```
+
+### 结论与下一步
+
+复用 staging 方向正确（省 18ms），但当前实现不安全。正确的做法是
+**每次复用前确认上一帧的 submission 真的完成**：`Staging::new` 复用时
+应先 `wait_until_completed` 上一帧的 command buffer，或改用
+**双缓冲 staging**（交替使用两个，避免同一块被连续使用）。
+
+`carend=832ms` 也提示复用后命令缓冲排队方式变了，需要一并检查。
