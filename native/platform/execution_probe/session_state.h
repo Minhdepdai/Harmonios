@@ -56,6 +56,10 @@ struct GuestSessionState {
     // because the per-frame log line is rate limited.
     std::atomic<uint64_t> walkMicroseconds {0};
     std::atomic<uint64_t> walkPaintCount {0};
+    // Layers and messages per paint: the walk's cost is messages times their
+    // price, so both sides of that product need measuring.
+    std::atomic<uint64_t> walkLayersTotal {0};
+    std::atomic<uint64_t> walkMessagesTotal {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};
     std::atomic<uint32_t> walkRasterized {0};

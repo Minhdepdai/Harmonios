@@ -1106,6 +1106,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.walkMicroseconds.fetch_add(uint64_t(Ms(walkDone - paintStageStart).count() * 1000.0),
             std::memory_order_relaxed);
         session.walkPaintCount.fetch_add(1, std::memory_order_relaxed);
+        session.walkLayersTotal.fetch_add(session.walkVisited.load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
     }
     walk.finish();
 
