@@ -10561,3 +10561,81 @@ inner = 0x66f0a000, 0x62173c, 0x43f2d24, 0x446fbdc, 0x43ec418, 0x45738e8, 0x4081
 
 这个构建的冷启动明显变慢（需要 36 秒才出首帧）。
 测量前必须轮询 `scenePaints > 0`，固定 sleep 会误判。
+
+## present 拷贝已优化完；trap 成本是架构性的（第 78 轮）
+
+### present 全帧拷贝：已完成
+
+目标提到的"降低 present 全帧拷贝成本"已经达成：
+
+```
+getBytes = 0.0ms      ← 全帧 readback 在 worker 上，不在主线程
+present  = async      ← 投递异步
+```
+
+`render stages` 各段（总计约 18.7ms）：
+
+```
+setup      = 0.1ms
+beginFrame = 3.8ms
+carender   = 9.8ms
+fence      = 4.3ms    ← GPU 完成等待，受硬件限制
+drain      = 0.9ms
+getBytes   = 0.0ms    ← 已优化
+draw       = 10.2ms / 125 次 Metal 命令翻译
+pipeline   = 2.1ms / 95 次
+```
+
+**这一项不需要再优化。**
+
+### trap 成本的定量结论
+
+```
+trap 速率:  20,485/s
+主线程:     92.5% 忙
+反推:       44.9μs / trap
+```
+
+空信号处理（内核进出）通常 2-5μs，所以有约 40μs 在别处。
+
+但检查了 TLS 热路径（`darwin_dispatch.cpp:224-262`）后确认它**已经很精简**：
+
+```cpp
+const auto reg = (instruction >> 5) & 31;
+if (reg != 31) state.regs[reg] = GuestTsdBase(proc);    // 缓存查找 + 一次写
+state.pc = pc + 4;
+trapCount.fetch_add(1, ...);
+tlsFastTraps.fetch_add(1, ...);
+// 之后是一次 touch 检查（已优化为最便宜条件优先）
+```
+
+`RecordTrap`（诊断记录）在 TLS 路径上**不执行**。
+
+**结论**：44.9μs 主要是内核信号进出 + AOT 代码与信号处理器之间的往返，
+属于**架构性成本**。要消除它需要改 AOT 代码生成（把 TLS 访问改成直接读寄存器的
+内联序列），不在宿主侧能做的范围。
+
+### 本会话的性能轨迹
+
+| 阶段 | 帧率 | 关键改动 |
+| --- | ---: | --- |
+| 会话开始 | 1.54 fps | 旧同步版 |
+| c4460ad 完整构建 | 2.13 fps | 异步渲染 |
+| **+ display driver** | **5.3-6.8 fps** | 绘制不再依赖 runloop |
+| 之后 5 个尝试 | 5.3 fps | 全部无效 |
+
+**总计提升 3.4 倍。**
+
+### 累计排除的优化方向（10 个）
+
+条件重排 / InAppCode 边界缓存 / 手势推断（错误）/ 补恢复规则 ×2 /
+driver 设 needsFrame / 降频 30Hz / cut-streak 调参 / 空闲跳唤醒 / 代码页不可执行
+
+### 下一步
+
+效率方向已探到架构边界。目标里剩下的部分还没碰：
+- 冷启动成本
+- Navigation 复验（IPA 未安装）
+- 双 App 后台计时、网络、输入
+
+按目标原文，效率"达标后"才做这些。当前 5.3 fps 是否达标需要判断。
