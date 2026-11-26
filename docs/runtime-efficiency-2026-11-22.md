@@ -11416,3 +11416,79 @@ CA 内部光栅化 CABackingStore → CARenderer 编码 → metal2vulkan → 屏
 需要查 `CABackingStore` 被 CA 光栅化后，`metal2vulkan` 上传纹理时是否
 对 `_UILabelLayer` 用了错误的行序。这需要看 `external_refs/metal2vulkan` 的
 纹理上传路径，或 `ca_renderer_probe.cpp` 的 `SetContents` 编码。
+
+## 镜像实验：加了 Y 翻转后行序反了、字形仍镜像（第 91 轮）
+
+### 定位到 RasterizeBackingStore
+
+`Backing pixels audit` 日志显示它只在 **一处** 被调用：
+
+```
+guest=1000 width=600 height=260
+guest=1001 width=600 height=260
+```
+
+`600x260 @2x = 300x130` —— **正好是统计行容器的尺寸**
+（层树里 `_UILabelLayer b=(0,0,300x130)`）。
+
+所以镜像就发生在这个 300x130 的标签块上。
+
+### 实验：给 RasterizeBackingStore 加 Y 翻转
+
+原代码：
+
+```cpp
+raster.scale(target->context, scale, scale);
+raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
+calls.callObjects(layer, "renderInContext:", target->context);
+```
+
+我改成：
+
+```cpp
+raster.scale(target->context, scale, scale);
+raster.translate(target->context, -bounds.origin.x, double(height)/scale + bounds.origin.y);
+raster.scale(target->context, 1, -1);
+```
+
+### 结果：行序反了，字形仍镜像
+
+| 版本 | 自上而下的顺序 | 字形 |
+| --- | --- | --- |
+| 修复前 | Clicks / Up Time / Timer | ❌ 镜像 |
+| 加翻转后 | **Timer / Up Time / Clicks**（反了） | ❌ **仍镜像** |
+
+**这证明原代码的翻转方向是对的**——它正确地让 Clicks 在最上面。
+我加的翻转把行序弄反了，但**字形依然镜像**。
+
+**已回退。**
+
+### 结论：镜像在 RasterizeBackingStore 的下游
+
+原代码通过 `renderInContext` 得到正确的行序，说明 CGBitmapContext 的行序处理是对的。
+但**每个字形本身是左右镜像的**，这不可能由行序翻转产生——
+行序翻转只会让整块内容上下颠倒，不会让单个字符左右镜像。
+
+**所以镜像发生在更下游**：从 `setContents(image)` 到最终显示之间。
+
+链路上的候选：
+1. `CGBitmapContextCreateImage` 产生的 CGImage 本身
+2. CA 把 CGImage 编码进 CARenderer 时
+3. metal2vulkan 上传纹理的行序
+4. CA 应用 `contentsAreFlipped` 等标志时
+
+### 一个重要观察
+
+**标题 "Guest B" 和按钮 "Add one click" 是正立的**，只有统计行镜像。
+
+统计行走 `RasterizeBackingStore`（宿主介入），标题和按钮走 CA 原生路径（宿主不介入）。
+
+**所以问题恰恰在宿主介入的这条路径上。**
+
+### 下一步
+
+在 `RasterizeBackingStore` 里 dump 输出 CGImage 的像素，直接判断：
+- 若 CGImage 里字形已镜像 → 问题在 `renderInContext` 或 `createImage`
+- 若 CGImage 正常 → 问题在 CA/metal2vulkan 的后续处理
+
+这是唯一能确定的方法。
