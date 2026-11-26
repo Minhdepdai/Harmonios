@@ -9808,3 +9808,54 @@ napi 接口 / 异步渲染锁 / 事件源状态字段 / 零拷贝 / 今天的 di
 
 - 可用基线：旧 HSP → PASS 2/3，1.83 fps
 - 工作区干净
+
+## 重要自我纠正：sceneEventPosted=0 是正常的（第 66 轮）
+
+上一轮我判定"场景事件投递从未成功"是根因。**这个结论是错的。**
+
+### 决定性对照
+
+跑**能正常工作的旧 HSP**，读同样的字段：
+
+```
+旧 HSP: sceneEventPosted = 0, sceneEventConsumed = 0
+        但 toggle 功能 PASS 3/3，green=0.401
+```
+
+**`sceneEventPosted=0` 在这个 fixture 上是常态**，`post_scene_event` 并不参与
+它的绘制路径。我追了两轮的这个指标根本不是问题。
+
+### 顺带查清的几件事
+
+加了逐步诊断后确认（这些是**正常**的）：
+
+```
+Scene event port: loop=1 main=1 create=0x618d06eb00 shouldFree=0
+Scene event port: source=0x618d0e4480
+Scene event port registration guest=1000 port=15363 contains=1 registered=1
+```
+
+- 端口注册**成功**（port=15363）
+- 事件源创建成功
+- `createScene` 崩溃 → 回退 pseudoScene 是**新旧 HSP 都有的行为**，
+  崩溃 pc 偏移相同（`0x...635f4`），所以不是差异点
+
+### 这一轮的实际收获
+
+1. **排除**了"场景事件投递链未建立"这个假设（第 14 个）
+2. 加了两条有用的诊断日志（端口注册的逐步状态）
+3. 纠正了我自己一个错误的判断方向
+
+### 教训
+
+**判断某个指标异常之前，必须先在同一指标上对照一个已知正常的版本。**
+这次我拿新 HSP 的 `sceneEventPosted=0` 当故障，却没先看旧 HSP 是不是也是 0。
+如果先做这个对照，能省下两轮。
+
+这与本会话早前反复出现的错误同源：**没有基线对照就下结论**。
+
+### 状态
+
+- 可用基线：旧 HSP → PASS 3/3，1.83 fps
+- 工作区干净
+- 已排除 14 个假设，纠正了自己 3 个错误结论
