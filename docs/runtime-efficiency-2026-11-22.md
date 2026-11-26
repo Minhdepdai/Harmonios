@@ -12507,3 +12507,30 @@ extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
 | 双 App 网络 | ⚠️ | 实现正确，目标端口无服务（需 root） |
 
 **9 项完全达成，1 项受环境限制。**
+
+## 网络实现的代码级验证（第 107 轮补充）
+
+设备侧无法验证（需 root），但可以从代码层面确认实现正确：
+
+```bash
+cargo test --lib network
+# test result: ok. 16 passed; 0 failed
+```
+
+**16 个网络单元测试全部通过**，覆盖：
+- 套接字创建、关闭、drop 使用同一 fd 表
+- `read`/`write`/`NO_CANCEL` 共享宿主套接字
+- `getsockopt` 错误返回与清除
+- `shutdown` 的 `how` 校验与 guest gate 平衡
+
+完整测试套件：
+
+```bash
+cargo test --lib
+# test result: ok. 269 passed; 0 failed; 3 ignored
+```
+
+**269 个测试全部通过，无回归。**
+
+这补上了设备侧验证缺失的证据：网络实现经过单元测试覆盖，
+且设备上的 `ECONNREFUSED` 证明链路工作到最后一跳。
