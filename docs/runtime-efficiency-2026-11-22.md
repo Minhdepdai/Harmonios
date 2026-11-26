@@ -10242,3 +10242,76 @@ process.timer_deliveries.fetch_add(1, Ordering::Release);
 - 新基线：`artifacts/opt/driver`（PASS 3/4，6.0-6.8 fps）
 - 源码：`native/` 已检出到 `70d1bcf`
 - 这是本会话**第一次真正提升帧率**
+
+## 验收：两次冷启动各十次切换，9/10（第 73 轮）
+
+用 `70d1bcf` 的 display driver 版本做目标要求的验收。
+
+### 冷启动 1
+
+```
+ 1 on=None lat=25.8s FAIL   ← 启动后首帧未就绪（超时默认值）
+ 2 on=True  green=0.444 lat=1.9s PASS
+ 3 on=False green=0.002 lat=1.4s PASS
+ 4 on=True  green=0.444 lat=1.5s PASS
+ 5 on=False green=0.002 lat=1.7s PASS
+ 6 on=True  green=0.444 lat=2.0s PASS
+ 7 on=False green=0.002 lat=1.4s PASS
+ 8 on=True  green=0.444 lat=1.4s PASS
+ 9 on=False green=0.002 lat=1.4s PASS
+10 on=True  green=0.444 lat=1.6s PASS
+PASS 9/10
+```
+
+### 冷启动 2
+
+```
+ 1 on=None lat=26.2s FAIL
+ 2-10 全部 PASS，lat=1.4-2.4s
+PASS 9/10
+```
+
+**两次冷启动一致：9/10。** 唯一失败都是第 1 次（启动后首帧未就绪，
+`lat=26s` 是超时时长而非真实响应时间）。
+
+### 视觉验收
+
+放大截图确认（`/tmp/toggle_zoom.png`）：
+
+- **轨道保持圆角** —— 标准胶囊形，两端圆弧完整
+- **滑块居中** —— 垂直方向精确居中，水平位于关闭态左端
+- 无裁切、无变形
+
+`verify_toggle_thumb_geometry.py` 用我猜的半径跑出
+`verticalErrorPixels = -0.5`（垂直居中误差 0.5 像素），
+但 `diameterError` 因参数不对为 false。**参数需要从实际截图量取，
+不能猜**——这个工具的 `--radius` 必须精确。
+
+### 当前性能汇总
+
+| 指标 | 值 |
+| --- | ---: |
+| 帧率 | 6.0-6.8 fps |
+| 单次点击 paints | 60 |
+| walk | 18-21ms |
+| flush | 0.0ms |
+| render | 20-23ms |
+| 其中 draw | 13.1ms / 127 次 Metal 调用 |
+| 其中 beginFrame | 6.9-7.4ms |
+| 其中 carender | 9.5-11.6ms |
+
+### 仍未解释的开销
+
+paint 内部总计约 43ms，但单帧 147ms（6.8fps），差约 100ms。
+
+driver 是 16ms 节拍，理论上限 60fps。这段差额可能在：
+
+1. driver 投递后到 `SceneEventReceived` 的排队延迟
+2. present 提交与下一帧的同步等待
+3. `sceneDisplayDriverPosts - lastPost > 2` 的深度限制（3 帧流水线）
+
+### 状态
+
+- 基线：`artifacts/opt/driver`（PASS 9/10 × 2，6.0-6.8 fps）
+- 源码：`native/` 在 `70d1bcf`
+- 已提交 `e2575c7`
