@@ -10115,3 +10115,73 @@ trap 处理快或慢，都不改变"runloop 只被进入 2 次"这个事实。
 - 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps）
 - 本轮两个优化保留（无害但无效），需决定是否保留
 - 已排除 14 个假设 + 2 个优化方向
+
+## 根因收敛：手势识别不完整，动画没进入插值（第 71 轮）
+
+### 完整的门控链
+
+`c4460ad` 的绘制入口（`scene_events.cpp:375`）：
+
+```cpp
+const uint64_t deliveries = hm_process_timer_delivery_count(...);
+const bool timerAdvanced = deliveries != sceneLastTimerDelivery;
+if (!timerAdvanced && !sceneNeedsFrame && !geometryChanged) return;   // ← 不画
+```
+
+**绘制必须由客体定时器推进或显式请求帧来驱动。**
+
+### 实测的三个关键指标
+
+| 指标 | 值 | 含义 |
+| --- | ---: | --- |
+| `timerReceives` | 17→19（4 秒） | 定时器几乎不推进 |
+| `valueChanged` | 21-23 次 | **状态回调正常工作** |
+| 手势 `state=2/3` | **0 次** | **手势从未完成** |
+| 单次点击后 paints | +8 | 有绘制但少 |
+
+### 机理
+
+1. 点击 → 手势识别开始（`state=1` Began）
+2. **手势从未进入 Changed/Ended**（`state=2/3` 出现 0 次）
+3. SwiftUI 的 toggle 动画因此**没有启动连续插值**
+4. 客体定时器不推进 → `timerAdvanced=false`
+5. `SceneBeforeWaiting` 提前 return → 只画了 8 帧
+
+**`valueChanged` 正常工作说明状态确实变了，但动画没有跑起来。**
+
+### 为什么手势不完成
+
+`timer returned 1 state=1` 出现 23 次，说明手势识别器的
+「长按/拖拽」timer 反复返回但状态停在 Began。
+
+这与 `xpc.rs:1423` 有关：
+
+```rust
+process.ports.cancel_timer(port).ok()?;
+process.timer_deliveries.fetch_add(1, Ordering::Release);
+```
+
+**每次定时器投递都先 `cancel_timer`**（Darwin 的 mach timer 是一次性的），
+客体必须重新 arm。如果客体的手势识别器依赖的是**未被重新 arm 的定时器**，
+手势就会停在 Began 状态。
+
+### 这与目标的描述完全吻合
+
+目标说「UIKit updates ~26fps 但 paints 饥饿」：
+
+- `valueChanged` 在跑（状态更新）
+- 但手势不完成 → 动画不插值 → 定时器不推进 → 我们不画
+
+### 下一步（明确）
+
+重点不是绘制，而是**让手势识别完成**：
+
+1. 查手势识别器的 timer 是否需要连续 arm
+2. `cancel_timer` 后客体重新 arm 的路径是否正常
+3. 或 gesture recognizer 的 `state` 转换被什么阻塞
+
+### 状态
+
+- 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps）
+- 本轮改动：`InAppCode` 边界缓存（无效但保留）
+- 已排除 14 个假设 + 2 个优化方向，现在收敛到手势识别
