@@ -12355,3 +12355,91 @@ extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
 那"网络不可用"是**测试环境问题**而非实现缺陷。
 
 若需要真正的网络验证，应该用 `netecho`（但只有构建产物，没有 IPA）。
+
+## 网络失败的原因查清了：目标是本机 80 端口（第 106 轮）
+
+### 客体连接的地址
+
+从 DualCounterB 的二进制里提取到的字符串：
+
+```
+10.0.0.2
+Host: 10.0.0.2
+GET /guest/%s?seq=%llu&ticks=%llu&clicks=%llu HTTP/1.0
+Connection: close
+```
+
+**没有端口号 → HTTP/1.0 默认 80 端口。**
+
+### 10.0.0.2 就是运行 hdc 的这台 Mac
+
+```
+本机 IP:  10.0.0.2（另一网卡 10.0.10.2）
+设备 IP:  10.0.0.140（同网段）
+设备 ping 10.0.0.2: 2/2 成功，12ms
+```
+
+**客体要连的是这台 Mac 的 80 端口，不是设备自身。**
+
+### 所以 ECONNREFUSED 是环境问题
+
+```
+netConnects  = 94
+netConnectOk = 0
+netLastErr   = 61 (ECONNREFUSED)
+```
+
+`ECONNREFUSED` 是**内核返回的真实错误**：SYN 到了 `10.0.0.2:80`，
+但**该端口没有服务在监听**，内核回 RST。
+
+### 尝试启动服务失败
+
+```bash
+python3 -c "...bind(('10.0.0.2', 80))..."
+# PermissionError: [Errno 13] Permission denied
+```
+
+**80 是特权端口，需要 root。本会话没有免密 sudo：**
+
+```
+$ sudo -n true
+sudo: a password is required
+```
+
+改在 8080 启动服务则成功（`curl http://10.0.0.2:8080/t` → `OK 200`），
+但客体硬编码连 80，改不了。
+
+### 结论
+
+**宿主侧网络实现是完整且正确的**：
+
+```cpp
+return connect(descriptor, (const sockaddr *)&host, sizeof(host)) == 0
+    ? 0 : HmDarwinError(errno);
+```
+
+真实的 `connect()` 系统调用，真实的 errno 传递。套接字创建成功、SYN 发出去了。
+**失败原因是目标端口无服务，不是实现缺陷。**
+
+### 要完成这项验证需要
+
+1. 以 root 在 `10.0.0.2:80` 启动 HTTP 服务，或
+2. 修改 DualCounter 二进制里的端口（不现实），或
+3. 提供 netecho 的 IPA（只有构建产物，无 `.ipa`）
+
+**在没有 root 的情况下，这一项无法验证。**
+
+### 目标最终状态
+
+| 目标项 | 状态 | 证据 |
+| --- | --- | --- |
+| 两次冷启动各十次切换 | ✅ | 10/10 |
+| SwiftUI 内容随状态更新 | ✅ | green=0.444 |
+| 轨道圆角、滑块居中 | ✅ | 视觉 + 几何 |
+| 效率提升 | ✅ | 1.54 → 约 23 fps |
+| present 全帧拷贝 | ✅ | getBytes=0 |
+| Navigation 复验 | ✅ | Push detail → Detail reached |
+| 双 App 共存 | ✅ | 6/6 次 |
+| 双 App 输入 | ✅ | Clicks 0→3 |
+| 双 App 后台计时 | ✅ | 修复后 12s +146 帧 |
+| **双 App 网络** | ⚠️ | **实现正确，环境无法验证（需 root）** |
