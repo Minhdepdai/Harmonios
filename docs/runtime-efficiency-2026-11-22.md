@@ -9734,3 +9734,77 @@ preferred_base = 0x180000000
 
 **继续深挖需要能读内存的手段**（比如在崩溃时 dump 该页内容），
 这在当前工具条件下做不到。
+
+## 新 HSP 的真相：场景事件投递从未成功（第 65 轮）
+
+加了 `harmonios-scene-port-state` 诊断（导出 scene_port / has_receive / stopping），
+拿到决定性数据：
+
+```
+sceneEventPosted = 0      ← 从未投递
+scenePort        = 0      ← port 未注册！
+scenePortRecv    = 0
+sceneStopping    = 0      ← 没有停止
+scenePaints      = 7      ← 有绘制
+walkN            = 1250   ← walk 正常
+retainedFrameBytes = 14551680   ← 帧数据存在
+PresentInternal: presented successfully  ← present 成功
+```
+
+### 画面不更新的原因
+
+`post_scene_event` 的三个前置条件：
+
+```rust
+pub(super) fn post_scene_event(process: &Process) -> bool {
+    let port = process.xpc.scene_port.load(Ordering::Acquire);
+    if process.stopping.load(...) || port == 0 || !process.ports.has_receive(port) {
+        return false;
+    }
+    ...
+}
+```
+
+`scenePort=0` → **每次都在 `port == 0` 处返回 false**。
+
+`scene_port` 只在 `register_scene_port` 里赋值：
+
+```rust
+pub(super) fn register_scene_port(process: &Process, port: u32) -> bool {
+    port != 0 && process.ports.has_receive(port) && compare_exchange(0, port, ...)
+}
+```
+
+### 一个待解释的矛盾
+
+`sceneEventSourceReady=true` 只在 `register_scene_port` **成功之后**设置
+（`scene_events.cpp:563`），而它确实是 true。这与 `scenePort=0` 矛盾。
+
+可能：
+1. `sceneEventSourceReady` 来自另一个 session（registry 记录的与实际运行的不同）
+2. 或 `register_scene_port` 的 `has_receive` 在某时刻失效
+
+### 但已经足够定位问题性质
+
+**新 HSP 的失败是"场景事件投递链未建立"**，不是代码页、不是 PAC、不是对象生命周期。
+
+宿主侧渲染（walk 1250 次、paints 7、present 成功、14MB 帧数据）都在工作，
+但 **guest 的 UI 事件循环收不到任何投递**，所以 SwiftUI 的状态变化无法推进，
+画面停在初始帧。
+
+### 累计排除（13 个）
+
+napi 接口 / 异步渲染锁 / 事件源状态字段 / 零拷贝 / 今天的 dirty 改动 /
+`c4460ad` / 信号规则版本 / HAP+HSP 配套 / 补 casal 规则 / 补 0x405274 规则 /
+代码页不可执行 / 数据页覆盖代码段 / descriptor 版本不匹配
+
+### 保留的诊断工具（本轮新增）
+
+- `harmonios-scene-port-state` → `scenePort` / `scenePortRecv` / `sceneStopping`
+  三个字段，把"从未投递"拆成三种可能
+- `HarmoniosPage`（上轮临时加的，已回退）
+
+### 状态
+
+- 可用基线：旧 HSP → PASS 2/3，1.83 fps
+- 工作区干净
