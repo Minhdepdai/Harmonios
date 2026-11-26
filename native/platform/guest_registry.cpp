@@ -219,12 +219,14 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     uint64_t coreAnimationDiagnostics[4] {};
     bool coreAnimationDiagnosticsAvailable = false;
     uint64_t timerProbe[3] {};
+    uint64_t timerCancels[2] {};
     size_t pendingTouches = 0;
     {
         std::lock_guard<std::mutex> lock(session.guestTouchMutex);
         pendingTouches = session.guestTouchQueue.size();
         if (session.g_activeProcess) {
             hm_process_timer_probe(timerProbe, 3);
+            hm_process_timer_cancels(session.g_activeProcess, timerCancels, 2);
             semaphoreAvailable = hm_process_semaphore_snapshot(session.g_activeProcess,semaphore,8)==8;
             sceneGenerationsAvailable =
                 hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
@@ -248,6 +250,10 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"walkSkips\":"<<session.sceneWalkSkips.load(std::memory_order_relaxed)
+       <<",\"idleDirtyStreak\":"<<session.sceneIdleDirtyStreak.load(std::memory_order_relaxed)
+       <<",\"countdownCut\":"<<session.sceneCountdownCutEarly.load(std::memory_order_relaxed)
+       <<",\"timerCancelGuest\":"<<timerCancels[0]<<",\"timerCancelDelivery\":"<<timerCancels[1]
        <<",\"timerNow\":"<<timerProbe[0]<<",\"timerDeadline\":"<<timerProbe[1]
        <<",\"timerArms\":"<<(session.g_activeProcess?hm_process_timer_arm_count(session.g_activeProcess):0)
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()

@@ -71,6 +71,8 @@ struct GuestSessionState {
     // Last driver post the event callback acted on; see activityAdvanced.
     uint64_t sceneLastDriverPost {0};
     std::atomic<uint32_t> sceneIdleDirtyStreak {0};
+    /// Last timer delivery the early countdown cut looked at; see scene_refresh.
+    uint64_t sceneCutTimerDelivery {0};
     std::atomic<uint64_t> sceneCountdownCutEarly {0};
     // True when the previous refresh ended with at least one dirty rect.
     // With no touch, no post-tap countdown, no geometry change and no

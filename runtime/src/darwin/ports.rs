@@ -182,6 +182,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             );
         }
         MachTrap::TimerCancel => {
+            process.timer_cancels_by_guest.fetch_add(1, std::sync::atomic::Ordering::Release);
             let result = match process.ports.cancel_timer(frame.arguments[0] as u32) {
                 Ok(_deadline) if frame.arguments[1] == 0 => KernReturn::Success.code(),
                 Ok(deadline) => match process.copy_out {

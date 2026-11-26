@@ -117,6 +117,12 @@ pub struct Process {
     /// whether a timer that stopped firing was never re-armed or was armed and
     /// then not delivered - two different bugs with two different fixes.
     pub(crate) timer_arms: AtomicU64,
+    /// Cancels the guest asked for itself, and cancels this runtime did after a
+    /// delivery. If the first is large the guest is disarming its own timers; if
+    /// the second is large without deliveries, a delivery path is clearing the
+    /// deadline and losing the message.
+    pub(crate) timer_cancels_by_guest: AtomicU64,
+    pub(crate) timer_cancels_after_delivery: AtomicU64,
     pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
@@ -276,6 +282,8 @@ impl Process {
             touch_pending: std::sync::atomic::AtomicBool::new(false),
             timer_deliveries: AtomicU64::new(0),
             timer_arms: AtomicU64::new(0),
+            timer_cancels_by_guest: AtomicU64::new(0),
+            timer_cancels_after_delivery: AtomicU64::new(0),
             core_animation_reply_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
@@ -1819,6 +1827,19 @@ pub(crate) fn note_timer_probe(now: u64, deadline: Option<u64>) {
     TIMER_PROBE_NOW.store(now, Ordering::Release);
     TIMER_PROBE_DEADLINE.store(deadline.unwrap_or(0), Ordering::Release);
     TIMER_PROBE_VALID.store(1, Ordering::Release);
+}
+
+/// Guest-requested cancels and delivery-driven cancels, for the timer probe.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_timer_cancels(process: *const Process, out: *mut u64,
+    capacity: usize) -> bool {
+    let Some(process) = process.as_ref() else { return false };
+    if out.is_null() || capacity < 2 {
+        return false;
+    }
+    out.add(0).write(process.timer_cancels_by_guest.load(Ordering::Acquire));
+    out.add(1).write(process.timer_cancels_after_delivery.load(Ordering::Acquire));
+    true
 }
 
 pub(crate) static TIMER_PROBE_NOW: AtomicU64 = AtomicU64::new(0);

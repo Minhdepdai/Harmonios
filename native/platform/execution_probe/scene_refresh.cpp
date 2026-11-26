@@ -1161,7 +1161,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         unsigned value = 8; const bool parsed = std::fscanf(file, "%u", &value) == 1;
         std::fclose(file); return parsed ? value : 8u;
     }();
-    if (!postInput && dirtyRects.empty()) {
+    // A timer that fired is a real reason to repaint even when no layer reported
+    // a dirty rect: a label whose only change is its text reuses the same backing
+    // store, so the walk sees nothing moved while the numbers on screen are now
+    // stale. Cutting the countdown in that case freezes the display - measured as
+    // fifteen idle seconds producing no frames at all while seventeen timer
+    // deliveries arrived. So the early cut only applies when the clock did not
+    // advance.
+    const uint64_t timerDeliveriesForCut =
+        session.g_activeProcess ? hm_process_timer_delivery_count(session.g_activeProcess) : 0;
+    const bool timerMovedForCut = timerDeliveriesForCut != session.sceneCutTimerDelivery;
+    session.sceneCutTimerDelivery = timerDeliveriesForCut;
+    if (!postInput && dirtyRects.empty() && !timerMovedForCut) {
         const auto idleStreak = session.sceneIdleDirtyStreak.fetch_add(1, std::memory_order_relaxed) + 1;
         if (idleStreak >= cutStreak && session.sceneUpdatePaintCountdown) {
             session.sceneUpdatePaintCountdown = 0;

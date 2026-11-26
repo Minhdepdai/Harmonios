@@ -1436,6 +1436,7 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(RCV_INVALID_DATA);
     }
     process.ports.cancel_timer(port).ok()?;
+    process.timer_cancels_after_delivery.fetch_add(1, Ordering::Release);
     process.timer_deliveries.fetch_add(1, Ordering::Release);
     Some(0)
 }
