@@ -12194,3 +12194,75 @@ let port = process.ports.expired_timer_for_receive(receive_port, now)?;
 - 工作区含诊断代码（`timerArms` / `timerNow` / `timerDeadline`）
 - **后台计时仍未修复**
 - 双 App 网络上仍未验证（无 netecho IPA）
+
+## 后台计时：定时器在投递，但画面不重绘（第 103 轮）
+
+### 我前一轮的观察是误读
+
+上一轮我说"`timerReceives` 完全不变"，那是**误读了旧日志**——
+`timerReceives` 只在绘制时才写入，所以画面不更新时它当然不变。
+
+用 JSON 直接测（`timerCancelDelivery` 计数）：
+
+```
+空闲 15 秒: timerDeliveries 60 → 78（+18，约 1.2/s）
+            scenePaints 10 → 10（+0）
+```
+
+**定时器确实在投递，但一次都没触发绘制。**
+
+### 两种 cancel 的比例（新增诊断）
+
+```
+空闲 12 秒:
+  timerArms             21 → 59  (+38)
+  timerCancelGuest       4 →  4  (不变)   ← 客体没有自己取消
+  timerCancelDelivery    8 → 22  (+14)    ← 投递路径在取消
+```
+
+**排除"客体自己取消定时器"这个可能。**
+
+### BeforeWaiting 确实被调用，且 timerAdvanced=1
+
+加诊断后抓到：
+
+```
+BeforeWaiting pass activity=0x20 deliveries=1 advanced=1
+BeforeWaiting pass activity=0x20 deliveries=1 advanced=0
+BeforeWaiting pass activity=0x20 deliveries=2 advanced=1
+BeforeWaiting pass activity=0x20 deliveries=3 advanced=1
+```
+
+**`activity=0x20` 是 kCFRunLoopBeforeWaiting，`advanced=1` 出现了多次。**
+
+所以门控通过，应该继续到绘制。
+
+### 但绘制没有发生
+
+- `scenePaints` 停在 10
+- `scenePaintFailures = 0`（既没成功也没失败）
+
+**说明在 `advanced=1` 之后、`RefreshEstablishedWindow()` 之前有 return。**
+
+候选：
+1. `surface->visible` / `surface->window` 检查（实测 true，但可能在某一刻为 false）
+2. `RefreshEstablishedWindow` 内部的 walk-skip 门
+
+### 一个操作失误
+
+我在 `SceneBeforeWaiting` 里加的第二处诊断日志导致构建后**完全不出画**（`scenePaints=0`，
+无任何 Clock 日志）。已回退到可工作版本（paints=4）。
+
+**在信号/runloop 热路径上加日志有风险**——可能是日志调用本身阻塞了。
+
+### 状态
+
+- 已回退到可工作版本
+- 工作区含本轮的计数器诊断（`timerArms` / `timerCancelGuest` / `timerCancelDelivery`）
+- **后台计时仍未修复**
+- 双 App 网络仍未验证（无 netecho IPA）
+
+### 下一步
+
+在 `advanced=1` 分支内、`surface` 检查之前加日志。
+但要注意不能加在 `SceneBeforeWaiting` 的最热路径上（已证明会挂）。
