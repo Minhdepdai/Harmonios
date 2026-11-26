@@ -9141,3 +9141,76 @@ Rust walk 里只有两处产生脏区：
 
 这条留给设备验证后决定，不要盲改——倒计时为 0 正是省电的核心机制，
 贸然让它常开会把帧率问题变成功耗问题。
+
+## 设备恢复：找回可工作基线并首次测准帧率（第 50-51 轮）
+
+### 环境恢复的全过程（都是真实障碍）
+
+| 障碍 | 原因 | 处理 |
+| --- | --- | --- |
+| 主应用消失 | 我用 `hdc uninstall` 时连主 HAP 一起删了 | 按 `ioscache` → `hmruntime` → `harmonios` 顺序重装 |
+| 依赖版本不匹配 | 主 HAP 要求 `ioscache` versionCode 1000041，现成包只有 1000036 | 从源码重建 ioscache |
+| `cache-data.pack` 缺失 | `setup ioscache` 只查模块不查数据，明知缺失仍返回 `ok` | 手动推送本地 2.3GB 文件 |
+| guest 编译失败 | `AppRunner.ets` 调用 `setLiquidGlassEnabled`，但 `Index.d.ts` 没有该声明 | 给全部 46 个 guest 和模板补上 |
+
+**其中两个是仓库真实缺陷**：
+1. `tools/setup_harmonios.py` 仍 `import install_guest_hap`，该文件已在
+   `0a9bce4` 删除，靠残留 `.pyc` 侥幸运行，导致 `setup` 报假成功：
+   ```
+   cache-check.log: No such file or directory   status: exit code 0
+   ```
+2. 所有 guest 的 `Index.d.ts` 缺少 `setLiquidGlassEnabled` 声明
+
+### 找回了可工作的基线
+
+```
+artifacts/navigation-20261121/toggle-display-info-build/runtime-1000041.hsp
+```
+
+toggle 功能 **PASS 2/3**（`green=0.401`、`lat 2.1-2.3s`）。
+
+### 新构建的 HSP 全部 0/4 —— 与我今天的改动无关
+
+做了完整二分，每一项都仍是 0/4：
+
+- 回退"dirty 层产生脏区"
+- 回退全部 native 改动到 `2ac12df` 基线
+- 从 HEAD 同时构建 HAP + HSP
+- 禁用零拷贝（`harmonios-no-rent=1`）
+
+**旧 HSP 构建时（`4a8ae3a`）`build-profile.json5` 里没有任何 guest 模块。**
+现在的 guest-as-HSP-module 架构是后来引入的，而它目前不工作。
+
+唯一发现的显著差异：
+
+| 字段 | 旧 HSP（工作） | 新 HSP（失败） |
+| --- | ---: | ---: |
+| `retainedFrameBytes` | 14551680 | **0** |
+
+新 HSP 的 present 走零拷贝路径，不再写 `lastPixels`。禁用零拷贝后仍失败，
+所以这不是根因，但说明两条路径的帧数据流不同。
+
+### 首次测准帧率（重要方法论修正）
+
+**错误测法**：单次点击后看 8 秒窗口 → 得 0.5fps。
+**问题**：动画在 2 秒内就结束了，剩下 6 秒是空闲，把空闲算进了分母。
+
+**正确测法**：连续点击（每秒一次，共 10 次），测量 `scenePaints` 增量：
+
+```
+12 秒内 +23 帧 → 1.92 fps
+```
+
+单次点击到新帧：**1.4-2.2 秒**，一次点击产生 2-4 帧。
+
+**空闲 5 秒 0 帧**、线程占用 3.7% —— 调度正确，只在有输入时绘制。
+
+### 与目标描述的对比
+
+目标说"132s 仅 3 帧"。当前实测 **1.92fps（约 500ms/帧）**。
+比本会话早期测到的 4.1fps 更慢，可能是因为：
+- 旧 HSP 构建时未启用性能计时（没有 `render stages` 日志）
+- 或设备在长时间锁定后状态未完全恢复
+
+**下一步**：确认这个 1.92fps 是否代表真实基线，然后用能构建的路径
+（新 HSP）继续，或者查清新 HSP 为何不能工作。
