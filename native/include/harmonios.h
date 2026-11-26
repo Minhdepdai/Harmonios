@@ -145,6 +145,7 @@ bool hm_process_scene_event_generations(const HmProcess *, uint64_t *, size_t);
 uint64_t hm_process_timer_arm_count(const HmProcess *);
 bool hm_process_timer_probe(uint64_t *, size_t);
 bool hm_process_timer_cancels(const HmProcess *, uint64_t *, size_t);
+bool hm_process_net_stats(const HmProcess *, uint64_t *, size_t);
 void hm_process_destroy(HmProcess *process);
 int32_t hm_darwin_dispatch(const HmProcess *process, HmDarwinTrap *frame);
 int32_t hm_build_boot_stack(uint8_t *stack, size_t len, uint64_t header,

@@ -218,12 +218,22 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     let host = host_socket(process, frame.arguments[0])?;
     let address = read_address(process, frame.arguments[1], frame.arguments[2])?;
-    let callback = process.net_connect.ok_or(ENOSYS)?;
+    let callback = match process.net_connect {
+        Some(callback) => callback,
+        None => {
+            process.net_connects.fetch_add(1, std::sync::atomic::Ordering::Release);
+            process.net_connect_last_error.store(u64::from(ENOSYS), std::sync::atomic::Ordering::Release);
+            return Err(ENOSYS);
+        }
+    };
     let _gate = HostGate::new(process);
     let error = unsafe { callback(process.host_context, host.host(), &address) };
+    process.net_connects.fetch_add(1, std::sync::atomic::Ordering::Release);
     if error == 0 {
+        process.net_connect_ok.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(0)
     } else {
+        process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
         Err(error)
     }
 }

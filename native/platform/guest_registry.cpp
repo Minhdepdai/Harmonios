@@ -220,6 +220,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     bool coreAnimationDiagnosticsAvailable = false;
     uint64_t timerProbe[3] {};
     uint64_t timerCancels[2] {};
+    uint64_t netStats[3] {};
     size_t pendingTouches = 0;
     {
         std::lock_guard<std::mutex> lock(session.guestTouchMutex);
@@ -227,6 +228,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
         if (session.g_activeProcess) {
             hm_process_timer_probe(timerProbe, 3);
             hm_process_timer_cancels(session.g_activeProcess, timerCancels, 2);
+            hm_process_net_stats(session.g_activeProcess, netStats, 3);
             semaphoreAvailable = hm_process_semaphore_snapshot(session.g_activeProcess,semaphore,8)==8;
             sceneGenerationsAvailable =
                 hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
@@ -250,6 +252,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"netConnects\":"<<netStats[0]<<",\"netConnectOk\":"<<netStats[1]<<",\"netLastErr\":"<<netStats[2]
        <<",\"walkSkips\":"<<session.sceneWalkSkips.load(std::memory_order_relaxed)
        <<",\"idleDirtyStreak\":"<<session.sceneIdleDirtyStreak.load(std::memory_order_relaxed)
        <<",\"countdownCut\":"<<session.sceneCountdownCutEarly.load(std::memory_order_relaxed)

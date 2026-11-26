@@ -122,6 +122,12 @@ pub struct Process {
     /// the second is large without deliveries, a delivery path is clearing the
     /// deadline and losing the message.
     pub(crate) timer_cancels_by_guest: AtomicU64,
+    /// Connect attempts, successes, and the last error code. The counter fixture
+    /// shows every request failing while the device itself reaches the network,
+    /// so the question is whether the callback refuses, errors, or never runs.
+    pub(crate) net_connects: AtomicU64,
+    pub(crate) net_connect_ok: AtomicU64,
+    pub(crate) net_connect_last_error: AtomicU64,
     pub(crate) timer_cancels_after_delivery: AtomicU64,
     pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
@@ -283,6 +289,9 @@ impl Process {
             timer_deliveries: AtomicU64::new(0),
             timer_arms: AtomicU64::new(0),
             timer_cancels_by_guest: AtomicU64::new(0),
+            net_connects: AtomicU64::new(0),
+            net_connect_ok: AtomicU64::new(0),
+            net_connect_last_error: AtomicU64::new(0),
             timer_cancels_after_delivery: AtomicU64::new(0),
             core_animation_reply_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
@@ -1839,6 +1848,20 @@ pub unsafe extern "C" fn hm_process_timer_cancels(process: *const Process, out: 
     }
     out.add(0).write(process.timer_cancels_by_guest.load(Ordering::Acquire));
     out.add(1).write(process.timer_cancels_after_delivery.load(Ordering::Acquire));
+    true
+}
+
+/// Connect attempts, successes and the last errno, for the network question.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_net_stats(process: *const Process, out: *mut u64,
+    capacity: usize) -> bool {
+    let Some(process) = process.as_ref() else { return false };
+    if out.is_null() || capacity < 3 {
+        return false;
+    }
+    out.add(0).write(process.net_connects.load(Ordering::Acquire));
+    out.add(1).write(process.net_connect_ok.load(Ordering::Acquire));
+    out.add(2).write(process.net_connect_last_error.load(Ordering::Acquire));
     true
 }
 

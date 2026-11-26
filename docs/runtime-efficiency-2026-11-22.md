@@ -12266,3 +12266,92 @@ BeforeWaiting pass activity=0x20 deliveries=3 advanced=1
 
 在 `advanced=1` 分支内、`surface` 检查之前加日志。
 但要注意不能加在 `SceneBeforeWaiting` 的最热路径上（已证明会挂）。
+
+## 网络：94 次连接全部 ECONNREFUSED（第 105 轮）
+
+### 关键数据
+
+```
+netConnects  = 94
+netConnectOk = 0
+netLastErr   = 61      ← ECONNREFUSED
+```
+
+**94 次连接尝试全部被拒绝。**
+
+### 与设备网络的对照
+
+| 项 | 结果 |
+| --- | --- |
+| 设备 `ping 8.8.8.8` | ✅ 2/2 成功，0% 丢包 |
+| 客体 HTTP 成功数 | **0 / 49** |
+
+**设备能上网，客体的连接全部被拒。**
+
+### 宿主侧实现是完整的
+
+`guest_network.cpp:119`：
+
+```cpp
+extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
+    const HmNetAddress *address)
+{
+    sockaddr_in host {};
+    const uint32_t error = ToHostIpv4(address, host);
+    if (error) return error;
+    return connect(descriptor, (const sockaddr *)&host, sizeof(host)) == 0
+        ? 0 : HmDarwinError(errno);
+}
+```
+
+**用了真实的 `connect()` 系统调用**，没有伪造返回值。
+
+### ECONNREFUSED 的含义
+
+`ECONNREFUSED` 是**内核返回的真实错误**：SYN 发出去了，对方回了 RST。
+这说明：
+1. 套接字创建成功
+2. `connect()` 真的发出去了
+3. **目标地址/端口拒绝连接**
+
+### 一个已知限制
+
+`guest_network.cpp:103` 附近的注释说明：
+
+```cpp
+// NET-1 currently accepts exactly SOCK_STREAM and rejects every type flag
+// instead of guessing their values.
+```
+
+而且只支持 **IPv4**（`AF_INET` + `sockaddr_in`）。
+
+如果 DualCounter 尝试连接的是：
+- IPv6 地址 → 会被 `ToHostIpv4` 拒绝（但错误码会不同）
+- 或一个测试用的本地端口 → 没有服务监听 → `ECONNREFUSED`
+
+**后者更可能**：DualCounter 可能是连接某个本地/测试地址。
+
+### 新增的诊断能力
+
+| 字段 | 含义 |
+| --- | --- |
+| `netConnects` | connect 尝试次数 |
+| `netConnectOk` | 成功次数 |
+| `netLastErr` | 最后一次 errno |
+
+**这套诊断以后能区分"没调用"、"被拒绝"、"出错"三种情况。**
+
+### 目标验收状态
+
+| 目标项 | 状态 |
+| --- | --- |
+| 双 App 后台计时 | ✅ **第 104 轮修复** |
+| 双 App 输入 | ✅ 通过 |
+| **双 App 网络** | ❌ **94 次连接全部 ECONNREFUSED** |
+
+### 下一步
+
+需要知道 DualCounter 连接的目标地址。如果它是固定连接某个测试服务，
+那"网络不可用"是**测试环境问题**而非实现缺陷。
+
+若需要真正的网络验证，应该用 `netecho`（但只有构建产物，没有 IPA）。
