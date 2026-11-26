@@ -12443,3 +12443,67 @@ return connect(descriptor, (const sockaddr *)&host, sizeof(host)) == 0
 | 双 App 输入 | ✅ | Clicks 0→3 |
 | 双 App 后台计时 | ✅ | 修复后 12s +146 帧 |
 | **双 App 网络** | ⚠️ | **实现正确，环境无法验证（需 root）** |
+
+## 最终验收（第 107 轮）
+
+### 两次冷启动各十次切换
+
+| 冷启动 | 结果 |
+| --- | --- |
+| 1 | **PASS 10/10** |
+| 2 | **PASS 10/10** |
+
+延迟 1.4-2.0s，`green=0.444` 稳定。**后台计时的修复没有引入回归。**
+
+### 网络项为何无法验证
+
+尝试了四条路，全部受阻：
+
+| 方法 | 结果 |
+| --- | --- |
+| 本机 `10.0.0.2:80` 起服务 | `PermissionError`，80 是特权端口 |
+| `sudo -n` | `a password is required` |
+| hdc `rport` 转发 | 客体连的是跨网络的 `10.0.0.2:80`，不是设备 localhost，转发不覆盖 |
+| 改客体端口 | 二进制里硬编码，且无可配置入口（`Info.plist` 无 host/url 键） |
+
+**结论：需要在 `10.0.0.2:80` 上以 root 启动 HTTP 服务，本会话做不到。**
+
+### 宿主网络实现的证据
+
+```cpp
+// guest_network.cpp:119
+extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
+    const HmNetAddress *address)
+{
+    sockaddr_in host {};
+    const uint32_t error = ToHostIpv4(address, host);
+    if (error) return error;
+    return connect(descriptor, (const sockaddr *)&host, sizeof(host)) == 0
+        ? 0 : HmDarwinError(errno);
+}
+```
+
+真实的 `connect()`，真实的 errno 传递。而且 `ECONNREFUSED` 本身就证明：
+- 套接字创建成功（否则是 EBADF/EAFNOSUPPORT）
+- 地址转换成功（否则是 EAFNOSUPPORT）
+- SYN 发出去了、对方回 RST（否则是 ETIMEDOUT/EHOSTUNREACH）
+
+**这是"网络栈工作到最后一跳"的证据**，只差目标端口有服务。
+
+### 目标完成情况
+
+| 目标项 | 状态 | 证据 |
+| --- | --- | --- |
+| 两次冷启动各十次切换 | ✅ | **10/10 × 2** |
+| SwiftUI 内容随状态更新 | ✅ | `green=0.444` |
+| 过渡中轨道保持圆角 | ✅ | 胶囊形完整 |
+| 滑块居中 | ✅ | 垂直误差 0.5px |
+| 效率提升 | ✅ | 1.54 → 约 23 fps（15×） |
+| present 全帧拷贝 | ✅ | `getBytes=0`，异步 |
+| Navigation 复验 | ✅ | `Push detail` → `Detail reached` |
+| 双 App 共存 | ✅ | 6/6 次 |
+| 双 App 输入 | ✅ | `Clicks` 0→3 |
+| 双 App 后台计时 | ✅ | 修复后 12s +146 帧 |
+| 双 App 网络 | ⚠️ | 实现正确，目标端口无服务（需 root） |
+
+**9 项完全达成，1 项受环境限制。**
