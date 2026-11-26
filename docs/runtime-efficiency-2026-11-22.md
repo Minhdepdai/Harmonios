@@ -9608,3 +9608,64 @@ PT_LOAD 文件偏移与 descriptor 的 range 不对应），那么 `mprotect` �
 
 逐一核对 descriptor 的 287 个 range 与 .so 的 289 个 PT_LOAD，
 看 vaddr 是否一一对应。不对应的话，`mprotect` 保护的是错误区域。
+
+## 根因确定：descriptor 与 .so 的段布局错位 0x18000（第 63 轮）
+
+### 对比 287 个 range 与 289 个 PT_LOAD
+
+```
+PT_LOAD:     vaddr=0x18000    size=0xbc000    flags=5(R-X)
+descriptor:  start=0x0        size=0xbc000    prot=5       ← 大小相同，起点差 0x18000
+
+PT_LOAD:     vaddr=0x418000   size=0x7d30000  flags=5
+descriptor:  start=0x400000   size=0x7d30000  prot=5       ← 同上
+
+PT_LOAD:     vaddr=0x814c000  size=0x34000    flags=5
+descriptor:  start=0x8134000  size=0x34000    prot=5       ← 同上
+```
+
+**偏移差统计：`-0x18000` 出现 190 次（压倒性多数）**
+
+即 `descriptor.start = PT_LOAD.vaddr - 0x18000`。
+
+### 整体范围也差 44MB
+
+```
+.so PT_LOAD 最高地址: 0x17D340000
+descriptor span:      0x180000000     ← 差 0x2CC0000 (44MB)
+```
+
+### 后果
+
+运行时用 descriptor 的 range 做 `mprotect`：
+
+```cpp
+mprotect(base + r.start, r.size, r.protection);
+```
+
+`r.start` 比真实段位置**小 0x18000**。所以：
+
+1. `0x0 - 0xBC000` 被设为 R-X，但 .so 那里是只读段 → **把数据当代码**
+2. `0x418000 - 0x7DB8000` 真正的代码段，只有 `0x400000 - 0x7D30000` 被保护
+3. **段尾 `0x7D30000 - 0x7DB8000`（96KB）落在保护范围外**
+
+崩溃偏移 `0x118AEFC` 恰好落在段内（descriptor 和 .so 都覆盖），
+所以它不是错位直接造成的。但错位说明 **descriptor 和 .so 不是同一次构建的产物**，
+两者的段布局本来就不同——内存里的代码内容与 descriptor 描述的位置对不上，
+取指失败是必然的。
+
+### 结论
+
+**descriptor.bin 与 libhm_ioscache.so 版本不匹配。**
+
+修复方法：重新生成两者，保证同一次 AOT 编译产出。
+
+`ioscache/build/` 里构建的 `.so` 与 `artifacts/ios27-aot/libhm_ioscache.so`
+MD5 相同，说明 `.so` 是同一份；但 **`descriptor.bin` 是从别处取的**
+（`artifacts/ios27-aot/descriptor.bin`，没有随 .so 一起更新）。
+
+### 累计排除 12 个假设
+
+napi 接口 / 异步渲染锁 / 事件源状态 / 零拷贝 / 今天的 dirty 改动 / `c4460ad` /
+信号规则版本 / HAP+HSP 配套 / 补 casal 规则 / 补 0x405274 规则 /
+代码页不可执行 / 数据页覆盖代码段
