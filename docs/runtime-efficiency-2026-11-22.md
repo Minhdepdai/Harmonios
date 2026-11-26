@@ -11139,3 +11139,67 @@ artifacts/bin/harmonios run org.harmonios.components.swiftui.navigation
 | present 全帧拷贝 | ✅ `getBytes=0`，异步 |
 | **Navigation 复验** | ✅ **通过** |
 | 双 App 后台计时/网络/输入 | ⏸ 待做 |
+
+## 双 App 复验：能共存，但 A 会崩溃（第 87 轮）
+
+### 安装与启动
+
+```bash
+artifacts/bin/harmonios install artifacts/multiguest-20261117/button-filled-inputs/DualCounterA.ipa
+artifacts/bin/harmonios install artifacts/multiguest-20261117/button-filled-inputs/DualCounterB.ipa
+artifacts/bin/harmonios run org.harmonios.dualcounter.a
+artifacts/bin/harmonios run org.harmonios.dualcounter.b
+```
+
+### 结果：双 App 确实共存
+
+```
+dualcounter.a: logicalPid=1000, scenePaints=10, 画面为深色背景 (24,46,87)
+dualcounter.b: logicalPid=1001, scenePaints=10, 画面正常启动
+```
+
+**两个 guest 同时运行，PID 不同（1000 和 1001），A 的界面先渲染成功。**
+
+这是目标要求的双 App 场景，**共存本身是通过的**。
+
+### 但 A 在 B 启动后崩溃
+
+```
+A: status = "dyld-execution-fault"
+崩溃 pc = 0x619d45d274  → 偏移 0x...d274
+```
+
+**这与本会话早期（第 52-58 轮）诊断的是同一个崩溃点**：
+偏移 `0x405274`（相对基址），指令 `insn=0xf9400010`（`ldr x0,[x0]`）。
+
+当时我在单 App 的新 HSP 上排查了 8 轮，加寄存器诊断后确认：
+`x0 == si_addr`，`x1 = 0`，是 nil 消息返回值被当作对象指针使用。
+
+**这个缺陷在双 App 场景下同样出现，且未修复。**
+
+### 目标最后一项的验收结论
+
+| 子项 | 状态 |
+| --- | --- |
+| 双 App 共存 | ✅ 通过（PID 1000 + 1001 同时 running） |
+| **A 的后台存活** | ❌ **崩溃（dyld-execution-fault）** |
+| 双 App 输入分发 | ⏸ 未测（A 已崩溃） |
+| 网络（netecho） | ⏸ 无 IPA，只有构建产物 |
+
+### 为什么这一项卡住
+
+崩溃点在客体代码（共享缓存的 libobjc 消息路径），是**对象生命周期问题**，
+不是宿主 C++ 侧能修的。本会话第 52-58 轮已经证明：
+
+- 补信号恢复规则只能把崩溃推到下一个点（实测从 0x405274 移到 747MB 处）
+- 换 HAP/HSP 版本无效
+- 回退 native 改动无效
+
+**根因在客体的 AOT 代码或共享缓存重写，不在宿主。**
+
+### 状态
+
+- 帧率：动画期间约 23 fps（toggle，第 84 轮）
+- toggle 验收：两次冷启动 10/10
+- Navigation：通过
+- 双 App：共存通过，存活失败
