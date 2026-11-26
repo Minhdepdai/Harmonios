@@ -11566,3 +11566,71 @@ calls.callObjects(layer, "renderInContext:", target->context);
 
 把 `raster.scale(target->context, scale, scale)` 改成 `scale(1,1)`（让
 `renderInContext` 自己决定尺寸），看墨迹是否铺满整个 bitmap。
+
+## 自我纠正：左对齐文字本来就该只在左侧（第 93 轮）
+
+### 上一轮的结论是错的
+
+上一轮我判断"墨迹只在左侧 1/6 = 内容被压缩/裁切"，据此怀疑
+`scale(scale, scale)` 重复放大。**这个推理是错的。**
+
+核对：层 `frame.x = 20pt`、`width = 300pt`，设备 2x：
+- 层在屏幕上占 x = 40~640 px
+- 文字左对齐，实际墨迹在 x = 50~450 px
+- 换算到 bitmap（600 宽）：x = 10~410
+- **`leftInk` 统计 x<100 → 有墨（正常）**
+- **`rightInk` 统计 x≥500 → 无墨（文字在 410 结束，正常）**
+
+**左对齐的文字本来就不会跑到右侧。`rightInk=0` 是完全正常的。**
+
+### 移除 scale 的实测结果
+
+还是做了实验，把 `raster.scale(context, scale, scale)` 去掉：
+
+| 指标 | 保留 scale | 移除 scale |
+| --- | ---: | ---: |
+| `bottomInk` | 0 | **134** |
+| bitmap 墨迹 | 2423 | 859 |
+| **字形镜像** | ❌ | ❌ **仍镜像** |
+
+**字形依然镜像。** 所以 `scale` 不是镜像的原因（虽然它的取值可能确实有问题）。
+
+已回退。
+
+### 墨迹行分布诊断（新方法）
+
+加了 `Backing ink profile`，输出 bitmap 内 12 个横向条带的墨迹数：
+
+```
+topToBottom = 0,0,0,862,322,695,727,362,541,0,0,0
+```
+
+墨迹集中在 band 3~8（共 12 条），**垂直居中小、范围合理**——说明 bitmap 内容
+的**位置和尺寸都正常**，只有字形是镜像的。
+
+### 一个操作限制
+
+想把 bitmap 导出成 PPM 文件拷回主机，但：
+
+```
+file recv: permission denied, path:/data/storage/el2/base/files/harmonios-raster.ppm
+```
+
+**应用私有目录的文件无法用 hdc 取出**（即使同一个 bundle 的 `-b` 模式也不行，
+命令行工具不支持 `ls`/`recv` 该路径）。所以只能靠日志输出统计值。
+
+### 当前判断
+
+镜像发生在 `renderInContext` 之后、屏幕显示之前的某个环节。
+宿主侧唯一能干预的点（`RasterizeBackingStore`）已经证明：
+- 行序是对的（Clicks 在最上）
+- 位置尺寸是对的（band 3~8）
+- **只有字形左右镜像**
+
+**这更像是 CGImage 从 CGBitmapContext 取出时丢失了行序标志**，
+或者 CA 拿到该 image 后按 `contentsAreFlipped` 又翻了一次。
+
+### 下一步
+
+在 `setContents` 之后读回层的 `contents`，对比它与写入的是否同一对象，
+以及 `contentsAreFlipped` 的返回值。这能判断 CA 是否二次翻转。
