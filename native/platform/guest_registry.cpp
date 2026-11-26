@@ -3,8 +3,6 @@
 #include "../graphics/ca_renderer_state.h"
 #include "guest_session_owner.h"
 #include "target_image.h"
-#include "cache_image.h"
-#include "execution_probe/internal.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "../graphics/frame_diagnostics.h"
@@ -238,6 +236,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"surfaceVisible\":"<<(visible?"true":"false")<<",\"surfaceAttached\":"<<(attached?"true":"false")
        <<",\"retainedFrameBytes\":"<<retained<<",\"surfaceWidth\":"<<width<<",\"surfaceHeight\":"<<height
        <<",\"sceneEventSourceReady\":"<<(session.sceneEventSourceReady.load()?"true":"false")
+       <<",\"sceneEventCallbacks\":"<<session.sceneEventCallbacks.load()<<",\"sceneEventWrongOwner\":"<<session.sceneEventWrongOwner.load()
        <<",\"sceneEventGenerationsAvailable\":"<<(sceneGenerationsAvailable?"true":"false")
        <<",\"sceneEventPosted\":"<<sceneGenerations[0]<<",\"sceneEventConsumed\":"<<sceneGenerations[1]
        <<",\"coreAnimationDiagnosticsAvailable\":"<<(coreAnimationDiagnosticsAvailable?"true":"false")
@@ -247,45 +246,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
-       <<",\"walkPresentation\":"<<session.walkPresentation.load()
-       <<",\"walkMoved\":"<<session.walkMoved.load()
-       <<",\"walkRasterized\":"<<session.walkRasterized.load()
-       <<",\"sRenderUs\":"<<session.syncRenderUs.load()
-       <<",\"sRenderN\":"<<session.syncRenderN.load()
-       <<",\"paintUs\":"<<session.paintSpanUs.load()
-       <<",\"paintSpN\":"<<session.paintSpanN.load()
-       <<",\"rSegUs\":"<<session.renderSegUs.load()
-       // pSegUs is not reported: the worker presents, so it is always near zero.
-       <<",\"segN\":"<<session.segN.load()
-       // The guest image base is what every rule offset is measured from, and
-       // it was never reported: the only base in the logs belongs to a UIKit
-       // scene object, which made every offset computed by hand wrong.
-       <<",\"imgBase\":"<<(session.g_guestBegin ? session.g_guestBegin : hm::probe::guestBegin)
-       <<",\"sigPc\":"<<session.lastSignalPc.load()
-       <<",\"sigLr\":"<<session.lastSignalLr.load()
-       <<",\"tgtOff\":"<<session.lastSignalTargetOffset.load()
-       <<",\"sigAddr\":"<<session.lastSignalAddress.load()
-       <<",\"sigN\":"<<session.lastSignalNumber.load()
-       <<",\"sigLoaded\":"<<session.lastFaultLoaded.load()
-       <<",\"faultOff\":"<<session.lastFaultAddressOffset.load()
-       // dataFaultRequests and dataFaultLoaded are reported further down; the
-       // duplicates here and their counters' aliases pushed this line past what
-       // hilog keeps, and a truncated line is a broken line for every reader.
-       <<",\"dfFail\":"<<session.dataFaultFailed.load()
-       <<",\"vmEx\":"<<[&]{ auto st=hm_cache_vm_stats(session.g_activeGuest); return st.exhausted; }()
-       // The sixteen-entry fault table was the longest field in this record and
-       // pushed the line past what hilog keeps, which truncated the JSON and
-       // broke every reader. Its counters stay; the table is gone.
-       <<",\"walkUs\":"<<session.walkMicroseconds.load()
-       <<",\"walkN\":"<<session.walkPaintCount.load()
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
-       // The paint-starvation question needs these: how often the walk and the
-       // paint are skipped for lack of work. Without them a starving fixture
-       // and an idle one look the same.
-       <<",\"sceneDisplayDriverPosts\":"<<session.sceneDisplayDriverPosts.load()
-       <<",\"sceneIdleSkips\":"<<session.sceneIdleSkips.load()
-       <<",\"sceneWalkSkips\":"<<session.sceneWalkSkips.load()
-       <<",\"sceneCountdownCutEarly\":"<<session.sceneCountdownCutEarly.load()
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()
@@ -378,7 +339,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
                 const size_t pathPos=line.find(" /");
                 out<<",\"terminalPcModule\":\"";
                 if(pathPos!=std::string::npos) out<<line.substr(pathPos+1);
-                out<<"\",\"terminalPcModuleOffset\":\"0x"<<std::hex
+                out<<"\",\"terminalPcModuleOffset\":\"0x\""<<std::hex
                    <<(record->result.faultPc-lo)<<"\"";
                 located=true;
                 break;

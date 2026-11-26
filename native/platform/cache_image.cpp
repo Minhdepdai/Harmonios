@@ -81,10 +81,6 @@ struct Anonymous {
 };
 } // namespace
 struct HmCacheMemory {
-    struct VmStats {
-        std::atomic<uint64_t> calls {0}, exhausted {0};
-    };
-    VmStats vmStats;
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
     std::array<Anonymous, 64> anonymousRegions;
@@ -576,11 +572,6 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
     if (!cache || !cache->memory || !addressPointer) return 4;
-    // Diagnostic counters: the anonymous-region table has sixty-four slots and
-    // a exhausted table fails every later allocation, which shows up in the
-    // guest as an access to an unmapped address.
-    auto &vmStats = cache->memory->vmStats;
-    vmStats.calls.fetch_add(1, std::memory_order_relaxed);
     auto &anonymousRegions = cache->memory->anonymousRegions;
     if (protection & ~3U) return 2; // Executable pages must come from signed AOT mappings.
     if (!size || size > (1ULL << 30) || mask > (1ULL << 30) - 1 || (mask & (mask + 1))) return 4;
@@ -621,7 +612,7 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     if (userFlags != 1 && userFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
     Anonymous *slot = nullptr;
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
-    if (!slot) { vmStats.exhausted.fetch_add(1, std::memory_order_relaxed); return 3; }
+    if (!slot) return 3;
     const uint64_t alignment = std::max<uint64_t>(0x4000, mask + 1);
     uint64_t hint = 0;
     hint = *addressPointer;
@@ -797,12 +788,4 @@ extern "C" uint32_t hm_guest_vm_reallocate(const void *context, uint64_t source,
 #else
     return 46;
 #endif
-}
-
-HmCacheVmStats hm_cache_vm_stats(const HmCacheImage *image)
-{
-    auto *memory = image ? image->memory.get() : nullptr;
-    if (!memory) return {0, 0};
-    return {memory->vmStats.calls.load(std::memory_order_relaxed),
-        memory->vmStats.exhausted.load(std::memory_order_relaxed)};
 }

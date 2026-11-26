@@ -7,13 +7,10 @@ pub mod macho;
 pub mod metal_objc;
 pub mod metal_probe;
 pub mod mig;
-pub mod presenter;
-pub mod present_queue;
 pub mod relocation;
 pub mod report;
 pub mod services;
 pub mod vfs;
-pub mod walk;
 pub mod xpc;
 
 use std::ffi::{c_char, CStr, CString};

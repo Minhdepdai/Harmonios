@@ -52,23 +52,6 @@ struct GuestSessionState {
     std::atomic<bool> designCompatActive {false};
     // Walk diagnostics for the dirty-rect decision (rate-limited logging).
     std::atomic<uint32_t> walkVisited {0};
-    // Cumulative main-thread walk time, in microseconds. Summed across frames
-    // because the per-frame log line is rate limited.
-    std::atomic<uint64_t> walkMicroseconds {0};
-    // Rust queue hand-off cost, and the render/present split, to tell a slower
-    // render from a longer wait.
-    std::atomic<uint64_t> rentUs {0}, rentN {0}, offerUs {0}, offerN {0};
-    std::atomic<uint64_t> renderSegUs {0}, presentSegUs {0}, segN {0};
-    std::atomic<uint64_t> paintSpanUs {0}, paintSpanN {0};
-    std::atomic<uint64_t> syncRenderUs {0}, syncRenderN {0};
-    std::atomic<uint64_t> walkPaintCount {0};
-    // Layers and messages per paint: the walk's cost is messages times their
-    // price, so both sides of that product need measuring.
-    std::atomic<uint64_t> walkLayersTotal {0};
-    // Time in the walk that is not a guest message: the frame-diff map under
-    // its mutex, and the layout/display update calls.
-    std::atomic<uint64_t> msgGlassUs {0};
-    std::atomic<uint64_t> walkMessagesTotal {0};
     std::atomic<uint32_t> walkPresentation {0};
     std::atomic<uint32_t> walkMoved {0};
     std::atomic<uint32_t> walkRasterized {0};
@@ -79,12 +62,6 @@ struct GuestSessionState {
     std::atomic<uint64_t> dirtyAreaPixels {0};
     std::atomic<int> dirtyVerdict {0};
     std::atomic<uint64_t> sceneIdleSkips {0};
-    // Set on the guest main thread when a runloop wake times out (mach_msg
-    // with a deadline returning timed-out): the moment NSTimer callbacks
-    // become due. The scene event hook arms a short countdown from it.
-    std::atomic<bool> sceneRunloopWake {false};
-    std::atomic<uint32_t> sceneRunloopWakeCountdown {0};
-    std::atomic<uint64_t> sceneDisplayDriverPosts {0};
     std::atomic<uint32_t> sceneIdleDirtyStreak {0};
     std::atomic<uint64_t> sceneCountdownCutEarly {0};
     // True when the previous refresh ended with at least one dirty rect.
@@ -120,11 +97,6 @@ struct GuestSessionState {
         // worker still reads it.
         void *texture = nullptr;
         std::atomic<bool> textureBusy {false};
-        // Double-buffer the deferred path: one texture may still be read
-        // back while the main thread renders the next frame into the other
-        // CARenderer target. depth counts textures handed over but not yet
-        // released; inFlight counts renders whose readback is not done.
-        std::atomic<unsigned> inFlight {0};
         // Full render job: the worker owns beginFrame/render/endFrame (under
         // a CATransaction lock) plus readback and present, so the guest main
         // thread only walks the tree and commits the transaction.
@@ -140,18 +112,6 @@ struct GuestSessionState {
         std::atomic<uint64_t> failures {0};
     };
     PresentSlot presentSlot;
-    // The frame hand-off lives in Rust (runtime/src/present_queue.rs): one slot
-    // with a guard, renting buffers so a frame moves instead of being copied.
-    void *presentQueue {nullptr};
-    // One Rust walk per session: it holds per-layer records keyed by layer
-    // pointer, and two guests share an address space, so a single global walk
-    // mixed their trees and faulted the second guest.
-    void *walkHandle {nullptr};
-    // Per-session caches that used to be process-wide statics. They key on layer
-    // pointers, and two guests share an address space, so one guest's entries
-    // were hit by the other - the two trees collided and the second guest
-    // faulted within a minute. Owned by the session and destroyed with it.
-    void *renderCache {nullptr};
     std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
     // The connected UIKit scene owns this FBS scene. Access only on the guest root.
@@ -219,8 +179,6 @@ struct GuestSessionState {
 #endif
     std::atomic<uint64_t> velocitySampleCount {0};
     std::atomic<uint64_t> signalCount {0},lastSignalPc {0},lastSignalLr {0},lastSignalAddress {0},lastSignalNumber {0};
-    // pc minus the app-image base, for symbolising against the IPA.
-    std::atomic<uint64_t> lastSignalTargetOffset {~0ULL};
     std::atomic<GuestWorkers *> g_activeWorkers {nullptr};
     XpcServiceNameAudit xpcServiceNames[32] {};
     size_t xpcServiceNameCount=0, xpcServiceNameDropped=0;
@@ -270,42 +228,6 @@ public:
 private:
     GuestSessionState *previous_;
 };
-// Makes the calling thread able to run guest code safely.
-//
-// The signal handlers refuse to touch guest state unless this thread has a
-// recovery point (`activeProbe`) and agrees on which image the guest is
-// (`activeGuest`, `activeApp`, `activeProcess`). Only the guest main thread
-// ever set those, so any other thread that called guest Objective-C - the
-// presenter worker rendering the layer tree, for instance - faulted the whole
-// process instead of failing one frame.
-//
-// Construct one of these around guest work on a non-guest thread. It installs
-// every thread-local the handlers need and a sigsetjmp recovery point, and a
-// fault inside the scope unwinds to Faulted() instead of killing the process.
-class GuestExecutionScope {
-public:
-    explicit GuestExecutionScope(GuestSessionState &session) noexcept;
-    ~GuestExecutionScope();
-    GuestExecutionScope(const GuestExecutionScope &)=delete;
-    GuestExecutionScope &operator=(const GuestExecutionScope &)=delete;
-
-    /// True when the guest faulted inside this scope; the caller should fail
-    /// the work item and carry on.
-    bool Faulted() const noexcept { return faulted_; }
-    /// Clears the fault so the scope can be reused for the next work item.
-    void Reset() noexcept { faulted_ = false; }
-
-private:
-    GuestSessionState *previousSession_;
-    void *jump_;
-    void *previousProbe_;
-    const void *previousGuest_;
-    const void *previousApp_;
-    HmProcess *previousProcess_;
-    uintptr_t previousBegin_, previousEnd_;
-    bool faulted_;
-};
-
 void SetSessionProcess(HmProcess *process);
 bool DispatchSessionTouch(GuestSessionState &,int32_t type,double x,double y);
 void CancelGuestSession(GuestSessionState &);

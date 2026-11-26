@@ -133,26 +133,6 @@ bool DispatchDarwinTrap(int number, void *context)
     const bool inBootstrap = bootstrapBegin && pc >= bootstrapBegin && pc <= bootstrapEnd - 4;
     const bool inApp = InAppCode(pc);
     if (!inCache && !inBootstrap && !inApp) {
-        // A rewritten guest instruction (svc/tpidrro/pac -> brk) that neither
-        // we nor any prior handler recognises must never trap-loop: the
-        // kernel replays the same instruction forever and freezes the
-        // thread. Record once per PC, then skip the instruction so the guest
-        // keeps running (the skipped semantic surfaces as follow-up faults
-        // instead of a silent hang).
-        static thread_local uintptr_t lastLoopPc = 0;
-        static thread_local unsigned loopCount = 0;
-        if (lastLoopPc == pc) {
-            if (++loopCount >= 2) {
-                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSignal",
-                    "Trap loop breaker: skipping unhandled brk pc=0x%{public}llx insn=0x%{public}x after %{public}u replays",
-                    (unsigned long long)pc, instruction, loopCount);
-                state.pc = pc + 4;
-                return true;
-            }
-        } else {
-            lastLoopPc = pc;
-            loopCount = 1;
-        }
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "DispatchDarwinTrap outside cache: pc=0x%{public}llx gBegin=0x%{public}llx gEnd=0x%{public}llx bBegin=0x%{public}llx bEnd=0x%{public}llx",
             (unsigned long long)pc, (unsigned long long)gBegin, (unsigned long long)gEnd,
@@ -160,18 +140,6 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
     if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
-        // Same loop hazard as the outside-cache path: a rejected trap that
-        // the caller cannot progress would replay forever.
-        static thread_local uintptr_t lastStoppedPc = 0;
-        static thread_local unsigned stoppedCount = 0;
-        if (lastStoppedPc == pc && ++stoppedCount >= 2) {
-            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosSignal",
-                "Trap loop breaker (guestStopping): skipping pc=0x%{public}llx",
-                (unsigned long long)pc);
-            state.pc = pc + 4;
-            return true;
-        }
-        if (lastStoppedPc != pc) { lastStoppedPc = pc; stoppedCount = 1; }
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "DispatchDarwinTrap rejected by guestStopping pc=0x%{public}llx",
             (unsigned long long)pc);
@@ -981,7 +949,6 @@ bool DispatchDarwinTrap(int number, void *context)
         frame.arguments[2], frame.arguments[4], frame.arguments[5], frame.result[0]);
     if (idleMachReceive) {
         ++idleMachReceiveCount;
-        if (!guestWorker) CurrentSession().sceneRunloopWake.store(true, std::memory_order_release);
         lastIdleMachReceivePort = static_cast<uint32_t>(frame.number == -47 ? (frame.arguments[5] >> 32) : frame.arguments[4]);
         lastIdleTrapCount = trapCount.load(std::memory_order_relaxed);
         lastIdleGuestWorker = guestWorker;

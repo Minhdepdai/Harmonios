@@ -384,15 +384,6 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;
         auto &session=CurrentSession();
         session.lastSignalPc.store(registers.pc,std::memory_order_relaxed);
-        // Offset of the faulting pc inside the app image, which is what maps to
-        // a symbol in the IPA. The guest-code base covers the shared cache; the
-        // app lives in its own mapping at targetBase.
-        if (activeGuest && activeGuest->targetBase) {
-            session.lastSignalTargetOffset.store(
-                registers.pc >= reinterpret_cast<uintptr_t>(activeGuest->targetBase)
-                    ? registers.pc - reinterpret_cast<uintptr_t>(activeGuest->targetBase) : ~0ULL,
-                std::memory_order_relaxed);
-        }
         session.lastSignalLr.store(registers.regs[30],std::memory_order_relaxed);
         session.lastSignalAddress.store(info?reinterpret_cast<uintptr_t>(info->si_addr):0,std::memory_order_relaxed);
         session.lastSignalNumber.store(number,std::memory_order_relaxed);
@@ -433,22 +424,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     siteSession.trapSiteCount.store(seenCount + 1, std::memory_order_relaxed);
                     uint32_t insn = 0;
                     if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
-                    // Resolve the trapping address to a loaded module so a
-                    // hot site can be named without an offline symbol table.
-                    // Every distinct site logs once (at most 64), so the
-                    // dladdr cost is irrelevant.
-                    Dl_info siteInfo {};
-                    const char *siteModule = "-";
-                    unsigned long long siteOffset = 0;
-                    if (dladdr(reinterpret_cast<void *>(state.pc), &siteInfo) && siteInfo.dli_fname) {
-                        siteModule = siteInfo.dli_fname;
-                        siteOffset = static_cast<unsigned long long>(
-                            state.pc - reinterpret_cast<uintptr_t>(siteInfo.dli_fbase));
-                    }
                     OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                        "ProbeSignal site: signo=%{public}d offset=0x%{public}llx lrOffset=0x%{public}llx insn=0x%{public}08x module=%{public}s+0x%{public}llx",
-                        number, (unsigned long long)offset, (unsigned long long)returnOffset, insn,
-                        siteModule, siteOffset);
+                        "ProbeSignal site: signo=%{public}d offset=0x%{public}llx lrOffset=0x%{public}llx insn=0x%{public}08x",
+                        number, (unsigned long long)offset, (unsigned long long)returnOffset, insn);
                 }
             }
         }

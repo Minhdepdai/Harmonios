@@ -395,31 +395,6 @@ impl Process {
     pub fn dispatch(&self, frame: &mut TrapFrame) -> bool {
         // Cancellation is handled by the guest pthread wrappers. The nocancel
         // variants use the same file ABI and ownership checks in this kernel.
-        // Syscall census: the first 64 distinct numbers per process say which
-        // wait primitive the guest actually parks on (the dual-app runloop
-        // wake never matched the mach receive forms we instrumented).
-        {
-            use std::sync::atomic::Ordering;
-            static CENSUS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeMap<i32, u64>>> =
-                std::sync::OnceLock::new();
-            let map = CENSUS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
-            if let Ok(mut guard) = map.lock() {
-                let count = guard.entry(frame.number as i32).or_insert(0);
-                *count += 1;
-                let total: u64 = guard.values().sum();
-                if total == 500 || total == 2000 || total == 5000 || total == 10000 || total == 20000 || total == 40000 {
-                    let mut ranked: Vec<(i32, u64)> = guard.iter().map(|(k, v)| (*k, *v)).collect();
-                    ranked.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                    let summary: Vec<String> = ranked
-                        .iter()
-                        .take(20)
-                        .map(|(num, n)| format!("{num}:{n}"))
-                        .collect();
-                    crate::darwin::xpc::console_line(self, format_args!(
-                        "SyscallCensus total={total} {}", summary.join(" ")));
-                }
-            }
-        }
         let number = match frame.number as i32 {
             397 => 4,
             398 => 5,

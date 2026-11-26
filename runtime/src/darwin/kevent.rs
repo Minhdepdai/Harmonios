@@ -266,11 +266,6 @@ impl State {
                 & !(EV_ADD | EV_DELETE | EV_RECEIPT);
             bytes[10..12].copy_from_slice(&flags.to_le_bytes());
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-            // SwiftUI Timer.publish rides kqueue EVFILT_TIMER, not the XPC
-            // timer path, so the scene layer's activity signal only counted
-            // XPC deliveries and the counter fixtures painted once. Count
-            // kevent timer expiries as timer deliveries too.
-            process.timer_deliveries.fetch_add(1, Ordering::Release);
             if state & TIMER_ONESHOT != 0 {
                 timer.state.store(0, Ordering::Release);
             } else {

@@ -33,148 +33,11 @@ namespace {
 hm::graphics::GuestSurfaceState &Surface() {return *hm::probe::CurrentSession().surface;}
 OHNativeWindow *Window() {return static_cast<OHNativeWindow *>(Surface().window.get());}
 
-// Round the switch track's corners in the mapped window buffer, where the
-// pixels are final BGRA at window coordinates. CARenderer can clip
-// cornerRadius only through its destination-reading shader (unavailable on
-// this device), so the track rectangle reaches the screen with square
-// corners. The track is found by its saturated green; the four corner wedges
-// outside the capsule are cleared to the background white.
-static void RoundTrackCornersInWindow(uint8_t *mapped, size_t mappedSize, uint32_t stride,
-    uint32_t width, uint32_t height)
-{
-    static const bool enabled = [] {
-        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-round-track", "r");
-        if (!file) return true;
-        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
-        std::fclose(file); return parsed ? value == 1 : true;
-    }();
-    if (!enabled || !mapped || stride < width * 4 || !width || !height) return;
-    const auto rowBytes = static_cast<size_t>(stride);
-    // Never read past the mapping: the last row's visible bytes must fit.
-    if (mappedSize < rowBytes * (height - 1) + static_cast<size_t>(width) * 4) return;
-    // Narrow the scan to a band around the screen middle with a coarse step:
-    // a full-surface sweep read ~900k pixels per presented frame and halved
-    // the frame rate (137ms to 253ms measured). A switch track sits near the
-    // vertical centre and is at most a few hundred pixels wide, so an 8px
-    // lattice finds it with 1/16 of the reads.
-    // Two-line probe instead of an area scan. A switch track is a capsule:
-    // one horizontal sweep through its middle yields its x extent, one
-    // vertical sweep through that extent's middle yields its y extent. The
-    // area scan read ~230k pixels per frame at step 8 and cost the frame
-    // rate; this reads a few thousand.
-    int minX = -1, maxX = -1, minY = -1, maxY = -1;
-    const auto isGreen = [](const uint8_t *p) {
-        return p[1] > 150 && p[1] > p[0] + 40 && p[1] > p[2] + 40;
-    };
-    uint32_t bandY = 0;
-    bool foundRow = false;
-    for (uint32_t y = height / 4; y < height / 2; y += 4) {
-        const uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
-        unsigned hits = 0;
-        int first = -1, last = -1;
-        for (uint32_t x = 0; x < width; x += 4) {
-            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) break;
-            if (!isGreen(row + static_cast<size_t>(x) * 4)) continue;
-            ++hits;
-            if (first < 0) first = static_cast<int>(x);
-            last = static_cast<int>(x);
-        }
-        // A track row hits many lattice points; require a real band.
-        if (hits >= 8 && last - first > 40) {
-            minX = first; maxX = last; bandY = y; foundRow = true; break;
-        }
-    }
-    if (!foundRow) return;
-    for (uint32_t y = 0; y < height; y += 2) {
-        if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(bandY) * 4 + 4 > mappedSize) break;
-        const uint8_t *p = mapped + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(bandY) * 4;
-        if (!isGreen(p)) continue;
-        if (minY < 0) minY = static_cast<int>(y);
-        maxY = static_cast<int>(y);
-    }
-    if (minX < 0 || maxX <= minX || minY < 0 || maxY <= minY) return;
-    const int tx = minX, ty = minY;
-    const int tw = maxX - minX + 1, th = maxY - minY + 1;
-    // A switch track is a specific shape, and this clip is unconditional: a
-    // green banner (800x200, ratio 4.0) or a green button (300x64, 4.7) would
-    // otherwise pass a bare ratio test and lose its corners. A UISwitch track
-    // measures about 51x31 points, so bound the height as well as the ratio
-    // and require the width to match a track's proportions closely.
-    if (th < 8 || tw < th * 2 || tw > th * 12) return;
-    // The track's height is bounded: at 3x it is roughly 90-110 device pixels
-    // on a 2860-pixel panel (height/48 .. height/16), and its aspect stays
-    // near 2.2:1. Anything outside is a different control, and clipping a
-    // banner or a button would be wrong.
-    if (th > height / 16 || th < height / 48) return;
-    // And the aspect ratio of a switch track stays near 2.2:1.
-    if (tw > th * 3) return;
-    const int r = th / 2;
-    const auto inside = [&](int x, int y) {
-        const int cx = x < tx + r ? tx + r : (x >= tx + tw - r ? tx + tw - r - 1 : x);
-        const int cy = y < ty + r ? ty + r : (y >= ty + th - r ? ty + th - r - 1 : y);
-        const float dx = static_cast<float>(x - cx), dy = static_cast<float>(y - cy);
-        return dx * dx + dy * dy <= static_cast<float>(r) * r;
-    };
-    for (int y = ty; y < ty + th; ++y) {
-        if (y < 0 || static_cast<uint32_t>(y) >= height) continue;
-        uint8_t *row = mapped + static_cast<size_t>(y) * rowBytes;
-        for (int x = tx; x < tx + tw; ++x) {
-            if (x < 0 || static_cast<uint32_t>(x) >= width) continue;
-            if (inside(x, y)) continue;
-            if (static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4 + 4 > mappedSize) continue;
-            uint8_t *p = row + static_cast<size_t>(x) * 4;
-            p[0] = 255; p[1] = 255; p[2] = 255; p[3] = 255;
-        }
-    }
-}
-
 HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
     uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source,bool replayed=false)
 {
     if (!pixels || !width || !height || stride < width * 4)
         return {false, "invalid-frame"};
-
-    // Vertical-balance audit. A frame whose rows are flipped shows the same
-    // pixels with the vertical distribution reversed, so counting lit pixels in
-    // the top and bottom thirds and comparing against the running median of that
-    // ratio flags a flipped frame even when the content itself changed. The
-    // counters are cumulative so a single flipped frame is not lost in the log.
-    {
-        static std::atomic<uint64_t> auditFrames {0}, flippedFrames {0}, flipsThisRun {0};
-        static thread_local uint32_t lastRatioMilli = 0;
-        const uint32_t third = std::max(1u, height / 3);
-        uint64_t topLit = 0, bottomLit = 0;
-        for (uint32_t y = 0; y < third; ++y) {
-            const uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-            for (uint32_t x = 0; x < width; x += 4) {
-                const uint8_t *p = row + static_cast<size_t>(x) * 4;
-                if (p[0] > 200 && p[1] > 200 && p[2] > 200) ++topLit;
-            }
-        }
-        for (uint32_t y = height - third; y < height; ++y) {
-            const uint8_t *row = pixels + static_cast<size_t>(y) * stride;
-            for (uint32_t x = 0; x < width; x += 4) {
-                const uint8_t *p = row + static_cast<size_t>(x) * 4;
-                if (p[0] > 200 && p[1] > 200 && p[2] > 200) ++bottomLit;
-            }
-        }
-        auditFrames.fetch_add(1, std::memory_order_relaxed);
-        if (topLit + bottomLit > 200) {
-            const uint32_t ratioMilli = static_cast<uint32_t>(
-                std::min<uint64_t>(9999, (bottomLit * 1000) / (topLit + bottomLit)));
-            // A jump of more than 600 thousandths between consecutive frames with
-            // the same content is a flip, not a content change.
-            if (lastRatioMilli && (ratioMilli > lastRatioMilli + 600 || ratioMilli + 600 < lastRatioMilli)) {
-                flippedFrames.fetch_add(1, std::memory_order_relaxed);
-                if (flipsThisRun.fetch_add(1, std::memory_order_relaxed) < 20)
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFlip",
-                        "vertical flip suspected: ratio %{public}u -> %{public}u top=%{public}llu bottom=%{public}llu",
-                        lastRatioMilli, ratioMilli, (unsigned long long)topLit,
-                        (unsigned long long)bottomLit);
-            }
-            lastRatioMilli = ratioMilli;
-        }
-    }
 
     if (!Window()) return {false, "surface-not-attached"};
     if (width != Surface().width || height != Surface().height) return {false, "frame-geometry-mismatch"};
@@ -212,8 +75,6 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
         (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-copy-failed"};
     }
-    RoundTrackCornersInWindow(mapped, static_cast<size_t>(handle->size),
-        static_cast<uint32_t>(handle->stride), width, height);
     if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
 
     Region region {nullptr, 0};

@@ -9918,3 +9918,87 @@ Scene event port registration guest=1000 port=15363 contains=1 registered=1
 - 可用基线：旧 HSP → PASS 3/3，**1.54 fps / 651ms 每帧**
 - 工作区干净
 - 已排除 14 个假设
+
+## 突破：c4460ad 完整构建可运行，且拿到了真实分帧账（第 68 轮）
+
+### 决定性实验：c4460ad 的 HAP + HSP 一起构建
+
+关键发现：**必须同时构建主 HAP 和 HSP**。之前只换 HSP，napi 接口不配套。
+
+```bash
+git checkout c4460ad -- native/ runtime/ harmonios/src/main/cpp/
+hvigorw assembleHap -p module=harmonios@default    # 主 HAP
+python3 tools/build_runtime_candidate.py            # HSP
+```
+
+结果：**PASS 3/4**，`green=0.444`，延迟 1.4-2.3s。
+
+### 这是本会话第一次拿到有诊断字段的可运行版本
+
+`render stages` 日志（此前 11 轮从未见过）：
+
+```
+beginFrame = 5.4-8.2ms
+carender   = 7.7-9.9ms
+fence      = 3.8-4.5ms
+drain      = 0.6-0.8ms
+getBytes   = 0.0ms       ← 零，异步 readback 生效
+draw       = 946-1057us / 8 次
+```
+
+`Paint stages` 日志：
+
+```
+walk    = 19.8-26.3ms    (22%)
+flush   = 18.3-22.1ms    (19%)
+render  = 34.4-59.5ms    (48%)
+present =  2.8ms         (3%)
+──────────────────────────
+paint 内部总计 = 76-102ms，中位约 95ms
+```
+
+### 但实测单帧 470ms —— 差额 375ms
+
+用 5 次点击 × 2 秒窗口测得 2.13 fps / 470ms 每帧。
+而 paint 内部只有 95ms。
+
+**看帧间隔时间戳就明白了：**
+
+```
+14:25:58.555
+14:26:01.251   ← +2696ms
+14:26:01.711   ← +460ms
+14:26:01.808   ← +97ms   ← paint 真实耗时
+14:26:08.935   ← +7127ms
+```
+
+**帧间隔极不均匀：97ms / 460ms / 2696ms / 7127ms。**
+
+### 结论：渲染不是瓶颈，"没有新帧要画"才是
+
+paint 一次只要 95ms，但两次 paint 之间常常隔几秒。
+
+这正是目标里那句「**UIKit updates ~26fps 但 paints 饥饿，132s 仅 3 帧**」的准确含义：
+**宿主画得动，但 guest 很少要求画。**
+
+### 版本性能对比（本会话首次可比）
+
+| 版本 | fps | 单帧 | paint 内部 |
+| --- | ---: | ---: | ---: |
+| 旧 HSP（同步） | 1.54 | 651ms | 无日志 |
+| **c4460ad（异步）** | **2.13** | **470ms** | **95ms** |
+
+c4460ad 的 paint 比旧版快得多，但 fps 只提升 38%，因为受限于**触发频率**。
+
+### 下一步方向
+
+不再是"优化渲染"（已经够快），而是**让 guest 更频繁地要求绘制**：
+
+1. 查 `sceneUpdatePaintCountdown` 为什么经常为 0（它门控绘制）
+2. 查定时器/动画是否在推进（`timerReceives`）
+3. 目标里的"—26fps 更新但 paints 饥饿"说明 guest 自己在跑，只是没触发我们的 paint
+
+### 状态
+
+- **新基线**：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps，有完整诊断）
+- 工作区：`native/` `runtime/` `harmonios/` 已检出到 c4460ad
