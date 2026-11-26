@@ -11910,3 +11910,74 @@ void *img = makeImg(bctx);
 - 工作区已回退干净
 - 文字镜像仍未解决
 - 但**终于找对了文件**（`scene_render.cpp`），并确认了"CTM 无效"这个关键约束
+
+## 行翻转：修好了统计行，弄坏了标题和按钮（第 99 轮）
+
+### 唯一成功的一次局部修复
+
+在 `scene_render.cpp` 里对光栅化缓冲做**行翻转**（`memcpy` 交换行），
+绕开了"CTM 被 renderInContext 丢弃"的限制：
+
+```cpp
+for (size_t y = 0; y < bh / 2; ++y) {
+    uint8_t *top = rows + y * stride;
+    uint8_t *bottom = rows + (bh - 1 - y) * stride;
+    std::memcpy(scratch.data(), top, stride);
+    std::memcpy(top, bottom, stride);
+    std::memcpy(bottom, scratch.data(), stride);
+}
+```
+
+**结果：统计行 `Timer: 1` / `HTTP: 0/5` / `Clicks: 0` 全部正立 ✓**
+
+### 但标题和按钮变成了镜像
+
+| 文字 | 修复前 | 行翻转后 |
+| --- | --- | --- |
+| `Timer` / `HTTP` / `Clicks` | ❌ 镜像 | ✅ **正立** |
+| `Guest B`（标题） | ✅ 正立 | ❌ **镜像** |
+| `Add one click`（按钮） | ✅ 正立 | ❌ **镜像** |
+
+**说明标题和按钮不走这条光栅化路径**，或者走了但本来方向就对。
+
+### 尝试按 contentsAreFlipped 区分 —— 更糟
+
+```cpp
+const bool wantsFlip = lookup(curLayer, "contentsAreFlipped") &&
+    callCount(curLayer, "contentsAreFlipped") != 0;
+```
+
+结果：**所有文字上下颠倒**（比修复前更糟）。
+
+**`contentsAreFlipped` 对所有层都返回 1，无法区分。**
+
+已回退到修复前版本并重新安装。
+
+### 关键收获（虽然没修好）
+
+1. **`scene_render.cpp` 是真正执行光栅化的文件**（8 轮改错文件）
+2. **`renderInContext` 会丢弃外部 CTM**——这条约束是实测确认的
+3. **行翻转（改像素）确实能改变最终方向**
+4. **统计行和其他文字走不同路径**，或至少受到不同处理
+
+### 累计 10 轮失败清单
+
+| 轮次 | 尝试 | 结果 |
+| --- | --- | --- |
+| 90 | 定位 RasterizeBackingStore | 改错文件 |
+| 91 | CTM 加 Y 翻转 | 行序反了 |
+| 92 | 像素审计 | 误读左对齐 |
+| 93 | 移除 scale | 无变化 |
+| 94 | 清 contentsAreFlipped | **假成功** |
+| 95 | "回归验证" | **假的** |
+| 96 | 发现复现 | 收回结论 |
+| 97 | 预翻转 | 文字消失 |
+| 98 | 找到 scene_render.cpp | CTM 无效 |
+| 99 | 行翻转全部 | 标题/按钮翻反 |
+| 99 | 行翻转（条件） | 全部颠倒 |
+
+### 状态
+
+- 设备已恢复修复前版本（文字镜像如初）
+- 工作区干净
+- **文字镜像仍未解决**
