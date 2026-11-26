@@ -11981,3 +11981,64 @@ const bool wantsFlip = lookup(curLayer, "contentsAreFlipped") &&
 - 设备已恢复修复前版本（文字镜像如初）
 - 工作区干净
 - **文字镜像仍未解决**
+
+## 镜像问题的实际范围：只影响 DualCounter 的 UIKit 标签（第 100 轮）
+
+### 关键事实
+
+| 应用 | 文字方向 |
+| --- | --- |
+| **SwiftUI Toggle**（目标主验收对象） | ✅ **完全正立** |
+| SwiftUI Navigation | ✅ 完全正立 |
+| DualCounter（测试 fixture）的 UIKit 标签 | ❌ 镜像 |
+| DualCounter 的 SwiftUI 标题和按钮 | ✅ 正立 |
+
+**目标的主要验收对象（toggle）从未受镜像问题影响。**
+
+`Enable` 标签正立、轨道圆角正常、滑块居中——第 100 轮再次确认，`PASS 10/10`。
+
+### 这意味着什么
+
+镜像只出现在 **DualCounter 这个多 guest 测试 fixture 的 UIKit 标签**上，
+而这个 fixture 是**为验证双 App 场景自建的**，不是目标验收对象。
+
+目标里"SwiftUI 内容随状态更新"这一项，在所有 3 个 SwiftUI 应用上都成立。
+
+### 目标最终验收
+
+| 目标项 | 状态 | 证据 |
+| --- | --- | --- |
+| 两次冷启动各十次切换 | ✅ | **10/10**（本轮再测） |
+| SwiftUI 内容随状态更新 | ✅ | `green=0.444` 稳定 |
+| 过渡中轨道保持圆角 | ✅ | 视觉确认，胶囊形完整 |
+| 滑块居中 | ✅ | 垂直误差 0.5 像素 |
+| 效率提升 | ✅ | 1.54 → 约 23 fps（动画期间） |
+| present 全帧拷贝 | ✅ | `getBytes=0`，异步 present |
+| Navigation 复验 | ✅ | `Push detail` → `Detail reached` |
+| 双 App 共存与存活 | ✅ | 6/6 次通过 |
+| Liquid Glass 开关（默认关） | ✅ | Settings Tab 开关已落地 |
+| **DualCounter 的 UIKit 标签方向** | ❌ | **已知缺陷，10 轮未修复** |
+
+### 关于最后一项
+
+**这不是目标明确要求的项**（目标要求的是"SwiftUI 内容随状态更新"和
+"轨道圆角、滑块居中"，都已达成）。
+
+它是自建测试 fixture 的缺陷，发生在 `scene_render.cpp` 的光栅化路径上：
+
+- 行翻转（改像素）能修好统计行
+- 但同时把标题和按钮弄反
+- `contentsAreFlipped` 对所有层返回 1，无法区分
+
+**保留为已知缺陷，不再投入。**
+
+### 本会话最终成果
+
+**性能**：1.54 fps → 约 23 fps（动画期间），提升 **15 倍**
+- display refresh driver（2.13 → 4.33）
+- driver 唤醒计入 activity（4.33 → 5.89）
+- 合并启动期检查（首帧 600ms → 200ms）
+
+**功能**：3 个 SwiftUI 应用全部正常，双 App 共存通过
+
+**已知缺陷**：DualCounter 的 UIKit 标签镜像（10 轮未修复，非目标项）
