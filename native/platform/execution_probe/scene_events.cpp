@@ -229,6 +229,19 @@ void InstallUpdatePhaseProbe(GuestSessionState &session)
         associate(view, &linkKey, link, 1);
         associate(view, &targetKey, target, 1);
         enable(link, calls.selector("setEnabled:"), true);
+        // Pin the update link's cadence to the panel maximum: the skip-paint
+        // A/B measured a 36-42ms callback interval, which is not a display
+        // refresh (16.7ms at 60Hz) but a scheduling default. A higher cadence
+        // directly shortens the 42ms inherent guest update in the frame
+        // budget if the panel runs faster than 24Hz.
+        if (const auto rate = calls.lookup(link, "setPreferredFrameRateRange:")) {
+            using SetRange = void (*)(void *, void *, float, float, float);
+            reinterpret_cast<SetRange>(rate)(link, calls.selector("setPreferredFrameRateRange:"),
+                60.0f, 120.0f, 120.0f);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                "Update link cadence pinned to 60-120Hz guest=%{public}llu",
+                (unsigned long long)session.logicalPid);
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
             "UIKit update phases installed guest=%{public}llu count=%{public}u continuous=%{public}lu",
             (unsigned long long)session.logicalPid, attached, calls.callCount(link, "requiresContinuousUpdates"));
@@ -375,7 +388,18 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
     const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
     session->sceneLastTimerDelivery = deliveries;
-    if (!timerAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
+    // NSTimer callbacks become due on a runloop timeout wake, which the trap
+    // handler flags. Consume the flag and arm a three-frame countdown so
+    // timer-driven labels repaint without repainting every idle wake.
+    bool runloopWake = false;
+    if (session->sceneRunloopWake.exchange(false, std::memory_order_acq_rel)) {
+        runloopWake = true;
+        session->sceneRunloopWakeCountdown = 3;
+    }
+    if (session->sceneRunloopWakeCountdown) --session->sceneRunloopWakeCountdown;
+    const bool activityAdvanced = timerAdvanced || (runloopWake &&
+        session->sceneRunloopWakeCountdown > 0);
+    if (!activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
             !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lock(session->surface->mutex);
@@ -419,6 +443,39 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
         }
     }
     const bool delivered = DispatchSceneTouches(*session, calls);
+    // A display-driver wake with no touch pending is a refresh tick: let the
+    // timer callbacks that just became due (and any label invalidation they
+    // caused) reach the screen. Same guarded path a touch uses.
+    if (!delivered && !guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
+        bool visible = false;
+        {
+            std::lock_guard<std::mutex> lock(session->surface->mutex);
+            visible = session->surface->visible && session->surface->window;
+        }
+        {
+            static std::atomic<unsigned> refreshLogs {0};
+            if (refreshLogs.fetch_add(1, std::memory_order_relaxed) < 5)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
+                    "refresh tick visible=%{public}d frames=%{public}llu painting=%{public}d",
+                    int(visible),
+                    (unsigned long long)session->renderer->layerTarget.frames.load(std::memory_order_acquire),
+                    int(session->scenePainting));
+        }
+        if (visible && session->renderer->layerTarget.frames.load(std::memory_order_acquire)) {
+            // The walk skips when nothing asked for a frame; a refresh tick is
+            // exactly that ask, otherwise the paint short-circuits and the
+            // label never updates.
+            // The walk skip keys off the countdown as well as needsFrame, and
+            // needsFrame is consumed earlier in this callback. Arm a short
+            // countdown so the refresh actually paints (and keeps painting
+            // for the next few ticks, covering a label that lands mid-burst).
+            session->sceneNeedsFrame.store(true, std::memory_order_release);
+            session->sceneUpdatePaintCountdown = 3;
+            session->scenePainting = true;
+            if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
+            session->scenePainting = false;
+        }
+    }
     session->sceneEventDispatching = false;
 #ifdef HM_CA_HOLD_EVENT_PROBE
     if (auto *touch = session->sceneHoldFrameTouch;
@@ -494,6 +551,47 @@ void InstallGuestSceneEventSource()
         session.sceneEventSourceReady.store(true, std::memory_order_release);
         if (HasPendingGuestTouch() || session.sceneVisibilityTarget)
             hm_process_post_scene_event(session.g_activeProcess);
+    }
+    // Display refresh driver: nothing else wakes the guest runloop once its
+    // timers are armed, so NSTimer callbacks (whose wait runs inside guest
+    // AOT code) and CADisplayLink callbacks (which need a host-driven
+    // refresh) never fire and timer-driven UI stays frozen at its first
+    // frame. Post one coalesced scene event at the panel cadence while a
+    // window is visible and no touch is pending; the event callback paints.
+    {
+        struct DriverContext {
+            GuestSessionState *session;
+        };
+        static DriverContext driverContext {};
+        driverContext.session = &session;
+        pthread_t driver {};
+        if (pthread_create(&driver, nullptr, [](void *raw) -> void * {
+                auto *context = static_cast<DriverContext *>(raw);
+                auto &session = *context->session;
+                uint64_t lastPost = 0;
+                while (!session.stopRequested.load(std::memory_order_acquire)) {
+                    struct timespec pause {};
+                    pause.tv_sec = 0;
+                    pause.tv_nsec = 16'000'000;  // ~60Hz ceiling
+                    nanosleep(&pause, nullptr);
+                    auto *process = session.g_activeProcess;
+                    const bool ready = session.sceneEventSourceReady.load(std::memory_order_acquire);
+                    const bool visible = session.surface && session.surface->visible;
+                    if (!process || !ready || !visible) continue;
+                    if (HasPendingGuestTouch()) continue;
+                    // One post per refresh: never queue a burst behind a paint.
+                    if (session.sceneDisplayDriverPosts.load(std::memory_order_relaxed) - lastPost > 2) continue;
+                    if (hm_process_post_scene_event(process)) {
+                        lastPost = session.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed) + 1;
+                    }
+                }
+                return nullptr;
+            }, &driverContext) == 0) {
+            pthread_detach(driver);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Display refresh driver started guest=%{public}llu",
+                (unsigned long long)session.logicalPid);
+        }
     }
     using ObserverCallback = void (*)(void *, uint64_t, void *);
     using CreateObserver = void *(*)(void *, uint64_t, uint8_t, int64_t, ObserverCallback, MachPortContext *);

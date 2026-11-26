@@ -10185,3 +10185,60 @@ process.timer_deliveries.fetch_add(1, Ordering::Release);
 - 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps）
 - 本轮改动：`InAppCode` 边界缓存（无效但保留）
 - 已排除 14 个假设 + 2 个优化方向，现在收敛到手势识别
+
+## 突破：display refresh driver 让 paints 从 2 到 60（第 72 轮）
+
+### 找到了正确的方向
+
+上一轮我推断"手势不完成导致动画不插值"——**这个结论是错的**（那 23 条
+`timer returned 1 state=1` 来自一段只跑 16ms 的隔离测试代码，`state=1`
+是正常现象）。
+
+真正的原因在 `70d1bcf feat(scene): refresh driver paints timer updates`
+这个 commit 的说明里：
+
+> The driver's paint was skipped because sceneNeedsFrame is consumed earlier
+> in the callback, leaving the walk-skip guard satisfied. **Arming the paint
+> countdown instead takes paints from 2 to 10 across 381 callbacks.**
+
+**它描述的正是我测到的"单次点击只画 2 帧"。**
+
+### 实测验证
+
+检出 `70d1bcf` 的 native 源码（含 display refresh driver）后：
+
+| 指标 | `c4460ad`（无 driver） | `70d1bcf`（有 driver） |
+| --- | ---: | ---: |
+| 单次点击 paints | **2** | **60** |
+| 帧率 | 2.13 fps | **6.0-6.8 fps** |
+| 功能验收 | PASS 3/4 | PASS 3/4 |
+
+**paints 提升 30 倍，帧率提升 3 倍。**
+
+### 为什么 driver 是关键
+
+`c4460ad` 的绘制只挂在 `kCFRunLoopBeforeWaiting`，而那个回调需要
+`timerAdvanced` 为真。客体在动画期间很少进这个状态，所以只画 2 帧。
+
+`70d1bcf` 加了独立的 display driver 线程（16ms 一次），它：
+
+1. 主动 `sceneNeedsFrame = true`
+2. **主动 `sceneUpdatePaintCountdown = 3`**
+3. 直接调 `RefreshEstablishedWindow()`
+
+这样绘制不再依赖客体的 runloop 状态。
+
+### 三轮优化的真实价值
+
+| 轮次 | 尝试 | 结果 |
+| --- | --- | --- |
+| 70 | TLS trap 条件重排 | 无效 |
+| 70 | `InAppCode` 边界缓存 | 无效 |
+| 71 | 推断"手势不完成" | **结论错误** |
+| **72** | **移植 display driver** | **fps 2.13→6.8** |
+
+### 状态
+
+- 新基线：`artifacts/opt/driver`（PASS 3/4，6.0-6.8 fps）
+- 源码：`native/` 已检出到 `70d1bcf`
+- 这是本会话**第一次真正提升帧率**

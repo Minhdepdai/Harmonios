@@ -37,6 +37,8 @@ struct HmFrameDiagnosticRecord {
     uint64_t bluePixels;
     uint64_t guestSessionId = 0;
     bool presented = true, replayed = false;
+    // False means pixel fields were not measured for this frame.
+    bool pixelMetricsSampled = true;
 };
 
 struct HmFrameProgress {
@@ -77,7 +79,7 @@ uint64_t hm_frame_fnv1a_64(const uint8_t *data, size_t size);
 // Returns the last N frame records (up to max_count).
 std::vector<HmFrameDiagnosticRecord> hm_frame_diagnostics_snapshot(size_t max_count = 32);
 
-// Summarizes only visible frames produced by the original Apple pipeline.
+// Summarizes only sampled visible frames produced by the original Apple pipeline.
 // Transparent frames, test pixels and repeated identical commits do not prove
 // an application first frame or a content update.
 HmFrameProgress hm_frame_diagnostics_progress_since(uint64_t starting_sequence);

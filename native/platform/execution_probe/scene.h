@@ -80,11 +80,24 @@ struct GuestSceneCalls {
         if (!object) return nullptr;
         const auto methodSelector = selector(name);
         const auto cls = getObjectClass(object);
-        if (!cls || !respondsToSelector(cls, methodSelector)) return nullptr;
+        if (!cls) return nullptr;
+        // Walk hot path: (class, selector) repeats across layers and frames.
+        // Cache the resolved IMP so each lookup costs one class fetch plus a
+        // hash hit instead of responds + getImplementation round trips.
+        struct Key { const void *cls; const void *sel; bool operator==(const Key &o) const { return cls == o.cls && sel == o.sel; } };
+        struct KeyHash { size_t operator()(const Key &k) const {
+            return std::hash<const void *>()(k.cls) ^ (std::hash<const void *>()(k.sel) << 7); } };
+        static thread_local std::unordered_map<Key, void *, KeyHash> cache;
+        const Key key{cls, methodSelector};
+        const auto found = cache.find(key);
+        if (found != cache.end()) return found->second;
+        if (!respondsToSelector(cls, methodSelector)) return nullptr;
         const auto implementation = getImplementation(cls, methodSelector);
         if (!implementation) return nullptr;
         const auto raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(implementation));
-        return reinterpret_cast<void *>(hm_pac_sign_pointer(raw, 0, 0));
+        const void *resolved = reinterpret_cast<const void *>(hm_pac_sign_pointer(raw, 0, 0));
+        cache.emplace(key, const_cast<void *>(resolved));
+        return const_cast<void *>(resolved);
     };
     void *callObject(void *receiver, const char *name) const {
         const auto methodSelector = selector(name);

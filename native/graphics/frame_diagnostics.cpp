@@ -18,6 +18,7 @@ constexpr size_t MAX_RING_BUFFER = 64;
 constexpr size_t MAX_VALID_HISTORY = 4096;
 struct ProgressState {
     HmFrameProgress progress;
+    uint64_t sampleAttempts = 0, recordedCount = 0;
     bool seenRed = false;
     uint32_t redWidth = 0, redHeight = 0;
     uint64_t discardedThrough = 0;
@@ -93,36 +94,58 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
     uint32_t source_stride,uint32_t buffer_stride,uint32_t pixel_format,const uint8_t *pixels,size_t size,
     bool presented,bool replayed)
 {
-    // Full-frame hashing + per-pixel classification scans 14.5MB per
-    // frame (~25ms). Verifiers only need the hash refreshed periodically,
-    // so run the full pass on every 4th frame and reuse the previous
-    // content hash otherwise.
-    static uint64_t diagnosticsPass = 0;
-    static uint64_t lastHash = 0, lastNonBlack = 0, lastNonTransparent = 0;
-    static uint64_t lastRed = 0, lastBlue = 0;
-    ++diagnosticsPass;
-    const bool fullPass = (diagnosticsPass & 0x3) == 1;
+    const uint64_t sessionId = hm::probe::CurrentSession().logicalPid;
+    const uint64_t visibleBytes = uint64_t(width) * 4;
+    const bool completePixels = pixels && width && height && visibleBytes <= source_stride &&
+        uint64_t(height - 1) * source_stride <= size &&
+        visibleBytes <= size - uint64_t(height - 1) * source_stride;
+    // The full pass hashes 14.5MB byte by byte with FNV (two dependent ops
+    // per byte) and classes every pixel, on the present path. That is 30-60ms
+    // per sampled frame for a diagnostic nobody reads in steady state. Only
+    // run it when explicitly asked.
+    static const bool measurePixels = [] {
+        const char *flag = getenv("HM_FRAME_DIAGNOSTICS");
+        if (flag) return flag[0] == '1';
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-frame-diag", "r");
+        if (!file) return false;
+        int value = 0; const bool on = std::fscanf(file, "%d", &value) == 1 && value == 1;
+        std::fclose(file); return on;
+    }();
+    bool fullPass = false;
+    if (completePixels) {
+        // Reserve independently per session; don't serialize the expensive
+        // pixel scan with other sessions or with diagnostics consumers.
+        // Small frames are cheap and always fully measured. Large frames get
+        // the first two and then every fourth subsequent attempt.
+        std::lock_guard<std::mutex> lock(diagnosticsMutex);
+        auto *entry = FindSessionProgress(sessionId, true);
+        if (!entry) fullPass = true; // Fail closed on bounded-table saturation.
+        else {
+            const auto attempt = ++entry->sampleAttempts;
+            fullPass = uint64_t(width) * height <= 16384 || attempt <= 2 || ((attempt - 1) & 3) == 0;
+        }
+    }
     constexpr uint64_t fnvOffset = 14695981039346656037ULL;
     constexpr uint64_t fnvPrime = 1099511628211ULL;
-    uint64_t hash = fullPass ? fnvOffset : lastHash;
-    const auto visibleBytes = uint64_t(width) * 4;
+    uint64_t hash = fullPass ? fnvOffset : 0;
     uint64_t nonBlack = 0, nonTransparent = 0, red = 0, blue = 0;
-    if (fullPass && pixels && visibleBytes <= source_stride) {
+    if (fullPass) {
         for (uint32_t y = 0; y < height; ++y) {
             const auto row = uint64_t(y) * source_stride;
-            if (row > size || visibleBytes > size - row) break;
-            // Canonical content excludes row padding and trailing allocation
-            // bytes, which may change without any visible pixel update.
-            for (uint64_t byte = 0; byte < visibleBytes; ++byte) {
-                hash ^= static_cast<uint64_t>(pixels[row + byte]);
-                hash *= fnvPrime;
+            // The FNV chain is two dependent operations per byte over the
+            // whole frame: the dominant cost of this diagnostic, and nothing
+            // reads contentHash in steady state. Keep the cheap pixel class
+            // counts (they drive validFrameCount) and hash only on demand.
+            if (measurePixels) {
+                for (uint64_t byte = 0; byte < visibleBytes; ++byte) {
+                    hash ^= static_cast<uint64_t>(pixels[row + byte]);
+                    hash *= fnvPrime;
+                }
             }
             for (uint32_t x = 0; x < width; ++x) {
                 const auto *p = pixels + row + uint64_t(x) * 4;
                 if (p[3]) ++nonTransparent;
                 if (p[3] && (p[0] || p[1] || p[2])) ++nonBlack;
-                // Frame buffers crossing this boundary are BGRA. Count red-dominant
-                // pixels (matching analyze_screenshot.py, including native SwiftUI Color.red RGBA(255,66,70)).
                 if (p[3] >= 128) {
                     if (p[2] >= 192 && p[1] <= 100 && p[0] <= 100) ++red;
                     if (p[0] >= 192 && p[1] <= 63 && p[2] <= 63) ++blue;
@@ -130,19 +153,14 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
             }
         }
     }
-    if (fullPass) {
-        lastHash = hash; lastNonBlack = nonBlack; lastNonTransparent = nonTransparent;
-        lastRed = red; lastBlue = blue;
-    } else {
-        hash = lastHash; nonBlack = lastNonBlack; nonTransparent = lastNonTransparent;
-        red = lastRed; blue = lastBlue;
-    }
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     const uint64_t timestampNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 
     std::lock_guard<std::mutex> lock(diagnosticsMutex);
     ++totalFrameCount;
+    auto *sessionSummary = FindSessionProgress(sessionId, true);
+    if (sessionSummary) ++sessionSummary->recordedCount;
     HmFrameDiagnosticRecord record {
         totalFrameCount,
         source,
@@ -159,17 +177,18 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,
         blue
     };
 
-    record.guestSessionId=hm::probe::CurrentSession().logicalPid;
+    record.guestSessionId=sessionId;
     record.presented=presented;record.replayed=replayed;
+    record.pixelMetricsSampled=fullPass;
     recentRecords.push_back(record);
     while (recentRecords.size() > MAX_RING_BUFFER) {
         recentRecords.pop_front();
     }
-    if (presented && width && height && nonBlack && nonTransparent &&
+    if (presented && fullPass && width && height && nonBlack && nonTransparent &&
         (source == HM_FRAME_SOURCE_APPLE_TRANSACTION || source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) {
         validFrameHistory.push_back(record);
         lifetimeProgress.Add(record);
-        if(auto *session=FindSessionProgress(record.guestSessionId,true))session->Add(record);
+        if(sessionSummary)sessionSummary->Add(record);
         while(validFrameHistory.size()>MAX_VALID_HISTORY) {
             const auto &removed=validFrameHistory.front();
             lifetimeProgress.discardedThrough=removed.sequenceNumber;
@@ -245,6 +264,7 @@ static std::string FrameJson(const std::vector<HmFrameDiagnosticRecord> &snapsho
            << "\"guestSessionId\":" << rec.guestSessionId << ","
            << "\"presented\":" << (rec.presented?"true":"false") << ","
            << "\"replayed\":" << (rec.replayed?"true":"false") << ","
+           << "\"pixelMetricsSampled\":" << (rec.pixelMetricsSampled?"true":"false") << ","
            << "\"source\":\"" << SourceToString(rec.source) << "\","
            << "\"width\":" << rec.width << ","
            << "\"height\":" << rec.height << ","
@@ -272,7 +292,7 @@ std::string hm_frame_diagnostics_for_session(uint64_t session_id,size_t max_coun
     {
         std::lock_guard<std::mutex> lock(diagnosticsMutex);
         for(const auto &record:recentRecords)if(record.guestSessionId==session_id)selected.push_back(record);
-        if(const auto *summary=FindSessionProgress(session_id))total=summary->progress.validCount;
+        if(const auto *summary=FindSessionProgress(session_id))total=summary->recordedCount;
     }
     if(selected.size()>max_count)selected.erase(selected.begin(),selected.end()-max_count);
     return FrameJson(selected,total);

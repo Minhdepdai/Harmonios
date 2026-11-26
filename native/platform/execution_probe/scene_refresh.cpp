@@ -6,6 +6,8 @@
 #include "ca_renderer_state.h"
 #include "bgra_frame.h"
 #include "frame_diagnostics.h"
+#include "render_performance.h"
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 
@@ -17,6 +19,8 @@ extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *scene
     char *error, size_t errorSize, void **outTexture);
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
+extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
+    size_t outputSize, uint32_t width, uint32_t height, uint32_t rowStride);
 extern "C" void hm_ca_renderer_release_texture(void *texture);
 #include <mutex>
 #include <unordered_map>
@@ -26,6 +30,53 @@ extern "C" void hm_ca_renderer_release_texture(void *texture);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 namespace {
+using namespace hm::graphics;
+
+RenderPerformanceMode ScenePerformanceMode()
+{
+    // The tool writes this control in the debug app's shared private files.
+    // Read once per process so each cold run uses a single experiment mode.
+    static const auto mode = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-performance", "r");
+        if (!file) return RenderPerformanceMode::off;
+        char value[32] {};
+        const int read = std::fscanf(file, "%31s", value);
+        std::fclose(file);
+        if (read != 1) return RenderPerformanceMode::off;
+        if (std::strcmp(value, "baseline") == 0) return RenderPerformanceMode::baseline;
+        if (std::strcmp(value, "skip-layer-layout") == 0) return RenderPerformanceMode::skipLayerLayout;
+        if (std::strcmp(value, "skip-layer-display") == 0) return RenderPerformanceMode::skipLayerDisplay;
+        return RenderPerformanceMode::off;
+    }();
+    return mode;
+}
+
+struct ScenePerformanceScope {
+    RenderPerformanceFrame *previous = activeRenderPerformance;
+    RenderPerformanceFrame frame;
+
+    explicit ScenePerformanceScope(const GuestSessionState &session)
+        : frame {session.logicalPid, session.g_guestBegin, 0, ScenePerformanceMode()}
+    {
+        if (frame.mode == RenderPerformanceMode::off) return;
+        static std::atomic<unsigned long long> nextId {1};
+        frame.id = nextId.fetch_add(1, std::memory_order_relaxed);
+        activeRenderPerformance = &frame;
+    }
+
+    ~ScenePerformanceScope()
+    {
+        activeRenderPerformance = previous;
+        if (!frame.id) return;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosPerf",
+            "frame_id=%{public}llu pid=%{public}d tid=%{public}ld guest=%{public}llu cache_base=%{public}llx mode=%{public}d layoutIfNeeded_count=%{public}llu layoutIfNeeded_total_ns=%{public}llu displayIfNeeded_count=%{public}llu displayIfNeeded_total_ns=%{public}llu",
+            frame.id, getpid(), syscall(SYS_gettid), (unsigned long long)frame.guest,
+            (unsigned long long)frame.cacheBase, static_cast<int>(frame.mode),
+            (unsigned long long)frame.layoutCount, (unsigned long long)frame.layoutNs,
+            (unsigned long long)frame.displayCount, (unsigned long long)frame.displayNs);
+    }
+};
+
 const char preparedImageKey = 0;
 const char preparedImageHashKey = 0;
 
@@ -411,13 +462,24 @@ void *PresentWorkerMain(void *argument)
             }
             continue;
         }
-        const size_t size = static_cast<size_t>(width) * height * 4;
+        // Align each readback row to 64 bytes: the tight 5088-byte rows are
+        // not word aligned, and the backend copies row by row.
+        static const bool alignRows = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-no-align-rows", "r");
+            if (!file) return true;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : true;
+        }();
+        const uint32_t tightStride = width * 4;
+        const uint32_t readStride = alignRows ? ((tightStride + 63u) & ~63u) : tightStride;
+        const size_t size = static_cast<size_t>(readStride) * (height - 1) + tightStride;
         bool ok = false;
         if (texture) {
             // Deferred readback: getBytes on the worker thread, then present.
             if (frame.size() != size) frame.resize(size);
             const auto readStart = std::chrono::steady_clock::now();
-            ok = hm_ca_renderer_readback_texture(texture, frame.data(), size, width, height) == 0;
+            ok = hm_ca_renderer_readback_texture_strided(texture, frame.data(), size, width, height,
+                readStride) == 0;
             const auto readDone = std::chrono::steady_clock::now();
             {
                 static unsigned readLogs = 0;
@@ -432,13 +494,14 @@ void *PresentWorkerMain(void *argument)
             }
             if (ok) {
                 const auto presented = hm_harmony_surface_present_layer_snapshot(
-                    frame.data(), size, width, height, width * 4);
+                    frame.data(), size, width, height, readStride);
                 ok = presented.success;
             }
             // Release the tenant keep and free the target texture for the
             // next render pass.
             hm_ca_renderer_release_texture(texture);
             slot.textureBusy.store(false, std::memory_order_release);
+            slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
         } else {
             if (frame.size() != size) { slot.failures.fetch_add(1, std::memory_order_relaxed); continue; }
             const auto presented = hm_harmony_surface_present_layer_snapshot(
@@ -468,9 +531,8 @@ bool EnsurePresentWorker(GuestSessionState &session)
     return true;
 }
 
-// Hands a retained texture to the worker, which performs getBytes and the
-// present. Returns false when the worker is still reading the previous
-// texture (the caller must then fall back to the synchronous path).
+// Hands an owned host backend texture handle to the presenter. The caller
+// retains ownership on failure and releases it after synchronous fallback.
 bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint32_t width, uint32_t height)
 {
     if (!texture) return false;
@@ -555,6 +617,11 @@ void StopPresentWorker(GuestSessionState &session)
     }
     slot.ready.notify_all();
     pthread_join(slot.thread, nullptr);
+    if (slot.texture) {
+        hm_ca_renderer_release_texture(slot.texture);
+        slot.texture = nullptr;
+        slot.textureBusy.store(false, std::memory_order_release);
+    }
     slot.started = false;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Async presenter stopped guest=%{public}llu submitted=%{public}llu completed=%{public}llu dropped=%{public}llu failures=%{public}llu",
@@ -590,6 +657,27 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         ~Pool() { if (object) calls.callObject(object, "drain"); }
     } pool {*this, callObject(callObject(getClass("NSAutoreleasePool"), "alloc"), "init")};
     if (!pool.object) return false;
+    ScenePerformanceScope performance(session);
+    const auto updateLayer = [&](void *target, bool layout) {
+        if (!target) return;
+        const char *method = layout ? "layoutIfNeeded" : "displayIfNeeded";
+        auto &frame = performance.frame;
+        if (!frame.id) {
+            callObject(target, method);
+            return;
+        }
+        const auto start = RenderPerformanceNow();
+        callObject(target, method);
+        const auto elapsed = RenderPerformanceNow() - start;
+        if (layout) {
+            ++frame.layoutCount;
+            frame.layoutNs += elapsed;
+        } else {
+            ++frame.displayCount;
+            frame.displayNs += elapsed;
+        }
+    };
+    RenderPerformancePhase prep("prepare");
     void *controller = callObject(window, "rootViewController");
     void *view = controller ? callObject(controller, "view") : nullptr;
     void *layer = callObject(view ? view : window, "layer");
@@ -606,8 +694,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (view) { assign(view, "setFrame:"); assign(view, "setBounds:"); }
         assign(layer, "setFrame:"); assign(layer, "setBounds:");
     }
-    callObject(window, "layoutIfNeeded");
-    if (view) callObject(view, "layoutIfNeeded");
+    updateLayer(window, true);
+    updateLayer(view, true);
     // A guest tap may have mutated SwiftUI state through a control callback.
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.
@@ -627,12 +715,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
             childTouched += relayout(child ? callObject(child, "view") : nullptr);
         }
-        callObject(window, "layoutIfNeeded");
-        if (view) callObject(view, "layoutIfNeeded");
+        updateLayer(window, true);
+        updateLayer(view, true);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Post-tap layout guest=%{public}llu root=%{public}d children=%{public}d/%{public}lu",
             (unsigned long long)session.logicalPid, rootTouched, childTouched, childCount);
     }
+    prep.finish();
     // ---- CG-direct fast path (opt-in: HM_CA_CG_DIRECT=1) -------------
     // Rasterizes the whole layer tree once into a CGBitmapContext instead
     // of walking per-layer, letting CARenderer encode the tree, reading the
@@ -739,8 +828,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             !session.sceneLastWalkHadDirty.load(std::memory_order_acquire) &&
             session.scenePaints.load(std::memory_order_relaxed) > 0) {
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
+        {
+            static std::atomic<unsigned> skipLogs {0};
+            if (skipLogs.fetch_add(1, std::memory_order_relaxed) < 6)
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
+                    "walk skip: postInput=%{public}d countdown=%{public}u needsFrame=%{public}d geom=%{public}d lastDirty=%{public}d",
+                    int(postInput), unsigned(session.sceneUpdatePaintCountdown),
+                    int(session.sceneNeedsFrame.load(std::memory_order_acquire)),
+                    int(session.guestSurfaceGeometryChanged.load(std::memory_order_acquire)),
+                    int(session.sceneLastWalkHadDirty.load(std::memory_order_acquire)));
+        }
         return true;
     }
+    RenderPerformancePhase walk("walk");
     bool backingReady = true;
     const auto paintStageStart = std::chrono::steady_clock::now();
     // Dirty-rect collection: physical-pixel rects of layers that moved or
@@ -749,7 +849,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // keep the previous frame. Empty set = nothing changed = skip paint.
     std::vector<std::array<uint32_t, 4>> dirtyRects;
     static std::mutex frameDiffMutex;
-    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; };
+    // `moving` is learned from the previous frame: a layer whose presentation
+    // frame differed from its model frame is queried again next frame. The
+    // first `bootstrapFrames` paints after a tap query everything so the flag
+    // gets seeded; without that seed a layer that starts moving while clean is
+    // skipped forever.
+    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
     static std::unordered_map<void *, FrameRecord> lastWindowFrames;
     static uint64_t frameGeneration = 0;
     const uint64_t thisGeneration = ++frameGeneration;
@@ -794,8 +899,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
             }
         }
-        void *delegate = callObject(current, "delegate");
-        void *text = delegate && lookup(delegate, "text") ? callObject(delegate, "text") : nullptr;
+        // delegate/text are only used by the rate-limited text audit below;
+        // reading them unconditionally cost 2-3 objc round trips per layer
+        // per frame (~0.2ms each) for a 16-shot diagnostic.
+        const bool auditThisLayer = session.sceneLayerAudits.load(std::memory_order_relaxed) < 16;
+        void *delegate = auditThisLayer ? callObject(current, "delegate") : nullptr;
+        void *text = (auditThisLayer && delegate && lookup(delegate, "text"))
+            ? callObject(delegate, "text") : nullptr;
         using NeedsDisplay = bool (*)(void *, void *);
         const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
         const bool dirty = needs && needs(current, selector("needsDisplay"));
@@ -815,8 +925,20 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             facts.scale = scaleMethod(current, selector("contentsScale"));
             facts.scaleValid = true;
         }
-        callObject(current, "layoutIfNeeded");
-        callObject(current, "displayIfNeeded");
+        if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
+            updateLayer(current, true);
+        // displayIfNeeded redraws backing stores; the deferred renderer reads
+        // the committed tree, so skip it here and let the encode see the same
+        // content. Layout (geometry) stays.
+        static const bool skipDisplayDeferred = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-display", "r");
+            if (!file) return true;
+            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+            std::fclose(file); return parsed ? value == 1 : true;
+        }();
+        if (!skipDisplayDeferred &&
+                performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
+            updateLayer(current, false);
         if (text && session.sceneLayerAudits.fetch_add(1, std::memory_order_relaxed) < 16) {
             using Dlsym = void *(*)(void *, const char *);
             const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -854,11 +976,37 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // moves, and the update rect must follow the pixels.
         float px = wx, py = wy, pw = ww, ph = wh;
         bool havePresentation = haveFrame;
+        static const bool presentationAlways = [] {
+            const char *flag = getenv("HM_CA_ALWAYS_PRESENTATION");
+            return flag && flag[0] == '1';
+        }();
+        static const unsigned bootstrapFrames = [] {
+            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-bootstrap-frames", "r");
+            if (!file) return 2u;
+            unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+            std::fclose(file); return parsed ? value : 2u;
+        }();
+        // Both places that arm the countdown (scene_events.cpp dispatch and
+        // scene_render.cpp) set it to 60; keep this in step with them.
+        const auto countdown = session.sceneUpdatePaintCountdown;
+        const unsigned totalCountdown = 60;
+        const bool bootstrapping = countdown != 0 && (totalCountdown - countdown) < bootstrapFrames;
+        bool wereMoving = false;
+        if (!presentationAlways && !bootstrapping) {
+            std::lock_guard<std::mutex> lock(frameDiffMutex);
+            const auto previousRecord = lastWindowFrames.find(current);
+            wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
+        }
+        const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving;
+        bool frameDiffersFromModel = false;
+        if (queryPresentation)
         if (const auto presentation = callObject(current, "presentationLayer")) {
             if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookup(presentation, "frame"))) {
                 const auto pf = pFrameMethod(presentation, selector("frame"));
                 const float cx = ox + pf.origin.x, cy = oy + pf.origin.y;
                 if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
+                    frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
+                        std::abs(pf.size.width - ww) > 0.5f || std::abs(pf.size.height - wh) > 0.5f;
                     px = cx; py = cy; pw = pf.size.width; ph = pf.size.height;
                 }
             }
@@ -879,10 +1027,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                         std::abs(it->second.rect[2] - pw) > 0.5f ||
                         std::abs(it->second.rect[3] - ph) > 0.5f;
                     previous = it->second.rect;
-                    it->second = {key, thisGeneration};
+                    it->second = {key, thisGeneration, frameDiffersFromModel};
                 } else {
                     if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration});
+                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration, frameDiffersFromModel});
                     // A layer seen for the first time (SwiftUI inserted it,
                     // e.g. the tap that grows the tree 16 -> 32 layers) must
                     // repaint its area; without this the region render was
@@ -927,6 +1075,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
     }
     const auto walkDone = std::chrono::steady_clock::now();
+    walk.finish();
 
     // Idle skip: when the walk found no changed layer (frame diff, rasterize
     // or dirty rect) and the surface already holds a frame, the entire
@@ -944,9 +1093,20 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // ~75-190ms pass reproducing an identical image (measured: paint 4-6).
     // After two consecutive dirty-free passes the transition is over, so
     // end the countdown early and let the idle skip take over.
+    // Eight dirty-free passes: the switch thumb settles against the
+    // published animation, and cutting too early froze it at the previous
+    // position (four passes gave about 6-7 of 10 correct once publish-all
+    // was in; eight gives 10/10 on two cold starts). Override with
+    // harmonios-cut-streak for experiments.
+    static const unsigned cutStreak = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-cut-streak", "r");
+        if (!file) return 8u;
+        unsigned value = 8; const bool parsed = std::fscanf(file, "%u", &value) == 1;
+        std::fclose(file); return parsed ? value : 8u;
+    }();
     if (!postInput && dirtyRects.empty()) {
         const auto idleStreak = session.sceneIdleDirtyStreak.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (idleStreak >= 2 && session.sceneUpdatePaintCountdown) {
+        if (idleStreak >= cutStreak && session.sceneUpdatePaintCountdown) {
             session.sceneUpdatePaintCountdown = 0;
             session.sceneCountdownCutEarly.fetch_add(1, std::memory_order_relaxed);
         }
@@ -966,19 +1126,37 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // ON: flush dropped to 0.0ms but CARenderer's own beginFrame absorbed
     // the work (render 170-1000ms), so the cost merely moved. Flush must
     // stay; the opt-in is kept only to re-check on other fixtures.
+    static const bool asyncReadback = [] {
+        const char *flag = getenv("HM_CA_SYNC_READBACK");
+        return !(flag && flag[0] == '1');
+    }();
     static const bool skipFlush = [] {
         const char *flag = getenv("HM_CA_SKIP_FLUSH");
         return flag && flag[0] == '1';
     }();
-    if (!skipFlush) callObject(getClass("CATransaction"), "flush");
+    // In deferred mode the worker renders the retained layer directly, so
+    // the transaction commit is not what feeds it; skip the flush there and
+    // see whether beginFrame absorbs the cost as before.
+    static const bool skipFlushDeferred = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-flush-deferred", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed ? value == 1 : true;
+    }();
+    if (!skipFlush && !(skipFlushDeferred && asyncReadback &&
+            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2)) {
+        RenderPerformancePhase flush("flush");
+        callObject(getClass("CATransaction"), "flush");
+    }
     const auto flushDone = std::chrono::steady_clock::now();
     const auto priorPaints = session.scenePaints.load(std::memory_order_relaxed);
-    // The switch audit walks the layer tree with model+presentation
-    // rect reads per switch layer (~40-120ms) — a diagnostic, not part
-    // of the frame. Run it on the first paint after a tap and every 16th
-    // paint; continuous post-tap painting would otherwise pay it 60×.
-    if ((!priorPaints || session.scenePainting) ||
-            (postInput && session.scenePaints.load(std::memory_order_relaxed) % 16 == 1)) {
+    // Diagnostics must be explicitly enabled: scenePainting is true during
+    // normal refresh and cannot be used as a signal to run this tree walk.
+    static const bool auditSwitch = [] {
+        const char *flag = std::getenv("HM_CA_SWITCH_AUDIT");
+        return flag && flag[0] == '1';
+    }();
+    if (auditSwitch && (!priorPaints || (postInput && priorPaints % 16 == 1))) {
         AuditSwitchLayers(*this, layer, priorPaints + 1);
     }
     const size_t size = static_cast<size_t>(width) * height * 4;
@@ -1073,11 +1251,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Deferred readback: when the presenter worker is idle, render without
     // copying pixels out and let the worker do getBytes + present. This
     // takes the 25-30ms synchronous readback off the guest main thread.
-    static const bool asyncReadback = [] {
-        const char *flag = getenv("HM_CA_SYNC_READBACK");
-        return !(flag && flag[0] == '1');
-    }();
-    if (asyncReadback && !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
+    // Two concurrent targets: hand frame N's texture to the worker while
+    // frame N+1 renders into the second CARenderer target. inFlight caps
+    // the pipeline at two so a slow readback cannot back up the main
+    // thread behind three frames of stale animation.
+    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2 &&
+            !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
+        session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
         const int deferredResult = hm_ca_renderer_render_layer_deferred(layer, nullptr, width, height,
             logicalWidth, logicalHeight, error, sizeof(error), &renderedTexture);
@@ -1109,6 +1289,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // synchronous render below.
         if (renderedTexture) hm_ca_renderer_release_texture(renderedTexture);
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
+        session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
     const int renderResult = regionRender
         ? hm_ca_renderer_render_layer_region(layer, nullptr, width, height, logicalWidth, logicalHeight,
