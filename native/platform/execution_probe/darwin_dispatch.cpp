@@ -179,14 +179,20 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
 #if defined(HM_HAS_AOT_TARGET)
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x491407cULL) {
+    // Three lifecycle boundaries share one packed instruction. Testing the
+    // instruction once and then the guest offsets keeps the four byte compares
+    // off the two hot paths that reach them twenty thousand times a second -
+    // the TLS hook below and the dispatch that follows - where none of the three
+    // can match, since they only ever fire once each at startup.
+    if (instruction == 0xd43fffc0U) {
+    if (pc == guestBegin + 0x491407cULL) {
         // UIApplicationMain is observed only: sharedApplication is still nil at
         // this early point, so scene creation belongs at CFRunLoopRun below.
         state.pc = pc + 4;
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x6d8d68ULL) {
+    if (pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
         if (sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
@@ -201,7 +207,7 @@ bool DispatchDarwinTrap(int number, void *context)
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    if (instruction == 0xd43fffc0U && pc == guestBegin + 0x2eaff690ULL) {
+    if (pc == guestBegin + 0x2eaff690ULL) {
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
@@ -216,6 +222,7 @@ bool DispatchDarwinTrap(int number, void *context)
         }
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
+    }
     }
     if (activeApp && pc == reinterpret_cast<uintptr_t>(activeApp) + HM_TARGET_ENTRY_OFFSET) {
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
