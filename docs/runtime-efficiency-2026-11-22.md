@@ -10002,3 +10002,61 @@ c4460ad 的 paint 比旧版快得多，但 fps 只提升 38%，因为受限于**
 
 - **新基线**：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps，有完整诊断）
 - 工作区：`native/` `runtime/` `harmonios/` 已检出到 c4460ad
+
+## 真正的瓶颈：TLS trap 吃掉主线程（第 69 轮）
+
+### 数据
+
+用 c4460ad 版本（PASS 3/4，有完整诊断）实测：
+
+| 场景 | TLS trap | paints |
+| --- | ---: | ---: |
+| 空闲 10 秒 | **0 次** | 0 |
+| 动画 4.5 秒 | **42,600 次（9,367/s）** | 8 |
+
+**每帧平均 5,325 次 trap。** 而一次 paint 只要 95ms。
+
+### 机理
+
+客体代码访问 thread-local storage 时，指令被改写成 trap（SIGILL/SIGTRAP），
+每次都要进完整信号处理器：读指令、解码、写回寄存器、跳过指令、检查各种条件。
+
+```cpp
+// darwin_dispatch.cpp:230
+if ((inCache || inBootstrap || InAppCode(pc)) && !stopping) {
+    const auto reg = (instruction >> 5) & 31;
+    if (reg != 31) state.regs[reg] = GuestTsdBase(proc);   // 核心工作
+    state.pc = pc + 4;
+    const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, ...);
+    // 之后还有 20+ 行条件检查、日志、可能的 trampoline 跳转
+}
+```
+
+若单次 trap 约 10μs，5,325 次就是 **53ms**——已接近 paint 的 95ms。
+
+**主线程 84.6% CPU 但只画 8 帧，原因就在这里：时间花在 trap 上，不在渲染上。**
+
+### 这解释了「paints 饥饿」
+
+目标里说"UIKit updates ~26fps 但 paints 饥饿，132s 仅 3 帧"：
+
+- guest 自己的更新循环确实在跑（26fps）
+- 但每次更新都要穿过数千次 TLS trap
+- 主线程被占满，**每次 `SceneBeforeWaiting` 回调之间隔了很久**
+- 所以我们只被要求画 8 次/4.5 秒
+
+### 优化方向（明确）
+
+| 方向 | 可行性 |
+| --- | --- |
+| **减少 trap 路径的工作量** | 高 —— trap 处理里有日志、条件检查可以精简 |
+| 把 TLS 值缓存到寄存器（避免每层调用都 trap） | 中 —— 需要改客体代码或 AOT |
+| 降低 trap 密度 | 低 —— 客体代码决定 |
+
+**最直接的一条**：trap 处理器里的 `appCodeExecuted` 检查、`sceneInjectionAllowed`
+条件、日志分支，在热路径上每秒执行 9,367 次，可以简化。
+
+### 状态
+
+- 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps，paint 95ms）
+- 已排除 14 个假设，找到真正的瓶颈
