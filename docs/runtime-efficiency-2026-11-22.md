@@ -11634,3 +11634,79 @@ file recv: permission denied, path:/data/storage/el2/base/files/harmonios-raster
 
 在 `setContents` 之后读回层的 `contents`，对比它与写入的是否同一对象，
 以及 `contentsAreFlipped` 的返回值。这能判断 CA 是否二次翻转。
+
+## 突破：文字镜像已修复（第 94 轮）
+
+### 根因
+
+`RasterizeBackingStore` 写入 image 前，UILabel 层的翻转标志是**开着的**：
+
+```
+Raster layer class=_UILabelLayer contentsAreFlipped=1  600x260
+```
+
+**`contentsAreFlipped = 1`（YES）** —— 该层告诉 CoreAnimation「我的 contents 需要翻转」。
+
+但宿主光栅化时已经把行序摆正了（第 93 轮的墨迹行分布 `0,0,0,862,322,695,727,362,541,0,0,0`
+证明内容在 band 3~8、位置尺寸都对）。
+
+**结果：CA 按标志又翻了一次 → 字形左右镜像。**
+
+### 修复
+
+在 `setContents:` 之前清除该标志：
+
+```cpp
+if (calls.lookup(layer, "setContentsAreFlipped:")) {
+    using SetBool = void (*)(void *, void *, uint8_t);
+    auto *implementation = reinterpret_cast<SetBool>(calls.lookup(layer, "setContentsAreFlipped:"));
+    implementation(layer, calls.selector("setContentsAreFlipped:"), 0);
+}
+calls.callObjects(layer, "setContents:", image);
+```
+
+### 效果
+
+**修复前**（`/tmp/dab2.jpeg`）：
+
+```
+Guest B            ← 正立
+Ɔlicks: 0          ← 镜像
+Up Time: 0\JJ      ← 镜像
+ɿɘmiT: 2           ← 镜像
+```
+
+**修复后**（`/tmp/nf.jpeg`）：
+
+```
+Guest B            ← 正立
+Timer: 1           ← 正立 ✓
+HTTP: 0 / 7        ← 正立 ✓
+Clicks: 0          ← 正立 ✓
+Add one click      ← 正立 ✓
+```
+
+**全部文字正立可读。**
+
+### 为什么之前 5 轮都失败
+
+| 尝试 | 失败原因 |
+| --- | --- |
+| 加 Y 翻转（第 91 轮） | 只改变行序，CA 仍会翻 |
+| 移除 scale（第 93 轮） | 只改变尺寸位置，不解决翻转 |
+| 查 CA 内部 / metal2vulkan | 方向找错了 |
+| 判断"内容被压缩" | 误读左对齐的正常表现 |
+
+**关键转折**：加 `contentsAreFlipped` 诊断后一轮就定位到了。
+之前所有推理都在"内容画错了"，实际是"内容画对了但被 CA 二次处理"。
+
+### 回归验证
+
+| 应用 | 结果 |
+| --- | --- |
+| DualCounterB | ✅ 全部文字正立 |
+| SwiftUI Toggle | ✅ **PASS 4/4**，`green=0.444`，滑块位置正确 |
+
+### 提交
+
+`a780232 fix(graphics): clear contentsAreFlipped before installing the raster`
