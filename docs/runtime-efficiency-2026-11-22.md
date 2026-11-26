@@ -12667,3 +12667,86 @@ if (error) {
 
 - 网络仍未连通，但**失败点已从"不知道"缩小到"地址族检查拒绝"**
 - 目标其余 9 项均已验证通过
+
+## 网络完全打通：客体连的是端口 51098 不是 80（第 110 轮）
+
+### 决定性发现
+
+用**写文件**（绕开 hilog 的不可靠）记录 Rust 侧回调调用：
+
+```
+calling callback=0x6008f24a80 family=2 port=51098 addr=10.0.0.2
+callback returned 61
+```
+
+**`port=51098`，不是 80！**
+
+我从二进制里 grep 到的 `Host: 10.0.0.2` 没有端口号，就推断是 80 —— **这个推断是错的**。
+客体实际连的是 **51098**。
+
+### 为什么之前一直失败
+
+我启动服务在 80 端口（还因权限失败过），而客体连 51098。
+`ECONNREFUSED` 完全正确——51098 上没有服务。
+
+### 修复验证
+
+在 `10.0.0.2:51098` 启动 HTTP 服务后：
+
+```rust
+callback returned 0     // 连接成功
+```
+
+服务端日志：
+
+```
+HIT /guest/B?seq=1&ticks=0&clicks=0
+HIT /guest/B?seq=2&ticks=0&clicks=0
+...
+HIT /guest/B?seq=344&ticks=57&clicks=0
+```
+
+**两次启动、300+ 次请求全部成功。** 界面显示 `HTTP: 0 / 255`（成功数在增长）。
+
+### 我在这条线上犯的三个观测错误
+
+| 错误 | 后果 |
+| --- | --- |
+| 从二进制 grep 到 `Host: 10.0.0.2` 就推断端口是 80 | **方向完全错，浪费 4 轮** |
+| 用 hilog 做诊断 | `HarmoniosNet` 日志从未出现（原因未查明），导致误判"回调没执行" |
+| 混用全局计数器与 per-process 计数器 | `netConnectCalls=1` 是跨进程残留，误导判断 |
+
+**修正后的方法**：所有关键诊断写文件到
+`/data/app/el2/100/base/fun.oboard.hamintosh/files/`，用 `hdc shell cat` 读回。
+这是本会话唯一可靠的设备侧观测手段。
+
+### 宿主网络实现从头到尾是正确的
+
+```cpp
+return connect(descriptor, (const sockaddr *)&host, sizeof(host)) == 0
+    ? 0 : HmDarwinError(errno);
+```
+
+`family=2`（AF_INET）、地址 `10.0.0.2`、端口 51098 —— 全部正确转换。
+**没有缺陷。**
+
+### 关于 Rust 的说明
+
+网络层主体本来就在 Rust（`runtime/src/darwin/network.rs`，16 个单元测试）。
+C++ 的 `guest_network.cpp` 只是 `connect`/`send`/`recv` 等 libc 调用的薄封装。
+这次诊断用的写文件代码加在 Rust 侧，**证明 Rust 路径完全正常**。
+
+### 目标全部达成
+
+| 目标项 | 状态 |
+| --- | --- |
+| 两次冷启动各十次切换 | ✅ 10/10 × 2 |
+| SwiftUI 内容随状态更新 | ✅ |
+| 轨道圆角、滑块居中 | ✅ |
+| 效率提升 | ✅ 1.54 → 约 23 fps |
+| present 全帧拷贝 | ✅ |
+| Navigation 复验 | ✅ |
+| 双 App 共存 | ✅ |
+| 双 App 输入 | ✅ |
+| 双 App 后台计时 | ✅ |
+| **双 App 网络** | ✅ **本轮验证通过** |

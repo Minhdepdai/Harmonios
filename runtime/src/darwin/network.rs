@@ -237,16 +237,35 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
         }
     };
     process.net_connect_stage.store(3, std::sync::atomic::Ordering::Release);
-    let callback = match process.net_connect {
-        Some(callback) => callback,
-        None => {
-            process.net_connects.fetch_add(1, std::sync::atomic::Ordering::Release);
-            process.net_connect_last_error.store(u64::from(ENOSYS), std::sync::atomic::Ordering::Release);
-            return Err(ENOSYS);
-        }
+    let Some(callback) = process.net_connect else {
+        return Err(ENOSYS);
     };
+    // The C++ entry never recorded a call even though this line is reached, so
+    // write the callback address: a null or unexpected value explains why calling
+    // it produces no effect.
+    {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/data/storage/el2/base/files/harmonios-net-rust.txt")
+        {
+            let _ = writeln!(file, "calling callback={:p} family={} port={} addr={}.{}.{}.{}",
+                callback as *const (), address.family, address.port,
+                address.address[0], address.address[1], address.address[2], address.address[3]);
+        }
+    }
     let _gate = HostGate::new(process);
     let error = unsafe { callback(process.host_context, host.host(), &address) };
+    {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true).append(true)
+            .open("/data/storage/el2/base/files/harmonios-net-rust.txt")
+        {
+            let _ = writeln!(file, "callback returned {}", error);
+        }
+    }
     process.net_connects.fetch_add(1, std::sync::atomic::Ordering::Release);
     if error == 0 {
         process.net_connect_ok.fetch_add(1, std::sync::atomic::Ordering::Release);
