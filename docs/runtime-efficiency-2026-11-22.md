@@ -11844,3 +11844,69 @@ b: status=running（scenePaints=0）
 
 **下一步必须先确定第 3 点**：`Backing pixels audit` 只出现 1-2 次，
 而界面上有 3 行文字。如果统计行不走这条路径，那我改的根本不是它的代码。
+
+## 找到真正执行的代码，但翻转仍无效（第 98 轮）
+
+### 8 轮都在改错误的文件
+
+| 日志 | 来源文件 |
+| --- | --- |
+| `Rasterized _UILabelLayer (CABackingStore)` | **`scene_render.cpp:1205`** |
+| `Backing pixels audit` | `scene_refresh.cpp`（改了 8 轮） |
+
+**真正执行光栅化的是 `scene_render.cpp`**，我一直在改 `scene_refresh.cpp`。
+
+### scene_render.cpp 的原始代码
+
+```cpp
+size_t bw = bounds.w * 2, bh = bounds.h * 2;
+void *bctx = createBitmapCtx(nullptr, bw, bh, 8, bw*4, cs, 0x2002);
+if (scale) scale(bctx, 2.0, 2.0);          // 放大 2 倍
+callObjects(curLayer, "renderInContext:", bctx);   // ← 没有 Y 翻转
+void *img = makeImg(bctx);
+callObjects(curLayer, "setContents:", img);
+```
+
+### 尝试：加 Y 翻转
+
+```cpp
+if (translateCtx && scaleCtx) {
+    translateCtx(bctx, 0, double(bh));
+    scaleCtx(bctx, 1, -1);
+}
+```
+
+验证结果：
+- 符号**存在**（`translate=0x600fd394cc scale=0x600fd39514`）
+- 翻转**执行了**
+- **但 `darkCount` 完全不变**（339 / 544 / 1790 一模一样）
+
+**结论：`renderInContext` 内部重置了 CTM**，在它之前设置的变换无效。
+
+### 这是关键知识
+
+`UIView.drawViewHierarchyInRect:afterScreenUpdates:` 和 `CALayer.renderInContext:`
+都会在内部保存/恢复 graphics state，**外部设置的 CTM 被覆盖**。
+
+所以要改变最终图像方向，必须**在渲染完成之后**处理像素数据，而不是设置 CTM。
+
+### 正确的修法
+
+光栅化完成后，直接对 `lbuf` 像素做行翻转再创建 image：
+
+```cpp
+const auto *lbuf = getData(bctx);
+// 按行翻转像素
+for (size_t y = 0; y < bh/2; ++y) {
+    swap rows y and bh-1-y
+}
+void *img = makeImg(bctx);
+```
+
+或者用 `CGBitmapContextCreateImage` 之前先 `memcpy` 到一个反向排列的缓冲区。
+
+### 状态
+
+- 工作区已回退干净
+- 文字镜像仍未解决
+- 但**终于找对了文件**（`scene_render.cpp`），并确认了"CTM 无效"这个关键约束
