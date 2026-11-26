@@ -10060,3 +10060,58 @@ if ((inCache || inBootstrap || InAppCode(pc)) && !stopping) {
 
 - 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps，paint 95ms）
 - 已排除 14 个假设，找到真正的瓶颈
+
+## 两次 trap 优化无效，瓶颈在 runloop 回调频率（第 70 轮）
+
+### 尝试 1：重排 TLS trap 热路径条件
+
+把最便宜、最常为 false 的 `g_guestTouchPending` 提到最前，其余四个原子读只在它为真时才检查。
+
+结果：帧率 0.9-1.7 fps（基线 1.0-1.7），**无改善**。trap 数从 42,600 降到 42,237，几乎不变。
+
+### 尝试 2：InAppCode 加范围缓存
+
+原来每次 trap 都线性遍历 `HM_TARGET_SEGMENT_COUNT` 个段。加了 `[low, high]` 边界预判。
+
+结果：帧率 1.1-1.8 fps，**无改善**。
+
+### 决定性数据：瓶颈不在 trap 处理速度
+
+| 场景 | TLS trap | runloop 回调 | paints |
+| --- | ---: | ---: | ---: |
+| 空闲 5 秒 | 0 | 0 | 0 |
+| 动画 5 秒 | 42,237 | **2** | 9 |
+
+**42,237 次 trap 只换来 2 次 runloop 回调。**
+
+即使把 trap 处理优化到 0 成本，runloop 回调仍然只有 2 次，paints 仍然上不去。
+
+### 真正的瓶颈
+
+我们的绘制 hook 挂在 `kCFRunLoopBeforeWaiting`。**客体在一次点击后只进这个状态 2 次。**
+
+trap 是客体在**计算**（可能是动画插值、布局），它不回到 runloop，
+所以我们的 hook 不被调用。
+
+### 这解释了为什么优化 trap 无效
+
+trap 处理快或慢，都不改变"runloop 只被进入 2 次"这个事实。
+优化的对象错了。
+
+### 正确的方向
+
+必须让绘制不依赖 runloop 的 BeforeWaiting：
+
+1. **挂在更频繁的活动上**：`kCFRunLoopBeforeSources`、`kCFRunLoopAfterWaiting`，
+   或给 runloop 加一个高频 `CFRunLoopTimer`
+2. **或让驱动线程主动触发绘制**（现在的 display driver 只投递事件，
+   不直接调 `RefreshEstablishedWindow`）
+
+方向 2 更可控：`DisplayWorker` 每 16ms 跑一次，可以在那里直接触发绘制，
+不必等 guest 的 runloop。
+
+### 状态
+
+- 基线：`artifacts/fix/c4460ad-both`（PASS 3/4，2.13 fps）
+- 本轮两个优化保留（无害但无效），需决定是否保留
+- 已排除 14 个假设 + 2 个优化方向
