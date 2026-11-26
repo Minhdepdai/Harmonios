@@ -1397,7 +1397,22 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if unsafe { clock(process.host_context, 0, &mut now) } != 0 {
         return None;
     }
-    let port = process.ports.expired_timer_for_receive(receive_port, now)?;
+    // A timer that is armed and never fires is a comparison problem until proven
+    // otherwise: the deadline comes from the guest and "now" from the host clock,
+    // so they have to share a time base. Record both the first few times a receive
+    // runs with no due timer, which is exactly the idle case.
+    let port = match process.ports.expired_timer_for_receive(receive_port, now) {
+        Some(port) => port,
+        None => {
+            {
+                static NO_DUE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if NO_DUE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                    crate::darwin::note_timer_probe(now, process.ports.earliest_timer_deadline(receive_port));
+                }
+            }
+            return None;
+        }
+    };
     let layout = local_receive_layout(process, frame)?;
     let trailer = requested_trailer(a[1])?;
     if layout.capacity < 48 + trailer {

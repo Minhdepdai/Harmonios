@@ -113,6 +113,10 @@ pub struct Process {
     pub(crate) event_pending: AtomicU32,
     pub(crate) touch_pending: std::sync::atomic::AtomicBool,
     pub(crate) timer_deliveries: AtomicU64,
+    /// Times the guest asked for a timer. Compared with deliveries, this says
+    /// whether a timer that stopped firing was never re-armed or was armed and
+    /// then not delivered - two different bugs with two different fixes.
+    pub(crate) timer_arms: AtomicU64,
     pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
     pub(crate) ports: crate::mach::Space,
@@ -271,6 +275,7 @@ impl Process {
             event_pending: AtomicU32::new(0),
             touch_pending: std::sync::atomic::AtomicBool::new(false),
             timer_deliveries: AtomicU64::new(0),
+            timer_arms: AtomicU64::new(0),
             core_animation_reply_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
             // These rights refer to this task, its bootstrap thread and its host.
@@ -1808,6 +1813,36 @@ pub unsafe extern "C" fn hm_process_set_touch_pending(process: *mut Process, pen
 }
 
 /// Successful kernel timer receives, not a host frame clock or guest callback count.
+#[no_mangle]
+/// Record a receive that found no due timer, with the two values that decide it.
+pub(crate) fn note_timer_probe(now: u64, deadline: Option<u64>) {
+    TIMER_PROBE_NOW.store(now, Ordering::Release);
+    TIMER_PROBE_DEADLINE.store(deadline.unwrap_or(0), Ordering::Release);
+    TIMER_PROBE_VALID.store(1, Ordering::Release);
+}
+
+pub(crate) static TIMER_PROBE_NOW: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TIMER_PROBE_DEADLINE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TIMER_PROBE_VALID: AtomicU64 = AtomicU64::new(0);
+
+/// Values from the last receive that found no due timer: host now, guest deadline.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_timer_probe(out: *mut u64, capacity: usize) -> bool {
+    if out.is_null() || capacity < 3 || TIMER_PROBE_VALID.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    out.add(0).write(TIMER_PROBE_NOW.load(Ordering::Acquire));
+    out.add(1).write(TIMER_PROBE_DEADLINE.load(Ordering::Acquire));
+    out.add(2).write(1);
+    true
+}
+
+/// How many times the guest asked the runtime to arm a timer.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_timer_arm_count(process: *const Process) -> u64 {
+    process.as_ref().map_or(0, |p| p.timer_arms.load(Ordering::Acquire))
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hm_process_timer_delivery_count(process: *const Process) -> u64 {
     process.as_ref().map_or(0, |p| p.timer_deliveries.load(Ordering::Acquire))

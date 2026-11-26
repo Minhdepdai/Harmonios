@@ -12126,3 +12126,71 @@ Clicks: 0 → 3
 | **双 App 后台计时** | ❌ 未测 | ❌ **计时器空闲不推进** |
 | **双 App 网络** | ❌ 未测 | ⏸ **无 IPA，未验证** |
 | **双 App 输入** | ❌ 未测 | ✅ **本轮通过** |
+
+## 后台计时缺陷的诊断：定时器被 arm 但从不投递（第 102 轮）
+
+### 关键数据
+
+| 指标 | 空闲 12 秒的变化 |
+| --- | --- |
+| `timerArms` | 15 → **52（+37）** |
+| `timerReceives` | **完全不变** |
+
+**客体在持续重新 arm 定时器，但一次都没有投递。**
+
+这排除了"客体不再 arm"这个可能。
+
+### 时钟诊断
+
+```
+timerNow      = 48,587,440,607,031   （纳秒，约 48587 秒）
+timerDeadline = 0                     （当前无待触发定时器）
+timerArms     = 27
+```
+
+**`timerNow` 的单位是纳秒，量级正常。**
+
+但 `timerDeadline = 0` 说明**没有留下待触发的定时器**——
+arm 之后很快就被消费或取消了，而 `timerReceives` 又没增长。
+
+### 新增的诊断能力
+
+| 字段 | 含义 |
+| --- | --- |
+| `timerArms` | 客体调用 `mk_timer_arm` 的次数 |
+| `timerNow` | 最后一次"无到期定时器"时宿主时钟的值 |
+| `timerDeadline` | 同一时刻最早的待触发 deadline |
+
+**这套诊断的价值**：以后遇到"定时器不触发"的问题，
+`timerArms` 与 `timerReceives` 的对比能立刻区分是"没 arm"还是"arm 了不投递"。
+
+### 定位到的代码
+
+`receive` 的阻塞循环（`xpc.rs:1472`）：
+
+```rust
+loop {
+    if let Some(result) = receive_ready(process, frame, vector) { return Some(result); }
+    // ...
+    let (epoch, _) = process.xpc.ready.wait_timeout(epoch, Duration::from_millis(20));
+}
+```
+
+每 20ms 检查一次，逻辑是通的。`receive_timer_once` 里：
+
+```rust
+let port = process.ports.expired_timer_for_receive(receive_port, now)?;
+```
+
+`expired_timer_for_receive` 比较 `deadline <= now`。**如果 deadline 为 0 就永远不投递。**
+
+而 `cancel_timer` 会把 deadline 清零，只应该在投递时调用。
+
+**下一步**：确认 arm 之后到 deadline 变 0 之间发生了什么——
+是客体自己 cancel 了，还是投递路径意外清空了。
+
+### 状态
+
+- 工作区含诊断代码（`timerArms` / `timerNow` / `timerDeadline`）
+- **后台计时仍未修复**
+- 双 App 网络上仍未验证（无 netecho IPA）

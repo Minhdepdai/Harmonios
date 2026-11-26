@@ -381,6 +381,30 @@ impl Space {
         0
     }
 
+    /// Earliest armed deadline reachable from this receiver, for diagnosis only.
+    pub fn earliest_timer_deadline(&self, receive: u32) -> Option<u64> {
+        if self.is_timer(receive) {
+            return self.timer_deadline(receive);
+        }
+        if !self.has_port_set(receive) {
+            return None;
+        }
+        let set_index = (receive >> 8).wrapping_sub(1) as usize;
+        let mut earliest: Option<u64> = None;
+        for (word_index, members) in self.members[set_index].iter().enumerate() {
+            let mut bits = members.load(Ordering::Acquire);
+            while bits != 0 {
+                let index = word_index * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let deadline = self.timers[index].load(Ordering::Acquire);
+                if deadline != 0 && earliest.is_none_or(|prior| deadline < prior) {
+                    earliest = Some(deadline);
+                }
+            }
+        }
+        earliest
+    }
+
     pub fn cancel_timer(&self, name: u32) -> Result<u64, u32> {
         if !self.is_timer(name) {
             return Err(17);

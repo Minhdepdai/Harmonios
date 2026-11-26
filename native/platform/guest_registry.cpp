@@ -218,11 +218,13 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     bool sceneGenerationsAvailable = false;
     uint64_t coreAnimationDiagnostics[4] {};
     bool coreAnimationDiagnosticsAvailable = false;
+    uint64_t timerProbe[3] {};
     size_t pendingTouches = 0;
     {
         std::lock_guard<std::mutex> lock(session.guestTouchMutex);
         pendingTouches = session.guestTouchQueue.size();
         if (session.g_activeProcess) {
+            hm_process_timer_probe(timerProbe, 3);
             semaphoreAvailable = hm_process_semaphore_snapshot(session.g_activeProcess,semaphore,8)==8;
             sceneGenerationsAvailable =
                 hm_process_scene_event_generations(session.g_activeProcess,sceneGenerations,2);
@@ -246,6 +248,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"timerNow\":"<<timerProbe[0]<<",\"timerDeadline\":"<<timerProbe[1]
+       <<",\"timerArms\":"<<(session.g_activeProcess?hm_process_timer_arm_count(session.g_activeProcess):0)
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
