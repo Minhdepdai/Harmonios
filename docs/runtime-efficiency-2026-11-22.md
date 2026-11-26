@@ -9437,3 +9437,62 @@ napi 接口 / 异步渲染锁 / 事件源状态 / 零拷贝 / 今天的 dirty �
 
 `HarmoniosRegs` 日志（本轮新增）在每次 SIGSEGV/SIGBUS 时输出
 pc/x0/x1/x8/x16/x17/x19/x29/si_addr，是定位这类问题最直接的工具。
+
+## 根因确定：崩溃代码页从未被映射为可执行（第 59-60 轮）
+
+### 先修正一个错了几轮的基址
+
+`base=0x600c388000` 这个值来自 `HmProbeUiScene` —— 那是**客体 UIKit scene 对象**
+的地址，不是镜像基址。我给它加了一个正确的 `imgBase` 字段（取自 `g_guestBegin`），
+拿到真实值：
+
+```
+imgBase = 0x600b9c8000
+sigPc   = 0x6017d40f7c
+偏移    = 0xC378F7C (195MB)      ← 不是之前算的 0x405274
+sigAddr == sigPc                 ← 取指故障，不是解引用
+```
+
+**前几轮基于 `0x405274` 的分析全部作废**，包括我加的两条恢复规则
+（它们从未匹配过）。
+
+### 决定性证据：代码页不可执行
+
+| 检查 | 结果 |
+| --- | --- |
+| 崩溃偏移在镜像文件里的段 | `PT_LOAD vaddr=0xa104000 size=0x5fd4000 flags=5` → **R-X，本应可执行** |
+| 崩溃偏移在 cache-data.pack 里 | **不在任何 range 内** |
+| pack 里 `maximum` 权限含 EXEC 的 range 数 | **0 / 3428** |
+| pack 元数据 `executableBytes` | **0** |
+
+**这份 cache-data.pack 完全不提供可执行页。** 代码页本应由 AOT 镜像
+（`libhm_ioscache.so`，其中该偏移落在 R-X 段）映射进来，但运行时没有做到。
+
+### 为什么旧 HSP 能跑
+
+旧 HSP 的执行路径没有走到这个代码页。它在更早的位置
+（`0x405974`，现在知道那个偏移也是用错基址算的）被恢复规则接住，
+或者根本不加载这段 AOT 代码。
+
+### 结论
+
+**新 HSP 的失败不是宿主代码 bug，是 AOT 代码页缺失可执行映射。**
+
+这解释了为什么：
+- 补恢复规则无效（代码本身不存在于内存）
+- 换 HAP/HSP 版本无效
+- 回退 native 改动无效
+
+### 下一步
+
+要让新 HSP 工作，需要提供**包含可执行页的 AOT 镜像**：
+- `cache-data.pack` 的 `executableBytes` 必须非 0，或者
+- AOT 镜像必须有独立的可执行映射路径
+
+这需要重新生成 AOT 产物（`harmonios setup` 或 converter 工具的
+`--cache-data-pack` 路径），而不是复用 `artifacts/ios27-data/` 里的旧 pack。
+
+### 保留的工具
+
+`imgBase` 字段（本轮新增）是必须的——没有它，所有偏移计算都会错。
+`HarmoniosRegs`（上轮新增）给出 pc/x0/x1/x8/x16/x17/x19/x29/si_addr。

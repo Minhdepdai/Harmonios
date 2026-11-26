@@ -4,6 +4,7 @@
 #include "guest_session_owner.h"
 #include "target_image.h"
 #include "cache_image.h"
+#include "execution_probe/internal.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "../graphics/frame_diagnostics.h"
@@ -256,6 +257,10 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"rSegUs\":"<<session.renderSegUs.load()
        // pSegUs is not reported: the worker presents, so it is always near zero.
        <<",\"segN\":"<<session.segN.load()
+       // The guest image base is what every rule offset is measured from, and
+       // it was never reported: the only base in the logs belongs to a UIKit
+       // scene object, which made every offset computed by hand wrong.
+       <<",\"imgBase\":"<<(session.g_guestBegin ? session.g_guestBegin : hm::probe::guestBegin)
        <<",\"sigPc\":"<<session.lastSignalPc.load()
        <<",\"sigLr\":"<<session.lastSignalLr.load()
        <<",\"tgtOff\":"<<session.lastSignalTargetOffset.load()
