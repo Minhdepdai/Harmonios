@@ -11203,3 +11203,55 @@ A: status = "dyld-execution-fault"
 - toggle 验收：两次冷启动 10/10
 - Navigation：通过
 - 双 App：共存通过，存活失败
+
+## 双 App 崩溃的对照实验：单跑存活，同跑双崩（第 88 轮）
+
+### 关键对照
+
+| 场景 | 状态 | paints |
+| --- | --- | ---: |
+| **B 单独运行** | ✅ `running`（持续 30 秒以上） | 10 |
+| A + B 同时运行 | ❌ 双方都 `dyld-execution-fault` | 各 10 |
+
+**单个 guest 能稳定运行；两个同时运行会互相导致崩溃。**
+
+### 崩溃指令序列与单 App 完全一致
+
+```
+0x794016a8        （正常 trap）
+0xf9408d08        ldr x8,[x8,#0x118]
+0xf9400010        ldr x0,[x0]        ← 崩溃点
+0xf8410e30        ldr x0,[x1],#0x10
+```
+
+这与第 52-58 轮在单 App 新 HSP 上诊断的**同一处**：
+
+- `x0 == si_addr`、`x1 = 0`
+- 机理：nil 消息返回 0，调用方把 0 当对象指针
+
+### 所以问题不是"B 有缺陷"
+
+是**双 guest 共存时的资源冲突**，让本来正常的代码路径拿到无效对象。
+
+### 可能的原因（待验证）
+
+1. **共享缓存页映射冲突**：两个 guest 各自映射同一份 2.4GB 共享缓存，
+   页表或 pager 状态互相干扰
+2. **thread-local 状态串味**：`activeGuest`/`guestBegin`/`activeProbe` 是
+   thread_local，但两个 guest 的线程可能在同一 host 线程上交替执行
+3. **Mach port / 定时器命名空间冲突**：两个 guest 的 scene port 或
+   timer port 名字撞车
+
+第 2 条与本会话早期（第 30-31 轮）修的 `GuestExecutionScope` 同源，
+但那次只覆盖了部分路径。
+
+### 验证方法
+
+在 `hm_process_post_scene_event` 和 `hm_cache_data_fault` 里打印
+`activeGuest` 指针，看两个 guest 是否读到对方的 guest 上下文。
+
+### 状态
+
+- 单个 guest：稳定运行
+- 双 guest：双双崩溃（同一崩溃点）
+- 目标最后一项（双 App 后台存活）**未通过**
