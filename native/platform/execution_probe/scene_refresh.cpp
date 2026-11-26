@@ -369,6 +369,37 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     }
     void *image = raster.createImage(target->context);
     if (!image) return false;
+    // CoreAnimation decides whether to flip a CGImage for a layer by asking the
+    // layer, so the value of contentsAreFlipped on this host-written image is
+    // what would turn a correctly rasterised block upside down. Nothing in this
+    // file reads it on the raster path, so print it once per layer geometry
+    // alongside the class name to see whether the label path differs from the
+    // title path, which renders upright.
+    {
+        static std::atomic<unsigned> flipLogs {0};
+        if (flipLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            uint8_t flipped = 0;
+            if (calls.lookup(layer, "contentsAreFlipped"))
+                flipped = static_cast<uint8_t>(calls.callCount(layer, "contentsAreFlipped"));
+            const char *cls = calls.getClassName(calls.getObjectClass(layer));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Raster layer class=%{public}s contentsAreFlipped=%{public}u %{public}zux%{public}zu",
+                cls ? cls : "?", unsigned(flipped), width, height);
+        }
+    }
+    // The raster above is drawn the right way up - the ink profile puts it in
+    // bands three to eight and the rows read in order - but this layer answers
+    // contentsAreFlipped with yes, so CoreAnimation flips it again on the way to
+    // the screen and the letterforms come out mirrored. The rows this host
+    // writes are already oriented the way the layer wants, so clear the flag for
+    // this write.
+    {
+        if (calls.lookup(layer, "setContentsAreFlipped:")) {
+            using SetBool = void (*)(void *, void *, uint8_t);
+            auto *implementation = reinterpret_cast<SetBool>(calls.lookup(layer, "setContentsAreFlipped:"));
+            implementation(layer, calls.selector("setContentsAreFlipped:"), 0);
+        }
+    }
     calls.callObjects(layer, "setContents:", image);
     const bool prepared = RememberPreparedGuestImage(calls, layer, image);
     raster.release(image); // CALayer owns the snapshot; context stays reusable.
