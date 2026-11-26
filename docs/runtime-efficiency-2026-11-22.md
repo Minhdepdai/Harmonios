@@ -11492,3 +11492,77 @@ raster.scale(target->context, 1, -1);
 - 若 CGImage 正常 → 问题在 CA/metal2vulkan 的后续处理
 
 这是唯一能确定的方法。
+
+## 像素审计：bitmap 内容只占左侧 1/6（第 92 轮）
+
+### 诊断方法
+
+在 `RasterizeBackingStore` 的 `Backing pixels audit` 里加入墨迹分布统计：
+分别数上下左右六分之一区域内的亮像素数。
+
+### 结果
+
+```
+width=600 height=260
+topInk=0  bottomInk=0
+leftInk=2423  rightInk=0
+```
+
+**墨迹全部在左侧 1/6，右侧为零，上下边缘也为零。**
+
+### 与屏幕实际内容对比
+
+屏幕上统计行区域的墨迹分布（x 坐标，每 50 像素一档）：
+
+```
+x=50: 621   x=100: 979   x=150: 758   x=200: 903
+x=250: 505  x=300: 706   x=350: 248   x=400: 198
+```
+
+**屏幕上墨迹均匀分布在 x=50~450（宽 400 像素）。**
+
+### 关键矛盾
+
+| | 宽度分布 |
+| --- | --- |
+| 屏幕实际 | x=50~450（400 像素） |
+| bitmap 内 | 只在 x<100（左侧 1/6） |
+
+**bitmap 里的内容被压缩到了 1/6 宽度。**
+
+### 参数核对
+
+```cpp
+const double scale = scaleMethod(layer, calls.selector("contentsScale"));
+const double pw = std::ceil(bounds.size.width * scale);   // 600
+const double ph = std::ceil(bounds.size.height * scale);  // 260
+```
+
+层树里 `_UILabelLayer b=(0,0,300x130)`，所以 `300 * 2 = 600`、`130 * 2 = 260`。
+**尺寸计算是对的。**
+
+问题在：
+
+```cpp
+raster.scale(target->context, scale, scale);                    // 放大 2 倍
+raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
+calls.callObjects(layer, "renderInContext:", target->context);
+```
+
+`bounds.origin` 是 `(0,0)`，所以 translate 是空操作。
+`scale(2,2)` 让后续绘制放大 2 倍——但 `renderInContext` 本身会按层尺寸绘制，
+再乘 2 倍就超出 600x260 的范围，**右侧和下方被裁掉**。
+
+**这解释了为什么墨迹只在左侧 1/6：内容被放大 2 倍后跑出了画布。**
+
+### 这与镜像的关系
+
+如果内容被放大 2 倍跑到画布外，那屏幕上看到的可能是**画布外区域的左上角**，
+配合 CA 的纹理坐标映射，就可能产生镜像外观。
+
+**但这是推断，需要验证。**
+
+### 下一步
+
+把 `raster.scale(target->context, scale, scale)` 改成 `scale(1,1)`（让
+`renderInContext` 自己决定尺寸），看墨迹是否铺满整个 bitmap。

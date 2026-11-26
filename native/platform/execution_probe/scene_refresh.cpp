@@ -320,9 +320,35 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
     if (raster.conversions.load(std::memory_order_relaxed) < 16) {
         raster.lastPixelHash.store(hash, std::memory_order_relaxed);
+        // Which way up are the glyphs? For a line of text the ink is denser at
+        // the baseline than at the cap height, so comparing the bottom sixth of
+        // the bitmap against the top sixth says whether the raster is the right
+        // way up before CoreAnimation ever sees it. This is the one thing the
+        // row-order experiments could not distinguish.
+        uint64_t topInk = 0, bottomInk = 0, leftInk = 0, rightInk = 0;
+        if (data && width && height) {
+            const size_t sixth = height / 6 ? height / 6 : 1;
+            const size_t columns = width / 6 ? width / 6 : 1;
+            for (size_t y = 0; y < height; ++y) {
+                const uint8_t *row = data + y * width * 4;
+                for (size_t x = 0; x < width; ++x) {
+                    const uint8_t *pixel = row + x * 4;
+                    // Ink is bright text on a dark field here; count any pixel
+                    // that is clearly not the background.
+                    const bool ink = pixel[0] > 128 && pixel[1] > 128 && pixel[2] > 128;
+                    if (!ink) continue;
+                    if (y < sixth) ++topInk;
+                    else if (y >= height - sixth) ++bottomInk;
+                    if (x < columns) ++leftInk;
+                    else if (x >= width - columns) ++rightInk;
+                }
+            }
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Backing pixels audit guest=%{public}llu width=%{public}zu height=%{public}zu hash=0x%{public}llx",
-            (unsigned long long)CurrentSession().logicalPid, width, height, (unsigned long long)hash);
+            "Backing pixels audit guest=%{public}llu width=%{public}zu height=%{public}zu hash=0x%{public}llx topInk=%{public}llu bottomInk=%{public}llu leftInk=%{public}llu rightInk=%{public}llu",
+            (unsigned long long)CurrentSession().logicalPid, width, height, hash,
+            (unsigned long long)topInk, (unsigned long long)bottomInk,
+            (unsigned long long)leftInk, (unsigned long long)rightInk);
     }
 
     // Skip setContents when the rasterized pixels are identical to the
