@@ -128,6 +128,9 @@ pub struct Process {
     pub(crate) net_connects: AtomicU64,
     pub(crate) net_connect_ok: AtomicU64,
     pub(crate) net_connect_last_error: AtomicU64,
+    /// Which check a connect stopped at: 1 socket lease, 2 address, 3 reached the
+    /// callback. Tells a refused socket apart from a bad address.
+    pub(crate) net_connect_stage: AtomicU64,
     pub(crate) timer_cancels_after_delivery: AtomicU64,
     pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(i32, u32); 3],
@@ -292,6 +295,7 @@ impl Process {
             net_connects: AtomicU64::new(0),
             net_connect_ok: AtomicU64::new(0),
             net_connect_last_error: AtomicU64::new(0),
+            net_connect_stage: AtomicU64::new(0),
             timer_cancels_after_delivery: AtomicU64::new(0),
             core_animation_reply_deliveries: AtomicU64::new(0),
             // Per-process Mach name space: index in the high bits, generation 3.
@@ -1863,6 +1867,12 @@ pub unsafe extern "C" fn hm_process_net_stats(process: *const Process, out: *mut
     out.add(1).write(process.net_connect_ok.load(Ordering::Acquire));
     out.add(2).write(process.net_connect_last_error.load(Ordering::Acquire));
     true
+}
+
+/// Which stage the last connect reached, for the socket-versus-address question.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_net_stage(process: *const Process) -> u64 {
+    process.as_ref().map_or(0, |p| p.net_connect_stage.load(Ordering::Acquire))
 }
 
 pub(crate) static TIMER_PROBE_NOW: AtomicU64 = AtomicU64::new(0);

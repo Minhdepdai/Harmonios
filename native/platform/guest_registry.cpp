@@ -9,6 +9,9 @@
 #include "../graphics/harmony_surface_state.h"
 #include <atomic>
 
+extern unsigned hm_net_socket_call_count();
+extern unsigned hm_net_connect_call_count();
+
 // Rust export (darwin.rs): rewrites the guest bundle's Info.plist with
 // UIDesignRequiresCompatibility per the Liquid Glass switch so UIKit and
 // SwiftUI select the pre-iOS 26 design before dyld launches the app.
@@ -252,6 +255,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"displayInfoRepliesDelivered\":"<<coreAnimationDiagnostics[3]
        <<",\"pendingTouches\":"<<pendingTouches
        <<",\"sceneFrameObserverReady\":"<<(session.sceneFrameObserverReady.load()?"true":"false")
+       <<",\"netSockets\":"<<hm_net_socket_call_count()<<",\"netConnectCalls\":"<<hm_net_connect_call_count()
+       <<",\"netStage\":"<<(session.g_activeProcess?hm_process_net_stage(session.g_activeProcess):0)
        <<",\"netConnects\":"<<netStats[0]<<",\"netConnectOk\":"<<netStats[1]<<",\"netLastErr\":"<<netStats[2]
        <<",\"walkSkips\":"<<session.sceneWalkSkips.load(std::memory_order_relaxed)
        <<",\"idleDirtyStreak\":"<<session.sceneIdleDirtyStreak.load(std::memory_order_relaxed)

@@ -10,6 +10,8 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <hilog/log.h>
+#include <atomic>
 
 namespace {
 constexpr uint32_t kDarwinAfInet = 2;
@@ -90,6 +92,15 @@ uint32_t FromHostIpv4(const sockaddr_in &host, HmNetAddress *guest)
 }
 }
 
+// How many sockets the guest asked for, and how many were refused. If the count
+// stays zero the request never reached this layer, which points at resolution or
+// an earlier stage rather than at connect.
+static std::atomic<unsigned> hm_net_socket_calls {0};
+static std::atomic<unsigned> hm_net_connect_calls {0};
+
+unsigned hm_net_socket_call_count() { return hm_net_socket_calls.load(std::memory_order_relaxed); }
+unsigned hm_net_connect_call_count() { return hm_net_connect_calls.load(std::memory_order_relaxed); }
+
 extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
     uint32_t type, uint32_t protocol, int32_t *descriptor)
 {
@@ -99,6 +110,7 @@ extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
     // TODO(NET-1): support Darwin SOCK_NONBLOCK/SOCK_CLOEXEC only after their
     // target-iOS XNU definitions are audited. NET-1 currently accepts exactly
     // SOCK_STREAM and rejects every type flag instead of guessing their values.
+    hm_net_socket_calls.fetch_add(1, std::memory_order_relaxed);
     if (type != kDarwinSockStream) return 41;
     if (protocol != 0 && protocol != kDarwinIpprotoTcp) return 43;
     const int fd = socket(AF_INET, SOCK_STREAM,
@@ -116,12 +128,30 @@ extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
     return 0;
 }
 
+static unsigned hm_net_connect_logs() {
+    static std::atomic<unsigned> count {0};
+    return count.fetch_add(1, std::memory_order_relaxed);
+}
+
 extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
     const HmNetAddress *address)
 {
+    hm_net_connect_calls.fetch_add(1, std::memory_order_relaxed);
     sockaddr_in host {};
     const uint32_t error = ToHostIpv4(address, host);
     if (error) return error;
+    // A refused connection to a server that is demonstrably listening points at
+    // the byte order of the port: converting a network-order value again turns
+    // eighty into twenty thousand four hundred and eighty. Log the guest value
+    // beside the converted one so the two can be compared.
+    if (hm_net_connect_logs() < 4) {
+        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&host.sin_addr);
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosNet",
+            "connect guestPort=%{public}u hostPort=%{public}u addr=%{public}u.%{public}u.%{public}u.%{public}u family=%{public}u",
+            unsigned(address->port), unsigned(ntohs(host.sin_port)),
+            unsigned(bytes[0]), unsigned(bytes[1]), unsigned(bytes[2]), unsigned(bytes[3]),
+            unsigned(address->family));
+    }
     // A single libc call preserves EINTR, EAGAIN and EINPROGRESS for the Rust
     // guest. Retrying here would change observable nonblocking socket semantics.
     return connect(descriptor, reinterpret_cast<const sockaddr *>(&host),

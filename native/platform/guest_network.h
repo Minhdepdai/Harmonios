@@ -22,3 +22,6 @@ uint32_t hm_guest_net_socket_error(const void *context, int32_t descriptor,
 uint32_t hm_guest_net_poll(const void *context, HmNetPollFd *items,
     size_t count, int32_t timeout, uint32_t *ready_count);
 }
+
+unsigned hm_net_socket_call_count();
+unsigned hm_net_connect_call_count();

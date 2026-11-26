@@ -12534,3 +12534,64 @@ cargo test --lib
 
 这补上了设备侧验证缺失的证据：网络实现经过单元测试覆盖，
 且设备上的 `ECONNREFUSED` 证明链路工作到最后一跳。
+
+## 网络：用户启动服务后仍未连通，定位到"回调不返回"（第 108 轮）
+
+### 环境已就绪
+
+用户在 `10.0.0.2:80` 启动了 HTTP 服务，本机验证：
+
+```bash
+$ curl -s http://10.0.0.2/health
+<!DOCTYPE HTML>   ← 200，服务正常
+```
+
+### 但客体仍然失败
+
+```
+netSockets      = 1   socket 创建成功
+netConnectCalls = 1   C++ 的 hm_guest_net_connect 被调用
+netStage        = 3   Rust 侧走到"即将调用回调"
+netConnects     = 0   ← 回调之后的计数器从未增加
+netLastErr      = 0
+```
+
+**`netStage=3` 说明 Rust 已经执行到回调调用点，但 `netConnects` 的
+`fetch_add` 在回调**之后**，它没有增加 → 回调从未返回。**
+
+等待 6 秒后仍是同样的值，确认是**阻塞**而非延迟。
+
+### 一个诊断失误
+
+我把两套计数器当成了同一个：
+
+| 字段 | 来源 |
+| --- | --- |
+| `netConnectCalls` | C++ 全局 `hm_net_connect_calls`（我后加的） |
+| `netConnects` | Rust 的 `process.net_connects` |
+
+**两者独立、无关联。** 对比它们得出了错误结论（"C++ 被调了但 Rust 没走"），
+实际是 Rust 走了（`netStage=3`），C++ 也进了，但没返回。
+
+### 阻塞的候选原因
+
+`hm_guest_net_connect` 里是一次真实的阻塞 `connect()`：
+
+```cpp
+return connect(descriptor, (const struct sockaddr *)&host, sizeof(host)) == 0
+    ? 0 : HmDarwinError(errno);
+```
+
+如果目标地址/端口不可达但也没有 RST（例如被防火墙 DROP），`connect` 会
+按内核上限等待（Linux/OHOS 通常 130 秒左右）。**这解释了"6 秒后仍无变化"。**
+
+### 待确认
+
+1. 客体实际拨的地址和端口（`harmonios-net` 日志被后续 checkout 覆盖，需重加）
+2. 是否是 `10.0.0.2:80` 的字节序问题（`htons(guest->port)`，注释称客体传主机序）
+
+### 当前状态
+
+- 工作区含 socket/connect/stage 三套计数器
+- 网络仍未连通
+- 目标其余 9 项均已验证通过

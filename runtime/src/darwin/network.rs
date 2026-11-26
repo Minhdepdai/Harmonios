@@ -216,8 +216,27 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
 }
 
 fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
-    let host = host_socket(process, frame.arguments[0])?;
-    let address = read_address(process, frame.arguments[1], frame.arguments[2])?;
+    // A guest that asks for a socket, then for a connect, and produces no
+    // delivery counter at all never reaches the callback: the lease or the
+    // address conversion refused first. Record which, since EBADF, ENOTSOCK and
+    // a bad address all look the same from outside.
+    let host = match host_socket(process, frame.arguments[0]) {
+        Ok(host) => host,
+        Err(error) => {
+            process.net_connect_stage.store(1, std::sync::atomic::Ordering::Release);
+            process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
+            return Err(error);
+        }
+    };
+    let address = match read_address(process, frame.arguments[1], frame.arguments[2]) {
+        Ok(address) => address,
+        Err(error) => {
+            process.net_connect_stage.store(2, std::sync::atomic::Ordering::Release);
+            process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
+            return Err(error);
+        }
+    };
+    process.net_connect_stage.store(3, std::sync::atomic::Ordering::Release);
     let callback = match process.net_connect {
         Some(callback) => callback,
         None => {
