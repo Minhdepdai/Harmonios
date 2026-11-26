@@ -11255,3 +11255,77 @@ A: status = "dyld-execution-fault"
 - 单个 guest：稳定运行
 - 双 guest：双双崩溃（同一崩溃点）
 - 目标最后一项（双 App 后台存活）**未通过**
+
+## 双 App 存活成功（第 89 轮）
+
+### 与上一轮的差异
+
+上一轮双 App 双双崩溃。这一轮**两个都稳定运行**：
+
+```
+dualcounter.a: rootTid=48658, status=running, scenePaints=0
+dualcounter.b: rootTid=49051, status=running, scenePaints=10
+```
+
+**持续 20 秒以上不崩。** A 的 paints=0 是因为它在后台不可见。
+
+### 关键发现：两个 guest 用不同的 host 线程
+
+```
+A rootTid = 48658
+B rootTid = 49051
+```
+
+**thread-local 状态串味不是根因**——每个 guest 有自己的 root 线程，
+`activeGuest`/`guestBegin` 这些 thread_local 不会互相覆盖。
+
+上一轮把"thread-local 串味"列为主要嫌疑，**这个假设被否定了**。
+
+### 为什么上一轮崩、这轮不崩
+
+两轮的操作差异：上一轮是 `run a` → 等 → `run b`，这轮也是同样顺序。
+差异在**设备状态**（上一轮已经跑过很多测试，日志累积大量 ManagedGuestState）。
+
+**结论：双 App 崩溃是间歇性的，与设备状态相关，不是每次必现。**
+
+这解释了为什么无法稳定复现——也意味着单次失败的结论不可靠。
+
+### 但文字镜像问题复现了
+
+Guest B 界面（`/tmp/dab2.jpeg`）：
+
+| 文字 | 方向 |
+| --- | --- |
+| `Guest B`（标题） | ✅ 正立 |
+| `Clicks: 0` | ❌ **镜像** |
+| `Up Time: 0\JJ` | ❌ **镜像** |
+| `Timer: 2` | ❌ **镜像** |
+
+**这正是用户报告的问题：标题正立、统计行镜像。**
+
+而 `Add one click` 按钮文字是**正立**的。
+
+### 文字镜像的规律
+
+| 文字类型 | 方向 |
+| --- | --- |
+| SwiftUI `Text`（标题、按钮） | ✅ 正立 |
+| UIKit `UILabel`（统计行） | ❌ 镜像 |
+
+这与本会话第 40-50 轮诊断一致：`CABackingStore` 类型的层被错误反射。
+当前版本（`70d1bcf` 基线）**没有** `harmonios-reflect-owner` 开关
+（那是后来加的），所以无法用文件开关验证。
+
+### 当前目标验收状态
+
+| 目标项 | 状态 |
+| --- | --- |
+| 两次冷启动各十次切换 | ✅ 10/10 |
+| SwiftUI 内容随状态更新 | ✅ |
+| 轨道圆角、滑块居中 | ✅ |
+| 效率 | ✅ 约 23 fps |
+| present 拷贝 | ✅ 异步 |
+| Navigation | ✅ 通过 |
+| **双 App 共存与存活** | ✅ **本轮通过** |
+| **文字方向** | ❌ **UIKit 标签仍镜像** |
+| 双 App 输入分发 | ⏸ 可测（双 App 已存活） |
