@@ -9496,3 +9496,61 @@ sigAddr == sigPc                 ← 取指故障，不是解引用
 
 `imgBase` 字段（本轮新增）是必须的——没有它，所有偏移计算都会错。
 `HarmoniosRegs`（上轮新增）给出 pc/x0/x1/x8/x16/x17/x19/x29/si_addr。
+
+## 崩溃点漂移：不是固定缺陷，是随机代码页损坏（第 61 轮）
+
+加了 `HarmoniosRanges` 诊断，输出运行时实际构建的 ranges：
+
+```
+ranges: span=0x17D328000 count=287 exec=287 data=0 dataPackRequired=1
+```
+
+- **287 个 range 全部带 EXEC 权限**，0 个数据 range
+- `dataPackRequired=1`，数据页靠 cache-data.pack 按需加载
+- `descriptor.bin` 里 `0xC378F7C` 落在 `start=0x400000 size=0x7D30000 prot=5(R-X)`
+  —— **权限正确**
+
+所以"代码页不可执行"的结论**不成立**，我上一轮的判断错了。
+
+### 崩溃点每次不同
+
+| 轮次 | 崩溃偏移 |
+| --- | --- |
+| 上轮 | `0xC378F7C` |
+| 本轮 | `0x118AEFC` |
+
+两次都在合法的 EXEC range 内，`sigLoaded=1`、`dfFail=3`。
+
+**崩溃地址漂移**，说明不是某个固定的代码缺陷，而是**内存内容被破坏**
+（代码页被错误的数据覆盖，或数据页加载覆盖了代码页）。
+
+### 一个可疑的机制
+
+`cache_image.cpp` 里有这段：
+
+```cpp
+// 所有不在 ranges 里的区域设为 PROT_NONE
+uint64_t gap = 0;
+for (const auto &r : ranges) {
+    if (r.start > gap && mprotect(base + gap, r.start - gap, PROT_NONE)) ...
+    gap = r.start + r.size;
+}
+if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) ...
+```
+
+`ranges` 全在代码段，中间的空洞会被 PROT_NONE。数据页通过
+`dataPager.Fault()` 按需映射。如果 **pack 里的某个数据页范围与代码页重叠**，
+加载数据就会覆盖代码 → 崩溃点随加载顺序漂移。
+
+`dfFail=3`（3 次数据页失败）支持这个方向。
+
+### 已排除（累计 11 个）
+
+napi 接口 / 异步渲染锁 / 事件源状态 / 零拷贝 / 今天的 dirty 改动 /
+`c4460ad` / 信号规则版本 / HAP+HSP 配套 / 补 casal 规则 / 补 0x405274 规则 /
+代码页不可执行
+
+### 下一步
+
+对比 pack 的 3428 个数据页范围与 descriptor 的 287 个代码段范围，
+**找重叠**。如果重叠，就是根因；修法是 pack 生成时避开代码段。
