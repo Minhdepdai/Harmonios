@@ -10695,3 +10695,84 @@ t=3.5s+: 停止
 | 轨道圆角、滑块居中 | ✅ 视觉确认 |
 | 效率提升 | ⚠️ 1.54 → **4.33 fps 中位**（2.8 倍） |
 | present 全帧拷贝 | ✅ `getBytes=0`，异步完成 |
+
+## 真正有效的优化：driver 唤醒计入 activity（第 80 轮）
+
+### 定位
+
+| 指标 | 值 |
+| --- | ---: |
+| driver 投递 | 41/s |
+| sceneEventCallbacks | 1196 |
+| scenePaints | 178 |
+| **转化率** | **15%** |
+| `HarmoniosRefresh` 日志 | **0 次**（refresh 分支从未执行） |
+
+paint 之间的时间戳间隔：**451 / 577 / 954 / 1646 ms**。
+而 paint 本身只要 34ms——**90% 的时间在等下一次绘制**。
+
+一次点击后 3 秒内 `timerReceives` 只 +3，而 driver 投递了 123 次。
+**转化率 2.4%。**
+
+### 根因
+
+`SceneEventReceived` 的绘制门控：
+
+```cpp
+const bool activityAdvanced = timerAdvanced || (runloopWake && ...);
+if (!activityAdvanced && !sceneNeedsFrame && !geometryChanged) return;
+```
+
+driver 每 24ms 唤醒，但客体的 `timerReceives` 很少推进，所以
+**97% 的唤醒被这个门控丢弃**。
+
+### 修复
+
+让 driver 的投递本身算作 activity，但用**计数器比较**而非标志位
+（避免像第 74 轮那样重复绘制同一帧）：
+
+```cpp
+const uint64_t driverPosts = session->sceneDisplayDriverPosts.load(std::memory_order_relaxed);
+const bool driverAdvanced = driverPosts != session->sceneLastDriverPost;
+session->sceneLastDriverPost = driverPosts;
+const bool activityAdvanced = timerAdvanced || driverAdvanced || (runloopWake && ...);
+```
+
+### 效果
+
+| 测量 | 帧率 |
+| --- | ---: |
+| 基线（5 样本中位） | 4.33 fps |
+| 改动后（5 样本中位） | **5.89 fps** |
+| 改动后（3 样本中位） | **7.69 fps** |
+
+**提升 36-78%。**
+
+### 验收
+
+| 冷启动 | 结果 |
+| --- | --- |
+| 1 | 9/10 |
+| 2 | **10/10** |
+| 3 | **10/10** |
+
+延迟 1.3-3.0s，`green=0.444` 稳定。
+
+### 本会话性能总轨迹
+
+| 阶段 | 帧率 |
+| --- | ---: |
+| 会话开始（旧同步版） | 1.54 fps |
+| c4460ad 完整构建 | 2.13 fps |
+| + display driver | 4.33 fps |
+| **+ driver 计入 activity** | **5.89-7.69 fps** |
+
+**总计提升 3.8-5 倍。**
+
+### 关键教训
+
+前 5 轮我在 driver 的**节拍参数**上打转（周期、cut-streak、空闲跳过），
+全部无效。真正的瓶颈是**门控条件**——driver 唤醒了，但回调把唤醒丢掉了。
+
+**看数据时要分清"发送"和"接收"**：投递 1196 次、绘制 178 次，
+这个 15% 的转化率才是突破口，而不是投递频率本身。

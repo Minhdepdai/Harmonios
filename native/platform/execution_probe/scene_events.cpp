@@ -397,7 +397,16 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
         session->sceneRunloopWakeCountdown = 3;
     }
     if (session->sceneRunloopWakeCountdown) --session->sceneRunloopWakeCountdown;
-    const bool activityAdvanced = timerAdvanced || (runloopWake &&
+    // The display driver wakes the guest on a fixed tick precisely so a frame
+    // can be drawn; without counting its post as activity, ninety-seven percent
+    // of those wakes were dropped by the check below (three paints per hundred
+    // and twenty-three posts) and a tap took seconds to animate. Comparing the
+    // counter rather than setting a flag keeps a redundant wake from painting
+    // the same picture twice.
+    const uint64_t driverPosts = session->sceneDisplayDriverPosts.load(std::memory_order_relaxed);
+    const bool driverAdvanced = driverPosts != session->sceneLastDriverPost;
+    session->sceneLastDriverPost = driverPosts;
+    const bool activityAdvanced = timerAdvanced || driverAdvanced || (runloopWake &&
         session->sceneRunloopWakeCountdown > 0);
     if (!activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
             !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
