@@ -9669,3 +9669,68 @@ MD5 相同，说明 `.so` 是同一份；但 **`descriptor.bin` 是从别处取�
 napi 接口 / 异步渲染锁 / 事件源状态 / 零拷贝 / 今天的 dirty 改动 / `c4460ad` /
 信号规则版本 / HAP+HSP 配套 / 补 casal 规则 / 补 0x405274 规则 /
 代码页不可执行 / 数据页覆盖代码段
+
+## 推翻上一轮结论：descriptor 与 .so 是配套的（第 64 轮）
+
+上一轮我说"descriptor 与 .so 版本不匹配"。**这个结论是错的。**
+
+### 验证
+
+`.so` 内嵌的 descriptor 在文件偏移 `0x8000`（符号 `hm_ios_cache_descriptor`），
+大小 `0xA420 - 0x8000 = 0x2420 = 9248` 字节。提取出来对比：
+
+```
+.so 内嵌 descriptor MD5:  be2a0da2cdfe54d644b96a40c52a2b0a
+artifacts/ios27-aot/descriptor.bin MD5: be2a0da2cdfe54d644b96a40c52a2b0a
+```
+
+**完全相同。** 两者是配套的。
+
+### 0x18000 的偏移差是正常的
+
+descriptor 头部：
+
+```
+preferred_base = 0x180000000     ← dyld 共享缓存的标准期望基址（6GB）
+region_size    = 0x17D328000     ← 与 pack 的 span 一致
+dyld_header    = 0x482000
+ranges          = 287 个，第一个 offset=0x0 size=0xBC000 prot=5(R-X)
+```
+
+`ranges[i].offset` 是**相对 preferred_base 的偏移**；`.so` 的 PT_LOAD vaddr
+是**相对文件映射起点**。两者参照系不同，差 0x18000 是布局差异，不是缺陷。
+
+### 运行时基址与 preferred_base 完全不同
+
+```
+preferred_base = 0x180000000
+运行时 imgBase = 0x600b9c8000     ← 差 0x480B9C8000，完全不同
+```
+
+而 `cache_image.cpp` 里**没有任何 `preferred` 的处理**——它直接把
+`ranges[i].offset` 当作相对 `base` 的偏移用。
+
+理论上这是对的：`.so` 被映射到 `base`，descriptor 的 offset 相对它。
+但如果 `.so` 的 ELF 布局（vaddr 从 0x0 开始）与 descriptor 的 offset
+（从 preferred_base 开始的布局）不是同一套坐标系，`base + offset`
+指向的就是错误位置。
+
+### 累计结论
+
+| 结论 | 状态 |
+| --- | --- |
+| descriptor 与 .so 版本不匹配 | ❌ **已推翻**（MD5 相同） |
+| descriptor 的 offset 与 .so vaddr 差 0x18000 | ✅ 确认，但可能是设计而非缺陷 |
+| 崩溃页在两个坐标系里都标 R-X | ✅ 确认 |
+| 崩溃地址漂移 | ✅ 确认 |
+
+**目前没有能解释"地址漂移 + 合法 R-X 页取指失败"的完整机理。**
+
+### 状态与取舍
+
+- 可用基线：旧 HSP → PASS 2/3，1.83 fps
+- 已在这条线上花 9 轮（Round 56-64），排除了 12 个假设，推翻了自己 2 个结论
+- 每轮都要重新构建 + 装包 + 启动，单轮成本 15-20 分钟
+
+**继续深挖需要能读内存的手段**（比如在崩溃时 dump 该页内容），
+这在当前工具条件下做不到。
