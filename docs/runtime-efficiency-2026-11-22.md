@@ -11033,3 +11033,60 @@ if (instruction == 0xd43fffc0U) {
 1. 触摸到 paint 之间的 0.2-1.6 秒在等什么
 2. 是否是 driver 的下一次 16ms 节拍（不应该造成秒级延迟）
 3. 或客体处理触摸本身很慢
+
+## 门控不是瓶颈：90% 的回调本来就没内容可画（第 85 轮）
+
+### 观察到的问题
+
+```
+sceneEventCallbacks = 6159
+scenePaints         = 604
+转化率 = 9.8%
+```
+
+十次回调才画一次。上一轮我判断门控（`activityAdvanced`）是原因。
+
+### 实验：加文件开关 `harmonios-gate-bypass` 完全关掉门控
+
+```cpp
+if (!gateBypass && !activityAdvanced && !sceneNeedsFrame && !geometryChanged) return;
+```
+
+结果：
+
+```
+sceneEventCallbacks = 306
+scenePaints         = 7
+转化率 = 2.3%     ← 比不旁路时更差
+```
+
+**门控不是瓶颈。**
+
+关掉门控后，回调确实都进入了 `RefreshEstablishedWindow()`，但那里还有第二道门：
+脏区为空时跳过 walk（`walk skip: postInput=0 countdown=0 needsFrame=0 ...`）。
+
+**所以 90% 的回调真的没有内容可画**——客体没有产生新的绘制请求。
+
+### 这意味着什么
+
+driver 每秒唤醒 62 次，但客体真正需要重绘的次数只有约 6 次/秒。
+
+**多余的 56 次唤醒都是空转**，每次消耗约 16μs × 数百次 trap。
+
+### 但也不能简单减少唤醒
+
+第 77 轮验证过：完全跳过空闲唤醒会导致**首帧永远画不出来**（鸡生蛋）。
+第 76 轮验证过：把频率降到 30Hz 反而更慢。
+
+### 剩余的两个方向
+
+1. **让 driver 只在有 pending touch 或 countdown 时高频唤醒**，其余时候降频
+   （不是完全不唤醒，而是低频保底）
+2. **接受现状**：动画期间约 23 fps（第 84 轮测量），接近目标 26fps
+
+### 当前状态
+
+- 帧率（动画期间）：约 23 fps
+- 首帧延迟：200-1578ms（设备状态相关）
+- `harmonios-gate-bypass` 已设为 0（默认关闭）
+- 工作区含一个诊断开关（无害，可留作后续实验）

@@ -408,7 +408,16 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     session->sceneLastDriverPost = driverPosts;
     const bool activityAdvanced = timerAdvanced || driverAdvanced || (runloopWake &&
         session->sceneRunloopWakeCountdown > 0);
-    if (!activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
+    // Experiment: the gate admits about one callback in ten. Removing it answers
+    // whether the remaining callbacks are being refused while the guest actually
+    // wants a frame, or whether they genuinely have nothing to draw.
+    static const bool gateBypass = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-gate-bypass", "r");
+        if (!file) return false;
+        int value = 0; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed && value == 1;
+    }();
+    if (!gateBypass && !activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
             !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lock(session->surface->mutex);
