@@ -10315,3 +10315,68 @@ driver 是 16ms 节拍，理论上限 60fps。这段差额可能在：
 - 基线：`artifacts/opt/driver`（PASS 9/10 × 2，6.0-6.8 fps）
 - 源码：`native/` 在 `70d1bcf`
 - 已提交 `e2575c7`
+
+## 尝试：driver 投递时设 needsFrame —— 失败并回退（第 74 轮）
+
+### 观察到的数据
+
+driver 版本的投递转化率很低：
+
+```
+sceneEventPosted    = 8381    ← driver 每 16ms 投递
+sceneEventCallbacks = 2002    ← 只有 24% 进入回调
+scenePaints         = 151     ← 只有 1.8% 转化为绘制
+```
+
+空闲时也是：投递 75/s，回调 24/s。
+
+### 猜测与改动
+
+我推测是 `activityAdvanced` 门控（要求 `timerAdvanced` 或 `runloopWake`）
+挡掉了大部分回调，于是在 driver 投递前加：
+
+```cpp
+session.sceneNeedsFrame.store(true, std::memory_order_release);
+```
+
+### 结果：变差，已回退
+
+```
+改动后: 2.2-3.5 fps
+基线:   5.3-6.8 fps
+```
+
+**原因**：每次投递都设 `needsFrame`，导致重复绘制同一帧，
+walk（18-21ms）+ render（20-23ms）被浪费在没变化的画面上。
+
+已 `git checkout` 回退，确认 `sceneNeedsFrame.store(true, ...)` 恢复为 2 处。
+
+### 一个测量教训（再次出现）
+
+同一版 HSP 在连续测量中得到 **6.8 / 2.4 / 5.3 fps** 三个值。
+单次点击 2 秒窗口太短，受设备调度波动影响极大。
+
+**可靠的测法是 8 次点击 / 13 秒窗口**，得到 5.3 fps。
+这与第 56 轮记录的教训一致：**窗口必须足够长**。
+
+### 当前真实基线
+
+| 指标 | 值 |
+| --- | ---: |
+| 帧率（8 点击/13s） | **5.3 fps** |
+| 帧率（多次采样区间） | 2.4-6.8 fps（设备波动大） |
+| 单次点击 paints | 60（driver 版） |
+| 投递→绘制转化率 | 1.8% |
+
+### 下一步
+
+转化率 1.8% 说明大量投递被浪费，但**不能简单地在投递时设 needsFrame**
+（已证明会重复绘制）。
+
+正确做法应该是：**只在画面内容真的变化时才绘制**。
+这需要判断客体是否有新的绘制内容，而不是靠定时器或标志位。
+
+### 状态
+
+- 基线：`artifacts/opt/revert`（等同 `artifacts/opt/driver`，PASS 3/3，5.3 fps）
+- 工作区干净
