@@ -9554,3 +9554,57 @@ napi 接口 / 异步渲染锁 / 事件源状态 / 零拷贝 / 今天的 dirty �
 
 对比 pack 的 3428 个数据页范围与 descriptor 的 287 个代码段范围，
 **找重叠**。如果重叠，就是根因；修法是 pack 生成时避开代码段。
+
+## 静态比对：数据页与代码段大量重叠（第 62 轮）
+
+### 比对结果
+
+| 项 | 数量 | 总大小 |
+| --- | ---: | ---: |
+| descriptor 的代码段 | 287 | 2359 MB |
+| pack 的数据页 | 3428 | 2221 MB |
+| **重叠** | **2460** | **424 MB（占数据页 19%）** |
+
+重叠页的权限：`maximum=1(R)`、`initial=1(R)`，全部只读。
+
+### 数据页的映射方式（可疑点）
+
+```cpp
+// data_pager.cpp:147
+mmap(page, PAGE, PROT_READ | PROT_WRITE,
+     MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+```
+
+**`MAP_FIXED` 强制覆盖**，且权限是 `PROT_READ | PROT_WRITE`——**没有 PROT_EXEC**。
+
+如果某个数据页落在代码段内，它的 `mmap` 会把那一页从 R-X 变成 RW，
+**该页立刻不可执行**。
+
+### 但这次不是直接覆盖
+
+实测崩溃页 `0x118AEFC` 所在的 16KB 页（`0x1188000-0x118C000`）
+**不属于任何数据页**，所以不是被 pager 直接覆盖。
+
+它在代码段 `0x400000+0x7D30000` 内，理论上被 `mprotect` 设为 R-X。
+
+### 剩下的可能
+
+代码段的**内容**从未被写入。代码段在 descriptor 里 `source = UINT64_MAX`，
+表示内容来自 `.so` 的 ELF 映射；但 `cache_image.cpp` 会把
+`ranges` 之外设为 `PROT_NONE`，而代码段在 `ranges` 内、会被 `mprotect` 成 R-X。
+**如果 ELF 映射本身没有把那 100MB 的代码段内容带进来**（例如 .so 的
+PT_LOAD 文件偏移与 descriptor 的 range 不对应），那么 `mprotect` 成功、
+内容是零，取指仍然失败。
+
+### 已验证的对比
+
+- 镜像文件里的 PT_LOAD：`vaddr=0xa104000 size=0x5fd4000 flags=5`（R-X，有内容）
+- descriptor 的 range：`0x400000 + 0x7d30000 prot=5`
+- **两者的 vaddr 体系不同**（0xa104000 vs 0x400000）
+
+这可能就是问题：descriptor 的 range 偏移与 .so 的实际 PT_LOAD 偏移不一致。
+
+### 下一步
+
+逐一核对 descriptor 的 287 个 range 与 .so 的 289 个 PT_LOAD，
+看 vaddr 是否一一对应。不对应的话，`mprotect` 保护的是错误区域。
