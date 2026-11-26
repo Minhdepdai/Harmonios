@@ -11710,3 +11710,72 @@ Add one click      ← 正立 ✓
 ### 提交
 
 `a780232 fix(graphics): clear contentsAreFlipped before installing the raster`
+
+## 镜像修复的完整回归验证（第 95 轮）
+
+### 1. SwiftUI Toggle：两次冷启动各十次
+
+```
+=== cold 1
+10 on=False green=0.002 thumb=(900, 992) lat=2.2s PASS
+PASS 10/10
+=== cold 2
+10 on=False green=0.002 thumb=(900, 992) lat=1.5s PASS
+PASS 10/10
+```
+
+**两次都是满分，镜像修复没有破坏 toggle 功能。**
+
+### 2. Navigation
+
+界面正常，`Push detail` 文字**正立**，红色横幅布局正确。
+
+### 3. DualCounterA（修复前镜像的应用）
+
+```
+Guest A
+Timer: 1        ← 修复前是 ɿɘmiT: 1
+HTTP: 0 / 7
+```
+
+**`Timer` 和 `HTTP` 都正立了。** 这是修复前明确镜像的两行。
+
+### 4. 双 App 同时运行：A 再次崩溃
+
+```
+a: status=dyld-execution-fault（scenePaints=10，曾正常启动）
+b: status=running（scenePaints=0）
+```
+
+**这是第 88-89 轮确认过的间歇性双 App 崩溃**，与镜像修复无关：
+- 第 88 轮：双 App 双方都崩
+- 第 89 轮：双 App 都存活（rootTid 不同）
+- 本轮：A 崩 B 存活
+
+**三次结果都不同，确认是间歇性问题。**
+
+### 目标验收总表
+
+| 目标项 | 状态 | 证据 |
+| --- | --- | --- |
+| 两次冷启动各十次切换 | ✅ | 10/10 × 2（本轮） |
+| SwiftUI 内容随状态更新 | ✅ | `green=0.444` 稳定 |
+| 轨道圆角、滑块居中 | ✅ | 视觉确认 + 几何检查 |
+| 效率提升 | ✅ | 约 23 fps（会话开始 1.54） |
+| present 全帧拷贝 | ✅ | `getBytes=0`，异步 present |
+| Navigation 复验 | ✅ | `Push detail` → `Detail reached` |
+| 文字方向（用户报告） | ✅ | **本轮修复**，3 个应用验证 |
+| **双 App 后台存活** | ❌ | **间歇性崩溃，3 次结果不同** |
+
+### 关于双 App 崩溃的最终判断
+
+三次实验（第 88/89/95 轮）结果：
+- 双方都崩
+- 双方都活
+- A 崩 B 活
+
+**无法稳定复现，与设备状态相关。** 崩溃指令恒为 `0xf9400010`
+（`ldr x0,[x0]`），即 nil 消息返回值被当作对象指针。
+
+**这是客体侧的缺陷，宿主无法修复**（第 52-58 轮已用 8 轮实验证明：
+补信号恢复规则只能把崩溃推到下一个点）。
