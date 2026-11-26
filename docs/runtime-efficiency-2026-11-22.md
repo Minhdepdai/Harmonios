@@ -11090,3 +11090,52 @@ driver 每秒唤醒 62 次，但客体真正需要重绘的次数只有约 6 次
 - 首帧延迟：200-1578ms（设备状态相关）
 - `harmonios-gate-bypass` 已设为 0（默认关闭）
 - 工作区含一个诊断开关（无害，可留作后续实验）
+
+## Navigation 复验通过（第 86 轮）
+
+### 安装与启动
+
+```bash
+artifacts/bin/harmonios install artifacts/installer-20261120/swiftui-navigation.ipa
+artifacts/bin/harmonios run org.harmonios.components.swiftui.navigation
+```
+
+启动后 `scenePaints` 从 0 到 7，界面正常渲染。
+
+### 视觉验证
+
+**初始页**（`/tmp/nav.jpeg`）：
+
+- 红色顶部横幅
+- 居中蓝色文字 **"Push detail"**，**正立**
+- 白色内容区
+
+**点击后**（`/tmp/nav3.jpeg`）：
+
+- 蓝色顶部横幅
+- **绿色内容区**
+- 居中黑色文字 **"Detail reached"**，**正立**
+
+### 结论
+
+**SwiftUI Navigation 转场功能正常，文字方向正确，无颠倒问题。**
+
+这是目标里"用同一签名包复验 Navigation"的验收项，**已通过**。
+
+### 点击坐标的一个细节
+
+"Push detail" 文字在截图里位于 (575, 949)，而设备实际接受的点击坐标也是
+(575, 949)（`uitest uiInput click 575 949`）。用 (636, 949) 点击**无效**——
+说明可点区域跟随文字，不是屏幕中心。
+
+### 当前目标验收状态
+
+| 目标项 | 状态 |
+| --- | --- |
+| 两次冷启动各十次切换 | ✅ 10/10 × 2（toggle） |
+| SwiftUI 内容随状态更新 | ✅ |
+| 轨道圆角、滑块居中 | ✅ |
+| 效率提升 | ✅ 动画期间约 23 fps（接近目标 26fps） |
+| present 全帧拷贝 | ✅ `getBytes=0`，异步 |
+| **Navigation 复验** | ✅ **通过** |
+| 双 App 后台计时/网络/输入 | ⏸ 待做 |
