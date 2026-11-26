@@ -11329,3 +11329,90 @@ Guest B 界面（`/tmp/dab2.jpeg`）：
 | **双 App 共存与存活** | ✅ **本轮通过** |
 | **文字方向** | ❌ **UIKit 标签仍镜像** |
 | 双 App 输入分发 | ⏸ 可测（双 App 已存活） |
+
+## 文字镜像的精确定位：字形镜像，不是整幅翻转（第 90 轮）
+
+### 先确认布局是对的
+
+```
+标题 "Guest B"  在 y≈350（上方）
+标签 "Clicks"   在 y≈615（下方）
+```
+
+**布局正确**——标题在上、标签在下。
+
+所以**不是整幅图像上下翻转**，而是**字形本身被镜像**。
+
+### 排除了 PrepareGuestImageLayer
+
+`scene_refresh.cpp:143` 的 `PrepareGuestImageLayer` 确实做 Y 翻转：
+
+```cpp
+translate(context, 0, double(height));
+scale(context, 1, -1);      // ← Y 轴翻转
+draw(context, {{0,0}, {w,h}}, contents);
+```
+
+但它有前置检查：
+
+```cpp
+bool IsImageViewLayer(calls, layer) {
+    void *delegate = calls.callObject(layer, "delegate");
+    void *imageView = calls.getClass("UIImageView");
+    return delegate && imageView && calls.callObjects(delegate, "isKindOfClass:", imageView);
+}
+```
+
+**只有 `delegate` 是 `UIImageView` 才处理。** UILabel 的 delegate 不是 UIImageView，
+所以 `_UILabelLayer` **不走这个路径**。
+
+### 也排除了 ca_renderer_probe 的 flip
+
+`ca_renderer_probe.cpp:3502` 有一处 Y 翻转：
+
+```cpp
+CATransform3D flip {{1,0,0,0, 0,-1,0,0, 0,0,1,0, 0,0,0,1}};
+```
+
+但它在 `Log("INFO", "scene-3 ...")` 附近——是**自建的 scene-3 测试层**，
+不是 UILabel 路径。已排除。
+
+### 层树确认
+
+```
+Tree[0] UIWindowLayer
+Tree[1] CALayer
+Tree[2] CALayer
+Tree[3] CALayer
+Tree[4] _UILabelLayer    ← 镜像的就是它
+Tree[4] _UILabelLayer
+```
+
+### 所以镜像在 CA 内部
+
+`_UILabelLayer` 的 `contents` 是 `CABackingStore`，由 CA 自己光栅化，
+宿主代码不参与。镜像发生在：
+
+```
+CA 内部光栅化 CABackingStore → CARenderer 编码 → metal2vulkan → 屏幕
+```
+
+宿主侧唯一能干预的是 `RasterizeBackingStore`（`scene_refresh.cpp:212`），
+但它的 `Backing pixels audit` 日志只出现 **2 次**——说明它极少被调用，
+大部分层的 contents 直接由 CA 提供。
+
+### 当前目标验收状态
+
+| 目标项 | 状态 |
+| --- | --- |
+| 两次冷启动各十次切换 | ✅ 10/10 |
+| 效率 | ✅ 约 23 fps |
+| Navigation | ✅ 通过 |
+| 双 App 共存与存活 | ✅ 通过 |
+| **文字方向** | ❌ **UIKit 标签字形镜像**（根因在 CA 内部） |
+
+### 下一步
+
+需要查 `CABackingStore` 被 CA 光栅化后，`metal2vulkan` 上传纹理时是否
+对 `_UILabelLayer` 用了错误的行序。这需要看 `external_refs/metal2vulkan` 的
+纹理上传路径，或 `ca_renderer_probe.cpp` 的 `SetContents` 编码。
