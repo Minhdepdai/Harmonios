@@ -9214,3 +9214,65 @@ toggle 功能 **PASS 2/3**（`green=0.401`、`lat 2.1-2.3s`）。
 
 **下一步**：确认这个 1.92fps 是否代表真实基线，然后用能构建的路径
 （新 HSP）继续，或者查清新 HSP 为何不能工作。
+
+## 新 HSP 崩溃：又排除了一个假设（第 52-54 轮）
+
+### 关键观察：新旧 HSP 崩溃在同一偏移
+
+```
+旧 HSP: pc=0x6023a0fc6c  lr=0x601038ca64  insn=0xf9408d08
+新 HSP: pc=0x6023cafc6c  lr=0x601062ca64  insn=0xf9408d08
+```
+
+**偏移相同（只差 0x2a0000 的 ASLR）**，说明**同一个 trap 在两者都会发生**，
+只是旧 HSP 能恢复、新的不能。
+
+### 排除：信号恢复规则
+
+`signal.cpp` 从 `4a8ae3a` 到 HEAD 新增 208 行、删掉两条硬编码规则
+（`gBase + 0x1f13cdf0` 和 `gBase + 0x490e2bc`）。我构造了一个
+"旧 signal.cpp + 新其它文件"的构建（`artifacts/bisect/old-signal2`）：
+
+```
+结果：0/3，green=0.071（之前 0.000）
+```
+
+**仍失败，所以信号规则不是根因。**
+
+### 崩溃数据的准确解读（修正之前的误读）
+
+之前我把双 App 场景的 `sigLoaded=0 / dfFail=6` 当成了这里的症状。实际单 App：
+
+```
+sigPc    = 0x60c38bfedc
+sigAddr  = 0x60c38bfedc      ← pc == addr，取指故障
+sigLoaded = 1                ← pager 认为已处理
+dfFail   = 0                 ← 无数据页失败
+faultOff = 0x14f100b08       ← 5.6GB，明显算错
+```
+
+`sigLoaded=1` 时处理器执行 `if (loaded) return;`，重试同一指令。
+如果该指令实际无法执行，就会反复 fault。
+
+**`faultOff` 算出 5.6GB 说明 `guestBegin` 在这个线程上不是客体代码基址** ——
+这可能是关键：信号处理器用错了基址去问 pager，得到"已加载"的错误答案。
+
+### 已验证排除的完整清单
+
+| 假设 | 结果 |
+| --- | --- |
+| napi 接口缺失 | ❌ 无调用错误 |
+| 异步渲染持锁 | ❌ 未启用（计数 0） |
+| 事件源未就绪 | ❌ `sceneEventSourceReady=true` |
+| 零拷贝路径 | ❌ 禁用后仍 0/4 |
+| 今天的 dirty/layout 改动 | ❌ 回退到 `2ac12df` 仍 0/4 |
+| 宣称验证过的 `c4460ad` | ❌ 也失败 |
+| **信号恢复规则** | ❌ 旧 signal.cpp 仍 0/3 |
+
+### 当前状态
+
+**可用基线**：`artifacts/navigation-20261121/toggle-display-info-build/runtime-1000041.hsp`
+→ toggle **PASS 2/3**，**1.92 fps**
+
+工作区干净。下一步该查 `faultOff` 算错的原因——`guestBegin` 在该线程的值，
+这可能是同一类 "thread-local 状态不对" 的问题（与本会话早前诊断的双 App 崩溃同源）。
