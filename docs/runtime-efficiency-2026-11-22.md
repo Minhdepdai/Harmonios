@@ -12595,3 +12595,75 @@ return connect(descriptor, (const struct sockaddr *)&host, sizeof(host)) == 0
 - 工作区含 socket/connect/stage 三套计数器
 - 网络仍未连通
 - 目标其余 9 项均已验证通过
+
+## 网络失败点精确定位：ToHostIpv4 拒绝（第 109 轮）
+
+### 用户启动服务后的日志
+
+```
+10.0.0.2 - - [26/Nov/2026 18:52:38] "GET /health HTTP/1.1" 404 -
+10.0.0.2 - - [26/Nov/2026 18:54:09] "GET / HTTP/1.1" 200 -
+```
+
+**这两条都是本机 curl 产生的，设备从未发出请求。**
+
+### 定位到确切位置
+
+```cpp
+extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
+    const HmNetAddress *address)
+{
+    hm_net_connect_calls.fetch_add(1, std::memory_order_relaxed);   // ← 执行了
+    sockaddr_in host {};
+    const uint32_t error = ToHostIpv4(address, host);
+    if (error) return error;        // ← 在这里返回，日志没执行
+    { /* 日志 */ }                   // ← 从未到达
+    return connect(...);
+}
+```
+
+**证据**：
+- `netConnectCalls = 1`（计数器执行了）
+- `HarmoniosNet` 日志 **0 次**（后面的日志没执行）
+- `netConnects = 0`（Rust 回调后的计数没增）
+- `netStage = 3`（Rust 走到了调用点）
+
+**唯一解释：`ToHostIpv4` 返回了非零错误，函数提前 return。**
+
+### ToHostIpv4 的三个拒绝条件
+
+```cpp
+if (!guest) return 14;                           // EFAULT
+if (guest->family != kDarwinAfInet) return 47;   // EAFNOSUPPORT
+if (guest->scope_id != 0) return 22;             // EINVAL
+```
+
+**`family` 不匹配最可能** —— 客体传的地址族不是 `AF_INET`（2）。
+
+### 我的两个诊断设计错误（已记录）
+
+1. **混用不同作用域的计数器**：`netConnectCalls` 是 C++ 全局变量（跨运行累积），
+   `netStage`/`netConnects` 是 per-process 的。放在一起对比得出过错误结论。
+2. **日志被计数器限流**：`hm_net_connect_logs() < 4` 用了全局计数，
+   重启后仍是 ≥4，导致日志不输出。已去掉限流。
+
+### 下一步（明确了）
+
+需要在 `ToHostIpv4` 的错误分支里记录 `family` 和 `scope_id` 的实际值：
+
+```cpp
+if (error) {
+    OH_LOG_Print(..., "connect rejected family=%{public}u scope=%{public}u err=%{public}u",
+        unsigned(address ? address->family : 0),
+        unsigned(address ? address->scope_id : 0), error);
+    return error;
+}
+```
+
+如果 `family != 2`，就要在 Rust 侧查为什么客体传了其他值。
+最可能是客体用了 `AF_INET6` 或客体的 `sockaddr` 布局与 `HmNetAddress` 不一致。
+
+### 当前状态
+
+- 网络仍未连通，但**失败点已从"不知道"缩小到"地址族检查拒绝"**
+- 目标其余 9 项均已验证通过

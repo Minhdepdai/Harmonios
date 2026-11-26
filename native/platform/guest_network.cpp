@@ -144,7 +144,7 @@ extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
     // the byte order of the port: converting a network-order value again turns
     // eighty into twenty thousand four hundred and eighty. Log the guest value
     // beside the converted one so the two can be compared.
-    if (hm_net_connect_logs() < 4) {
+    {
         const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&host.sin_addr);
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosNet",
             "connect guestPort=%{public}u hostPort=%{public}u addr=%{public}u.%{public}u.%{public}u.%{public}u family=%{public}u",
