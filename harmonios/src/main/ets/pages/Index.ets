@@ -4,7 +4,7 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { productViewManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { promptAction, SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
+import { SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports, ProbeResult } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -804,14 +804,13 @@ struct Index {
           }
         })
 
-        // Install IPA (solid rounded rectangle button matching user's spec)
         ListItem() {
           Button({ type: ButtonType.Normal, stateEffect: true }) {
             Row({ space: 8 }) {
               SymbolGlyph($r('sys.symbol.plus'))
                 .fontSize(16)
                 .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
-              Text('Install IPA')
+              Text('Install from computer')
                 .fontSize(15)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
@@ -825,9 +824,12 @@ struct Index {
           .borderRadius(14)
           .shadow({ radius: 8, color: '#33000000', offsetY: 3 })
           .onClick(() => {
-            promptAction.showToast({
-              message: 'Use Harmonios Converter to convert and install IPA packages',
-              duration: 2500
+            this.getUIContext().getPromptAction().showDialog({
+              title: 'Install from computer',
+              message: 'Connect this device to your computer with HDC. From the Harmonios workspace, run:\n\nharmonios install /path/to/App.ipa --launch\n\nAfter installation, you can also open the app from this list.',
+              buttons: [{ text: 'OK', color: '#0A59F7' }]
+            }).catch((error: BusinessError) => {
+              hilog.warn(0x484d, 'Harmonios', 'Could not show installation instructions: %{public}d', error.code);
             });
           })
         }

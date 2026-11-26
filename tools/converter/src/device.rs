@@ -21,6 +21,13 @@ impl DeviceManager {
             .map_err(|e| format!("Failed to execute hdc: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() {
+            return Err(format!(
+                "hdc list targets failed: {} {}",
+                stdout.trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
         let mut targets = Vec::new();
         for line in stdout.lines() {
             let trimmed = line.trim();
@@ -37,25 +44,12 @@ impl DeviceManager {
 
     pub fn resolve_device(&self, user_device: Option<&str>) -> Result<String, String> {
         let targets = self.list_targets()?;
-        if targets.is_empty() {
-            return Err(
-                "No HarmonyOS device connected via HDC.\nPlease connect your device via USB or Wi-Fi and verify 'hdc list targets'."
-                    .to_string(),
-            );
-        }
+        select_device(&targets, user_device, false)
+    }
 
-        if let Some(dev) = user_device {
-            if targets.iter().any(|t| t == dev) {
-                return Ok(dev.to_string());
-            }
-            return Err(format!(
-                "Specified device '{dev}' not found. Available targets: {:?}",
-                targets
-            ));
-        }
-
-        // Default: pick first connected target
-        Ok(targets[0].clone())
+    pub fn resolve_deployment_device(&self, user_device: Option<&str>) -> Result<String, String> {
+        let targets = self.list_targets()?;
+        select_device(&targets, user_device, true)
     }
 
     pub fn list_apps_on_device(&self, device: &str) -> Result<Vec<String>, String> {
@@ -99,6 +93,32 @@ impl DeviceManager {
     }
 }
 
+fn select_device(
+    targets: &[String],
+    requested: Option<&str>,
+    require_explicit_when_multiple: bool,
+) -> Result<String, String> {
+    if targets.is_empty() {
+        return Err("No HarmonyOS device connected via HDC. Run 'hdc list targets' after connecting via USB or Wi-Fi.".into());
+    }
+    if let Some(device) = requested {
+        if targets.iter().any(|target| target == device) {
+            return Ok(device.into());
+        }
+        return Err(format!(
+            "Specified device '{device}' not found. Available targets: {}",
+            targets.join(", ")
+        ));
+    }
+    if require_explicit_when_multiple && targets.len() > 1 {
+        return Err(format!(
+            "Multiple HDC targets connected ({}). Specify --device <id>.",
+            targets.join(", ")
+        ));
+    }
+    Ok(targets[0].clone())
+}
+
 fn find_hdc() -> Option<PathBuf> {
     if let Ok(path) = which::which("hdc") {
         return Some(path);
@@ -117,6 +137,22 @@ fn find_hdc() -> Option<PathBuf> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_device;
+
+    #[test]
+    fn deployment_requires_an_explicit_choice_with_multiple_targets() {
+        let targets = ["usb".into(), "wifi".into()];
+        assert_eq!(select_device(&targets[..1], None, true).unwrap(), "usb");
+        assert!(select_device(&targets, None, true).unwrap_err().contains("--device"));
+        assert_eq!(select_device(&targets, Some("wifi"), true).unwrap(), "wifi");
+        assert!(select_device(&targets, Some("absent"), true).is_err());
+        assert!(select_device(&[], None, true).is_err());
+        assert_eq!(select_device(&targets, None, false).unwrap(), "usb");
+    }
 }
 
 mod which {

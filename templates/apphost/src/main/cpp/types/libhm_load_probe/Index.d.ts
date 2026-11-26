@@ -111,6 +111,7 @@ export interface RuntimeExports {
   metalRenderProbe: () => string;
   caRendererProbe: () => string;
   getFrameDiagnostics: () => string;
+  setLiquidGlassEnabled: (enabled: boolean) => boolean;
   resetFrameDiagnostics: () => string;
 }
 export const loadRuntime: (cacheLibraryName: string) => RuntimeExports;

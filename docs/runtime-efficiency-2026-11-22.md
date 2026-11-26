@@ -12750,3 +12750,13 @@ C++ 的 `guest_network.cpp` 只是 `connect`/`send`/`recv` 等 libc 调用的薄
 | 双 App 输入 | ✅ |
 | 双 App 后台计时 | ✅ |
 | **双 App 网络** | ✅ **本轮验证通过** |
+
+### 2026-11-27 续接复核
+
+- `650bbb8` 记录的成功范围是 DualCounter 使用的 IPv4 TCP/HTTP 路径。
+  临时服务已停止。DNS、HTTPS 和断网恢复需各自验收。
+- 仓库已有配套服务 `probes/DualGuestAcceptance/server.py`，默认监听
+  `10.0.0.2:51098`。`Guest.m` 和 `build.py` 也使用同一默认值，
+  构建新测试包时可显式指定 `--host` 和 `--port`。复跑冻结包应按
+  实际拨号端点准备服务，先验证设备侧业务收据，再判定网络是否通过。
+- 此次仅核对记录与源码，未启动服务、部署或重跑真机。

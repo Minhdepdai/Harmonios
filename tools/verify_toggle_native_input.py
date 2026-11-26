@@ -8,8 +8,10 @@ swatch to check SwiftUI body refresh independently of the native switch.
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
+import statistics
 import subprocess
 import time
 from PIL import Image
@@ -29,6 +31,8 @@ def read_evidence(text, pid, image_uuid):
             continue
         if 'ManagedGuestState:' in line:
             tail = line.split('ManagedGuestState:', 1)[1]
+            if not tail.lstrip().startswith(('guest=' + GUEST + ' ', '{')):
+                continue
             state = json.loads(tail[tail.index('{'):])
             states[state['handle']] = state
         if 'HarmoniosScene:' in line and 'Continuous frame guest=' in line and ' frames=' in line:
@@ -65,8 +69,9 @@ def read_evidence(text, pid, image_uuid):
         callback_uptime = events[callback].get('uptime')
         if (callback_uptime is not None
                 and f.get('timestampNs', 0) > round(callback_uptime * 1_000_000_000)
-                and f['sequenceNumber'] > post_callback.get(callback, 0)):
-            post_callback[callback] = f['sequenceNumber']
+                and (callback not in post_callback
+                     or f['timestampNs'] < post_callback[callback]['timestampNs'])):
+            post_callback[callback] = f
     return state, [events[k] for k in sorted(events)], frame, post_callback
 
 
@@ -202,6 +207,20 @@ def callback_latency_verdict(latency, maximum_ms):
     return latency['callbackLatencyNs'] <= maximum_ms * 1_000_000
 
 
+def timing_summary(steps):
+    def summarize(field):
+        samples = sorted(step['timingNs'][field] / 1_000_000 for step in steps
+                         if step.get('passed') and step.get('swiftUIBodyPassed') is not False
+                         and step.get('timingNs', {}).get(field) is not None)
+        if not samples:
+            return {'samples': 0, 'medianMs': None, 'p95Ms': None}
+        return {'samples': len(samples), 'medianMs': statistics.median(samples),
+                'p95Ms': samples[math.ceil(len(samples) * .95) - 1]}
+
+    return {field: summarize(field) for field in (
+        'releaseToCallback', 'callbackToObservedFrame', 'releaseToObservedFrame')}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', required=True)
@@ -299,7 +318,8 @@ def main():
                 if fresh:
                     if len(fresh) != 1 or bool(fresh[0]['isOn']) != expected:
                         raise RuntimeError('duplicate or incorrect native valueChanged')
-                    if (post_callback.get(fresh[0]['sequence'], 0) > previous_frame
+                    first_frame = post_callback.get(fresh[0]['sequence'])
+                    if (first_frame and first_frame['sequenceNumber'] > previous_frame
                             and state['validFrameCount'] > previous_count):
                         break
                 if time.monotonic() - start >= 12:
@@ -317,7 +337,10 @@ def main():
             state, settled, frame, post_callback = evidence(name + '-settled')
             if [e for e in settled if e['sequence'] > sequence] != fresh:
                 raise RuntimeError('late duplicate callback or rotated evidence; preserve logs')
-            if post_callback.get(fresh[0]['sequence'], 0) <= previous_frame:
+            settled_first = post_callback.get(fresh[0]['sequence'])
+            if settled_first and settled_first['sequenceNumber'] > previous_frame:
+                first_frame = min(first_frame, settled_first, key=lambda f: f['timestampNs'])
+            if first_frame['sequenceNumber'] <= previous_frame:
                 result['steps'].append({'expectedOn': expected, 'event': fresh[0],
                     'greenFraction': None, 'screenshot': picture.name,
                     'stateSwatchFractions': None, 'swiftUIBodyPassed': False,
@@ -341,6 +364,14 @@ def main():
             callback_ns = round(fresh[0]['uptime'] * 1_000_000_000)
             result['steps'][-1]['callbackLatency'] = callback_latency(
                 latest_log, args.pid, previous_callback_ns, callback_ns)
+            release_ns = result['steps'][-1]['callbackLatency']['sourceReleaseNs']
+            frame_ns = first_frame['timestampNs']
+            result['steps'][-1]['firstObservedFrame'] = first_frame
+            result['steps'][-1]['timingNs'] = {
+                'releaseToCallback': callback_ns - release_ns if release_ns is not None else None,
+                'callbackToObservedFrame': frame_ns - callback_ns,
+                'releaseToObservedFrame': frame_ns - release_ns if release_ns is not None else None,
+            }
             latency_passed = callback_latency_verdict(result['steps'][-1]['callbackLatency'], args.max_callback_ms)
             result['steps'][-1]['callbackLatencyPassed'] = latency_passed
             if args.require_short_recognizer_trace:
@@ -369,6 +400,7 @@ def main():
         result['failure'] = str(error)
         raise
     finally:
+        result['timingSummary'] = timing_summary(result['steps'])
         (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps({'hostPid': args.pid, 'rounds': len(result['steps']),
                       'nativeToggleInputAcceptance': result['nativeToggleInputAcceptance']}))

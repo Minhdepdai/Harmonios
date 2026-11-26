@@ -217,10 +217,6 @@ fn valid_module_name(module: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn install_independent_guest(o: &Options, target: &Path, output: &Path) -> Result<Value> {
-    super::native_install::install(o.device.as_deref(), target, output, o.launch, false)
-}
-
 fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>; 2]> {
     let module = required_string(entry, "moduleName")?;
     let ability = required_string(entry, "abilityName")?;
@@ -254,8 +250,9 @@ fn guest_launch_args(entry: &Value, device: Option<&str>) -> Result<[Vec<String>
 
 fn launch_registered_guest_output(entry: &Value, device: Option<&str>) -> Result<String> {
     let [stop, start] = guest_launch_args(entry, device)?;
-    let stopped = super::run(Command::new(&stop[0]).args(&stop[1..]))?;
-    let output = super::run(Command::new(&start[0]).args(&start[1..]))?;
+    let hdc = crate::device::DeviceManager::new()?.hdc_path;
+    let stopped = super::run(Command::new(&hdc).args(&stop[1..]))?;
+    let output = super::run(Command::new(&hdc).args(&start[1..]))?;
     if !output.contains("start ability successfully") {
         return Err(format!("guest ability launch failed: {output}"));
     }
@@ -277,7 +274,8 @@ fn hdc_args(device: Option<&str>, args: &[&str]) -> Vec<String> {
 
 fn hdc_call(device: Option<&str>, args: &[&str]) -> Result<String> {
     let args = hdc_args(device, args);
-    let output = Command::new(&args[0])
+    let hdc = crate::device::DeviceManager::new()?.hdc_path;
+    let output = Command::new(hdc)
         .args(&args[1..])
         .output()
         .map_err(|error| format!("could not run hdc: {error}"))?;
@@ -537,6 +535,7 @@ fn debug_independent_guest(
         "device-compat-report.json",
         "device-report.partial.json",
         "harmonios-latest.jpeg",
+        "debug-observation.json",
     ] {
         let path = out.join(name);
         if path.exists() {
@@ -556,6 +555,7 @@ fn debug_independent_guest(
             "timeoutSeconds":debug_timeout(o)?.as_secs_f64()}),
     )?;
 
+    let mut started = Instant::now();
     let mut result = if collect_only {
         Ok(())
     } else {
@@ -563,6 +563,7 @@ fn debug_independent_guest(
         // launcher activation never stop the bundle; collect is non-disruptive.
         let host = required_string(entry, "hostBundle")?;
         hdc_call(o.device.as_deref(), &["shell", "aa", "force-stop", &host])?;
+        started = Instant::now();
         match launch_registered_guest_output(entry, o.device.as_deref()) {
             Ok(log) => {
                 write(&out.join("launch.log"), log)?;
@@ -577,8 +578,15 @@ fn debug_independent_guest(
     if result.is_ok() {
         result = poll_independent_report(id, entry, o, out, started_ms, collect_only);
     }
+    let observation = j!({
+        "guest": id,
+        "from": if collect_only { "collection-start" } else { "launch-request" },
+        "to": if result.is_ok() { "report-observed" } else { "error-observed" },
+        "elapsedMs": started.elapsed().as_millis(),
+    });
+    let timing = write_json(&out.join("debug-observation.json"), &observation);
     let evidence = save_debug_evidence(o.device.as_deref(), out, o.no_screenshot);
-    match (result, evidence) {
+    match (result, evidence.and(timing)) {
         (Ok(()), Ok(())) => {
             println!("==> evidence: {}", out.display());
             Ok(())
@@ -649,7 +657,9 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             return Err("setup accepts only --device, --output and --force".into());
         }
         let output = output_dir(&o, input)?;
-        let result = super::native_install::setup(input, o.device.as_deref(), &output, o.force)?;
+        super::native_install::component(input)?;
+        let device = crate::device::DeviceManager::new()?.resolve_deployment_device(o.device.as_deref())?;
+        let result = super::native_install::setup(input, &device, &output, o.force)?;
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
         return Ok(());
     }
@@ -673,13 +683,19 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         let source = Path::new(input)
             .canonicalize()
             .map_err(|e| format!("{input}: {e}"))?;
-        if source.is_dir() && source.extension().is_some_and(|s| s == "app") {
-            fixtures::prepare_app(&source)?;
-        } else if source.is_file() && source.extension().is_some_and(|s| s == "ipa") {
-            fixtures::prepare_ipa(Some(&source))?;
+        let is_app = match (source.extension().and_then(|s| s.to_str()), source.is_dir(), source.is_file()) {
+            (Some("app"), true, _) => true,
+            (Some("ipa"), _, true) => false,
+            _ => return Err("install requires an .ipa file or .app directory".into()),
+        };
+        let device = crate::device::DeviceManager::new()?.resolve_deployment_device(o.device.as_deref())?;
+        println!("==> preparing {} for {device}", source.display());
+        let prepared = if is_app {
+            fixtures::prepare_app(&source)
         } else {
-            return Err("install requires an .ipa file or .app directory".into());
-        }
+            fixtures::prepare_ipa(Some(&source))
+        };
+        prepared.map_err(|error| format!("could not prepare {}: {error}", source.display()))?;
         let staged_manifest = manifest();
         let m = json(&staged_manifest)?;
         let id = m["bundleId"].as_str().ok_or("manifest missing bundleId")?;
@@ -687,14 +703,28 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         let out = output_dir(&o, id)?;
         // A failed deployment leaves detailed logs but must never erase the
         // last known launchable guest from the local registry.
-        let deployment = install_independent_guest(&o, staged_manifest.parent().unwrap(), &out)?;
+        println!("==> building and installing {id}; logs: {}", out.display());
+        let deployment = super::native_install::install(&device, staged_manifest.parent().unwrap(), &out)
+            .map_err(|error| format!("installation of {id} on {device} failed: {error}; logs: {}", out.display()))?;
         let previous_report = registry["apps"][id]["latestOutput"].clone();
         registry["apps"][id] = j!({"source":source,"cachedApp":cached,"manifest":m,"installed":true,"latestOperationOutput":out,"latestOutput":previous_report});
         for key in ["moduleName", "abilityName", "hostBundle", "hap"] {
             registry["apps"][id][key] = deployment[key].clone();
         }
         save_registry(&registry)?;
-        println!("==> installed independent guest HAP {id}; start with: harmonios run {id}");
+        println!("==> installed {id} on {device}");
+        if o.launch {
+            let result = launch_registered_guest_output(&registry["apps"][id], Some(&device));
+            let log = out.join("launch.log");
+            write(&log, result.as_ref().unwrap_or_else(|error| error))?;
+            result.map_err(|error| format!(
+                "{id} is installed, but opening failed: {error}; retry with 'harmonios run {id} --device {device}'; log: {}",
+                log.display()
+            ))?;
+            println!("==> device accepted opening {id}; inspect with: harmonios debug {id} collect --device {device}");
+        } else {
+            println!("==> open with: harmonios run {id} --device {device}");
+        }
         return Ok(());
     }
     valid_id(input)?;

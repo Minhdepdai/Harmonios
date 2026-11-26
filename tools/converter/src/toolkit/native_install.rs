@@ -13,7 +13,6 @@ use std::{
 };
 
 const BUNDLE: &str = "fun.oboard.hamintosh";
-const DEVICE: &str = "10.0.0.140:37269";
 const HVIGOR: &str = "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw";
 const RUNTIME_HSP: &str = "hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp";
 const CACHE_HSP: &str = "ioscache/build/default/outputs/default/ioscache-default-signed.hsp";
@@ -67,7 +66,8 @@ fn command(args: &[String], log: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&process.stdout).into_owned())
 }
 fn hdc(device: &str, args: &[String], log: &Path) -> Result<String> {
-    let mut full = vec!["hdc".into(), "-t".into(), device.into()];
+    let manager = crate::device::DeviceManager::new()?;
+    let mut full = vec![manager.hdc_path.to_string_lossy().into_owned(), "-t".into(), device.into()];
     full.extend_from_slice(args);
     let output = command(&full, log)?;
     if output.contains("[Fail]") || output.contains("Permission denied") {
@@ -685,11 +685,9 @@ fn package_install_args(remote: &[String]) -> Vec<String> {
     args
 }
 pub fn install(
-    device: Option<&str>,
+    device: &str,
     target: &Path,
     output: &Path,
-    launch: bool,
-    force_cache: bool,
 ) -> Result<Value> {
     fs::create_dir_all(output).map_err(|e| e.to_string())?;
     let created = create_guest(target)?;
@@ -730,7 +728,6 @@ pub fn install(
     let launcher_stamp_path = root().join("artifacts/cli/launcher-module.sha256");
     let launcher_previous = fs::read_to_string(&launcher_stamp_path).unwrap_or_default();
     let launcher_refresh = launcher_previous.trim() != launcher_sha;
-    let device = device.unwrap_or(DEVICE);
     let dumped = hdc(
         device,
         &[
@@ -743,7 +740,7 @@ pub fn install(
         &output.join("cache-dump.log"),
     )
     .unwrap_or_default();
-    let cache_reused = dumped.contains("ioscache") && !force_cache;
+    let cache_reused = dumped.contains("ioscache");
     let mut packages = vec![
         (hap.clone(), "guest"),
         (root().join(RUNTIME_HSP), "runtime"),
@@ -783,41 +780,11 @@ pub fn install(
     let retained_modules = retained_guest_modules(device, &module, output)?;
     let cache_data_reused = stage_cache(device, output)?;
     let fonts_staged = stage_fonts(device, output)?;
-    if launch {
-        let _ = hdc(
-            device,
-            &[
-                "shell".into(),
-                "aa".into(),
-                "force-stop".into(),
-                BUNDLE.into(),
-            ],
-            &output.join("force-stop.log"),
-        );
-        let started = hdc(
-            device,
-            &[
-                "shell".into(),
-                "aa".into(),
-                "start".into(),
-                "-b".into(),
-                BUNDLE.into(),
-                "-m".into(),
-                module.clone(),
-                "-a".into(),
-                ability.clone(),
-            ],
-            &output.join("launch.log"),
-        )?;
-        if !started.contains("start ability successfully") {
-            return Err(format!("guest launch failed: {started}"));
-        }
-    }
     Ok(
-        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"retainedGuestModules":retained_modules,"launch":launch}),
+        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"retainedGuestModules":retained_modules}),
     )
 }
-pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Result<Value> {
+pub fn setup(kind: &str, device: &str, output: &Path, force: bool) -> Result<Value> {
     let module = component(kind)?;
     fs::create_dir_all(output).map_err(|e| e.to_string())?;
     build(
@@ -830,7 +797,6 @@ pub fn setup(kind: &str, device: Option<&str>, output: &Path, force: bool) -> Re
     } else {
         CACHE_HSP
     });
-    let device = device.unwrap_or(DEVICE);
     let dump = hdc(
         device,
         &[

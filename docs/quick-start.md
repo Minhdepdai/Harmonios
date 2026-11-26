@@ -86,7 +86,9 @@ hdc list targets
 harmonios install /absolute/path/to/App.ipa --device <device-id>
 ```
 
-只有一台设备时，可省略 `--device`。`install` 默认完成准备、增量构建、签名和安装后停止；加上 `--launch` 才会继续启动并采集运行结果。
+只有一台已连接设备时可省略 `--device`。连接多台时请指定目标设备。
+`install` 默认在签名、安装并登记应用后返回。加上 `--launch` 会继续请求设备打开该应用。
+如果打开失败，可按终端提示使用 `harmonios run` 重试。安装和启动日志保存在终端显示的目录。
 
 查看已登记的应用及其 Guest Bundle ID：
 
@@ -109,6 +111,10 @@ harmonios run com.example.App --device <device-id>
 ```sh
 harmonios debug com.example.App --device <device-id> --output artifacts/quick-start-debug
 ```
+
+`install --launch` 打开应用后，可用 `harmonios debug com.example.App collect --device <device-id>`
+采集当前会话。诊断目录中的 `debug-observation.json` 记录电脑端从请求启动或开始采集到
+收到报告或错误的耗时，包含 HDC 传输和轮询开销。实际交互延迟需通过设备上的输入和画面测量。
 
 `debug` 默认会重新启动应用、等待运行报告，并在确认 Guest 已执行且产生有效帧后保存截图。后续使用 `--fast` 可复用当前已安装的宿主，但更换设备、修改原生代码或替换宿主后不要跳过重新部署。
 

@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
+import { BenchmarkTrace } from '../BenchmarkTrace';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe___HM_MODULE_NAME__.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -43,6 +44,8 @@ interface FrameRecord {
   nonBlackPixels: number;
   nonTransparentPixels: number;
   presented?: boolean;
+  replayed?: boolean;
+  timestampNs?: number;
 }
 
 interface FrameDiagnostics {
@@ -59,6 +62,7 @@ interface StagingMarker {
 @Entry({ useSharedStorage: true })
 @Component
 struct AppRunner {
+  @LocalStorageLink('benchmarkTrace') benchmark?: BenchmarkTrace = undefined;
   @LocalStorageLink('currentAppWant') @Watch('targetAppChanged') currentWant: Want = {};
   @LocalStorageLink('guestActive') @Watch('guestActiveChanged') guestActive: boolean = true;
   @State appName: string = 'Harmonios';
@@ -194,11 +198,14 @@ struct AppRunner {
           if (this.managedTarget && this.managedHandle <= 0) continue;
           const frameJson = this.managedHandle > 0 ? runtime.getGuestSessionFrames(this.managedHandle) : runtime.getFrameDiagnostics();
           const diagnostics = JSON.parse(frameJson) as FrameDiagnostics;
-          const validFrame = diagnostics.recentFrames?.some((frame) =>
+          const validFrame = diagnostics.recentFrames?.find((frame) =>
             frame.presented !== false && frame.nonBlackPixels > 0 && frame.nonTransparentPixels > 0 &&
-            (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot')) ?? false;
+            (frame.source === 'apple-transaction' || frame.source === 'guest-layer-snapshot'));
           if (validFrame) {
             this.frameVisible = true;
+            if (validFrame.presented && !validFrame.replayed && validFrame.timestampNs) {
+              this.benchmark?.mark('first-frame-observed', this.managedHandle, validFrame.timestampNs);
+            }
             this.rendererStatus = 'First valid guest frame';
             hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
             hilog.info(0x484d, 'RecoveryFrames', 'guest=%{public}s frames=%{public}s', this.bundleId, JSON.stringify(diagnostics));
@@ -211,6 +218,7 @@ struct AppRunner {
   }
 
   private async runApp(): Promise<void> {
+    this.benchmark?.mark('surface-ready');
     this.frameVisible = false;
     this.rendererStatus = 'Starting guest';
     this.watchFrames();
@@ -371,11 +379,13 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
       if (this.managedTarget) {
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
+        this.benchmark?.mark('guest-start-request');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
           id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
           pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
           bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive
         });
+        this.benchmark?.mark('guest-handle-ready', this.managedHandle);
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
         hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
@@ -489,9 +499,13 @@ struct AppRunner {
             const touch = (event.touches && event.touches.length > 0) ? event.touches[0] :
               (event.changedTouches && event.changedTouches.length > 0) ? event.changedTouches[0] : null;
             if (touch) {
+              if (event.type === TouchType.Up) this.benchmark?.mark('touch-up', this.managedHandle);
               const handled = this.managedHandle > 0 ?
                 this.ensureRuntime().dispatchGuestSessionTouch(this.managedHandle, event.type, touch.x, touch.y) :
                 this.ensureRuntime().dispatchTouchEvent(event.type, touch.x, touch.y);
+              if (event.type === TouchType.Up && handled) {
+                this.benchmark?.mark('touch-up-accepted', this.managedHandle);
+              }
               hilog.info(0x484d, 'AppRunner', 'onTouch: type=%{public}d x=%{public}s y=%{public}s handled=%{public}d',
                 event.type, `${touch.x}`, `${touch.y}`, handled ? 1 : 0);
             }

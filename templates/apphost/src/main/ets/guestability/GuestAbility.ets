@@ -1,6 +1,7 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
+import { BenchmarkTrace } from '../BenchmarkTrace';
 
 const DOMAIN = 0x484d;
 const TAG = 'HarmoniosSpecified';
@@ -8,6 +9,7 @@ const TAG = 'HarmoniosSpecified';
 export default class HarmoniosSpecifiedAbility extends UIAbility {
   private localState: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
+  private benchmark?: BenchmarkTrace;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
 
   // px -> vp without relying on window.getUIContext(), which can be unavailable
@@ -67,6 +69,9 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    this.benchmark = BenchmarkTrace.begin(this.context, String(want.parameters?.benchmarkRun ?? ''));
+    this.benchmark?.mark('ability-created');
+    if (this.benchmark) this.localState.setOrCreate('benchmarkTrace', this.benchmark);
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: %{public}s', JSON.stringify(want.parameters));
     this.localState.setOrCreate('currentAppWant', want);
     this.localState.setOrCreate('guestActive', true);
@@ -116,6 +121,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   onForeground(): void {
+    this.benchmark?.mark('foreground');
     this.updateSystemBars();
     this.updateSafeArea();
     this.localState.setOrCreate('guestActive', true);
@@ -123,6 +129,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   onBackground(): void {
+    this.benchmark?.mark('background');
     // Visibility belongs to this Ability. Managed guests keep their workers,
     // timers and network running when another guest becomes foreground.
     this.localState.setOrCreate('guestActive', false);
