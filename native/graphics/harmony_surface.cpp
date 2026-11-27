@@ -184,6 +184,14 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     }
     if (parsed == 0) return {false, "invalid-surface-id"};
 
+    {
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        if (Surface().id == parsed && Surface().window &&
+                Surface().width == width && Surface().height == height) {
+            return {true, "surface-reused"};
+        }
+    }
+
     OHNativeWindow *window = nullptr;
     if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(parsed, &window) != 0 || !window)
         return {false, "native-window-create-failed"};
@@ -211,6 +219,7 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
             auto *owned=static_cast<OHNativeWindow *>(raw);
             OH_NativeWindow_CleanCache(owned);OH_NativeWindow_DestroyNativeWindow(owned);
         });
+        Surface().id=parsed;
         Surface().width=width;Surface().height=height;
     }
     return {true, "surface-attached"};
@@ -222,6 +231,7 @@ void hm_harmony_surface_detach()
     {
         std::lock_guard<std::mutex> lock(Surface().mutex);
         previous=std::move(Surface().window);
+        Surface().id=0;
         if(!hm::probe::CurrentSession().logicalPid)Surface().width=Surface().height=0;
     }
 }

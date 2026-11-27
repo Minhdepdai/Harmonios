@@ -10,6 +10,7 @@ namespace hm::graphics {
 struct GuestSurfaceState {
     std::mutex mutex;
     std::shared_ptr<void> window;
+    uint64_t id=0;
     uint32_t width=0,height=0;
     bool visible=true;
     uint64_t retainedFrameAttempts=0;

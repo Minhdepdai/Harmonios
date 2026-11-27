@@ -3,6 +3,31 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+### 06:48 触摸提前刷新失败与前台 surface 复用
+
+在 `SceneBeforeWaiting(beforeSources)` 中提前刷新已派发输入的候选第一次验收
+失败：原生开关已切换，但 SwiftUI 色块没有同步。日志显示 Post-tap layout 与
+canvasDraw 在 valueChanged 之前，说明 UIKit 状态生成尚未完成；不能靠提前读取
+场景缩短用户等待。该候选已撤回，失败结果和阶段日志在
+`artifacts/input-before-sources-20261128/`。稳定版本保持原 UIKit 更新阶段刷新。
+
+前台 `run` 命令到恢复后首帧为 1.6–2.2 秒。此前 `attachRenderSurface(true)`
+会对相同 surface ID 和尺寸重新创建 NativeWindow。新增按会话保存 ID，在完全相同
+时直接复用；实际 detach 仍清除 ID，不同尺寸仍重新配置。正在用完整 Toggle 8/8
+检查恢复后的真实像素与操作，尚无性能通过结论。候选结果将存于
+`artifacts/foreground-surface-reuse-20261128/`。
+
+surface 复用对照已 8/8 通过，冷启动 11.088 秒，290 个连续间隔中位
+25.575 ms（39.10 FPS），松手至内容变化中位 136.814 ms。四次恢复均记录
+`surface-reused`，恢复后 SwiftUI 内容和原生滑块正确。但前台命令中位仍约
+1.93 秒，不能称恢复等待已解决。
+
+随后尝试按呈现线程复用快照纹理与队列。真实 Vulkan 连续快照测试在线程局部
+资源退出时触发 TLS destruction panic。把回收函数从通用 `release` 分离后问题
+仍在，说明底层 Metal 对象退出也有 TLS 访问。该候选完全撤回，设备已恢复
+`e064a6d` 的逐帧独立快照实现并加上述 surface 复用，没有采用有退出风险的
+纹理池。
+
 ### 06:38 独立纹理快照解除读回串行化
 
 读回 staging buffer/queue 的线程复用候选已实测命中，完整 Toggle 8/8 通过、
