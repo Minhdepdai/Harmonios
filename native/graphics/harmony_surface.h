@@ -2,6 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#ifdef __cplusplus
+#include <vector>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -25,6 +28,13 @@ HmRenderSurfaceResult hm_harmony_surface_present_bgra(const uint8_t *pixels,
     size_t size, uint32_t width, uint32_t height, uint32_t stride);
 HmRenderSurfaceResult hm_harmony_surface_present_layer_snapshot(const uint8_t *pixels,
     size_t size, uint32_t width, uint32_t height, uint32_t stride);
+
+#ifdef __cplusplus
+// Transfers the presenter's allocation to foreground recovery and returns the
+// previous recovery allocation for reuse without another full-frame copy.
+struct HmRenderSurfaceResult hm_harmony_surface_present_owned_layer_snapshot(
+    std::vector<uint8_t> &pixels, uint32_t width, uint32_t height);
+#endif
 
 // Presents a synthetic/test BGRA frame to verify the host display pipeline
 // independently of Apple guest rendering.

@@ -32,7 +32,7 @@ def main():
     def evidence():
         text = device('shell', 'hilog', '-x', '-P', str(args.pid), '-T',
                       'ManagedGuestState,RecoveryFrames')
-        state, _, frame, _ = toggle.read_evidence(text, args.pid, args.image_uuid, GUEST)
+        state, _, frame, _, _ = toggle.read_evidence(text, args.pid, args.image_uuid, GUEST)
         return state, frame
 
     def shot(name):

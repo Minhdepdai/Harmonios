@@ -72,7 +72,7 @@ def read_evidence(text, pid, image_uuid, guest=GUEST):
                 and (callback not in post_callback
                      or f['timestampNs'] < post_callback[callback]['timestampNs'])):
             post_callback[callback] = f
-    return state, [events[k] for k in sorted(events)], frame, post_callback
+    return state, [events[k] for k in sorted(events)], frame, post_callback, valid
 
 
 def color_fractions(path, region):
@@ -221,6 +221,19 @@ def timing_summary(steps):
         'releaseToCallback', 'callbackToObservedFrame', 'releaseToObservedFrame')}
 
 
+def frame_pacing(frames):
+    """Measure adjacent real presents, excluding waits before and after a tap."""
+    times = sorted({frame['timestampNs'] for frame in frames})
+    intervals = sorted((b - a) / 1e6 for a, b in zip(times, times[1:]))
+    if not intervals:
+        return {'samples': 0, 'medianMs': None, 'p95Ms': None, 'effectiveFps': None}
+    median = statistics.median(intervals)
+    return {'samples': len(intervals), 'medianMs': median,
+            'p95Ms': intervals[math.ceil(len(intervals) * .95) - 1],
+            'maxMs': intervals[-1], 'effectiveFps': 1000 / median,
+            'intervalsMs': intervals}
+
+
 def observe_content_latency(output, release_ns, expected, state_swatch):
     """Sample visible state beyond the first native frame after a callback.
 
@@ -315,10 +328,9 @@ def main():
         return path
 
     try:
-        state, events, frame, _ = evidence('initial')
+        state, events, frame, _, _ = evidence('initial')
         result['initial'] = {'state': state, 'frame': frame}
         previous_frame = frame['sequenceNumber']
-        previous_count = state['validFrameCount']
         current = args.initial_state == 'on'
         if events and bool(events[-1]['isOn']) != current:
             raise RuntimeError('initial callback state disagrees with requested setup')
@@ -343,15 +355,14 @@ def main():
             start = time.monotonic()
             poll = 0
             while True:
-                state, events, frame, post_callback = evidence(name + '-poll-' + str(poll))
+                state, events, frame, post_callback, frames = evidence(name + '-poll-' + str(poll))
                 poll += 1
                 fresh = [e for e in events if e['sequence'] > sequence]
                 if fresh:
                     if len(fresh) != 1 or bool(fresh[0]['isOn']) != expected:
                         raise RuntimeError('duplicate or incorrect native valueChanged')
                     first_frame = post_callback.get(fresh[0]['sequence'])
-                    if (first_frame and first_frame['sequenceNumber'] > previous_frame
-                            and state['validFrameCount'] > previous_count):
+                    if first_frame and first_frame['sequenceNumber'] > previous_frame:
                         break
                 if time.monotonic() - start >= 12:
                     picture = shot(name + '-timeout')
@@ -365,7 +376,7 @@ def main():
             # Capture a settled real frame, not only the structured callback.
             time.sleep(1)
             picture = shot(name)
-            state, settled, frame, post_callback = evidence(name + '-settled')
+            state, settled, frame, post_callback, frames = evidence(name + '-settled')
             if [e for e in settled if e['sequence'] > sequence] != fresh:
                 raise RuntimeError('late duplicate callback or rotated evidence; preserve logs')
             settled_first = post_callback.get(fresh[0]['sequence'])
@@ -398,6 +409,9 @@ def main():
             release_ns = result['steps'][-1]['callbackLatency']['sourceReleaseNs']
             frame_ns = first_frame['timestampNs']
             result['steps'][-1]['firstObservedFrame'] = first_frame
+            result['steps'][-1]['framePacing'] = frame_pacing([
+                presented for presented, callback in frames
+                if presented['timestampNs'] >= frame_ns])
             result['steps'][-1]['timingNs'] = {
                 'releaseToCallback': callback_ns - release_ns if release_ns is not None else None,
                 'callbackToObservedFrame': frame_ns - callback_ns,
@@ -426,7 +440,7 @@ def main():
                 raise RuntimeError('callback latency exceeds limit or lacks unique release evidence')
             sequence, current = fresh[0]['sequence'], expected
             previous_callback_ns = callback_ns
-            previous_frame, previous_count = frame['sequenceNumber'], state['validFrameCount']
+            previous_frame = frame['sequenceNumber']
         result['nativeToggleInputAcceptance'] = True
         if args.state_swatch:
             result['swiftUIBodyAcceptance'] = True

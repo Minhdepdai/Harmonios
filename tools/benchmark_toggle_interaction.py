@@ -69,7 +69,7 @@ def main():
     def current_state():
         response = device('shell', 'hilog', '-x', '-P', pid, '-T',
                           'ManagedGuestState,HarmoniosProbe,RecoveryFrames,HarmoniosScene,HarmoniosTouch')
-        _, events, _, _ = toggle.read_evidence(response, pid, uuid)
+        _, events, _, _, _ = toggle.read_evidence(response, pid, uuid)
         if events:
             return bool(events[-1]['isOn'])
         # Before the first callback, the fixture is red/off. Sample the
@@ -152,8 +152,15 @@ def main():
         for step in report['foregroundRounds']:
             groups['foregroundToObservedFrame'].append(
                 step['timingNs']['releaseToObservedFrame'] / 1e6 + step['foregroundCommandNs'] / 1e6)
+        pacing = [interval for step in [*report['rounds'], *report['foregroundRounds']]
+                  for interval in step.get('framePacing', {}).get('intervalsMs', [])]
+        pacing.sort()
+        median_pacing = statistics.median(pacing) if pacing else None
         (args.output / 'timing-summary.json').write_text(json.dumps({
             'coldTimingsMs': report['coldLaunch'],
+            'framePacing': {'samples': len(pacing), 'medianMs': median_pacing,
+                            'p95Ms': pacing[math.ceil(len(pacing) * .95) - 1] if pacing else None,
+                            'effectiveFps': 1000 / median_pacing if median_pacing else None},
             'latencyMs': {key: {'samples': len(values), 'min': min(values),
                                 'median': statistics.median(values),
                                 'p95': sorted(values)[math.ceil(len(values) * .95) - 1],

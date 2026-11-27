@@ -133,6 +133,27 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t
 
 }
 
+struct HmRenderSurfaceResult hm_harmony_surface_present_owned_layer_snapshot(
+    std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+{
+    if (!width || !height || pixels.size() != static_cast<size_t>(width) * height * 4)
+        return {false, "invalid-frame"};
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    auto &surface = Surface();
+    if (!surface.visible || !surface.window) {
+        return PresentInternal(pixels.data(), pixels.size(), width, height, width * 4,
+            HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
+    }
+    surface.lastPixels.swap(pixels);
+    surface.lastWidth = width;
+    surface.lastHeight = height;
+    surface.lastStride = width * 4;
+    surface.lastSource = HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT;
+    ++surface.retainedFrameAttempts;
+    return SubmitLocked(surface.lastPixels.data(), surface.lastPixels.size(), width, height,
+        width * 4, HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT);
+}
+
 bool hm_harmony_surface_is_attached()
 {
     std::lock_guard<std::mutex> lock(Surface().mutex);

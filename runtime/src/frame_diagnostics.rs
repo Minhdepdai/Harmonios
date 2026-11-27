@@ -127,10 +127,7 @@ impl Diagnostics {
             return true;
         };
         session.sample_attempts += 1;
-        every_frame
-            || pixels <= 16384
-            || session.sample_attempts <= 2
-            || (session.sample_attempts - 1) & 3 == 0
+        every_frame || pixels <= 16384 || session.sample_attempts <= 2
     }
 
     fn record(&mut self, mut frame: FrameRecord) {
@@ -361,7 +358,8 @@ mod tests {
             ],
             [true, true, false, false, true],
         );
-        assert!(diagnostics.reserve_sample(1, 100_000, false));
+        assert!(!diagnostics.reserve_sample(1, 100_000, false));
+        assert!(diagnostics.reserve_sample(1, 100_000, true));
         for id in 10..74 {
             diagnostics.reserve_sample(id, 1, false);
         }
