@@ -3,6 +3,85 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-28 帧率实验
+
+### 02:26 调度失效修复及 Navigation TLS 对照
+
+删除百万次 TLS 时的 TSDStack/TSDClass/TSDUC 栈扫描后，正式默认
+`1:input` 已完成 4 次前台 Toggle 和 4 次后台恢复。SwiftUI 色块、滑块、
+原生回调均正确；冷启动 11.15 秒，松手到首帧中位 145.612 ms，松手到
+回调中位 81.66 ms，回调到首帧中位 61.244 ms。同 guest 超过两百万次
+TLS 快速断点没有原来的 SIGSEGV。Navigation 首次 Push 和系统返回通过，
+但内容等待 14.813 和 6.243 秒。证据
+`artifacts/frame-rate-probe-removal-20261128/`。
+
+Rust 帧调度迁移曾让 `sceneNeedsFrame` 被常量 false 覆盖。现在由 Rust 内
+唯一的 `frame_requested` 记录入口、几何变化和派发后的失效，layer walk
+结束才消费它。更新回调和倒计时不再各自清除请求，C++ 的
+`sceneNeedsFrame` 继续负责 runloop 唤醒。这样不会把尚未遍历的请求跳过。
+Rust 316 项通过、3 项跳过，原生渲染集成 2 项通过。证据
+`artifacts/frame-rate-idle-convergence-20261128/`。
+
+该包 Toggle 的 8/8 次切换通过，冷启动 11.387 秒，松手到首帧中位
+140.418 ms、回调中位 87.849 ms、回调到首帧中位 54.041 ms。每步 paint
+增量 36 至 49。它们不是稳定 FPS 的证明。首次采集在
+`frame-rate-idle-convergence-20261128/toggle/` 意外复用已有步骤目录，
+故在 `toggle-current/` 用新 PID 31207 和新目录完整重跑，失败结果保留。
+
+Navigation PID 33176 的 Push/Back 内容等待分别 14.950 和 5.020 秒。
+Push 前没有新帧期间仍执行完整信号链，TLS 计数从约 145 万增加到 205
+万。独立 `1:continuous` 对照在 PID 33434 复现 Push 后
+`dyld-returned-unexpectedly`，4.252 秒未得到 Detail 1，不能采用为默认。
+证据 `artifacts/frame-rate-navigation-tls-20261128/`。下一项性能工作必须
+解决 TLS 分流下 Navigation 转场的兼容性，或替换逐指令信号仿真；仅延长
+一秒窗口不能解决它。多层 Push/Pop 仍未通过。
+
+默认包重复导航实测在 PID 34658 进一步定位多层缺陷：首次 Push 经
+14.564 秒显示 Detail 1，但 Push Next 的命中对象是
+`UIViewControllerWrapperView`，不再是最初的
+`NavigationStackHostingController...HostingView`。栈计数保持 2，Detail 2
+30.706 秒内未出现。因此当前多层故障还包括输入路由，不能仅用重绘或
+TLS 开销解释。脚本现在覆盖 Detail 1→2、Pop、系统返回和再次 Push；失败
+仍先写完整 `result.json`。证据
+`artifacts/frame-rate-idle-convergence-20261128/navigation-repeated-interaction/`。
+
+本轮全量 converter 73 项单测及 6 组集成测试通过。设备已写回并读回
+`1:input`，没有采用持续分流的崩溃方案。
+
+正式默认 `1:input` 的新包在 PID 14811 首次 Toggle 交互后崩溃，不能
+沿用旧候选的通过结果。TLS 快速计数为 1,048,576，宿主
+`libharmonios.so+0x14898` 收到 SIGSEGV。这里命中了每次百万 TLS 时
+执行的 TSDStack/TSDClass/TSDUC* 诊断，它会在小信号栈里扫描最多 800
+个栈槽、追踪客体指针并直接读取内存。新候选完整删除这段百万次采样，
+不改变 TLS 仿真、输入派发、布局和渲染。构建安装与 Toggle/Navigation
+结果另存 `artifacts/frame-rate-probe-removal-20261128/`，此前不能视为
+已修复。旧证据仍在 `artifacts/frame-rate-final-20261128/`。
+
+冷启动首帧加速已在 `5c97454` 单独验收，当前目标转为持续交互帧率。
+全程分流让 Toggle 明显提速，但 Navigation Push 后 dyld 退出。新增
+`1:input` 在派发前检查导航控制器树，普通控件启用一秒，导航清零；
+`1:continuous` 仅保留实验，默认仍不是全程。命中已识别 TLS 指令时，
+省去重复的入口字段保存及前 50 次日志，直接进入原 TLS 仿真。原信号
+action 和其他断点保持既有路径。
+
+同包 Toggle 对照四次切换端到端中位 1033.47 ms，连续呈现中位 70.33
+ms、P95 352.45 ms。输入限定首组四次中位 149.90 ms；入口精简后四次
+中位 145.52 ms，其中回调到首帧 57.43 ms，冷启动六次的宿主复用组
+中位 137.17 ms。Navigation 首次 Push 与系统返回在输入限定且入口精简
+包上通过，多层导航仍未验收。扩大到整个 scenePainting 反而回到
+1000.29 ms，该实验已撤回。
+
+正式默认配置初次失败：HSP 仍把 `1:input\n` 按完整 C 字符串比较，
+回退为首帧，六次中位 1027.38 ms。已改为忽略 CRLF 并精确比较；
+全程模式设置函数此前错误折回首帧，也已修正。最终默认通过 runtime
+安装链写入 `1:input` 并读回校验，必须重新以进程日志和像素基准验收。
+设备之前安装的是退化的 scenePainting 候选，最终需重新安装恢复。
+
+证据在 `artifacts/frame-rate-continuous-route-20261128/`、
+`artifacts/frame-rate-input-direct-20261128/`、
+`artifacts/frame-rate-render-route-20261128/`。默认安装的新结果单独
+保存在 `artifacts/frame-rate-final-20261128/`。旧组通过不能替代最终包。
+
 ## 2026-11-28 客体 TLS 断点快速分流
 
 上轮 PID 15115 的 Navigation 冷启动，在场景工厂、首轮布局和首次提交
@@ -74,6 +153,99 @@ converter 83 项、Rust runtime 314 项（3 跳过）及原生信号路由回归
 10.546 秒，两个 PID 均有效首帧，只有开启 PID 52916 记录路由安装。
 证据在 `startup-only/same-package-off/` 与 `startup-only/device-handoff/`。
 测试机已读回开关 `1`，保留 Navigation 首页和首帧加速设置。
+
+## 2026-11-27 至 11-28 Rust 帧调度与性能验收
+
+用户要求在保证兼容性的前提下显著缩短冷启动、提高交互帧率。比较时
+按同一设备、客体、重绘策略和呈现时间口径验收。冷启动取 Ability 创建
+到有效呈现帧的中位数及 P95。交互同时验证回调、业务像素和真实呈现间隔。
+
+`runtime/src/frame_schedule.rs` 按 guest 会话管理 60 次触摸重绘、3 次
+补绘、layer walk 跳过、空闲跳帧和定时器保护的提前收敛。8 次干净 walk
+等既有默认值与实验覆盖点沿用。最后一次更新返回 0，下一次才报告空闲。
+原 UIKit、CATransaction 和 GPU 调用仍走原有回调线程，状态 JSON 沿用
+`idleDirtyStreak` 和 `countdownCut`。Rust runtime 314 项通过、3 项跳过，
+宿主 C++ 渲染集成 2 项通过，其中验证两个会话的调度状态互相独立。
+
+恢复已验证的 TLS BRK 路径。工作区直接写 `TPIDRRO_EL0` 的候选与
+本机普通应用线程的访问权限冲突，且 converter 的临时安装入口引用
+三个未定义函数，曾使渲染集成测试无法编译。原实验差异保存在
+`artifacts/runtime-frame-performance-1795794816/` 下的
+`hardware-tls-working-tree.patch` 和 `hardware-tls-converter.patch`。
+撤掉对应实验调用和 cache 转换后，渲染集成复验通过，ARM64 runtime HSP
+两份签名构建均成功。原有触摸队列与 pager 工作保留，复用已打包 cache。
+
+历史 Navigation PID 32329 的主线程日志，在 scene 到窗口的 15.175 秒
+出现 6,196 条 SIGTRAP 系统日志，在 11.579 秒的布局期间出现 7,215 条。
+这是日志计数，信号类别包含多种陷入。之前只去掉重复或强制布局的两组
+各三次首帧结果仍约 55 秒。对照见 `artifacts/navigation-no-redundant-layout-20261127/`
+和 `artifacts/navigation-no-forced-initial-layout-20261127/`。
+
+本轮 Objective-C 调用复用同一个已注册 selector，实现查找 cache 沿用。
+两个签名 HSP 的源清单只差 `scene.h`，同一 Navigation 探针各冷启三次，
+六次都出现有效首帧。控制组中位 53.097 秒，最近秩 P95 为 53.272 秒。
+候选中位 52.188 秒，P95 为 53.093 秒。控制组 App 入口至 scene 开始
+中位 18.884 秒，scene 到窗口 14.531 秒，布局 11.523 秒，flush 5.163 秒。
+这些阶段仍占主要耗时，少一次 selector 注册的改动未达到大幅提速目标。
+两组的 HSP、安装回执和 PID 固定的原始数据均在同一性能证据目录。
+
+Toggle 对照初次在已出帧后报 `KeyError: 'report'`，旧脚本用嵌套字段
+读平铺 `device-compat-report.json`，当次未注入点击。已按当前 CLI
+输出读设备报告，并将它与观测时间合并。修正后 selector 候选在真机
+首帧通过，第一次点击有原生回调和拇指移动，但 SwiftUI 色块保持全红。
+松手到回调 1,185.03 ms，回调到首张观察到的帧 437.71 ms。这些数字
+用于定位，不能作为业务更新延迟或有效交互帧率。候选测试后已安装回控制包。
+
+全量 converter 回归最初在 macOS 因 `stat.st_mtim` 与 `dev_t` 聚合窄化
+编译失败。缓存索引改用平台对应的纳秒字段和显式设备号类型后，73 项
+单测和 10 项集成测试全部通过。签名 ARM64 包也已用该修正重建。
+
+`ObserveUpdatePhase` 原先为导航诊断提前清掉 `guestTapCompleted`，使
+`RefreshEstablishedWindow` 错过点击后的布局。本轮仅由真正刷新消费
+这一标记并运行布局与原有诊断。初次真机验收通过前台三次和恢复后一次，
+第二次恢复时采集器提前读到 `surfaceVisible=false`，随后回退控制包。
+采集器改为等待同一 PID、handle 和 UUID 的不可见及恢复可见状态，再
+用相同签名包复测。PID 14957 前台三次、每次 Home 后再恢复三次共 6/6，
+原生回调、滑块与 SwiftUI 状态色块全部通过。松手至首次观察到的呈现帧
+中位 1,026.62 ms，P95 1,683.44 ms，色块以稳定后的截图验收。
+每次回调后两秒内观察到 89 个同会话连续真实呈现间隔，中位 63.04 ms，
+P95 337.53 ms。记录未要求每张帧像素变化，不能用中位间隔倒推稳态 FPS，
+对照未通过色块门槛也不能作为有效帧率基线。证据
+`post-touch-layout-toggle-retest/` 与 `post-touch-layout-frame-pacing.json`。
+
+同一最终 HSP 的 Navigation 兼容性复验冷启至首帧 52.638 秒（单次）。
+PID 15115 可从 Home 进入 Detail 1，点击系统 `< Home` 返回首页。首次
+返回试验点了 OCR 合并行的中心，误触标题。改用 Home 单词中心
+`188 246` 后通过，两个结果保留于 `post-touch-layout-navigation/interaction/`。
+同 PID 返回后再点一次 Push，输入日志记录完整 down/up，但 20 秒内仍在
+Home。改布局前的控制包 PID 19232 冷启和首次 Push 通过，系统返回在该轮
+未通过，因此未走到第二次 Push。两轮都没有完整往返证据，重复导航仍需
+单独定位。设备已恢复 Toggle 6/6 通过的 `post-touch-layout-portable` 包。
+
+## 2026-11-27 Rust 化现有帧处理
+
+用户要求把 runtime 中更多 C++ 代码迁到 Rust。本轮移除了
+`native/graphics/bgra_frame.cpp`，将 BGRA 行拷贝、Quartz 快照原地翻转
+与通道转换、点到像素缩放迁到 `runtime/src/bgra_frame.rs`。现有
+OHNativeWindow 和 Quartz 路径通过 `bgra_frame.h` 的 C ABI 调用 Rust。
+两端连续布局一次拷贝，带 stride 的帧逐行处理并保留 padding。
+UIView、CALayer 和 OHNativeWindow 调用仍在原有桥接层。
+
+`cargo test --locked --manifest-path runtime/Cargo.toml --lib` 实测
+310 通过、3 跳过。`cargo test --locked --manifest-path
+tools/converter/Cargo.toml --test renderer` 两项通过，链接实际 Rust 静态库，
+覆盖连续拷贝、带 padding 的奇数行帧、无末行 padding 的输入和缩放溢出。
+HarmonyOS ARM64 的三个实际 C++ 调用对象与 Rust 静态库已通过可重定位
+链接，使用 SDK `llvm-readelf -Ws` 确认三个函数已定义。SDK `llvm-nm`
+读取该合并对象时报 `Invalid encoding`，改用 `llvm-readelf`。
+
+整包构建日志 `artifacts/runtime-rust-bgra-20261127-1795794228/build.log`
+显示同期 TLS 汇编把 `hm_guest_tls_reset` 放在 `.note.GNU-stack` 中，
+链接器丢弃了该段。只在临时汇编副本中把 GNU-stack 声明移到文件末尾，
+复用原 ARM64 链接命令后成功生成临时 `libharmonios.so`，三个帧处理
+函数均已解析。续接时应在 TLS 改动中将函数放回 `.text` 后重跑
+`tools/build_runtime_candidate.py`。本轮没有改动该汇编工作、没有获得
+新 HSP，未做真机或性能验收。
 
 ## 2026-11-27 22:50 Navigation 首次 Push 与多层导航边界
 
@@ -562,6 +734,10 @@ DeepSeek 菜单图标保持可见。先确认了两种多义：依赖是「完�
 - **比例坑**：`snapshot_display -w 600` 只改宽度、高度仍是 2860，得到
   600x2860 的拉伸图——这正是用户说的「手机比例有问题」。必须用设备
   原生尺寸，不要传 `-w`。JPEG 尺寸由精简的 SOF 解析器读出再驱动外框。
+- 用户贴出「内置投屏环境未就绪（Java 或 hdc 不可用）」：这是去掉 Java 后
+  遗留的判断（仍读 `env.java.resources`）和旧文案。改为 `envInfo()`
+  实际执行 `hdc version` 返回 `hdc.available`，文案改为「找不到 hdc」；
+  真机返回 `available=true`，连接按钮不再被误禁用。
 
 ### 验证与恢复
 

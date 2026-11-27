@@ -77,8 +77,9 @@ struct GuestSceneCalls {
     RespondsToSelector respondsToSelector =
         reinterpret_cast<RespondsToSelector>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_respondsToSelector"), 0, 0));
     void *lookup(void *object, const char *name) const {
-        if (!object) return nullptr;
-        const auto methodSelector = selector(name);
+        return object ? lookupSelector(object, selector(name)) : nullptr;
+    };
+    void *lookupSelector(void *object, void *methodSelector) const {
         const auto cls = getObjectClass(object);
         if (!cls) return nullptr;
         // Walk hot path: (class, selector) repeats across layers and frames.
@@ -100,8 +101,9 @@ struct GuestSceneCalls {
         return const_cast<void *>(resolved);
     };
     void *callObject(void *receiver, const char *name) const {
+        if (!receiver) return nullptr;
         const auto methodSelector = selector(name);
-        const auto implementation = lookup(receiver, name);
+        const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
         return reinterpret_cast<UnaryMethod>(implementation)(receiver, methodSelector);
     };
@@ -109,14 +111,15 @@ struct GuestSceneCalls {
             void *a1 = nullptr, void *a2 = nullptr, void *a3 = nullptr, void *a4 = nullptr) const {
         if (!receiver) return nullptr;
         const auto methodSelector = selector(name);
-        const auto implementation = lookup(receiver, name);
+        const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
         using ObjectMethod = void *(*)(void *, void *, void *, void *, void *, void *, void *);
         return reinterpret_cast<ObjectMethod>(implementation)(receiver, methodSelector, a0, a1, a2, a3, a4);
     };
     unsigned long callCount(void *receiver, const char *name) const {
+        if (!receiver) return 0;
         const auto methodSelector = selector(name);
-        const auto implementation = lookup(receiver, name);
+        const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return 0;
         return reinterpret_cast<CountMethod>(implementation)(receiver, methodSelector);
     };

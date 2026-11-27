@@ -160,6 +160,14 @@ int main()
     // use session identity, not infer the producer from color/hash.
     hm_frame_diagnostics_reset();
     hm::probe::GuestSessionState a,b;a.logicalPid=1000;b.logicalPid=1001;
+    hm_frame_schedule_arm_touch(a.frameSchedule);
+    assert(hm_frame_schedule_advance_update(a.frameSchedule) == 59);
+    assert(hm_frame_schedule_advance_update(b.frameSchedule) == -1);
+    assert(hm_frame_schedule_after_walk(a.frameSchedule, false, false, 0, 1, true));
+    const auto scheduleA = hm_frame_schedule_stats(a.frameSchedule);
+    const auto scheduleB = hm_frame_schedule_stats(b.frameSchedule);
+    assert(scheduleA.countdownCuts == 1 && scheduleA.idleDirtyStreak == 1);
+    assert(scheduleB.countdownCuts == 0 && scheduleB.idleDirtyStreak == 0);
     const uint8_t opaque[] = {0,0,255,255};
     {hm::probe::GuestSessionScope scope(a);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,opaque,4);}
     {hm::probe::GuestSessionScope scope(b);hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,1,1,4,4,20,opaque,4);}

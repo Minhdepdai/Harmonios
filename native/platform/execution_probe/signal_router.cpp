@@ -2,7 +2,9 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <mutex>
+#include <string_view>
 #ifdef HM_SIGNAL_ROUTER_PIN_MODULE
 #include <dlfcn.h>
 #endif
@@ -66,13 +68,24 @@ void RouteBreakpoint(int number, siginfo_t *info, void *context)
 void InstallBreakpointRoute(GuestSignalHandler handler, GuestBreakpointFilter filter)
 {
     if (!filter) return;
-    const int fd = open("/data/storage/el2/base/files/harmonios-fast-sigtrap",
-        O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    char enabled = '\0';
-    const auto count = read(fd, &enabled, 1);
-    close(fd);
-    if (count != 1 || enabled != '1') return;
+    const auto scope = [] {
+        const int fd = open("/data/storage/el2/base/files/harmonios-fast-sigtrap",
+            O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return 0;
+        char value[16] {};
+        const auto count = read(fd, value, sizeof(value) - 1);
+        close(fd);
+        if (count < 1 || value[0] != '1') return 0;
+        size_t length = static_cast<size_t>(count);
+        while (length > 0 && (value[length - 1] == '\n' || value[length - 1] == '\r')) --length;
+        const std::string_view mode {value, length};
+        if (mode == "1:continuous") return 3;
+        if (mode == "1:input") return 2;
+        if (mode != "1") return 0;
+        return 1;
+    }();
+    if (!scope) return;
+    ConfigureGuestBreakpointScope(scope);
 
     KernelSignalAction action {};
     if (syscall(SYS_rt_sigaction, SIGTRAP, nullptr, &action, sizeof(action.mask)) != 0 ||
@@ -87,7 +100,8 @@ void InstallBreakpointRoute(GuestSignalHandler handler, GuestBreakpointFilter fi
     action.handler = RouteBreakpoint;
     const auto result = syscall(SYS_rt_sigaction, SIGTRAP, &action, nullptr, sizeof(action.mask));
     OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
-        "Guest TLS breakpoint route installed=%{public}d scope=before-first-apple-frame", int(result == 0));
+        "Guest TLS breakpoint route installed=%{public}d scope=%{public}s", int(result == 0),
+        scope == 3 ? "continuous-updates" : scope == 2 ? "native-input" : "before-first-apple-frame");
 }
 #endif
 }

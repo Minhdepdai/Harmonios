@@ -1,0 +1,280 @@
+//! Per-session decisions for the native scene's frame callbacks.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+const TOUCH_REPAINTS: u32 = 60;
+const SETTLE_REPAINTS: u32 = 3;
+
+pub struct FrameSchedule {
+    remaining: AtomicU32,
+    last_walk_had_dirty: AtomicBool,
+    last_timer_delivery: AtomicU64,
+    frame_requested: AtomicBool,
+    idle_dirty_streak: AtomicU32,
+    countdown_cuts: AtomicU64,
+}
+
+impl Default for FrameSchedule {
+    fn default() -> Self {
+        Self {
+            remaining: AtomicU32::new(0),
+            last_walk_had_dirty: AtomicBool::new(true),
+            last_timer_delivery: AtomicU64::new(0),
+            frame_requested: AtomicBool::new(false),
+            idle_dirty_streak: AtomicU32::new(0),
+            countdown_cuts: AtomicU64::new(0),
+        }
+    }
+}
+
+impl FrameSchedule {
+    fn advance_update(&self) -> Option<u32> {
+        self.remaining
+            .fetch_update(Relaxed, Relaxed, |remaining| remaining.checked_sub(1))
+            .ok()
+            .map(|previous| previous - 1)
+    }
+
+    fn complete_invalidation(&self) {
+        self.frame_requested.store(false, Relaxed);
+    }
+
+    fn presentation_bootstrap(&self, bootstrap_frames: u32) -> bool {
+        let remaining = self.remaining.load(Relaxed);
+        remaining != 0 && TOUCH_REPAINTS - remaining < bootstrap_frames
+    }
+
+    fn skip_walk(&self, post_input: bool, geometry_pending: bool, has_painted: bool) -> bool {
+        !post_input
+            && self.remaining.load(Relaxed) == 0
+            && !self.frame_requested.load(Relaxed)
+            && !geometry_pending
+            && !self.last_walk_had_dirty.load(Relaxed)
+            && has_painted
+    }
+
+    fn after_walk(
+        &self,
+        post_input: bool,
+        had_dirty: bool,
+        timer_deliveries: u64,
+        cut_streak: u32,
+        idle_skip_allowed: bool,
+    ) -> bool {
+        let timer_advanced =
+            self.last_timer_delivery.swap(timer_deliveries, Relaxed) != timer_deliveries;
+        // A producer can request another frame while this walk is running.
+        self.complete_invalidation();
+        if post_input || had_dirty || timer_advanced {
+            self.idle_dirty_streak.store(0, Relaxed);
+        } else {
+            let streak = self.idle_dirty_streak.fetch_add(1, Relaxed).wrapping_add(1);
+            if streak >= cut_streak && self.remaining.swap(0, Relaxed) != 0 {
+                self.complete_invalidation();
+                self.countdown_cuts.fetch_add(1, Relaxed);
+            }
+        }
+
+        let skip =
+            idle_skip_allowed && !post_input && !had_dirty && self.remaining.load(Relaxed) == 0;
+        if skip {
+            self.last_walk_had_dirty.store(false, Relaxed);
+        }
+        skip
+    }
+
+    fn request_invalidation(&self) {
+        self.frame_requested.store(true, Relaxed);
+    }
+}
+
+#[repr(C)]
+pub struct FrameScheduleStats {
+    countdown_cuts: u64,
+    idle_dirty_streak: u32,
+}
+
+// Native code keeps the handle alive until its callbacks and workers stop.
+// The guest main thread runs scheduling decisions. Host diagnostics may read
+// the counters concurrently, as independent relaxed snapshots.
+
+#[no_mangle]
+pub extern "C" fn hm_frame_schedule_create() -> *mut FrameSchedule {
+    Box::into_raw(Box::new(FrameSchedule::default()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_destroy(schedule: *mut FrameSchedule) {
+    unsafe { drop(Box::from_raw(schedule)) };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_arm_touch(schedule: *const FrameSchedule) {
+    let schedule = unsafe { &*schedule };
+    schedule.remaining.store(TOUCH_REPAINTS, Relaxed);
+    schedule.frame_requested.store(true, Relaxed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_arm_settle(schedule: *const FrameSchedule) {
+    let schedule = unsafe { &*schedule };
+    schedule.remaining.store(SETTLE_REPAINTS, Relaxed);
+    schedule.frame_requested.store(true, Relaxed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_remaining(schedule: *const FrameSchedule) -> u32 {
+    unsafe { &*schedule }.remaining.load(Relaxed)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_advance_update(schedule: *const FrameSchedule) -> i32 {
+    unsafe { &*schedule }
+        .advance_update()
+        .map_or(-1, |remaining| remaining as i32)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hm_frame_schedule_request(schedule: *const FrameSchedule) {
+    unsafe { &*schedule }.request_invalidation();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_presentation_bootstrap(
+    schedule: *const FrameSchedule,
+    bootstrap_frames: u32,
+) -> bool {
+    unsafe { &*schedule }.presentation_bootstrap(bootstrap_frames)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_skip_walk(
+    schedule: *const FrameSchedule,
+    post_input: bool,
+    geometry_pending: bool,
+    has_painted: bool,
+) -> bool {
+    unsafe { &*schedule }.skip_walk(post_input, geometry_pending, has_painted)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_after_walk(
+    schedule: *const FrameSchedule,
+    post_input: bool,
+    had_dirty: bool,
+    timer_deliveries: u64,
+    cut_streak: u32,
+    idle_skip_allowed: bool,
+) -> bool {
+    unsafe { &*schedule }.after_walk(
+        post_input,
+        had_dirty,
+        timer_deliveries,
+        cut_streak,
+        idle_skip_allowed,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_record_walk(
+    schedule: *const FrameSchedule,
+    had_dirty: bool,
+) {
+    unsafe { &*schedule }
+        .last_walk_had_dirty
+        .store(had_dirty, Relaxed);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_frame_schedule_stats(
+    schedule: *const FrameSchedule,
+) -> FrameScheduleStats {
+    let schedule = unsafe { &*schedule };
+    FrameScheduleStats {
+        countdown_cuts: schedule.countdown_cuts.load(Relaxed),
+        idle_dirty_streak: schedule.idle_dirty_streak.load(Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_is_the_last_paint_of_a_settle_burst() {
+        let schedule = FrameSchedule::default();
+        assert_eq!(schedule.advance_update(), None);
+        unsafe { hm_frame_schedule_arm_settle(&schedule) };
+        assert!(!schedule.presentation_bootstrap(2));
+        assert_eq!(schedule.advance_update(), Some(2));
+        assert_eq!(schedule.advance_update(), Some(1));
+        assert_eq!(schedule.advance_update(), Some(0));
+        assert_eq!(schedule.advance_update(), None);
+    }
+
+    #[test]
+    fn touch_arms_presentation_bootstrap_and_restarts_the_countdown() {
+        let schedule = FrameSchedule::default();
+        unsafe { hm_frame_schedule_arm_touch(&schedule) };
+        assert!(schedule.presentation_bootstrap(2));
+        assert_eq!(schedule.advance_update(), Some(59));
+        assert!(schedule.presentation_bootstrap(2));
+        assert_eq!(schedule.advance_update(), Some(58));
+        assert!(!schedule.presentation_bootstrap(2));
+        unsafe { hm_frame_schedule_arm_touch(&schedule) };
+        assert_eq!(schedule.advance_update(), Some(59));
+    }
+
+    #[test]
+    fn idle_cut_requires_consecutive_clean_walks_with_no_timer_or_input() {
+        let schedule = FrameSchedule::default();
+        unsafe { hm_frame_schedule_arm_touch(&schedule) };
+        assert!(!schedule.after_walk(false, false, 0, 2, true));
+        assert!(!schedule.after_walk(false, false, 1, 2, true));
+        assert!(!schedule.after_walk(false, false, 1, 2, true));
+        assert!(!schedule.after_walk(true, false, 1, 2, true));
+        assert!(!schedule.after_walk(false, false, 1, 2, true));
+        assert!(!schedule.after_walk(false, true, 1, 2, true));
+        assert!(!schedule.after_walk(false, false, 1, 2, true));
+        assert!(schedule.after_walk(false, false, 1, 2, true));
+        assert_eq!(schedule.advance_update(), None);
+        assert_eq!(schedule.countdown_cuts.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn skips_require_a_previous_frame_and_no_pending_work() {
+        let schedule = FrameSchedule::default();
+        assert!(!schedule.skip_walk(false, false, true));
+        schedule.after_walk(false, false, 0, 8, true);
+        assert!(schedule.skip_walk(false, false, true));
+        assert!(!schedule.after_walk(false, false, 0, 8, false));
+        assert!(schedule.after_walk(false, false, 0, 8, true));
+        assert!(!schedule.skip_walk(false, false, false));
+        assert!(!schedule.skip_walk(true, false, true));
+        assert!(!schedule.skip_walk(false, true, true));
+        assert!(schedule.skip_walk(false, false, true));
+        unsafe { hm_frame_schedule_arm_settle(&schedule) };
+        assert!(!schedule.skip_walk(false, false, true));
+    }
+
+    #[test]
+    fn converged_clean_burst_cancels_a_redundant_invalidation() {
+        let schedule = FrameSchedule::default();
+        unsafe {
+            hm_frame_schedule_arm_touch(&schedule);
+            hm_frame_schedule_request(&schedule);
+            hm_frame_schedule_after_walk(&schedule, false, false, 0, 1, true);
+        }
+        assert!(schedule.skip_walk(false, false, true));
+    }
+
+    #[test]
+    fn new_invalidation_keeps_an_active_burst_alive() {
+        let schedule = FrameSchedule::default();
+        schedule.request_invalidation();
+        schedule.after_walk(false, false, 0, 8, true);
+        assert!(schedule.skip_walk(false, false, true));
+        schedule.request_invalidation();
+        assert!(!schedule.skip_walk(false, false, true));
+    }
+}

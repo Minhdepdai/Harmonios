@@ -283,7 +283,7 @@ bool DispatchDarwinTrap(int number, void *context)
 #if defined(HM_HAS_AOT_TARGET)
             if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                     CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
-                    CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
+                    HasPendingGuestTouch()) {
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                     "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                     (unsigned long long)state.pc);
@@ -306,277 +306,6 @@ bool DispatchDarwinTrap(int number, void *context)
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
                     "TSDGate4016 early-write err=%{public}d", werr);
             }
-            // Rate-limited drain-caller probe: the dispatch/release functions
-            // carry no frame pointers, so the caller chain is invisible to
-            // the sampler. Every ~1M fast traps, scan 200 stack words above
-            // sp for guest-cache return addresses; read the word before each
-            // candidate (the call site) to prove it is a real return
-            // address. The innermost candidates show the current dispatch;
-            // the outermost ones should expose the loop driver.
-            // Buffers are static: signal handlers run on the platform's
-            // small (~28 KiB) alternate signal stack, so kilobyte locals
-            // overflow it on nested faults (build11 boot regression).
-            // Probes fire once per million traps; interleaved threads may
-            // garble a line, which is acceptable for diagnostics.
-            if (gBegin && (fastTraps & 0xFFFFFULL) == 0) {
-                static char inner[768];
-                static char outer[768];
-                size_t usedIn = 0, usedOut = 0;
-                const auto emit = [&](char *buf, size_t &used, size_t cap,
-                                      unsigned long long offset, unsigned long long insn) {
-                    used += (size_t)snprintf(buf + used, cap - used,
-                        " 0x%llx/0x%llx", offset, insn);
-                };
-                uint64_t first[8], firstInsn[8];
-                static uint64_t last[12], lastInsn[12];
-                unsigned seen = 0;
-                int ucFrameSlot = -1;
-                for (int slot = 1; slot <= 800; ++slot) {
-                    uint64_t word = 0;
-                    std::memcpy(&word, reinterpret_cast<const void *>(state.sp + slot * 8), sizeof(word));
-                    const uint64_t stripped = word & 0x0000FFFFFFFFFFFFULL;
-                    if (stripped == gBegin + 0x132ae8bc0ULL) ucFrameSlot = slot;
-                    if (stripped < gBegin || (gEnd && stripped > gEnd - 4)) continue;
-                    uint32_t callInsn = 0;
-                    // copy_in instead of memcpy: a stale stack value can
-                    // point at a page the lazy pager has not loaded; the
-                    // signal handler must not fault.
-                    if (activeGuest)
-                        hm_guest_copy_in(activeGuest, stripped - 4,
-                            reinterpret_cast<uint8_t *>(&callInsn), sizeof(callInsn));
-                    if (seen < 8) { first[seen] = stripped - gBegin; firstInsn[seen] = callInsn; }
-                    last[seen % 12] = stripped - gBegin; lastInsn[seen % 12] = callInsn;
-                    ++seen;
-                }
-                for (unsigned i = 0; i < 8 && i < seen; ++i)
-                    emit(inner, usedIn, sizeof(inner), first[i], firstInsn[i]);
-                const unsigned outBase = seen > 12 ? seen - 12 : 0;
-                for (unsigned i = outBase; i < seen; ++i)
-                    emit(outer, usedOut, sizeof(outer), last[i % 12], lastInsn[i % 12]);
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "TSDStack count=%{public}llu sp=0x%{public}llx inner=%{public}s outer=%{public}s",
-                    (unsigned long long)fastTraps, (unsigned long long)state.sp,
-                    usedIn ? inner : " none", usedOut ? outer : " none");
-                // The dispatch loop constructs a class instance at
-                // UIKitCore+0x18ba50c via the class global at cache rel
-                // 0x606d05d8. Log its live value so repeated storms can be
-                // compared and the class matched offline.
-                if (activeGuest) {
-                    uint64_t classPtr = 0;
-                    if (!hm_guest_copy_in(activeGuest, gBegin + 0x606d05d8ULL,
-                            reinterpret_cast<uint8_t *>(&classPtr), sizeof(classPtr)))
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                            "TSDClass raw=0x%{public}llx stripped=0x%{public}llx",
-                            (unsigned long long)classPtr,
-                            (unsigned long long)(classPtr & 0x0000FFFFFFFFFFFFULL));
-                    // Dump the first 64 bytes of the class object so the
-                    // isa/ro/name chain can be decoded offline without
-                    // assuming runtime-specific layout offsets.
-                    if (classPtr) {
-                        static uint8_t classBytes[64];
-                        if (!hm_guest_copy_in(activeGuest, classPtr, classBytes, sizeof(classBytes))) {
-                            static char hex[200];
-                            size_t used = 0;
-                            for (size_t i = 0; i < sizeof(classBytes) && used < sizeof(hex) - 8; ++i)
-                                used += (size_t)snprintf(hex + used, sizeof(hex) - used, "%02x", classBytes[i]);
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDClassBytes %{public}s", hex);
-                        }
-                    }
-                }
-                // UC pump frame capture: when the UpdateCycle pump's own
-                // return address (+0xbc0) is on the stack, the surrounding
-                // slots hold its saved x19/x20 (activity-slot base and the
-                // atomic field pointer). Chase those pointers to dump the
-                // live activity chain.
-                if (ucFrameSlot > 0 && activeGuest) {
-                    static char regs[400];
-                    size_t used = 0;
-                    const uint64_t *slots = reinterpret_cast<const uint64_t *>(
-                        reinterpret_cast<uintptr_t>(state.sp) + ucFrameSlot * 8);
-                    for (int k = -6; k <= 2 && used < sizeof(regs) - 40; ++k) {
-                        const int idx = ucFrameSlot + k;
-                        if (idx < 1) continue;
-                        uint64_t word = 0;
-                        std::memcpy(&word, reinterpret_cast<const void *>(state.sp + idx * 8), sizeof(word));
-                        used += (size_t)snprintf(regs + used, sizeof(regs) - used,
-                            " [%+d]=0x%llx", k, (unsigned long long)(word & 0x0000FFFFFFFFFFFFULL));
-                    }
-                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                        "TSDUCFrame slot=%{public}d %{public}s", ucFrameSlot, regs);
-                    // Chase the saved registers: candidate pointers are the
-                    // slot words; dump the pump object fields [p+0..p+80]
-                    // (isa, atomic field, activity pair, counters) with
-                    // memcpy — heap pages are resident in the guest address
-                    // space, and copy_in cannot reach outside the cache
-                    // mapping (build23 lesson).
-                    for (int k = -6; k <= 2; ++k) {
-                        const int idx = ucFrameSlot + k;
-                        if (idx < 1) continue;
-                        uint64_t word = 0;
-                        std::memcpy(&word, reinterpret_cast<const void *>(state.sp + idx * 8), sizeof(word));
-                        const uint64_t pointer = word & 0x0000FFFFFFFFFFFFULL;
-                        // Guest heap addresses live around 0x60-0x70 GB <<
-                        // ... actually ~0x600_0000_0000 (cache base ~0x605_xxxx_xxxx);
-                        // the earlier [0x6_00000000,0x7_00000000) window was
-                        // an order of magnitude too small.
-                        if (pointer < 0x6000000000ULL || pointer > 0x7000000000ULL) continue;
-                        static uint8_t fields[80];
-                        std::memcpy(fields, reinterpret_cast<const void *>(pointer), sizeof(fields));
-                        static char hex[200];
-                        size_t used = 0;
-                        for (size_t b = 0; b < sizeof(fields) && used < sizeof(hex) - 8; ++b)
-                            used += (size_t)snprintf(hex + used, sizeof(hex) - used, "%02x", fields[b]);
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                            "TSDUCChain slot%+d p=0x%{public}llx %{public}s",
-                            k, (unsigned long long)pointer, hex);
-                        // The pending activity pair lives at [p+40..p+56]
-                        // (ctx, fn) per UCb's ldur q0,[x19,#40]. The fn is a
-                        // heap trampoline (NOT cache code) — dump its bytes
-                        // directly by absolute address.
-                        uint64_t pairFn = 0;
-                        std::memcpy(&pairFn, fields + 48, sizeof(pairFn));
-                        pairFn &= 0x0000FFFFFFFFFFFFULL;
-                        if (pairFn >= 0x6000000000ULL && pairFn <= 0x7000000000ULL) {
-                            static uint8_t fnBytes[96];
-                            std::memcpy(fnBytes, reinterpret_cast<const void *>(pairFn), sizeof(fnBytes));
-                            static char fnHex[240];
-                            size_t fused = 0;
-                            for (size_t b = 0; b < sizeof(fnBytes) && fused < sizeof(fnHex) - 8; ++b)
-                                fused += (size_t)snprintf(fnHex + fused, sizeof(fnHex) - fused, "%02x", fnBytes[b]);
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDUCWork fn=0x%{public}llx %{public}s",
-                                (unsigned long long)pairFn, fnHex);
-                        }
-                    }
-                }
-                // Unconditionally dump the watched code windows at probe
-                // time: these are fixed preferred addresses inside the
-                // cache mapping (copy_in pages them in through the data
-                // pager), so no stack-frame match is needed.
-                if (activeGuest) {
-                    static const struct { uint64_t at; const char *tag; } windows[] = {
-                        {0x60799acULL, "UK1"},    // UIKitCore+0x181f9ac (layout cluster)
-                        {0x607b3ccULL, "UK2"},    // UIKitCore+0x18213cc (time calc)
-                        {0x611450cULL, "UK3"},    // UIKitCore+0x18ba50c (ctor)
-                        {0x132ae9b7cULL, "UCn"},  // UC+0x9b7c continuation
-                        {0x1380ba130ULL, "STB"},  // UC+0x9b58 stub (runtime-filled)
-                    };
-                    for (const auto &window : windows) {
-                        static uint8_t winBytes[160];
-                        if (!hm_guest_copy_in(activeGuest, gBegin + window.at,
-                                winBytes, sizeof(winBytes))) {
-                            static char hex[380];
-                            size_t used = 0;
-                            for (size_t b = 0; b < sizeof(winBytes) && used < sizeof(hex) - 8; ++b)
-                                used += (size_t)snprintf(hex + used, sizeof(hex) - used, "%02x", winBytes[b]);
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDWin %{public}s at=0x%{public}llx %{public}s",
-                                window.tag, (unsigned long long)window.at, hex);
-                        }
-                    }
-                    // UpdateCycle pump live state: the data page around the
-                    // clock slot (cache rel 0x14e526000+1224) plus the pump
-                    // registers (x19=activity slot base, x20=atomic field,
-                    // x25=clock page).
-                    static uint8_t ucPage[256];
-                    if (!hm_guest_copy_in(activeGuest, gBegin + 0x14e526000ULL + 1024,
-                            ucPage, sizeof(ucPage))) {
-                        static char hex[600];
-                        size_t used = 0;
-                        for (size_t b = 0; b < sizeof(ucPage) && used < sizeof(hex) - 8; ++b)
-                            used += (size_t)snprintf(hex + used, sizeof(hex) - used, "%02x", ucPage[b]);
-                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                            "TSDUCData x19=%{public}llx x20=%{public}llx x25=%{public}llx %{public}s",
-                            (unsigned long long)state.regs[19], (unsigned long long)state.regs[20],
-                            (unsigned long long)state.regs[25], hex);
-                    }
-                    // Re-verify the early -1 write at each probe (in case
-                    // guest init rewrote the gate slot).
-                    static bool gate4016Done = false;
-                    if (gate4016Early && !gate4016Done && activeGuest &&
-                            (fastTraps & 0xFFFFFULL) == 0) {
-                        gate4016Done = true;
-                        uint64_t cur = 0;
-                        const uint64_t slot = gBegin + 0x67024000ULL + 4016;
-                        hm_guest_copy_in(activeGuest, slot,
-                            reinterpret_cast<uint8_t *>(&cur), sizeof(cur));
-                        if (cur != 0xFFFFFFFFFFFFFFFFULL) {
-                            const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
-                            hm_guest_copy_out(activeGuest, slot,
-                                reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDGate4016 re-written (was 0x%{public}llx)", (unsigned long long)cur);
-                        } else {
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDGate4016 still -1 at probe");
-                        }
-                    }
-                    // Absolute-address windows (sub-cache regions are
-                    // mapped at their preferred addresses without the main
-                    // cache slide; try raw memcpy first, then copy_in).
-                    // First, read the process's own maps once: the runtime
-                    // may read its own maps, which reveals where the
-                    // sub-cache regions (flag at 0xFFFFFC100) actually live.
-                    static bool mapsLogged = false;
-                    if (!mapsLogged && activeGuest) {
-                        mapsLogged = true;
-                        constexpr uint64_t flagAddr = 0xFFFFFC100ULL;
-                        FILE *mf = fopen("/proc/self/maps", "r");
-                        if (!mf) {
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDMaps fopen-failed errno=%{public}d", errno);
-                        } else {
-                            static char line[512];
-                            unsigned total = 0;
-                            bool hitLogged = false;
-                            unsigned long long nearestLo = 0, nearestHi = 0;
-                            static char nearestLine[512] {};
-                            while (fgets(line, sizeof(line), mf)) {
-                                unsigned long long start = 0, end = 0;
-                                if (sscanf(line, "%llx-%llx", &start, &end) != 2) continue;
-                                ++total;
-                                if (start <= flagAddr && flagAddr < end) {
-                                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                        "TSDMaps HIT %{public}s", line);
-                                    hitLogged = true;
-                                } else if (start < flagAddr && start > nearestLo) {
-                                    nearestLo = start; nearestHi = end;
-                                    snprintf(nearestLine, sizeof(nearestLine), "%s", line);
-                                }
-                            }
-                            fclose(mf);
-                            if (!hitLogged) {
-                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                    "TSDMaps no-hit total=%{public}u nearest-below=%{public}llu-%{public}llu %{public}s",
-                                    total, nearestLo, nearestHi, nearestLine);
-                            }
-                        }
-                    }
-                    if (activeGuest) {
-                        static const struct { uint64_t at; const char *tag; } absWindows[] = {
-                            {0xFFFFFC100ULL, "FLAG"},  // gate_helper global flag
-                                                       // (maps HIT fffffc000-1000000000 r--p)
-                        };
-                        for (const auto &window : absWindows) {
-                            static uint8_t absBytes[64];
-                            static char absHex[160];
-                            // The maps dump showed 0xFFFFFC000-0x1000000000
-                            // mapped r--p anon in THIS process: the flag page
-                            // is directly readable via raw memcpy (no guest
-                            // translation involved).
-                            const auto *raw = reinterpret_cast<const uint8_t *>(window.at);
-                            for (size_t b = 0; b < sizeof(absBytes); ++b) absBytes[b] = raw[b];
-                            size_t used = 0;
-                            for (size_t b = 0; b < 32 && used < sizeof(absHex) - 8; ++b)
-                                used += (size_t)snprintf(absHex + used, sizeof(absHex) - used, "%02x", absBytes[b]);
-                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                                "TSDAbs %{public}s at=0x%{public}llx raw=%{public}s",
-                                window.tag, (unsigned long long)window.at, absHex);
-                        }
-                    }
-                }
-            }
             return true;
         }
     }
@@ -595,7 +324,7 @@ bool DispatchDarwinTrap(int number, void *context)
 #if defined(HM_HAS_AOT_TARGET)
         if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
                 CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
-                CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
+                HasPendingGuestTouch()) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Lock trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -697,7 +426,7 @@ bool DispatchDarwinTrap(int number, void *context)
     // first scene exists (or when a guest touch is pending), turn only an audited RunLoop's initial blocking wait
     // into a poll. A queued real message is still consumed; only an empty poll
     // becomes the safe scene-delivery boundary below.
-    const bool touchPendingWait = CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
+    const bool touchPendingWait = HasPendingGuestTouch();
     if (!guestWorker && sceneInjectionAllowed &&
             (!sceneBootstrapAttempted || (touchPendingWait && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))) && activeGuest &&
             frame.number == -47 && (frame.arguments[1] & 3) == 2 &&
@@ -1014,7 +743,7 @@ bool DispatchDarwinTrap(int number, void *context)
         } else if (swiftUIReady && uiSnapshot.retryCount < 5 && idleMachReceive &&
                 !CurrentSession().renderer->layerTarget.frames.load(std::memory_order_acquire)) {
             safeSceneIdle = true;
-        } else if (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && CurrentSession().g_guestTouchPending.load(std::memory_order_acquire)) {
+        } else if (!CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_establishedWindow.load(std::memory_order_acquire) && HasPendingGuestTouch()) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Syscall trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -1034,7 +763,7 @@ bool DispatchDarwinTrap(int number, void *context)
     }
 #endif
     if (safeSceneIdle) {
-        const bool touchPending = CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
+        const bool touchPending = HasPendingGuestTouch();
         timespec now {};
         if (!touchPending && !swiftUIReady && sceneRetryAfterNs && (!clock_gettime(CLOCK_MONOTONIC, &now)) &&
                 uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec < sceneRetryAfterNs) {

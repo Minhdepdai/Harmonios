@@ -491,7 +491,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             // both delivery paths (inline sendEvent and the phase-2
             // pending-input dispatch) — run1 showed the phase-2 path never
             // runs when the inline path wins the race, so paints starved.
-            CurrentSession().sceneUpdatePaintCountdown = 60;
+            hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
         }
 
         activeProbe = prevProbe;
@@ -501,11 +501,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             // update cycle. Longer and moving contacts keep normal pacing.
             auto &session = CurrentSession();
             {
-                std::lock_guard<std::mutex> lock(session.guestTouchMutex);
-                const auto &queue = session.guestTouchQueue;
-                if (phase != 0 || queue.empty() || queue.front().type != 1 ||
-                    queue.front().timestampNs < timestampNs ||
-                    queue.front().timestampNs - timestampNs > 160000000ULL) break;
+                GuestTouchEvent pending {};
+                if (!hm_touch_queue_front(session.guestTouchQueue, &pending) ||
+                    phase != 0 || pending.type != 1 || pending.timestampNs < timestampNs ||
+                    pending.timestampNs - timestampNs > 160000000ULL) break;
             }
             if (dlsym && cfRelease && session.sceneEventDispatching) {
                 auto *global = reinterpret_cast<void *>(intptr_t(-2));
@@ -1714,7 +1713,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         if (pres.success && convertSnapshot &&
                                 CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0) {
                             CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
-                            CurrentSession().sceneUpdatePaintCountdown = 3;
+                            hm_frame_schedule_arm_settle(CurrentSession().frameSchedule);
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
                                 (unsigned long long)CurrentSession().logicalPid);

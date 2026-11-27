@@ -79,7 +79,6 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/objc_aot.cpp"
     "${HM_ROOT}/native/platform/data_pager.cpp"
     "${HM_ROOT}/native/platform/target_image.cpp"
-    "${HM_ROOT}/native/graphics/bgra_frame.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     "${HM_ROOT}/native/graphics/ca_renderer_probe.cpp")
@@ -165,6 +164,12 @@ add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
 set_source_files_properties("${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_definitions(harmonios PRIVATE _GNU_SOURCE HM_SIGNAL_ROUTER_PIN_MODULE=1)
+# Guest dispatch spends most of its time in C++ signal routing, object-call
+# shims and memory ownership checks. Optimize those paths in the debug HSP
+# while retaining frame pointers and debug info for device-side traces.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    target_compile_options(harmonios PRIVATE -O2 -fno-omit-frame-pointer)
+endif()
 if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
     target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_HOLD_EVENT_PROBE)
 endif()

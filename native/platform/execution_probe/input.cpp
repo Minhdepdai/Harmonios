@@ -9,23 +9,16 @@ void StopPresentWorker(GuestSessionState &session);
 
 bool HasPendingGuestTouch()
 {
-    return CurrentSession().g_guestTouchPending.load(std::memory_order_acquire);
+    return hm_touch_queue_has_pending(CurrentSession().guestTouchQueue);
 }
 
 bool PopGuestTouch(GuestTouchEvent &event)
 {
-    std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
-    if (CurrentSession().guestTouchQueue.empty()) {
-        CurrentSession().g_guestTouchPending.store(false, std::memory_order_release);
+    const bool popped = hm_touch_queue_pop(CurrentSession().guestTouchQueue, &event);
+    if (!HasPendingGuestTouch()) {
         if (CurrentSession().g_activeProcess) hm_process_set_touch_pending(CurrentSession().g_activeProcess, false);
-        return false;
     }
-    event = CurrentSession().guestTouchQueue.front();
-    CurrentSession().guestTouchQueue.pop_front();
-    const bool hasMore = !CurrentSession().guestTouchQueue.empty();
-    CurrentSession().g_guestTouchPending.store(hasMore, std::memory_order_release);
-    if (!hasMore && CurrentSession().g_activeProcess) hm_process_set_touch_pending(CurrentSession().g_activeProcess, false);
-    return true;
+    return popped;
 }
 
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right)
@@ -41,7 +34,8 @@ extern "C" void hm_guest_surface_geometry_changed(double pixelRatio)
         CurrentSession().hostSurfacePixelRatio.store(pixelRatio, std::memory_order_release);
     CurrentSession().guestSurfaceGeometryChanged.store(true, std::memory_order_release);
     CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
-    std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
+    hm_frame_schedule_request(CurrentSession().frameSchedule);
+    std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
     if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().g_activeProcess)
         hm_process_post_scene_event(CurrentSession().g_activeProcess);
 }
@@ -67,7 +61,7 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     timespec now {};
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
     const GuestTouchEvent event {type, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
-    std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
+    std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
     // First touch arms the pager-fault address table: boot already fills
     // the 16 slots with one-shot page faults, so clear them here to make
     // the table and overflow counter describe the touch-triggered phase.
@@ -87,13 +81,8 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
         "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f ns=%{public}llu process=%{public}p",
         type, x, y, (unsigned long long)event.timestampNs, CurrentSession().g_activeProcess);
-    if (type == 2 && !CurrentSession().guestTouchQueue.empty() && CurrentSession().guestTouchQueue.back().type == 2) {
-        CurrentSession().guestTouchQueue.back() = event;
-    } else {
-        if (CurrentSession().guestTouchQueue.size() >= 64) CurrentSession().guestTouchQueue.pop_front();
-        CurrentSession().guestTouchQueue.push_back(event);
-    }
-    CurrentSession().g_guestTouchPending.store(true, std::memory_order_release);
+    if (type == 1) hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
+    hm_touch_queue_push(CurrentSession().guestTouchQueue, event);
     if (CurrentSession().g_activeProcess) {
         if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))
             hm_process_post_scene_event(CurrentSession().g_activeProcess);
@@ -105,14 +94,13 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
 
 extern "C" void hm_cancel_execution_probe()
 {
-    std::lock_guard<std::mutex> lock(CurrentSession().guestTouchMutex);
+    std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
     if (CurrentSession().g_activeProcess) {
         hm_process_set_touch_pending(CurrentSession().g_activeProcess, false);
         hm_process_stop_threads(CurrentSession().g_activeProcess);
     }
-    CurrentSession().g_guestTouchPending.store(false, std::memory_order_release);
     CurrentSession().g_establishedWindow.store(0, std::memory_order_release);
-    CurrentSession().guestTouchQueue.clear();
+    hm_touch_queue_clear(CurrentSession().guestTouchQueue);
 }
 
 bool DispatchSessionTouch(GuestSessionState &session,int32_t type,double x,double y) {

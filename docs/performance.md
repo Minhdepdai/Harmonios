@@ -73,7 +73,8 @@ no continuous-refresh phase markers.
 
 ## Guest TLS breakpoint route on HarmonyOS ARM64
 
-The route is opt-in. To enable it for the next host process, send a file whose
+The runtime installation writes `1:input` for the next host process. To set a
+different mode, send a file whose
 first byte is `1` with HDC `file send -b fun.oboard.hamintosh` to
 `data/storage/el2/base/files/harmonios-fast-sigtrap`. Use `0` and restart the
 host to return to standard routing. The same signed runtime HSP supports both
@@ -85,6 +86,13 @@ The saved system handler receives other breakpoints and all subsequent
 breakpoints for that guest. The kernel action keeps its flags, mask and restorer.
 The action layout mirrors the
 [OpenHarmony musl definition](https://github.com/openharmony/third_party_musl/blob/master/src/internal/ksigaction.h).
+
+The candidate input scope is enabled with file content `1:input`. Before each
+touch dispatch, a navigation-controller tree clears the input route. Other
+controls enable it for one second of guest execution. The content
+`1:continuous` leaves the route active for the process lifetime and has failed
+Navigation acceptance. Measure pixel-correct Toggle interaction and Navigation
+push/back separately for each runtime package before relying on input routing.
 
 For a separate touch-response gate, the Toggle verifier accepts an explicit
 `--max-callback-ms` limit. It compares the unique source release timestamp

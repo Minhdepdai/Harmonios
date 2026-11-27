@@ -23,8 +23,10 @@ calls made before surface attachment. The app does not generate a placeholder
 frame: nothing is presented until the Apple CoreAnimation/IOSurface bridge
 supplies real pixels.
 
-The BGRA row copy is platform independent and covered by
-`tests/native_bgra_frame.cpp` and `tests/test_renderer.py`.
+The BGRA row copy, Quartz snapshot conversion and point-to-pixel scaling live
+in `runtime/src/bgra_frame.rs`. The native renderer tests link the Rust static
+library and exercise the same C ABI as the HarmonyOS graphics bridge. Run
+`cargo test --manifest-path tools/converter/Cargo.toml --test renderer`.
 
 ## CoreAnimation hook still required
 

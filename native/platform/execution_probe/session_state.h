@@ -1,4 +1,5 @@
 #pragma once
+#include "frame_schedule.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,16 @@
 #include <pthread.h>
 struct HmCacheImage;
 struct HmProcess;
+namespace hm::probe { struct GuestTouchEvent; }
+struct HmTouchQueue;
+extern "C" HmTouchQueue *hm_touch_queue_create(void);
+extern "C" void hm_touch_queue_destroy(HmTouchQueue *);
+extern "C" bool hm_touch_queue_has_pending(const HmTouchQueue *);
+extern "C" size_t hm_touch_queue_len(const HmTouchQueue *);
+extern "C" void hm_touch_queue_push(HmTouchQueue *, hm::probe::GuestTouchEvent);
+extern "C" bool hm_touch_queue_pop(HmTouchQueue *, hm::probe::GuestTouchEvent *);
+extern "C" bool hm_touch_queue_front(HmTouchQueue *, hm::probe::GuestTouchEvent *);
+extern "C" void hm_touch_queue_clear(HmTouchQueue *);
 namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; }
 namespace hm::probe {
 struct GuestWorkers;
@@ -33,6 +44,7 @@ struct GuestSessionState {
     GuestSessionState &operator=(const GuestSessionState &) = delete;
     std::unique_ptr<hm::graphics::RendererSessionState> renderer;
     std::unique_ptr<hm::graphics::GuestSurfaceState> surface;
+    HmFrameSchedule *const frameSchedule;
     const HmCacheImage * g_activeGuest {nullptr};
     uintptr_t g_guestBegin {0};
     uintptr_t g_guestEnd {0};
@@ -47,8 +59,8 @@ struct GuestSessionState {
     std::atomic<uint64_t> appEntryNs {0};
     std::atomic<uint64_t> entryWitnessTrapCount {0};
     std::atomic<bool> appleFramePresented {false};
+    std::atomic<uint64_t> inputBreakpointRouteUntilNs {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
-    std::atomic<bool> g_guestTouchPending {0};
     // Set when the design-compatibility Info.plist patch ran: UIKit then
     // never builds Liquid Glass layers, so per-layer filter stripping in
     // the render walk is dead work and is skipped.
@@ -73,15 +85,6 @@ struct GuestSessionState {
     std::atomic<uint64_t> sceneDisplayDriverPosts {0};
     // Last driver post the event callback acted on; see activityAdvanced.
     uint64_t sceneLastDriverPost {0};
-    std::atomic<uint32_t> sceneIdleDirtyStreak {0};
-    /// Last timer delivery the early countdown cut looked at; see scene_refresh.
-    uint64_t sceneCutTimerDelivery {0};
-    std::atomic<uint64_t> sceneCountdownCutEarly {0};
-    // True when the previous refresh ended with at least one dirty rect.
-    // With no touch, no post-tap countdown, no geometry change and no
-    // external frame request, a false value means nothing has asked for a
-    // repaint since, so the whole walk can be skipped (it costs 20-34ms).
-    std::atomic<bool> sceneLastWalkHadDirty {true};
     std::atomic<uint64_t> sceneWalkSkips {0};
     std::atomic<bool> sceneEventSourceReady {false};
     bool sceneEventInstallAttempted = false, sceneEventDispatching = false;
@@ -182,15 +185,14 @@ struct GuestSessionState {
     std::atomic<uint64_t> trapSiteOffsets[64] {};
     std::atomic<uint64_t> trapSiteHits[64] {};
     std::atomic<unsigned> trapSiteCount {0};
-    // TLS fast-path accounting: traps handled without the gate guard and
-    // trace record. Also drives the rate-limited drain-caller stack scan.
+    // TLS fast-path accounting for traps handled without the gate guard and
+    // trace record.
     std::atomic<uint64_t> tlsFastTraps {0};
     // Display-query probe: one-shot guard (QuartzCore CASGetDisplays).
     bool displayQueryProbeAttempted = false;
     uint64_t velocitySampleOriginal = 0;
     bool sceneUpdateProbeAttempted = false;
     uint64_t sceneUpdatePhaseHits[3] {};
-    unsigned sceneUpdatePaintCountdown = 0;
     bool sceneUpdatePaintedAfterInput = false;
 #ifdef HM_CA_HOLD_EVENT_PROBE
     void *sceneHoldFrameTouch = nullptr;
@@ -205,8 +207,10 @@ struct GuestSessionState {
     std::atomic<bool> stopRequested {false};
     std::mutex executionMutex;
     pthread_mutex_t guestGate = PTHREAD_MUTEX_INITIALIZER;
-    std::mutex guestTouchMutex;
-    std::deque<GuestTouchEvent> guestTouchQueue;
+    // Serializes process wakeup with scene source registration. The FIFO and
+    // pending flag live in the Rust-owned per-session queue.
+    std::mutex sceneEventMutex;
+    HmTouchQueue *guestTouchQueue;
     bool renderServerAttempted=false;
     unsigned renderServerEnsureCalls=0;
     uint64_t renderWatchTraps=0;

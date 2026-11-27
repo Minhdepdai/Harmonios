@@ -1,6 +1,22 @@
 #pragma once
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
+
+struct HmDataMapping {
+    uint64_t start, size, dataOffset, maximum, slidePage, valueAdd;
+    uint64_t startsOffset, startsCount, crcOffset;
+    uint32_t initialProtection;
+};
+
+// Every session retains private permissions, loaded-page state and mappings.
+struct HmDataIndex {
+    std::string path;
+    std::vector<HmDataMapping> mappings;
+    uint64_t device = 0, inode = 0, fileBytes = 0, modifiedNs = 0;
+    uint64_t preferred = 0;
+};
 
 // Only non-executable pages inside the signed ELF's cache reservation are
 // admitted. Open/mark/reset run outside guest execution; fault/access/protect
@@ -9,6 +25,10 @@ class HmDataPager {
 public:
     using Signer = uint64_t (*)(uint64_t, uint64_t, uint32_t);
     ~HmDataPager();
+    static std::shared_ptr<const HmDataIndex> OpenIndex(const char *path, uint8_t *base,
+        uint64_t span, const uint8_t *uuid, uint64_t expectedPreferred, const char *&error);
+    bool Attach(std::shared_ptr<const HmDataIndex>, uint8_t *base, uint64_t span,
+        Signer signer);
     HmDataPager() = default;
     HmDataPager(const HmDataPager &) = delete;
     HmDataPager &operator=(const HmDataPager &) = delete;
@@ -33,6 +53,7 @@ private:
     uint8_t *base_ = nullptr;
     uint64_t span_ = 0, preferred_ = 0, pages_ = 0;
     Signer signer_ = nullptr;
+    std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
 };

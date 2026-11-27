@@ -782,6 +782,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // otherwise the layer snapshot replays the pre-tap display list.
     const bool postInput = session.guestTapCompleted.exchange(false, std::memory_order_acq_rel);
     if (postInput && controller) {
+        PrepareNavigationObservation(*this, window);
         const auto relayout = [&](void *target) {
             if (!target) return 0;
             callObject(target, "setNeedsLayout");
@@ -903,21 +904,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const char *flag = getenv("HM_CA_NO_WALK_SKIP");
         return flag && flag[0] == '1';
     }();
-    if (!walkSkipDisabled && !postInput && !session.sceneUpdatePaintCountdown &&
-            !session.sceneNeedsFrame.load(std::memory_order_acquire) &&
-            !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
-            !session.sceneLastWalkHadDirty.load(std::memory_order_acquire) &&
-            session.scenePaints.load(std::memory_order_relaxed) > 0) {
+    if (!walkSkipDisabled && hm_frame_schedule_skip_walk(session.frameSchedule, postInput,
+            session.guestSurfaceGeometryChanged.load(std::memory_order_acquire),
+            session.scenePaints.load(std::memory_order_relaxed) > 0)) {
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
         {
             static std::atomic<unsigned> skipLogs {0};
             if (skipLogs.fetch_add(1, std::memory_order_relaxed) < 6)
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
                     "walk skip: postInput=%{public}d countdown=%{public}u needsFrame=%{public}d geom=%{public}d lastDirty=%{public}d",
-                    int(postInput), unsigned(session.sceneUpdatePaintCountdown),
+                    int(postInput), unsigned(hm_frame_schedule_remaining(session.frameSchedule)),
                     int(session.sceneNeedsFrame.load(std::memory_order_acquire)),
-                    int(session.guestSurfaceGeometryChanged.load(std::memory_order_acquire)),
-                    int(session.sceneLastWalkHadDirty.load(std::memory_order_acquire)));
+                    int(session.guestSurfaceGeometryChanged.load(std::memory_order_acquire)), 0);
         }
         return true;
     }
@@ -1067,11 +1065,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
             std::fclose(file); return parsed ? value : 2u;
         }();
-        // Both places that arm the countdown (scene_events.cpp dispatch and
-        // scene_render.cpp) set it to 60; keep this in step with them.
-        const auto countdown = session.sceneUpdatePaintCountdown;
-        const unsigned totalCountdown = 60;
-        const bool bootstrapping = countdown != 0 && (totalCountdown - countdown) < bootstrapFrames;
+        const bool bootstrapping = hm_frame_schedule_presentation_bootstrap(session.frameSchedule, bootstrapFrames);
         bool wereMoving = false;
         if (!presentationAlways && !bootstrapping) {
             std::lock_guard<std::mutex> lock(frameDiffMutex);
@@ -1172,9 +1166,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // painting to cover the shortest possible transition. A SwiftUI toggle
     // settles in 2-3 updates, after which every forced paint is a full
     // ~75-190ms pass reproducing an identical image (measured: paint 4-6).
-    // After two consecutive dirty-free passes the transition is over, so
-    // end the countdown early and let the idle skip take over.
-    // Eight dirty-free passes: the switch thumb settles against the
+    // Eight consecutive dirty-free passes: the switch thumb settles against the
     // published animation, and cutting too early froze it at the previous
     // position (four passes gave about 6-7 of 10 correct once publish-all
     // was in; eight gives 10/10 on two cold starts). Override with
@@ -1194,23 +1186,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // advance.
     const uint64_t timerDeliveriesForCut =
         session.g_activeProcess ? hm_process_timer_delivery_count(session.g_activeProcess) : 0;
-    const bool timerMovedForCut = timerDeliveriesForCut != session.sceneCutTimerDelivery;
-    session.sceneCutTimerDelivery = timerDeliveriesForCut;
-    if (!postInput && dirtyRects.empty() && !timerMovedForCut) {
-        const auto idleStreak = session.sceneIdleDirtyStreak.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (idleStreak >= cutStreak && session.sceneUpdatePaintCountdown) {
-            session.sceneUpdatePaintCountdown = 0;
-            session.sceneCountdownCutEarly.fetch_add(1, std::memory_order_relaxed);
-        }
-    } else {
-        session.sceneIdleDirtyStreak.store(0, std::memory_order_relaxed);
-    }
-    if (!skipIdleDisabled && !postInput && !session.sceneUpdatePaintCountdown &&
+    const bool idleSkipAllowed = !skipIdleDisabled &&
             !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
-            dirtyRects.empty() && session.scenePaints.load(std::memory_order_relaxed) > 0 &&
-            session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4) {
+            session.scenePaints.load(std::memory_order_relaxed) > 0 &&
+            session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4;
+    if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, !dirtyRects.empty(),
+            timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
         session.sceneIdleSkips.fetch_add(1, std::memory_order_relaxed);
-        session.sceneLastWalkHadDirty.store(false, std::memory_order_release);
         return true;
     }
     // CATransaction flush commits the dirty layer tree to the render
@@ -1296,7 +1278,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (!merged.empty() && merged.size() <= 4 && areaOk) {
             for (const auto &m : merged) regions.insert(regions.end(), m.begin(), m.end());
         }
-        session.sceneLastWalkHadDirty.store(!dirtyRects.empty(), std::memory_order_release);
+        hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
     }
     const bool regionRender = !regions.empty();
     const auto regionsStart = std::chrono::steady_clock::now();
@@ -1335,7 +1317,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 session.dirtyRectsMerged.store(0, std::memory_order_relaxed);
                 session.dirtyAreaPixels.store(0, std::memory_order_relaxed);
             }
-            session.sceneLastWalkHadDirty.store(!dirtyRects.empty(), std::memory_order_release);
+            hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
             return true;
         }
         session.presentSlot.textureBusy.store(false, std::memory_order_release);

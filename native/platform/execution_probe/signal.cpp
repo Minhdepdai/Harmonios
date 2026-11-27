@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include <chrono>
 #include <dlfcn.h>
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
@@ -377,13 +378,36 @@ bool DispatchSwiftValueWitnessAddress(int number, void *context)
     return false;
 }
 
+namespace {
+std::atomic<int> guestBreakpointScope {1};
+}
+
+namespace {
+bool InputBreakpointRouteAllowed(const GuestSessionState &session) noexcept
+{
+    if (guestBreakpointScope.load(std::memory_order_relaxed) == 3) return true;
+    if (guestBreakpointScope.load(std::memory_order_relaxed) != 2) return false;
+    const auto until = session.inputBreakpointRouteUntilNs.load(std::memory_order_acquire);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return until > uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+}
+}
+
+void ConfigureGuestBreakpointScope(int scope) noexcept
+{
+    guestBreakpointScope.store(scope >= 2 && scope <= 3 ? scope : 1, std::memory_order_relaxed);
+}
+
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept
 {
 #if defined(__OHOS__) && defined(__aarch64__)
     if (!info || info->si_code != TRAP_BRKPT || !context || !activeProbe ||
             !activeProcess || !activeGuest || !guestBegin || guestEnd <= guestBegin ||
             (guestStopping && guestStopping->load(std::memory_order_acquire)) ||
-            CurrentSession().appleFramePresented.load(std::memory_order_acquire)) return false;
+            ((guestBreakpointScope.load(std::memory_order_relaxed) < 2 ||
+                (guestBreakpointScope.load(std::memory_order_relaxed) == 2 &&
+                    !InputBreakpointRouteAllowed(CurrentSession()))) &&
+            CurrentSession().appleFramePresented.load(std::memory_order_acquire))) return false;
     const auto pc = static_cast<const ucontext_t *>(context)->uc_mcontext.pc;
     if (pc != reinterpret_cast<uintptr_t>(info->si_addr) || (pc & 3) ||
             pc < guestBegin || pc >= guestEnd || guestEnd - pc < sizeof(uint32_t)) return false;
@@ -400,6 +424,12 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
 void ProbeSignal(int number, siginfo_t *info, void *context)
 {
 #if defined(__aarch64__)
+    if (number == SIGTRAP && context && IsGuestCacheTlsBreakpoint(info, context)) {
+        // The outer route has already matched the active guest and opcode.
+        // Avoid recording identical per-trap diagnostics before the existing
+        // TLS emulation. All other signals retain the complete dispatch path.
+        if (DispatchDarwinTrap(number, context)) return;
+    }
     if (context) {
         auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;
         auto &session=CurrentSession();

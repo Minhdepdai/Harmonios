@@ -8,15 +8,22 @@ thread_local GuestSessionState *selectedSession=nullptr;
 thread_local pthread_mutex_t *heldGate=nullptr;
 }
 thread_local bool guestGateHeld=false;
-GuestSessionState::GuestSessionState() : renderer(std::make_unique<hm::graphics::RendererSessionState>()),surface(std::make_unique<hm::graphics::GuestSurfaceState>()) {}
-GuestSessionState::~GuestSessionState() { pthread_mutex_destroy(&guestGate); }
+GuestSessionState::GuestSessionState()
+    : renderer(std::make_unique<hm::graphics::RendererSessionState>()),
+      surface(std::make_unique<hm::graphics::GuestSurfaceState>()),
+      frameSchedule(hm_frame_schedule_create()), guestTouchQueue(hm_touch_queue_create()) {}
+GuestSessionState::~GuestSessionState() {
+    hm_touch_queue_destroy(guestTouchQueue);
+    hm_frame_schedule_destroy(frameSchedule);
+    pthread_mutex_destroy(&guestGate);
+}
 GuestSessionState &LegacySession() noexcept { return legacySession; }
 GuestSessionState &CurrentSession() noexcept { return selectedSession ? *selectedSession : legacySession; }
 GuestSessionScope::GuestSessionScope(GuestSessionState &session) noexcept : previous_(selectedSession) { selectedSession=&session; }
 GuestSessionScope::~GuestSessionScope() { selectedSession=previous_; }
 void SetSessionProcess(HmProcess *process) {
     auto &session=CurrentSession();
-    std::lock_guard<std::mutex> lock(session.guestTouchMutex);
+    std::lock_guard<std::mutex> lock(session.sceneEventMutex);
     session.g_activeProcess=process;
 }
 extern "C" void GuestWaitLeave() {

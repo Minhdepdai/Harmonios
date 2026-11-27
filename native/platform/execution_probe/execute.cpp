@@ -115,7 +115,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     directCallCount.store(0, std::memory_order_relaxed);
     CurrentSession().swiftVwtAddressBridges.store(0, std::memory_order_relaxed);
     CurrentSession().g_swiftUIRedLayerReady.store(false, std::memory_order_relaxed);
-    CurrentSession().g_guestTouchPending.store(false, std::memory_order_relaxed);
+    hm_touch_queue_clear(CurrentSession().guestTouchQueue);
     CurrentSession().g_establishedWindow.store(0, std::memory_order_relaxed);
 #if defined(__aarch64__)
     guestStopping = nullptr;

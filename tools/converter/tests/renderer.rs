@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
 
 fn workspace() -> PathBuf {
@@ -14,10 +15,9 @@ fn workspace() -> PathBuf {
 
 fn compile_and_run(
     test_source: &str,
-    implementation: &str,
+    implementation: Option<&str>,
     binary_name: &str,
     expected: &str,
-    runtime: Option<PathBuf>,
 ) {
     let root = workspace();
     let temporary =
@@ -36,13 +36,15 @@ fn compile_and_run(
             "-I",
         ])
         .arg(root.join("native/graphics"))
-        .arg(root.join("tests").join(test_source))
-        .arg(root.join("native/graphics").join(implementation))
-        .arg(root.join("native/platform/execution_probe/session_state.cpp"));
-    if let Some(runtime) = runtime {
-        compiler.arg(runtime).args(["-framework", "Security"]);
+        .arg(root.join("tests").join(test_source));
+    if let Some(implementation) = implementation {
+        compiler
+            .arg(root.join("native/graphics").join(implementation))
+            .arg(root.join("native/platform/execution_probe/session_state.cpp"));
     }
     let compiler = compiler
+        .arg(runtime_archive())
+        .args(["-framework", "Security"])
         .arg("-o")
         .arg(&binary)
         .output()
@@ -66,26 +68,28 @@ fn compile_and_run(
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
 }
 
-fn runtime_archive() -> PathBuf {
-    let root = workspace();
-    let status = Command::new("cargo")
-        .args(["build", "--manifest-path"])
-        .arg(root.join("runtime/Cargo.toml"))
-        .arg("--lib")
-        .status()
-        .expect("build Rust runtime");
-    assert!(status.success(), "Rust runtime build failed");
-    root.join("runtime/target/debug/libharmonios_runtime.a")
+fn runtime_archive() -> &'static Path {
+    static ARCHIVE: OnceLock<PathBuf> = OnceLock::new();
+    ARCHIVE.get_or_init(|| {
+        let root = workspace();
+        let status = Command::new("cargo")
+            .args(["build", "--manifest-path"])
+            .arg(root.join("runtime/Cargo.toml"))
+            .arg("--lib")
+            .status()
+            .expect("build Rust runtime");
+        assert!(status.success(), "Rust runtime build failed");
+        root.join("runtime/target/debug/libharmonios_runtime.a")
+    })
 }
 
 #[test]
 fn bgra_submission_copies_rows_with_destination_stride() {
     compile_and_run(
         "native_bgra_frame.cpp",
-        "bgra_frame.cpp",
+        None,
         "native-bgra-frame",
         "BGRA frame: stride, bounds and row copies passed",
-        None,
     );
 }
 
@@ -93,9 +97,8 @@ fn bgra_submission_copies_rows_with_destination_stride() {
 fn frame_diagnostics_provenance_and_hashing() {
     compile_and_run(
         "native_frame_diagnostics.cpp",
-        "frame_diagnostics.cpp",
+        Some("frame_diagnostics.cpp"),
         "native-frame-diagnostics",
         "Frame diagnostics: recording, provenance, hashing, JSON and bounded history passed",
-        Some(runtime_archive()),
     );
 }

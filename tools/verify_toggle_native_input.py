@@ -22,7 +22,7 @@ GUEST = 'org.harmonios.components.swiftui.toggle'
 CASE = 'swiftui.toggle'
 
 
-def read_evidence(text, pid, image_uuid):
+def read_evidence(text, pid, image_uuid, guest=GUEST):
     states, frames, events = {}, [], {}
     latest_callback = None
     for line in text.splitlines():
@@ -31,14 +31,14 @@ def read_evidence(text, pid, image_uuid):
             continue
         if 'ManagedGuestState:' in line:
             tail = line.split('ManagedGuestState:', 1)[1]
-            if not tail.lstrip().startswith(('guest=' + GUEST + ' ', '{')):
+            if not tail.lstrip().startswith(('guest=' + guest + ' ', '{')):
                 continue
             state = json.loads(tail[tail.index('{'):])
             states[state['handle']] = state
         if 'HarmoniosScene:' in line and 'Continuous frame guest=' in line and ' frames=' in line:
             frames.extend((frame, latest_callback) for frame in
                           json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
-        if 'RecoveryFrames: guest=' + GUEST + ' frames=' in line:
+        if 'RecoveryFrames: guest=' + guest + ' frames=' in line:
             # A periodic report can repeat a frame logged before the callback.
             frames.extend((frame, None) for frame in
                           json.loads(line.split(' frames=', 1)[1]).get('recentFrames', []))
@@ -221,6 +221,37 @@ def timing_summary(steps):
         'releaseToCallback', 'callbackToObservedFrame', 'releaseToObservedFrame')}
 
 
+def observe_content_latency(output, release_ns, expected, state_swatch):
+    """Sample visible state beyond the first native frame after a callback.
+
+    This intentionally measures the user's content-change wait even when the
+    native switch moves before its SwiftUI body. A failed body does not erase
+    the callback or frame timing already established by the main verifier.
+    """
+    result = {'sourceReleaseNs': release_ns, 'expectedOn': expected,
+              'observed': False, 'samples': []}
+    started = time.monotonic()
+    for index in range(12):
+        name = 'content-' + str(index)
+        remote = '/data/local/tmp/harmonios-toggle-' + name + '.jpeg'
+        subprocess.run([HDC, '-t', output['device'], 'shell', 'snapshot_display', '-f', remote],
+                       capture_output=True, text=True, timeout=30, check=True)
+        path = output['directory'] / (name + '.jpeg')
+        subprocess.run([HDC, '-t', output['device'], 'file', 'recv', remote, path],
+                       capture_output=True, text=True, timeout=30, check=True)
+        fractions = color_fractions(path, state_swatch)
+        sample = {'screenshot': path.name, 'stateSwatchFractions': fractions,
+                  'agrees': swatch_agrees(fractions, expected),
+                  'elapsedMs': (time.monotonic() - started) * 1000}
+        result['samples'].append(sample)
+        if sample['agrees']:
+            result['observed'] = True
+            result['releaseToContentChangeMs'] = time.monotonic_ns() / 1e6 - release_ns / 1e6
+            break
+        time.sleep(.2)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', required=True)
@@ -372,6 +403,8 @@ def main():
                 'callbackToObservedFrame': frame_ns - callback_ns,
                 'releaseToObservedFrame': frame_ns - release_ns if release_ns is not None else None,
             }
+            result['steps'][-1]['paintGrowth'] = (
+                state['scenePaints'] - result['initial']['state']['scenePaints'])
             latency_passed = callback_latency_verdict(result['steps'][-1]['callbackLatency'], args.max_callback_ms)
             result['steps'][-1]['callbackLatencyPassed'] = latency_passed
             if args.require_short_recognizer_trace:
@@ -385,6 +418,9 @@ def main():
             if not passed:
                 raise RuntimeError('callback changed but native pixels did not')
             if body_passed is False:
+                result['steps'][-1]['contentObservation'] = observe_content_latency(
+                    {'device': args.device, 'directory': args.output},
+                    release_ns, expected, args.state_swatch)
                 raise RuntimeError('native Toggle changed but the SwiftUI state swatch did not')
             if args.max_callback_ms is not None and latency_passed is not True:
                 raise RuntimeError('callback latency exceeds limit or lacks unique release evidence')

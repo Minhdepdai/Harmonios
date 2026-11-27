@@ -7,6 +7,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mutex>
+#include <string>
 
 namespace {
 constexpr uint64_t PAGE = 0x4000;
@@ -37,6 +39,22 @@ uint32_t Crc(const uint8_t *bytes, size_t size) {
     for (size_t i = 0; i < size; ++i) value = (value >> 8) ^ crcTable[(value ^ bytes[i]) & 255];
     return ~value;
 }
+int OpenFile(const char *path) { return open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW); }
+uint64_t ModifiedNs(const struct stat &info) {
+#if defined(__APPLE__)
+    const auto &modified = info.st_mtimespec;
+#else
+    const auto &modified = info.st_mtim;
+#endif
+    return uint64_t(modified.tv_sec) * 1000000000ULL + modified.tv_nsec;
+}
+std::mutex indexMutex;
+struct CachedIndex {
+    std::string path;
+    uint64_t device = 0, inode = 0, bytes = 0, modifiedNs = 0;
+    std::shared_ptr<const HmDataIndex> index;
+};
+std::vector<CachedIndex> indexCache;
 }
 
 HmDataPager::~HmDataPager() { if (fd_ >= 0) close(fd_); }
@@ -48,57 +66,138 @@ void HmDataPager::Reset() {
     }
     mappings_.clear();
     if (fd_ >= 0) close(fd_);
-    fd_ = -1; base_ = nullptr; pages_ = 0; error_ = "";
+    fd_ = -1; base_ = nullptr; span_ = 0; preferred_ = 0; pages_ = 0; error_ = "";
+    signer_ = nullptr;
+    index_.reset();
+}
+
+std::shared_ptr<const HmDataIndex> HmDataPager::OpenIndex(const char *path, uint8_t *base,
+    uint64_t span, const uint8_t *uuid, uint64_t expectedPreferred, const char *&error) {
+    const int fd = OpenFile(path);
+    if (fd < 0) {
+        error = errno == ENOENT ? "cache-data-not-staged" : "cache-data-open-failed";
+        return nullptr;
+    }
+    struct stat info {};
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode)) {
+        close(fd); error = "cache-data-header-invalid"; return nullptr;
+    }
+    const uint64_t modifiedNs = ModifiedNs(info);
+    const auto device = uint64_t(info.st_dev);
+    {
+        std::lock_guard<std::mutex> lock(indexMutex);
+        for (auto &entry : indexCache) {
+            if (entry.path == path && entry.device == device && entry.inode == info.st_ino &&
+                    entry.bytes == uint64_t(info.st_size) && entry.modifiedNs == modifiedNs) {
+                close(fd); return entry.index;
+            }
+        }
+    }
+    std::array<uint8_t, 64> header {};
+    if (!Read(fd, 0, header.data(), header.size()) || std::memcmp(header.data(), "HMDATA01", 8) ||
+            std::memcmp(header.data() + 8, uuid, 16) || Q(header.data() + 32) != span ||
+            (expectedPreferred && Q(header.data() + 24) != expectedPreferred) ||
+            Q(header.data() + 48) != uint64_t(info.st_size)) {
+        close(fd); error = "cache-data-header-invalid"; return nullptr;
+    }
+    const auto count = Q(header.data() + 40), metadataSize = uint64_t(W(header.data() + 56));
+    if (!count || count > 16384 || metadataSize < 64 + count * 80 || metadataSize > 16 * 1024 * 1024 ||
+            metadataSize > uint64_t(info.st_size) || metadataSize % PAGE) {
+        close(fd); error = "cache-data-index-invalid"; return nullptr;
+    }
+    std::vector<uint8_t> metadata(metadataSize - 64);
+    if (!Read(fd, 64, metadata.data(), metadata.size()) ||
+            Crc(metadata.data(), metadata.size()) != W(header.data() + 60)) {
+        close(fd); error = "cache-data-index-crc-mismatch"; return nullptr;
+    }
+    auto index = std::make_shared<HmDataIndex>();
+    index->path = path;
+    index->device = device;
+    index->inode = info.st_ino;
+    index->fileBytes = info.st_size;
+    index->modifiedNs = modifiedNs;
+    index->preferred = Q(header.data() + 24);
+    for (size_t i = 0; i < count; ++i) {
+        const auto *p = metadata.data() + i * 80;
+        const auto protection = Q(p + 24), initial = (protection >> 8) & 7;
+        HmDataMapping mapping {Q(p), Q(p + 8), Q(p + 16), protection & 7, Q(p + 32), Q(p + 40),
+            Q(p + 48), Q(p + 56), Q(p + 64), uint32_t(initial)};
+        const auto tableFits = [metadataSize](uint64_t at, uint64_t entries, uint64_t width) {
+            return at >= 64 && at <= metadataSize && entries <= (metadataSize - at) / width;
+        };
+        if (!mapping.size || mapping.start % PAGE || mapping.size % PAGE ||
+            mapping.start >= span || mapping.size > span - mapping.start ||
+            (i && index->mappings.back().start + index->mappings.back().size > mapping.start) ||
+            protection & ~0x303ULL || initial & ~mapping.maximum ||
+            mapping.dataOffset < metadataSize || mapping.dataOffset % PAGE ||
+            mapping.dataOffset > index->fileBytes || mapping.size > index->fileBytes - mapping.dataOffset ||
+            !tableFits(mapping.crcOffset, mapping.size / PAGE, 4) || Q(p + 72) ||
+            (mapping.slidePage != 0 && mapping.slidePage != 4096 && mapping.slidePage != PAGE) ||
+            (mapping.slidePage && (mapping.startsCount > mapping.size / mapping.slidePage ||
+                !tableFits(mapping.startsOffset, mapping.startsCount, 2))) ||
+            (!mapping.slidePage && (mapping.startsCount || mapping.startsOffset || mapping.valueAdd))) {
+            close(fd); error = "cache-data-mapping-invalid"; return nullptr;
+        }
+        index->mappings.push_back(mapping);
+    }
+    close(fd);
+    std::lock_guard<std::mutex> lock(indexMutex);
+    for (auto &entry : indexCache) {
+        if (entry.path == path && entry.device == device && entry.inode == info.st_ino &&
+                entry.bytes == index->fileBytes && entry.modifiedNs == modifiedNs) {
+            return entry.index;
+        }
+    }
+    indexCache.erase(std::remove_if(indexCache.begin(), indexCache.end(),
+        [path](const CachedIndex &entry) { return entry.path == path; }), indexCache.end());
+    indexCache.push_back({path, device, index->inode, index->fileBytes, modifiedNs, index});
+    return index;
+}
+
+bool HmDataPager::Attach(std::shared_ptr<const HmDataIndex> index, uint8_t *base,
+    uint64_t span, Signer signer) {
+    Reset();
+    if (!index || index->mappings.empty() || !base) return false;
+    fd_ = OpenFile(index->path.c_str());
+    if (fd_ < 0) {
+        error_ = errno == ENOENT ? "cache-data-not-staged" : "cache-data-open-failed";
+        return false;
+    }
+    struct stat info {};
+    if (fstat(fd_, &info) || !S_ISREG(info.st_mode) ||
+            uint64_t(info.st_dev) != index->device || info.st_ino != index->inode ||
+            uint64_t(info.st_size) != index->fileBytes || ModifiedNs(info) != index->modifiedNs) {
+        error_ = "cache-data-file-changed";
+        return false;
+    }
+    std::vector<Mapping> mappings;
+    for (const auto &source : index->mappings) {
+        if (source.start >= span || source.size > span - source.start) {
+            error_ = "cache-data-mapping-invalid"; return false;
+        }
+        Mapping mapping {source.start, source.size, source.dataOffset, source.maximum,
+            source.slidePage, source.valueAdd, source.startsOffset, source.startsCount,
+            source.crcOffset, {}, {}};
+        mapping.permissions.assign(mapping.size / PAGE, source.initialProtection);
+        mapping.loaded.assign(mapping.size / PAGE, 0);
+        mappings.push_back(std::move(mapping));
+    }
+    base_ = base; span_ = span; preferred_ = index->preferred; signer_ = signer;
+    index_ = std::move(index);
+    mappings_ = std::move(mappings);
+    return true;
 }
 
 bool HmDataPager::Open(const char *path, uint8_t *base, uint64_t span, const uint8_t *uuid, Signer signer,
     uint64_t expectedPreferred) {
     Reset();
-    fd_ = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd_ < 0) { error_ = errno == ENOENT ? "cache-data-not-staged" : "cache-data-open-failed"; return false; }
-    std::array<uint8_t, 64> header {};
-    struct stat stat {};
-    if (fstat(fd_, &stat) || !S_ISREG(stat.st_mode) || !Read(fd_, 0, header.data(), header.size()) ||
-        std::memcmp(header.data(), "HMDATA01", 8) || std::memcmp(header.data() + 8, uuid, 16) ||
-        Q(header.data() + 32) != span || (expectedPreferred && Q(header.data() + 24) != expectedPreferred) ||
-        Q(header.data() + 48) != static_cast<uint64_t>(stat.st_size)) {
-        error_ = "cache-data-header-invalid"; return false;
-    }
-    const auto count = Q(header.data() + 40), metadataSize = uint64_t(W(header.data() + 56));
-    if (!count || count > 16384 || metadataSize < 64 + count * 80 || metadataSize > 16 * 1024 * 1024 ||
-        metadataSize > static_cast<uint64_t>(stat.st_size) || metadataSize % PAGE) {
-        error_ = "cache-data-index-invalid"; return false;
-    }
-    std::vector<uint8_t> metadata(metadataSize - 64);
-    if (!Read(fd_, 64, metadata.data(), metadata.size()) || Crc(metadata.data(), metadata.size()) != W(header.data() + 60)) {
-        error_ = "cache-data-index-crc-mismatch"; return false;
-    }
-    std::vector<Mapping> validated;
-    for (size_t i = 0; i < count; ++i) {
-        const auto *p = metadata.data() + i * 80;
-        const auto protection = Q(p + 24), initial = (protection >> 8) & 7;
-        Mapping m {Q(p), Q(p + 8), Q(p + 16), protection & 7, Q(p + 32), Q(p + 40),
-            Q(p + 48), Q(p + 56), Q(p + 64), {}, {}};
-        const auto tableFits = [metadataSize](uint64_t at, uint64_t entries, uint64_t width) {
-            return at >= 64 && at <= metadataSize && entries <= (metadataSize - at) / width;
-        };
-        if (!m.size || m.start % PAGE || m.size % PAGE || m.start >= span || m.size > span - m.start ||
-            (i && validated.back().start + validated.back().size > m.start) ||
-            protection & ~0x303ULL || initial & ~m.maximum || m.dataOffset < metadataSize || m.dataOffset % PAGE ||
-            m.dataOffset > static_cast<uint64_t>(stat.st_size) || m.size > static_cast<uint64_t>(stat.st_size) - m.dataOffset ||
-            !tableFits(m.crcOffset, m.size / PAGE, 4) || Q(p + 72) ||
-            (m.slidePage != 0 && m.slidePage != 4096 && m.slidePage != PAGE) ||
-            (m.slidePage && (m.startsCount > m.size / m.slidePage || !tableFits(m.startsOffset, m.startsCount, 2))) ||
-            (!m.slidePage && (m.startsCount || m.startsOffset || m.valueAdd))) {
-            error_ = "cache-data-mapping-invalid"; return false;
-        }
-        m.permissions.assign(m.size / PAGE, initial);
-        m.loaded.assign(m.size / PAGE, 0);
-        validated.push_back(std::move(m));
-    }
-    base_ = base; span_ = span; preferred_ = Q(header.data() + 24); signer_ = signer;
-    mappings_ = std::move(validated);
-    return true;
+    const char *error = "";
+    auto index = OpenIndex(path, base, span, uuid, expectedPreferred, error);
+    if (index && Attach(std::move(index), base, span, signer)) return true;
+    const char *attachError = Error();
+    Reset();
+    error_ = error[0] ? error : attachError[0] ? attachError : "cache-data-open-failed";
+    return false;
 }
 
 HmDataPager::Mapping *HmDataPager::Find(uint64_t address, uint64_t size) {

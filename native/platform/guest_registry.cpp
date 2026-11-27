@@ -226,9 +226,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     uint64_t timerCancels[2] {};
     uint64_t netStats[3] {};
     size_t pendingTouches = 0;
+    pendingTouches = hm_touch_queue_len(session.guestTouchQueue);
     {
-        std::lock_guard<std::mutex> lock(session.guestTouchMutex);
-        pendingTouches = session.guestTouchQueue.size();
         if (session.g_activeProcess) {
             hm_process_timer_probe(timerProbe, 3);
             hm_process_timer_cancels(session.g_activeProcess, timerCancels, 2);
@@ -240,6 +239,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
                 session.g_activeProcess,coreAnimationDiagnostics,4)==4;
         }
     }
+    const auto frameScheduleStats = hm_frame_schedule_stats(session.frameSchedule);
     std::ostringstream out;
     out<<"{\"found\":true,\"handle\":"<<id<<",\"hostPid\":"<<getpid()<<",\"logicalPid\":"<<session.logicalPid
        <<",\"sourceImageUuid\":\""<<record->sourceImageUuid<<"\""
@@ -260,8 +260,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"netStage\":"<<(session.g_activeProcess?hm_process_net_stage(session.g_activeProcess):0)
        <<",\"netConnects\":"<<netStats[0]<<",\"netConnectOk\":"<<netStats[1]<<",\"netLastErr\":"<<netStats[2]
        <<",\"walkSkips\":"<<session.sceneWalkSkips.load(std::memory_order_relaxed)
-       <<",\"idleDirtyStreak\":"<<session.sceneIdleDirtyStreak.load(std::memory_order_relaxed)
-       <<",\"countdownCut\":"<<session.sceneCountdownCutEarly.load(std::memory_order_relaxed)
+       <<",\"idleDirtyStreak\":"<<frameScheduleStats.idleDirtyStreak
+       <<",\"countdownCut\":"<<frameScheduleStats.countdownCuts
        <<",\"timerCancelGuest\":"<<timerCancels[0]<<",\"timerCancelDelivery\":"<<timerCancels[1]
        <<",\"timerNow\":"<<timerProbe[0]<<",\"timerDeadline\":"<<timerProbe[1]
        <<",\"timerArms\":"<<(session.g_activeProcess?hm_process_timer_arm_count(session.g_activeProcess):0)
@@ -397,7 +397,7 @@ HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t id,bool visible) {
     auto &session=record->owner->session;
     session.sceneNeedsFrame.store(true,std::memory_order_release);
     {
-        std::lock_guard<std::mutex> lock(session.guestTouchMutex);
+        std::lock_guard<std::mutex> lock(session.sceneEventMutex);
         if(session.sceneEventSourceReady.load(std::memory_order_acquire)&&session.g_activeProcess)
             hm_process_post_scene_event(session.g_activeProcess);
     }

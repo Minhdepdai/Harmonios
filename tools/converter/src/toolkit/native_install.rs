@@ -1035,6 +1035,7 @@ pub fn setup(kind: &str, device: &str, output: &Path, force: bool) -> Result<Val
         false
     };
     let resources_staged = if kind == "runtime" {
+        crate::toolkit::device::configure_input_acceleration(device, output)?;
         stage_system_resources(device, output)?
     } else {
         0

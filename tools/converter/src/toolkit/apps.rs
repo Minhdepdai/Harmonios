@@ -9,7 +9,7 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -684,8 +684,21 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&registry).unwrap());
         return Ok(());
     }
-    let input = args.get(1).ok_or(HELP)?;
-    let mut offset = 2;
+    let selected_ipa = if command == "install"
+        && args.get(1).is_some_and(|argument| argument == "--selected-ipa")
+    {
+        let id = args.get(2).ok_or("--selected-ipa requires a bundle identifier")?;
+        valid_id(id)?;
+        Some(id.clone())
+    } else {
+        None
+    };
+    let input = if selected_ipa.is_some() {
+        "--selected-ipa"
+    } else {
+        args.get(1).ok_or(HELP)?.as_str()
+    };
+    let mut offset = if selected_ipa.is_some() { 3 } else { 2 };
     let action = if command == "debug" && args.get(2).is_some_and(|s| !s.starts_with('-')) {
         offset = 3;
         args[2].as_str()
@@ -748,9 +761,26 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
                 "independent guest HAP installation currently requires --bundle {HOST_BUNDLE}"
             ));
         }
-        let source = Path::new(input)
-            .canonicalize()
-            .map_err(|e| format!("{input}: {e}"))?;
+        let source = if let Some(id) = selected_ipa.as_deref() {
+            let device = crate::device::DeviceManager::new()?
+                .resolve_deployment_device(o.device.as_deref())?;
+            let directory = output_dir(&o, id)?.join("selected-ipa");
+            fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+            let source = directory.join("App.ipa");
+            let hdc = crate::device::DeviceManager::new()?.hdc_path;
+            super::run(Command::new(&hdc).args([
+                "-t", &device, "file", "recv", "-b", HOST_BUNDLE,
+                "data/storage/el2/base/haps/harmonios/files/ipa-inspection/selected/App.ipa",
+            ]).arg(&source)).map_err(|error| format!(
+                "could not retrieve the IPA selected on the phone: {error}"
+            ))?;
+            println!("==> retrieved phone-selected IPA {}", source.display());
+            source
+        } else {
+            Path::new(input)
+                .canonicalize()
+                .map_err(|e| format!("{input}: {e}"))?
+        };
         let is_app = match (source.extension().and_then(|s| s.to_str()), source.is_dir(), source.is_file()) {
             (Some("app"), true, _) => true,
             (Some("ipa"), _, true) => false,
@@ -767,6 +797,11 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         let staged_manifest = manifest();
         let m = json(&staged_manifest)?;
         let id = m["bundleId"].as_str().ok_or("manifest missing bundleId")?;
+        if selected_ipa.as_deref().is_some_and(|selected| selected != id) {
+            return Err(format!(
+                "the phone-selected IPA contains {id}, not the requested application"
+            ));
+        }
         let cached = cache_app(&m)?;
         let out = output_dir(&o, id)?;
         // A failed deployment leaves detailed logs but must never erase the
@@ -858,7 +893,7 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     }
     let out = output_dir(&o, input)?;
     let mut a = o.device_args(&out);
-    a.extend(["--guest-id".into(), input.clone()]);
+    a.extend([String::from("--guest-id"), input.to_string()]);
     if action != "run" && action != "collect" {
         return device::app_debug_action(action, input, &a, &out);
     }

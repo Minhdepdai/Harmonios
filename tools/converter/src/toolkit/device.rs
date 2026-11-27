@@ -285,7 +285,35 @@ fn launch_result(text: String) -> Result<()> {
         Err(format!("ability launch failed: {text}"))
     }
 }
+
+pub(super) fn configure_input_acceleration(device: &str, output: &Path) -> Result<()> {
+    Device {
+        id: Some(device),
+        bundle: "fun.oboard.hamintosh",
+        compress_transfer: true,
+    }
+    .configure_sigtrap(None, output)
+}
+
 impl Device<'_> {
+    fn configure_sigtrap(&self, requested: Option<&str>, out: &Path) -> Result<()> {
+        let mode = requested.unwrap_or("input");
+        let content = match mode {
+            "off" => "0\n",
+            "startup" => "1\n",
+            "input" => "1:input\n",
+            _ => return Err("--fast-sigtrap expects off, startup, or input".into()),
+        };
+        let temporary = out.join("harmonios-fast-sigtrap");
+        write(&temporary, content)?;
+        self.send(&temporary, "data/storage/el2/base/files/harmonios-fast-sigtrap", true)?;
+        self.recv("data/storage/el2/base/files/harmonios-fast-sigtrap", &temporary)?;
+        if read(&temporary)? != content.as_bytes() {
+            return Err("guest input acceleration readback mismatch".into());
+        }
+        Ok(())
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new("hdc");
         if let Some(id) = self.id {
@@ -722,7 +750,7 @@ fn incomplete(d: &Device, out: &Path, records: &str) -> Result<()> {
             "screenshotCaptured":false,"screenshotSkipped":"guest display readiness is not confirmed"}),
     )
 }
-fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path) -> Result<()> {
+pub(crate) fn apply_incremental_patches(primary: &Path, cache_output: &Path, config: &Path) -> Result<()> {
     let library = cache_output.join("libhm_ioscache.so");
     let package_path = cache_output.join("package.json");
     let audit_path = cache_output.join("libsystem-shim.json");
@@ -1106,6 +1134,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         if !contains("--skip-install") {
             install(&d, &hap, &output, contains("--force-cache-hsp"))?
         }
+        d.configure_sigtrap(option(a, "--fast-sigtrap"), &output)?;
         if contains("--no-launch") {
             return Ok(());
         }

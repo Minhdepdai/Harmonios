@@ -68,6 +68,90 @@ struct Range {
     const uint8_t *original = nullptr;
     std::vector<uint8_t> pageProtection;
 };
+struct Relocation {
+    uint64_t storage, target;
+    uint16_t diversity;
+    uint8_t key, flags, high;
+};
+struct CacheTemplate {
+    uint64_t version, preferred, span, header, entry, count, rebaseCount;
+    std::vector<Range> ranges;
+    std::vector<Relocation> relocations;
+};
+std::shared_ptr<const CacheTemplate> ReadCacheTemplate(std::string &error)
+{
+    static std::once_flag once;
+    static std::shared_ptr<const CacheTemplate> cached;
+    static std::string failure;
+    std::call_once(once, [] {
+        const auto *meta = hm_ios_cache_descriptor;
+        const size_t bytes = uintptr_t(hm_ios_cache_descriptor_end) - uintptr_t(meta);
+        if (bytes < 64 || std::memcmp(meta, "HMCACHE1", 8) ||
+                (Quad(meta + 8) != 2 && Quad(meta + 8) != 3)) {
+            failure = "invalid-cache-descriptor"; return;
+        }
+        auto parsed = std::make_shared<CacheTemplate>();
+        parsed->version = Quad(meta + 8);
+        parsed->preferred = Quad(meta + 16);
+        parsed->span = Quad(meta + 24);
+        parsed->header = Quad(meta + 32);
+        parsed->entry = Quad(meta + 40);
+        parsed->count = Quad(meta + 48);
+        parsed->rebaseCount = Quad(meta + 56);
+        const auto count = parsed->count, rebases = parsed->rebaseCount;
+        if (count > 16384 || rebases > 100000000 || bytes != 64 + count * 32 + rebases * 24 ||
+                parsed->span == 0 || parsed->span > (1ULL << 36) ||
+                parsed->header >= parsed->span || parsed->entry >= parsed->span) {
+            failure = "invalid-cache-layout"; return;
+        }
+        const auto dataSize = uintptr_t(hm_ios_cache_data_end) - uintptr_t(hm_ios_cache_data);
+        for (size_t i = 0; i < count; ++i) {
+            const auto *p = meta + 64 + i * 32;
+            Range range {Quad(p), Quad(p + 8), Quad(p + 16)};
+            const auto source = Quad(p + 24);
+            if (range.start >= parsed->span || range.size > parsed->span - range.start ||
+                    !range.size || range.start % 0x4000 || range.size % 0x4000 ||
+                    range.protection & ~7ULL || (range.protection & 6) == 6 ||
+                    (i && parsed->ranges.back().start + parsed->ranges.back().size > range.start)) {
+                failure = "invalid-cache-page-range"; return;
+            }
+            if (range.protection & 4) {
+                if (source != UINT64_MAX) { failure = "executable-cache-data-blob"; return; }
+            } else {
+                if (source > dataSize || range.size > dataSize - source) {
+                    failure = "invalid-cache-data-blob"; return;
+                }
+                range.original = hm_ios_cache_data + source;
+            }
+            parsed->ranges.push_back(range);
+        }
+        auto contains = [&](uint64_t at, uint64_t size, uint64_t protection) {
+            const auto it = std::upper_bound(parsed->ranges.begin(), parsed->ranges.end(), at,
+                [](uint64_t value, const Range &range) { return value < range.start; });
+            if (it == parsed->ranges.begin()) return false;
+            const auto &range = *std::prev(it);
+            return at >= range.start && at - range.start <= range.size &&
+                size <= range.size - (at - range.start) &&
+                (range.protection & protection) == protection;
+        };
+        if (!contains(parsed->header, 32, 1) || !contains(parsed->entry, 4, 4)) {
+            failure = "invalid-cache-dyld-header"; return;
+        }
+        const auto *records = meta + 64 + count * 32;
+        for (size_t i = 0; i < rebases; ++i) {
+            const auto *p = records + i * 24;
+            if (!contains(Quad(p), 8, 2) || Quad(p + 8) >= parsed->span ||
+                    p[18] > 3 || p[19] > 3 || p[21] || p[22] || p[23]) {
+                failure = "invalid-cache-rebase-record"; return;
+            }
+            parsed->relocations.push_back({Quad(p), Quad(p + 8),
+                uint16_t(p[16] | uint16_t(p[17]) << 8), p[18], p[19], p[20]});
+        }
+        cached = std::move(parsed);
+    });
+    if (!cached) error = failure;
+    return cached;
+}
 constexpr char cachePath[] = "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
 struct Anonymous {
     // PURGABLE allocations start nonvolatile; no pages may be discarded until
@@ -183,44 +267,17 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
             targetRanges.push_back(std::move(range));
         }
     }
-    const auto *meta = hm_ios_cache_descriptor;
-    const size_t bytes = reinterpret_cast<uintptr_t>(hm_ios_cache_descriptor_end) - reinterpret_cast<uintptr_t>(meta);
-    if (bytes < 64 || std::memcmp(meta, "HMCACHE1", 8) || (Quad(meta + 8) != 2 && Quad(meta + 8) != 3)) {
-        image.error = "invalid-cache-descriptor"; return image;
-    }
-    const auto span = Quad(meta + 24), header = Quad(meta + 32), entry = Quad(meta + 40);
-    image.dataPackRequired = Quad(meta + 8) == 3;
-    const auto count = Quad(meta + 48), rebases = Quad(meta + 56);
-    if (count > 16384 || rebases > 100000000 || bytes != 64 + count * 32 + rebases * 24 ||
-        span == 0 || span > (1ULL << 36) || header >= span || entry >= span) {
-        image.error = "invalid-cache-layout"; return image;
-    }
+    const auto cacheTemplate = ReadCacheTemplate(image.error);
+    if (!cacheTemplate) return image;
+    const auto span = cacheTemplate->span, header = cacheTemplate->header, entry = cacheTemplate->entry;
+    image.dataPackRequired = cacheTemplate->version == 3;
+    const auto rebases = cacheTemplate->rebaseCount;
     if (reinterpret_cast<uintptr_t>(base) > UINTPTR_MAX - span) {
         image.error = "cache-address-overflow"; return image;
     }
-    if (ranges.empty()) {
-        std::vector<Range> validated;
-        const auto dataSize = reinterpret_cast<uintptr_t>(hm_ios_cache_data_end) - reinterpret_cast<uintptr_t>(hm_ios_cache_data);
-        for (size_t i = 0; i < count; ++i) {
-            const auto *p = meta + 64 + i * 32;
-            Range r {Quad(p), Quad(p + 8), Quad(p + 16), {}, {}};
-            const auto source = Quad(p + 24);
-            if (r.start >= span || r.size > span - r.start || !r.size || r.start % 0x4000 || r.size % 0x4000 ||
-                r.protection & ~7ULL || (r.protection & 6) == 6 ||
-                (i && validated.back().start + validated.back().size > r.start)) {
-                image.error = "invalid-cache-page-range"; return image;
-            }
-            if (r.protection & 4) {
-                if (source != UINT64_MAX) { image.error = "executable-cache-data-blob"; return image; }
-            } else {
-                if (source > dataSize || r.size > dataSize - source) { image.error = "invalid-cache-data-blob"; return image; }
-                r.original = hm_ios_cache_data + source;
-            }
-            r.pageProtection.assign((r.size + 0x3fff) / 0x4000, r.protection);
-            validated.push_back(std::move(r));
-        }
-        ranges = std::move(validated);
-    }
+    ranges = cacheTemplate->ranges;
+    for (auto &range : ranges)
+        range.pageProtection.assign((range.size + 0x3fff) / 0x4000, range.protection);
     // OHOS musl initially maps an ELF's whole load span as a readable file
     // view. It overlays PT_LOADs but leaves their gaps readable. Revoke those
     // aliases before any guest access so deferred data really faults into its
@@ -238,13 +295,6 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (!Contains(ranges, header, 32, 1) || !Contains(ranges, entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
         image.error = "invalid-cache-dyld-header"; return image;
     }
-    const auto *records = meta + 64 + count * 32;
-    for (size_t i = 0; i < rebases; ++i) {
-        const auto *p = records + i * 24;
-        if (!Contains(ranges, Quad(p), 8, 2) || Quad(p + 8) >= span || p[18] > 3 || p[19] > 3 || p[21] || p[22] || p[23]) {
-            image.error = "invalid-cache-rebase-record"; return image;
-        }
-    }
     for (auto &r : ranges) {
         if (r.original) {
             if (mmap(base + r.start, r.size, PROT_READ | PROT_WRITE,
@@ -258,15 +308,15 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
         std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
     }
-    for (size_t i = 0; i < rebases; ++i) {
-        const auto *p = records + i * 24;
-        const auto storage = reinterpret_cast<uintptr_t>(base) + Quad(p);
-        uint64_t value = reinterpret_cast<uintptr_t>(base) + Quad(p + 8);
-        uint16_t diversity; std::memcpy(&diversity, p + 16, 2);
-        if (p[19] & 1) {
-            const uint64_t modifier = (p[19] & 2) ? ((storage & 0x0000ffffffffffffULL) | (uint64_t(diversity) << 48)) : diversity;
-            value = hm_guest_sign_pointer(value, modifier, p[18]);
-        } else value |= uint64_t(p[20]) << 56;
+    for (const auto &relocation : cacheTemplate->relocations) {
+        const auto storage = reinterpret_cast<uintptr_t>(base) + relocation.storage;
+        uint64_t value = reinterpret_cast<uintptr_t>(base) + relocation.target;
+        if (relocation.flags & 1) {
+            const uint64_t modifier = (relocation.flags & 2) ?
+                ((storage & 0x0000ffffffffffffULL) | (uint64_t(relocation.diversity) << 48)) :
+                relocation.diversity;
+            value = hm_guest_sign_pointer(value, modifier, relocation.key);
+        } else value |= uint64_t(relocation.high) << 56;
         std::memcpy(reinterpret_cast<void *>(storage), &value, 8);
     }
     image.base = base; image.span = span; image.entry = base + entry; image.rebases = rebases;
@@ -335,8 +385,13 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
     auto &dataPager = image.memory->dataPager;
     auto &ranges = image.memory->ranges;
     const std::string path = std::string(image.sysroot) + "/cache-data.pack";
-    if (!dataPager.Open(path.c_str(), image.base, image.span, image.base + 88, hm_guest_sign_pointer, Quad(image.base + 224))) {
-        return !image.dataPackRequired && std::strcmp(dataPager.Error(), "cache-data-not-staged") == 0 ? "" : dataPager.Error();
+    const char *error = "";
+    auto index = HmDataPager::OpenIndex(path.c_str(), image.base, image.span,
+        image.base + 88, Quad(image.base + 224), error);
+    if (!index || !dataPager.Attach(std::move(index), image.base, image.span, hm_guest_sign_pointer)) {
+        const char *detail = dataPager.Error();
+        if (error[0]) return error;
+        return !image.dataPackRequired && std::strcmp(detail, "cache-data-not-staged") == 0 ? "" : detail;
     }
     for (const auto &range : ranges)
         dataPager.MarkLoaded(range.start, range.size, range.protection);

@@ -1,7 +1,9 @@
+mod bgra_frame;
 pub mod bootstrap;
 pub mod cache;
 pub mod darwin;
 pub mod frame_diagnostics;
+mod frame_schedule;
 pub mod guest_session;
 pub mod present_queue;
 pub mod presenter;
@@ -14,6 +16,7 @@ pub mod mig;
 pub mod relocation;
 pub mod report;
 pub mod services;
+pub mod touch_queue;
 pub mod vfs;
 pub mod xpc;
 
