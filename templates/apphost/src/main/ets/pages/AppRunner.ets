@@ -533,6 +533,10 @@ struct AppRunner {
           this.attachRenderSurface();
         })
         .onDestroy(() => this.detachRenderSurface())
+        .onAreaChange((_, area) => {
+          hilog.info(0x484d, 'AppRunner', 'Guest surface geometry x=%{public}s y=%{public}s width=%{public}s height=%{public}s safe=%{public}d,%{public}d',
+            `${area.position.x}`, `${area.position.y}`, `${area.width}`, `${area.height}`, this.safeTop, this.safeBottom);
+        })
         .onTouch((event: TouchEvent) => {
           if (event) {
             const touch = (event.touches && event.touches.length > 0) ? event.touches[0] :

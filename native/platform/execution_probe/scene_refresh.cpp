@@ -759,7 +759,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     void *view = controller ? callObject(controller, "view") : nullptr;
     void *layer = callObject(view ? view : window, "layer");
     if (!layer) return false;
-    if (session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel)) {
+    const bool geometryChanged = session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel);
+    if (geometryChanged) {
+        ReapplyGuestSafeArea(*this, controller);
         const auto assign = [&](void *object, const char *name) {
             void *implementation = lookup(object, name);
             if (implementation) {
@@ -770,8 +772,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         assign(window, "setFrame:"); assign(window, "setBounds:");
         if (view) { assign(view, "setFrame:"); assign(view, "setBounds:"); }
         assign(layer, "setFrame:"); assign(layer, "setBounds:");
+        callObject(window, "setNeedsLayout");
+        callObject(view, "setNeedsLayout");
     }
-    updateLayer(window, true);
+    if (geometryChanged) updateLayer(window, true);
     updateLayer(view, true);
     // A guest tap may have mutated SwiftUI state through a control callback.
     // Drag the changed host view and its SwiftUI children through layout once,

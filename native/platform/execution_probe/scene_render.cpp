@@ -780,6 +780,8 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
     EnsureFontsInitialized(base);
+    // Navigation inspection is opt-in after the first completed tap. Do not
+    // swizzle UIKit view lifecycle during initial scene construction.
     if (window && application) InstallGuestSceneEventSource();
     if (window && application && HasPendingGuestTouch()) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch", "InspectWindow: dispatching pending touches to window=%{public}p", window);
@@ -873,9 +875,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 "Window scene context after local attachment: %{public}p", sceneContext);
         }
         rootViewController = callObject(window, "rootViewController");
-        // Apply the host safe-area insets (bridged via setGuestSafeArea) so the
-        // guest lays out within the HarmonyOS notch / navigation area. The guest
-        // screen has no native notion of the host cutout, so add it here.
         if (rootViewController) {
             const double safeTop = CurrentSession().g_safeTop.load(std::memory_order_acquire);
             const double safeLeft = CurrentSession().g_safeLeft.load(std::memory_order_acquire);
@@ -894,18 +893,6 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             }
         }
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
-        if (rootView) {
-            void *viewWindow = callObject(rootView, "window");
-            void *superview = callObject(rootView, "superview");
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "HostingView attachment before add: window=%{public}p superview=%{public}p", viewWindow, superview);
-            if (!viewWindow || !superview) {
-                callObjects(window, "addSubview:", rootView);
-            }
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "HostingView attachment after add: window=%{public}p superview=%{public}p",
-                callObject(rootView, "window"), callObject(rootView, "superview"));
-        }
         void *layer = rootView ? callObject(rootView, "layer") : callObject(window, "layer");
         void *sublayers = layer ? callObject(layer, "sublayers") : nullptr;
         uiSnapshot.windowScene = reinterpret_cast<uint64_t>(windowScene);
@@ -1304,30 +1291,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 uiImg, cgImg);
         }
         uiSnapshot.stage = 9;
-        if (!appearanceForwarded && rootViewController) {
-            appearanceForwarded = true;
-            callObjects(rootViewController, "viewWillAppear:", reinterpret_cast<void *>(0));
-            callObjects(rootViewController, "viewDidAppear:", reinterpret_cast<void *>(0));
-            void *children = callObject(rootViewController, "childViewControllers");
-            if (children) {
-                size_t childCount = callCount(children, "count");
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Forwarding appearance to %{public}zu child view controllers", childCount);
-                for (size_t i = 0; i < childCount; ++i) {
-                    void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
-                    if (child) {
-                        const char *childClass = getClassName(getObjectClass(child));
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                            "Calling viewWillAppear/viewDidAppear on child[%{public}zu]: %{public}s", i, childClass ? childClass : "");
-                        callObjects(child, "viewWillAppear:", reinterpret_cast<void *>(0));
-                        callObjects(child, "viewDidAppear:", reinterpret_cast<void *>(0));
-                    }
-                }
-            }
-        }
-        // Appearance and update delivery belong to the original scene/main
-        // queue. Do not forward appearance twice or nest another RunLoop here;
-        // later scene retries inspect the tree produced by normal scheduling.
+        // SwiftUI has already installed its root view by this point. Do not
+        // replay appearance callbacks or move its root view between parents;
+        // those operations bypass UIKit's controller containment bookkeeping.
         void *fixtureUiImg = nullptr;
         void *fixtureCgImg = nullptr;
         {
@@ -1636,6 +1602,21 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "hm_harmony_surface_present_bgra returned: success=%{public}d status=%{public}s",
                             pres.success ? 1 : 0, pres.status ? pres.status : "null");
+                        // The snapshot fallback rasterizes the layer tree while
+                        // SwiftUI is still installing glyph bitmaps and their
+                        // tints. Measured on device: the accepted first frame
+                        // can carry 180-degree-rotated letterforms and
+                        // channel-swapped colours, and because the scene then
+                        // goes idle that frame is never replaced. Ask for
+                        // follow-up paints so the settled tree overwrites it.
+                        if (pres.success && convertSnapshot &&
+                                CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0) {
+                            CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
+                            CurrentSession().sceneUpdatePaintCountdown = 3;
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "First frame came from the snapshot fallback; scheduling settled repaints guest=%{public}llu",
+                                (unsigned long long)CurrentSession().logicalPid);
+                        }
                     } else {
                         activeProbe = prevProbe;
                         releaseCtx(ctx);

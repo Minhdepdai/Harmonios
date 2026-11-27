@@ -130,5 +130,7 @@ struct GuestSceneCalls {
 // Match UIKit CGImage row direction to the offscreen CARenderer convention.
 bool PrepareGuestImageLayer(GuestSceneCalls &, void *layer);
 bool RememberPreparedGuestImage(GuestSceneCalls &, void *layer, void *image);
+void PrepareNavigationObservation(GuestSceneCalls &, void *window);
+void ReapplyGuestSafeArea(GuestSceneCalls &, void *controller);
 } // namespace hm::probe
 #endif

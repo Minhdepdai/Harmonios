@@ -125,6 +125,104 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
     return true;
 }
 
+void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsigned depth = 0)
+{
+    if (!controller || depth > 3) return;
+    const char *name = calls.getClassName(calls.getObjectClass(controller));
+    const auto children = calls.callObject(controller, "childViewControllers");
+    const auto count = std::min<size_t>(calls.callCount(children, "count"), 16);
+    if (name && std::strstr(name, "Navigation")) {
+        const auto top = calls.callObject(controller, "topViewController");
+        const auto visible = calls.callObject(controller, "visibleViewController");
+        const auto view = calls.callObject(top, "view");
+        const auto stack = calls.callObject(controller, "viewControllers");
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+            "controller=%{public}s stack=%{public}lu top=%{public}p visible=%{public}p window=%{public}p transition=%{public}p children=%{public}lu",
+            name, (unsigned long)calls.callCount(stack, "count"), top, visible,
+            calls.callObject(view, "window"), calls.callObject(controller, "transitionCoordinator"),
+            (unsigned long)count);
+        if (top) {
+            using Edges = struct { double top, left, bottom, right; };
+            using ReadEdges = Edges (*)(void *, void *);
+            for (const auto entry : {std::pair<void *, const char *>{controller, "navigation"},
+                    {top, "top"}, {view, "topView"}, {calls.callObject(view, "superview"), "wrapper"}}) {
+                const auto imp = calls.lookup(entry.first, "safeAreaInsets");
+                const auto safe = imp ? reinterpret_cast<ReadEdges>(imp)(entry.first,
+                    calls.selector("safeAreaInsets")) : Edges{};
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "safeArea object=%{public}s value=%{public}f,%{public}f,%{public}f,%{public}f",
+                    entry.second, safe.top, safe.left, safe.bottom, safe.right);
+            }
+            auto *navigation = calls.callObject(controller, "view");
+            auto *subviews = calls.callObject(navigation, "subviews");
+            const auto views = std::min<size_t>(calls.callCount(subviews, "count"), 8);
+            for (size_t i = 0; i < views; ++i) {
+                auto *child = calls.callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                const auto imp = calls.lookup(child, "frame");
+                struct Rect { double x, y, width, height; };
+                const auto frame = imp ? reinterpret_cast<Rect (*)(void *, void *)>(imp)(child, calls.selector("frame")) : Rect{};
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "subview=%{public}s frame=%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f window=%{public}p",
+                    calls.getClassName(calls.getObjectClass(child)), frame.x, frame.y,
+                    frame.width, frame.height, calls.callObject(child, "window"));
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                "navigationView=%{public}p window=%{public}p topParent=%{public}p",
+                navigation, calls.callObject(navigation, "window"),
+                calls.callObject(calls.callObject(top, "view"), "superview"));
+            auto *current = calls.callObject(calls.callObject(top, "view"), "superview");
+            for (unsigned i = 0; current && i < 8; ++i) {
+                auto *next = calls.callObject(current, "superview");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "topAncestor=%{public}d class=%{public}s window=%{public}p next=%{public}p",
+                    i, calls.getClassName(calls.getObjectClass(current)), calls.callObject(current, "window"), next);
+                current = next;
+            }
+            auto *items = calls.callObject(controller, "navigationBar");
+            auto *barItems = calls.callObject(items, "items");
+            const auto barCount = calls.callCount(barItems, "count");
+            auto *item = barCount ? calls.callObject(barItems, "lastObject") : nullptr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                "navigationItems=%{public}lu hidesBack=%{public}lu backItem=%{public}p left=%{public}p",
+                barCount, calls.callCount(item, "hidesBackButton"),
+                calls.callObject(item, "backBarButtonItem"), calls.callObject(item, "leftBarButtonItem"));
+            for (unsigned long index = 0; index < barCount; ++index) {
+                auto *barItem = calls.callObjects(barItems, "objectAtIndexedSubscript:",
+                    reinterpret_cast<void *>(index));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "barItem=%{public}lu title=%{public}s back=%{public}p left=%{public}p hidesBack=%{public}lu",
+                    index, reinterpret_cast<const char *>(calls.callObject(calls.callObject(barItem, "title"), "UTF8String")),
+                    calls.callObject(barItem, "backBarButtonItem"), calls.callObject(barItem, "leftBarButtonItem"),
+                    calls.callCount(barItem, "hidesBackButton"));
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        InspectNavigationTransition(calls,
+            calls.callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), depth + 1);
+    }
+}
+
+} // namespace
+
+void ReapplyGuestSafeArea(GuestSceneCalls &calls, void *controller)
+{
+    using Edges = struct { double top, left, bottom, right; };
+    if (const auto getter = calls.lookup(controller, "safeAreaInsets")) {
+        using ReadEdges = Edges (*)(void *, void *);
+        const auto safe = reinterpret_cast<ReadEdges>(getter)(controller, calls.selector("safeAreaInsets"));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+            "Root safe area top=%{public}f bottom=%{public}f", safe.top, safe.bottom);
+    }
+}
+
+void PrepareNavigationObservation(GuestSceneCalls &calls, void *window)
+{
+    InspectNavigationTransition(calls, calls.callObject(window, "rootViewController"));
+}
+
+namespace {
+
 template <unsigned Phase>
 void ObserveUpdatePhase(void *, void *, void *, void *)
 {
@@ -140,7 +238,7 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
     if constexpr (Phase == 2) {
         if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
             session.stopRequested.load(std::memory_order_acquire)) return;
-        if ((session.persistentTouch || session.sceneUpdatePaintedAfterInput) && HasPendingGuestTouch()) {
+        if (HasPendingGuestTouch()) {
             session.sceneEventDispatching = true;
             GuestSceneCalls calls;
             const bool delivered = DispatchSceneTouches(session, calls);
@@ -148,6 +246,11 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             if (delivered) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
                 "UIKit update dispatched pending input guest=%{public}llu", (unsigned long long)session.logicalPid);
             return;
+        }
+        if (session.guestTapCompleted.exchange(false, std::memory_order_acq_rel)) {
+            auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+            GuestSceneCalls calls;
+            hm::probe::PrepareNavigationObservation(calls, window);
         }
         if (!session.sceneUpdatePaintCountdown) return;
         const auto remaining = --session.sceneUpdatePaintCountdown;
