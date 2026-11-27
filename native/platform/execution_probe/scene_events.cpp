@@ -195,6 +195,23 @@ void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsig
                     calls.callObject(barItem, "backBarButtonItem"), calls.callObject(barItem, "leftBarButtonItem"),
                     calls.callCount(barItem, "hidesBackButton"));
             }
+            auto *from = calls.callObject(controller, "viewControllers");
+            const auto stackCount = calls.callCount(from, "count");
+            for (unsigned long index = 0; index < stackCount && index < 8; ++index) {
+                auto *child = calls.callObjects(from, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
+                auto *childView = calls.callObject(child, "view");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "stackController=%{public}lu object=%{public}p parent=%{public}p navigation=%{public}p view=%{public}p window=%{public}p loaded=%{public}lu appearing=%{public}lu disappearing=%{public}lu",
+                    index, child, calls.callObject(child, "parentViewController"),
+                    calls.callObject(child, "navigationController"), childView,
+                    calls.callObject(childView, "window"), calls.callCount(child, "isViewLoaded"),
+                    calls.callCount(child, "_isAppearing"), calls.callCount(child, "_isDisappearing"));
+                auto *viewParent = calls.callObject(childView, "superview");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                    "stackDetail=%{public}lu viewParent=%{public}p parentWindow=%{public}p eventWindow=%{public}p",
+                    index, viewParent, calls.callObject(viewParent, "window"),
+                    calls.callObject(viewParent, "_eventReceivingWindow"));
+            }
         }
     }
     for (size_t i = 0; i < count; ++i) {

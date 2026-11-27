@@ -11,7 +11,8 @@
 
 int main()
 {
-    const int configured = setenv("HM_FRAME_DIAGNOSTICS", "1", 1);
+    // Mode 2 keeps every presented frame for precise interaction timing.
+    const int configured = setenv("HM_FRAME_DIAGNOSTICS", "2", 1);
     assert(configured == 0);
 
     // Test 1: Reset and verify initial state
@@ -245,12 +246,12 @@ int main()
             ++sampledB; assert(record.bluePixels == side*side && record.redPixels == 0);
         }
     }
-    assert(sampledA == 7 && sampledB == 7 && unsampled == 34);
-    assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 7);
-    assert(hm_frame_diagnostics_progress_for_session(1001).validCount == 7);
+    assert(sampledA == 24 && sampledB == 24 && unsampled == 0);
+    assert(hm_frame_diagnostics_progress_for_session(1000).validCount == 24);
+    assert(hm_frame_diagnostics_progress_for_session(1001).validCount == 24);
     assert(hm_frame_diagnostics_for_session(1000).find("\"totalFrames\":24") != std::string::npos);
     const auto report = hm_frame_diagnostics_to_json(64);
-    assert(report.find("\"pixelMetricsSampled\":false") != std::string::npos);
+    assert(report.find("\"pixelMetricsSampled\":true") != std::string::npos);
     hm_frame_diagnostics_reset();
     { hm::probe::GuestSessionScope scope(a);
       hm_frame_diagnostics_record(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT, side, side, stride, stride, 20, bigRed.data(), bigRed.size() - 1); }

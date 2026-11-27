@@ -85,8 +85,8 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
         CurrentSession().trapSiteCount.store(0, std::memory_order_relaxed);
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-        "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f process=%{public}p",
-        type, x, y, CurrentSession().g_activeProcess);
+        "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f ns=%{public}llu process=%{public}p",
+        type, x, y, (unsigned long long)event.timestampNs, CurrentSession().g_activeProcess);
     if (type == 2 && !CurrentSession().guestTouchQueue.empty() && CurrentSession().guestTouchQueue.back().type == 2) {
         CurrentSession().guestTouchQueue.back() = event;
     } else {

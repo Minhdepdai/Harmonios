@@ -1,0 +1,371 @@
+//! Thread-safe frame evidence, independent of guest Objective-C execution.
+//!
+//! Pixel inspection borrows the caller's frame only for the duration of the
+//! FFI call. Session metadata uses owned, bounded history and a HashMap lookup.
+
+use std::collections::{HashMap, VecDeque};
+
+const MAX_RECENT: usize = 64;
+const MAX_VALID: usize = 4096;
+const MAX_SESSIONS: usize = 64;
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameRecord {
+    pub sequence: u64,
+    pub source: u32,
+    pub width: u32,
+    pub height: u32,
+    pub source_stride: u32,
+    pub buffer_stride: u32,
+    pub pixel_format: u32,
+    pub hash: u64,
+    pub timestamp_ns: u64,
+    pub non_black: u64,
+    pub non_transparent: u64,
+    pub red: u64,
+    pub blue: u64,
+    pub session_id: u64,
+    pub presented: bool,
+    pub replayed: bool,
+    pub sampled: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameProgress {
+    pub valid_count: u64,
+    pub first_sequence: u64,
+    pub second_sequence: u64,
+    pub latest_sequence: u64,
+    pub first_hash: u64,
+    pub second_hash: u64,
+    pub latest_hash: u64,
+    pub content_updated: bool,
+    pub red_to_blue: bool,
+    pub history_complete: bool,
+}
+
+struct Progress {
+    frames: FrameProgress,
+    sample_attempts: u64,
+    recorded: u64,
+    seen_red: bool,
+    red_size: (u32, u32),
+    discarded_through: u64,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            frames: FrameProgress {
+                history_complete: true,
+                ..FrameProgress::default()
+            },
+            sample_attempts: 0,
+            recorded: 0,
+            seen_red: false,
+            red_size: (0, 0),
+            discarded_through: 0,
+        }
+    }
+}
+
+impl Progress {
+    fn add(&mut self, frame: &FrameRecord) {
+        let visible = frame.non_transparent * 2 >= u64::from(frame.width) * u64::from(frame.height);
+        let solid = |color| visible && color * 100 >= frame.non_transparent * 95;
+        if solid(frame.red) {
+            self.seen_red = true;
+            self.red_size = (frame.width, frame.height);
+        } else if self.seen_red && self.red_size == (frame.width, frame.height) && solid(frame.blue)
+        {
+            self.frames.red_to_blue = true;
+        }
+        if self.frames.valid_count == 0 {
+            self.frames.first_sequence = frame.sequence;
+            self.frames.first_hash = frame.hash;
+        } else {
+            if self.frames.valid_count == 1 {
+                self.frames.second_sequence = frame.sequence;
+                self.frames.second_hash = frame.hash;
+            }
+            self.frames.content_updated |= frame.hash != self.frames.latest_hash;
+        }
+        self.frames.valid_count += 1;
+        self.frames.latest_sequence = frame.sequence;
+        self.frames.latest_hash = frame.hash;
+    }
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    recent: VecDeque<FrameRecord>,
+    valid: VecDeque<FrameRecord>,
+    sessions: HashMap<u64, Progress>,
+    lifetime: Progress,
+    total: u64,
+    saturated: bool,
+}
+
+static DIAGNOSTICS: std::sync::LazyLock<std::sync::Mutex<Diagnostics>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Diagnostics::default()));
+
+impl Diagnostics {
+    fn session(&mut self, id: u64) -> Option<&mut Progress> {
+        if !self.sessions.contains_key(&id) && self.sessions.len() == MAX_SESSIONS {
+            self.saturated = true;
+            return None;
+        }
+        Some(self.sessions.entry(id).or_default())
+    }
+
+    fn reserve_sample(&mut self, id: u64, pixels: u64, every_frame: bool) -> bool {
+        let Some(session) = self.session(id) else {
+            return true;
+        };
+        session.sample_attempts += 1;
+        every_frame
+            || pixels <= 16384
+            || session.sample_attempts <= 2
+            || (session.sample_attempts - 1) & 3 == 0
+    }
+
+    fn record(&mut self, mut frame: FrameRecord) {
+        self.total += 1;
+        frame.sequence = self.total;
+        if let Some(session) = self.session(frame.session_id) {
+            session.recorded += 1;
+        }
+        self.recent.push_back(frame);
+        if self.recent.len() > MAX_RECENT {
+            self.recent.pop_front();
+        }
+        if frame.presented
+            && frame.sampled
+            && frame.non_black > 0
+            && frame.non_transparent > 0
+            && matches!(frame.source, 2 | 3)
+        {
+            self.valid.push_back(frame);
+            self.lifetime.add(&frame);
+            if let Some(session) = self.session(frame.session_id) {
+                session.add(&frame);
+            }
+            if self.valid.len() > MAX_VALID {
+                let removed = self.valid.pop_front().unwrap();
+                self.lifetime.discarded_through = removed.sequence;
+                if let Some(session) = self.session(removed.session_id) {
+                    session.discarded_through = removed.sequence;
+                }
+            }
+        }
+    }
+
+    fn progress(&self, id: Option<u64>, after: u64) -> FrameProgress {
+        let summary = match id {
+            Some(id) => self.sessions.get(&id),
+            None => Some(&self.lifetime),
+        };
+        if let Some(summary) = summary {
+            if summary.frames.valid_count > 0 && after < summary.frames.first_sequence {
+                return summary.frames;
+            }
+        }
+        let discarded = summary.map_or(0, |summary| summary.discarded_through);
+        if after < discarded || (id.is_some() && summary.is_none() && self.saturated && after == 0)
+        {
+            return FrameProgress::default();
+        }
+        let mut selected = Progress::default();
+        for frame in &self.valid {
+            if frame.sequence > after && id.is_none_or(|id| frame.session_id == id) {
+                selected.add(frame);
+            }
+        }
+        selected.frames
+    }
+}
+
+fn lock() -> std::sync::MutexGuard<'static, Diagnostics> {
+    DIAGNOSTICS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(FNV_OFFSET, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// # Safety
+/// `data` must be null or reference `size` readable bytes for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hm_rust_frame_fnv1a(data: *const u8, size: usize) -> u64 {
+    if data.is_null() {
+        return FNV_OFFSET;
+    }
+    fnv1a(unsafe { std::slice::from_raw_parts(data, size) })
+}
+
+/// # Safety
+/// `pixels` must be null or reference `size` readable bytes for this call.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hm_rust_frame_record(
+    mut frame: FrameRecord,
+    pixels: *const u8,
+    size: usize,
+    mode: u32,
+    timestamp_ns: u64,
+) {
+    let row_bytes = u64::from(frame.width) * 4;
+    let complete = !pixels.is_null()
+        && frame.width > 0
+        && frame.height > 0
+        && row_bytes <= u64::from(frame.source_stride)
+        && u64::from(frame.height - 1) * u64::from(frame.source_stride) <= size as u64
+        && row_bytes <= size as u64 - u64::from(frame.height - 1) * u64::from(frame.source_stride);
+    let sampled = complete
+        && lock().reserve_sample(
+            frame.session_id,
+            u64::from(frame.width) * u64::from(frame.height),
+            mode >= 2,
+        );
+    frame.sampled = sampled;
+    if sampled {
+        let pixels = unsafe { std::slice::from_raw_parts(pixels, size) };
+        for y in 0..frame.height as usize {
+            let row = y * frame.source_stride as usize;
+            let row = &pixels[row..row + row_bytes as usize];
+            if mode >= 1 {
+                frame.hash = fnv1a(row);
+            }
+            for pixel in row.chunks_exact(4) {
+                let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+                frame.non_transparent += u64::from(a > 0);
+                frame.non_black += u64::from(a > 0 && (b > 0 || g > 0 || r > 0));
+                frame.red += u64::from(a >= 128 && r >= 192 && g <= 100 && b <= 100);
+                frame.blue += u64::from(a >= 128 && b >= 192 && g <= 63 && r <= 63);
+            }
+        }
+    }
+    frame.timestamp_ns = timestamp_ns;
+    lock().record(frame);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_reset() {
+    *lock() = Diagnostics::default();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_total() -> u64 {
+    lock().total
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_valid_count() -> usize {
+    lock().valid.len()
+}
+
+/// # Safety
+/// `out` must have space for `capacity` records.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hm_rust_frame_snapshot(
+    session_id: u64,
+    filter_session: bool,
+    capacity: usize,
+    out: *mut FrameRecord,
+) -> usize {
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    let diagnostics = lock();
+    let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+    let selected: Vec<_> = diagnostics
+        .recent
+        .iter()
+        .filter(|frame| !filter_session || frame.session_id == session_id)
+        .collect();
+    let start = selected.len().saturating_sub(capacity);
+    for (index, frame) in selected[start..].iter().enumerate() {
+        output[index] = **frame;
+    }
+    selected.len() - start
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_progress(id: u64, filter: bool, after: u64) -> FrameProgress {
+    lock().progress(filter.then_some(id), after)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_session_total(id: u64) -> u64 {
+    lock()
+        .sessions
+        .get(&id)
+        .map_or(0, |session| session.recorded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv_matches_the_existing_abi() {
+        assert_eq!(fnv1a(&[]), FNV_OFFSET);
+        assert_eq!(fnv1a(&[1, 2, 3, 4]), 0xbe7a5e775165785d);
+    }
+
+    #[test]
+    fn progress_survives_eviction_and_filters_sessions() {
+        let mut diagnostics = Diagnostics::default();
+        for (session_id, hash, red, blue) in [(1, 1, 4, 0), (2, 2, 0, 4), (1, 3, 0, 4)] {
+            diagnostics.record(FrameRecord {
+                session_id,
+                hash,
+                source: 2,
+                width: 2,
+                height: 2,
+                non_black: 4,
+                non_transparent: 4,
+                red,
+                blue,
+                sampled: true,
+                presented: true,
+                ..FrameRecord::default()
+            });
+        }
+        let first = diagnostics.progress(Some(1), 0);
+        assert_eq!(first.valid_count, 2);
+        assert!(first.red_to_blue && first.content_updated);
+        let last = diagnostics.progress(Some(1), 2);
+        assert_eq!(last.valid_count, 1);
+        assert!(!last.content_updated && !last.red_to_blue);
+    }
+
+    #[test]
+    fn sample_reservation_is_per_session() {
+        let mut diagnostics = Diagnostics::default();
+        assert_eq!(
+            [
+                diagnostics.reserve_sample(1, 100_000, false),
+                diagnostics.reserve_sample(1, 100_000, false),
+                diagnostics.reserve_sample(1, 100_000, false),
+                diagnostics.reserve_sample(1, 100_000, false),
+                diagnostics.reserve_sample(2, 100_000, false),
+            ],
+            [true, true, false, false, true],
+        );
+        assert!(diagnostics.reserve_sample(1, 100_000, false));
+        for id in 10..74 {
+            diagnostics.reserve_sample(id, 1, false);
+        }
+        assert!(diagnostics.reserve_sample(100, 100_000, false));
+        assert!(diagnostics.saturated);
+    }
+}

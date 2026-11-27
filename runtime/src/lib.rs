@@ -1,7 +1,11 @@
 pub mod bootstrap;
 pub mod cache;
 pub mod darwin;
+pub mod frame_diagnostics;
 pub mod guest_session;
+pub mod present_queue;
+pub mod presenter;
+pub mod walk;
 pub mod mach;
 pub mod macho;
 pub mod metal_objc;

@@ -1,4 +1,8 @@
-use std::{fs, path::{Path, PathBuf}, process::Command};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -8,29 +12,70 @@ fn workspace() -> PathBuf {
         .to_path_buf()
 }
 
-fn compile_and_run(test_source: &str, implementation: &str, binary_name: &str, expected: &str) {
+fn compile_and_run(
+    test_source: &str,
+    implementation: &str,
+    binary_name: &str,
+    expected: &str,
+    runtime: Option<PathBuf>,
+) {
     let root = workspace();
-    let temporary = std::env::temp_dir().join(format!("harmonios-{binary_name}-{}", std::process::id()));
+    let temporary =
+        std::env::temp_dir().join(format!("harmonios-{binary_name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&temporary);
     fs::create_dir_all(&temporary).expect("create renderer test directory");
     let binary = temporary.join(binary_name);
-    let compiler = Command::new("c++")
-        .args(["-std=c++17", "-pthread", "-Wall", "-Wextra", "-Werror", "-I"])
+    let compiler = &mut Command::new("c++");
+    compiler
+        .args([
+            "-std=c++17",
+            "-pthread",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+        ])
         .arg(root.join("native/graphics"))
         .arg(root.join("tests").join(test_source))
         .arg(root.join("native/graphics").join(implementation))
-        .arg(root.join("native/platform/execution_probe/session_state.cpp"))
+        .arg(root.join("native/platform/execution_probe/session_state.cpp"));
+    if let Some(runtime) = runtime {
+        compiler.arg(runtime).args(["-framework", "Security"]);
+    }
+    let compiler = compiler
         .arg("-o")
         .arg(&binary)
         .output()
         .expect("invoke C++ compiler");
-    assert!(compiler.status.success(), "C++ compilation failed: {}{}",
-        String::from_utf8_lossy(&compiler.stdout), String::from_utf8_lossy(&compiler.stderr));
-    let result = Command::new(&binary).output().expect("run native renderer test");
+    assert!(
+        compiler.status.success(),
+        "C++ compilation failed: {}{}",
+        String::from_utf8_lossy(&compiler.stdout),
+        String::from_utf8_lossy(&compiler.stderr)
+    );
+    let result = Command::new(&binary)
+        .output()
+        .expect("run native renderer test");
     let _ = fs::remove_dir_all(&temporary);
-    assert!(result.status.success(), "renderer test failed: {}{}",
-        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "renderer test failed: {}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), expected);
+}
+
+fn runtime_archive() -> PathBuf {
+    let root = workspace();
+    let status = Command::new("cargo")
+        .args(["build", "--manifest-path"])
+        .arg(root.join("runtime/Cargo.toml"))
+        .arg("--lib")
+        .status()
+        .expect("build Rust runtime");
+    assert!(status.success(), "Rust runtime build failed");
+    root.join("runtime/target/debug/libharmonios_runtime.a")
 }
 
 #[test]
@@ -40,6 +85,7 @@ fn bgra_submission_copies_rows_with_destination_stride() {
         "bgra_frame.cpp",
         "native-bgra-frame",
         "BGRA frame: stride, bounds and row copies passed",
+        None,
     );
 }
 
@@ -50,5 +96,6 @@ fn frame_diagnostics_provenance_and_hashing() {
         "frame_diagnostics.cpp",
         "native-frame-diagnostics",
         "Frame diagnostics: recording, provenance, hashing, JSON and bounded history passed",
+        Some(runtime_archive()),
     );
 }

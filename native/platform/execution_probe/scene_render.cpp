@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -174,7 +175,11 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
     GuestTouchEvent input {};
     while (PopGuestTouch(input)) {
-        const auto [type, touchX, touchY, timestampNs] = input;
+        const auto inputData = input;
+        const auto type = inputData.type;
+        const auto touchX = inputData.x;
+        const auto touchY = inputData.y;
+        const auto timestampNs = inputData.timestampNs;
         long long phase = 0;
         switch (type) {
             case 0: phase = 0; break; // Began
@@ -308,6 +313,78 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     "Native hit-test: responder=%{public}p class=%{public}s view=%{public}p gestures=%{public}lu",
                     container, container ? getClassName(getObjectClass(container)) : "nil",
                     targetView, callCount(callObject(touch, "gestureRecognizers"), "count"));
+                auto auditContainer = [&](void *object) {
+                    if (!object) return;
+                    auto *parent = callObject(object, "_parentGestureRecognizerContainer");
+                    auto *acting = callObject(object, "_actingParentGestureRecognizerContainer");
+                    auto *proxy = callObject(object, "_proxyView");
+                    auto *children = callObject(object, "_childGestureRecognizerContainers");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                        "Container object=%{public}p class=%{public}s parent=%{public}p acting=%{public}p proxy=%{public}p children=%{public}lu gestures=%{public}lu window=%{public}p eventWindow=%{public}p",
+                        object, getClassName(getObjectClass(object)), parent, acting, proxy,
+                        callCount(children, "count"), callCount(callObject(object, "gestureRecognizers"), "count"),
+                        callObject(object, "window"), callObject(object, "_eventReceivingWindow"));
+                    auto *subviews = callObject(object, "subviews");
+                    const auto subviewCount = callCount(subviews, "count");
+                    for (unsigned long i = 0; i < subviewCount && i < 8; ++i) {
+                        auto *subview = callObjects(subviews, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "Container subview index=%{public}lu object=%{public}p class=%{public}s window=%{public}p parent=%{public}p gestures=%{public}lu",
+                            i, subview, getClassName(getObjectClass(subview)), callObject(subview, "window"),
+                            callObject(subview, "_parentGestureRecognizerContainer"),
+                            callCount(callObject(subview, "gestureRecognizers"), "count"));
+                    }
+                    if (lookup(object, "frame") && lookup(object, "bounds") && lookup(object, "pointInside:withEvent:")) {
+                        struct Point { double x, y; };
+                        struct Rect { double x, y, width, height; };
+                        using RectFn = Rect (*)(void *, void *);
+                        using InsideFn = bool (*)(void *, void *, Point, void *);
+                        const auto rect = reinterpret_cast<RectFn>(lookup(object, "frame"))(object, selector("frame"));
+                        const auto bounds = reinterpret_cast<RectFn>(lookup(object, "bounds"))(object, selector("bounds"));
+                        const auto inside = reinterpret_cast<InsideFn>(lookup(object, "pointInside:withEvent:"))(
+                            object, selector("pointInside:withEvent:"), Point {touchX, touchY}, event);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "Container geometry frame=(%{public}f,%{public}f,%{public}f,%{public}f) bounds=(%{public}f,%{public}f,%{public}f,%{public}f) insideWindowPoint=%{public}d",
+                            rect.x, rect.y, rect.width, rect.height, bounds.x, bounds.y, bounds.width, bounds.height, int(inside));
+                        auto *controller = callObject(object, "_viewControllerForAncestor");
+                        using HitTest = void *(*)(void *, void *, double, double, void *);
+                        auto *ordinary = hitTestImp
+                            ? reinterpret_cast<HitTest>(hitTestImp)(object, selector("hitTest:withEvent:"), touchX, touchY, event)
+                            : nullptr;
+                        auto *proxyWindow = callObject(object, "_eventReceivingWindow");
+                        using WindowHitTest = void *(*)(void *, void *, double, double, void *, void *);
+                        auto *windowHit = lookup(object, "_hitTest:withEvent:windowServerHitTestWindow:")
+                            ? reinterpret_cast<WindowHitTest>(lookup(object, "_hitTest:withEvent:windowServerHitTestWindow:"))(
+                                object, selector("_hitTest:withEvent:windowServerHitTestWindow:"),
+                                touchX, touchY, event, proxyWindow)
+                            : nullptr;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "Container window hit=%{public}p class=%{public}s eventWindow=%{public}p",
+                            windowHit, windowHit ? getClassName(getObjectClass(windowHit)) : "nil", proxyWindow);
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "Container native hit=%{public}p class=%{public}s controller=%{public}p class=%{public}s clips=%{public}lu",
+                            ordinary, ordinary ? getClassName(getObjectClass(ordinary)) : "nil",
+                            controller, controller ? getClassName(getObjectClass(controller)) : "nil",
+                            callCount(object, "clipsToBounds"));
+                    }
+                };
+                auditContainer(container);
+                auto *ancestor = container;
+                for (unsigned index = 0; ancestor && index < 6; ++index) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                        "Gesture container level=%{public}u object=%{public}p class=%{public}s",
+                        index, ancestor, getClassName(getObjectClass(ancestor)));
+                    if (lookup(ancestor, "isUserInteractionEnabled")) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                            "Gesture view state interactive=%{public}lu hidden=%{public}lu alpha=%{public}.3f window=%{public}p",
+                            callCount(ancestor, "isUserInteractionEnabled"), callCount(ancestor, "isHidden"),
+                            [&] { using Float = double (*)(void *, void *);
+                                const auto method = lookup(ancestor, "alpha");
+                                return method ? reinterpret_cast<Float>(method)(ancestor, selector("alpha")) : 0.0; }(),
+                            callObject(ancestor, "window"));
+                    }
+                    ancestor = callObject(ancestor, "superview");
+                }
             }
             void *addTouchImp = lookup(event, "_addTouch:forDelayedDelivery:");
             if (addTouchImp) {
@@ -338,6 +415,13 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                         stage, touch, (unsigned long long)sourceNs, phase,
                         getClassName(getObjectClass(recognizer)), recognizer, callCount(recognizer, "state"),
                         callCount(recognizer, "numberOfTouches"), callCount(events, "count"), (unsigned long long)dispatchNs);
+                    if (!std::strcmp(getClassName(getObjectClass(recognizer)), "SwiftUI.UIKitGestureRecognizer")) {
+                        auto *gestureView = callObject(recognizer, "view");
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                            "SwiftUI recognizer enabled=%{public}lu view=%{public}p delegate=%{public}p targetView=%{public}p touchView=%{public}p",
+                            callCount(recognizer, "isEnabled"), gestureView, callObject(recognizer, "delegate"),
+                            targetView, callObject(touch, "view"));
+                    }
 #ifdef HM_CA_HOLD_EVENT_PROBE
                     auto *longPress = getClass("UILongPressGestureRecognizer");
                     if (!dlsym || !longPress || !callObjects(recognizer, "isKindOfClass:", longPress)) continue;
@@ -779,6 +863,17 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
 
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
 {
+    const auto inspectNow = [] {
+        timespec time {};
+        clock_gettime(CLOCK_MONOTONIC, &time);
+        return uint64_t(time.tv_sec) * 1000000000ULL + time.tv_nsec;
+    };
+    const auto inspectMark = [&](const char *stage, uint64_t startedNs) {
+        const uint64_t now = inspectNow();
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+            "scene.%{public}s ns=%{public}llu elapsedMs=%{public}.3f",
+            stage, (unsigned long long)now, (now - startedNs) / 1000000.0);
+    };
     EnsureFontsInitialized(base);
     // Navigation inspection is opt-in after the first completed tap. Do not
     // swizzle UIKit view lifecycle during initial scene construction.
@@ -948,6 +1043,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         if (screen && !callObject(screen,"displayConfiguration"))
             EnsureGuestDisplayConfiguration(*this,screen);
         auto assigned = readRect(screen, "bounds");
+        const uint64_t inspectContentStartedNs = inspectNow();
         {
             uint32_t pixelWidth = 0, pixelHeight = 0;
             if (hm_harmony_surface_get_geometry(&pixelWidth, &pixelHeight) && pixelWidth && pixelHeight) {
@@ -1052,6 +1148,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 }
             }
         }
+#ifdef HM_SCENE_STARTUP_DIAGNOSTICS
+        inspectMark("inspectContent", inspectContentStartedNs);
         for (uint32_t index = 0; sublayers && index < std::min<uint32_t>(uiSnapshot.sublayerCount, 8); ++index) {
             void *sublayer = callObjects(sublayers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
             if (!sublayer) continue;
@@ -1079,7 +1177,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                     rgba && count >= 4 ? rgba[2] : -1.0, rgba && count >= 4 ? rgba[3] : -1.0);
             }
         }
-        // Recursive inspection of the layer tree starting from window.layer
+#ifdef HM_SCENE_STARTUP_DIAGNOSTICS
+        // Recursive inspection is diagnostic-only. Rasterising backing stores
+        // and logging each node can take tens of seconds during first bringup.
         std::function<void(void *, int)> dumpLayers = [&](void *curLayer, int depth) {
             if (!curLayer || depth > 6) return;
             const char *className = getClassName(getObjectClass(curLayer));
@@ -1230,6 +1330,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== Dumping Window Layer Tree ===");
             dumpLayers(winLayer, 0);
         }
+        inspectMark("inspectTree", inspectContentStartedNs);
         // Probe SF symbol resolution directly: is UIImage systemImageNamed
         // functional in this guest at all?
         {
@@ -1290,12 +1391,18 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 "SFSymbol probe: systemImageNamed globe -> UIImage=%{public}p CGImage=%{public}p",
                 uiImg, cgImg);
         }
+        inspectMark("inspectSymbols", inspectContentStartedNs);
+#endif
+#endif
+        inspectMark("inspectReady", inspectContentStartedNs);
+        inspectMark("layout", inspectContentStartedNs);
         uiSnapshot.stage = 9;
         // SwiftUI has already installed its root view by this point. Do not
         // replay appearance callbacks or move its root view between parents;
         // those operations bypass UIKit's controller containment bookkeeping.
         void *fixtureUiImg = nullptr;
         void *fixtureCgImg = nullptr;
+#ifdef HM_SCENE_STARTUP_DIAGNOSTICS
         {
             void *bundle = callObject(getClass("NSBundle"), "mainBundle");
             void *bpath = bundle ? callObject(bundle, "bundlePath") : nullptr;
@@ -1367,6 +1474,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 "Bundle.main: data=%{public}p dlen=%{public}zu uiImg=%{public}p cgImg=%{public}p(%{public}zux%{public}zu) src=%{public}p fromSrc=%{public}p(%{public}zux%{public}zu)",
                 data, dlen, fixtureUiImg, fixtureCgImg, uiw, uih, src, fromSrc, sw, sh);
         }
+#endif
         if (rootView) {
             void *viewBg = callObject(rootView, "backgroundColor");
             void *rootLayer = callObject(rootView, "layer");
@@ -1374,9 +1482,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 void *cgColor = callObject(viewBg, "CGColor");
                 if (cgColor) callObjects(rootLayer, "setBackgroundColor:", cgColor);
             }
-            callObject(rootView, "setNeedsLayout");
             callObject(rootView, "layoutIfNeeded");
-            callObject(rootView, "setNeedsDisplay");
             void *subviews = callObject(rootView, "subviews");
             if (subviews) {
                 size_t subCount = callCount(subviews, "count");
@@ -1400,23 +1506,13 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                     "Assigned CGImage %{public}p to UIImageView layer %{public}p", fixtureCgImg, svLayer);
                             }
                         }
-                        void *labelClass = getClass("UILabel");
-                        callObject(sv, "setNeedsLayout");
-                        callObject(sv, "layoutIfNeeded");
-                        void *svLayer = callObject(sv, "layer");
-                        if (svLayer) {
-                            callObject(svLayer, "setNeedsLayout");
-                            callObject(svLayer, "layoutIfNeeded");
-                        }
                     }
                 }
             }
         }
-        if (layer) {
-            callObject(layer, "setNeedsLayout");
-            callObject(layer, "layoutIfNeeded");
-        }
+        inspectMark("layoutComplete", inspectContentStartedNs);
         callObject(getClass("CATransaction"), "flush");
+        inspectMark("flush", inspectContentStartedNs);
         if (layer) {
             uint32_t width = 0;
             uint32_t height = 0;
@@ -1466,6 +1562,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                             if (probeCtx) releaseCtx(probeCtx);
                         }
                     }
+                    inspectMark("snapshotContext", inspectContentStartedNs);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling renderInContext on layer %{public}p", layer);
                     sigjmp_buf renderJump;
                     auto *prevProbe = activeProbe;
@@ -1525,7 +1622,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         }
                         if (layer) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "=== RootView Layer Tree immediately before CARenderer ===");
-                            dumpLayers(layer, 0);
+#ifdef HM_SCENE_STARTUP_DIAGNOSTICS
+                        dumpLayers(layer, 0);
+#endif
                             callObject(getClass("CATransaction"), "flush");
                         }
                         InstallExceptionObserver();
@@ -1587,6 +1686,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                 "Quartz RGBA to top-left BGRA conversion=%{public}d", converted ? 1 : 0);
                         }
                         activeProbe = prevProbe;
+                        inspectMark("render", inspectContentStartedNs);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "layer snapshot completed");
                         for (uint32_t y : {0U, height / 4, height / 2, height * 3 / 4, height - 1}) {
                             for (uint32_t x : {0U, width / 4, width / 2, width * 3 / 4}) {
@@ -1598,7 +1698,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         }
                         releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
+                        inspectMark("convert", inspectContentStartedNs);
                         auto pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
+                        inspectMark("present", inspectContentStartedNs);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "hm_harmony_surface_present_bgra returned: success=%{public}d status=%{public}s",
                             pres.success ? 1 : 0, pres.status ? pres.status : "null");

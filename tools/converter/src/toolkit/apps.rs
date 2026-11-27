@@ -9,8 +9,7 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosProbe,HarmoniosTouch,AppRunner,HarmoniosSignal,ManagedGuestState,ManagedGuestStartup,RecoveryFrames";
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -18,6 +17,7 @@ struct Options {
     host: Option<String>,
     output: Option<String>,
     timeout: Option<String>,
+    pid: Option<u64>,
     fast: bool,
     rebuild: bool,
     launch: bool,
@@ -55,6 +55,15 @@ impl Options {
                             o.timeout = Some(value);
                         }
                     }
+                }
+                "--pid" => {
+                    i += 1;
+                    let value = args.get(i).ok_or("--pid requires a value")?;
+                    let pid = value.parse::<u64>().map_err(|_| "invalid --pid")?;
+                    if pid == 0 {
+                        return Err("--pid must be positive".into());
+                    }
+                    o.pid = Some(pid);
                 }
                 "--fast" => o.fast = true,
                 "--rebuild" => o.rebuild = true,
@@ -360,14 +369,23 @@ fn capture_debug_screenshot(device: Option<&str>, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn save_debug_evidence(device: Option<&str>, out: &Path, no_screenshot: bool) -> Result<()> {
+fn save_debug_evidence(
+    device: Option<&str>,
+    out: &Path,
+    no_screenshot: bool,
+    pid: Option<u64>,
+) -> Result<()> {
+    let host_pid = match pid {
+        Some(pid) => pid.to_string(),
+        None => hdc_call(device, &["shell", "pidof", HOST_BUNDLE])?.trim().to_string(),
+    };
     let runtime = hdc_call(
         device,
-        &["shell", "hilog", "-x", "-T", DEBUG_LOG_TAGS],
+        &["shell", "hilog", "-x", "-P", &host_pid],
     )
     .unwrap_or_else(|error| error);
     write(&out.join("runtime.log"), runtime)?;
-    let records = hdc_call(device, &["shell", "hilog", "-x", "-T", "HarmoniosReport"])
+    let records = hdc_call(device, &["shell", "hilog", "-x", "-P", &host_pid, "-T", "HarmoniosReport"])
         .unwrap_or_else(|error| error);
     write(&out.join("report-device.log"), records)?;
     let system = hdc_call(device, &["shell", "hilog", "-x"]).unwrap_or_else(|error| error);
@@ -441,6 +459,7 @@ fn managed_report_from_state(log: &str, id: &str, module: &str, uuid: &str, pid:
         "hostPid":pid,"managedGuestState":state,
         "preflight":{"appExecuted":state["appExecuted"]},
         "dyldBootstrap":{"status":state["status"],"signal":state["terminalSignal"],
+            "detail":state["terminalDetail"],
             "faultPc":state["terminalFaultPc"],"faultAddress":state["terminalFaultAddress"]},
         "runtimeVerification":{"appExecuted":state["appExecuted"],"signal":state["terminalSignal"]},
         "frameDiagnostics":frames,
@@ -489,6 +508,9 @@ fn poll_independent_report(
     let mut last_error;
     let mut last_managed_progress = None;
     let module = required_string(entry,"moduleName")?;
+    if !collect_only && o.pid.is_some() {
+        return Err("--pid is valid only for debug collect".into());
+    }
     // A legacy report remains collectable even when its original local bundle
     // is unavailable. Managed collection requires the stronger UUID binding.
     let uuid = entry["cachedApp"].as_str().zip(entry["manifest"]["executable"].as_str())
@@ -497,7 +519,9 @@ fn poll_independent_report(
     loop {
         if let Ok(raw_pid) = hdc_call(o.device.as_deref(), &["shell", "pidof", &host]) {
             if let Ok(pid) = raw_pid.trim().parse::<u64>() {
-                if let Ok(log) = hdc_call(o.device.as_deref(), &["shell","hilog","-x","-P",&pid.to_string(),"-T","ManagedGuestState,ManagedGuestStartup,RecoveryFrames"]) {
+                if o.pid.is_some_and(|expected| expected != pid) {
+                    // The legacy report fallback below preserves its own error.
+                } else if let Ok(log) = hdc_call(o.device.as_deref(), &["shell","hilog","-x","-P",&pid.to_string(),"-T","ManagedGuestState,ManagedGuestStartup,RecoveryFrames"]) {
                     write(&out.join("managed-device.log"), &log)?;
                     if let Some(reason) = managed_startup_error(&log, &module, pid, started_ms) {
                         return Err(format!("could not start {id}: {reason}"));
@@ -629,7 +653,7 @@ fn debug_independent_guest(
         "elapsedMs": started.elapsed().as_millis(),
     });
     let timing = write_json(&out.join("debug-observation.json"), &observation);
-    let evidence = save_debug_evidence(o.device.as_deref(), out, o.no_screenshot);
+    let evidence = save_debug_evidence(o.device.as_deref(), out, o.no_screenshot, o.pid);
     match (result, evidence.and(timing)) {
         (Ok(()), Ok(())) => {
             println!("==> evidence: {}", out.display());
@@ -921,6 +945,12 @@ fn verify_report_fault(report: &Value) -> Result<()> {
             bootstrap["status"], bootstrap["signal"]
         ));
     }
+    if report["managedGuestState"]["finished"] == true {
+        return Err(format!(
+            "guest terminated: status={}, signal={}; evidence retained",
+            bootstrap["status"], bootstrap["signal"]
+        ));
+    }
     Ok(())
 }
 
@@ -969,6 +999,7 @@ mod tests {
         let state = managed_state(&line, "org.example.a", "guest_a", "abc", 7).unwrap();
         let report = managed_report_from_state(&line, "org.example.a", "guest_a", "abc", 7, &state).unwrap();
         assert_eq!(report["frameDiagnostics"]["nativeValidFrameCount"],1);
+        assert!(verify_report_fault(&report).is_ok());
         assert!(managed_state(&line,"org.example.b","guest_a","abc",7).is_none());
         assert!(managed_state(&line,"org.example.a","guest_b","abc",7).is_none());
         assert!(managed_state(&line,"org.example.a","guest_a","other",7).is_none());
@@ -994,6 +1025,10 @@ mod tests {
             verify_report_fault(&j!({"dyldBootstrap":{"signal":0,"scene":{"faulted":true}}}))
                 .is_err()
         );
+        assert!(verify_report_fault(&j!({
+            "dyldBootstrap":{"signal":0},
+            "managedGuestState":{"finished":true}
+        })).is_err());
         assert!(verify_report_fault(&j!({"dyldBootstrap":{"signal":0}})).is_ok());
     }
     #[test]
@@ -1100,6 +1135,13 @@ mod tests {
         assert_eq!(debug_timeout(&Options::default()).unwrap(), Duration::from_secs(240));
         let o = options(&["--timeout", "12.5"]).unwrap();
         assert_eq!(debug_timeout(&o).unwrap(), Duration::from_secs_f64(12.5));
+    }
+
+    #[test]
+    fn debug_collect_can_pin_the_launching_host_process() {
+        let o = options(&["--pid", "18361"]).unwrap();
+        assert_eq!(o.pid, Some(18361));
+        assert!(options(&["--pid", "0"]).is_err());
     }
 
     #[test]

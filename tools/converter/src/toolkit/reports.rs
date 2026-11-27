@@ -17,13 +17,16 @@ fn number(v: &Value) -> Result<u64> {
     }
 }
 fn image(c: &harmonios_runtime::cache::CacheSet, a: u64) -> Result<Value> {
+    let lower = a & 0x0000_ffff_ffff_ffff;
     for i in &c.images {
-        if i.address > a {
-            continue;
-        }
-        let m = cache::image(c, i.address)?;
+        let Ok(m) = cache::image(c, i.address) else { continue };
         for s in m.segments {
-            if s.name == "__TEXT" && a >= s.address && a < s.address + s.size {
+            if s.name == "__TEXT"
+                && ((a >= s.address && a - s.address < s.size)
+                    || (s.address >= c.preferred_base
+                        && lower >= s.address - c.preferred_base
+                        && lower - (s.address - c.preferred_base) < s.size))
+            {
                 return Ok(j!({"path":i.path,"address":i.address}));
             }
         }
@@ -75,7 +78,11 @@ pub fn fault(path: &Path) -> Result<Value> {
         let fault = number(&b["faultAddress"])?;
         (pc, base, fault, b["signal"].clone())
     };
-    let c = cache::load(&root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"))?;
+    // Independent guests load the shared-cache HSP. Its ELF program headers
+    // are the source of truth for the actual text mappings on device.
+    let c = cache::load(&root().join(
+        "ioscache/build/default/intermediates/stripped_native_libs/default/arm64-v8a/libhm_ioscache.so",
+    ))?;
     let p = json(&root().join("artifacts/ios27-aot/package.json"))?;
     let pi = image(&c, c.preferred_base + pc)?;
     let address = if fault >= base {

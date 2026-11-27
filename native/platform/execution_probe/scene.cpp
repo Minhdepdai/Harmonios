@@ -33,6 +33,15 @@ return GuestSceneCalls{}.Probe(guest, base);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
 {
+    const auto monotonicNow = []() {
+        timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        return uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+    };
+    const uint64_t sceneStartedNs = monotonicNow();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+        "scene.begin ns=%{public}llu guest=%{public}llu", (unsigned long long)sceneStartedNs,
+        (unsigned long long)CurrentSession().logicalPid);
     static constexpr bool kRunOffscreenProbeDuringWindowBringup = false;
     if (kRunOffscreenProbeDuringWindowBringup && !CurrentSession().caRendererProbeAttempted.exchange(true, std::memory_order_acq_rel)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
@@ -51,6 +60,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     const auto priorFailurePc = uiSnapshot.faultPc;
     const auto priorWorkspaceFaultPc = uiSnapshot.workspaceFaultPc;
     const auto priorWindow = uiSnapshot.window;
+    if (uiSnapshot.inspected && priorWindow && !HasPendingGuestTouch()) {
+        return 1;
+    }
     const auto established = CurrentSession().g_establishedWindow.load(std::memory_order_acquire) ?
         CurrentSession().g_establishedWindow.load(std::memory_order_acquire) : priorWindow;
     if (established && HasPendingGuestTouch()) {
@@ -937,6 +949,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     uiSnapshot.stage = 24;
                     InstallExceptionObserver();
                     void *scene = nullptr;
+                    uint64_t callStartedNs = monotonicNow();
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+                        "scene.factory.begin ns=%{public}llu", (unsigned long long)callStartedNs);
                     if (!scene) {
                         using CreateScene = void *(*)(void *, void *, void *, bool, void *, void *);
                         const char *createName = "_sceneForFBSScene:create:withSession:connectionOptions:";
@@ -945,7 +960,13 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         scene = createImplementation ? reinterpret_cast<CreateScene>(createImplementation)(
                             uiSceneClass, createSelector, fbsScene, true, session, options) : nullptr;
                     }
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+                        "scene.factory.return ns=%{public}llu elapsedMs=%{public}.3f result=%{public}p",
+                        (unsigned long long)monotonicNow(), (monotonicNow() - callStartedNs) / 1000000.0, scene);
                     if (!scene && uiSnapshot.sceneConfiguration) {
+                        callStartedNs = monotonicNow();
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+                            "scene.initializer.begin ns=%{public}llu", (unsigned long long)callStartedNs);
                         void *targetSceneClass = callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "sceneClass");
                         if (!targetSceneClass) targetSceneClass = getClass("UIWindowScene");
                         if (targetSceneClass) {
@@ -959,6 +980,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                     sceneAlloc, initSessionSelector, session, options);
                             }
                         }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+                            "scene.initializer.return ns=%{public}llu elapsedMs=%{public}.3f result=%{public}p",
+                            (unsigned long long)monotonicNow(), (monotonicNow() - callStartedNs) / 1000000.0, scene);
                     }
                     if (scene && fbsScene) {
                         callObjects(scene, "_setFBSScene:", fbsScene);
@@ -1161,7 +1185,15 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     uiSnapshot.window = reinterpret_cast<uint64_t>(window);
     if (window) CurrentSession().g_establishedWindow.store(reinterpret_cast<uint64_t>(window), std::memory_order_release);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Final window: %{public}p", window);
+    if (window) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+        "scene.window ns=%{public}llu sinceBeginMs=%{public}.3f",
+        (unsigned long long)monotonicNow(),
+        (monotonicNow() - sceneStartedNs) / 1000000.0);
     InspectWindow(window, application, guest, base);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
+        "scene.inspected ns=%{public}llu sinceBeginMs=%{public}.3f",
+        (unsigned long long)monotonicNow(),
+        (monotonicNow() - sceneStartedNs) / 1000000.0);
     uiSnapshot.inspected = true;
     return 1;
 }

@@ -9,6 +9,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   private localState: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
   private readonly avoidAreaListener = (): void => { this.updateSafeArea(); };
+  private launchedWant?: Want;
 
   // px -> vp without relying on window.getUIContext(), which can be unavailable
   // while the host window is in an abnormal state during guest bring-up.
@@ -69,6 +70,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: %{public}s', JSON.stringify(want.parameters));
     this.localState.setOrCreate('currentAppWant', want);
+    this.launchedWant = want;
     this.localState.setOrCreate('guestActive', true);
   }
 
@@ -116,6 +118,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   onForeground(): void {
+    if (this.launchedWant) this.localState.setOrCreate('currentAppWant', this.launchedWant);
     this.updateSystemBars();
     this.updateSafeArea();
     this.localState.setOrCreate('guestActive', true);

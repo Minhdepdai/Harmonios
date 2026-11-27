@@ -3,6 +3,509 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-27 22:50 Navigation 首次 Push 与多层导航边界
+
+Rust MIG 新增 `task_create_identity_token`（3457）和
+`task_identity_token_get_task_port`（3458）。前者创建真实进程端口并返回
+`MOVE_SEND`，后者只接受本进程拥有的 identity token，以 `MOVE_SEND` 返回
+固定 self-task send right。写回失败回收新增端口或 send 引用，输入容量、
+NDR、complex 标志和未知 flavor 均有测试。完整 `cargo test --lib` 列出
+310 项，其中 307 项通过、3 项真实设备/GPU 测试忽略。
+
+首次 Push 的另一根因是 dyld 的 `task_dyld_process_info_notify_get`。
+ARM64 libsyscall 以 syscall `-44`、`args=[0x103,1000,names,&count]` 调用
+这个查询。原先误当普通 Mach 请求而返回 invalid destination，随后
+`brk`。现在 Rust 直接写回空通知列表，真实首次 Push 不再终止。
+
+真机证据 `artifacts/navigation-window-propagation-20261127/`：首页 Push
+Detail 1 可显示正确的 Detail 1，系统 `< Home` 已在此前同一 dyld 修复上
+验证可返回。`Push Next` 仍停留 Detail 1，Pop、Pop to Root 和 Push 3
+Pages 尚未验收通过，不能写为完整 Navigation 支持。
+
+窗口附着候选均未通过，代码中已撤回，不再重试：
+
+- 对 child 单独发 `_willMoveToWindow:` / `didMoveToWindow`。
+- `removeFromSuperview` + `addSubview:` 后再发上述通知。
+- 调 `_didMoveFromWindow:toWindow:` 代替上述两个通知。
+
+这三组实验见 `artifacts/navigation-standard-reattach-20261127/` 和
+`artifacts/navigation-window-propagation-20261127/`，均不能进入 Detail 2。
+`UITouch` 实际命中 `UIViewControllerWrapperView`，Detail hosting view
+有 enabled SwiftUI recognizer 但没收到该触摸，不应记成所有触摸都没进入
+UIKit。
+
+`InspectNavigationTransition` 现在记录导航栈控制器、containment、
+appearance 标志、控制器的 view 及 superview 的 window。Push 后 navigation
+controller 的 `viewControllers` 为 2，top/visible 均为 Detail，
+`transitionCoordinator` 已为空，parent/navigation 均正确；但控制器 `view`
+与触摸时实际挂入 wrapper 的 hosting view 并不一致，首页控制器的读取结果
+也不是最初首页 hosting view。这说明当前 wrapper 解包或 SwiftUI 转场提交
+仍存在对象对应缺口，不能由单个 `window=nil` 推断唯一根因。
+
+后续修复应在导航转场提交/wrapper 解包处建立真实 UIKit 对象关系，禁止
+直接写 `_window` ivar 冒充附着。测试须从本次报告读取 PID，宿主进程名为
+`fun.oboard.hamintosh`。Rust 化继续优先 IPC、输入队列、会话所有权和
+通用帧处理，不把 UIKit 主线程语义搬到宿主工作线程。
+
+清理递归窗口探针后一次构建因残留 `depth` 日志参数失败，未部署；已修正
+并重新构建成功。无效窗口移动与重挂调用已完全撤回。
+
+提交前回归：renderer 两项、CLI apps 17 项通过。`cargo test apps` 的
+过滤条件有变化，本轮正确实测数量为 17，不再沿用旧记录中的 18。
+`artifacts/toggle-final-20261127/` 冷启动首帧通过，但首次真实切换中
+native callback 和滑块移动已经发生，状态色块仍全红，验收失败并停止，
+没有前台恢复或延迟通过结论。浅色页面状态栏白字也仍未修复。
+
+## 2026-11-27 19:32 Rust 帧证据与启动诊断裁剪
+
+### 19:40 首轮布局定位与基准恢复
+
+新增分段后的实际 Navigation 冷启动显示，scene 到 window 为 15.594
+秒，window 到 `inspectReady` 为 0.598 秒，根视图及子视图布局为
+15.733 秒，CATransaction flush 为 1.765 秒，真实渲染为 1.153 秒，
+present 为 0.221 秒。原先 window 到 snapshot 的约 20 秒主要耗在
+根视图布局，不在 Rust 帧诊断、像素拷贝或 CARenderer 本身。当前正在
+对照去除首帧无条件 `setNeedsLayout`、逐子视图重复布局及根 layer
+重复布局，保留根视图 `layoutIfNeeded` 和真实绘制提交。
+
+`cargo fmt` 曾格式化无关文件；已恢复原文件，未把格式变化混入本次
+迁移。`tools/converter/src/toolkit/native_install.rs` 曾被误回滚，现
+按已有实验记录恢复 UIKitCore `Artwork.bundle` 与
+`BoundingPathData.bundle`；setup runtime 实测 `resourcesStaged: 9`。
+
+基准脚本补入 `sys`，每轮 trace 独立汇总，汇总失败写
+`summary-error.log`，不再覆盖后续轮次。第一次新计时运行暴露重新
+编译后的 CLI 尚无 `debug collect --pid`，三次均被参数错误终止，
+不能作为启动失败样本。CLI 已补回正整数 PID 校验及当前宿主核对。
+只按 PID 过滤 managed 日志与按 run ID 核对 scene 日志共同防止串用
+旧进程证据。
+
+用户指定后续迁移大部分代码到 Rust runtime，以多线程、内存安全和算法
+降低运行成本。首段把 `frame_diagnostics.cpp` 的像素分类、哈希、会话表和
+帧历史迁入 `runtime/src/frame_diagnostics.rs`。C++ 保留原接口、当前会话
+身份及设备单调时钟；Rust 使用有界 `VecDeque` 和按 ID 的 `HashMap`，
+64 个会话上限及原饱和降级策略不变。像素扫描仍在元数据锁之外。
+
+`walk.rs`、`presenter.rs`、`present_queue.rs` 原先没有从 `lib.rs` 导出，
+对应的 30 个单元测试没有参与编译。本轮已接入。`cargo test --lib` 实测
+304 passed、3 ignored（本地设备捕获及真实 GPU）。C++ 原帧诊断测试改为
+链接实际 Rust 静态库，已通过两个 renderer 测试及 CLI apps 18 个测试；
+ARM64 release 静态库及 runtime HSP 构建成功。
+
+`artifacts/navigation-rust-frame-diagnostics-20261127/` 的三次 Navigation
+启动为 2 通过 1 失败，成功样本为 55.555 和 56.962 秒，不能称为稳定优化。
+失败 trial 2 执行到 App 但 115 秒内未进入 scene/window，无首帧。它未触及
+新像素扫描，不能归责于 Rust 诊断迁移；具体阻塞仍待分段定位。
+
+正常启动仍无条件递归 Tree、重栅格化文字、枚举 SF Symbol 类并合成测试图。
+这些现已放在 `HM_SCENE_STARTUP_DIAGNOSTICS` 编译开关内。窗口安全区、布局、
+真实 scene 连接、CARenderer/snapshot 和首帧稳定重绘都保留。裁剪版本
+两次通过，分别为 55.072 和 55.246 秒，scene 到 window 为 13.951
+和 15.053 秒，到 inspected 为 33.688 和 34.985 秒，未产生有意义的
+启动提升。证据在 `artifacts/navigation-diagnostics-disabled-20261127/`。
+
+Toggle 基准 r9 的首帧出现，但 valueChanged 后 SwiftUI 色块仍旧，因此
+没有有效延迟数据。下一步应区分 state 绑定未更新与 ROI/截图错误，
+不能仅因 toggle 原生回调发生而记成交互通过。Navigation 的多层 Push/Pop
+和浅色状态栏仍是产品可用性缺口。
+
+### 20:31 Navigation identity-token：MIG 已回复，SwiftUI Push 仍未通过
+
+`0xd81` 经 Xcode SDK `mach/task.h` 确认为
+`task_create_identity_token`（3457）。它要求 24 字节无参数请求和带
+`MOVE_SEND` port descriptor 的 40 字节复杂回复；先写成空标量成功回复是错误
+协议实现，已改为 Rust `Space::construct` 创建真实进程端口，返回 send right。
+测试验证复杂位、descriptor、最小容量及真实引用，Rust 305 passed、3 ignored。
+native 回复写回由 guest 完成；没有另行伪造 `COPY_SEND` 引用。
+
+`debug analyze` 改用实际打包 `libhm_ioscache.so`，支持运行时 48 位地址反查。
+原用不存在的 `artifacts/ios27-system/cache/dyld_shared_cache_arm64e` 且旧
+cache-info 映射不同，导致符号化失败。现在终止 PC 能定位为
+`/usr/lib/system/libsystem_kernel.dylib +0xb7ef7cac`，QuartzCore 调用者
+为 `+0x450d400`，但栈仍有未映射地址，不能据完整栈臆测业务函数。
+
+`artifacts/navigation-task-notification-20261127/pid-after-push.log` 给出：
+Down 后仅第一个 SwiftUI recognizer 为 touches=1/events=1，第二个没有 after；
+Ended 前仍是该状态。新 `artifacts/navigation-identity-token-20261127/` 中
+3457 返回 `bits=0x80001200 size=40 token=0x4507 result=0`，随后 QuartzCore
+在 libsystem_kernel 的未处理 syscall 包装层 `brk`，guest 终止。截图仍停留
+Home，绝不能把 running 或 validFrameCount=2 记成 Push 通过。
+
+已确认 `debug logs --pid` 不会约束 `save_debug_evidence` 的全局日志，而且
+hilog 标签超过 10 个时命令返回 `Max tag count is 10`，最终只有单条错误。
+已改保存按宿主 PID 的完整日志，不再限制 tag。此错误使本轮检查必须重跑，
+不能以缺日志当作未发生。曾尝试在 `DispatchDarwinTrap` 进入 Rust 前保存
+`dispatchingArguments[8]`，该实验已撤回。Rust 会重入宿主 syscall，异步
+SIGTRAP 可能把在途参数覆盖为宿主自身调用，因此它不是可靠的客体最后请求。
+此前 3457 附近 x16=-44 仅是断言处的寄存器值，不足以证明末端仍是 3457。
+
+下一步核对身份 token 后实际的 `task_dyld_process_info_notify_register`
+或其他 dyld 调用，并检查 SwiftUI gesture 是否缺少 event/press 上下文。
+不改用户 path、不伪造详情视图。稳定复现后再复验 Pop、Pop to Root、系统返回。
+Rust 迁移继续沿 IPC 状态与通用帧路径推进；UIKit 主线程语义需保持在客体。
+
+
+## 2026-11-27 18:48 启动等待分段与基准身份修正
+
+固定冷启动基准见 `docs/performance-baseline-2026-11-27.md`，三次 Ability
+到首帧中位数 56.003 秒。它不等于可交互。原始 Navigation path 仍没有
+通过 Push、Pop 和系统返回按钮，浅色页面状态栏仍显示白字。
+
+把 `_sceneForFBSScene:create:withSession:connectionOptions:` 移到配置
+初始化器之后的三次真机试验全部无有效帧，guest 仍 running 且已执行
+App。该候选已撤回，恢复原工厂优先。增加独立计时后的原顺序成功运行
+（`artifacts/navigation-scene-call-timing-20261127/`）显示工厂返回
+有效 scene，耗时 10.185 秒，备用初始化器没有执行；不能用先前旧日志中
+一次空返回值推断工厂无效。scene 到 window 为 14.397 秒，到检查结束
+34.655 秒。窗口检查反复输出 Tree 并重栅格化文字，正在将这项旧诊断
+限制到同会话 30 秒一次，首个完整诊断保留，用相同三次基准检验效果。
+
+冷启动收集最初从全部 hilog 选 scene 标记，混入旧 PID 后出现负数。
+已改脚本先捕获启动 PID，`debug collect --pid` 固定本次宿主，并用
+want 的 benchmarkRun 与该 PID 核对；缺任一场景标记即失败，不再
+输出从错误进程计算的通过值。CLI apps 18 项测试通过。一次去重构建
+漏声明静态时间戳，Ninja 编译失败且未部署，已补声明后重新运行。
+
+Rust 化继续优先明确会话所有权、可并行的 IPC/事件队列/帧交接，不能
+宣称把 UIKit 主线程操作迁到 Rust 会降低时间复杂度。当前工厂等待、
+窗口诊断是 C++/Objective-C 调用路径，先按测量处理。另一个已定位的
+低成本候选是 `guest_files.cpp` 每次 open 都三段写 stderr 再镜像
+hilog，本次启动有 504 行 open-attempt；暂时未与去重对照混合。
+
+## 2026-11-27 18:06 全屏安全区由 UIKit 正常传播
+
+独立 guest 的 `AppRunner` 恢复全屏 XComponent，不再用 ArkUI 黑边代替
+iOS 安全区。完整 `harmonios install` 后，surface 为 1272x2860，iOS
+window 为 363.43x817.14。截图 `artifacts/navigation-fullscreen/home.jpeg`
+确认白色背景延伸至状态栏及底部手势区，Home 大标题位于导航栏内。
+
+关键是去掉 `InspectWindow` 中重复的根视图 `addSubview:` 和手工
+`viewWillAppear:`/`viewDidAppear:` 转发。这些操作绕开了 UIKit 的
+controller containment。让 SwiftUI 自己完成根视图附着及 appearance
+后，wrapper 读到 48/0/28/0，页面内容 top inset 为 144，
+`SwiftUI.UIKitNavigationBar frame=0,48 363.5x96`，祖先已挂入真实
+window。几何变化时只读回根安全区作诊断，不再次叠加 additional
+insets。私有 UIWindow inset、嵌套控制器 additional inset 与
+`didMoveToWindow` hook 均未通过，不能重新引入。
+
+本轮仅确认全屏安全区及导航栏位置。真实坐标的 Push Detail 1 点击仍
+停留在首页，Push/Pop 和系统返回按钮尚未通过。状态栏内容仍为白字，
+在浅色 guest 背景上需要另修。固定冷启动仍约一分钟，没有宣称优化。
+
+## 2026-11-27 17:15 IPA 选择到电脑安装已通过
+
+手机 `Install IPA` 已移到列表上方的固定位置。原先它在列表底部，
+实际触摸区域与 Home/Settings 浮条重叠，曾造成多次未打开选择器。
+现在顶部入口可靠打开 DocumentViewPicker，从下载目录选择 IPA 后日志
+依次出现 copied、extracted，并正确识别主 `.app` 和 ARM64，同 bundle
+已安装时打开的就是所选的 NavigationStackPath。选择器必须先显示
+`已选 1/1` 再点完成；`已选 0/1` 时提交没有意义。
+
+本轮修复的设备文件细节：
+
+- Document URI 用 `fs.openSync(READ_ONLY)` 后复制 fd，不能直接对
+  `file://docs/...` 调 copyFileSync，后者报 13900002。
+- zlib 输出目录要先创建。此接口保留归档内层 `Payload`，实际主包为
+  `output/Payload/*.app`，不能要求 output 的直接子级只有 `.app`。
+- `fs.rmdirSync` 递归删除本次 inspection 的旧目录。误用 `fs.unlink`
+  对目录无效，随后 mkdir 会报 13900015 File exists。
+
+CLI 新增 `install --selected-ipa <bundle-id> [--launch]`，通过 HDC
+从 `haps/harmonios/files/ipa-inspection/selected/App.ipa` 取回手机
+已检查的包，检查包内 bundle 与请求一致后复用普通 install 路径。
+真机成功命令是
+`harmonios install --selected-ipa org.harmonios.navigationstack.path --device 10.0.0.140:37269 --launch`，
+取回、准备、构建、安装和设备接受启动均通过。CLI apps 17 项测试通过。
+
+手机 Ability 在 onCreate 保存真正的 Want，onForeground 恢复它，
+避免 loadContent 时错误覆盖成占位参数。普通 Open 已实测从手机进入
+NavigationStackProbe，不再是旧的 Path guest。每个独立 guest 必须
+完整 install 才会应用新模板，setup runtime 不会更新它的 ArkUI。
+
+导航转场尚未通过：Detail 1 的 `Push Next` 仍不响应，无返回按钮。
+公开 begin/endAppearanceTransition 实验执行后视图仍未挂 window，
+没有改善，不能记成修复。已加一次 tap 后读取 navigation 子视图 frame、
+superview、window 的低开销诊断，下一步据此定位。
+
+固定冷启动脚本已把 `scene.begin/window/inspected` 的单调时钟纳入
+每次 trial 的 timings，默认 CLI 必须显式传当前 release 二进制。
+
+## 2026-11-27 16:35 Navigation 安全区已通过，转场仍在验证
+
+独立 guest 模板改成外层 `Column` 使用真实 top/bottom padding，内层
+`Stack.layoutWeight(1)`，XComponent 高度绑定实际测量值。完整 install
+后 `AppRunner` 报 `safe=48,28`、逻辑高度 `741.14vp`，surface 为
+`1272x2594`，原生 window 为 `363.43x741.14`。截图
+`artifacts/navigation-inset-layout/harmonios-latest.jpeg` 中 Home 位于
+状态栏下，底部手势条也不覆盖内容。这项已验证。模板和宿主 Ability
+是两个部署位置，不能只修改前者。
+
+新布局下 `uinput -T -c 636 1343` 能 Push 到 Detail 1；但 `Push Next`
+未进入 Detail 2，也没有返回按钮，完整导航验收仍未通过。目前正在
+原场景 UIKit update 中记录 `viewControllers`、top/visible VC、window
+和 transitionCoordinator，并测试公开 `beginAppearanceTransition` /
+`endAppearanceTransition` 能否完成已存在页面的转场。不会直接修改
+用户的 path 冒充成功。
+
+`HarmoniosSpecifiedAbility` 保存 onCreate 的 Want，并在 onForeground
+重新恢复它，避免 ArkUI 在启动期间用空占位 Want 覆盖真正的 guest
+参数。刚复现了打开另一个 bundle 却启动旧 Navigation 探针，尚待重装
+验证。
+
+IPA 的 DocumentPicker URI 已改为 fd copy，Output 目录必须显式创建，
+此前两次错误分别是 13900002 和 900002。最新完整 install 已重新部署
+宿主，等待最终选择和打开验收。实现保留电脑安装路径，不能在手机上
+声称已经能构建 ARM64 HAP。
+
+## 2026-11-27 16:08 Navigation 与安装流程继续验证
+
+本轮的 `UIGestureEnvironment.update` 触摸结束补调用没有让原始 Path
+探针 Push，已撤回。把 UIKit update 阶段条件改成任何 pending touch
+都立即投递也没有效果，已撤回。不要再保留这两项猜测性改动。
+
+对比旧成功的 ComponentMatrix Navigation 和 Path 探针：两者 Down 都命中
+`NavigationStackHostingController...HostingView`，各有两个
+`SwiftUI.UIKitGestureRecognizer`，Down/Up 顺序相同。Path 的按钮动作仍
+没有执行，不能简单归因为 hit-test 目标或手势类型。
+
+### 安全区与部署范围
+
+- 宿主 `harmonios/.../AppRunner.ets` 与独立 guest 模板
+  `templates/apphost/.../AppRunner.ets` 是不同文件。CLI 重装用户
+  `.app` 时由后者重新生成 `apps/guest_.../AppRunner.ets`。只改宿主不会
+  改变 Navigation，本轮一度因此误用了错误实验位置。
+- XComponent 加 padding、给 Stack 用 calc 减去 inset 的两次实验均
+  保持 surface `1272x2860`，截图标题仍在状态栏，均未通过且已撤回。
+- 当前模板使用 ArkUI `expandSafeArea` 保留系统上下避让，尚待真机首帧
+  验收。内层 UIKit `additionalSafeAreaInsets` 仍不能解决系统画布覆盖。
+- `harmonios setup runtime --force` 只更新 runtime HSP，不部署宿主
+  HAP。改 ArkUI 后曾只跑 setup，真机仍显示旧安装按钮；正确恢复是
+  `harmonios install <原 .app> --device ...` 走完整安装。该命令会从
+  模板重建目标 guest，同时更新宿主和 runtime，其他 guest 保留。
+
+### 首帧等待已拆分
+
+`HarmoniosBenchmark` 新增 `scene.begin`、`scene.window`、
+`scene.inspected` 三个单调时钟标记。在
+`artifacts/navigation-surface-size/collect/system.log` 的实测：
+
+- scene 开始到 window 可用：15,492.164ms。
+- scene 开始到 InspectWindow 返回：36,506.344ms。
+
+这与既有 App 入口到首帧约 49 秒吻合。后续可分别优化 scene 初始化和
+首次检查/绘制，不应继续把整段统称为 dyld 或 CARenderer。
+
+### IPA 流程已实现，首次设备输入失败待修
+
+宿主 `Install IPA` 已换成系统 `DocumentViewPicker`，将授权的 IPA
+复制到沙箱后用 zlib 解压，检查 `Payload/*.app`、XML Info.plist
+和 Mach-O ARM64（含 FAT ARM64 slice 的第一个架构）。检查结果面板位于
+Navigation 外层，不再挂在会被回收的 ListItem 上。同 bundle 已安装时
+直接复用 Open 路径，未安装时给出电脑 `harmonios install ... --launch`
+的明确下一步。当前并不在手机内完成 ARM64 HAP 构建。
+
+真机选择器能打开，测试 IPA 已放在下载目录。第一次选择后无可见结果，
+日志为 `IPA inspection failed: 13900002 No such file or directory`，
+且沙箱 `ipa-inspection` 未建立。已补 `selection returned`、work
+directory、copy、extract 分阶段日志及完整错误对象，下一次复测按日志
+定位具体失败操作。当前只能记为选择器通过，IPA 检查和打开尚未通过。
+
+测试输入 `artifacts/ipa-inspection/NavigationStackPath.ipa` 由用户
+NavigationStackPath.app 生成；XML Info.plist，主镜像为 ARM64。
+
+## 2026-11-27 15:34 Navigation 安全区实验未通过，已撤回
+
+对原始 `org.harmonios.navigationstack.path` 继续做了多轮真机对照。日志
+已证明 `UITouch._rehitTestWithEvent:constrainingToCurrentWindow:` 返回的
+就是首页 `NavigationStackHostingController` 的 hosting view，上面有两个
+`SwiftUI.UIKitGestureRecognizer`；之前把「不是独立手势容器」当成异常
+并不成立。这些 gesture 的 class 就是 SwiftUI 的 UIKit 桥接识别器。
+
+点击确实到达 Down/Up，但导航控制器的 `viewControllers`/`items` 始终
+只有一个首页，不能记成成功 Push。`uinput -T -c 636 1739` 和
+`uitest uiInput click 636 1739` 都投到了逻辑点 (181.714286, 496.857143)。
+曾误点 `(455,947)`，那是启动等待页；不能用来判定按钮失效。
+
+安全区实测差异：
+
+- 原有 `rootViewController.setAdditionalSafeAreaInsets:48,0,28,0` 时，
+  外层 UIHostingController 是 48/28，内层 UIKitNavigationController 和
+  页面控制器都是 0；UIKitNavigationBar frame 为 `0,0,363.5x96`。
+- 临时 hook `UIWindow/UIView.safeAreaInsets` 可使内层读到 48/28，但
+  标题布局及输入都没有改善，且不是可保留的系统配置路径，已撤回。
+- `UIWindow._setSafeAreaInsets:updateSubviewsDuringNextLayoutPass:` 和
+  `UIMutableApplicationSceneSettings.setSafeAreaInsetsPortrait:` 均执行
+  后所有控制器仍为 0，已撤回。无 setter 或 hook 的最终状态恢复原逻辑。
+- 临时控制器树诊断、pointInside 实验和 gesture-after 额外采样均已撤回。
+  不得把上述尝试写成已修复 safe area。
+
+下一轮的输入对照：旧 NavigationLink 探针在同源 cache 上曾经成功 Push，
+日志保留手势容器的差异。当前 Path 探针 Down 后会在下一次 UIKit update
+才分发已排队的 Up，需要复核 `DispatchSceneTouches` 的
+`persistentTouch || sceneUpdatePaintedAfterInput` 条件，以及
+`sceneUpdatePaintedAfterInput` 清零时机；这是状态/事件时序入口，不是
+safe area 已证实的因果。继续以原始 SwiftUI 动作为准，不直接调用 push。
+
+当前原始用户探针仍是「首页能显示、不能操作、导航栏压状态栏」，没有
+完成导航验收。
+
+## 2026-11-27 首帧渲染缺陷已修复；Navigation 推入后仍未收尾
+
+用户指出「第一帧的渲染一直有 bug，偏红黄、文字全部上下颠倒」，并
+在 NavigationStack 验收里追加「标题顶到状态栏、没有返回按钮，是不
+是 safe area 没处理」。两条都复现到了。
+
+### 首帧偏红黄 + 文字 180°：已定位并修复
+
+复现：`org.harmonios.tasklist.swiftui` 冷启动 3 次，1 次拿到坏帧
+（`artifacts/repro3.1795758960/run3.jpeg`：标题纯红 `#FB0000`，
+蓝色 `Add headlamp` 变黄 `#FFFF87`，字形整体旋转 180°，但布局位置
+正确）。另一次在 `artifacts/baseline-packing2.1795758440/01-loaded.jpeg`。
+
+判定关键：坏帧里**只有字形被旋转**，标题仍在左上、Add 仍在右侧，
+所以不是整帧上下翻转；好帧同区域是纯黑 `#000000`，坏帧是纯红。
+
+根因链：
+
+1. 这些 App 的 `CARenderer` 首帧拿不到可见像素
+   （`Center pixel (160,240) BGRA=0,0,0,0`、`red-dominant pixels 0`）。
+2. 于是走 `renderInContext:` 兜底快照，并在 SwiftUI 装好字形位图和
+   tint 之前就 present。
+3. 首帧被接受后场景立刻 idle（`scenePaints=1`），没有任何后续重绘，
+   坏帧就一直留在屏幕上。
+
+决定性实验：对坏帧点一下空白处（会触发
+`sceneUpdatePaintCountdown=60`），同一层树重画一次立刻变正
+（`artifacts/repro3.1795758960/after-tap.jpeg`）。这证明层树没坏，
+是首帧取早了且不再重画。
+
+修法（`native/platform/execution_probe/scene_render.cpp`）：兜底快照
+present 成功且 `scenePaints==0` 时，置 `sceneNeedsFrame=true` 并把
+`sceneUpdatePaintCountdown` 设成 3，让稳定后的层树覆盖首帧。只对
+首帧生效，不会常开重绘。
+
+验证：`artifacts/fixcheck.1795759467/run{1..4}.jpeg` 四次冷启动全部
+正立（红像素 0），日志出现
+`First frame came from the snapshot fallback; scheduling settled repaints`，
+帧数从 1 涨到 7。最终干净构建复验
+`artifacts/final-verify.1795760726/01.jpeg` 同样正立。
+
+### UIKitCore 资源必须随 runtime 一起下发
+
+NavigationStack 首次 Push 直接 `SIGTRAP`：
+`The UIKit artwork manager should never be nil. This likely means that the
+UIKit_Artwork.bundle inside UIKitCore.framework is missing.`
+guest sysroot 里根本没有 `UIKitCore.framework`。
+
+修法：`tools/converter/src/toolkit/native_install.rs` 的
+`FIRMWARE_RESOURCE_TREES` 增加
+`UIKitCore.framework/Artwork.bundle` 与
+`UIKitCore.framework/BoundingPathData.bundle`（两者都来自与 guest
+同 build 的固件卷，无软链接）。`harmonios setup runtime --force` 后
+设备上 55 个文件到位，Push 不再崩溃。
+
+### NavigationStack 仍未收尾（未完成，勿写成可用）
+
+用用户原始代码建了 `org.harmonios.navigationstack.path` 探针：
+
+- ✅ 首页 `NavigationStack` + 4 个按钮正立渲染。
+- ✅ 点 `Push Detail 1` 后详情页确实渲染出来（约 4–5s）。
+- ❌ 详情页按钮全部无响应。`hitTest` 停在
+  `UIViewControllerWrapperView`，没有落到它唯一的子视图
+  `NavigationStackHostingView`（后者 frame `0,0,363.5x817`、
+  hidden=0、alpha=1、interaction=1）。
+- ❌ 该 pushed hosting view 的 `-[UIView window]` 返回 `nil`，
+  说明推入的 VC 没有被真正挂进 window，转场没有收尾。
+- ❌ 导航栏 frame 从 y=0 开始（`SwiftUI.UIKitNavigationBar`
+  `0,0,363.5x96`），于是标题压在鸿蒙状态栏上；返回按钮也不出现。
+  运行时代码里没有任何 `safeAreaInsets` / `statusBarManager` 处理，
+  所以用户猜的 safe area 方向正确。
+
+试过但**无效**（已回退，不要再重复）：
+
+- 把 `touch.view` 手动改到 hosting view：`sendEvent:` 内部会重新
+  hitTest 并覆盖回 wrapper。
+- 在 `sendEvent:` 前后 `[UIView setAnimationsEnabled:NO]`：详情页
+  仍然没有返回按钮、按钮仍然不响应。
+
+下一步应查「推入的 VC 为什么没进 window」：要么让宿主真正驱动
+CA 转场完成，要么让 SwiftUI/UIKit 在无动画路径下完成
+`viewDidAppear`，而不是继续在 hitTest 上打补丁。
+
+### 本轮操作备忘
+
+- 设备 `10.0.0.140:37269`；每次重跑前 `hdc shell aa force-stop
+  fun.oboard.hamintosh`，否则会出现「已占用两个 iOS 应用会话」。
+- 截图：`hdc shell snapshot_display -f /data/local/tmp/x.jpeg` +
+  `hdc file recv`；点击：`hdc shell uinput -T -c <物理像素>`。
+- 只改 native 代码时必须 `harmonios setup runtime --force` 重装
+  `hmruntime`；只跑 `harmonios build` 不会更新运行时。
+- 固件卷 `/Volumes/Rave24A437.D28OS` 用完后 `hdiutil detach`。
+
+## 2026-11-27 鸿蒙工作台：自包含投屏 + 可拖动浮窗
+
+用户要求工作台脱离另两个插件（`@nszzj/dsh-scrcpy-core` 与
+`@nszzj/dsh-hos-scrcpy`）的依赖，并修复顶部：顶部可拖动窗口、左上角
+DeepSeek 菜单图标保持可见。先确认了两种多义：依赖是「完全自包含」
+还是「删掉投屏」，窗口是「工作台浮窗」还是「整个 DSH 窗口」；用户选
+前者，即自包含 + 工作台浮窗。
+
+### 改动
+
+- `tools/harmony-workbench-dsh/resources/`：从已装 scrcpy 插件复制
+  `jmuxer.min.js`（34KB）、`hosScrcpy-1.0.18-beta.jar`（18MB）、
+  `out/*.class` 与两份 MIT 第三方声明。工作台不再读取别的插件目录。
+- 新增 `mirror-service.js`：自带 Java/hdc 解析（优先用本插件的
+  `hdc-compat.js` 解决 `HDC_SERVER_PORT=7035` 与 SDK 默认 8710 的差
+  异）、sidecar 启停与 ready 端口解析、`snapshot_display` 截图、
+  `uitest uiInput`/`uinput` 文本注入、设备清单。
+- `index.js` 把 `mirror:env`、`mirror:devices`、`jmuxer:source`、
+  `device:connect/disconnect`、`ctl:input`、`shot:capture` 接到本机
+  RPC `/harmony-workbench/rpc`；`createRpcHandler(service, mirror)`
+  保持旧单参调用兼容。
+- `client.js` 删除 `/dsh-scrcpy/rpc`、`device:focus`、AI 手势队列轮询
+  （`ctl:preview`/`ctl:dequeue`）与绿点预览，全部改走工作台 RPC；
+  `package.json` 的 client `inject` 去掉 `@nszzj/dsh-scrcpy-core`。
+- 工作台从 `main` 面板改为 `shell.overlay` 浮窗：顶部 `.hmos-header`
+  即拖拽手柄（跳过 button/select/input），左侧栏入口仍保留，进入时
+  自动打开浮窗。默认位置避开左上角，拖动时把左边界钳在 72px，
+  保证 DeepSeek 菜单图标可见；另有「重置位置」和「收起浮窗」。
+  `main` 面板改为启动器卡片（可重开浮窗、返回对话）。
+- 用户随后要求「精简、做成 iPhone Simulator 那样、可调节悬浮窗大小」：
+  双栏改为模拟器式单栏——手机画面带黑色圆角边框居中显示，底部一条
+  紧凑控制条；应用列表收进抽屉（顶部按钮开关）。标题栏改为紧凑条
+  （状态点 + 设备名 + 设备下拉 + 应用/刷新/重置/收起）。浮窗默认
+  460×720，八向缩放手柄（四边 + 四角），最小 360×460，位置与尺寸
+  都钳在视口内；重置按钮同时恢复默认位置和尺寸。清掉了不再使用的
+  双栏/标题栏 CSS 与 `scaleText`。
+  用户又指出比例和观感问题：原因是画面容器用 `flex:1` 被拉伸，
+  改为按 19.5:9 计算并加圆角黑边框/灵动岛/底部横条，收到
+  sidecar 的 `size`/SPS 尺寸后再用真实比例重算；底部控制条改为
+  圆角卡片式停靠栏。
+- 用户接着质疑「怎么还要 java」：改为**纯 hdc** 方案，彻底去掉 Java、
+  18MB jar、class 与 JMuxer。画面由 `snapshot_display` + `file recv`
+  轮询 JPEG（约 1fps），点击/滑动/按键/输入由 `hdc uitest uiInput` 注入；
+  客户端把视频+WebSocket 换成 `<img>` + `frame:peek` 轮询。真机验证：
+  1272x2860、87823 字节、aspect 2.248。
+- **比例坑**：`snapshot_display -w 600` 只改宽度、高度仍是 2860，得到
+  600x2860 的拉伸图——这正是用户说的「手机比例有问题」。必须用设备
+  原生尺寸，不要传 `-w`。JPEG 尺寸由精简的 SOF 解析器读出再驱动外框。
+
+### 验证与恢复
+
+- `npm test` 32 项通过（新增 3 项：mirror RPC 路由、未知方法、
+  内置资源可读）；`npm run check` 通过。
+- 真实 HTTP 端到端：`mirror:env` 返回 JAVA_HOME 下的 java 与内置
+  jar 资源可用、hdc 走本插件 `hdc-compat.js`；`jmuxer:source`
+  返回 34524 字节；空 SN 的 `device:connect` 明确报「缺少设备 SN」。
+- **未验证**：真机投屏首帧与浮窗拖动的视觉表现。Host 代码改动需
+  重启 DeepSeek Harness 才生效；client 改动在本工作区没有
+  `pnpm run dev:web` 监听，需要刷新页面。重启/刷新前页面会调用旧
+  Host 不认识的新 RPC 并报「未知 RPC method」，属预期。
+- 恢复方法：停用/卸载两个 scrcpy 插件不影响工作台；若需恢复旧
+  行为，撤销本插件改动并重启。内置资源版权声明在
+  `resources/THIRD_PARTY_NOTICES*.md`。
+
 ## 2026-11-27 后续：SwiftUI 位图上下颠倒已修复，符号资源必须与客体同版本
 
 用户指出 SwiftUI `Label(systemImage:)` 的勾选图标上下颠倒。判断正确：
@@ -27,7 +530,8 @@ SwiftUI 的位图层因此从未被校正，CGImage 原样进入 CARenderer 而�
 
 ### 修复
 
-`scene_refresh.cpp` 增加 `LayerDeclaresFlippedContents`，守卫改为
+`scene_refresh.cpp` 增加统一判定
+`LayerNeedsImageOrientationCorrection`，守卫改为
 「`contentsAreFlipped` 为真，且（delegate 是 UIImageView，或层类名
 恰为 `SwiftUI.ImageLayer`）」。`RememberPreparedGuestImage` 用同一
 条件登记，否则非 UIKit 层每帧都会重复反射。
@@ -56,6 +560,16 @@ Prepared image orientation guest=1000 count=1 pixels=44x44 layer=SwiftUI.ImageLa
 回归仍只有 `1785x4` 轨道和 `151x151` 滑块两次 UIKit 转换。本地
 运行时套件 271 项通过、3 项按环境跳过；转换器 72 项单测及 10 项
 集成测试通过。
+
+最后一次收紧曾发现重构误删了 UIKit 原有的 `contentsAreFlipped` 守卫。
+现由同一函数先检查该守卫，再分派到 `UIImageView` 或
+`SwiftUI.ImageLayer`，两条路径不会再出现判定漂移。重新构建 HAP/HSP、
+执行 `setup runtime --force` 后，真机复跑
+`artifacts/swiftui-symbol-orientation.rerun.1795749826/`：
+转换日志仍为一次 `pixels=44x44 layer=SwiftUI.ImageLayer`，
+`checkmark.jpeg` 中实心勾正立，目标会话为
+`imageOrientationConversions=1`、`backingRasterConversions=0`、
+`terminalSignal=0`。
 
 ### 当前构建固定真机基准
 

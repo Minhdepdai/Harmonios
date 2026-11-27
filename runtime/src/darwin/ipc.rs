@@ -472,9 +472,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
+                3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
+        || (id == 3458 && process.ports.has_receive(remote))
         || (matches!(id,3616 | 3617 | 3618) && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
@@ -608,6 +609,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             // The newly created thread was never delivered to the guest. Roll
             // back its registry entry and send right instead of leaking it.
             process.thread_objects.abandon(process, word(&reply, 28));
+        }
+        if id == 3457 && is_complex {
+            process.ports.discard_unpublished(word(&reply, 28));
+        }
+        if id == 3458 && is_complex {
+            process.ports.deallocate(0x103);
         }
         Some(0x10004008)
     } else {
@@ -2367,6 +2374,111 @@ mod tests {
         assert_eq!(process.ports.modify_send_refs(0x103, -1), 0);
         assert!(!process.ports.has_send(0x103));
         assert_eq!(process.ports.modify_send_refs(local, -1), 17);
+    }
+
+    #[test]
+    fn task_identity_token_returns_a_transferable_send_right() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        for (offset, value) in [
+            (0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0x2_0000_0003, (24 << 32) | 0x1513,
+                (u64::from(local) << 32) | 0x103, 3457 << 32,
+                u64::from(local) << 32, 48, 0],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        let token = word(&memory, 28);
+        assert_eq!((word(&memory, 0), word(&memory, 4), word(&memory, 12), word(&memory, 20)),
+            (0x8000_1200, 40, local, 3557));
+        assert_eq!((word(&memory, 24), word(&memory, 36), frame.result[0]),
+            (1, 17 << 16, 0));
+        assert!(process.ports.has_send(token));
+        let reply = process.ports.construct(0x1000).unwrap();
+        for (offset, value) in [
+            (0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&crate::mig::NDR);
+        memory[32..36].copy_from_slice(&0u32.to_le_bytes());
+        let mut frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0x2_0000_0003, (36 << 32) | 0x1513,
+                (u64::from(reply) << 32) | u64::from(token), 3458 << 32,
+                u64::from(reply) << 32, 48, 0],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!((word(&memory, 4), word(&memory, 20), word(&memory, 28)),
+            (40, 3558, 0x103));
+        assert!(process.ports.has_send(0x103));
+        memory[4..8].copy_from_slice(&25u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), Some(0x10000010));
+        assert!(process.ports.has_send(token));
+        memory[4..8].copy_from_slice(&36u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&0x777u32.to_le_bytes());
+        frame.arguments[3] = (u64::from(reply) << 32) | 0x777;
+        assert_eq!(message2(&process, &frame), None);
+    }
+
+    #[test]
+    fn identity_token_copyout_failure_rolls_back_transferable_rights() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write_failure);
+        assert!(process.ports.acquire_send(0x103));
+        let local = process.ports.construct(0x1000).unwrap();
+        for (offset, value) in [
+            (0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0x2_0000_0003, (24 << 32) | 0x1513,
+                (u64::from(local) << 32) | 0x103, 3457 << 32,
+                u64::from(local) << 32, 48, 0],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0x10004008));
+        assert_eq!(process.ports.allocate_receive(), Some(0x507));
+        process.ports.deallocate(0x507); // The rolled-back token released slot 0x200.
+
+        process.copy_out = Some(write);
+        assert_eq!(message2(&process, &frame), Some(0));
+        let token = word(&memory, 28);
+        let reply = process.ports.construct(0x1000).unwrap();
+        for (offset, value) in [
+            (0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&crate::mig::NDR);
+        memory[32..36].copy_from_slice(&0u32.to_le_bytes());
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0x2_0000_0003, (36 << 32) | 0x1513,
+                (u64::from(reply) << 32) | u64::from(token), 3458 << 32,
+                u64::from(reply) << 32, 48, 0],
+            ..Default::default()
+        };
+        process.copy_out = Some(write_failure);
+        assert_eq!(message2(&process, &frame), Some(0x10004008));
+        assert_eq!(process.ports.modify_send_refs(0x103, -1), 0);
+        assert!(!process.ports.has_send(0x103));
     }
 
     #[test]

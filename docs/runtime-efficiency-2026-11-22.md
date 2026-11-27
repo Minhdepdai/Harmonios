@@ -12896,16 +12896,26 @@ SwiftUI 的位图层不满足这个条件，CGImage 以原行序进入 CARendere
 
 ### 修法
 
-选择条件改为：`contentsAreFlipped` 为真，且 layer 类名恰为
-`SwiftUI.ImageLayer`，或 delegate 是 `UIImageView`。不能只用
+选择条件改为统一函数
+`LayerNeedsImageOrientationCorrection`：先要求
+`contentsAreFlipped` 为真，再接受 layer 类名恰为
+`SwiftUI.ImageLayer` 或 delegate 是 `UIImageView`。不能只用
 `contentsAreFlipped`：第 99 轮已经实测它对几乎所有层返回真。
 
 `RememberPreparedGuestImage` 必须使用同一条件，否则非 UIKit 层每次
 walk 都会重复反射。
 
 真机：`Prepared image orientation ... pixels=44x44 layer=SwiftUI.ImageLayer`，
-只转换一次。冷恢复显示实心勾，点选后是无心圆，文件 `completed`
+只转换一次。冷恢复显示实心勾，点选后是空心圆，文件 `completed`
 同步，运行中更新没有逐帧翻转。
+
+重构后还发现 UIKit 分支一度漏掉原有 `contentsAreFlipped` 守卫。最终
+实现将守卫和两类图层分派放进同一个函数，避免 UIKit 与 SwiftUI 条件
+漂移。重新构建并强制安装当前 HAP/HSP 后，复跑
+`artifacts/swiftui-symbol-orientation.rerun.1795749826/`，实心勾
+截图正立；日志为一次 `44x44 SwiftUI.ImageLayer` 转换，目标会话
+`imageOrientationConversions=1`、`backingRasterConversions=0`、
+`terminalSignal=0`。
 
 ### 同时发现并修正的资源版本陷阱
 
@@ -12965,3 +12975,140 @@ surface 或发送客体启动请求。三次原始 trace、启动回执与 `summ
 49.5s。应先给客体初始化、SwiftUI 首次布局、scene attach 和首帧提交
 分别打设备单调时钟标记，再决定优化 dyld/cache 执行、主线程调度还是
 CARenderer 提交。
+
+## 第 112 轮：首帧偏红黄 + 文字 180° 的根因与修复
+
+### 用户报告与复现
+
+用户纠正了「图标颠倒已修复」的结论：**第一帧渲染一直有问题，偏红黄，
+文字全部上下颠倒**。三次冷启动 `org.harmonios.tasklist.swiftui` 复现
+一次（`artifacts/repro3.1795758960/run3.jpeg`），另有一次在
+`artifacts/baseline-packing2.1795758440/01-loaded.jpeg`。
+
+像素证据（同一区域 `x60..760, y250..420`）：
+
+| 帧 | 标题字形主色 | 蓝色强调色 | 字形方向 |
+|---|---|---|---|
+| 好帧 | `(0,0,0)` | `(0,136,254)` | 正立 |
+| 坏帧 | `(251,0,0)` | `(255,255,135)` | 旋转 180° |
+
+布局位置没有变（标题仍在左上、Add 仍在右、列表行仍在左），所以不是
+整帧上下翻转，而是每个字形位图自身被倒着贴上去。
+
+### 根因
+
+坏帧和好帧走的是同一条代码路径，日志完全一致：
+
+```
+Center pixel (160, 240) BGRA=0,0,0,0
+CARenderer red-dominant pixels count: 0
+rendering view hierarchy via renderInContext: width=1272 height=2860
+Quartz RGBA to top-left BGRA conversion=1
+hm_harmony_surface_present_bgra returned: success=1 status=frame-presented
+Prepared image orientation guest=1000 count=1 pixels=44x44 layer=SwiftUI.ImageLayer
+```
+
+差别只在**取快照的时刻**：`CARenderer` 首帧没有任何可见像素，兜底
+`renderInContext:` 在 SwiftUI 尚未把字形位图和 tint 装进层树时就
+rasterize 并 present。首帧被接受后场景立即 idle
+（`scenePaints=1`、`idleDirtyStreak` 单调增长），没有任何后续重绘，
+坏帧就永久留在屏幕上。
+
+决定性实验：在坏帧上点一下空白处，`guestTapCompleted` 把
+`sceneUpdatePaintCountdown` 设为 60，同一次 walk 重画后立刻变正
+（`artifacts/repro3.1795758960/after-tap.jpeg`）。层树没坏，是首帧
+取早了。
+
+### 修法
+
+`native/platform/execution_probe/scene_render.cpp`：兜底快照 present
+成功且 `scenePaints==0` 时
+
+```cpp
+CurrentSession().sceneNeedsFrame.store(true);
+CurrentSession().sceneUpdatePaintCountdown = 3;
+```
+
+`SceneBeforeWaiting` 的门（`!activityAdvanced && !sceneNeedsFrame`）
+因此放行，稳定后的层树覆盖首帧。条件限定首帧，静止后不会常开重绘。
+
+### 验证
+
+- `artifacts/fixcheck.1795759467/run{1..4}.jpeg`：四次冷启动全部正立，
+  标题区域红像素 0。
+- 日志出现 `First frame came from the snapshot fallback; scheduling
+  settled repaints`，同一会话 `totalFrames` 从 1 增长到 7。
+- 回退所有实验性改动后的干净构建复验
+  `artifacts/final-verify.1795760726/01.jpeg`：红像素 0。
+
+### 顺带修掉的崩溃：UIKitCore 资源
+
+Push 首次触发
+`The UIKit artwork manager should never be nil ... UIKit_Artwork.bundle
+inside UIKitCore.framework is missing.`，guest sysroot 里没有
+`UIKitCore.framework`。已在 `FIRMWARE_RESOURCE_TREES` 加入
+`Artwork.bundle`（51 文件）与 `BoundingPathData.bundle`（4 文件），
+`setup runtime --force` 后设备 55 个文件齐全，崩溃消失。
+
+### 仍阻塞 Navigation 验收的两件事
+
+1. **推入的 VC 没有真正挂进 window**：pushed
+   `NavigationStackHostingView` 的 `-[UIView window]` 为 `nil`；
+   `window hitTest:` 停在 `UIViewControllerWrapperView`，详情页按钮
+   全部收不到触摸。手动改 `touch.view` 会被 `sendEvent:` 内部重算
+   覆盖；`[UIView setAnimationsEnabled:NO]` 也无效（两条都已回退）。
+2. **safe area 未处理**：`SwiftUI.UIKitNavigationBar` frame 从 y=0
+   开始（`0,0,363.5x96`），标题压在鸿蒙状态栏上，返回按钮不出现。
+   运行时代码里没有任何 `safeAreaInsets` / `statusBarManager` 处理。
+
+结论：**NavigationStack 能渲染首页和详情页，但还不能算可用**。
+
+## 2026-11-27 当前构建的冷启动与触摸延迟
+
+证据目录 `artifacts/latency-current.1795761922/`。Navigation 三次冷启动
+均通过：Ability 创建到首帧中位 50,005.58ms、最近秩 P95 50,682.27ms；
+App 指令入口到首帧中位 48,732.39ms，dyld 入口到 App 入口中位
+930.94ms，Ability 创建到 surface 中位 235.17ms。等待仍集中在 App
+入口之后，尚无优化结果。
+
+同构建单次触摸中，松手到 `navigationArrived` 为 2,964.25ms，回调到
+首个诊断采样呈现帧为 1,412.56ms，松手到该帧合计 4,376.81ms。该帧
+时间包含诊断采样限制，不代表最早可见像素变化。原始数据在
+`interaction/timing.json` 与 `interaction/collect/system.log`。
+
+### NavigationStack path 的安全区对照（未修复）
+
+`artifacts/navigation-controller-diagnostics/`、
+`navigation-safe-area*`、`navigation-geometry/`、
+`navigation-window-inset-setter/`、`navigation-scene-safe-area/` 保存逐轮
+设备日志。根 UIHostingController 设置 additional insets 后读到
+48/28，SwiftUI.UIKitNavigationController 和 NavigationStackHostingController
+读到 0。全局 hook 虽能使子级读到 48/28，但标题 frame 仍从 0 开始且 Push
+无响应。窗口私有 setter 和 mutable scene settings 的安全区入口也均未能
+把值传给控制器，所有无效实验已撤回。当前未宣称 safe area 或返回按钮
+修复。详见 development-state 的 15:34 条目。
+
+## 2026-11-27 新布局的两次冷启动基准
+
+证据目录 `artifacts/latency-layout.1795771174/`，使用当前
+`tools/converter/target/release/harmonios`，两次冷启动均有合法首帧。
+Ability 到首帧为 54,873.58ms 和 55,510.69ms，中位 55,192.14ms，
+较此前基线没有改善，不能称为性能优化。
+
+新增场景阶段由同一 CLOCK_MONOTONIC 采样：
+
+| 阶段 | 第一次 | 第二次 |
+|---|---:|---:|
+| scene.begin → window | 14,634.52ms | 14,798.55ms |
+| scene.begin → InspectWindow 返回 | 34,024.05ms | 34,856.51ms |
+| dyld 入口 → App 指令入口 | 776.27ms | 782.02ms |
+
+固定脚本 `tools/run_guest_cold_benchmark.py` 已把 window 与 inspected
+两次 native 时间戳加入每个 trial 的 timings，与既有首帧绑定同一
+run ID。下一次优化应缩小这两段后重新跑同一脚本。
+
+独立 guest 的 ArkUI Column + padding + layoutWeight 已把 surface 从
+2860px 缩到 2594px，原生 window 为 363.43x741.14，首屏标题避开
+状态栏。这只修好了画布尺寸。Navigation Push 后 navigation bar 和
+UINavigationTransitionView 已挂在 window，详情页顶层 HostingView 的
+superview 存在但 window 仍为空，详情页输入和返回仍待修。

@@ -695,6 +695,10 @@ const FIRMWARE_RESOURCE_FILES: &[&str] = &[
 /// `Label(systemImage:)`: `NamedImage` traps when `SFSCoreGlyphsBundle` is
 /// nil, and a missing glyph catalog renders a wrong symbol silently.
 const FIRMWARE_RESOURCE_TREES: &[&str] = &[
+    // NavigationStack artwork is loaded by the same UIKitCore build as the
+    // guest. Keep both bundles beside that build's other firmware resources.
+    "System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle",
+    "System/Library/PrivateFrameworks/UIKitCore.framework/BoundingPathData.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphs.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPriority.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPrivate.bundle",

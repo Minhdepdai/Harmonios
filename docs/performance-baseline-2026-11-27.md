@@ -40,6 +40,20 @@ ConnectionContext 到返回空 scene 约 10.4 秒，随后仍调用
 `initWithSession:connectionOptions:`。在修改前记录各分支的时间，
 确认它对正常首帧无贡献后，才可移除并跑同一基准。
 
+### 场景构造对照已否定交换假设
+
+交换工厂与初始化器的三次启动均无有效帧，证据保存在
+`artifacts/navigation-scene-initializer-20261127/`。原顺序补充分段计时
+后，工厂本次返回非空 scene，耗时 10.185 秒，initializer 未执行。
+因此当前没有删除工厂的依据。此前负数 scene 数据来自旧宿主日志。
+新收集入口要求 `debug collect --pid <本次启动 PID>`，并匹配本次
+`benchmarkRun` 与 PID。缺标记或宿主变化均失败。
+
+当前对照限制 `InspectWindow` 的完整 Tree 打印和文字重栅格化，首次
+保留，30 秒内重复检查跳过。原始结果写入
+`artifacts/navigation-dedup-diagnostics-20261127-r2/`，三次结果未完成前
+不能称为优化。
+
 ## 触摸到内容变化
 
 `tools/benchmark_toggle_interaction.py` 串联冷启动 CLI 报告和原始

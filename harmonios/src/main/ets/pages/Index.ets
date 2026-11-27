@@ -4,6 +4,8 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { productViewManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { zlib } from '@kit.BasicServicesKit';
+import { picker } from '@kit.CoreFileKit';
 import { SymbolGlyphModifier, uiMaterial } from '@kit.ArkUI';
 import { loadRuntime, RuntimeExports, ProbeResult } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
@@ -68,6 +70,14 @@ interface AppItem {
   isRunnable: boolean;
 }
 
+interface InspectedIpa {
+  bundleId: string;
+  name: string;
+  executable: string;
+  directory: string;
+  architecture: string;
+}
+
 @Entry
 @Component
 struct Index {
@@ -85,6 +95,213 @@ struct Index {
   @State activeAppRunning: boolean = false;
   @State appsList: AppItem[] = [];
   @State shortcutBusyId: string = '';
+  @State ipaInspectionVisible: boolean = false;
+  @State ipaInspectionStatus: string = '';
+  @State ipaInspectionBusy: boolean = false;
+  @State ipaPickerActive: boolean = false;
+  private inspectedIpa?: InspectedIpa;
+  private ipaInspectionGeneration: number = 0;
+  private lastInspectedIpaWork?: string;
+
+  @Builder
+  private ipaInspectionSheet() {
+    Column({ space: 20 }) {
+      Text('Install IPA')
+        .fontSize(22)
+        .fontWeight(FontWeight.Bold)
+        .fontColor($r('app.color.text_primary'))
+      if (this.ipaInspectionBusy) {
+        LoadingProgress()
+          .width(30)
+          .height(30)
+      }
+      Text(this.ipaInspectionStatus)
+        .fontSize(14)
+        .fontColor($r('app.color.text_secondary'))
+        .lineHeight(22)
+        .width('100%')
+      Button(this.inspectedIpa ? 'Continue to install' : 'Choose IPA')
+        .width('100%')
+        .enabled(!this.ipaInspectionBusy)
+        .onClick(() => {
+          if (this.inspectedIpa) {
+            this.deployInspectedIpa();
+          } else {
+            this.ipaInspectionVisible = false;
+            this.inspectSelectedIpa();
+          }
+        })
+      if (this.inspectedIpa) {
+        Button('Choose another IPA')
+          .width('100%')
+          .backgroundColor($r('app.color.inset_background'))
+          .fontColor($r('app.color.text_primary'))
+          .enabled(!this.ipaInspectionBusy)
+          .onClick(() => {
+            this.ipaInspectionVisible = false;
+            this.inspectSelectedIpa();
+          })
+      }
+    }
+    .width('100%')
+    .padding(24)
+  }
+
+  private inspectSelectedIpa(): void {
+    if (this.ipaPickerActive) return;
+    this.ipaPickerActive = true;
+    const generation = ++this.ipaInspectionGeneration;
+    this.ipaInspectionVisible = true;
+    this.ipaInspectionBusy = true;
+    this.ipaInspectionStatus = 'Select an IPA to check its contents.';
+    this.inspectedIpa = undefined;
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const options = new picker.DocumentSelectOptions();
+    options.fileSuffixFilters = ['iOS application archive|.ipa'];
+    options.maxSelectNumber = 1;
+    new picker.DocumentViewPicker(context).select(options).then(async (uris) => {
+      if (generation !== this.ipaInspectionGeneration) return;
+      if (uris.length === 0) {
+        this.ipaInspectionBusy = false;
+        this.ipaInspectionVisible = false;
+        return;
+      }
+      hilog.info(0x484d, 'Harmonios', 'IPA selection returned %{public}s', uris[0]);
+      this.ipaInspectionStatus = 'Checking the IPA package...';
+      const work = `${context.filesDir}/ipa-inspection/selected`;
+      const archive = `${work}/App.ipa`;
+      const output = `${work}/Payload`;
+      this.cleanupIpaWork(work);
+      fs.mkdirSync(work, true);
+      fs.mkdirSync(output, true);
+      hilog.info(0x484d, 'Harmonios', 'IPA inspection work directory created at %{public}s', work);
+      const selected = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
+      try {
+        fs.copyFileSync(selected.fd, archive);
+      } finally {
+        fs.closeSync(selected);
+      }
+      hilog.info(0x484d, 'Harmonios', 'IPA archive copied');
+      await zlib.decompressFile(archive, output);
+      hilog.info(0x484d, 'Harmonios', 'IPA archive extracted');
+      // decompression's output argument is treated as a ZIP root, so the
+      // archive's own Payload directory is retained underneath it.
+      const payload = fs.listFileSync(output).includes('Payload') ? `${output}/Payload` : output;
+      const applications = fs.listFileSync(payload).filter((name) => name.endsWith('.app'));
+      if (applications.length !== 1) throw new Error('Expected exactly one Payload/*.app directory.');
+      const bundleDirectory = `${payload}/${applications[0]}`;
+      const infoPath = `${bundleDirectory}/Info.plist`;
+      if (!fs.accessSync(infoPath)) throw new Error('The application has no Info.plist.');
+      const infoBytes = fs.readTextSync(infoPath);
+      if (infoBytes.startsWith('bplist00')) {
+        throw new Error('This IPA uses a binary Info.plist. Deployment inspection will be added in the toolchain.');
+      }
+      const identifier = infoBytes.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+      const executable = infoBytes.match(/<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+      const name = infoBytes.match(/<key>CFBundleDisplayName<\/key>\s*<string>([^<]+)<\/string>/)?.[1] ||
+        infoBytes.match(/<key>CFBundleName<\/key>\s*<string>([^<]+)<\/string>/)?.[1] || executable;
+      if (!identifier || !executable || !name) throw new Error('Info.plist is missing its bundle ID, name or executable.');
+      if (identifier === '$(PRODUCT_BUNDLE_IDENTIFIER)' || executable.includes('$(')) {
+        throw new Error('The IPA contains unresolved Xcode build variables. Export an archived application.');
+      }
+      const executablePath = `${bundleDirectory}/${executable}`;
+      const file = fs.openSync(executablePath, fs.OpenMode.READ_ONLY);
+      let header: ArrayBuffer;
+      try {
+        header = new ArrayBuffer(8);
+        fs.readSync(file.fd, header, { offset: 0, length: 8 });
+      } finally {
+        fs.closeSync(file);
+      }
+      const headerWords = new Uint32Array(header);
+      const magic = headerWords[0];
+      const cpu = headerWords[1];
+      const arm64 = magic === 0xfeedfacf ? cpu === 0x0100000c :
+        magic === 0xbebafeca ? headerWords[2] === 0x0c000001 : false;
+      if (!arm64) throw new Error('The executable does not contain a supported ARM64 image.');
+      const installed = this.appsList.find((app) => app.bundleId === identifier);
+      if (installed) {
+        this.ipaInspectionVisible = false;
+        this.ipaInspectionBusy = false;
+        this.openInstalledApp(installed, true);
+        return;
+      }
+      this.inspectedIpa = { bundleId: identifier, name, executable, directory: bundleDirectory,
+        architecture: magic === 0xbebafeca ? 'ARM64 universal executable' : 'ARM64 executable' };
+      this.cleanupIpaWork(this.lastInspectedIpaWork);
+      this.lastInspectedIpaWork = work;
+      this.ipaInspectionStatus = `${name}\n${identifier}\nARM64 executable verified`;
+      this.ipaInspectionBusy = false;
+      hilog.info(0x484d, 'Harmonios', 'IPA ready for computer installation: %{public}s', identifier);
+    }).catch((error: BusinessError) => {
+      if (generation !== this.ipaInspectionGeneration) return;
+      if (error.code === 1000100027 || error.code === 13900042) {
+        this.ipaInspectionVisible = false;
+        this.ipaInspectionBusy = false;
+        return;
+      }
+      this.ipaInspectionStatus = `IPA check failed: ${error.message}`;
+      this.ipaInspectionBusy = false;
+      hilog.warn(0x484d, 'Harmonios', 'IPA inspection failed: %{public}d %{public}s %{public}s',
+        error.code, error.message, JSON.stringify(error));
+    }).finally(() => {
+      this.ipaPickerActive = false;
+    });
+  }
+
+  private async deployInspectedIpa(): Promise<void> {
+    const inspected = this.inspectedIpa;
+    if (!inspected) return;
+    const installed = this.appsList.find((app) => app.bundleId === inspected.bundleId);
+    if (installed) {
+      this.ipaInspectionVisible = false;
+        this.openInstalledApp(installed, true);
+      return;
+    }
+    this.ipaInspectionBusy = true;
+    this.ipaInspectionStatus = 'Waiting for the connected computer to install and open this application.\n\n' +
+      `harmonios install --selected-ipa ${inspected.bundleId} --launch`;
+    this.ipaInspectionBusy = false;
+  }
+
+  private cleanupIpaWork(work?: string): void {
+    if (!work) return;
+    try {
+      fs.rmdirSync(work);
+    } catch (error) {
+      hilog.warn(0x484d, 'Harmonios', 'IPA inspection cleanup failed: %{public}s', String(error));
+    }
+  }
+
+  private openInstalledApp(app: AppItem, restart: boolean = false): void {
+    hilog.info(0x484d, 'Harmonios', 'Opening app in Specified mode: %{public}s', app.bundleId);
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    // The home page owns an automatic diagnostics run and its preview
+    // surface. Release both before the specified ability attaches.
+    this.ensureRuntime().cancelDiagnostics();
+    this.detachRenderSurface();
+    this.ipaInspectionGeneration++;
+    this.cleanupIpaWork(this.lastInspectedIpaWork);
+    this.lastInspectedIpaWork = undefined;
+    this.inspectedIpa = undefined;
+    const want: Want = {
+      bundleName: 'fun.oboard.hamintosh',
+      abilityName: app.abilityName,
+      moduleName: app.moduleName,
+      parameters: { 'bundleId': app.bundleId, 'appName': app.name }
+    };
+    const launch = restart ?
+      context.terminateSelfWithResult({ want, resultCode: 0 }).then(() => context.startAbility(want)) :
+      context.startAbility(want);
+    launch.catch((error: BusinessError) => {
+      hilog.error(0x484d, 'Harmonios', 'Guest restart failed: %{public}d %{public}s',
+        error.code, error.message);
+      this.getUIContext().getPromptAction().showToast({
+        message: `Unable to open ${app.name}: ${error.message}`,
+        duration: 2500
+      });
+    });
+  }
 
   // Real-time / aggregated logs extracted from dyld bootstrap & guest console
   @State guestLogs: string[] = [];
@@ -701,6 +918,24 @@ struct Index {
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
+      Button({ type: ButtonType.Normal, stateEffect: true }) {
+        Row({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.plus'))
+            .fontSize(16)
+            .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
+          Text('Install IPA')
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
+        }
+      }
+      .width('100%')
+      .height(44)
+      .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+      .borderRadius(14)
+      .margin({ left: 16, right: 16, top: 8 })
+      .onClick(() => this.inspectSelectedIpa())
+
       List({ space: 12, scroller: this.appsListScroller }) {
         ForEach(this.appsList, (app: AppItem) => {
           ListItem() {
@@ -763,36 +998,7 @@ struct Index {
               .backgroundColor(app.isRunnable ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
               .enabled(app.isRunnable)
               .onClick(() => {
-                if (app.isRunnable) {
-                  hilog.info(0x484d, 'Harmonios', 'Opening app in Specified mode: %{public}s', app.bundleId);
-                  const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-                  // The home page owns an automatic diagnostics run and its preview
-                  // surface. Release both before the specified ability attaches;
-                  // otherwise its first run queues behind the home run and stays black.
-                  this.ensureRuntime().cancelDiagnostics();
-                  this.detachRenderSurface();
-                  const want: Want = {
-                    bundleName: 'fun.oboard.hamintosh',
-                    abilityName: app.abilityName,
-                    moduleName: app.moduleName
-                  };
-                  const params: Record<string, Object> = {
-                    'bundleId': app.bundleId,
-                    'appName': app.name
-                  };
-                  want.parameters = params;
-                  // Bring a singleton forward without restarting the host.
-                  // Dynamic ability isolation applies to PC/tablet; phones
-                  // require a separate Harmony bundle for each live guest.
-                  context.startAbility(want).catch((error: BusinessError) => {
-                    hilog.error(0x484d, 'Harmonios', 'Guest restart failed: %{public}d %{public}s',
-                      error.code, error.message);
-                    this.getUIContext().getPromptAction().showToast({
-                      message: `Unable to open ${app.name}: ${error.message}`,
-                      duration: 2500
-                    });
-                  });
-                }
+                if (app.isRunnable) this.openInstalledApp(app);
               })
             }
             .width('100%')
@@ -804,36 +1010,6 @@ struct Index {
           }
         })
 
-        ListItem() {
-          Button({ type: ButtonType.Normal, stateEffect: true }) {
-            Row({ space: 8 }) {
-              SymbolGlyph($r('sys.symbol.plus'))
-                .fontSize(16)
-                .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
-              Text('Install from computer')
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
-            }
-            .width('100%')
-            .height(50)
-            .justifyContent(FlexAlign.Center)
-          }
-          .width('100%')
-          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-          .borderRadius(14)
-          .shadow({ radius: 8, color: '#33000000', offsetY: 3 })
-          .onClick(() => {
-            this.getUIContext().getPromptAction().showDialog({
-              title: 'Install from computer',
-              message: 'Connect this device to your computer with HDC. From the Harmonios workspace, run:\n\nharmonios install /path/to/App.ipa --launch\n\nAfter installation, you can also open the app from this list.',
-              buttons: [{ text: 'OK', color: '#0A59F7' }]
-            }).catch((error: BusinessError) => {
-              hilog.warn(0x484d, 'Harmonios', 'Could not show installation instructions: %{public}d', error.code);
-            });
-          })
-        }
-        .margin({ top: 8 })
       }
       .width('100%')
       .layoutWeight(1)
@@ -1350,5 +1526,12 @@ struct Index {
     .width('100%')
     .height('100%')
     .backgroundColor($r('app.color.page_background'))
+    .bindSheet(this.ipaInspectionVisible, this.ipaInspectionSheet(), {
+      height: SheetSize.MEDIUM,
+      showClose: !this.ipaInspectionBusy,
+      onWillDismiss: (action: DismissSheetAction) => {
+        if (!this.ipaInspectionBusy) action.dismiss();
+      }
+    })
   }
 }

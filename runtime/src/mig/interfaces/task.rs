@@ -12,7 +12,7 @@ impl MigSubsystem for TaskSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 8000 | 8001)
+        matches!(id, 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 8000 | 8001)
     }
 
     fn dispatch(
@@ -21,11 +21,69 @@ impl MigSubsystem for TaskSubsystem {
         frame: &TrapFrame,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        if request.remote != 0x103 {
+        if request.remote != 0x103
+            && !(request.id == 3458 && process.ports.has_receive(request.remote))
+        {
             return None;
         }
         let a = frame.arguments;
         match request.id {
+            3458 => {
+                if request.size != 36
+                    || request.is_complex()
+                    || !request.has_ndr_at(24)
+                {
+                    return None;
+                }
+                if (a[6] as u32) < 40 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                // TASK_FLAVOR_CONTROL is the only task capability represented
+                // by this compatibility kernel's fixed self-task port.
+                let flavor = request.word(32)?;
+                if !process.ports.has_receive(request.remote) || flavor != 0 {
+                    return Some(MigReply::failure(4)); // KERN_INVALID_ARGUMENT
+                }
+                if !process.ports.acquire_send(0x103) {
+                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_word(&mut reply, 28, 0x103);
+                MigEncoder::write_word(&mut reply, 32, 0);
+                MigEncoder::write_word(&mut reply, 36, 17 << 16); // MOVE_SEND
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
+            }
+            3457 => {
+                if request.size != 24 || request.is_complex() {
+                    return None;
+                }
+                if (a[6] as u32) < 40 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                // task.defs: task_create_identity_token returns a send right.
+                // This compatibility kernel has no task-death notification
+                // producer, so an ordinary process-owned port carries the
+                // identity without fabricating kernel task semantics.
+                let token = match process.ports.construct(0x10) {
+                    Ok(token) => token,
+                    Err(error) => return Some(MigReply::failure(error)),
+                };
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_word(&mut reply, 28, token);
+                MigEncoder::write_word(&mut reply, 32, 0);
+                MigEncoder::write_word(&mut reply, 36, 17 << 16); // MOVE_SEND
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
+            }
             3405 => {
                 if request.size != 40
                     || !request.has_ndr_at(24)

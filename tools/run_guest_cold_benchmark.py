@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 from uuid import uuid4
 
@@ -61,8 +62,14 @@ def run_benchmark(args, output):
             opened.check_returncode()
             if 'start ability successfully' not in opened.stdout:
                 raise RuntimeError('device did not acknowledge opening the guest')
+            deadline = time.monotonic() + 10
+            while (launch_pid := find_pid()) is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('device did not report the trial host process')
+                time.sleep(0.05)
             with (trial / 'collect.log').open('w') as log:
-                collected = subprocess.run([*cli, 'debug', args.bundle, 'collect', '--device', args.device,
+                collected = subprocess.run([*cli, 'debug', args.bundle, 'collect',
+                                            '--pid', str(launch_pid), '--device', args.device,
                                             '--timeout', str(args.timeout), '--output', str(trial / 'collect')],
                                            stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout + 30)
             remote = f'/data/app/el2/100/base/{HOST}/files/benchmark-{module}-{run_id}.ndjson'
@@ -72,22 +79,59 @@ def run_benchmark(args, output):
             trace.check_returncode()
             row['timings'] = summarize([json.loads(line) for line in trace.stdout.splitlines() if line.strip()])
             # Scene checkpoints are recorded by the guest's monotonic clock.
-            # They use the same frame's native timestamp, unlike hilog times.
+            # Hilog retains earlier launches. Identify this trial's host and
+            # ignore checkpoints from every other host process.
             log_text = (trial / 'collect' / 'system.log').read_text()
+            checkpoint_log = device('hilog', '-x', '-P', str(launch_pid), '-T', 'HarmoniosBenchmark')
+            (trial / 'scene.log').write_text(checkpoint_log.stdout + checkpoint_log.stderr)
+            log_text += '\n' + checkpoint_log.stdout
+            host_pid = None
+            for line in log_text.splitlines():
+                if f'"{run_id}"' in line and 'HarmoniosSpecifiedAbility onCreate:' in line:
+                    fields = line.split()
+                    if len(fields) >= 3 and fields[2] == str(launch_pid):
+                        host_pid = launch_pid
+                        break
             scene_times = {}
-            for match in re.finditer(r'HarmoniosBenchmark: scene\.(\w+)(?: ns=(\d+))?', log_text):
-                scene_times[match[1]] = int(match[2]) if match[2] else None
-            if all(scene_times.get(key) is not None for key in ('begin', 'window', 'inspected')):
+            for line in log_text.splitlines():
+                fields = line.split()
+                if host_pid is None or len(fields) < 3 or fields[2] != str(host_pid):
+                    continue
+                match = re.search(r'HarmoniosBenchmark: scene\.(\w+) ns=(\d+)', line)
+                if match:
+                    scene_times[match[1]] = int(match[2])
+            row['timings']['sceneBeginToWindowMs'] = None
+            row['timings']['sceneBeginToInspectedMs'] = None
+            if host_pid and all(key in scene_times for key in ('begin', 'window', 'inspected')):
                 row['timings']['sceneBeginToWindowMs'] = (scene_times['window'] - scene_times['begin']) / 1e6
                 row['timings']['sceneBeginToInspectedMs'] = (scene_times['inspected'] - scene_times['begin']) / 1e6
+                if 'inspectReady' in scene_times:
+                    stages = ['inspectReady', 'layout', 'layoutComplete', 'flush', 'snapshotContext',
+                              'render', 'convert', 'present', 'inspected']
+                    row['timings']['inspectStagesMs'] = {
+                        stage: (scene_times[stage] - scene_times['window']) / 1e6
+                        for stage in stages if stage in scene_times
+                    }
+            else:
+                row['sceneCheckpointError'] = f'missing scene checkpoints for current host PID {host_pid}'
             row['hostPid'] = find_pid()
-            if collected.returncode or row['hostPid'] is None or row['timings']['abilityCreatedToFirstFrameMs'] is None:
+            if (collected.returncode or row['hostPid'] != launch_pid
+                    or row['timings']['abilityCreatedToFirstFrameMs'] is None
+                    or 'sceneCheckpointError' in row):
                 raise RuntimeError('trial did not reach a verified first frame; see collect.log')
             row['passed'] = True
-        except (KeyError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        except (KeyError, json.JSONDecodeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             row['error'] = str(error)
         results.append(row)
         (output / 'trials.json').write_text(json.dumps(results, indent=2) + '\n')
+        traces = [trial / 'trace.ndjson' for trial in output.glob('trial-*')
+                  if (trial / 'trace.ndjson').exists()]
+        summarized = subprocess.run([sys.executable, str(ROOT / 'tools/summarize_guest_benchmark.py'),
+                                     *map(str, traces)], capture_output=True, text=True)
+        if summarized.returncode:
+            (output / 'summary-error.log').write_text(summarized.stdout + summarized.stderr)
+        else:
+            (output / 'summary.json').write_text(summarized.stdout)
         print(json.dumps(row), flush=True)
     return 0 if all(row['passed'] for row in results) else 1
 
