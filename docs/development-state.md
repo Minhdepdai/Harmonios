@@ -3,6 +3,53 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+### 03:00 持续交互性能候选
+
+用户明确当前优先提升交互帧率，冷启动保持约十秒。Toggle 与 Navigation
+的真机验收必须串行，二者同屏时并行截图会互相覆盖。本轮曾因此误把
+Toggle 首页当作 Navigation 首页而拒绝启动脚本，该次不代表客体回归。
+
+正式渲染候选把两个 ObjC 桥的 selector 注册按线程缓存，CARenderer 的
+方法实现按 class/selector 缓存。每次触摸后的完整 Navigation 对象树日志
+改为 `HM_NAVIGATION_AUDIT=1` 才启用，普通输入仅保留轻量控制器判断。
+触摸中的子视图/手势遍历诊断改为 `HM_INPUT_DIAGNOSTICS` 编译开关，
+正式包不执行这些只读检查。删除前 16 次文本 backing store 的整位图墨迹
+扫描，保留像素 hash 和既有朝向修复。没有共享可写 UIKit 对象，没有开启
+已知会在 Navigation Push 后终止的 `1:continuous`。
+
+仅有 selector 缓存及导航诊断关闭时，Toggle 8/8 通过，冷启动 11.128 秒，
+松手至首帧中位 142.754 ms，回调至首帧 55.700 ms，证据
+`artifacts/frame-rate-selector-cache-20261128/`。加入 CARenderer 桥接缓存
+后 8/8 通过，冷启动 11.364 秒，松手至首帧中位 145.791 ms，回调至首帧
+54.481 ms，证据 `artifacts/frame-rate-bridge-cache-20261128/`。这一组
+没有降低总体首帧等待，不得把它写成帧率达标。正式输入诊断关闭后的
+对照及 Navigation 复验保存在 `artifacts/frame-rate-input-audit-20261128/`。
+此前对象诊断确认 `UIViewControllerWrapperView.contentView` 在该对象上
+不可使用，返回 nil。不能据此修补视图归属。多层 Push/Pop 仍未通过。
+
+关闭输入诊断的最终单目标包在 PID 53900 完成 Toggle 8/8，冷启动
+10.986 秒，松手至首帧中位 147.586 ms，证据
+`artifacts/frame-rate-stable-20261128/`。该包已经正式 setup 安装，
+没有残留双目标实验。常规首次更新没有显著缩短，不能宣称高帧率完成。
+
+CARenderer 双 target 实验在 PID 51407 取得首帧，但首次连续重绘后陷入
+大量原始 TLS SIGTRAP，点击没有新帧，验收失败。撤回该实验，差异留于
+`artifacts/frame-rate-double-buffer-20261128/double-buffer.patch`。首次
+回装时三处计数引用漏撤导致构建失败，因此设备没换包。补齐撤回后 PID
+53900 的通过结果才用于恢复。当前不能断定第二套 CARenderer 是否可用，
+下一次需先从原始陷阱的具体地址定位，不可再猜是 texture busy 或 poisoning。
+
+仅删除 texture facade 内重复 gate 的候选在 PID 56127 通过 8/8，冷启动
+11.151 秒，松手至首帧中位 144.552 ms，回调至首帧 56.465 ms；直接同步
+渲染路径仍需自行管理 gate，因此没有把这版作为提交。证据在
+`artifacts/frame-rate-readback-gate-20261128/`。下一轮可优化 Rust
+texture readback 中每帧新建的 staging buffer、command buffer 和 blit 等待，
+但须先解决 texture 生命周期和读回串行性。
+
+hilog 会话过滤后读到 guestSessionId=1000 的 sequenceNumber=0 历史项，
+据此计算得到 0 ns 间隔，不能用于 FPS。现有脚本只能报告真实首帧及
+像素验收，未保存足以计算稳定有效帧率的完整连续时间序列。
+
 ## 2026-11-28 帧率实验
 
 ### 02:26 调度失效修复及 Navigation TLS 对照

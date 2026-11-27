@@ -313,6 +313,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     "Native hit-test: responder=%{public}p class=%{public}s view=%{public}p gestures=%{public}lu",
                     container, container ? getClassName(getObjectClass(container)) : "nil",
                     targetView, callCount(callObject(touch, "gestureRecognizers"), "count"));
+#ifdef HM_INPUT_DIAGNOSTICS
                 auto auditContainer = [&](void *object) {
                     if (!object) return;
                     auto *parent = callObject(object, "_parentGestureRecognizerContainer");
@@ -369,6 +370,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     }
                 };
                 auditContainer(container);
+#endif
                 auto *ancestor = container;
                 for (unsigned index = 0; ancestor && index < 6; ++index) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -400,6 +402,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
                 type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
 
+#ifdef HM_INPUT_DIAGNOSTICS
             const auto auditGestures = [&](const char *stage, uint64_t sourceNs) {
                 timespec now {};
                 const uint64_t dispatchNs = clock_gettime(CLOCK_MONOTONIC, &now) == 0
@@ -471,6 +474,9 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             if (phase != 1) auditGestures("before", timestampNs);
             callObjects(application, "sendEvent:", event);
             if (phase != 1) auditGestures("after", timestampNs);
+#else
+            callObjects(application, "sendEvent:", event);
+#endif
             // UIApplication owns window, responder and gesture delivery.
             // Replaying the same touch through each of those layers creates
             // duplicate began sequences and corrupts recognizer touch counts.

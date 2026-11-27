@@ -68,8 +68,13 @@ struct GuestSceneCalls {
     void *selector(const char *name) const {
         // Clang declares SEL's cross-language ABI with the "strip" policy
         // (__ptrauth_objc_sel_abi); IMP function pointers authenticate below.
-        return reinterpret_cast<void *>(hm_pac_strip_data(
+        static thread_local std::unordered_map<const char *, void *> selectors;
+        const auto found = selectors.find(name);
+        if (found != selectors.end()) return found->second;
+        auto *registered = reinterpret_cast<void *>(hm_pac_strip_data(
             reinterpret_cast<uint64_t>(registerSelector(name))));
+        selectors.emplace(name, registered);
+        return registered;
     };
     GetMethodImplementation getImplementation =
         reinterpret_cast<GetMethodImplementation>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getMethodImplementation"), 0, 0));

@@ -151,6 +151,11 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
 
 void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsigned depth = 0)
 {
+    static const bool enabled = [] {
+        const char *flag = std::getenv("HM_NAVIGATION_AUDIT");
+        return flag && flag[0] == '1';
+    }();
+    if (!enabled) return;
     if (!controller || depth > 3) return;
     const char *name = calls.getClassName(calls.getObjectClass(controller));
     const auto children = calls.callObject(controller, "childViewControllers");
@@ -200,6 +205,15 @@ void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsig
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
                     "topAncestor=%{public}d class=%{public}s window=%{public}p next=%{public}p",
                     i, calls.getClassName(calls.getObjectClass(current)), calls.callObject(current, "window"), next);
+                if (!std::strcmp(calls.getClassName(calls.getObjectClass(current)),
+                        "UIViewControllerWrapperView")) {
+                    auto *content = calls.callObject(current, "contentView");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
+                        "wrapper content=%{public}p class=%{public}s parent=%{public}p nextResponder=%{public}p controller=%{public}s",
+                        content, calls.getClassName(calls.getObjectClass(content)),
+                        calls.callObject(content, "superview"), calls.callObject(current, "nextResponder"),
+                        calls.getClassName(calls.getObjectClass(calls.callObject(content, "_viewControllerForAncestor"))));
+                }
                 current = next;
             }
             auto *items = calls.callObject(controller, "navigationBar");
@@ -231,10 +245,12 @@ void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsig
                     calls.callObject(childView, "window"), calls.callCount(child, "isViewLoaded"),
                     calls.callCount(child, "_isAppearing"), calls.callCount(child, "_isDisappearing"));
                 auto *viewParent = calls.callObject(childView, "superview");
+                auto *content = calls.callObject(viewParent, "contentView");
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
-                    "stackDetail=%{public}lu viewParent=%{public}p parentWindow=%{public}p eventWindow=%{public}p",
+                    "stackDetail=%{public}lu viewParent=%{public}p parentWindow=%{public}p eventWindow=%{public}p content=%{public}p contentClass=%{public}s",
                     index, viewParent, calls.callObject(viewParent, "window"),
-                    calls.callObject(viewParent, "_eventReceivingWindow"));
+                    calls.callObject(viewParent, "_eventReceivingWindow"), content,
+                    calls.getClassName(calls.getObjectClass(content)));
             }
         }
     }
