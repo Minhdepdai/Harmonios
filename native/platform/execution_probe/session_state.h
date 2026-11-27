@@ -46,6 +46,7 @@ struct GuestSessionState {
     std::atomic<uint64_t> dyldEntryNs {0};
     std::atomic<uint64_t> appEntryNs {0};
     std::atomic<uint64_t> entryWitnessTrapCount {0};
+    std::atomic<bool> appleFramePresented {false};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     std::atomic<bool> g_guestTouchPending {0};
     // Set when the design-compatibility Info.plist patch ran: UIKit then

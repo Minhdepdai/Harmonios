@@ -71,6 +71,21 @@ is taken from the next distinct frame captured by hiperf, which can omit inlined
 The optional async CARenderer worker and the legacy first-snapshot path have
 no continuous-refresh phase markers.
 
+## Guest TLS breakpoint route on HarmonyOS ARM64
+
+The route is opt-in. To enable it for the next host process, send a file whose
+first byte is `1` with HDC `file send -b fun.oboard.hamintosh` to
+`data/storage/el2/base/files/harmonios-fast-sigtrap`. Use `0` and restart the
+host to return to standard routing. The same signed runtime HSP supports both
+settings. Keep the runtime package fixed when comparing them.
+
+The route recognizes the runtime's TLS breakpoints in the active guest's cache
+until that guest's first successful Apple frame submission to the native window.
+The saved system handler receives other breakpoints and all subsequent
+breakpoints for that guest. The kernel action keeps its flags, mask and restorer.
+The action layout mirrors the
+[OpenHarmony musl definition](https://github.com/openharmony/third_party_musl/blob/master/src/internal/ksigaction.h).
+
 For a separate touch-response gate, the Toggle verifier accepts an explicit
 `--max-callback-ms` limit. It compares the unique source release timestamp
 with `valueChanged` on the monotonic clock. A missing or ambiguous release

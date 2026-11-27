@@ -83,6 +83,12 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
         return {false, "native-window-flush-failed"};
     }
 
+    if (!replayed && (source == HM_FRAME_SOURCE_APPLE_TRANSACTION ||
+            source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT)) {
+        auto &presented = hm::probe::CurrentSession().appleFramePresented;
+        if (!presented.load(std::memory_order_relaxed))
+            presented.store(true, std::memory_order_release);
+    }
     // Record frame provenance diagnostics
     hm_frame_diagnostics_record_visibility(source, width, height, stride,
         static_cast<uint32_t>(handle->stride),

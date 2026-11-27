@@ -6,6 +6,13 @@
 #ifdef HM_SIGNAL_ROUTER_PIN_MODULE
 #include <dlfcn.h>
 #endif
+#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+#include <cstdint>
+#include <fcntl.h>
+#include <hilog/log.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace hm::probe {
 namespace {
@@ -14,11 +21,74 @@ std::array<struct sigaction, signalCount> originalActions {};
 std::atomic<const struct sigaction *> publishedActions {nullptr};
 static_assert(decltype(publishedActions)::is_always_lock_free);
 GuestSignalHandler installedHandler = nullptr;
+GuestBreakpointFilter installedFilter = nullptr;
 int initializationError = 0;
 #ifdef HM_SIGNAL_ROUTER_PIN_MODULE
 // A process handler must not point into an unloaded feature/runtime library.
 // Deliberately retain one loader reference until process exit.
 void *runtimePin = nullptr;
+#endif
+
+#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+// AArch64 OHOS rt_sigaction uses the kernel mask and an explicit restorer.
+// Preserve the action's mask, flags and restorer when changing its entry.
+struct KernelSignalAction {
+    GuestSignalHandler handler;
+    unsigned long flags;
+    void (*restorer)();
+    uint64_t mask;
+};
+static_assert(sizeof(KernelSignalAction) == 32 && offsetof(KernelSignalAction, mask) == 24);
+
+struct BreakpointRoute {
+    GuestSignalHandler systemHandler;
+    GuestSignalHandler guestHandler;
+    GuestBreakpointFilter filter;
+};
+BreakpointRoute breakpointRoute {};
+std::atomic<const BreakpointRoute *> publishedBreakpointRoute {nullptr};
+static_assert(decltype(publishedBreakpointRoute)::is_always_lock_free);
+
+void RouteBreakpoint(int number, siginfo_t *info, void *context)
+{
+    // Published before the kernel can call this wrapper. Immutable after that.
+    const auto &route = *publishedBreakpointRoute.load(std::memory_order_acquire);
+    if (!route.filter(info, context)) {
+        route.systemHandler(number, info, context);
+        return;
+    }
+    // ProbeSignal may use host calls for diagnostics during the first traps.
+    const int savedErrno = errno;
+    route.guestHandler(number, info, context);
+    errno = savedErrno;
+}
+
+void InstallBreakpointRoute(GuestSignalHandler handler, GuestBreakpointFilter filter)
+{
+    if (!filter) return;
+    const int fd = open("/data/storage/el2/base/files/harmonios-fast-sigtrap",
+        O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char enabled = '\0';
+    const auto count = read(fd, &enabled, 1);
+    close(fd);
+    if (count != 1 || enabled != '1') return;
+
+    KernelSignalAction action {};
+    if (syscall(SYS_rt_sigaction, SIGTRAP, nullptr, &action, sizeof(action.mask)) != 0 ||
+            !(action.flags & SA_SIGINFO) || (action.flags & SA_RESETHAND) ||
+            reinterpret_cast<uintptr_t>(action.handler) <= 1 || action.handler == handler) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "Guest TLS breakpoint route unavailable; using signal chain");
+        return;
+    }
+    breakpointRoute = {action.handler, handler, filter};
+    publishedBreakpointRoute.store(&breakpointRoute, std::memory_order_release);
+    action.handler = RouteBreakpoint;
+    const auto result = syscall(SYS_rt_sigaction, SIGTRAP, &action, nullptr, sizeof(action.mask));
+    OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
+        "Guest TLS breakpoint route installed=%{public}d scope=before-first-apple-frame", int(result == 0));
+}
 #endif
 }
 const struct sigaction *PreviousGuestSignalAction(int number) noexcept {
@@ -27,9 +97,9 @@ const struct sigaction *PreviousGuestSignalAction(int number) noexcept {
     for (size_t i=0;i<signalCount;++i) if (signals[i]==number) return actions+i;
     return nullptr;
 }
-int EnsureGuestSignalRouter(GuestSignalHandler handler) {
+int EnsureGuestSignalRouter(GuestSignalHandler handler, GuestBreakpointFilter filter) {
     if (!handler) return EINVAL;
-    std::call_once(initialization,[handler] {
+    std::call_once(initialization,[handler,filter] {
         // Snapshot all actions first. The handler never reads memory being
         // rewritten by sigaction, including during partial installation/failure.
         for (size_t i=0;i<signalCount;++i) {
@@ -58,9 +128,13 @@ int EnsureGuestSignalRouter(GuestSignalHandler handler) {
             return; // No retries: published snapshots remain immutable.
         }
         installedHandler=handler;
+        installedFilter=filter;
+#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+        InstallBreakpointRoute(handler, filter);
+#endif
     });
     if (initializationError) return initializationError;
-    if (handler!=installedHandler) return EINVAL;
+    if (handler!=installedHandler || filter!=installedFilter) return EINVAL;
     for (const auto number:signals) {
         struct sigaction current {};
         if (sigaction(number,nullptr,&current)) return errno;

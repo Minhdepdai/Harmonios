@@ -1,7 +1,79 @@
-# 开发续接入口（更新至2026-11-27）
+# 开发续接入口（更新至2026-11-28）
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+## 2026-11-28 客体 TLS 断点快速分流
+
+上轮 PID 15115 的 Navigation 冷启动，在场景工厂、首轮布局和首次提交
+均记录到密集的 DfxSignalHandler SIGTRAP。该设备即使已安装应用层
+`sigaction`，原系统处理器仍在它之前运行。实验保留系统的一般信号链，
+只在当前线程有活跃客体时，把 cache 私有映射中与同步 SIGTRAP 地址相符、
+操作码匹配现有 TLS hook 的断点分流给同一 `ProbeSignal`。保留原 kernel
+action 的 mask、flags 和 restorer。其他断点仍委托原处理器，不改 cache、
+真实 TLS 内容、syscall、UIView 布局或提交顺序。AArch64 HSP 默认关闭，
+仅共享私有文件 `harmonios-fast-sigtrap` 以 `1` 开头时尝试安装。
+
+签名 HSP 及本轮证据目录 `artifacts/sigtrap-route-20261128/`。宿主 signal
+router 测试两线程各 2,000 次，通过原处理器转发和拒绝覆盖检查。全量
+converter 73 单测及 10 集成测试通过。开启首次真机 PID 36339 取得
+11.430 秒有效 Navigation 首帧，截图有原 App 首页标题及全部按钮。
+同一签名 HSP 关闭和开启各三次，六次均出有效首帧，截图 OCR 均识别到
+真实 NavigationStack 首页和 Push Detail 1 按钮。开启各 PID 均有路由
+安装记录，关闭各 PID 无该记录。宿主测试覆盖原逻辑转发，真机快捷路由下
+的任意宿主崩溃尚未验收。原始 PID 数据和逐段计算在 `cold-comparison.json`。
+
+| 同机中位数 | 关闭 | 开启 |
+| --- | ---: | ---: |
+| Ability 创建到有效首帧 | 52.886 s | 10.561 s |
+| App 入口到 scene 开始 | 18.592 s | 3.633 s |
+| scene 开始到窗口 | 14.691 s | 3.283 s |
+| 场景工厂（包含于上一行） | 10.257 s | 2.174 s |
+| 首轮布局 | 11.429 s | 1.736 s |
+| 首次 CATransaction flush | 5.117 s | 0.956 s |
+| scene 开始到呈现的主线程 DfxSignalHandler SIGTRAP 日志条数 | 17,253 | 2,921 |
+
+首帧最近秩 P95 从 53.014 s 到 11.430 s。信号条数来自限流后的系统
+日志，用来确认分流，不能当作实际陷阱总数。布局和提交代码没有变化。
+
+上述 HSP 为全程分流实验。同一包 Toggle 两组各 6/6 通过（前台 3 次、
+恢复后 3 次），松手到首次观察到的呈现帧中位 1,017.98→129.93 ms，
+相邻呈现间隔中位 59.98→59.32 ms，最近秩 P95 314.25→116.35 ms。
+两组分别计入 92、111 个同会话连续间隔，色块以稳定截图验收。详见
+`toggle-comparison.json`，该收益不归入后续首帧限定版本。
+
+全程分流的双 Counter 在 PID 43765 内各自出帧，handle 1000/1001，
+两 root TID 与 cache 独立，切回 A 复用原会话。最早验证误选未在真机
+安装的 ContentMatrix A Ability，启动报 10104001。改用设备清单中
+实际存在的 `org.harmonios.dualcounter.a` 和 `.b` 后通过。
+
+全程分流未通过 Navigation 交互门槛。开启的 PID 42310 和 44721
+首页都正常，点击已送到 UIKit，PID 42310 的栈进入 Detail 1 后触发
+Darwin `abort_with_payload`。打包 cache 反汇编证实故障 BRK 前
+`mov x16, #521`。关闭组 PID 45470 可真实进入 Detail 1 并系统返回。
+保存/恢复宿主 errno 的单独候选 PID 47899 仍复现该终止。当前实现
+把分流收窄到每个 guest 第一次成功向原生窗口提交、来源为 Apple 的
+非重放帧之前。完成提交后该 guest 恢复标准信号链，保留 errno 恢复。
+
+首帧限定包 SHA-256 为
+`a355d7f6a5e0f9f379a1882516ca38cd2ee9149c23e80b0cc6896316fd1a9a0b`。
+三次冷启均出有效帧，11.515、10.714、10.875 秒。相比前述标准链控制组，
+中位 52.886→10.875 秒，降 79.4%，P95 为 11.515 秒。三个新 PID 都有
+`scope=before-first-apple-frame` 路由安装记录。PID 50055 真机进入
+Detail 1 后系统返回 Home，原图、输入日志和冷启证据在 `startup-only/`。
+
+同一个首帧限定包的 Toggle 六次均通过，含三次前后台恢复。松手到首张
+观察到的呈现帧中位 989.75 ms。96 个连续呈现间隔中位 61.90 ms，P95
+286.68 ms，对照为 59.98/314.25 ms。这一轮的主要验收收益是冷启动，
+这些稳态样本没有验证到大幅帧率提升。UIKit 双 Counter 在 PID 51128
+内分别出帧，handle 1000/1001 与 root TID 52207/52448 各自独立，返回 A
+复用原会话。`startup-only/result.json` 保存各子门槛。最终源码的
+converter 83 项、Rust runtime 314 项（3 跳过）及原生信号路由回归通过。
+
+最终包保持安装不变再做一对单次冷启，关闭为 52.798 秒，开启为
+10.546 秒，两个 PID 均有效首帧，只有开启 PID 52916 记录路由安装。
+证据在 `startup-only/same-package-off/` 与 `startup-only/device-handoff/`。
+测试机已读回开关 `1`，保留 Navigation 首页和首帧加速设置。
 
 ## 2026-11-27 22:50 Navigation 首次 Push 与多层导航边界
 

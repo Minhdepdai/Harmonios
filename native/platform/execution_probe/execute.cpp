@@ -69,7 +69,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
 #endif
     if (CurrentSession().stopRequested.load()) {result.status="execution-cancelled";return false;}
     const auto startingFrame = hm_frame_diagnostics_total_count();
-    if (const int error=EnsureGuestSignalRouter(ProbeSignal)) {
+    if (const int error=EnsureGuestSignalRouter(ProbeSignal, IsGuestCacheTlsBreakpoint)) {
         result.error=error;result.status="signal-router-unavailable";return false;
     }
 #if defined(__aarch64__)
@@ -93,6 +93,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     CurrentSession().appCodeWitnessPc.store(0, std::memory_order_relaxed);
     CurrentSession().appEntryNs.store(0, std::memory_order_relaxed);
     CurrentSession().entryWitnessTrapCount.store(0, std::memory_order_relaxed);
+    CurrentSession().appleFramePresented.store(false, std::memory_order_relaxed);
     sceneBlockingCandidates = sceneStackMatched = 0;
     lastSceneCandidateLr = lastSceneCandidateFp = 0;
     lastSceneCandidateMatched = false;
