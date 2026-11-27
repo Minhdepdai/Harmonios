@@ -39,6 +39,8 @@
 #if __has_include(<hilog/log.h>)
 #include <hilog/log.h>
 #define HM_CA_HAS_HILOG 1
+#else
+#define HM_CA_HAS_HILOG 0
 #endif
 
 // Supplied by execution_probe.cpp while an audited Apple cache is active.
@@ -75,6 +77,7 @@ int32_t hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
 #endif
 uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
+uint64_t hm_metal_objc_texture_snapshot(uint64_t texture);
 void hm_metal_objc_texture_release(uint64_t texture);
 uint64_t hm_metal_objc_texture_device(uint64_t texture);
 uint64_t hm_metal_objc_queue_clone(uint64_t queue);
@@ -253,9 +256,11 @@ void Log(const char *level, const std::string &message);
 // One-time: log a known function's runtime address so a crash PC in this
 // library can be symbolized against the local .so without /proc access.
 static const bool facadeBaseLogged = [] {
-#if defined(HM_CA_HAS_HILOG)
+#if HM_CA_HAS_HILOG
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
         "facade base marker: Log=%{public}p", reinterpret_cast<const void *>(&Log));
+#else
+    std::fprintf(stderr, "HarmoniosCARenderer host log bridge ready\n");
 #endif
     return true;
 }();
@@ -271,7 +276,7 @@ void Log(const char *level, const std::string &message)
         return flag && flag[0] == '1';
     }();
     if (!verbose && std::strcmp(level, "ERROR") != 0) return;
-#if defined(HM_CA_HAS_HILOG)
+#if HM_CA_HAS_HILOG
     OH_LOG_Print(LOG_APP, std::strcmp(level, "ERROR") == 0 ? LOG_ERROR : LOG_INFO,
         0x484d, "HarmoniosCARenderer", "%{public}s: %{public}s", level, message.c_str());
 #else
@@ -4499,10 +4504,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     // Per-region reads are therefore a net loss; the win from dirty rects
     // is on the CARenderer side (carender 365ms -> 69.5ms, draws 6 -> 2).
     if (t_deferredTextureOut) {
-        // Clone the host backend handle while the guest execution context is
-        // active. The present worker can read and release it without calling
-        // guest Objective-C from a thread with no guest trap guard.
-        const uint64_t kept = hm_metal_objc_texture_clone(Handle(target.texture));
+        // Snapshot the completed target so the renderer can reuse its own
+        // destination while the worker reads the previous frame.
+        const uint64_t kept = hm_metal_objc_texture_snapshot(Handle(target.texture));
         if (!kept) return fail("could not retain the deferred texture: " + BridgeError());
         *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
     } else {
@@ -4511,10 +4515,11 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     }
     const auto readbackDone = std::chrono::steady_clock::now();
     {
+#if HM_CA_HAS_HILOG
         using Ms = std::chrono::duration<double, std::milli>;
         const auto frames = target.frames.load(std::memory_order_relaxed);
         static unsigned renderStageLogs = 0;
-        if (renderStageLogs < 12 || (frames & 0xF) == 2) {
+    if (HM_CA_HAS_HILOG && (renderStageLogs < 12 || (frames & 0xF) == 2)) {
             ++renderStageLogs;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock", "render stages frame=%{public}llu setup=%{public}.1fms beginFrame=%{public}.1fms carender=%{public}.1fms fence=%{public}.1fms drain=%{public}.1fms getBytes=%{public}.1fms %{public}s",
                 (unsigned long long)frames, Ms(setupDone - renderEntry).count(),
@@ -4524,6 +4529,13 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
                 Ms(drainDone - drainStart).count(), Ms(readbackDone - fenceDone).count(),
                 (g_facadeProfile.sample() + " " + BridgePhaseSample()).c_str());
         }
+#else
+        const auto frames = target.frames.load(std::memory_order_relaxed);
+        const auto stageValues = std::tie(renderEntry, setupDone, beginFrameDone, carenderStart,
+            carenderDone, fenceStart, drainStart, drainDone, fenceDone, readbackDone);
+        (void)stageValues;
+        (void)frames;
+#endif
     }
     if (!t_facadeError.empty()) return fail(t_facadeError);
     if (target.frames.load(std::memory_order_relaxed) < 16) {

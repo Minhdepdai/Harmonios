@@ -615,14 +615,17 @@ bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint32_
     if (!texture) return false;
     auto &slot = session.presentSlot;
     if (!EnsurePresentWorker(session)) return false;
+    void *replaced = nullptr;
     {
         std::lock_guard<std::mutex> lock(slot.mutex);
         if (slot.pending) slot.dropped.fetch_add(1, std::memory_order_relaxed);
+        replaced = slot.texture;
         slot.texture = texture;
         slot.width = width;
         slot.height = height;
         slot.pending = true;
     }
+    if (replaced) hm_ca_renderer_release_texture(replaced);
     slot.submitted.fetch_add(1, std::memory_order_relaxed);
     slot.ready.notify_one();
     return true;
@@ -1325,12 +1328,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Deferred readback: when the presenter worker is idle, render without
     // copying pixels out and let the worker do getBytes + present. This
     // takes the 25-30ms synchronous readback off the guest main thread.
-    // Two concurrent targets: hand frame N's texture to the worker while
-    // frame N+1 renders into the second CARenderer target. inFlight caps
-    // the pipeline at two so a slow readback cannot back up the main
-    // thread behind three frames of stale animation.
-    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2 &&
-            !session.presentSlot.textureBusy.exchange(true, std::memory_order_acq_rel)) {
+    // Each submission owns an independent texture snapshot. The worker can
+    // read frame N while the single CARenderer starts frame N+1. inFlight
+    // caps this pipeline at two, so slow readback cannot build a stale queue.
+    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2) {
         session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
         const int deferredResult = hm_ca_renderer_render_layer_deferred(layer, nullptr, width, height,
@@ -1362,7 +1363,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // Deferred path failed: release the guard and fall through to the
         // synchronous render below.
         if (renderedTexture) hm_ca_renderer_release_texture(renderedTexture);
-        session.presentSlot.textureBusy.store(false, std::memory_order_release);
         session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
     const int renderResult = regionRender

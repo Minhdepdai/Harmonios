@@ -26,7 +26,7 @@ use metal2vulkan_runtime::{
     Viewport,
 };
 use std::cell::RefCell;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::time::Duration;
@@ -393,7 +393,8 @@ pub unsafe extern "C" fn hm_metal_objc_device_max_color_attachments(device: u64)
             return Ok(0);
         }
         Ok(u64::from(
-            limits.max_color_attachments
+            limits
+                .max_color_attachments
                 .min(limits.max_fragment_output_attachments)
                 .min(8),
         ))
@@ -586,6 +587,59 @@ pub unsafe extern "C" fn hm_metal_objc_texture_clone(texture: u64) -> u64 {
     })
 }
 
+/// Copy a completed BGRA render target into an independent shared texture.
+/// The returned handle can be read after the renderer reuses its destination.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_texture_snapshot(texture: u64) -> u64 {
+    use metal2vulkan_runtime::{Origin, Size};
+    protect(0, || {
+        let source = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        if source.texture_type() != TextureType::Type2D
+            || source.pixel_format() != PixelFormat::BGRA8Unorm
+            || source.storage_mode() != StorageMode::Shared
+            || source.mipmap_level_count() != 1
+            || source.array_length() != 1
+            || source.depth() != 1
+        {
+            return Err("texture snapshot requires a single shared BGRA 2D texture".into());
+        }
+        let device = source.device();
+        let mut descriptor = TextureDescriptor::texture_2d(
+            PixelFormat::BGRA8Unorm,
+            source.width(),
+            source.height(),
+            false,
+        );
+        descriptor.usage = source.usage();
+        descriptor.resource_options = source.resource_options();
+        let destination = device.new_texture(&descriptor).map_err(|e| e.to_string())?;
+        let queue = device.new_command_queue().map_err(|e| e.to_string())?;
+        let command = queue.command_buffer().map_err(|e| e.to_string())?;
+        let mut blit = command.blit_command_encoder().map_err(|e| e.to_string())?;
+        blit.copy_from_texture_to_texture(
+            source,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(source.width(), source.height(), 1),
+            &destination,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+        )
+        .map_err(|e| e.to_string())?;
+        blit.end_encoding().map_err(|e| e.to_string())?;
+        command.commit().map_err(|e| e.to_string())?;
+        command
+            .wait_until_completed_for(Duration::from_secs(60))
+            .map_err(|_| "texture snapshot timed out".to_string())?;
+        if command.status() != CommandBufferStatus::Completed {
+            return Err(command_buffer_failure(&command));
+        }
+        Ok(owned_handle(destination))
+    })
+}
+
 /// Release a texture handle. Zero is accepted.
 ///
 /// # Safety
@@ -708,14 +762,25 @@ pub unsafe extern "C" fn hm_metal_objc_probe_blit_128(texture: u64, output: *mut
         }
         let device = texture.device();
         let options = ResourceOptions::from_raw(0).map_err(|e| e.to_string())?;
-        let staging = device.new_buffer(LEN as u64, options).map_err(|e| e.to_string())?;
+        let staging = device
+            .new_buffer(LEN as u64, options)
+            .map_err(|e| e.to_string())?;
         let queue = device.new_command_queue().map_err(|e| e.to_string())?;
         let cmd = queue.command_buffer().map_err(|e| e.to_string())?;
         let mut blit = cmd.blit_command_encoder().map_err(|e| e.to_string())?;
         blit.copy_from_texture_to_buffer(
-            texture, 0, 0, Origin::new(0, 0, 0), Size::new(128, 128, 1),
-            &staging, 0, 128 * 4, LEN as u64, BlitOption::None,
-        ).map_err(|e| e.to_string())?;
+            texture,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(128, 128, 1),
+            &staging,
+            0,
+            128 * 4,
+            LEN as u64,
+            BlitOption::None,
+        )
+        .map_err(|e| e.to_string())?;
         blit.end_encoding().map_err(|e| e.to_string())?;
         cmd.commit().map_err(|e| e.to_string())?;
         cmd.wait_until_completed_for(Duration::from_secs(5))
@@ -723,7 +788,9 @@ pub unsafe extern "C" fn hm_metal_objc_probe_blit_128(texture: u64, output: *mut
         if cmd.status() != CommandBufferStatus::Completed {
             return Err(command_buffer_failure(&cmd));
         }
-        let contents = staging.contents().ok_or_else(|| "probe staging has no CPU contents".to_string())?;
+        let contents = staging
+            .contents()
+            .ok_or_else(|| "probe staging has no CPU contents".to_string())?;
         unsafe { ptr::copy_nonoverlapping(contents.as_ptr().cast::<u8>(), output, LEN) };
         Ok(0)
     })
@@ -1175,20 +1242,22 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline(
             let mut color = ColorAttachmentDescriptor::new(pixel_format);
             color.blending_enabled = info.blending_enabled != 0;
             color.source_rgb_blend_factor =
-                BlendFactor::try_from(raw(info.source_rgb_blend_factor)?).map_err(|e| e.to_string())?;
+                BlendFactor::try_from(raw(info.source_rgb_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
             color.destination_rgb_blend_factor =
                 BlendFactor::try_from(raw(info.destination_rgb_blend_factor)?)
                     .map_err(|e| e.to_string())?;
-            color.rgb_blend_operation =
-                BlendOperation::try_from(raw(info.rgb_blend_operation)?).map_err(|e| e.to_string())?;
+            color.rgb_blend_operation = BlendOperation::try_from(raw(info.rgb_blend_operation)?)
+                .map_err(|e| e.to_string())?;
             color.source_alpha_blend_factor =
                 BlendFactor::try_from(raw(info.source_alpha_blend_factor)?)
                     .map_err(|e| e.to_string())?;
             color.destination_alpha_blend_factor =
                 BlendFactor::try_from(raw(info.destination_alpha_blend_factor)?)
                     .map_err(|e| e.to_string())?;
-            color.alpha_blend_operation = BlendOperation::try_from(raw(info.alpha_blend_operation)?)
-                .map_err(|e| e.to_string())?;
+            color.alpha_blend_operation =
+                BlendOperation::try_from(raw(info.alpha_blend_operation)?)
+                    .map_err(|e| e.to_string())?;
             color.write_mask =
                 ColorWriteMask::try_from(raw(info.write_mask)?).map_err(|e| e.to_string())?;
             *slot = Some(color);
@@ -1466,10 +1535,12 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder(
             color.level = slot.level;
             color.slice = slot.slice;
             color.depth_plane = slot.depth_plane;
-            color.load_action = LoadAction::from_raw(slot.load_action).map_err(|e| e.to_string())?;
-            color.store_action = StoreAction::from_raw(slot.store_action).map_err(|e| e.to_string())?;
-            color.store_action_options =
-                StoreActionOptions::from_raw(slot.store_action_options).map_err(|e| e.to_string())?;
+            color.load_action =
+                LoadAction::from_raw(slot.load_action).map_err(|e| e.to_string())?;
+            color.store_action =
+                StoreAction::from_raw(slot.store_action).map_err(|e| e.to_string())?;
+            color.store_action_options = StoreActionOptions::from_raw(slot.store_action_options)
+                .map_err(|e| e.to_string())?;
             color.clear_color = ClearColor::new(
                 slot.clear_red,
                 slot.clear_green,
@@ -1575,7 +1646,9 @@ pub unsafe extern "C" fn hm_metal_objc_probe_bind_target_copy(encoder: u64, text
             RenderStages::FRAGMENT,
             RenderStages::FRAGMENT,
         );
-        encoder.set_fragment_texture(Some(texture), 31).map_err(|e| e.to_string())?;
+        encoder
+            .set_fragment_texture(Some(texture), 31)
+            .map_err(|e| e.to_string())?;
         Ok(0)
     })
 }
@@ -1749,6 +1822,101 @@ mod volume_texture_tests {
 
     #[test]
     #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
+    fn texture_snapshot_preserves_source_after_reuse() {
+        struct Resources {
+            device: u64,
+            source: u64,
+            snapshot: u64,
+        }
+        impl Drop for Resources {
+            fn drop(&mut self) {
+                unsafe {
+                    hm_metal_objc_texture_release(self.snapshot);
+                    hm_metal_objc_texture_release(self.source);
+                    hm_metal_objc_device_release(self.device);
+                }
+            }
+        }
+        let mut owned = Resources {
+            device: hm_metal_objc_device_create(),
+            source: 0,
+            snapshot: 0,
+        };
+        assert_ne!(owned.device, 0, "a real Vulkan device is required");
+        owned.source = unsafe { hm_metal_objc_device_new_bgra8_texture(owned.device, 2, 2, 5) };
+        assert_ne!(owned.source, 0);
+        let region = HmMetalRegion {
+            width: 2,
+            height: 2,
+            depth: 1,
+            ..Default::default()
+        };
+        let red = [0, 0, 255, 255].repeat(4);
+        let blue = [255, 0, 0, 255].repeat(4);
+        unsafe {
+            assert_eq!(
+                hm_metal_objc_texture_replace_region(
+                    owned.source,
+                    red.as_ptr().cast(),
+                    red.len(),
+                    8,
+                    16,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            owned.snapshot = hm_metal_objc_texture_snapshot(owned.source);
+            assert_ne!(owned.snapshot, 0);
+            assert_eq!(
+                hm_metal_objc_texture_replace_region(
+                    owned.source,
+                    blue.as_ptr().cast(),
+                    blue.len(),
+                    8,
+                    16,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            let mut original = [0u8; 16];
+            let mut changed = [0u8; 16];
+            assert_eq!(
+                hm_metal_objc_texture_get_bytes(
+                    owned.snapshot,
+                    original.as_mut_ptr().cast(),
+                    original.len(),
+                    8,
+                    16,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                hm_metal_objc_texture_get_bytes(
+                    owned.source,
+                    changed.as_mut_ptr().cast(),
+                    changed.len(),
+                    8,
+                    16,
+                    &region,
+                    0,
+                    0
+                ),
+                0
+            );
+            assert_eq!(original.as_slice(), red);
+            assert_eq!(changed.as_slice(), blue);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real Vulkan ICD; run explicitly with the host GPU"]
     fn render_pass_keeps_sparse_color_slots_and_independent_clears() {
         struct DeviceHandle(u64);
         impl Drop for DeviceHandle {
@@ -1780,17 +1948,37 @@ mod volume_texture_tests {
         let encoder = unsafe { hm_metal_objc_command_buffer_render_encoder(command_handle, &info) };
         assert_ne!(encoder, 0);
         assert_eq!(unsafe { hm_metal_objc_encoder_end(encoder) }, 0);
-        assert_eq!(unsafe { hm_metal_objc_command_buffer_commit(command_handle) }, 0);
-        assert_eq!(unsafe { hm_metal_objc_command_buffer_wait(command_handle, 2000) }, 0);
-        let region = HmMetalRegion { width: 2, height: 2, depth: 1, ..Default::default() };
+        assert_eq!(
+            unsafe { hm_metal_objc_command_buffer_commit(command_handle) },
+            0
+        );
+        assert_eq!(
+            unsafe { hm_metal_objc_command_buffer_wait(command_handle, 2000) },
+            0
+        );
+        let region = HmMetalRegion {
+            width: 2,
+            height: 2,
+            depth: 1,
+            ..Default::default()
+        };
         for (texture, pixel) in [(&first, [0, 0, 255, 255]), (&third, [0, 255, 0, 255])] {
             let mut bytes = [0u8; 16];
-            assert_eq!(unsafe {
-                hm_metal_objc_texture_get_bytes(
-                    texture as *const Texture as u64, bytes.as_mut_ptr().cast(), bytes.len(),
-                    8, 16, &region, 0, 0,
-                )
-            }, 0);
+            assert_eq!(
+                unsafe {
+                    hm_metal_objc_texture_get_bytes(
+                        texture as *const Texture as u64,
+                        bytes.as_mut_ptr().cast(),
+                        bytes.len(),
+                        8,
+                        16,
+                        &region,
+                        0,
+                        0,
+                    )
+                },
+                0
+            );
             assert!(bytes.chunks_exact(4).all(|actual| actual == pixel));
         }
     }

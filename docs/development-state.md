@@ -3,6 +3,39 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+### 06:38 独立纹理快照解除读回串行化
+
+读回 staging buffer/queue 的线程复用候选已实测命中，完整 Toggle 8/8 通过、
+冷启动 11.072 秒，但中位帧间隔 56.719 ms（17.63 FPS），与稳定基线无实质
+差异。该候选及临时 trace 桥已撤回，差异保存在
+`artifacts/frame-rate-retained-blit-confirmed-20261128/readback-candidate.patch`。
+
+正式采样确认全局 `textureBusy` 使 worker 读回时主线程退化为同步整帧渲染。
+新候选在 fence 完成后把 CARenderer 目标复制为独立的共享 BGRA 纹理，worker
+持有该快照读回和呈现，单套 CARenderer 即可继续绘制下一帧。没有创建第二套
+CARenderer。提交替换尚未取走的纹理时立即释放旧 handle，避免 GPU 资源积累。
+
+首次 8/8 前台与恢复验收通过，每次 SwiftUI 色块和原生滑块位置均正确。
+冷启动 10.852 秒，294 个连续帧间隔中位 25.906 ms（38.60 FPS），P95
+71.326 ms，松手至内容变化中位 129.795 ms。局部渲染快照为约 3.6–5.8 ms，
+只用于定位，不代替完整 FPS。证据
+`artifacts/frame-rate-texture-snapshot-20261128/`。真实 Vulkan 测试
+`texture_snapshot_preserves_source_after_reuse` 验证源纹理改成蓝色后快照仍
+保留红色。第二组完整对照与 Navigation 复验仍待完成，不能提前提交为稳定能力。
+
+第二组 8/8 同样通过，冷启动 10.881 秒，329 个间隔中位 26.527 ms
+（37.70 FPS），P95 91.110 ms，松手至内容变化中位 144.255 ms。证据
+`artifacts/frame-rate-texture-snapshot-recheck-20261128/`。两组均保留约十秒
+冷启动，稳定帧率约 38 FPS，但尾帧和恢复等待仍需后续优化。
+
+Navigation 首次 Push 于 16.199 秒显示 Detail 1；Detail 1 的 Push Next
+30.764 秒后仍停留在原页面。与此前相同的多层输入路由缺陷仍存在，不能标记
+Navigation 完成。证据
+`artifacts/frame-rate-texture-snapshot-navigation-20261128/interaction/`。
+主机渲染入口同时补上无 hilog 时的宏定义、日志条件及 session 链接源，
+`tests/run_ca_renderer_mac.sh 1` 已实际运行通过，日志在
+`artifacts/frame-rate-texture-snapshot-20261128/host-renderer.log`。
+
 ### 06:20 连续帧率基线与小幅呈现优化
 
 默认帧诊断此前每四次呈现扫描整张 1272x2860 像素并计算 hash。现仅保留

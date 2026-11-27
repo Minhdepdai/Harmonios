@@ -9,7 +9,8 @@ ICD="${MOLTENVK_ICD:-/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json}"
 cd "$ROOT"
 cargo build --manifest-path runtime/Cargo.toml --lib
 xcrun clang++ -std=c++17 -Wall -Wextra -Werror -Wno-unused-function \
-  native/graphics/ca_renderer_probe.cpp tests/ca_renderer_mac_host.cpp \
+  native/graphics/ca_renderer_probe.cpp native/platform/execution_probe/session_state.cpp \
+  tests/ca_renderer_mac_host.cpp \
   runtime/target/debug/libharmonios_runtime.a \
   -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics \
   -ldl -lpthread -o "$BINARY"
