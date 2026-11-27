@@ -71,6 +71,15 @@ def run_benchmark(args, output):
             (trial / 'trace-error.log').write_text(trace.stderr)
             trace.check_returncode()
             row['timings'] = summarize([json.loads(line) for line in trace.stdout.splitlines() if line.strip()])
+            # Scene checkpoints are recorded by the guest's monotonic clock.
+            # They use the same frame's native timestamp, unlike hilog times.
+            log_text = (trial / 'collect' / 'system.log').read_text()
+            scene_times = {}
+            for match in re.finditer(r'HarmoniosBenchmark: scene\.(\w+)(?: ns=(\d+))?', log_text):
+                scene_times[match[1]] = int(match[2]) if match[2] else None
+            if all(scene_times.get(key) is not None for key in ('begin', 'window', 'inspected')):
+                row['timings']['sceneBeginToWindowMs'] = (scene_times['window'] - scene_times['begin']) / 1e6
+                row['timings']['sceneBeginToInspectedMs'] = (scene_times['inspected'] - scene_times['begin']) / 1e6
             row['hostPid'] = find_pid()
             if collected.returncode or row['hostPid'] is None or row['timings']['abilityCreatedToFirstFrameMs'] is None:
                 raise RuntimeError('trial did not reach a verified first frame; see collect.log')
