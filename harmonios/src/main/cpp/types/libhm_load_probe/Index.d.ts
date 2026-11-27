@@ -81,6 +81,7 @@ export interface NetworkProbeResult {
 }
 
 export interface GuestSurfaceOptions {
+  dataRoot?: string;
   id: string; width: number; height: number; pixelRatio: number;
   top: number; left: number; bottom: number; right: number; visible: boolean;
 }

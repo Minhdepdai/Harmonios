@@ -9,7 +9,7 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosProbe,HarmoniosTouch,AppRunner,HarmoniosSignal,ManagedGuestState,RecoveryFrames";
+const DEBUG_LOG_TAGS: &str = "Harmonios,HarmoniosScene,HarmoniosCARenderer,HarmoniosGuest,HarmoniosProbe,HarmoniosTouch,AppRunner,HarmoniosSignal,ManagedGuestState,ManagedGuestStartup,RecoveryFrames";
 const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
@@ -407,7 +407,7 @@ fn save_debug_evidence(device: Option<&str>, out: &Path, no_screenshot: bool) ->
 // Managed sessions do not write the legacy synchronous compat-report.json.
 // Bind native state to current host PID, guest bundle, module and Mach-O UUID;
 // matching an executable UUID alone is insufficient for ComponentMatrix apps.
-fn managed_report(log: &str, id: &str, module: &str, uuid: &str, pid: u64) -> Option<Value> {
+fn managed_state(log: &str, id: &str, module: &str, uuid: &str, pid: u64) -> Option<Value> {
     let prefix = format!("guest={id} module={module} state=");
     let mut state = None;
     for line in log.lines() {
@@ -418,7 +418,10 @@ fn managed_report(log: &str, id: &str, module: &str, uuid: &str, pid: u64) -> Op
         if value["found"] == true && value["hostPid"] == pid && value["sourceImageUuid"] == uuid
             && value["handle"].as_u64().is_some_and(|n| n > 0) { state = Some(value); }
     }
-    let state = state?;
+    state
+}
+
+fn managed_report_from_state(log: &str, id: &str, module: &str, uuid: &str, pid: u64, state: &Value) -> Option<Value> {
     let count = state["validFrameCount"].as_u64().unwrap_or(0);
     if count == 0 && state["finished"] != true { return None; }
     let mut frames = j!({"recentFrames":[],"nativeValidFrameCount":count});
@@ -444,6 +447,29 @@ fn managed_report(log: &str, id: &str, module: &str, uuid: &str, pid: u64) -> Op
         "evidenceScope":"Native managed state and recorded frames; no legacy completion or input acceptance inferred"}))
 }
 
+fn managed_startup_error(log: &str, module: &str, pid: u64, started_ms: u64) -> Option<String> {
+    let prefix = format!("module={module} event=");
+    let event = log.lines().rev().find_map(|line| {
+        if line.split_whitespace().nth(2)?.parse::<u64>().ok()? != pid {
+            return None;
+        }
+        let (_, tail) = line.split_once("ManagedGuestStartup:")?;
+        let raw = tail.trim().strip_prefix(&prefix)?;
+        let event = serde_json::from_str::<Value>(raw).ok()?;
+        let timestamp = event["deviceMillis"].as_u64()?;
+        (timestamp >= started_ms).then_some(event)
+    })?;
+    if event["phase"] != "failed" {
+        return None;
+    }
+    let reason = event["reason"].as_str()?;
+    Some(if reason == "guest-session-capacity" {
+        "the host already holds two guest sessions; restart Harmonios before opening another app".into()
+    } else {
+        reason.into()
+    })
+}
+
 fn poll_independent_report(
     id: &str,
     entry: &Value,
@@ -461,6 +487,7 @@ fn poll_independent_report(
     let partial_arg = partial.to_string_lossy().into_owned();
     let report_path = out.join("device-compat-report.json");
     let mut last_error;
+    let mut last_managed_progress = None;
     let module = required_string(entry,"moduleName")?;
     // A legacy report remains collectable even when its original local bundle
     // is unavailable. Managed collection requires the stronger UUID binding.
@@ -468,13 +495,21 @@ fn poll_independent_report(
         .and_then(|(app, executable)| fs::read(Path::new(app).join(executable)).ok())
         .and_then(|bytes| super::macho::uuid(&bytes).ok());
     loop {
-        if let (Some(uuid), Ok(raw_pid)) = (uuid.as_deref(), hdc_call(o.device.as_deref(), &["shell","pidof",&host])) {
+        if let Ok(raw_pid) = hdc_call(o.device.as_deref(), &["shell", "pidof", &host]) {
             if let Ok(pid) = raw_pid.trim().parse::<u64>() {
-                if let Ok(log) = hdc_call(o.device.as_deref(), &["shell","hilog","-x","-P",&pid.to_string(),"-T","ManagedGuestState,RecoveryFrames"]) {
+                if let Ok(log) = hdc_call(o.device.as_deref(), &["shell","hilog","-x","-P",&pid.to_string(),"-T","ManagedGuestState,ManagedGuestStartup,RecoveryFrames"]) {
                     write(&out.join("managed-device.log"), &log)?;
-                    if let Some(report) = managed_report(&log,id,&module,uuid,pid) {
-                        write_json(&report_path,&report)?;
-                        return Ok(());
+                    if let Some(reason) = managed_startup_error(&log, &module, pid, started_ms) {
+                        return Err(format!("could not start {id}: {reason}"));
+                    }
+                    if let Some(uuid) = uuid.as_deref() {
+                        if let Some(state) = managed_state(&log, id, &module, uuid, pid) {
+                            if let Some(report) = managed_report_from_state(&log, id, &module, uuid, pid, &state) {
+                                write_json(&report_path, &report)?;
+                                return Ok(());
+                            }
+                            last_managed_progress = Some(state);
+                        }
                     }
                 }
             }
@@ -514,6 +549,14 @@ fn poll_independent_report(
             Err(error) => last_error = error,
         }
         if Instant::now() >= deadline {
+            if let Some(state) = last_managed_progress {
+                write_json(&out.join("last-managed-snapshot.json"), &state)?;
+                return Err(format!(
+                    "diagnostic timeout after {} seconds waiting for {id} to present a valid frame or finish; last managed snapshot recorded host PID {}, guest handle {}, status {}, app entry observed {}, valid frames {}",
+                    timeout.as_secs_f64(), state["hostPid"], state["handle"], state["status"],
+                    state["appExecuted"], state["validFrameCount"]
+                ));
+            }
             return Err(format!(
                 "diagnostic timeout after {} seconds waiting for {remote}: {last_error}",
                 timeout.as_secs_f64()
@@ -536,6 +579,7 @@ fn debug_independent_guest(
         "device-report.partial.json",
         "harmonios-latest.jpeg",
         "debug-observation.json",
+        "last-managed-snapshot.json",
     ] {
         let path = out.join(name);
         if path.exists() {
@@ -811,15 +855,16 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     result?;
     let report = json(&out.join("device-compat-report.json"))?;
     verify_report_target(&report, input)?;
-    summarize_debug_report(&report, input, &out)?;
+    let first_frame = summarize_debug_report(&report, input, &out)?;
     verify_report_fault(&report)?;
+    verify_guest_frame(&report, first_frame)?;
     Ok(())
 }
 
 /// Reduce the collected device report to the launch verdicts that matter:
 /// whether the guest produced a real first frame (which is exactly what
 /// dismisses the AppRunner "正在启动" overlay) and where the boot stopped.
-fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) -> Result<()> {
+fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) -> Result<bool> {
     let rv = &report["runtimeVerification"];
     let frames = report["frameDiagnostics"]["recentFrames"].as_array();
     let valid: Vec<&Value> = frames.map(|list| list.iter().filter(|f| {
@@ -854,7 +899,7 @@ fn summarize_debug_report(report: &Value, guest: &str, out: &std::path::Path) ->
     });
     println!("==> launch verdict: {}", serde_json::to_string(&summary).unwrap());
     write(&out.join("verdict.json"), serde_json::to_string_pretty(&summary).unwrap())?;
-    Ok(())
+    Ok(first_frame)
 }
 
 fn verify_report_target(report: &Value, expected: &str) -> Result<()> {
@@ -879,9 +924,39 @@ fn verify_report_fault(report: &Value) -> Result<()> {
     Ok(())
 }
 
+fn verify_guest_frame(report: &Value, first_frame: bool) -> Result<()> {
+    if first_frame {
+        return Ok(());
+    }
+    Err(format!(
+        "guest did not present a valid frame: status={}; evidence retained",
+        report["dyldBootstrap"]["status"]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn startup_failures_belong_to_the_latest_matching_attempt() {
+        let failed = "11-27 00:00:00.000 17 17 E domain/ManagedGuestStartup: module=guest_a event={\"phase\":\"failed\",\"reason\":\"guest-session-capacity\",\"deviceMillis\":100}";
+        let retry = "11-27 00:00:01.000 17 17 I domain/ManagedGuestStartup: module=guest_a event={\"phase\":\"begin\",\"deviceMillis\":200}";
+        assert!(managed_startup_error(failed, "guest_a", 17, 100).unwrap().contains("two guest sessions"));
+        assert!(managed_startup_error(failed, "guest_b", 17, 0).is_none());
+        assert!(managed_startup_error(failed, "guest_a", 18, 0).is_none());
+        assert!(managed_startup_error(failed, "guest_a", 17, 101).is_none());
+        assert!(managed_startup_error(&format!("{failed}\n{retry}"), "guest_a", 17, 0).is_none());
+    }
+
+    #[test]
+    fn a_bootstrap_report_without_guest_pixels_is_a_failure() {
+        let report = j!({"dyldBootstrap": {"status": "code-signature-entitlements-missing",
+                                            "signal": 0}});
+        verify_report_fault(&report).unwrap();
+        assert!(verify_guest_frame(&report, false).unwrap_err().contains("code-signature-entitlements-missing"));
+        assert!(verify_guest_frame(&report, true).is_ok());
+    }
+
     fn options(s: &[&str]) -> Result<Options> {
         Options::parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
     }
@@ -891,15 +966,17 @@ mod tests {
             "validFrameCount":1,"running":true,"finished":false,"appExecuted":true,
             "status":"running","terminalSignal":0});
         let line = format!("11-20 00:01:02.123 7 8 I domain/ManagedGuestState: guest=org.example.a module=guest_a state={row}");
-        let report=managed_report(&line,"org.example.a","guest_a","abc",7).unwrap();
+        let state = managed_state(&line, "org.example.a", "guest_a", "abc", 7).unwrap();
+        let report = managed_report_from_state(&line, "org.example.a", "guest_a", "abc", 7, &state).unwrap();
         assert_eq!(report["frameDiagnostics"]["nativeValidFrameCount"],1);
-        assert!(managed_report(&line,"org.example.b","guest_a","abc",7).is_none());
-        assert!(managed_report(&line,"org.example.a","guest_b","abc",7).is_none());
-        assert!(managed_report(&line,"org.example.a","guest_a","other",7).is_none());
-        assert!(managed_report(&line,"org.example.a","guest_a","abc",9).is_none());
+        assert!(managed_state(&line,"org.example.b","guest_a","abc",7).is_none());
+        assert!(managed_state(&line,"org.example.a","guest_b","abc",7).is_none());
+        assert!(managed_state(&line,"org.example.a","guest_a","other",7).is_none());
+        assert!(managed_state(&line,"org.example.a","guest_a","abc",9).is_none());
         let mut fault=row.clone();fault["finished"]=j!(true);fault["terminalSignal"]=j!(5);
         let line=format!("{line}\n11-20 00:01:03.123 7 8 I domain/ManagedGuestState: guest=org.example.a module=guest_a state={fault}");
-        let report=managed_report(&line,"org.example.a","guest_a","abc",7).unwrap();
+        let state = managed_state(&line, "org.example.a", "guest_a", "abc", 7).unwrap();
+        let report = managed_report_from_state(&line, "org.example.a", "guest_a", "abc", 7, &state).unwrap();
         assert!(verify_report_fault(&report).is_err());
     }
     #[test]

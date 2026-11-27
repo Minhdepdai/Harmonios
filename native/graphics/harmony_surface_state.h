@@ -12,6 +12,7 @@ struct GuestSurfaceState {
     std::shared_ptr<void> window;
     uint32_t width=0,height=0;
     bool visible=true;
+    uint64_t retainedFrameAttempts=0;
     std::vector<uint8_t> lastPixels;
     uint32_t lastWidth=0,lastHeight=0,lastStride=0;
     HmFrameSource lastSource=HM_FRAME_SOURCE_UNKNOWN;

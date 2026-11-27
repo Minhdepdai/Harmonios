@@ -130,6 +130,11 @@ void hm_process_set_network_readiness(HmProcess *process,
 typedef uint32_t (*HmFileRead)(const void *, int32_t, uint8_t *, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileSeek)(const void *, int32_t, int64_t, uint32_t, int64_t *);
 void hm_process_set_file_io(HmProcess *process, HmFileRead read, HmFileSeek seek);
+typedef uint32_t (*HmFileWrite)(const void *, int32_t, const uint8_t *, size_t, int64_t, size_t *);
+typedef uint32_t (*HmFileMutate)(const void *, uint32_t, const uint8_t *, size_t,
+    const uint8_t *, size_t, uint32_t);
+typedef uint32_t (*HmFileSync)(const void *, int32_t);
+void hm_process_set_file_mutation(HmProcess *process, HmFileWrite write, HmFileMutate mutate, HmFileSync sync);
 typedef uint32_t (*HmFileStat)(const void *, int32_t, const uint8_t *, size_t,
     uint32_t, uint8_t *, size_t);
 void hm_process_set_file_stat(HmProcess *process, HmFileStat callback);
@@ -151,6 +156,8 @@ void hm_process_destroy(HmProcess *process);
 int32_t hm_darwin_dispatch(const HmProcess *process, HmDarwinTrap *frame);
 int32_t hm_build_boot_stack(uint8_t *stack, size_t len, uint64_t header,
     const char *executable, uint64_t *stack_pointer);
+int32_t hm_build_boot_stack_with_data(uint8_t *stack, size_t len, uint64_t header,
+    const char *executable, uint64_t *stack_pointer, bool data_mount);
 typedef uint64_t (*HmSignPointer)(uint64_t pointer, uint64_t storage,
     uint16_t diversity, uint8_t key, uint8_t address_diversity);
 int32_t hm_apply_bootstrap_rebases(const uint8_t *original, size_t len,

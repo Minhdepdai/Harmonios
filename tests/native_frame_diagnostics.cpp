@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <thread>
@@ -10,6 +11,9 @@
 
 int main()
 {
+    const int configured = setenv("HM_FRAME_DIAGNOSTICS", "1", 1);
+    assert(configured == 0);
+
     // Test 1: Reset and verify initial state
     hm_frame_diagnostics_reset();
     assert(hm_frame_diagnostics_total_count() == 0);

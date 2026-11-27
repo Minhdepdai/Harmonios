@@ -95,6 +95,44 @@ int main()
     assert(Stat(image, (root / "apps/Fixture.app-sibling").string(), output) == 2);
     fs::create_symlink("/etc/passwd", bundle / "escape");
     assert(Stat(image, (bundle / "escape").string(), output) == 13);
+
+    const std::string home = "/HarmoniosData";
+    image.dataRoot = (root / "private-data-a").string();
+    fs::create_directories(image.dataRoot);
+    const auto openGuest = [&](const std::string &path, uint32_t flags, int32_t &descriptor) {
+        return hm_guest_open(&image, -1, reinterpret_cast<const uint8_t *>(path.data()),
+            path.size(), flags, 0600, &descriptor);
+    };
+    const auto mutate = [&](uint32_t operation, const std::string &from, const std::string &to, uint32_t argument) {
+        return hm_guest_file_mutate(&image, operation, reinterpret_cast<const uint8_t *>(from.data()),
+            from.size(), reinterpret_cast<const uint8_t *>(to.data()), to.size(), argument);
+    };
+    const auto documents = home + "/Documents";
+    const auto staging = documents + "/staging";
+    const auto saved = documents + "/tasks.json";
+    int32_t dataFile = -1;
+    assert(mutate(136, documents, {}, 0700) == 0);
+    assert(mutate(136, documents, {}, 0700) == 17);
+    assert(openGuest(staging, 0x0a01, dataFile) == 0);
+    assert(hm_guest_file_write(&image, dataFile, reinterpret_cast<const uint8_t *>("list"),
+        4, -1, &count) == 0 && count == 4);
+    assert(close(dataFile) == 0);
+    assert(openGuest(staging, 0x0a01, dataFile) == 17);
+    assert(mutate(128, staging, saved, 0) == 0);
+    assert(Stat(image, saved, output) == 0 && Load64(output + 96) == 4);
+    assert(openGuest("/usr/lib/fixture", 1, dataFile) != 0);
+    assert(mutate(128, saved, "/usr/lib/fixture", 0) == 13);
+    assert(mutate(10, documents + "/../..", {}, 0) == 13);
+    fs::create_directory_symlink(directory, fs::path(image.dataRoot) / "Documents/linked");
+    assert(openGuest(documents + "/linked/fixture", 1, dataFile) != 0);
+    assert(mutate(136, documents + "/linked/unsolicited", {}, 0700) != 0);
+    HmCacheImage peer = image;
+    peer.dataRoot = (root / "private-data-b").string();
+    fs::create_directories(fs::path(peer.dataRoot) / "Documents");
+    assert(Stat(peer, saved, output) == 2);
+    assert(mutate(10, saved, {}, 0) == 0);
+    assert(Stat(image, saved, output) == 2);
+
     for (int i = 0; i < 40; ++i) {
         const auto entry = bundle / ("item-" + std::to_string(i));
         const int fileFd = open(entry.c_str(), O_CREAT | O_WRONLY, 0600);

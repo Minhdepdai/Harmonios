@@ -16,12 +16,12 @@ export class BenchmarkTrace {
     return new BenchmarkTrace(context, run);
   }
 
-  mark(event: string, handle: number = 0, frameNs: number = 0): void {
+  mark(event: string, handle: number = 0, frameNs: number = 0, eventNs: number = 0): void {
     if (this.count >= 128) return;
     this.count++;
     try {
       const observedNs = systemDateTime.getUptime(systemDateTime.TimeType.ACTIVE, true);
-      const line = JSON.stringify({ event, observedNs, handle, frameNs }) + '\n';
+      const line = JSON.stringify({ event, observedNs, handle, frameNs, eventNs }) + '\n';
       const file = fs.openSync(this.path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.APPEND);
       try {
         fs.writeSync(file.fd, line);

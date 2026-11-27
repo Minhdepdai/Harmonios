@@ -43,6 +43,8 @@ struct GuestSessionState {
     std::atomic<uint64_t> g_establishedWindow {0};
     std::atomic<uint64_t> appCodeTrapCount {0};
     std::atomic<uint64_t> appCodeWitnessPc {0};
+    std::atomic<uint64_t> dyldEntryNs {0};
+    std::atomic<uint64_t> appEntryNs {0};
     std::atomic<uint64_t> entryWitnessTrapCount {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     std::atomic<bool> g_guestTouchPending {0};

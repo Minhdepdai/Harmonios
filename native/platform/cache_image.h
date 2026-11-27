@@ -22,6 +22,7 @@ struct HmCacheImage {
     size_t stackSize = 0;
     const char *executable = nullptr;
     const char *sysroot = nullptr;
+    std::string dataRoot;
     uint64_t rebases = 0;
     uint64_t cacheFileDevice = 0, cacheFileInode = 0;
     bool dataPackRequired = false;

@@ -822,6 +822,14 @@ napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
             napi_throw_type_error(env,nullptr,"Invalid guest surface options");return nullptr;
         }
         surface.width=static_cast<uint32_t>(width);surface.height=static_cast<uint32_t>(height);work->hasSurface=true;
+        bool hasDataRoot = false;
+        napi_value dataRoot;
+        if (napi_has_named_property(env, args[3], "dataRoot", &hasDataRoot) != napi_ok ||
+            (hasDataRoot && (napi_get_named_property(env, args[3], "dataRoot", &dataRoot) != napi_ok ||
+                !ReadString(env, dataRoot, surface.dataRoot)))) {
+            napi_throw_type_error(env, nullptr, "Invalid guest data directory");
+            return nullptr;
+        }
     }
     work->target=static_cast<const HmTargetDescriptor *>(target);
     napi_value promise;napi_create_promise(env,&work->deferred,&promise);

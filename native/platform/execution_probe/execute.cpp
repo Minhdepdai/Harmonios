@@ -7,6 +7,51 @@
 
 namespace hm::probe {
 
+#if defined(__aarch64__)
+namespace {
+class GuestRootSignalStack {
+public:
+    explicit GuestRootSignalStack(bool managedRoot)
+    {
+        // Some Harmony builds supply a 28 KiB alternate stack. Guest syscall
+        // dispatch can exceed that when it enters host libc from a trap.
+        constexpr size_t capacity = 64 * 1024;
+        if (!managedRoot || sigaltstack(nullptr, &previous) != 0 ||
+            (previous.ss_flags & (SS_DISABLE | SS_ONSTACK)) || previous.ss_size >= capacity) return;
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        if (pageSize <= 0) return;
+        const size_t guard = static_cast<size_t>(pageSize);
+        size = capacity + guard;
+        auto *allocation = static_cast<uint8_t *>(mmap(nullptr, size, PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (allocation == MAP_FAILED) return;
+        stack_t replacement {};
+        replacement.ss_sp = allocation + guard;
+        replacement.ss_size = capacity;
+        if (mprotect(replacement.ss_sp, capacity, PROT_READ | PROT_WRITE) != 0 ||
+            sigaltstack(&replacement, nullptr) != 0) {
+            munmap(allocation, size);
+            return;
+        }
+        mapping = allocation;
+    }
+
+    ~GuestRootSignalStack()
+    {
+        if (mapping && sigaltstack(&previous, nullptr) == 0) munmap(mapping, size);
+    }
+
+    GuestRootSignalStack(const GuestRootSignalStack &) = delete;
+    GuestRootSignalStack &operator=(const GuestRootSignalStack &) = delete;
+
+private:
+    stack_t previous {};
+    void *mapping = nullptr;
+    size_t size = 0;
+};
+}
+#endif
+
 bool Execute(void *entry, HmProbeResult &result, int expected,
     HmProcess *process, size_t codeSize,
     void *guestStack, const void *appHeader,
@@ -27,6 +72,9 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     if (const int error=EnsureGuestSignalRouter(ProbeSignal)) {
         result.error=error;result.status="signal-router-unavailable";return false;
     }
+#if defined(__aarch64__)
+    GuestRootSignalStack signalStack(cache && CurrentSession().logicalPid != 0);
+#endif
     sigjmp_buf jump;
     caughtSignal = 0;
     trapCount = 0;
@@ -43,6 +91,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     CurrentSession().applicationEstablished.store(false, std::memory_order_relaxed);
     CurrentSession().appCodeTrapCount.store(0, std::memory_order_relaxed);
     CurrentSession().appCodeWitnessPc.store(0, std::memory_order_relaxed);
+    CurrentSession().appEntryNs.store(0, std::memory_order_relaxed);
     CurrentSession().entryWitnessTrapCount.store(0, std::memory_order_relaxed);
     sceneBlockingCandidates = sceneStackMatched = 0;
     lastSceneCandidateLr = lastSceneCandidateFp = 0;

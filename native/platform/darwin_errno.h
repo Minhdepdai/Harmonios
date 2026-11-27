@@ -10,6 +10,7 @@ inline uint32_t HmDarwinError(int error)
 {
     switch (error) {
         case 0: return 0;
+        case EPERM: return 1;
         case ENOENT: return 2;
         case EINTR: return 4;
         case EIO: return 5;
@@ -17,12 +18,16 @@ inline uint32_t HmDarwinError(int error)
         case ENOMEM: return 12;
         case EACCES: return 13;
         case EFAULT: return 14;
+        case EEXIST: return 17;
+        case EXDEV: return 18;
         case ENOTDIR: return 20;
         case EISDIR: return 21;
         case EINVAL: return 22;
         case ENFILE: return 23;
         case EMFILE: return 24;
+        case ENOSPC: return 28;
         case ESPIPE: return 29;
+        case EROFS: return 30;
         case EPIPE: return 32;
         case EAGAIN: return 35;
         case EINPROGRESS: return 36;
@@ -54,6 +59,9 @@ inline uint32_t HmDarwinError(int error)
         case ELOOP: return 62;
         case ENAMETOOLONG: return 63;
         case EHOSTUNREACH: return 65;
+        case ENOTEMPTY: return 66;
+        case EDQUOT: return 69;
+        case ENOSYS: return 78;
         case EOVERFLOW: return 84;
         default: return 5;
     }

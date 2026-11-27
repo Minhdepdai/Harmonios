@@ -71,7 +71,11 @@ fn hdc(device: &str, args: &[String], log: &Path) -> Result<String> {
     full.extend_from_slice(args);
     let output = command(&full, log)?;
     if output.contains("[Fail]") || output.contains("Permission denied") {
-        return Err(format!("HDC rejected command; log: {}", log.display()));
+        let reason = output
+            .lines()
+            .find(|line| line.contains("[Fail]") || line.contains("Permission denied"))
+            .unwrap_or("HDC rejected command");
+        return Err(format!("HDC rejected command; log: {} ({reason})", log.display()));
     }
     Ok(output)
 }
@@ -508,10 +512,158 @@ fn stage_cache(device: &str, output: &Path) -> Result<bool> {
     )?;
     Ok(false)
 }
-fn stage_fonts(device: &str, output: &Path) -> Result<usize> {
+fn stage_system_resources(device: &str, output: &Path) -> Result<usize> {
     ensure_host_storage(device, output)?;
+    let simulator = Path::new(IOS_ROOT);
     let mut staged = 0;
-    for relative in [
+    for relative in SIMULATOR_RESOURCE_FILES {
+        let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
+        if remote_file_exists(device, &remote, output, "font-check.log") {
+            continue;
+        }
+        stage_file(device, &simulator.join(relative), &remote, output, "font")?;
+        staged += 1;
+    }
+    // SFSymbols reads its glyph catalog with code from the guest's dyld cache.
+    // Staging the simulator's catalog (24A434) under 24A437 code was measured
+    // on device to stall scene creation until the guest exited without a
+    // frame, so these files must come from the matching firmware build.
+    let firmware = firmware_root()?;
+    for relative in FIRMWARE_RESOURCE_FILES {
+        let source = firmware.join(relative);
+        if !source.is_file() {
+            return Err(format!(
+                "firmware resource is missing: {}",
+                source.display()
+            ));
+        }
+        let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
+        if remote_matches(device, &remote, &source, output)? {
+            continue;
+        }
+        stage_file(device, &source, &remote, output, "resource")?;
+        staged += 1;
+    }
+    for relative in FIRMWARE_RESOURCE_TREES {
+        let source_root = firmware.join(relative);
+        let remote_root = format!("data/storage/el2/base/files/sysroot/{relative}");
+        for source in resource_files(&source_root)? {
+            let leaf = source
+                .strip_prefix(&source_root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
+            let remote = format!("{remote_root}/{leaf}");
+            if remote_matches(device, &remote, &source, output)? {
+                continue;
+            }
+            stage_file(device, &source, &remote, output, "resource")?;
+            staged += 1;
+        }
+    }
+    Ok(staged)
+}
+/// The iOS build the guest's code is linked against. Resources that the
+/// guest parses with version-specific code must match this build exactly.
+fn guest_build() -> Result<String> {
+    let version = plist::Value::from_file(root().join("runtime/sysroot/SystemVersion.plist"))
+        .map_err(|e| e.to_string())?;
+    version
+        .as_dictionary()
+        .and_then(|dict| dict.get("ProductBuildVersion"))
+        .and_then(plist::Value::as_string)
+        .map(str::to_string)
+        .ok_or_else(|| "runtime/sysroot/SystemVersion.plist has no ProductBuildVersion".to_string())
+}
+/// Locate a mounted firmware RuntimeRoot for the guest's build. A firmware
+/// image that is already mounted is used as is; otherwise the image recorded
+/// beside the AOT package is attached read-only and stays mounted.
+fn firmware_root() -> Result<PathBuf> {
+    let build = guest_build()?;
+    if let Some(found) = mounted_firmware_root(&build, FIRMWARE_RESOURCE_FILES[0])? {
+        return Ok(found);
+    }
+    let image = root().join(FIRMWARE_IMAGE);
+    if !image.is_file() {
+        return Err(format!(
+            "no firmware RuntimeRoot for iOS build {build} is mounted and {} is absent; \
+             SFSymbols resources must match the guest build",
+            image.display()
+        ));
+    }
+    let output = Command::new("hdiutil")
+        .args(["attach", "-readonly", "-nobrowse", "-plist"])
+        .arg(&image)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "could not mount {}: {}",
+            image.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    mounted_firmware_root(&build, FIRMWARE_RESOURCE_FILES[0])?.ok_or_else(|| {
+        format!(
+            "the mounted firmware image does not provide {} for iOS build {build}",
+            FIRMWARE_RESOURCE_FILES[0]
+        )
+    })
+}
+/// One firmware is mounted as several volumes that share a build number: the
+/// system RuntimeRoot and, separately, the cryptex. Only the RuntimeRoot
+/// carries SFSymbols, so `witness` must exist on the matching volume too.
+fn mounted_firmware_root(build: &str, witness: &str) -> Result<Option<PathBuf>> {
+    let output = Command::new("hdiutil")
+        .args(["info", "-plist"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("could not list mounted disk images".to_string());
+    }
+    let plist = plist::Value::from_reader(std::io::Cursor::new(&output.stdout))
+        .map_err(|e| e.to_string())?;
+    let entities = plist
+        .as_dictionary()
+        .and_then(|dict| dict.get("images"))
+        .and_then(plist::Value::as_array)
+        .ok_or("hdiutil info has no images")?;
+    for image in entities {
+        let Some(entity_list) = image
+            .as_dictionary()
+            .and_then(|dict| dict.get("system-entities"))
+            .and_then(plist::Value::as_array)
+        else {
+            continue;
+        };
+        for entity in entity_list {
+            let Some(mount) = entity
+                .as_dictionary()
+                .and_then(|dict| dict.get("mount-point"))
+                .and_then(plist::Value::as_string)
+            else {
+                continue;
+            };
+            let candidate = Path::new(mount);
+            let version = candidate.join("System/Library/CoreServices/SystemVersion.plist");
+            let Ok(version) = plist::Value::from_file(version) else {
+                continue;
+            };
+            let matches = version
+                .as_dictionary()
+                .and_then(|dict| dict.get("ProductBuildVersion"))
+                .and_then(plist::Value::as_string)
+                == Some(build);
+            if matches && candidate.join(witness).is_file() {
+                return Ok(Some(candidate.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+const FIRMWARE_IMAGE: &str = "artifacts/springboard-firmware/043-69946-658.dmg";
+/// Standalone files that UIKit, SwiftUI and QuartzCore look up by exact path.
+const SIMULATOR_RESOURCE_FILES: &[&str] = &[
         "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
         "System/Library/Fonts/Core/SFUI.ttf",
         "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
@@ -531,21 +683,81 @@ fn stage_fonts(device: &str, output: &Path) -> Result<usize> {
         // when the framework's default.metallib is absent, so the very first
         // CARenderer layer render aborts and no guest frame is ever produced.
         "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-    ] {
-        let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
-        if remote_file_exists(device, &remote, output, "font-check.log") {
-            continue;
-        }
-        stage_file(
-            device,
-            &Path::new(IOS_ROOT).join(relative),
-            &remote,
-            output,
-            "font",
-        )?;
-        staged += 1;
+];
+const FIRMWARE_RESOURCE_FILES: &[&str] = &[
+    "System/Library/PrivateFrameworks/SFSymbols.framework/Info.plist",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/Localizable.loctable",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/metadata.store",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/_CodeSignature/CodeResources",
+];
+/// Glyph catalogs staged as whole trees. SFSymbols is required for every
+/// `Label(systemImage:)`: `NamedImage` traps when `SFSCoreGlyphsBundle` is
+/// nil, and a missing glyph catalog renders a wrong symbol silently.
+const FIRMWARE_RESOURCE_TREES: &[&str] = &[
+    "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphs.bundle",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPriority.bundle",
+    "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPrivate.bundle",
+];
+fn resource_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let metadata = fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(format!("resource tree is not a directory: {}", root.display()));
     }
-    Ok(staged)
+    let mut found = vec![root.to_path_buf()];
+    let mut files = vec![];
+    while let Some(dir) = found.pop() {
+        let mut entries = fs::read_dir(&dir)
+            .map_err(|e| e.to_string())?
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if kind.is_symlink() {
+                return Err(format!("resource tree contains a symbolic link: {}", path.display()));
+            }
+            if kind.is_dir() {
+                found.push(path);
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
+}
+/// A device `sha256sum` is only evidence when the command actually ran. HDC
+/// returns a zero status for a missing file and prints a diagnostic instead.
+fn reported_sha256(listing: &str) -> Option<&str> {
+    let line = listing.lines().find(|line| !line.trim().is_empty())?;
+    let mut fields = line.split_whitespace();
+    let hash = fields.next()?;
+    (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(hash)
+}
+/// HDC reports a zero exit status for a failed remote `ls`, so a resource is
+/// considered current only when the device reports the same content hash.
+fn remote_matches(device: &str, remote: &str, source: &Path, output: &Path) -> Result<bool> {
+    let expected = sha256_file(source)?;
+    let listing = hdc(
+        device,
+        &[
+            "shell".into(),
+            "-b".into(),
+            BUNDLE.into(),
+            "sha256sum".into(),
+            remote.into(),
+        ],
+        &output.join("resource-sha.log"),
+    );
+    match listing {
+        Ok(text) => Ok(reported_sha256(&text) == Some(expected.as_str())),
+        // A missing file is the normal state on first staging; any other
+        // rejection must still fail the install instead of skipping a resource.
+        Err(error) if error.contains("no such file or directory") => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 fn guest_modules(dump: &str) -> BTreeSet<String> {
     let mut remaining = dump;
@@ -779,9 +991,9 @@ pub fn install(
     // deployment evidence instead.
     let retained_modules = retained_guest_modules(device, &module, output)?;
     let cache_data_reused = stage_cache(device, output)?;
-    let fonts_staged = stage_fonts(device, output)?;
+    let resources_staged = stage_system_resources(device, output)?;
     Ok(
-        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged,"retainedGuestModules":retained_modules}),
+        j!({"ok":true,"moduleName":module,"abilityName":ability,"hostBundle":BUNDLE,"hap":hap,"cacheReused":cache_reused,"cacheDataReused":cache_data_reused,"resourcesStaged":resources_staged,"retainedGuestModules":retained_modules}),
     )
 }
 pub fn setup(kind: &str, device: &str, output: &Path, force: bool) -> Result<Value> {
@@ -818,13 +1030,13 @@ pub fn setup(kind: &str, device: &str, output: &Path, force: bool) -> Result<Val
     } else {
         false
     };
-    let fonts_staged = if kind == "runtime" {
-        stage_fonts(device, output)?
+    let resources_staged = if kind == "runtime" {
+        stage_system_resources(device, output)?
     } else {
         0
     };
     Ok(
-        j!({"ok":true,"component":kind,"moduleName":module,"reused":reused,"cacheDataReused":cache_data_reused,"fontsStaged":fonts_staged}),
+        j!({"ok":true,"component":kind,"moduleName":module,"reused":reused,"cacheDataReused":cache_data_reused,"resourcesStaged":resources_staged}),
     )
 }
 
@@ -882,6 +1094,83 @@ mod tests {
     fn hdc_ls_diagnostic_is_not_an_existing_file() {
         assert!(!ls_reports_file("ls: file: No such file or directory\n"));
         assert!(ls_reports_file("cache-data.pack\n"));
+    }
+    #[test]
+    fn resource_tree_expands_nested_files_in_stable_order() {
+        let temp = std::env::temp_dir().join(format!("hm-tree-{}", std::process::id()));
+        fs::create_dir_all(temp.join("Bundle/nested/deeper")).unwrap();
+        fs::create_dir_all(temp.join("Bundle/empty")).unwrap();
+        fs::write(temp.join("Bundle/Info.plist"), b"info").unwrap();
+        fs::write(temp.join("Bundle/nested/deeper/Assets.car"), b"assets").unwrap();
+        fs::write(temp.join("Bundle/named.strings"), b"names").unwrap();
+        let files = resource_files(&temp.join("Bundle"))
+            .unwrap()
+            .iter()
+            .map(|path| {
+                path.strip_prefix(temp.join("Bundle"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            files,
+            ["Info.plist", "named.strings", "nested/deeper/Assets.car"]
+        );
+        assert!(resource_files(&temp.join("Bundle/Info.plist")).is_err());
+        fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn sha_listing_requires_a_real_digest() {
+        assert_eq!(
+            reported_sha256(
+                "791ddc4c9155a8c85dc322e5e492fca89ad37142e661aac6972cdb471caa4687  file\n"
+            ),
+            Some("791ddc4c9155a8c85dc322e5e492fca89ad37142e661aac6972cdb471caa4687")
+        );
+        assert_eq!(reported_sha256(""), None);
+        assert_eq!(reported_sha256("sha256sum: file: No such file\n"), None);
+    }
+    #[test]
+    fn simulator_resources_exist_in_the_staging_source() {
+        let root = Path::new(IOS_ROOT);
+        for relative in SIMULATOR_RESOURCE_FILES {
+            assert!(
+                root.join(relative).is_file(),
+                "missing staged resource {relative}"
+            );
+        }
+    }
+    #[test]
+    fn firmware_resources_match_the_guest_build() {
+        let build = guest_build().unwrap();
+        let firmware = firmware_root().expect(
+            "the firmware image for the guest build must be mounted or available",
+        );
+        let version = plist::Value::from_file(
+            firmware.join("System/Library/CoreServices/SystemVersion.plist"),
+        )
+        .unwrap();
+        assert_eq!(
+            version
+                .as_dictionary()
+                .and_then(|dict| dict.get("ProductBuildVersion"))
+                .and_then(plist::Value::as_string),
+            Some(build.as_str()),
+            "firmware resources must come from the build the guest code runs"
+        );
+        for relative in FIRMWARE_RESOURCE_FILES {
+            assert!(
+                firmware.join(relative).is_file(),
+                "missing firmware resource {relative}"
+            );
+        }
+        for relative in FIRMWARE_RESOURCE_TREES {
+            assert!(
+                !resource_files(&firmware.join(relative)).unwrap().is_empty(),
+                "empty firmware resource tree {relative}"
+            );
+        }
     }
     #[test]
     fn package_install_replaces_existing_module_payload() {

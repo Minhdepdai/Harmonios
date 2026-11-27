@@ -9,6 +9,8 @@
 #include <dirent.h>
 #include <memory>
 #include <new>
+#include <cstdio>
+#include <string_view>
 #if !defined(__APPLE__)
 #include <sys/syscall.h>
 #else
@@ -31,7 +33,7 @@ void Store(uint8_t *output, size_t at, T value)
     std::memcpy(output + at, &value, sizeof(value));
 }
 
-uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descriptor)
+uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descriptor, mode_t mode = 0)
 {
     int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return DarwinError(errno);
@@ -50,7 +52,7 @@ uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descr
         char component[1024] {};
         std::memcpy(component, part, count);
         const int next = openat(fd, component, *end ?
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW : flags);
+            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW : flags, mode);
         const int error = errno;
         close(fd);
         if (next < 0) return DarwinError(error == ELOOP ? EACCES : error);
@@ -61,8 +63,38 @@ uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descr
     return 0;
 }
 
+constexpr std::string_view kDataHome = "/HarmoniosData";
+
+const char *DataRelative(const HmCacheImage *image, const char *path)
+{
+    if (!image || image->dataRoot.empty()) return nullptr;
+    const std::string_view guest(path);
+    if (guest == kDataHome) return path + kDataHome.size();
+    if (guest.substr(0, kDataHome.size()) == kDataHome &&
+        guest.size() > kDataHome.size() && guest[kDataHome.size()] == '/') {
+        return path + kDataHome.size() + 1;
+    }
+    return nullptr;
+}
+
+uint32_t OpenDataParent(const HmCacheImage &image, std::string relative, int &parent, std::string &leaf)
+{
+    const bool trailingSlash = !relative.empty() && relative.back() == '/';
+    while (!relative.empty() && relative.back() == '/') relative.pop_back();
+    const auto slash = relative.rfind('/');
+    leaf = slash == std::string::npos ? relative : relative.substr(slash + 1);
+    if (leaf.empty() || leaf == "." || leaf == "..") return 13;
+    if (trailingSlash) leaf += '/';
+    const auto directory = slash == std::string::npos ? std::string{} : relative.substr(0, slash);
+    return OpenBelow(image.dataRoot.c_str(), directory.c_str(),
+        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, &parent);
+}
+
 uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor)
 {
+    if (const char *relative = DataRelative(image, guest)) {
+        return OpenBelow(image->dataRoot.c_str(), relative, flags | O_NONBLOCK, descriptor);
+    }
     if (!image || !image->executable || !image->sysroot || guest[0] != '/') return 2;
     if (!std::strcmp(guest, image->executable)) {
         const int fd = open(guest, flags);
@@ -108,17 +140,33 @@ void FillDarwinStat(const struct stat &info, uint8_t *output)
 }
 
 extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uint8_t *bytes, size_t length,
-    uint32_t flags, uint32_t, int32_t *descriptor)
+    uint32_t flags, uint32_t mode, int32_t *descriptor)
 {
     const auto *image = static_cast<const HmCacheImage *>(context);
     char path[1024] {};
     if (length >= sizeof(path)) return 63;
+    if (!descriptor || !bytes || std::memchr(bytes, 0, length)) return 22;
+    if (!length) return 2;
     if (length) std::memcpy(path, bytes, length);
     if (!image || !image->executable) return 2;
     if (parent >= 0) {
         struct stat info {};
         if (fstat(parent, &info)) return DarwinError(errno);
         if (!S_ISDIR(info.st_mode)) return 20;
+    }
+    if (const char *relative = DataRelative(image, path)) {
+        constexpr uint32_t commonFlags = 0x21100104;
+        constexpr uint32_t mutationFlags = 0x00000e0b;
+        if ((flags & ~(commonFlags | mutationFlags)) || (flags & 3) == 3) return 45;
+        if (relative[strspn(relative, "/")] == '\0' && (flags & mutationFlags)) return 21;
+        int native = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+        native |= (flags & 3) == 1 ? O_WRONLY : (flags & 3) == 2 ? O_RDWR : O_RDONLY;
+        if (flags & 0x0008) native |= O_APPEND;
+        if (flags & 0x0200) native |= O_CREAT;
+        if (flags & 0x0400) native |= O_TRUNC;
+        if (flags & 0x0800) native |= O_EXCL;
+        if (flags & 0x00100000) native |= O_DIRECTORY;
+        return OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
     }
     // O_CLOEXEC, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW and O_NONBLOCK
     // are all compatible with this read-only, confined mount.
@@ -204,6 +252,61 @@ extern "C" uint32_t hm_guest_file_read(const void *, int32_t descriptor,
     if (result < 0) return DarwinError(errno);
     *count = static_cast<size_t>(result);
     return 0;
+}
+
+extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
+    const uint8_t *input, size_t size, int64_t offset, size_t *count)
+{
+    if (!count || (!input && size)) return 14;
+    if (offset < -1) return 22;
+    const ssize_t result = offset == -1 ? write(descriptor, input, size) :
+        pwrite(descriptor, input, size, static_cast<off_t>(offset));
+    if (result < 0) return DarwinError(errno);
+    *count = static_cast<size_t>(result);
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor)
+{
+    return fsync(descriptor) ? DarwinError(errno) : 0;
+}
+
+extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation,
+    const uint8_t *from, size_t fromSize, const uint8_t *to, size_t toSize, uint32_t argument)
+{
+    if (!from || !fromSize || fromSize >= 1024 || std::memchr(from, 0, fromSize) ||
+        toSize >= 1024 || (toSize && (!to || std::memchr(to, 0, toSize)))) return 22;
+    const auto *image = static_cast<const HmCacheImage *>(context);
+    const std::string source(reinterpret_cast<const char *>(from), fromSize);
+    const char *sourceRelative = DataRelative(image, source.c_str());
+    if (!sourceRelative) return 13;
+    if (operation == 33) return 0; // Rust has already verified existence through confined stat.
+
+    int sourceParent = -1;
+    std::string sourceLeaf;
+    if (const auto error = OpenDataParent(*image, sourceRelative, sourceParent, sourceLeaf)) return error;
+    uint32_t result = 22;
+    if (operation == 136) {
+        result = mkdirat(sourceParent, sourceLeaf.c_str(), argument & 0700) ? DarwinError(errno) : 0;
+    } else if (operation == 10 && !(argument & ~0x80U)) {
+        result = unlinkat(sourceParent, sourceLeaf.c_str(), argument ? AT_REMOVEDIR : 0) ? DarwinError(errno) : 0;
+    } else if (operation == 128 && toSize) {
+        const std::string destination(reinterpret_cast<const char *>(to), toSize);
+        if (const char *destinationRelative = DataRelative(image, destination.c_str())) {
+            int destinationParent = -1;
+            std::string destinationLeaf;
+            result = OpenDataParent(*image, destinationRelative, destinationParent, destinationLeaf);
+            if (!result) {
+                result = renameat(sourceParent, sourceLeaf.c_str(), destinationParent,
+                    destinationLeaf.c_str()) ? DarwinError(errno) : 0;
+                close(destinationParent);
+            }
+        } else {
+            result = 13;
+        }
+    }
+    close(sourceParent);
+    return result;
 }
 
 extern "C" uint32_t hm_guest_file_seek(const void *, int32_t descriptor,

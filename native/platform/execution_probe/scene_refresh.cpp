@@ -125,11 +125,30 @@ bool IsImageViewLayer(GuestSceneCalls &calls, void *layer)
     void *imageView = calls.getClass("UIImageView");
     return delegate && imageView && calls.callObjects(delegate, "isKindOfClass:", imageView);
 }
+
+// A layer whose bitmap rows must be reflected before the offscreen renderer
+// sees them. `contentsAreFlipped` is true for nearly every layer, so it cannot
+// select the layers by itself: reflecting a track image that CoreAnimation
+// already draws correctly turns it over. Exactly two producers ship a bitmap
+// that arrives with the wrong row order:
+//   * UIKit `UIImageView`, which the first fix targeted and the toggle thumb
+//     still depends on;
+//   * SwiftUI `SwiftUI.ImageLayer`, whose delegate is `_SwiftUILayerDelegate`
+//     and which every `Label(systemImage:)` draws into.
+// The symbol layer is what made SF Symbols come out mirrored while the text
+// beside it, rasterised through `CGDrawingLayer`, stayed upright.
+bool LayerNeedsImageOrientationCorrection(GuestSceneCalls &calls, void *layer)
+{
+    if (!calls.callCount(layer, "contentsAreFlipped")) return false;
+    if (IsImageViewLayer(calls, layer)) return true;
+    const char *className = calls.getClassName(calls.getObjectClass(layer));
+    return className && !std::strcmp(className, "SwiftUI.ImageLayer");
+}
 }
 
 bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image)
 {
-    if (!IsImageViewLayer(calls, layer)) return true;
+    if (!LayerNeedsImageOrientationCorrection(calls, layer)) return true;
     using Dlsym = void *(*)(void *, const char *);
     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
     const auto set = dlsym ? reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
@@ -143,7 +162,7 @@ bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image
 
 bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
 {
-    if (!IsImageViewLayer(calls, layer) || !calls.callCount(layer, "contentsAreFlipped")) return true;
+    if (!LayerNeedsImageOrientationCorrection(calls, layer)) return true;
     void *contents = calls.callObject(layer, "contents");
     if (!contents) return RememberPreparedGuestImage(calls, layer, nullptr);
     using Dlsym = void *(*)(void *, const char *);
@@ -192,8 +211,9 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
         calls.callObjects(layer, "setContents:", image);
         const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Prepared UIKit image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu",
-            (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height);
+            "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu layer=%{public}s",
+            (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height,
+            calls.getClassName(calls.getObjectClass(layer)));
     }
     release(image);
     return marked;

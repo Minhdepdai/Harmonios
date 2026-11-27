@@ -108,9 +108,9 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t
         // The retained copy only supports re-present after backgrounding.
         // Copy every 4th frame (and always the first): a full 14.5MB row
         // copy per present cost ~7ms of the ~90ms present budget.
-        static uint64_t retainedCount=0;
-        ++retainedCount;
-        if((retainedCount&0x3)==1||surface.lastPixels.size()!=bytes) {
+        ++surface.retainedFrameAttempts;
+        if((surface.retainedFrameAttempts&0x3)==1||surface.lastPixels.size()!=bytes||
+                surface.lastWidth!=width||surface.lastHeight!=height) {
             surface.lastPixels.resize(bytes);
             for(uint32_t row=0;row<height;++row)
                 std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);

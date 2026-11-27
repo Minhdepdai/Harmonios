@@ -14,6 +14,18 @@ pub fn build_stack(
     header: u64,
     executable: &str,
 ) -> Result<StackLayout, String> {
+    build_stack_inner(bytes, base, header, executable, false)
+}
+
+pub(crate) const GUEST_DATA_HOME: &str = "/HarmoniosData";
+
+fn build_stack_inner(
+    bytes: &mut [u8],
+    base: u64,
+    header: u64,
+    executable: &str,
+    data_mount: bool,
+) -> Result<StackLayout, String> {
     if bytes.len() < 4096
         || header == 0
         || executable.is_empty()
@@ -37,7 +49,7 @@ pub fn build_stack(
     if token == 0 {
         token = 1;
     }
-    let env_entries = [
+    let mut env_entries = vec![
         "MallocAllowInternalSecurity=1",
         "MallocSecureAllocator=0",
         "MallocNanoZone=0",
@@ -46,6 +58,12 @@ pub fn build_stack(
         "DYLD_PRINT_INITIALIZERS=1",
         "DYLD_PRINT_STATISTICS=1",
     ];
+    let home = format!("HOME={GUEST_DATA_HOME}");
+    let fixed_home = format!("CFFIXED_USER_HOME={GUEST_DATA_HOME}");
+    let tmp = format!("TMPDIR={GUEST_DATA_HOME}/tmp/");
+    if data_mount {
+        env_entries.extend([home.as_str(), fixed_home.as_str(), tmp.as_str()]);
+    }
     let apple_entries = [
         format!("executable_path={executable}"),
         format!("ptr_munge=0x{token:016x}"),
@@ -88,7 +106,7 @@ pub fn build_stack(
         apple_at += entry.len() + 1;
     }
     let mut env_at = env_offset;
-    for entry in env_entries {
+    for entry in &env_entries {
         bytes[env_at..env_at + entry.len()].copy_from_slice(entry.as_bytes());
         env_at += entry.len() + 1;
     }
@@ -136,6 +154,20 @@ pub unsafe extern "C" fn hm_build_boot_stack(
     executable: *const c_char,
     out: *mut u64,
 ) -> i32 {
+    hm_build_boot_stack_with_data(stack, len, header, executable, out, false)
+}
+
+/// Same buffer contract as hm_build_boot_stack. A configured data mount adds
+/// virtual Darwin home paths to the environment.
+#[no_mangle]
+pub unsafe extern "C" fn hm_build_boot_stack_with_data(
+    stack: *mut u8,
+    len: usize,
+    header: u64,
+    executable: *const c_char,
+    out: *mut u64,
+    data_mount: bool,
+) -> i32 {
     if stack.is_null() || executable.is_null() || out.is_null() || len > 64 * 1024 * 1024 {
         return -1;
     }
@@ -143,7 +175,7 @@ pub unsafe extern "C" fn hm_build_boot_stack(
         return -2;
     };
     let bytes = std::slice::from_raw_parts_mut(stack, len);
-    match build_stack(bytes, stack as u64, header, path) {
+    match build_stack_inner(bytes, stack as u64, header, path, data_mount) {
         Ok(layout) => {
             *out = layout.stack_pointer;
             0

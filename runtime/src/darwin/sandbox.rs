@@ -82,15 +82,23 @@ fn get_container_path(process: &Process, arguments: u64) -> u32 {
     if pid != i64::from(process.pid) || storage_class != 0 {
         return 22;
     }
-    if output == 0 || output_size < GUEST_ROOT.len() as u64 {
+    let mut data_home = [0u8; crate::bootstrap::GUEST_DATA_HOME.len() + 1];
+    let root = if process.file_mutate.is_some() {
+        data_home[..crate::bootstrap::GUEST_DATA_HOME.len()]
+            .copy_from_slice(crate::bootstrap::GUEST_DATA_HOME.as_bytes());
+        data_home.as_slice()
+    } else {
+        GUEST_ROOT
+    };
+    if output == 0 || output_size < root.len() as u64 {
         return ERANGE;
     }
     let error = unsafe {
         copy_out(
             process.host_context,
             output,
-            GUEST_ROOT.as_ptr(),
-            GUEST_ROOT.len(),
+            root.as_ptr(),
+            root.len(),
         )
     };
     if error != 0 {

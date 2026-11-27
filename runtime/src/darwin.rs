@@ -68,6 +68,11 @@ pub type ReadDirectory =
     unsafe extern "C" fn(*const c_void, i32, *mut u8, usize, *mut usize, *mut i64) -> u32;
 pub type FileRead =
     unsafe extern "C" fn(*const c_void, i32, *mut u8, usize, i64, *mut usize) -> u32;
+pub type FileWrite =
+    unsafe extern "C" fn(*const c_void, i32, *const u8, usize, i64, *mut usize) -> u32;
+pub type FileMutate =
+    unsafe extern "C" fn(*const c_void, u32, *const u8, usize, *const u8, usize, u32) -> u32;
+pub type FileSync = unsafe extern "C" fn(*const c_void, i32) -> u32;
 pub type FileSeek = unsafe extern "C" fn(*const c_void, i32, i64, u32, *mut i64) -> u32;
 pub type FileStat =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, *mut u8, usize) -> u32;
@@ -183,6 +188,9 @@ pub struct Process {
     pub(crate) file_stat: Option<FileStat>,
     pub(crate) read_directory: Option<ReadDirectory>,
     pub(crate) file_read: Option<FileRead>,
+    pub(crate) file_write: Option<FileWrite>,
+    pub(crate) file_mutate: Option<FileMutate>,
+    file_sync: Option<FileSync>,
     pub(crate) file_seek: Option<FileSeek>,
     pub(crate) net_socket: Option<NetSocketCreate>,
     pub(crate) net_connect: Option<NetConnect>,
@@ -352,6 +360,9 @@ impl Process {
             file_stat: None,
             read_directory: None,
             file_read: None,
+            file_write: None,
+            file_mutate: None,
+            file_sync: None,
             file_seek: None,
             net_socket: None,
             net_connect: None,
@@ -428,8 +439,10 @@ impl Process {
             403 => 29,
             406 => 92,
             407 => 93,
+            408 => 95,
             409 => 98,
             413 => 133,
+            415 => 154,
             417 => 230,
             464 => 463,
             number => number,
@@ -541,6 +554,52 @@ impl Process {
                     }
                 }
             }
+        }
+        if matches!(number, 4 | 154) && frame.arguments[0] >= 3 {
+            if let Some(result) = files::write(self, frame, number == 154) {
+                match result {
+                    Ok(value) => {
+                        frame.result = [value, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [error as u64, 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if let Some(error) = files::mutate(self, frame, number) {
+            frame.result = [error as u64, 0];
+            if error == 0 {
+                frame.nzcv &= !CARRY;
+            } else {
+                frame.nzcv |= CARRY;
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        let file_result = match number {
+            95 => self.file_sync.map(|sync| {
+                u32::try_from(frame.arguments[0]).ok()
+                    .and_then(|fd| self.files.lease(fd, self.host_context, self.close))
+                    .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
+                    .map_or(9, |file| unsafe { sync(self.host_context, file.host()) })
+            }),
+            220 => files::getattrlist(self, frame),
+            _ => None,
+        };
+        if let Some(error) = file_result {
+            frame.result = [error as u64, 0];
+            if error == 0 {
+                frame.nzcv &= !CARRY;
+            } else {
+                frame.nzcv |= CARRY;
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
         if number == -70 && frame.arguments[0] == 0x303 {
             // XNU mach_kernelrpc.c: host_create_mach_voucher_trap. The runtime
@@ -2190,6 +2249,23 @@ pub unsafe extern "C" fn hm_process_set_file_io(
     if let Some(process) = process.as_mut() {
         process.file_read = read;
         process.file_seek = seek;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution. Callbacks and their host context
+/// must remain valid for the life of the process.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_file_mutation(
+    process: *mut Process,
+    write: Option<FileWrite>,
+    mutate: Option<FileMutate>,
+    sync: Option<FileSync>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.file_write = write;
+        process.file_mutate = mutate;
+        process.file_sync = sync;
     }
 }
 

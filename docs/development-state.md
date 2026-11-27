@@ -3,6 +3,106 @@
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
+## 2026-11-27 后续：SwiftUI 位图上下颠倒已修复，符号资源必须与客体同版本
+
+用户指出 SwiftUI `Label(systemImage:)` 的勾选图标上下颠倒。判断正确：
+那不是 SFSymbols 缺资源，而是同一条渲染缺陷，此前被第 100 轮错误地
+收窄为「只影响 DualCounter 的 UIKit 标签」。
+
+### 根因
+
+层树给出区分条件，证据在
+`artifacts/swiftui-symbol-orientation.1795747052/app-46388.log`：
+
+```
+Tree[6] class=SwiftUI.ImageLayer del=_SwiftUILayerDelegate
+        b=(0,0,22x22) f=(19,11.5,22x22) contents=(CGImage)
+Tree[6] class=_TtC7SwiftUI...CGDrawingLayer del=_SwiftUILayerDelegate
+        b=(0,0,78x20.5) contents=(CABackingStore)
+```
+
+`PrepareGuestImageLayer` 只用 `delegate isKindOfClass:UIImageView` 判断，
+SwiftUI 的位图层因此从未被校正，CGImage 原样进入 CARenderer 而上下
+镜像。同一行的文字走 `CABackingStore` 光栅化路径，所以一直正立。
+
+### 修复
+
+`scene_refresh.cpp` 增加 `LayerDeclaresFlippedContents`，守卫改为
+「`contentsAreFlipped` 为真，且（delegate 是 UIImageView，或层类名
+恰为 `SwiftUI.ImageLayer`）」。`RememberPreparedGuestImage` 用同一
+条件登记，否则非 UIKit 层每帧都会重复反射。
+
+一开始曾放宽成「只要 `contentsAreFlipped` 为真」，这条不能用：
+第 99 轮已测出该属性对几乎所有层都返回真，用它单独选层会把
+CoreAnimation 本来方向正确的位图也翻一次。Toggle 的轨道（1785x4）
+和滑块（151x151）是 `CALayer` 且 delegate 为 `UIImageView`，属于
+历史上被验证需要反射的那一类，所以两次转换与既有验收状态一致。
+真机证据：
+
+```
+Prepared image orientation guest=1000 count=1 pixels=44x44 layer=SwiftUI.ImageLayer
+```
+
+22pt 层 @2x = 44x44，只转换一次。冷恢复显示实心勾，点选后显示空心圆，
+文件 `completed` 同步翻转，运行时更新没有逐帧重复翻转。收紧判定后
+复跑 Packing List 仍为 1 次、符号正立；Toggle 两次转换不变，滑块
+中心 y=924.5 对轨道行 y=925，偏差 0.5 像素（历史门槛 2px）。截图在
+`run-fw-resources/harmonios-latest.jpeg`、`run-fw-resources/toggle-off/`、
+`run-final/`。
+
+最终复验记录：Packing List 的当前构建在真机冷开成功，目标会话为
+`imageOrientationConversions=1`、`backingRasterConversions=0`、
+`terminalSignal=0`；修复后的实心勾与空心圆截图均为正向。Toggle
+回归仍只有 `1785x4` 轨道和 `151x151` 滑块两次 UIKit 转换。本地
+运行时套件 271 项通过、3 项按环境跳过；转换器 72 项单测及 10 项
+集成测试通过。
+
+### 当前构建固定真机基准
+
+Navigation 连续 3 次冷启动全部出有效帧。Ability 创建到首帧中位
+50.742s、P95 50.917s；其中 App 指令入口到首帧中位 49.495s、P95
+49.689s，占主要等待。证据在
+`artifacts/navigation-cold-final.1795749019/`。
+
+Push detail 的触摸接收 → 业务回调为 2.667s。点击后 3.255s 仍是首页，
+4.202s 已出现绿色详情，因此可见内容变化在 3.255–4.202s 之间。该区间
+来自截图轮询；现有 `recentFrames` 没有记录详情更新，精确首帧仍待
+修复帧历史后复测。前后台恢复 3 次的中位到首个被接受松手为 389.77ms，
+P95 541.41ms，恢复后详情页保持可见。证据在
+`artifacts/navigation-frame-poll.1795749401/`。
+
+下一轮不必继续猜启动壳。固定基准已经把主要可优化段收敛到 App 入口
+之后的 49.5s，应补客体初始化、SwiftUI 首次布局、scene attach 和
+首帧提交的分段标记。
+
+### 资源版本：一个必须记住的回归
+
+本次曾用模拟器 RuntimeRoot（24A434）的 SFSymbols 资源覆盖设备，
+客体的代码来自 24A437 dyld cache，结果场景创建卡住约 25 秒，随即
+以 `FBSScene creation faulted at stage 29` 退出，无有效帧。换回
+24A437 固件资源后同一运行时立刻出帧。两个版本的 40 个同名文件里
+有 14 个内容不同（三个 `Assets.car`、`Info.plist`、`metadata.store` 等）。
+
+修正后 `native_install.rs` 分成两组：字体/CoreEmoji/QuartzCore 继续用
+模拟器源（这些文件实测量两源逐字节相同），SFSymbols 改用与
+`runtime/sysroot/SystemVersion.plist` 同 build 的固件卷，匹配时还要求
+卷上确实存在 SFSymbols，避免误选同 build 的 cryptex 卷。找不到匹配
+来源时报错，不回退到不兼容版本。
+
+验证方式是把设备上的 `Assets.car`/`Info.plist` 改写成模拟器版，再跑
+`harmonios setup runtime`：输出 `resourcesStaged: 3`，随后设备上
+41 个非 lproj 文件与固件逐个 sha256 相同，0 缺失、0 不同。这也补上了
+此前三轮手工传输都失败的 `_CodeSignature/CodeResources`。
+
+### 必须记住的教训
+
+- 别用「文件名 + 哈希列表排序后 diff」证明内容相同，那只能证明文件名
+  相同。逐文件比对哈希值本身。
+- `harmonios setup runtime` 默认 `reused=true` 会跳过安装。改动运行时
+  后必须 `--force`，否则测到的是旧构建。
+- 设备私有目录下的命令要带 `-b fun.oboard.hamintosh`，
+  `file send/recv` 的路径相对 `data/storage/el2/base/files/`。
+
 ## 2026-11-27 续接：从探针验收转向可试用
 
 先读 `runtime-efficiency-2026-11-22.md` 第 107–110 轮，再读
@@ -48,8 +148,190 @@ Toggle 的约 23 fps 来自特定动画段，第 107 轮另记录了 1.4–2.0 �
   8 项集成测试通过。另有两项原生集成测试失败：网络宿主测试缺少
   `hilog/log.h`，帧诊断哈希断言失败；跳过这两项后其余套件通过。
 
-本轮保留设备上的现有会话，未重新部署。新安装和启动的真机联跑、
-真实 App 任务、点击到内容变化和前后台恢复仍待验收。
+### 有标记的真机基准
+
+新版 CLI 已完成冻结 Navigation IPA 的安装、打开、真帧采集及
+Push detail 回归。冷启的设备单调时间标记从 Ability 创建到首个有效
+呈现帧为 50.74 秒，其中客体请求到帧 50.50 秒。首页切后台及恢复
+后同一会话能再次进入详情，松手到业务回调 1.993 秒，之后约
+2.112 秒观察到第一张合格采样帧，截图另证实绿色详情页。
+复跑命令、证据路径和观测边界见 runtime 专题的「首次真机交互基准」。
+这批 Navigation 真机样本各一次，设备桌面点击到可交互、首个改变
+内容的精确帧、真实 App 的持续任务仍待验收。Toggle 4/4 通过；
+三次有效配对下松手到业务回调中位数 814ms，证据见 runtime 专题。
+双 Counter 在同一宿主通过 619.84 秒、20 次前后台切换，两个原
+会话持续计时和发送 HTTP。试开第三 App 触发已存在的两会话上限，
+启动页和 CLI 已加入错误说明，更新后的提示待真机复验。
+
+原生网络、帧哈希、启动失败和无有效帧的退出码回归通过，
+转换器套件共 78 项。
+Rust runtime lib 套件 269 项通过、3 项跳过。
+
+### 可录入和保存的试用 App
+
+`probes/TaskLists/` 提供 UIKit 的 Grocery List 与 SwiftUI 的
+Packing List。两个独立 IPA 可从源码重建，使用各自 Documents
+目录持久化列表。用实际录入添加一个条目，点行切换完成状态，
+切到另一 App 再回来，随后冷重开确认条目和勾选状态仍在。每一步
+保留界面或读回证据，并核对两 App 数据互不串用。
+
+```sh
+trial_output="artifacts/pilot-tasklists-$(date +%s)"
+python3 probes/TaskLists/build.py --output "$trial_output"
+harmonios inspect "$trial_output/UIKitTaskList.ipa"
+harmonios inspect "$trial_output/SwiftUITaskList.ipa"
+```
+
+已使用 iOS 27.0 SDK 构建两个 ARM64 IPA，CLI inspect 均通过。
+最新版产物在 `artifacts/pilot-tasklists.bOLXDv/signed-apps/`。可用快捷添加
+单独验证文件保存；键盘输入仍需实际录入。宿主 Swift 检查验证双文件
+独立及重新加载后完成状态不丢失，证据为
+`artifacts/pilot-tasklists.ceG2yP/store-check.log`。原生 iOS 模拟器没有
+已启动设备，未做模拟器对照。首次试跑的 native 文件挂载只读，
+下节记录给托管客体增加的数据目录及真机结果。
+
+UIKit 样本第一次启动以 `code-signature-entitlements-missing` 终止。
+构建脚本改为使用同 DualCounter 的测试 entitlements，重签后真机
+PID 47765 出真实首帧。Grocery List 初始化存储时报
+`NSCocoaErrorDomain 512`，添加禁用。一次 `uitest uiInput inputText`
+尝试后截图仍为「New item」，录入未达成。完整失败报告、有效首帧、
+输入尝试及 OCR 都在 `artifacts/pilot-tasklists.bOLXDv/`。修复后 CLI
+会保留报告，在没有有效帧时返回非零。应用数据目录应通过稳定的
+Guest Bundle ID 做隔离，保留版本更新前的用户数据。
+
+SwiftUI Packing List 已安装并收到启动回执。PID 50070、handle 1000
+在 100 秒预算内没有采到 App 入口或有效帧，截图仍是准备启动。
+该轮状态只是一份早期快照。CLI 超时优先显示
+已匹配的 managed 会话状态。对原 PID 用 4 秒只读采集验证了新错误
+文本，见 `SwiftUI-managed-timeout/`；原始截图与信号在
+`SwiftUI-collect-signed/`。原进程保留到完成采集，随后按计划冷启。
+首轮安装的 UIKit 测试模块使用了另一个内容哈希，设备和本机构建
+配置仍保留这份失败模块，可在保存故障证据后单独移除。
+
+同一 SwiftUI IPA 的冷启复测中，PID 7302 的根线程日志在
+`09:37:32.499` 进入 Apple dyld，`09:37:33.306` 进入 App 可执行
+入口。设备私有基准文件记录至 handle 就绪，110 秒内无有效首帧。
+App 入口后的运行情况仍待定位。发出原会话的采样请求未收到采样结果，
+系统后续记录宿主生命周期超时，采集结束时宿主 PID 已消失。
+早期 managed 状态的 `appExecuted=false` 不能代表后续执行情况。
+证据为 `swiftui-retest.ndjson`、`swiftui-retest-app.log` 和
+`collect-swiftui-retest/`。CLI 现将超时信息标记为上一份已采到的
+快照，并单独保存 `last-managed-snapshot.json`。在真机 PID 10098
+执行 8 秒采集验证了退出码与该文件，见 `collect-swiftui-snapshot/`。
+
+`hidumper -e --list fun.oboard.hamintosh -n 8` 可读异常历史；再用
+`hidumper -e --print 02490065470249912836` 取回现场，直接读取
+faultlogger 目录被权限拒绝。`swiftui-lifecycle-fault.log` 显示
+PID 7302 的客体根线程卡在 `GuestWorkers::Stop()` 的 HiLog 调用，
+宿主主线程和 IPC 线程也同时阻塞在系统的 `localtime_noenv_r`。
+已从 worker 停止路径移除调试日志，使已进入清理的客体可以先唤醒
+工作线程。仅更新运行时后在 PID 12387 用同一 IPA 复跑。新 Build ID
+`8af81516bb4244743b760196053429fdb2df7cca` 的冻结栈显示根线程已经
+返回到 guest registry，随后卡在第 160 行的退出 HiLog 调用，宿主
+主线程仍卡在 HiLog。对照证据为 `swiftui-worker-stop-history-print.log`
+和 `swiftui-worker-stop-symbolized.log`。当前改用私有文件抓退出值。
+PID 14311 通过 `hdc file recv -b fun.oboard.hamintosh` 读回
+`swiftui-root-exit.txt`，确认进入 App 后，根线程 TID 14609 在处理
+`mach_msg2`（Darwin -47）期间发生 SIGSEGV。故障地址 `0x5b13c26fc0`
+落在其系统备用信号栈下方 64 字节的保护页内。映射为
+`5b13c27000–5b13c2e000`（28 KiB），见
+`swiftui-exit-witness-fault-final.log`。故障指令为同机 musl 的
+`str xzr, [sp, #16]`。候选只扩大托管根线程已启用的备用信号栈，
+从 28 KiB 增到 64 KiB，保留保护页及原信号处理注册，退出时恢复。
+同一已安装 IPA 在 PID 15782 通过真实首帧，signal=0。Ability 创建
+到首帧 51.46 秒，其中请求启动到出帧 51.21 秒。证据为
+`collect-swiftui-signal-stack/`、`swiftui-signal-stack-summary.json`。
+首次出帧截图显示 Packing List 仍报 Documents 512。这个旧安装模块
+尚未接入后来实现的数据目录。任务保存复验使用当前模板和带详细
+存储错误诊断的同一个 App 新构建，Mach-O UUID 从 `fa0cf7b6…`
+变为 `15cd07d3…`。首帧的备用栈对照使用旧 IPA 本身。临时退出文件
+写入已从源码移除。
+
+用当前模板安装新版 Packing List，PID 18182 的真机首帧无 Documents
+错误，显示「No items yet」。点「Add headlamp」后，从 SwiftUI 的
+私有 Documents 读到新增 `Headlamp`。6 秒和之后的截图都仍显示空列表，
+可见更新未通过。同期从 UIKit 私有 Documents 读回 `Coffee filters`
+及其勾选状态，与上轮文件逐字节一致。证据为
+`collect-swiftui-data-and-stack/`、`swiftui-after-add.json`、
+`swiftui-after-add-later-ocr.json` 和 `uikit-after-swiftui-add.json`。
+再冷开至 PID 18905，`Headlamp` 文件逐字节保留，App 在首帧前以
+SIGTRAP 5 退出，PC 为 cache+`0x7f78a08`，与已知的 `abort()` 指令地址
+一致。当前尚未定位触发 abort 的具体异常，冷恢复的界面验收未通过。
+保留 `swiftui-restored.json`、`collect-swiftui-data-restore/` 与
+`swiftui-data-restore-live.log`。CLI 分析现在可用 managed 报告里的
+cache 基址和故障地址。用此次报告验证定位到 `libsystem_c.dylib`，
+输出在 `swiftui-data-restore-analysis-v2.json`。
+
+同一保存文件和同一 SwiftUI 模块冷启复验，PID 19687 在相同的
+`abort()` 地址退出，返回栈与 PID 18905 一致。以缓存基址换算，
+SwiftUICore `0x18842afa0` 调用 `AGGraphSetValue` 后，进入
+AttributeGraph `0x18a8b3008` 的更新保护。该路径的断言字串为
+`setting value during update: %u`，不把它归因于文件损坏。
+反汇编和原设备日志在 `artifacts/packing-restore-retest.UD5Tzx/`。
+候选保留窗口附着与几何设置，在已有根线程 run loop observer 的
+托管 SwiftUI 窗口上将首轮同步绘制推迟到 BeforeWaiting。待用同一
+非空列表冷启验证。
+
+BeforeWaiting 候选真机 PID 26035 仍无有效帧，已撤回候选。它在
+`SwiftUICore/NamedImage.swift` 的 `BRK #1` 终止场景诊断，前置
+返回空值的选择器为 `+[SFSCoreGlyphsBundle public]`。应用沙箱
+`ls -l` 确认没有 `SFSymbols.framework` 的两个 Info.plist 和
+`CoreGlyphs.bundle/Assets.car`。固件同为 iOS 27.0 / 24A437 的系统
+DMG 以只读方式挂载，使用其原始资源对既有 IPA 和同一份 `Headlamp`
+文件做下一轮对照。保留 `deferred-app.log`、缓存反汇编、沙箱文件
+探测和撤回步骤，均在 `artifacts/packing-restore-retest.UD5Tzx/`。
+
+### 客体持久化续接
+
+托管 App 的可写数据目录通过 Guest Bundle ID 隔离，位置独立于
+按 IPA 内容生成的模块名。启动时将虚拟 home 提供给 Darwin 环境和
+sandbox 容器查询。Native 文件层继续用目录描述符逐级解析，目录
+遍历与系统文件写入均被拒绝；Rust 写入仅使用已登记的客体文件。
+宿主原生测试已验证原子重命名、独占创建、重复建目录与跨 App 隔离。
+
+真机的首次数据挂载构建仍报 512。带错误详情的样本确认失败在
+创建或查找 Documents，底层是 POSIX 5。随后捕获到处理现有目录的
+`mkdirat` 返回 5，而宿主错误表此前缺少 EEXIST，已补映射并验证
+宿主重复建目录及独占创建会返回 Darwin 17。真机复跑和任务持久化
+结果待记录。原始数据在 `artifacts/data-mount-device.ZzMYr5/`。
+
+修正 EEXIST 后，真机进入「No items yet」。原子保存接着暴露出
+缺文件时 `getattrlist` 未返回 ENOENT，以及辅助目录的 `fstatat64`
+不接受 Darwin no-follow 标志。前者修正后已到达实际打开文件；
+后者的候选已部署等待复跑。早先失败留下的零字节试验文件通过
+`hdc file recv -b fun.oboard.hamintosh` 读回存档，以空列表恢复
+初始状态。此前仅凭命令返回未能确定截图中旧进程可用，后续已确认
+PID 807 的 guest 在点击前终止，SIGSEGV 证据单独保留。
+
+Foundation 对现有列表执行原子保存时，再请求 `getattrlist`
+的完整路径、文件类型、权限与链接数，实测掩码
+`common=0x08020008 file=0x1 flags=0x2001`。旧候选返回 45；
+本次按实测请求生成受限的 Darwin 属性缓冲区，保留只读系统挂载
+的原有路径。原始请求见 `attr-mask-trace.log`。Apple ABI 参考见
+[XNU attr.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/bsd/sys/attr.h)。
+
+允许更广的 Foundation 属性请求后，PID 808 首帧前触发 SIGSEGV。
+该候选日志与报告为 `attr-shape-fault.log`、`collect-attr-shape/`。
+恢复对扩展请求返回 Darwin 45，只为保存所需的请求生成完整响应。
+同一 UIKit IPA 在 PID 3407 出帧。点击「Add coffee filters」后，
+截图显示该条目，应用私有 Documents 的 JSON 同时出现新条目。
+`attr-confined-after.jpeg`、`attr-confined-list.json` 是这次保存的证据。
+随后点击首行一次，截图与文件均未出现勾选。
+主动结束宿主后重新打开同一 IPA，新的宿主 PID 5548 出有效帧，
+截图仍显示「Coffee filters」，从私有 Documents 读回的文件与
+首次保存逐字节一致。证据为 `collect-attr-confined-restore/`、
+`attr-confined-restored.json`。这次冷重开保留了应用数据目录。
+在 PID 5548 对首行做两次点击后，读到相同条目的 `completed=true`。
+再冷开至 PID 6153，截图仍显示对应条目，应用文件与勾选后的文件
+逐字节一致。证据为 `attr-confined-after-restore-tap.json`、
+`checked-restored.json`、`collect-checked-restore/`。勾选业务状态已验证
+保存和恢复，UIKit 表格原生勾号在截图中仍不可见，视觉验收未通过。
+该次恢复后点击「New item」并尝试输入 `Tea`，系统注入回执
+为 `No Error`，截图 OCR 仍是占位符，录入复验未通过。保留
+`text-committed.log`、`text-capture.jpeg` 和 `text-ocr.json`。
+设备诊断只保留在本次采集产物，临时路径日志已从源码移除。
+最终本地 Rust runtime 测试 271 项通过、3 项跳过，另有 21 项集成测试通过。
+最终转换器测试 68 项单测和 10 项集成测试通过。
 
 ## 历史续接结论
 

@@ -48,6 +48,9 @@ void MarkAppCodeExecuted(uintptr_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     if (!InAppCode(address) || CurrentSession().appCodeExecuted.exchange(true, std::memory_order_acq_rel)) return;
+    uint64_t appEntryNs = 0;
+    hm_guest_clock(nullptr, 0, &appEntryNs);
+    CurrentSession().appEntryNs.store(appEntryNs, std::memory_order_release);
     CurrentSession().appCodeWitnessPc.store(address, std::memory_order_relaxed);
     CurrentSession().appCodeTrapCount.store(trapCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",

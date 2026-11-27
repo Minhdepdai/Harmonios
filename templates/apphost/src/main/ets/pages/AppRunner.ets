@@ -53,6 +53,11 @@ interface FrameDiagnostics {
   recentFrames?: FrameRecord[];
 }
 
+interface ManagedLaunchTiming {
+  dyldEntryNs: number;
+  appEntryNs: number;
+}
+
 interface StagingMarker {
   contentId?: string;
   files: string;
@@ -68,6 +73,7 @@ struct AppRunner {
   @State appName: string = 'Harmonios';
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
   @State rendererStatus: string = 'Connecting';
+  @State launchFailure: string = '';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
 
@@ -183,6 +189,7 @@ struct AppRunner {
       }
     } catch (error) {
       this.rendererStatus = `Runtime unavailable: ${String(error)}`;
+      this.launchFailure = this.rendererStatus;
       hilog.error(0x484d, 'AppRunner', 'Runtime bring-up failed: %{public}s', String(error));
     }
   }
@@ -205,6 +212,17 @@ struct AppRunner {
             this.frameVisible = true;
             if (validFrame.presented && !validFrame.replayed && validFrame.timestampNs) {
               this.benchmark?.mark('first-frame-observed', this.managedHandle, validFrame.timestampNs);
+              if (this.benchmark && this.managedHandle > 0) {
+                try {
+                  const timing = JSON.parse(runtime.getGuestSessionState(this.managedHandle)) as ManagedLaunchTiming;
+                  if (timing.dyldEntryNs > 0) {
+                    this.benchmark.mark('dyld-entry', this.managedHandle, 0, timing.dyldEntryNs);
+                  }
+                  if (timing.appEntryNs > 0) {
+                    this.benchmark.mark('app-entry', this.managedHandle, 0, timing.appEntryNs);
+                  }
+                } catch (_) {}
+              }
             }
             this.rendererStatus = 'First valid guest frame';
             hilog.info(0x484d, 'AppRunner', 'First valid guest frame visible for %{public}s', this.bundleId);
@@ -220,7 +238,9 @@ struct AppRunner {
   private async runApp(): Promise<void> {
     this.benchmark?.mark('surface-ready');
     this.frameVisible = false;
+    this.launchFailure = '';
     this.rendererStatus = 'Starting guest';
+    this.reportGuestStartup('begin', '');
     this.watchFrames();
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -379,9 +399,17 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner', 'Starting iOS Userspace execution for %{public}s (%{public}s)', manifest.name, manifest.bundleId);
       if (this.managedTarget) {
         hilog.info(0x484d, 'AppRunner', 'Guest memory mode=managed');
+        if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,254}$/.test(manifest.bundleId)) {
+          throw new Error('Invalid bundle identifier for guest storage');
+        }
+        const dataRoot = `${context.getApplicationContext().filesDir}/guest-data/${manifest.bundleId}`;
+        for (const directory of ['Documents', 'Library/Preferences', 'Library/Caches', 'tmp']) {
+          const path = `${dataRoot}/${directory}`;
+          if (!fs.accessSync(path)) fs.mkdirSync(path, true);
+        }
         this.benchmark?.mark('guest-start-request');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
-          id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
+          id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight, dataRoot,
           pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
           bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive
         });
@@ -429,9 +457,20 @@ struct AppRunner {
       }
     } catch (e) {
       const err = e as Error;
+      const reason = err.message || String(e);
+      this.launchFailure = reason === 'guest-session-capacity'
+        ? '当前宿主已占用两个 iOS 应用会话。重新启动果易通后再打开此应用。'
+        : reason;
+      this.benchmark?.mark('launch-failed');
+      this.reportGuestStartup('failed', reason);
       hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s | name=%{public}s message=%{public}s stack=%{public}s',
         JSON.stringify(e), err?.name ?? 'null', err?.message ?? 'null', String(err?.stack ?? 'null').substring(0, 500));
     }
+  }
+
+  private reportGuestStartup(phase: string, reason: string): void {
+    hilog.info(0x484d, 'ManagedGuestStartup', 'module=__HM_MODULE_NAME__ event=%{public}s',
+      JSON.stringify({ phase, reason, deviceMillis: Date.now() }));
   }
 
   private attachRenderSurface(force: boolean = false): void {
@@ -513,15 +552,17 @@ struct AppRunner {
         })
       if (!this.frameVisible) {
         Column({ space: 14 }) {
-          LoadingProgress()
-            .width(38)
-            .height(38)
-            .color($r('sys.color.ohos_id_color_emphasize'))
-          Text(`正在启动 ${this.appName}`)
+          if (!this.launchFailure) {
+            LoadingProgress()
+              .width(38)
+              .height(38)
+              .color($r('sys.color.ohos_id_color_emphasize'))
+          }
+          Text(this.launchFailure ? `无法打开 ${this.appName}` : `正在启动 ${this.appName}`)
             .fontSize(19)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.ohos_id_color_text_primary'))
-          Text(this.rendererStatus)
+          Text(this.launchFailure || this.rendererStatus)
             .fontSize(13)
             .fontColor($r('sys.color.ohos_id_color_text_secondary'))
         }

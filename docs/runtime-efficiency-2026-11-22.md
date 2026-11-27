@@ -12760,3 +12760,208 @@ C++ 的 `guest_network.cpp` 只是 `connect`/`send`/`recv` 等 libc 调用的薄
   构建新测试包时可显式指定 `--host` 和 `--port`。复跑冻结包应按
   实际拨号端点准备服务，先验证设备侧业务收据，再判定网络是否通过。
 - 此次仅核对记录与源码，未启动服务、部署或重跑真机。
+
+## 2026-11-27 首次真机交互基准
+
+用当前 CLI 将冻结的 Navigation IPA 安装到真机并使用 `--launch`
+打开。`artifacts/pilot-install.tsznib/` 保留安装回执、guest 模块清单、
+首帧诊断及 Push detail 前后截图。真机 PID 33327 的采集有真实画面，
+signal=0。执行点击后的 `navigationArrived` 为 1 次，固定画面区域
+绿像素 0 → 746657。
+
+冷启基准使用带 `benchmarkRun` Want 参数的同一个 Navigation 包。
+标记按应用模块与每次运行编号写文件，时间采用设备活跃单调时钟。
+复跑前确认正在做有意冷启动，`aa force-stop` 会结束同宿主其他 guest。
+每轮用新的运行编号，以当前 CLI registry 中的 moduleName 和
+abilityName 为准。猜测 Ability 名称得到 10104001，改用已登记的
+`Guest_bfab56fcAbility` 后启动成功。用已选定真机执行以下步骤。
+
+```sh
+trial_run="nav-$(date +%s)"
+hdc shell aa force-stop fun.oboard.hamintosh
+hdc shell aa start -b fun.oboard.hamintosh -m guest_swiftui_navigat_2db22c1e \
+  -a Guest_bfab56fcAbility --ps benchmarkRun "$trial_run"
+harmonios debug org.harmonios.components.swiftui.navigation collect
+hdc shell cat "/data/app/el2/100/base/fun.oboard.hamintosh/files/benchmark-guest_swiftui_navigat_2db22c1e-${trial_run}.ndjson" > trace.ndjson
+python3 tools/summarize_guest_benchmark.py trace.ndjson
+```
+
+也可传入多个独立运行的 trace。汇总保留每轮明细，按字段输出有效
+样本数、缺失数、中位数和最近秩 P95。以真实 Navigation trace 和一份
+仅含 Ability 创建标记的截断 trace 验证，有效首帧样本数为 1，缺失数
+为 1，两项分位数均为 50741.62ms。证据见
+`artifacts/benchmark-summary.fjSNQi/summary.json`。
+
+有标记的冷启 PID 33976 / handle 1000。Ability 创建后 229.7ms
+surface 就绪，14.4ms 后请求启动客体。客体请求到首个有效呈现帧
+50.50s，Ability 到该帧 50.74s，ArkUI 再过 21.8ms 观察到此帧。
+单次测量。当前最大段是客体请求到出帧，仍需同构建重复样本拆分
+加载、客体初始化、场景创建与首次绘制。此次首帧附近的状态报告
+已累计 1,009,846 次 TLS fast trap，给出后续性能对照的候选指标。
+
+随后在 managed session 加入设备单调时钟的 dyld 入口和首个 App
+指令见证。已更新模板的冻结 Navigation IPA 真机 PID 24335，
+请求到 dyld 75.80ms，dyld 到 App 入口 916.88ms，App 入口到第一帧
+48.61s，Ability 创建到第一帧 49.97s。记录时间与 ArkUI 观察时间
+分别保存。同一 run ID/handle 校验后纳入汇总，旧 trace 缺少标记时
+保留空值。证据是 `artifacts/guest-launch-milestones.m5qLhT/trace.ndjson`
+和 `summary.json`。该单次结果将主要等待定位到 App 入口之后。
+同一会话点 Push detail 后，身分匹配的触摸接收到 `navigationArrived`
+为 3018.36ms，随后截图确认「Detail reached」。见同目录的
+`first-interaction.json`、`navigation-detail.jpeg`。截图采样在点击后
+约五秒，不能为最早像素变化提供精确时间。
+
+`tools/run_guest_cold_benchmark.py` 从 CLI registry 读取已安装模块，
+每轮检查共享宿主已结束，分配唯一 run ID，保存日志与设备时间标记。
+该脚本会结束同宿主的其他 guest。使用同一已安装 Navigation 包在
+回退首次布局实验后连跑 2 轮。PID 27573 和第二轮各出真实首帧，
+Ability 到首帧为 50.576s 与 48.384s，中位 49.480s。样本量为 2，
+最近秩 P95 为较慢这一轮。App 入口到首帧中位 48.086s。
+完整 `trials.json`、逐轮 trace 及分布见
+`artifacts/guest-launch-milestones.m5qLhT/repeated/` 和 `repeated-summary.json`。
+
+同一会话按 Home、再次打开并点击 Push detail。后台及恢复前台标记均在
+同一文件，handle 保持 1000。恢复前台到首个被接受的松手 323ms，
+包含脚本发出点击前的等待。松手到 `navigationArrived` 1.993s，再到
+最早观察到的同会话非重放、采样且已呈现帧 2.112s，合计 4.105s。
+帧序号 13 的红像素为 0，之后稳定截图为 746657 个绿像素。后者独立
+证明页面确实变更，采样帧时间不等同最早像素变化时间。
+证据为 `benchmark-nav.ndjson`、`benchmark-nav-summary.json`、
+`benchmark-nav-runtime.log`、`benchmark-resume-outcome.json`。
+
+Toggle 验收脚本沿用原回调与截图验收，新增松手到回调、回调到最早
+观察到的合格帧及两者合计，输出样本数、中位数与最近秩 P95。
+结果中的帧时点受诊断采样频率约束。
+
+同一宿主 PID 33976 的 Toggle 取样。旧区域把轨道横向中线算到
+955px，正常关态滑块误判为未落位。按当前初始截图将轨道区域校正到
+`--track 890 920 180 115` 后，原组件 4/4 切换及 SwiftUI 色块通过。
+四次中三次能唯一配对松手，松手到回调的中位数 814ms，最近秩 P95
+830ms，松手到首个观察到的合格帧中位数 1016ms。四个回调到帧样本的
+中位数 208ms。证据见 `artifacts/pilot-toggle.c21WAl/interaction-current-roi/result.json`；
+旧区域失败证据仍在相邻 `interaction/`。
+
+本地回归清理了 C++ 网络薄封装内已经完成使命的临时探针，保留套接字
+行为和 Rust 侧诊断路径。帧哈希集成测试显式启用
+`HM_FRAME_DIAGNOSTICS`。完整转换器套件 67 项单测和 10 项集成测试
+通过。另将供恢复前台使用的留帧采样计数从进程共享改为每个 surface
+独立，受该 surface 的互斥量保护。这些本地修改发生在上述设备基准之后。
+
+### 双 App 长稳复验
+
+首次在 Navigation 和 Toggle 两个会话仍在时打开 Counter A，启动页
+日志确认 `guest-session-capacity`，没有创建 Counter handle，服务
+也没有收据。证据在 `artifacts/pilot-dualcounter.iAMQNZ/`。已实现
+启动页显示失败和恢复说明，CLI 诊断按当前宿主 PID、模块和最近尝试
+读取启动错误。功能已过本地单测，真机显示待复验。
+
+干净宿主复验使用下列 600 秒脚本。脚本使用现有注册 App，明确重启
+共享宿主，记录两个固定 handle、前台归属和后台 HTTP 计时的持续进展，
+退出时关闭它启动的配套服务。
+
+```sh
+python3 tools/soak_dualcounter.py --device 10.0.0.140:37269 \
+  --output "artifacts/pilot-dualcounter-$(date +%s)" --seconds 600
+```
+
+设备复验完成，619.84 秒内 20 次交替切前台。宿主 PID 34783、
+A/B handle 1000/1001 全程一致，无 terminal signal。每次采样两边
+计时与 HTTP 都前进，最后 ticks A 673 / B 624，配套服务共收到
+A 2797、B 2674 条实际请求。见
+`artifacts/pilot-dualcounter-cold-20261127/samples.ndjson` 和
+`http.ndjson`。该次覆盖同宿主切换、计时和 HTTP 请求连续性。
+服务已停止，原宿主随后按计划退出，为第三 App 的独立任务验收腾位。
+
+## 第 111 轮：SwiftUI 位图上下颠倒修复，纠正第 100 轮的范围判断
+
+### 用户报告的推翻了旧结论
+
+第 100 轮把镜像收窄成「只影响 DualCounter 的 UIKit 标签」并停止投入。
+2026-11-27 的 Packing List 截图证明 SwiftUI `Label(systemImage:)` 同样
+受影响：`checkmark.circle.fill` 被上下镜像成「^」，同一行的文字却正立。
+
+### 根因是漏掉了一层，而不是 CoreAnimation 疑难
+
+Packing List 的层树：
+
+```
+Tree[6] SwiftUI.ImageLayer          del=_SwiftUILayerDelegate  22x22  contents=CGImage
+Tree[6] _TtC7SwiftUI...CGDrawingLayer del=_SwiftUILayerDelegate  78x20.5 contents=CABackingStore
+```
+
+`PrepareGuestImageLayer` 原先只认 `delegate isKindOfClass:UIImageView`，
+SwiftUI 的位图层不满足这个条件，CGImage 以原行序进入 CARenderer，
+于是整张图上下镜像。文字走 `CABackingStore` → 宿主光栅化路径，
+从未受影响。这解释了「文字正立、图标颠倒」这一组合。
+
+### 修法
+
+选择条件改为：`contentsAreFlipped` 为真，且 layer 类名恰为
+`SwiftUI.ImageLayer`，或 delegate 是 `UIImageView`。不能只用
+`contentsAreFlipped`：第 99 轮已经实测它对几乎所有层返回真。
+
+`RememberPreparedGuestImage` 必须使用同一条件，否则非 UIKit 层每次
+walk 都会重复反射。
+
+真机：`Prepared image orientation ... pixels=44x44 layer=SwiftUI.ImageLayer`，
+只转换一次。冷恢复显示实心勾，点选后是无心圆，文件 `completed`
+同步，运行中更新没有逐帧翻转。
+
+### 同时发现并修正的资源版本陷阱
+
+用模拟器 RuntimeRoot（24A434）的 SFSymbols 覆盖设备，而客体代码
+来自 24A437 cache，会让场景创建卡约 25 秒后
+`FBSScene creation faulted at stage 29` 退出。换回 24A437 固件资源
+同一运行时立即出帧。40 个同名文件中有 14 个内容不同。
+安装器现在把 SFSymbols 绑定到与 `runtime/sysroot/SystemVersion.plist`
+同 build 的固件卷，并额外要求该卷上确实存在 SFSymbols，避免误选
+同 build 的 cryptex 卷。
+
+### 回归
+
+- Packing List：符号 1 次转换、方向正确，冷恢复 + 点选 + 重新冷开通过。
+- Toggle：2 次转换（轨道 1785x4、滑块 151x151，均为 UIImageView），
+  滑块中心 y=924.5 对轨道 y=925，偏差 0.5px。
+- 转换器 82 项、运行时 292 项测试通过。
+
+## 2026-11-27 当前构建固定真机基准
+
+用 `tools/run_guest_cold_benchmark.py` 对冻结 Navigation IPA 连续做
+3 次冷启动，全部通过。证据在
+`artifacts/navigation-cold-final.1795749019/`。
+
+| 时间段 | 中位数 | 最近秩 P95 |
+|---|---:|---:|
+| Ability 创建 → surface 就绪 | 234.33ms | 235.73ms |
+| surface → 客体启动请求 | 15.82ms | 15.85ms |
+| 客体启动请求 → dyld 入口 | 71.04ms | 73.09ms |
+| dyld 入口 → App 指令入口 | 907.03ms | 929.18ms |
+| **App 入口 → 首个有效帧** | **49,495.48ms** | **49,689.32ms** |
+| Ability 创建 → 首个有效帧 | 50,741.997ms | 50,916.787ms |
+
+这说明当前冷启动的主要等待位于 App 进入之后，而不是 ArkUI 创建
+surface 或发送客体启动请求。三次原始 trace、启动回执与 `summary.json`
+均保留在该证据目录。
+
+同一轮完成后对 Push detail 做高频日志与截图采样，证据在
+`artifacts/navigation-frame-poll.1795749401/`。触摸接收时间为
+`105292169325776ns`，`navigationArrived` 为
+`105294836058120ns`，即触摸接收 → 业务回调 2,666.73ms。点击后
+3.255s 的截图仍是首页，4.202s 的截图已显示绿色详情页，所以用户看到
+内容变化的时间落在 3.255–4.202s 区间。该区间来自 JPEG 轮询，不能
+当作精确首帧。
+
+现有帧诊断还有缺口：会话计数从 2 增到 4，但两次 collect 的
+`recentFrames` 都只保留冷启序号 1，没有保留详情页更新的时间戳。
+因此本轮不声称已经测到内容变化的首个 GPU 帧。修复帧记录后再把区间
+收敛为精确值。
+
+前后台恢复连续做 3 次。按 Home 后截图确认桌面，重新启动同一 Ability
+后详情页仍在；`foreground` → 首个被接受的松手分别为 364.68ms、
+541.41ms、389.77ms，中位 389.77ms，最近秩 P95 541.41ms。按设计，
+工具在恢复回执后立即注入点击，这个数字包含点击命令本身的等待。
+
+本轮下一优先级已经从“先修启动壳”收紧为：拆分 App 指令进入后的
+49.5s。应先给客体初始化、SwiftUI 首次布局、scene attach 和首帧提交
+分别打设备单调时钟标记，再决定优化 dyld/cache 执行、主线程调度还是
+CARenderer 提交。

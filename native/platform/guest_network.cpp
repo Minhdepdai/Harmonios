@@ -4,14 +4,12 @@
 
 #include <cerrno>
 #include <cstring>
-#include <cstdio>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <hilog/log.h>
 #include <atomic>
 
 namespace {
@@ -129,61 +127,13 @@ extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
     return 0;
 }
 
-static unsigned hm_net_connect_logs() {
-    static std::atomic<unsigned> count {0};
-    return count.fetch_add(1, std::memory_order_relaxed);
-}
-
 extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
     const HmNetAddress *address)
 {
     hm_net_connect_calls.fetch_add(1, std::memory_order_relaxed);
-    // Unconditional: if this line never appears while the stage counter says the
-    // call was made, then the call is not reaching this function and the counters
-    // are being read from somewhere else.
-    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosNet",
-        "connect entry descriptor=%{public}d address=%{public}p", descriptor, address);
-    // The log above never appeared even though the counters around it moved, so the
-    // evidence needs a channel that cannot be filtered or dropped: write the fact
-    // to a file the harness can read back.
-    {
-        static std::atomic<unsigned> writes {0};
-        if (writes.fetch_add(1, std::memory_order_relaxed) < 8) {
-            if (FILE *f = std::fopen("/data/storage/el2/base/files/harmonios-net-entry.txt", "a")) {
-                std::fprintf(f, "entry descriptor=%d pointer=%p family=%u port=%u\n",
-                    descriptor, static_cast<const void *>(address),
-                    unsigned(address ? address->family : 255),
-                    unsigned(address ? address->port : 0));
-                std::fclose(f);
-            }
-        }
-    }
     sockaddr_in host {};
     const uint32_t error = ToHostIpv4(address, host);
-    if (error) {
-        // The conversion refused before any socket work, and the three checks it
-        // makes are a null address, a family that is not AF_INET, and a non-zero
-        // scope id. Print what arrived so the reason is read rather than guessed.
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosNet",
-            "connect refused err=%{public}u family=%{public}u scope=%{public}u port=%{public}u addr0=%{public}u",
-            error, unsigned(address ? address->family : 0),
-            unsigned(address ? address->scope_id : 0),
-            unsigned(address ? address->port : 0),
-            unsigned(address ? address->address[0] : 0));
-        return error;
-    }
-    // A refused connection to a server that is demonstrably listening points at
-    // the byte order of the port: converting a network-order value again turns
-    // eighty into twenty thousand four hundred and eighty. Log the guest value
-    // beside the converted one so the two can be compared.
-    {
-        const uint8_t *bytes = reinterpret_cast<const uint8_t *>(&host.sin_addr);
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosNet",
-            "connect guestPort=%{public}u hostPort=%{public}u addr=%{public}u.%{public}u.%{public}u.%{public}u family=%{public}u",
-            unsigned(address->port), unsigned(ntohs(host.sin_port)),
-            unsigned(bytes[0]), unsigned(bytes[1]), unsigned(bytes[2]), unsigned(bytes[3]),
-            unsigned(address->family));
-    }
+    if (error) return error;
     // A single libc call preserves EINTR, EAGAIN and EINPROGRESS for the Rust
     // guest. Retrying here would change observable nonblocking socket semantics.
     return connect(descriptor, reinterpret_cast<const sockaddr *>(&host),

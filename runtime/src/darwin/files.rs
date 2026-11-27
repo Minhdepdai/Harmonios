@@ -107,7 +107,11 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
         }
         470 => {
             let flags = frame.arguments[3];
-            if flags != 0 {
+            // The data backend already opens every path component with
+            // O_NOFOLLOW. Both Darwin no-follow variants are satisfied for
+            // the regular files and directories exposed by that mount.
+            let supported = if process.file_mutate.is_some() { 0x820 } else { 0 };
+            if flags & !supported != 0 {
                 return Some(EINVAL);
             }
             let mut path = [0u8; MAX_PATH];
@@ -116,7 +120,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 Err(error) => return Some(error),
             };
             match fstatat_path(process, frame.arguments[0] as i32, &path[..size]) {
-                Ok((path, size)) => (-1, Some((path, size)), flags as u32, frame.arguments[2]),
+                Ok((path, size)) => (-1, Some((path, size)), 0, frame.arguments[2]),
                 Err(error) => return Some(error),
             }
         }
@@ -189,16 +193,135 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     if error != 0 {
         return Some(error);
     }
-    // This mount exposes bundle/sysroot objects read-only. Native metadata
-    // lookup has already exercised read access under the host's credentials.
     if mode & 2 != 0 {
-        return Some(13);
+        let Some(mutate) = process.file_mutate else {
+            return Some(13);
+        };
+        let error = unsafe { mutate(process.host_context, 33, path.as_ptr(), size, std::ptr::null(), 0, 0) };
+        if error != 0 {
+            return Some(error);
+        }
     }
     let permissions = u16::from_le_bytes(metadata[4..6].try_into().unwrap());
     if mode & 1 != 0 && permissions & 0o111 == 0 {
         return Some(13);
     }
     Some(0)
+}
+
+pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    process.file_mutate?;
+    let stat = process.file_stat?;
+    let copy_in = process.copy_in?;
+    let copy_out = process.copy_out?;
+    let [address, attributes, output, capacity, flags, ..] = frame.arguments;
+    let mut path = [0; MAX_PATH];
+    let size = match read_path(process, address, &mut path) {
+        Ok(size) => size,
+        Err(error) => return Some(error),
+    };
+    let Some(relative) = path[..size].strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes()) else {
+        return None;
+    };
+    if !relative.is_empty() && relative[0] != b'/' {
+        return None;
+    }
+    let mut list = [0u8; 24];
+    if unsafe { copy_in(process.host_context, attributes, list.as_mut_ptr(), list.len()) } != 0 {
+        return Some(EFAULT);
+    }
+    if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 || capacity < 4 {
+        return Some(EINVAL);
+    }
+    let mut metadata = [0; STAT64_SIZE];
+    let error = unsafe {
+        stat(process.host_context, -1, path.as_ptr(), size, 0, metadata.as_mut_ptr(), metadata.len())
+    };
+    if error != 0 {
+        return Some(error);
+    }
+    const RETURNED_ATTRS: u32 = 0x8000_0000;
+    const OBJECT_TYPE: u32 = 0x0000_0008;
+    const OWNER: u32 = 0x0000_8000;
+    const GROUP: u32 = 0x0001_0000;
+    const ACCESS_MASK: u32 = 0x0002_0000;
+    const FILE_FLAGS: u32 = 0x0004_0000;
+    const FILE_ID: u32 = 0x0200_0000;
+    const FULL_PATH: u32 = 0x0800_0000;
+    const LINK_COUNT: u32 = 1;
+    const SUPPORTED: u32 =
+        RETURNED_ATTRS | OBJECT_TYPE | OWNER | GROUP | ACCESS_MASK | FILE_FLAGS | FILE_ID | FULL_PATH;
+    let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
+    let files = u32::from_le_bytes(list[16..20].try_into().unwrap());
+    let returned = requested & SUPPORTED;
+    let returned_files = files & LINK_COUNT;
+    // Foundation requests the full path, type, mode and link count with 0x2001.
+    // Resolve that request using the same confined, no-follow lookup as stat.
+    let foundation_path_query = flags == 0x2001
+        && requested == (FULL_PATH | ACCESS_MASK | OBJECT_TYPE)
+        && files == LINK_COUNT;
+    // When returned attributes are requested, unsupported attributes can be
+    // omitted provided the caller did not ask for their packed placeholders.
+    if (flags & !0x807 != 0 && !foundation_path_query)
+        || (returned & RETURNED_ATTRS == 0
+            && (requested != returned || files != returned_files
+                || list[8..16].iter().chain(&list[20..]).any(|&byte| byte != 0)))
+    {
+        return Some(45);
+    }
+    let mut bytes = [0u8; MAX_PATH + 64];
+    let mut used = 4;
+    if returned & RETURNED_ATTRS != 0 {
+        bytes[used..used + 4].copy_from_slice(&returned.to_le_bytes());
+        bytes[used + 12..used + 16].copy_from_slice(&returned_files.to_le_bytes());
+        used += 20;
+    }
+    let mode = u16::from_le_bytes(metadata[4..6].try_into().unwrap()) as u32;
+    let file_type: u32 = match mode & 0o170000 {
+        0o100000 => 1,
+        0o040000 => 2,
+        _ => 0,
+    };
+    for (attribute, value) in [
+        (OBJECT_TYPE, file_type),
+        (OWNER, 2000),
+        (GROUP, 2000),
+        (ACCESS_MASK, mode & 0o7777),
+        (FILE_FLAGS, 0),
+    ] {
+        if returned & attribute != 0 {
+            bytes[used..used + 4].copy_from_slice(&value.to_le_bytes());
+            used += 4;
+        }
+    }
+    if returned & FILE_ID != 0 {
+        bytes[used..used + 8].copy_from_slice(&metadata[8..16]);
+        used += 8;
+    }
+    let path_reference = used;
+    if returned & FULL_PATH != 0 {
+        used += 8;
+    }
+    if returned_files & LINK_COUNT != 0 {
+        let links = u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32;
+        bytes[used..used + 4].copy_from_slice(&links.to_le_bytes());
+        used += 4;
+    }
+    if returned & FULL_PATH != 0 {
+        bytes[path_reference..path_reference + 4]
+            .copy_from_slice(&((used - path_reference) as u32).to_le_bytes());
+        bytes[path_reference + 4..path_reference + 8]
+            .copy_from_slice(&((size + 1) as u32).to_le_bytes());
+        bytes[used..used + size].copy_from_slice(&path[..size]);
+        used += (size + 4) & !3;
+    }
+    if capacity < used as u64 && flags & 4 == 0 {
+        return Some(34);
+    }
+    bytes[..4].copy_from_slice(&(used as u32).to_le_bytes());
+    Some(if unsafe {
+        copy_out(process.host_context, output, bytes.as_ptr(), used.min(capacity as usize))
+    } == 0 { 0 } else { EFAULT })
 }
 
 pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
@@ -345,6 +468,68 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         return Some(Err(EFAULT));
     }
     Some(Ok(count as u64))
+}
+
+pub(super) fn write(process: &Process, frame: &TrapFrame, positioned: bool) -> Option<Result<u64, u32>> {
+    let callback = process.file_write?;
+    let copy_in = process.copy_in?;
+    Some((|| {
+        let guest = u32::try_from(frame.arguments[0]).map_err(|_| EBADF)?;
+        let file = process.files.lease(guest, process.host_context, process.close).ok_or(EBADF)?;
+        if file.kind() != crate::vfs::DescriptorKind::File {
+            return Err(EBADF);
+        }
+        let length = i64::try_from(frame.arguments[2]).map_err(|_| EINVAL)?;
+        let offset = if positioned { i64::try_from(frame.arguments[3]).map_err(|_| EINVAL)? } else { -1 };
+        let mut bytes = [0u8; 4096];
+        let size = (length as u64).min(bytes.len() as u64) as usize;
+        if size != 0 && unsafe {
+            copy_in(process.host_context, frame.arguments[1], bytes.as_mut_ptr(), size)
+        } != 0 {
+            return Err(EFAULT);
+        }
+        let mut count = 0;
+        let error = unsafe { callback(process.host_context, file.host(), bytes.as_ptr(), size, offset, &mut count) };
+        if error != 0 {
+            return Err(error);
+        }
+        if count > size {
+            return Err(5);
+        }
+        Ok(count as u64)
+    })())
+}
+
+pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
+    let callback = process.file_mutate?;
+    let args = frame.arguments;
+    let (operation, from_fd, from_address, to, argument) = match number {
+        10 | 137 => (10, AT_FDCWD, args[0], None, if number == 137 { 0x80 } else { 0 }),
+        128 => (128, AT_FDCWD, args[0], Some((AT_FDCWD, args[1])), 0),
+        136 => (136, AT_FDCWD, args[0], None, args[1] as u32),
+        465 => (128, args[0] as i32, args[1], Some((args[2] as i32, args[3])), 0),
+        472 => (10, args[0] as i32, args[1], None, args[2] as u32),
+        475 => (136, args[0] as i32, args[1], None, args[2] as u32),
+        488 if args[4] == 0 => (128, args[0] as i32, args[1], Some((args[2] as i32, args[3])), 0),
+        _ => return None,
+    };
+    let resolve = |fd, address| {
+        let mut path = [0; MAX_PATH];
+        let size = read_path(process, address, &mut path)?;
+        fstatat_path(process, fd, &path[..size])
+    };
+    let result = (|| {
+        let (from, from_size) = resolve(from_fd, from_address)?;
+        let (to_path, to_size) = match to {
+            Some((fd, address)) => resolve(fd, address)?,
+            None => ([0; MAX_PATH], 0),
+        };
+        Ok(unsafe {
+            callback(process.host_context, operation, from.as_ptr(), from_size,
+                     to_path.as_ptr(), to_size, argument)
+        })
+    })();
+    Some(result.unwrap_or_else(|error| error))
 }
 
 pub(super) fn seek(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
@@ -831,6 +1016,104 @@ mod tests {
             nzcv: 0xf000_0000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn positioned_file_write_uses_a_guest_owned_file_and_checked_bytes() {
+        unsafe extern "C" fn read_test(
+            _: *const c_void, address: u64, bytes: *mut u8, size: usize,
+        ) -> u32 {
+            if address != 0x100 || size > 2 {
+                return EFAULT;
+            }
+            std::ptr::copy_nonoverlapping(b"ok".as_ptr(), bytes, size);
+            0
+        }
+        unsafe extern "C" fn write_test(
+            _: *const c_void, descriptor: i32, bytes: *const u8, size: usize,
+            offset: i64, count: *mut usize,
+        ) -> u32 {
+            assert_eq!((descriptor, offset), (43, 9));
+            assert_eq!(std::slice::from_raw_parts(bytes, size), b"ok");
+            *count = size;
+            0
+        }
+        let mut process = Process::new(1, 0, 2);
+        process.copy_in = Some(read_test);
+        process.file_write = Some(write_test);
+        let file = process.files.insert(43).unwrap() as u64;
+        let socket = process.files.insert_socket(44).unwrap() as u64;
+        for (fd, address, result, failed) in [
+            (file, 0x100, 2, false),
+            (file, 0x999, EFAULT as u64, true),
+            (43, 0x100, EBADF as u64, true),
+            (socket, 0x100, EBADF as u64, true),
+        ] {
+            let mut trap = frame(415, [fd, address, 2, 9, 0, 0, 0, 0]);
+            assert!(process.dispatch(&mut trap));
+            assert_eq!(trap.result[0], result);
+            assert_eq!(trap.nzcv & super::super::CARRY != 0, failed);
+        }
+    }
+
+    #[test]
+    fn data_mount_getattrlist_preserves_missing_files_and_reports_supported_attributes() {
+        unsafe extern "C" fn read_attributes(
+            context: *const c_void, address: u64, out: *mut u8, size: usize,
+        ) -> u32 {
+            if !matches!(address, 0x200 | 0x230) || size != 24 {
+                return read(context, address, out, size);
+            }
+            let mut list = [0u8; 24];
+            list[0] = 5;
+            let request = if address == 0x200 { 0x8002_0000_u32 } else { 0x0802_0008 };
+            list[4..8].copy_from_slice(&request.to_le_bytes());
+            if address == 0x230 {
+                list[16] = 1;
+            }
+            std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+            0
+        }
+        unsafe extern "C" fn save_attributes(
+            context: *const c_void, address: u64, data: *const u8, size: usize,
+        ) -> u32 {
+            if address != 0x300 || size > STAT64_SIZE {
+                return EFAULT;
+            }
+            let host = &mut *(context as *mut Host);
+            std::ptr::copy_nonoverlapping(data, host.output.as_mut_ptr(), size);
+            0
+        }
+        unsafe extern "C" fn mutate_test(
+            _: *const c_void, _: u32, _: *const u8, _: usize,
+            _: *const u8, _: usize, _: u32,
+        ) -> u32 {
+            13
+        }
+        let path = format!("{}/Documents/tasks.json", crate::bootstrap::GUEST_DATA_HOME);
+        let mut host = host(path.as_bytes());
+        let mut process = process(&mut host);
+        process.copy_in = Some(read_attributes);
+        process.copy_out = Some(save_attributes);
+        process.file_mutate = Some(mutate_test);
+        let mut trap = frame(220, [0x100, 0x200, 0x300, 28, 0, 0, 0, 0]);
+        host.error = ENOENT;
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result[0], ENOENT as u64);
+        host.error = 0;
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result[0], 0);
+        assert_eq!(u32::from_le_bytes(host.output[..4].try_into().unwrap()), 28);
+        assert_eq!(u32::from_le_bytes(host.output[4..8].try_into().unwrap()), 0x8002_0000);
+        assert_eq!(u32::from_le_bytes(host.output[24..28].try_into().unwrap()), 0x5a5a & 0o7777);
+        let mut full_path = frame(220, [0x100, 0x230, 0x300, STAT64_SIZE as u64, 0x2001, 0, 0, 0]);
+        assert!(process.dispatch(&mut full_path));
+        assert_eq!(full_path.result[0], 0);
+        let offset = u32::from_le_bytes(host.output[12..16].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(host.output[16..20].try_into().unwrap()) as usize;
+        assert_eq!(&host.output[12 + offset..12 + offset + length - 1], path.as_bytes());
+        assert_eq!(host.output[12 + offset + length - 1], 0);
+        assert_eq!(u32::from_le_bytes(host.output[20..24].try_into().unwrap()), 0x5a5a);
     }
 
     #[test]

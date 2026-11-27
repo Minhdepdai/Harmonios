@@ -50,6 +50,18 @@ pub fn fault(path: &Path) -> Result<Value> {
             pc,
             b["scene"]["signal"].clone(),
         )
+    } else if d["mode"] == "managed" {
+        let base = number(&d["managedGuestState"]["cache"])?;
+        let runtime = number(&b["faultPc"])?;
+        if base == 0 || runtime == 0 {
+            return Err("managed report has no cache base or fault PC".into());
+        }
+        (
+            runtime.checked_sub(base).ok_or("managed fault precedes cache")?,
+            base,
+            number(&b["faultAddress"])?,
+            b["signal"].clone(),
+        )
     } else {
         let detail = b["detail"].as_str().ok_or("missing dyld detail")?;
         let tail = detail

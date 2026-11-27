@@ -128,6 +128,7 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
     auto &owner=*record->owner;owner.executable=executable;owner.sysroot=sysroot;
     owner.session.logicalPid=record->id;owner.session.diagnosticTimeoutSeconds=0;
     if(surface) {
+        owner.cache.dataRoot = surface->dataRoot;
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
         hm_set_guest_safe_area(surface->top,surface->left,surface->bottom,surface->right);
@@ -303,6 +304,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"machSemaphoreWaits\":"<<semaphore[4]<<",\"machSemaphoreSignals\":"<<semaphore[5]
        <<",\"machSemaphoreLastWait\":"<<semaphore[6]<<",\"machSemaphoreLastSignal\":"<<semaphore[7]
        <<",\"validFrameCount\":"<<frames.validCount<<",\"rootTid\":"<<session.rootTid.load()<<",\"running\":"<<(owner.executionActive.load()?"true":"false")
+       <<",\"dyldEntryNs\":"<<session.dyldEntryNs.load(std::memory_order_acquire)
+       <<",\"appEntryNs\":"<<session.appEntryNs.load(std::memory_order_acquire)
        <<",\"finished\":"<<(record->finished?"true":"false")<<",\"stopRequested\":"<<(session.stopRequested.load()?"true":"false")
        <<",\"appExecuted\":"<<(session.appCodeExecuted.load()?"true":"false")<<",\"signals\":"<<session.signalCount.load()
        <<",\"dataFaultRequests\":"<<session.dataFaultRequests.load(std::memory_order_relaxed)

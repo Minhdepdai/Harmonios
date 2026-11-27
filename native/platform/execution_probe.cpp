@@ -103,7 +103,8 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
     if (!signature.empty()) { munmap(allocation, stackSize + 2 * guardSize); result.status = signature; return result; }
     uint64_t sp = 0;
     if (mprotect(stack, stackSize, PROT_READ | PROT_WRITE) ||
-        hm_build_boot_stack(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader), executable.c_str(), &sp)) {
+        hm_build_boot_stack_with_data(stack, stackSize, reinterpret_cast<uintptr_t>(appHeader),
+            executable.c_str(), &sp, !cache.dataRoot.empty())) {
         result.status = "dyld-stack-setup-failed";
         result.error = errno;
     } else {
@@ -132,6 +133,9 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
                 hm_guest_net_socket_error, hm_guest_net_poll);
             hm_process_set_file_stat(process, hm_guest_file_stat);
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
+            if (!cache.dataRoot.empty()) {
+                hm_process_set_file_mutation(process, hm_guest_file_write, hm_guest_file_mutate, hm_guest_file_sync);
+            }
             hm_process_set_directory_reader(process, hm_guest_read_directory);
             hm_process_set_code_signature(process, hm_guest_code_signature_blob);
             hm_process_set_resolve_file_id(process, hm_guest_resolve_file_id);
@@ -140,6 +144,9 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
             // at the real App entry call.
             result.dyldEntered = true;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios", "Entering Apple dyld entry=0x%{public}llx", (unsigned long long)cache.entry);
+            uint64_t dyldEntryNs = 0;
+            hm_guest_clock(nullptr, 0, &dyldEntryNs);
+            session.dyldEntryNs.store(dyldEntryNs, std::memory_order_release);
             Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache, &session);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
             hm_process_destroy(process);

@@ -67,12 +67,13 @@ uint32_t ValidateDynamicThreadState(const void *context, uint64_t pc, uint64_t s
 
 GuestWorkers::GuestWorkers(HmProcess *p, const HmCacheImage *c, const uint8_t *a) : process(p), cache(c), app(a), session(&CurrentSession()) {}
 
-bool GuestWorkers::Stop() {
-        const bool first = !stopping.exchange(true, std::memory_order_acq_rel);
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene", "GuestWorkers::Stop() called! first=%{public}d", first ? 1 : 0);
-        hm_process_stop_threads(process);
-        return first;
-    }
+bool GuestWorkers::Stop()
+{
+    const bool first = !stopping.exchange(true, std::memory_order_acq_rel);
+    // HiLog can block in localtime while recovering from a guest fault.
+    hm_process_stop_threads(process);
+    return first;
+}
 
 void GuestWorkers::Run(Worker &worker, uint64_t id) {
         void *hostStackBase = nullptr;

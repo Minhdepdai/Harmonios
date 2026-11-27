@@ -6,6 +6,7 @@
 struct HmTargetDescriptor;
 struct HmGuestSurfaceOptions {
     std::string id;
+    std::string dataRoot;
     uint32_t width=0,height=0;
     double pixelRatio=1,top=0,left=0,bottom=0,right=0;
     bool visible=true;
