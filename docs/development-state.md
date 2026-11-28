@@ -1,3 +1,23 @@
+### 2026-11-28 17:48 撤回 deferred transition pump 失败候选
+
+`sendEvent:` 返回后立即调用 UINavigationController 的
+`_startDeferredTransitionIfNeeded` 没有缩短首跳，反而让首跳等待 12.43 秒，
+随后 guest 以 `dyld-returned-unexpectedly` 终止。证据在
+`artifacts/navigation-deepfix-20261128/deferred-pump-benchmark/`。该调用
+仍处于触摸分发路径中，不能继续扩大 UIKit transition 调用集合。
+
+已从源码删除 `StartDeferredNavigationTransition` 及其触摸路径调用，保留
+wrapper touch routing、导航状态观测和其他独立候选。设备重新安装干净
+runtime `artifacts/navigation-wrapper-responder-20261128/runtime-1000041.hsp`
+（SHA-256 `87da8042bd17ac37451e627209621bc13335b743788795cec9f484e01a067ef2`），
+并用 `harmonios run org.harmonios.navigationstack.path` 启动。Navigation
+首跳和第二跳仍未修复，不能把恢复干净 runtime 当作功能通过。
+
+撤回后回归：Rust 317 passed / 4 ignored，converter 74 unit passed，所有
+integration suites passed。测试生成的 `runtime/target`、
+`tools/converter/target`、`hmruntime/.cxx` 和 `hmruntime/build` 随后再次
+删除，避免清理目标被测试缓存抵消。
+
 ### 2026-11-28 15:54 工作区清理释放 30.55 GiB
 
 用户要求清理工作区并至少释放 30 GB。清理前仓库约 86 GiB，工作区
