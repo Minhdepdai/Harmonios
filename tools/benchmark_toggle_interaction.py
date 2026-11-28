@@ -34,7 +34,7 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.rounds <= 10:
         parser.error('--rounds must be 1..10')
-    args.output.mkdir(parents=True, exist_ok=True)
+    args.output.mkdir(parents=True, exist_ok=False)
 
     def device(*command):
         response = subprocess.run([HDC, '-t', args.device, *map(str, command)],

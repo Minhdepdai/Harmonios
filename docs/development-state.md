@@ -1,5 +1,143 @@
 # 开发续接入口（更新至2026-11-28）
 
+### 07:36 日志采样无净收益，恢复已提交 runtime
+
+采样日志组 8/8 通过，294 个间隔中位 27.007 ms（37.03 FPS），P95 81.956 ms，
+未优于 38.86 FPS 对照，故撤回。本轮所有源改动已恢复，保留文档与真机证据。
+下一步先做逐项耗时采样：快照纹理分配、命令提交、GPU 复制等待、读回 staging
+分配、NativeWindow 拷贝分别计量，再由结果选优化点。
+
+### 07:33 成功呈现日志采样实验
+
+正常连续帧原本每帧打印 PresentInternal 成功日志，并序列化完整帧记录为 JSON
+再次打印。现保留每帧 Rust 帧状态、序列号、呈现标志与时间戳，仅在最初四帧和
+每十六帧输出成功日志，失败仍全部记录。若验证器仍能完成 8/8，比较真实呈现
+间隔决定取舍。证据将存 `artifacts/frame-rate-present-log-sampling-20261128/`。
+
+### 07:31 异步复制候选未通过，恢复提交版
+
+延迟等待候选首帧正常，首次 Toggle 的初始滑块几何断言即失败，没有完成八次
+操作，不能声称 FPS 改善。Rust 与 C++ 候选已整体撤回，差异存
+`artifacts/frame-rate-deferred-snapshot-20261128/deferred-snapshot.patch`。
+设备正在恢复 `4bbffce` 的逐帧独立快照与两帧上限；本轮没有已验证可提交的
+帧率提升，工作区其余 Rust 和 workbench 用户修改不纳入。
+
+### 07:28 快照复制延迟等待实验
+
+每帧仍分配独立纹理和命令。新增提交复制后立即返回纹理与命令句柄的 Rust 路径，
+presenter 再等待、读回和释放，主渲染线程不再同步等快照复制。已处理 pending
+替换、停止和同步回退的纹理/命令/inFlight 计数。真实 Vulkan 测试确认复制完成
+后修改源纹理，目标仍保留原像素。真机验收存
+`artifacts/frame-rate-deferred-snapshot-20261128/`，当前未提交。
+
+### 07:26 丢弃计数修复独立验收
+
+保留两帧独立快照，仅修正 replaced inFlight 的组次 8/8 通过，但 321 个
+间隔中位 26.941 ms（37.12 FPS）、P95 88.430 ms，未显示性能收益。正确性
+计数修复保留，不能声称改善帧率。证据
+`artifacts/frame-rate-drop-accounting-20261128/`。
+
+### 07:24 三帧在途复验通过，暂不提交整组
+
+第二组同样 8/8 通过，冷启动 11.354 秒，348 个间隔中位 25.591 ms
+（39.08 FPS），P95 64.219 ms，松手至首帧中位 135.004 ms。两组 39.36/39.08
+FPS 相对基线 38.86 差异很小，恢复仍约 2.2 秒。撤回额外一帧和无净收益的
+CPU 所有权交换，单独保留 replaced inFlight 计数修复再验收，避免混合归因。
+
+### 07:22 三帧在途第一组通过，复验中
+
+完整 Toggle 8/8 通过，冷启动 11.623 秒，351 个间隔中位 25.404 ms
+（39.36 FPS），P95 64.439 ms，松手至首帧中位 139.268 ms。相比同设备
+38.86 FPS 对照约 1.3%，尚不足一次结果定论。证据
+`artifacts/frame-rate-three-inflight-20261128/`，第二组在同 runtime 冷启动运行。
+
+### 07:18 所有权呈现通过，测试三帧在途
+
+正常前台所有权交换候选 8/8 通过，冷启动 11.002 秒，293 个间隔中位
+25.896 ms（38.62 FPS），P95 71.069 ms，松手至首帧中位 133.295 ms，恢复中位
+2.211 秒。没有足够净帧率收益，暂不单独提交。证据
+`artifacts/frame-rate-owned-present-20261128/`。
+
+下一候选保持原始逐帧独立纹理，上限由两帧提高到三帧。新提交替换 worker 尚未
+取走的纹理时，在释放旧句柄前减回它的 inFlight 计数，防止丢帧造成永久占位。
+目标是减少 worker 忙时退回同步整帧读回；结果存
+`artifacts/frame-rate-three-inflight-20261128/`。
+
+### 07:15 直接复制候选亦回归，转向呈现副本
+
+两个普通真实目标纹理的候选首帧正确，第一次 Toggle 报
+`guest terminal or stopping; preserve original process`，已整体撤回。差异在
+`artifacts/frame-rate-texture-copy-20261128/texture-copy.patch`，无 FPS 结论。
+当前后端所有纹理复用候选均出现首次触摸退出；不得继续假定主机 Vulkan 测试
+覆盖此生命周期，设备已恢复提交版。
+
+新实验接通已有 `hm_harmony_surface_present_owned_layer_snapshot`，正常前台
+readback 行距等于紧密行距时，以交换代替 14.5 MB 恢复副本。入口的后台预检查
+不持锁调用现有 PresentInternal，随后加锁复查可见性，避免同 surface 死锁。
+对齐行距沿用旧路径，候选验收存 `artifacts/frame-rate-owned-present-20261128/`。
+
+### 07:12 普通句柄双目标复制候选
+
+放弃会话 Rust GPU 资源池后，保留最小范围实验：CARenderer 临时快照完成后，
+复制到两个普通真实 Metal 纹理之一，再把临时句柄交回原 worker 释放。主渲染
+线程分配目标，worker 退出后仍由原清理路径释放，没有 TLS 持有 GPU 对象。
+每次复制仍新建临时队列，故只测纹理分配的贡献。真实 Vulkan 目标复用测试
+通过，两帧保留独立颜色。真机验收结果将存
+`artifacts/frame-rate-texture-copy-20261128/`。
+
+### 07:09 局部 layer 布局有通过结果但无净帧率收益
+
+完整 Toggle 8/8 通过，冷启动 11.148 秒，松手至首帧中位 133.146 ms。
+287 个连续帧间隔中位 26.257 ms（38.08 FPS），P95 64.444 ms，低于
+38.86 FPS 对照，故撤回局部布局候选，不把早期帧局部提速记成 FPS 收益。
+恢复等待中位 1.999 秒，仍待处理。证据
+`artifacts/frame-rate-clean-layer-layout-20261128/`。
+
+### 07:07 局部 layer 布局实验
+
+恢复提交版快照后，把每帧所有 layer 的 `layoutIfNeeded` 改为只在 dirty 或
+显式性能诊断模式下执行。根视图、窗口和触摸后 UIKit 布局不变，presentation
+几何跟踪不变。冷启动首帧正常，前三张稳定帧的 walk 由约 10–16 ms 降至
+7–10 ms，render 由约 20–29 ms 降至 14–16 ms，正在跑完整 8/8 验收。
+该局部日志不构成帧率提升结论，结果存
+`artifacts/frame-rate-clean-layer-layout-20261128/`。
+
+### 07:06 会话双快照真机回归，已撤回
+
+第二次独立冷启动同样在第一次 Toggle 时报告宿主变化，宿主 36774 退出。
+因此不是安装恢复的一次性状态。候选的会话资源池与两处转发 slot 已整体
+撤回，差异保存在 `artifacts/frame-rate-session-snapshots-20261128/session-pool.patch`，
+两组失败分别在 `frame-rate-session-snapshots-20261128/` 和
+`frame-rate-session-snapshots-recheck-20261128/`。设备重新部署提交版逐帧
+独立快照；后续 GPU 生命周期候选必须先隔离触摸，不能仅凭冷启动首帧进入
+完整基准。
+
+### 07:03 会话双快照第一次设备检查
+
+Vulkan 四项图形测试通过，新增测试确认纹理 1 的红帧不会因纹理 2 写入蓝帧
+而变更。首次真机冷启动 11.710 秒，前十帧 render 约 20–39 ms，readback
+约 17–29 ms，首帧内容正确。第一次 Toggle 验收随即报告
+`original host changed; no automatic restart`，宿主 36231 后续退出，未取得
+完整帧率，候选不能提交。第二次完整冷启动用于区分安装恢复状态和真实回归。
+证据 `artifacts/frame-rate-session-snapshots-20261128/`。
+
+### 07:00 更新独立 App 模板后的前台恢复对照
+
+设备旧 Toggle 模板仍在 `onForeground` 重复设置 `currentAppWant`，不能代表
+独立模板的当前实现。用 `tools/converter/target/release/harmonios install`
+完整重装后，Toggle 8/8 内容和原生开关均通过。冷启动 11.620 秒，306 个连续
+呈现间隔中位 25.735 ms（38.86 FPS），P95 61.548 ms，松手至首帧中位
+134.864 ms。四次 `run` 前台命令到恢复后首帧中位仍 1.878 秒，前台命令
+分别为 2.446、1.566、1.783、1.717 秒。surface 复用没有实质改善 Ability
+前台链路等待。证据 `artifacts/foreground-template-current-20261128/benchmark/`
+及同目录 `lifecycle.log`。
+
+下一项是每帧快照资源分配：稳定版本为每次绘制创建完整纹理、命令队列并等待
+GPU 复制，稳态日志 render 约 10–22 ms，readback 约 17–22 ms。候选改为每会话
+两个快照纹理和单一命令队列，不使用线程局部 GPU 资源；按真实呈现 FPS、尾帧、
+8/8 内容和冷启动验收。旧的线程局部池失败仍保留，不恢复该方案。
+
+
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
 
@@ -2839,3 +2977,118 @@ idle 跳过（line 1688）: dirtyRects.empty() → 整帧不画
 ### 单测状态
 
 `299 passed, 0 failed`（含本轮新增的 8 个 walk 测试）。
+## 2026-11-28 帧率续接：读回分配复用无收益
+
+当前目标已从冷启动转到真实交互帧率。`e064a6d`/`4bbffce` 稳定基线的
+四轮 Toggle 为 8/8，通过冷启动 11.620 秒、聚合呈现 38.86 FPS；证据在
+`artifacts/foreground-template-current-20261128/benchmark/`。本轮设备仍用
+`10.0.0.140:37269`，部署均走 `harmonios setup runtime --force`。
+
+候选：在 metal2vulkan 的 `device/staging.rs` 保留一个按最大尺寸扩容的
+host-visible readback buffer，以专用锁串行读回，在设备销毁时释放。只改
+`Image::staging_read`，写入路径不变。`cargo check` 与真实 Vulkan 连续两次
+读回测试 `texture_snapshot_preserves_source_after_reuse` 通过。
+
+真机完整 8/8 通过，冷启动 11.826 秒，松手到首帧中位 136.20 ms，聚合
+38.553 FPS；四轮首次交互为 33.773/39.507/40.522/39.054 FPS。后台恢复
+四轮为 38.181/39.002/40.033/39.559 FPS。证据在
+`artifacts/frame-rate-staging-readback-20261128/`。
+
+该候选没有稳定提速：基线异步 `getBytes` 中位 19.1 ms，候选 19.65 ms。
+说明在设备驱动路径上保留 staging buffer 没有消除主要成本，不能将早期
+“每帧分配 14.5MB 是热点”的推断当事实。候选已撤回，第三方仓库只剩
+用户原有的 `pipeline/render.rs` 修改。下一项实验只改 NativeWindow 的
+swap interval 1→0，测试呈现节流是否限制帧率，并重复同样 8/8 验收。
+
+不得将上述通过扩展到 Navigation 多层 Push/Pop；该缺陷仍未修复。
+
+窗口节流实验：仅将 `SET_SWAP_INTERVAL` 从 1 改为 0，完整 8/8 通过，
+但聚合 38.619 FPS、松手到首帧中位 153.56 ms，均未优于基线，已撤回。
+证据在 `artifacts/frame-rate-unthrottled-present-20261128/`。
+
+CPU 帧保留副本实验：present worker 用现有
+`hm_harmony_surface_present_owned_layer_snapshot` 交换读回帧与保留帧，试图省掉
+每四帧 14.5MB 的副本。首轮同时移除行对齐时基准因新输出目录被重建而发生
+目录重名，该次没有画面结论，不能记为触摸失败。保持原有 64 字节行对齐后
+单独重跑，仍在首次短触摸缺少回调后的呈现帧而失败，未形成有效 FPS 数据。
+证据在 `artifacts/frame-rate-owned-present-aligned-20261128/`。候选已撤回，
+设备重新部署稳定源码。本轮不新增提交；稳定提交仍是 `e064a6d`、`4bbffce`。
+
+呈现分段与图层调用测量：`SubmitLocked` 在稳定帧中 request 中位 0.37ms、
+BGRA 行复制 4.03ms、flush 0.65ms、诊断近 0，总计 5.14ms；证据
+`artifacts/frame-rate-present-stages-20261128/`。因此窗口参数和复制不是当前
+25ms 帧间隔的主导成本。计时代码已从产品路径撤回。
+
+复用 `LayerFacts.contents` 给图片方向修正，省掉每层重复 `contents` 查询，
+8/8 通过但聚合 38.20 FPS、中位间隔 26.18ms，未优于基线，已撤回。
+`artifacts/frame-rate-layer-contents-20261128/` 保留完整结果。
+
+按 selector 统计的临时插桩验证 `layoutIfNeeded` 是 walk 内主要调用成本，
+首帧 16 次共 240.9ms；`contents`、`bounds`、`contentsScale` 和 `frame` 查询
+仅微秒量级。插桩与 `baseline` 控制已移除/关闭。证据
+`artifacts/frame-rate-selector-profile-20261128/`，其插桩帧率不作为性能通过值。
+
+DMA-BUF 导入候选已做临时真实窗口 Rust 探针。设备在 `Importer::new` 中因缺少
+`VK_EXT_external_memory_host` 返回 `Unsupported HostMemory needs
+VK_EXT_external_memory_host`，该检查位于 DMA-BUF 扩展检查之前，因此实际导入次数为 0。
+不是 stride 或参数不匹配，候选已撤回。8/8 Toggle 和 38.95 FPS 只代表基线在探针
+存在时仍工作；证据 `artifacts/frame-rate-dma-buf-import-20261128/`。
+
+直接对窗口读回、跳过 GPU 快照的候选在修正参数校验后将渲染和呈现降到约
+11–12ms，但截图全黑，证明 GPU 快照承担了必要同步，已撤回。黑屏证据
+`artifacts/frame-rate-direct-surface-fixed-20261128/foreground-initial-1/initial.jpeg`。
+
+快照纹理池复用为 8/8、34.56 FPS，松手到首帧中位 167.8ms，慢于基线，已撤回；
+证据 `artifacts/frame-rate-snapshot-reuse-20261128/`。复用 CARenderer 队列做快照
+为 8/8、38.45 FPS，前台恢复中位 2.297 秒，无收益且恢复差于基线，已撤回；
+证据 `artifacts/frame-rate-snapshot-queue-20261128/`。逐帧 hilog 降频为 8/8、
+38.22 FPS，无收益，已撤回。紧密 5088 行距读回为 8/8、39.0866 FPS，较稳定基线
+只有 0.6%，而前台恢复中位 2.372 秒，不能据此主张性能提升，已恢复默认 64 字节
+行距；证据 `artifacts/frame-rate-tight-readback-20261128/`。
+
+本轮 Toggle 通过只覆盖该探针，不扩展到 Navigation 多层 Push/Pop。该缺陷仍未修复。
+
+单围栏快照候选把纹理 blit 编码到 CARenderer 队列的空围栏中，希望合并两次
+完成等待。真机只生成第一帧，第二帧在 `Scene dispatch fault: stage=9 address=0x9f8`
+后以 `dyld-returned-unexpectedly` 结束，候选已完全撤回并重新部署稳定路径。首帧来自
+CPU 快照回退，不能作为新 CARenderer 路径通过。证据
+`artifacts/frame-rate-fused-snapshot-20261128/`。
+
+跳过触摸后连续帧的逐层 `layoutIfNeeded` 候选第一次完整 8/8、37.9349 FPS、
+松手到首帧中位 139.58ms，恢复后首帧中位 2356ms，没有超过基线。第二次完整复跑
+38.1661 FPS、松手到首帧中位 144.21ms、恢复中位 2194ms。两次均低于 38.86 FPS
+基线，已恢复逐层布局。证据 `artifacts/frame-rate-animation-layout-20261128/` 和
+`artifacts/frame-rate-animation-layout-repeat-20261128/`。
+
+实际 deferred 路径丢弃了 `scene_refresh.cpp` 已计算的 dirty rects，下一项实验将该
+区域信息传到 CARenderer，保持整帧读回和窗口呈现。此项只验证 Toggle 的动画和恢复。
+
+Deferred dirty-region 候选为 8/8、38.3723 FPS，松手到首帧中位 135.61ms、
+前台恢复中位 2177ms。没有优于稳定基线，已撤回。证据
+`artifacts/frame-rate-deferred-regions-20261128/`。临时遍历插桩证明 `needsDisplay`
+本身会触发大量图层工作，不能当普通布尔读取删除；具体分段日志位于
+`artifacts/frame-rate-walk-profile-20261128/`，其插桩 FPS 不作为产品成绩。
+
+默认 deferred 路径在 `inFlight == 2` 时退回同步渲染。真机采样可见常规异步帧
+约 13–22ms，而回退帧约 40–50ms；下一项有界三帧管线实验针对该现象，需检查是否
+减少同步回退且不增加触摸和恢复延迟。临时插桩已从源码删除。
+
+有界三帧管线首次因既有证据目录重名未产生触摸或 FPS 结论，换全新目录后完整
+8/8 通过，38.0149 FPS、松手到首帧中位 133.97ms、恢复中位 2053ms，仍无提升，
+已撤回。证据 `artifacts/frame-rate-three-inflight-rerun-20261128/`。基准现已要求
+`--output` 必须为新目录，避免读取或覆盖历史结果。
+
+双目标 CARenderer 直接交替输出的候选将快照复制计时降为零，但真实截图为黑屏，
+在首次输入前即失败，已撤回。证据
+`artifacts/frame-rate-direct-double-buffer-20261128/foreground-initial-1/initial.jpeg`。
+黑屏表明不能通过移除快照来省去同步或图像转换。
+
+将快照完成等待移到 presenter 的候选完整 8/8，主线程常见快照提交约 0.2–0.6ms，
+但实际呈现中位 29.85ms、33.4980 FPS，松手到首帧中位 145.95ms，显著差于基线。
+空围栏及原等待还推进 CARenderer 的提交和命令通知，单独移动等待降低吞吐，已撤回。
+证据 `artifacts/frame-rate-worker-snapshot-wait-20261128/`。
+
+撤回后同构建恢复基准完整 8/8，冷启动 11.494 秒、38.2603 FPS、松手到首帧中位
+136.95ms、恢复中位 2048.99ms。当前设备波动说明 38–39 FPS 内的小差异不能作为
+优化结论。证据 `artifacts/frame-rate-restored-baseline-20261128/`。本轮尚无确认保留的
+帧率优化，未提交任何候选；稳定提交仍为 `e064a6d`、`4bbffce`。
