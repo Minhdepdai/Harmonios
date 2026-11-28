@@ -37,23 +37,10 @@ impl MigSubsystem for VmSubsystem {
                     1
                 } else if let (Some(read), Some(write)) = (process.copy_in, process.copy_out) {
                     let mut buf = vec![0u8; size as usize];
-                    let r1 = unsafe {
-                        read(
-                            process.host_context,
-                            src,
-                            buf.as_mut_ptr(),
-                            size as usize,
-                        )
-                    };
+                    let r1 =
+                        unsafe { read(process.host_context, src, buf.as_mut_ptr(), size as usize) };
                     let r2 = if r1 == 0 {
-                        unsafe {
-                            write(
-                                process.host_context,
-                                dst,
-                                buf.as_ptr(),
-                                size as usize,
-                            )
-                        }
+                        unsafe { write(process.host_context, dst, buf.as_ptr(), size as usize) }
                     } else {
                         1
                     };

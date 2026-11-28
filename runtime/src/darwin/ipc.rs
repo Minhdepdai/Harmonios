@@ -64,7 +64,6 @@ pub(crate) fn io_display_service(process: &Process) -> Option<u32> {
     service_port(process, &process.io_display_service_port)
 }
 
-
 fn write_value(reply: &mut [u8], at: usize, value: u32) {
     reply[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -155,15 +154,20 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || local != (a[3] >> 32) as u32
         || voucher != a[4] as u32
         || id != (a[4] >> 32) as u32
-        || (!process.ports.has_send(remote) &&
-            !(word(&message, 0) & 255 == 18 && process.ports.send_once_target(remote).is_some()))
+        || (!process.ports.has_send(remote)
+            && !(word(&message, 0) & 255 == 18 && process.ports.send_once_target(remote).is_some()))
         || (voucher != 0 && !process.ports.has_send(voucher))
     {
         return Some(0x10000003); // MACH_SEND_INVALID_DEST
     }
     if word(&message, 0) & 255 == 18 {
-        return Some(super::xpc::send_local_with_auxiliary(process, frame, quad(&vectors, 0),
-            message_size as usize, &auxiliary[..auxiliary_size]));
+        return Some(super::xpc::send_local_with_auxiliary(
+            process,
+            frame,
+            quad(&vectors, 0),
+            message_size as usize,
+            &auxiliary[..auxiliary_size],
+        ));
     }
     let sent = super::xpc::send(process, frame, quad(&vectors, 0), message_size as usize);
     if sent.is_some() || !process.ports.has_receive(remote) {
@@ -214,7 +218,12 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
         send_frame.arguments[3] = u64::from(word(&header, 8));
         send_frame.arguments[4] = u64::from(word(&header, 16));
         if word(&header, 0) & 255 == 18 && a[1] & MACH_RCV_MSG == 0 {
-            return Some(super::xpc::send_local(process, &send_frame, a[0], message_size));
+            return Some(super::xpc::send_local(
+                process,
+                &send_frame,
+                a[0],
+                message_size,
+            ));
         }
         let sent = super::xpc::send(process, &send_frame, a[0], message_size);
         if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
@@ -278,11 +287,20 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let hi = (a[2] >> 32) as usize;
     let lo = (a[2] & 0xffff_ffff) as usize;
     let request_size = if (24..=4096).contains(&hi) { hi } else { lo };
-    if a[1] & MACH_SEND_MSG != 0 && a[1] & MACH_RCV_MSG == 0 && (24..=4096).contains(&request_size) {
+    if a[1] & MACH_SEND_MSG != 0 && a[1] & MACH_RCV_MSG == 0 && (24..=4096).contains(&request_size)
+    {
         if let Some(read) = process.copy_in {
             let mut header = [0u8; 24];
-            if unsafe { read(process.host_context, a[0], header.as_mut_ptr(), header.len()) } == 0
-                && word(&header, 0) & 255 == 18 {
+            if unsafe {
+                read(
+                    process.host_context,
+                    a[0],
+                    header.as_mut_ptr(),
+                    header.len(),
+                )
+            } == 0
+                && word(&header, 0) & 255 == 18
+            {
                 return Some(super::xpc::send_local(process, frame, a[0], request_size));
             }
         }
@@ -425,7 +443,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let port_limits_rpc = a[3] as u32 == 0x103
-        && matches!(id, 3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232)
+        && matches!(
+            id,
+            3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232
+        )
         && (36..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
     let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
@@ -472,11 +493,34 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         (0x303, 200 | 205 | 206 | 412)
             | (
                 0x103,
-                3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 4807 | 4811 | 4813 | 4829 | 8000 | 8001
+                3201 | 3205
+                    | 3206
+                    | 3214
+                    | 3215
+                    | 3218
+                    | 3228
+                    | 3229
+                    | 3231
+                    | 3232
+                    | 3405
+                    | 3409
+                    | 3410
+                    | 3411
+                    | 3412
+                    | 3418
+                    | 3457
+                    | 3458
+                    | 4807
+                    | 4811
+                    | 4813
+                    | 4829
+                    | 8000
+                    | 8001
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 3458 && process.ports.has_receive(remote))
-        || (matches!(id,3616 | 3617 | 3618) && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
+        || (matches!(id, 3616 | 3617 | 3618)
+            && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)
         || (id == 2809 && known_io_main != 0 && remote == known_io_main)
@@ -600,10 +644,10 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     } != 0
     {
         if id == 3215 && is_complex {
-            process.ports.discard_send_once(word(&reply,28));
+            process.ports.discard_send_once(word(&reply, 28));
         }
         if id == 3418 && is_complex {
-            process.semaphores.abandon(process,word(&reply,28));
+            process.semaphores.abandon(process, word(&reply, 28));
         }
         if matches!(id, 3411 | 3412) && is_complex {
             // The newly created thread was never delivered to the guest. Roll
@@ -837,112 +881,180 @@ mod tests {
     // namespace-specific names redirected. Reply layout is Apple-MIG checked.
     fn extract_once(process: &Process, memory: &mut [u8; 128], receive: u32, local: u32) -> u32 {
         memory.fill(0);
-        let captured = hex("131500002800000003010000030a0000000000008f0c00000000000001000000130e000015000000");
+        let captured =
+            hex("131500002800000003010000030a0000000000008f0c00000000000001000000130e000015000000");
         memory[..40].copy_from_slice(&captured);
-        for (at, value) in [(12,local),(32,receive)] {
-            memory[at..at+4].copy_from_slice(&value.to_le_bytes());
+        for (at, value) in [(12, local), (32, receive)] {
+            memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
-        let frame = TrapFrame { number:-47, arguments:[0,0x2_0000_0003,
-            (40 << 32)|0x1513, (u64::from(local)<<32)|0x103,
-            3215 << 32,u64::from(local)<<32,128,0], ..Default::default() };
-        assert_eq!(message2(process,&frame),Some(0));
-        assert_eq!((word(memory,0),word(memory,4),word(memory,20)),(0x8000_1200,40,3315));
-        assert_eq!(word(memory,24),1);
-        assert_eq!(&memory[32..40], &[0,0,0,0,0,0,18,0]);
-        word(memory,28)
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (40 << 32) | 0x1513,
+                (u64::from(local) << 32) | 0x103,
+                3215 << 32,
+                u64::from(local) << 32,
+                128,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(process, &frame), Some(0));
+        assert_eq!(
+            (word(memory, 0), word(memory, 4), word(memory, 20)),
+            (0x8000_1200, 40, 3315)
+        );
+        assert_eq!(word(memory, 24), 1);
+        assert_eq!(&memory[32..40], &[0, 0, 0, 0, 0, 0, 18, 0]);
+        word(memory, 28)
     }
 
     #[test]
     fn extracted_send_once_is_owned_consumed_and_delivered_like_native_mach() {
-        let mut process=Process::new(1,0,2);
-        let mut memory=[0u8;128];
-        process.host_context=memory.as_mut_ptr().cast();
-        process.copy_in=Some(read);process.copy_out=Some(write);
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
         assert!(process.ports.acquire_send(0x103));
-        let receive=process.ports.construct(0).unwrap();
-        let local=process.ports.construct(0x1000).unwrap();
-        let alias=extract_once(&process,&mut memory,receive,local);
-        assert_ne!(alias,receive);
-        assert_eq!(process.ports.port_type(alias),Ok(1<<18));
+        let receive = process.ports.construct(0).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        let alias = extract_once(&process, &mut memory, receive, local);
+        assert_ne!(alias, receive);
+        assert_eq!(process.ports.port_type(alias), Ok(1 << 18));
         assert!(!process.ports.has_send(receive) && !process.ports.has_send(alias));
         assert!(!process.ports.acquire_send(alias));
-        let other=Process::new(2,0,3);
-        assert_eq!(other.ports.send_once_target(alias),None);
+        let other = Process::new(2, 0, 3);
+        assert_eq!(other.ports.send_once_target(alias), None);
         memory.fill(0);
-        for (at,value) in [(0,18u32),(4,24),(8,alias),(20,123)] {
-            memory[64+at..68+at].copy_from_slice(&value.to_le_bytes());
+        for (at, value) in [(0, 18u32), (4, 24), (8, alias), (20, 123)] {
+            memory[64 + at..68 + at].copy_from_slice(&value.to_le_bytes());
         }
-        let send=TrapFrame {number:-47,arguments:[64,0x4_0000_0001,(24<<32)|18,
-            u64::from(alias),123<<32,0,0,0],..Default::default()};
-        assert_eq!(message2(&process,&send),Some(0));
-        assert_eq!(process.ports.port_type(alias),Err(15));
-        assert_eq!(message2(&process,&send),Some(0x10000003));
-        let recv=TrapFrame {number:-47,arguments:[64,0x102,0,0,0,
-            u64::from(receive)<<32,128,0],..Default::default()};
-        assert_eq!(message2(&process,&recv),Some(0));
-        assert_eq!((word(&memory[64..],0),word(&memory[64..],8),word(&memory[64..],12),word(&memory[64..],20)),
-            (18<<8,0,receive,123));
-        let alias=process.ports.make_send_once(receive).unwrap();
-        assert_eq!(crate::darwin::xpc::drop_send_once(&process,alias),Some(0));
-        assert_eq!(message2(&process,&recv),Some(0));
-        assert_eq!((word(&memory[64..],4),word(&memory[64..],12),word(&memory[64..],20)),(24,receive,71));
-        let alias=process.ports.make_send_once(receive).unwrap();
-        assert_eq!(process.ports.destroy(receive),0);
-        assert_eq!(process.ports.port_type(alias),Ok(1<<20));
-        assert_eq!(crate::darwin::xpc::drop_send_once(&process,alias),Some(0));
-        assert_eq!(process.ports.port_type(alias),Err(15));
+        let send = TrapFrame {
+            number: -47,
+            arguments: [
+                64,
+                0x4_0000_0001,
+                (24 << 32) | 18,
+                u64::from(alias),
+                123 << 32,
+                0,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &send), Some(0));
+        assert_eq!(process.ports.port_type(alias), Err(15));
+        assert_eq!(message2(&process, &send), Some(0x10000003));
+        let recv = TrapFrame {
+            number: -47,
+            arguments: [64, 0x102, 0, 0, 0, u64::from(receive) << 32, 128, 0],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &recv), Some(0));
+        assert_eq!(
+            (
+                word(&memory[64..], 0),
+                word(&memory[64..], 8),
+                word(&memory[64..], 12),
+                word(&memory[64..], 20)
+            ),
+            (18 << 8, 0, receive, 123)
+        );
+        let alias = process.ports.make_send_once(receive).unwrap();
+        assert_eq!(crate::darwin::xpc::drop_send_once(&process, alias), Some(0));
+        assert_eq!(message2(&process, &recv), Some(0));
+        assert_eq!(
+            (
+                word(&memory[64..], 4),
+                word(&memory[64..], 12),
+                word(&memory[64..], 20)
+            ),
+            (24, receive, 71)
+        );
+        let alias = process.ports.make_send_once(receive).unwrap();
+        assert_eq!(process.ports.destroy(receive), 0);
+        assert_eq!(process.ports.port_type(alias), Ok(1 << 20));
+        assert_eq!(crate::darwin::xpc::drop_send_once(&process, alias), Some(0));
+        assert_eq!(process.ports.port_type(alias), Err(15));
     }
 
     #[test]
     fn send_once_failed_copyin_and_full_queue_do_not_consume_right() {
-        let mut process=Process::new(1,0,2);
-        let mut memory=[0u8;128];
-        process.host_context=memory.as_mut_ptr().cast();
-        process.copy_in=Some(read);process.copy_out=Some(write);
-        let receive=process.ports.construct(0).unwrap();
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let receive = process.ports.construct(0).unwrap();
         for index in 0..9 {
-            let alias=process.ports.make_send_once(receive).unwrap();
+            let alias = process.ports.make_send_once(receive).unwrap();
             memory.fill(0);
-            for (at,value) in [(0,18u32),(4,24),(8,alias),(20,123)] {
-                memory[64+at..68+at].copy_from_slice(&value.to_le_bytes());
+            for (at, value) in [(0, 18u32), (4, 24), (8, alias), (20, 123)] {
+                memory[64 + at..68 + at].copy_from_slice(&value.to_le_bytes());
             }
-            let send=TrapFrame {number:-47,arguments:[64,0x4_0000_0001,(24<<32)|18,
-                u64::from(alias),123<<32,0,0,0],..Default::default()};
-            assert_eq!(crate::darwin::xpc::send_local(&process,&send,120,24),0x10000002);
-            assert_eq!(process.ports.send_once_target(alias),Some(receive));
-            if index<8 { assert_eq!(message2(&process,&send),Some(0)); }
-            else {
-                assert_eq!(message2(&process,&send),Some(0x10000004));
-                assert_eq!(process.ports.send_once_target(alias),Some(receive));
-                let recv=TrapFrame {number:-47,arguments:[96,0x102,0,0,0,
-                    u64::from(receive)<<32,32,0],..Default::default()};
-                assert_eq!(message2(&process,&recv),Some(0));
-                assert_eq!(message2(&process,&send),Some(0));
-                assert_eq!(process.ports.port_type(alias),Err(15));
+            let send = TrapFrame {
+                number: -47,
+                arguments: [
+                    64,
+                    0x4_0000_0001,
+                    (24 << 32) | 18,
+                    u64::from(alias),
+                    123 << 32,
+                    0,
+                    0,
+                    0,
+                ],
+                ..Default::default()
+            };
+            assert_eq!(
+                crate::darwin::xpc::send_local(&process, &send, 120, 24),
+                0x10000002
+            );
+            assert_eq!(process.ports.send_once_target(alias), Some(receive));
+            if index < 8 {
+                assert_eq!(message2(&process, &send), Some(0));
+            } else {
+                assert_eq!(message2(&process, &send), Some(0x10000004));
+                assert_eq!(process.ports.send_once_target(alias), Some(receive));
+                let recv = TrapFrame {
+                    number: -47,
+                    arguments: [96, 0x102, 0, 0, 0, u64::from(receive) << 32, 32, 0],
+                    ..Default::default()
+                };
+                assert_eq!(message2(&process, &recv), Some(0));
+                assert_eq!(message2(&process, &send), Some(0));
+                assert_eq!(process.ports.port_type(alias), Err(15));
             }
         }
     }
 
     #[test]
     fn extract_send_once_copyout_failure_rolls_back_name() {
-        let mut process=Process::new(1,0,2);
-        let mut memory=[0u8;128];
-        process.host_context=memory.as_mut_ptr().cast();
-        process.copy_in=Some(read);process.copy_out=Some(write_failure);
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write_failure);
         process.ports.acquire_send(0x103);
-        let receive=process.ports.construct(0).unwrap();
-        let local=process.ports.construct(0x1000).unwrap();
-        let mut frame=request(&mut memory,local,0);
+        let receive = process.ports.construct(0).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        let mut frame = request(&mut memory, local, 0);
         memory[8..12].copy_from_slice(&0x103u32.to_le_bytes());
         memory[20..24].copy_from_slice(&3215u32.to_le_bytes());
         memory[32..36].copy_from_slice(&receive.to_le_bytes());
         memory[36..40].copy_from_slice(&21u32.to_le_bytes());
-        frame.arguments[3]=(u64::from(local)<<32)|0x103;
-        frame.arguments[4]=3215<<32;
-        assert_eq!(message2(&process,&frame),Some(0x10004008));
-        let mut available=0;
-        while process.ports.allocate_receive().is_some() { available+=1; }
-        assert_eq!(available,251); // 256 minus three reserved and two owned.
+        frame.arguments[3] = (u64::from(local) << 32) | 0x103;
+        frame.arguments[4] = 3215 << 32;
+        assert_eq!(message2(&process, &frame), Some(0x10004008));
+        let mut available = 0;
+        while process.ports.allocate_receive().is_some() {
+            available += 1;
+        }
+        assert_eq!(available, 251); // 256 minus three reserved and two owned.
     }
 
     #[test]
@@ -1230,7 +1342,16 @@ mod tests {
         let auxiliary = memory[1024..1064].to_vec();
         let send = TrapFrame {
             number: -47,
-            arguments: [0, 0x5_0000_0011, (2 << 32) | 0x13, u64::from(port), 0, 0, 2, 0],
+            arguments: [
+                0,
+                0x5_0000_0011,
+                (2 << 32) | 0x13,
+                u64::from(port),
+                0,
+                0,
+                2,
+                0,
+            ],
             ..Default::default()
         };
         assert_eq!(message2(&process, &send), Some(0));
@@ -1241,7 +1362,10 @@ mod tests {
         peer.copy_out = Some(write_send_memory);
         let peer_port = peer.ports.construct(0x10).unwrap();
         assert_eq!(peer_port, port); // names may coincide across guests
-        let peer_receive = TrapFrame { arguments: [2048, 0x102, 0, 0, 0, u64::from(peer_port)<<32, 128, 0], ..Default::default() };
+        let peer_receive = TrapFrame {
+            arguments: [2048, 0x102, 0, 0, 0, u64::from(peer_port) << 32, 128, 0],
+            ..Default::default()
+        };
         assert_eq!(message2(&peer, &peer_receive), Some(0x10004003));
         let receive = main_queue_vector_receive(&mut memory, 2048, port, 0x5_0700_0906);
         memory[24..32].copy_from_slice(&4090u64.to_le_bytes());
@@ -1259,7 +1383,10 @@ mod tests {
         memory[24..32].copy_from_slice(&1024u64.to_le_bytes());
         memory[40..44].copy_from_slice(&40u32.to_le_bytes());
         assert_eq!(message2(&process, &send), Some(0));
-        let scalar = TrapFrame { arguments: [2048, 0x102, 0, 0, 0, u64::from(port)<<32, 128, 0], ..Default::default() };
+        let scalar = TrapFrame {
+            arguments: [2048, 0x102, 0, 0, 0, u64::from(port) << 32, 128, 0],
+            ..Default::default()
+        };
         assert_eq!(message2(&process, &scalar), Some(0));
         assert_eq!(message2(&process, &scalar), Some(0x10004003));
     }
@@ -2385,43 +2512,64 @@ mod tests {
         process.copy_out = Some(write);
         assert!(process.ports.acquire_send(0x103));
         let local = process.ports.construct(0x1000).unwrap();
-        for (offset, value) in [
-            (0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457),
-        ] {
+        for (offset, value) in [(0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457)] {
             memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         let frame = TrapFrame {
             number: -47,
-            arguments: [0, 0x2_0000_0003, (24 << 32) | 0x1513,
-                (u64::from(local) << 32) | 0x103, 3457 << 32,
-                u64::from(local) << 32, 48, 0],
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (24 << 32) | 0x1513,
+                (u64::from(local) << 32) | 0x103,
+                3457 << 32,
+                u64::from(local) << 32,
+                48,
+                0,
+            ],
             ..Default::default()
         };
         assert_eq!(message2(&process, &frame), Some(0));
         let token = word(&memory, 28);
-        assert_eq!((word(&memory, 0), word(&memory, 4), word(&memory, 12), word(&memory, 20)),
-            (0x8000_1200, 40, local, 3557));
-        assert_eq!((word(&memory, 24), word(&memory, 36), frame.result[0]),
-            (1, 17 << 16, 0));
+        assert_eq!(
+            (
+                word(&memory, 0),
+                word(&memory, 4),
+                word(&memory, 12),
+                word(&memory, 20)
+            ),
+            (0x8000_1200, 40, local, 3557)
+        );
+        assert_eq!(
+            (word(&memory, 24), word(&memory, 36), frame.result[0]),
+            (1, 17 << 16, 0)
+        );
         assert!(process.ports.has_send(token));
         let reply = process.ports.construct(0x1000).unwrap();
-        for (offset, value) in [
-            (0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458),
-        ] {
+        for (offset, value) in [(0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458)] {
             memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         memory[24..32].copy_from_slice(&crate::mig::NDR);
         memory[32..36].copy_from_slice(&0u32.to_le_bytes());
         let mut frame = TrapFrame {
             number: -47,
-            arguments: [0, 0x2_0000_0003, (36 << 32) | 0x1513,
-                (u64::from(reply) << 32) | u64::from(token), 3458 << 32,
-                u64::from(reply) << 32, 48, 0],
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (36 << 32) | 0x1513,
+                (u64::from(reply) << 32) | u64::from(token),
+                3458 << 32,
+                u64::from(reply) << 32,
+                48,
+                0,
+            ],
             ..Default::default()
         };
         assert_eq!(message2(&process, &frame), Some(0));
-        assert_eq!((word(&memory, 4), word(&memory, 20), word(&memory, 28)),
-            (40, 3558, 0x103));
+        assert_eq!(
+            (word(&memory, 4), word(&memory, 20), word(&memory, 28)),
+            (40, 3558, 0x103)
+        );
         assert!(process.ports.has_send(0x103));
         memory[4..8].copy_from_slice(&25u32.to_le_bytes());
         assert_eq!(message2(&process, &frame), Some(0x10000010));
@@ -2441,16 +2589,21 @@ mod tests {
         process.copy_out = Some(write_failure);
         assert!(process.ports.acquire_send(0x103));
         let local = process.ports.construct(0x1000).unwrap();
-        for (offset, value) in [
-            (0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457),
-        ] {
+        for (offset, value) in [(0, 0x1513u32), (4, 24), (8, 0x103), (12, local), (20, 3457)] {
             memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         let frame = TrapFrame {
             number: -47,
-            arguments: [0, 0x2_0000_0003, (24 << 32) | 0x1513,
-                (u64::from(local) << 32) | 0x103, 3457 << 32,
-                u64::from(local) << 32, 48, 0],
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (24 << 32) | 0x1513,
+                (u64::from(local) << 32) | 0x103,
+                3457 << 32,
+                u64::from(local) << 32,
+                48,
+                0,
+            ],
             ..Default::default()
         };
         assert_eq!(message2(&process, &frame), Some(0x10004008));
@@ -2461,18 +2614,23 @@ mod tests {
         assert_eq!(message2(&process, &frame), Some(0));
         let token = word(&memory, 28);
         let reply = process.ports.construct(0x1000).unwrap();
-        for (offset, value) in [
-            (0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458),
-        ] {
+        for (offset, value) in [(0, 0x1513u32), (4, 36), (8, token), (12, reply), (20, 3458)] {
             memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         memory[24..32].copy_from_slice(&crate::mig::NDR);
         memory[32..36].copy_from_slice(&0u32.to_le_bytes());
         let frame = TrapFrame {
             number: -47,
-            arguments: [0, 0x2_0000_0003, (36 << 32) | 0x1513,
-                (u64::from(reply) << 32) | u64::from(token), 3458 << 32,
-                u64::from(reply) << 32, 48, 0],
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (36 << 32) | 0x1513,
+                (u64::from(reply) << 32) | u64::from(token),
+                3458 << 32,
+                u64::from(reply) << 32,
+                48,
+                0,
+            ],
             ..Default::default()
         };
         process.copy_out = Some(write_failure);
@@ -2618,10 +2776,10 @@ mod tests {
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_in = Some(read);
         process.copy_out = Some(write);
-        let thread = unsafe { super::super::threads::hm_process_attach_thread(&process,1,0) };
-        assert_ne!(thread,0);
+        let thread = unsafe { super::super::threads::hm_process_attach_thread(&process, 1, 0) };
+        assert_ne!(thread, 0);
         let local = process.ports.construct(0x1000).unwrap();
-        let make = |memory: &mut [u8;128]| {
+        let make = |memory: &mut [u8; 128]| {
             let mut frame = request(memory, local, 8);
             memory[4..8].copy_from_slice(&44u32.to_le_bytes());
             memory[8..12].copy_from_slice(&thread.to_le_bytes());
@@ -2640,79 +2798,114 @@ mod tests {
         assert_eq!(message2(&process, &frame), Some(0x10004004));
         frame = make(&mut memory);
         assert_eq!(message2(&process, &frame), Some(0));
-        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3718,46));
+        assert_eq!(
+            (word(&memory, 4), word(&memory, 20), word(&memory, 32)),
+            (36, 3718, 46)
+        );
         frame = make(&mut memory);
         memory[28] = 0; // Reject an invalid NDR without fabricating policy data.
         assert_eq!(message2(&process, &frame), None);
         frame = make(&mut memory);
         memory[36..40].copy_from_slice(&1025u32.to_le_bytes());
         assert_eq!(message2(&process, &frame), None);
-        let other = Process::new(2,0,3);
+        let other = Process::new(2, 0, 3);
         assert_eq!(message2(&other, &frame), None);
         unsafe { super::super::threads::hm_process_detach_thread(&process) };
         frame = make(&mut memory);
         assert_eq!(message2(&process, &frame), None);
         // The ordinary root uses Process's existing mach_thread_self identity
         // without a dynamic TLS attachment. Exercise that production path too.
-        let mut identity = TrapFrame { number: -27, ..Default::default() };
+        let mut identity = TrapFrame {
+            number: -27,
+            ..Default::default()
+        };
         assert!(process.dispatch(&mut identity));
         let root = identity.result[0] as u32;
         frame = make(&mut memory);
         memory[8..12].copy_from_slice(&root.to_le_bytes());
         frame.arguments[3] = ((local as u64) << 32) | u64::from(root);
         assert_eq!(message2(&process, &frame), Some(0));
-        assert_eq!(word(&memory,32),46);
-
+        assert_eq!(word(&memory, 32), 46);
     }
 
     #[test]
     fn legacy_thread_policy_rejects_changes_without_fabricating_priority() {
-        let mut process=Process::new(1,0,2);
-        let mut memory=[0u8;128];
-        process.host_context=memory.as_mut_ptr().cast();process.copy_in=Some(read);process.copy_out=Some(write);
-        let mut identity=TrapFrame {number:-27,..Default::default()};
-        assert!(process.dispatch(&mut identity));let thread=identity.result[0] as u32;
-        let local=process.ports.construct(0x1000).unwrap();
-        let make=|memory:&mut [u8;128]| {
-            let mut f=request(memory,local,8);
-            for (at,value) in [(4,48u32),(8,thread),(20,3616),(32,1),(36,1),(40,53),(44,1)] {
-                memory[at..at+4].copy_from_slice(&value.to_le_bytes());
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let mut identity = TrapFrame {
+            number: -27,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut identity));
+        let thread = identity.result[0] as u32;
+        let local = process.ports.construct(0x1000).unwrap();
+        let make = |memory: &mut [u8; 128]| {
+            let mut f = request(memory, local, 8);
+            for (at, value) in [
+                (4, 48u32),
+                (8, thread),
+                (20, 3616),
+                (32, 1),
+                (36, 1),
+                (40, 53),
+                (44, 1),
+            ] {
+                memory[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
             memory[24..32].copy_from_slice(&crate::mig::message::NDR);
-            f.arguments[2]=(48<<32)|0x1513;f.arguments[3]=((local as u64)<<32)|u64::from(thread);
-            f.arguments[4]=3616<<32;f
+            f.arguments[2] = (48 << 32) | 0x1513;
+            f.arguments[3] = ((local as u64) << 32) | u64::from(thread);
+            f.arguments[4] = 3616 << 32;
+            f
         };
-        let f=make(&mut memory);assert_eq!(message2(&process,&f),Some(0));
-        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3716,46));
-        let f=make(&mut memory);memory[36..40].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(message2(&process,&f),None);
-        let f=make(&mut memory);memory[44..48].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(message2(&process,&f),None);
-        let mut f=make(&mut memory);f.arguments[6]=35;
-        assert_eq!(message2(&process,&f),Some(0x10004004));
+        let f = make(&mut memory);
+        assert_eq!(message2(&process, &f), Some(0));
+        assert_eq!(
+            (word(&memory, 4), word(&memory, 20), word(&memory, 32)),
+            (36, 3716, 46)
+        );
+        let f = make(&mut memory);
+        memory[36..40].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(message2(&process, &f), None);
+        let f = make(&mut memory);
+        memory[44..48].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(message2(&process, &f), None);
+        let mut f = make(&mut memory);
+        f.arguments[6] = 35;
+        assert_eq!(message2(&process, &f), Some(0x10004004));
     }
 
     #[test]
     fn thread_policy_set_reports_unsupported_for_real_wire_request() {
-        let mut process=Process::new(1,0,2);
-        let mut memory=[0u8;128];process.host_context=memory.as_mut_ptr().cast();
-        process.copy_in=Some(read);process.copy_out=Some(write);
-        let thread=process.thread_objects.create(&process).unwrap();
-        let local=process.ports.construct(0x1000).unwrap();
-        let mut frame=request(&mut memory,local,8);
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let thread = process.thread_objects.create(&process).unwrap();
+        let local = process.ports.construct(0x1000).unwrap();
+        let mut frame = request(&mut memory, local, 8);
         // Actual AnimationKit producer request, with its owned names replaced.
         let bytes=hex("131500002c000000170e00000344000000000000210e00000000000001000000010000000100000000000000");
         memory[..bytes.len()].copy_from_slice(&bytes);
         memory[8..12].copy_from_slice(&thread.to_le_bytes());
         memory[12..16].copy_from_slice(&local.to_le_bytes());
-        frame.arguments[2]=(44<<32)|0x1513;
-        frame.arguments[3]=((local as u64)<<32)|u64::from(thread);frame.arguments[4]=3617<<32;
-        assert_eq!(message2(&process,&frame),Some(0));
-        assert_eq!((word(&memory,4),word(&memory,20),word(&memory,32)),(36,3717,46));
+        frame.arguments[2] = (44 << 32) | 0x1513;
+        frame.arguments[3] = ((local as u64) << 32) | u64::from(thread);
+        frame.arguments[4] = 3617 << 32;
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(
+            (word(&memory, 4), word(&memory, 20), word(&memory, 32)),
+            (36, 3717, 46)
+        );
         memory[..bytes.len()].copy_from_slice(&bytes);
-        memory[8..12].copy_from_slice(&thread.to_le_bytes());memory[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[8..12].copy_from_slice(&thread.to_le_bytes());
+        memory[12..16].copy_from_slice(&local.to_le_bytes());
         memory[36..40].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(message2(&process,&frame),None);
+        assert_eq!(message2(&process, &frame), None);
     }
 
     #[test]
@@ -3039,18 +3232,25 @@ mod tests {
         assert_eq!(word(&memory, 0), 0x8000_1200);
         assert_eq!(word(&memory, 24), 1);
         assert_eq!(word(&memory, 36), 17 << 16);
-        let first=word(&memory,28);
+        let first = word(&memory, 28);
         assert!(process.ports.has_send(first));
-        for (i,value) in [0x1513,40,0x103,local,0,3418,0,1,0,1].into_iter().enumerate() {
-            memory[i*4..i*4+4].copy_from_slice(&value.to_le_bytes());
+        for (i, value) in [0x1513, 40, 0x103, local, 0, 3418, 0, 1, 0, 1]
+            .into_iter()
+            .enumerate()
+        {
+            memory[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
         }
-        assert_eq!(message2(&process,&frame),Some(0));
-        let second=word(&memory,28);
-        assert_ne!(first,second);
-        let mut wait=TrapFrame {number:-36,arguments:[u64::from(second),0,0,0,0,0,0,0],..Default::default()};
+        assert_eq!(message2(&process, &frame), Some(0));
+        let second = word(&memory, 28);
+        assert_ne!(first, second);
+        let mut wait = TrapFrame {
+            number: -36,
+            arguments: [u64::from(second), 0, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
         assert!(process.dispatch(&mut wait));
-        assert_eq!(wait.result[0],0); // Initial count from the actual MIG request.
-        wait.arguments[0]=u64::from(first);
+        assert_eq!(wait.result[0], 0); // Initial count from the actual MIG request.
+        wait.arguments[0] = u64::from(first);
         assert!(!process.dispatch(&mut wait)); // First semaphore was not signaled.
     }
 

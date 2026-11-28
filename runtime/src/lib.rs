@@ -5,19 +5,19 @@ pub mod darwin;
 pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod guest_session;
-pub mod present_queue;
-pub mod presenter;
-pub mod walk;
 pub mod mach;
 pub mod macho;
 pub mod metal_objc;
 pub mod metal_probe;
 pub mod mig;
+pub mod present_queue;
+pub mod presenter;
 pub mod relocation;
 pub mod report;
 pub mod services;
 pub mod touch_queue;
 pub mod vfs;
+pub mod walk;
 pub mod xpc;
 
 use std::ffi::{c_char, CStr, CString};
@@ -95,7 +95,10 @@ pub unsafe extern "C" fn hm_validate_aot_image(
     let Ok(image) = macho::parse(bytes) else {
         return -2;
     };
-    eprintln!("hm_validate_aot_image parsed segments={}", image.segments.len());
+    eprintln!(
+        "hm_validate_aot_image parsed segments={}",
+        image.segments.len()
+    );
     let Some(text) = image.segments.iter().find(|s| s.name == "__TEXT") else {
         return -3;
     };
@@ -118,7 +121,10 @@ pub unsafe extern "C" fn hm_validate_aot_image(
             std::slice::from_raw_parts(mapped.add(offset as usize), segment.file_size as usize);
         let file = image.slice_offset + segment.file_offset as usize;
         if contents != &bytes[file..file + segment.file_size as usize] {
-            eprintln!("hm_validate_aot_image mismatch segment={} offset={offset:#x} file_size={}", segment.name, segment.file_size);
+            eprintln!(
+                "hm_validate_aot_image mismatch segment={} offset={offset:#x} file_size={}",
+                segment.name, segment.file_size
+            );
             return -5;
         }
     }

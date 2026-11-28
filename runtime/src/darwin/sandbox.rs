@@ -93,14 +93,7 @@ fn get_container_path(process: &Process, arguments: u64) -> u32 {
     if output == 0 || output_size < root.len() as u64 {
         return ERANGE;
     }
-    let error = unsafe {
-        copy_out(
-            process.host_context,
-            output,
-            root.as_ptr(),
-            root.len(),
-        )
-    };
+    let error = unsafe { copy_out(process.host_context, output, root.as_ptr(), root.len()) };
     if error != 0 {
         return EFAULT;
     }

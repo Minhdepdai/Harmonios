@@ -77,8 +77,59 @@ struct ScenePerformanceScope {
     }
 };
 
+class WithoutLayerActions {
+public:
+    explicit WithoutLayerActions(GuestSceneCalls &calls)
+        : calls_(calls), transaction_(calls.getClass("CATransaction"))
+    {
+        calls_.callObject(transaction_, "begin");
+        calls_.callObjects(transaction_, "setDisableActions:", reinterpret_cast<void *>(1));
+    }
+
+    ~WithoutLayerActions() { calls_.callObject(transaction_, "commit"); }
+
+private:
+    GuestSceneCalls &calls_;
+    void *transaction_;
+};
+
+void *SceneGraphicsSymbol(const char *name)
+{
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    return dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name) : nullptr;
+}
+
 const char preparedImageKey = 0;
 const char preparedImageHashKey = 0;
+
+bool UsesFlatAppearance(const GuestSessionState &session)
+{
+    return !hm_liquidGlassEnabled.load(std::memory_order_relaxed) &&
+        !session.designCompatActive.load(std::memory_order_relaxed);
+}
+
+bool IsModernSwitch(const char *delegateClass)
+{
+    return delegateClass && std::strcmp(delegateClass, "UISwitchModernVisualElement") == 0;
+}
+
+void PrepareFlatLayer(GuestSceneCalls &calls, void *layer, const char *delegateClass)
+{
+    static constexpr struct { const char *get; const char *set; } glassProperties[] = {
+        {"filters", "setFilters:"},
+        {"backgroundFilters", "setBackgroundFilters:"},
+        {"compositingFilter", "setCompositingFilter:"},
+    };
+    for (const auto &property : glassProperties) {
+        if (calls.callObject(layer, property.get))
+            calls.callObjects(layer, property.set, nullptr);
+    }
+    // Without the glass filters the lens would still sample the backdrop.
+    if (delegateClass && std::strcmp(delegateClass, "_UILiquidLensView") == 0 &&
+            !calls.callCount(layer, "isHidden"))
+        calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+}
 
 void AuditSwitchLayers(GuestSceneCalls &calls, void *root, uint64_t paint)
 {
@@ -176,6 +227,21 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(symbol("CGImageGetTypeID"));
     if (!typeID || !imageTypeID) return false;
     if (typeID(contents) != imageTypeID()) return true;
+    // UISwitch animates between original UIImageView contents. Normalizing
+    // only the model bitmap leaves the original animation key frames flipped.
+    if (IsImageViewLayer(calls, layer)) {
+        auto *parent = calls.callObject(layer, "superlayer");
+        auto *container = calls.callObject(parent, "superlayer");
+        auto *delegate = calls.callObject(container, "delegate");
+        const auto *name = delegate ? calls.getClassName(calls.getObjectClass(delegate)) : nullptr;
+        const auto setFlip = reinterpret_cast<void (*)(void *, void *, bool)>(
+            calls.lookup(layer, "setContentsAreFlipped:"));
+        if (name && std::strcmp(name, "UISwitchModernVisualElement") == 0 && setFlip) {
+            WithoutLayerActions actions(calls);
+            setFlip(layer, calls.selector("setContentsAreFlipped:"), false);
+            return true;
+        }
+    }
     const auto widthFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetWidth"));
     const auto heightFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetHeight"));
     const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetBitsPerComponent"));
@@ -208,6 +274,7 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     if (!image) return false;
     const bool marked = RememberPreparedGuestImage(calls, layer, image);
     if (marked) {
+        WithoutLayerActions actions(calls);
         calls.callObjects(layer, "setContents:", image);
         const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -220,6 +287,183 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
 }
 
 namespace {
+// The offscreen renderer cannot import the root's drawing backing store.
+// Keep the opaque background that belongs to that root in the layer tree.
+bool RefreshOpaqueRootBackground(GuestSceneCalls &calls, void *root)
+{
+    static const char backgroundKey = 0;
+    const auto get = reinterpret_cast<void *(*)(void *, const void *)>(SceneGraphicsSymbol("objc_getAssociatedObject"));
+    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
+    const auto alpha = reinterpret_cast<double (*)(void *)>(SceneGraphicsSymbol("CGColorGetAlpha"));
+    if (!get || !set || !alpha) return false;
+    void *fill = get(root, &backgroundKey);
+    void *background = calls.callObject(root, "backgroundColor");
+    if (!background || alpha(background) != 1) {
+        if (fill) {
+            WithoutLayerActions actions(calls);
+            calls.callObject(fill, "removeFromSuperlayer");
+            set(root, &backgroundKey, nullptr, 1);
+            return true;
+        }
+        return false;
+    }
+    if (fill && calls.callObject(fill, "backgroundColor") == background) return false;
+    WithoutLayerActions actions(calls);
+    if (!fill) {
+        void *contents = calls.callObject(root, "contents");
+        const auto type = reinterpret_cast<uint64_t (*)(void *)>(SceneGraphicsSymbol("CFGetTypeID"));
+        const auto describe = reinterpret_cast<void *(*)(uint64_t)>(SceneGraphicsSymbol("CFCopyTypeIDDescription"));
+        const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+        if (!contents || !type || !describe || !release) return false;
+        void *description = describe(type(contents));
+        const auto *name = description ? static_cast<const char *>(calls.callObject(description, "UTF8String")) : nullptr;
+        const bool backingStore = name && std::strcmp(name, "CABackingStore") == 0;
+        if (description) release(description);
+        if (!backingStore) return false;
+        fill = calls.callObject(calls.getClass("CALayer"), "layer");
+        const auto bounds = reinterpret_cast<CGRect (*)(void *, void *)>(calls.lookup(root, "bounds"));
+        const auto setFrame = reinterpret_cast<void (*)(void *, void *, CGRect)>(calls.lookup(fill, "setFrame:"));
+        const auto resize = reinterpret_cast<void (*)(void *, void *, unsigned)>(calls.lookup(fill, "setAutoresizingMask:"));
+        if (!bounds || !setFrame || !resize || !calls.lookup(root, "insertSublayer:atIndex:")) return false;
+        setFrame(fill, calls.selector("setFrame:"), bounds(root, calls.selector("bounds")));
+        constexpr unsigned widthAndHeightSizable = 2 | 16;
+        resize(fill, calls.selector("setAutoresizingMask:"), widthAndHeightSizable);
+        calls.callObjects(root, "insertSublayer:atIndex:", fill, nullptr);
+        set(root, &backgroundKey, fill, 1);
+    }
+    calls.callObjects(fill, "setBackgroundColor:", background);
+    return true;
+}
+
+// Animate the original switch atlas in its clip layer. The Metal bridge
+// supports alpha in CGImages even when it cannot render a rounded group mask.
+bool RefreshSwitchTrack(GuestSceneCalls &calls, void *clipLayer, const CGRect &bounds, double scale,
+    uint64_t generation)
+{
+    static const char atlasKey = 0;
+    static const char atlasImageKey = 0;
+    const auto get = reinterpret_cast<void *(*)(void *, const void *)>(SceneGraphicsSymbol("objc_getAssociatedObject"));
+    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
+    const auto getRect = [&](void *layer, const char *selector) {
+        const auto imp = reinterpret_cast<CGRect (*)(void *, void *)>(calls.lookup(layer, selector));
+        return imp ? imp(layer, calls.selector(selector)) : CGRect{};
+    };
+    if (!get || !set) return false;
+    auto &frames = CurrentSession().renderer->roundedTrackFrames;
+    auto *sprite = get(clipLayer, &atlasKey);
+    const bool replacing = sprite != nullptr;
+    void *installed = calls.callObject(clipLayer, "contents");
+    if (!sprite) {
+        if (!calls.callCount(clipLayer, "masksToBounds") || calls.callObject(clipLayer, "mask") ||
+                installed) return false;
+        const auto children = calls.callObject(clipLayer, "sublayers");
+        const auto count = calls.callCount(children, "count");
+        for (unsigned long i = 0; i < count; ++i) {
+            auto *child = calls.callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+            const auto frame = getRect(child, "frame");
+            if (frame.size.width > bounds.size.width && frame.size.height == bounds.size.height &&
+                    IsImageViewLayer(calls, child)) {
+                sprite = child;
+                break;
+            }
+        }
+        if (!sprite) return false;
+        const auto opacity = reinterpret_cast<float (*)(void *, void *)>(calls.lookup(sprite, "opacity"));
+        if (!opacity || opacity(sprite, calls.selector("opacity")) != 1.0f) return false;
+    }
+    const auto opacity = reinterpret_cast<void (*)(void *, void *, float)>(calls.lookup(sprite, "setOpacity:"));
+    if (!opacity) return false;
+    auto cached = frames.find(clipLayer);
+    const auto stopReplacing = [&] {
+        if (!replacing) return false;
+        WithoutLayerActions actions(calls);
+        if (installed && installed == get(clipLayer, &atlasImageKey))
+            calls.callObjects(clipLayer, "setContents:", nullptr);
+        set(clipLayer, &atlasImageKey, nullptr, 1);
+        opacity(sprite, calls.selector("setOpacity:"), 1);
+        set(clipLayer, &atlasKey, nullptr, 1);
+        frames.erase(clipLayer);
+        return true;
+    };
+    if (calls.callCount(sprite, "isHidden") || !calls.callCount(clipLayer, "masksToBounds") ||
+            calls.callObject(sprite, "superlayer") != clipLayer || calls.callObject(clipLayer, "mask") ||
+            !(scale > 0 && scale <= 8) || !(bounds.size.width > 0 && bounds.size.width <= 256) ||
+            !(bounds.size.height > 0 && bounds.size.height <= 256)) {
+        return stopReplacing();
+    }
+    const auto getRadius = reinterpret_cast<double (*)(void *, void *)>(calls.lookup(clipLayer, "cornerRadius"));
+    const double radius = getRadius ? getRadius(clipLayer, calls.selector("cornerRadius")) : 0;
+    const auto type = reinterpret_cast<uint64_t (*)(void *)>(SceneGraphicsSymbol("CFGetTypeID"));
+    const auto imageType = reinterpret_cast<uint64_t (*)()>(SceneGraphicsSymbol("CGImageGetTypeID"));
+    auto *presentation = calls.callObject(sprite, "presentationLayer");
+    const auto frame = getRect(presentation ? presentation : sprite, "frame");
+    auto *atlas = calls.callObject(sprite, "contents");
+    if (!(radius > 0) || !std::isfinite(radius) || !std::isfinite(frame.origin.x) ||
+            !std::isfinite(frame.origin.y) || !atlas || !type || !imageType || type(atlas) != imageType() ||
+            !(frame.size.width > bounds.size.width) || frame.size.height != bounds.size.height) {
+        return stopReplacing();
+    }
+    if (cached != frames.end()) {
+        auto &last = cached->second;
+        last.generation = generation;
+        const auto equalRects = [](const CGRect &a, const CGRect &b) {
+            return a.origin.x == b.origin.x && a.origin.y == b.origin.y &&
+                a.size.width == b.size.width && a.size.height == b.size.height;
+        };
+        if (last.installed == installed && last.source == atlas && last.scale == scale && last.radius == radius &&
+                equalRects(last.bounds, bounds) && equalRects(last.spriteFrame, frame)) return false;
+    }
+    const auto cs = reinterpret_cast<void *(*)()>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
+    const auto create = reinterpret_cast<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(
+        SceneGraphicsSymbol("CGBitmapContextCreate"));
+    const auto snapshot = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
+    const auto draw = reinterpret_cast<void (*)(void *, CGRect, void *)>(SceneGraphicsSymbol("CGContextDrawImage"));
+    const auto addPath = reinterpret_cast<void (*)(void *, void *)>(SceneGraphicsSymbol("CGContextAddPath"));
+    const auto path = reinterpret_cast<void *(*)(CGRect, double, double, void *)>(SceneGraphicsSymbol("CGPathCreateWithRoundedRect"));
+    const auto clip = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CGContextClip"));
+    const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+    if (!cs || !create || !snapshot || !draw || !addPath || !path || !clip || !release) {
+        return stopReplacing();
+    }
+    const size_t width = std::ceil(bounds.size.width * scale);
+    const size_t height = std::ceil(bounds.size.height * scale);
+    const CGRect rect {{0, 0}, {double(width), double(height)}};
+    const double scaleX = width / bounds.size.width, scaleY = height / bounds.size.height;
+    auto *colorSpace = cs();
+    void *context = colorSpace ? create(nullptr, width, height, 8, width * 4, colorSpace, 0x2001) : nullptr;
+    if (colorSpace) release(colorSpace);
+    if (!context) {
+        return stopReplacing();
+    }
+    void *image = nullptr;
+    if (void *shape = path(rect, radius * scaleX, radius * scaleY, nullptr)) {
+        addPath(context, shape);
+        clip(context);
+        release(shape);
+        const CGRect imageRect {{(frame.origin.x - bounds.origin.x) * scaleX,
+            (bounds.origin.y + bounds.size.height - frame.origin.y - frame.size.height) * scaleY},
+            {frame.size.width * scaleX, frame.size.height * scaleY}};
+        draw(context, imageRect, atlas);
+        image = snapshot(context);
+    }
+    release(context);
+    if (!image) {
+        return stopReplacing();
+    }
+    WithoutLayerActions actions(calls);
+    if (!replacing) {
+        opacity(sprite, calls.selector("setOpacity:"), 0);
+        set(clipLayer, &atlasKey, sprite, 1);
+    }
+    calls.callObjects(clipLayer, "setContents:", image);
+    set(clipLayer, &atlasImageKey, image, 1);
+    frames[clipLayer] = {atlas, image, bounds, frame, scale, radius, generation};
+    release(image);
+    return true;
+}
+
 struct LayerFacts {
     void *contents = nullptr;
     bool dirty = false;
@@ -806,6 +1050,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             "Post-tap layout guest=%{public}llu root=%{public}d children=%{public}d/%{public}lu",
             (unsigned long long)session.logicalPid, rootTouched, childTouched, childCount);
     }
+    const bool rootBackgroundChanged = RefreshOpaqueRootBackground(*this, layer);
     prep.finish();
     // ---- CG-direct fast path (opt-in: HM_CA_CG_DIRECT=1) -------------
     // Rasterizes the whole layer tree once into a CGBitmapContext instead
@@ -907,7 +1152,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const char *flag = getenv("HM_CA_NO_WALK_SKIP");
         return flag && flag[0] == '1';
     }();
-    if (!walkSkipDisabled && hm_frame_schedule_skip_walk(session.frameSchedule, postInput,
+    if (!rootBackgroundChanged && !walkSkipDisabled && hm_frame_schedule_skip_walk(session.frameSchedule, postInput,
             session.guestSurfaceGeometryChanged.load(std::memory_order_acquire),
             session.scenePaints.load(std::memory_order_relaxed) > 0)) {
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
@@ -949,43 +1194,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (x1 <= x0 || y1 <= y0) return;
         dirtyRects.push_back({x0, y0, x1 - x0, y1 - y0});
     };
-    const auto displayTree = [&](auto &self, void *current, float ox, float oy) -> void {
+    bool hasModernSwitch = false;
+    const bool flatAppearance = UsesFlatAppearance(session);
+    const auto displayTree = [&](auto &self, void *current, float ox, float oy, bool inSwitch) -> void {
         if (!current || !backingReady) return;
-        // Liquid Glass opt-out (host Settings tab, default OFF). QuartzCore
-        // only builds the multi-pass backdrop/displacement/blur chain for
-        // layers carrying filter arrays, so strip them before rendering.
-        // Check-before-set: writing nil when already nil would dirty the
-        // layer tree every frame and cause an update storm.
-        if (!hm_liquidGlassEnabled.load(std::memory_order_relaxed) &&
-                !session.designCompatActive.load(std::memory_order_relaxed)) {
-            static const struct { const char *get; const char *set; } glassProps[] = {
-                {"filters", "setFilters:"},
-                {"backgroundFilters", "setBackgroundFilters:"},
-                {"compositingFilter", "setCompositingFilter:"},
-            };
-            for (const auto &prop : glassProps) {
-                if (callObject(current, prop.get))
-                    callObjects(current, prop.set, nullptr);
-            }
-            // The lens view composites the glass thumb. With its filters
-            // stripped the backdrop shows whatever the facade sampled — on
-            // the toggle that is a solid-blue block (the state indicator
-            // behind it), not the thumb. Hiding the lens subtree lets the
-            // UISwitch sprite strip below provide the full flat appearance.
-            void *delegate = callObject(current, "delegate");
-            if (delegate) {
-                const char *delegateClass = getClassName(getObjectClass(delegate));
-                if (delegateClass && std::strcmp(delegateClass, "_UILiquidLensView") == 0 &&
-                        callCount(current, "isHidden") == 0) {
-                    callObjects(current, "setHidden:", reinterpret_cast<void *>(1));
-                }
-            }
-        }
-        // delegate/text are only used by the rate-limited text audit below;
-        // reading them unconditionally cost 2-3 objc round trips per layer
-        // per frame (~0.2ms each) for a 16-shot diagnostic.
+        auto *layerDelegate = callObject(current, "delegate");
+        const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
+        inSwitch |= IsModernSwitch(delegateClass);
+        hasModernSwitch |= inSwitch;
+        if (flatAppearance) PrepareFlatLayer(*this, current, delegateClass);
+        // Text retrieval is only used by the rate-limited backing store audit.
         const bool auditThisLayer = session.sceneLayerAudits.load(std::memory_order_relaxed) < 16;
-        void *delegate = auditThisLayer ? callObject(current, "delegate") : nullptr;
+        void *delegate = auditThisLayer ? layerDelegate : nullptr;
         void *text = (auditThisLayer && delegate && lookup(delegate, "text"))
             ? callObject(delegate, "text") : nullptr;
         using NeedsDisplay = bool (*)(void *, void *);
@@ -995,7 +1215,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // each of these objc round trips costs ~0.2ms through the AOT
         // trampoline, and the walk used to read them 2-3 times per layer.
         LayerFacts facts;
-        facts.contents = callObject(current, "contents");
         facts.dirty = dirty;
         using FactRect = hm::graphics::CGRect (*)(void *, void *);
         using FactScale = double (*)(void *, void *);
@@ -1040,6 +1259,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         void *children = callObject(current, "sublayers");
         const auto count = children ? callCount(children, "count") : 0;
+        if (!PrepareGuestImageLayer(*this, current)) { backingReady = false; return; }
+        facts.contents = callObject(current, "contents");
+        const bool trackChanged = inSwitch && count && facts.boundsValid &&
+            RefreshSwitchTrack(*this, current, facts.bounds, width / logicalWidth, thisGeneration);
         // Window-space frame of this layer (parent origin + frame origin)
         // and a movement diff: a layer whose window frame changed dirties
         // its old and new area even when its backing store is unchanged
@@ -1120,8 +1343,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.walkVisited.fetch_add(1, std::memory_order_relaxed);
         if (havePresentation) session.walkPresentation.fetch_add(1, std::memory_order_relaxed);
         bool didRasterize = false;
-        if (!PrepareGuestImageLayer(*this, current) ||
-                !RasterizeBackingStore(*this, current, count != 0, &didRasterize, wx, wy, &facts)) {
+        if (!RasterizeBackingStore(*this, current, count != 0, &didRasterize, wx, wy, &facts)) {
             backingReady = false; return;
         }
         if (didRasterize) session.walkRasterized.fetch_add(1, std::memory_order_relaxed);
@@ -1133,14 +1355,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             session.walkMoved.fetch_add(1, std::memory_order_relaxed);
             markDirty(previous[0], previous[1], previous[2], previous[3]);
             markDirty(px, py, pw, ph);
-        } else if ((appeared && trackable) || didRasterize) {
+        } else if ((appeared && trackable) || didRasterize || trackChanged) {
             markDirty(px, py, pw, ph);
         }
         for (unsigned long index = 0; index < count; ++index)
-            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy);
+            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy, inSwitch);
     };
-    displayTree(displayTree, layer, 0, 0);
+    displayTree(displayTree, layer, 0, 0, false);
     if (!backingReady) return false;
+    auto &trackFrames = session.renderer->roundedTrackFrames;
+    for (auto it = trackFrames.begin(); it != trackFrames.end();) {
+        if (it->second.generation != thisGeneration) it = trackFrames.erase(it);
+        else ++it;
+    }
     {
         // Layers that disappeared this pass (SwiftUI tore them down) leave
         // their pixels behind in the retained buffer, so repaint the area
@@ -1193,6 +1420,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
             session.scenePaints.load(std::memory_order_relaxed) > 0 &&
             session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4;
+    if (rootBackgroundChanged) markDirty(0, 0, logicalWidth, logicalHeight);
     if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, !dirtyRects.empty(),
             timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
         session.sceneIdleSkips.fetch_add(1, std::memory_order_relaxed);
@@ -1220,8 +1448,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
         std::fclose(file); return parsed ? value == 1 : true;
     }();
-    if (!skipFlush && !(skipFlushDeferred && asyncReadback &&
-            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2)) {
+    // A switch changes its presentation bitmap during tracking. CARenderer
+    // can otherwise present the preceding, unprepared bitmap for one frame.
+    const bool switchInput = hasModernSwitch && (session.persistentTouch || postInput ||
+        hm_frame_schedule_presentation_bootstrap(session.frameSchedule, 2));
+    const bool needsCommit = rootBackgroundChanged || switchInput;
+    if (!skipFlush && (needsCommit || !(skipFlushDeferred && asyncReadback &&
+            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2))) {
         RenderPerformancePhase flush("flush");
         callObject(getClass("CATransaction"), "flush");
     }

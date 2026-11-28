@@ -223,20 +223,30 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     let host = match host_socket(process, frame.arguments[0]) {
         Ok(host) => host,
         Err(error) => {
-            process.net_connect_stage.store(1, std::sync::atomic::Ordering::Release);
-            process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
+            process
+                .net_connect_stage
+                .store(1, std::sync::atomic::Ordering::Release);
+            process
+                .net_connect_last_error
+                .store(u64::from(error), std::sync::atomic::Ordering::Release);
             return Err(error);
         }
     };
     let address = match read_address(process, frame.arguments[1], frame.arguments[2]) {
         Ok(address) => address,
         Err(error) => {
-            process.net_connect_stage.store(2, std::sync::atomic::Ordering::Release);
-            process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
+            process
+                .net_connect_stage
+                .store(2, std::sync::atomic::Ordering::Release);
+            process
+                .net_connect_last_error
+                .store(u64::from(error), std::sync::atomic::Ordering::Release);
             return Err(error);
         }
     };
-    process.net_connect_stage.store(3, std::sync::atomic::Ordering::Release);
+    process
+        .net_connect_stage
+        .store(3, std::sync::atomic::Ordering::Release);
     let Some(callback) = process.net_connect else {
         return Err(ENOSYS);
     };
@@ -250,9 +260,17 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
             .append(true)
             .open("/data/storage/el2/base/files/harmonios-net-rust.txt")
         {
-            let _ = writeln!(file, "calling callback={:p} family={} port={} addr={}.{}.{}.{}",
-                callback as *const (), address.family, address.port,
-                address.address[0], address.address[1], address.address[2], address.address[3]);
+            let _ = writeln!(
+                file,
+                "calling callback={:p} family={} port={} addr={}.{}.{}.{}",
+                callback as *const (),
+                address.family,
+                address.port,
+                address.address[0],
+                address.address[1],
+                address.address[2],
+                address.address[3]
+            );
         }
     }
     let _gate = HostGate::new(process);
@@ -260,18 +278,25 @@ fn connect(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     {
         use std::io::Write as _;
         if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true).append(true)
+            .create(true)
+            .append(true)
             .open("/data/storage/el2/base/files/harmonios-net-rust.txt")
         {
             let _ = writeln!(file, "callback returned {}", error);
         }
     }
-    process.net_connects.fetch_add(1, std::sync::atomic::Ordering::Release);
+    process
+        .net_connects
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     if error == 0 {
-        process.net_connect_ok.fetch_add(1, std::sync::atomic::Ordering::Release);
+        process
+            .net_connect_ok
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(0)
     } else {
-        process.net_connect_last_error.store(u64::from(error), std::sync::atomic::Ordering::Release);
+        process
+            .net_connect_last_error
+            .store(u64::from(error), std::sync::atomic::Ordering::Release);
         Err(error)
     }
 }

@@ -5,7 +5,6 @@
 #ifdef __cplusplus
 #include <vector>
 #endif
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -28,6 +27,7 @@ HmRenderSurfaceResult hm_harmony_surface_present_bgra(const uint8_t *pixels,
     size_t size, uint32_t width, uint32_t height, uint32_t stride);
 HmRenderSurfaceResult hm_harmony_surface_present_layer_snapshot(const uint8_t *pixels,
     size_t size, uint32_t width, uint32_t height, uint32_t stride);
+
 
 #ifdef __cplusplus
 // Transfers the presenter's allocation to foreground recovery and returns the

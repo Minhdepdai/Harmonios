@@ -11,7 +11,10 @@ impl MigSubsystem for PortSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232)
+        matches!(
+            id,
+            3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232
+        )
     }
 
     fn dispatch(
@@ -29,18 +32,28 @@ impl MigSubsystem for PortSubsystem {
             // request=40; success=40 with one port descriptor and no NDR;
             // failure=36 with NDR/kern_return_t. See run_apple_mig_oracle.py.
             if request.size != 40 || request.is_complex() || !request.has_ndr_at(24) {
-                if a[6] < 36 { return Some(MigReply::Status(MACH_RCV_TOO_LARGE)); }
+                if a[6] < 36 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
                 return Some(MigReply::failure((-304i32) as u32));
             }
-            if a[6] < 40 { return Some(MigReply::Status(MACH_RCV_TOO_LARGE)); }
+            if a[6] < 40 {
+                return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+            }
             // Other dispositions need independent move/copy ownership rules.
-            if request.word(36)? != 21 { return Some(MigReply::failure(46)); }
+            if request.word(36)? != 21 {
+                return Some(MigReply::failure(46));
+            }
             match process.ports.make_send_once(request.word(32)?) {
                 Ok(name) => {
                     let mut bytes = [0u8; 72];
                     MigEncoder::write_word(&mut bytes, 24, 1);
                     MigEncoder::write_port_descriptor(&mut bytes, 28, name, 18);
-                    Some(MigReply::Buffer { bytes, size: 40, complex: true })
+                    Some(MigReply::Buffer {
+                        bytes,
+                        size: 40,
+                        complex: true,
+                    })
                 }
                 Err(error) => Some(MigReply::failure(error)),
             }

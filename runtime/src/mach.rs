@@ -109,7 +109,11 @@ impl Space {
         if value == u64::from(name & 255) {
             let target = self.send_once_targets[index].load(Ordering::Acquire);
             if target != 0 {
-                return Ok(if self.has_receive(target) { 1 << 18 } else { 1 << 20 });
+                return Ok(if self.has_receive(target) {
+                    1 << 18
+                } else {
+                    1 << 20
+                });
             }
         }
         let rights = (if value & PORT_SET != 0 { 1 << 19 } else { 0 })
@@ -239,7 +243,9 @@ impl Space {
     /// cannot redirect an old right to a different object.
     pub fn make_send_once(&self, receive: u32) -> Result<u32, u32> {
         self.port_type(receive)?;
-        if !self.has_receive(receive) { return Err(17); }
+        if !self.has_receive(receive) {
+            return Err(17);
+        }
         let name = self.allocate_slot(0).ok_or(6u32)?;
         self.send_once_targets[(name >> 8) as usize - 1].store(receive, Ordering::Release);
         Ok(name)
@@ -253,7 +259,9 @@ impl Space {
     pub fn send_once_object(&self, name: u32) -> Option<u32> {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let slot = self.slots.get(index)?;
-        if slot.load(Ordering::Acquire) != u64::from(name & 255) { return None; }
+        if slot.load(Ordering::Acquire) != u64::from(name & 255) {
+            return None;
+        }
         let target = self.send_once_targets[index].load(Ordering::Acquire);
         (target != 0).then_some(target)
     }
@@ -261,16 +269,27 @@ impl Space {
     /// Called only after a local queue slot and all message bytes are ready.
     /// Failed enqueue/copyin leaves the one-shot right available for retry.
     pub fn consume_send_once(&self, name: u32, target: u32) -> bool {
-        if self.send_once_target(name) != Some(target) { return false; }
+        if self.send_once_target(name) != Some(target) {
+            return false;
+        }
         self.discard_send_once(name)
     }
 
     /// Roll back an unpublished extract reply without generating a drop notice.
     pub fn discard_send_once(&self, name: u32) -> bool {
         let index = (name >> 8).wrapping_sub(1) as usize;
-        let Some(slot) = self.slots.get(index) else { return false; };
-        self.send_once_targets[index].load(Ordering::Acquire) != 0 &&
-            slot.compare_exchange(u64::from(name & 255), 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        self.send_once_targets[index].load(Ordering::Acquire) != 0
+            && slot
+                .compare_exchange(
+                    u64::from(name & 255),
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
     }
 
     /// A user send right to an object backed by a compatibility service.
@@ -326,7 +345,9 @@ impl Space {
     // Receiver-local hint for fair selection among compatibility readiness
     // sources. It carries no messages or rights and resets on name reuse.
     pub(crate) fn receive_cursor(&self, name: u32) -> u32 {
-        if !self.has_receive(name) && !self.has_port_set(name) { return 0; }
+        if !self.has_receive(name) && !self.has_port_set(name) {
+            return 0;
+        }
         self.receive_cursors[(name >> 8) as usize - 1].load(Ordering::Acquire)
     }
 
@@ -631,7 +652,9 @@ impl Space {
     pub fn acquire_send(&self, name: u32) -> bool {
         let index = (name >> 8).wrapping_sub(1) as usize;
         self.slots.get(index).is_some_and(|slot| {
-            if self.send_once_targets[index].load(Ordering::Acquire) != 0 { return false; }
+            if self.send_once_targets[index].load(Ordering::Acquire) != 0 {
+                return false;
+            }
             slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 (old != 0
                     && old & DEAD_NAME == 0

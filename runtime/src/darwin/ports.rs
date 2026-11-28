@@ -164,7 +164,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         MachTrap::TimerDestroy => return Some(process.ports.destroy(frame.arguments[0] as u32)),
         MachTrap::TimerArm => {
-            process.timer_arms.fetch_add(1, std::sync::atomic::Ordering::Release);
+            process
+                .timer_arms
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             return Some(
                 process
                     .ports
@@ -174,7 +176,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         MachTrap::TimerArmLeeway => {
             // mk_timer_arm_leeway(name, flags, expire_time, leeway): flags and
             // leeway do not move the absolute deadline out of argument two.
-            process.timer_arms.fetch_add(1, std::sync::atomic::Ordering::Release);
+            process
+                .timer_arms
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             return Some(
                 process
                     .ports
@@ -182,7 +186,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             );
         }
         MachTrap::TimerCancel => {
-            process.timer_cancels_by_guest.fetch_add(1, std::sync::atomic::Ordering::Release);
+            process
+                .timer_cancels_by_guest
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
             let result = match process.ports.cancel_timer(frame.arguments[0] as u32) {
                 Ok(_deadline) if frame.arguments[1] == 0 => KernReturn::Success.code(),
                 Ok(deadline) => match process.copy_out {

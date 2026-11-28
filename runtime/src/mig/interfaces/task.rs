@@ -12,7 +12,10 @@ impl MigSubsystem for TaskSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 8000 | 8001)
+        matches!(
+            id,
+            3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 8000 | 8001
+        )
     }
 
     fn dispatch(
@@ -29,10 +32,7 @@ impl MigSubsystem for TaskSubsystem {
         let a = frame.arguments;
         match request.id {
             3458 => {
-                if request.size != 36
-                    || request.is_complex()
-                    || !request.has_ndr_at(24)
-                {
+                if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
                 if (a[6] as u32) < 40 {

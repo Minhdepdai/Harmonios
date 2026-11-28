@@ -52,7 +52,9 @@ pub struct WalkPolicy {
 
 impl Default for WalkPolicy {
     fn default() -> Self {
-        WalkPolicy { needs_display_frames: 4 }
+        WalkPolicy {
+            needs_display_frames: 4,
+        }
     }
 }
 
@@ -101,10 +103,13 @@ impl WalkState {
             // Never cache a dirty answer: it must not suppress the repaint.
             self.needs_display.remove(&layer);
         } else {
-            self.needs_display.insert(layer, NeedsDisplayEntry {
-                generation: self.generation,
-                dirty: false,
-            });
+            self.needs_display.insert(
+                layer,
+                NeedsDisplayEntry {
+                    generation: self.generation,
+                    dirty: false,
+                },
+            );
         }
     }
 
@@ -141,11 +146,14 @@ impl WalkState {
                     self.layers.clear();
                     self.needs_display.clear();
                 }
-                self.layers.insert(layer, LayerState {
-                    rect,
-                    generation: self.generation,
-                    moving,
-                });
+                self.layers.insert(
+                    layer,
+                    LayerState {
+                        rect,
+                        generation: self.generation,
+                        moving,
+                    },
+                );
                 out.push(rect);
             }
         }
@@ -166,7 +174,8 @@ impl WalkState {
                 false
             }
         });
-        self.needs_display.retain(|_, entry| entry.generation == generation);
+        self.needs_display
+            .retain(|_, entry| entry.generation == generation);
         out
     }
 
@@ -219,7 +228,10 @@ impl SmallRects {
     /// Total covered pixels, used to decide whether repainting regions is
     /// cheaper than repainting the frame.
     pub fn area(&self) -> u64 {
-        self.as_slice().iter().map(|r| u64::from(r[2]) * u64::from(r[3])).sum()
+        self.as_slice()
+            .iter()
+            .map(|r| u64::from(r[2]) * u64::from(r[3]))
+            .sum()
     }
 }
 
@@ -250,7 +262,9 @@ mod tests {
 
     #[test]
     fn a_clean_answer_is_reused_until_the_window_expires() {
-        let mut walk = WalkState::new(WalkPolicy { needs_display_frames: 2 });
+        let mut walk = WalkState::new(WalkPolicy {
+            needs_display_frames: 2,
+        });
         walk.begin();
         assert!(walk.needs_display_query(1), "no answer yet, so ask");
         walk.set_needs_display(1, false);
@@ -258,7 +272,10 @@ mod tests {
 
         walk.begin();
         walk.begin();
-        assert!(!walk.needs_display_query(1), "two generations is within the window");
+        assert!(
+            !walk.needs_display_query(1),
+            "two generations is within the window"
+        );
 
         walk.begin();
         assert!(walk.needs_display_query(1), "past the window, ask again");
@@ -270,7 +287,9 @@ mod tests {
         // answer the host has already given. A layer the host marks dirty must
         // stay dirty on every pass, or a mirrored backing store is installed once
         // and then kept because the cache says nothing changed.
-        let mut walk = WalkState::new(WalkPolicy { needs_display_frames: 8 });
+        let mut walk = WalkState::new(WalkPolicy {
+            needs_display_frames: 8,
+        });
         for _ in 0..5 {
             walk.begin();
             walk.set_needs_display(11, true);
@@ -297,11 +316,19 @@ mod tests {
         let mut walk = WalkState::new(WalkPolicy::default());
         walk.begin();
         let first = walk.record_layer(1, [10.0, 10.0, 4.0, 4.0], false);
-        assert_eq!(first.as_slice(), &[[10, 10, 4, 4]], "first sight repaints itself");
+        assert_eq!(
+            first.as_slice(),
+            &[[10, 10, 4, 4]],
+            "first sight repaints itself"
+        );
 
         walk.begin();
         let moved = walk.record_layer(1, [20.0, 10.0, 4.0, 4.0], true);
-        assert_eq!(moved.as_slice().len(), 2, "old and new position both repaint");
+        assert_eq!(
+            moved.as_slice().len(),
+            2,
+            "old and new position both repaint"
+        );
         assert_eq!(moved.as_slice()[0], [10, 10, 4, 4]);
         assert_eq!(moved.as_slice()[1], [20, 10, 4, 4]);
     }
@@ -336,10 +363,18 @@ mod tests {
         for i in 0..6 {
             let produced = walk.record_layer(10 + i, [i as f32 * 10.0, 0.0, 4.0, 4.0], false);
             for rect in produced.as_slice() {
-                rects.push([rect[0] as f32, rect[1] as f32, rect[2] as f32, rect[3] as f32]);
+                rects.push([
+                    rect[0] as f32,
+                    rect[1] as f32,
+                    rect[2] as f32,
+                    rect[3] as f32,
+                ]);
             }
         }
-        assert!(rects.overflowed(), "the caller must know it lost rectangles");
+        assert!(
+            rects.overflowed(),
+            "the caller must know it lost rectangles"
+        );
         assert_eq!(rects.as_slice().len(), 4);
     }
 
@@ -368,7 +403,9 @@ pub extern "C" fn hm_walk_create(needs_display_frames: u64) -> *mut WalkHandle {
     let policy = if needs_display_frames == 0 {
         WalkPolicy::default()
     } else {
-        WalkPolicy { needs_display_frames }
+        WalkPolicy {
+            needs_display_frames,
+        }
     };
     Box::into_raw(Box::new(WalkHandle(WalkState::new(policy))))
 }
@@ -437,7 +474,9 @@ pub unsafe extern "C" fn hm_walk_record_layer(
     moving: i32,
     out: *mut u32,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return -1 };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
     if out.is_null() {
         return -1;
     }
@@ -464,7 +503,9 @@ pub unsafe extern "C" fn hm_walk_record_layer(
 /// for four `u32[4]` rects.
 #[no_mangle]
 pub unsafe extern "C" fn hm_walk_retire(handle: *mut WalkHandle, out: *mut u32) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return -1 };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
     if out.is_null() {
         return -1;
     }
@@ -674,8 +715,12 @@ pub unsafe extern "C" fn hm_walk_run(
     out: *mut u32,
     outcome: *mut WalkOutcome,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return -1 };
-    let Some(api) = (unsafe { api.as_ref() }) else { return -1 };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return -1;
+    };
+    let Some(api) = (unsafe { api.as_ref() }) else {
+        return -1;
+    };
     if out.is_null() || outcome.is_null() {
         return -1;
     }
@@ -735,7 +780,9 @@ mod traversal_tests {
     unsafe extern "C" fn facts(_: *mut u8, layer: *mut u8, out: *mut LayerFacts) -> bool {
         let index = layer as usize - 1;
         let found = LAYERS.with(|l| l.borrow().get(index).copied());
-        let Some((_, w, h, x, y, moving, dirty, children)) = found else { return false };
+        let Some((_, w, h, x, y, moving, dirty, children)) = found else {
+            return false;
+        };
         unsafe {
             out.write(LayerFacts {
                 window: [x, y, w, h],
@@ -765,7 +812,12 @@ mod traversal_tests {
     }
 
     fn api() -> WalkApi {
-        WalkApi { facts, child, layout, rasterize }
+        WalkApi {
+            facts,
+            child,
+            layout,
+            rasterize,
+        }
     }
 
     fn reset(layers: Vec<(u32, f32, f32, f32, f32, bool, bool, u32)>) {
@@ -785,10 +837,24 @@ mod traversal_tests {
         let mut out = [0u32; 16];
         let mut outcome = WalkOutcome::default();
         let n = unsafe {
-            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+            hm_walk_run(
+                handle,
+                &api(),
+                std::ptr::null_mut(),
+                ptr_of(0),
+                out.as_mut_ptr(),
+                &mut outcome,
+            )
         };
-        assert!(n >= 1, "a dirty layer must report at least one rect, got {n}");
-        assert_eq!(RASTERS.with(|c| *c.borrow()), 1, "and it must be rasterised");
+        assert!(
+            n >= 1,
+            "a dirty layer must report at least one rect, got {n}"
+        );
+        assert_eq!(
+            RASTERS.with(|c| *c.borrow()),
+            1,
+            "and it must be rasterised"
+        );
         unsafe { hm_walk_destroy(handle) };
     }
 
@@ -799,7 +865,14 @@ mod traversal_tests {
         let mut out = [0u32; 16];
         let mut outcome = WalkOutcome::default();
         let n = unsafe {
-            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+            hm_walk_run(
+                handle,
+                &api(),
+                std::ptr::null_mut(),
+                ptr_of(0),
+                out.as_mut_ptr(),
+                &mut outcome,
+            )
         };
         assert_eq!(n, 1);
         assert_eq!(&out[0..4], &[0, 0, 10, 10]);
@@ -817,11 +890,25 @@ mod traversal_tests {
         let mut out = [0u32; 16];
         let mut outcome = WalkOutcome::default();
         unsafe {
-            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome);
+            hm_walk_run(
+                handle,
+                &api(),
+                std::ptr::null_mut(),
+                ptr_of(0),
+                out.as_mut_ptr(),
+                &mut outcome,
+            );
         }
         // The child must land at (20,30), not at its own origin.
-        let rects: Vec<[u32; 4]> = out.chunks(4).take(outcome.dirty_rects as usize).map(|c| [c[0], c[1], c[2], c[3]]).collect();
-        assert!(rects.contains(&[20, 30, 4, 4]), "child rect must include the parent offset: {rects:?}");
+        let rects: Vec<[u32; 4]> = out
+            .chunks(4)
+            .take(outcome.dirty_rects as usize)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect();
+        assert!(
+            rects.contains(&[20, 30, 4, 4]),
+            "child rect must include the parent offset: {rects:?}"
+        );
         assert_eq!(outcome.visited, 2);
         unsafe { hm_walk_destroy(handle) };
     }
@@ -830,14 +917,21 @@ mod traversal_tests {
     fn layout_runs_only_for_dirty_layers() {
         reset(vec![
             (0, 100.0, 100.0, 0.0, 0.0, false, false, 2),
-            (1, 10.0, 10.0, 0.0, 0.0, false, true, 0),  // dirty
+            (1, 10.0, 10.0, 0.0, 0.0, false, true, 0), // dirty
             (2, 10.0, 10.0, 50.0, 0.0, false, false, 0), // clean
         ]);
         let handle = hm_walk_create(4);
         let mut out = [0u32; 16];
         let mut outcome = WalkOutcome::default();
         unsafe {
-            hm_walk_run(handle, &api(), std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome);
+            hm_walk_run(
+                handle,
+                &api(),
+                std::ptr::null_mut(),
+                ptr_of(0),
+                out.as_mut_ptr(),
+                &mut outcome,
+            );
         }
         // Root is clean and layer 2 is clean; only layer 1 laid out.
         assert_eq!(LAYOUTS.with(|c| *c.borrow()), 1);
@@ -847,7 +941,9 @@ mod traversal_tests {
 
     #[test]
     fn a_failed_rasterise_aborts_the_frame() {
-        unsafe extern "C" fn fails(_: *mut u8, _: *mut u8) -> bool { false }
+        unsafe extern "C" fn fails(_: *mut u8, _: *mut u8) -> bool {
+            false
+        }
         reset(vec![(0, 10.0, 10.0, 0.0, 0.0, false, true, 0)]);
         let handle = hm_walk_create(4);
         let mut out = [0u32; 16];
@@ -855,7 +951,14 @@ mod traversal_tests {
         let mut table = api();
         table.rasterize = fails;
         let n = unsafe {
-            hm_walk_run(handle, &table, std::ptr::null_mut(), ptr_of(0), out.as_mut_ptr(), &mut outcome)
+            hm_walk_run(
+                handle,
+                &table,
+                std::ptr::null_mut(),
+                ptr_of(0),
+                out.as_mut_ptr(),
+                &mut outcome,
+            )
         };
         assert_eq!(n, -2, "an aborted frame is distinct from overflow");
         assert!(outcome.aborted);

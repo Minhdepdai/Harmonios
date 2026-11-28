@@ -153,9 +153,17 @@ struct BackingRasterState {
     std::atomic<uint64_t> conversions {0}, contextCreates {0}, lastPixelHash {0};
 };
 
+struct RoundedTrackFrame {
+    void *source = nullptr, *installed = nullptr;
+    CGRect bounds {}, spriteFrame {};
+    double scale = 0, radius = 0;
+    uint64_t generation = 0;
+};
+
 struct RendererSessionState {
     LayerRenderTarget layerTarget;
     BackingRasterState backingRaster;
+    std::unordered_map<void *, RoundedTrackFrame> roundedTrackFrames;
     std::atomic<uint64_t> imageOrientationConversions {0};
     RuntimeApi runtime;
     bool runtimeReady = false, facadesReady = false, entriesReady = false;

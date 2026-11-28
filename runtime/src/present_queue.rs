@@ -311,7 +311,11 @@ impl PresentQueue {
             return Take::Stop;
         };
         inner.stats.taken += 1;
-        Take::Job(Taken { inner: Arc::clone(&self.shared), job, outcome: Outcome::Abandoned })
+        Take::Job(Taken {
+            inner: Arc::clone(&self.shared),
+            job,
+            outcome: Outcome::Abandoned,
+        })
     }
 
     /// Ask the worker to stop. Any waiting job is dropped with the process.
@@ -324,13 +328,24 @@ impl PresentQueue {
     }
 
     pub fn stats(&self) -> PresentStats {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).stats
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
     }
 
     /// Whether the worker currently holds the slot, used by the main thread to
     /// decide whether it can render into the shared target.
     pub fn busy(&self) -> bool {
-        matches!(self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).state, SlotState::Taken)
+        matches!(
+            self.shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .state,
+            SlotState::Taken
+        )
     }
 }
 
@@ -348,7 +363,14 @@ pub struct PresentHandle {
 }
 
 fn job_from(root: *mut u8, width: u32, height: u32, lw: f64, lh: f64) -> RenderJob {
-    RenderJob { root, width, height, logical_width: lw, logical_height: lh, pixels: Vec::new() }
+    RenderJob {
+        root,
+        width,
+        height,
+        logical_width: lw,
+        logical_height: lh,
+        pixels: Vec::new(),
+    }
 }
 
 #[no_mangle]
@@ -383,7 +405,13 @@ pub unsafe extern "C" fn hm_present_offer(
     logical_height: f64,
 ) -> i32 {
     match unsafe { handle.as_ref() } {
-        Some(handle) => i32::from(handle.queue.offer(job_from(root, width, height, logical_width, logical_height))),
+        Some(handle) => i32::from(handle.queue.offer(job_from(
+            root,
+            width,
+            height,
+            logical_width,
+            logical_height,
+        ))),
         None => 0,
     }
 }
@@ -410,8 +438,15 @@ pub unsafe extern "C" fn hm_present_take(
     logical_width: *mut f64,
     logical_height: *mut f64,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
-    if root.is_null() || width.is_null() || height.is_null() || logical_width.is_null() || logical_height.is_null() {
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    if root.is_null()
+        || width.is_null()
+        || height.is_null()
+        || logical_width.is_null()
+        || logical_height.is_null()
+    {
         return 0;
     }
     match handle.queue.take(Duration::from_millis(timeout_ms)) {
@@ -428,7 +463,9 @@ pub unsafe extern "C" fn hm_present_take(
             // call hm_present_finish when it is done, and until then the main
             // thread must not render into the shared target.
             std::mem::forget(taken);
-            handle.taken_pending.store(true, std::sync::atomic::Ordering::Release);
+            handle
+                .taken_pending
+                .store(true, std::sync::atomic::Ordering::Release);
             1
         }
     }
@@ -443,7 +480,9 @@ pub unsafe extern "C" fn hm_present_take(
 /// been taken with `hm_present_take`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_present_finish(handle: *mut PresentHandle, ok: i32) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return;
+    };
     handle.finish_taken(ok != 0);
 }
 
@@ -551,7 +590,13 @@ mod tests {
         thread_local! {
             static SEEN: std::cell::Cell<(*const u8, usize)> = const { std::cell::Cell::new((std::ptr::null(), 0)) };
         }
-        unsafe extern "C" fn record(_: *mut u8, pixels: *const u8, size: usize, _: u32, _: u32) -> bool {
+        unsafe extern "C" fn record(
+            _: *mut u8,
+            pixels: *const u8,
+            size: usize,
+            _: u32,
+            _: u32,
+        ) -> bool {
             SEEN.with(|s| s.set((pixels, size)));
             true
         }
@@ -562,14 +607,25 @@ mod tests {
         let rented = unsafe { hm_present_rent(handle, 8, &mut len) };
         assert!(!rented.is_null());
         unsafe {
-            for i in 0..8 { rented.add(i).write(i as u8) };
+            for i in 0..8 {
+                rented.add(i).write(i as u8)
+            }
         }
         assert_eq!(unsafe { hm_present_offer_rented(handle, 2, 1) }, 1);
         let mut root: *mut u8 = std::ptr::null_mut();
         let (mut w, mut h, mut lw, mut lh) = (0u32, 0u32, 0.0f64, 0.0f64);
         let result = unsafe {
-            hm_present_take_and_present(handle, 10, record, std::ptr::null_mut(),
-                &mut root, &mut w, &mut h, &mut lw, &mut lh)
+            hm_present_take_and_present(
+                handle,
+                10,
+                record,
+                std::ptr::null_mut(),
+                &mut root,
+                &mut w,
+                &mut h,
+                &mut lw,
+                &mut lh,
+            )
         };
         assert_eq!(result, 1, "a pixel job should present");
         let (seen, size) = SEEN.with(|s| s.get());
@@ -618,7 +674,11 @@ mod tests {
             pixels: vec![1, 2, 3, 4],
         });
         match queue.take_work(Duration::from_millis(10)) {
-            Work::Pixels { pixels, width, height } => {
+            Work::Pixels {
+                pixels,
+                width,
+                height,
+            } => {
                 assert_eq!(pixels, vec![1, 2, 3, 4]);
                 assert_eq!((width, height), (2, 2));
             }
@@ -641,7 +701,10 @@ mod tests {
     #[test]
     fn an_idle_queue_reports_idle_not_a_job() {
         let queue = PresentQueue::new();
-        assert!(matches!(queue.take_work(Duration::from_millis(5)), Work::Idle));
+        assert!(matches!(
+            queue.take_work(Duration::from_millis(5)),
+            Work::Idle
+        ));
     }
 
     #[test]
@@ -673,7 +736,9 @@ pub unsafe extern "C" fn hm_present_offer_pixels(
     width: u32,
     height: u32,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
     if pixels.is_null() || size == 0 {
         return 0;
     }
@@ -693,9 +758,19 @@ pub unsafe extern "C" fn hm_present_offer_pixels(
 pub enum Work {
     /// Pixels are already rendered; `pixels` holds them and the slot stays taken
     /// until the host reports the presentation outcome.
-    Pixels { pixels: Vec<u8>, width: u32, height: u32 },
+    Pixels {
+        pixels: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
     /// The worker must render `root` itself.
-    Render { root: *mut u8, width: u32, height: u32, logical_width: f64, logical_height: f64 },
+    Render {
+        root: *mut u8,
+        width: u32,
+        height: u32,
+        logical_width: f64,
+        logical_height: f64,
+    },
     /// Nothing to do.
     Idle,
     /// The queue is stopping.
@@ -722,7 +797,13 @@ impl PresentQueue {
                     // guard is leaked here and released through finish_taken by
                     // the C ABI when the worker reports the outcome.
                     std::mem::forget(taken);
-                    Work::Render { root, width, height, logical_width: lw, logical_height: lh }
+                    Work::Render {
+                        root,
+                        width,
+                        height,
+                        logical_width: lw,
+                        logical_height: lh,
+                    }
                 } else {
                     // Move the buffer out; the slot is released at once because
                     // presenting needs no shared state. Copying here instead was
@@ -732,7 +813,11 @@ impl PresentQueue {
                     let width = taken.job.width;
                     let height = taken.job.height;
                     taken.fail();
-                    Work::Pixels { pixels, width, height }
+                    Work::Pixels {
+                        pixels,
+                        width,
+                        height,
+                    }
                 }
             }
         }
@@ -761,15 +846,27 @@ pub unsafe extern "C" fn hm_present_take_work(
     logical_height: *mut f64,
     size: *mut usize,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
-    if root.is_null() || width.is_null() || height.is_null() ||
-        logical_width.is_null() || logical_height.is_null() || size.is_null()
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    if root.is_null()
+        || width.is_null()
+        || height.is_null()
+        || logical_width.is_null()
+        || logical_height.is_null()
+        || size.is_null()
     {
         return 0;
     }
     match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
         Work::Stop | Work::Idle => 0,
-        Work::Render { root: r, width: w, height: h, logical_width: lw, logical_height: lh } => {
+        Work::Render {
+            root: r,
+            width: w,
+            height: h,
+            logical_width: lw,
+            logical_height: lh,
+        } => {
             unsafe {
                 root.write(r);
                 width.write(w);
@@ -781,7 +878,11 @@ pub unsafe extern "C" fn hm_present_take_work(
             handle.taken_pending.store(true, Ordering::Release);
             2
         }
-        Work::Pixels { pixels, width: w, height: h } => {
+        Work::Pixels {
+            pixels,
+            width: w,
+            height: h,
+        } => {
             if out.is_null() || pixels.len() > capacity {
                 return -2;
             }
@@ -812,7 +913,9 @@ pub unsafe extern "C" fn hm_present_rent(
     size: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return std::ptr::null_mut() };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return std::ptr::null_mut();
+    };
     if size == 0 || out_len.is_null() {
         return std::ptr::null_mut();
     }
@@ -841,7 +944,9 @@ pub unsafe extern "C" fn hm_present_offer_rented(
     width: u32,
     height: u32,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
     let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
     match parked.take() {
         Some(buffer) => i32::from(handle.queue.offer_pixels(buffer, width, height)),
@@ -859,7 +964,9 @@ pub unsafe extern "C" fn hm_present_recycle(
     pixels: *mut u8,
     size: usize,
 ) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return;
+    };
     if pixels.is_null() || size == 0 {
         return;
     }
@@ -897,8 +1004,13 @@ pub unsafe extern "C" fn hm_present_recycle(
 pub unsafe extern "C" fn hm_present_take_and_present(
     handle: *mut PresentHandle,
     timeout_ms: u64,
-    present: unsafe extern "C" fn(context: *mut u8, pixels: *const u8, size: usize,
-        width: u32, height: u32) -> bool,
+    present: unsafe extern "C" fn(
+        context: *mut u8,
+        pixels: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+    ) -> bool,
     context: *mut u8,
     root: *mut *mut u8,
     width: *mut u32,
@@ -906,22 +1018,37 @@ pub unsafe extern "C" fn hm_present_take_and_present(
     logical_width: *mut f64,
     logical_height: *mut f64,
 ) -> i32 {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return 0 };
-    if root.is_null() || width.is_null() || height.is_null() ||
-        logical_width.is_null() || logical_height.is_null()
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return 0;
+    };
+    if root.is_null()
+        || width.is_null()
+        || height.is_null()
+        || logical_width.is_null()
+        || logical_height.is_null()
     {
         return 0;
     }
     match handle.queue.take_work(Duration::from_millis(timeout_ms)) {
         Work::Stop | Work::Idle => 0,
-        Work::Pixels { pixels, width: w, height: h } => {
+        Work::Pixels {
+            pixels,
+            width: w,
+            height: h,
+        } => {
             let presented = unsafe { present(context, pixels.as_ptr(), pixels.len(), w, h) };
             // The buffer goes back to the pool, so the next rent allocates
             // nothing.
             handle.queue.recycle(pixels);
             i32::from(presented)
         }
-        Work::Render { root: r, width: w, height: h, logical_width: lw, logical_height: lh } => {
+        Work::Render {
+            root: r,
+            width: w,
+            height: h,
+            logical_width: lw,
+            logical_height: lh,
+        } => {
             unsafe {
                 root.write(r);
                 width.write(w);
@@ -946,7 +1073,9 @@ pub unsafe extern "C" fn hm_present_take_and_present(
 /// `handle` must be a live handle from `hm_present_create`.
 #[no_mangle]
 pub unsafe extern "C" fn hm_present_release_rented(handle: *mut PresentHandle) {
-    let Some(handle) = (unsafe { handle.as_mut() }) else { return };
+    let Some(handle) = (unsafe { handle.as_mut() }) else {
+        return;
+    };
     let mut parked = handle.rented.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(buffer) = parked.take() {
         handle.queue.recycle(buffer);

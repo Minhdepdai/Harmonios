@@ -11,6 +11,7 @@ import {
   selectMainAbility,
 } from './device-service.js'
 import plugin, { createHarmonyWorkbenchTool, createRpcHandler } from './index.js'
+import { HarmonyMirrorService } from './mirror-service.js'
 
 const SN = '10.0.0.140:37269'
 const HDC = '/mock/hdc'
@@ -468,4 +469,57 @@ test('RPC allows only POST and rejects declared or streamed bodies over 1MB', as
   await handler(streamedReq, streamedRes)
   assert.equal(streamedRes.statusCode, 413)
   assert.equal(serviceCalls, 0)
+})
+
+test('RPC routes hdc-only mirroring methods to the mirror service', async () => {
+  const calls = []
+  const mirror = {
+    envInfo() { calls.push(['env']); return { ok: true, mode: 'hdc-polling' } },
+    frame() { calls.push(['frame']); return { ok: true, base64: 'AAAA' } },
+    async connect(sn) { calls.push(['connect', sn]); return { ok: true, sn } },
+    disconnect(sn) { calls.push(['disconnect', sn]); return { ok: true, sn } },
+    async inputCommand(sn, args) { calls.push([args.action, sn, args]); return { ok: true } },
+    async capture(sn) { calls.push(['capture', sn]); return { ok: true, bytes: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) } },
+  }
+  const handler = createRpcHandler({
+    async handleRpc() { assert.fail('device service must not see mirror methods') },
+  }, mirror)
+  for (const [method, args, expected] of [
+    ['mirror:env', {}, { ok: true, mode: 'hdc-polling' }],
+    ['frame:peek', { sn: SN }, { ok: true, base64: 'AAAA' }],
+    ['device:connect', { sn: SN }, { ok: true, sn: SN }],
+    ['device:disconnect', { sn: SN }, { ok: true, sn: SN }],
+    ['ctl:touch', { sn: SN, x: 10, y: 20 }, { ok: true }],
+    ['ctl:swipe', { sn: SN, fromX: 1, fromY: 2, toX: 3, toY: 4 }, { ok: true }],
+    ['ctl:key', { sn: SN, name: 'back' }, { ok: true }],
+    ['ctl:input', { sn: SN, text: 'hi' }, { ok: true }],
+    ['shot:capture', { sn: SN }, { ok: true, sn: SN, mediaType: 'image/jpeg', base64: '/9j/2Q==', bytes: 4 }],
+  ]) {
+    const res = mockHttpResponse()
+    await handler(mockHttpRequest(JSON.stringify({ method, args })), res)
+    assert.equal(res.statusCode, 200)
+    assert.deepEqual(JSON.parse(res.body), { ok: true, result: expected })
+  }
+  assert.equal(calls.length, 9)
+})
+
+test('RPC still rejects unknown methods and mirror methods fail cleanly without a service', async () => {
+  const handler = createRpcHandler({ async handleRpc() { return { ok: true } } })
+  const unknown = mockHttpResponse()
+  await handler(mockHttpRequest(JSON.stringify({ method: 'nope:method', args: {} })), unknown)
+  assert.equal(unknown.statusCode, 400)
+
+  const mirror = mockHttpResponse()
+  await handler(mockHttpRequest(JSON.stringify({ method: 'frame:peek', args: {} })), mirror)
+  assert.equal(mirror.statusCode, 200)
+  assert.equal(JSON.parse(mirror.body).result.ok, false)
+})
+
+test('mirror service needs no Java and resolves a usable hdc path', async () => {
+  const mirror = new HarmonyMirrorService({})
+  const env = await mirror.envInfo()
+  assert.equal(env.ok, true)
+  assert.equal(env.mode, 'hdc-polling')
+  assert.ok(env.hdc.path)
+  assert.equal(env.java, undefined)
 })

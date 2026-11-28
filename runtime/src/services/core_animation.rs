@@ -83,8 +83,8 @@ impl CoreAnimationRenderService {
         Self::put(tail, 172, 1); // available mode count
         Self::put(tail, 300, rates.len() as u32); // matches descriptor 4
         Self::put(tail, 304, 1); // one rate record per available mode
-        // CADisplayMode's width/height are fourteen bits each. The
-        // fixed-rate SDR mode stores hertz in units of 1/256 Hz.
+                                 // CADisplayMode's width/height are fourteen bits each. The
+                                 // fixed-rate SDR mode stores hertz in units of 1/256 Hz.
         let mode = 0x1080_0000_0000_0000_u64
             | u64::from(width)
             | (u64::from(height) << 14)
@@ -113,10 +113,17 @@ impl CoreAnimationRenderService {
     }
 
     fn log_async_request(process: &Process, id: u32, size: usize) {
-        let Some(console) = process.console else { return; };
+        let Some(console) = process.console else {
+            return;
+        };
         let mut storage = [0u8; 160];
         let mut output = std::io::Cursor::new(&mut storage[..]);
-        if write!(output, "CoreAnimation async Mach: id=0x{id:x} size={size}\n").is_err() {
+        if write!(
+            output,
+            "CoreAnimation async Mach: id=0x{id:x} size={size}\n"
+        )
+        .is_err()
+        {
             return;
         }
         let length = output.position() as usize;
@@ -137,7 +144,10 @@ impl SystemService for CoreAnimationRenderService {
             return Some(existing);
         }
         let candidate = process.ports.construct(0x10).ok()?;
-        match self.port.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
+        match self
+            .port
+            .compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => Some(candidate),
             Err(existing) => {
                 process.ports.discard_unpublished(candidate);
@@ -171,7 +181,8 @@ impl SystemService for CoreAnimationRenderService {
         process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
-        if self.port.load(Ordering::Acquire) != remote_dest || request.len() < 24
+        if self.port.load(Ordering::Acquire) != remote_dest
+            || request.len() < 24
             || reply_buf.len() < CAS_DISPLAY_REPLY_SIZE
         {
             return None;
@@ -263,9 +274,17 @@ impl SystemService for CoreAnimationRenderService {
         if let Some(console) = process.console {
             let mut storage = [0u8; 112];
             let mut output = std::io::Cursor::new(&mut storage[..]);
-            if write!(output, "CoreAnimation sync Mach: id=0x{id:x} size={} status={status}\n", request.len()).is_ok() {
+            if write!(
+                output,
+                "CoreAnimation sync Mach: id=0x{id:x} size={} status={status}\n",
+                request.len()
+            )
+            .is_ok()
+            {
                 let length = output.position() as usize;
-                unsafe { console(process.host_context, 2, storage.as_ptr(), length); }
+                unsafe {
+                    console(process.host_context, 2, storage.as_ptr(), length);
+                }
             }
         }
         Self::put(reply_buf, 4, 36);

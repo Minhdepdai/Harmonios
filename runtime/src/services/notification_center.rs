@@ -43,7 +43,9 @@ impl SystemService for NotificationCenterService {
         process: &Process,
         reply_buf: &mut [u8],
     ) -> Option<MachServiceResult> {
-        if remote_dest == 0 || process.notification_center_port.load(Ordering::Acquire) != remote_dest {
+        if remote_dest == 0
+            || process.notification_center_port.load(Ordering::Acquire) != remote_dest
+        {
             return None;
         }
         use crate::darwin::xpc::{put, word};
@@ -61,7 +63,7 @@ impl SystemService for NotificationCenterService {
         let result = match id {
             CHECK_IN | FILTERED_CHECK_IN if request.len() == 24 && request_bits >> 31 == 0 => 0,
             CHECK_IN | FILTERED_CHECK_IN => -304i32, // MIG_BAD_ARGUMENTS
-            _ => -303i32, // MIG_BAD_ID
+            _ => -303i32,                            // MIG_BAD_ID
         };
         let length = if result == 0 { 48 } else { 36 };
         reply_buf.get_mut(..length)?.fill(0);

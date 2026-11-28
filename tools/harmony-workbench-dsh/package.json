@@ -13,6 +13,7 @@
   "files": [
     "index.js",
     "device-service.js",
+    "mirror-service.js",
     "icon-service.js",
     "icon-convert.py",
     "hdc-compat.js",
@@ -32,13 +33,13 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-locale",
-        "@nszzj/dsh-scrcpy-core"
+        "@deepseek-ai/dsh-client-ui-layout"
       ]
     }
   },
   "scripts": {
     "test": "node --test device-service.test.js icon-service.test.js",
-    "check": "node --check index.js && node --check device-service.js && node --check icon-service.js && node --check hdc-compat.js && node --check client.js"
+    "check": "node --check index.js && node --check device-service.js && node --check mirror-service.js && node --check icon-service.js && node --check hdc-compat.js && node --check client.js"
   },
   "license": "MIT"
 }

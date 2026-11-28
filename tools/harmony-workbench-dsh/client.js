@@ -6,7 +6,7 @@ window.__ModuleLoader__.load({
     const NS = 'harmony-workbench';
     const PANEL_ID = 'harmony-workbench';
     const HOST_RPC = '/harmony-workbench/rpc';
-    const SCRCPY_RPC = '/dsh-scrcpy/rpc';
+    const MIRROR_NS = 'harmony-workbench:window';
 
     const zh = {
       panel: '鸿蒙工作台',
@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
       native: '原画',
       notMirroring: '真机画面',
       connectHint: '连接后可点击、滑动并控制手机。应用列表无需投屏也可使用。',
-      coreMissing: '未检测到 scrcpy 鸿蒙 Provider。应用管理仍可使用；安装 core 与 provider 后可投屏。',
+      coreMissing: '内置投屏环境未就绪（找不到 hdc）。应用管理仍可正常使用。',
       screenWait: '正在等待设备画面…',
       screenSwipe: '等待首帧；如长时间无画面，请滑动一下手机屏幕。',
       streamClosed: '画面连接已断开',
@@ -71,6 +71,16 @@ window.__ModuleLoader__.load({
       refreshApps: '刷新应用列表',
       noAppSelected: '选择应用可查看详情',
       touchHint: '在画面上点击或拖动，即可直接操作手机',
+      dragHint: '按住顶部标题栏可拖动工作台窗口',
+      openWindow: '打开工作台浮窗',
+      closeWindow: '收起浮窗',
+      launcherTitle: '鸿蒙工作台',
+      launcherCopy: '工作台已作为可缩放浮窗打开。拖住顶部标题栏移动，拖边角调整大小；左上角的 DeepSeek 菜单保持可见。',
+      backToChat: '返回对话',
+      resetPosition: '回到默认位置',
+      apps: '应用列表',
+      hideApps: '收起应用列表',
+      resizeHint: '拖动边角调整窗口大小',
     };
     const en = {
       panel: 'HarmonyOS',
@@ -107,7 +117,7 @@ window.__ModuleLoader__.load({
       native: 'Native',
       notMirroring: 'Real-device display',
       connectHint: 'Connect to tap, swipe and control the phone. App management works without mirroring.',
-      coreMissing: 'The HarmonyOS scrcpy provider is unavailable. App management still works; install the core and provider for mirroring.',
+      coreMissing: 'Built-in mirroring is unavailable (hdc not found). App management still works.',
       screenWait: 'Waiting for the device display…',
       screenSwipe: 'Waiting for the first frame. Swipe the phone screen if it stays blank.',
       streamClosed: 'Display disconnected',
@@ -135,18 +145,21 @@ window.__ModuleLoader__.load({
       refreshApps: 'Refresh app list',
       noAppSelected: 'Select an app to see its details',
       touchHint: 'Tap or drag on the display to control the phone',
+      dragHint: 'Drag the title bar to move the workbench window',
+      openWindow: 'Open workbench window',
+      closeWindow: 'Close window',
+      launcherTitle: 'HarmonyOS Workbench',
+      launcherCopy: 'The workbench is open as a resizable window. Drag its title bar to move it, or an edge/corner to resize; the DeepSeek menu in the top-left stays visible.',
+      backToChat: 'Back to chat',
+      resetPosition: 'Reset position',
+      apps: 'Apps',
+      hideApps: 'Hide apps',
+      resizeHint: 'Drag an edge or corner to resize',
     };
 
     const CSS = `
 .hmos-root{height:100%;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font-size:13px;line-height:20px;overflow:hidden}
 .hmos-root *{box-sizing:border-box}
-.hmos-header{min-height:68px;padding:12px 20px;display:flex;align-items:center;gap:16px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}
-.hmos-heading{min-width:0;flex:1}
-.hmos-title{font-size:18px;line-height:26px;font-weight:600;letter-spacing:-.01em}
-.hmos-subtitle{font-size:12px;color:var(--dsw-alias-label-secondary);margin-top:1px}
-.hmos-header-actions{display:flex;align-items:center;gap:8px}
-.hmos-select{height:32px;max-width:240px;min-width:150px;padding:0 30px 0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;outline:none}
-.hmos-select:focus{border-color:var(--dsw-alias-brand-primary)}
 .hmos-btn{min-height:32px;padding:0 12px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;font-weight:500;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;white-space:nowrap;transition:background .15s ease,border-color .15s ease}
 .hmos-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-brand-primary)}
 .hmos-btn:focus-visible,.hmos-icon-btn:focus-visible,.hmos-app-row:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
@@ -157,8 +170,6 @@ window.__ModuleLoader__.load({
 .hmos-icon-btn{width:32px;height:32px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
 .hmos-icon-btn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
 .hmos-icon-btn:disabled{opacity:.45;cursor:not-allowed}
-.hmos-workspace{flex:1;min-height:0;display:grid;grid-template-columns:340px minmax(0,1fr)}
-.hmos-apps-panel{min-width:0;min-height:0;display:flex;flex-direction:column;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}
 .hmos-apps-toolbar{padding:14px 14px 10px;flex:none}
 .hmos-section-line{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
 .hmos-section-title{font-size:13px;font-weight:600}
@@ -193,15 +204,10 @@ window.__ModuleLoader__.load({
 .hmos-detail-label{color:var(--dsw-alias-label-secondary)}
 .hmos-detail-value{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
 .hmos-details-action{margin-top:10px;width:100%}
-.hmos-device-panel{min-width:0;min-height:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-2)}
-.hmos-device-toolbar{min-height:48px;padding:8px 14px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}
 .hmos-status-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-state-idle-primary);flex:none}
 .hmos-status-dot[data-online=true]{background:var(--dsw-alias-state-success-primary)}
-.hmos-device-name{font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.hmos-device-meta{font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap}
-.hmos-toolbar-spacer{flex:1}
 .hmos-screen-wrap{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;background:var(--dsw-alias-bg-base)}
-.hmos-video{width:100%;height:100%;object-fit:contain;display:block;cursor:crosshair;touch-action:none;outline:none}
+.hmos-frame{width:100%;height:100%;object-fit:contain;display:block;cursor:crosshair;touch-action:none;user-select:none}
 .hmos-screen-overlay{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:calc(100% - 40px);padding:10px 14px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);font-size:12px;text-align:center;pointer-events:none}
 .hmos-empty{height:100%;width:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:32px;gap:10px;color:var(--dsw-alias-label-secondary)}
 .hmos-empty-art{width:72px;height:88px;border:2px solid var(--dsw-alias-border-l2);border-radius:18px;display:flex;align-items:center;justify-content:center;color:var(--dsw-alias-brand-primary);margin-bottom:6px}
@@ -222,12 +228,44 @@ window.__ModuleLoader__.load({
 .hmos-notice-copy{flex:1;min-width:0;overflow-wrap:anywhere}
 .hmos-loading{height:100%;display:flex;align-items:center;justify-content:center;gap:8px;padding:24px;color:var(--dsw-alias-label-secondary);font-size:12px;text-align:center}
 .hmos-spinner{width:13px;height:13px;border-radius:50%;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-brand-primary);animation:hmos-spin .75s linear infinite;flex:none}
-.hmos-tap-dot{position:absolute;width:28px;height:28px;border:3px solid var(--dsw-alias-state-success-primary);border-radius:50%;transform:translate(-50%,-50%);pointer-events:none;animation:hmos-blink .8s ease-in-out infinite}
-.hmos-tap-dot[data-slow=true]{animation-duration:1.8s}
+.hmos-float-shell{position:fixed;z-index:900;display:flex;flex-direction:column;border:1px solid var(--dsw-alias-border-l2);border-radius:14px;overflow:hidden;background:var(--dsw-alias-bg-base);box-shadow:0 18px 60px rgba(0,0,0,.35)}
+.hmos-float-shell .hmos-root{border-radius:13px}
+.hmos-float-close{margin-left:2px}
+.hmos-sim-header{min-height:44px;padding:6px 12px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);flex:none}
+.hmos-sim-header[data-drag=true]{cursor:move;user-select:none}
+.hmos-sim-header[data-drag=true] button,.hmos-sim-header[data-drag=true] select,.hmos-sim-header[data-drag=true] input{cursor:auto;user-select:auto}
+.hmos-sim-name{font-size:12px;font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.hmos-sim-flex{flex:1}
+.hmos-sim-select{height:28px;max-width:180px;min-width:120px;padding:0 24px 0 8px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;outline:none}
+.hmos-sim-body{flex:1;min-height:0;display:flex;position:relative}
+.hmos-sim-stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px;background:radial-gradient(ellipse at 50% -10%,var(--dsw-alias-bg-layer-1),var(--dsw-alias-bg-layer-2) 72%)}
+.hmos-sim-stage .hmos-screen-wrap,.hmos-sim-stage .hmos-sim-frame{flex:none;position:relative;box-sizing:border-box;border:10px solid #1a1a1e;border-radius:38px;background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.10),0 20px 50px rgba(0,0,0,.45);overflow:hidden}
+.hmos-sim-stage .hmos-screen-wrap::before{content:'';position:absolute;top:12px;left:50%;transform:translateX(-50%);width:72px;height:19px;border-radius:12px;background:#000;z-index:3;pointer-events:none;box-shadow:0 0 0 1px rgba(255,255,255,.05)}
+.hmos-sim-stage .hmos-screen-wrap::after{content:'';position:absolute;bottom:9px;left:50%;transform:translateX(-50%);width:92px;height:4px;border-radius:4px;background:rgba(255,255,255,.55);z-index:3;pointer-events:none}
+.hmos-sim-stage .hmos-controls{width:min(100%,420px);flex:none;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:16px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.hmos-sim-stage .hmos-control-line .hmos-btn{min-width:0;padding:0 7px;height:30px;font-size:11px}
+.hmos-sim-stage .hmos-control-caption{margin-bottom:6px}
+.hmos-sim-stage .hmos-input-line{margin-top:7px}
+.hmos-sim-stage .hmos-stream-status{margin-top:5px}
+.hmos-sim-stage .hmos-sim-frame{padding:24px;gap:8px}
+.hmos-sim-drawer{width:290px;flex:none;display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);box-shadow:10px 0 30px rgba(0,0,0,.25);z-index:2}
+.hmos-sim-drawer .hmos-details{max-height:170px}
+.hmos-resize{position:absolute;z-index:5;touch-action:none}
+.hmos-resize-n,.hmos-resize-s{left:12px;right:12px;height:8px;cursor:ns-resize}
+.hmos-resize-n{top:-4px}.hmos-resize-s{bottom:-4px}
+.hmos-resize-e,.hmos-resize-w{top:12px;bottom:12px;width:8px;cursor:ew-resize}
+.hmos-resize-e{right:-4px}.hmos-resize-w{left:-4px}
+.hmos-resize-nw,.hmos-resize-ne,.hmos-resize-sw,.hmos-resize-se{width:18px;height:18px}
+.hmos-resize-nw{top:-6px;left:-6px;cursor:nwse-resize}
+.hmos-resize-ne{top:-6px;right:-6px;cursor:nesw-resize}
+.hmos-resize-sw{bottom:-6px;left:-6px;cursor:nesw-resize}
+.hmos-resize-se{bottom:-6px;right:-6px;cursor:nwse-resize}
+.hmos-launcher{height:100%;display:flex;align-items:center;justify-content:center;padding:32px}
+.hmos-launcher-card{max-width:460px;padding:26px 28px;border:1px solid var(--dsw-alias-border-l1);border-radius:14px;background:var(--dsw-alias-bg-layer-1);text-align:center}
+.hmos-launcher-title{font-size:18px;font-weight:600;margin-bottom:10px}
+.hmos-launcher-copy{font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);margin-bottom:18px}
+.hmos-launcher-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 @keyframes hmos-spin{to{transform:rotate(360deg)}}
-@keyframes hmos-blink{0%,100%{opacity:.9}50%{opacity:.25}}
-@media(max-width:900px){.hmos-workspace{grid-template-columns:290px minmax(0,1fr)}.hmos-header{padding-left:14px;padding-right:14px}.hmos-device-meta{display:none}.hmos-select{max-width:190px}.hmos-apps-toolbar{padding-left:10px;padding-right:10px}}
-@media(max-width:680px){.hmos-workspace{grid-template-columns:42% minmax(0,1fr)}.hmos-title{font-size:16px}.hmos-subtitle{display:none}.hmos-header{gap:8px}.hmos-header-actions .hmos-btn span{display:none}.hmos-select{min-width:110px;max-width:150px}.hmos-app-bundle{display:none}.hmos-app-row{gap:7px}.hmos-app-avatar{width:32px;height:32px}.hmos-controls{padding-left:8px;padding-right:8px}.hmos-control-line .hmos-btn{min-width:46px;font-size:11px}.hmos-control-caption span:last-child{display:none}}
 `;
 
     function errorText(error) {
@@ -256,10 +294,6 @@ window.__ModuleLoader__.load({
 
     function hostRpc(method, args) {
       return request(HOST_RPC, method, args);
-    }
-
-    function scrcpyRpc(method, args) {
-      return request(SCRCPY_RPC, method, args);
     }
 
     function Icon(props) {
@@ -329,377 +363,142 @@ window.__ModuleLoader__.load({
         h('button', { className: 'hmos-icon-btn', title: props.t('clearNotice'), 'aria-label': props.t('clearNotice'), onClick: props.onClose }, h(Icon, { name: 'close', size: 14 })));
     }
 
-    // Parse the encoded dimensions from an Annex-B SPS. The sidecar protocol and
-    // SPS-change handling follow the installed MIT-licensed scrcpy core.
-    function spsDimensions(u8) {
-      try {
-        let spsStart = -1;
-        let spsEnd = -1;
-        for (let i = 0; i + 3 < u8.length; i++) {
-          let nalAt = -1;
-          if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1) nalAt = i + 3;
-          else if (i + 4 < u8.length && u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 0 && u8[i + 3] === 1) nalAt = i + 4;
-          if (nalAt < 0 || nalAt >= u8.length) continue;
-          if ((u8[nalAt] & 31) === 7) { spsStart = nalAt; spsEnd = u8.length; }
-          else if (spsStart >= 0) { spsEnd = i; break; }
-        }
-        if (spsStart < 0) return null;
-        const raw = [];
-        for (let i = spsStart + 1; i < spsEnd; i++) {
-          if (i + 2 < spsEnd && u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 3) { raw.push(0, 0); i += 2; }
-          else raw.push(u8[i]);
-        }
-        const bytes = Uint8Array.from(raw);
-        let pos = 0;
-        const u = (n) => { let v = 0; for (let i = 0; i < n; i++) { const bit = (bytes[pos >> 3] >> (7 - (pos & 7))) & 1; v = (v << 1) | bit; pos++; } return v; };
-        const ue = () => { let z = 0; while (pos < bytes.length * 8 && u(1) === 0) z++; return z === 0 ? 0 : (1 << z) - 1 + u(z); };
-        const se = () => { const k = ue(); return (k & 1) ? (k + 1) >> 1 : -(k >> 1); };
-        const profile = u(8); u(8); u(8); ue();
-        const highProfiles = { 100: 1, 110: 1, 122: 1, 244: 1, 44: 1, 83: 1, 86: 1, 118: 1, 128: 1, 138: 1, 139: 1, 134: 1, 135: 1 };
-        let chroma = 1;
-        if (highProfiles[profile]) {
-          chroma = ue(); if (chroma === 3) u(1); ue(); ue(); u(1);
-          if (u(1)) {
-            const count = chroma !== 3 ? 8 : 12;
-            for (let i = 0; i < count; i++) {
-              if (u(1)) {
-                const size = i < 6 ? 16 : 64;
-                let last = 8; let next = 8;
-                for (let j = 0; j < size; j++) { if (next !== 0) next = (last + se() + 256) % 256; last = next === 0 ? last : next; }
-              }
-            }
-          }
-        }
-        ue();
-        const poc = ue();
-        if (poc === 0) ue();
-        else if (poc === 1) { u(1); se(); se(); const count = ue(); for (let i = 0; i < count; i++) se(); }
-        ue(); u(1);
-        const widthMbs = ue() + 1;
-        const heightMap = ue() + 1;
-        const frameOnly = u(1);
-        if (!frameOnly) u(1);
-        u(1);
-        let left = 0; let right = 0; let top = 0; let bottom = 0;
-        if (u(1)) { left = ue(); right = ue(); top = ue(); bottom = ue(); }
-        const subW = chroma === 3 ? 1 : 2;
-        const subH = chroma === 1 ? 2 : 1;
-        return (widthMbs * 16 - (left + right) * subW) + 'x' + ((2 - frameOnly) * heightMap * 16 - (top + bottom) * subH);
-      } catch {
-        return null;
-      }
-    }
-
     function DeviceScreen(props) {
-      const { sn, port, frameRate, t } = props;
-      const videoRef = React.useRef(null);
+      const { sn, t } = props;
+      const imgRef = React.useRef(null);
       const wrapRef = React.useRef(null);
-      const wsRef = React.useRef(null);
-      const muxerRef = React.useRef(null);
-      const deviceSizeRef = React.useRef(null);
-      const trackDimsRef = React.useRef('');
-      const pendingFramesRef = React.useRef(null);
-      const flushTimerRef = React.useRef(null);
-      const draggingRef = React.useRef(false);
-      const framesRef = React.useRef(0);
-      const bytesRef = React.useRef(0);
-      const lastFrameRef = React.useRef(0);
-      const [ready, setReady] = React.useState(false);
-      const [status, setStatus] = React.useState('connecting');
+      const downRef = React.useRef(null);
+      const [src, setSrc] = React.useState('');
       const [error, setError] = React.useState('');
       const [stats, setStats] = React.useState({ frames: 0, bytes: 0 });
-      const [idle, setIdle] = React.useState(0);
-      const [preview, setPreview] = React.useState(null);
       const [text, setText] = React.useState('');
       const [typing, setTyping] = React.useState(false);
       const [capturing, setCapturing] = React.useState(false);
       const [actionNotice, setActionNotice] = React.useState('');
 
-      function sendCmd(value) {
-        const ws = wsRef.current;
-        if (!ws || ws.readyState !== 1) return;
-        try { ws.send(JSON.stringify(value)); } catch { /* connection callbacks report the failure */ }
-      }
-
-      function sendGesture(gesture) {
-        if (!gesture || (gesture.sn && gesture.sn !== sn)) return;
-        if (gesture.kind === 'key') { sendCmd({ type: 'key', name: gesture.key }); return; }
-        const size = deviceSizeRef.current;
-        if (!size) return;
-        const x = Math.max(0, Math.min(size.w - 1, Math.round(Number(gesture.fx) * (size.w - 1))));
-        const y = Math.max(0, Math.min(size.h - 1, Math.round(Number(gesture.fy) * (size.h - 1))));
-        sendCmd({ type: 'touch', event: 'down', x, y });
-        const hold = gesture.kind === 'longpress' ? Math.max(100, Math.min(10000, Number(gesture.holdMs) || 2000)) : 40;
-        window.setTimeout(() => sendCmd({ type: 'touch', event: 'up', x, y }), hold);
-      }
-
       React.useEffect(() => {
         let disposed = false;
-        let statsTimer = null;
-        let gestureTimer = null;
-        setReady(false);
-        setStatus('connecting');
-        setError('');
-        framesRef.current = 0;
-        bytesRef.current = 0;
-        lastFrameRef.current = 0;
-        trackDimsRef.current = '';
-        deviceSizeRef.current = null;
-
-        function flushPending() {
-          const queue = pendingFramesRef.current;
-          pendingFramesRef.current = null;
-          if (!queue || !queue.length || !muxerRef.current) return;
-          for (const frame of queue) {
-            try { muxerRef.current.feed({ video: frame }); } catch (err) { if (!disposed) setError(errorText(err)); }
-          }
-        }
-
-        async function initialize() {
+        let busy = false;
+        let timer = null;
+        async function poll() {
+          if (disposed || busy) return;
+          busy = true;
           try {
-            let Muxer = window.JMuxer;
-            if (!Muxer) {
-              const source = await scrcpyRpc('jmuxer:source', {});
-              if (source && source.source) (0, eval)(source.source);
-              Muxer = window.JMuxer;
-            }
-            if (!Muxer) throw new Error('JMuxer is unavailable');
+            const result = await hostRpc('frame:peek', { sn });
             if (disposed) return;
-
-            function resetMuxer() {
-              if (muxerRef.current) {
-                try { muxerRef.current.reset(); } catch { /* already disposed */ }
-                try { muxerRef.current.destroy(); } catch { /* older JMuxer */ }
-              }
-              muxerRef.current = new Muxer({
-                node: videoRef.current,
-                mode: 'video',
-                flushingTime: 0,
-                fps: Number(frameRate) > 0 ? Number(frameRate) : 30,
-                onError(err) { if (!disposed) setError(errorText(err)); },
-              });
+            if (result && result.ok && result.base64) {
+              setSrc('data:' + (result.mediaType || 'image/jpeg') + ';base64,' + result.base64);
+              setStats({ frames: result.frames || 0, bytes: result.bytes || 0 });
+              setError(result.error || '');
+              if (result.width && result.height && props.onAspect) props.onAspect(result.width + 'x' + result.height);
+            } else if (result && result.error) {
+              setError(result.error);
             }
-
-            resetMuxer();
-            const ws = new WebSocket('ws://127.0.0.1:' + port + '/');
-            ws.binaryType = 'arraybuffer';
-            wsRef.current = ws;
-            ws.onopen = () => {
-              if (disposed) return;
-              setReady(true);
-              ws.send(JSON.stringify({ type: 'size' }));
-              ws.send(JSON.stringify({ type: 'screen', mode: 'video' }));
-            };
-            ws.onmessage = (event) => {
-              if (disposed) return;
-              if (typeof event.data === 'string') {
-                try {
-                  const message = JSON.parse(event.data);
-                  if (message.msg === 'size' && message.data) {
-                    const parts = String(message.data).split('x');
-                    if (parts.length === 2) {
-                      const w = parseInt(parts[0], 10);
-                      const height = parseInt(parts[1], 10);
-                      if (w > 0 && height > 0) deviceSizeRef.current = { w, h: height };
-                    }
-                  } else if (message.ok === false) {
-                    setError(String(message.error || message.msg || t('streamError')));
-                  }
-                } catch { /* non-JSON diagnostics do not affect playback */ }
-                return;
-              }
-              if (!(event.data instanceof ArrayBuffer)) return;
-              const frame = new Uint8Array(event.data);
-              framesRef.current += 1;
-              bytesRef.current += event.data.byteLength;
-              lastFrameRef.current = Date.now();
-              setStatus('playing');
-              const dims = spsDimensions(frame);
-              if (dims && dims !== trackDimsRef.current) {
-                trackDimsRef.current = dims;
-                resetMuxer();
-                pendingFramesRef.current = [frame];
-                if (flushTimerRef.current) window.clearTimeout(flushTimerRef.current);
-                flushTimerRef.current = window.setTimeout(flushPending, 300);
-                try { ws.send(JSON.stringify({ type: 'size' })); } catch { /* resizing is best effort */ }
-                return;
-              }
-              if (pendingFramesRef.current) { pendingFramesRef.current.push(frame); return; }
-              try { muxerRef.current.feed({ video: frame }); } catch (err) { setError(errorText(err)); }
-            };
-            ws.onclose = () => { if (!disposed) { setReady(false); setStatus('closed'); } };
-            ws.onerror = () => { if (!disposed) { setReady(false); setStatus('error'); } };
-
-            scrcpyRpc('device:focus', { sn }).catch(() => {});
-            statsTimer = window.setInterval(() => {
-              if (disposed) return;
-              setStats((previous) => previous.frames === framesRef.current && previous.bytes === bytesRef.current ? previous : { frames: framesRef.current, bytes: bytesRef.current });
-              setIdle(lastFrameRef.current ? Math.round((Date.now() - lastFrameRef.current) / 1000) : 0);
-              try {
-                const video = videoRef.current;
-                if (video && video.buffered && video.buffered.length) {
-                  const end = video.buffered.end(video.buffered.length - 1);
-                  const lag = end - video.currentTime;
-                  if (lag > 2.5) video.currentTime = Math.max(0, end - .15);
-                  else if (video.currentTime > end + .05) video.currentTime = Math.max(video.buffered.start(0), end - .1);
-                }
-              } catch { /* MSE is still initializing */ }
-            }, 500);
-            gestureTimer = window.setInterval(() => {
-              if (disposed) return;
-              scrcpyRpc('ctl:preview', {}).then((result) => {
-                if (!disposed) setPreview(result && result.preview && result.preview.sn === sn ? result.preview : null);
-              }).catch(() => {});
-              scrcpyRpc('ctl:dequeue', {}).then((result) => {
-                if (!disposed && result && result.gesture) sendGesture(result.gesture);
-              }).catch(() => {});
-            }, 700);
           } catch (err) {
-            if (!disposed) { setStatus('error'); setError(errorText(err)); }
+            if (!disposed) setError(errorText(err));
+          } finally {
+            busy = false;
           }
         }
+        poll();
+        timer = window.setInterval(poll, 700);
+        return () => { disposed = true; if (timer) window.clearInterval(timer); };
+      }, [sn]);
 
-        initialize();
-        return () => {
-          disposed = true;
-          if (statsTimer) window.clearInterval(statsTimer);
-          if (gestureTimer) window.clearInterval(gestureTimer);
-          if (flushTimerRef.current) window.clearTimeout(flushTimerRef.current);
-          pendingFramesRef.current = null;
-          try { if (wsRef.current) wsRef.current.close(); } catch { /* already closed */ }
-          wsRef.current = null;
-          if (muxerRef.current) {
-            try { muxerRef.current.reset(); } catch { /* no-op */ }
-            try { muxerRef.current.destroy(); } catch { /* no-op */ }
-            muxerRef.current = null;
-          }
-          scrcpyRpc('device:focus', {}).catch(() => {});
-        };
-      }, [sn, port, frameRate]);
-
-      function sendTouch(eventName, event) {
-        const video = videoRef.current;
-        if (!video) return;
-        const rect = video.getBoundingClientRect();
-        const videoW = video.videoWidth || 1;
-        const videoH = video.videoHeight || 1;
-        const scale = Math.min(rect.width / videoW, rect.height / videoH);
-        const drawW = videoW * scale;
-        const drawH = videoH * scale;
+      function control(action, args) {
+        return hostRpc('ctl:' + action, { sn, ...(args || {}) }).catch((err) => setActionNotice(errorText(err)));
+      }
+      function point(event) {
+        const img = imgRef.current;
+        if (!img) return null;
+        const rect = img.getBoundingClientRect();
+        const nw = img.naturalWidth || 1;
+        const nh = img.naturalHeight || 1;
+        if (!rect.width || !rect.height) return null;
+        const scale = Math.min(rect.width / nw, rect.height / nh);
+        const drawW = nw * scale;
+        const drawH = nh * scale;
         const offX = (rect.width - drawW) / 2;
         const offY = (rect.height - drawH) / 2;
         const localX = event.clientX - rect.left;
         const localY = event.clientY - rect.top;
-        if (localX < offX || localX > offX + drawW || localY < offY || localY > offY + drawH) return;
-        const size = deviceSizeRef.current || { w: videoW, h: videoH };
-        const x = Math.max(0, Math.min(size.w - 1, Math.floor((localX - offX) * size.w / drawW)));
-        const y = Math.max(0, Math.min(size.h - 1, Math.floor((localY - offY) * size.h / drawH)));
-        sendCmd({ type: 'touch', event: eventName, x, y });
-      }
-
-      function previewPosition() {
-        const wrap = wrapRef.current;
-        const video = videoRef.current;
-        if (!preview || !wrap || !video || preview.fx === undefined || preview.fy === undefined) return null;
-        const wr = wrap.getBoundingClientRect();
-        const rect = video.getBoundingClientRect();
-        const videoW = video.videoWidth || 1;
-        const videoH = video.videoHeight || 1;
-        const scale = Math.min(rect.width / videoW, rect.height / videoH);
-        const drawW = videoW * scale;
-        const drawH = videoH * scale;
+        if (localX < offX || localX > offX + drawW || localY < offY || localY > offY + drawH) return null;
         return {
-          left: (rect.left - wr.left) + (rect.width - drawW) / 2 + Number(preview.fx) * drawW,
-          top: (rect.top - wr.top) + (rect.height - drawH) / 2 + Number(preview.fy) * drawH,
+          x: Math.max(0, Math.min(nw - 1, Math.round((localX - offX) * nw / drawW))),
+          y: Math.max(0, Math.min(nh - 1, Math.round((localY - offY) * nh / drawH))),
         };
       }
-
+      function onPointerDown(event) {
+        if (event.button !== 0) return;
+        const at = point(event);
+        if (!at) return;
+        event.preventDefault();
+        downRef.current = { ...at, at: Date.now() };
+      }
+      function onPointerUp(event) {
+        const start = downRef.current;
+        downRef.current = null;
+        if (!start) return;
+        const end = point(event);
+        if (!end) return;
+        const moved = Math.abs(end.x - start.x) + Math.abs(end.y - start.y);
+        if (moved > 24) {
+          control('swipe', { fromX: start.x, fromY: start.y, toX: end.x, toY: end.y });
+        } else {
+          control('touch', { x: end.x, y: end.y, long: Date.now() - start.at > 550 });
+        }
+      }
       async function inputText() {
         const value = text.trim();
         if (!value || typing) return;
         setTyping(true);
         setActionNotice('');
-        try {
-          await scrcpyRpc('ctl:input', { sn, text: value });
-          setText('');
-        } catch (err) {
-          setActionNotice(errorText(err));
-        } finally {
-          setTyping(false);
-        }
+        try { await control('input', { text: value }); setText(''); }
+        catch (err) { setActionNotice(errorText(err)); }
+        finally { setTyping(false); }
       }
-
       async function capture() {
         if (capturing) return;
         setCapturing(true);
         setActionNotice('');
         try {
-          const result = await scrcpyRpc('shot:capture', { sn });
-          const mediaType = result.mediaType || 'image/jpeg';
+          const result = await hostRpc('shot:capture', { sn });
           const link = document.createElement('a');
-          link.href = 'data:' + mediaType + ';base64,' + result.base64;
-          link.download = 'harmony-' + sn.replace(/[^A-Za-z0-9_.-]+/g, '_') + '-' + Date.now() + (mediaType === 'image/png' ? '.png' : '.jpeg');
+          link.href = 'data:' + (result.mediaType || 'image/jpeg') + ';base64,' + result.base64;
+          link.download = 'harmony-' + sn.replace(/[^A-Za-z0-9_.-]+/g, '_') + '-' + Date.now() + '.jpeg';
           link.click();
           setActionNotice(t('shotSaved'));
-        } catch (err) {
-          setActionNotice(errorText(err));
-        } finally {
-          setCapturing(false);
-        }
+        } catch (err) { setActionNotice(errorText(err)); }
+        finally { setCapturing(false); }
       }
 
       const keys = [
         { name: 'back', label: t('back'), icon: 'back' },
         { name: 'home', label: t('home'), icon: 'home' },
-        { name: 'volumeUp', label: t('volumeUp') },
-        { name: 'volumeDown', label: t('volumeDown') },
         { name: 'power', label: t('power') },
       ];
-      const waiting = stats.frames === 0 && status !== 'error' && status !== 'closed';
-      const statusText = error || actionNotice || (status === 'closed' ? t('streamClosed') : status === 'error' ? t('streamError') : t('frames', { frames: stats.frames, mb: (stats.bytes / 1048576).toFixed(1) }) + (idle >= 5 ? ' · ' + t('idleSeconds', { seconds: idle }) : ''));
-      const dot = previewPosition();
+      const statusText = error || actionNotice || t('frames', { frames: stats.frames, mb: (stats.bytes / 1048576).toFixed(1) });
 
       return h(React.Fragment, null,
-        h('div', { className: 'hmos-screen-wrap', ref: wrapRef },
-          h('video', {
-            ref: videoRef,
-            className: 'hmos-video',
-            autoPlay: true,
-            muted: true,
-            playsInline: true,
-            tabIndex: 0,
-            'aria-label': t('live'),
-            onPointerDown(event) {
-              if (event.button !== 0) return;
-              event.preventDefault();
-              draggingRef.current = true;
-              try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* optional */ }
-              sendTouch('down', event);
-            },
-            onPointerMove(event) { if (draggingRef.current) sendTouch('move', event); },
-            onPointerUp(event) { if (draggingRef.current) { draggingRef.current = false; sendTouch('up', event); } },
-            onPointerCancel(event) { if (draggingRef.current) { draggingRef.current = false; sendTouch('up', event); } },
-          }),
-          waiting ? h('div', { className: 'hmos-screen-overlay' }, h('div', null, t('screenWait')), h('div', null, t('screenSwipe'))) : null,
-          status === 'closed' || status === 'error' ? h('div', { className: 'hmos-screen-overlay' }, error || t(status === 'closed' ? 'streamClosed' : 'streamError')) : null,
-          dot ? h('div', { className: 'hmos-tap-dot', 'data-slow': preview.kind === 'longpress', style: dot }) : null),
-        h('div', { className: 'hmos-controls' },
+        h('div', { className: 'hmos-screen-wrap', ref: wrapRef, style: props.frameStyle },
+          src ? h('img', {
+            ref: imgRef, className: 'hmos-frame', src, alt: t('live'), draggable: false,
+            onPointerDown, onPointerUp, onPointerCancel: () => { downRef.current = null; },
+          }) : h('div', { className: 'hmos-screen-overlay' }, h('div', null, t('screenWait')), h('div', null, t('screenSwipe'))),
+          error ? h('div', { className: 'hmos-screen-overlay' }, error) : null),
+        h('div', { className: 'hmos-controls', ref: props.controlsRef },
           h('div', { className: 'hmos-control-caption' }, h('span', null, t('controls')), h('span', null, t('touchHint'))),
           h('div', { className: 'hmos-control-line' },
-            keys.map((key) => h('button', { key: key.name, className: 'hmos-btn', disabled: !ready, onClick: () => sendCmd({ type: 'key', name: key.name }) }, key.icon ? h(Icon, { name: key.icon, size: 14 }) : null, key.label)),
+            keys.map((key) => h('button', { key: key.name, className: 'hmos-btn', onClick: () => control('key', { name: key.name }) }, key.icon ? h(Icon, { name: key.icon, size: 14 }) : null, key.label)),
             h('button', { className: 'hmos-btn', disabled: capturing, onClick: capture }, h(Icon, { name: 'camera', size: 14 }), capturing ? t('shotSaving') : t('screenshot'))),
           h('div', { className: 'hmos-input-line' },
             h('input', {
-              className: 'hmos-text-input',
-              value: text,
-              maxLength: 2000,
-              placeholder: t('inputPlaceholder'),
-              'aria-label': t('inputLabel'),
-              onChange: (event) => setText(event.target.value),
+              className: 'hmos-text-input', value: text, maxLength: 2000, placeholder: t('inputPlaceholder'),
+              'aria-label': t('inputLabel'), onChange: (event) => setText(event.target.value),
               onKeyDown: (event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) inputText(); },
             }),
             h('button', { className: 'hmos-btn hmos-btn-primary', disabled: !text.trim() || typing, onClick: inputText }, h(Icon, { name: 'send', size: 14 }), typing ? t('loading') : t('send'))),
-          h('div', { className: 'hmos-stream-status', 'data-error': !!(error || (actionNotice && actionNotice !== t('shotSaved'))), title: statusText }, statusText)));
+          h('div', { className: 'hmos-stream-status', 'data-error': !!(error || (actionNotice && actionNotice !== t('shotSaved'))) }, statusText)));
     }
 
     const remembered = { selectedSn: '', sessions: {} };
@@ -709,7 +508,7 @@ window.__ModuleLoader__.load({
       const [devices, setDevices] = React.useState([]);
       const [selectedSn, setSelectedSn] = React.useState(remembered.selectedSn || '');
       const [devicesLoading, setDevicesLoading] = React.useState(true);
-      const [coreAvailable, setCoreAvailable] = React.useState(true);
+      const [mirrorAvailable, setMirrorAvailable] = React.useState(true);
       const [sessions, setSessions] = React.useState(remembered.sessions || {});
       const [connecting, setConnecting] = React.useState(false);
       const [apps, setApps] = React.useState([]);
@@ -720,6 +519,34 @@ window.__ModuleLoader__.load({
       const [selectedBundle, setSelectedBundle] = React.useState('');
       const [details, setDetails] = React.useState(null);
       const [detailsLoading, setDetailsLoading] = React.useState(false);
+      const [appsOpen, setAppsOpen] = React.useState(false);
+      const [frame, setFrame] = React.useState({ w: 260, h: 564 });
+      const [aspect, setAspect] = React.useState(19.5 / 9);
+      const stageRef = React.useRef(null);
+      const controlsRef = React.useRef(null);
+      React.useEffect(() => {
+        const stage = stageRef.current;
+        if (!stage) return;
+        function measure() {
+          const sr = stage.getBoundingClientRect();
+          const controls = controlsRef.current && controlsRef.current.getBoundingClientRect();
+          const chrome = (controls ? controls.height : 96) + 30;
+          const availableH = Math.max(240, sr.height - chrome);
+          const availableW = Math.max(180, sr.width - 32);
+          const ratio = aspect;
+          const h = Math.min(availableH, availableW * ratio);
+          const w = h / ratio;
+          setFrame({ w: Math.round(w), h: Math.round(h) });
+        }
+        measure();
+        if (typeof ResizeObserver !== 'undefined') {
+          const observer = new ResizeObserver(measure);
+          observer.observe(stage);
+          return () => observer.disconnect();
+        }
+        window.addEventListener('resize', measure);
+        return () => window.removeEventListener('resize', measure);
+      }, [aspect]);
       const [busyApp, setBusyApp] = React.useState('');
       const [notice, setNotice] = React.useState('');
       const [error, setError] = React.useState('');
@@ -739,7 +566,8 @@ window.__ModuleLoader__.load({
         setDevicesLoading(true);
         setError('');
         let hostResult = null;
-        let coreResult = null;
+        let mirrorResult = null;
+        let envResult = null;
         let hostFailure = '';
         try {
           hostResult = await hostRpc('devices:list', {});
@@ -747,26 +575,35 @@ window.__ModuleLoader__.load({
           hostFailure = errorText(err);
         }
         try {
-          coreResult = await scrcpyRpc('devices:list', {});
-          if (mountedRef.current) setCoreAvailable(true);
+          [mirrorResult, envResult] = await Promise.all([
+            hostRpc('mirror:devices', {}),
+            hostRpc('mirror:env', {}),
+          ]);
+          if (mountedRef.current) {
+            setMirrorAvailable(!!(envResult && envResult.ok && envResult.hdc && envResult.hdc.available));
+          }
         } catch {
-          if (mountedRef.current) setCoreAvailable(false);
+          if (mountedRef.current) setMirrorAvailable(false);
         }
         if (!mountedRef.current) return;
-        const providers = {};
-        for (const provider of (coreResult && coreResult.providers) || []) providers[provider.id] = provider;
-        const coreDevices = {};
-        for (const device of (coreResult && coreResult.devices) || []) {
-          coreDevices[device.sn] = { ...device, caps: (providers[device.providerId] && providers[device.providerId].capabilities) || {} };
-        }
+        const mirrorDevices = {};
+        for (const device of (mirrorResult && mirrorResult.devices) || []) mirrorDevices[device.sn] = device;
         let merged;
         if (hostResult && Array.isArray(hostResult.devices)) {
           merged = hostResult.devices.map((device) => {
-            const core = coreDevices[device.sn] || {};
-            return { ...core, ...device, caps: core.caps || {}, providerId: core.providerId, streaming: !!core.streaming, name: device.name || core.name || device.sn };
+            const mirror = mirrorDevices[device.sn] || {};
+            return {
+              ...mirror, ...device,
+              streaming: !!mirror.streaming,
+              port: mirror.port,
+              scale: mirror.scale,
+              frameRate: mirror.frameRate,
+              wireless: !!mirror.wireless,
+              name: device.name || device.sn,
+            };
           });
         } else {
-          merged = Object.values(coreDevices);
+          merged = Object.values(mirrorDevices);
         }
         setDevices(merged);
         setSelectedSn((current) => merged.some((device) => device.sn === current) ? current : ((merged[0] && merged[0].sn) || ''));
@@ -802,7 +639,7 @@ window.__ModuleLoader__.load({
         setError('');
         setNotice('');
         try {
-          const result = await scrcpyRpc('device:connect', { sn: selectedSn });
+          const result = await hostRpc('device:connect', { sn: selectedSn });
           const next = { ...result, sn: selectedSn, caps: (selectedDevice && selectedDevice.caps) || {} };
           setSessions((current) => ({ ...current, [selectedSn]: next }));
           setDevices((current) => current.map((device) => device.sn === selectedSn ? { ...device, streaming: true } : device));
@@ -817,7 +654,7 @@ window.__ModuleLoader__.load({
         if (!selectedSn) return;
         setError('');
         try {
-          await scrcpyRpc('device:disconnect', { sn: selectedSn });
+          await hostRpc('device:disconnect', { sn: selectedSn });
           setSessions((current) => { const next = { ...current }; delete next[selectedSn]; return next; });
           setDevices((current) => current.map((device) => device.sn === selectedSn ? { ...device, streaming: false } : device));
         } catch (err) {
@@ -863,81 +700,211 @@ window.__ModuleLoader__.load({
       }
 
       const appDetails = details || selectedListApp;
-      const scaleText = session && session.scale ? (Number(session.scale) === 1 ? t('native') : '1/' + session.scale) : '';
+      const frameStyle = frame ? { width: frame.w + 'px', height: frame.h + 'px' } : undefined;
+
+      const appDrawer = h(React.Fragment, null,
+        h('div', { className: 'hmos-apps-toolbar' },
+          h('div', { className: 'hmos-section-line' },
+            h('span', { className: 'hmos-section-title' }, appFilter === 'all' ? t('allApps') : t('userApps')),
+            h('button', { className: 'hmos-icon-btn', title: t('hideApps'), 'aria-label': t('hideApps'), onClick: () => setAppsOpen(false) }, h(Icon, { name: 'close', size: 14 }))),
+          h('div', { className: 'hmos-segment' },
+            h('button', { className: 'hmos-segment-btn', 'data-active': appFilter === 'user', onClick: () => setAppFilter('user') }, t('userApps')),
+            h('button', { className: 'hmos-segment-btn', 'data-active': appFilter === 'all', onClick: () => setAppFilter('all') }, t('allApps'))),
+          h('div', { className: 'hmos-search-wrap' }, h('span', { className: 'hmos-search-icon' }, h(Icon, { name: 'search', size: 14 })), h('input', { className: 'hmos-search', value: query, placeholder: t('searchApps'), onChange: (event) => setQuery(event.target.value) }))),
+        h('div', { className: 'hmos-app-list' },
+          appsLoading ? h('div', { className: 'hmos-loading' }, h(Spinner), t('loadingApps')) :
+            !selectedSn ? h('div', { className: 'hmos-loading' }, t('noDevice')) :
+              !filteredApps.length ? h('div', { className: 'hmos-loading' }, h('div', null, h('div', null, t('emptyApps')), h('div', null, t('emptyAppsHint')))) :
+                filteredApps.map((app) => h('div', {
+                  key: app.bundleName,
+                  className: 'hmos-app-row',
+                  role: 'button',
+                  tabIndex: 0,
+                  'data-selected': selectedBundle === app.bundleName,
+                  onClick: () => showDetails(app.bundleName),
+                  onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showDetails(app.bundleName); } },
+                },
+                  h(AppIcon, { sn: selectedSn, bundleName: app.bundleName, label: app.label, kind: app.kind }),
+                  h('div', { className: 'hmos-app-copy' }, h('div', { className: 'hmos-app-name', title: app.label || app.bundleName }, app.label || app.bundleName), h('div', { className: 'hmos-app-bundle', title: app.bundleName }, app.bundleName)),
+                  app.kind === 'system' ? h('span', { className: 'hmos-kind' }, t('systemApp')) : app.kind === 'atomic' ? h('span', { className: 'hmos-kind' }, t('atomicApp')) : null,
+                  h('button', { className: 'hmos-app-launch', title: t('launch') + ' · ' + (app.label || app.bundleName), 'aria-label': t('launch') + ' ' + (app.label || app.bundleName), disabled: !!busyApp, onClick: (event) => { event.stopPropagation(); launchApp(app.bundleName, app.label); } }, busyApp === app.bundleName ? h(Spinner) : h(Icon, { name: 'play', size: 13 }))))),
+        h('div', { className: 'hmos-details' },
+          h('div', { className: 'hmos-details-head' }, appDetails ? h(AppIcon, { sn: selectedSn, bundleName: appDetails.bundleName, label: appDetails.label, kind: appDetails.kind, large: true }) : h(Icon, { name: 'apps', size: 15 }), h('div', { className: 'hmos-details-title' }, appDetails ? (appDetails.label || appDetails.bundleName) : t('noAppSelected'))),
+          detailsLoading ? h('div', { className: 'hmos-loading' }, h(Spinner), t('loading')) : appDetails ? h(React.Fragment, null,
+            h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('bundle')), h('span', { className: 'hmos-detail-value' }, appDetails.bundleName)),
+            appDetails.versionName ? h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('version')), h('span', { className: 'hmos-detail-value' }, appDetails.versionName)) : null,
+            appDetails.abilityName ? h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('ability')), h('span', { className: 'hmos-detail-value' }, appDetails.abilityName)) : null,
+            h('button', { className: 'hmos-btn hmos-btn-primary hmos-details-action', disabled: !!busyApp, onClick: () => launchApp(appDetails.bundleName, appDetails.label) }, h(Icon, { name: 'play', size: 13 }), busyApp === appDetails.bundleName ? t('launching') : t('launch'))) : null));
 
       return h('div', { className: 'hmos-root' },
         h('style', null, CSS),
-        h('header', { className: 'hmos-header' },
-          h('div', { className: 'hmos-heading' }, h('div', { className: 'hmos-title' }, t('title')), h('div', { className: 'hmos-subtitle' }, t('subtitle'))),
-          h('div', { className: 'hmos-header-actions' },
-            h('select', {
-              className: 'hmos-select',
-              value: selectedSn,
-              disabled: !devices.length || devicesLoading,
-              title: t('selectDevice'),
-              'aria-label': t('selectDevice'),
-              onChange: (event) => { setSelectedSn(event.target.value); setNotice(''); setError(''); },
-            }, devices.length ? devices.map((device) => h('option', { key: device.sn, value: device.sn }, deviceLabel(device))) : h('option', { value: '' }, t('noDevice'))),
-            h('button', { className: 'hmos-btn', disabled: devicesLoading, onClick: refreshDevices }, devicesLoading ? h(Spinner) : h(Icon, { name: 'refresh', size: 14 }), h('span', null, devicesLoading ? t('refreshing') : t('refresh'))))),
+        h('header', { className: 'hmos-sim-header', 'data-drag': !!props.floating, ...(props.dragHandleProps || {}) },
+          h('span', { className: 'hmos-status-dot', 'data-online': !!selectedDevice }),
+          h('span', { className: 'hmos-sim-name' }, selectedDevice ? (selectedDevice.name || selectedDevice.model || selectedDevice.sn) : t('noDevice')),
+          h('span', { className: 'hmos-sim-flex' }),
+          h('select', {
+            className: 'hmos-sim-select',
+            value: selectedSn,
+            disabled: !devices.length || devicesLoading,
+            title: t('selectDevice'),
+            'aria-label': t('selectDevice'),
+            onChange: (event) => { setSelectedSn(event.target.value); setNotice(''); setError(''); },
+          }, devices.length ? devices.map((device) => h('option', { key: device.sn, value: device.sn }, deviceLabel(device))) : h('option', { value: '' }, t('noDevice'))),
+          h('button', { className: 'hmos-icon-btn', title: t('apps'), 'aria-label': t('apps'), 'data-active': appsOpen, onClick: () => setAppsOpen((value) => !value) }, h(Icon, { name: 'apps', size: 15 })),
+          h('button', { className: 'hmos-icon-btn', title: t('refresh'), 'aria-label': t('refresh'), disabled: devicesLoading, onClick: refreshDevices }, devicesLoading ? h(Spinner) : h(Icon, { name: 'refresh', size: 14 })),
+          props.floating && props.onReset ? h('button', { className: 'hmos-icon-btn', title: t('resetPosition'), 'aria-label': t('resetPosition'), onClick: props.onReset }, h(Icon, { name: 'refresh', size: 15 })) : null,
+          props.floating && props.onClose ? h('button', { className: 'hmos-icon-btn', title: t('closeWindow'), 'aria-label': t('closeWindow'), onClick: props.onClose }, h(Icon, { name: 'close', size: 16 })) : null),
         notice ? h(Notice, { t, onClose: () => setNotice('') }, notice) : null,
         error ? h(Notice, { t, error: true, onClose: () => setError('') }, error) : null,
-        h('div', { className: 'hmos-workspace' },
-          h('aside', { className: 'hmos-apps-panel' },
-            h('div', { className: 'hmos-apps-toolbar' },
-              h('div', { className: 'hmos-section-line' },
-                h('div', null, h('span', { className: 'hmos-section-title' }, appFilter === 'all' ? t('allApps') : t('userApps')), ' ', h('span', { className: 'hmos-count' }, t('appsCount', { count: filteredApps.length }))),
-                h('button', { className: 'hmos-icon-btn', title: t('refreshApps'), 'aria-label': t('refreshApps'), disabled: !selectedSn || appsLoading, onClick: () => setAppsNonce((value) => value + 1) }, appsLoading ? h(Spinner) : h(Icon, { name: 'refresh', size: 14 }))),
-              h('div', { className: 'hmos-segment' },
-                h('button', { className: 'hmos-segment-btn', 'data-active': appFilter === 'user', onClick: () => setAppFilter('user') }, t('userApps')),
-                h('button', { className: 'hmos-segment-btn', 'data-active': appFilter === 'all', onClick: () => setAppFilter('all') }, t('allApps'))),
-              h('div', { className: 'hmos-search-wrap' }, h('span', { className: 'hmos-search-icon' }, h(Icon, { name: 'search', size: 14 })), h('input', { className: 'hmos-search', value: query, placeholder: t('searchApps'), onChange: (event) => setQuery(event.target.value) }))),
-            h('div', { className: 'hmos-app-list' },
-              appsLoading ? h('div', { className: 'hmos-loading' }, h(Spinner), t('loadingApps')) :
-                !selectedSn ? h('div', { className: 'hmos-loading' }, t('noDevice')) :
-                  !filteredApps.length ? h('div', { className: 'hmos-loading' }, h('div', null, h('div', null, t('emptyApps')), h('div', null, t('emptyAppsHint')))) :
-                    filteredApps.map((app) => h('div', {
-                      key: app.bundleName,
-                      className: 'hmos-app-row',
-                      role: 'button',
-                      tabIndex: 0,
-                      'data-selected': selectedBundle === app.bundleName,
-                      onClick: () => showDetails(app.bundleName),
-                      onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); showDetails(app.bundleName); } },
-                    },
-                      h(AppIcon, { sn: selectedSn, bundleName: app.bundleName, label: app.label, kind: app.kind }),
-                      h('div', { className: 'hmos-app-copy' }, h('div', { className: 'hmos-app-name', title: app.label || app.bundleName }, app.label || app.bundleName), h('div', { className: 'hmos-app-bundle', title: app.bundleName }, app.bundleName)),
-                      app.kind === 'system' ? h('span', { className: 'hmos-kind' }, t('systemApp')) : app.kind === 'atomic' ? h('span', { className: 'hmos-kind' }, t('atomicApp')) : null,
-                      h('button', { className: 'hmos-app-launch', title: t('launch') + ' · ' + (app.label || app.bundleName), 'aria-label': t('launch') + ' ' + (app.label || app.bundleName), disabled: !!busyApp, onClick: (event) => { event.stopPropagation(); launchApp(app.bundleName, app.label); } }, busyApp === app.bundleName ? h(Spinner) : h(Icon, { name: 'play', size: 13 }))))),
-            h('div', { className: 'hmos-details' },
-              h('div', { className: 'hmos-details-head' }, appDetails ? h(AppIcon, { sn: selectedSn, bundleName: appDetails.bundleName, label: appDetails.label, kind: appDetails.kind, large: true }) : h(Icon, { name: 'apps', size: 15 }), h('div', { className: 'hmos-details-title' }, appDetails ? (appDetails.label || appDetails.bundleName) : t('noAppSelected'))),
-              detailsLoading ? h('div', { className: 'hmos-loading' }, h(Spinner), t('loading')) : appDetails ? h(React.Fragment, null,
-                h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('bundle')), h('span', { className: 'hmos-detail-value' }, appDetails.bundleName)),
-                appDetails.versionName ? h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('version')), h('span', { className: 'hmos-detail-value' }, appDetails.versionName)) : null,
-                appDetails.abilityName ? h('div', { className: 'hmos-detail-row' }, h('span', { className: 'hmos-detail-label' }, t('ability')), h('span', { className: 'hmos-detail-value' }, appDetails.abilityName)) : null,
-                h('button', { className: 'hmos-btn hmos-btn-primary hmos-details-action', disabled: !!busyApp, onClick: () => launchApp(appDetails.bundleName, appDetails.label) }, h(Icon, { name: 'play', size: 13 }), busyApp === appDetails.bundleName ? t('launching') : t('launch'))) : null)),
-          h('main', { className: 'hmos-device-panel' },
-            h('div', { className: 'hmos-device-toolbar' },
-              h('span', { className: 'hmos-status-dot', 'data-online': !!selectedDevice }),
-              h('span', { className: 'hmos-device-name' }, selectedDevice ? (selectedDevice.name || selectedDevice.model || selectedDevice.sn) : t('noDevice')),
-              selectedDevice ? h('span', { className: 'hmos-device-meta' }, (selectedDevice.transport && String(selectedDevice.transport).toUpperCase().includes('TCP')) || selectedDevice.wireless ? t('wireless') : t('wired')) : null,
-              h('span', { className: 'hmos-toolbar-spacer' }),
-              session ? h('span', { className: 'hmos-device-meta' }, t('live') + (scaleText ? ' · ' + scaleText : '')) : null,
-              session ? h('button', { className: 'hmos-btn', onClick: disconnectDisplay }, t('disconnect')) : h('button', { className: 'hmos-btn hmos-btn-primary', disabled: !selectedDevice || connecting || !coreAvailable, onClick: connectDisplay }, connecting ? h(Spinner) : null, connecting ? t('connecting') : t('connect'))),
-            !selectedDevice ? h('div', { className: 'hmos-empty' },
+        h('div', { className: 'hmos-sim-body' },
+          h('div', { className: 'hmos-sim-stage', ref: stageRef },
+            !selectedDevice ? h('div', { className: 'hmos-empty hmos-sim-frame', style: frameStyle },
               h('div', { className: 'hmos-empty-art' }, h(Icon, { name: 'phone', size: 34 })),
               h('div', { className: 'hmos-empty-title' }, devicesLoading ? t('loading') : t('noDevice')),
               h('div', { className: 'hmos-empty-copy' }, t('noDeviceHint'))) :
-              session ? h(DeviceScreen, { ...session, t }) :
-                h('div', { className: 'hmos-empty' },
+              session ? h(DeviceScreen, { ...session, t, frameStyle, controlsRef, onAspect: (value) => { const parts = String(value || '').split('x').map(Number); if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) setAspect(parts[1] / parts[0]); } }) :
+                h('div', { className: 'hmos-empty hmos-sim-frame', style: frameStyle },
                   h('div', { className: 'hmos-empty-art' }, h(Icon, { name: 'phone', size: 34 })),
                   h('div', { className: 'hmos-empty-title' }, selectedDevice.name || selectedDevice.model || t('notMirroring')),
                   h('div', { className: 'hmos-empty-model' }, [selectedDevice.model, selectedDevice.version, selectedDevice.sn].filter(Boolean).join(' · ')),
-                  h('div', { className: 'hmos-empty-copy' }, coreAvailable ? t('connectHint') : t('coreMissing')),
-                  h('button', { className: 'hmos-btn hmos-btn-primary', disabled: connecting || !coreAvailable, onClick: connectDisplay }, connecting ? h(Spinner) : h(Icon, { name: 'play', size: 13 }), connecting ? t('connecting') : t('connect'))))));
+                  h('div', { className: 'hmos-empty-copy' }, mirrorAvailable ? t('connectHint') : t('coreMissing')),
+                  h('button', { className: 'hmos-btn hmos-btn-primary', disabled: connecting || !mirrorAvailable, onClick: connectDisplay }, connecting ? h(Spinner) : h(Icon, { name: 'play', size: 13 }), connecting ? t('connecting') : t('connect')))),
+          appsOpen ? h('aside', { className: 'hmos-sim-drawer' }, appDrawer) : null));
+    }
+
+    // Shared window state between the sidebar launcher and the overlay window.
+    const windowState = { visible: false, pos: null, size: null, listeners: new Set() };
+    function updateWindow(patch) {
+      Object.assign(windowState, patch);
+      for (const listener of windowState.listeners) listener();
+    }
+    function defaultSize() {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+      return { w: Math.max(360, Math.min(460, vw - 140)), h: Math.max(480, Math.min(720, vh - 100)) };
+    }
+    function defaultPosition() {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+      const size = windowState.size || defaultSize();
+      return { x: Math.max(72, Math.min(280, vw - size.w - 48)), y: 16 };
+    }
+    function resetWindow() {
+      updateWindow({ size: defaultSize(), pos: null });
+    }
+    function useWindowState() {
+      const [, force] = React.useReducer((value) => value + 1, 0);
+      React.useEffect(() => {
+        windowState.listeners.add(force);
+        return () => windowState.listeners.delete(force);
+      }, []);
+      return windowState;
+    }
+
+    function FloatingWindow(props) {
+      const state = useWindowState();
+      const shellRef = React.useRef(null);
+      const dragRef = React.useRef(null);
+      const resizeRef = React.useRef(null);
+      if (!state.visible) return null;
+      const size = state.size || defaultSize();
+      const position = state.pos || defaultPosition();
+
+      function onDragDown(event) {
+        if (event.button !== 0) return;
+        if (event.target && event.target.closest && event.target.closest('button,select,input,a')) return;
+        event.preventDefault();
+        dragRef.current = { px: event.clientX, py: event.clientY, x: position.x, y: position.y };
+        try { if (shellRef.current) shellRef.current.setPointerCapture(event.pointerId); } catch { /* optional */ }
+      }
+      function onResizeDown(event) {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        event.stopPropagation();
+        resizeRef.current = {
+          dir: event.currentTarget.getAttribute('data-dir') || '',
+          px: event.clientX, py: event.clientY,
+          x: position.x, y: position.y, w: size.w, h: size.h,
+        };
+        try { if (shellRef.current) shellRef.current.setPointerCapture(event.pointerId); } catch { /* optional */ }
+      }
+      function onPointerMove(event) {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const drag = dragRef.current;
+        if (drag) {
+          const rect = shellRef.current && shellRef.current.getBoundingClientRect();
+          const width = rect ? rect.width : size.w;
+          const x = Math.max(72, Math.min(vw - Math.min(width, 180), drag.x + event.clientX - drag.px));
+          const y = Math.max(8, Math.min(vh - 80, drag.y + event.clientY - drag.py));
+          updateWindow({ pos: { x, y } });
+          return;
+        }
+        const resize = resizeRef.current;
+        if (!resize) return;
+        const dx = event.clientX - resize.px;
+        const dy = event.clientY - resize.py;
+        let x = resize.x;
+        let y = resize.y;
+        let w = resize.w;
+        let h = resize.h;
+        if (resize.dir.indexOf('e') >= 0) w = resize.w + dx;
+        if (resize.dir.indexOf('w') >= 0) { w = resize.w - dx; x = resize.x + dx; }
+        if (resize.dir.indexOf('s') >= 0) h = resize.h + dy;
+        if (resize.dir.indexOf('n') >= 0) { h = resize.h - dy; y = resize.y + dy; }
+        w = Math.max(360, Math.min(w, vw - 80));
+        h = Math.max(460, Math.min(h, vh - 60));
+        x = Math.max(72, Math.min(x, vw - 120));
+        y = Math.max(8, Math.min(y, vh - 80));
+        if (x + w > vw - 8) w = vw - 8 - x;
+        if (y + h > vh - 8) h = vh - 8 - y;
+        updateWindow({ pos: { x, y }, size: { w, h } });
+      }
+      function onPointerUp(event) {
+        dragRef.current = null;
+        resizeRef.current = null;
+        try { if (shellRef.current) shellRef.current.releasePointerCapture(event.pointerId); } catch { /* optional */ }
+      }
+
+      return h('div', {
+        className: 'hmos-float-shell',
+        ref: shellRef,
+        style: { left: position.x + 'px', top: position.y + 'px', width: size.w + 'px', height: size.h + 'px' },
+        onPointerMove,
+        onPointerUp,
+        onPointerCancel: onPointerUp,
+      },
+        h(Workbench, {
+          t: props.t,
+          floating: true,
+          dragHandleProps: { onPointerDown: onDragDown },
+          onClose: () => updateWindow({ visible: false }),
+          onReset: resetWindow,
+        }),
+        ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'].map((dir) => h('div', {
+          key: dir,
+          className: 'hmos-resize hmos-resize-' + dir,
+          'data-dir': dir,
+          onPointerDown: onResizeDown,
+        })));
+    }
+
+    function Launcher(props) {
+      const t = props.t;
+      React.useEffect(() => {
+        if (!windowState.visible) updateWindow({ visible: true });
+      }, []);
+      return h('div', { className: 'hmos-launcher' },
+        h('div', { className: 'hmos-launcher-card' },
+          h('style', null, CSS),
+          h('div', { className: 'hmos-launcher-title' }, t('launcherTitle')),
+          h('div', { className: 'hmos-launcher-copy' }, t('launcherCopy')),
+          h('div', { className: 'hmos-launcher-actions' },
+            h('button', { className: 'hmos-btn hmos-btn-primary', onClick: () => updateWindow({ visible: true }) }, t('openWindow')),
+            h('button', { className: 'hmos-btn', onClick: () => { if (props.layout) props.layout.selectPanel('conversation'); } }, t('backToChat')))));
     }
 
     return {
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'layout'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'harmony-workbench: dictionaries');
         const t = ctx.locale.bind(NS);
@@ -947,10 +914,15 @@ window.__ModuleLoader__.load({
           order: 20,
           label: () => t('panel'),
         }, PanelIcon));
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: MIRROR_NS,
+          order: 30,
+        }, () => h(FloatingWindow, { t })));
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main',
           key: PANEL_ID,
-        }, () => h(Workbench, { t })));
+        }, () => h(Launcher, { t, layout: ctx.layout })));
       },
     };
   },

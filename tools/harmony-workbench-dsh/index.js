@@ -4,11 +4,16 @@ import {
   HarmonyDeviceService,
 } from './device-service.js'
 import { HarmonyIconService, createIconHttpHandler } from './icon-service.js'
+import { HarmonyMirrorService } from './mirror-service.js'
 
 export const RPC_PATH = '/harmony-workbench/rpc'
 export const ICON_PATH = '/harmony-workbench/icon'
 const MAX_BODY_BYTES = 1024 * 1024
-const RPC_METHODS = new Set(['devices:list', 'apps:list', 'apps:details', 'apps:launch'])
+const RPC_METHODS = new Set([
+  'devices:list', 'apps:list', 'apps:details', 'apps:launch',
+  'mirror:env', 'mirror:devices', 'frame:peek', 'device:connect', 'device:disconnect',
+  'ctl:touch', 'ctl:swipe', 'ctl:key', 'ctl:input', 'shot:capture',
+])
 const ACTIONS = ['list_devices', 'list_apps', 'app_details', 'launch_app']
 
 function isObject(value) {
@@ -84,7 +89,50 @@ function readBody(req, limit) {
   })
 }
 
-export function createRpcHandler(service) {
+function bytesToBase64(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  let out = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]
+    const b1 = bytes[i + 1]
+    const b2 = bytes[i + 2]
+    out += alphabet[b0 >> 2]
+    out += alphabet[((b0 & 3) << 4) | (b1 === undefined ? 0 : b1 >> 4)]
+    out += b1 === undefined ? '=' : alphabet[((b1 & 15) << 2) | (b2 === undefined ? 0 : b2 >> 6)]
+    out += b2 === undefined ? '=' : alphabet[b2 & 63]
+  }
+  return out
+}
+
+async function handleMirrorMethod(mirrorService, method, args) {
+  if (!mirrorService) {
+    return { ok: false, error: '投屏服务未初始化；请重启 DeepSeek Harness 后重试' }
+  }
+  switch (method) {
+    case 'mirror:env': return mirrorService.envInfo()
+    case 'mirror:devices': return await mirrorService.listDevices()
+    case 'frame:peek': return mirrorService.frame(args.sn)
+    case 'device:connect': return await mirrorService.connect(args.sn)
+    case 'device:disconnect': return mirrorService.disconnect(args.sn)
+    case 'ctl:touch': return await mirrorService.inputCommand(args.sn, { action: 'touch', x: args.x, y: args.y, long: args.long === true })
+    case 'ctl:swipe': return await mirrorService.inputCommand(args.sn, { action: 'swipe', fromX: args.fromX, fromY: args.fromY, toX: args.toX, toY: args.toY })
+    case 'ctl:key': return await mirrorService.inputCommand(args.sn, { action: 'key', name: args.name })
+    case 'ctl:input': return await mirrorService.inputCommand(args.sn, { action: 'input', text: args.text })
+    case 'shot:capture': {
+      const shot = await mirrorService.capture(args.sn)
+      if (!shot.ok) return shot
+      return { ok: true, sn: String(args.sn), mediaType: 'image/jpeg', base64: bytesToBase64(shot.bytes), bytes: shot.bytes.length }
+    }
+    default: return { ok: false, error: `未知投屏方法: ${method}` }
+  }
+}
+
+const MIRROR_METHODS = new Set([
+  'mirror:env', 'mirror:devices', 'frame:peek', 'device:connect', 'device:disconnect',
+  'ctl:touch', 'ctl:swipe', 'ctl:key', 'ctl:input', 'shot:capture',
+])
+
+export function createRpcHandler(service, mirrorService) {
   return async function harmonyWorkbenchRpc(req, res) {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST')
@@ -115,7 +163,9 @@ export function createRpcHandler(service) {
       const args = payload.args === undefined ? {} : payload.args
       if (!isObject(args)) throw new HttpError(400, 'args 必须是 JSON 对象')
 
-      const result = await service.handleRpc(payload.method, args)
+      const result = MIRROR_METHODS.has(payload.method)
+        ? await handleMirrorMethod(mirrorService, payload.method, args)
+        : await service.handleRpc(payload.method, args)
       sendJson(res, 200, { ok: true, result })
     } catch (error) {
       const status = error instanceof HttpError ? error.status : 500
@@ -331,11 +381,19 @@ export default {
       pythonPath: (config || {}).pythonPath,
     })
     const iconService = new HarmonyIconService(service, { pythonPath: (config || {}).pythonPath })
+    const mirrorService = new HarmonyMirrorService({
+      javaPath: (config || {}).javaPath,
+      hdcPath: (config || {}).hdcPath,
+      wiredScale: (config || {}).wiredScale,
+      wiredFps: (config || {}).wiredFps,
+      wirelessScale: (config || {}).wirelessScale,
+      wirelessFps: (config || {}).wirelessFps,
+    })
     ctx.effect(() => {
       const unregisterRoute = ctx.webServer.register({
         kind: 'exact',
         path: RPC_PATH,
-        handler: createRpcHandler(service),
+        handler: createRpcHandler(service, mirrorService),
       })
       const unregisterIconRoute = ctx.webServer.register({
         kind: 'exact',

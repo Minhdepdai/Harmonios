@@ -110,7 +110,11 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             // The data backend already opens every path component with
             // O_NOFOLLOW. Both Darwin no-follow variants are satisfied for
             // the regular files and directories exposed by that mount.
-            let supported = if process.file_mutate.is_some() { 0x820 } else { 0 };
+            let supported = if process.file_mutate.is_some() {
+                0x820
+            } else {
+                0
+            };
             if flags & !supported != 0 {
                 return Some(EINVAL);
             }
@@ -197,7 +201,17 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
         let Some(mutate) = process.file_mutate else {
             return Some(13);
         };
-        let error = unsafe { mutate(process.host_context, 33, path.as_ptr(), size, std::ptr::null(), 0, 0) };
+        let error = unsafe {
+            mutate(
+                process.host_context,
+                33,
+                path.as_ptr(),
+                size,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        };
         if error != 0 {
             return Some(error);
         }
@@ -220,14 +234,23 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Ok(size) => size,
         Err(error) => return Some(error),
     };
-    let Some(relative) = path[..size].strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes()) else {
+    let Some(relative) = path[..size].strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes())
+    else {
         return None;
     };
     if !relative.is_empty() && relative[0] != b'/' {
         return None;
     }
     let mut list = [0u8; 24];
-    if unsafe { copy_in(process.host_context, attributes, list.as_mut_ptr(), list.len()) } != 0 {
+    if unsafe {
+        copy_in(
+            process.host_context,
+            attributes,
+            list.as_mut_ptr(),
+            list.len(),
+        )
+    } != 0
+    {
         return Some(EFAULT);
     }
     if u16::from_le_bytes(list[..2].try_into().unwrap()) != 5 || capacity < 4 {
@@ -235,7 +258,15 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let mut metadata = [0; STAT64_SIZE];
     let error = unsafe {
-        stat(process.host_context, -1, path.as_ptr(), size, 0, metadata.as_mut_ptr(), metadata.len())
+        stat(
+            process.host_context,
+            -1,
+            path.as_ptr(),
+            size,
+            0,
+            metadata.as_mut_ptr(),
+            metadata.len(),
+        )
     };
     if error != 0 {
         return Some(error);
@@ -249,8 +280,14 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     const FILE_ID: u32 = 0x0200_0000;
     const FULL_PATH: u32 = 0x0800_0000;
     const LINK_COUNT: u32 = 1;
-    const SUPPORTED: u32 =
-        RETURNED_ATTRS | OBJECT_TYPE | OWNER | GROUP | ACCESS_MASK | FILE_FLAGS | FILE_ID | FULL_PATH;
+    const SUPPORTED: u32 = RETURNED_ATTRS
+        | OBJECT_TYPE
+        | OWNER
+        | GROUP
+        | ACCESS_MASK
+        | FILE_FLAGS
+        | FILE_ID
+        | FULL_PATH;
     let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
     let files = u32::from_le_bytes(list[16..20].try_into().unwrap());
     let returned = requested & SUPPORTED;
@@ -264,7 +301,8 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // omitted provided the caller did not ask for their packed placeholders.
     if (flags & !0x807 != 0 && !foundation_path_query)
         || (returned & RETURNED_ATTRS == 0
-            && (requested != returned || files != returned_files
+            && (requested != returned
+                || files != returned_files
                 || list[8..16].iter().chain(&list[20..]).any(|&byte| byte != 0)))
     {
         return Some(45);
@@ -319,9 +357,21 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(34);
     }
     bytes[..4].copy_from_slice(&(used as u32).to_le_bytes());
-    Some(if unsafe {
-        copy_out(process.host_context, output, bytes.as_ptr(), used.min(capacity as usize))
-    } == 0 { 0 } else { EFAULT })
+    Some(
+        if unsafe {
+            copy_out(
+                process.host_context,
+                output,
+                bytes.as_ptr(),
+                used.min(capacity as usize),
+            )
+        } == 0
+        {
+            0
+        } else {
+            EFAULT
+        },
+    )
 }
 
 pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
@@ -470,26 +520,53 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     Some(Ok(count as u64))
 }
 
-pub(super) fn write(process: &Process, frame: &TrapFrame, positioned: bool) -> Option<Result<u64, u32>> {
+pub(super) fn write(
+    process: &Process,
+    frame: &TrapFrame,
+    positioned: bool,
+) -> Option<Result<u64, u32>> {
     let callback = process.file_write?;
     let copy_in = process.copy_in?;
     Some((|| {
         let guest = u32::try_from(frame.arguments[0]).map_err(|_| EBADF)?;
-        let file = process.files.lease(guest, process.host_context, process.close).ok_or(EBADF)?;
+        let file = process
+            .files
+            .lease(guest, process.host_context, process.close)
+            .ok_or(EBADF)?;
         if file.kind() != crate::vfs::DescriptorKind::File {
             return Err(EBADF);
         }
         let length = i64::try_from(frame.arguments[2]).map_err(|_| EINVAL)?;
-        let offset = if positioned { i64::try_from(frame.arguments[3]).map_err(|_| EINVAL)? } else { -1 };
+        let offset = if positioned {
+            i64::try_from(frame.arguments[3]).map_err(|_| EINVAL)?
+        } else {
+            -1
+        };
         let mut bytes = [0u8; 4096];
         let size = (length as u64).min(bytes.len() as u64) as usize;
-        if size != 0 && unsafe {
-            copy_in(process.host_context, frame.arguments[1], bytes.as_mut_ptr(), size)
-        } != 0 {
+        if size != 0
+            && unsafe {
+                copy_in(
+                    process.host_context,
+                    frame.arguments[1],
+                    bytes.as_mut_ptr(),
+                    size,
+                )
+            } != 0
+        {
             return Err(EFAULT);
         }
         let mut count = 0;
-        let error = unsafe { callback(process.host_context, file.host(), bytes.as_ptr(), size, offset, &mut count) };
+        let error = unsafe {
+            callback(
+                process.host_context,
+                file.host(),
+                bytes.as_ptr(),
+                size,
+                offset,
+                &mut count,
+            )
+        };
         if error != 0 {
             return Err(error);
         }
@@ -504,13 +581,31 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     let callback = process.file_mutate?;
     let args = frame.arguments;
     let (operation, from_fd, from_address, to, argument) = match number {
-        10 | 137 => (10, AT_FDCWD, args[0], None, if number == 137 { 0x80 } else { 0 }),
+        10 | 137 => (
+            10,
+            AT_FDCWD,
+            args[0],
+            None,
+            if number == 137 { 0x80 } else { 0 },
+        ),
         128 => (128, AT_FDCWD, args[0], Some((AT_FDCWD, args[1])), 0),
         136 => (136, AT_FDCWD, args[0], None, args[1] as u32),
-        465 => (128, args[0] as i32, args[1], Some((args[2] as i32, args[3])), 0),
+        465 => (
+            128,
+            args[0] as i32,
+            args[1],
+            Some((args[2] as i32, args[3])),
+            0,
+        ),
         472 => (10, args[0] as i32, args[1], None, args[2] as u32),
         475 => (136, args[0] as i32, args[1], None, args[2] as u32),
-        488 if args[4] == 0 => (128, args[0] as i32, args[1], Some((args[2] as i32, args[3])), 0),
+        488 if args[4] == 0 => (
+            128,
+            args[0] as i32,
+            args[1],
+            Some((args[2] as i32, args[3])),
+            0,
+        ),
         _ => return None,
     };
     let resolve = |fd, address| {
@@ -525,8 +620,15 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
             None => ([0; MAX_PATH], 0),
         };
         Ok(unsafe {
-            callback(process.host_context, operation, from.as_ptr(), from_size,
-                     to_path.as_ptr(), to_size, argument)
+            callback(
+                process.host_context,
+                operation,
+                from.as_ptr(),
+                from_size,
+                to_path.as_ptr(),
+                to_size,
+                argument,
+            )
         })
     })();
     Some(result.unwrap_or_else(|error| error))
@@ -1021,7 +1123,10 @@ mod tests {
     #[test]
     fn positioned_file_write_uses_a_guest_owned_file_and_checked_bytes() {
         unsafe extern "C" fn read_test(
-            _: *const c_void, address: u64, bytes: *mut u8, size: usize,
+            _: *const c_void,
+            address: u64,
+            bytes: *mut u8,
+            size: usize,
         ) -> u32 {
             if address != 0x100 || size > 2 {
                 return EFAULT;
@@ -1030,8 +1135,12 @@ mod tests {
             0
         }
         unsafe extern "C" fn write_test(
-            _: *const c_void, descriptor: i32, bytes: *const u8, size: usize,
-            offset: i64, count: *mut usize,
+            _: *const c_void,
+            descriptor: i32,
+            bytes: *const u8,
+            size: usize,
+            offset: i64,
+            count: *mut usize,
         ) -> u32 {
             assert_eq!((descriptor, offset), (43, 9));
             assert_eq!(std::slice::from_raw_parts(bytes, size), b"ok");
@@ -1059,14 +1168,21 @@ mod tests {
     #[test]
     fn data_mount_getattrlist_preserves_missing_files_and_reports_supported_attributes() {
         unsafe extern "C" fn read_attributes(
-            context: *const c_void, address: u64, out: *mut u8, size: usize,
+            context: *const c_void,
+            address: u64,
+            out: *mut u8,
+            size: usize,
         ) -> u32 {
             if !matches!(address, 0x200 | 0x230) || size != 24 {
                 return read(context, address, out, size);
             }
             let mut list = [0u8; 24];
             list[0] = 5;
-            let request = if address == 0x200 { 0x8002_0000_u32 } else { 0x0802_0008 };
+            let request = if address == 0x200 {
+                0x8002_0000_u32
+            } else {
+                0x0802_0008
+            };
             list[4..8].copy_from_slice(&request.to_le_bytes());
             if address == 0x230 {
                 list[16] = 1;
@@ -1075,7 +1191,10 @@ mod tests {
             0
         }
         unsafe extern "C" fn save_attributes(
-            context: *const c_void, address: u64, data: *const u8, size: usize,
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
         ) -> u32 {
             if address != 0x300 || size > STAT64_SIZE {
                 return EFAULT;
@@ -1085,8 +1204,13 @@ mod tests {
             0
         }
         unsafe extern "C" fn mutate_test(
-            _: *const c_void, _: u32, _: *const u8, _: usize,
-            _: *const u8, _: usize, _: u32,
+            _: *const c_void,
+            _: u32,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+            _: u32,
         ) -> u32 {
             13
         }
@@ -1104,16 +1228,31 @@ mod tests {
         assert!(process.dispatch(&mut trap));
         assert_eq!(trap.result[0], 0);
         assert_eq!(u32::from_le_bytes(host.output[..4].try_into().unwrap()), 28);
-        assert_eq!(u32::from_le_bytes(host.output[4..8].try_into().unwrap()), 0x8002_0000);
-        assert_eq!(u32::from_le_bytes(host.output[24..28].try_into().unwrap()), 0x5a5a & 0o7777);
-        let mut full_path = frame(220, [0x100, 0x230, 0x300, STAT64_SIZE as u64, 0x2001, 0, 0, 0]);
+        assert_eq!(
+            u32::from_le_bytes(host.output[4..8].try_into().unwrap()),
+            0x8002_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(host.output[24..28].try_into().unwrap()),
+            0x5a5a & 0o7777
+        );
+        let mut full_path = frame(
+            220,
+            [0x100, 0x230, 0x300, STAT64_SIZE as u64, 0x2001, 0, 0, 0],
+        );
         assert!(process.dispatch(&mut full_path));
         assert_eq!(full_path.result[0], 0);
         let offset = u32::from_le_bytes(host.output[12..16].try_into().unwrap()) as usize;
         let length = u32::from_le_bytes(host.output[16..20].try_into().unwrap()) as usize;
-        assert_eq!(&host.output[12 + offset..12 + offset + length - 1], path.as_bytes());
+        assert_eq!(
+            &host.output[12 + offset..12 + offset + length - 1],
+            path.as_bytes()
+        );
         assert_eq!(host.output[12 + offset + length - 1], 0);
-        assert_eq!(u32::from_le_bytes(host.output[20..24].try_into().unwrap()), 0x5a5a);
+        assert_eq!(
+            u32::from_le_bytes(host.output[20..24].try_into().unwrap()),
+            0x5a5a
+        );
     }
 
     #[test]

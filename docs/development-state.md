@@ -1,4 +1,118 @@
+### 2026-11-28 Toggle 动画逐帧修复
+
+用户要求在真机上点击、裁出开关区域并直接看连续帧。设备无
+`screenrecord` CLI。本轮用 `harmonios run` 启动原 SwiftUI Toggle，
+在 `OHNativeWindow` 成功提交处导出同一坐标的 BGRA 区域，并单独用
+`snapshot_display` 对照合成后的屏幕。旧导出每帧是 96 字节头，按
+72 字节解析会让每帧横移 6 像素。旧 `sprite-clip.raw` 按正确帧长
+解码后仍有真实黑带、失去开启色和滑块下跳。连续帧及复验用脚本保存于
+`artifacts/toggle-render-fix-20261128/`。
+
+* 根视图使用 `CABackingStore` 时，离屏呈现漏掉了根层的不透明背景。
+  使用原根层的实际颜色补底，随几何和背景变化更新。
+* UIKit 将轨道颜色放进横向平移的原始位图。当前 Metal 桥没有实现这条
+  圆角组裁剪路径。按 UIKit presentation frame、裁剪层 bounds 和
+  cornerRadius 生成含 alpha 的局部位图，保留原色和横向进度，静止时复用。
+* 含现代 UISwitch 的绘制先提交 CATransaction。省略提交的负例可见一帧
+  滑块下跳以及方角轨道。两种显式 alpha mask 都会使开启态轨道和滑块
+  消失，切换 UIWindow 为渲染根层也未通过，实验均已撤回。
+
+`verified-capture/` 有 68 帧、分段宫格、视频与开关状态的真机截图。
+开和关两个方向均保持圆角及滑块垂直居中，右侧背景稳定。冷启动首次
+Quartz 快照仍呈粉色，本次约 1.934 秒后由正确的灰色替换。启动轮试验
+未改善该帧，源码已撤回。Rust 帧调度单测 6/6 通过。
+
+临时采集源码已恢复并清理设备标志。正常包用
+`harmonios setup runtime --device 10.0.0.140:37269 --force`
+重新部署，证据在 `clean-setup/`。 前台 4 次及恢复前台后 4 次均通过，
+SwiftUI 状态色与原生滑块同步。松手到首个回调后呈现帧中位 157.63 ms，
+242 个帧间隔中位 32.97 ms（30.33 FPS）。对照为 38.72 FPS。已保留
+该真机通过包，另测把提交限于输入、过渡起始和根背景变动的候选。
+
+最终版本只在触摸、输入后的动画起始和根背景变动期间强制提交。
+`input-commit-capture/` 的 72 帧已逐张检查。四个角的背景采样均为白色，
+滑块可见中心的 y 为 972.5–973.0 px。首场 Quartz 快照泛粉约 2.02 秒。
+移除采集代码后再次部署，`input-commit-interaction/` 中前台 4 次与
+恢复前台后 4 次全部通过。255 个呈现间隔中位 31.96 ms（31.29 FPS），
+P95 91.19 ms，松手到首个回调后呈现帧中位 156.54 ms。当前帧率仍低于
+38.72 FPS 对照。设备使用 `input-commit-clean-setup/` 中的正常构建，
+已移除 `harmonios-capture-toggle` 和本轮试验标志。
+
+### 11:15 帧率采样排除 Mach 等待，复核 TLS 候选
+
+稳定对照 `artifacts/frame-rate-stable-before-mach-20261128/` 为 8/8、冷启动
+11.160 秒、38.719 FPS、P95 66.291ms、松手至首帧中位 141.891ms。原 TLS
+指令恢复候选仍只有启动失败，没有 FPS 结果，源码已撤回。
+
+本轮把 Rust `xpc::receive` 的端口、参数及条件等待分类计数，临时输出在
+`/data/storage/el2/base/files/harmonios-mach-receive-profile-1000.json`。普通
+HDC `file recv` 不能读该沙箱，直接路径是
+`hdc shell cat /data/app/el2/100/base/fun.oboard.hamintosh/files/<文件名>`。
+完整 8/8 为 11.248 秒、37.669 FPS、松手中位 144.50ms，仅作诊断组。
+采样于 `artifacts/frame-rate-mach-profile-20261128/receive-profile.json`：
+22,974 次 receive 中 22,314 次立即返回，只有 4 次进入 20ms wait，合计
+7.97672ms。故该固定等待不是本负载帧率热点，不改变其语义。
+
+应用内周期信号栈采样干扰状态读取，出现 `Expecting value` 解析失败，不能
+作为交互或性能通过。该临时代码已全部撤回，证据保留在
+`artifacts/frame-rate-root-samples-20261128/`。改用不修改应用内路径的 hiperf
+采集干净 runtime：PID19489/rootTID20150、cache `0x600c918000`，6 秒样本
+2,166 条无丢失。首份工具的记录末尾误纳入其他进程，另用严格原始 record
+边界解析 6 秒 dump，得到 2,697 条。相同 UUID 的已验证符号表显示 812 条
+`_UIUpdateSequenceRunNext`、969 条 UpdateCycle `continueProcessing`、
+972 条 CFRunLoop Source0。原始证据
+`artifacts/frame-rate-hiperf-20261128/root/`。完整原始 dyld cache 从
+`artifacts/staged-sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/`
+取得；已有 `/tmp/hm-perf-a2s` 索引要求配套 `.01` 分片，故不能把索引存在
+误当成本次已符号化成功。这些路径只证明主线程处于 UIKit 更新循环。
+
+重读失败 TLS 候选补丁发现独立入口 bug：`hm_enter_guest_state` 先把动态
+入口写入 x17，随后恢复保存的 x17，再 `br x17`，跳到已恢复的客体寄存器。
+候选还未据此重新构建和验证，不能据此恢复直执行为已可用。
+
 # 开发续接入口（更新至2026-11-28）
+
+### 10:41 原 TLS 指令恢复候选进入构建验证
+
+帧率目标仍为真实交互，而非再次优化已达约 10 秒的冷启动。现有采样在
+`artifacts/frame-rate-darwin-profile-fixed-20261128/`：192 次绘制中 TLS
+陷入 1,855,438 次，宿主处理累计 404.947ms；`-47` Mach receive 为
+136,435 次、5043.97ms。前者主要成本在信号往返，后者需区分真实等待和
+可合并的重复轮询。该采样组的 8/8 正确性通过不等于性能候选通过。
+
+当前候选按 `syscallPatches` 清单恢复缓存中 `mrs xN,tpidrro_el0`，每线程
+以 thread-local 保存宿主 `TPIDRRO_EL0`，并记录 Rust 已知的客体 TSD。保留
+App、独立 dyld 和未恢复路径的断点仿真。汇编已删除读宿主 TLS 指向内存的
+猜测、客体栈保存宿主 TLS、动态入口无效赋值，以及覆盖 NZCV 的写入。
+主线程、动态线程和场景回调显式恢复宿主值。所有源码和缓存尚未通过设备
+验证，不得视为性能结果。
+
+新增恢复工具接入 converter CLI；`cargo check`、release 构建和 Darwin
+单元测试 248 passed / 1 ignored。工具初版错误把 ELF 标识按 C 字符串比较，
+且要求标准程序头大小，已修正为 ELF64 类与数据编码字段。候选输出、原始
+缓存副本、部署与验收证据统一放
+`artifacts/frame-rate-native-tls-20261128/`。后续若启动或交互失败，立即
+恢复原缓存与稳定 runtime。
+
+### 10:01 直接 TLS 寄存器候选未成立，恢复稳定路径
+
+用户将当前重点明确为真机交互帧率，冷启动约 10 秒。稳定对照仍为
+`artifacts/frame-rate-stable-after-experiments-20261128/`，8/8 内容与原生
+开关正确，37.80 FPS，松手至首帧中位 130.47 ms。
+
+最小启动探针证明 OHOS 允许用户态读写 `TPIDRRO_EL0` 并恢复原值。主线程
+文件记录显示宿主 `TPIDR_EL0=0x5b4181ba18`、`pthread_self=0x5b4181b890`，
+客体 TSD 为 `0x618c204360`，没有可直接利用的固定偏移。因此没有恢复旧的
+`mrs TPIDR_EL0; add #224` 入口。独立 `tools/probes` 中的 noexec 探针已删除。
+
+主线程直接 TLS 共尝试三次：按 BSD `INT32_MIN`、Mach `-31` 设置调用，和
+在 App 执行后的首个 TLS trap 使用 runtime 当前值。前两组均 8/8 通过，但
+TLS 快路继续增长，实际快路未命中，无性能结论。最终一组在 60 秒诊断超时
+内没有产生报告或首帧证据，不能提交。信号恢复、动态线程与场景回调的
+边界也明显复杂于该候选；已撤回全部产品源码改动，差异存
+`artifacts/frame-rate-direct-main-tsd-final-20261128/`。设备将重新部署
+稳定 runtime。后续不再猜测 TSD 设置调用号，需按真实调用栈与 trap 分类
+选择入口。
 
 ### 09:42 本轮帧率候选均未保留，恢复稳定基线
 

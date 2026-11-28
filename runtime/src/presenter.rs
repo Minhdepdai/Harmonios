@@ -38,7 +38,13 @@ pub struct HostApi {
     /// Release a texture taken by `render`.
     pub release_texture: unsafe extern "C" fn(texture: *mut u8),
     /// Present pixels. Returns false when the host refused the frame.
-    pub present: unsafe extern "C" fn(context: *mut u8, pixels: *const u8, size: usize, width: u32, height: u32) -> bool,
+    pub present: unsafe extern "C" fn(
+        context: *mut u8,
+        pixels: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+    ) -> bool,
 }
 
 /// A thread that has published a guest recovery point.
@@ -65,7 +71,12 @@ impl<'a> GuestThread<'a> {
     /// host context stays valid for the guard's lifetime.
     pub unsafe fn enter(context: *mut u8, api: &'a HostApi) -> GuestThread<'a> {
         let token = unsafe { (api.publish)(context) };
-        GuestThread { context, token, api, _not_send: PhantomData }
+        GuestThread {
+            context,
+            token,
+            api,
+            _not_send: PhantomData,
+        }
     }
 }
 
@@ -111,9 +122,7 @@ pub fn render(
     if !read {
         return Err(RenderError::Readback);
     }
-    let ok = unsafe {
-        (api.present)(thread.context, pixels.as_ptr(), pixels.len(), width, height)
-    };
+    let ok = unsafe { (api.present)(thread.context, pixels.as_ptr(), pixels.len(), width, height) };
     if ok {
         Ok(())
     } else {
@@ -236,9 +245,16 @@ mod tests {
         let mut pixels = [0u8; 4];
         unsafe {
             let thread = GuestThread::enter(std::ptr::null_mut(), &api);
-            assert_eq!(render(&thread, std::ptr::null_mut(), &mut pixels, 1, 1), Ok(()));
+            assert_eq!(
+                render(&thread, std::ptr::null_mut(), &mut pixels, 1, 1),
+                Ok(())
+            );
         }
-        assert_eq!(RELEASED.with(|c| c.get()), 1, "texture must be released once");
+        assert_eq!(
+            RELEASED.with(|c| c.get()),
+            1,
+            "texture must be released once"
+        );
     }
 }
 
@@ -256,8 +272,13 @@ pub struct HostApiTable {
     pub render: unsafe extern "C" fn(context: *mut u8, root: *mut u8) -> *mut u8,
     pub readback: unsafe extern "C" fn(texture: *mut u8, out: *mut u8, size: usize) -> bool,
     pub release_texture: unsafe extern "C" fn(texture: *mut u8),
-    pub present:
-        unsafe extern "C" fn(context: *mut u8, pixels: *const u8, size: usize, width: u32, height: u32) -> bool,
+    pub present: unsafe extern "C" fn(
+        context: *mut u8,
+        pixels: *const u8,
+        size: usize,
+        width: u32,
+        height: u32,
+    ) -> bool,
 }
 
 impl HostApiTable {
