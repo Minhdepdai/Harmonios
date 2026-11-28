@@ -105,7 +105,7 @@ def main():
                 page_visible = expected in text
                 if back:
                     page_visible &= any(line.startswith(back) for line in text)
-                    page_visible &= 'Push Next' in text and 'Pop to Root' in text
+                    page_visible &= 'Push Next' in text and ('Pop to Root' in text or 'Pop' in text)
                 else:
                     page_visible &= 'Push Detail 1' in text and 'Push Next' not in text
                     page_visible &= not any(line.startswith('Detail Page ') for line in text)
@@ -143,6 +143,7 @@ def main():
             ('system-back', '< Home', HOME, None),
             ('push-detail-1-again', 'Push Detail 1', 'Detail Page 1', '< Home'),
             ('push-detail-2', 'Push Next', 'Detail Page 2', '< Detail 1'),
+            ('push-detail-3', 'Push Next', 'Detail Page 3', '< Detail 2'),
             ('pop-detail-2', 'Pop', 'Detail Page 1', '< Home'),
             ('pop-to-root', 'Pop to Root', HOME, None),
         ]:

@@ -24,6 +24,7 @@ extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *o
 extern "C" void hm_ca_renderer_release_texture(void *texture);
 #include <mutex>
 #include <unordered_map>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
@@ -1305,6 +1306,16 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             markDirty(it->second.rect[0], it->second.rect[1], it->second.rect[2], it->second.rect[3]);
             it = lastWindowFrames.erase(it);
         }
+    }
+    static std::atomic<unsigned> retireLogs {0};
+    if (retireLogs.fetch_add(1, std::memory_order_relaxed) < 40) {
+        std::lock_guard<std::mutex> lock(frameDiffMutex);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
+            "Walk tree guest=%{public}llu paint=%{public}llu tracked=%{public}zu visited=%{public}u dirtyRects=%{public}zu",
+            (unsigned long long)session.logicalPid,
+            (unsigned long long)(session.scenePaints.load(std::memory_order_relaxed) + 1),
+            lastWindowFrames.size(), session.walkVisited.load(std::memory_order_relaxed),
+            dirtyRects.size());
     }
     const auto walkDone = std::chrono::steady_clock::now();
     walk.finish();
