@@ -306,6 +306,27 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 const auto rehit = reinterpret_cast<Rehit>(GuestObjcRuntimeSymbol("UITouch.rehitTest"));
                 void *container = rehit ? rehit(touch, event, true) : nullptr;
                 if (container) {
+                    const auto *className = getClassName(getObjectClass(container));
+                    if (container == targetView && className &&
+                            std::strcmp(className, "UIViewControllerWrapperView") == 0) {
+                        // A settled navigation wrapper can be attached to the window
+                        // while its hosting view has no UIKit event window.
+                        auto *subviews = callObject(container, "subviews");
+                        const auto count = callCount(subviews, "count");
+                        for (unsigned long index = 0; index < count; ++index) {
+                            auto *content = callObjects(subviews, "objectAtIndexedSubscript:",
+                                reinterpret_cast<void *>(index));
+                            if (!content) continue;
+                            const auto *contentClass = getClassName(getObjectClass(content));
+                            if (!contentClass || !std::strstr(contentClass, "NavigationStackHostingController") ||
+                                    !std::strstr(contentClass, "HostingView") ||
+                                    callObject(content, "window") ||
+                                    !callCount(content, "isUserInteractionEnabled") ||
+                                    callCount(content, "isHidden")) continue;
+                            container = content;
+                            break;
+                        }
+                    }
                     callObjects(touch, "_setResponder:", container);
                     callObjects(event, "_addGestureRecognizersFromContainer:toTouch:", container, touch);
                 }

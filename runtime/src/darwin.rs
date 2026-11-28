@@ -683,18 +683,50 @@ impl Process {
                 return true;
             }
         }
-        if number == -44 && frame.arguments[0] == 0x103 && frame.arguments[1] == 1000 {
-            // dyld's 1000-arg libsyscall shortcut invokes
-            // task_dyld_process_info_notify_get(names, &count). It is not an
-            // ordinary mach_msg_trap despite sharing this trap number.
-            // No notifier producer exists in this process model. Return an
-            // empty list, which is a valid query result on a real task too.
-            let error = if frame.arguments[2] == 0 || frame.arguments[3] == 0 {
+        if number == -44 {
+            // task_name_for_pid(task, pid, &name). A guest can name its own
+            // task. The virtual port namespace is private to the process.
+            let task_port = self.identity_ports[0].1;
+            let result = if frame.arguments[0] != u64::from(task_port)
+                || frame.arguments[1] != u64::from(self.pid)
+            {
+                5 // KERN_FAILURE
+            } else if let Some(write) = self.copy_out {
+                if !self.ports.acquire_send(task_port) {
+                    6 // KERN_NO_SPACE
+                } else {
+                    let error = unsafe {
+                        write(
+                            self.host_context,
+                            frame.arguments[2],
+                            task_port.to_le_bytes().as_ptr(),
+                            4,
+                        )
+                    };
+                    if error == 0 {
+                        0
+                    } else {
+                        self.ports.deallocate(task_port);
+                        10 // KERN_MEMORY_ERROR
+                    }
+                }
+            } else {
+                10
+            };
+            frame.result = [result, 0];
+            frame.nzcv &= !CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == -13 {
+            // task_dyld_process_info_notify_get_trap(names, &count).
+            // This process model has no registered dyld notifier ports.
+            let error = if frame.arguments[0] == 0 || frame.arguments[1] == 0 {
                 4 // KERN_INVALID_ARGUMENT
             } else if let (Some(read), Some(write)) = (self.copy_in, self.copy_out) {
                 let mut capacity = [0u8; 4];
                 let read_error = unsafe {
-                    read(self.host_context, frame.arguments[3], capacity.as_mut_ptr(), 4)
+                    read(self.host_context, frame.arguments[1], capacity.as_mut_ptr(), 4)
                 };
                 if read_error != 0 {
                     10 // KERN_MEMORY_ERROR
@@ -702,13 +734,14 @@ impl Process {
                     6 // KERN_NO_SPACE
                 } else {
                     unsafe {
-                        write(self.host_context, frame.arguments[3], 0u32.to_le_bytes().as_ptr(), 4)
+                        write(self.host_context, frame.arguments[1], 0u32.to_le_bytes().as_ptr(), 4)
                     }
                 }
             } else {
                 10
             };
             frame.result = [error as u64, 0];
+            frame.nzcv &= !CARRY;
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -2491,6 +2524,19 @@ pub unsafe extern "C" fn hm_process_pthread_layout(process: *const Process, out:
 mod tests {
     use super::*;
 
+    unsafe extern "C" fn write_task_query(
+        context: *const c_void,
+        address: u64,
+        data: *const u8,
+        size: usize,
+    ) -> u32 {
+        if address != 32 || size != 4 {
+            return 14;
+        }
+        std::ptr::copy_nonoverlapping(data, (context as *mut u8).add(32), size);
+        0
+    }
+
     #[test]
     fn dyld_notifier_query_returns_an_empty_list() {
         unsafe extern "C" fn read(
@@ -2524,8 +2570,8 @@ mod tests {
         process.copy_in = Some(read);
         process.copy_out = Some(write);
         let mut frame = TrapFrame {
-            number: -44,
-            arguments: [0x103, 1000, 16, 32, 0, 0, 0, 0],
+            number: -13,
+            arguments: [16, 32, 0, 0, 0, 0, 0, 0],
             ..Default::default()
         };
         assert!(process.dispatch(&mut frame));
@@ -2536,14 +2582,35 @@ mod tests {
         memory[32..36].copy_from_slice(&0u32.to_le_bytes());
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result, [6, 0]);
-        frame.arguments[2] = 0;
+        frame.arguments[0] = 0;
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result, [4, 0]);
+    }
 
-        // The same syscall number with normal mach_msg_trap arguments keeps
-        // its existing destination validation instead of taking this shortcut.
-        frame.arguments[1] = 1;
-        assert!(!process.dispatch(&mut frame));
+    #[test]
+    fn task_name_uses_the_current_guest_pid_and_returns_a_send_right() {
+        let mut memory = [0u8; 40];
+        let mut process = Process::new(1001, 0, 2);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write_task_query);
+        let mut frame = TrapFrame {
+            number: -44,
+            arguments: [0x103, 1000, 32, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [5, 0]);
+        assert_eq!(&memory[32..36], &[0; 4]);
+        frame.arguments[1] = 1001;
+        frame.arguments[2] = 36;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [10, 0]);
+        frame.arguments[2] = 32;
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [0, 0]);
+        assert_eq!(&memory[32..36], &0x103u32.to_le_bytes());
+        assert_eq!(process.ports.modify_send_refs(0x103, -1), 0);
+        assert_eq!(process.ports.modify_send_refs(0x103, -1), 17);
     }
 
     unsafe extern "C" fn test_fcntl(

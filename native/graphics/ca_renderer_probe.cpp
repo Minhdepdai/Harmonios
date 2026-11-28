@@ -1639,6 +1639,7 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size());
     if (!pipeline) {
         t_facadeError = BridgeError();
+        Log("ERROR", "CA_FETCH_AUDIT failed fragment=" + std::to_string(Handle(fragment)));
         Log("ERROR", "newRenderPipelineStateWithDescriptor: " + t_facadeError);
         return nullptr;
     }
@@ -1797,6 +1798,9 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     void *indexedArray = nullptr;
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     bool snapshotMatch = std::strcmp(name, "fixed_frag_lph_cpf") == 0 && constantValues;
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+    bool secondaryMatch = snapshotMatch;
+#endif
 #endif
     if (constantValues) {
         namedArray = CallObject(constantValues, "newNamedConstantArray");
@@ -1812,6 +1816,9 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         const uint64_t declared = hm_metal_objc_function_constant_count(Handle(self));
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
         snapshotMatch &= declared == std::size(kSnapshotConstants);
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+        secondaryMatch &= declared == std::size(secondarySnapshot::kSnapshotConstants);
+#endif
 #endif
         const char *reflectionError = hm_metal_objc_last_error();
         if (reflectionError && *reflectionError) {
@@ -1825,6 +1832,23 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         constants.reserve(declared);
         const uint64_t namedCount = CallUint(namedArray, "count");
         const uint64_t indexedCount = CallUint(indexedArray, "count");
+        std::unordered_map<std::string, void *> namedEntries;
+        std::unordered_map<uint64_t, void *> indexedEntries;
+        namedEntries.reserve(namedCount);
+        indexedEntries.reserve(indexedCount);
+        for (uint64_t candidate = 0; candidate < indexedCount; ++candidate) {
+            void *entry = CallObjects(indexedArray, "objectAtIndexedSubscript:",
+                reinterpret_cast<void *>(candidate));
+            if (entry) indexedEntries.try_emplace(CallUint(entry, "index"), entry);
+        }
+        for (uint64_t candidate = 0; candidate < namedCount; ++candidate) {
+            void *entry = CallObjects(namedArray, "objectAtIndexedSubscript:",
+                reinterpret_cast<void *>(candidate));
+            void *entryName = entry ? CallObject(entry, "name") : nullptr;
+            const char *text = entryName ? reinterpret_cast<const char *>(
+                CallObject(entryName, "UTF8String")) : nullptr;
+            if (text && *text) namedEntries.try_emplace(text, entry);
+        }
         for (uint64_t ordinal = 0; ordinal < declared; ++ordinal) {
             HmMetalFunctionConstantInfo info {};
             char declarationName[1024] {};
@@ -1836,31 +1860,15 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
                 Log("ERROR", "function constant reflection: " + t_facadeError);
                 return nullptr;
             }
-            void *indexedEntry = nullptr;
-            for (uint64_t candidate = 0; candidate < indexedCount && info.index != std::numeric_limits<uint64_t>::max(); ++candidate) {
-                void *entry = CallObjects(indexedArray, "objectAtIndexedSubscript:",
-                    reinterpret_cast<void *>(candidate));
-                if (entry && CallUint(entry, "index") == info.index) {
-                    indexedEntry = entry;
-                    break;
-                }
-            }
-            void *namedEntry = nullptr;
-            for (uint64_t candidate = 0; candidate < namedCount && *declarationName; ++candidate) {
-                void *entry = CallObjects(namedArray, "objectAtIndexedSubscript:",
-                    reinterpret_cast<void *>(candidate));
-                void *entryName = entry ? CallObject(entry, "name") : nullptr;
-                const char *entryNameText = entryName ? reinterpret_cast<const char *>(
-                    CallObject(entryName, "UTF8String")) : nullptr;
-                if (entryNameText && std::strcmp(entryNameText, declarationName) == 0) {
-                    namedEntry = entry;
-                    break;
-                }
-            }
+            const bool hasIndex = info.index != std::numeric_limits<uint64_t>::max();
+            const auto byIndex = hasIndex ? indexedEntries.find(info.index) : indexedEntries.end();
+            const auto byName = namedEntries.find(declarationName);
+            void *indexedEntry = byIndex != indexedEntries.end() ? byIndex->second : nullptr;
+            void *namedEntry = byName != namedEntries.end() ? byName->second : nullptr;
             // Each declaration has one value source: explicit indexed, explicit
             // named, then the zero supplied by MTLFunctionConstantValues.reset.
             void *selected = indexedEntry ? indexedEntry : namedEntry;
-            const bool useIndex = selected ? selected == indexedEntry : info.index != std::numeric_limits<uint64_t>::max();
+            const bool useIndex = selected ? selected == indexedEntry : hasIndex;
             const uint64_t type = selected ? CallUint(selected, "dataType") : info.data_type;
             const size_t size = FunctionConstantSize(type);
             if ((selected && type != info.data_type) || !size) {
@@ -1873,12 +1881,16 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
             }
             const void *data = selected ? CallObject(selected, "data") : zeroes;
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-            if (snapshotMatch) {
-                const auto *match = std::find_if(std::begin(kSnapshotConstants), std::end(kSnapshotConstants),
+            const auto matches = [&](const auto &table) {
+                const auto *match = std::find_if(std::begin(table), std::end(table),
                     [&](const auto &item) { return std::strcmp(item.name, declarationName) == 0; });
-                snapshotMatch = match != std::end(kSnapshotConstants) && data && match->type == type &&
+                return match != std::end(table) && data && match->type == type &&
                     match->size == size && std::memcmp(match->bytes, data, size) == 0;
-            }
+            };
+            snapshotMatch = snapshotMatch && matches(kSnapshotConstants);
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+            secondaryMatch = secondaryMatch && matches(secondarySnapshot::kSnapshotConstants);
+#endif
 #endif
 #if defined(HM_CA_CONSTANT_AUDIT)
             Log("INFO", std::string("TRACE constant mapping function=") + name +
@@ -1913,12 +1925,34 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
         snapshotMatch ? hm_metal_objc_probe_function_with_air(
             Handle(Renderer().defaultDevice), kSnapshotAir, sizeof(kSnapshotAir)) :
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+        secondaryMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
+            secondarySnapshot::kSnapshotAir, sizeof(secondarySnapshot::kSnapshotAir)) :
+#endif
 #endif
         hm_metal_objc_library_new_function_descriptor(Handle(library), name,
         CallUint(descriptor, "options"), constantValues ? 1 : 0,
         constants.empty() ? nullptr : constants.data(), constants.size());
+    if (function && std::strcmp(name, "fixed_frag_lph_cpf") == 0) {
+        constexpr char hex[] = "0123456789abcdef";
+        for (size_t i = 0; i < constants.size(); ++i) {
+            const auto &constant = constants[i];
+            std::string values;
+            for (size_t j = 0; j < constant.byte_count; ++j) {
+                values += hex[constant.bytes[j] >> 4];
+                values += hex[constant.bytes[j] & 15];
+            }
+            const auto key = constant.use_index ? std::to_string(constant.index) : constant.name;
+            Log("ERROR", "CA_FETCH_AUDIT fragment=" + std::to_string(function) +
+                " ordinal=" + std::to_string(i) + "/" + std::to_string(constants.size()) +
+                " key=" + key + " type=" + std::to_string(constant.data_type) + " bytes=" + values);
+        }
+    }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    if (snapshotMatch) Log("INFO", "CA snapshot candidate matched captured constants");
+    if (snapshotMatch) Log("ERROR", "CA snapshot candidate matched primary constants");
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+    if (secondaryMatch) Log("ERROR", "CA snapshot candidate matched secondary constants");
+#endif
 #endif
     if (namedArray) CallVoid(namedArray, "release");
     if (indexedArray) CallVoid(indexedArray, "release");
@@ -1963,11 +1997,7 @@ uint64_t DeviceMaxBufferLength(void *self, void *)
 
 uint64_t DeviceMaxColorAttachments(void *self, void *)
 {
-#ifdef HM_CA_SNAPSHOT_CANDIDATE
-    return 1;
-#else
     return hm_metal_objc_device_max_color_attachments(Handle(self));
-#endif
 }
 
 uint64_t DevicePrivateCount(void *self, void *selector)
@@ -2908,7 +2938,7 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
             Log("ERROR", t_facadeError);
             return;
         }
-        Log("INFO", "CA snapshot candidate bound target copy indices=" + std::to_string(count));
+        Log("ERROR", "CA snapshot candidate bound target copy indices=" + std::to_string(count));
     }
 #endif
     const int result = [&] {

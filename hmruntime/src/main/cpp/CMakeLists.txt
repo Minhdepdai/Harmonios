@@ -171,7 +171,8 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(harmonios PRIVATE -O2 -fno-omit-frame-pointer)
 endif()
 if(DEFINED ENV{HM_CA_SNAPSHOT_CANDIDATE})
-    target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}" HM_CA_HOLD_EVENT_PROBE)
+    # The input header may bundle more than one recorded specialization.
+    target_compile_definitions(harmonios PRIVATE HM_CA_SNAPSHOT_CANDIDATE="$ENV{HM_CA_SNAPSHOT_CANDIDATE}")
 endif()
 # Publish pending presentation-modifier groups before each frame. Without it
 # the switch thumb keeps the previous state's position: measured 0/10 correct

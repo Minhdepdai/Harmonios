@@ -464,18 +464,7 @@ bool RefreshSwitchTrack(GuestSceneCalls &calls, void *clipLayer, const CGRect &b
     return true;
 }
 
-struct LayerFacts {
-    void *contents = nullptr;
-    bool dirty = false;
-    bool boundsValid = false;
-    hm::graphics::CGRect bounds {};
-    double scale = 0;
-    bool scaleValid = false;
-};
-
-bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren,
-    bool *didRasterize = nullptr, float windowX = 0, float windowY = 0,
-    const LayerFacts *facts = nullptr)
+bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasterize)
 {
     auto &raster = CurrentSession().renderer->backingRaster;
     if (!raster.attempted) {
@@ -501,8 +490,8 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
             raster.scale && raster.translate;
     }
     if (!raster.ready) return false;
-    void *contents = facts ? facts->contents : calls.callObject(layer, "contents");
-    if (!contents || hasChildren) return true;
+    void *contents = calls.callObject(layer, "contents");
+    if (!contents) return true;
     const uint64_t type = raster.typeID(contents);
     if (!raster.backingStoreType) {
         void *description = raster.describeType(type);
@@ -519,34 +508,9 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     const auto boundsMethod = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
     const auto scaleMethod = reinterpret_cast<GetScale>(calls.lookup(layer, "contentsScale"));
     if (!boundsMethod || !scaleMethod || !calls.lookup(layer, "renderInContext:")) return false;
-    // Skip re-rasterization when UIKit has not redrawn this layer: the
-    // backing-store pointer, bounds and contents scale together identify
-    // the rendered content. A dirty flag (needsDisplay) always forces a
-    // fresh render. This cuts the walk cost for unchanged layers from a
-    // full renderInContext to three objc reads.
-    static std::mutex walkCacheMutex;
-    struct WalkKey { void *contents; Rect bounds; double scale; uint64_t hash; float wx, wy; };
-    static std::unordered_map<void *, WalkKey> walkCache;
-    const bool dirty = facts ? facts->dirty : calls.callCount(layer, "needsDisplay") != 0;
-    if (!dirty) {
-        const Rect boundsNow = (facts && facts->boundsValid) ? facts->bounds
-            : boundsMethod(layer, calls.selector("bounds"));
-        const double scaleNow = (facts && facts->scaleValid) ? facts->scale
-            : scaleMethod(layer, calls.selector("contentsScale"));
-        std::lock_guard<std::mutex> lock(walkCacheMutex);
-        const auto it = walkCache.find(layer);
-        if (it != walkCache.end() && it->second.contents == contents &&
-                it->second.scale == scaleNow &&
-                it->second.wx == windowX && it->second.wy == windowY &&
-                it->second.bounds.origin.x == boundsNow.origin.x &&
-                it->second.bounds.origin.y == boundsNow.origin.y &&
-                it->second.bounds.size.width == boundsNow.size.width &&
-                it->second.bounds.size.height == boundsNow.size.height) {
-            if (didRasterize) *didRasterize = false;
-            return true;
-        }
-    }
-    if (didRasterize) *didRasterize = false;
+    // A prepared CGImage has already left the backing-store path above.
+    // UIKit can reinstall or recycle the store when a view returns to the
+    // hierarchy. The current store needs conversion even at a seen address.
     const Rect bounds = boundsMethod(layer, calls.selector("bounds"));
     const double scale = scaleMethod(layer, calls.selector("contentsScale"));
     const double pw = std::ceil(bounds.size.width * scale), ph = std::ceil(bounds.size.height * scale);
@@ -580,9 +544,9 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
     calls.callObjects(layer, "renderInContext:", target->context);
     raster.restore(target->context);
-    const auto *data = raster.data ? static_cast<const uint8_t *>(raster.data(target->context)) : nullptr;
-    const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
     if (raster.conversions.load(std::memory_order_relaxed) < 16) {
+        const auto *data = raster.data ? static_cast<const uint8_t *>(raster.data(target->context)) : nullptr;
+        const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
         raster.lastPixelHash.store(hash, std::memory_order_relaxed);
         // Which way up are the glyphs? For a line of text the ink is denser at
         // the baseline than at the cap height, so comparing the bottom sixth of
@@ -615,22 +579,6 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
             (unsigned long long)leftInk, (unsigned long long)rightInk);
     }
 
-    // Skip setContents when the rasterized pixels are identical to the
-    // image already installed on this layer. Writing an equal image still
-    // dirties the layer, which drives the next update cycle and keeps the
-    // pipeline perpetually busy (self-inflicted repaint churn). The skip
-    // requires BOTH the pixel hash and the installed contents pointer to
-    // match, so a recycled layer address cannot false-match.
-    static std::mutex rasterizedHashMutex;
-    static std::unordered_map<void *, std::pair<void *, uint64_t>> rasterizedHashes;
-    {
-        std::lock_guard<std::mutex> lock(rasterizedHashMutex);
-        const auto it = rasterizedHashes.find(layer);
-        if (it != rasterizedHashes.end() && it->second.first == contents &&
-                it->second.second == hash) return true;
-        rasterizedHashes[layer] = {contents, hash};
-        if (rasterizedHashes.size() > 256) rasterizedHashes.clear();
-    }
     void *image = raster.createImage(target->context);
     if (!image) return false;
     // CoreAnimation decides whether to flip a CGImage for a layer by asking the
@@ -667,16 +615,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool hasChildren
     calls.callObjects(layer, "setContents:", image);
     const bool prepared = RememberPreparedGuestImage(calls, layer, image);
     raster.release(image); // CALayer owns the snapshot; context stays reusable.
-    {
-        const Rect boundsNow = (facts && facts->boundsValid) ? facts->bounds
-            : boundsMethod(layer, calls.selector("bounds"));
-        const double scaleNow = (facts && facts->scaleValid) ? facts->scale
-            : scaleMethod(layer, calls.selector("contentsScale"));
-        std::lock_guard<std::mutex> lock(walkCacheMutex);
-        walkCache[layer] = {contents, boundsNow, scaleNow, hash, windowX, windowY};
-        if (walkCache.size() > 256) walkCache.clear();
-    }
-    if (didRasterize) *didRasterize = true;
+    didRasterize = true;
     raster.conversions.fetch_add(1, std::memory_order_relaxed);
     return prepared;
 }
@@ -1211,21 +1150,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         using NeedsDisplay = bool (*)(void *, void *);
         const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
         const bool dirty = needs && needs(current, selector("needsDisplay"));
-        // Read the per-layer facts ONCE and hand them to the rasterizer:
-        // each of these objc round trips costs ~0.2ms through the AOT
-        // trampoline, and the walk used to read them 2-3 times per layer.
-        LayerFacts facts;
-        facts.dirty = dirty;
-        using FactRect = hm::graphics::CGRect (*)(void *, void *);
-        using FactScale = double (*)(void *, void *);
-        if (const auto boundsMethod = reinterpret_cast<FactRect>(lookup(current, "bounds"))) {
-            facts.bounds = boundsMethod(current, selector("bounds"));
-            facts.boundsValid = true;
-        }
-        if (const auto scaleMethod = reinterpret_cast<FactScale>(lookup(current, "contentsScale"))) {
-            facts.scale = scaleMethod(current, selector("contentsScale"));
-            facts.scaleValid = true;
-        }
         if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
             updateLayer(current, true);
         // displayIfNeeded redraws backing stores; the deferred renderer reads
@@ -1260,14 +1184,17 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         void *children = callObject(current, "sublayers");
         const auto count = children ? callCount(children, "count") : 0;
         if (!PrepareGuestImageLayer(*this, current)) { backingReady = false; return; }
-        facts.contents = callObject(current, "contents");
-        const bool trackChanged = inSwitch && count && facts.boundsValid &&
-            RefreshSwitchTrack(*this, current, facts.bounds, width / logicalWidth, thisGeneration);
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        bool trackChanged = false;
+        if (inSwitch && count) {
+            const auto bounds = reinterpret_cast<GetRect>(lookup(current, "bounds"));
+            if (bounds) trackChanged = RefreshSwitchTrack(*this, current,
+                bounds(current, selector("bounds")), width / logicalWidth, thisGeneration);
+        }
         // Window-space frame of this layer (parent origin + frame origin)
         // and a movement diff: a layer whose window frame changed dirties
         // its old and new area even when its backing store is unchanged
         // (the switch sprite strip slides by frame origin alone).
-        using GetRect = hm::graphics::CGRect (*)(void *, void *);
         float wx = ox, wy = oy, ww = 0, wh = 0;
         bool haveFrame = false;
         if (const auto frameMethod = reinterpret_cast<GetRect>(lookup(current, "frame"))) {
@@ -1343,7 +1270,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.walkVisited.fetch_add(1, std::memory_order_relaxed);
         if (havePresentation) session.walkPresentation.fetch_add(1, std::memory_order_relaxed);
         bool didRasterize = false;
-        if (!RasterizeBackingStore(*this, current, count != 0, &didRasterize, wx, wy, &facts)) {
+        if (!count && !RasterizeBackingStore(*this, current, didRasterize)) {
             backingReady = false; return;
         }
         if (didRasterize) session.walkRasterized.fetch_add(1, std::memory_order_relaxed);

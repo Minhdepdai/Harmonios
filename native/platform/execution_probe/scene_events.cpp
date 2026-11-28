@@ -119,30 +119,10 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
     auto *application = calls.callObject(calls.getClass("UIApplication"), "sharedApplication");
     if (!window || !application) return false;
     InstallExceptionObserver();
-    // The route skips host diagnostics for emulated TLS reads. A navigation
-    // transition takes a Darwin fatal-error path under that shortcut, so
-    // only ordinary non-navigation controls get the measured fast input path.
-    const auto navigationClass = calls.getClass("UINavigationController");
-    const auto hasNavigation = [&](auto &self, void *controller, unsigned depth) -> bool {
-        if (!controller || depth > 8) return false;
-        if (navigationClass && calls.callObjects(controller, "isKindOfClass:", navigationClass)) return true;
-        auto *children = calls.callObject(controller, "childViewControllers");
-        const auto count = std::min<size_t>(calls.callCount(children, "count"), 32);
-        for (size_t i = 0; i < count; ++i) {
-            if (self(self, calls.callObjects(children, "objectAtIndexedSubscript:",
-                    reinterpret_cast<void *>(i)), depth + 1)) return true;
-        }
-        return false;
-    };
-    auto *controller = calls.callObject(window, "rootViewController");
-    if (hasNavigation(hasNavigation, controller, 0)) {
-        session.inputBreakpointRouteUntilNs.store(0, std::memory_order_release);
-    } else {
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-        session.inputBreakpointRouteUntilNs.store(uint64_t(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(until.time_since_epoch()).count()),
-            std::memory_order_release);
-    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    session.inputBreakpointRouteUntilNs.store(uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(until.time_since_epoch()).count()),
+        std::memory_order_release);
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     hm_frame_schedule_request(session.frameSchedule);

@@ -1,3 +1,23 @@
+### 2026-11-29 NavigationStack 延迟与转场图形
+
+续接先读 [交互延迟实验](navigation-performance-2026-11-29.md)。
+旧版首次推进和返回的延迟集中在 UIKit 派发到布局结束。限定 TLS 加速能
+缩短该段，但更早进入转场渲染会请求设备不支持的 `FramebufferFetch`。
+已重放两种失败的 shader，真机覆盖范围与完整验收进度见实验记录。
+
+### 2026-11-28 NavigationStack 推进与返回复测
+
+续接先读 [本轮真机实验](navigation-push-2026-11-28.md)。新证据位于
+`artifacts/navigation-push-fix-20261128/`。设备原先的导航栏预热探针在首帧后
+退出。以干净包复现后，首次 Push Detail 1 和左上角返回可完成，松手后
+仍有数秒延迟。重复推进会进入导航栈，正文渲染仍有缺失。
+
+快速采样定位到 QuartzCore 转场请求设备不支持的 `FramebufferFetch`，
+随后进入 `_abort`。已撤回外观、裁剪、直接位图转场及额外布局提交候选。
+保留触摸命中、Mach trap ABI 和验收工具的修正。流畅转场与多层导航仍待验收。
+保留版三次冷启动中位 10.520 秒，首次推进和系统返回的松手到首个提交帧分别
+为 10.130 和 4.055 秒。Toggle 真机回归 4/4 通过。设备保持在原始导航首页。
+
 ### 2026-11-28 17:48 撤回 deferred transition pump 失败候选
 
 `sendEvent:` 返回后立即调用 UINavigationController 的

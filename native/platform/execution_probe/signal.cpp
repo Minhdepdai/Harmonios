@@ -383,11 +383,12 @@ std::atomic<int> guestBreakpointScope {1};
 }
 
 namespace {
-bool InputBreakpointRouteAllowed(const GuestSessionState &session) noexcept
+bool InputBreakpointRouteAllowed(const GuestSessionState &session, int scope) noexcept
 {
-    if (guestBreakpointScope.load(std::memory_order_relaxed) == 3) return true;
-    if (guestBreakpointScope.load(std::memory_order_relaxed) != 2) return false;
+    if (scope == 3) return true;
+    if (scope != 2) return false;
     const auto until = session.inputBreakpointRouteUntilNs.load(std::memory_order_acquire);
+    if (!until) return false;
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     return until > uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
 }
@@ -403,17 +404,16 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
 #if defined(__OHOS__) && defined(__aarch64__)
     if (!info || info->si_code != TRAP_BRKPT || !context || !activeProbe ||
             !activeProcess || !activeGuest || !guestBegin || guestEnd <= guestBegin ||
-            (guestStopping && guestStopping->load(std::memory_order_acquire)) ||
-            ((guestBreakpointScope.load(std::memory_order_relaxed) < 2 ||
-                (guestBreakpointScope.load(std::memory_order_relaxed) == 2 &&
-                    !InputBreakpointRouteAllowed(CurrentSession()))) &&
-            CurrentSession().appleFramePresented.load(std::memory_order_acquire))) return false;
+            (guestStopping && guestStopping->load(std::memory_order_acquire))) return false;
     const auto pc = static_cast<const ucontext_t *>(context)->uc_mcontext.pc;
     if (pc != reinterpret_cast<uintptr_t>(info->si_addr) || (pc & 3) ||
             pc < guestBegin || pc >= guestEnd || guestEnd - pc < sizeof(uint32_t)) return false;
     constexpr uint32_t tlsBreakpoint = 0xd4294000U;
     constexpr uint32_t registerMask = 31U << 5;
-    return (*reinterpret_cast<const uint32_t *>(pc) & ~registerMask) == tlsBreakpoint;
+    if ((*reinterpret_cast<const uint32_t *>(pc) & ~registerMask) != tlsBreakpoint) return false;
+    const auto &session = CurrentSession();
+    return !session.appleFramePresented.load(std::memory_order_acquire) ||
+        InputBreakpointRouteAllowed(session, guestBreakpointScope.load(std::memory_order_relaxed));
 #else
     (void)info;
     (void)context;
