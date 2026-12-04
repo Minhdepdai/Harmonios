@@ -374,7 +374,10 @@ fn create_guest(target: &Path) -> Result<Value> {
             "../src/main/cpp/types/libhm_load_probe",
         ),
     ] {
+        #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(link, oh.join(name));
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(link, oh.join(name));
     }
     let bundle = target_manifest["bundleId"].as_str().unwrap_or("");
     let ability = format!(

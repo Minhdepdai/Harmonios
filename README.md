@@ -62,6 +62,14 @@
 需要 DevEco Studio 的 SDK、Node、Java、hvigor/HDC、Rust；远程下载使用 curl。生产构建和真机运行不再依赖 Python。
 本机签名沿用 DevEco 的 `build-profile.json5`，不要提交私有签名材料。
 
+渲染依赖使用 Git submodule 固定版本。首次检出或更新代码后，在仓库根目录运行：
+
+```sh
+git submodule update --init --recursive
+```
+
+如果 `external_refs/metal2vulkan` 已经是本地 checkout，请先保留未提交改动，再初始化 submodule。
+
 ```sh
 # 1. 运行 Runtime 单元测试与转换器测试
 cargo test --manifest-path runtime/Cargo.toml

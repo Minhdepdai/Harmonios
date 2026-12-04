@@ -77,12 +77,13 @@ Thumbs.db
 .clangd
 .clang-format
 .clang-tidy
-/external_refs/
+# Track the pinned renderer submodule; keep other local references ignored.
+/external_refs/*
+!/external_refs/metal2vulkan/
 runtime/artifacts/
 artifacts/
 
 # External inputs and generated probe packages
-/external_refs
 /probes/*/artifact/
 
 /probes/DualGuestAcceptance/artifact-*/
