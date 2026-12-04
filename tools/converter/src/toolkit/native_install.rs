@@ -374,7 +374,10 @@ fn create_guest(target: &Path) -> Result<Value> {
             "../src/main/cpp/types/libhm_load_probe",
         ),
     ] {
+        #[cfg(unix)]
         let _ = std::os::unix::fs::symlink(link, oh.join(name));
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(link, oh.join(name));
     }
     let bundle = target_manifest["bundleId"].as_str().unwrap_or("");
     let ability = format!(
@@ -1117,13 +1120,16 @@ mod tests {
             .map(|path| {
                 path.strip_prefix(temp.join("Bundle"))
                     .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+                    .to_path_buf()
             })
             .collect::<Vec<_>>();
         assert_eq!(
             files,
-            ["Info.plist", "named.strings", "nested/deeper/Assets.car"]
+            [
+                PathBuf::from("Info.plist"),
+                PathBuf::from("named.strings"),
+                PathBuf::from("nested").join("deeper").join("Assets.car"),
+            ]
         );
         assert!(resource_files(&temp.join("Bundle/Info.plist")).is_err());
         fs::remove_dir_all(temp).unwrap();
@@ -1140,6 +1146,7 @@ mod tests {
         assert_eq!(reported_sha256("sha256sum: file: No such file\n"), None);
     }
     #[test]
+    #[ignore = "requires local simulator resources"]
     fn simulator_resources_exist_in_the_staging_source() {
         let root = Path::new(IOS_ROOT);
         for relative in SIMULATOR_RESOURCE_FILES {
@@ -1150,6 +1157,7 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "requires a local guest firmware image"]
     fn firmware_resources_match_the_guest_build() {
         let build = guest_build().unwrap();
         let firmware = firmware_root().expect(

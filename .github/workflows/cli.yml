@@ -63,6 +63,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Check metal2vulkan manifests
+        shell: pwsh
+        run: |
+          foreach ($crate in @('metal2vulkan', 'metal2vulkan-runtime')) {
+            $manifest = "external_refs/metal2vulkan/crates/$crate/Cargo.toml"
+            if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+              throw "Missing dependency manifest: $manifest"
+            }
+          }
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -75,11 +88,23 @@ jobs:
           workspaces: tools/converter
           key: ${{ matrix.target }}
 
-      - name: Setup MSVC for Windows ARM64
-        if: matrix.target == 'aarch64-pc-windows-msvc'
+      - name: Setup MSVC
+        if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: arm64
+          arch: ${{ matrix.name == 'windows-arm64' && 'amd64_arm64' || 'amd64' }}
+
+      - name: Select the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $target = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'arm64' } else { 'x64' }
+          $variable = if ($target -eq 'arm64') { 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER' } else { 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER' }
+          $linker = Join-Path $env:VCToolsInstallDir "bin/Hostx64/$target/link.exe"
+          if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw "MSVC linker not found: $linker"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "$variable=$linker"
 
       - name: Install Linux ARM64 cross-linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -87,16 +112,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
+      - name: Check Metal renderer API (Linux host)
+        if: matrix.name == 'linux-x64'
+        run: cargo check --locked --lib --manifest-path runtime/Cargo.toml
+
       - name: Run unit tests (native hosts only)
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         run: |
-          cargo test --manifest-path tools/converter/Cargo.toml
+          cargo test --locked --manifest-path tools/converter/Cargo.toml
 
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
-          cargo build --release --target ${{ matrix.target }} --manifest-path tools/converter/Cargo.toml
+          cargo build --locked --release --target ${{ matrix.target }} --manifest-path tools/converter/Cargo.toml
 
       - name: Package binary (Unix)
         if: runner.os != 'Windows'

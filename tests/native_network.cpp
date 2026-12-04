@@ -31,6 +31,12 @@ extern "C" uint32_t hm_guest_copy_out(const void *, uint64_t, const uint8_t *, s
     return 14;
 }
 
+// The loopback fixture has no mapped guest memory.
+extern "C" bool hm_guest_range_writable(const void *, uint64_t, uint64_t)
+{
+    return false;
+}
+
 namespace {
 constexpr uint32_t kGuestPollIn = 0x01;
 constexpr uint32_t kGuestPollOut = 0x04;

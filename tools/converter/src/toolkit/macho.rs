@@ -1333,6 +1333,7 @@ mod tests {
         assert!(h.contains("HM_TARGET_SWIFT_OPAQUE[]"));
     }
     #[test]
+    #[ignore = "requires a locally extracted iOS 27 dyld shared cache"]
     fn runloop_extents_discover_corefoundation_frames() {
         let c = cache::load(&root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"))
             .unwrap();
@@ -1397,6 +1398,7 @@ fn zz_symbolicate_report_pcs_for_debug() {
     }
 }
 #[test]
+#[ignore = "requires a locally extracted iOS 27 dyld shared cache"]
 fn zz_symbolicate_report_pcs_run() {
     zz_symbolicate_report_pcs_for_debug()
 }
@@ -1480,6 +1482,7 @@ fn zz_trie_symbols_for_tests(path: &str, query_pc: u64) {
     }
 }
 #[test]
+#[ignore = "requires a locally extracted iOS 27 dyld shared cache"]
 fn zz_list_sf_images() {
     let set =
         super::cache::load(&root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"))
@@ -1494,6 +1497,7 @@ fn zz_list_sf_images() {
     }
 }
 #[test]
+#[ignore = "requires a locally extracted iOS 27 dyld shared cache"]
 fn zz_trie_swiftuicore_run() {
     let set2 =
         super::cache::load(&root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"))
@@ -1528,6 +1532,7 @@ fn zz_dump_region_for_tests(path: &str, off: u64, len: usize) {
     println!();
 }
 #[test]
+#[ignore = "requires a locally extracted iOS 27 dyld shared cache"]
 fn zz_dump_swiftuicore_assert() {
     zz_dump_region_for_tests(
         "/System/Library/Frameworks/SwiftUICore.framework/SwiftUICore",

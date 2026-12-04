@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -42,9 +44,10 @@ fn compile_and_run(
             .arg(root.join("native/graphics").join(implementation))
             .arg(root.join("native/platform/execution_probe/session_state.cpp"));
     }
+    compiler.arg(runtime_archive());
+    #[cfg(target_os = "macos")]
+    compiler.args(["-framework", "Security"]);
     let compiler = compiler
-        .arg(runtime_archive())
-        .args(["-framework", "Security"])
         .arg("-o")
         .arg(&binary)
         .output()
@@ -73,7 +76,7 @@ fn runtime_archive() -> &'static Path {
     ARCHIVE.get_or_init(|| {
         let root = workspace();
         let status = Command::new("cargo")
-            .args(["build", "--manifest-path"])
+            .args(["build", "--locked", "--no-default-features", "--manifest-path"])
             .arg(root.join("runtime/Cargo.toml"))
             .arg("--lib")
             .status()
