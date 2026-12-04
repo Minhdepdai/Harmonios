@@ -1143,6 +1143,7 @@ mod tests {
         assert_eq!(reported_sha256("sha256sum: file: No such file\n"), None);
     }
     #[test]
+    #[ignore = "requires local simulator resources"]
     fn simulator_resources_exist_in_the_staging_source() {
         let root = Path::new(IOS_ROOT);
         for relative in SIMULATOR_RESOURCE_FILES {
@@ -1153,6 +1154,7 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "requires a local guest firmware image"]
     fn firmware_resources_match_the_guest_build() {
         let build = guest_build().unwrap();
         let firmware = firmware_root().expect(
