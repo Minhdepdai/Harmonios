@@ -69,6 +69,7 @@ git submodule update --init --recursive
 ```
 
 如果 `external_refs/metal2vulkan` 已经是本地 checkout，请先保留未提交改动，再初始化 submodule。
+`runtime` 默认启用 `metal-renderer`，而桌面转换器 CLI 不链接 GPU 后端。
 
 ```sh
 # 1. 运行 Runtime 单元测试与转换器测试

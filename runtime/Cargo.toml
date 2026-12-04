@@ -22,10 +22,14 @@ path = "src/bin/cache_info.rs"
 name = "hm-cache-plan"
 path = "src/bin/cache_plan.rs"
 
+[features]
+default = ["metal-renderer"]
+metal-renderer = ["dep:metal2vulkan", "dep:metal2vulkan-runtime"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1.10"
 [target.'cfg(not(windows))'.dependencies]
-metal2vulkan = { path = "../external_refs/metal2vulkan/crates/metal2vulkan" }
-metal2vulkan-runtime = { path = "../external_refs/metal2vulkan/crates/metal2vulkan-runtime" }
+metal2vulkan = { path = "../external_refs/metal2vulkan/crates/metal2vulkan", optional = true }
+metal2vulkan-runtime = { path = "../external_refs/metal2vulkan/crates/metal2vulkan-runtime", optional = true }

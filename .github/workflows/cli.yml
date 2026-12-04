@@ -100,6 +100,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
+      - name: Check Metal renderer API (Linux host)
+        if: matrix.name == 'linux-x64'
+        run: cargo check --locked --lib --manifest-path runtime/Cargo.toml
+
       - name: Run unit tests (native hosts only)
         if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         run: |

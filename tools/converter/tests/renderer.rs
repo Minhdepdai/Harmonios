@@ -76,7 +76,7 @@ fn runtime_archive() -> &'static Path {
     ARCHIVE.get_or_init(|| {
         let root = workspace();
         let status = Command::new("cargo")
-            .args(["build", "--locked", "--manifest-path"])
+            .args(["build", "--locked", "--no-default-features", "--manifest-path"])
             .arg(root.join("runtime/Cargo.toml"))
             .arg("--lib")
             .status()
