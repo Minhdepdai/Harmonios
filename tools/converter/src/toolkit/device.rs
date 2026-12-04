@@ -1459,14 +1459,27 @@ mod tests {
         let original = std::fs::metadata(&path).unwrap();
         let first = cached_hsp_identity(&path).unwrap();
         assert_eq!(first, cached_hsp_identity(&path).unwrap());
-        create(b"other");
-        File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
-            .unwrap();
-        assert_eq!(original.len(), std::fs::metadata(&path).unwrap().len());
+        let initial_identity = file_identity(&path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            create(b"other");
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap()))
+                .unwrap();
+            // Some runner filesystems give immediate writes the same ctime.
+            // Wait for the change to be observable before testing the cache.
+            if initial_identity.is_null() || file_identity(&path).unwrap() != initial_identity {
+                break;
+            }
+            assert!(Instant::now() < deadline, "filesystem ctime did not advance");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rewritten = std::fs::metadata(&path).unwrap();
+        assert_eq!(original.len(), rewritten.len());
+        assert_eq!(original.modified().unwrap(), rewritten.modified().unwrap());
         assert_ne!(
             first["cacheSHA256"],
             cached_hsp_identity(&path).unwrap()["cacheSHA256"]

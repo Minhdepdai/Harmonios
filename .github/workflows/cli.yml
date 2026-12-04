@@ -88,11 +88,23 @@ jobs:
           workspaces: tools/converter
           key: ${{ matrix.target }}
 
-      - name: Setup MSVC for Windows ARM64
-        if: matrix.target == 'aarch64-pc-windows-msvc'
+      - name: Setup MSVC
+        if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: arm64
+          arch: ${{ matrix.name == 'windows-arm64' && 'amd64_arm64' || 'amd64' }}
+
+      - name: Select the MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $target = if ('${{ matrix.name }}' -eq 'windows-arm64') { 'arm64' } else { 'x64' }
+          $variable = if ($target -eq 'arm64') { 'CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER' } else { 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER' }
+          $linker = Join-Path $env:VCToolsInstallDir "bin/Hostx64/$target/link.exe"
+          if (-not (Test-Path -LiteralPath $linker -PathType Leaf)) {
+            throw "MSVC linker not found: $linker"
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "$variable=$linker"
 
       - name: Install Linux ARM64 cross-linker
         if: matrix.target == 'aarch64-unknown-linux-gnu'

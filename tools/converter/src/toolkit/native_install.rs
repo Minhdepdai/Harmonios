@@ -1120,13 +1120,16 @@ mod tests {
             .map(|path| {
                 path.strip_prefix(temp.join("Bundle"))
                     .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
+                    .to_path_buf()
             })
             .collect::<Vec<_>>();
         assert_eq!(
             files,
-            ["Info.plist", "named.strings", "nested/deeper/Assets.car"]
+            [
+                PathBuf::from("Info.plist"),
+                PathBuf::from("named.strings"),
+                PathBuf::from("nested").join("deeper").join("Assets.car"),
+            ]
         );
         assert!(resource_files(&temp.join("Bundle/Info.plist")).is_err());
         fs::remove_dir_all(temp).unwrap();
