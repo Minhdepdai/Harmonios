@@ -137,6 +137,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     session.g_safeTop=host.g_safeTop.load();session.g_safeLeft=host.g_safeLeft.load();
     session.g_safeBottom=host.g_safeBottom.load();session.g_safeRight=host.g_safeRight.load();
     session.hostSurfacePixelRatio=host.hostSurfacePixelRatio.load();
+    session.interfaceStyle.store(host.interfaceStyle.load(std::memory_order_acquire), std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(host.surface->mutex);
         session.surface->window=host.surface->window;

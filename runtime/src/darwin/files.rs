@@ -486,6 +486,38 @@ pub(super) fn read(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     } else {
         -1
     };
+    // A large asset catalog would otherwise need one host round trip per
+    // 4 KiB window: the UIKit back-button glyph is drawn from a 3.3 MiB
+    // Assets.car and the SF Symbols catalog is 108 MiB, so the window turned
+    // one glyph lookup into thousands of traps. When the host can write into
+    // guest memory directly the read lands in the guest buffer with no
+    // window and no second copy.
+    if let Some(read_into) = process.file_read_into {
+        let size = length.min(1u64 << 30) as usize;
+        let mut count = 0usize;
+        let error = unsafe {
+            read_into(
+                process.host_context,
+                host,
+                frame.arguments[1],
+                size,
+                offset,
+                &mut count,
+            )
+        };
+        if error != 0 {
+            if error != EFAULT {
+                return Some(Err(error));
+            }
+            // The guest buffer is not writable as one block. Fall back to
+            // the bounded copy so the read still serves the leading bytes.
+        } else {
+            if count > size {
+                return Some(Err(5));
+            }
+            return Some(Ok(count as u64));
+        }
+    }
     let mut bytes = [0u8; 4096];
     let size = length.min(bytes.len() as u64) as usize;
     let mut count = 0usize;

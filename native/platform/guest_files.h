@@ -11,6 +11,10 @@ extern "C" uint32_t hm_guest_code_signature_blob(const void *context, uint32_t t
     uint64_t output, uint64_t outputSize);
 extern "C" uint32_t hm_guest_file_read(const void *context, int32_t descriptor,
     uint8_t *output, size_t size, int64_t offset, size_t *count);
+// Reads a guest file straight into guest memory. The address must be a
+// writable guest range; the call returns EFAULT otherwise.
+extern "C" uint32_t hm_guest_file_read_into(const void *context, int32_t descriptor,
+    uint64_t address, size_t size, int64_t offset, size_t *count);
 extern "C" uint32_t hm_guest_file_seek(const void *context, int32_t descriptor,
     int64_t offset, uint32_t whence, int64_t *position);
 extern "C" uint32_t hm_guest_read_directory(const void *context, int32_t descriptor,

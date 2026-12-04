@@ -21,12 +21,23 @@ bool PopGuestTouch(GuestTouchEvent &event)
     return popped;
 }
 
+extern "C" void hm_set_guest_interface_style(int32_t style)
+{
+    CurrentSession().interfaceStyle.store(style, std::memory_order_release);
+}
+
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right)
 {
-    CurrentSession().g_safeTop.store(top, std::memory_order_release);
-    CurrentSession().g_safeLeft.store(left, std::memory_order_release);
-    CurrentSession().g_safeBottom.store(bottom, std::memory_order_release);
-    CurrentSession().g_safeRight.store(right, std::memory_order_release);
+    auto &session = CurrentSession();
+    const bool changed = session.g_safeTop.exchange(top, std::memory_order_acq_rel) != top |
+        (session.g_safeLeft.exchange(left, std::memory_order_acq_rel) != left) |
+        (session.g_safeBottom.exchange(bottom, std::memory_order_acq_rel) != bottom) |
+        (session.g_safeRight.exchange(right, std::memory_order_acq_rel) != right);
+    if (!changed) return;
+    session.guestSafeAreaDirty.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(session.sceneEventMutex);
+    if (session.sceneEventSourceReady.load(std::memory_order_acquire) && session.g_activeProcess)
+        hm_process_post_scene_event(session.g_activeProcess);
 }
 extern "C" void hm_guest_surface_geometry_changed(double pixelRatio)
 {

@@ -240,8 +240,6 @@ window.__ModuleLoader__.load({
 .hmos-sim-body{flex:1;min-height:0;display:flex;position:relative}
 .hmos-sim-stage{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px;background:radial-gradient(ellipse at 50% -10%,var(--dsw-alias-bg-layer-1),var(--dsw-alias-bg-layer-2) 72%)}
 .hmos-sim-stage .hmos-screen-wrap,.hmos-sim-stage .hmos-sim-frame{flex:none;position:relative;box-sizing:border-box;border:10px solid #1a1a1e;border-radius:38px;background:#000;box-shadow:0 0 0 1px rgba(255,255,255,.10),0 20px 50px rgba(0,0,0,.45);overflow:hidden}
-.hmos-sim-stage .hmos-screen-wrap::before{content:'';position:absolute;top:12px;left:50%;transform:translateX(-50%);width:72px;height:19px;border-radius:12px;background:#000;z-index:3;pointer-events:none;box-shadow:0 0 0 1px rgba(255,255,255,.05)}
-.hmos-sim-stage .hmos-screen-wrap::after{content:'';position:absolute;bottom:9px;left:50%;transform:translateX(-50%);width:92px;height:4px;border-radius:4px;background:rgba(255,255,255,.55);z-index:3;pointer-events:none}
 .hmos-sim-stage .hmos-controls{width:min(100%,420px);flex:none;padding:10px 12px;border:1px solid var(--dsw-alias-border-l1);border-radius:16px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 8px 24px rgba(0,0,0,.18)}
 .hmos-sim-stage .hmos-control-line .hmos-btn{min-width:0;padding:0 7px;height:30px;font-size:11px}
 .hmos-sim-stage .hmos-control-caption{margin-bottom:6px}

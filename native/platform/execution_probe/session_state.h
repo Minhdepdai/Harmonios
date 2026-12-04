@@ -7,6 +7,7 @@
 #include <mutex>
 #include <memory>
 #include <deque>
+#include <string>
 #include <vector>
 #include <pthread.h>
 struct HmCacheImage;
@@ -25,6 +26,7 @@ namespace hm::graphics { struct RendererSessionState; struct GuestSurfaceState; 
 namespace hm::probe {
 struct GuestWorkers;
 struct GuestTouchEvent { int32_t type; double x, y; uint64_t timestampNs; };
+struct GuestTextEvent { int32_t operation; std::string text; int32_t count; };
 struct XpcServiceNameAudit {
     char name[256] {};
     uint8_t request[512] {}, vectors[48] {};
@@ -112,6 +114,10 @@ struct GuestSessionState {
         // CARenderer target texture against being re-rendered while the
         // worker still reads it.
         void *texture = nullptr;
+        // Command buffer that carries the copy of the rendered frame. The
+        // worker waits for it before it reads the pixels back, so the guest
+        // main thread does not have to wait for the GPU.
+        uint64_t commandBuffer = 0;
         std::atomic<bool> textureBusy {false};
         // Double-buffer the deferred path: one texture may still be read
         // back while the main thread renders the next frame into the other
@@ -141,12 +147,20 @@ struct GuestSessionState {
     std::atomic<uint64_t> sceneEventCallbacks {0}, sceneEventWrongOwner {0};
     std::atomic<bool> appCodeExecuted {0};
     std::atomic<bool> applicationEstablished {0};
+    std::atomic<bool> guestTextFocused {false};
+    // The guest root thread owns the retained UIKit object. Other threads
+    // communicate only through the bounded event queue and focus flag.
+    void *guestTextTarget = nullptr;
+    std::mutex guestTextMutex;
+    std::deque<GuestTextEvent> guestTextEvents;
     std::atomic<bool> caRendererProbeAttempted {0};
     std::atomic<bool> g_swiftUIRedLayerReady {0};
+    std::atomic<int32_t> interfaceStyle {0};
     std::atomic<double> g_safeTop {0};
     std::atomic<double> g_safeLeft {0};
     std::atomic<double> g_safeBottom {0};
     std::atomic<double> g_safeRight {0};
+    std::atomic<bool> guestSafeAreaDirty {false};
     std::atomic<double> hostSurfacePixelRatio {1};
     uint64_t g_rsBootstrapSlot {0};
     uint64_t g_rsTaskPortSlot {0};

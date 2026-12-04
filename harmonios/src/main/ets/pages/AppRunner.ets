@@ -67,6 +67,7 @@ struct AppRunner {
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
 
+  @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
   @LocalStorageLink('safeBottom') @Watch('safeAreaChanged') safeBottom: number = 0;
   @LocalStorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
@@ -88,6 +89,13 @@ struct AppRunner {
   private safeAreaChanged(): void {
     if (this.managedHandle > 0) this.runtime?.setGuestSessionSafeArea(this.managedHandle, this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
     else if (!this.managedTarget) this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+  }
+  private guestInterfaceStyleChanged(): void {
+    if (this.managedHandle > 0) {
+      this.runtime?.setGuestSessionInterfaceStyle(this.managedHandle, this.guestInterfaceStyle);
+    } else if (!this.managedTarget) {
+      this.runtime?.setGuestInterfaceStyle(this.guestInterfaceStyle);
+    }
   }
   private launchStarted: boolean = false;
   private restartGeneration: number = 0;
@@ -376,8 +384,9 @@ struct AppRunner {
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
           id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight,
           pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
-          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive
+          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle
         });
+        this.guestInterfaceStyleChanged();
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
         hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
@@ -454,6 +463,7 @@ struct AppRunner {
       if (result.success && !this.launchStarted) {
         this.launchStarted = true;
         this.ensureRuntime().setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+        this.guestInterfaceStyleChanged();
         this.runApp();
       }
     } catch (e) {

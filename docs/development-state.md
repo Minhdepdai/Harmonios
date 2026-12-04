@@ -1,3 +1,89 @@
+### 2026-12-04 输入与 GPU 稳定性
+
+修复渲染编码结束时泄漏整屏快照的错误；真机 Notes 连续渲染
+929 帧时图像分配与 GPU 内存保持有界，同一宿主的三个应用均有
+首帧，Controls 计数点击通过。更长时间与导航回归仍需验证；
+鸿蒙键盘英文输入、删除、收起重开和 Notes 保存已在真机各验证一次；
+底部探针可避让。中文组合、选择、生命周期和长期稳定性仍待验证；
+帧率提升仍待完成。证据、候选与续接顺序见
+[输入与 GPU 稳定性](input-gpu-2026-12-04.md)。
+
+### 2026-12-03 NavigationStackPath 冷启动
+
+同机、原版 IPA，基线和优化版各五次。Ability 创建到正确首页的
+首个有效帧中位数由 11.189 秒降至 10.090 秒，减少 9.8%，
+5.594 秒目标未达成。优化版通过从首页直接进入 Detail 2 和 Pop
+回首页。证据和失败候选见
+[冷启动实验](navigation-cold-start-2026-12-03.md)。
+
+### 2026-12-03 NavigationStackPath 真机复验
+
+原始 IPA 在本轮起始 runtime 显示白屏。恢复首帧前根视图布局和
+CA 提交后，完整首页、首次推进、返回首页已通过。重复推进仍缺正文，
+一次推进三页后逐层返回未通过。详见
+[NavigationStackPath 真机复验](navigation-path-2026-12-03.md)。
+
+### 2026-12-02 SwiftUI 小样真机与系统深浅色
+
+本轮在 MRT-AL10 上构建并安装 Controls Demo 与 Notes Demo。
+操作命令、可见内容、输入失败及恢复证据见
+[SwiftUI 小样与深浅色真机复验](swiftui-device-2026-12-02.md)。
+PATH 中的旧版 CLI 与当前模板不匹配，续接用仓库内的
+`artifacts/bin/harmonios` 部署新的 guest HAP。
+
+客体冷启动的系统外观由 HarmonyOS ability 配置传入会话，并在 UIKit
+连接场景前写入 FrontBoard 的外观设置。已在 Controls 的真机截图
+见到 SwiftUI 的 `Dark appearance` 和 `Light appearance`。前台
+再次调用 FrontBoard 的 `updateSettings:` 曾触发 coalescing 断言，
+导致 guest 退出且最后画面留在屏幕，已撤换该热更新实现。
+另一 UIKit 热更新候选虽保住进程，却使触摸命中退回 UIWindow，
+也已撤回。安全版复验通过浅／深色冷启、计数和高亮开关；切换系统
+模式不打断当前操作，重开才刷新外观。新版 Controls 用 SwiftUI
+按钮样式 Toggle，原生滑块仍待修。Notes 单页版已出帧，系统键盘
+进入与录入仍无通过证据。
+
+### 2026-12-02 产品方向建议：先让一款应用能日常使用
+
+用户反馈当前产品距离好用还差很远。本轮复盘现有记录和启动器源码，
+未进行新一轮真机验收。建议把下一里程碑定为：一位试用者从取得已知
+可用的 IPA 开始，完成安装、打开、录入、保存、切回和冷重开恢复，
+全程能看懂当前状态，遇到失败有明确的恢复路径。
+
+1. 用 `probes/TaskLists/` 的 Packing List 做第一款试用应用，Grocery List
+   做 UIKit 对照。真机已有勾选、写盘与部分冷开恢复证据。首轮从系统键盘
+   实际输入条目开始，核对列表变化、勾选、切回和结束进程后重开，逐步
+   比对画面与数据。快捷添加、注入回执和单张首帧各自只覆盖局部行为。
+2. 固定设备、IPA 与 runtime，分别记桌面点开至可操作、松手至正确内容出现、
+   切回至可继续操作，以及失败率和长尾。用 Toggle 做轻交互回归，
+   用 NavigationStack 做多层推进、逐层返回和再次进入的兼容性回归。
+   同一流程稳定重复后再比较动画帧率。现有 Mac 和 HarmonyOS 模拟环境
+   继续用于其已验证的底层路径，交互结论由真机取得。
+3. 打通试用者的安装交接。启动器的 `Install IPA` 对新 IPA 目前会提示
+   在电脑执行安装命令。首版可保留电脑端安装，把设备连接、运行时依赖、
+   安装结果和失败后的重试动作讲清楚。全新环境以实际安装模块和首次
+   可操作为验收，依赖漏装时应指出缺项，避免沿用 12 月 1 日的假成功状态。
+
+上述为建议与待验收项。第一轮通过后，再用一款非探针应用验证同样的
+使用流程，据此确认哪些能力可以写入支持范围。
+
+### 2026-11-30 macOS 模拟执行环境（L1+L2）
+
+用户要求把部分工作从真机自动化移到 Mac 模拟，以提升迭代效率。新增
+`tools/emulator`（Rust，`hm-emulator`）：在 macOS arm64 上映射并执行 ARM64
+iOS Mach-O，把每次 `svc`/TLS 陷入交给 `runtime/src` 里**同一份** Rust Darwin
+派发器，只替换 host 后端。已实测 guest 执行、`svc`→`brk` 桥接派发、
+`mrs tpidrro_el0` 钩子、控制台输出、时钟/身份查询、未处理 trap 的干净停止与
+报告，以及非 arm64 iOS 映像的拒绝。
+
+**不要把这当成"Mac 上能测帧率"**：本轮没有图形路径，也没有 dyld 与 Apple
+框架，arm64e 映像被明确拒绝。详细实测结论、7 条踩坑（两遍映射、`MAP_FIXED`
+页对齐、`__PAGEZERO`、Mach trap 不置 carry 等）和下一步顺序见
+[macOS 模拟执行环境](emulator-2026-11-30.md)。
+
+验收：`python3 tools/run_emulator_checks.py` 11 项通过；emulator `cargo test`
+5 项通过；`runtime` 317 passed / 4 ignored、`converter` 73 单测及全部集成测试
+均无回归。
+
 ### 2026-11-29 NavigationStack 延迟与转场图形
 
 续接先读 [交互延迟实验](navigation-performance-2026-11-29.md)。
@@ -342,6 +428,10 @@ GPU 复制，稳态日志 render 约 10–22 ms，readback 约 17–22 ms。候�
 
 开始下一次开发时先读本文件，再读两份实验记录。用户要求当天操作、
 失败与正确路径持续写入文档，不能仅保留在聊天上下文。
+
+Mac 侧执行环境见 [macOS 模拟执行环境](emulator-2026-11-30.md)：
+`python3 tools/run_emulator_checks.py` 可在不接真机时验证执行与 syscall 层；
+它当前不含图形路径，不能用它给帧率下结论。
 
 ### 06:48 触摸提前刷新失败与前台 surface 复用
 
@@ -1238,6 +1328,8 @@ DeepSeek 菜单图标保持可见。先确认了两种多义：依赖是「完�
   遗留的判断（仍读 `env.java.resources`）和旧文案。改为 `envInfo()`
   实际执行 `hdc version` 返回 `hdc.available`，文案改为「找不到 hdc」；
   真机返回 `available=true`，连接按钮不再被误禁用。
+- 用户用截图指出「虚假的灵动岛和小白条」：真机 JPEG 自带挖孔屏和手势条，
+  CSS 伪元素再叠一层纯属装饰且遮挡真实画面，已删除这两条 `::before/::after`。
 
 ### 验证与恢复
 
@@ -3294,3 +3386,23 @@ Deferred dirty-region 候选为 8/8、38.3723 FPS，松手到首帧中位 135.61
 136.95ms、恢复中位 2048.99ms。当前设备波动说明 38–39 FPS 内的小差异不能作为
 优化结论。证据 `artifacts/frame-rate-restored-baseline-20261128/`。本轮尚无确认保留的
 帧率优化，未提交任何候选；稳定提交仍为 `e064a6d`、`4bbffce`。
+
+## 2026-12-01 模拟器装包结论
+
+`127.0.0.1:5555` 已装齐 `harmonios` + `hmruntime` + `ioscache` + Navigation
+guest，并补了 `cache-data.pack`。装包顺序、两个假成功陷阱和 sysroot 缺失项的
+完整命令写在 `docs/emulator-2026-11-30.md`。
+
+guest 能进入 dyld 并执行 Apple 代码，但 `validFrameCount=0`，最终
+`dyld-execution-cancelled`。原因是启动早期 worker 在 `libdispatch` 的
+`sigprocmask` TLS 陷入处报故障，此时 `g_establishedWindow` 仍为 0，
+`workers.cpp` 的既有策略直接 `Stop()` 整个 guest。
+
+同一构建在模拟器上还探测到 Vulkan 缺少
+`TimelineSemaphores { max_value_difference: 0 }`（真机该探测通过）。
+因此模拟器不能用于首帧、交互延迟和帧率验收。第一优先的
+「点击打开 → 可交互」「触摸 → 内容变化」「切回前台 → 可继续操作」
+三项真机基准仍待真机恢复后执行；真机 `10.0.0.140:37269` 本轮全程 offline。
+
+屏幕熄灭可用于长时间自动化：`hdc shell power-shell suspend` /
+`wakeup`，挂起期间 guest 进程保持 running。

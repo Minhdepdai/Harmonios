@@ -45,11 +45,14 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   private async updateSystemBars(colorMode?: number): Promise<void> {
-    const mainWindow = this.mainWindow;
-    if (!mainWindow) return;
     try {
       const mode = colorMode ?? this.context.resourceManager.getConfigurationSync().colorMode;
       const dark = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      if (dark || mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
+        this.localState.setOrCreate('guestInterfaceStyle', dark ? 2 : 1);
+      }
+      const mainWindow = this.mainWindow;
+      if (!mainWindow) return;
       const foreground = dark ? '#EDF5F7' : '#162C35';
       await mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
@@ -72,6 +75,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
     this.localState.setOrCreate('currentAppWant', want);
     this.launchedWant = want;
     this.localState.setOrCreate('guestActive', true);
+    this.updateSystemBars();
   }
 
   onDestroy(): void {

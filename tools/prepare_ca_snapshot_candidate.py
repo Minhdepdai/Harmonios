@@ -13,6 +13,8 @@ def main():
     parser.add_argument('handle', type=int)
     parser.add_argument('air', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--allow-live', action='store_true',
+                        help='package a complete constant group before its first pipeline failure')
     args = parser.parse_args()
     rows = {}
     failed = False
@@ -33,7 +35,7 @@ def main():
         if int(ordinal) in rows or len(raw) != {49: 1, 50: 2, 52: 4, 53: 1}[int(kind)]:
             parser.error('duplicate ordinal or invalid constant size')
         rows[int(ordinal)] = (name, kind, raw)
-    if not failed or set(rows) != set(range(60)) or len({row[0] for row in rows.values()}) != 60:
+    if (not failed and not args.allow_live) or set(rows) != set(range(60)) or len({row[0] for row in rows.values()}) != 60:
         parser.error('missing failed pipeline or incomplete constant group')
     air = args.air.read_bytes()
     if not air.startswith((b'BC\xc0\xde', b'\xde\xc0\x17\x0b')) or not 0 < len(air) <= 16384:

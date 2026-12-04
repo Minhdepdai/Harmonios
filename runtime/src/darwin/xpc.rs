@@ -1262,6 +1262,11 @@ fn receive_scene_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let sent = process.xpc.scene_sent.load(Ordering::Acquire);
         let received = process.xpc.scene_received.load(Ordering::Acquire);
         if sent != received {
+            static FIRST_RECEIVER: AtomicU32 = AtomicU32::new(0);
+            if FIRST_RECEIVER.compare_exchange(0, receiver, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                console_line(process, format_args!(
+                    "SceneReceiver mismatch first receiver=0x{receiver:x} port=0x{port:x}"));
+            }
             static UNDELIVERED: AtomicU32 = AtomicU32::new(0);
             if UNDELIVERED.fetch_add(1, Ordering::Relaxed) < 24 {
                 console_line(process, format_args!(

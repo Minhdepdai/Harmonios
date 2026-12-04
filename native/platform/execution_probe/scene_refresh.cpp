@@ -16,12 +16,16 @@ extern "C" int hm_ca_renderer_render_layer_region(void *rootLayer, void *sceneCo
     uint32_t regionCount, const uint32_t *regions);
 extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
-    char *error, size_t errorSize, void **outTexture);
+    char *error, size_t errorSize, void **outTexture, void **outCopyBuffer);
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
 extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height, uint32_t rowStride);
 extern "C" void hm_ca_renderer_release_texture(void *texture);
+// Rust C ABI from runtime/src/metal_objc.rs. The presenter worker waits for
+// the copy that produced the frame before it reads the pixels back.
+extern "C" int32_t hm_metal_objc_command_buffer_wait(uint64_t command_buffer, uint64_t timeout_ms);
+extern "C" void hm_metal_objc_command_buffer_release(uint64_t command_buffer);
 #include <mutex>
 #include <unordered_map>
 #include <atomic>
@@ -631,11 +635,34 @@ static void LogPresentedFrame(GuestSessionState &session)
     char buffer[1400] {};
     const auto frame = hm_frame_diagnostics_for_session(session.logicalPid, 1);
     std::snprintf(buffer, sizeof(buffer),
-        "Continuous frame guest=%llu timerReceives=%llu paints=%llu frames=%s",
+        "Continuous frame guest=%llu timerReceives=%llu paints=%llu tls=%llu signals=%llu frames=%s",
         (unsigned long long)session.logicalPid,
         (unsigned long long)hm_process_timer_delivery_count(session.g_activeProcess),
         (unsigned long long)session.scenePaints.load(std::memory_order_relaxed),
+        (unsigned long long)session.tlsFastTraps.load(std::memory_order_relaxed),
+        (unsigned long long)session.signalCount.load(std::memory_order_relaxed),
         frame.c_str());
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "%{public}s", buffer);
+}
+
+// The pixel-sampled frame record keeps only a fraction of the frames, so a
+// transition's frame rate cannot be derived from it. The timeline holds
+// every presented frame, and the line reports the newest entries so a
+// reader can compute the intervals of the transition that just happened.
+static void LogFrameTimeline(GuestSessionState &session)
+{
+    constexpr size_t kEntries = 32;
+    HmFrameTimelineEntry entries[kEntries] {};
+    const auto count = hm_frame_diagnostics_timeline(session.logicalPid, entries, kEntries);
+    if (!count) return;
+    char buffer[1400] {};
+    size_t used = std::snprintf(buffer, sizeof(buffer), "Frame timeline guest=%llu frames=%zu",
+        (unsigned long long)session.logicalPid, count);
+    for (size_t index = 0; index < count && used + 48 < sizeof(buffer); ++index) {
+        used += std::snprintf(buffer + used, sizeof(buffer) - used, " %llu:%llu",
+            (unsigned long long)entries[index].sequenceNumber,
+            (unsigned long long)entries[index].timestampNs);
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "%{public}s", buffer);
 }
 
@@ -653,6 +680,7 @@ void *PresentWorkerMain(void *argument)
     for (;;) {
         uint32_t width = 0, height = 0;
         void *texture = nullptr;
+        uint64_t commandBuffer = 0;
         void *renderLayer = nullptr;
         double logicalWidth = 0, logicalHeight = 0;
         bool renderJob = false;
@@ -663,11 +691,13 @@ void *PresentWorkerMain(void *argument)
             width = slot.width;
             height = slot.height;
             texture = slot.texture;
+            commandBuffer = slot.commandBuffer;
             renderLayer = slot.renderLayer;
             logicalWidth = slot.renderLogicalWidth;
             logicalHeight = slot.renderLogicalHeight;
             renderJob = slot.renderJob;
             slot.texture = nullptr;
+            slot.commandBuffer = 0;
             slot.renderLayer = nullptr;
             slot.renderJob = false;
             if (!texture && !renderLayer) frame.swap(slot.buffer);
@@ -681,14 +711,22 @@ void *PresentWorkerMain(void *argument)
             if (transaction) calls.callObjects(transaction, "lock", nullptr);
             const auto renderStart = std::chrono::steady_clock::now();
             void *renderedTexture = nullptr;
+            void *copyBuffer = nullptr;
             char renderError[256] {};
             const int renderResult = hm_ca_renderer_render_layer_deferred(renderLayer, nullptr,
                 width, height, logicalWidth, logicalHeight, renderError, sizeof(renderError),
-                &renderedTexture);
+                &renderedTexture, &copyBuffer);
             if (transaction) calls.callObjects(transaction, "unlock", nullptr);
             const auto renderDone = std::chrono::steady_clock::now();
             calls.callObjects(renderLayer, "release", nullptr);
             slot.textureBusy.store(false, std::memory_order_release);
+            if (copyBuffer) {
+                // The copy of the rendered frame was submitted on the render
+                // queue; wait for it before the pixels are read back.
+                const uint64_t handle = reinterpret_cast<uint64_t>(copyBuffer);
+                hm_metal_objc_command_buffer_wait(handle, 60000);
+                hm_metal_objc_command_buffer_release(handle);
+            }
             bool ok = renderResult == 0 && renderedTexture;
             if (ok) {
                 const size_t size = static_cast<size_t>(width) * height * 4;
@@ -718,6 +756,7 @@ void *PresentWorkerMain(void *argument)
             if (ok) {
                 slot.completed.fetch_add(1, std::memory_order_relaxed);
                 LogPresentedFrame(*session);
+                LogFrameTimeline(*session);
             } else {
                 slot.failures.fetch_add(1, std::memory_order_relaxed);
             }
@@ -737,6 +776,13 @@ void *PresentWorkerMain(void *argument)
         bool ok = false;
         if (texture) {
             // Deferred readback: getBytes on the worker thread, then present.
+            if (commandBuffer) {
+                // The copy of the rendered frame was submitted on the render
+                // queue. Wait for it here, off the guest main thread, so the
+                // pixels are complete before they are read back.
+                hm_metal_objc_command_buffer_wait(commandBuffer, 60000);
+                hm_metal_objc_command_buffer_release(commandBuffer);
+            }
             if (frame.size() != size) frame.resize(size);
             const auto readStart = std::chrono::steady_clock::now();
             ok = hm_ca_renderer_readback_texture_strided(texture, frame.data(), size, width, height,
@@ -754,9 +800,22 @@ void *PresentWorkerMain(void *argument)
                 }
             }
             if (ok) {
+                const auto presentStart = std::chrono::steady_clock::now();
                 const auto presented = hm_harmony_surface_present_layer_snapshot(
                     frame.data(), size, width, height, readStride);
                 ok = presented.success;
+                const auto presentDone = std::chrono::steady_clock::now();
+                {
+                    static unsigned presentLogs = 0;
+                    if (presentLogs < 10) {
+                        ++presentLogs;
+                        using Ms = std::chrono::duration<double, std::milli>;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                            "async present guest=%{public}llu ok=%{public}d present=%{public}.1fms",
+                            (unsigned long long)session->logicalPid, ok ? 1 : 0,
+                            Ms(presentDone - presentStart).count());
+                    }
+                }
             }
             // Release the tenant keep and free the target texture for the
             // next render pass.
@@ -772,6 +831,7 @@ void *PresentWorkerMain(void *argument)
         if (ok) {
             slot.completed.fetch_add(1, std::memory_order_relaxed);
             LogPresentedFrame(*session);
+            LogFrameTimeline(*session);
         } else {
             slot.failures.fetch_add(1, std::memory_order_relaxed);
         }
@@ -794,22 +854,30 @@ bool EnsurePresentWorker(GuestSessionState &session)
 
 // Hands an owned host backend texture handle to the presenter. The caller
 // retains ownership on failure and releases it after synchronous fallback.
-bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint32_t width, uint32_t height)
+bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint64_t commandBuffer,
+    uint32_t width, uint32_t height)
 {
     if (!texture) return false;
     auto &slot = session.presentSlot;
     if (!EnsurePresentWorker(session)) return false;
     void *replaced = nullptr;
+    uint64_t replacedBuffer = 0;
     {
         std::lock_guard<std::mutex> lock(slot.mutex);
         if (slot.pending) slot.dropped.fetch_add(1, std::memory_order_relaxed);
         replaced = slot.texture;
+        replacedBuffer = slot.commandBuffer;
         slot.texture = texture;
+        slot.commandBuffer = commandBuffer;
         slot.width = width;
         slot.height = height;
         slot.pending = true;
     }
-    if (replaced) hm_ca_renderer_release_texture(replaced);
+    if (replaced) {
+        hm_ca_renderer_release_texture(replaced);
+        slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    if (replacedBuffer) hm_metal_objc_command_buffer_release(replacedBuffer);
     slot.submitted.fetch_add(1, std::memory_order_relaxed);
     slot.ready.notify_one();
     return true;
@@ -885,6 +953,10 @@ void StopPresentWorker(GuestSessionState &session)
         hm_ca_renderer_release_texture(slot.texture);
         slot.texture = nullptr;
         slot.textureBusy.store(false, std::memory_order_release);
+    }
+    if (slot.commandBuffer) {
+        hm_metal_objc_command_buffer_release(slot.commandBuffer);
+        slot.commandBuffer = 0;
     }
     slot.started = false;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -968,27 +1040,42 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.
     const bool postInput = session.guestTapCompleted.exchange(false, std::memory_order_acq_rel);
-    if (postInput && controller) {
-        PrepareNavigationObservation(*this, window);
-        const auto relayout = [&](void *target) {
-            if (!target) return 0;
-            callObject(target, "setNeedsLayout");
-            callObject(target, "setNeedsDisplay");
-            return 1;
-        };
-        const int rootTouched = relayout(view);
-        void *children = callObject(controller, "childViewControllers");
-        const auto childCount = children ? callCount(children, "count") : 0;
-        int childTouched = 0;
-        for (unsigned long index = 0; index < childCount; ++index) {
-            void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
-            childTouched += relayout(child ? callObject(child, "view") : nullptr);
+    static unsigned navigationLayoutFrames = 0;
+    if (postInput) navigationLayoutFrames = 8;
+    if (navigationLayoutFrames && controller) {
+        --navigationLayoutFrames;
+        if (postInput) {
+            PrepareNavigationObservation(*this, window);
         }
+        // NavigationStack can finish its controller transition while its
+        // newly selected content and navigation bar retain their pre-input
+        // layout. Bring those views up to date before inspecting their layer
+        // trees. Do not invalidate every backing store here: that discards
+        // the already-rendered content needed by an in-flight transition.
+        callObject(view, "setNeedsLayout");
+        const auto layoutNavigation = [&](auto &self, void *current, unsigned depth) -> void {
+            if (!current || depth > 8) return;
+            void *children = callObject(current, "childViewControllers");
+            const auto childCount = children ? callCount(children, "count") : 0;
+            if (lookup(current, "navigationBar")) {
+                void *bar = callObject(current, "navigationBar");
+                callObject(bar, "setNeedsLayout");
+                updateLayer(bar, true);
+            }
+            for (unsigned long index = 0; index < childCount; ++index) {
+                void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
+                void *childView = child ? callObject(child, "view") : nullptr;
+                callObject(childView, "setNeedsLayout");
+                updateLayer(childView, true);
+                self(self, child, depth + 1);
+            }
+        };
+        layoutNavigation(layoutNavigation, controller, 0);
         updateLayer(window, true);
         updateLayer(view, true);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Post-tap layout guest=%{public}llu root=%{public}d children=%{public}d/%{public}lu",
-            (unsigned long long)session.logicalPid, rootTouched, childTouched, childCount);
+            "Post-tap layout guest=%{public}llu",
+            (unsigned long long)session.logicalPid);
     }
     const bool rootBackgroundChanged = RefreshOpaqueRootBackground(*this, layer);
     prep.finish();
@@ -1153,6 +1240,23 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const bool dirty = needs && needs(current, selector("needsDisplay"));
         if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
             updateLayer(current, true);
+        const char *layerClass = getClassName(getObjectClass(current));
+        if (layerClass && std::strstr(layerClass, "CGDrawingLayer")) {
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            const auto getFrame = reinterpret_cast<GetRect>(lookup(current, "frame"));
+            const auto frame = getFrame ? getFrame(current, selector("frame")) : hm::graphics::CGRect{};
+            using GetOpacity = float (*)(void *, void *);
+            const auto getOpacity = reinterpret_cast<GetOpacity>(lookup(current, "opacity"));
+            static unsigned drawingLogs = 0;
+            if (drawingLogs < 80) {
+                ++drawingLogs;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosViewTree",
+                    "drawing layer=%{public}p contents=%{public}p frame=%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f hidden=%{public}lu opacity=%{public}.3f",
+                    current, callObject(current, "contents"), frame.origin.x, frame.origin.y,
+                    frame.size.width, frame.size.height, callCount(current, "isHidden"),
+                    getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
+            }
+        }
         // displayIfNeeded redraws backing stores; the deferred renderer reads
         // the committed tree, so skip it here and let the encode see the same
         // content. Layout (geometry) stays.
@@ -1382,7 +1486,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // see whether beginFrame absorbs the cost as before.
     static const bool skipFlushDeferred = [] {
         FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-flush-deferred", "r");
-        if (!file) return true;
+        if (!file) return false;
         int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
         std::fclose(file); return parsed ? value == 1 : true;
     }();
@@ -1421,7 +1525,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         return flag && flag[0] == '1';
     }();
     std::vector<uint32_t> regions;
-    if (havePreviousFrame && !forceFullReadback) {
+    // A navigation transition contains newly exposed areas and removes
+    // layers as the stack changes. Partial update rects cannot describe
+    // those old pixels, and can retain a partially transitioned page.
+    const bool navigationTransition = postInput || session.walkMoved.load(std::memory_order_relaxed) > 0;
+    if (havePreviousFrame && !forceFullReadback && !navigationTransition) {
         // Merge overlapping rects and keep the union bounded.
         std::sort(dirtyRects.begin(), dirtyRects.end());
         std::vector<std::array<uint32_t, 4>> merged;
@@ -1505,10 +1613,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2) {
         session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
+        void *copyBuffer = nullptr;
         const int deferredResult = hm_ca_renderer_render_layer_deferred(layer, nullptr, width, height,
-            logicalWidth, logicalHeight, error, sizeof(error), &renderedTexture);
+            logicalWidth, logicalHeight, error, sizeof(error), &renderedTexture, &copyBuffer);
         if (deferredResult == 0 && renderedTexture &&
-                SubmitTextureToPresenter(session, renderedTexture, width, height)) {
+                SubmitTextureToPresenter(session, renderedTexture,
+                    reinterpret_cast<uint64_t>(copyBuffer), width, height)) {
             const auto renderDoneDeferred = std::chrono::steady_clock::now();
             using Ms = std::chrono::duration<double, std::milli>;
             const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1534,6 +1644,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // Deferred path failed: release the guard and fall through to the
         // synchronous render below.
         if (renderedTexture) hm_ca_renderer_release_texture(renderedTexture);
+        if (copyBuffer) hm_metal_objc_command_buffer_release(reinterpret_cast<uint64_t>(copyBuffer));
         session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
     const int renderResult = regionRender
@@ -1560,6 +1671,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     } else if (!SubmitFrameToPresenter(session, width, height)) {
         presented = hm_harmony_surface_present_layer_snapshot(
             session.sceneFramePixels.data(), size, width, height, width * 4);
+        // The frame went to the screen on the guest main thread. Record it
+        // in the log, so a frame rate measured from the timeline counts the
+        // frames of this path as well.
+        if (presented.success) {
+            LogPresentedFrame(session);
+            LogFrameTimeline(session);
+        }
     }
     const auto presentDone = std::chrono::steady_clock::now();
     {

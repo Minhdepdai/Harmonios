@@ -563,6 +563,21 @@ extern "C" uint32_t hm_guest_copy_in(const void *context, uint64_t address, uint
 #endif
 }
 
+extern "C" bool hm_guest_range_writable(const void *context, uint64_t address, uint64_t size)
+{
+#if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+    const auto *cache = static_cast<const HmCacheImage *>(context);
+    if (!cache || !cache->memory) return false;
+    if (!size) return true;
+    return CanAccess(cache, address, size, 2);
+#else
+    (void)context;
+    (void)address;
+    (void)size;
+    return false;
+#endif
+}
+
 std::string hm_prepare_commpage()
 {
 #if defined(__aarch64__)
@@ -693,7 +708,7 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
 }
 
 extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
-    uint64_t size, uint32_t protection, int32_t descriptor, uint64_t offset)
+    uint64_t size, uint32_t protection, uint32_t flags, int32_t descriptor, uint64_t offset)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
@@ -701,13 +716,15 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     auto &anonymousRegions = cache->memory->anonymousRegions;
     if (!size || size > (1ULL << 30) || offset > UINT64_MAX - size || offset % 0x4000) return 22;
     if (protection & ~3U) return 45; // Signed AOT images own executable mappings.
+    if (flags != 1 && flags != 2) return 22;
+    if (flags == 1 && (protection & 2)) return 45;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
     Anonymous *slot = nullptr;
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
     if (!slot) return 12;
     const uint64_t hint = *address & ~0x3fffULL;
     void *mapped = mmap(reinterpret_cast<void *>(hint), rounded, protection,
-        MAP_PRIVATE, descriptor, static_cast<off_t>(offset));
+        flags == 1 ? MAP_SHARED : MAP_PRIVATE, descriptor, static_cast<off_t>(offset));
     if (mapped == MAP_FAILED) {
         switch (errno) {
             case ENOENT: return 2;

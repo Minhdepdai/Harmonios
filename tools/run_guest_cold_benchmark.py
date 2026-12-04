@@ -119,13 +119,21 @@ def run_benchmark(args, output):
                     or row['timings']['abilityCreatedToFirstFrameMs'] is None
                     or 'sceneCheckpointError' in row):
                 raise RuntimeError('trial did not reach a verified first frame; see collect.log')
+            if args.expected_text:
+                screenshot = trial / 'collect' / 'harmonios-latest.jpeg'
+                recognized = subprocess.run(['tesseract', str(screenshot), 'stdout'],
+                                            check=True, capture_output=True, text=True, timeout=15)
+                (trial / 'screenshot.txt').write_text(recognized.stdout)
+                missing = [label for label in args.expected_text if label not in recognized.stdout]
+                if missing:
+                    raise RuntimeError(f'first-frame screenshot is missing {missing}')
             row['passed'] = True
         except (KeyError, json.JSONDecodeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             row['error'] = str(error)
         results.append(row)
         (output / 'trials.json').write_text(json.dumps(results, indent=2) + '\n')
-        traces = [trial / 'trace.ndjson' for trial in output.glob('trial-*')
-                  if (trial / 'trace.ndjson').exists()]
+        traces = [output / f"trial-{result['trial']:02d}" / 'trace.ndjson'
+                  for result in results if result['passed']]
         summarized = subprocess.run([sys.executable, str(ROOT / 'tools/summarize_guest_benchmark.py'),
                                      *map(str, traces)], capture_output=True, text=True)
         if summarized.returncode:
@@ -141,6 +149,8 @@ def main():
     parser.add_argument('bundle')
     parser.add_argument('--device', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--expected-text', action='append', default=[],
+                        help='require this text in the captured first-frame screenshot (repeatable)')
     parser.add_argument('--count', type=int, default=3)
     parser.add_argument('--timeout', type=int, default=105)
     parser.add_argument('--hdc', default=HDC)

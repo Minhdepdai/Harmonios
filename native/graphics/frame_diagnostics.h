@@ -52,6 +52,15 @@ struct HmFrameProgress {
     bool historyComplete = true;
 };
 
+/// One presented frame of the frame timeline.
+struct HmFrameTimelineEntry {
+    uint64_t sequenceNumber;
+    uint64_t guestSessionId;
+    uint64_t timestampNs;
+    bool presented;
+    bool replayed;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -91,6 +100,11 @@ std::string hm_frame_diagnostics_to_json(size_t max_count = 32);
 // Managed-session views must never count another guest's visible frames.
 HmFrameProgress hm_frame_diagnostics_progress_for_session(uint64_t session_id, uint64_t starting_sequence = 0);
 std::string hm_frame_diagnostics_for_session(uint64_t session_id, size_t max_count = 32);
+
+// Copies the presented-frame timeline of one session. The timeline keeps
+// every presented frame, including the ones whose pixel metrics were not
+// sampled, so the frame rate of a transition can be measured.
+size_t hm_frame_diagnostics_timeline(uint64_t session_id, HmFrameTimelineEntry *out, size_t capacity);
 
 // Background renders are retained separately from proof of visible submission.
 void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,uint32_t height,

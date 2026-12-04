@@ -1,0 +1,23 @@
+[package]
+name = "harmonios-emulator"
+version = "0.1.0"
+edition = "2021"
+description = "macOS host backend for the Harmonios Darwin runtime: run ARM64 iOS Mach-O images without a device."
+
+[lib]
+name = "harmonios_emulator"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "hm-emulator"
+path = "src/main.rs"
+
+[dependencies]
+harmonios-runtime = { path = "../../runtime" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.dev]
+opt-level = 1

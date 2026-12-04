@@ -10,14 +10,16 @@ struct HmGuestSurfaceOptions {
     uint32_t width=0,height=0;
     double pixelRatio=1,top=0,left=0,bottom=0,right=0;
     bool visible=true;
+    int32_t interfaceStyle=0;
 };
-// Initial bounded registry: two distinct guest address spaces in one host.
 // Closed owners remain resident until teardown of guest callbacks/resources is
-// audited. A stopped slot is not silently reused or allowed to grow memory.
+// audited. Reopening a closed owner is rejected rather than reusing its state.
 uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &executable,
     const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface=nullptr);
 bool hm_guest_registry_stop(uint64_t handle);
 bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
+bool hm_guest_registry_text_focus(uint64_t handle);
+bool hm_guest_registry_text_input(uint64_t handle,int32_t operation,const std::string &text,int32_t count);
 std::string hm_guest_registry_state(uint64_t handle, bool sampleRoot = false);
 
 std::string hm_guest_registry_frames(uint64_t handle);
@@ -26,6 +28,7 @@ HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t,const HmGuestSur
 HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t,bool);
 bool hm_guest_registry_detach_surface(uint64_t);
 bool hm_guest_registry_surface_attached(uint64_t);
+bool hm_guest_registry_set_interface_style(uint64_t, int32_t);
 void hm_guest_registry_safe_area(uint64_t,double,double,double,double);
 
 // Liquid Glass opt-out switch (host Settings tab, default OFF). When false

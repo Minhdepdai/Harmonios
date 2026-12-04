@@ -1,6 +1,7 @@
 //! Bounded, read-only Mach-O inspection. Mapping and entering code belong to C++.
 use serde::Serialize;
 pub mod fixups;
+pub mod pacstrip;
 
 const ARM64: u32 = 0x0100_000c;
 const MAX_IMAGE: u64 = 512 * 1024 * 1024;

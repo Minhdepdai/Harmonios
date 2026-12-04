@@ -112,6 +112,59 @@ bool SceneIdleStackMatches(const State &state)
 }
 #endif
 
+bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
+{
+#if defined(__aarch64__)
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const auto pc = static_cast<uintptr_t>(state.pc);
+    HmProcess *proc = activeProcess ? activeProcess : CurrentSession().g_activeProcess;
+    const auto gBegin = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+#if defined(HM_HAS_AOT_TARGET)
+    const bool sceneInjectionAllowed = !inspectingUiSnapshot &&
+        !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
+#endif
+    const auto reg = (instruction >> 5) & 31;
+    if (reg != 31) state.regs[reg] = GuestTsdBase(proc);
+    if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
+        MarkAppCodeExecuted(pc);
+    state.pc = pc + 4;
+    trapCount.fetch_add(1, std::memory_order_relaxed);
+    auto &tlsSession = CurrentSession();
+    const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
+#if defined(HM_HAS_AOT_TARGET)
+    if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
+            CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
+            HasPendingGuestTouch()) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+            "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
+            (unsigned long long)state.pc);
+        sceneResumePc = state.pc;
+        state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+    }
+#endif
+    // CARenderServerGetServerPort gate experiment (v2): write -1 to
+    // [0x1e7024000+4016] at the FIRST fast trap (dyld stage, long
+    // before CA init) so CA's display query takes the bootstrap
+    // path. run44's probe-time write was too late (CA had already
+    // cached the empty result).
+    static bool gate4016Early = false;
+    if (!gate4016Early && activeGuest && fastTraps == 1) {
+        gate4016Early = true;
+        const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
+        const int werr = hm_guest_copy_out(activeGuest,
+            gBegin + 0x67024000ULL + 4016,
+            reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+            "TSDGate4016 early-write err=%{public}d", werr);
+    }
+    return true;
+#else
+    (void)context;
+    (void)instruction;
+    return false;
+#endif
+}
+
 bool DispatchDarwinTrap(int number, void *context)
 {
 #if defined(__aarch64__)
@@ -260,55 +313,8 @@ bool DispatchDarwinTrap(int number, void *context)
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    // TLS hot path: the storm rides `mrs xN, tpidrro_el0` hooks at tens of
-    // thousands per second. Handle them before the gate guard and trace
-    // record (no guest memory is touched: only the register context and the
-    // per-thread TSD base). The touch-delivery injection semantics of the
-    // legacy branch are preserved.
-    if ((instruction & 0xfffffc1fU) == 0xd4294000U) {
-        const auto gBegin = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
-        const auto gEnd = guestEnd ? guestEnd : CurrentSession().g_guestEnd;
-        const bool inCache = gBegin && pc >= gBegin && (gEnd ? pc <= gEnd - 4 : true);
-        const bool inBootstrap = bootstrapBegin && pc >= bootstrapBegin && pc <= bootstrapEnd - 4;
-        const bool stopping = guestStopping && guestStopping->load(std::memory_order_acquire);
-        if ((inCache || inBootstrap || InAppCode(pc)) && !stopping) {
-            const auto reg = (instruction >> 5) & 31;
-            if (reg != 31) state.regs[reg] = GuestTsdBase(proc);
-            if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
-                MarkAppCodeExecuted(pc);
-            state.pc = pc + 4;
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            auto &tlsSession = CurrentSession();
-            const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
-#if defined(HM_HAS_AOT_TARGET)
-            if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
-                    CurrentSession().g_establishedWindow.load(std::memory_order_acquire) &&
-                    HasPendingGuestTouch()) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                    "TSD trap: interrupting guest main thread for touch delivery pc=0x%{public}llx",
-                    (unsigned long long)state.pc);
-                sceneResumePc = state.pc;
-                state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
-            }
-#endif
-            // CARenderServerGetServerPort gate experiment (v2): write -1 to
-            // [0x1e7024000+4016] at the FIRST fast trap (dyld stage, long
-            // before CA init) so CA's display query takes the bootstrap
-            // path. run44's probe-time write was too late (CA had already
-            // cached the empty result).
-            static bool gate4016Early = false;
-            if (!gate4016Early && activeGuest && fastTraps == 1) {
-                gate4016Early = true;
-                const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
-                const int werr = hm_guest_copy_out(activeGuest,
-                    gBegin + 0x67024000ULL + 4016,
-                    reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "TSDGate4016 early-write err=%{public}d", werr);
-            }
-            return true;
-        }
-    }
+    if ((instruction & 0xfffffc1fU) == 0xd4294000U)
+        return DispatchGuestTlsBreakpoint(context, instruction);
     // Provision the QuartzCore render-server port global (verified write): the
     // guest's mach_port_type gate then passes and CA connects to the local stub.
     // Keep this one-time probe and the dynamic-session gate off the frequent

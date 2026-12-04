@@ -382,21 +382,14 @@ namespace {
 std::atomic<int> guestBreakpointScope {1};
 }
 
-namespace {
-bool InputBreakpointRouteAllowed(const GuestSessionState &session, int scope) noexcept
-{
-    if (scope == 3) return true;
-    if (scope != 2) return false;
-    const auto until = session.inputBreakpointRouteUntilNs.load(std::memory_order_acquire);
-    if (!until) return false;
-    const auto now = std::chrono::steady_clock::now().time_since_epoch();
-    return until > uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-}
-}
-
 void ConfigureGuestBreakpointScope(int scope) noexcept
 {
     guestBreakpointScope.store(scope >= 2 && scope <= 3 ? scope : 1, std::memory_order_relaxed);
+}
+
+int GuestBreakpointScope() noexcept
+{
+    return guestBreakpointScope.load(std::memory_order_relaxed);
 }
 
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept
@@ -410,10 +403,22 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
             pc < guestBegin || pc >= guestEnd || guestEnd - pc < sizeof(uint32_t)) return false;
     constexpr uint32_t tlsBreakpoint = 0xd4294000U;
     constexpr uint32_t registerMask = 31U << 5;
-    if ((*reinterpret_cast<const uint32_t *>(pc) & ~registerMask) != tlsBreakpoint) return false;
-    const auto &session = CurrentSession();
-    return !session.appleFramePresented.load(std::memory_order_acquire) ||
-        InputBreakpointRouteAllowed(session, guestBreakpointScope.load(std::memory_order_relaxed));
+    const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+    // The runtime installs two breakpoint encodings in the guest images:
+    // `brk #0x4A00|x` for a TLS read and `brk #0x484D` for the syscall and
+    // AOT dispatch trampoline. Both belong to the runtime, so both have to
+    // reach it directly instead of through the platform fault handler.
+    constexpr uint32_t dispatchBreakpoint = 0xd42909a0U;
+    const bool tls = (instruction & ~registerMask) == tlsBreakpoint;
+    if (!tls && instruction != dispatchBreakpoint) return false;
+    // Every guest TLS read has to reach the runtime's emulator. The
+    // platform handler that would otherwise see the breakpoint logs the
+    // signal and unwinds the guest stack before it chains here, and that
+    // work alone consumed more than half of the guest main thread while a
+    // NavigationStack push was committing. The scope still selects when a
+    // pending touch may interrupt the guest, but it must not decide who
+    // services the breakpoint itself.
+    return true;
 #else
     (void)info;
     (void)context;
@@ -428,7 +433,11 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         // The outer route has already matched the active guest and opcode.
         // Avoid recording identical per-trap diagnostics before the existing
         // TLS emulation. All other signals retain the complete dispatch path.
-        if (DispatchDarwinTrap(number, context)) return;
+        const auto pc = static_cast<ucontext_t *>(context)->uc_mcontext.pc;
+        const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+        if ((instruction & 0xfffffc1fU) == 0xd4294000U) {
+            if (DispatchGuestTlsBreakpoint(context, instruction)) return;
+        } else if (DispatchDarwinTrap(number, context)) return;
     }
     if (context) {
         auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;

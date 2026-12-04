@@ -323,6 +323,40 @@ pub unsafe extern "C" fn hm_metal_objc_device_clone(device: u64) -> u64 {
     })
 }
 
+/// Sample backend resource lifecycle counters for graphics diagnostics.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_image_counts(device: u64, output: *mut u64, len: usize) -> bool {
+    protect(false, || {
+        if output.is_null() || len < 12 { return Err("invalid image counter output".into()); }
+        let counts = unsafe { handle_ref::<Device>(device, "device")? }.work_counts();
+        let churn = counts.object_churn;
+        let values = [churn.vk_images_made, churn.vk_images_destroyed,
+            churn.images_own_memory, churn.textures_image, churn.images_recycled,
+            churn.images_parked, churn.images_evicted, churn.vk_memory_allocations,
+            churn.vk_memory_freed, counts.kept_backings_made,
+            counts.pooled_backings_made, counts.storage_placeholders_made];
+        unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), output, values.len()); }
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_image_sites(device: u64, output: *mut c_char, len: usize) -> bool {
+    protect(false, || {
+        if output.is_null() || len == 0 { return Err("invalid image site output".into()); }
+        let churn = unsafe { handle_ref::<Device>(device, "device")? }.work_counts().object_churn;
+        let mut summary = String::new();
+        for site in churn.making_sites.iter().filter(|site| site.command.contains("Image") || site.command.contains("Memory")) {
+            use std::fmt::Write;
+            let _ = write!(summary, "{}@{}:{}={} ", site.command, site.file, site.line, site.calls);
+        }
+        let bytes = summary.as_bytes();
+        let count = bytes.len().min(len - 1);
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output.cast::<u8>(), count); *output.add(count) = 0; }
+        Ok(true)
+    })
+}
+
 /// Release a device handle. Zero is accepted.
 ///
 /// # Safety
@@ -636,6 +670,57 @@ pub unsafe extern "C" fn hm_metal_objc_texture_snapshot(texture: u64) -> u64 {
         if command.status() != CommandBufferStatus::Completed {
             return Err(command_buffer_failure(&command));
         }
+        Ok(owned_handle(destination))
+    })
+}
+
+/// Copy the current attachment on the command buffer that produced it.
+/// Keeping the blit in this stream gives the following render pass a real
+/// attachment-load boundary without a second queue or a CPU wait.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_texture_copy_on_command_buffer(
+    texture: u64,
+    command_buffer: u64,
+) -> u64 {
+    use metal2vulkan_runtime::{Origin, Size};
+    protect(0, || {
+        let source = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        if source.texture_type() != TextureType::Type2D
+            || source.pixel_format() != PixelFormat::BGRA8Unorm
+            || source.storage_mode() != StorageMode::Shared
+            || source.mipmap_level_count() != 1
+            || source.array_length() != 1
+            || source.depth() != 1
+        {
+            return Err("attachment copy requires a single shared BGRA 2D texture".into());
+        }
+        let mut descriptor = TextureDescriptor::texture_2d(
+            PixelFormat::BGRA8Unorm,
+            source.width(),
+            source.height(),
+            false,
+        );
+        descriptor.usage = source.usage();
+        descriptor.resource_options = source.resource_options();
+        let destination = source
+            .device()
+            .new_texture(&descriptor)
+            .map_err(|e| e.to_string())?;
+        let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
+        let mut blit = command.blit_command_encoder().map_err(|e| e.to_string())?;
+        blit.copy_from_texture_to_texture(
+            source,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(source.width(), source.height(), 1),
+            &destination,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+        )
+        .map_err(|e| e.to_string())?;
+        blit.end_encoding().map_err(|e| e.to_string())?;
         Ok(owned_handle(destination))
     })
 }

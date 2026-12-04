@@ -686,6 +686,9 @@ const SIMULATOR_RESOURCE_FILES: &[&str] = &[
 ];
 const FIRMWARE_RESOURCE_FILES: &[&str] = &[
     "System/Library/PrivateFrameworks/SFSymbols.framework/Info.plist",
+    // UIKit's language identification asserts during text editing when this
+    // build-specific model is absent, terminating the guest on deletion.
+    "usr/share/langid/langid.inv",
     "System/Library/PrivateFrameworks/SFSymbols.framework/Localizable.loctable",
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/metadata.store",

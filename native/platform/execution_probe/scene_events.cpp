@@ -112,6 +112,21 @@ void ProbeRenderServerDisplayQuery(GuestSessionState &session)
 
 namespace {
 
+void *FindTextFirstResponder(GuestSceneCalls &calls, void *view, unsigned depth, unsigned &remaining)
+{
+    if (!view || depth > 40 || remaining == 0) return nullptr;
+    --remaining;
+    if (calls.callCount(view, "isFirstResponder") && calls.lookup(view, "insertText:") &&
+            calls.lookup(view, "deleteBackward")) return view;
+    void *children = calls.callObject(view, "subviews");
+    const auto count = std::min<unsigned long>(calls.callCount(children, "count"), 512);
+    for (unsigned long i = 0; i < count; ++i) {
+        void *child = calls.callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+        if (void *found = FindTextFirstResponder(calls, child, depth + 1, remaining)) return found;
+    }
+    return nullptr;
+}
+
 bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
 {
     if (!HasPendingGuestTouch()) return false;
@@ -124,10 +139,79 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
         std::chrono::duration_cast<std::chrono::nanoseconds>(until.time_since_epoch()).count()),
         std::memory_order_release);
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
+    unsigned remaining = 2048;
+    void *responder = session.guestTextTarget;
+    if (responder && calls.callObject(responder, "window") != window) {
+        calls.callObject(responder, "release");
+        responder = session.guestTextTarget = nullptr;
+        std::lock_guard<std::mutex> lock(session.guestTextMutex);
+        session.guestTextEvents.clear();
+        session.guestTextFocused.store(false, std::memory_order_release);
+    }
+    if (!responder) responder = FindTextFirstResponder(calls, window, 0, remaining);
+    const bool focused = responder != nullptr;
+    const bool previous = session.guestTextFocused.exchange(focused, std::memory_order_acq_rel);
+    if (previous != focused) {
+        const char *name = responder ? calls.getClassName(calls.getObjectClass(responder)) : "none";
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+            "guest=%{public}llu textFocus=%{public}d class=%{public}s",
+            (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown");
+    }
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     hm_frame_schedule_request(session.frameSchedule);
     return true;
 }
+
+bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
+{
+    std::deque<GuestTextEvent> events;
+    {
+        std::lock_guard<std::mutex> lock(session.guestTextMutex);
+        events.swap(session.guestTextEvents);
+    }
+    if (events.empty()) return false;
+    auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    void *target = session.guestTextTarget;
+    if (!target || !window || calls.callObject(target, "window") != window) return false;
+    for (const auto &event : events) {
+        if (event.operation == 2 || event.operation == 3) {
+            if (event.operation == 3) {
+                void *delegate = calls.callObject(target, "delegate");
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput", "submit delegate=%{public}s responds=%{public}d",
+                    delegate ? calls.getClassName(calls.getObjectClass(delegate)) : "none",
+                    int(delegate && calls.lookup(delegate, "textFieldShouldReturn:")));
+                if (delegate && calls.lookup(delegate, "textFieldShouldReturn:"))
+                    calls.callObjects(delegate, "textFieldShouldReturn:", target);
+            }
+            calls.callObject(target, "release");
+            session.guestTextTarget = nullptr;
+            std::lock_guard<std::mutex> lock(session.guestTextMutex);
+            session.guestTextEvents.clear();
+            session.guestTextFocused.store(false, std::memory_order_release);
+            break;
+        }
+        if (event.operation == 0) {
+            void *string = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+                const_cast<char *>(event.text.c_str()));
+            if (string) calls.callObjects(target, "insertText:", string);
+        } else if (event.operation == 1) {
+            for (int32_t i = 0; i < event.count; ++i) calls.callObject(target, "deleteBackward");
+        }
+        // Text entered without UIKit's keyboard still needs the control's
+        // editing-changed action so SwiftUI and target/action observers see it.
+        if (calls.lookup(target, "sendActionsForControlEvents:"))
+            calls.callObjects(target, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 17));
+
+    }
+    session.sceneNeedsFrame.store(true, std::memory_order_release);
+    session.guestTapCompleted.store(true, std::memory_order_release);
+    hm_frame_schedule_arm_touch(session.frameSchedule);
+    return true;
+}
+
+}
+
+namespace {
 
 void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsigned depth = 0)
 {
@@ -244,13 +328,14 @@ void InspectNavigationTransition(GuestSceneCalls &calls, void *controller, unsig
 
 void ReapplyGuestSafeArea(GuestSceneCalls &calls, void *controller)
 {
-    using Edges = struct { double top, left, bottom, right; };
-    if (const auto getter = calls.lookup(controller, "safeAreaInsets")) {
-        using ReadEdges = Edges (*)(void *, void *);
-        const auto safe = reinterpret_cast<ReadEdges>(getter)(controller, calls.selector("safeAreaInsets"));
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNavigation",
-            "Root safe area top=%{public}f bottom=%{public}f", safe.top, safe.bottom);
-    }
+    if (!controller) return;
+    auto &session = CurrentSession();
+    const auto setter = calls.lookup(controller, "setAdditionalSafeAreaInsets:");
+    if (!setter) return;
+    using SetInsets = void (*)(void *, void *, double, double, double, double);
+    reinterpret_cast<SetInsets>(setter)(controller, calls.selector("setAdditionalSafeAreaInsets:"),
+        session.g_safeTop.load(std::memory_order_acquire), session.g_safeLeft.load(std::memory_order_acquire),
+        session.g_safeBottom.load(std::memory_order_acquire), session.g_safeRight.load(std::memory_order_acquire));
 }
 
 void PrepareNavigationObservation(GuestSceneCalls &calls, void *window)
@@ -584,6 +669,16 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     session->sceneEventCallbacks.fetch_add(1, std::memory_order_relaxed);
     session->sceneEventDispatching = true;
     GuestSceneCalls calls;
+    if (session->guestSafeAreaDirty.exchange(false, std::memory_order_acq_rel)) {
+        auto *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
+        if (window) {
+            ReapplyGuestSafeArea(calls, calls.callObject(window, "rootViewController"));
+            session->sceneNeedsFrame.store(true, std::memory_order_release);
+            hm_frame_schedule_request(session->frameSchedule);
+        } else {
+            session->guestSafeAreaDirty.store(true, std::memory_order_release);
+        }
+    }
     if (session->sceneVisibilityTarget) {
         bool visible;
         {
@@ -595,7 +690,8 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
             session->scenePublishedVisible = visible;
         }
     }
-    const bool delivered = DispatchSceneTouches(*session, calls);
+    const bool deliveredTouch = DispatchSceneTouches(*session, calls);
+    const bool delivered = DispatchSceneText(*session, calls) || deliveredTouch;
     // A display-driver wake with no touch pending is a refresh tick: let the
     // timer callbacks that just became due (and any label invalidation they
     // caused) reach the screen. Same guarded path a touch uses.
@@ -682,6 +778,8 @@ void InstallGuestSceneEventSource()
             !containsSource || !commonModes || !*commonModes || !session.g_activeProcess) return;
     void *loop = getCurrent();
     if (!loop || loop != getMain()) return;
+    StartSamplerWatchdog();
+    gSamplerTid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
     MachPortContext context {0, &session, nullptr, nullptr, nullptr};
     uint8_t shouldFreeInfo = 0;
     const auto callback = reinterpret_cast<Callback>(hm_pac_sign_pointer(
@@ -722,6 +820,7 @@ void InstallGuestSceneEventSource()
                 auto *context = static_cast<DriverContext *>(raw);
                 auto &session = *context->session;
                 uint64_t lastPost = 0;
+                bool armed = false;
                 while (!session.stopRequested.load(std::memory_order_acquire)) {
                     struct timespec pause {};
                     pause.tv_sec = 0;
@@ -736,6 +835,9 @@ void InstallGuestSceneEventSource()
                     if (session.sceneDisplayDriverPosts.load(std::memory_order_relaxed) - lastPost > 2) continue;
                     if (hm_process_post_scene_event(process)) {
                         lastPost = session.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (!armed) {
+                            armed = true;
+                        }
                     }
                 }
                 return nullptr;

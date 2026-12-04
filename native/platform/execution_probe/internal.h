@@ -272,9 +272,13 @@ bool InAppCode(uintptr_t address);
 void MarkAppCodeExecuted(uintptr_t address);
 bool DispatchDarwinTrap(int number, void *context);
 void ProbeSignal(int number, siginfo_t *info, void *context);
+bool DispatchGuestTlsBreakpoint(void *, uint32_t);
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept;
 // Logging-only SIGUSR2 PC sampler for pure-compute spin loops (no traps).
 void InstallSampleSignalHandler();
+extern std::atomic<pid_t> gSamplerTid;
+void StartSamplerWatchdog();
+void MarkSamplerProgress();
 uint64_t GuestObjcRuntimeSymbol(const char *name);
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 void RestoreExceptionObserver();

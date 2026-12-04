@@ -65,8 +65,8 @@ fn mach_map_error(result: u32) -> u32 {
 ///
 /// Executable memory remains reserved for signed AOT images. Anonymous
 /// mappings use the existing VM callback; file-backed mappings resolve only a
-/// guest-owned descriptor and ask the native layer to create a private host
-/// mapping. Fixed mappings, shared writable files and JIT requests stay
+/// guest-owned descriptor and ask the native layer for a private or read-only
+/// shared host mapping. Fixed mappings, shared writable files and JIT requests stay
 /// explicit unsupported calls.
 pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
     let a = frame.arguments;
@@ -111,11 +111,16 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         };
         return Some(if error == 0 { Ok(address) } else { Err(error) });
     }
-    if flags & MAP_SHARED != 0 || flags & 3 != MAP_PRIVATE {
-        return Some(Err(22)); // This runtime supports private mappings only.
+    let sharing = flags & 3;
+    if sharing != MAP_PRIVATE && sharing != MAP_SHARED {
+        return Some(Err(22));
+    }
+    // Writable shared mappings need coordinated file mutation semantics.
+    if sharing == MAP_SHARED && (protection & 2 != 0 || flags & MAP_ANON != 0) {
+        return Some(Err(45));
     }
     let allowed =
-        MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
+        MAP_SHARED | MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
     if flags & !allowed != 0 {
         return Some(Err(45));
     }
@@ -153,6 +158,7 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
             &mut address,
             size,
             protection,
+            sharing,
             host_fd,
             offset,
         )
@@ -338,10 +344,12 @@ mod tests {
         address: *mut u64,
         size: u64,
         protection: u32,
+        flags: u32,
         host_fd: i32,
         offset: u64,
     ) -> u32 {
         let host = &mut *(context as *mut MappingHost);
+        host.flags = flags;
         host.file_calls += 1;
         host.size = size;
         host.protection = protection;
@@ -386,6 +394,13 @@ mod tests {
             (host.size, host.protection, host.host_fd, host.offset),
             (0x92000, 1, 91, 0x8000)
         );
+        let mut shared = mmap_frame(0, 0x4000, 1, 1, guest as u64, 0);
+        assert!(process.dispatch(&mut shared));
+        assert_eq!(shared.result, [0x7100_0000, 0]);
+        assert_eq!(host.flags, MAP_SHARED);
+        let mut writable = mmap_frame(0, 0x4000, 3, 1, guest as u64, 0);
+        assert!(process.dispatch(&mut writable));
+        assert_eq!(writable.result, [45, 0]);
     }
 
     unsafe extern "C" fn aot_map_file(
@@ -399,7 +414,7 @@ mod tests {
     ) -> u32 {
         let host = &mut *(context as *mut MappingHost);
         host.flags = flags;
-        map_file(context, address, size, protection, host_fd, offset)
+        map_file(context, address, size, protection, flags, host_fd, offset)
     }
 
     #[test]
@@ -456,7 +471,7 @@ mod tests {
         process.vm_map = Some(vm_map);
         for (protection, flags, fd, error) in [
             (5, 0x1002, 0, 45),
-            (1, 0x1001, 0, 22),
+            (1, 0x1001, 0, 45),
             (1, 0x1012, 0, 45),
             (1, 0x40002, 99, 9),
             (1, 0x20000002, 3, 45),

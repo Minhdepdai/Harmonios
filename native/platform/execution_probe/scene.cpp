@@ -892,6 +892,11 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             callObject(hostDisplay, "release");
                         }
                     }
+                    // FrontBoard accepts the system appearance before the scene
+                    // connects. Republishing it on a connected synthetic scene
+                    // can reenter FrontBoard's settings coalescing.
+                    const int32_t style = CurrentSession().interfaceStyle.load(std::memory_order_acquire);
+                    if (style != 0) PublishGuestInterfaceStyle(*this, fbsScene, style);
                     void *transitionClass = callObject(specification, "transitionContextClass");
                     void *transition = transitionClass ? callObject(transitionClass, "new") : nullptr;
                     void *actions = callObject(getClass("NSSet"), "set");

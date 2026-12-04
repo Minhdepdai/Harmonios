@@ -57,6 +57,17 @@ def main():
     environment['PATH'] = str(DEVECO / 'tools/node/bin') + ':' + environment['PATH']
     environment['JAVA_HOME'] = str(DEVECO / 'jbr/Contents/Home')
     environment['HARMONIOS_TOOLS_BINARY'] = str(ROOT / 'artifacts/bin/harmonios')
+    snapshot_candidate = os.environ.get('HM_CA_SNAPSHOT_CANDIDATE')
+    if snapshot_candidate:
+        environment['HM_CA_SNAPSHOT_CANDIDATE'] = snapshot_candidate.strip('"')
+    cmake_build = ROOT / 'hmruntime/.cxx/default/default/debug/arm64-v8a'
+    cache = cmake_build / 'CMakeCache.txt'
+    if cache.exists():
+        subprocess.run([
+            str(DEVECO / 'sdk/default/openharmony/native/build-tools/cmake/bin/cmake'),
+            '-U', 'HM_CA_SNAPSHOT_CANDIDATE', str(cmake_build),
+        ], env=environment, check=True, stdout=(output / 'cmake-reconfigure.log').open('w'),
+            stderr=subprocess.STDOUT)
     with (output / 'build.log').open('w') as log:
         process = subprocess.Popen(command, cwd=ROOT, env=environment, stdout=log,
                                    stderr=subprocess.STDOUT, start_new_session=True)
@@ -83,6 +94,11 @@ def main():
             save()
             raise RuntimeError('source changed during build; do not deploy this candidate')
     hsp = ROOT / 'hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp'
+    build_ninja = cmake_build / 'build.ninja'
+    if snapshot_candidate:
+        expected = 'HM_CA_SNAPSHOT_CANDIDATE=\\"' + snapshot_candidate.strip('"') + '\\"'
+        if expected not in build_ninja.read_text():
+            raise RuntimeError('build.ninja does not contain the requested snapshot candidate')
     with zipfile.ZipFile(hsp) as archive:
         info = json.loads(archive.read('module.json'))
         assert (info['app']['bundleName'], info['app']['versionCode'], info['module']['name']) == (

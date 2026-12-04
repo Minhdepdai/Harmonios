@@ -61,6 +61,7 @@ HmProbeResult hm_start_private_dyld(const HmTargetDescriptor *,const uint8_t *ex
 HmProbeResult hm_start_cached_dyld(const void *appHeader, const std::string &executable, const std::string &sysroot);
 extern "C" int HmProbeUiScene();
 extern "C" int hm_safe_probe_ui_scene();
+extern "C" void hm_set_guest_interface_style(int32_t style);
 extern "C" void hm_set_guest_safe_area(double top, double left, double bottom, double right);
 extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y);
 extern "C" void hm_guest_surface_geometry_changed(double pixelRatio);

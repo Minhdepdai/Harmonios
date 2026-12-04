@@ -27,7 +27,9 @@ mod signals;
 mod sysctl;
 mod threads;
 mod time;
-pub use threads::{DynamicThreadStart, DynamicThreadState};
+pub use threads::{
+    hm_process_attach_thread, hm_process_detach_thread, DynamicThreadStart, DynamicThreadState,
+};
 mod ulock;
 mod workloop_sync;
 mod workqueue;
@@ -42,7 +44,7 @@ pub type CopyIn = unsafe extern "C" fn(*const c_void, u64, *mut u8, usize) -> u3
 pub type Clock = unsafe extern "C" fn(*const c_void, u32, *mut u64) -> u32;
 pub type Console = unsafe extern "C" fn(*const c_void, u32, *const u8, usize);
 pub type VmMap = unsafe extern "C" fn(*const c_void, *mut u64, u64, u64, u32, u32) -> u32;
-pub type MapFile = unsafe extern "C" fn(*const c_void, *mut u64, u64, u32, i32, u64) -> u32;
+pub type MapFile = unsafe extern "C" fn(*const c_void, *mut u64, u64, u32, u32, i32, u64) -> u32;
 pub type AotMapFile = unsafe extern "C" fn(*const c_void, *mut u64, u64, u32, u32, i32, u64) -> u32;
 pub type Fcntl = unsafe extern "C" fn(*const c_void, i32, u32, u64) -> u32;
 pub type VmRemap = unsafe extern "C" fn(
@@ -68,6 +70,8 @@ pub type ReadDirectory =
     unsafe extern "C" fn(*const c_void, i32, *mut u8, usize, *mut usize, *mut i64) -> u32;
 pub type FileRead =
     unsafe extern "C" fn(*const c_void, i32, *mut u8, usize, i64, *mut usize) -> u32;
+pub type FileReadInto =
+    unsafe extern "C" fn(*const c_void, i32, u64, usize, i64, *mut usize) -> u32;
 pub type FileWrite =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, i64, *mut usize) -> u32;
 pub type FileMutate =
@@ -188,6 +192,7 @@ pub struct Process {
     pub(crate) file_stat: Option<FileStat>,
     pub(crate) read_directory: Option<ReadDirectory>,
     pub(crate) file_read: Option<FileRead>,
+    pub(crate) file_read_into: Option<FileReadInto>,
     pub(crate) file_write: Option<FileWrite>,
     pub(crate) file_mutate: Option<FileMutate>,
     file_sync: Option<FileSync>,
@@ -360,6 +365,7 @@ impl Process {
             file_stat: None,
             read_directory: None,
             file_read: None,
+            file_read_into: None,
             file_write: None,
             file_mutate: None,
             file_sync: None,
@@ -2311,6 +2317,19 @@ pub unsafe extern "C" fn hm_process_set_file_io(
     if let Some(process) = process.as_mut() {
         process.file_read = read;
         process.file_seek = seek;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution. The callback writes into guest memory
+/// at the supplied address and must reject addresses it cannot write.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_file_read_into(
+    process: *mut Process,
+    read: Option<FileReadInto>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.file_read_into = read;
     }
 }
 

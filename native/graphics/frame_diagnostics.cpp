@@ -127,3 +127,12 @@ std::string hm_frame_diagnostics_for_session(uint64_t session_id, size_t max_cou
     result.resize(hm_rust_frame_snapshot(session_id, true, max_count, result.data()));
     return FrameJson(result, hm_rust_frame_session_total(session_id));
 }
+
+extern "C" size_t hm_rust_frame_timeline(uint64_t session_id, bool filter_session,
+    size_t capacity, HmFrameTimelineEntry *out);
+
+size_t hm_frame_diagnostics_timeline(uint64_t session_id,
+    HmFrameTimelineEntry *out, size_t capacity) {
+    if (!out || !capacity) return 0;
+    return hm_rust_frame_timeline(session_id, true, capacity, out);
+}

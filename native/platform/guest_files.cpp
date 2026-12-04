@@ -233,6 +233,7 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
     std::memcpy(guest, bytes, length);
     int descriptor = -1;
     const uint32_t error = OpenConfined(image, guest, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, &descriptor);
+
     if (error) return error;
     const int result = fstat(descriptor, &info);
     const int statError = errno;
@@ -247,6 +248,28 @@ extern "C" uint32_t hm_guest_file_read(const void *, int32_t descriptor,
 {
     if (!count || (!output && size)) return 14;
     if (offset < -1) return 22;
+    const ssize_t result = offset == -1 ? read(descriptor, output, size) :
+        pread(descriptor, output, size, static_cast<off_t>(offset));
+    if (result < 0) return DarwinError(errno);
+    *count = static_cast<size_t>(result);
+    return 0;
+}
+
+extern "C" uint32_t hm_guest_file_read_into(const void *context, int32_t descriptor,
+    uint64_t address, size_t size, int64_t offset, size_t *count)
+{
+    if (!count || (!address && size)) return 14;
+    if (offset < -1) return 22;
+    if (size > (1u << 30)) return 22;
+    // A guest buffer may end inside a mapping or cover a range that the
+    // guest view cannot write as one block. Darwin read() reports the bytes
+    // it could store and stops there, so shorten the request instead of
+    // failing the call.
+    while (size && !hm_guest_range_writable(context, address, size)) {
+        size /= 2;
+    }
+    if (!size) return 14;
+    auto *output = reinterpret_cast<uint8_t *>(address);
     const ssize_t result = offset == -1 ? read(descriptor, output, size) :
         pread(descriptor, output, size, static_cast<off_t>(offset));
     if (result < 0) return DarwinError(errno);

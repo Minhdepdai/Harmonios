@@ -84,6 +84,7 @@ export interface GuestSurfaceOptions {
   dataRoot?: string;
   id: string; width: number; height: number; pixelRatio: number;
   top: number; left: number; bottom: number; right: number; visible: boolean;
+  interfaceStyle?: number;
 }
 export interface GuestTargetDescriptor { readonly __nativeGuestTarget: boolean; }
 export interface LoadedGuestRuntime { runtime: RuntimeExports; descriptor: GuestTargetDescriptor; }
@@ -94,6 +95,8 @@ export interface RuntimeExports {
   attachGuestSessionSurface: (handle: number, id: string, width: number, height: number, pixelRatio: number) => RenderSurfaceResult;
   detachGuestSessionSurface: (handle: number) => RenderSurfaceResult;
   setGuestSessionVisible: (handle: number, visible: boolean) => RenderSurfaceResult;
+  setGuestSessionInterfaceStyle: (handle: number, style: number) => boolean;
+  setGuestInterfaceStyle: (style: number) => boolean;
   setGuestSessionSafeArea: (handle: number, top: number, left: number, bottom: number, right: number) => RenderSurfaceResult;
   stopGuestSession: (handle: number) => Promise<boolean>;
   getGuestSessionState: (handle: number, sampleRoot?: boolean) => string;

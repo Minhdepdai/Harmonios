@@ -101,7 +101,8 @@ void InstallBreakpointRoute(GuestSignalHandler handler, GuestBreakpointFilter fi
     const auto result = syscall(SYS_rt_sigaction, SIGTRAP, &action, nullptr, sizeof(action.mask));
     OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
         "Guest TLS breakpoint route installed=%{public}d scope=%{public}s", int(result == 0),
-        scope == 3 ? "continuous-updates" : scope == 2 ? "native-input" : "before-first-apple-frame");
+        GuestBreakpointScope() == 3 ? "continuous-updates" :
+        GuestBreakpointScope() == 2 ? "native-input" : "before-first-apple-frame");
 }
 #endif
 }

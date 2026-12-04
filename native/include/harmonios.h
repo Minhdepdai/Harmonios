@@ -70,7 +70,7 @@ void hm_process_set_console(HmProcess *process, HmConsole callback);
 void hm_process_set_clock(HmProcess *process, HmClock callback);
 typedef uint32_t (*HmVmMap)(const void *, uint64_t *, uint64_t, uint64_t, uint32_t, uint32_t);
 void hm_process_set_vm_map(HmProcess *process, HmVmMap callback);
-typedef uint32_t (*HmMapFile)(const void *, uint64_t *, uint64_t, uint32_t, int32_t, uint64_t);
+typedef uint32_t (*HmMapFile)(const void *, uint64_t *, uint64_t, uint32_t, uint32_t, int32_t, uint64_t);
 void hm_process_set_map_file(HmProcess *process, HmMapFile callback);
 typedef uint32_t (*HmAotMapFile)(const void *, uint64_t *, uint64_t, uint32_t, uint32_t, int32_t, uint64_t);
 void hm_process_set_aot_map_file(HmProcess *process, HmAotMapFile callback);
@@ -128,8 +128,10 @@ typedef uint32_t (*HmNetPoll)(const void *, HmNetPollFd *, size_t, int32_t, uint
 void hm_process_set_network_readiness(HmProcess *process,
     HmNetSocketError socket_error, HmNetPoll poll);
 typedef uint32_t (*HmFileRead)(const void *, int32_t, uint8_t *, size_t, int64_t, size_t *);
+typedef uint32_t (*HmFileReadInto)(const void *, int32_t, uint64_t, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileSeek)(const void *, int32_t, int64_t, uint32_t, int64_t *);
 void hm_process_set_file_io(HmProcess *process, HmFileRead read, HmFileSeek seek);
+void hm_process_set_file_read_into(HmProcess *process, HmFileReadInto read);
 typedef uint32_t (*HmFileWrite)(const void *, int32_t, const uint8_t *, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileMutate)(const void *, uint32_t, const uint8_t *, size_t,
     const uint8_t *, size_t, uint32_t);

@@ -109,15 +109,15 @@ bool InstallGuestLocalRendering(GuestSceneCalls &calls)
     return rendersLocally;
 }
 
-struct VisibilitySettingsBlock {
+struct SceneSettingsBlock {
     void *isa;
     uint32_t flags, reserved;
-    void (*invoke)(VisibilitySettingsBlock *, void *, void *);
+    void (*invoke)(SceneSettingsBlock *, void *, void *);
     WorkspaceBlockDescriptor *descriptor;
-    bool visible;
+    int32_t value;
 };
 
-static void SetGuestVisibility(VisibilitySettingsBlock *block, void *settings, void *)
+static void SetGuestVisibility(SceneSettingsBlock *block, void *settings, void *)
 {
     GuestSceneCalls calls;
     using SetBool = void (*)(void *, void *, bool);
@@ -125,21 +125,48 @@ static void SetGuestVisibility(VisibilitySettingsBlock *block, void *settings, v
         if (auto imp = calls.lookup(settings, name))
             reinterpret_cast<SetBool>(imp)(settings, calls.selector(name), value);
     };
-    set("setForeground:", block->visible);
-    set("setOccluded:", !block->visible);
+    set("setForeground:", block->value != 0);
+    set("setOccluded:", block->value == 0);
+}
+
+static void SetGuestInterfaceStyle(SceneSettingsBlock *block, void *settings, void *)
+{
+    GuestSceneCalls calls;
+    constexpr auto name = "setUserInterfaceStyle:";
+    if (auto setter = calls.lookup(settings, name)) {
+        using Setter = void (*)(void *, void *, int64_t);
+        reinterpret_cast<Setter>(setter)(settings, calls.selector(name), block->value);
+    }
+}
+
+static void *UpdateGuestSceneSettings(GuestSceneCalls &calls, void *scene, int32_t value,
+    void (*update)(SceneSettingsBlock *, void *, void *))
+{
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym || !calls.lookup(scene, "updateSettings:")) return nullptr;
+    void *isa = dlsym(reinterpret_cast<void *>(intptr_t(-2)), "_NSConcreteStackBlock");
+    if (!isa) return nullptr;
+    WorkspaceBlockDescriptor descriptor {0, sizeof(SceneSettingsBlock)};
+    SceneSettingsBlock block {isa, 0, 0, update, &descriptor, value};
+    calls.callObjects(scene, "updateSettings:", &block);
+    return calls.callObject(scene, "settings");
+}
+
+bool PublishGuestInterfaceStyle(GuestSceneCalls &calls, void *scene, int32_t style)
+{
+    void *settings = UpdateGuestSceneSettings(calls, scene, style, SetGuestInterfaceStyle);
+    const auto readback = calls.callCount(settings, "userInterfaceStyle");
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Guest scene appearance: guest=%{public}llu requested=%{public}d readback=%{public}lu",
+        (unsigned long long)CurrentSession().logicalPid, style, readback);
+    return calls.lookup(settings, "userInterfaceStyle") && readback == static_cast<unsigned long>(style);
 }
 
 bool PublishGuestVisibility(GuestSceneCalls &calls, void *scene, bool visible)
 {
-    using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
-    if (!dlsym || !calls.lookup(scene, "updateSettings:")) return false;
-    void *isa = dlsym(reinterpret_cast<void *>(intptr_t(-2)), "_NSConcreteStackBlock");
-    if (!isa) return false;
-    WorkspaceBlockDescriptor descriptor {0, sizeof(VisibilitySettingsBlock)};
-    VisibilitySettingsBlock block {isa, 0, 0, SetGuestVisibility, &descriptor, visible};
-    calls.callObjects(scene, "updateSettings:", &block);
-    void *settings = calls.callObject(scene, "settings");
+    void *settings = UpdateGuestSceneSettings(calls, scene, visible, SetGuestVisibility);
+    if (!settings) return false;
     const auto foreground = calls.callCount(settings, "isForeground");
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Guest scene visibility: guest=%{public}llu requested=%{public}d foreground=%{public}lu",

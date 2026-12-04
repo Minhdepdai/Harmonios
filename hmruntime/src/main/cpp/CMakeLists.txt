@@ -31,11 +31,14 @@ endif()
 set(HM_CARGO_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust")
 set(HM_RUST_LIBRARY "${HM_CARGO_DIR}/${HM_RUST_TARGET}/release/libharmonios_runtime.a")
 file(GLOB_RECURSE HM_RUST_SOURCES CONFIGURE_DEPENDS "${HM_ROOT}/runtime/src/*.rs")
+file(GLOB_RECURSE HM_METAL_SOURCES CONFIGURE_DEPENDS
+    "${HM_ROOT}/external_refs/metal2vulkan/crates/*/src/*.rs"
+    "${HM_ROOT}/external_refs/metal2vulkan/crates/*/Cargo.toml")
 add_custom_command(OUTPUT "${HM_RUST_LIBRARY}"
     COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${HM_CARGO_DIR}"
         "${CARGO_EXECUTABLE}" build --manifest-path "${HM_ROOT}/runtime/Cargo.toml"
         --target "${HM_RUST_TARGET}" --release --lib --locked
-    DEPENDS ${HM_RUST_SOURCES} "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
+    DEPENDS ${HM_RUST_SOURCES} ${HM_METAL_SOURCES} "${HM_ROOT}/runtime/Cargo.toml" "${HM_ROOT}/runtime/Cargo.lock"
     COMMENT "Building Rust Mach-O runtime for ${HM_RUST_TARGET}" VERBATIM)
 add_custom_target(harmonios_rust_build DEPENDS "${HM_RUST_LIBRARY}")
 add_library(harmonios_runtime STATIC IMPORTED)

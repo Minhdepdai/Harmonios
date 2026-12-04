@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 const MAX_RECENT: usize = 64;
 const MAX_VALID: usize = 4096;
 const MAX_SESSIONS: usize = 64;
+const MAX_TIMELINE: usize = 4096;
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 
@@ -104,10 +105,27 @@ impl Progress {
 struct Diagnostics {
     recent: VecDeque<FrameRecord>,
     valid: VecDeque<FrameRecord>,
+    timeline: VecDeque<TimelineEntry>,
     sessions: HashMap<u64, Progress>,
     lifetime: Progress,
     total: u64,
     saturated: bool,
+}
+
+/// One presented frame, recorded without touching the pixels.
+///
+/// The pixel metrics above are sampled, so a transition that presents
+/// hundreds of frames only keeps a few of them. The frame rate of a
+/// transition needs every presented frame, with its sequence and its
+/// timestamp, so those are recorded separately and cheaply.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimelineEntry {
+    pub sequence: u64,
+    pub session_id: u64,
+    pub timestamp_ns: u64,
+    pub presented: bool,
+    pub replayed: bool,
 }
 
 static DIAGNOSTICS: std::sync::LazyLock<std::sync::Mutex<Diagnostics>> =
@@ -135,6 +153,16 @@ impl Diagnostics {
         frame.sequence = self.total;
         if let Some(session) = self.session(frame.session_id) {
             session.recorded += 1;
+        }
+        self.timeline.push_back(TimelineEntry {
+            sequence: frame.sequence,
+            session_id: frame.session_id,
+            timestamp_ns: frame.timestamp_ns,
+            presented: frame.presented,
+            replayed: frame.replayed,
+        });
+        if self.timeline.len() > MAX_TIMELINE {
+            self.timeline.pop_front();
         }
         self.recent.push_back(frame);
         if self.recent.len() > MAX_RECENT {
@@ -306,6 +334,39 @@ pub extern "C" fn hm_rust_frame_session_total(id: u64) -> u64 {
         .sessions
         .get(&id)
         .map_or(0, |session| session.recorded)
+}
+
+/// Copies the presented-frame timeline of one session into `out`.
+///
+/// The entries are ordered by sequence. Only presented frames are
+/// returned, because the timeline exists to measure when the user saw
+/// something.
+///
+/// # Safety
+/// `out` must have space for `capacity` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hm_rust_frame_timeline(
+    session_id: u64,
+    filter_session: bool,
+    capacity: usize,
+    out: *mut TimelineEntry,
+) -> usize {
+    if out.is_null() || capacity == 0 {
+        return 0;
+    }
+    let diagnostics = lock();
+    let output = unsafe { std::slice::from_raw_parts_mut(out, capacity) };
+    let selected: Vec<_> = diagnostics
+        .timeline
+        .iter()
+        .filter(|entry| entry.presented && !entry.replayed)
+        .filter(|entry| !filter_session || entry.session_id == session_id)
+        .collect();
+    let start = selected.len().saturating_sub(capacity);
+    for (index, entry) in selected[start..].iter().enumerate() {
+        output[index] = **entry;
+    }
+    selected.len() - start
 }
 
 #[cfg(test)]

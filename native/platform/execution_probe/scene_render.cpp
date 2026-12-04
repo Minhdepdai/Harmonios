@@ -21,8 +21,10 @@ namespace hm::probe {
 // /proc/self/task/<tid>/stat and, on sustained burn, sends logging-only
 // SIGUSR2 PC samples (SampleSignalHandler in signal.cpp).
 // ---------------------------------------------------------------------------
-namespace {
 std::atomic<pid_t> gSamplerTid {0};
+std::atomic<uint64_t> gSamplerProgressNs {0};
+
+namespace {
 std::atomic<bool> gSamplerRunning {false};
 
 uint64_t SamplerThreadTicks(pid_t tid)
@@ -66,6 +68,7 @@ void SamplerWatchdog()
     gSamplerRunning.store(true, std::memory_order_release);
     uint64_t previousTicks = 0;
     int incidentSamples = 0;
+    uint64_t lastStallSampleNs = 0;
     for (;;) {
         usleep(700 * 1000);
         const pid_t tid = gSamplerTid.load(std::memory_order_acquire);
@@ -94,8 +97,23 @@ void SamplerWatchdog()
         } else {
             incidentSamples = 0;
         }
+        timespec now {};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t nowNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
+        const uint64_t progressNs = gSamplerProgressNs.load(std::memory_order_acquire);
+        const bool noFirstFrame = CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0;
+        if (noFirstFrame && nowNs - progressNs > 10'000'000'000ULL &&
+                nowNs - lastStallSampleNs > 2'000'000'000ULL) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "StallSample tid=%{public}d noProgressMs=%{public}llu",
+                tid, (unsigned long long)((nowNs - progressNs) / 1000000ULL));
+            syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
+            lastStallSampleNs = nowNs;
+        }
     }
 }
+
+} // namespace
 
 void StartSamplerWatchdog()
 {
@@ -105,7 +123,14 @@ void StartSamplerWatchdog()
         std::thread(SamplerWatchdog).detach();
     });
 }
-} // namespace
+
+void MarkSamplerProgress()
+{
+    timespec now {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    gSamplerProgressNs.store(uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec,
+        std::memory_order_release);
+}
 
 void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, const HmCacheImage *, uint64_t)
 {
@@ -422,6 +447,44 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                 "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
                 type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
+            const bool hostText = targetView && lookup(targetView, "insertText:") &&
+                lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
+                callCount(targetView, "canBecomeFirstResponder");
+            if (phase == 0 && !hostText && CurrentSession().guestTextTarget) {
+                callObject(CurrentSession().guestTextTarget, "release");
+                CurrentSession().guestTextTarget = nullptr;
+                std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
+                CurrentSession().guestTextEvents.clear();
+                CurrentSession().guestTextFocused.store(false, std::memory_order_release);
+            }
+            if (phase == 3 && hostText && CurrentSession().guestTextTarget != targetView) {
+                if (CurrentSession().guestTextTarget) callObject(CurrentSession().guestTextTarget, "release");
+                CurrentSession().guestTextTarget = callObject(targetView, "retain");
+                {
+                    std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
+                    CurrentSession().guestTextEvents.clear();
+                    CurrentSession().guestTextFocused.store(CurrentSession().guestTextTarget != nullptr, std::memory_order_release);
+                }
+                void *delegate = callObject(targetView, "delegate");
+                const char *name = delegate ? getClassName(getObjectClass(delegate)) : "none";
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+                    "candidate delegate=%{public}s begin=%{public}d change=%{public}d controls=%{public}lu",
+                    name ? name : "unknown", int(delegate && lookup(delegate, "textFieldDidBeginEditing:")),
+                    int(delegate && lookup(delegate, "textFieldDidChangeSelection:")), callCount(targetView, "allControlEvents"));
+                if (delegate && lookup(delegate, "textFieldDidBeginEditing:"))
+                    callObjects(delegate, "textFieldDidBeginEditing:", targetView);
+                if (lookup(targetView, "sendActionsForControlEvents:"))
+                    callObjects(targetView, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 16));
+            }
+            if (phase == 3 && targetView) {
+                const char *name = getClassName(getObjectClass(targetView));
+                if (name && std::strstr(name, "Text"))
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+                        "before dispatch class=%{public}s insert=%{public}d delete=%{public}d setText=%{public}d canFocus=%{public}lu focused=%{public}lu",
+                        name, int(lookup(targetView, "insertText:") != nullptr),
+                        int(lookup(targetView, "deleteBackward") != nullptr), int(lookup(targetView, "setText:") != nullptr),
+                        callCount(targetView, "canBecomeFirstResponder"), callCount(targetView, "isFirstResponder"));
+            }
 
 #ifdef HM_INPUT_DIAGNOSTICS
             const auto auditGestures = [&](const char *stage, uint64_t sourceNs) {
@@ -493,11 +556,20 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 }
             };
             if (phase != 1) auditGestures("before", timestampNs);
-            callObjects(application, "sendEvent:", event);
+            if (!hostText) callObjects(application, "sendEvent:", event);
             if (phase != 1) auditGestures("after", timestampNs);
 #else
-            callObjects(application, "sendEvent:", event);
+            if (!hostText) callObjects(application, "sendEvent:", event);
 #endif
+            if (phase == 3 && targetView) {
+                const char *targetName = getClassName(getObjectClass(targetView));
+                if (targetName && std::strstr(targetName, "Text"))
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+                        "text target class=%{public}s insert=%{public}d delete=%{public}d canFocus=%{public}lu focused=%{public}lu",
+                        targetName, int(lookup(targetView, "insertText:") != nullptr),
+                        int(lookup(targetView, "deleteBackward") != nullptr),
+                        callCount(targetView, "canBecomeFirstResponder"), callCount(targetView, "isFirstResponder"));
+            }
             // UIApplication owns window, responder and gesture delivery.
             // Replaying the same touch through each of those layers creates
             // duplicate began sequences and corrupts recognizer touch counts.
@@ -885,6 +957,9 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
         }
         if (cfRelease) cfRelease(str);
     }
+
+
+
 }
 
 void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCacheImage *guest, uint64_t base)
@@ -896,6 +971,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
     };
     const auto inspectMark = [&](const char *stage, uint64_t startedNs) {
         const uint64_t now = inspectNow();
+        MarkSamplerProgress();
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosBenchmark",
             "scene.%{public}s ns=%{public}llu elapsedMs=%{public}.3f",
             stage, (unsigned long long)now, (now - startedNs) / 1000000.0);
@@ -1422,6 +1498,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
 #endif
         inspectMark("inspectReady", inspectContentStartedNs);
         inspectMark("layout", inspectContentStartedNs);
+        MarkSamplerProgress();
         uiSnapshot.stage = 9;
         // SwiftUI has already installed its root view by this point. Do not
         // replay appearance callbacks or move its root view between parents;
@@ -1502,12 +1579,16 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         }
 #endif
         if (rootView) {
+            inspectMark("rootBackground", inspectContentStartedNs);
             void *viewBg = callObject(rootView, "backgroundColor");
             void *rootLayer = callObject(rootView, "layer");
             if (viewBg && rootLayer && !callObject(rootLayer, "backgroundColor")) {
                 void *cgColor = callObject(viewBg, "CGColor");
                 if (cgColor) callObjects(rootLayer, "setBackgroundColor:", cgColor);
             }
+            inspectMark("rootBackgroundComplete", inspectContentStartedNs);
+            // The first local snapshot must see the layout produced by the
+            // real hosting view, including UIKit children created on demand.
             callObject(rootView, "layoutIfNeeded");
             void *subviews = callObject(rootView, "subviews");
             if (subviews) {
@@ -1536,9 +1617,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 }
             }
         }
-        inspectMark("layoutComplete", inspectContentStartedNs);
-        callObject(getClass("CATransaction"), "flush");
-        inspectMark("flush", inspectContentStartedNs);
+        inspectMark("subviewsComplete", inspectContentStartedNs);
         if (layer) {
             uint32_t width = 0;
             uint32_t height = 0;
@@ -1651,12 +1730,13 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
 #ifdef HM_SCENE_STARTUP_DIAGNOSTICS
                         dumpLayers(layer, 0);
 #endif
-                            callObject(getClass("CATransaction"), "flush");
                         }
+                        inspectMark("renderBegin", inspectContentStartedNs);
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
                             windowBounds.w, windowBounds.h, pixels.data(), pixels.size(), renderError, sizeof(renderError));
                         RestoreExceptionObserver();
+                        inspectMark("renderEnd", inspectContentStartedNs);
                         const size_t centerIdx = (static_cast<size_t>(240) * width + 160) * 4;
                         if (centerIdx + 3 < pixels.size()) {
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1725,6 +1805,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         releaseCtx(ctx);
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
                         inspectMark("convert", inspectContentStartedNs);
+                        inspectMark("presentBegin", inspectContentStartedNs);
                         auto pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
                         inspectMark("present", inspectContentStartedNs);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

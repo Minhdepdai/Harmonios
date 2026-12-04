@@ -10,8 +10,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include "ca_layer_renderer.h"
-#include "ca_renderer_state.h"
 #include "render_performance.h"
 #include "../platform/execution_probe/session_state.h"
 #include <array>
@@ -36,6 +34,20 @@
 #include <vector>
 #include <unistd.h>
 
+// The snapshot candidate selects the shader table and, with it, the audit
+// members that ca_renderer_state.h declares. It has to be known before that
+// header is parsed, otherwise the audit code below refers to fields the
+// struct never got. The candidate header needs the fixed-width types, so it
+// comes after the standard headers.
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+#include HM_CA_SNAPSHOT_CANDIDATE
+#else
+#include "navigation_transition_shaders.h"
+#define HM_CA_SNAPSHOT_CANDIDATE "navigation_transition_shaders.h"
+#endif
+#include "ca_layer_renderer.h"
+#include "ca_renderer_state.h"
+
 #if __has_include(<hilog/log.h>)
 #include <hilog/log.h>
 #define HM_CA_HAS_HILOG 1
@@ -59,6 +71,8 @@ uint64_t hm_pac_strip_data(uint64_t pointer);
 const char *hm_metal_objc_last_error();
 uint64_t hm_metal_objc_device_create();
 uint64_t hm_metal_objc_device_clone(uint64_t device);
+bool hm_metal_objc_device_image_counts(uint64_t device, uint64_t *output, size_t len);
+bool hm_metal_objc_device_image_sites(uint64_t device, char *output, size_t len);
 void hm_metal_objc_device_release(uint64_t device);
 int32_t hm_metal_objc_device_name(uint64_t device, char *output, size_t output_len);
 uint64_t hm_metal_objc_device_registry_id(uint64_t device);
@@ -78,6 +92,7 @@ int32_t hm_metal_objc_probe_bind_target_copy(uint64_t, uint64_t);
 uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
 uint64_t hm_metal_objc_texture_snapshot(uint64_t texture);
+uint64_t hm_metal_objc_texture_copy_on_command_buffer(uint64_t texture, uint64_t command_buffer);
 void hm_metal_objc_texture_release(uint64_t texture);
 uint64_t hm_metal_objc_texture_device(uint64_t texture);
 uint64_t hm_metal_objc_queue_clone(uint64_t queue);
@@ -228,9 +243,6 @@ constexpr uint64_t kRGBA16Unorm = 110;
 constexpr uint64_t kBGRA10XR = 115;
 constexpr uint64_t kTextureType2D = 2;
 constexpr uint64_t kTextureUsageShaderRead = 0x1;
-#ifdef HM_CA_SNAPSHOT_CANDIDATE
-#include HM_CA_SNAPSHOT_CANDIDATE
-#endif
 constexpr uint64_t kTextureUsageRenderTarget = 0x4;
 constexpr uint64_t kCompleted = 4;
 // Native Apple CARenderer scene-0 reference (tests/ca_renderer_scene0.m).
@@ -800,7 +812,7 @@ FacadeKind Kind(void *object)
     return found == Renderer().handles.end() ? FacadeKind::Count : found->second.kind;
 }
 
-uint64_t TakeHandle(void *object, FacadeKind expected)
+uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = nullptr)
 {
     HandleEntry entry {FacadeKind::Count, 0};
     {
@@ -812,6 +824,12 @@ uint64_t TakeHandle(void *object, FacadeKind expected)
     }
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    if (snapshot) *snapshot = entry.snapshotTarget;
+    else if (entry.snapshotTarget) hm_metal_objc_texture_release(entry.snapshotTarget);
+#else
+    (void)snapshot;
+#endif
     return entry.handle;
 }
 
@@ -1797,9 +1815,16 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     void *namedArray = nullptr;
     void *indexedArray = nullptr;
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    bool snapshotMatch = std::strcmp(name, "fixed_frag_lph_cpf") == 0 && constantValues;
+    const bool usesColorAttachment = std::strcmp(name, "fixed_frag_lph_cpf") == 0 && constantValues;
+    bool snapshotMatch = usesColorAttachment;
 #ifdef HM_CA_SNAPSHOT_SECONDARY
-    bool secondaryMatch = snapshotMatch;
+    bool secondaryMatch = usesColorAttachment;
+#endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+    bool tertiaryMatch = usesColorAttachment;
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+    bool ordinaryMatch = usesColorAttachment;
 #endif
 #endif
     if (constantValues) {
@@ -1818,6 +1843,12 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         snapshotMatch &= declared == std::size(kSnapshotConstants);
 #ifdef HM_CA_SNAPSHOT_SECONDARY
         secondaryMatch &= declared == std::size(secondarySnapshot::kSnapshotConstants);
+#endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+        tertiaryMatch &= declared == std::size(tertiarySnapshot::kSnapshotConstants);
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+        ordinaryMatch &= declared == std::size(ordinarySnapshot::kSnapshotConstants);
 #endif
 #endif
         const char *reflectionError = hm_metal_objc_last_error();
@@ -1891,6 +1922,12 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #ifdef HM_CA_SNAPSHOT_SECONDARY
             secondaryMatch = secondaryMatch && matches(secondarySnapshot::kSnapshotConstants);
 #endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+            tertiaryMatch = tertiaryMatch && matches(tertiarySnapshot::kSnapshotConstants);
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+            ordinaryMatch = ordinaryMatch && matches(ordinarySnapshot::kSnapshotConstants);
+#endif
 #endif
 #if defined(HM_CA_CONSTANT_AUDIT)
             Log("INFO", std::string("TRACE constant mapping function=") + name +
@@ -1929,11 +1966,33 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         secondaryMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
             secondarySnapshot::kSnapshotAir, sizeof(secondarySnapshot::kSnapshotAir)) :
 #endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+        tertiaryMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
+            tertiarySnapshot::kSnapshotAir, sizeof(tertiarySnapshot::kSnapshotAir)) :
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+        ordinaryMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
+            ordinarySnapshot::kSnapshotAir, sizeof(ordinarySnapshot::kSnapshotAir)) :
+#endif
 #endif
         hm_metal_objc_library_new_function_descriptor(Handle(library), name,
         CallUint(descriptor, "options"), constantValues ? 1 : 0,
         constants.empty() ? nullptr : constants.data(), constants.size());
-    if (function && std::strcmp(name, "fixed_frag_lph_cpf") == 0) {
+    bool unmatchedAttachmentFetch = function &&
+        std::strcmp(name, "fixed_frag_lph_cpf") == 0;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    unmatchedAttachmentFetch &= !snapshotMatch;
+#ifdef HM_CA_SNAPSHOT_SECONDARY
+    unmatchedAttachmentFetch &= !secondaryMatch;
+#endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+    unmatchedAttachmentFetch &= !tertiaryMatch;
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+    unmatchedAttachmentFetch &= !ordinaryMatch;
+#endif
+#endif
+    if (unmatchedAttachmentFetch) {
         constexpr char hex[] = "0123456789abcdef";
         for (size_t i = 0; i < constants.size(); ++i) {
             const auto &constant = constants[i];
@@ -1952,6 +2011,12 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     if (snapshotMatch) Log("ERROR", "CA snapshot candidate matched primary constants");
 #ifdef HM_CA_SNAPSHOT_SECONDARY
     if (secondaryMatch) Log("ERROR", "CA snapshot candidate matched secondary constants");
+#endif
+#ifdef HM_CA_SNAPSHOT_TERTIARY
+    if (tertiaryMatch) Log("ERROR", "CA snapshot candidate matched tertiary constants");
+#endif
+#ifdef HM_CA_SNAPSHOT_ORDINARY
+    if (ordinaryMatch) Log("ERROR", "CA snapshot candidate matched ordinary constants");
 #endif
 #endif
     if (namedArray) CallVoid(namedArray, "release");
@@ -2707,27 +2772,36 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         Log("ERROR", t_facadeError);
         return nullptr;
     }
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    uint64_t snapshotTarget = 0;
+    const auto &color = info.colors[0];
+    HmMetalTextureInfo textureInfo {};
+    if (color.texture && GetTextureInfo(firstTexture, textureInfo) &&
+        textureInfo.pixel_format == 80 && textureInfo.sample_count == 1 &&
+        color.store_action == 1 && !color.level && !color.slice && !color.depth_plane &&
+        info.render_target_array_length <= 1 &&
+        std::none_of(std::begin(info.colors) + 1, std::end(info.colors), [](const auto &slot) { return slot.texture; })) {
+        // The fragment input must be separate from the current attachment.
+        // Encode the copy before opening the new render pass to preserve
+        // command-buffer ordering in the Vulkan backend.
+        snapshotTarget = hm_metal_objc_texture_copy_on_command_buffer(color.texture, Handle(self));
+    }
+#endif
     uint64_t encoder = hm_metal_objc_command_buffer_render_encoder(Handle(self), &info);
     if (!encoder) {
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+        if (snapshotTarget) hm_metal_objc_texture_release(snapshotTarget);
+#endif
         t_facadeError = BridgeError();
         Log("ERROR", "renderCommandEncoderWithDescriptor: " + t_facadeError);
         return nullptr;
     }
     Log("INFO", "real renderCommandEncoderWithDescriptor opened");
     void *facade = MakeFacade(FacadeKind::RenderEncoder, encoder, self);
-    if (facade) {
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-        uint64_t snapshotTarget = 0;
-        const auto &color = info.colors[0];
-        HmMetalTextureInfo textureInfo {};
-        if (color.texture && GetTextureInfo(firstTexture, textureInfo) &&
-            textureInfo.pixel_format == 80 && textureInfo.sample_count == 1 &&
-            color.store_action == 1 && !color.level && !color.slice && !color.depth_plane &&
-            info.render_target_array_length <= 1 &&
-            std::none_of(std::begin(info.colors) + 1, std::end(info.colors), [](const auto &slot) { return slot.texture; })) {
-            snapshotTarget = hm_metal_objc_texture_clone(color.texture);
-        }
+    if (!facade && snapshotTarget) hm_metal_objc_texture_release(snapshotTarget);
 #endif
+    if (facade) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(facade);
         entry.geometry = Renderer().handles.at(firstTexture).geometry;
@@ -2771,6 +2845,14 @@ void *EncoderLabel(void *self, void *)
 
 void EncoderSetViewport(void *self, void *, MTLViewport viewport)
 {
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto found = Renderer().handles.find(self); found != Renderer().handles.end())
+            found->second.originalViewport = {viewport.originX, viewport.originY, viewport.width,
+                viewport.height, viewport.znear, viewport.zfar};
+    }
+#endif
     RenderGeometry geometry;
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
@@ -2924,12 +3006,14 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     if (primitive == 3 && indexType == 0) AuditIndexedPositions(self, indexBuffer, indexOffset, count);
     bool snapshot = false, slotOccupied = false;
     uint64_t target = 0;
+    std::array<double, 6> viewport {};
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         const auto &entry = Renderer().handles.at(self);
         snapshot = entry.snapshotPipeline;
         target = entry.snapshotTarget;
         slotOccupied = entry.slot31Bound;
+        viewport = entry.originalViewport;
     }
     if (snapshot) {
         if (!target || slotOccupied || primitive != 3 || count > 96 || indexType != 0 ||
@@ -2938,7 +3022,12 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
             Log("ERROR", t_facadeError);
             return;
         }
-        Log("ERROR", "CA snapshot candidate bound target copy indices=" + std::to_string(count));
+        if (hm_metal_objc_encoder_set_viewport(encoder, viewport[0], viewport[1],
+                viewport[2], viewport[3], viewport[4], viewport[5]) != 0) {
+            t_facadeError = "CA snapshot candidate could not restore the target viewport";
+            Log("ERROR", t_facadeError);
+            return;
+        }
     }
 #endif
     const int result = [&] {
@@ -3111,13 +3200,18 @@ void EncoderEnd(void *self, void *)
 {
     // Remove ownership before entering Rust: end_encoding(self) consumes the
     // encoder on both success and failure, so dealloc must not release it again.
-    const uint64_t encoder = TakeHandle(self, FacadeKind::RenderEncoder);
+    uint64_t snapshot = 0;
+    const uint64_t encoder = TakeHandle(self, FacadeKind::RenderEncoder, &snapshot);
     if (!encoder) {
         t_facadeError = "endEncoding called on an ended or invalid render encoder";
         Log("ERROR", t_facadeError);
         return;
     }
-    if (hm_metal_objc_encoder_end(encoder) != 0) {
+    const int result = hm_metal_objc_encoder_end(encoder);
+    // The encoded command buffer keeps any bound texture alive until GPU
+    // completion. The facade's own snapshot retain ends with the encoder.
+    if (snapshot) hm_metal_objc_texture_release(snapshot);
+    if (result != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "endEncoding: " + t_facadeError);
         return;
@@ -4282,6 +4376,32 @@ static thread_local uint32_t t_layerRegionCount = 0;
 // Deferred readback hands the presenter an owned backend texture handle.
 // The worker never invokes guest Objective-C or releases a guest facade.
 static thread_local void **t_deferredTextureOut = nullptr;
+// The command buffer that carries the copy of the rendered frame. The
+// presenter worker waits for it before it reads the pixels back.
+static thread_local void **t_deferredCopyBuffer = nullptr;
+
+// The deferred present hands the rendered frame to the presenter worker
+// without a GPU round trip on the guest main thread. The frame of the
+// previous tick is copied at the start of the next one, after the fence of
+// that frame completed, so the guest main thread never blocks on the GPU in
+// the middle of a frame. Every frame used to wait for the fence here, which
+// cost 6-15ms of the guest main thread and held the frame rate at about 30
+// frames per second.
+//
+// The file switches the mode off for a comparison run; the mode is on by
+// default.
+static bool AsyncGpuPresentEnabled()
+{
+    static const bool enabled = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-async-gpu", "r");
+        if (!file) return true;
+        int value = 1;
+        const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file);
+        return parsed ? value != 0 : true;
+    }();
+    return enabled;
+}
 
 extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, uint32_t width, uint32_t height,
     double logicalWidth, double logicalHeight, uint8_t *output, size_t outputSize, char *error, size_t errorSize)
@@ -4397,6 +4517,49 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             return fail("could not set the renderer bounds");
         target.logicalWidth = logicalWidth; target.logicalHeight = logicalHeight;
     }
+    // The deferred present hands the frame to the presenter worker, which
+    // reads the pixels back on its own thread. The image of the previous
+    // frame is copied here, at the start of this frame, because the GPU had
+    // the whole guest tick to finish it. The copy is only allowed after the
+    // fence of that frame completed: a texture that is still the target of
+    // an open render pass cannot be copied.
+    uint64_t copyBuffer = 0;
+    double copyWaitMs = 0, copyMs = 0;
+    bool copyPhaseRan = false;
+    if (t_deferredTextureOut && AsyncGpuPresentEnabled() && target.pendingFence) {
+        copyPhaseRan = true;
+        const uint64_t pending = target.pendingFence;
+        target.pendingFence = 0;
+        target.fencesReleased.fetch_add(1, std::memory_order_relaxed);
+        const auto copyWaitStart = std::chrono::steady_clock::now();
+        {
+            // No Apple calls while the guest gate is released for the GPU wait.
+            GraphicsWaitScope wait;
+            if (hm_metal_objc_command_buffer_wait(pending, 60000) != 0 ||
+                hm_metal_objc_command_buffer_status(pending) != kCompleted)
+                return fail("layer fence wait failed: " + BridgeError());
+        }
+        hm_metal_objc_command_buffer_release(pending);
+        if (!DrainReadyCommandBuffers())
+            return fail("could not deliver completed command-buffer notifications");
+        const auto copyWaitDone = std::chrono::steady_clock::now();
+        copyBuffer = hm_metal_objc_queue_command_buffer(Handle(target.queue));
+        if (!copyBuffer) return fail("could not create the layer copy buffer");
+        const uint64_t kept = hm_metal_objc_texture_copy_on_command_buffer(
+            Handle(target.texture), copyBuffer);
+        if (!kept || hm_metal_objc_command_buffer_commit(copyBuffer) != 0) {
+            if (kept) hm_metal_objc_texture_release(kept);
+            hm_metal_objc_command_buffer_release(copyBuffer);
+            return fail("could not copy the layer texture for the presenter: " + BridgeError());
+        }
+        *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
+        if (t_deferredCopyBuffer) {
+            *t_deferredCopyBuffer = reinterpret_cast<void *>(static_cast<uintptr_t>(copyBuffer));
+        }
+        copyWaitMs = std::chrono::duration<double, std::milli>(copyWaitDone - copyWaitStart).count();
+        copyMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - copyWaitDone).count();
+    }
     const auto setupDone = std::chrono::steady_clock::now();
     void *begin = Lookup(renderer, "beginFrameAtTime:timeStamp:");
     if (!begin) return fail("CARenderer beginFrameAtTime is unavailable");
@@ -4495,19 +4658,49 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
 #if HM_CA_HAS_HILOG
     performance.finish();
 #endif
-    const uint64_t fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
-    if (!fence) return fail("could not create the layer completion fence");
-    target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
+    uint64_t fence = 0;
     struct FenceRelease {
-        uint64_t handle;
+        uint64_t *handle;
         LayerRenderTarget &target;
         ~FenceRelease() {
-            hm_metal_objc_command_buffer_release(handle);
+            if (!handle || !*handle) return;
+            hm_metal_objc_command_buffer_release(*handle);
+            *handle = 0;
             target.fencesReleased.fetch_add(1, std::memory_order_relaxed);
         }
-    } fenceRelease {fence, target};
+    } fenceRelease {&fence, target};
     const auto fenceStart = std::chrono::steady_clock::now();
-    {
+    const bool asyncDeferred = t_deferredTextureOut && AsyncGpuPresentEnabled();
+    if (asyncDeferred) {
+        // The frame is rendered, its fence is committed and the next frame
+        // waits for it and copies the finished image. The guest main thread
+        // does not block on the GPU in the middle of a frame.
+        fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
+        if (!fence) return fail("could not create the layer completion fence");
+        target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
+        if (hm_metal_objc_command_buffer_commit(fence) != 0)
+            return fail("layer fence commit failed: " + BridgeError());
+        if (!copyPhaseRan) {
+            // The first frame has no predecessor to copy, so it waits for
+            // the GPU and hands the image over with a snapshot.
+            {
+                GraphicsWaitScope wait;
+                if (hm_metal_objc_command_buffer_wait(fence, 60000) != 0 ||
+                    hm_metal_objc_command_buffer_status(fence) != kCompleted)
+                    return fail("layer fence wait failed: " + BridgeError());
+            }
+            if (!DrainReadyCommandBuffers())
+                return fail("could not deliver completed command-buffer notifications");
+            const uint64_t kept = hm_metal_objc_texture_snapshot(Handle(target.texture));
+            if (!kept) return fail("could not retain the deferred texture: " + BridgeError());
+            *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
+        }
+        target.pendingFence = fence;
+        fence = 0; // the next frame owns the fence now
+    } else {
+        fence = hm_metal_objc_queue_command_buffer(Handle(target.queue));
+        if (!fence) return fail("could not create the layer completion fence");
+        target.fencesCreated.fetch_add(1, std::memory_order_relaxed);
         // No Apple calls while the guest gate is released for the GPU wait.
         GraphicsWaitScope wait;
         if (hm_metal_objc_command_buffer_commit(fence) != 0 ||
@@ -4533,13 +4726,11 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     //   region, full-width band: 55.3ms
     // Per-region reads are therefore a net loss; the win from dirty rects
     // is on the CARenderer side (carender 365ms -> 69.5ms, draws 6 -> 2).
-    if (t_deferredTextureOut) {
-        // Snapshot the completed target so the renderer can reuse its own
-        // destination while the worker reads the previous frame.
+    if (t_deferredTextureOut && !asyncDeferred) {
         const uint64_t kept = hm_metal_objc_texture_snapshot(Handle(target.texture));
         if (!kept) return fail("could not retain the deferred texture: " + BridgeError());
         *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
-    } else {
+    } else if (!t_deferredTextureOut) {
         reinterpret_cast<GetBytes>(getBytes)(target.texture, Selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),
             output, static_cast<uint64_t>(targetWidth) * 4, region, 0);
     }
@@ -4551,12 +4742,13 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         static unsigned renderStageLogs = 0;
     if (HM_CA_HAS_HILOG && (renderStageLogs < 12 || (frames & 0xF) == 2)) {
             ++renderStageLogs;
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock", "render stages frame=%{public}llu setup=%{public}.1fms beginFrame=%{public}.1fms carender=%{public}.1fms fence=%{public}.1fms drain=%{public}.1fms getBytes=%{public}.1fms %{public}s",
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock", "render stages frame=%{public}llu setup=%{public}.1fms beginFrame=%{public}.1fms carender=%{public}.1fms fence=%{public}.1fms drain=%{public}.1fms getBytes=%{public}.1fms copyWait=%{public}.1fms copy=%{public}.1fms %{public}s",
                 (unsigned long long)frames, Ms(setupDone - renderEntry).count(),
                 Ms(beginFrameDone - setupDone).count(),
                 Ms(carenderDone - carenderStart).count(),
                 Ms(fenceDone - fenceStart).count(),
                 Ms(drainDone - drainStart).count(), Ms(readbackDone - fenceDone).count(),
+                copyWaitMs, copyMs,
                 (g_facadeProfile.sample() + " " + BridgePhaseSample()).c_str());
         }
 #else
@@ -4587,7 +4779,28 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             Log("INFO", audit.str());
         }
     }
-    target.frames.fetch_add(1, std::memory_order_relaxed);
+    const auto completedFrame = target.frames.fetch_add(1, std::memory_order_relaxed) + 1;
+#if HM_CA_HAS_HILOG
+    if ((completedFrame & 31) == 1) {
+        uint64_t c[12] {};
+        if (hm_metal_objc_device_image_counts(Handle(Renderer().defaultDevice), c, 12)) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGpuAudit",
+                "frame=%{public}llu imagesMade=%{public}llu imagesDestroyed=%{public}llu imageDropped=%{public}llu textureDropped=%{public}llu recycled=%{public}llu parked=%{public}llu evicted=%{public}llu memAllocated=%{public}llu memFreed=%{public}llu kept=%{public}llu pooled=%{public}llu placeholder=%{public}llu",
+                (unsigned long long)completedFrame, (unsigned long long)c[0], (unsigned long long)c[1],
+                (unsigned long long)c[2], (unsigned long long)c[3], (unsigned long long)c[4],
+                (unsigned long long)c[5], (unsigned long long)c[6], (unsigned long long)c[7],
+                (unsigned long long)c[8], (unsigned long long)c[9], (unsigned long long)c[10],
+                (unsigned long long)c[11]);
+            if (completedFrame == 129) {
+                char sites[4096] {};
+                if (hm_metal_objc_device_image_sites(Handle(Renderer().defaultDevice), sites, sizeof(sites)))
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGpuAudit", "sites %{public}s", sites);
+            }
+        }
+    }
+#else
+    (void)completedFrame;
+#endif
     target.poisoned.store(false, std::memory_order_release);
     if (error && errorSize) error[0] = 0;
     return 0;
@@ -4598,15 +4811,18 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
 /// below. The opaque value is not a guest Objective-C object.
 extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
-    char *error, size_t errorSize, void **outTexture)
+    char *error, size_t errorSize, void **outTexture, void **outCopyBuffer)
 {
     if (!outTexture) return 1;
     *outTexture = nullptr;
+    if (outCopyBuffer) *outCopyBuffer = nullptr;
     uint8_t dummy = 0;
     t_deferredTextureOut = outTexture;
+    t_deferredCopyBuffer = outCopyBuffer;
     const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
         logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
     t_deferredTextureOut = nullptr;
+    t_deferredCopyBuffer = nullptr;
     if (result != 0 && *outTexture) {
         hm_metal_objc_texture_release(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*outTexture)));
         *outTexture = nullptr;

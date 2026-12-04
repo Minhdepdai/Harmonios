@@ -26,6 +26,7 @@ void *AppleHidManagerForClient(void *, void *, void *token);
 void *AppleHidObserverForClient(void *, void *, void *token);
 void *CreateAppleHidDeliveryManager(GuestSceneCalls &);
 bool InstallGuestLocalRendering(GuestSceneCalls &);
+bool PublishGuestInterfaceStyle(GuestSceneCalls &, void *scene, int32_t style);
 bool PublishGuestVisibility(GuestSceneCalls &, void *scene, bool visible);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);
 void DumpGuestConnectionClass(const char *name);

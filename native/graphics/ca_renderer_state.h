@@ -72,7 +72,7 @@ struct HandleEntry {
     uint64_t commitSequence = 0;
     bool committed = false, completionRetain = false;
     bool scheduledNotified = false, completedNotified = false;
-#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    // Keep layout identical in every translation unit that owns a facade.
     uint64_t snapshotTarget = 0;
     bool snapshotPipeline = false;
     bool slot31Bound = false;
@@ -82,8 +82,8 @@ struct HandleEntry {
     std::array<uint64_t, 32> auditFragmentTextures {};
     uint64_t auditTargetHandle = 0;
     uint64_t auditTargetWidth = 0, auditTargetHeight = 0;
+    std::array<double, 6> originalViewport {0, 0, 0, 0, 0, 1};
     bool auditPositions = false;
-#endif
 };
 
 struct EntryPoints {
@@ -132,6 +132,11 @@ struct LayerRenderTarget {
     std::atomic<bool> busy {false}, poisoned {false};
     std::atomic<uint64_t> rendererCreates {0}, textureCreates {0}, frames {0};
     std::atomic<uint64_t> fencesCreated {0}, fencesReleased {0};
+    // Fence of the frame that was rendered last. The next frame waits for
+    // it, copies the finished image and only then renders the new frame,
+    // so the guest main thread never waits for the GPU in the middle of a
+    // frame. Zero when no frame is pending.
+    uint64_t pendingFence = 0;
 };
 
 struct BackingRasterState {

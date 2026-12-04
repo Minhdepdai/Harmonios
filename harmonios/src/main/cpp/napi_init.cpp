@@ -800,6 +800,15 @@ bool ReadGuestHandle(napi_env env,napi_value value,uint64_t &handle) {
     if(napi_get_value_double(env,value,&number)!=napi_ok||!std::isfinite(number)||number<1||number>9007199254740991.0||std::floor(number)!=number)return false;
     handle=static_cast<uint64_t>(number);return true;
 }
+bool ReadInterfaceStyle(napi_env env, napi_value value, int32_t &style)
+{
+    double number = 0;
+    if (napi_get_value_double(env, value, &number) != napi_ok ||
+        (number != 0 && number != 1 && number != 2)) return false;
+    style = static_cast<int32_t>(number);
+    return true;
+}
+
 napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
     size_t argc=4;napi_value args[4] {};void *mode=nullptr;
     napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
@@ -822,6 +831,14 @@ napi_value GuestRegistryWorkEntry(napi_env env,napi_callback_info info) {
             napi_throw_type_error(env,nullptr,"Invalid guest surface options");return nullptr;
         }
         surface.width=static_cast<uint32_t>(width);surface.height=static_cast<uint32_t>(height);work->hasSurface=true;
+        bool hasStyle = false;
+        napi_value style;
+        if (napi_has_named_property(env, args[3], "interfaceStyle", &hasStyle) != napi_ok ||
+            (hasStyle && (napi_get_named_property(env, args[3], "interfaceStyle", &style) != napi_ok ||
+                          !ReadInterfaceStyle(env, style, surface.interfaceStyle)))) {
+            napi_throw_type_error(env, nullptr, "Invalid guest interface style");
+            return nullptr;
+        }
         bool hasDataRoot = false;
         napi_value dataRoot;
         if (napi_has_named_property(env, args[3], "dataRoot", &hasDataRoot) != napi_ok ||
@@ -857,6 +874,26 @@ napi_value GuestRegistryTouch(napi_env env,napi_callback_info info) {
     }
     napi_get_boolean(env,hm_guest_registry_touch(handle,type,x,y),&value);return value;
 }
+napi_value SetGuestInterfaceStyle(napi_env env, napi_callback_info info)
+{
+    size_t argc = 2;
+    napi_value args[2], result;
+    void *mode = nullptr;
+    int32_t style = 0;
+    uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, &mode);
+    if ((mode ? argc != 2 || !ReadGuestHandle(env, args[0], handle) : argc != 1) ||
+        !ReadInterfaceStyle(env, args[argc - 1], style)) {
+        napi_throw_type_error(env, nullptr, "Expected guest interface style (0, 1 or 2)");
+        return nullptr;
+    }
+    bool updated = true;
+    if (mode) updated = hm_guest_registry_set_interface_style(handle, style);
+    else hm_set_guest_interface_style(style);
+    napi_get_boolean(env, updated, &result);
+    return result;
+}
+
 napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
     size_t argc=5;napi_value args[5];void *mode=nullptr;uint64_t handle=0;
     napi_get_cb_info(env,info,&argc,args,nullptr,&mode);
@@ -882,6 +919,26 @@ napi_value GuestRegistrySurface(napi_env env,napi_callback_info info) {
 }
 napi_value PrivateDiagnosticState(napi_env env,napi_callback_info) {return Text(env,hm_private_guest_diagnostic_state());}
 
+napi_value GuestTextFocus(napi_env env,napi_callback_info info) {
+    size_t argc=1; napi_value args[1], result; uint64_t handle=0;
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    if(argc!=1 || !ReadGuestHandle(env,args[0],handle)) {
+        napi_throw_type_error(env,nullptr,"Expected guest handle");return nullptr;
+    }
+    napi_get_boolean(env,hm_guest_registry_text_focus(handle),&result);return result;
+}
+napi_value GuestTextInput(napi_env env,napi_callback_info info) {
+    size_t argc=4; napi_value args[4], result; uint64_t handle=0; int32_t operation=0,count=0;
+    std::string text;
+    napi_get_cb_info(env,info,&argc,args,nullptr,nullptr);
+    if(argc!=4 || !ReadGuestHandle(env,args[0],handle) ||
+        napi_get_value_int32(env,args[1],&operation)!=napi_ok || !ReadString(env,args[2],text) ||
+        napi_get_value_int32(env,args[3],&count)!=napi_ok) {
+        napi_throw_type_error(env,nullptr,"Expected handle, operation, text and count");return nullptr;
+    }
+    napi_get_boolean(env,hm_guest_registry_text_input(handle,operation,text,count),&result);return result;
+}
+
 // Liquid Glass switch (host Settings tab). Default OFF; applies to the
 // guest render path on the next frame without restarting the guest.
 napi_value SetLiquidGlassEnabled(napi_env env,napi_callback_info info) {
@@ -905,12 +962,16 @@ napi_value Init(napi_env env, napi_value exports)
         {"attachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setGuestSessionVisible",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
         {"detachGuestSessionSurface",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(2)},
+        {"setGuestSessionInterfaceStyle",nullptr,SetGuestInterfaceStyle,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
+        {"setGuestInterfaceStyle",nullptr,SetGuestInterfaceStyle,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setGuestSessionSafeArea",nullptr,GuestRegistrySurface,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(3)},
         {"startGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"stopGuestSession",nullptr,GuestRegistryWorkEntry,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
         {"getGuestSessionState",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getGuestSessionFrames",nullptr,GuestRegistryState,nullptr,nullptr,nullptr,napi_default,reinterpret_cast<void *>(1)},
         {"dispatchGuestSessionTouch",nullptr,GuestRegistryTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"getGuestSessionTextFocus",nullptr,GuestTextFocus,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"dispatchGuestSessionText",nullptr,GuestTextInput,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},

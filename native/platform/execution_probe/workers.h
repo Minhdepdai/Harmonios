@@ -11,6 +11,8 @@ struct GuestWorkers {
         int signal = 0;
         int64_t syscall = 0;
         bool primaryFault = false;
+        uint32_t startupFaults = 0;
+        bool retired = false;
         std::string diagnostics;
         std::thread host;
     } workers[4];
@@ -18,6 +20,8 @@ struct GuestWorkers {
     std::thread dynamicHost;
     uint64_t dynamicCalls = 0;
     bool dynamicPrimaryFault = false;
+    uint32_t dynamicStartupFaults = 0;
+    bool dynamicRetired = false;
     std::string dynamicDiagnostics;
     HmProcess *process;
     const HmCacheImage *cache;

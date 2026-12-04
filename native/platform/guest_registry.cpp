@@ -119,7 +119,6 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
             return id; // Reopening a live App selects its existing address space.
         }
     }
-    if(registry.records.size()>=2) {error="guest-session-capacity";return 0;}
     std::vector<uint8_t> expected;
     error=ExpectedTarget(*target,executable,expected);if(!error.empty())return 0;
     auto record=std::make_shared<GuestRecord>();record->owner=std::make_shared<HmGuestSessionOwner>();
@@ -132,6 +131,7 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
         hm_set_guest_safe_area(surface->top,surface->left,surface->bottom,surface->right);
+        owner.session.interfaceStyle.store(surface->interfaceStyle, std::memory_order_relaxed);
         auto attached=hm_harmony_surface_attach(surface->id.c_str(),surface->width,surface->height);
         if(!attached.success) {error=attached.status;return 0;}
         hm_harmony_surface_set_visible(surface->visible);
@@ -192,6 +192,25 @@ bool hm_guest_registry_touch(uint64_t id,int32_t type,double x,double y) {
     auto record=Find(id);if(!record||record->owner->session.stopRequested.load())return false;
     {std::lock_guard<std::mutex> status(record->statusMutex);if(record->finished)return false;}
     return hm::probe::DispatchSessionTouch(record->owner->session,type,x,y);
+}
+bool hm_guest_registry_text_focus(uint64_t id) {
+    auto record=Find(id);return record && !record->owner->session.stopRequested.load() &&
+        record->owner->session.guestTextFocused.load(std::memory_order_acquire);
+}
+bool hm_guest_registry_text_input(uint64_t id,int32_t operation,const std::string &text,int32_t count) {
+    auto record=Find(id);
+    if(!record || operation<0 || operation>3 || text.size()>16384 || count<0 || count>256) return false;
+    auto &session=record->owner->session;
+    {
+        std::lock_guard<std::mutex> lock(session.guestTextMutex);
+        if(session.stopRequested.load() || !session.guestTextFocused.load(std::memory_order_acquire)) return false;
+        if(session.guestTextEvents.size()>=128) return false;
+        session.guestTextEvents.push_back({operation,text,count});
+    }
+    std::lock_guard<std::mutex> lock(session.sceneEventMutex);
+    if(session.sceneEventSourceReady.load(std::memory_order_acquire) && session.g_activeProcess)
+        hm_process_post_scene_event(session.g_activeProcess);
+    return true;
 }
 std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     auto record=Find(id);if(!record)return "{\"found\":false}";
@@ -411,6 +430,14 @@ bool hm_guest_registry_surface_attached(uint64_t id) {
     auto record=Find(id);if(!record)return false;
     hm::probe::GuestSessionScope scope(record->owner->session);return hm_harmony_surface_is_attached();
 }
+bool hm_guest_registry_set_interface_style(uint64_t id, int32_t style) {
+    auto record = Find(id);
+    if (!record) return false;
+    hm::probe::GuestSessionScope scope(record->owner->session);
+    hm_set_guest_interface_style(style);
+    return true;
+}
+
 void hm_guest_registry_safe_area(uint64_t id,double top,double left,double bottom,double right) {
     auto record=Find(id);if(!record)return;
     hm::probe::GuestSessionScope scope(record->owner->session);hm_set_guest_safe_area(top,left,bottom,right);

@@ -56,11 +56,13 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
 extern "C" uint32_t hm_guest_getentropy(const void *context, uint64_t address, uint64_t size);
 extern "C" uint32_t hm_guest_copy_out(const void *context, uint64_t address, const uint8_t *bytes, size_t size);
 extern "C" uint32_t hm_guest_copy_in(const void *context, uint64_t address, uint8_t *bytes, size_t size);
+// Reports whether the guest range is writable in the current guest view.
+extern "C" bool hm_guest_range_writable(const void *context, uint64_t address, uint64_t size);
 extern "C" uint32_t hm_guest_clock(const void *context, uint32_t continuous, uint64_t *value);
 extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointer,
     uint64_t size, uint64_t mask, uint32_t flags, uint32_t protection);
 extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address, uint64_t size,
-    uint32_t protection, int32_t descriptor, uint64_t offset);
+    uint32_t protection, uint32_t flags, int32_t descriptor, uint64_t offset);
 extern "C" uint32_t hm_guest_vm_deallocate(const void *context, uint64_t address, uint64_t size);
 extern "C" uint32_t hm_guest_vm_reallocate(const void *context, uint64_t source,
     uint64_t sourceSize, uint64_t *destination, uint64_t destinationSize,

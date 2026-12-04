@@ -30,9 +30,11 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
       const system = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const cutout = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const navigation = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const keyboard = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
       const topPx = Math.max(system.topRect.height, cutout.topRect.height);
       const leftPx = Math.max(system.leftRect.width, cutout.leftRect.width, navigation.leftRect.width);
-      const bottomPx = Math.max(system.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height);
+      const bottomPx = Math.max(system.bottomRect.height, cutout.bottomRect.height, navigation.bottomRect.height,
+        keyboard.bottomRect.height);
       const rightPx = Math.max(system.rightRect.width, cutout.rightRect.width, navigation.rightRect.width);
       this.localState.setOrCreate('safeTop', this.pxToVp(topPx));
       this.localState.setOrCreate('safeLeft', this.pxToVp(leftPx));
@@ -46,11 +48,14 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
   }
 
   private async updateSystemBars(colorMode?: number): Promise<void> {
-    const mainWindow = this.mainWindow;
-    if (!mainWindow) return;
     try {
       const mode = colorMode ?? this.context.resourceManager.getConfigurationSync().colorMode;
       const dark = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      if (dark || mode === ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT) {
+        this.localState.setOrCreate('guestInterfaceStyle', dark ? 2 : 1);
+      }
+      const mainWindow = this.mainWindow;
+      if (!mainWindow) return;
       const foreground = dark ? '#EDF5F7' : '#162C35';
       await mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
@@ -75,6 +80,7 @@ export default class HarmoniosSpecifiedAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'HarmoniosSpecifiedAbility onCreate: %{public}s', JSON.stringify(want.parameters));
     this.localState.setOrCreate('currentAppWant', want);
     this.localState.setOrCreate('guestActive', true);
+    this.updateSystemBars();
   }
 
   onDestroy(): void {

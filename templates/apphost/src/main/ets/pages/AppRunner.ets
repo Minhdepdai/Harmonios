@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
+import inputMethod from '@ohos.inputMethod';
 import { BenchmarkTrace } from '../BenchmarkTrace';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe___HM_MODULE_NAME__.so';
 import { cacheLibraryName } from 'ioscache';
@@ -77,6 +78,7 @@ struct AppRunner {
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
 
+  @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
   @LocalStorageLink('safeBottom') @Watch('safeAreaChanged') safeBottom: number = 0;
   @LocalStorageLink('safeLeft') @Watch('safeAreaChanged') safeLeft: number = 0;
@@ -91,13 +93,100 @@ struct AppRunner {
   private managedTarget?: GuestTargetDescriptor;
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
+  private textFocusTimer: number = -1;
+  private inputAttached: boolean = false;
+  private inputAttaching: boolean = false;
+  private inputPageActive: boolean = false;
+  private inputPageGeneration: number = 0;
+  private nextInputAttempt: number = 0;
+  private readonly inputController = inputMethod.getInputMethodController();
+  private readonly onTextInsert = (text: string): void => {
+    if (this.managedHandle > 0) this.runtime?.dispatchGuestSessionText(this.managedHandle, 0, text, 0);
+  };
+  private readonly onTextDelete = (count: number): void => {
+    if (this.managedHandle > 0) this.runtime?.dispatchGuestSessionText(this.managedHandle, 1, '', Math.min(256, Math.max(0, count)));
+  };
+  private readonly onKeyboardStatus = (status: inputMethod.KeyboardStatus): void => {
+    if (status === inputMethod.KeyboardStatus.HIDE && this.managedHandle > 0)
+      this.runtime?.dispatchGuestSessionText(this.managedHandle, 2, '', 0);
+  };
+  private readonly onKeyboardDone = (_key: inputMethod.FunctionKey): void => {
+    if (this.managedHandle > 0) this.runtime?.dispatchGuestSessionText(this.managedHandle, 3, '', 0);
+  };
+  private async updateTextFocus(): Promise<void> {
+    if (!this.inputPageActive || !this.runtime || this.managedHandle <= 0) return;
+    const focused = this.guestActive && this.runtime.getGuestSessionTextFocus(this.managedHandle);
+    if (focused && !this.inputAttached && !this.inputAttaching && Date.now() >= this.nextInputAttempt) {
+      this.inputAttaching = true;
+      const generation = this.inputPageGeneration;
+      let attached = false;
+      try {
+        await this.inputController.attach(true, {
+          inputAttribute: { textInputType: inputMethod.TextInputType.TEXT, enterKeyType: inputMethod.EnterKeyType.DONE }
+        });
+        attached = true;
+        // Focus or visibility may have changed while the platform attached.
+        // Do not register callbacks on a page which has already gone away.
+        if (generation !== this.inputPageGeneration || !this.inputPageActive || !this.guestActive || !this.runtime ||
+          this.managedHandle <= 0 || !this.runtime.getGuestSessionTextFocus(this.managedHandle)) {
+          await this.inputController.detach().catch(() => {});
+          return;
+        }
+        this.inputController.on('insertText', this.onTextInsert);
+        this.inputController.on('deleteLeft', this.onTextDelete);
+        this.inputController.on('sendKeyboardStatus', this.onKeyboardStatus);
+        this.inputController.on('sendFunctionKey', this.onKeyboardDone);
+        this.inputAttached = true;
+        hilog.info(0x484d, 'HarmoniosInput', 'Host input method attached');
+      } catch (error) {
+        // Registration may fail after a successful attach. Remove whichever
+        // callbacks were installed before the error, then release the client.
+        if (attached) {
+          this.removeInputListeners();
+          await this.inputController.detach().catch(() => {});
+        }
+        this.nextInputAttempt = Date.now() + 3000;
+        hilog.error(0x484d, 'HarmoniosInput', 'Host input method attach failed: %{public}s', String(error));
+      } finally {
+        this.inputAttaching = false;
+      }
+    } else if (!focused && this.inputAttached) {
+      this.inputAttached = false;
+      this.inputAttaching = true;
+      this.removeInputListeners();
+      try { await this.inputController.detach().catch(() => {}); }
+      finally { this.inputAttaching = false; }
+    }
+  }
+  private removeInputListeners(): void {
+    try { this.inputController.off('insertText', this.onTextInsert); } catch (_) {}
+    try { this.inputController.off('deleteLeft', this.onTextDelete); } catch (_) {}
+    try { this.inputController.off('sendKeyboardStatus', this.onKeyboardStatus); } catch (_) {}
+    try { this.inputController.off('sendFunctionKey', this.onKeyboardDone); } catch (_) {}
+  }
   aboutToDisappear(): void {
+    this.inputPageActive = false;
+    this.inputPageGeneration++;
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
+    if (this.textFocusTimer >= 0) clearInterval(this.textFocusTimer);
+    this.textFocusTimer = -1;
+    if (this.inputAttached) {
+      this.inputAttached = false;
+      this.removeInputListeners();
+      this.inputController.detach().catch(() => {});
+    }
   }
   private safeAreaChanged(): void {
     if (this.managedHandle > 0) this.runtime?.setGuestSessionSafeArea(this.managedHandle, this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
     else if (!this.managedTarget) this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+  }
+  private guestInterfaceStyleChanged(): void {
+    if (this.managedHandle > 0) {
+      this.runtime?.setGuestSessionInterfaceStyle(this.managedHandle, this.guestInterfaceStyle);
+    } else if (!this.managedTarget) {
+      this.runtime?.setGuestInterfaceStyle(this.guestInterfaceStyle);
+    }
   }
   private launchStarted: boolean = false;
   private restartGeneration: number = 0;
@@ -164,6 +253,8 @@ struct AppRunner {
   }
 
   aboutToAppear(): void {
+    this.inputPageActive = true;
+    this.inputPageGeneration++;
     if (this.currentWant?.parameters?.appName) {
       this.appName = String(this.currentWant.parameters.appName);
     }
@@ -411,15 +502,17 @@ struct AppRunner {
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
           id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight, dataRoot,
           pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
-          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive
+          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle
         });
         this.benchmark?.mark('guest-handle-ready', this.managedHandle);
+        this.guestInterfaceStyleChanged();
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
         hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         this.managedStateTimer = setInterval(() => {
           hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         }, 2000);
+        this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
         return;
       }
       const privateGuest = this.currentWant?.parameters?.privateGuest === true;
@@ -501,6 +594,7 @@ struct AppRunner {
       if (result.success && !this.launchStarted) {
         this.launchStarted = true;
         this.ensureRuntime().setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
+        this.guestInterfaceStyleChanged();
         this.runApp();
       }
     } catch (e) {

@@ -7,16 +7,17 @@ func fail(_ message: String) -> Never {
 }
 
 let args = CommandLine.arguments
-guard args.count == 6, let pid = Int(args[3]), let handle = UInt64(args[4]) else {
-    fail("usage: swift replay_ca_fetch_audit.swift METALLIB HILOG PID HANDLE OUTPUT.air")
+guard [6, 7].contains(args.count), let pid = Int(args[3]), let handle = UInt64(args[4]) else {
+    fail("usage: swift replay_ca_fetch_audit.swift METALLIB HILOG PID HANDLE OUTPUT.air [--allow-live]")
 }
+let requireFailedPipeline = args.count == 6
 let log = try String(contentsOfFile: args[2], encoding: .utf8)
 let prefix = "CA_FETCH_AUDIT fragment=\(handle) ordinal="
 let lines = log.split(separator: "\n").filter { line in
     let fields = line.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: true)
     return fields.count == 5 && Int(fields[2]) == pid
 }
-guard lines.contains(where: { $0.hasSuffix("CA_FETCH_AUDIT failed fragment=\(handle)") }) else {
+guard !requireFailedPipeline || lines.contains(where: { $0.hasSuffix("CA_FETCH_AUDIT failed fragment=\(handle)") }) else {
     fail("no matching failed pipeline in log")
 }
 guard let device = MTLCreateSystemDefaultDevice() else { fail("no Metal device") }

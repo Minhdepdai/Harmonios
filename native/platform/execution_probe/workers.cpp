@@ -211,11 +211,16 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
             } else {
-                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
-                    worker.primaryFault = Stop();
-                }
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
+                const bool startupFault =
+                    !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
+                if (startupFault) {
+                    ++worker.startupFaults;
+                    worker.primaryFault = worker.startupFaults == 1;
+                    worker.retired = worker.startupFaults >= 2;
+                }
+                const bool retireWorker = startupFault && !worker.retired;
                 if (lastSyscall == 521 && activeGuest && faultArguments[4]) {
                     char abortReason[128] {};
                     for (size_t i = 0; i + 1 < sizeof(abortReason); ++i) {
@@ -272,8 +277,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 worker.diagnostics += detail.str();
                 sigaltstack(nullptr, &hostSignalStack);
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Workqueue exit: worker=%{public}llu first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx stackLow=0x%{public}llx stackHigh=0x%{public}llx hostStackLow=0x%{public}llx hostStackHigh=0x%{public}llx signalStackLow=0x%{public}llx signalStackHigh=0x%{public}llx signalStackFlags=%{public}d",
-                    (unsigned long long)id, worker.primaryFault ? 1 : 0, worker.signal,
+                    "Workqueue exit: worker=%{public}llu first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx stackLow=0x%{public}llx stackHigh=%{public}llx hostStackLow=0x%{public}llx hostStackHigh=0x%{public}llx signalStackLow=0x%{public}llx signalStackHigh=0x%{public}llx signalStackFlags=%{public}d",
+                    (unsigned long long)id, worker.primaryFault ? 1 : 0,
+                    worker.retired ? 1 : 0, worker.startupFaults, worker.signal,
                     (long long)worker.syscall, (unsigned long long)worker.pc,
                     (unsigned long long)worker.lr, (unsigned long long)worker.address,
                     (unsigned long long)(worker.allocation + Guard),
@@ -283,6 +289,15 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     (unsigned long long)reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp),
                     (unsigned long long)(reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp) + hostSignalStack.ss_size),
                     hostSignalStack.ss_flags);
+                if (retireWorker) {
+                    if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                    if (managerEvent) hm_process_finish_manager(process);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
+                        "Retired startup worker=%{public}llu after a bounded guest fault; root remains live",
+                        (unsigned long long)id);
+                    GuestWaitLeave();
+                    break;
+                }
             }
             GuestWaitLeave();
         }
@@ -360,9 +375,14 @@ void GuestWorkers::RunDynamic() {
             const bool normalExit = dynamicNormalExit;
             dynamicNormalExit = false;
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
-                if (!CurrentSession().g_establishedWindow.load(std::memory_order_relaxed)) {
-                    dynamicPrimaryFault = Stop();
+                const bool startupFault =
+                    !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
+                if (startupFault) {
+                    ++dynamicStartupFaults;
+                    dynamicPrimaryFault = dynamicStartupFaults == 1;
+                    dynamicRetired = dynamicStartupFaults >= 2;
                 }
+                const bool retireWorker = startupFault && !dynamicRetired;
                 if (dynamicDiagnostics.empty()) {
                     std::ostringstream detail;
                     detail << "dynamic-guest-exit-fault signal=" << caughtSignal
@@ -370,8 +390,9 @@ void GuestWorkers::RunDynamic() {
                     dynamicDiagnostics = detail.str();
                 }
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Dynamic worker exit: slot=%{public}u first=%{public}d signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
-                    slot, dynamicPrimaryFault ? 1 : 0, caughtSignal,
+                    "Dynamic worker exit: slot=%{public}u first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
+                    slot, dynamicPrimaryFault ? 1 : 0, dynamicRetired ? 1 : 0,
+                    dynamicStartupFaults, caughtSignal,
                     (long long)lastSyscall, (unsigned long long)faultPc);
                 std::ostringstream faultDetails;
                 faultDetails << "lr=0x" << std::hex << faultLr << " args=";
@@ -392,6 +413,10 @@ void GuestWorkers::RunDynamic() {
                 OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"HarmoniosGuest",
                     "Dynamic worker details slot=%{public}u %{public}s",slot,faultDetails.str().c_str());
 
+                if (retireWorker) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
+                        "Retired startup dynamic worker slot=%{public}u; root remains live", slot);
+                }
             }
             hm_process_finish_dynamic_thread(process, slot);
             GuestWaitLeave();
@@ -448,9 +473,11 @@ std::string GuestWorkers::Finish() {
                 << worker.workloop << " pc=0x" << worker.pc << " lr=0x" << worker.lr << std::dec
                 << " signal=" << worker.signal << " syscall=" << worker.syscall << " rootCalls=" << worker.rootCalls
                 << " rootParks=" << worker.rootParks << " address=0x" << std::hex << worker.address
-                << std::dec << " primaryFault=" << worker.primaryFault << ' ' << worker.diagnostics << ']';
+                << std::dec << " primaryFault=" << worker.primaryFault << " retired=" << worker.retired
+                << " startupFaults=" << worker.startupFaults << ' ' << worker.diagnostics << ']';
         }
         out << " dynamic [calls=" << dynamicCalls << " primaryFault=" << dynamicPrimaryFault
+            << " retired=" << dynamicRetired << " startupFaults=" << dynamicStartupFaults
             << ' ' << dynamicDiagnostics << ']';
         return out.str();
     }

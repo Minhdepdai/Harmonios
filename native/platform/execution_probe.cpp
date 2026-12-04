@@ -133,6 +133,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
                 hm_guest_net_socket_error, hm_guest_net_poll);
             hm_process_set_file_stat(process, hm_guest_file_stat);
             hm_process_set_file_io(process, hm_guest_file_read, hm_guest_file_seek);
+            hm_process_set_file_read_into(process, hm_guest_file_read_into);
             if (!cache.dataRoot.empty()) {
                 hm_process_set_file_mutation(process, hm_guest_file_write, hm_guest_file_mutate, hm_guest_file_sync);
             }
