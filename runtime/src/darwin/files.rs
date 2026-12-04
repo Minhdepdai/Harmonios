@@ -224,7 +224,6 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
 }
 
 pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    process.file_mutate?;
     let stat = process.file_stat?;
     let copy_in = process.copy_in?;
     let copy_out = process.copy_out?;
@@ -234,13 +233,9 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Ok(size) => size,
         Err(error) => return Some(error),
     };
-    let Some(relative) = path[..size].strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes())
-    else {
-        return None;
-    };
-    if !relative.is_empty() && relative[0] != b'/' {
-        return None;
-    }
+    let in_data_home = path[..size]
+        .strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes())
+        .is_some_and(|relative| relative.is_empty() || relative[0] == b'/');
     let mut list = [0u8; 24];
     if unsafe {
         copy_in(
@@ -320,10 +315,11 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         0o040000 => 2,
         _ => 0,
     };
+    let owner = if in_data_home { 2000 } else { 0 };
     for (attribute, value) in [
         (OBJECT_TYPE, file_type),
-        (OWNER, 2000),
-        (GROUP, 2000),
+        (OWNER, owner),
+        (GROUP, owner),
         (ACCESS_MASK, mode & 0o7777),
         (FILE_FLAGS, 0),
     ] {
@@ -1285,6 +1281,65 @@ mod tests {
             u32::from_le_bytes(host.output[20..24].try_into().unwrap()),
             0x5a5a
         );
+    }
+
+    #[test]
+    fn system_path_getattrlist_returns_enotsup_for_realpath_attrs_and_serves_full_path() {
+        unsafe extern "C" fn read_attributes(
+            context: *const c_void,
+            address: u64,
+            out: *mut u8,
+            size: usize,
+        ) -> u32 {
+            if !matches!(address, 0x200 | 0x230) || size != 24 {
+                return read(context, address, out, size);
+            }
+            let mut list = [0u8; 24];
+            list[0] = 5;
+            let request = if address == 0x200 {
+                0x0000_002b_u32 // realpath: NAME | DEVID | OBJTYPE | OBJID
+            } else {
+                0x0800_8008_u32 // OBJTYPE | OWNER | FULL_PATH
+            };
+            list[4..8].copy_from_slice(&request.to_le_bytes());
+            std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+            0
+        }
+        unsafe extern "C" fn save_attributes(
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            if address != 0x300 || size > STAT64_SIZE {
+                return EFAULT;
+            }
+            let host = &mut *(context as *mut Host);
+            std::ptr::copy_nonoverlapping(data, host.output.as_mut_ptr(), size);
+            0
+        }
+        let path = b"/System/Library/Fonts/PingFangUI.ttc";
+        let mut host = host(path);
+        let mut process = process(&mut host);
+        process.copy_in = Some(read_attributes);
+        process.copy_out = Some(save_attributes);
+
+        // realpath's getattrlist query must return ENOTSUP (45), not ENOSYS (78),
+        // so Darwin realpath falls back to lstat() instead of returning NULL.
+        let mut realpath_call = frame(220, [0x100, 0x200, 0x300, STAT64_SIZE as u64, 1, 0, 0, 0]);
+        assert!(process.dispatch(&mut realpath_call));
+        assert_eq!(realpath_call.result[0], 45);
+        assert_ne!(realpath_call.nzcv & super::super::CARRY, 0);
+
+        // Supported attributes on system paths succeed and report root owner (0).
+        let mut full_path = frame(220, [0x100, 0x230, 0x300, STAT64_SIZE as u64, 1, 0, 0, 0]);
+        assert!(process.dispatch(&mut full_path));
+        assert_eq!(full_path.result[0], 0);
+        assert_eq!(full_path.nzcv & super::super::CARRY, 0);
+        assert_eq!(u32::from_le_bytes(host.output[8..12].try_into().unwrap()), 0);
+        let offset = u32::from_le_bytes(host.output[12..16].try_into().unwrap()) as usize;
+        let length = u32::from_le_bytes(host.output[16..20].try_into().unwrap()) as usize;
+        assert_eq!(&host.output[12 + offset..12 + offset + length - 1], path);
     }
 
     #[test]

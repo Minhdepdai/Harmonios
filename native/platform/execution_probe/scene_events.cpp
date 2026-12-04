@@ -175,13 +175,41 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
     if (!target || !window || calls.callObject(target, "window") != window) return false;
     for (const auto &event : events) {
         if (event.operation == 2 || event.operation == 3) {
+            void *delegate = calls.callObject(target, "delegate");
+            const auto notifyDidEndEditing = [&]() {
+                if (calls.lookup(target, "sendActionsForControlEvents:"))
+                    calls.callObjects(target, "sendActionsForControlEvents:",
+                        reinterpret_cast<void *>(1ULL << 18));
+                if (delegate && calls.lookup(delegate, "textFieldDidEndEditing:reason:")) {
+                    using EndWithReason = void (*)(void *, void *, void *, int64_t);
+                    reinterpret_cast<EndWithReason>(calls.lookup(delegate, "textFieldDidEndEditing:reason:"))(
+                        delegate, calls.selector("textFieldDidEndEditing:reason:"), target, 0);
+                } else if (delegate && calls.lookup(delegate, "textFieldDidEndEditing:")) {
+                    calls.callObjects(delegate, "textFieldDidEndEditing:", target);
+                }
+            };
             if (event.operation == 3) {
-                void *delegate = calls.callObject(target, "delegate");
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput", "submit delegate=%{public}s responds=%{public}d",
-                    delegate ? calls.getClassName(calls.getObjectClass(delegate)) : "none",
-                    int(delegate && calls.lookup(delegate, "textFieldShouldReturn:")));
                 if (delegate && calls.lookup(delegate, "textFieldShouldReturn:"))
                     calls.callObjects(delegate, "textFieldShouldReturn:", target);
+                // End editing before primary action so SwiftUI clears isUserEditing
+                // and applies programmatic draft updates (e.g. draft = "") from onSubmit.
+                notifyDidEndEditing();
+                // SwiftUI wires .onSubmit to UIControlEventPrimaryActionTriggered (1<<13),
+                // while UIKit apps may observe UIControlEventEditingDidEndOnExit (1<<19).
+                // Send a single matching submit bit to avoid double-firing primary actions.
+                if (calls.lookup(target, "sendActionsForControlEvents:")) {
+                    const auto registered = calls.callCount(target, "allControlEvents");
+                    const uint64_t submitEvent = (registered & (1ULL << 13))
+                        ? (1ULL << 13)
+                        : ((registered & (1ULL << 19)) ? (1ULL << 19) : (1ULL << 13));
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+                        "DispatchSceneText submit guest=%{public}llu registered=0x%{public}lx sent=0x%{public}llx",
+                        (unsigned long long)session.logicalPid, registered, (unsigned long long)submitEvent);
+                    calls.callObjects(target, "sendActionsForControlEvents:",
+                        reinterpret_cast<void *>(submitEvent));
+                }
+            } else {
+                notifyDidEndEditing();
             }
             calls.callObject(target, "release");
             session.guestTextTarget = nullptr;

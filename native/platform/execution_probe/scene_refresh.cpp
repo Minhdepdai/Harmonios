@@ -1016,7 +1016,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     RenderPerformancePhase prep("prepare");
     void *controller = callObject(window, "rootViewController");
     void *view = controller ? callObject(controller, "view") : nullptr;
-    void *layer = callObject(view ? view : window, "layer");
+    void *windowLayer = callObject(window, "layer");
+    void *viewLayer = view ? callObject(view, "layer") : nullptr;
+    // Keep CARenderer attached to window.layer (UIWindowLayer) so UIKit's
+    // ___windowForView resolves window != nil for dynamically inserted subviews.
+    void *layer = windowLayer ? windowLayer : viewLayer;
     if (!layer) return false;
     const bool geometryChanged = session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel);
     if (geometryChanged) {
@@ -1031,6 +1035,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         assign(window, "setFrame:"); assign(window, "setBounds:");
         if (view) { assign(view, "setFrame:"); assign(view, "setBounds:"); }
         assign(layer, "setFrame:"); assign(layer, "setBounds:");
+        if (viewLayer && viewLayer != layer) {
+            assign(viewLayer, "setFrame:"); assign(viewLayer, "setBounds:");
+        }
         callObject(window, "setNeedsLayout");
         callObject(view, "setNeedsLayout");
     }
@@ -1077,7 +1084,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             "Post-tap layout guest=%{public}llu",
             (unsigned long long)session.logicalPid);
     }
-    const bool rootBackgroundChanged = RefreshOpaqueRootBackground(*this, layer);
+    const bool rootBackgroundChanged = RefreshOpaqueRootBackground(*this, viewLayer ? viewLayer : layer);
     prep.finish();
     // ---- CG-direct fast path (opt-in: HM_CA_CG_DIRECT=1) -------------
     // Rasterizes the whole layer tree once into a CGBitmapContext instead

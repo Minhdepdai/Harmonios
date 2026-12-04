@@ -107,11 +107,16 @@ struct AppRunner {
     if (this.managedHandle > 0) this.runtime?.dispatchGuestSessionText(this.managedHandle, 1, '', Math.min(256, Math.max(0, count)));
   };
   private readonly onKeyboardStatus = (status: inputMethod.KeyboardStatus): void => {
-    if (status === inputMethod.KeyboardStatus.HIDE && this.managedHandle > 0)
+    if (status === inputMethod.KeyboardStatus.HIDE && this.managedHandle > 0) {
       this.runtime?.dispatchGuestSessionText(this.managedHandle, 2, '', 0);
+      setTimeout(() => { this.updateTextFocus(); }, 30);
+    }
   };
   private readonly onKeyboardDone = (_key: inputMethod.FunctionKey): void => {
-    if (this.managedHandle > 0) this.runtime?.dispatchGuestSessionText(this.managedHandle, 3, '', 0);
+    if (this.managedHandle > 0) {
+      this.runtime?.dispatchGuestSessionText(this.managedHandle, 3, '', 0);
+      setTimeout(() => { this.updateTextFocus(); }, 30);
+    }
   };
   private async updateTextFocus(): Promise<void> {
     if (!this.inputPageActive || !this.runtime || this.managedHandle <= 0) return;
@@ -195,8 +200,13 @@ struct AppRunner {
   private guestActiveChanged(): void {
     if (this.managedTarget) {
       if (this.managedHandle > 0) {
-        if (this.guestActive) this.attachRenderSurface(true);
+        if (this.guestActive) {
+          this.attachRenderSurface(true);
+        } else if (this.inputAttached || this.runtime?.getGuestSessionTextFocus(this.managedHandle)) {
+          this.runtime?.dispatchGuestSessionText(this.managedHandle, 2, '', 0);
+        }
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
+        this.updateTextFocus();
       }
       hilog.info(0x484d, 'AppRunner', 'Managed guest visibility=%{public}d handle=%{public}d', this.guestActive ? 1 : 0, this.managedHandle);
       return;

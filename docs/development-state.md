@@ -1,3 +1,21 @@
+### 2026-12-05 真实 SwiftUI 应用中文输入、提交、保存与切回真机闭环
+
+目标应用 `Packing List`（`probes/TaskLists/TaskLists.swift`，`org.harmonios.tasklist.swiftui`）
+在真机 MRT-AL10 上以 `runtime-v3`（SHA-256 `e56bb8f0...aef8446`）通过完整 14 步端到端验证：
+通过鸿蒙中文输入法输入 PingFang SC 中文、退格修改、按键盘 `完成` 与 `Add` 按钮单次提交、
+实时渲染新增列表行、实时勾选、同宿主 PID（`20876`）切往 `Controls Demo` 与系统桌面后保留
+草稿（`计` -> `计素`）继续输入提交，以及 `aa force-stop` 冷重启后由 `Documents/task-list.json`
+完整恢复 3 条中文记录（`☑️ 计算的`、`⭕ 计算`、`⭕ 计素`）。全程 `vulkan image` 稳定在
+134 MB 无泄漏。
+
+本轮定位并修复 4 个根因：系统字体路径 `getattrlist` 与 16 KiB 文件映射解锁原生 PingFang SC、
+SwiftUI `.onSubmit` 按 `allControlEvents` 单次派发与 `textFieldDidEndEditing:reason:` / 后台解绑 IME、
+`CARenderer`/`CAContext` 保持绑定 `UIWindowLayer` 修复动态插入 `SwiftUI.List` 行 `window == nil`
+空白、以及 `xpc::receive` 对缺失服务单回复端口 500 ms 返回 `MACH_RCV_PORT_DIED` 消除 `MobileGestalt`
+同步 XPC 主线程卡死。本地回归通过（`runtime` 331 passed、`converter` 63 passed、
+`run_renderer_checks.py` 3 场景全通过）。中文内联组合态/光标选区与 `NavigationStack` 复测仍待续接。
+详见 [中文输入提交与切回闭环](chinese-submit-flow-2026-12-05.md)。
+
 ### 2026-12-04 输入与 GPU 稳定性
 
 修复渲染编码结束时泄漏整屏快照的错误；真机 Notes 连续渲染

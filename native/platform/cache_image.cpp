@@ -723,10 +723,23 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
     if (!slot) return 12;
     const uint64_t hint = *address & ~0x3fffULL;
-    void *mapped = mmap(reinterpret_cast<void *>(hint), rounded, protection,
-        flags == 1 ? MAP_SHARED : MAP_PRIVATE, descriptor, static_cast<off_t>(offset));
+    constexpr uint64_t alignment = 0x4000;
+    const uint64_t reservation = rounded + alignment;
+    auto *raw = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(hint), reservation,
+        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (raw == MAP_FAILED) return 12;
+    const auto rawAddress = reinterpret_cast<uintptr_t>(raw);
+    const uint64_t aligned = (rawAddress + alignment - 1) & ~(alignment - 1);
+    const uint64_t prefix = aligned - rawAddress;
+    const uint64_t suffix = reservation - prefix - rounded;
+    if (prefix) munmap(raw, prefix);
+    if (suffix) munmap(reinterpret_cast<void *>(aligned + rounded), suffix);
+    void *mapped = mmap(reinterpret_cast<void *>(aligned), rounded, protection,
+        (flags == 1 ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED, descriptor, static_cast<off_t>(offset));
     if (mapped == MAP_FAILED) {
-        switch (errno) {
+        const int error = errno;
+        munmap(reinterpret_cast<void *>(aligned), rounded);
+        switch (error) {
             case ENOENT: return 2;
             case EBADF: return 9;
             case ENOMEM: return 12;

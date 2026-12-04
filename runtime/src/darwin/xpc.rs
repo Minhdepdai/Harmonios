@@ -1489,6 +1489,9 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if a[1] & 0x100 != 0 {
         return receive_ready(process, frame, vector);
     }
+    let started = std::time::Instant::now();
+    let is_port_set = process.ports.has_port_set(port);
+    let is_scene_port = port != 0 && port == process.xpc.scene_port.load(Ordering::Acquire);
     loop {
         let observed = *process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(result) = receive_ready(process, frame, vector) {
@@ -1502,6 +1505,14 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
             return Some(0x10004002);
+        }
+        // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> MobileGestalt) block
+        // on a single private reply port, never a RunLoop port set or scene port.
+        // If no peer replies within 500ms, report MACH_RCV_PORT_DIED (0x10004006)
+        // so libdispatch's _dispatch_mach_send_and_wait_for_reply cleans up the
+        // reply port instead of deadlocking the guest main thread forever.
+        if !is_port_set && !is_scene_port && started.elapsed() >= Duration::from_millis(500) {
+            return Some(0x1000_4006);
         }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if *epoch != observed {
@@ -1840,6 +1851,25 @@ mod tests {
         process.xpc.notify();
         assert_eq!(receiver.join().unwrap(), Some(0x10004005));
         assert_eq!(LEFT.load(Ordering::SeqCst), ENTERED.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn unreplied_single_reply_port_returns_port_died() {
+        unsafe extern "C" fn leave() {}
+        unsafe extern "C" fn enter() {}
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(42, 1, 99);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let reply_port = process.ports.construct(0x1000).unwrap();
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [4096, 0x0700_420e, 0, 0, 0, u64::from(reply_port) << 32, 512, 0],
+            ..Default::default()
+        };
+        assert_eq!(receive(&process, &frame), Some(0x1000_4006));
     }
 
     #[test]

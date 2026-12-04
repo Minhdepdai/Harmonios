@@ -450,27 +450,40 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             const bool hostText = targetView && lookup(targetView, "insertText:") &&
                 lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
                 callCount(targetView, "canBecomeFirstResponder");
+            auto endTextEditing = [&](void *previous) {
+                if (!previous) return;
+                void *prevDelegate = callObject(previous, "delegate");
+                if (lookup(previous, "sendActionsForControlEvents:"))
+                    callObjects(previous, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 18));
+                if (prevDelegate && lookup(prevDelegate, "textFieldDidEndEditing:reason:")) {
+                    using EndWithReason = void (*)(void *, void *, void *, int64_t);
+                    reinterpret_cast<EndWithReason>(lookup(prevDelegate, "textFieldDidEndEditing:reason:"))(
+                        prevDelegate, selector("textFieldDidEndEditing:reason:"), previous, 0);
+                } else if (prevDelegate && lookup(prevDelegate, "textFieldDidEndEditing:")) {
+                    callObjects(prevDelegate, "textFieldDidEndEditing:", previous);
+                }
+                callObject(previous, "release");
+            };
             if (phase == 0 && !hostText && CurrentSession().guestTextTarget) {
-                callObject(CurrentSession().guestTextTarget, "release");
+                void *previous = CurrentSession().guestTextTarget;
                 CurrentSession().guestTextTarget = nullptr;
-                std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
-                CurrentSession().guestTextEvents.clear();
-                CurrentSession().guestTextFocused.store(false, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
+                    CurrentSession().guestTextEvents.clear();
+                    CurrentSession().guestTextFocused.store(false, std::memory_order_release);
+                }
+                endTextEditing(previous);
             }
             if (phase == 3 && hostText && CurrentSession().guestTextTarget != targetView) {
-                if (CurrentSession().guestTextTarget) callObject(CurrentSession().guestTextTarget, "release");
+                void *previous = CurrentSession().guestTextTarget;
                 CurrentSession().guestTextTarget = callObject(targetView, "retain");
                 {
                     std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
                     CurrentSession().guestTextEvents.clear();
                     CurrentSession().guestTextFocused.store(CurrentSession().guestTextTarget != nullptr, std::memory_order_release);
                 }
+                endTextEditing(previous);
                 void *delegate = callObject(targetView, "delegate");
-                const char *name = delegate ? getClassName(getObjectClass(delegate)) : "none";
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
-                    "candidate delegate=%{public}s begin=%{public}d change=%{public}d controls=%{public}lu",
-                    name ? name : "unknown", int(delegate && lookup(delegate, "textFieldDidBeginEditing:")),
-                    int(delegate && lookup(delegate, "textFieldDidChangeSelection:")), callCount(targetView, "allControlEvents"));
                 if (delegate && lookup(delegate, "textFieldDidBeginEditing:"))
                     callObjects(delegate, "textFieldDidBeginEditing:", targetView);
                 if (lookup(targetView, "sendActionsForControlEvents:"))
@@ -1090,7 +1103,14 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             }
         }
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
-        void *layer = rootView ? callObject(rootView, "layer") : callObject(window, "layer");
+        // Keep CARenderer and CAContext attached to window.layer (UIWindowLayer)
+        // rather than rootView.layer. UIKit's ___windowForView resolves a newly
+        // added subview's UIWindow via [context.layer class] == UIWindowLayer;
+        // attaching rootView.layer detaches it from window.layer and leaves
+        // dynamically inserted subviews (e.g. SwiftUI List cells) with window==nil.
+        void *windowLayer = callObject(window, "layer");
+        void *rootViewLayer = rootView ? callObject(rootView, "layer") : nullptr;
+        void *layer = windowLayer ? windowLayer : rootViewLayer;
         void *sublayers = layer ? callObject(layer, "sublayers") : nullptr;
         uiSnapshot.windowScene = reinterpret_cast<uint64_t>(windowScene);
         uiSnapshot.rootViewController = reinterpret_cast<uint64_t>(rootViewController);
@@ -1160,6 +1180,10 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             writeRect(rootView, "setBounds:", assigned);
             writeRect(layer, "setFrame:", assigned);
             writeRect(layer, "setBounds:", assigned);
+            if (rootViewLayer && rootViewLayer != layer) {
+                writeRect(rootViewLayer, "setFrame:", assigned);
+                writeRect(rootViewLayer, "setBounds:", assigned);
+            }
         }
         const auto windowBounds = readRect(window, "bounds");
         const auto viewBounds = readRect(rootView, "bounds");
@@ -1783,7 +1807,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                                         "Snapshot point-to-pixel scale: x=%{public}f y=%{public}f", scaleX, scaleY);
                                 }
                             }
-                            callObjects(layer, "renderInContext:", ctx);
+                            callObjects(rootViewLayer ? rootViewLayer : layer, "renderInContext:", ctx);
                         }
                         if (convertSnapshot) {
                             const bool converted = hm_rgba_to_bgra_bottom_up(
