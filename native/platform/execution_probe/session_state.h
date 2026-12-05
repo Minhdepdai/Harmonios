@@ -119,6 +119,17 @@ struct GuestSessionState {
         // main thread does not have to wait for the GPU.
         uint64_t commandBuffer = 0;
         std::atomic<bool> textureBusy {false};
+        // Direct GPU-to-SharedBuffer readback pool: eliminates Texture::get_bytes
+        // secondary queue submissions and intermediate CPU frame copies.
+        struct PendingBufferFrame {
+            uint64_t buffer = 0;
+            uint64_t commandBuffer = 0;
+            uint32_t width = 0, height = 0, stride = 0;
+        };
+        std::deque<PendingBufferFrame> bufferQueue;
+        std::vector<uint64_t> freeReadbackBuffers;
+        uint32_t poolWidth = 0, poolHeight = 0, poolStride = 0, poolAllocated = 0;
+        std::condition_variable spaceReady;
         // Double-buffer the deferred path: one texture may still be read
         // back while the main thread renders the next frame into the other
         // CARenderer target. depth counts textures handed over but not yet

@@ -852,7 +852,11 @@ void InstallGuestSceneEventSource()
                 while (!session.stopRequested.load(std::memory_order_acquire)) {
                     struct timespec pause {};
                     pause.tv_sec = 0;
-                    pause.tv_nsec = 16'000'000;  // ~60Hz ceiling
+                    // Run up to ~120Hz while a touch/animation countdown is active,
+                    // and relax to ~60Hz while idle to preserve battery.
+                    const bool activeAnimation = session.frameSchedule &&
+                        hm_frame_schedule_remaining(session.frameSchedule) > 0;
+                    pause.tv_nsec = activeAnimation ? 8'000'000 : 16'000'000;
                     nanosleep(&pause, nullptr);
                     auto *process = session.g_activeProcess;
                     const bool ready = session.sceneEventSourceReady.load(std::memory_order_acquire);

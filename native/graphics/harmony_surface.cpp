@@ -21,6 +21,7 @@
 #include <native_drawing/drawing_typeface.h>
 #include <native_drawing/drawing_types.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -29,9 +30,45 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+extern "C" {
+bool hm_metal_objc_swapchain_supported(uint64_t device);
+uint64_t hm_metal_objc_swapchain_create(uint64_t device, uint64_t queue,
+    void *native_window, uint32_t width, uint32_t height, char *info_out, size_t info_len);
+int32_t hm_metal_objc_swapchain_present(uint64_t swapchain, uint64_t queue, uint64_t texture);
+void hm_metal_objc_swapchain_destroy(uint64_t swapchain);
+const char *hm_metal_objc_last_error();
+}
+
 namespace {
 hm::graphics::GuestSurfaceState &Surface() {return *hm::probe::CurrentSession().surface;}
 OHNativeWindow *Window() {return static_cast<OHNativeWindow *>(Surface().window.get());}
+
+void UnmapNativeBuffer(void *addr, size_t size)
+{
+    if (addr && size) munmap(addr, size);
+}
+
+uint8_t *MapNativeBufferCached(hm::graphics::GuestSurfaceState &surface,
+    OHNativeWindowBuffer *buffer, const BufferHandle *handle, bool &mappedTemp)
+{
+    mappedTemp = false;
+    if (handle->virAddr) return static_cast<uint8_t *>(handle->virAddr);
+    if (handle->fd < 0 || handle->size <= 0) return nullptr;
+    const size_t mapSize = static_cast<size_t>(handle->size);
+    for (const auto &entry : surface.mappedBuffers) {
+        if (entry.buffer == buffer && entry.fd == handle->fd && entry.size == mapSize) {
+            return entry.addr;
+        }
+    }
+    void *raw = mmap(nullptr, mapSize, PROT_READ | PROT_WRITE, MAP_SHARED, handle->fd, 0);
+    if (raw == MAP_FAILED) return nullptr;
+    auto *addr = static_cast<uint8_t *>(raw);
+    if (surface.mappedBuffers.size() >= 8) {
+        surface.clearMappedBuffers();
+    }
+    surface.mappedBuffers.push_back({buffer, handle->fd, mapSize, addr, &UnmapNativeBuffer});
+    return addr;
+}
 
 HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
     uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source,bool replayed=false)
@@ -39,8 +76,9 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
     if (!pixels || !width || !height || stride < width * 4)
         return {false, "invalid-frame"};
 
+    auto &surface = Surface();
     if (!Window()) return {false, "surface-not-attached"};
-    if (width != Surface().width || height != Surface().height) return {false, "frame-geometry-mismatch"};
+    if (width != surface.width || height != surface.height) return {false, "frame-geometry-mismatch"};
 
     OHNativeWindowBuffer *buffer = nullptr;
     int fence = -1;
@@ -61,21 +99,28 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
         return {false, "native-window-invalid-buffer"};
     }
 
-    uint8_t *mapped = static_cast<uint8_t *>(handle->virAddr);
-    bool mappedHere = false;
-    if (!mapped && handle->fd >= 0) {
-        mapped = static_cast<uint8_t *>(mmap(nullptr, static_cast<size_t>(handle->size),
-            PROT_READ | PROT_WRITE, MAP_SHARED, handle->fd, 0));
-        if (mapped == MAP_FAILED) mapped = nullptr;
-        else mappedHere = true;
+    bool mappedTemp = false;
+    uint8_t *mapped = MapNativeBufferCached(surface, buffer, handle, mappedTemp);
+    const size_t dstSize = static_cast<size_t>(handle->size);
+    const uint32_t dstStride = static_cast<uint32_t>(handle->stride);
+    bool copied = false;
+    if (mapped) {
+        const size_t copyExtent = static_cast<size_t>(stride) * (height - 1) + static_cast<size_t>(width) * 4;
+        if (stride == dstStride && copyExtent <= dstSize && copyExtent <= size) {
+            // Fast path: source and OHNativeWindowBuffer share identical row stride
+            // (e.g. 5120 bytes on MRT-AL10), collapsing 2860 row copies into 1 memcpy.
+            std::memcpy(mapped, pixels, copyExtent);
+            copied = true;
+        } else {
+            copied = hm_copy_bgra_frame(mapped, dstSize, dstStride, pixels, size, width, height, stride);
+        }
     }
-    if (!mapped || !hm_copy_bgra_frame(mapped, static_cast<size_t>(handle->size),
-            static_cast<uint32_t>(handle->stride), pixels, size, width, height, stride)) {
-        if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
+    if (!copied) {
+        if (mappedTemp) munmap(mapped, dstSize);
         (void)OH_NativeWindow_NativeWindowAbortBuffer(Window(), buffer);
         return {false, "native-window-copy-failed"};
     }
-    if (mappedHere) munmap(mapped, static_cast<size_t>(handle->size));
+    if (mappedTemp) munmap(mapped, dstSize);
 
     Region region {nullptr, 0};
     if (OH_NativeWindow_NativeWindowFlushBuffer(Window(), buffer, -1, region) != 0) {
@@ -95,9 +140,13 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
         static_cast<uint32_t>(handle->format),
         pixels, size,true,replayed);
 
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
-        "PresentInternal: frame presented successfully to OHNativeWindow! w=%{public}u h=%{public}u",
-        width, height);
+    static std::atomic<uint64_t> presentLogCount {0};
+    const uint64_t logIndex = presentLogCount.fetch_add(1, std::memory_order_relaxed);
+    if (logIndex < 8 || (logIndex & 63) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
+            "PresentInternal: frame presented successfully to OHNativeWindow! w=%{public}u h=%{public}u stride=%{public}u/%{public}u virAddr=%{public}d",
+            width, height, stride, dstStride, handle->virAddr ? 1 : 0);
+    }
 
     return {true, "frame-presented"};
 }
@@ -112,17 +161,22 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t
         const uint64_t bytes=uint64_t(width)*height*4;
         if(bytes>(64ULL<<20))return {false,"retained-frame-budget"};
         // The retained copy only supports re-present after backgrounding.
-        // Copy every 4th frame (and always the first): a full 14.5MB row
-        // copy per present cost ~7ms of the ~90ms present budget.
+        // Refresh it on frame 1, geometry changes, background transitions, and
+        // every 32nd frame so steady animation avoids an extra 14.5MB copy.
         ++surface.retainedFrameAttempts;
-        if((surface.retainedFrameAttempts&0x3)==1||surface.lastPixels.size()!=bytes||
+        const bool backgrounded = !surface.visible || !surface.window;
+        if(backgrounded||(surface.retainedFrameAttempts&0x1F)==1||surface.lastPixels.size()!=bytes||
                 surface.lastWidth!=width||surface.lastHeight!=height) {
             surface.lastPixels.resize(bytes);
-            for(uint32_t row=0;row<height;++row)
-                std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);
+            if(stride==width*4) {
+                std::memcpy(surface.lastPixels.data(),pixels,bytes);
+            } else {
+                for(uint32_t row=0;row<height;++row)
+                    std::memcpy(surface.lastPixels.data()+uint64_t(row)*width*4,pixels+uint64_t(row)*stride,width*4);
+            }
             surface.lastWidth=width;surface.lastHeight=height;surface.lastStride=width*4;surface.lastSource=source;
         }
-        if(!surface.visible||!surface.window) {
+        if(backgrounded) {
             hm_frame_diagnostics_record_visibility(source,width,height,stride,width*4,
                 NATIVEBUFFER_PIXEL_FMT_BGRA_8888,pixels,size,false,false);
             return {true,"background-frame-retained"};
@@ -158,6 +212,139 @@ bool hm_harmony_surface_is_attached()
 {
     std::lock_guard<std::mutex> lock(Surface().mutex);
     return Window() != nullptr;
+}
+
+bool hm_harmony_surface_is_visible()
+{
+    std::lock_guard<std::mutex> lock(Surface().mutex);
+    return Window() != nullptr && Surface().visible;
+}
+
+void hm_harmony_surface_destroy_swapchain()
+{
+    Surface().clearSwapchain();
+}
+
+bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
+    uint64_t texture, uint32_t width, uint32_t height)
+{
+    if (!device || !queue || !texture || !width || !height) return false;
+
+    auto &surface = Surface();
+    void *retainedWindow = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(surface.mutex);
+        if (!surface.visible || !Window() || width != surface.width || height != surface.height) {
+            return false;
+        }
+        if (OH_NativeWindow_NativeObjectReference(Window()) != 0) return false;
+        retainedWindow = Window();
+    }
+    struct WindowReleaser {
+        void *window = nullptr;
+        ~WindowReleaser() {
+            if (window) hm_harmony_surface_release_native_window(window);
+        }
+    } guard {retainedWindow};
+
+    std::lock_guard<std::mutex> scLock(surface.swapchainMutex);
+    if (surface.swapchainFailed && surface.swapchainWindow == retainedWindow) {
+        return false;
+    }
+
+    auto destroyLocked = [&]() {
+        if (surface.swapchainHandle && surface.destroySwapchain) {
+            surface.destroySwapchain(surface.swapchainHandle);
+        }
+        surface.swapchainHandle = 0;
+        if (surface.swapchainWindow && surface.releaseSwapchainWindow) {
+            surface.releaseSwapchainWindow(surface.swapchainWindow);
+        }
+        surface.swapchainWindow = nullptr;
+        surface.swapchainWidth = 0;
+        surface.swapchainHeight = 0;
+    };
+
+    auto ensureCreated = [&]() -> bool {
+        if (surface.swapchainHandle &&
+                surface.swapchainWindow == retainedWindow &&
+                surface.swapchainWidth == width &&
+                surface.swapchainHeight == height) {
+            return true;
+        }
+        destroyLocked();
+        if (!hm_metal_objc_swapchain_supported(device)) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "Vulkan swapchain unsupported on device; using CPU readback");
+            surface.swapchainFailed = true;
+            surface.swapchainWindow = retainedWindow;
+            surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+            guard.window = nullptr;
+            return false;
+        }
+        // Clear any prior CPU-queued buffers before Vulkan WSI attaches.
+        (void)OH_NativeWindow_CleanCache(static_cast<OHNativeWindow *>(retainedWindow));
+        char info[256] {};
+        const uint64_t sc = hm_metal_objc_swapchain_create(
+            device, queue, retainedWindow, width, height, info, sizeof(info));
+        if (!sc) {
+            const char *err = hm_metal_objc_last_error();
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+                "Vulkan swapchain creation failed (%{public}s); falling back to CPU readback",
+                err ? err : "unknown");
+            surface.swapchainFailed = true;
+            surface.swapchainWindow = retainedWindow;
+            surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+            guard.window = nullptr;
+            return false;
+        }
+        surface.swapchainHandle = sc;
+        surface.swapchainWindow = retainedWindow;
+        surface.swapchainWidth = width;
+        surface.swapchainHeight = height;
+        surface.swapchainUsed = true;
+        surface.swapchainFailed = false;
+        surface.destroySwapchain = &hm_metal_objc_swapchain_destroy;
+        surface.releaseSwapchainWindow = &hm_harmony_surface_release_native_window;
+        guard.window = nullptr; // ownership transferred to GuestSurfaceState
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
+            "Vulkan swapchain active: %{public}s", info);
+        return true;
+    };
+
+    if (!ensureCreated()) return false;
+    int32_t res = hm_metal_objc_swapchain_present(surface.swapchainHandle, queue, texture);
+    if (res == 2) {
+        // VK_ERROR_OUT_OF_DATE_KHR: recreate once and retry.
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
+            "Vulkan swapchain out-of-date; recreating");
+        if (!guard.window && OH_NativeWindow_NativeObjectReference(retainedWindow) == 0) {
+            guard.window = retainedWindow;
+        }
+        if (guard.window) {
+            destroyLocked();
+            if (ensureCreated()) {
+                res = hm_metal_objc_swapchain_present(surface.swapchainHandle, queue, texture);
+            }
+        }
+    }
+    if (res < 0 || res == 2) {
+        const char *err = hm_metal_objc_last_error();
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosRender",
+            "Vulkan swapchain present failed res=%{public}d err=%{public}s",
+            res, err ? err : "unknown");
+        destroyLocked();
+        return false;
+    }
+
+    auto &presented = hm::probe::CurrentSession().appleFramePresented;
+    if (!presented.load(std::memory_order_relaxed)) {
+        presented.store(true, std::memory_order_release);
+    }
+    hm_frame_diagnostics_record_visibility(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,
+        width, height, width * 4, width * 4, NATIVEBUFFER_PIXEL_FMT_BGRA_8888,
+        nullptr, 0, true, false);
+    return true;
 }
 
 bool hm_harmony_surface_get_geometry(uint32_t *width, uint32_t *height)
@@ -211,9 +398,12 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     (void)OH_NativeWindow_NativeWindowHandleOpt(window, SET_SWAP_INTERVAL, 1);
     (void)OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT, 250);
 
+    hm_harmony_surface_destroy_swapchain();
     std::shared_ptr<void> previous;
     {
         std::lock_guard<std::mutex> lock(Surface().mutex);
+        Surface().clearMappedBuffers();
+        Surface().swapchainFailed = false;
         previous=std::move(Surface().window);
         Surface().window=std::shared_ptr<void>(window,[](void *raw) {
             auto *owned=static_cast<OHNativeWindow *>(raw);
@@ -227,9 +417,12 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
 
 void hm_harmony_surface_detach()
 {
+    hm_harmony_surface_destroy_swapchain();
     std::shared_ptr<void> previous;
     {
         std::lock_guard<std::mutex> lock(Surface().mutex);
+        Surface().clearMappedBuffers();
+        Surface().swapchainFailed = false;
         previous=std::move(Surface().window);
         Surface().id=0;
         if(!hm::probe::CurrentSession().logicalPid)Surface().width=Surface().height=0;
@@ -241,7 +434,12 @@ HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible)
     std::lock_guard<std::mutex> lock(Surface().mutex);
     auto &surface=Surface();surface.visible=visible;
     if(!visible)return {true,"surface-background"};
-    if(surface.lastPixels.empty())return {true,"surface-visible-no-frame"};
+    if(surface.swapchainUsed || surface.lastPixels.empty()) {
+        auto &session = hm::probe::CurrentSession();
+        session.sceneNeedsFrame.store(true, std::memory_order_release);
+        if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+        return {true, surface.swapchainUsed ? "surface-visible-swapchain" : "surface-visible-no-frame"};
+    }
     return SubmitLocked(surface.lastPixels.data(),surface.lastPixels.size(),surface.lastWidth,
         surface.lastHeight,surface.lastStride,surface.lastSource,true);
 }

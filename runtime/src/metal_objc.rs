@@ -185,7 +185,7 @@ fn set_error(error: impl ToString) {
     });
 }
 
-fn protect<T>(fallback: T, operation: impl FnOnce() -> Result<T, String>) -> T {
+pub(crate) fn protect<T>(fallback: T, operation: impl FnOnce() -> Result<T, String>) -> T {
     clear_error();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
         Ok(Ok(value)) => value,
@@ -200,7 +200,7 @@ fn protect<T>(fallback: T, operation: impl FnOnce() -> Result<T, String>) -> T {
     }
 }
 
-fn owned_handle<T>(value: T) -> u64 {
+pub(crate) fn owned_handle<T>(value: T) -> u64 {
     Box::into_raw(Box::new(value)) as usize as u64
 }
 
@@ -209,7 +209,7 @@ fn owned_handle<T>(value: T) -> u64 {
 /// # Safety
 /// `handle` must be a live handle of `T` returned by this module and must not
 /// be released concurrently. The Objective-C facade provides that lifetime.
-unsafe fn handle_ref<'a, T>(handle: u64, kind: &str) -> Result<&'a T, String> {
+pub(crate) unsafe fn handle_ref<'a, T>(handle: u64, kind: &str) -> Result<&'a T, String> {
     if handle == 0 || handle > usize::MAX as u64 {
         return Err(format!("invalid {kind} handle {handle:#x}"));
     }
@@ -217,11 +217,23 @@ unsafe fn handle_ref<'a, T>(handle: u64, kind: &str) -> Result<&'a T, String> {
     Ok(unsafe { &*(handle as usize as *const T) })
 }
 
+pub(crate) unsafe fn take_handle<T>(handle: u64) -> Option<Box<T>> {
+    if handle == 0 || handle > usize::MAX as u64 {
+        return None;
+    }
+    // SAFETY: handle was created by owned_handle::<T>.
+    Some(unsafe { Box::from_raw(handle as usize as *mut T) })
+}
+
+pub(crate) unsafe fn copy_c_string_out(text: &str, output: *mut c_char, output_len: usize) -> Result<(), String> {
+    unsafe { copy_c_string(text, output, output_len) }
+}
+
 /// Mutably borrow an encoder handle for one protected Objective-C call.
 ///
 /// # Safety
 /// The caller must provide unique access to a live handle of `T`.
-unsafe fn handle_mut<'a, T>(handle: u64, kind: &str) -> Result<&'a mut T, String> {
+pub(crate) unsafe fn handle_mut<'a, T>(handle: u64, kind: &str) -> Result<&'a mut T, String> {
     if handle == 0 || handle > usize::MAX as u64 {
         return Err(format!("invalid {kind} handle {handle:#x}"));
     }
@@ -258,11 +270,22 @@ unsafe fn copy_c_string(text: &str, output: *mut c_char, output_len: usize) -> R
     Ok(())
 }
 
-fn device_options() -> DeviceOptions {
+fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     let mut options = DeviceOptions::default();
     let harmony_loader = Path::new("/system/lib64/libvulkan.so");
     if harmony_loader.exists() {
         options.loader = Some(harmony_loader.to_path_buf());
+        if enable_ohos_swapchain {
+            options
+                .instance_extensions
+                .push(CString::new("VK_KHR_surface").unwrap());
+            options
+                .instance_extensions
+                .push(CString::new("VK_OHOS_surface").unwrap());
+            options
+                .optional_device_extensions
+                .push(CString::new("VK_KHR_swapchain").unwrap());
+        }
     }
     // Shader-cache selection intentionally remains DeviceOptions::default():
     // the Harmony host has already established XDG_CACHE_HOME for this app.
@@ -293,7 +316,11 @@ pub extern "C" fn hm_metal_objc_last_error() -> *const c_char {
 #[no_mangle]
 pub extern "C" fn hm_metal_objc_device_create() -> u64 {
     protect(0, || {
-        let device = Device::system_default_with(&device_options()).map_err(|e| e.to_string())?;
+        let device = match Device::system_default_with(&device_options(true)) {
+            Ok(device) => device,
+            Err(_) => Device::system_default_with(&device_options(false))
+                .map_err(|e| e.to_string())?,
+        };
         Ok(owned_handle(device))
     })
 }
@@ -722,6 +749,64 @@ pub unsafe extern "C" fn hm_metal_objc_texture_copy_on_command_buffer(
         .map_err(|e| e.to_string())?;
         blit.end_encoding().map_err(|e| e.to_string())?;
         Ok(owned_handle(destination))
+    })
+}
+
+/// Copy a 2D BGRA8 render target directly into a host-visible shared buffer on
+/// an existing command buffer. Eliminates the extra texture snapshot allocation
+/// and the second GPU queue submission/fence wait performed by `Texture::get_bytes`.
+/// Returns zero on success and one on failure.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_texture_copy_to_buffer_on_command_buffer(
+    texture: u64,
+    buffer: u64,
+    command_buffer: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+) -> i32 {
+    use metal2vulkan_runtime::{BlitOption, Origin, Size};
+    protect(1, || {
+        let source = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        if source.texture_type() != TextureType::Type2D
+            || source.pixel_format() != PixelFormat::BGRA8Unorm
+            || source.mipmap_level_count() != 1
+            || source.array_length() != 1
+            || source.depth() != 1
+        {
+            return Err("buffer blit requires a single 2D BGRA8 texture".into());
+        }
+        let destination = unsafe { handle_ref::<Buffer>(buffer, "buffer")? };
+        let row_bytes = source
+            .width()
+            .checked_mul(4)
+            .ok_or_else(|| "texture row byte overflow".to_string())?;
+        if bytes_per_row < row_bytes {
+            return Err("destination bytes_per_row is smaller than texture row".into());
+        }
+        let min_len = bytes_per_row
+            .checked_mul(source.height().saturating_sub(1))
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| "destination buffer size overflow".to_string())?;
+        if destination.length() < min_len {
+            return Err("destination buffer is smaller than texture readback extent".into());
+        }
+        let command = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? };
+        let mut blit = command.blit_command_encoder().map_err(|e| e.to_string())?;
+        blit.copy_from_texture_to_buffer(
+            source,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(source.width(), source.height(), 1),
+            destination,
+            0,
+            bytes_per_row,
+            bytes_per_image,
+            BlitOption::None,
+        )
+        .map_err(|e| e.to_string())?;
+        blit.end_encoding().map_err(|e| e.to_string())?;
+        Ok(0)
     })
 }
 

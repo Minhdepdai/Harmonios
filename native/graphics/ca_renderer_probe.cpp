@@ -93,6 +93,8 @@ uint64_t hm_metal_objc_device_new_command_queue(uint64_t device);
 uint64_t hm_metal_objc_texture_clone(uint64_t texture);
 uint64_t hm_metal_objc_texture_snapshot(uint64_t texture);
 uint64_t hm_metal_objc_texture_copy_on_command_buffer(uint64_t texture, uint64_t command_buffer);
+int32_t hm_metal_objc_texture_copy_to_buffer_on_command_buffer(uint64_t texture, uint64_t buffer,
+    uint64_t command_buffer, uint64_t bytes_per_row, uint64_t bytes_per_image);
 void hm_metal_objc_texture_release(uint64_t texture);
 uint64_t hm_metal_objc_texture_device(uint64_t texture);
 uint64_t hm_metal_objc_queue_clone(uint64_t queue);
@@ -4379,6 +4381,15 @@ static thread_local void **t_deferredTextureOut = nullptr;
 // The command buffer that carries the copy of the rendered frame. The
 // presenter worker waits for it before it reads the pixels back.
 static thread_local void **t_deferredCopyBuffer = nullptr;
+// Direct GPU-to-host-buffer readback: when nonzero, CARenderer encodes a
+// copy_from_texture_to_buffer into this pooled Shared/DefaultCache buffer right
+// after endFrame on target.queue (zero Texture snapshot, zero second getBytes
+// queue submission, zero CPU wait on the guest main thread).
+static thread_local uint64_t t_deferredReadbackBuffer = 0;
+static thread_local uint32_t t_deferredReadbackStride = 0;
+using VkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
+    uint64_t texture, uint32_t width, uint32_t height);
+static thread_local VkSwapchainPresentFn t_swapchainPresentFn = nullptr;
 
 // The deferred present hands the rendered frame to the presenter worker
 // without a GPU round trip on the guest main thread. The frame of the
@@ -4526,6 +4537,17 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     uint64_t copyBuffer = 0;
     double copyWaitMs = 0, copyMs = 0;
     bool copyPhaseRan = false;
+    if (t_deferredReadbackBuffer && target.pendingFence) {
+        const uint64_t pending = target.pendingFence;
+        target.pendingFence = 0;
+        target.fencesReleased.fetch_add(1, std::memory_order_relaxed);
+        {
+            GraphicsWaitScope wait;
+            (void)hm_metal_objc_command_buffer_wait(pending, 60000);
+        }
+        hm_metal_objc_command_buffer_release(pending);
+        (void)DrainReadyCommandBuffers();
+    }
     if (t_deferredTextureOut && AsyncGpuPresentEnabled() && target.pendingFence) {
         copyPhaseRan = true;
         const uint64_t pending = target.pendingFence;
@@ -4670,8 +4692,36 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         }
     } fenceRelease {&fence, target};
     const auto fenceStart = std::chrono::steady_clock::now();
-    const bool asyncDeferred = t_deferredTextureOut && AsyncGpuPresentEnabled();
-    if (asyncDeferred) {
+    const bool swapchainDirect = t_swapchainPresentFn != nullptr;
+    const bool directBufferDeferred = !swapchainDirect && t_deferredReadbackBuffer != 0 && t_deferredCopyBuffer != nullptr;
+    const bool asyncDeferred = !swapchainDirect && !directBufferDeferred && t_deferredTextureOut && AsyncGpuPresentEnabled();
+    if (swapchainDirect) {
+        const auto presentStart = std::chrono::steady_clock::now();
+        bool presented = false;
+        {
+            GraphicsWaitScope wait;
+            presented = t_swapchainPresentFn(Handle(Renderer().defaultDevice),
+                Handle(target.queue), Handle(target.texture), targetWidth, targetHeight);
+        }
+        copyMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - presentStart).count();
+        if (!presented) return fail("vulkan swapchain present failed");
+    } else if (directBufferDeferred) {
+        const auto blitStart = std::chrono::steady_clock::now();
+        const uint64_t copyCmd = hm_metal_objc_queue_command_buffer(Handle(target.queue));
+        if (!copyCmd) return fail("could not create the direct readback command buffer");
+        const uint64_t imageBytes = static_cast<uint64_t>(t_deferredReadbackStride) * targetHeight;
+        if (hm_metal_objc_texture_copy_to_buffer_on_command_buffer(
+                Handle(target.texture), t_deferredReadbackBuffer, copyCmd,
+                t_deferredReadbackStride, imageBytes) != 0 ||
+            hm_metal_objc_command_buffer_commit(copyCmd) != 0) {
+            hm_metal_objc_command_buffer_release(copyCmd);
+            return fail("could not encode direct texture-to-buffer readback: " + BridgeError());
+        }
+        *t_deferredCopyBuffer = reinterpret_cast<void *>(static_cast<uintptr_t>(copyCmd));
+        copyMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - blitStart).count();
+    } else if (asyncDeferred) {
         // The frame is rendered, its fence is committed and the next frame
         // waits for it and copies the finished image. The guest main thread
         // does not block on the GPU in the middle of a frame.
@@ -4712,8 +4762,8 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     const auto drainStart = std::chrono::steady_clock::now();
     if (!DrainReadyCommandBuffers()) return fail("could not deliver completed command-buffer notifications");
     const auto drainDone = std::chrono::steady_clock::now();
-    void *getBytes = Lookup(target.texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
-    if (!getBytes) return fail("layer texture readback is unavailable");
+    void *getBytes = (swapchainDirect || directBufferDeferred) ? nullptr : Lookup(target.texture, "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
+    if (!swapchainDirect && !directBufferDeferred && !getBytes) return fail("layer texture readback is unavailable");
     t_facadeError.clear();
     using GetBytes = void (*)(void *, void *, void *, uint64_t, MTLRegion, uint64_t);
     const auto fenceDone = std::chrono::steady_clock::now();
@@ -4726,7 +4776,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     //   region, full-width band: 55.3ms
     // Per-region reads are therefore a net loss; the win from dirty rects
     // is on the CARenderer side (carender 365ms -> 69.5ms, draws 6 -> 2).
-    if (t_deferredTextureOut && !asyncDeferred) {
+    if (swapchainDirect || directBufferDeferred) {
+        // Direct GPU->swapchain present or GPU->SharedBuffer blit already ran above.
+    } else if (t_deferredTextureOut && !asyncDeferred) {
         const uint64_t kept = hm_metal_objc_texture_snapshot(Handle(target.texture));
         if (!kept) return fail("could not retain the deferred texture: " + BridgeError());
         *t_deferredTextureOut = reinterpret_cast<void *>(static_cast<uintptr_t>(kept));
@@ -4804,6 +4856,73 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     target.poisoned.store(false, std::memory_order_release);
     if (error && errorSize) error[0] = 0;
     return 0;
+}
+
+/// Renders the layer tree and presents target.texture directly to a Vulkan
+/// swapchain via `presentFn` (zero CPU readback, zero OHNativeWindow memcpy).
+extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    VkSwapchainPresentFn presentFn, char *error, size_t errorSize)
+{
+    if (!presentFn) return 1;
+    uint8_t dummy = 0;
+    t_swapchainPresentFn = presentFn;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
+    t_swapchainPresentFn = nullptr;
+    return result;
+}
+
+/// Presents the already-rendered target.texture (e.g. from initial frame 0)
+/// directly to a Vulkan swapchain without CPU RequestBuffer touching the window.
+extern "C" bool hm_ca_renderer_present_current_target_to_swapchain(
+    uint32_t width, uint32_t height, VkSwapchainPresentFn presentFn)
+{
+    if (!presentFn || !Renderer().defaultDevice) return false;
+    auto &target = hm::probe::CurrentSession().renderer->layerTarget;
+    if (!target.queue || !target.texture || target.width != width || target.height != height) {
+        return false;
+    }
+    GraphicsWaitScope wait;
+    return presentFn(Handle(Renderer().defaultDevice), Handle(target.queue),
+        Handle(target.texture), width, height);
+}
+
+/// Allocates a host-visible, CPU-cached Shared MTLBuffer on the renderer's
+/// default device for direct GPU-to-CPU frame readback. Returns 0 on failure.
+extern "C" uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize)
+{
+    if (!byteSize) return 0;
+    std::string setupError;
+    if (!EnsureEntryPoints() || !EnsureFacades() || !RegisterDefaultDevice(setupError))
+        return 0;
+    // options = 0 => StorageMode::Shared | CpuCacheMode::DefaultCache (HOST_CACHED).
+    return hm_metal_objc_device_new_buffer(Handle(Renderer().defaultDevice), nullptr, byteSize, 0);
+}
+
+/// Renders the layer tree and encodes a direct copy_from_texture_to_buffer into
+/// `dstBuffer` (stride `dstStride`) on `target.queue` immediately after endFrame.
+/// Returns the committed copy command buffer via `*outCopyBuffer`.
+extern "C" int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    uint64_t dstBuffer, uint32_t dstStride, char *error, size_t errorSize, void **outCopyBuffer)
+{
+    if (!dstBuffer || !dstStride || !outCopyBuffer) return 1;
+    *outCopyBuffer = nullptr;
+    uint8_t dummy = 0;
+    t_deferredReadbackBuffer = dstBuffer;
+    t_deferredReadbackStride = dstStride;
+    t_deferredCopyBuffer = outCopyBuffer;
+    const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
+    t_deferredReadbackBuffer = 0;
+    t_deferredReadbackStride = 0;
+    t_deferredCopyBuffer = nullptr;
+    if (result != 0 && *outCopyBuffer) {
+        hm_metal_objc_command_buffer_release(reinterpret_cast<uint64_t>(*outCopyBuffer));
+        *outCopyBuffer = nullptr;
+    }
+    return result;
 }
 
 /// Render the layer tree and return an owned backend texture handle instead

@@ -1,3 +1,24 @@
+### 2026-12-05 零拷贝 `VK_OHOS_surface` Vulkan Swapchain 帧率翻倍优化
+
+在不修改 `external_refs/metal2vulkan` 一行代码的前提下，基于其公开 interop API 新增
+`runtime/src/ohos_swapchain.rs`，将 `CARenderer` 渲染结果直接通过 `VK_OHOS_surface` +
+`VK_KHR_swapchain`（MRT-AL10 上协商为 `R8G8B8A8_UNORM` + `MAILBOX` 4 缓冲 + 硬件
+`vkCmdBlitImage`）直出到 `OHNativeWindow`，彻底消除 `21.3ms` `Texture::get_bytes` CPU 读回、
+`7.0ms` `OHNativeWindow` 拷贝与 `36%` `sync_fallback` 卡顿，并完成 `scene_refresh.cpp`
+`displayTree` 的符号/类指针/属性复用优化。
+
+MRT-AL10 真机以 `runtime-v4`（SHA-256 `9fcd9f9c...6952b4c`）实测验收：
+- `SwiftUI Toggle`（6 次点击）：中位帧率由 `34.4 FPS` (`29.03ms`) 提升至 **`72.9 FPS` (`13.71ms`，2.12x)**，
+  平均帧率由 `21.9 FPS` (`45.69ms`) 提升至 **`58.4 FPS` (`17.13ms`，2.67x)**，`p95` 从 `134.79ms`
+  降至 **`44.57ms`**，`<=16.7ms` 帧占比由 `0%` 升至 **`80.1%` (`519/648`)**。
+- `Packing List`（热态 7–8 行，`~75` 层）：`scenePaintFailures = 0`，中位 **`41.7 FPS` (`23.99ms`)**
+  （`v2` 4 行恢复期达 **`53.1 FPS`**），`p95` 从 `139.67ms` 降至 **`82.14ms`**，后台切桌面再切回
+  渲染与交互均正常。
+- 截屏色彩/朝向/中文列表验证正常；GPU 内存稳定无泄漏（Toggle `GL=208MB`/650 帧，Packing List
+  `GL=138MB`/114+ 帧）；本地回归全部通过（`runtime` 335 passed、`converter` 56 passed、
+  `run_renderer_checks.py` 3 场景 0 像素差异）。
+详见 [真机帧率优化记录](fps-optimization-2026-12-05.md)。
+
 ### 2026-12-05 Harmonios Inspector (`nsh.dev` + 内嵌 Rust `nshm`) 可视化调试工具
 
 使用 Native Shell (`nsh` 0.8.1) `mixed` 模式在 `tools/inspector/` 构建了无需任何外部
@@ -13,11 +34,20 @@ Rust `nshm` crate（`tools/inspector/ext/harmonios-inspector-native/`）直接�
 `HarmoniosGpuAudit` 泄漏状态、可右侧停靠的实时 Screen Mirror、Apps & Flags 与实时
 `hilog` 终端），顶栏可随时 `Switch Device` 切换设备。
 
-已验收：`nsh check tools/inspector` 零错误并自动生成 `harmonios-inspector-native.d.ts`；
-`nsh test tools/inspector` 4 passed（含 3 项 Rust 解析单测 + 首屏设备选择/Demo/全 Tab/
-切换设备 TSX 端到端测试）；`nsh build tools/inspector` 通过；真机 MRT-AL10
-（`10.0.0.140:37269`）通过内嵌 Rust 模块实测自动发现 `MRT-AL10 (PID 31075)`、点击
-`Inspect` 实时拉取 FPS / Frame Timing / Metal Draws / `1272×2860` 镜像并切换回设备页。
+界面主题与组件已对齐 [`longbridge/nsh/examples/gallery`](https://github.com/longbridge/nsh/tree/main/examples/gallery)：
+引入 `tools/inspector/theme.json`（Gallery 浅/深双套色板 + lime-volt 主色 `#c6ef6a`/`#c4ec6a`）、
+macOS 隐藏标题栏 `TitleBar` 与深浅色实时切换（`<Canvas>` 图表同步响应 `chartPalette()`），
+并全面采用 `nsh/base` 组件（`ResizablePanelGroup` 三栏拖拽布局、`Tabs`、`Toolbar`、
+`Table`、`Accordion`、`Switch`、`Checkbox`、`ToggleGroup`、`Progress`、`ToastStack`）。
+
+已验收：`RUSTC_WRAPPER="" nsh check tools/inspector` 零错误零告警并自动生成
+`harmonios-inspector-native.d.ts`；`RUSTC_WRAPPER="" nsh test tools/inspector` 4 passed
+（含 3 项 Rust 解析单测 + 设备选择/深浅色切换/Demo/可拖拽侧栏/全 Tab/`Accordion`/`Table`/
+切换设备 TSX 端到端测试）；`RUSTC_WRAPPER="" nsh build tools/inspector` 通过
+（`115.8 KB js, 540.0 KB bytecode`）；首版内嵌 Rust 模块已在真机 MRT-AL10
+（`10.0.0.140:37269`）实测自动发现 `MRT-AL10 (PID 31075)`、点击 `Inspect` 实时拉取
+FPS / Frame Timing / Metal Draws / `1272×2860` 镜像并切换回设备页（Gallery UI 改版后未重新真机联调，
+仅完成上述 check/test/build 验证）。
 详见 [Harmonios Inspector README](../tools/inspector/README.md)。
 
 ### 2026-12-05 真实 SwiftUI 应用中文输入、提交、保存与切回真机闭环

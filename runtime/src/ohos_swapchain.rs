@@ -1,0 +1,871 @@
+//! Zero-copy Vulkan `VK_OHOS_surface` + `VK_KHR_swapchain` presenter.
+//!
+//! Copies or blits `CARenderer`'s `BGRA8Unorm` render target directly onto a
+//! HarmonyOS `OHNativeWindow` swapchain image on the GPU, eliminating CPU
+//! `Texture::get_bytes` readback and `OHNativeWindow` `mmap`/`memcpy`.
+
+use crate::metal_objc::{copy_c_string_out, handle_mut, handle_ref, owned_handle, protect, take_handle};
+use ash::vk;
+use metal2vulkan_runtime::{CommandQueue, Device, Texture};
+use std::ffi::{c_char, c_void};
+use std::ptr;
+
+const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1000685000;
+const MAX_IN_FLIGHT: usize = 3;
+const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
+const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
+
+#[repr(C)]
+struct SurfaceCreateInfoOhos {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    flags: u32,
+    window: *mut c_void,
+}
+
+type PfnVkCreateSurfaceOhos = unsafe extern "system" fn(
+    instance: vk::Instance,
+    create_info: *const SurfaceCreateInfoOhos,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    surface: *mut vk::SurfaceKHR,
+) -> vk::Result;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChosenFormat {
+    format: vk::SurfaceFormatKHR,
+    needs_blit: bool,
+}
+
+fn choose_surface_format(formats: &[vk::SurfaceFormatKHR]) -> Option<ChosenFormat> {
+    if formats.is_empty() {
+        return None;
+    }
+    // CARenderer renders into BGRA8Unorm. Matching B8G8R8A8_UNORM allows a
+    // direct vkCmdCopyImage with zero format conversion.
+    for &f in formats {
+        if f.format == vk::Format::B8G8R8A8_UNORM
+            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: false,
+            });
+        }
+    }
+    // Many mobile Vulkan WSI implementations expose R8G8B8A8_UNORM only;
+    // vkCmdBlitImage handles the BGRA -> RGBA swizzle in hardware.
+    for &f in formats {
+        if f.format == vk::Format::R8G8B8A8_UNORM
+            && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+        {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: true,
+            });
+        }
+    }
+    for &f in formats {
+        if f.format == vk::Format::B8G8R8A8_UNORM {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: false,
+            });
+        }
+    }
+    for &f in formats {
+        if f.format == vk::Format::R8G8B8A8_UNORM {
+            return Some(ChosenFormat {
+                format: f,
+                needs_blit: true,
+            });
+        }
+    }
+    None
+}
+
+fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
+    } else {
+        vk::PresentModeKHR::FIFO
+    }
+}
+
+fn choose_composite_alpha(supported: vk::CompositeAlphaFlagsKHR) -> vk::CompositeAlphaFlagsKHR {
+    for flag in [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+    ] {
+        if supported.contains(flag) {
+            return flag;
+        }
+    }
+    vk::CompositeAlphaFlagsKHR::OPAQUE
+}
+
+fn choose_extent(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    requested_width: u32,
+    requested_height: u32,
+) -> vk::Extent2D {
+    if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+        caps.current_extent
+    } else {
+        vk::Extent2D {
+            width: requested_width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+            height: requested_height
+                .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+        }
+    }
+}
+
+fn choose_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
+    let desired = caps.min_image_count.saturating_add(1).max(3);
+    if caps.max_image_count > 0 {
+        desired.min(caps.max_image_count)
+    } else {
+        desired
+    }
+}
+
+pub struct OhosSwapchain {
+    device: Device,
+    queue: CommandQueue,
+    surface_loader: ash::khr::surface::Instance,
+    swapchain_loader: ash::khr::swapchain::Device,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    extent: vk::Extent2D,
+    needs_blit: bool,
+    command_pool: vk::CommandPool,
+    command_buffers: [vk::CommandBuffer; MAX_IN_FLIGHT],
+    acquire_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
+    src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
+    in_flight_fences: [vk::Fence; MAX_IN_FLIGHT],
+    present_semaphores: Vec<vk::Semaphore>,
+    images_in_flight: Vec<Option<vk::Fence>>,
+    frame_slot: usize,
+    destroyed: bool,
+}
+
+impl OhosSwapchain {
+    unsafe fn create(
+        device: &Device,
+        queue: &CommandQueue,
+        native_window: *mut c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(Self, String), String> {
+        if native_window.is_null() || width == 0 || height == 0 {
+            return Err("invalid native window or surface extent".to_owned());
+        }
+        if !device.enables_extension(c"VK_KHR_swapchain") {
+            return Err("VK_KHR_swapchain is not enabled on this Vulkan device".to_owned());
+        }
+
+        let handles = unsafe { device.raw() };
+        let vk_instance = handles.instance.handle();
+        let vk_device = handles.device;
+        let physical = handles.physical_device;
+
+        let create_surface_fn = unsafe {
+            handles
+                .entry
+                .get_instance_proc_addr(vk_instance, c"vkCreateSurfaceOHOS".as_ptr())
+        };
+        let Some(raw_fn) = create_surface_fn else {
+            return Err("vkCreateSurfaceOHOS entry point not available".to_owned());
+        };
+        let create_surface_ohos: PfnVkCreateSurfaceOhos = unsafe { std::mem::transmute(raw_fn) };
+
+        let surface_info = SurfaceCreateInfoOhos {
+            s_type: vk::StructureType::from_raw(VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS),
+            p_next: ptr::null(),
+            flags: 0,
+            window: native_window,
+        };
+        let mut surface = vk::SurfaceKHR::null();
+        let surface_res =
+            unsafe { create_surface_ohos(vk_instance, &surface_info, ptr::null(), &mut surface) };
+        if surface_res != vk::Result::SUCCESS || surface == vk::SurfaceKHR::null() {
+            return Err(format!("vkCreateSurfaceOHOS failed: {surface_res:?}"));
+        }
+
+        let surface_loader = ash::khr::surface::Instance::new(handles.entry, handles.instance);
+        let cleanup_surface = |msg: String| -> Result<(Self, String), String> {
+            unsafe { surface_loader.destroy_surface(surface, None) };
+            Err(msg)
+        };
+
+        let queue_family = unsafe { queue.with_vk_queue(|_, family| family) };
+        let supported = unsafe {
+            surface_loader.get_physical_device_surface_support(physical, queue_family, surface)
+        }
+        .map_err(|e| format!("get_physical_device_surface_support failed: {e:?}"));
+        match supported {
+            Ok(true) => {}
+            Ok(false) => {
+                return cleanup_surface(format!(
+                    "queue family {queue_family} does not support presenting to VK_OHOS_surface"
+                ));
+            }
+            Err(err) => return cleanup_surface(err),
+        }
+
+        let caps = match unsafe {
+            surface_loader.get_physical_device_surface_capabilities(physical, surface)
+        } {
+            Ok(caps) => caps,
+            Err(e) => {
+                return cleanup_surface(format!(
+                    "get_physical_device_surface_capabilities failed: {e:?}"
+                ));
+            }
+        };
+        if !caps
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::TRANSFER_DST)
+        {
+            return cleanup_surface(format!(
+                "swapchain lacks TRANSFER_DST usage (supported={:?})",
+                caps.supported_usage_flags
+            ));
+        }
+
+        let formats = match unsafe {
+            surface_loader.get_physical_device_surface_formats(physical, surface)
+        } {
+            Ok(formats) => formats,
+            Err(e) => {
+                return cleanup_surface(format!(
+                    "get_physical_device_surface_formats failed: {e:?}"
+                ));
+            }
+        };
+        let Some(chosen) = choose_surface_format(&formats) else {
+            return cleanup_surface(format!("no supported BGRA8/RGBA8 UNORM format in {formats:?}"));
+        };
+
+        let modes = unsafe {
+            surface_loader
+                .get_physical_device_surface_present_modes(physical, surface)
+                .unwrap_or_else(|_| vec![vk::PresentModeKHR::FIFO])
+        };
+        let present_mode = choose_present_mode(&modes);
+        let extent = choose_extent(&caps, width, height);
+        if extent.width == 0 || extent.height == 0 {
+            return cleanup_surface("swapchain extent is zero".to_owned());
+        }
+        let image_count = choose_image_count(&caps);
+        let composite_alpha = choose_composite_alpha(caps.supported_composite_alpha);
+        let pre_transform = if caps
+            .supported_transforms
+            .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        {
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        } else {
+            caps.current_transform
+        };
+        let image_usage = vk::ImageUsageFlags::TRANSFER_DST
+            | (caps.supported_usage_flags & vk::ImageUsageFlags::COLOR_ATTACHMENT);
+
+        let swapchain_loader = device
+            .with_loader_word(|| ash::khr::swapchain::Device::new(handles.instance, vk_device));
+        let create_info = vk::SwapchainCreateInfoKHR::default()
+            .surface(surface)
+            .min_image_count(image_count)
+            .image_format(chosen.format.format)
+            .image_color_space(chosen.format.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(image_usage)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(pre_transform)
+            .composite_alpha(composite_alpha)
+            .present_mode(present_mode)
+            .clipped(true);
+
+        let swapchain = match device
+            .with_loader_word(|| unsafe { swapchain_loader.create_swapchain(&create_info, None) })
+        {
+            Ok(sc) => sc,
+            Err(e) => return cleanup_surface(format!("vkCreateSwapchainKHR failed: {e:?}")),
+        };
+
+        let images = match unsafe { swapchain_loader.get_swapchain_images(swapchain) } {
+            Ok(imgs) if !imgs.is_empty() => imgs,
+            Ok(_) => {
+                unsafe {
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                    surface_loader.destroy_surface(surface, None);
+                }
+                return Err("swapchain returned zero images".to_owned());
+            }
+            Err(e) => {
+                unsafe {
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                    surface_loader.destroy_surface(surface, None);
+                }
+                return Err(format!("vkGetSwapchainImagesKHR failed: {e:?}"));
+            }
+        };
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(queue_family);
+        let command_pool = match unsafe { vk_device.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(e) => {
+                unsafe {
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                    surface_loader.destroy_surface(surface, None);
+                }
+                return Err(format!("vkCreateCommandPool failed: {e:?}"));
+            }
+        };
+
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(MAX_IN_FLIGHT as u32);
+        let allocated_cmds = match device
+            .with_loader_word(|| unsafe { vk_device.allocate_command_buffers(&alloc_info) })
+        {
+            Ok(cmds) if cmds.len() == MAX_IN_FLIGHT => cmds,
+            Ok(_) => {
+                unsafe {
+                    vk_device.destroy_command_pool(command_pool, None);
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                    surface_loader.destroy_surface(surface, None);
+                }
+                return Err("unexpected command buffer count".to_owned());
+            }
+            Err(e) => {
+                unsafe {
+                    vk_device.destroy_command_pool(command_pool, None);
+                    swapchain_loader.destroy_swapchain(swapchain, None);
+                    surface_loader.destroy_surface(surface, None);
+                }
+                return Err(format!("vkAllocateCommandBuffers failed: {e:?}"));
+            }
+        };
+        let command_buffers = [allocated_cmds[0], allocated_cmds[1], allocated_cmds[2]];
+
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+        let mut acquire_semaphores = [vk::Semaphore::null(); MAX_IN_FLIGHT];
+        let mut src_ready_semaphores = [vk::Semaphore::null(); MAX_IN_FLIGHT];
+        let mut in_flight_fences = [vk::Fence::null(); MAX_IN_FLIGHT];
+        let mut present_semaphores = Vec::with_capacity(images.len());
+
+        let mut sync_err: Option<String> = None;
+        for i in 0..MAX_IN_FLIGHT {
+            match unsafe { vk_device.create_semaphore(&sem_info, None) } {
+                Ok(s) => acquire_semaphores[i] = s,
+                Err(e) => {
+                    sync_err = Some(format!("create acquire semaphore failed: {e:?}"));
+                    break;
+                }
+            }
+            match unsafe { vk_device.create_semaphore(&sem_info, None) } {
+                Ok(s) => src_ready_semaphores[i] = s,
+                Err(e) => {
+                    sync_err = Some(format!("create src_ready semaphore failed: {e:?}"));
+                    break;
+                }
+            }
+            match unsafe { vk_device.create_fence(&fence_info, None) } {
+                Ok(f) => in_flight_fences[i] = f,
+                Err(e) => {
+                    sync_err = Some(format!("create fence failed: {e:?}"));
+                    break;
+                }
+            }
+        }
+        if sync_err.is_none() {
+            for _ in 0..images.len() {
+                match unsafe { vk_device.create_semaphore(&sem_info, None) } {
+                    Ok(s) => present_semaphores.push(s),
+                    Err(e) => {
+                        sync_err = Some(format!("create present semaphore failed: {e:?}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = sync_err {
+            unsafe {
+                for s in acquire_semaphores.into_iter().filter(|s| *s != vk::Semaphore::null()) {
+                    vk_device.destroy_semaphore(s, None);
+                }
+                for s in src_ready_semaphores
+                    .into_iter()
+                    .filter(|s| *s != vk::Semaphore::null())
+                {
+                    vk_device.destroy_semaphore(s, None);
+                }
+                for f in in_flight_fences.into_iter().filter(|f| *f != vk::Fence::null()) {
+                    vk_device.destroy_fence(f, None);
+                }
+                for s in present_semaphores {
+                    vk_device.destroy_semaphore(s, None);
+                }
+                vk_device.destroy_command_pool(command_pool, None);
+                swapchain_loader.destroy_swapchain(swapchain, None);
+                surface_loader.destroy_surface(surface, None);
+            }
+            return Err(err);
+        }
+
+        let info = format!(
+            "fmt={:?} mode={:?} imgs={} extent={}x{} blit={} modes={:?}",
+            chosen.format.format,
+            present_mode,
+            images.len(),
+            extent.width,
+            extent.height,
+            u8::from(chosen.needs_blit),
+            modes,
+        );
+        let images_in_flight = vec![None; images.len()];
+        Ok((
+            Self {
+                device: device.clone(),
+                queue: queue.clone(),
+                surface_loader,
+                swapchain_loader,
+                surface,
+                swapchain,
+                images,
+                extent,
+                needs_blit: chosen.needs_blit,
+                command_pool,
+                command_buffers,
+                acquire_semaphores,
+                src_ready_semaphores,
+                in_flight_fences,
+                present_semaphores,
+                images_in_flight,
+                frame_slot: 0,
+                destroyed: false,
+            },
+            info,
+        ))
+    }
+
+    /// Returns 0 on success, 1 on SUBOPTIMAL_KHR (presented), 2 on OUT_OF_DATE_KHR.
+    unsafe fn present(&mut self, queue: &CommandQueue, texture: &Texture) -> Result<i32, String> {
+        let src_image = unsafe { texture.vk_image() }
+            .ok_or_else(|| "render target texture has no raw VkImage".to_owned())?;
+        let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
+        let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
+        if src_width == 0 || src_height == 0 {
+            return Err("render target texture has zero extent".to_owned());
+        }
+
+        let handles = unsafe { self.device.raw() };
+        let vk_device = handles.device;
+        let slot = self.frame_slot;
+        let fence = self.in_flight_fences[slot];
+
+        // Wait for the previous use of this slot (3 frames ago) so its
+        // acquire semaphore, src_ready semaphore, and command buffer are idle.
+        unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
+            .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
+
+        let acquire_sem = self.acquire_semaphores[slot];
+        let (image_index, acquire_suboptimal) = match unsafe {
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                ACQUIRE_TIMEOUT_NS,
+                acquire_sem,
+                vk::Fence::null(),
+            )
+        } {
+            Ok(pair) => pair,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(2),
+            Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
+        };
+        let idx = image_index as usize;
+        if idx >= self.images.len() {
+            return Err(format!("swapchain image index {idx} out of range"));
+        }
+
+        // Wait if another in-flight slot still owns this swapchain image's
+        // present semaphore.
+        if let Some(prev_fence) = self.images_in_flight[idx] {
+            if prev_fence != fence {
+                unsafe { vk_device.wait_for_fences(&[prev_fence], true, FENCE_TIMEOUT_NS) }
+                    .map_err(|e| format!("vkWaitForFences(image) failed: {e:?}"))?;
+            }
+        }
+
+        // Flush CARenderer's pending Metal command buffers on `queue` and
+        // signal `src_ready_sem` on the GPU once rendering into `src_image`
+        // completes and `src_image` rests in VK_IMAGE_LAYOUT_GENERAL.
+        let src_ready_sem = self.src_ready_semaphores[slot];
+        let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        unsafe { sync_cmd.encode_signal_vk_semaphore(src_ready_sem) }
+            .map_err(|e| e.to_string())?;
+        sync_cmd.commit().map_err(|e| e.to_string())?;
+        sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+
+        // Record the GPU copy/blit command buffer.
+        let cmd = self.command_buffers[slot];
+        let dst_image = self.images[idx];
+        let subresource_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let subresource_layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        unsafe {
+            vk_device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer failed: {e:?}"))?;
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            vk_device
+                .begin_command_buffer(cmd, &begin_info)
+                .map_err(|e| format!("vkBeginCommandBuffer failed: {e:?}"))?;
+
+            let pre_barriers = [
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(src_image)
+                    .subresource_range(subresource_range),
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(dst_image)
+                    .subresource_range(subresource_range),
+            ];
+            vk_device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre_barriers,
+            );
+
+            let same_extent = src_width == self.extent.width && src_height == self.extent.height;
+            if !self.needs_blit && same_extent {
+                let region = vk::ImageCopy {
+                    src_subresource: subresource_layers,
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: subresource_layers,
+                    dst_offset: vk::Offset3D::default(),
+                    extent: vk::Extent3D {
+                        width: src_width,
+                        height: src_height,
+                        depth: 1,
+                    },
+                };
+                vk_device.cmd_copy_image(
+                    cmd,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            } else {
+                let region = vk::ImageBlit {
+                    src_subresource: subresource_layers,
+                    src_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: src_width as i32,
+                            y: src_height as i32,
+                            z: 1,
+                        },
+                    ],
+                    dst_subresource: subresource_layers,
+                    dst_offsets: [
+                        vk::Offset3D { x: 0, y: 0, z: 0 },
+                        vk::Offset3D {
+                            x: self.extent.width as i32,
+                            y: self.extent.height as i32,
+                            z: 1,
+                        },
+                    ],
+                };
+                vk_device.cmd_blit_image(
+                    cmd,
+                    src_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    dst_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                    vk::Filter::NEAREST,
+                );
+            }
+
+            let post_barriers = [
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(src_image)
+                    .subresource_range(subresource_range),
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::empty())
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(dst_image)
+                    .subresource_range(subresource_range),
+            ];
+            vk_device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &post_barriers,
+            );
+
+            vk_device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("vkEndCommandBuffer failed: {e:?}"))?;
+        }
+
+        unsafe { vk_device.reset_fences(&[fence]) }
+            .map_err(|e| format!("vkResetFences failed: {e:?}"))?;
+        self.images_in_flight[idx] = Some(fence);
+
+        let present_sem = self.present_semaphores[idx];
+        let wait_sems = [src_ready_sem, acquire_sem];
+        let wait_stages = [
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        ];
+        let cmds = [cmd];
+        let signal_sems = [present_sem];
+        let submit_info = vk::SubmitInfo::default()
+            .wait_semaphores(&wait_sems)
+            .wait_dst_stage_mask(&wait_stages)
+            .command_buffers(&cmds)
+            .signal_semaphores(&signal_sems);
+
+        let swapchains = [self.swapchain];
+        let image_indices = [image_index];
+        let present_info = vk::PresentInfoKHR::default()
+            .wait_semaphores(&signal_sems)
+            .swapchains(&swapchains)
+            .image_indices(&image_indices);
+
+        let present_res = unsafe {
+            queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
+                vk_device.queue_submit(vk_queue, &[submit_info], fence)?;
+                self.swapchain_loader.queue_present(vk_queue, &present_info)
+            })
+        };
+
+        self.frame_slot = (self.frame_slot + 1) % MAX_IN_FLIGHT;
+
+        match present_res {
+            Ok(false) => Ok(if acquire_suboptimal { 1 } else { 0 }),
+            Ok(true) => Ok(1),
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(2),
+            Err(e) => Err(format!("vkQueueSubmit/vkQueuePresentKHR failed: {e:?}")),
+        }
+    }
+
+    fn destroy_inner(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        unsafe {
+            let handles = self.device.raw();
+            let vk_device = handles.device;
+            let _ = vk_device.wait_for_fences(&self.in_flight_fences, true, FENCE_TIMEOUT_NS);
+            self.queue.with_vk_queue(|vk_queue, _| {
+                let _ = vk_device.queue_wait_idle(vk_queue);
+            });
+            for s in self.acquire_semaphores {
+                if s != vk::Semaphore::null() {
+                    vk_device.destroy_semaphore(s, None);
+                }
+            }
+            for s in self.src_ready_semaphores {
+                if s != vk::Semaphore::null() {
+                    vk_device.destroy_semaphore(s, None);
+                }
+            }
+            for f in self.in_flight_fences {
+                if f != vk::Fence::null() {
+                    vk_device.destroy_fence(f, None);
+                }
+            }
+            for s in self.present_semaphores.drain(..) {
+                if s != vk::Semaphore::null() {
+                    vk_device.destroy_semaphore(s, None);
+                }
+            }
+            if self.command_pool != vk::CommandPool::null() {
+                vk_device.destroy_command_pool(self.command_pool, None);
+            }
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader
+                    .destroy_swapchain(self.swapchain, None);
+            }
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
+        }
+    }
+}
+
+impl Drop for OhosSwapchain {
+    fn drop(&mut self) {
+        self.destroy_inner();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_swapchain_supported(device: u64) -> bool {
+    protect(false, || {
+        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        Ok(device.enables_extension(c"VK_KHR_swapchain"))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_swapchain_create(
+    device: u64,
+    queue: u64,
+    native_window: *mut c_void,
+    width: u32,
+    height: u32,
+    info_out: *mut c_char,
+    info_len: usize,
+) -> u64 {
+    protect(0, || {
+        let device = unsafe { handle_ref::<Device>(device, "device")? };
+        let queue = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
+        let (swapchain, info) =
+            unsafe { OhosSwapchain::create(device, queue, native_window, width, height)? };
+        if !info_out.is_null() && info_len > 0 {
+            let _ = unsafe { copy_c_string_out(&info, info_out, info_len) };
+        }
+        Ok(owned_handle(swapchain))
+    })
+}
+
+/// Present `texture` to `swapchain` on `queue`.
+/// Returns 0 on OK, 1 on SUBOPTIMAL (presented), 2 on OUT_OF_DATE (recreate),
+/// or -1 on error (check `hm_metal_objc_last_error`).
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_swapchain_present(
+    swapchain: u64,
+    queue: u64,
+    texture: u64,
+) -> i32 {
+    protect(-1, || {
+        let swapchain = unsafe { handle_mut::<OhosSwapchain>(swapchain, "swapchain")? };
+        let queue = unsafe { handle_ref::<CommandQueue>(queue, "queue")? };
+        let texture = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        unsafe { swapchain.present(queue, texture) }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_swapchain_destroy(swapchain: u64) {
+    protect((), || {
+        if let Some(mut owned) = unsafe { take_handle::<OhosSwapchain>(swapchain) } {
+            owned.destroy_inner();
+        }
+        Ok(())
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_bgra8_unorm_copy_over_rgba8_blit() {
+        let formats = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        let chosen = choose_surface_format(&formats).unwrap();
+        assert_eq!(chosen.format.format, vk::Format::B8G8R8A8_UNORM);
+        assert!(!chosen.needs_blit);
+    }
+
+    #[test]
+    fn falls_back_to_rgba8_unorm_with_blit() {
+        let formats = [vk::SurfaceFormatKHR {
+            format: vk::Format::R8G8B8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let chosen = choose_surface_format(&formats).unwrap();
+        assert_eq!(chosen.format.format, vk::Format::R8G8B8A8_UNORM);
+        assert!(chosen.needs_blit);
+    }
+
+    #[test]
+    fn prefers_mailbox_then_fifo() {
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE]),
+            vk::PresentModeKHR::FIFO
+        );
+    }
+
+    #[test]
+    fn clamps_image_count_to_capabilities() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 3,
+            ..Default::default()
+        };
+        assert_eq!(choose_image_count(&caps), 3);
+        let uncapped = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(choose_image_count(&uncapped), 3);
+    }
+}

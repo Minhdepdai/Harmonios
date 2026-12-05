@@ -11,6 +11,8 @@ pub mod macho;
 pub mod metal_objc;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_probe;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod ohos_swapchain;
 pub mod mig;
 pub mod present_queue;
 pub mod presenter;

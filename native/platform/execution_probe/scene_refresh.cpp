@@ -17,6 +17,15 @@ extern "C" int hm_ca_renderer_render_layer_region(void *rootLayer, void *sceneCo
 extern "C" int hm_ca_renderer_render_layer_deferred(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
     char *error, size_t errorSize, void **outTexture, void **outCopyBuffer);
+using HmVkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
+    uint64_t texture, uint32_t width, uint32_t height);
+extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    HmVkSwapchainPresentFn presentFn, char *error, size_t errorSize);
+extern "C" uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize);
+extern "C" int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    uint64_t dstBuffer, uint32_t dstStride, char *error, size_t errorSize, void **outCopyBuffer);
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
 extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
@@ -26,6 +35,8 @@ extern "C" void hm_ca_renderer_release_texture(void *texture);
 // the copy that produced the frame before it reads the pixels back.
 extern "C" int32_t hm_metal_objc_command_buffer_wait(uint64_t command_buffer, uint64_t timeout_ms);
 extern "C" void hm_metal_objc_command_buffer_release(uint64_t command_buffer);
+extern "C" void *hm_metal_objc_buffer_contents(uint64_t buffer);
+extern "C" void hm_metal_objc_buffer_release(uint64_t buffer);
 #include <mutex>
 #include <unordered_map>
 #include <atomic>
@@ -100,9 +111,15 @@ private:
 
 void *SceneGraphicsSymbol(const char *name)
 {
+    static thread_local std::unordered_map<const char *, void *> cache;
+    const auto it = cache.find(name);
+    if (it != cache.end()) return it->second;
     using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
-    return dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name) : nullptr;
+    static thread_local Dlsym dlsym = nullptr;
+    if (!dlsym) dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    void *sym = dlsym ? dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name) : nullptr;
+    if (sym) cache.emplace(name, sym);
+    return sym;
 }
 
 const char preparedImageKey = 0;
@@ -175,11 +192,28 @@ void AuditSwitchLayers(GuestSceneCalls &calls, void *root, uint64_t paint)
     walk(walk, root, 0, false);
 }
 
+bool IsImageViewDelegate(GuestSceneCalls &calls, void *delegate)
+{
+    if (!delegate) return false;
+    void *delegateObjClass = calls.getObjectClass(delegate);
+    if (!delegateObjClass) return false;
+    static thread_local void *imageViewClass = nullptr;
+    if (!imageViewClass) imageViewClass = calls.getClass("UIImageView");
+    if (!imageViewClass) return false;
+    if (delegateObjClass == imageViewClass) return true;
+    static thread_local std::unordered_map<void *, bool> kindCache;
+    const auto it = kindCache.find(delegateObjClass);
+    if (it != kindCache.end()) return it->second;
+    using IsKindOfClass = bool (*)(void *, void *, void *);
+    const auto imp = reinterpret_cast<IsKindOfClass>(calls.lookup(delegate, "isKindOfClass:"));
+    const bool matches = imp && imp(delegate, calls.selector("isKindOfClass:"), imageViewClass);
+    if (kindCache.size() < 256) kindCache.emplace(delegateObjClass, matches);
+    return matches;
+}
+
 bool IsImageViewLayer(GuestSceneCalls &calls, void *layer)
 {
-    void *delegate = calls.callObject(layer, "delegate");
-    void *imageView = calls.getClass("UIImageView");
-    return delegate && imageView && calls.callObjects(delegate, "isKindOfClass:", imageView);
+    return IsImageViewDelegate(calls, calls.callObject(layer, "delegate"));
 }
 
 // A layer whose bitmap rows must be reflected before the offscreen renderer
@@ -193,22 +227,27 @@ bool IsImageViewLayer(GuestSceneCalls &calls, void *layer)
 //     and which every `Label(systemImage:)` draws into.
 // The symbol layer is what made SF Symbols come out mirrored while the text
 // beside it, rasterised through `CGDrawingLayer`, stayed upright.
+bool LayerNeedsImageOrientationCorrection(GuestSceneCalls &calls, void *layer,
+    void *layerDelegate, const char *layerClass)
+{
+    const bool isSwiftUIImage = layerClass && std::strcmp(layerClass, "SwiftUI.ImageLayer") == 0;
+    if (!isSwiftUIImage && !IsImageViewDelegate(calls, layerDelegate)) return false;
+    return calls.callCount(layer, "contentsAreFlipped") != 0;
+}
+
 bool LayerNeedsImageOrientationCorrection(GuestSceneCalls &calls, void *layer)
 {
-    if (!calls.callCount(layer, "contentsAreFlipped")) return false;
-    if (IsImageViewLayer(calls, layer)) return true;
-    const char *className = calls.getClassName(calls.getObjectClass(layer));
-    return className && !std::strcmp(className, "SwiftUI.ImageLayer");
+    return LayerNeedsImageOrientationCorrection(
+        calls, layer, calls.callObject(layer, "delegate"),
+        calls.getClassName(calls.getObjectClass(layer)));
 }
 }
 
 bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image)
 {
     if (!LayerNeedsImageOrientationCorrection(calls, layer)) return true;
-    using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
-    const auto set = dlsym ? reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "objc_setAssociatedObject")) : nullptr;
+    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
     if (!set) return false;
     // The image has no reference back to its layer. The guest ObjC runtime
     // releases this one retained marker when replaced or when the layer dies.
@@ -216,25 +255,31 @@ bool RememberPreparedGuestImage(GuestSceneCalls &calls, void *layer, void *image
     return true;
 }
 
-bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
+bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
+    void *layerDelegate, const char *layerClass, void *&outContents, bool &hasContents)
 {
-    if (!LayerNeedsImageOrientationCorrection(calls, layer)) return true;
+    if (!LayerNeedsImageOrientationCorrection(calls, layer, layerDelegate, layerClass)) return true;
     void *contents = calls.callObject(layer, "contents");
-    if (!contents) return RememberPreparedGuestImage(calls, layer, nullptr);
-    using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
-    if (!dlsym) return false;
-    const auto symbol = [&](const char *name) { return dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name); };
-    const auto get = reinterpret_cast<void *(*)(void *, const void *)>(symbol("objc_getAssociatedObject"));
+    outContents = contents;
+    hasContents = true;
+    if (!contents) {
+        const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+            SceneGraphicsSymbol("objc_setAssociatedObject"));
+        if (!set) return false;
+        set(layer, &preparedImageKey, nullptr, 1);
+        return true;
+    }
+    const auto get = reinterpret_cast<void *(*)(void *, const void *)>(
+        SceneGraphicsSymbol("objc_getAssociatedObject"));
     if (!get) return false;
     if (get(layer, &preparedImageKey) == contents) return true;
-    const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
-    const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(symbol("CGImageGetTypeID"));
+    const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(SceneGraphicsSymbol("CFGetTypeID"));
+    const auto imageTypeID = reinterpret_cast<uint64_t (*)()>(SceneGraphicsSymbol("CGImageGetTypeID"));
     if (!typeID || !imageTypeID) return false;
     if (typeID(contents) != imageTypeID()) return true;
     // UISwitch animates between original UIImageView contents. Normalizing
     // only the model bitmap leaves the original animation key frames flipped.
-    if (IsImageViewLayer(calls, layer)) {
+    if (IsImageViewDelegate(calls, layerDelegate)) {
         auto *parent = calls.callObject(layer, "superlayer");
         auto *container = calls.callObject(parent, "superlayer");
         auto *delegate = calls.callObject(container, "delegate");
@@ -247,9 +292,9 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
             return true;
         }
     }
-    const auto widthFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetWidth"));
-    const auto heightFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetHeight"));
-    const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(symbol("CGImageGetBitsPerComponent"));
+    const auto widthFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetWidth"));
+    const auto heightFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetHeight"));
+    const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetBitsPerComponent"));
     if (!widthFn || !heightFn || !bitsFn) return false;
     // The current UI render target is eight bits per component. Leave HDR
     // image formats outside this compatibility path rather than truncate them.
@@ -257,13 +302,13 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     const size_t width = widthFn(contents), height = heightFn(contents);
     constexpr size_t maxPixels = 64 * 1024 * 1024 / 4;
     if (!width || !height || width > maxPixels || height > maxPixels / width) return false;
-    const auto colorSpace = reinterpret_cast<void *(*)()>(symbol("CGColorSpaceCreateDeviceRGB"));
-    const auto create = reinterpret_cast<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(symbol("CGBitmapContextCreate"));
-    const auto draw = reinterpret_cast<void (*)(void *, hm::graphics::CGRect, void *)>(symbol("CGContextDrawImage"));
-    const auto translate = reinterpret_cast<void (*)(void *, double, double)>(symbol("CGContextTranslateCTM"));
-    const auto scale = reinterpret_cast<void (*)(void *, double, double)>(symbol("CGContextScaleCTM"));
-    const auto makeImage = reinterpret_cast<void *(*)(void *)>(symbol("CGBitmapContextCreateImage"));
-    const auto release = reinterpret_cast<void (*)(void *)>(symbol("CFRelease"));
+    const auto colorSpace = reinterpret_cast<void *(*)()>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
+    const auto create = reinterpret_cast<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(SceneGraphicsSymbol("CGBitmapContextCreate"));
+    const auto draw = reinterpret_cast<void (*)(void *, hm::graphics::CGRect, void *)>(SceneGraphicsSymbol("CGContextDrawImage"));
+    const auto translate = reinterpret_cast<void (*)(void *, double, double)>(SceneGraphicsSymbol("CGContextTranslateCTM"));
+    const auto scale = reinterpret_cast<void (*)(void *, double, double)>(SceneGraphicsSymbol("CGContextScaleCTM"));
+    const auto makeImage = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
+    const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
     if (!colorSpace || !create || !draw || !translate || !scale || !makeImage || !release) return false;
     void *cs = colorSpace();
     void *context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
@@ -277,18 +322,31 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
     void *image = makeImage(context);
     release(context);
     if (!image) return false;
-    const bool marked = RememberPreparedGuestImage(calls, layer, image);
+    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
+    const bool marked = set != nullptr;
     if (marked) {
+        set(layer, &preparedImageKey, image, 1);
         WithoutLayerActions actions(calls);
         calls.callObjects(layer, "setContents:", image);
+        outContents = image;
         const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu layer=%{public}s",
             (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height,
-            calls.getClassName(calls.getObjectClass(layer)));
+            layerClass ? layerClass : "unknown");
     }
     release(image);
     return marked;
+}
+
+bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
+{
+    void *contents = nullptr;
+    bool hasContents = false;
+    return PrepareGuestImageLayer(
+        calls, layer, calls.callObject(layer, "delegate"),
+        calls.getClassName(calls.getObjectClass(layer)), contents, hasContents);
 }
 
 namespace {
@@ -469,7 +527,8 @@ bool RefreshSwitchTrack(GuestSceneCalls &calls, void *clipLayer, const CGRect &b
     return true;
 }
 
-bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasterize)
+bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasterize,
+    void *prefetchedContents = nullptr, bool hasPrefetchedContents = false)
 {
     auto &raster = CurrentSession().renderer->backingRaster;
     if (!raster.attempted) {
@@ -495,7 +554,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
             raster.scale && raster.translate;
     }
     if (!raster.ready) return false;
-    void *contents = calls.callObject(layer, "contents");
+    void *contents = hasPrefetchedContents ? prefetchedContents : calls.callObject(layer, "contents");
     if (!contents) return true;
     const uint64_t type = raster.typeID(contents);
     if (!raster.backingStoreType) {
@@ -504,9 +563,23 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
         if (name && !std::strcmp(name, "CABackingStore")) raster.backingStoreType = type;
         if (description) raster.release(description);
     }
-    const char *contentsClass = calls.getClassName(calls.getObjectClass(contents));
-    const bool tinted = contentsClass && !std::strcmp(contentsClass, "CATintedImage");
-    if ((!raster.backingStoreType || type != raster.backingStoreType) && !tinted) return true;
+    bool tinted = false;
+    if (!raster.backingStoreType || type != raster.backingStoreType) {
+        static thread_local void *tintedImageClass = nullptr;
+        static thread_local bool tintedClassLookedUp = false;
+        if (!tintedClassLookedUp) {
+            tintedImageClass = calls.getClass("CATintedImage");
+            tintedClassLookedUp = true;
+        }
+        void *contentsObjClass = calls.getObjectClass(contents);
+        if (tintedImageClass) {
+            tinted = (contentsObjClass == tintedImageClass);
+        } else {
+            const char *contentsClass = calls.getClassName(contentsObjClass);
+            tinted = contentsClass && !std::strcmp(contentsClass, "CATintedImage");
+        }
+        if (!tinted) return true;
+    }
     using Rect = hm::graphics::CGRect;
     using GetRect = Rect (*)(void *, void *);
     using GetScale = double (*)(void *, void *);
@@ -667,6 +740,55 @@ static void LogFrameTimeline(GuestSessionState &session)
 }
 
 
+static bool VulkanSwapchainEnabled()
+{
+    static const bool enabled = [] {
+        if (const char *flag = std::getenv("HM_CA_VK_SWAPCHAIN"); flag && flag[0])
+            return flag[0] != '0';
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-vk-swapchain", "r");
+        if (!file) return true;
+        int value = 1;
+        const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file);
+        return parsed ? value != 0 : true;
+    }();
+    return enabled;
+}
+
+static bool DirectBufferBlitEnabled()
+{
+    static const bool enabled = [] {
+        if (const char *flag = std::getenv("HM_CA_DIRECT_BUFFER_BLIT"))
+            return flag[0] != '0';
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-direct-buffer-blit", "r");
+        if (!file) return false;
+        int value = 0;
+        const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file);
+        return parsed ? value != 0 : false;
+    }();
+    return enabled;
+}
+
+static void RecycleReadbackBuffer(GuestSessionState::PresentSlot &slot, uint64_t buffer,
+    uint32_t width, uint32_t height, uint32_t stride)
+{
+    if (!buffer) return;
+    bool keep = false;
+    {
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (!slot.stop && slot.poolWidth == width && slot.poolHeight == height &&
+                slot.poolStride == stride && slot.freeReadbackBuffers.size() < 3) {
+            slot.freeReadbackBuffers.push_back(buffer);
+            keep = true;
+        } else if (slot.poolAllocated > 0) {
+            --slot.poolAllocated;
+        }
+    }
+    if (!keep) hm_metal_objc_buffer_release(buffer);
+    slot.spaceReady.notify_one();
+}
+
 // Presenter thread: copies the handed-over frame into the HarmonyOS
 // graphic buffer and flushes it. Runs without the guest execution gate
 // (pure host-side work), so a stalled compositor never blocks the guest
@@ -684,24 +806,87 @@ void *PresentWorkerMain(void *argument)
         void *renderLayer = nullptr;
         double logicalWidth = 0, logicalHeight = 0;
         bool renderJob = false;
+        GuestSessionState::PresentSlot::PendingBufferFrame bufferFrame {};
+        bool hasBufferFrame = false;
         {
             std::unique_lock<std::mutex> lock(slot.mutex);
-            slot.ready.wait(lock, [&] { return slot.pending || slot.stop; });
-            if (slot.stop) break;
-            width = slot.width;
-            height = slot.height;
-            texture = slot.texture;
-            commandBuffer = slot.commandBuffer;
-            renderLayer = slot.renderLayer;
-            logicalWidth = slot.renderLogicalWidth;
-            logicalHeight = slot.renderLogicalHeight;
-            renderJob = slot.renderJob;
-            slot.texture = nullptr;
-            slot.commandBuffer = 0;
-            slot.renderLayer = nullptr;
-            slot.renderJob = false;
-            if (!texture && !renderLayer) frame.swap(slot.buffer);
-            slot.pending = false;
+            slot.ready.wait(lock, [&] { return slot.pending || !slot.bufferQueue.empty() || slot.stop; });
+            if (slot.stop && slot.bufferQueue.empty() && !slot.pending) break;
+            if (!slot.bufferQueue.empty()) {
+                bufferFrame = slot.bufferQueue.front();
+                slot.bufferQueue.pop_front();
+                hasBufferFrame = true;
+            } else {
+                if (slot.stop) break;
+                width = slot.width;
+                height = slot.height;
+                texture = slot.texture;
+                commandBuffer = slot.commandBuffer;
+                renderLayer = slot.renderLayer;
+                logicalWidth = slot.renderLogicalWidth;
+                logicalHeight = slot.renderLogicalHeight;
+                renderJob = slot.renderJob;
+                slot.texture = nullptr;
+                slot.commandBuffer = 0;
+                slot.renderLayer = nullptr;
+                slot.renderJob = false;
+                if (!texture && !renderLayer) frame.swap(slot.buffer);
+                slot.pending = false;
+            }
+        }
+        if (hasBufferFrame) {
+            const auto waitStart = std::chrono::steady_clock::now();
+            bool waitOk = true;
+            if (bufferFrame.commandBuffer) {
+                waitOk = hm_metal_objc_command_buffer_wait(bufferFrame.commandBuffer, 60000) == 0;
+                hm_metal_objc_command_buffer_release(bufferFrame.commandBuffer);
+            }
+            const auto waitDone = std::chrono::steady_clock::now();
+            bool newerPending = false;
+            {
+                std::lock_guard<std::mutex> lock(slot.mutex);
+                newerPending = !slot.bufferQueue.empty();
+            }
+            bool ok = false;
+            if (newerPending) {
+                slot.dropped.fetch_add(1, std::memory_order_relaxed);
+                ok = true;
+            } else if (waitOk && bufferFrame.buffer) {
+                const auto *pixels = static_cast<const uint8_t *>(
+                    hm_metal_objc_buffer_contents(bufferFrame.buffer));
+                const size_t bufSize = static_cast<size_t>(bufferFrame.stride) * bufferFrame.height;
+                if (pixels) {
+                    const auto presentStart = std::chrono::steady_clock::now();
+                    const auto presented = hm_harmony_surface_present_layer_snapshot(
+                        pixels, bufSize, bufferFrame.width, bufferFrame.height, bufferFrame.stride);
+                    ok = presented.success;
+                    const auto presentDone = std::chrono::steady_clock::now();
+                    static unsigned bufPresentLogs = 0;
+                    if (bufPresentLogs < 12 || (bufPresentLogs & 63) == 0) {
+                        using Ms = std::chrono::duration<double, std::milli>;
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                            "async buffer present guest=%{public}llu ok=%{public}d wait=%{public}.1fms present=%{public}.1fms",
+                            (unsigned long long)session->logicalPid, ok ? 1 : 0,
+                            Ms(waitDone - waitStart).count(),
+                            Ms(presentDone - presentStart).count());
+                    }
+                    ++bufPresentLogs;
+                }
+            }
+            RecycleReadbackBuffer(slot, bufferFrame.buffer, bufferFrame.width, bufferFrame.height,
+                bufferFrame.stride);
+            slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
+            slot.spaceReady.notify_one();
+            if (!newerPending) {
+                if (ok) {
+                    slot.completed.fetch_add(1, std::memory_order_relaxed);
+                    LogPresentedFrame(*session);
+                    LogFrameTimeline(*session);
+                } else {
+                    slot.failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            continue;
         }
         if (renderJob && renderLayer) {
             // Full render off the guest main thread. CATransaction lock
@@ -883,6 +1068,65 @@ bool SubmitTextureToPresenter(GuestSessionState &session, void *texture, uint64_
     return true;
 }
 
+uint64_t AcquireReadbackBuffer(GuestSessionState &session, uint32_t width, uint32_t height,
+    uint32_t stride)
+{
+    auto &slot = session.presentSlot;
+    if (!EnsurePresentWorker(session)) return 0;
+    std::vector<uint64_t> stale;
+    uint64_t acquired = 0;
+    bool shouldAllocate = false;
+    {
+        std::unique_lock<std::mutex> lock(slot.mutex);
+        if (slot.poolWidth != width || slot.poolHeight != height || slot.poolStride != stride) {
+            stale.swap(slot.freeReadbackBuffers);
+            slot.poolAllocated = slot.poolAllocated > stale.size()
+                ? static_cast<uint32_t>(slot.poolAllocated - stale.size())
+                : 0;
+            slot.poolWidth = width;
+            slot.poolHeight = height;
+            slot.poolStride = stride;
+        }
+        auto waitUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (!slot.stop && slot.freeReadbackBuffers.empty() && slot.poolAllocated >= 3) {
+            if (slot.spaceReady.wait_until(lock, waitUntil) == std::cv_status::timeout) break;
+        }
+        if (!slot.freeReadbackBuffers.empty()) {
+            acquired = slot.freeReadbackBuffers.back();
+            slot.freeReadbackBuffers.pop_back();
+        } else if (!slot.stop && slot.poolAllocated < 3) {
+            ++slot.poolAllocated;
+            shouldAllocate = true;
+        }
+    }
+    for (uint64_t handle : stale) hm_metal_objc_buffer_release(handle);
+    if (shouldAllocate) {
+        const size_t bytes = static_cast<size_t>(stride) * height;
+        acquired = hm_ca_renderer_create_readback_buffer(bytes);
+        if (!acquired) {
+            std::lock_guard<std::mutex> lock(slot.mutex);
+            if (slot.poolAllocated > 0) --slot.poolAllocated;
+            slot.spaceReady.notify_one();
+        }
+    }
+    return acquired;
+}
+
+bool SubmitReadbackBufferToPresenter(GuestSessionState &session, uint64_t buffer,
+    uint64_t commandBuffer, uint32_t width, uint32_t height, uint32_t stride)
+{
+    if (!buffer || !commandBuffer) return false;
+    auto &slot = session.presentSlot;
+    if (!EnsurePresentWorker(session)) return false;
+    {
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        slot.bufferQueue.push_back({buffer, commandBuffer, width, height, stride});
+    }
+    slot.submitted.fetch_add(1, std::memory_order_relaxed);
+    slot.ready.notify_one();
+    return true;
+}
+
 // Hands a RETAINED root layer to the worker, which renders it (under a
 // CATransaction lock), reads the texture back and presents. Returns false
 // when the worker is still busy with the previous frame.
@@ -948,7 +1192,19 @@ void StopPresentWorker(GuestSessionState &session)
         slot.stop = true;
     }
     slot.ready.notify_all();
+    slot.spaceReady.notify_all();
     pthread_join(slot.thread, nullptr);
+    while (!slot.bufferQueue.empty()) {
+        auto item = slot.bufferQueue.front();
+        slot.bufferQueue.pop_front();
+        if (item.commandBuffer) hm_metal_objc_command_buffer_release(item.commandBuffer);
+        if (item.buffer) hm_metal_objc_buffer_release(item.buffer);
+    }
+    for (uint64_t handle : slot.freeReadbackBuffers) {
+        if (handle) hm_metal_objc_buffer_release(handle);
+    }
+    slot.freeReadbackBuffers.clear();
+    slot.poolAllocated = 0;
     if (slot.texture) {
         hm_ca_renderer_release_texture(slot.texture);
         slot.texture = nullptr;
@@ -1248,21 +1504,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
             updateLayer(current, true);
         const char *layerClass = getClassName(getObjectClass(current));
-        if (layerClass && std::strstr(layerClass, "CGDrawingLayer")) {
+        static unsigned drawingLogs = 0;
+        if (drawingLogs < 80 && layerClass && std::strstr(layerClass, "CGDrawingLayer")) {
             using GetRect = hm::graphics::CGRect (*)(void *, void *);
             const auto getFrame = reinterpret_cast<GetRect>(lookup(current, "frame"));
             const auto frame = getFrame ? getFrame(current, selector("frame")) : hm::graphics::CGRect{};
             using GetOpacity = float (*)(void *, void *);
             const auto getOpacity = reinterpret_cast<GetOpacity>(lookup(current, "opacity"));
-            static unsigned drawingLogs = 0;
-            if (drawingLogs < 80) {
-                ++drawingLogs;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosViewTree",
-                    "drawing layer=%{public}p contents=%{public}p frame=%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f hidden=%{public}lu opacity=%{public}.3f",
-                    current, callObject(current, "contents"), frame.origin.x, frame.origin.y,
-                    frame.size.width, frame.size.height, callCount(current, "isHidden"),
-                    getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
-            }
+            ++drawingLogs;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosViewTree",
+                "drawing layer=%{public}p contents=%{public}p frame=%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f hidden=%{public}lu opacity=%{public}.3f",
+                current, callObject(current, "contents"), frame.origin.x, frame.origin.y,
+                frame.size.width, frame.size.height, callCount(current, "isHidden"),
+                getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
         }
         // displayIfNeeded redraws backing stores; the deferred renderer reads
         // the committed tree, so skip it here and let the encode see the same
@@ -1295,7 +1549,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         void *children = callObject(current, "sublayers");
         const auto count = children ? callCount(children, "count") : 0;
-        if (!PrepareGuestImageLayer(*this, current)) { backingReady = false; return; }
+        void *prefetchedContents = nullptr;
+        bool hasPrefetchedContents = false;
+        if (!PrepareGuestImageLayer(*this, current, layerDelegate, layerClass, prefetchedContents, hasPrefetchedContents)) {
+            backingReady = false; return;
+        }
         using GetRect = hm::graphics::CGRect (*)(void *, void *);
         bool trackChanged = false;
         if (inSwitch && count) {
@@ -1382,7 +1640,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.walkVisited.fetch_add(1, std::memory_order_relaxed);
         if (havePresentation) session.walkPresentation.fetch_add(1, std::memory_order_relaxed);
         bool didRasterize = false;
-        if (!count && !RasterizeBackingStore(*this, current, didRasterize)) {
+        if (!count && !RasterizeBackingStore(*this, current, didRasterize, prefetchedContents, hasPrefetchedContents)) {
             backingReady = false; return;
         }
         if (didRasterize) session.walkRasterized.fetch_add(1, std::memory_order_relaxed);
@@ -1468,7 +1726,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     const bool idleSkipAllowed = !skipIdleDisabled &&
             !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
             session.scenePaints.load(std::memory_order_relaxed) > 0 &&
-            session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4;
+            (session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4 ||
+             session.presentSlot.completed.load(std::memory_order_relaxed) > 0);
     if (rootBackgroundChanged) markDirty(0, 0, logicalWidth, logicalHeight);
     if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, !dirtyRects.empty(),
             timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
@@ -1519,7 +1778,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         AuditSwitchLayers(*this, layer, priorPaints + 1);
     }
     const size_t size = static_cast<size_t>(width) * height * 4;
-    session.sceneFramePixels.resize(size);
     char error[512] {};
 
     // Dirty-region decision: merge the collected rects, cap the count,
@@ -1611,13 +1869,94 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
     }
+    // Zero-copy Vulkan VK_OHOS_surface swapchain present: renders CARenderer
+    // into target.texture and copies/blits directly onto the OHNativeWindow
+    // swapchain image on the GPU (zero CPU readback, zero mmap/memcpy).
+    if (VulkanSwapchainEnabled() && hm_harmony_surface_is_visible()) {
+        const int vkResult = hm_ca_renderer_render_layer_to_swapchain(
+            layer, nullptr, width, height, logicalWidth, logicalHeight,
+            &hm_harmony_surface_present_vk_texture, error, sizeof(error));
+        if (vkResult == 0) {
+            const auto renderDoneVk = std::chrono::steady_clock::now();
+            session.presentSlot.completed.fetch_add(1, std::memory_order_relaxed);
+            const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
+            LogPresentedFrame(session);
+            LogFrameTimeline(session);
+            using Ms = std::chrono::duration<double, std::milli>;
+            static unsigned vkStageLogs = 0;
+            if (vkStageLogs < 12 || (paints & 0xF) == 2) {
+                ++vkStageLogs;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                    "Paint stages guest=%{public}llu paint=%{public}llu walk=%{public}.1fms flush=%{public}.1fms render=%{public}.1fms regions=%{public}zu present=vk_swapchain success=1",
+                    (unsigned long long)session.logicalPid, (unsigned long long)paints,
+                    Ms(walkDone - paintStageStart).count(),
+                    Ms(flushDone - walkDone).count(),
+                    Ms(renderDoneVk - flushDone).count(), regions.size() / 4);
+                session.walkVisited.store(0, std::memory_order_relaxed);
+                session.walkPresentation.store(0, std::memory_order_relaxed);
+                session.walkMoved.store(0, std::memory_order_relaxed);
+                session.walkRasterized.store(0, std::memory_order_relaxed);
+                session.dirtyRectsCollected.store(0, std::memory_order_relaxed);
+                session.dirtyRectsMerged.store(0, std::memory_order_relaxed);
+                session.dirtyAreaPixels.store(0, std::memory_order_relaxed);
+            }
+            hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
+            return true;
+        }
+    }
+    // Direct GPU-to-SharedBuffer readback (zero Texture::get_bytes): encodes
+    // copy_from_texture_to_buffer straight into a pooled HOST_CACHED MTLBuffer
+    // on target.queue right after endFrame. The worker waits for that single
+    // command buffer and copies directly from buffer.contents() to OHNativeWindow.
+    if (asyncReadback && DirectBufferBlitEnabled()) {
+        const uint32_t tightStride = width * 4;
+        const uint32_t readStride = (tightStride + 63u) & ~63u;
+        const uint64_t readbackBuf = AcquireReadbackBuffer(session, width, height, readStride);
+        if (readbackBuf) {
+            session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
+            void *copyBuffer = nullptr;
+            const int directResult = hm_ca_renderer_render_layer_to_buffer(
+                layer, nullptr, width, height, logicalWidth, logicalHeight,
+                readbackBuf, readStride, error, sizeof(error), &copyBuffer);
+            if (directResult == 0 && copyBuffer &&
+                    SubmitReadbackBufferToPresenter(session, readbackBuf,
+                        reinterpret_cast<uint64_t>(copyBuffer), width, height, readStride)) {
+                const auto renderDoneDeferred = std::chrono::steady_clock::now();
+                using Ms = std::chrono::duration<double, std::milli>;
+                const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
+                static unsigned directLogs = 0;
+                if (directLogs < 12 || (paints & 0xF) == 2) {
+                    ++directLogs;
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                        "Paint stages guest=%{public}llu paint=%{public}llu walk=%{public}.1fms flush=%{public}.1fms render=%{public}.1fms regions=%{public}zu present=async success=1",
+                        (unsigned long long)session.logicalPid, (unsigned long long)paints,
+                        Ms(walkDone - paintStageStart).count(),
+                        Ms(flushDone - walkDone).count(),
+                        Ms(renderDoneDeferred - flushDone).count(), regions.size() / 4);
+                    session.walkVisited.store(0, std::memory_order_relaxed);
+                    session.walkPresentation.store(0, std::memory_order_relaxed);
+                    session.walkMoved.store(0, std::memory_order_relaxed);
+                    session.walkRasterized.store(0, std::memory_order_relaxed);
+                    session.dirtyRectsCollected.store(0, std::memory_order_relaxed);
+                    session.dirtyRectsMerged.store(0, std::memory_order_relaxed);
+                    session.dirtyAreaPixels.store(0, std::memory_order_relaxed);
+                }
+                hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
+                return true;
+            }
+            if (copyBuffer) hm_metal_objc_command_buffer_release(reinterpret_cast<uint64_t>(copyBuffer));
+            RecycleReadbackBuffer(session.presentSlot, readbackBuf, width, height, readStride);
+            session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
     // Deferred readback: when the presenter worker is idle, render without
     // copying pixels out and let the worker do getBytes + present. This
     // takes the 25-30ms synchronous readback off the guest main thread.
     // Each submission owns an independent texture snapshot. The worker can
     // read frame N while the single CARenderer starts frame N+1. inFlight
     // caps this pipeline at two, so slow readback cannot build a stale queue.
-    if (asyncReadback && session.presentSlot.inFlight.load(std::memory_order_acquire) < 2) {
+    if (asyncReadback && !DirectBufferBlitEnabled() &&
+            session.presentSlot.inFlight.load(std::memory_order_acquire) < 2) {
         session.presentSlot.inFlight.fetch_add(1, std::memory_order_acq_rel);
         void *renderedTexture = nullptr;
         void *copyBuffer = nullptr;
@@ -1654,6 +1993,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (copyBuffer) hm_metal_objc_command_buffer_release(reinterpret_cast<uint64_t>(copyBuffer));
         session.presentSlot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
+    session.sceneFramePixels.resize(size);
     const int renderResult = regionRender
         ? hm_ca_renderer_render_layer_region(layer, nullptr, width, height, logicalWidth, logicalHeight,
             session.sceneFramePixels.data(), size, error, sizeof(error),

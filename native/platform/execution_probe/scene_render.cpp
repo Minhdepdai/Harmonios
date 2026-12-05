@@ -1830,7 +1830,25 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         if (colorSpace && releaseColorSpace) releaseColorSpace(colorSpace);
                         inspectMark("convert", inspectContentStartedNs);
                         inspectMark("presentBegin", inspectContentStartedNs);
-                        auto pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
+                        HmRenderSurfaceResult pres {false, "unpresented"};
+                        static const bool vkSwapchainEnabled = [] {
+                            if (const char *flag = std::getenv("HM_CA_VK_SWAPCHAIN"); flag && flag[0])
+                                return flag[0] != '0';
+                            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-vk-swapchain", "r");
+                            if (!file) return true;
+                            int value = 1;
+                            const bool parsed = std::fscanf(file, "%d", &value) == 1;
+                            std::fclose(file);
+                            return parsed ? value != 0 : true;
+                        }();
+                        if (!convertSnapshot && realResult == 0 && visible && vkSwapchainEnabled &&
+                                hm_harmony_surface_is_visible() &&
+                                hm_ca_renderer_present_current_target_to_swapchain(
+                                    width, height, &hm_harmony_surface_present_vk_texture)) {
+                            pres = {true, "vk-swapchain-presented"};
+                        } else {
+                            pres = hm_harmony_surface_present_layer_snapshot(pixels.data(), pixels.size(), width, height, width * 4);
+                        }
                         inspectMark("present", inspectContentStartedNs);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                             "hm_harmony_surface_present_bgra returned: success=%{public}d status=%{public}s",
