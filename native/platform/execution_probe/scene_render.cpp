@@ -24,6 +24,7 @@ namespace hm::probe {
 // ---------------------------------------------------------------------------
 std::atomic<pid_t> gSamplerTid {0};
 std::atomic<uint64_t> gSamplerProgressNs {0};
+std::atomic<bool> gSamplerFirstFramePresented {false};
 
 namespace {
 std::atomic<bool> gSamplerRunning {false};
@@ -78,12 +79,10 @@ void SamplerWatchdog()
         if (!ticks) continue;
         const uint64_t delta = ticks > previousTicks ? ticks - previousTicks : 0;
         previousTicks = ticks;
-        // 100 ticks/s: sustained burn over a 700 ms window is ~50%+ CPU.
-        // Normal touch handling paints twice and returns to the run loop
-        // wait well inside this budget. A sustained trap storm burns for
-        // minutes; keep sampling ~1.4/s for 90 samples (~2 minutes) so the
-        // loop's frame chain is visible over time, not just at its start.
-        if (delta > 35) {
+        // 100 ticks/s: sustained burn over a 700 ms window (>88% of a full core,
+        // i.e. >62/70 ticks) indicates a guest spin storm without false-triggering
+        // SIGUSR2 + dladdr during active 90 FPS scrolling.
+        if (delta > 62) {
             // Quantify the storm cost split: ticks per watchdog window vs
             // the trap counters in the same window. Logged every ~3.5 s
             // while the burn persists.
@@ -102,8 +101,9 @@ void SamplerWatchdog()
         clock_gettime(CLOCK_MONOTONIC, &now);
         const uint64_t nowNs = uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec;
         const uint64_t progressNs = gSamplerProgressNs.load(std::memory_order_acquire);
-        const bool noFirstFrame = CurrentSession().scenePaints.load(std::memory_order_relaxed) == 0;
-        if (noFirstFrame && nowNs - progressNs > 10'000'000'000ULL &&
+        const bool noFirstFrame = !gSamplerFirstFramePresented.load(std::memory_order_acquire);
+        if (noFirstFrame && progressNs != 0 && nowNs > progressNs &&
+                nowNs - progressNs > 10'000'000'000ULL &&
                 nowNs - lastStallSampleNs > 2'000'000'000ULL) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
                 "StallSample tid=%{public}d noProgressMs=%{public}llu",
@@ -226,6 +226,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
 
     GuestTouchEvent input {};
+    unsigned movesDeliveredThisTurn = 0;
     while (PopGuestTouch(input)) {
         const auto inputData = input;
         const auto type = inputData.type;
@@ -478,12 +479,14 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 callObjects(event, "_addTouch:", touch);
             }
 
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                "Touch source time: phase=%{public}lld ns=%{public}llu responder=%{public}p",
-                phase, (unsigned long long)timestampNs, callObject(touch, "_responder"));
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
-                "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
-                type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
+            if (phase != 1) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                    "Touch source time: phase=%{public}lld ns=%{public}llu responder=%{public}p",
+                    phase, (unsigned long long)timestampNs, callObject(touch, "_responder"));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                    "Delivering touch type=%{public}d phase=%{public}lld pt=(%{public}f,%{public}f) to view=%{public}s (%{public}p)",
+                    type, phase, touchX, touchY, targetView ? getClassName(getObjectClass(targetView)) : "null", targetView);
+            }
             const bool hostText = targetView && lookup(targetView, "insertText:") &&
                 lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
                 callCount(targetView, "canBecomeFirstResponder");
@@ -612,7 +615,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             cfRelease(handEvent);
         }
 
-        if (phase == 3 || phase == 4) {
+        if (phase == 1) {
+            CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
+            hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
+        } else if (phase == 3 || phase == 4) {
             CurrentSession().persistentTouch = nullptr;
             // Control callbacks that mutate SwiftUI state run here; ask the
             // hosting view to lay out once the touch has fully ended.
@@ -627,14 +633,19 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
 
         activeProbe = prevProbe;
         if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire)) {
-            // A short contact may already have ended on the host. Deliver
-            // that queued Ended before UIKit enters a potentially slow first
-            // update cycle. Longer and moving contacts keep normal pacing.
+            // Drain consecutive queued TouchMove events in chronological order
+            // (preserving every UIKit velocity and swipe sample) so painting is
+            // never starved by 90-120Hz touch arrivals, while keeping phase
+            // transitions cleanly paced.
             auto &session = CurrentSession();
             {
                 GuestTouchEvent pending {};
-                if (!hm_touch_queue_front(session.guestTouchQueue, &pending) ||
-                    phase != 0 || pending.type != 1 || pending.timestampNs < timestampNs ||
+                if (!hm_touch_queue_front(session.guestTouchQueue, &pending)) break;
+                if (phase == 1 && pending.type == 2) {
+                    if (++movesDeliveredThisTurn < 6) continue;
+                    break;
+                }
+                if (phase != 0 || pending.type != 1 || pending.timestampNs < timestampNs ||
                     pending.timestampNs - timestampNs > 160000000ULL) break;
             }
             if (dlsym && cfRelease && session.sceneEventDispatching) {

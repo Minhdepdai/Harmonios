@@ -391,7 +391,13 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             (unsigned long long)session.logicalPid, Phase, (unsigned long long)count,
             int(inspectingUiSnapshot), (unsigned long long)session.scenePaints.load(std::memory_order_relaxed));
     }
-    if constexpr (Phase == 2) {
+    if constexpr (Phase == 0) {
+        timespec phaseTs {};
+        if (clock_gettime(CLOCK_MONOTONIC, &phaseTs) == 0) {
+            session.lastUpdatePhase2Ns.store(
+                uint64_t(phaseTs.tv_sec) * 1000000000ULL + phaseTs.tv_nsec,
+                std::memory_order_relaxed);
+        }
         if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
             session.stopRequested.load(std::memory_order_acquire)) return;
         if (HasPendingGuestTouch()) {
@@ -399,15 +405,28 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             GuestSceneCalls calls;
             const bool delivered = DispatchSceneTouches(session, calls);
             session.sceneEventDispatching = false;
-            if (delivered) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
-                "UIKit update dispatched pending input guest=%{public}llu", (unsigned long long)session.logicalPid);
-            return;
+            static std::atomic<unsigned> dispatchLogs {0};
+            if (delivered && dispatchLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
+                    "UIKit update phase0 dispatched pending input guest=%{public}llu",
+                    (unsigned long long)session.logicalPid);
+            }
         }
+        return;
+    }
+    if constexpr (Phase == 2) {
+        if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
+            session.stopRequested.load(std::memory_order_acquire)) return;
+        // If another phase-transition touch is queued (e.g. a tap UP after DOWN),
+        // defer painting to the next VSync so Phase 0 delivers it inside UIKit's
+        // update cycle before we render.
+        if (HasPendingGuestTouch()) return;
         const auto remaining = hm_frame_schedule_advance_update(session.frameSchedule);
-        if (remaining < 0) return;
+        if (remaining < 0 && !session.sceneNeedsFrame.load(std::memory_order_acquire)) return;
+        session.sceneNeedsFrame.store(false, std::memory_order_release);
         // Paint at EVERY update while the countdown runs: the toggle
         // transition animates for ~0.3s and the user-facing frame rate is
-        // the update cadence (~26/s). Idle (countdown 0) paints nothing,
+        // the update cadence. Idle (countdown 0) paints nothing,
         // so background CPU stays near zero. Keep the two original
         // capture points as diagnostic logs.
         session.scenePainting = true;
@@ -451,8 +470,8 @@ void InstallUpdatePhaseProbe(GuestSessionState &session)
         return;
     }
     constexpr const char *className = "HMUpdatePhaseProbe";
-    constexpr const char *phaseNames[] = {"beforeCATransactionCommit", "afterCATransactionCommit", "afterUpdateComplete"};
-    constexpr const char *methods[] = {"hmBeforeCommit:info:", "hmAfterCommit:info:", "hmAfterUpdate:info:"};
+    constexpr const char *phaseNames[] = {"afterEventDispatch", "afterCATransactionCommit", "afterUpdateComplete"};
+    constexpr const char *methods[] = {"hmAfterEventDispatch:info:", "hmAfterCommit:info:", "hmAfterUpdate:info:"};
     const decltype(&ObserveUpdatePhase<0>) callbacks[] = {&ObserveUpdatePhase<0>, &ObserveUpdatePhase<1>, &ObserveUpdatePhase<2>};
     auto *cls = calls.getClass(className);
     if (!cls) {
@@ -475,6 +494,9 @@ void InstallUpdatePhaseProbe(GuestSessionState &session)
         unsigned attached = 0;
         for (unsigned i = 0; i < std::size(methods); ++i) {
             auto *phase = calls.callObject(phaseClass, phaseNames[i]);
+            if (!phase && i == 0) {
+                phase = calls.callObject(phaseClass, "beforeCATransactionCommit");
+            }
             if (!phase) continue;
             install(link, calls.selector("addActionToPhase:target:selector:"), phase, target, calls.selector(methods[i]));
             ++attached;
@@ -776,12 +798,28 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
             session->scenePublishedVisible = visible;
         }
     }
-    const bool deliveredTouch = DispatchSceneTouches(*session, calls);
+    // Prefer delivering touches inside UIKit's update cycle (ObserveUpdatePhase<2>)
+    // whenever UIUpdateLink is actively ticking. Dispatching a touch release outside
+    // UIUpdateLink causes SwiftUI to flush UpdateGroup.end() in CFRunLoop beforeWaiting
+    // without scheduling UIKit's deferred preference/title update pass for offscreen
+    // NavigationStack children (e.g. multi-push path.append(contentsOf: [1, 2, 3])).
+    bool deferTouchToUpdateLink = false;
+    if (HasPendingGuestTouch()) {
+        const uint64_t lastPhase2Ns = session->lastUpdatePhase2Ns.load(std::memory_order_relaxed);
+        if (lastPhase2Ns != 0) {
+            timespec nowTs {};
+            if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+                const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+                deferTouchToUpdateLink = nowNs >= lastPhase2Ns && (nowNs - lastPhase2Ns) < 50000000ULL;
+            }
+        }
+    }
+    const bool deliveredTouch = deferTouchToUpdateLink ? false : DispatchSceneTouches(*session, calls);
     const bool delivered = DispatchSceneText(*session, calls) || deliveredTouch;
     // A display-driver wake with no touch pending is a refresh tick: let the
     // timer callbacks that just became due (and any label invalidation they
     // caused) reach the screen. Same guarded path a touch uses.
-    if (!delivered && !guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
+    if (!delivered && !HasPendingGuestTouch() && !guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
         bool visible = false;
         {
             std::lock_guard<std::mutex> lock(session->surface->mutex);
@@ -818,10 +856,21 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                 idleTicks = 0;
             }
             if (timerAdvanced || scheduleActive || needsFrame || bootWarmup || periodicAsyncCheck) {
-                session->sceneNeedsFrame.store(false, std::memory_order_release);
-                session->scenePainting = true;
-                if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
-                session->scenePainting = false;
+                bool recentlyPaintedByUpdateLink = false;
+                if (!needsFrame && !bootWarmup && session->sceneUpdatePhaseHits[2] > 0) {
+                    timespec nowTs {};
+                    if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+                        const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+                        const uint64_t lastNs = session->lastPaintEndNs.load(std::memory_order_relaxed);
+                        recentlyPaintedByUpdateLink = lastNs != 0 && nowNs > lastNs && (nowNs - lastNs) < 10000000ULL;
+                    }
+                }
+                if (!recentlyPaintedByUpdateLink) {
+                    session->sceneNeedsFrame.store(false, std::memory_order_release);
+                    session->scenePainting = true;
+                    if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
+                    session->scenePainting = false;
+                }
             }
         }
     }
@@ -879,7 +928,11 @@ void InstallGuestSceneEventSource()
     void *loop = getCurrent();
     if (!loop || loop != getMain()) return;
     StartSamplerWatchdog();
-    gSamplerTid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+    const pid_t selfTid = static_cast<pid_t>(syscall(SYS_gettid));
+    if (gSamplerTid.exchange(selfTid, std::memory_order_acq_rel) != selfTid) {
+        gSamplerFirstFramePresented.store(false, std::memory_order_release);
+        MarkSamplerProgress();
+    }
     MachPortContext context {0, &session, nullptr, nullptr, nullptr};
     uint8_t shouldFreeInfo = 0;
     const auto callback = reinterpret_cast<Callback>(hm_pac_sign_pointer(

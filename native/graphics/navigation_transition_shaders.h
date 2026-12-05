@@ -11,3 +11,10 @@ namespace tertiarySnapshot {
 namespace ordinarySnapshot {
 #include "navigation-ordinary.h"
 }
+#define HM_CA_SNAPSHOT_VIBRANT_OPAQUE 1
+namespace vibrantBgraOpaqueSnapshot {
+#include "navigation-vibrant-bgra-opaque.h"
+}
+namespace vibrantAlphaOpaqueSnapshot {
+#include "navigation-vibrant-alpha-opaque.h"
+}

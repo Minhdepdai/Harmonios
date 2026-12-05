@@ -1858,7 +1858,7 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
-        if matches!(number, 301 | 302) {
+        if matches!(number, 301 | 302 | 303 | 304 | 305 | 312) {
             psynch::dispatch(self, frame);
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;

@@ -150,14 +150,16 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
 
     match trap {
         MachTrap::PortModRefs => {
-            if frame.arguments[0] != u64::from(SELF_TASK_PORT) || frame.arguments[2] != 1 {
-                return None; // Only MACH_PORT_RIGHT_SEND is modeled here.
+            if frame.arguments[0] != u64::from(SELF_TASK_PORT) {
+                return None;
             }
-            return Some(
-                process
-                    .ports
-                    .modify_send_refs(frame.arguments[1] as u32, frame.arguments[3] as i32),
-            );
+            let name = frame.arguments[1] as u32;
+            let delta = frame.arguments[3] as i32;
+            return match frame.arguments[2] {
+                1 => Some(process.ports.modify_send_refs(name, delta)),
+                3 => Some(process.ports.modify_port_set_refs(name, delta)),
+                _ => None, // Only MACH_PORT_RIGHT_SEND and MACH_PORT_RIGHT_PORT_SET are modeled here.
+            };
         }
         MachTrap::TimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
@@ -577,6 +579,33 @@ mod tests {
         assert_eq!(frame.result[0], 15);
         frame.arguments[2] = 2;
         assert!(!process.dispatch(&mut frame));
+    }
+
+    #[test]
+    fn mach_port_mod_refs_destroys_port_sets_on_negative_one_delta() {
+        let process = Process::new(1, 0, 2);
+        let member = process.ports.construct(NO_PORT_OPTIONS).unwrap();
+        let port_set = process.ports.allocate_port_set().unwrap();
+        assert_eq!(process.ports.insert_member(member, port_set), 0);
+        let mut frame = trap_frame(
+            MachTrap::PortModRefs,
+            [
+                SELF_TASK_PORT as u64,
+                port_set as u64,
+                3,
+                (-1i64) as u64,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], code(KernReturn::Success));
+        assert_eq!(process.ports.port_type(port_set), Err(15));
+        assert!(process.ports.has_receive(member));
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], code(KernReturn::InvalidName));
     }
 
     #[test]

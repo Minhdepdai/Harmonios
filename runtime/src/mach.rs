@@ -740,6 +740,40 @@ impl Space {
         }
     }
 
+    /// Modify user references on a port set right (`MACH_PORT_RIGHT_PORT_SET`).
+    /// Port sets hold a single user reference (`delta == -1` destroys the set).
+    pub fn modify_port_set_refs(&self, name: u32, delta: i32) -> u32 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return 15;
+        };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == 0 || old & 255 != (name & 255) as u64 {
+                return 15;
+            }
+            if old & PORT_SET == 0 {
+                return 17;
+            }
+            match delta {
+                0 => return 0,
+                -1 => match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => {
+                        self.members[index]
+                            .iter()
+                            .for_each(|word| word.store(0, Ordering::Release));
+                        self.receive_cursors[index].store(0, Ordering::Release);
+                        return 0;
+                    }
+                    Err(actual) => old = actual,
+                },
+                delta if delta < -1 => return 18, // KERN_INVALID_VALUE / urefs underflow
+                _ => return 19,                   // KERN_UREFS_OVERFLOW
+            }
+        }
+    }
+
     pub fn modify_send_refs(&self, name: u32, delta: i32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {

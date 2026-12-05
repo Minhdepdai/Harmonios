@@ -154,6 +154,8 @@ struct GuestSessionState {
     };
     PresentSlot presentSlot;
     std::atomic<uint64_t> scenePaints {0}, scenePaintFailures {0}, sceneLayerAudits {0};
+    std::atomic<uint64_t> lastPaintEndNs {0};
+    std::atomic<uint64_t> lastUpdatePhase2Ns {0};
     void *sceneEventPortObject = nullptr, *sceneEventSource = nullptr;
     // The connected UIKit scene owns this FBS scene. Access only on the guest root.
     void *sceneVisibilityTarget = nullptr;

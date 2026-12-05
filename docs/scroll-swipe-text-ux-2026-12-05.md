@@ -102,3 +102,68 @@
 - **右向左滑动删除**：截屏 `v14_10_swipe_reveal` 完整滑出原生红色 `Delete` 按钮，点击后截屏 `v14_11_after_delete` 确认目标行（`✓ Headlamp`）已真实移除。
 - **后台清理卡片 + 二次主界面点 `Open`**：上滑停顿打开鸿蒙最近任务（`v14_12_recents`），上滑销毁 `Packing List` 卡片（`v14_13_after_dismiss_card`，`hilog` 记录 `HarmoniosSpecifiedAbility onDestroy`，宿主 `PID 52035` 保持存活），切回 `果易通` 再次点击 `Packing List` 的 `Open`：秒级渲染出真实列表（`v14_14_reopened_from_launcher`，未卡 `"Preparing guest"`），且重开后立即滚动到底部正常响应（`v14_15_reopened_scrolled`）。
 - **输入框焦点回归**：点击 `"New item"` 正常聚焦、呈现蓝色光标并弹出鸿蒙软键盘（`v14_07_textfield_focused`）。
+
+---
+
+## 六、续接优化与修复：滚动帧率翻倍（36.9 -> 74–82 FPS）、右滑取消变空白与删一项后无法继续滑动（`runtime-v15` .. `runtime-v22`）
+
+### 1. 问题复现与根因定位
+
+在 `runtime-v14` 后，用户在 MRT-AL10 真机继续反馈两个方向的问题：
+1. **滑动帧率低（尤其列表中部复用区）**：
+   - 真机 `hiperf` 剖析与 `HarmoniosFrame` / `HarmoniosPerf` 时间轴显示基线滚动均值仅 **`36.9 FPS`**（`27.1 ms/帧`），暴露出 4 层叠加瓶颈：
+     - **内核陷入风暴（84.92% CPU）**：`ioscache/libs/arm64-v8a/libhm_ioscache.so` 中 `os_unfair_lock_unlock`（`file_off=0xbb40f7c`，`cache_off=0xc378f7c`）遗漏了最后一处 `brk #0x4a08`（`0xd4294100`）未改写为 `mov x8, x18`（`0xaa1203e8`），导致滚动期间触发 `5,554,940` 次 `SIGTRAP`（`210,095/s`）。
+     - **触摸到绘制多等一整个 VSync + 冗余重绘**：`ObserveUpdatePhase<2>` 未在同 VSync 顺延绘制、120 Hz `TouchMove` 日志刷屏、驱动层与 `UIUpdateLink` 在 10 ms 内重复绘制，以及设备上遗留了 `/data/app/el2/100/base/fun.oboard.hamintosh/files/harmonios-performance`（`skip-layer-display` 测试文件，每秒狂刷 600 行 `HarmoniosPerf`）。
+     - **中部复用区 `displayTree` / 栅格缓存抖动**：`BackingRasterState::targets` 仅 2 个槽位，列表中部新行图标（SF Symbol）反复翻转 `CGImage`（`imageOrientationConversions = 88`）且缓存换出抖动；`displayTree` 每帧全量收集/排序/合并 `dirtyRects`（零拷贝 Vulkan 路径根本不需要）、重复调用 `getObjectClass`/`layoutIfNeeded`/`presentationLayer`；`beginFrame` 在树上无 `presentationModifiers` 时仍再做一遍全树遍历。
+     - **看门狗误报 `SIGUSR2` + `DISPATCH_WLH_ANON` 残留崩溃**：`SamplerWatchdog` 后台线程读取了未绑定的默认会话 `CurrentSession().scenePaints == 0`，滑动期间每 2 秒误报 `StallSample` 并向主线程发 `SIGUSR2`；`workers.cpp` 复用工作线程前未清理 `TSD+216` 残留的 `DISPATCH_WLH_ANON`（`~3ULL`），高负载滑动会触发 `cache+0x2eb0393c` `brk #1`，且工作线程异常退出路径遗漏释放 `LEASED` workloop 槽位。
+2. **右滑取消变空白 & 右滑删除一项后其他 item 全部滑不动**：
+   - 真机运行期检查 `UICollectionViewCell` 图层、动画栈与 `UIViewAnimationState` 定位出两个根本原因：
+     - **本地 `CARenderer` 模式缺失 `CAAnimation` 生命周期回调**：在 `rendersLocally = YES` 模式下没有远端 `CARenderServer` 通过 Mach 发回动画完成回执，所有由 `UIViewPropertyAnimator` 创建的 `CAAnimation`（`UIPacingAnimationForAnimatorsKey`、`position`、`bounds` 等，均为 `removedOnCompletion = NO`）从未收到 `animationDidStart:` 和 `animationDidStop:finished:YES`。结果 `UIViewAnimationState._didEndCount` 永远无法归零：
+       - **右滑再左滑取消时**，`UISwipeOccurrence` 永远不会收尾清理 `cell.layer.mask` 和 `_UICollectionViewListSwipeActionsView`；
+       - **右滑删除一项后**，`UISwipeOccurrence` 的删除收尾回调永远不会触发，`UISwipeActionController` 的活跃滑动锁永久卡死，导致其他任何行都无法再滑动，同时残留离屏层使单帧绘制数膨胀约 5 倍。
+     - **本地 `CARenderer`/Vulkan 路径对矩形 `CALayer.mask` 渲染全透明**：`UISwipeOccurrence` 会给正在滑动的 `UICollectionViewCell` 挂一个纯黑矩形 `CALayer` 遮罩（`contents == nil && sublayers == 0`）；本机 Vulkan 渲染链路（`A8Unorm` 映射到 `VK_FORMAT_R8_UNORM`）将带该遮罩的整层绘成空白，导致**滑动展开时左侧文字就已经消失**，取消后又因动画未完成而永久保持空白。
+   - **失败路径记录（切勿重蹈）**：
+     - `runtime-v20` 仅发 `animationDidStop:finished:YES` 而未先发 `animationDidStart:`，且未跳过已派发过的 `removedOnCompletion == NO` 动画，导致 `UIViewAnimationState` 不触发完成回调且空闲态持续刷帧（`paints=27040`）；`v21` 补发 `animationDidStart:` 并记录 `completedNonRemovedAnims` 解决。
+     - `runtime-v21` 尝试将 `mask.backgroundColor` 由黑 `(0,0,0,1)` 改为白 `(1,1,1,1)` 仍不能让 Vulkan 渲染 `CALayer.mask`（展开态左侧依然空白）；`v22` 改为对 `CollectionViewCell` 上纯矩形无内容裁剪遮罩执行 `setMask:nil`（父级 `UICollectionView` 已有 `clipsToBounds`），同时把 `maskLayer` 暂存于 `detachedSwipeMasks` 直到 `CFGetRetainCount(maskLayer) <= 1` 以保证挂在遮罩上的动画也能正常完成并使 `_didEndCount` 归零。
+
+### 2. 代码与缓存修改清单
+
+- **`ioscache/libs/arm64-v8a/libhm_ioscache.so`（重打签名 `ioscache-default-signed.hsp`，SHA-256 `f051900075732c871e4fc33e6cf928eab03e76e6d93ff4d86a0068b5f2fa6c8d`）**：
+  - 将 `file_off=0xbb40f7c`（`cache_off=0xc378f7c`，`os_unfair_lock_unlock`）处最后一条 `brk #0x4a08`（`0xd4294100`）改写为 `mov x8, x18`（`0xaa1203e8`），滚动期 `tlsFastTraps` 由 `5,554,940`（`210,095/s`）降至 **`5` 次（滚动期间 `0/s`）**。
+- **`native/graphics/ca_renderer_state.h`、`native/graphics/ca_renderer_probe.cpp`**：
+  - `BackingRasterState::targets` 容量由 `2` 扩至 `16`；`displayTree` 未发现 `presentationModifiers` 时在 `beginFrame` 跳过冗余全树遍历。
+- **`native/platform/execution_probe/scene.h`、`session_state.h`、`input.cpp`、`scene_render.cpp`、`scene_events.cpp`**：
+  - 新增 `GuestSceneCalls` `(Class, SEL)` 快速缓存表（`lookupClassSelector` / `callObjectFast` / `callCountFast`）；
+  - 静默高频 `TouchMove` `hilog` 输出；按时间顺序单次最多排空 6 个连续 `TouchMove`（保留完整速度与滑动手势轨迹）；允许 `ObserveUpdatePhase<2>` 同 VSync 直接落入绘制，并对距离 `UIUpdateLink` 绘制 `< 10 ms` 的显示驱动绘制去重。
+- **`native/platform/execution_probe/internal.h`、`workers.cpp`、`darwin_dispatch.cpp`**：
+  - 新增全局 `gSamplerFirstFramePresented` 供 `SamplerWatchdog` 判断首帧已呈现（切换 `gSamplerTid` 时重置），并将 `StormCPU` 阈值由 `delta > 35` 调至 `delta > 62`，彻底消除滚动期 `StallSample` 误报 `SIGUSR2`；
+  - `workers.cpp` 在 `workloopUpcall` 前清理 `TSD+216` 残留 `DISPATCH_WLH_ANON`，并在工作线程异常返回路径无条件调用 `hm_process_finish_workloop` / `hm_process_finish_manager`；`darwin_dispatch.cpp` 对 `FlushGuestX18Audit` 限频。
+- **`native/platform/execution_probe/scene_refresh.cpp`**：
+  - **渲染热路径加速**：`PrepareGuestImageLayer` 增加 32 项线程局部翻转 `CGImage` 缓存（`imageOrientationConversions: 88 -> 2`）；`RasterizeBackingStore` 缓存 `CGImageGetTypeID()` 快路径；`displayTree` 预解析选择器、单次 `getObjectClass`、线程局部 `lastWindowFrames`、叶节点 `preparedContents` 缓存、`needsLayout` 守卫、`animationKeys.count > 0` 才查 `presentationLayer`、零拷贝 swapchain 跳过 `dirtyRects` 收集/排序/合并、每 16 帧限频输出 `LogPresentedFrame`/`LogFrameTimeline`。
+  - **本地 `CAAnimation` 生命周期驱动与滑动遮罩处理**：
+    - 新增 `InspectLayerAnimations`、`CompleteExpiredAnimations`、`EnsureAnimationDidStopHook` / `GuardAnimationDidStop`：无动画图层零开销；遵守有效祖先/动画 `speed`（`speed == 0` 的交互跟手动画不超时）并跳过无限循环动画；运行期首次触发 `animationDidStart:` 并保持帧调度活跃；到期（`localNow >= startTime + duration/|speed| + 0.016s`）后按 `removedOnCompletion` 分别安全完成（`YES`：对 delegate `Method` 一次性 swizzle 并将自然到期的 `anim` 改为 `finished:YES` 后调用 `removeAnimationForKey:`；`NO`：一次性派发 `animationDidStop:anim finished:YES` 并记录到 `completedNonRemovedAnims` 避免空闲重复重绘）。
+    - 检测到 `CollectionViewCell` 挂有纯矩形无内容遮罩（`!contents && sublayers == 0`）时，在 `WithoutLayerActions` 内解除 `setMask:nil` 并暂存于 `detachedSwipeMasks` 直至 `CFGetRetainCount <= 1`，同步驱动其上的动画完成，确保滑动展开时文字可见、取消后完好复原、删除后彻底释放滑动锁。
+- **真机环境清理**：删除 MRT-AL10 上残留的 `/data/app/el2/100/base/fun.oboard.hamintosh/files/harmonios-performance`。
+
+### 3. MRT-AL10 真机闭环验收证据（`runtime-v22`）
+
+- 测试包：
+  - 运行时 HSP：`artifacts/input-latency-20261205/runtime-v22/runtime-1000041.hsp`（SHA-256 `07228f5e236e3018bd311cb5ad9e50ae7c348b6b19b5d9a56b31fcc801985a8a`）
+  - 缓存 HSP：`ioscache-default-signed.hsp`（SHA-256 `f051900075732c871e4fc33e6cf928eab03e76e6d93ff4d86a0068b5f2fa6c8d`）
+  - 宿主 PID：`35043`（零性能调试覆盖文件）
+- **滚动帧率实测（`PID 35043`）**：
+  - 冷态首次滑动（235 帧间隔）：均值 `16.59 ms`（**`60.3 FPS`**），中位 `13.25 ms`（**`75.5 FPS`**），`<= 17.5 ms` 占 `83.4%`；
+  - 热态中部往返滑动（287 帧间隔）：均值 `13.45 ms`（**`74.3 FPS`**），中位 `12.23 ms`（**`81.7 FPS`**），`p90 = 15.80 ms`，`<= 14 ms` 占 **`81.2%`（233/287）**，`<= 17.5 ms` 占 **`93.4%`（268/287）**，`<= 20 ms` 占 **`94.4%`（271/287）**；`walk = 0.4 ms`，`flush = 0.1–0.2 ms`，`tlsFastTraps = 5`（较基线 `36.9 FPS` 提升超 **2x**）。
+- **右滑取消与连续删除视觉验收**（截屏已逐张核验）：
+  - `v22_01_swipe_reveal.jpeg`：第 3 行右滑展开红色 `Delete` 按钮时，左侧文字（`eadlamp`）正常向左滑出可见，不再变空白；
+  - `v22_02_swipe_cancel.jpeg`：再从左向右滑回取消删除后，`✓ Headlamp` 完整复原，无空白残留；
+  - `v22_03_after_delete.jpeg` -> `v22_04_swipe_second.jpeg`：整行右滑删除第 4 行后，立即右滑第 6 行可正常滑出 `eadlamp` 与红色 `Delete` 按钮，其他行完全恢复可滑动。
+- **全功能与稳定性回归（2,320 帧）**：
+  - 12 次快速滑动压测 + 顶部/底部 ~500px 越界回弹（`v22_06..v22_09`）均平滑回弹；
+  - 输入框点击聚焦（`v22_10_text.jpeg`）蓝线光标与鸿蒙键盘正常；
+  - 最近任务上滑销毁 `Packing List` 卡片（`HarmoniosSpecifiedAbility onWindowStageDestroy` + `onDestroy`，`BEFORE_PID=AFTER_CLOSE_PID=AFTER_REOPEN_PID=35043`）后从 `果易通` 再次点 `Open` 立即呈现并可正常滚动（`v22_11..v22_13`），未卡 `"Preparing guest"`；
+  - 终态：`running=true`、`finished=false`、`terminalSignal=0`、`scenePaintFailures=0`，全程零 `StallSample`、零 `StormCPU`、零 `Workqueue exit`、零 `0x2eb0393c` 故障。
+- **本地全量回归**：
+  - `RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --lib`：**342 passed, 0 failed, 4 ignored**
+  - `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --bin harmonios`：**56 passed, 0 failed, 7 ignored**
+  - `RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py`：**all render checks passed**（scenes 0/1/2 均 0 像素差异）。

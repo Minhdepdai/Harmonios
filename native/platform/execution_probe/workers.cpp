@@ -159,6 +159,20 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // slot used by libdispatch for current-queue identity.
                 std::memcpy(reinterpret_cast<void *>(self + tsd + dq), &workloop, sizeof(workloop));
             }
+            if (workloopUpcall) {
+                // When a worker previously parked via WQOPS_THREAD_KEVENT_RETURN
+                // after an anonymous timer/manager event, libdispatch left
+                // DISPATCH_WLH_ANON (~3, low bit optional) in TSD+216
+                // (__TSD_DISPATCH_WORKLOOP_WLH). Reusing the worker for a
+                // workloop upcall with that stale sentinel trips
+                // "BUG IN LIBDISPATCH: Lingering DISPATCH_WLH_ANON" (brk #1).
+                uint64_t wlh = 0;
+                std::memcpy(&wlh, reinterpret_cast<const void *>(self + tsd + 216), sizeof(wlh));
+                if ((wlh & ~1ULL) == ~3ULL) {
+                    const uint64_t zero = 0;
+                    std::memcpy(reinterpret_cast<void *>(self + tsd + 216), &zero, sizeof(zero));
+                }
+            }
             if (eventUpcall && keventCallCount < std::size(keventCalls)) {
                 auto &record = keventCalls[keventCallCount++];
                 record = {};
@@ -293,9 +307,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     (unsigned long long)reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp),
                     (unsigned long long)(reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp) + hostSignalStack.ss_size),
                     hostSignalStack.ss_flags);
+                if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
+                if (managerEvent) hm_process_finish_manager(process);
                 if (retireWorker) {
-                    if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
-                    if (managerEvent) hm_process_finish_manager(process);
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
                         "Retired startup worker=%{public}llu after a bounded guest fault; root remains live",
                         (unsigned long long)id);

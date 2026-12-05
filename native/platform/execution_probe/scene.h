@@ -85,12 +85,11 @@ struct GuestSceneCalls {
     void *lookup(void *object, const char *name) const {
         return object ? lookupSelector(object, selector(name)) : nullptr;
     };
-    void *lookupSelector(void *object, void *methodSelector) const {
-        const auto cls = getObjectClass(object);
+    void *lookupClassSelector(void *cls, void *methodSelector) const {
         if (!cls) return nullptr;
         // Walk hot path: (class, selector) repeats across layers and frames.
-        // Cache the resolved IMP so each lookup costs one class fetch plus a
-        // hash hit instead of responds + getImplementation round trips.
+        // Cache the resolved IMP so each lookup costs one hash hit instead
+        // of responds + getImplementation round trips.
         struct Key { const void *cls; const void *sel; bool operator==(const Key &o) const { return cls == o.cls && sel == o.sel; } };
         struct KeyHash { size_t operator()(const Key &k) const {
             return std::hash<const void *>()(k.cls) ^ (std::hash<const void *>()(k.sel) << 7); } };
@@ -98,13 +97,34 @@ struct GuestSceneCalls {
         const Key key{cls, methodSelector};
         const auto found = cache.find(key);
         if (found != cache.end()) return found->second;
-        if (!respondsToSelector(cls, methodSelector)) return nullptr;
+        if (!respondsToSelector(cls, methodSelector)) {
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
         const auto implementation = getImplementation(cls, methodSelector);
-        if (!implementation) return nullptr;
+        if (!implementation) {
+            cache.emplace(key, nullptr);
+            return nullptr;
+        }
         const auto raw = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(implementation));
         const void *resolved = reinterpret_cast<const void *>(hm_pac_sign_pointer(raw, 0, 0));
         cache.emplace(key, const_cast<void *>(resolved));
         return const_cast<void *>(resolved);
+    };
+    void *lookupSelector(void *object, void *methodSelector) const {
+        return lookupClassSelector(getObjectClass(object), methodSelector);
+    };
+    void *callObjectFast(void *receiver, void *cls, void *methodSelector) const {
+        if (!receiver || !cls) return nullptr;
+        const auto implementation = lookupClassSelector(cls, methodSelector);
+        if (!implementation) return nullptr;
+        return reinterpret_cast<UnaryMethod>(implementation)(receiver, methodSelector);
+    };
+    unsigned long callCountFast(void *receiver, void *cls, void *methodSelector) const {
+        if (!receiver || !cls) return 0;
+        const auto implementation = lookupClassSelector(cls, methodSelector);
+        if (!implementation) return 0;
+        return reinterpret_cast<CountMethod>(implementation)(receiver, methodSelector);
     };
     void *callObject(void *receiver, const char *name) const {
         if (!receiver) return nullptr;

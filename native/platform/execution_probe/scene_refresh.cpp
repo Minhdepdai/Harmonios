@@ -39,6 +39,7 @@ extern "C" void *hm_metal_objc_buffer_contents(uint64_t buffer);
 extern "C" void hm_metal_objc_buffer_release(uint64_t buffer);
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
@@ -292,6 +293,28 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
             return true;
         }
     }
+    const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+    const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
+    if (!set) return false;
+
+    // Cache flipped CGImages by source CGImage pointer (e.g. SF Symbols reused
+    // across UICollectionView / SwiftUI List cell recycles during mid-list scroll).
+    struct FlippedCacheEntry { void *src = nullptr; void *flipped = nullptr; uint64_t used = 0; };
+    static thread_local std::array<FlippedCacheEntry, 32> flippedCache {};
+    static thread_local uint64_t flippedCacheEpoch = 0;
+    for (auto &entry : flippedCache) {
+        if (entry.src == contents && entry.flipped) {
+            entry.used = ++flippedCacheEpoch;
+            set(layer, &preparedImageKey, entry.flipped, 1);
+            WithoutLayerActions actions(calls);
+            calls.callObjects(layer, "setContents:", entry.flipped);
+            outContents = entry.flipped;
+            return true;
+        }
+    }
+
     const auto widthFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetWidth"));
     const auto heightFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetHeight"));
     const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetBitsPerComponent"));
@@ -308,7 +331,6 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     const auto translate = reinterpret_cast<void (*)(void *, double, double)>(SceneGraphicsSymbol("CGContextTranslateCTM"));
     const auto scale = reinterpret_cast<void (*)(void *, double, double)>(SceneGraphicsSymbol("CGContextScaleCTM"));
     const auto makeImage = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
-    const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
     if (!colorSpace || !create || !draw || !translate || !scale || !makeImage || !release) return false;
     void *cs = colorSpace();
     void *context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
@@ -322,22 +344,29 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     void *image = makeImage(context);
     release(context);
     if (!image) return false;
-    const auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
-        SceneGraphicsSymbol("objc_setAssociatedObject"));
-    const bool marked = set != nullptr;
-    if (marked) {
-        set(layer, &preparedImageKey, image, 1);
-        WithoutLayerActions actions(calls);
-        calls.callObjects(layer, "setContents:", image);
-        outContents = image;
-        const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu layer=%{public}s",
-            (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height,
-            layerClass ? layerClass : "unknown");
+    set(layer, &preparedImageKey, image, 1);
+    WithoutLayerActions actions(calls);
+    calls.callObjects(layer, "setContents:", image);
+    outContents = image;
+    if (retain) {
+        auto *victim = &flippedCache[0];
+        for (auto &entry : flippedCache) {
+            if (!entry.src) { victim = &entry; break; }
+            if (entry.used < victim->used) victim = &entry;
+        }
+        if (victim->src) release(victim->src);
+        if (victim->flipped) release(victim->flipped);
+        victim->src = retain(contents);
+        victim->flipped = retain(image);
+        victim->used = ++flippedCacheEpoch;
     }
+    const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu layer=%{public}s",
+        (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height,
+        layerClass ? layerClass : "unknown");
     release(image);
-    return marked;
+    return true;
 }
 
 bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer)
@@ -557,6 +586,13 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     void *contents = hasPrefetchedContents ? prefetchedContents : calls.callObject(layer, "contents");
     if (!contents) return true;
     const uint64_t type = raster.typeID(contents);
+    static thread_local uint64_t cgImageType = 0;
+    if (!cgImageType) {
+        if (const auto imgTypeFn = reinterpret_cast<uint64_t (*)()>(SceneGraphicsSymbol("CGImageGetTypeID"))) {
+            cgImageType = imgTypeFn();
+        }
+    }
+    if (cgImageType && type == cgImageType) return true;
     if (!raster.backingStoreType) {
         void *description = raster.describeType(type);
         const char *name = description ? reinterpret_cast<const char *>(calls.callObject(description, "UTF8String")) : nullptr;
@@ -1193,6 +1229,354 @@ bool SubmitFrameToPresenter(GuestSessionState &session, uint32_t width, uint32_t
     return true;
 }
 
+struct ExpiredLayerAnimation {
+    void *layer = nullptr;
+    void *key = nullptr;
+    void *animation = nullptr;
+};
+
+struct TrackedRemovedAnim {
+    void *delegate = nullptr;
+    double endMediaTime = 0.0;
+    bool didStopCalled = false;
+};
+
+struct AnimDidStopHookState {
+    uint64_t cacheBase = 0;
+    std::unordered_map<void *, void *> origImpsByMethod;
+    std::unordered_map<void *, double> naturallyCompletedAnims;
+    std::unordered_map<void *, TrackedRemovedAnim> trackedRemovedAnims;
+    std::unordered_set<void *> startedAnims;
+    std::unordered_set<void *> completedNonRemovedAnims;
+    std::unordered_map<void *, double> firstSeenStartTimes;
+    std::unordered_map<void *, uint64_t> firstSeenGeneration;
+};
+
+thread_local AnimDidStopHookState gAnimHook;
+
+void ResetAnimHookIfSessionChanged(uint64_t cacheBase)
+{
+    if (gAnimHook.cacheBase == cacheBase) return;
+    gAnimHook = {};
+    gAnimHook.cacheBase = cacheBase;
+}
+
+void GuardAnimationDidStop(void *self, void *selector, void *anim, bool finished)
+{
+    GuestX18Guard x18Guard;
+    using GetClassFn = void *(*)(void *);
+    using GetMethodFn = void *(*)(void *, void *);
+    using DidStopFn = void (*)(void *, void *, void *, bool);
+    const auto getObjClass = reinterpret_cast<GetClassFn>(GuestObjcRuntimeSymbol("_object_getClass"));
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    void *cls = (self && getObjClass) ? getObjClass(self) : nullptr;
+    void *method = (cls && getMethod) ? getMethod(cls, selector) : nullptr;
+    void *orig = nullptr;
+    if (method) {
+        const auto it = gAnimHook.origImpsByMethod.find(method);
+        if (it != gAnimHook.origImpsByMethod.end()) orig = it->second;
+    }
+    if (anim) {
+        auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
+        if (trackedIt != gAnimHook.trackedRemovedAnims.end()) {
+            trackedIt->second.didStopCalled = true;
+            if (!finished) {
+                using MediaTimeFn = double (*)();
+                const auto mediaFn = reinterpret_cast<MediaTimeFn>(SceneGraphicsSymbol("CACurrentMediaTime"));
+                const double now = mediaFn ? mediaFn() : 0.0;
+                if (now > 0.0 && now >= trackedIt->second.endMediaTime - 0.025) {
+                    finished = true;
+                }
+            }
+        }
+        if (!finished) {
+            const auto it = gAnimHook.naturallyCompletedAnims.find(anim);
+            if (it != gAnimHook.naturallyCompletedAnims.end()) {
+                gAnimHook.naturallyCompletedAnims.erase(it);
+                finished = true;
+            }
+        }
+    }
+    if (orig) {
+        reinterpret_cast<DidStopFn>(orig)(self, selector, anim, finished);
+    }
+}
+
+void EnsureAnimationDidStopHook(GuestSceneCalls &calls, void *delegate)
+{
+    if (!delegate || !hm_guest_pac_is_stripped()) return;
+    void *cls = calls.getObjectClass(delegate);
+    if (!cls) return;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getImp || !setImp) return;
+    void *sel = calls.selector("animationDidStop:finished:");
+    void *method = getMethod(cls, sel);
+    if (!method) return;
+    if (gAnimHook.origImpsByMethod.find(method) != gAnimHook.origImpsByMethod.end()) return;
+    const uint64_t origAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
+    if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardAnimationDidStop)) return;
+    gAnimHook.origImpsByMethod.emplace(method, reinterpret_cast<void *>(origAddr));
+    setImp(method, reinterpret_cast<void *>(&GuardAnimationDidStop));
+    static std::atomic<unsigned> hookLogs {0};
+    if (hookLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
+            "Hooked animationDidStop:finished: class=%{public}s method=%{public}p orig=0x%{public}llx",
+            calls.getClassName(cls), method, (unsigned long long)origAddr);
+    }
+}
+
+double EffectiveLayerSpeed(GuestSceneCalls &calls, void *layer)
+{
+    using GetFloat = float (*)(void *, void *);
+    void *const selSpeed = calls.selector("speed");
+    void *const selSuper = calls.selector("superlayer");
+    double speed = 1.0;
+    void *cur = layer;
+    for (int depth = 0; cur && depth < 32; ++depth) {
+        void *cls = calls.getObjectClass(cur);
+        if (const auto imp = reinterpret_cast<GetFloat>(calls.lookupClassSelector(cls, selSpeed))) {
+            const float s = imp(cur, selSpeed);
+            if (!std::isfinite(s) || std::abs(s) <= 0.001f) return 0.0;
+            speed *= double(s);
+        }
+        cur = calls.callObjectFast(cur, cls, selSuper);
+    }
+    return speed;
+}
+
+void InspectLayerAnimations(GuestSceneCalls &calls, void *layer, void *animKeys,
+    double &mediaTime, uint64_t generation, bool &anyActiveFinite,
+    std::vector<ExpiredLayerAnimation> &expired)
+{
+    if (!layer || !animKeys) return;
+    if (mediaTime == 0.0) {
+        using MediaTimeFn = double (*)();
+        const auto mediaFn = reinterpret_cast<MediaTimeFn>(SceneGraphicsSymbol("CACurrentMediaTime"));
+        if (!mediaFn) return;
+        mediaTime = mediaFn();
+        if (!std::isfinite(mediaTime) || mediaTime <= 0.0) return;
+    }
+    const double layerSpeed = EffectiveLayerSpeed(calls, layer);
+    using ConvertTimeFn = double (*)(void *, void *, double, void *);
+    using GetDoubleFn = double (*)(void *, void *);
+    using GetFloatFn = float (*)(void *, void *);
+    double localNow = mediaTime;
+    if (const auto convImp = reinterpret_cast<ConvertTimeFn>(calls.lookup(layer, "convertTime:fromLayer:"))) {
+        const double t = convImp(layer, calls.selector("convertTime:fromLayer:"), mediaTime, nullptr);
+        if (std::isfinite(t)) localNow = t;
+    }
+    void *const keysCls = calls.getObjectClass(animKeys);
+    const unsigned long count = calls.callCountFast(animKeys, keysCls, calls.selector("count"));
+    for (unsigned long i = 0; i < count; ++i) {
+        void *key = calls.callObjects(animKeys, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+        if (!key) continue;
+        void *anim = calls.callObjects(layer, "animationForKey:", key);
+        if (!anim) continue;
+        void *const animCls = calls.getObjectClass(anim);
+        const auto getDouble = [&](const char *name) -> double {
+            const auto imp = reinterpret_cast<GetDoubleFn>(calls.lookupClassSelector(animCls, calls.selector(name)));
+            return imp ? imp(anim, calls.selector(name)) : 0.0;
+        };
+        const auto getFloat = [&](const char *name) -> float {
+            const auto imp = reinterpret_cast<GetFloatFn>(calls.lookupClassSelector(animCls, calls.selector(name)));
+            return imp ? imp(anim, calls.selector(name)) : 0.0f;
+        };
+        const float animSpeed = getFloat("speed");
+        const float repeatCount = getFloat("repeatCount");
+        const double repeatDuration = getDouble("repeatDuration");
+        if (repeatCount >= 1e5f || repeatDuration >= 1e5) continue; // infinite repeat
+        if (gAnimHook.completedNonRemovedAnims.find(anim) != gAnimHook.completedNonRemovedAnims.end()) {
+            gAnimHook.firstSeenGeneration[anim] = generation;
+            continue;
+        }
+        if (layerSpeed <= 0.001 || !std::isfinite(animSpeed) || std::abs(animSpeed) <= 0.001f) {
+            // Paused / interactive scrubbing animator (e.g. UIViewPropertyAnimator).
+            anyActiveFinite = true;
+            continue;
+        }
+        // Notify delegate animationDidStart: once when a running animation starts.
+        if (gAnimHook.startedAnims.insert(anim).second) {
+            void *delegate = calls.callObject(anim, "delegate");
+            if (delegate) {
+                using DidStartFn = void (*)(void *, void *, void *);
+                if (void *imp = calls.lookup(delegate, "animationDidStart:")) {
+                    reinterpret_cast<DidStartFn>(imp)(delegate, calls.selector("animationDidStart:"), anim);
+                }
+            }
+        }
+        const double beginTime = getDouble("beginTime");
+        double duration = getDouble("duration");
+        if (duration <= 0.0 && calls.lookupClassSelector(animCls, calls.selector("settlingDuration"))) {
+            duration = getDouble("settlingDuration");
+        }
+        if (!std::isfinite(duration) || duration < 0.0) duration = 0.0;
+        const bool autoreverses = calls.callCountFast(anim, animCls, calls.selector("autoreverses")) != 0;
+        if (autoreverses) duration *= 2.0;
+        if (repeatCount > 0.0f) duration *= double(repeatCount);
+        if (repeatDuration > 0.0) duration = repeatDuration;
+
+        gAnimHook.firstSeenGeneration[anim] = generation;
+        double startTime = beginTime;
+        if (!(startTime > 0.0)) {
+            auto it = gAnimHook.firstSeenStartTimes.find(anim);
+            if (it == gAnimHook.firstSeenStartTimes.end()) {
+                gAnimHook.firstSeenStartTimes.emplace(anim, localNow);
+                startTime = localNow;
+            } else {
+                startTime = it->second;
+            }
+        }
+        const double endTime = startTime + (duration / double(std::abs(animSpeed)));
+        const double endMediaTime = mediaTime + (endTime - localNow) / layerSpeed;
+        const bool removedOnCompletion = (calls.callCountFast(anim, animCls, calls.selector("isRemovedOnCompletion")) & 0xFF) != 0;
+        if (removedOnCompletion) {
+            auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
+            if (trackedIt == gAnimHook.trackedRemovedAnims.end()) {
+                void *delegate = calls.callObject(anim, "delegate");
+                if (delegate) {
+                    EnsureAnimationDidStopHook(calls, delegate);
+                    const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+                    if (retain) {
+                        retain(anim);
+                        retain(delegate);
+                    }
+                    gAnimHook.trackedRemovedAnims.emplace(anim, TrackedRemovedAnim {delegate, endMediaTime, false});
+                }
+            } else {
+                trackedIt->second.endMediaTime = endMediaTime;
+            }
+        }
+        if (localNow < endTime) {
+            anyActiveFinite = true;
+        } else {
+            expired.push_back(ExpiredLayerAnimation {layer, key, anim});
+        }
+    }
+}
+
+bool CompleteExpiredAnimations(GuestSceneCalls &calls,
+    const std::vector<ExpiredLayerAnimation> &expired, double mediaTime, uint64_t generation)
+{
+    bool completedAny = !expired.empty();
+    if (mediaTime == 0.0 && !gAnimHook.trackedRemovedAnims.empty()) {
+        using MediaTimeFn = double (*)();
+        if (const auto mediaFn = reinterpret_cast<MediaTimeFn>(SceneGraphicsSymbol("CACurrentMediaTime"))) {
+            mediaTime = mediaFn();
+        }
+    }
+    const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+    const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+    for (const auto &item : expired) {
+        if (!item.layer || !item.key || !item.animation) continue;
+        if (retain) {
+            retain(item.layer);
+            retain(item.key);
+            retain(item.animation);
+        }
+        const bool removedOnCompletion = (calls.callCount(item.animation, "isRemovedOnCompletion") & 0xFF) != 0;
+        void *delegate = calls.callObject(item.animation, "delegate");
+        bool fired = false;
+        if (removedOnCompletion) {
+            if (delegate) {
+                EnsureAnimationDidStopHook(calls, delegate);
+                gAnimHook.naturallyCompletedAnims[item.animation] = mediaTime;
+            }
+            calls.callObjects(item.layer, "removeAnimationForKey:", item.key);
+            // If CARenderer/CALayer removed it without invoking delegate, deliver finished:YES directly.
+            auto trackedIt = gAnimHook.trackedRemovedAnims.find(item.animation);
+            if (delegate && (trackedIt == gAnimHook.trackedRemovedAnims.end() || !trackedIt->second.didStopCalled)) {
+                if (trackedIt != gAnimHook.trackedRemovedAnims.end()) trackedIt->second.didStopCalled = true;
+                gAnimHook.naturallyCompletedAnims.erase(item.animation);
+                using DidStopFn = void (*)(void *, void *, void *, bool);
+                if (void *imp = calls.lookup(delegate, "animationDidStop:finished:")) {
+                    reinterpret_cast<DidStopFn>(imp)(delegate, calls.selector("animationDidStop:finished:"),
+                        item.animation, true);
+                }
+            }
+            fired = true;
+        } else if (gAnimHook.completedNonRemovedAnims.insert(item.animation).second) {
+            fired = true;
+            if (delegate) {
+                using DidStopFn = void (*)(void *, void *, void *, bool);
+                if (void *imp = calls.lookup(delegate, "animationDidStop:finished:")) {
+                    reinterpret_cast<DidStopFn>(imp)(delegate, calls.selector("animationDidStop:finished:"),
+                        item.animation, true);
+                }
+            }
+        }
+        static std::atomic<unsigned> completeLogs {0};
+        if (fired && completeLogs.fetch_add(1, std::memory_order_relaxed) < 40) {
+            const char *keyStr = reinterpret_cast<const char *>(calls.callObject(item.key, "UTF8String"));
+            void *stillPresent = calls.callObjects(item.layer, "animationForKey:", item.key);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
+                "Completed CAAnimation key=%{public}s layer=%{public}p removed=%{public}d delegate=%{public}s(%{public}p) stillOnLayer=%{public}d",
+                keyStr ? keyStr : "?", item.layer, int(removedOnCompletion),
+                delegate ? calls.getClassName(calls.getObjectClass(delegate)) : "nil", delegate,
+                int(stillPresent != nullptr));
+        }
+        if (release) {
+            release(item.animation);
+            release(item.key);
+            release(item.layer);
+        }
+    }
+    // Sweep vanished animations; if CARenderer silently stripped an expired
+    // removedOnCompletion=YES animation between displayTree and render without
+    // calling animationDidStop:, deliver finished:YES once here.
+    std::vector<std::pair<void *, void *>> silentlyExpired;
+    for (auto it = gAnimHook.firstSeenGeneration.begin(); it != gAnimHook.firstSeenGeneration.end();) {
+        if (it->second != generation) {
+            void *anim = it->first;
+            auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
+            if (trackedIt != gAnimHook.trackedRemovedAnims.end()) {
+                if (!trackedIt->second.didStopCalled && trackedIt->second.delegate &&
+                    mediaTime > 0.0 && mediaTime >= trackedIt->second.endMediaTime - 0.025) {
+                    trackedIt->second.didStopCalled = true;
+                    silentlyExpired.emplace_back(anim, trackedIt->second.delegate);
+                } else if (release) {
+                    release(trackedIt->second.delegate);
+                    release(anim);
+                }
+                gAnimHook.trackedRemovedAnims.erase(trackedIt);
+            }
+            gAnimHook.firstSeenStartTimes.erase(anim);
+            gAnimHook.startedAnims.erase(anim);
+            gAnimHook.completedNonRemovedAnims.erase(anim);
+            it = gAnimHook.firstSeenGeneration.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto &[anim, delegate] : silentlyExpired) {
+        completedAny = true;
+        static std::atomic<unsigned> silentLogs {0};
+        if (silentLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
+                "SilentlyExpired CAAnimation anim=%{public}p delegate=%{public}s(%{public}p)",
+                anim, delegate ? calls.getClassName(calls.getObjectClass(delegate)) : "nil", delegate);
+        }
+        using DidStopFn = void (*)(void *, void *, void *, bool);
+        if (void *imp = calls.lookup(delegate, "animationDidStop:finished:")) {
+            reinterpret_cast<DidStopFn>(imp)(delegate, calls.selector("animationDidStop:finished:"),
+                anim, true);
+        }
+        if (release) {
+            release(delegate);
+            release(anim);
+        }
+    }
+    for (auto it = gAnimHook.naturallyCompletedAnims.begin(); it != gAnimHook.naturallyCompletedAnims.end();) {
+        if (mediaTime > 0.0 && (mediaTime - it->second) > 5.0) it = gAnimHook.naturallyCompletedAnims.erase(it);
+        else ++it;
+    }
+    return completedAny;
+}
+
 } // namespace
 
 // Emits the same "Continuous frame" record the synchronous path prints, so
@@ -1320,10 +1704,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.
     const bool postInput = session.guestTapCompleted.exchange(false, std::memory_order_acq_rel);
-    static unsigned navigationLayoutFrames = 0;
+    static thread_local unsigned navigationLayoutFrames = 0;
+    static thread_local bool postCompletionLayoutPending = false;
     if (postInput) navigationLayoutFrames = 8;
+    const bool ranPostCompletionLayout = postCompletionLayoutPending && navigationLayoutFrames > 0 && controller != nullptr;
     if (navigationLayoutFrames && controller) {
         --navigationLayoutFrames;
+        if (navigationLayoutFrames == 0) postCompletionLayoutPending = false;
         if (postInput) {
             PrepareNavigationObservation(*this, window);
         }
@@ -1337,17 +1724,17 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             if (!current || depth > 8) return;
             void *children = callObject(current, "childViewControllers");
             const auto childCount = children ? callCount(children, "count") : 0;
-            if (lookup(current, "navigationBar")) {
-                void *bar = callObject(current, "navigationBar");
-                callObject(bar, "setNeedsLayout");
-                updateLayer(bar, true);
-            }
+            void *bar = lookup(current, "navigationBar") ? callObject(current, "navigationBar") : nullptr;
             for (unsigned long index = 0; index < childCount; ++index) {
                 void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
                 void *childView = child ? callObject(child, "view") : nullptr;
                 callObject(childView, "setNeedsLayout");
                 updateLayer(childView, true);
                 self(self, child, depth + 1);
+            }
+            if (bar) {
+                callObject(bar, "setNeedsLayout");
+                updateLayer(bar, true);
             }
         };
         layoutNavigation(layoutNavigation, controller, 0);
@@ -1477,28 +1864,27 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     RenderPerformancePhase walk("walk");
     bool backingReady = true;
     const auto paintStageStart = std::chrono::steady_clock::now();
+    const bool vkSwapchain = VulkanSwapchainEnabled() && hm_harmony_surface_is_visible();
     // Dirty-rect collection: physical-pixel rects of layers that moved or
-    // re-rasterized this paint. The renderer limits both the CARenderer
-    // update rects and the GPU readback to them; untouched output bytes
-    // keep the previous frame. Empty set = nothing changed = skip paint.
+    // re-rasterized this paint. Used by readback/region paths; the zero-copy
+    // Vulkan swapchain path presents the full render target and only needs
+    // the boolean `anyDirty` signal for frame scheduling.
     std::vector<std::array<uint32_t, 4>> dirtyRects;
-    static std::mutex frameDiffMutex;
-    // `moving` is learned from the previous frame: a layer whose presentation
-    // frame differed from its model frame is queried again next frame. The
-    // first `bootstrapFrames` paints after a tap query everything so the flag
-    // gets seeded; without that seed a layer that starts moving while clean is
-    // skipped forever.
+    bool anyDirty = false;
     struct FrameRecord {
         std::array<float, 4> rect;
         std::array<float, 2> boundsOrigin;
         uint64_t generation;
         bool moving;
+        void *preparedContents;
     };
-    static std::unordered_map<void *, FrameRecord> lastWindowFrames;
-    static uint64_t frameGeneration = 0;
+    static thread_local std::unordered_map<void *, FrameRecord> lastWindowFrames;
+    static thread_local uint64_t frameGeneration = 0;
     const uint64_t thisGeneration = ++frameGeneration;
     const auto markDirty = [&](float wx, float wy, float w, float h) {
         if (w <= 0 || h <= 0) return;
+        anyDirty = true;
+        if (vkSwapchain) return;
         const uint32_t x0 = static_cast<uint32_t>(std::max(0.0, std::floor(wx * scale) - 4));
         const uint32_t y0 = static_cast<uint32_t>(std::max(0.0, std::floor(wy * scale) - 4));
         const uint32_t x1 = static_cast<uint32_t>(std::min(static_cast<double>(width), std::ceil((wx + w) * scale) + 4));
@@ -1506,11 +1892,47 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (x1 <= x0 || y1 <= y0) return;
         dirtyRects.push_back({x0, y0, x1 - x0, y1 - y0});
     };
+    // Pre-resolve hot selectors once per frame so displayTree avoids ~1,500
+    // per-frame selector-map lookups and repeated object_getClass calls.
+    SyncCurrentGuestX18();
+    void *const selDelegate = selector("delegate");
+    void *const selNeedsDisplay = selector("needsDisplay");
+    void *const selNeedsLayout = selector("needsLayout");
+    void *const selLayoutIfNeeded = selector("layoutIfNeeded");
+    void *const selSublayers = selector("sublayers");
+    void *const selCount = selector("count");
+    void *const selSubscript = selector("objectAtIndexedSubscript:");
+    void *const selFrame = selector("frame");
+    void *const selBounds = selector("bounds");
+    void *const selAnimationKeys = selector("animationKeys");
+    void *const selPresentationModifiers = selector("presentationModifiers");
+    void *const selPresentationLayer = selector("presentationLayer");
+    void *const selContents = selector("contents");
+    void *const selMask = selector("mask");
+    ResetAnimHookIfSessionChanged(session.g_guestBegin);
+    double animMediaTime = 0.0;
+    bool anyActiveFiniteAnimation = false;
+    std::vector<ExpiredLayerAnimation> expiredAnimations;
+    std::vector<std::pair<void *, void *>> hiddenCellMasks;
     bool hasModernSwitch = false;
+    bool anyPresentationModifiers = false;
     const bool flatAppearance = UsesFlatAppearance(session);
+    static const bool skipDisplayDeferred = [] {
+        FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-display", "r");
+        if (!file) return true;
+        int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
+        std::fclose(file); return parsed ? value == 1 : true;
+    }();
+    static const bool presentationAlways = [] {
+        const char *flag = getenv("HM_CA_ALWAYS_PRESENTATION");
+        return flag && flag[0] == '1';
+    }();
+    const bool trackPerfLayout = performance.frame.id != 0;
+    const bool skipLayerLayout = performance.frame.mode == RenderPerformanceMode::skipLayerLayout;
     const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch) -> void {
         if (!current || !backingReady) return;
-        auto *layerDelegate = callObject(current, "delegate");
+        void *const layerCls = getObjectClass(current);
+        auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
         inSwitch |= IsModernSwitch(delegateClass);
         hasModernSwitch |= inSwitch;
@@ -1521,34 +1943,33 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         void *text = (auditThisLayer && delegate && lookup(delegate, "text"))
             ? callObject(delegate, "text") : nullptr;
         using NeedsDisplay = bool (*)(void *, void *);
-        const auto needs = reinterpret_cast<NeedsDisplay>(lookup(current, "needsDisplay"));
-        const bool dirty = needs && needs(current, selector("needsDisplay"));
-        if (performance.frame.mode != RenderPerformanceMode::skipLayerLayout)
-            updateLayer(current, true);
-        const char *layerClass = getClassName(getObjectClass(current));
+        const auto needs = reinterpret_cast<NeedsDisplay>(lookupClassSelector(layerCls, selNeedsDisplay));
+        const bool dirty = needs && needs(current, selNeedsDisplay);
+        if (!skipLayerLayout) {
+            const auto needsLay = reinterpret_cast<NeedsDisplay>(lookupClassSelector(layerCls, selNeedsLayout));
+            if (needsLay && needsLay(current, selNeedsLayout)) {
+                if (trackPerfLayout) {
+                    updateLayer(current, true);
+                } else {
+                    callObjectFast(current, layerCls, selLayoutIfNeeded);
+                }
+            }
+        }
+        const char *layerClass = getClassName(layerCls);
         static unsigned drawingLogs = 0;
         if (drawingLogs < 80 && layerClass && std::strstr(layerClass, "CGDrawingLayer")) {
             using GetRect = hm::graphics::CGRect (*)(void *, void *);
-            const auto getFrame = reinterpret_cast<GetRect>(lookup(current, "frame"));
-            const auto frame = getFrame ? getFrame(current, selector("frame")) : hm::graphics::CGRect{};
+            const auto getFrame = reinterpret_cast<GetRect>(lookupClassSelector(layerCls, selFrame));
+            const auto frame = getFrame ? getFrame(current, selFrame) : hm::graphics::CGRect{};
             using GetOpacity = float (*)(void *, void *);
             const auto getOpacity = reinterpret_cast<GetOpacity>(lookup(current, "opacity"));
             ++drawingLogs;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosViewTree",
                 "drawing layer=%{public}p contents=%{public}p frame=%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f hidden=%{public}lu opacity=%{public}.3f",
-                current, callObject(current, "contents"), frame.origin.x, frame.origin.y,
+                current, callObjectFast(current, layerCls, selContents), frame.origin.x, frame.origin.y,
                 frame.size.width, frame.size.height, callCount(current, "isHidden"),
                 getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
         }
-        // displayIfNeeded redraws backing stores; the deferred renderer reads
-        // the committed tree, so skip it here and let the encode see the same
-        // content. Layout (geometry) stays.
-        static const bool skipDisplayDeferred = [] {
-            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-display", "r");
-            if (!file) return true;
-            int value = 1; const bool parsed = std::fscanf(file, "%d", &value) == 1;
-            std::fclose(file); return parsed ? value == 1 : true;
-        }();
         if (!skipDisplayDeferred &&
                 performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
             updateLayer(current, false);
@@ -1559,29 +1980,56 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             const auto typeID = reinterpret_cast<uint64_t (*)(void *)>(symbol("CFGetTypeID"));
             const auto describe = reinterpret_cast<void *(*)(uint64_t)>(symbol("CFCopyTypeIDDescription"));
             const auto release = reinterpret_cast<void (*)(void *)>(symbol("CFRelease"));
-            void *contents = callObject(current, "contents");
+            void *contents = callObjectFast(current, layerCls, selContents);
             void *description = contents && typeID && describe ? describe(typeID(contents)) : nullptr;
             const char *kind = description ? reinterpret_cast<const char *>(callObject(description, "UTF8String")) : "nil";
             const char *value = reinterpret_cast<const char *>(callObject(text, "UTF8String"));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                 "Layer text audit guest=%{public}llu dirtyBefore=%{public}d dirtyAfter=%{public}d contents=%{public}s text=%{public}.160s",
                 (unsigned long long)session.logicalPid, dirty ? 1 : 0,
-                needs && needs(current, selector("needsDisplay")) ? 1 : 0, kind ? kind : "unknown", value ? value : "nil");
+                needs && needs(current, selNeedsDisplay) ? 1 : 0, kind ? kind : "unknown", value ? value : "nil");
             if (description && release) release(description);
         }
-        void *children = callObject(current, "sublayers");
-        const auto count = children ? callCount(children, "count") : 0;
+        void *children = callObjectFast(current, layerCls, selSublayers);
+        void *childrenCls = children ? getObjectClass(children) : nullptr;
+        const auto count = children ? callCountFast(children, childrenCls, selCount) : 0;
+        const auto prevIt = lastWindowFrames.find(current);
+        const bool hasPrev = prevIt != lastWindowFrames.end();
+        const bool wereMoving = hasPrev && prevIt->second.moving;
+        void *prevPreparedContents = hasPrev ? prevIt->second.preparedContents : nullptr;
+        void *finalPreparedContents = prevPreparedContents;
+        bool didRasterize = false;
         void *prefetchedContents = nullptr;
         bool hasPrefetchedContents = false;
-        if (!PrepareGuestImageLayer(*this, current, layerDelegate, layerClass, prefetchedContents, hasPrefetchedContents)) {
-            backingReady = false; return;
+        if (!count) {
+            void *leafContents = callObjectFast(current, layerCls, selContents);
+            prefetchedContents = leafContents;
+            hasPrefetchedContents = true;
+            if (!dirty && leafContents && leafContents == prevPreparedContents) {
+                // Already verified/rasterized immutable CGImage from a prior pass.
+                finalPreparedContents = leafContents;
+            } else {
+                if (!PrepareGuestImageLayer(*this, current, layerDelegate, layerClass, prefetchedContents, hasPrefetchedContents)) {
+                    backingReady = false; return;
+                }
+                if (!RasterizeBackingStore(*this, current, didRasterize, prefetchedContents, hasPrefetchedContents)) {
+                    backingReady = false; return;
+                }
+                finalPreparedContents = didRasterize
+                    ? callObjectFast(current, layerCls, selContents)
+                    : prefetchedContents;
+            }
+        } else {
+            if (!PrepareGuestImageLayer(*this, current, layerDelegate, layerClass, prefetchedContents, hasPrefetchedContents)) {
+                backingReady = false; return;
+            }
         }
         using GetRect = hm::graphics::CGRect (*)(void *, void *);
         bool trackChanged = false;
         if (inSwitch && count) {
-            const auto bounds = reinterpret_cast<GetRect>(lookup(current, "bounds"));
+            const auto bounds = reinterpret_cast<GetRect>(lookupClassSelector(layerCls, selBounds));
             if (bounds) trackChanged = RefreshSwitchTrack(*this, current,
-                bounds(current, selector("bounds")), width / logicalWidth, thisGeneration);
+                bounds(current, selBounds), width / logicalWidth, thisGeneration);
         }
         // Window-space frame of this layer (parent origin + frame origin)
         // and a movement diff: a layer whose window frame changed dirties
@@ -1590,8 +2038,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         float wx = ox, wy = oy, ww = 0, wh = 0;
         float fx = 0, fy = 0;
         bool haveFrame = false;
-        if (const auto frameMethod = reinterpret_cast<GetRect>(lookup(current, "frame"))) {
-            const auto f = frameMethod(current, selector("frame"));
+        if (const auto frameMethod = reinterpret_cast<GetRect>(lookupClassSelector(layerCls, selFrame))) {
+            const auto f = frameMethod(current, selFrame);
             fx = f.origin.x; fy = f.origin.y;
             wx = ox + fx; wy = oy + fy;
             ww = f.size.width; wh = f.size.height;
@@ -1601,44 +2049,39 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // bounce by mutating bounds.origin while leaving frame unchanged.
         float modelBx = 0, modelBy = 0;
         if (count) {
-            if (const auto boundsMethod = reinterpret_cast<GetRect>(lookup(current, "bounds"))) {
-                const auto b = boundsMethod(current, selector("bounds"));
+            if (const auto boundsMethod = reinterpret_cast<GetRect>(lookupClassSelector(layerCls, selBounds))) {
+                const auto b = boundsMethod(current, selBounds);
                 if (std::isfinite(b.origin.x) && std::isfinite(b.origin.y)) {
                     modelBx = b.origin.x;
                     modelBy = b.origin.y;
                 }
             }
         }
-        // The ON-screen rect comes from the presentation layer: during a
-        // UIKit animation the model frame stays put while the presentation
-        // moves, and the update rect must follow the pixels.
+        // Only allocate a presentationLayer proxy when this layer actually has
+        // active animations or non-empty presentationModifiers (or was moving on
+        // the prior frame). Note: -[CALayer presentationModifiers] can return an
+        // empty NSArray (@[]) when no modifiers are attached, so require count > 0.
+        void *modifiers = callObjectFast(current, layerCls, selPresentationModifiers);
+        const bool hasModifier = modifiers &&
+            callCountFast(modifiers, getObjectClass(modifiers), selCount) > 0;
+        if (hasModifier) anyPresentationModifiers = true;
+        void *animKeys = callObjectFast(current, layerCls, selAnimationKeys);
+        const bool hasAnimation = animKeys &&
+            callCountFast(animKeys, getObjectClass(animKeys), selCount) > 0;
+        if (hasAnimation) {
+            InspectLayerAnimations(*this, current, animKeys, animMediaTime,
+                thisGeneration, anyActiveFiniteAnimation, expiredAnimations);
+        }
         float px = pox + fx, py = poy + fy, pw = ww, ph = wh;
         float presBx = modelBx, presBy = modelBy;
         bool havePresentation = haveFrame;
-        static const bool presentationAlways = [] {
-            const char *flag = getenv("HM_CA_ALWAYS_PRESENTATION");
-            return flag && flag[0] == '1';
-        }();
-        static const unsigned bootstrapFrames = [] {
-            FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-bootstrap-frames", "r");
-            if (!file) return 2u;
-            unsigned value = 2; const bool parsed = std::fscanf(file, "%u", &value) == 1;
-            std::fclose(file); return parsed ? value : 2u;
-        }();
-        const bool bootstrapping = hm_frame_schedule_presentation_bootstrap(session.frameSchedule, bootstrapFrames);
-        bool wereMoving = false;
-        if (!presentationAlways && !bootstrapping) {
-            std::lock_guard<std::mutex> lock(frameDiffMutex);
-            const auto previousRecord = lastWindowFrames.find(current);
-            wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
-        }
-        const bool hasScrollOrigin = std::abs(modelBx) > 0.5f || std::abs(modelBy) > 0.5f;
-        const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving || hasScrollOrigin;
+        const bool queryPresentation = presentationAlways || hasAnimation || hasModifier || wereMoving;
         bool frameDiffersFromModel = false;
         if (queryPresentation)
-        if (const auto presentation = callObject(current, "presentationLayer")) {
-            if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookup(presentation, "frame"))) {
-                const auto pf = pFrameMethod(presentation, selector("frame"));
+        if (const auto presentation = callObjectFast(current, layerCls, selPresentationLayer)) {
+            void *const presCls = getObjectClass(presentation);
+            if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selFrame))) {
+                const auto pf = pFrameMethod(presentation, selFrame);
                 const float cx = pox + pf.origin.x, cy = poy + pf.origin.y;
                 if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
                     frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
@@ -1647,8 +2090,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
             }
             if (count) {
-                if (const auto pBoundsMethod = reinterpret_cast<GetRect>(lookup(presentation, "bounds"))) {
-                    const auto pb = pBoundsMethod(presentation, selector("bounds"));
+                if (const auto pBoundsMethod = reinterpret_cast<GetRect>(lookupClassSelector(presCls, selBounds))) {
+                    const auto pb = pBoundsMethod(presentation, selBounds);
                     if (std::isfinite(pb.origin.x) && std::isfinite(pb.origin.y)) {
                         presBx = pb.origin.x;
                         presBy = pb.origin.y;
@@ -1666,65 +2109,88 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (trackable) {
             std::array<float, 4> key {px, py, pw, ph};
             std::array<float, 2> boundsKey {presBx, presBy};
-            {
-                std::lock_guard<std::mutex> lock(frameDiffMutex);
-                const auto it = lastWindowFrames.find(current);
-                if (it != lastWindowFrames.end()) {
-                    moved = std::abs(it->second.rect[0] - px) > 0.5f ||
-                        std::abs(it->second.rect[1] - py) > 0.5f ||
-                        std::abs(it->second.rect[2] - pw) > 0.5f ||
-                        std::abs(it->second.rect[3] - ph) > 0.5f ||
-                        std::abs(it->second.boundsOrigin[0] - presBx) > 0.5f ||
-                        std::abs(it->second.boundsOrigin[1] - presBy) > 0.5f;
-                    previous = it->second.rect;
-                    it->second = {key, boundsKey, thisGeneration, frameDiffersFromModel};
-                } else {
-                    if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                    lastWindowFrames.emplace(current, FrameRecord {key, boundsKey, thisGeneration, frameDiffersFromModel});
-                    // A layer seen for the first time (SwiftUI inserted it,
-                    // e.g. the tap that grows the tree 16 -> 32 layers) must
-                    // repaint its area; without this the region render was
-                    // bypassed for the whole transition.
-                    appeared = true;
-                }
+            if (hasPrev) {
+                moved = std::abs(prevIt->second.rect[0] - px) > 0.5f ||
+                    std::abs(prevIt->second.rect[1] - py) > 0.5f ||
+                    std::abs(prevIt->second.rect[2] - pw) > 0.5f ||
+                    std::abs(prevIt->second.rect[3] - ph) > 0.5f ||
+                    std::abs(prevIt->second.boundsOrigin[0] - presBx) > 0.5f ||
+                    std::abs(prevIt->second.boundsOrigin[1] - presBy) > 0.5f;
+                previous = prevIt->second.rect;
+                prevIt->second = {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents};
+            } else {
+                if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
+                lastWindowFrames.emplace(current, FrameRecord {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents});
+                appeared = true;
             }
         }
         session.walkVisited.fetch_add(1, std::memory_order_relaxed);
         if (havePresentation) session.walkPresentation.fetch_add(1, std::memory_order_relaxed);
-        bool didRasterize = false;
-        if (!count && !RasterizeBackingStore(*this, current, didRasterize, prefetchedContents, hasPrefetchedContents)) {
-            backingReady = false; return;
-        }
         if (didRasterize) session.walkRasterized.fetch_add(1, std::memory_order_relaxed);
         if (moved) {
-            // Both the previous and the new on-screen area must repaint:
-            // CA fills the update rects with current content, and the old
-            // thumb position in the retained buffer would keep stale pixels
-            // otherwise.
             session.walkMoved.fetch_add(1, std::memory_order_relaxed);
             markDirty(previous[0], previous[1], previous[2], previous[3]);
             markDirty(px, py, pw, ph);
         } else if ((appeared && trackable) || didRasterize || trackChanged) {
             markDirty(px, py, pw, ph);
         }
-        const float childOx = wx - modelBx, childOy = wy - modelBy;
-        const float childPox = px - presBx, childPoy = py - presBy;
-        for (unsigned long index = 0; index < count; ++index)
-            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)),
-                childOx, childOy, childPox, childPoy, inSwitch);
+        if (void *maskLayer = callObjectFast(current, layerCls, selMask); maskLayer && maskLayer != current) {
+            void *mCls = getObjectClass(maskLayer);
+            void *mContents = callObjectFast(maskLayer, mCls, selContents);
+            void *mSubs = callObjectFast(maskLayer, mCls, selSublayers);
+            const auto mSubCount = mSubs ? callCountFast(mSubs, getObjectClass(mSubs), selCount) : 0;
+            // UISwipeOccurrence attaches a plain rectangular CALayer mask to a
+            // swiped UICollectionViewCell (which backs UIView.maskView). Our local
+            // CARenderer/Vulkan path drops masked layers to blank, so record it
+            // here and detach it ONLY across CATransaction flush + CARenderer
+            // render, then immediately restore cell.layer.mask before returning
+            // to UIKit (otherwise tapping Delete throws NSInternalInconsistencyException:
+            // "did not receive a swiped view or mask as expected").
+            const bool isPlainRectCellMask = !mContents && mSubCount == 0 &&
+                delegateClass && std::strstr(delegateClass, "CollectionViewCell") != nullptr;
+            if (isPlainRectCellMask) {
+                hiddenCellMasks.emplace_back(current, maskLayer);
+            }
+            self(self, maskLayer, wx, wy, px, py, inSwitch);
+        }
+        if (count) {
+            const float childOx = wx - modelBx, childOy = wy - modelBy;
+            const float childPox = px - presBx, childPoy = py - presBy;
+            using SubscriptFn = void *(*)(void *, void *, void *);
+            const auto subscriptFn = reinterpret_cast<SubscriptFn>(lookupClassSelector(childrenCls, selSubscript));
+            if (subscriptFn) {
+                for (unsigned long index = 0; index < count; ++index)
+                    self(self, subscriptFn(children, selSubscript, reinterpret_cast<void *>(index)),
+                        childOx, childOy, childPox, childPoy, inSwitch);
+            }
+        }
     };
     displayTree(displayTree, layer, 0, 0, 0, 0, false);
     if (!backingReady) return false;
+    const bool completedAnimations = CompleteExpiredAnimations(*this, expiredAnimations, animMediaTime, thisGeneration);
+    if (completedAnimations) {
+        // At 90-120 FPS the initial 8 post-tap layout frames finish in ~70ms,
+        // well before a ~350ms NavigationStack push/pop transition completes.
+        // Re-arm navigation bar & child view controller layout for the next
+        // frames so post-transition updates (e.g. restored back button after
+        // pop) lay out and repaint immediately without waiting for a touch.
+        if (navigationLayoutFrames < 3) navigationLayoutFrames = 3;
+        postCompletionLayoutPending = true;
+    }
+    if (anyActiveFiniteAnimation || completedAnimations) {
+        anyDirty = true;
+        hm_frame_schedule_arm_settle(session.frameSchedule);
+    } else if (ranPostCompletionLayout) {
+        anyDirty = true;
+    }
+    session.renderer->walkCheckedPresentationModifiers = true;
+    session.renderer->hasPresentationModifiers = anyPresentationModifiers;
     auto &trackFrames = session.renderer->roundedTrackFrames;
     for (auto it = trackFrames.begin(); it != trackFrames.end();) {
         if (it->second.generation != thisGeneration) it = trackFrames.erase(it);
         else ++it;
     }
     {
-        // Layers that disappeared this pass (SwiftUI tore them down) leave
-        // their pixels behind in the retained buffer, so repaint the area
-        // they used to cover before dropping the record.
-        std::lock_guard<std::mutex> lock(frameDiffMutex);
         for (auto it = lastWindowFrames.begin(); it != lastWindowFrames.end();) {
             if (it->second.generation == thisGeneration) { ++it; continue; }
             markDirty(it->second.rect[0], it->second.rect[1], it->second.rect[2], it->second.rect[3]);
@@ -1733,13 +2199,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }
     static std::atomic<unsigned> retireLogs {0};
     if (retireLogs.fetch_add(1, std::memory_order_relaxed) < 40) {
-        std::lock_guard<std::mutex> lock(frameDiffMutex);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRefresh",
-            "Walk tree guest=%{public}llu paint=%{public}llu tracked=%{public}zu visited=%{public}u dirtyRects=%{public}zu",
+            "Walk tree guest=%{public}llu paint=%{public}llu tracked=%{public}zu visited=%{public}u dirtyRects=%{public}zu anyDirty=%{public}d",
             (unsigned long long)session.logicalPid,
             (unsigned long long)(session.scenePaints.load(std::memory_order_relaxed) + 1),
             lastWindowFrames.size(), session.walkVisited.load(std::memory_order_relaxed),
-            dirtyRects.size());
+            dirtyRects.size(), int(anyDirty));
     }
     const auto walkDone = std::chrono::steady_clock::now();
     walk.finish();
@@ -1785,7 +2250,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             (session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4 ||
              session.presentSlot.completed.load(std::memory_order_relaxed) > 0);
     if (rootBackgroundChanged || forcePresent) markDirty(0, 0, logicalWidth, logicalHeight);
-    if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, !dirtyRects.empty(),
+    if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, anyDirty,
             timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
         session.sceneIdleSkips.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -1816,7 +2281,34 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // can otherwise present the preceding, unprepared bitmap for one frame.
     const bool switchInput = hasModernSwitch && (session.persistentTouch || postInput ||
         hm_frame_schedule_presentation_bootstrap(session.frameSchedule, 2));
-    const bool needsCommit = rootBackgroundChanged || switchInput;
+    struct ScopedCellMaskGuard {
+        GuestSceneCalls &calls;
+        const std::vector<std::pair<void *, void *>> &masks;
+        void (*releaseFn)(void *) = nullptr;
+        bool active = false;
+        ScopedCellMaskGuard(GuestSceneCalls &c, const std::vector<std::pair<void *, void *>> &m)
+            : calls(c), masks(m) {
+            if (masks.empty()) return;
+            const auto retainFn = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+            releaseFn = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+            WithoutLayerActions actions(calls);
+            for (const auto &[cellLayer, maskLayer] : masks) {
+                if (retainFn) retainFn(maskLayer);
+                calls.callObjects(cellLayer, "setMask:", nullptr);
+            }
+            active = true;
+        }
+        ~ScopedCellMaskGuard() {
+            if (!active) return;
+            WithoutLayerActions actions(calls);
+            for (const auto &[cellLayer, maskLayer] : masks) {
+                calls.callObjects(cellLayer, "setMask:", maskLayer);
+                if (releaseFn) releaseFn(maskLayer);
+            }
+        }
+    } scopedCellMaskGuard(*this, hiddenCellMasks);
+    const bool needsCommit = rootBackgroundChanged || switchInput || completedAnimations ||
+        ranPostCompletionLayout || !hiddenCellMasks.empty();
     if (!skipFlush && (needsCommit || !(skipFlushDeferred && asyncReadback &&
             session.presentSlot.inFlight.load(std::memory_order_acquire) < 2))) {
         RenderPerformancePhase flush("flush");
@@ -1850,7 +2342,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // layers as the stack changes. Partial update rects cannot describe
     // those old pixels, and can retain a partially transitioned page.
     const bool navigationTransition = postInput || forcePresent || session.walkMoved.load(std::memory_order_relaxed) > 0;
-    if (havePreviousFrame && !forceFullReadback && !navigationTransition) {
+    if (!vkSwapchain && havePreviousFrame && !forceFullReadback && !navigationTransition) {
         // Merge overlapping rects and keep the union bounded.
         std::sort(dirtyRects.begin(), dirtyRects.end());
         std::vector<std::array<uint32_t, 4>> merged;
@@ -1928,17 +2420,29 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Zero-copy Vulkan VK_OHOS_surface swapchain present: renders CARenderer
     // into target.texture and copies/blits directly onto the OHNativeWindow
     // swapchain image on the GPU (zero CPU readback, zero mmap/memcpy).
-    if (VulkanSwapchainEnabled() && hm_harmony_surface_is_visible()) {
+    if (vkSwapchain) {
         const int vkResult = hm_ca_renderer_render_layer_to_swapchain(
             layer, nullptr, width, height, logicalWidth, logicalHeight,
             &hm_harmony_surface_present_vk_texture, error, sizeof(error));
         if (vkResult == 0) {
             session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
             const auto renderDoneVk = std::chrono::steady_clock::now();
+            timespec doneTs {};
+            if (clock_gettime(CLOCK_MONOTONIC, &doneTs) == 0) {
+                session.lastPaintEndNs.store(
+                    uint64_t(doneTs.tv_sec) * 1000000000ULL + doneTs.tv_nsec,
+                    std::memory_order_relaxed);
+            }
             session.presentSlot.completed.fetch_add(1, std::memory_order_relaxed);
+            gSamplerFirstFramePresented.store(true, std::memory_order_release);
             const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
-            LogPresentedFrame(session);
-            LogFrameTimeline(session);
+            // LogPresentedFrame + LogFrameTimeline every 16 frames: Frame timeline
+            // prints the newest 32 frame timestamps per call, so every frame's
+            // timestamp remains losslessly recorded without per-frame hilog IPC.
+            if (paints <= 8 || (paints & 0xF) == 0) {
+                LogPresentedFrame(session);
+                LogFrameTimeline(session);
+            }
             using Ms = std::chrono::duration<double, std::milli>;
             static unsigned vkStageLogs = 0;
             if (vkStageLogs < 12 || (paints & 0xF) == 2) {
@@ -1957,7 +2461,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 session.dirtyRectsMerged.store(0, std::memory_order_relaxed);
                 session.dirtyAreaPixels.store(0, std::memory_order_relaxed);
             }
-            hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
+            hm_frame_schedule_record_walk(session.frameSchedule, anyDirty);
             return true;
         }
     }
@@ -2119,6 +2623,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }
     if (!presented.success) return false;
     session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
+    gSamplerFirstFramePresented.store(true, std::memory_order_release);
     const uint64_t paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
     // One native record fits hilog and binds identity/hash/sequence to the
     // actual submitted frame. This also preserves presented/replayed flags.

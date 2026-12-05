@@ -1,3 +1,37 @@
+### 2026-12-05 NavigationStack 全套渲染与交互修复（14/14 两轮连过，73–113 FPS）
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-v33`（SHA-256 `e8e85bc3...153609bd`）完成 4 套 Navigation 应用（`NavigationStackPath`、`NavigationStackDepth`、`NavigationStackProbe`、`swiftui-navigation`）全链路修复，并消除 `Packing List` 点击红色 `Delete` 按钮的 `NSInternalInconsistencyException`：
+1. **过渡着色器与视口修复**：新增不透明 `vibrant_color_matrix_sover` 片段着色器（`native/graphics/navigation-vibrant-bgra-opaque.h`、`navigation-vibrant-alpha-opaque.h`）接入 `navigation_transition_shaders.h` / `ca_renderer_probe.cpp`（快照上限扩至 `4096`），修复首次 Push 崩溃；调整 `EncoderSetViewport` 在 `scaleX/scaleY` 缩放后再记录 `originalViewport`，消除过渡 1/3 缩放错乱。
+2. **Darwin 并发与端口集补齐**：在 `runtime/src/darwin/psynch.rs` 与 `darwin.rs` 实现 BSD syscalls `303/304/305/312`（`__psynch_cv*`），消除 `SwiftUICore` `_pthread_cond_wait` 100% CPU 挂死；在 `runtime/src/mach.rs` 与 `darwin/ports.rs` 实现 `mach_port_mod_refs` 对 `MACH_PORT_RIGHT_PORT_SET (3)` 的引用计数与销毁，消除动态工作线程退出 `signal=5 syscall=-19` 崩溃。
+3. **过渡完成布局与 `UIUpdateActionPhase.afterEventDispatch` 触摸路由**：
+   - `scene_refresh.cpp` 新增 `trackedRemovedAnims` 追踪与 `completedAnimations` 后重装 3 帧 `navigationLayoutFrames`（先布局 `childViewControllers` 再布局 `navigationBar`），修复 Pop 后返回按钮缺失直至再次点击的问题；同时将 `UICollectionViewCell` 遮罩规避改为 `ScopedCellMaskGuard` RAII（仅在 `CATransaction flush` + `CARenderer` 渲染期间临时解绑，返回 UIKit 前立即恢复 `cell.layer.mask`），根治 `Packing List` 点击 `Delete` 抛 `NSInternalInconsistencyException`。
+   - `session_state.h` 与 `scene_events.cpp` 将 `UIUpdateLink` Phase 0 绑定至 `afterEventDispatch`（回退 `beforeCATransactionCommit`）派发触摸、Phase 2（`afterUpdateComplete`）渲染呈现，且 `SceneEventReceived` 在 Phase 0 近 50 ms 活跃时延后触摸至 Phase 0，使 `path.append(contentsOf: [1, 2, 3])` 始终在 UIKit 更新周期内执行，彻底修复 `push-three-at-once` 偶现 `< Back` 而非 `< Detail 2` 的时序竞争。
+
+MRT-AL10 真机以 `runtime-v33` 端到端验收全部通过：
+- `NavigationStackPath`（`tools/benchmark_navigation_interaction.py --scenario full`）连续两轮冷启动 **28/28 步全过**（Run 1 `PID 9529`：14/14，`72.8–112.5 FPS`，中位帧间隔 **`9.73 ms`**；Run 2 `PID 10858`：14/14，`86.3–112.8 FPS`，中位帧间隔 **`10.56 ms`**）；
+- `NavigationStackDepth`、`NavigationStackProbe`、`swiftui-navigation` 均实测推入/返回/多页压栈/回根渲染准确；
+- `Packing List`（`PID 12225`）滑动、左滑取消、点击 `Delete` 真实删除（零异常）及删后再次左滑均通过无回归；
+- 本地全量回归通过：`runtime` **346 passed**、`converter` **56 passed**、`run_renderer_checks.py` 3 场景 0 像素差异。
+详见 [NavigationStack 全套渲染与交互修复记录](navigation-stack-fix-2026-12-05.md)。
+
+### 2026-12-05 滚动帧率优化（36.9 -> 74–82 FPS）与右滑取消空白/删后锁死修复
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-v22`（SHA-256 `07228f5e...31fcc801985a8a`）与全量 `x18` 补丁版 `ioscache`（SHA-256 `f0519000...2fa6c8d`）完成滚动高帧率优化及两个右滑删除交互缺陷修复：
+1. **滚动帧率由 36.9 FPS 提升至热态 74.3 FPS 均值 / 81.7 FPS 中位（2x+）**：
+   - 修补 `ioscache/libs/arm64-v8a/libhm_ioscache.so` 中 `os_unfair_lock_unlock`（`file_off=0xbb40f7c`，`cache_off=0xc378f7c`）遗漏的最后一条 `brk #0x4a08` 为 `mov x8, x18`，滚动期 `SIGTRAP` 由 `210,095/s`（84.92% CPU）降至 `0/s`（全程共 5 次）。
+   - 优化 `displayTree` 与 Vulkan 热路径：`BackingRasterState::targets` 扩至 16 槽位、`beginFrame` 无 `presentationModifiers` 时跳过二次遍历、`PrepareGuestImageLayer` 32 项翻转 `CGImage` 缓存（`88 -> 2`）、`GuestSceneCalls` `(Class, SEL)` 缓存、零拷贝路径跳过 `dirtyRects` 收集/排序/合并、`ObserveUpdatePhase<2>` 同 VSync 顺延绘制并去重 `< 10 ms` 重复绘制、限频日志并清理设备上残留的 `harmonios-performance` 测试文件。
+   - 修复 `SamplerWatchdog` 误读未绑定默认会话导致每 2 秒向主线程发 `SIGUSR2` 的问题（改为全局 `gSamplerFirstFramePresented`，`StormCPU` 阈值调至 `delta > 62`）；`workers.cpp` 清理残留 `DISPATCH_WLH_ANON` 并在异常退出路径释放 `LEASED` workloop 槽位。
+2. **修复右滑取消后文字变空白 & 右滑删除一项后其他 item 无法滑动**：
+   - `native/platform/execution_probe/scene_refresh.cpp` 新增本地 `CAAnimation` 生命周期驱动（`InspectLayerAnimations` / `CompleteExpiredAnimations` / `GuardAnimationDidStop`），为本地 `CARenderer` 补齐 `animationDidStart:` 与到期 `animationDidStop:finished:YES`（兼容 `UIViewPropertyAnimator` 的 `removedOnCompletion = NO` 动画与 `speed == 0` 交互跟手动画，记录已完成动画防止空闲刷帧），使 `UIViewAnimationState._didEndCount` 正常归零并释放 `UISwipeActionController` 锁。
+   - 对 `UICollectionViewCell` 上 `UISwipeOccurrence` 挂载的纯矩形无内容裁剪 `CALayer.mask`（本地 Vulkan 路径渲染为透明）在 `WithoutLayerActions` 内解除 `setMask:nil` 并暂存于 `detachedSwipeMasks` 直至 `CFGetRetainCount <= 1`，既保证滑动展开与取消恢复时文字全程清晰可见，又不打断遮罩图层动画的完成计数。
+
+MRT-AL10 真机以 `runtime-v22`（宿主 `PID 35043`，共 2,320 帧）端到端验收全部通过（`running=true`、`finished=false`、`terminalSignal=0`、`scenePaintFailures=0`，零 `StallSample`/零 `StormCPU`/零 `0x2eb0393c`）：
+- 热态滚动（287 帧间隔）：均值 `13.45 ms`（**`74.3 FPS`**）、中位 `12.23 ms`（**`81.7 FPS`**）、`p90 = 15.80 ms`、`<= 17.5 ms` 占 **`93.4%`**，`walk = 0.4 ms`、`flush = 0.1–0.2 ms`；
+- 右滑展开 `Delete` 时左侧文字清晰可见、左滑回退取消后完整恢复无空白、右滑删除一项后其他行可继续顺畅右滑删除；
+- 12 次快速滑动压测 + 顶/底部回弹、输入框聚焦与软键盘、最近任务销毁卡片（同 `PID 35043` `onDestroy`）后主界面二次 `Open` 均通过无回归。
+- 本地全量回归通过：`runtime` **342 passed**、`converter` **56 passed**、`run_renderer_checks.py` 3 场景 0 像素差异。
+详见 [滚动、右滑删除与输入框交互记录（第六节）](scroll-swipe-text-ux-2026-12-05.md)。
+
 ### 2026-12-05 垂直滚动回弹/防卡死、右滑删除、后台清理重开与输入框交互闭环
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成 `Packing List` 从启动器 `Open` 全链路交互与生命周期稳定性修复（最终候选 `runtime-v14`，SHA-256 `669bc473...7ff3d1855`）：

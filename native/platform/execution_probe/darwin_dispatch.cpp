@@ -55,7 +55,11 @@ void FlushGuestX18Audit(GuestSessionState &session)
     const auto matches = session.tlsX18Matches.load(std::memory_order_relaxed);
     const auto mismatches = session.tlsX18Mismatches.load(std::memory_order_relaxed);
     const auto prevLogged = session.tlsX18LoggedMismatches.exchange(mismatches, std::memory_order_relaxed);
-    if (mismatches > prevLogged || (matches > 0 && prevLogged == 0 && (matches % 50000ULL) < 2000ULL)) {
+    static thread_local uint64_t lastLoggedMatches = 0;
+    const bool matchMilestone = matches > lastLoggedMatches &&
+        (lastLoggedMatches == 0 || matches - lastLoggedMatches >= 50000ULL);
+    if (mismatches > prevLogged || (prevLogged == 0 && matchMilestone)) {
+        lastLoggedMatches = matches;
         const auto gBegin = session.g_guestBegin;
         OH_LOG_Print(LOG_APP, mismatches ? LOG_WARN : LOG_INFO, 0x484d, "HarmoniosTlsX18",
             "guest=%{public}llu x18Audit matches=%{public}llu mismatches=%{public}llu",

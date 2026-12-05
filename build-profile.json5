@@ -108,6 +108,8 @@
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_swiftui_toggle_56353a56", "srcPath": "./apps/guest_swiftui_toggle_56353a56",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_webkit_probe_fb322996", "srcPath": "./apps/guest_webkit_probe_fb322996",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     // END GENERATED GUEST MODULES
     {
       "name": "harmonios",

@@ -287,6 +287,7 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
 // Logging-only SIGUSR2 PC sampler for pure-compute spin loops (no traps).
 void InstallSampleSignalHandler();
 extern std::atomic<pid_t> gSamplerTid;
+extern std::atomic<bool> gSamplerFirstFramePresented;
 void StartSamplerWatchdog();
 void MarkSamplerProgress();
 uint64_t GuestObjcRuntimeSymbol(const char *name);

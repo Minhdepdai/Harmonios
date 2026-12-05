@@ -141,7 +141,7 @@ struct LayerRenderTarget {
 
 struct BackingRasterState {
     struct Target { void *context = nullptr; size_t width = 0, height = 0; uint64_t used = 0; };
-    std::array<Target, 2> targets {};
+    std::array<Target, 16> targets {};
     uint64_t epoch = 0, backingStoreType = 0;
     bool attempted = false, ready = false;
     void *colorSpace = nullptr;
@@ -170,6 +170,8 @@ struct RendererSessionState {
     BackingRasterState backingRaster;
     std::unordered_map<void *, RoundedTrackFrame> roundedTrackFrames;
     std::atomic<uint64_t> imageOrientationConversions {0};
+    bool walkCheckedPresentationModifiers = false;
+    bool hasPresentationModifiers = true;
     RuntimeApi runtime;
     bool runtimeReady = false, facadesReady = false, entriesReady = false;
     bool scene1Ready = false, scene3Ready = false;

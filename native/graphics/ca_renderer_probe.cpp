@@ -1828,6 +1828,10 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #ifdef HM_CA_SNAPSHOT_ORDINARY
     bool ordinaryMatch = usesColorAttachment;
 #endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+    bool vibrantBgraOpaqueMatch = usesColorAttachment;
+    bool vibrantAlphaOpaqueMatch = usesColorAttachment;
+#endif
 #endif
     if (constantValues) {
         namedArray = CallObject(constantValues, "newNamedConstantArray");
@@ -1851,6 +1855,10 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #endif
 #ifdef HM_CA_SNAPSHOT_ORDINARY
         ordinaryMatch &= declared == std::size(ordinarySnapshot::kSnapshotConstants);
+#endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+        vibrantBgraOpaqueMatch &= declared == std::size(vibrantBgraOpaqueSnapshot::kSnapshotConstants);
+        vibrantAlphaOpaqueMatch &= declared == std::size(vibrantAlphaOpaqueSnapshot::kSnapshotConstants);
 #endif
 #endif
         const char *reflectionError = hm_metal_objc_last_error();
@@ -1930,6 +1938,10 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #ifdef HM_CA_SNAPSHOT_ORDINARY
             ordinaryMatch = ordinaryMatch && matches(ordinarySnapshot::kSnapshotConstants);
 #endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+            vibrantBgraOpaqueMatch = vibrantBgraOpaqueMatch && matches(vibrantBgraOpaqueSnapshot::kSnapshotConstants);
+            vibrantAlphaOpaqueMatch = vibrantAlphaOpaqueMatch && matches(vibrantAlphaOpaqueSnapshot::kSnapshotConstants);
+#endif
 #endif
 #if defined(HM_CA_CONSTANT_AUDIT)
             Log("INFO", std::string("TRACE constant mapping function=") + name +
@@ -1976,6 +1988,12 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
         ordinaryMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
             ordinarySnapshot::kSnapshotAir, sizeof(ordinarySnapshot::kSnapshotAir)) :
 #endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+        vibrantBgraOpaqueMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
+            vibrantBgraOpaqueSnapshot::kSnapshotAir, sizeof(vibrantBgraOpaqueSnapshot::kSnapshotAir)) :
+        vibrantAlphaOpaqueMatch ? hm_metal_objc_probe_function_with_air(Handle(Renderer().defaultDevice),
+            vibrantAlphaOpaqueSnapshot::kSnapshotAir, sizeof(vibrantAlphaOpaqueSnapshot::kSnapshotAir)) :
+#endif
 #endif
         hm_metal_objc_library_new_function_descriptor(Handle(library), name,
         CallUint(descriptor, "options"), constantValues ? 1 : 0,
@@ -1992,6 +2010,9 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #endif
 #ifdef HM_CA_SNAPSHOT_ORDINARY
     unmatchedAttachmentFetch &= !ordinaryMatch;
+#endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+    unmatchedAttachmentFetch &= !vibrantBgraOpaqueMatch && !vibrantAlphaOpaqueMatch;
 #endif
 #endif
     if (unmatchedAttachmentFetch) {
@@ -2019,6 +2040,10 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
 #endif
 #ifdef HM_CA_SNAPSHOT_ORDINARY
     if (ordinaryMatch) Log("ERROR", "CA snapshot candidate matched ordinary constants");
+#endif
+#ifdef HM_CA_SNAPSHOT_VIBRANT_OPAQUE
+    if (vibrantBgraOpaqueMatch) Log("ERROR", "CA snapshot candidate matched vibrantBgraOpaque constants");
+    if (vibrantAlphaOpaqueMatch) Log("ERROR", "CA snapshot candidate matched vibrantAlphaOpaque constants");
 #endif
 #endif
     if (namedArray) CallVoid(namedArray, "release");
@@ -2847,14 +2872,6 @@ void *EncoderLabel(void *self, void *)
 
 void EncoderSetViewport(void *self, void *, MTLViewport viewport)
 {
-#ifdef HM_CA_SNAPSHOT_CANDIDATE
-    {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        if (auto found = Renderer().handles.find(self); found != Renderer().handles.end())
-            found->second.originalViewport = {viewport.originX, viewport.originY, viewport.width,
-                viewport.height, viewport.znear, viewport.zfar};
-    }
-#endif
     RenderGeometry geometry;
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
@@ -2867,6 +2884,14 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
     viewport.originY *= geometry.scaleY;
     viewport.width *= geometry.scaleX;
     viewport.height *= geometry.scaleY;
+#ifdef HM_CA_SNAPSHOT_CANDIDATE
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto found = Renderer().handles.find(self); found != Renderer().handles.end())
+            found->second.originalViewport = {viewport.originX, viewport.originY, viewport.width,
+                viewport.height, viewport.znear, viewport.zfar};
+    }
+#endif
     std::ostringstream debug;
     debug << "encoder setViewport " << viewport.originX << ',' << viewport.originY << ' '
           << viewport.width << 'x' << viewport.height << " depth " << viewport.znear << ".." << viewport.zfar;
@@ -3018,13 +3043,14 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
         viewport = entry.originalViewport;
     }
     if (snapshot) {
-        if (!target || slotOccupied || primitive != 3 || count > 96 || indexType != 0 ||
+        if (!target || slotOccupied || primitive != 3 || count > 4096 || indexType != 0 ||
             hm_metal_objc_probe_bind_target_copy(encoder, target) != 0) {
             t_facadeError = "CA snapshot candidate rejected indexed draw";
             Log("ERROR", t_facadeError);
             return;
         }
-        if (hm_metal_objc_encoder_set_viewport(encoder, viewport[0], viewport[1],
+        if (viewport[2] > 0 && viewport[3] > 0 &&
+            hm_metal_objc_encoder_set_viewport(encoder, viewport[0], viewport[1],
                 viewport[2], viewport[3], viewport[4], viewport[5]) != 0) {
             t_facadeError = "CA snapshot candidate could not restore the target viewport";
             Log("ERROR", t_facadeError);
@@ -4589,12 +4615,18 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     const double frameTime = Renderer().entries.currentMediaTime();
 #ifdef HM_CA_PENDING_BITMAP_PROBE
     // Diagnostic for the audited 24A437 QuartzCore build only.
+    // Skip the redundant full-tree walk when displayTree already checked the
+    // layer tree this frame and found zero presentationModifiers.
+    const bool skipModifierWalk = Renderer().walkCheckedPresentationModifiers &&
+        !Renderer().hasPresentationModifiers;
     const auto ref = StripCode(reinterpret_cast<uintptr_t>(Renderer().entries.currentMediaTime));
     const auto at = [&](uintptr_t vm) { return ref + (vm - 0x1843fcde0ULL); };
     uint32_t markCall = 0, publishLoad = 0;
-    std::memcpy(&markCall, reinterpret_cast<const void *>(at(0x1844c8e64)), 4);
-    std::memcpy(&publishLoad, reinterpret_cast<const void *>(at(0x18451d9f8)), 4);
-    if (markCall == 0x94f1c9e3 && publishLoad == 0xf9400d08) {
+    if (!skipModifierWalk) {
+        std::memcpy(&markCall, reinterpret_cast<const void *>(at(0x1844c8e64)), 4);
+        std::memcpy(&publishLoad, reinterpret_cast<const void *>(at(0x18451d9f8)), 4);
+    }
+    if (!skipModifierWalk && markCall == 0x94f1c9e3 && publishLoad == 0xf9400d08) {
         const auto bitmap = CodePointer<const uint32_t *(*)(void *)>(at(0x18813b5f0));
         std::set<void *> groups;
         unsigned visited = 0;
