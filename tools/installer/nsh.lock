@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "harmonios-installer-native",
+      "version": "0.1.0",
+      "path": "ext/harmonios-installer-native",
+      "module": "harmonios-installer-native"
+    }
+  ]
+}

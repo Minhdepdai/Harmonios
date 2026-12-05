@@ -1043,38 +1043,76 @@ pub fn pack(
         64 + (ranges.iter().filter(|r| r.data_offset.is_none()).count() as u64 + 4) * 56;
     let start = round(header_bytes + descriptor.len() as u64 + data_size + 65536);
     let ld=format!("{ph}SECTIONS {{ . = SIZEOF_HEADERS;\nHM_CACHE_START = {start};\n{layout} /DISCARD/ : {{ *(.comment) *(.note*) }}\n}}\n");
-    write(&out.join("cache.S"), asm)?;
-    write(&out.join("cache.ld"), ld)?;
-    let obj = out.join("cache.o");
     let library = out.join(soname);
-    run(Command::new(clang)
-        .arg("--target=aarch64-linux-ohos")
-        .arg("-c")
-        .arg(out.join("cache.S"))
-        .arg("-o")
-        .arg(&obj))?;
-    let bin = clang.parent().ok_or("clang directory")?;
-    run(Command::new(bin.join("ld.lld"))
-        .args(["-shared", "--hash-style=both", "-soname", soname, "-T"])
-        .arg(out.join("cache.ld"))
-        .arg(&obj)
-        .arg("-o")
-        .arg(&library))?;
-    let syms = run(Command::new(bin.join("llvm-nm"))
-        .args(["-D", "--defined-only"])
-        .arg(&library))?;
-    let blob = syms
-        .lines()
-        .find_map(|s| {
-            let p = s.split_whitespace().collect::<Vec<_>>();
-            if p.last() == Some(&"hm_ios_cache_data") {
-                u64::from_str_radix(p[0], 16).ok()
+    let use_pure_rust = clang.as_os_str().is_empty()
+        || clang == Path::new("pure-rust")
+        || !clang.is_file();
+    if use_pure_rust {
+        let mut data_blob = Vec::with_capacity(data_size as usize);
+        let mut exec_pieces = Vec::new();
+        for (i, r) in ranges.iter().enumerate() {
+            let piece = out.join(format!("pages-{i:03}.bin"));
+            if r.data_offset.is_some() {
+                let bytes = std::fs::read(&piece).map_err(|e| e.to_string())?;
+                data_blob.extend_from_slice(&bytes);
             } else {
-                None
+                exec_pieces.push(super::elf_builder::CacheElfPiece {
+                    cache_offset: r.offset,
+                    size: r.size,
+                    protection: u64::from(r.protection),
+                    path: piece,
+                });
             }
-        })
-        .ok_or("missing cache data symbol")?;
-    elf_verify(&library, &ranges, start, c.region_size, blob, limit)?;
+        }
+        let summary = super::elf_builder::write_cache_elf(
+            &library,
+            soname,
+            &descriptor,
+            &data_blob,
+            c.region_size,
+            &exec_pieces,
+        )?;
+        elf_verify(
+            &library,
+            &ranges,
+            summary.cache_start,
+            c.region_size,
+            summary.data_vaddr,
+            limit,
+        )?;
+    } else {
+        write(&out.join("cache.S"), asm)?;
+        write(&out.join("cache.ld"), ld)?;
+        let obj = out.join("cache.o");
+        run(Command::new(clang)
+            .arg("--target=aarch64-linux-ohos")
+            .arg("-c")
+            .arg(out.join("cache.S"))
+            .arg("-o")
+            .arg(&obj))?;
+        let bin = clang.parent().ok_or("clang directory")?;
+        run(Command::new(bin.join("ld.lld"))
+            .args(["-shared", "--hash-style=both", "-soname", soname, "-T"])
+            .arg(out.join("cache.ld"))
+            .arg(&obj)
+            .arg("-o")
+            .arg(&library))?;
+        let syms = run(Command::new(bin.join("llvm-nm"))
+            .args(["-D", "--defined-only"])
+            .arg(&library))?;
+        let blob = syms
+            .lines()
+            .find_map(|s| {
+                let p = s.split_whitespace().collect::<Vec<_>>();
+                if p.last() == Some(&"hm_ios_cache_data") {
+                    u64::from_str_radix(p[0], 16).ok()
+                } else {
+                    None
+                }
+            })
+            .ok_or("missing cache data symbol")?;
+        elf_verify(&library, &ranges, start, c.region_size, blob, limit)?;
+    }
     let manifest = j!({"scope":if full{"full-cache"}else{"dyld-demand-pages"},"runtimeComplete":false,"primaryUUID":c.files[0].uuid,"regionSize":c.region_size,"ranges":ranges,"selectedBytes":ranges.iter().map(|r|r.size).sum::<u64>(),"demandImages":images,"demandPages":demand["pages"],"demandRanges":demand["ranges"],"dataBlobBytes":data_size,"descriptorVersion":version,"dataPaging":lazy,"cacheTextStubs":yes("stubs"),"cacheImageHeaders":yes("headers"),"cacheThreadVariables":yes("tlv"),"cacheObjCSelectors":yes("objcSelectors"),"instructionAuditImages":audited,"relocations":summary,"syscallPatches":patches,"pacMode":match pac_mode { pacstrip::PacMode::Strip => "strip", pacstrip::PacMode::None => "none" },"pacRewritten":pac_report.rewritten,"pacLeftUnrewritten":pac_report.left,"library":library});
     let mut manifest = manifest;
     manifest["pacTransformVersion"] = j!(pacstrip::TRANSFORM_VERSION);

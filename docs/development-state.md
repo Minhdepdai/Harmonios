@@ -14,6 +14,28 @@ MRT-AL10 真机以 `runtime-v33` 端到端验收全部通过：
 - 本地全量回归通过：`runtime` **346 passed**、`converter` **56 passed**、`run_renderer_checks.py` 3 场景 0 像素差异。
 详见 [NavigationStack 全套渲染与交互修复记录](navigation-stack-fix-2026-12-05.md)。
 
+### 2026-12-06 Harmonios Installer (`tools/installer/`，阶段二：脱 DevEco / 脱 Xcode / 零 `hdiutil`)
+
+参照 `tools/inspector/` 的 `nsh` 0.8.1 + 内嵌 Rust `nshm` 架构，新建了独立桌面安装器 `tools/installer/`，并在 `tools/converter/`（同时开放为 `harmonios-converter` lib crate）中完成了阶段二核心无外部编译器/无挂载底座：
+
+1. **纯 Rust AArch64 ELF64 生成器（`tools/converter/src/toolkit/elf_builder.rs`、`macho.rs`、`cache_pack.rs`）**：
+   - 新增 `build_target_elf` / `macho::build_target_elf_file` 直接由 Mach-O 段与 Swift/ObjC 元数据生成符合 `HmTargetDescriptor` C ABI、`signed_guest_view.cpp` 与 OHOS musl 动态链接规范的 `libhm_target_<module>.so`（含 `.note.ohos.ident`、SysV/GNU hash、`R_AARCH64_RELATIVE` + `R_AARCH64_GLOB_DAT`、16 KiB 对齐段），彻底摆脱 `clang`、`ld.lld` 与 `.S/.h/.ld` 中间文件。
+   - 新增流式 `write_cache_elf` 并接入 `cache_pack.rs`，无 `clang` 时直接流式写出 `libhm_ioscache.so`（不产生 2.5 GB `cache.o`）并经原 `elf_verify` 校验。
+2. **零 `hdiutil` IPSW/DMG/APFS 与双来源资源提取（`tools/converter/src/toolkit/ipsw_fs.rs`）**：
+   - 实现纯 Rust UDIF DMG（`koly`/`blkx` raw/zero/zlib）与只读 APFS（GPT/NXSB/容器与卷 omap B-tree/目录与文件 extent）解析器，可跨平台无 `hdiutil` 直接提取 `dyld_shared_cache_arm64e*`、`/usr/lib/dyld` 与系统资源。
+   - 实现 IPSW 主路径 + 自动扫描本机 Xcode Simulator（不再硬编码 `iOS_24A434`）双来源解析：通用字体/`CoreEmoji`/`default.metallib` 可选复用 Simulator 加速；`SFSymbols`/`UIKitCore`/`langid.inv` 严格校验 `ProductBuildVersion` 一致性，不匹配自动回退 IPSW。
+3. **零 `hvigorw` 预编译 HAP/HSP 模板重打包与签名桥接（`tools/converter/src/toolkit/hap_repack.rs`）**：
+   - 支持等长模块名补丁 Panda `ets/modules.abc`（重算 offset `8..12` Adler-32）、原位补丁 `libhm_load_probe_<module>.so`、纯 Rust `RestoolV2` `resources.index` UTF-8 名称重写、`.ipa`/`.app` 深度审计（CgBI 图标解码为 data URI、ARM64 / `PLATFORM_IOS` vs Simulator 判定、FairPlay 加密拦截）、`.p7b` Profile 内嵌 JSON 与设备 UDID 授权校验，以及 `hap-sign-tool.jar` 本地签名与 `tools/installer/resources/` 工具链/模板优先发现。
+4. **`nsh` 图形化安装器（`tools/installer/` + `ext/harmonios-installer-native/`）**：
+   - 手机连接向导（USB/无线 `hdc` 识别、型号/系统/UDID、`hdc tconn`、3 步引导、Demo 模式）、环境体检与一键安装基础环境、原生拖拽 `.ipa`/`.app` 队列审计与一键安装/启动/卸载、iOS 固件提取与 Range 下载、签名配置与实时活动日志。
+
+已验收证据与明确边界：
+- `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib` 与 `--bin harmonios`：**64 passed, 0 failed, 7 ignored**（覆盖纯 Rust target/cache ELF64、zlib UDIF+APFS 读取、Simulator 版本锁保护、Panda `.abc` Adler-32、`RestoolV2` UTF-8、`.p7b` UDID 解析及全部既有测试）。
+- 实产重打包测试 `repacks_real_guest_hap_with_pure_rust_elf64_no_hvigor_no_clang`（使用真实 `Packing List` 二进制、`artifacts/ios27-system/cache/dyld_shared_cache_arm64e` 与模板 HAP）通过（`6.77s`），生成的 `libhm_target_guest_packing_list_1bc4f62d.so` 经 `llvm-readelf -h -l -d --dyn-syms` 核验 12 个程序头、15 项动态段、44 项 `RELATIVE` + 1 项 `GLOB_DAT` 及 3 个导出/导入符号全部合法。
+- `RUSTC_WRAPPER="" nsh check tools/installer` 0 错误；`nsh test tools/installer` **3 passed, 0 failed**（2 项 Rust 单测 + 1 项 TSX 全流程 UI 测试）；`nsh build tools/installer` 通过（`125.3 KB js, 579.8 KB bytecode`）。
+- **未在真机完成的环节（不计为已完成）**：本机 `build-profile.json5` 中的 `.p12` 密码为 DevEco 加密密文（`0000001B...`），因此尚未在 MRT-AL10 上实跑 `hap-sign-tool.jar` 明文重签 → `hdc install` → 启动纯 Rust 重打包 guest HAP 的真机闭环；用户输入明文 `.p12` 密码或配置独立签名证书后可实测该环节。
+- 磁盘空间确认：构建后剩余 `15 GiB`（高于 `8 GiB` 硬底线）。
+
 ### 2026-12-05 滚动帧率优化（36.9 -> 74–82 FPS）与右滑取消空白/删后锁死修复
 
 在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-v22`（SHA-256 `07228f5e...31fcc801985a8a`）与全量 `x18` 补丁版 `ioscache`（SHA-256 `f0519000...2fa6c8d`）完成滚动高帧率优化及两个右滑删除交互缺陷修复：

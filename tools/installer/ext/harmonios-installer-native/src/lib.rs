@@ -1,0 +1,126 @@
+//! Embedded Rust native backend (`nshm`) for Harmonios Installer.
+//!
+//! Bridges `harmonios-converter`'s zero-DevEco / zero-Xcode Phase-2 pipeline
+//! directly into the `nsh` desktop app:
+//! - USB & Wi-Fi HarmonyOS device discovery via bundled/detected `hdc`
+//! - Full host & device environment health check (`.p7b` UDID verification,
+//!   templates, runtime/ioscache/data-pack/resources status)
+//! - One-click base environment setup & IPSW/Simulator dual-source extraction
+//!   (pure-Rust UDIF DMG + APFS, zero `hdiutil`)
+//! - Drag-and-drop `.ipa` / `.app` inspection (real CgBI-decoded icon,
+//!   encryption & platform checks) and zero-`hvigorw`/zero-`clang` install
+//!   (pure-Rust ELF64 generator + template HAP repacker + `hap-sign-tool`)
+
+mod backend;
+
+use backend::InstallerBackend;
+use nsh_core::prelude::*;
+
+#[native_module("harmonios-installer-native")]
+fn native(registry: &mut Registry) {
+    registry.module::<InstallerNative>();
+}
+
+/// Embedded Rust Harmonios Installer engine.
+#[module]
+pub struct InstallerNative;
+
+#[module]
+impl InstallerNative {
+    /// Discover connected USB and wireless HarmonyOS devices via `hdc`.
+    pub fn list_devices() -> String {
+        let resp = InstallerBackend::global().list_devices();
+        serde_json::to_string(&resp)
+            .unwrap_or_else(|_| "{\"hdcPath\":\"\",\"devices\":[]}".into())
+    }
+
+    /// Connect to a wireless HarmonyOS device (`hdc tconn <addr>`).
+    pub fn connect_address(addr: String) -> String {
+        let (ok, message) = InstallerBackend::global().connect_address(&addr);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Run a complete host + device environment health check.
+    pub fn check_environment(target: String) -> String {
+        let report = InstallerBackend::global().check_environment(&target);
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Inspect a dropped or selected `.ipa`, `.app`, or `.ipsw` path (accepts `file://` URIs).
+    pub fn inspect_package(raw_path: String) -> String {
+        let resp = InstallerBackend::global().inspect_package(&raw_path);
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".into())
+    }
+
+    /// Start async one-click base environment installation on `target`.
+    pub fn setup_environment(target: String, options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().start_setup_environment(&target, &options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Start async zero-DevEco repack + sign + install of an `.ipa` or `.app` onto `target`.
+    pub fn install_package(target: String, raw_path: String, options_json: String) -> String {
+        let (ok, message) =
+            InstallerBackend::global().start_install_package(&target, &raw_path, &options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// List all installed Harmonios iOS guest modules on `target`.
+    pub fn list_installed_apps(target: String) -> String {
+        let apps = InstallerBackend::global().list_installed_apps(&target);
+        serde_json::json!({ "ok": true, "apps": apps }).to_string()
+    }
+
+    /// Launch an installed Harmonios guest app on `target`.
+    pub fn launch_app(target: String, module: String, ability: String) -> String {
+        let (ok, message) = InstallerBackend::global().launch_app(&target, &module, &ability);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Uninstall a single Harmonios guest module from `target` (preserving runtime & ioscache).
+    pub fn uninstall_app(target: String, module: String) -> String {
+        let (ok, message) = InstallerBackend::global().uninstall_app(&target, &module);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Force-stop the Harmonios host process on `target`.
+    pub fn stop_host(target: String) -> String {
+        let (ok, message) = InstallerBackend::global().stop_host(&target);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Start async zero-`hdiutil` IPSW/DMG resource extraction (with optional Simulator acceleration).
+    pub fn extract_firmware(options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().start_extract_firmware(&options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Start async HTTP Range download of an IPSW ZIP member (SystemOS AEA / RestoreRamDisk).
+    pub fn download_ipsw_member(url: String, member: String, out_path: String) -> String {
+        let (ok, message) =
+            InstallerBackend::global().start_download_ipsw_member(&url, &member, &out_path);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Return current signing config and `.p7b` profile inspection for optional `udid`.
+    pub fn get_signing_config(udid: String) -> String {
+        let resp = InstallerBackend::global().get_signing_config(&udid);
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into())
+    }
+
+    /// Persist updated signing configuration JSON.
+    pub fn save_signing_config(config_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().save_signing_config(&config_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Poll active/last background job progress and streaming log lines.
+    pub fn get_job_status() -> String {
+        InstallerBackend::global().get_job_status_json()
+    }
+
+    /// Clear buffered installer log lines.
+    pub fn clear_logs() -> bool {
+        InstallerBackend::global().clear_logs()
+    }
+}

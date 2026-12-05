@@ -1,0 +1,1450 @@
+//! Zero-`hvigorw` HAP/HSP template repacker, `.abc` / `resources.index` /
+//! `libhm_load_probe` patcher, IPA/`.app` inspector, `.p7b` profile analyzer,
+//! and `hap-sign-tool` signing bridge.
+
+use super::{macho, Result};
+use crate::sha256::sha256_hex;
+use crate::unpacker::{extract_bundle_to_dir, normalize_png_if_cgbi, unpack_ipa};
+use harmonios_runtime::macho as rt_macho;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use zip::write::FileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+// ============================================================================
+// 1. Fixed-Length Guest Identity + Binary Patchers (ABC, load_probe, resources.index)
+// ============================================================================
+
+/// Produce a deterministic OpenHarmony feature module name of EXACT byte length
+/// `target_len` (default 27, matching `guest_packing_list_1bc4f62d`) so Panda
+/// `.abc` bytecode and `libhm_load_probe` `.so` strings can be patched in-place
+/// without shifting a single byte offset.
+pub fn make_fixed_module_name(
+    app_name: &str,
+    bundle_id: &str,
+    sha256: &str,
+    target_len: usize,
+) -> Result<String> {
+    if target_len < 16 || target_len > 31 {
+        return Err(format!(
+            "target module name length must be 16..=31, got {target_len}"
+        ));
+    }
+    let hash_hex = format!("{:x}", Sha256::digest(format!("{bundle_id}:{sha256}").as_bytes()));
+    let suffix = &hash_hex[..8];
+    let prefix = "guest_";
+    // format: guest_<slug>_<8hex>
+    let slug_len = target_len - prefix.len() - 1 - suffix.len();
+    let mut slug = String::new();
+    let mut last_us = false;
+    for ch in app_name.to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            slug.push(ch);
+            last_us = false;
+        } else if !last_us && !slug.is_empty() {
+            slug.push('_');
+            last_us = true;
+        }
+        if slug.len() >= slug_len {
+            break;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("app");
+    }
+    // Pad or trim to exact `slug_len` using extra deterministic hex chars so names never collide.
+    if slug.len() > slug_len {
+        slug.truncate(slug_len);
+    } else if slug.len() < slug_len {
+        let extra_hex = &hash_hex[8..];
+        let need = slug_len - slug.len();
+        if !slug.ends_with('_') && need > 1 {
+            slug.push('_');
+            let rem = slug_len - slug.len();
+            slug.push_str(&extra_hex[..rem.min(extra_hex.len())]);
+        } else {
+            slug.push_str(&extra_hex[..need.min(extra_hex.len())]);
+        }
+        while slug.len() < slug_len {
+            slug.push('0');
+        }
+    }
+    let name = format!("{prefix}{slug}_{suffix}");
+    assert_eq!(name.len(), target_len);
+    Ok(name)
+}
+
+pub fn make_ability_name(bundle_id: &str) -> String {
+    let hash_hex = format!("{:x}", Sha256::digest(bundle_id.as_bytes()));
+    format!("Guest_{}Ability", &hash_hex[..8])
+}
+
+/// Standard Adler-32 over `data` (used by Panda `.abc` header at bytes 8..12).
+pub fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn replace_exact_bytes(buf: &mut [u8], old: &[u8], new: &[u8]) -> Result<usize> {
+    if old.len() != new.len() || old.is_empty() {
+        return Err(format!(
+            "in-place binary patch requires equal non-empty lengths ({} vs {})",
+            old.len(),
+            new.len()
+        ));
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + old.len() <= buf.len() {
+        if &buf[i..i + old.len()] == old {
+            buf[i..i + old.len()].copy_from_slice(new);
+            count += 1;
+            i += old.len();
+        } else {
+            i += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Patch a precompiled Panda `ets/modules.abc` in-place for a new same-length
+/// guest module name (and optional same-length bundle name) and recompute the
+/// Adler-32 checksum in bytes 8..12.
+pub fn patch_abc_bytes(
+    abc: &[u8],
+    old_module: &str,
+    new_module: &str,
+    old_bundle: Option<&str>,
+    new_bundle: Option<&str>,
+) -> Result<Vec<u8>> {
+    if abc.len() < 16 || &abc[0..8] != b"PANDA\x00\x00\x00" {
+        return Err("invalid Panda .abc magic header".into());
+    }
+    let mut out = abc.to_vec();
+    let replaced = replace_exact_bytes(&mut out, old_module.as_bytes(), new_module.as_bytes())?;
+    if replaced == 0 {
+        return Err(format!(
+            "template module name '{old_module}' not found in ets/modules.abc"
+        ));
+    }
+    if let (Some(ob), Some(nb)) = (old_bundle, new_bundle) {
+        if ob != nb {
+            replace_exact_bytes(&mut out, ob.as_bytes(), nb.as_bytes())?;
+        }
+    }
+    let csum = adler32(&out[12..]);
+    out[8..12].copy_from_slice(&csum.to_le_bytes());
+    Ok(out)
+}
+
+/// Patch a precompiled `libhm_load_probe_<template>.so` in-place so its
+/// `DT_SONAME` and embedded `HM_TARGET_LIBRARY_NAME` point to `new_module`.
+pub fn patch_load_probe_so(
+    so_bytes: &[u8],
+    old_module: &str,
+    new_module: &str,
+    old_bundle: Option<&str>,
+    new_bundle: Option<&str>,
+) -> Result<Vec<u8>> {
+    if so_bytes.len() < 64 || &so_bytes[0..4] != b"\x7fELF" {
+        return Err("invalid load_probe ELF header".into());
+    }
+    let mut out = so_bytes.to_vec();
+    let replaced = replace_exact_bytes(&mut out, old_module.as_bytes(), new_module.as_bytes())?;
+    if replaced < 2 {
+        return Err(format!(
+            "expected at least 2 occurrences of '{old_module}' in load_probe .so, found {replaced}"
+        ));
+    }
+    if let (Some(ob), Some(nb)) = (old_bundle, new_bundle) {
+        if ob != nb {
+            replace_exact_bytes(&mut out, ob.as_bytes(), nb.as_bytes())?;
+        }
+    }
+    Ok(out)
+}
+
+/// Rewrite an OpenHarmony `RestoolV2` `resources.index` binary table in pure Rust:
+/// updates `GuestAbility_label` (0x1b000005), `GuestAbility_desc` (0x1b000004),
+/// and `<old_module>/resources/...` asset paths to arbitrary UTF-8 lengths without `restool`.
+pub fn rewrite_resources_index(
+    res_bytes: &[u8],
+    old_module: &str,
+    new_module: &str,
+    app_label: &str,
+) -> Result<Vec<u8>> {
+    if res_bytes.len() < 152 || !res_bytes.starts_with(b"RestoolV2") {
+        return Err("unsupported resources.index format (expected RestoolV2)".into());
+    }
+    let data_off = u32::from_le_bytes(res_bytes[136..140].try_into().unwrap()) as usize;
+    if data_off + 12 > res_bytes.len() || &res_bytes[data_off..data_off + 4] != b"DATA" {
+        return Err("missing DATA block in resources.index".into());
+    }
+    let data_block_size = u32::from_le_bytes(res_bytes[data_off + 4..data_off + 8].try_into().unwrap()) as usize;
+    let entry_count = u32::from_le_bytes(res_bytes[data_off + 8..data_off + 12].try_into().unwrap()) as usize;
+    let pool_start = data_off + data_block_size;
+    if data_off + 12 + entry_count * 20 > pool_start || pool_start > res_bytes.len() {
+        return Err("invalid RestoolV2 DATA table bounds".into());
+    }
+
+    let mut out = res_bytes[..pool_start].to_vec();
+    let old_prefix = format!("{old_module}/");
+    let new_prefix = format!("{new_module}/");
+
+    // Preserve original string pool order (entries point from tail back to pool_start)
+    let mut entries = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let pos = data_off + 12 + i * 20;
+        let rid = u32::from_le_bytes(res_bytes[pos..pos + 4].try_into().unwrap());
+        let old_str_off = u32::from_le_bytes(res_bytes[pos + 16..pos + 20].try_into().unwrap()) as usize;
+        if old_str_off + 2 > res_bytes.len() {
+            return Err("resources.index string offset out of bounds".into());
+        }
+        let slen = u16::from_le_bytes(res_bytes[old_str_off..old_str_off + 2].try_into().unwrap()) as usize;
+        if old_str_off + 2 + slen > res_bytes.len() {
+            return Err("resources.index string truncated".into());
+        }
+        let s = String::from_utf8_lossy(&res_bytes[old_str_off + 2..old_str_off + 2 + slen]).into_owned();
+        entries.push((i, pos, rid, old_str_off, s));
+    }
+
+    // Rebuild pool ordered by original offset
+    entries.sort_by_key(|e| e.3);
+    for (_, pos, rid, _, mut val) in entries {
+        if rid == 0x1b00_0005 || rid == 0x1b00_0004 {
+            val = app_label.to_string();
+        } else if val.starts_with(&old_prefix) {
+            val = format!("{new_prefix}{}", &val[old_prefix.len()..]);
+        }
+        let new_off = out.len() as u32;
+        let bytes = val.as_bytes();
+        let len_u16 = u16::try_from(bytes.len()).map_err(|_| "resource string exceeds 64 KiB")?;
+        out.extend_from_slice(&len_u16.to_le_bytes());
+        out.extend_from_slice(bytes);
+        out[pos + 16..pos + 20].copy_from_slice(&new_off.to_le_bytes());
+    }
+
+    let final_len = out.len() as u32;
+    out[128..132].copy_from_slice(&final_len.to_le_bytes());
+    Ok(out)
+}
+
+// ============================================================================
+// 2. IPA & `.app` Deep Inspector (Icon Data URI, Encryption, Platform Check)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedAppPackage {
+    pub source_path: String,
+    pub source_kind: String, // "ipa" | "app"
+    pub name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub minimum_os: String,
+    pub executable: String,
+    pub sha256: String,
+    pub architecture: String,
+    pub platform: String, // "iOS" | "iOS Simulator" | "unknown"
+    pub platform_supported: bool,
+    pub encrypted: bool,
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub icon_data_uri: Option<String>,
+    pub warnings: Vec<String>,
+    pub blockers: Vec<String>,
+    pub installable: bool,
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else { return 0 };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += dir_size(&p);
+        } else if let Ok(m) = p.metadata() {
+            total += m.len();
+        }
+    }
+    total
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Detect `LC_BUILD_VERSION.platform` from Mach-O ARM64 slice:
+/// 2 = iOS, 7 = iOS Simulator.
+fn detect_macho_platform(bytes: &[u8], slice_offset: usize) -> (String, bool) {
+    let hdr = match bytes.get(slice_offset..slice_offset + 32) {
+        Some(h) => h,
+        None => return ("unknown".into(), false),
+    };
+    let ncmds = u32::from_le_bytes(hdr[16..20].try_into().unwrap());
+    let mut off = slice_offset + 32;
+    for _ in 0..ncmds {
+        let Some(cmd_hdr) = bytes.get(off..off + 8) else {
+            break;
+        };
+        let cmd = u32::from_le_bytes(cmd_hdr[0..4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(cmd_hdr[4..8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || off + cmdsize > bytes.len() {
+            break;
+        }
+        // LC_BUILD_VERSION = 0x32 -> platform at +8
+        if cmd == 0x32 && cmdsize >= 12 {
+            let platform = u32::from_le_bytes(bytes[off + 8..off + 12].try_into().unwrap());
+            return match platform {
+                2 => ("iOS".into(), true),
+                7 => ("iOS Simulator".into(), false),
+                1 => ("macOS".into(), false),
+                other => (format!("platform({other})"), false),
+            };
+        }
+        // LC_VERSION_MIN_IPHONEOS = 0x25
+        if cmd == 0x25 {
+            return ("iOS".into(), true);
+        }
+        off += cmdsize;
+    }
+    ("iOS (legacy)".into(), true)
+}
+
+fn find_icon_png_in_app_dir(app_dir: &Path, preferred: Option<&str>) -> Option<Vec<u8>> {
+    let mut candidates = Vec::new();
+    if let Some(p) = preferred {
+        candidates.push(app_dir.join(p));
+    }
+    if let Ok(rd) = fs::read_dir(app_dir) {
+        let mut pngs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with(".png") && n.to_ascii_lowercase().contains("icon"))
+            })
+            .collect();
+        pngs.sort_by_key(|p| std::cmp::Reverse(p.metadata().map(|m| m.len()).unwrap_or(0)));
+        candidates.extend(pngs);
+    }
+    for cand in candidates {
+        if !cand.is_file() {
+            continue;
+        }
+        // Normalize CgBI PNG in a temp copy so we never mutate the user's original `.app`
+        let tmp = std::env::temp_dir().join(format!(
+            "hm-icon-{}-{}.png",
+            std::process::id(),
+            cand.file_name().and_then(|n| n.to_str()).unwrap_or("icon")
+        ));
+        if fs::copy(&cand, &tmp).is_ok() {
+            normalize_png_if_cgbi(&tmp);
+            let bytes = fs::read(&tmp).ok();
+            let _ = fs::remove_file(&tmp);
+            if let Some(b) = bytes {
+                if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    return Some(b);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Inspect either an `.ipa` file or an `.app` bundle directory without modifying it.
+pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
+    if !path.exists() {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+
+    let (source_kind, name, bundle_id, version, minimum_os, executable, exec_bytes, sha, size_bytes, icon_bytes) =
+        if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
+            let info_path = path.join("Info.plist");
+            let info = plist::Value::from_file(&info_path)
+                .map_err(|e| format!("read {}: {e}", info_path.display()))?;
+            let dict = info.as_dictionary().ok_or("Info.plist not a dict")?;
+            let bundle_id = dict
+                .get("CFBundleIdentifier")
+                .and_then(plist::Value::as_string)
+                .ok_or("missing CFBundleIdentifier")?
+                .to_string();
+            let name = dict
+                .get("CFBundleDisplayName")
+                .or_else(|| dict.get("CFBundleName"))
+                .and_then(plist::Value::as_string)
+                .unwrap_or(&bundle_id)
+                .to_string();
+            let executable = dict
+                .get("CFBundleExecutable")
+                .and_then(plist::Value::as_string)
+                .ok_or("missing CFBundleExecutable")?
+                .to_string();
+            let version = dict
+                .get("CFBundleShortVersionString")
+                .or_else(|| dict.get("CFBundleVersion"))
+                .and_then(plist::Value::as_string)
+                .unwrap_or("1.0")
+                .to_string();
+            let minimum_os = dict
+                .get("MinimumOSVersion")
+                .and_then(plist::Value::as_string)
+                .unwrap_or("15.0")
+                .to_string();
+            let exec_bytes = fs::read(path.join(&executable))
+                .map_err(|e| format!("read executable {executable}: {e}"))?;
+            let sha = sha256_hex(&exec_bytes);
+            let icon = find_icon_png_in_app_dir(path, None);
+            (
+                "app".to_string(),
+                name,
+                bundle_id,
+                version,
+                minimum_os,
+                executable,
+                exec_bytes,
+                sha,
+                dir_size(path),
+                icon,
+            )
+        } else {
+            let app = unpack_ipa(path)?;
+            let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            // Extract icon into temp dir if present
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "hm-ipa-inspect-{}-{}",
+                std::process::id(),
+                &app.executable_sha256[..8]
+            ));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let icon = if extract_bundle_to_dir(path, &tmp_dir).is_ok() {
+                let b = find_icon_png_in_app_dir(&tmp_dir, app.icon_filename.as_deref());
+                let _ = fs::remove_dir_all(&tmp_dir);
+                b
+            } else {
+                None
+            };
+            (
+                "ipa".to_string(),
+                app.bundle_name,
+                app.bundle_id,
+                app.version,
+                app.minimum_os,
+                app.executable_name,
+                app.executable_bytes,
+                app.executable_sha256,
+                size_bytes,
+                icon,
+            )
+        };
+
+    let mut warnings = Vec::new();
+    let mut blockers = Vec::new();
+    let (architecture, encrypted, platform, platform_supported) = match rt_macho::parse(&exec_bytes) {
+        Ok(parsed) => {
+            let (plat, plat_ok) = detect_macho_platform(&exec_bytes, parsed.slice_offset);
+            if parsed.architecture != "arm64" {
+                blockers.push(format!(
+                    "Unsupported architecture '{}': ARM64 iOS binary required",
+                    parsed.architecture
+                ));
+            }
+            if parsed.encrypted {
+                blockers.push(
+                    "FairPlay encrypted binary (cryptid != 0): only decrypted / unencrypted IPA or .app packages can be installed"
+                        .into(),
+                );
+            }
+            if !plat_ok {
+                blockers.push(format!(
+                    "Built for {plat}, not real iOS device (iphoneos). Rebuild/archive for Generic iOS Device."
+                ));
+            }
+            if parsed.cpu_subtype & 0xffffff != 0 {
+                warnings.push("Executable uses ARM64e subtype; verify PAC compatibility".into());
+            }
+            (parsed.architecture.to_string(), parsed.encrypted, plat, plat_ok)
+        }
+        Err(e) => {
+            blockers.push(format!("Invalid Mach-O executable: {e}"));
+            ("unknown".to_string(), false, "unknown".to_string(), false)
+        }
+    };
+
+    let icon_data_uri = icon_bytes
+        .as_deref()
+        .map(|b| format!("data:image/png;base64,{}", base64_encode(b)));
+    let installable = blockers.is_empty();
+
+    Ok(InspectedAppPackage {
+        source_path: path.to_string_lossy().into_owned(),
+        source_kind,
+        name,
+        bundle_id,
+        version,
+        minimum_os,
+        executable,
+        sha256: sha,
+        architecture,
+        platform,
+        platform_supported,
+        encrypted,
+        size_bytes,
+        size_label: format_bytes(size_bytes),
+        icon_data_uri,
+        warnings,
+        blockers,
+        installable,
+    })
+}
+
+// ============================================================================
+// 3. Zero-`hvigorw` Template Guest HAP & `ioscache` HSP Repackers
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepackedGuestResult {
+    pub module_name: String,
+    pub ability_name: String,
+    pub bundle_id: String,
+    pub app_name: String,
+    pub version: String,
+    pub unsigned_hap: String,
+    pub target_so_bytes: usize,
+    pub pure_rust_elf: bool,
+}
+
+fn copy_bundle_dir_into_zip<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    src_dir: &Path,
+    zip_prefix: &str,
+    rel_list: &mut Vec<String>,
+) -> Result<()> {
+    fn walk<W: Write + std::io::Seek>(
+        zip: &mut ZipWriter<W>,
+        base: &Path,
+        cur: &Path,
+        zip_prefix: &str,
+        rel_list: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut entries: Vec<PathBuf> = fs::read_dir(cur)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let rel = p
+                .strip_prefix(base)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if p.is_dir() {
+                walk(zip, base, &p, zip_prefix, rel_list)?;
+            } else if p.is_file() {
+                let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+                let method = if rel.ends_with(".png") || rel.ends_with(".car") {
+                    CompressionMethod::Stored
+                } else {
+                    CompressionMethod::Deflated
+                };
+                let opts = FileOptions::default().compression_method(method);
+                zip.start_file(format!("{zip_prefix}/{rel}"), opts)
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                rel_list.push(rel);
+            }
+        }
+        Ok(())
+    }
+    walk(zip, src_dir, src_dir, zip_prefix, rel_list)
+}
+
+/// Repack a precompiled unsigned/signed guest template `.hap` for ANY new `.ipa` or `.app`
+/// using our pure-Rust ELF64 generator (`macho::build_target_elf_file`) — completely
+/// eliminating `hvigorw`, `clang`, `ld.lld`, `CMake`, `es2abc`, and `restool`.
+pub fn repack_guest_hap(
+    template_hap: &Path,
+    ipa_or_app: &Path,
+    cache_path: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    output_unsigned_hap: &Path,
+) -> Result<RepackedGuestResult> {
+    let inspected = inspect_ipa_or_app(ipa_or_app)?;
+    if !inspected.installable {
+        return Err(format!(
+            "Package cannot be installed: {}",
+            inspected.blockers.join("; ")
+        ));
+    }
+
+    // 1. Read template metadata to discover its exact module name & host bundle name
+    let tmpl_file =
+        File::open(template_hap).map_err(|e| format!("open template HAP {}: {e}", template_hap.display()))?;
+    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| format!("invalid template HAP: {e}"))?;
+
+    let tmpl_module_json: Value = {
+        let mut f = tmpl_zip
+            .by_name("module.json")
+            .map_err(|e| format!("template HAP missing module.json: {e}"))?;
+        let mut s = String::new();
+        f.read_to_string(&mut s).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| e.to_string())?
+    };
+    let old_module = tmpl_module_json["module"]["name"]
+        .as_str()
+        .ok_or("template module.json missing module.name")?
+        .to_string();
+    let old_bundle = tmpl_module_json["app"]["bundleName"]
+        .as_str()
+        .unwrap_or("fun.oboard.hamintosh")
+        .to_string();
+
+    if old_bundle != host_bundle_name && old_bundle.len() != host_bundle_name.len() {
+        return Err(format!(
+            "custom host bundleName '{}' must match template length ({}) for zero-hvigor ABC patching",
+            host_bundle_name,
+            old_bundle.len()
+        ));
+    }
+
+    let new_module = make_fixed_module_name(
+        &inspected.name,
+        &inspected.bundle_id,
+        &inspected.sha256,
+        old_module.len(),
+    )?;
+    let new_ability = make_ability_name(&inspected.bundle_id);
+
+    // 2. Stage unpacked app bundle in temp workdir & build pure-Rust target ELF
+    let work_dir = std::env::temp_dir().join(format!(
+        "hm-repack-{}-{}",
+        std::process::id(),
+        &inspected.sha256[..8]
+    ));
+    let _ = fs::remove_dir_all(&work_dir);
+    let app_stage = work_dir.join("bundle");
+    fs::create_dir_all(&app_stage).map_err(|e| e.to_string())?;
+    if ipa_or_app.is_dir() {
+        copy_dir_all(ipa_or_app, &app_stage)?;
+    } else {
+        extract_bundle_to_dir(ipa_or_app, &app_stage)?;
+    }
+    let exec_path = app_stage.join(&inspected.executable);
+    let exec_bytes = fs::read(&exec_path)
+        .map_err(|e| format!("staged executable missing ({}): {e}", exec_path.display()))?;
+
+    let target_soname = format!("libhm_target_{new_module}.so");
+    let target_so_path = work_dir.join(&target_soname);
+    macho::build_target_elf_file(&exec_path, cache_path, &target_soname, &target_so_path)?;
+    let target_so_bytes = fs::read(&target_so_path).map_err(|e| e.to_string())?;
+    let icon_png = find_icon_png_in_app_dir(&app_stage, None);
+
+    // 3. Assemble new unsigned HAP from template ZIP
+    if let Some(parent) = output_unsigned_hap.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(output_unsigned_hap)
+        .map_err(|e| format!("create {}: {e}", output_unsigned_hap.display()))?;
+    let mut out_zip = ZipWriter::new(out_file);
+
+    let old_probe_entry = format!("libs/arm64-v8a/libhm_load_probe_{old_module}.so");
+    let old_target_entry = format!("libs/arm64-v8a/libhm_target_{old_module}.so");
+
+    for i in 0..tmpl_zip.len() {
+        let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() {
+            continue;
+        }
+        // Drop old target ELF, old app rawfiles, and old signatures
+        if name == old_target_entry
+            || name.starts_with("resources/rawfile/target/")
+            || name == "ets/sourceMaps.map"
+        {
+            continue;
+        }
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+
+        if name == "ets/modules.abc" {
+            let patched = patch_abc_bytes(
+                &raw,
+                &old_module,
+                &new_module,
+                Some(&old_bundle),
+                Some(host_bundle_name),
+            )?;
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if name == old_probe_entry {
+            let patched = patch_load_probe_so(
+                &raw,
+                &old_module,
+                &new_module,
+                Some(&old_bundle),
+                Some(host_bundle_name),
+            )?;
+            let new_probe_name = format!("libs/arm64-v8a/libhm_load_probe_{new_module}.so");
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            out_zip
+                .start_file(&new_probe_name, opts)
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if name == "module.json" {
+            let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            mj["app"]["bundleName"] = json!(host_bundle_name);
+            mj["app"]["versionCode"] = json!(version_code);
+            mj["module"]["name"] = json!(new_module);
+            mj["module"]["packageName"] = json!(new_module);
+            mj["module"]["mainElement"] = json!(new_ability);
+            if let Some(deps) = mj["module"]["dependencies"].as_array_mut() {
+                for dep in deps {
+                    dep["versionCode"] = json!(version_code);
+                }
+            }
+            if let Some(abilities) = mj["module"]["abilities"].as_array_mut() {
+                if let Some(ab) = abilities.first_mut() {
+                    ab["name"] = json!(new_ability);
+                }
+            }
+            let meta_val = json!({
+                "abilityName": new_ability,
+                "bundleId": inspected.bundle_id,
+                "moduleName": new_module,
+                "name": inspected.name,
+                "version": inspected.version,
+            })
+            .to_string();
+            mj["module"]["metadata"] = json!([{
+                "name": "harmonios.guest",
+                "value": meta_val,
+            }]);
+            let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pack.info" {
+            let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
+            pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            if let Some(m) = pi["summary"]["modules"].as_array_mut().and_then(|a| a.first_mut()) {
+                m["mainAbility"] = json!(new_ability);
+                m["distro"]["moduleName"] = json!(new_module);
+                if let Some(ab) = m["abilities"].as_array_mut().and_then(|a| a.first_mut()) {
+                    ab["name"] = json!(new_ability);
+                }
+            }
+            if let Some(p) = pi["packages"].as_array_mut().and_then(|a| a.first_mut()) {
+                p["name"] = json!(format!("{new_module}-default"));
+            }
+            let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pkgContextInfo.json" {
+            let s = String::from_utf8_lossy(&raw).replace(&old_module, &new_module);
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip
+                .write_all(s.as_bytes())
+                .map_err(|e| e.to_string())?;
+        } else if name == "resources.index" {
+            let patched = rewrite_resources_index(&raw, &old_module, &new_module, &inspected.name)?;
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip.write_all(&patched).map_err(|e| e.to_string())?;
+        } else if (name == "resources/base/media/foreground.png"
+            || name == "resources/base/media/startIcon.png")
+            && icon_png.is_some()
+        {
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip
+                .write_all(icon_png.as_ref().unwrap())
+                .map_err(|e| e.to_string())?;
+        } else {
+            let method = if name.ends_with(".so")
+                || name.ends_with(".png")
+                || name.ends_with(".abc")
+                || name.starts_with("resources/rawfile/sysroot/")
+            {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            let opts = FileOptions::default().compression_method(method);
+            out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // 4. Write pure-Rust libhm_target_<new_module>.so (Stored uncompressed!)
+    let target_zip_path = format!("libs/arm64-v8a/{target_soname}");
+    out_zip
+        .start_file(
+            &target_zip_path,
+            FileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .map_err(|e| e.to_string())?;
+    out_zip
+        .write_all(&target_so_bytes)
+        .map_err(|e| e.to_string())?;
+
+    // 5. Write resources/rawfile/target/{bundle/..., executable, manifest.json}
+    let mut bundle_files = Vec::new();
+    copy_bundle_dir_into_zip(
+        &mut out_zip,
+        &app_stage,
+        "resources/rawfile/target/bundle",
+        &mut bundle_files,
+    )?;
+    out_zip
+        .start_file(
+            "resources/rawfile/target/executable",
+            FileOptions::default().compression_method(CompressionMethod::Stored),
+        )
+        .map_err(|e| e.to_string())?;
+    out_zip.write_all(&exec_bytes).map_err(|e| e.to_string())?;
+
+    let target_manifest = json!({
+        "name": inspected.name,
+        "bundleId": inspected.bundle_id,
+        "minimumOS": inspected.minimum_os,
+        "sha256": inspected.sha256,
+        "executable": inspected.executable,
+        "version": inspected.version,
+        "size": inspected.size_label,
+        "bundleDirectory": format!("{}.app", inspected.name),
+        "bundleFiles": bundle_files,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&target_manifest).map_err(|e| e.to_string())?;
+    out_zip
+        .start_file(
+            "resources/rawfile/target/manifest.json",
+            FileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .map_err(|e| e.to_string())?;
+    out_zip
+        .write_all(&manifest_bytes)
+        .map_err(|e| e.to_string())?;
+
+    out_zip.finish().map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&work_dir);
+
+    Ok(RepackedGuestResult {
+        module_name: new_module,
+        ability_name: new_ability,
+        bundle_id: inspected.bundle_id,
+        app_name: inspected.name,
+        version: inspected.version,
+        unsigned_hap: output_unsigned_hap.to_string_lossy().into_owned(),
+        target_so_bytes: target_so_bytes.len(),
+        pure_rust_elf: true,
+    })
+}
+
+/// Repack a prebuilt `ioscache` HSP template with a newly generated `libhm_ioscache.so`
+/// (streaming directly so even 2.5 GB caches never blow up memory), ZERO `hvigorw`.
+pub fn repack_ioscache_hsp(
+    template_hsp: &Path,
+    cache_so: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    output_unsigned_hsp: &Path,
+) -> Result<()> {
+    let tmpl_file =
+        File::open(template_hsp).map_err(|e| format!("open template HSP {}: {e}", template_hsp.display()))?;
+    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
+    if let Some(parent) = output_unsigned_hsp.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(output_unsigned_hsp).map_err(|e| e.to_string())?;
+    let mut out_zip = ZipWriter::new(out_file);
+
+    for i in 0..tmpl_zip.len() {
+        let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name == "libs/arm64-v8a/libhm_ioscache.so" {
+            continue;
+        }
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if name == "module.json" {
+            let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            mj["app"]["bundleName"] = json!(host_bundle_name);
+            mj["app"]["versionCode"] = json!(version_code);
+            let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Deflated))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pack.info" {
+            let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
+            pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Deflated))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else {
+            let method = if name.ends_with(".abc") || name.ends_with(".png") {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Stream libhm_ioscache.so uncompressed with large_file(true) (ZIP64 for >2GB)
+    let so_len = fs::metadata(cache_so).map_err(|e| e.to_string())?.len();
+    let opts = FileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(so_len > 0xffff_ffff);
+    out_zip
+        .start_file("libs/arm64-v8a/libhm_ioscache.so", opts)
+        .map_err(|e| e.to_string())?;
+    let mut src = File::open(cache_so).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        out_zip.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    out_zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ============================================================================
+// 4. Toolchain Discovery, `.p7b` Profile Inspection & `hap-sign-tool` Signer
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SigningMaterial {
+    pub keystore_file: String,
+    pub keystore_pwd: String,
+    pub key_alias: String,
+    pub key_pwd: String,
+    pub app_cert_file: String,
+    pub profile_file: String,
+    pub sign_alg: String,
+    pub compatible_version: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInspection {
+    pub path: String,
+    pub bundle_name: String,
+    pub profile_type: String,
+    pub udids: Vec<String>,
+    pub valid_from: Option<i64>,
+    pub valid_to: Option<i64>,
+    pub device_authorized: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolchainPaths {
+    pub hdc: Option<String>,
+    pub hap_sign_tool_jar: Option<String>,
+    pub java: Option<String>,
+    pub ipsw_cli: Option<String>,
+    pub launcher_template_hap: Option<String>,
+    pub runtime_template_hsp: Option<String>,
+    pub ioscache_template_hsp: Option<String>,
+    pub guest_template_hap: Option<String>,
+}
+
+/// Extract embedded JSON payload from a HarmonyOS `.p7b` provision profile (PKCS#7 CMS).
+pub fn inspect_p7b_profile(profile_path: &Path, device_udid: Option<&str>) -> Result<ProfileInspection> {
+    let bytes = fs::read(profile_path)
+        .map_err(|e| format!("read profile {}: {e}", profile_path.display()))?;
+    // The signed profile embeds a UTF-8 JSON object starting with `{"version-code"` or `{"app-distribution-type"`
+    let start = bytes
+        .windows(2)
+        .position(|w| w == b"{\"")
+        .ok_or("no JSON payload found inside .p7b provision profile")?;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut end = None;
+    for (idx, &b) in bytes[start..].iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(start + idx + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let end = end.ok_or("unterminated JSON inside .p7b profile")?;
+    let val: Value = serde_json::from_slice(&bytes[start..end]).map_err(|e| e.to_string())?;
+    let bundle_name = val["bundle-info"]["bundle-name"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let profile_type = val["type"].as_str().unwrap_or("debug").to_string();
+    let udids: Vec<String> = val["debug-info"]["device-ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let valid_from = val["validity"]["not-before"].as_i64();
+    let valid_to = val["validity"]["not-after"].as_i64();
+    let device_authorized = device_udid.map(|u| {
+        profile_type == "release"
+            || udids.iter().any(|x| x.eq_ignore_ascii_case(u.trim()))
+    });
+    Ok(ProfileInspection {
+        path: profile_path.to_string_lossy().into_owned(),
+        bundle_name,
+        profile_type,
+        udids,
+        valid_from,
+        valid_to,
+        device_authorized,
+    })
+}
+
+/// Discover bundled or host-installed `hdc`, `hap-sign-tool.jar`, `java`, `ipsw`,
+/// and prebuilt HAP/HSP templates without requiring DevEco Studio to be installed.
+pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
+    let pick_first = |candidates: &[PathBuf]| -> Option<String> {
+        candidates
+            .iter()
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    let mut bundled_roots = Vec::new();
+    if let Some(ref d) = exe_dir {
+        bundled_roots.push(d.join("toolchains"));
+        bundled_roots.push(d.join("../Resources/toolchains"));
+    }
+    if let Some(ws) = workspace_root {
+        bundled_roots.push(ws.join("tools/installer/resources/toolchains"));
+        bundled_roots.push(ws.join("artifacts/tools"));
+    }
+
+    let mut hdc_cands = Vec::new();
+    if let Ok(v) = std::env::var("HARMONIOS_HDC") {
+        hdc_cands.push(PathBuf::from(v));
+    }
+    for r in &bundled_roots {
+        hdc_cands.push(r.join("hdc"));
+        hdc_cands.push(r.join("hdc.exe"));
+    }
+    hdc_cands.push(PathBuf::from(
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc",
+    ));
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            hdc_cands.push(p.join("hdc"));
+        }
+    }
+
+    let mut sign_cands = Vec::new();
+    if let Ok(v) = std::env::var("HARMONIOS_SIGN_TOOL") {
+        sign_cands.push(PathBuf::from(v));
+    }
+    for r in &bundled_roots {
+        sign_cands.push(r.join("hap-sign-tool.jar"));
+        sign_cands.push(r.join("lib/hap-sign-tool.jar"));
+    }
+    sign_cands.push(PathBuf::from(
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/lib/hap-sign-tool.jar",
+    ));
+
+    let mut java_cands = Vec::new();
+    for r in &bundled_roots {
+        java_cands.push(r.join("jre/bin/java"));
+    }
+    java_cands.push(PathBuf::from(
+        "/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home/bin/java",
+    ));
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            java_cands.push(p.join("java"));
+        }
+    }
+
+    let mut ipsw_cands = Vec::new();
+    for r in &bundled_roots {
+        ipsw_cands.push(r.join("ipsw"));
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            ipsw_cands.push(p.join("ipsw"));
+        }
+    }
+
+    let mut launcher_cands = Vec::new();
+    let mut runtime_cands = Vec::new();
+    let mut cache_cands = Vec::new();
+    let mut guest_cands = Vec::new();
+
+    if let Some(ws) = workspace_root {
+        let tmpl = ws.join("tools/installer/resources/templates");
+        launcher_cands.push(tmpl.join("harmonios-unsigned.hap"));
+        launcher_cands.push(ws.join("harmonios/build/default/outputs/default/harmonios-default-unsigned.hap"));
+        launcher_cands.push(ws.join("harmonios/build/default/outputs/default/harmonios-default-signed.hap"));
+
+        runtime_cands.push(tmpl.join("hmruntime-unsigned.hsp"));
+        runtime_cands.push(ws.join("hmruntime/build/default/outputs/default/hmruntime-default-unsigned.hsp"));
+        runtime_cands.push(ws.join("hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp"));
+
+        cache_cands.push(tmpl.join("ioscache-template-unsigned.hsp"));
+        cache_cands.push(ws.join("ioscache/build/default/outputs/default/ioscache-default-signed.hsp"));
+
+        guest_cands.push(tmpl.join("guest-template-unsigned.hap"));
+        // Also scan any built guest HAP in apps/ as reusable template
+        if let Ok(rd) = fs::read_dir(ws.join("apps")) {
+            let mut built: Vec<PathBuf> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("guest_") {
+                        return None;
+                    }
+                    let unsigned = e
+                        .path()
+                        .join(format!("build/default/outputs/default/{name}-default-unsigned.hap"));
+                    if unsigned.is_file() {
+                        return Some(unsigned);
+                    }
+                    let signed = e
+                        .path()
+                        .join(format!("build/default/outputs/default/{name}-default-signed.hap"));
+                    if signed.is_file() {
+                        return Some(signed);
+                    }
+                    None
+                })
+                .collect();
+            built.sort();
+            guest_cands.extend(built);
+        }
+    }
+
+    ToolchainPaths {
+        hdc: pick_first(&hdc_cands),
+        hap_sign_tool_jar: pick_first(&sign_cands),
+        java: pick_first(&java_cands),
+        ipsw_cli: pick_first(&ipsw_cands),
+        launcher_template_hap: pick_first(&launcher_cands),
+        runtime_template_hsp: pick_first(&runtime_cands),
+        ioscache_template_hsp: pick_first(&cache_cands),
+        guest_template_hap: pick_first(&guest_cands),
+    }
+}
+
+/// Sign an unsigned `.hap` or `.hsp` using `hap-sign-tool.jar` (zero DevEco / zero `hvigorw`).
+pub fn sign_hap_or_hsp(
+    java_bin: &Path,
+    hap_sign_tool_jar: &Path,
+    signing: &SigningMaterial,
+    in_unsigned: &Path,
+    out_signed: &Path,
+) -> Result<String> {
+    if let Some(parent) = out_signed.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let output = Command::new(java_bin)
+        .arg("-jar")
+        .arg(hap_sign_tool_jar)
+        .args([
+            "sign-app",
+            "-mode",
+            "localSign",
+            "-keyAlias",
+            &signing.key_alias,
+            "-keyPwd",
+            &signing.key_pwd,
+            "-appCertFile",
+            &signing.app_cert_file,
+            "-profileFile",
+            &signing.profile_file,
+            "-profileSigned",
+            "1",
+            "-inFile",
+        ])
+        .arg(in_unsigned)
+        .args([
+            "-signAlg",
+            &signing.sign_alg,
+            "-keystoreFile",
+            &signing.keystore_file,
+            "-keystorePwd",
+            &signing.keystore_pwd,
+            "-outFile",
+        ])
+        .arg(out_signed)
+        .args([
+            "-compatibleVersion",
+            &signing.compatible_version.to_string(),
+            "-signCode",
+            "1",
+        ])
+        .output()
+        .map_err(|e| format!("failed to run hap-sign-tool: {e}"))?;
+
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !output.status.success() {
+        return Err(format!("hap-sign-tool failed: {}", combined.trim()));
+    }
+    Ok(combined)
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_module_name_keeps_exact_template_length() {
+        let m1 = make_fixed_module_name("Packing List", "org.harmonios.tasklist", "deadbeef01234567", 27).unwrap();
+        let m2 = make_fixed_module_name("A", "com.example.a", "0123456789abcdef", 27).unwrap();
+        let m3 = make_fixed_module_name("Very Long Chinese 中文 App Name!!!", "com.test.long", "fedcba9876543210", 27).unwrap();
+        for m in [&m1, &m2, &m3] {
+            assert_eq!(m.len(), 27, "name={m}");
+            assert!(m.starts_with("guest_"));
+            assert!(m.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
+        }
+        assert_ne!(m1, m2);
+    }
+
+    #[test]
+    fn patches_panda_abc_and_recomputes_adler32() {
+        let old = "guest_packing_list_1bc4f62d";
+        let new = "guest_my_demo_app__deadbeef";
+        assert_eq!(old.len(), new.len());
+        let mut abc = Vec::new();
+        abc.extend_from_slice(b"PANDA\x00\x00\x00");
+        abc.extend_from_slice(&0u32.to_le_bytes()); // placeholder checksum
+        abc.extend_from_slice(format!("L&{old}/src/main/ets/pages/AppRunner&;").as_bytes());
+        let init_sum = adler32(&abc[12..]);
+        abc[8..12].copy_from_slice(&init_sum.to_le_bytes());
+
+        let patched = patch_abc_bytes(&abc, old, new, None, None).unwrap();
+        assert!(patched.windows(new.len()).any(|w| w == new.as_bytes()));
+        assert!(!patched.windows(old.len()).any(|w| w == old.as_bytes()));
+        let stored = u32::from_le_bytes(patched[8..12].try_into().unwrap());
+        assert_eq!(stored, adler32(&patched[12..]));
+    }
+
+    #[test]
+    fn rewrites_restool_v2_resources_index_with_utf8_label() {
+        // Synthetic RestoolV2 with 2 entries: label (0x1b000005) and path (0x1b000002)
+        let mut res = vec![0u8; 152];
+        res[0..9].copy_from_slice(b"RestoolV2");
+        let data_off = 152u32;
+        res[136..140].copy_from_slice(&data_off.to_le_bytes());
+        let data_block_size = 12 + 2 * 20;
+        res.extend_from_slice(b"DATA");
+        res.extend_from_slice(&(data_block_size as u32).to_le_bytes());
+        res.extend_from_slice(&2u32.to_le_bytes());
+
+        let pool_start = data_off as usize + data_block_size;
+        let s0 = b"guest_packing_list_1bc4f62d/resources/base/media/foreground.png";
+        let s1 = b"Packing List";
+        let off0 = pool_start as u32;
+        let off1 = (pool_start + 2 + s0.len()) as u32;
+        // Entry 0: 0x1b000002 -> s0
+        res.extend_from_slice(&0x1b00_0002u32.to_le_bytes());
+        res.extend_from_slice(&20u32.to_le_bytes());
+        res.extend_from_slice(&1u32.to_le_bytes());
+        res.extend_from_slice(&0u32.to_le_bytes());
+        res.extend_from_slice(&off0.to_le_bytes());
+        // Entry 1: 0x1b000005 -> s1
+        res.extend_from_slice(&0x1b00_0005u32.to_le_bytes());
+        res.extend_from_slice(&20u32.to_le_bytes());
+        res.extend_from_slice(&1u32.to_le_bytes());
+        res.extend_from_slice(&0u32.to_le_bytes());
+        res.extend_from_slice(&off1.to_le_bytes());
+
+        res.extend_from_slice(&(s0.len() as u16).to_le_bytes());
+        res.extend_from_slice(s0);
+        res.extend_from_slice(&(s1.len() as u16).to_le_bytes());
+        res.extend_from_slice(s1);
+        let len = res.len() as u32;
+        res[128..132].copy_from_slice(&len.to_le_bytes());
+
+        let out = rewrite_resources_index(
+            &res,
+            "guest_packing_list_1bc4f62d",
+            "guest_custom_app___12345678",
+            "中文清单 App",
+        )
+        .unwrap();
+        let new_len = u32::from_le_bytes(out[128..132].try_into().unwrap()) as usize;
+        assert_eq!(new_len, out.len());
+        let label_off = u32::from_le_bytes(out[152 + 12 + 20 + 16..152 + 12 + 20 + 20].try_into().unwrap()) as usize;
+        let label_len = u16::from_le_bytes(out[label_off..label_off + 2].try_into().unwrap()) as usize;
+        assert_eq!(&out[label_off + 2..label_off + 2 + label_len], "中文清单 App".as_bytes());
+    }
+
+    #[test]
+    fn parses_p7b_embedded_json_profile() {
+        let dir = std::env::temp_dir().join(format!("hm-p7b-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("test.p7b");
+        let mut raw = vec![0x30, 0x82, 0x01, 0x00]; // fake DER prefix
+        raw.extend_from_slice(br#"{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.hamintosh"},"debug-info":{"device-ids":["UDID-AAA-111"]},"validity":{"not-before":1700000000,"not-after":1900000000}}"#);
+        raw.extend_from_slice(&[0x00, 0x01, 0x02]);
+        fs::write(&p, raw).unwrap();
+
+        let info = inspect_p7b_profile(&p, Some("UDID-AAA-111")).unwrap();
+        assert_eq!(info.bundle_name, "fun.oboard.hamintosh");
+        assert_eq!(info.device_authorized, Some(true));
+        let info2 = inspect_p7b_profile(&p, Some("OTHER-UDID")).unwrap();
+        assert_eq!(info2.device_authorized, Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires local iOS 27 dyld cache and built guest template HAP"]
+    fn repacks_real_guest_hap_with_pure_rust_elf64_no_hvigor_no_clang() {
+        let ws = super::super::root();
+        let tmpl = ws.join(
+            "apps/guest_packing_list_1bc4f62d/build/default/outputs/default/guest_packing_list_1bc4f62d-default-signed.hap",
+        );
+        let cache = ws.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e");
+        let app_dir = ws.join("apps/guest_packing_list_1bc4f62d/src/main/resources/rawfile/target/bundle");
+        // Stage a clean .app directory copy
+        let work = std::env::temp_dir().join(format!("hm-real-repack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        let fake_app = work.join("PackingListTest.app");
+        copy_dir_all(&app_dir, &fake_app).unwrap();
+        let out_hap = work.join("repacked-unsigned.hap");
+
+        let res = repack_guest_hap(
+            &tmpl,
+            &fake_app,
+            &cache,
+            "fun.oboard.hamintosh",
+            1000041,
+            &out_hap,
+        )
+        .unwrap();
+        assert!(res.pure_rust_elf);
+        assert!(res.target_so_bytes > 100_000);
+        assert_eq!(res.module_name.len(), 27);
+
+        // Verify the repacked HAP contents: patched ABC checksum, pure-Rust target .so, patched load_probe .so, RestoolV2 resources.index
+        let mut z = ZipArchive::new(File::open(&out_hap).unwrap()).unwrap();
+        let mut abc = Vec::new();
+        z.by_name("ets/modules.abc").unwrap().read_to_end(&mut abc).unwrap();
+        assert_eq!(u32::from_le_bytes(abc[8..12].try_into().unwrap()), adler32(&abc[12..]));
+        assert!(abc.windows(27).any(|w| w == res.module_name.as_bytes()));
+
+        let target_so_entry = format!("libs/arm64-v8a/libhm_target_{}.so", res.module_name);
+        let mut target_so = Vec::new();
+        z.by_name(&target_so_entry).unwrap().read_to_end(&mut target_so).unwrap();
+        assert_eq!(&target_so[0..4], b"\x7fELF");
+        let probe_so_entry = format!("libs/arm64-v8a/libhm_load_probe_{}.so", res.module_name);
+        let mut probe_so = Vec::new();
+        z.by_name(&probe_so_entry).unwrap().read_to_end(&mut probe_so).unwrap();
+        assert!(probe_so.windows(27).any(|w| w == res.module_name.as_bytes()));
+
+        // Dump the pure-Rust .so to a known path if requested by env var for llvm-readelf audit
+        if let Ok(dump) = std::env::var("HM_DUMP_PURE_RUST_SO") {
+            fs::write(dump, &target_so).unwrap();
+        }
+        let _ = fs::remove_dir_all(&work);
+    }
+}

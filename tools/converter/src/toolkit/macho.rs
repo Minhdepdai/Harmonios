@@ -1081,6 +1081,262 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     write(&out.join(format!("packed_{role}.ld")), ld)?;
     write_json(&out.join("layout.json"), &m)
 }
+
+/// Directly compile a Mach-O ARM64 executable into a HarmonyOS AArch64 ELF64
+/// shared library (`libhm_target_<module>.so`) using the pure-Rust ELF builder
+/// — zero `clang`, zero `ld.lld`, zero intermediate `.S`/`.h`/`.ld` files.
+pub fn build_target_elf_file(
+    input: &Path,
+    cache_path: &Path,
+    soname: &str,
+    out_so: &Path,
+) -> Result<serde_json::Value> {
+    let path = input.canonicalize().map_err(|e| e.to_string())?;
+    let b = read(&path)?;
+    let m = macho::parse(&b)?;
+    let f = macho::fixups::parse(&b, &m)?;
+    let s = audit(&b, &m, &f)?;
+
+    if m.architecture != "arm64"
+        || m.encrypted
+        || m.file_type != 2
+        || m.cpu_subtype & 0xffffff != 0
+    {
+        return Err("AOT target ELF requires unencrypted ARM64 Mach-O executable".into());
+    }
+    let mut segs = m
+        .segments
+        .iter()
+        .filter(|seg| seg.protection != 0 && seg.vm_size != 0)
+        .collect::<Vec<_>>();
+    segs.sort_by_key(|seg| seg.vm_address);
+    let text = segs.first().ok_or("missing segments")?;
+    if text.name != "__TEXT" || text.file_offset != 0 {
+        return Err("expected __TEXT first at file zero".into());
+    }
+    let base = text.vm_address;
+    let end = segs.iter().map(|seg| seg.vm_address + seg.vm_size).max().unwrap();
+    if end - base > 512 * 1024 * 1024 || m.entry_vm_address.is_none() {
+        return Err("unsupported span or entry".into());
+    }
+    let entry_offset = m.entry_vm_address.unwrap() - base;
+    let entry_original_word = if (entry_offset as usize) <= b.len().saturating_sub(4) {
+        cache::u32le(&b, entry_offset as usize)?
+    } else {
+        0
+    };
+    let replay_kind = entry_replay_kind(entry_original_word);
+    let entry_witness_installed = replay_kind != 0
+        && entry_offset >= m.slice_offset as u64 + text.file_offset
+        && entry_offset + 4 <= m.slice_offset as u64 + text.file_offset + text.file_size
+        && !s.addresses.iter().any(|(_, file, _, _)| *file == entry_offset);
+
+    let mut elf_segments = Vec::with_capacity(segs.len());
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.protection & 6 == 6 {
+            return Err("writable executable segment".into());
+        }
+        let mut seg_bytes = vec![0u8; seg.vm_size as usize];
+        if seg.file_size > 0 {
+            let src_start = m.slice_offset + seg.file_offset as usize;
+            let src_end = src_start + seg.file_size as usize;
+            let src = b
+                .get(src_start..src_end)
+                .ok_or("truncated Mach-O segment bytes")?;
+            seg_bytes[..src.len()].copy_from_slice(src);
+
+            let seg_file_start = m.slice_offset as u64 + seg.file_offset;
+            let seg_file_end = seg_file_start + seg.file_size;
+            for &(_, file, _, _) in &s.addresses {
+                if file >= seg_file_start && file + 4 <= seg_file_end {
+                    let rel = (file - seg_file_start) as usize;
+                    seg_bytes[rel..rel + 4].copy_from_slice(&VWT_ADDRESS_BRK.to_le_bytes());
+                }
+            }
+            if i == 0 && entry_witness_installed {
+                if entry_offset < seg_file_start || entry_offset + 4 > seg_file_end {
+                    return Err("entry witness site outside __TEXT".into());
+                }
+                let rel = (entry_offset - seg_file_start) as usize;
+                seg_bytes[rel..rel + 4].copy_from_slice(&0xd43f_ffc0u32.to_le_bytes());
+            }
+        }
+        elf_segments.push(super::elf_builder::TargetSegmentData {
+            offset: seg.vm_address - base,
+            vm_size: seg.vm_size,
+            protection: u64::from(seg.protection),
+            bytes: seg_bytes,
+        });
+    }
+
+    let c = cache::load(cache_path)?;
+    let ob = objc(&m, &f, &c)?;
+
+    let mut witnesses = Vec::with_capacity(s.witness.len());
+    for (slot, caller, lib, name) in &s.witness {
+        let t = cache::export(&c, lib, name, true)?;
+        witnesses.push((*slot, t, *caller));
+    }
+
+    let mut abi_refs = Vec::new();
+    for (slot, lib, name, diversity) in &s.protocols {
+        let t = if *diversity == 0x2e3f {
+            cache::value_witness_export(&c, lib, name)?
+        } else {
+            cache::export(&c, lib, name, true)?
+        };
+        abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
+    }
+    for &(slot, target, first, second) in &s.types {
+        abi_refs.push((slot, target, 0u64, first, second, 44678u64));
+    }
+    for (slot, target, kind, descriptor, _) in &s.local_vwt {
+        abi_refs.push((*slot, *target, 2u64, *kind, *descriptor, 11839u64));
+    }
+
+    let mut libraries = s
+        .protocols
+        .iter()
+        .map(|(_, lib, _, _)| lib.clone())
+        .collect::<BTreeSet<_>>();
+    libraries.insert("/usr/lib/swift/libswiftCore.dylib".into());
+    let selected_path = root().join("artifacts/ios27-aot/package.json");
+    if selected_path.is_file() {
+        if let Ok(selected) = super::json(&selected_path) {
+            if selected["primaryUUID"] == c.files[0].uuid {
+                for image in selected["demandImages"].as_array().into_iter().flatten() {
+                    if let Some(p) = image["path"].as_str() {
+                        libraries.insert(p.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    let mut auth_sites = vec![];
+    for library in libraries {
+        let Some(image) = c.images.iter().find(|i| i.path == library) else {
+            continue;
+        };
+        for sec in cache::image(&c, image.address)?.sections {
+            if sec.flags & 0x80000400 == 0 {
+                continue;
+            }
+            for offset in (0..sec.size).step_by(16 * 1024 * 1024) {
+                let start = offset.saturating_sub(12);
+                let end_s = (offset + 16 * 1024 * 1024 + 16).min(sec.size);
+                let code = cache::vm(&c, sec.address + start, (end_s - start) as usize)?;
+                for at in (12..code.len().saturating_sub(15)).step_by(4) {
+                    let checked = u32le(&code, at + 4)? == 0xaa1003f1
+                        && u32le(&code, at + 8)? == 0xdac147f1
+                        && u32le(&code, at + 12)? == 0xeb11021f;
+                    let witness = u32le(&code, at - 4)? == 0xf2e5c7f1;
+                    if u32le(&code, at)? == 0xdac11a30 && (checked || witness) {
+                        auth_sites.push((
+                            sec.address + start + at as u64 - c.preferred_base,
+                            u64le(&code, at - 12)?,
+                            u64le(&code, at - 4)?,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    auth_sites.sort();
+    auth_sites.dedup();
+
+    let mut objc_runtime_symbols = Vec::new();
+    for name in [
+        "_objc_getClass",
+        "_objc_allocateClassPair",
+        "_objc_registerClassPair",
+        "_class_addMethod",
+        "_object_getClass",
+        "_class_getName",
+        "_class_copyIvarList",
+        "_ivar_getName",
+        "_ivar_getOffset",
+        "_ivar_getTypeEncoding",
+        "_sel_registerName",
+        "_sel_getName",
+        "_class_addProtocol",
+        "_class_conformsToProtocol",
+        "_objc_getProtocol",
+        "_protocol_getName",
+        "_class_getMethodImplementation",
+        "_class_respondsToSelector",
+        "_class_copyMethodList",
+        "_method_getName",
+        "_method_getImplementation",
+        "_method_getTypeEncoding",
+        "_class_getSuperclass",
+        "_class_getInstanceMethod",
+        "_objc_copyProtocolList",
+        "_protocol_getMethodDescription",
+        "_objc_setExceptionPreprocessor",
+    ] {
+        let offset = cache::code_export(&c, "/usr/lib/libobjc.A.dylib", name)?;
+        objc_runtime_symbols.push((name.to_string(), offset));
+    }
+    objc_runtime_symbols.push((
+        "_free".to_string(),
+        cache::code_export(&c, "/usr/lib/system/libsystem_malloc.dylib", "_free")?,
+    ));
+    objc_runtime_symbols.push((
+        "_dlopen".to_string(),
+        cache::code_export(&c, "/usr/lib/system/libdyld.dylib", "_dlopen")?,
+    ));
+    objc_runtime_symbols.push((
+        "_dlsym".to_string(),
+        cache::code_export(&c, "/usr/lib/system/libdyld.dylib", "_dlsym")?,
+    ));
+
+    let idle_ranges = collect_runloop_extents(&c)?;
+    let uuid_hex = &c.files[0].uuid;
+    let mut uuid_bytes = [0u8; 16];
+    if uuid_hex.len() == 32 {
+        for i in 0..16 {
+            uuid_bytes[i] =
+                u8::from_str_radix(&uuid_hex[i * 2..i * 2 + 2], 16).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let elf_input = super::elf_builder::TargetElfInput {
+        span: end - base,
+        entry_offset,
+        entry_original_word,
+        entry_replay_kind: replay_kind,
+        entry_witness_installed: u32::from(entry_witness_installed),
+        entry_witness_instruction: 0xd43f_ffc0,
+        swift_vwt_address_brk: VWT_ADDRESS_BRK,
+        segments: elf_segments,
+        swift_vwt_address_sites: s.addresses.clone(),
+        swift_local_types: s.nominal.clone(),
+        swift_local_conformances: s.local.clone(),
+        swift_value_witness_loads: s.vwt.clone(),
+        swift_opaques: s.opaque.clone(),
+        swift_witnesses: witnesses,
+        swift_abi_references: abi_refs,
+        objc_runtime_symbols,
+        scene_idle_ranges: idle_ranges,
+        swift_abi_auth_sites: auth_sites,
+        objc_cache_uuid: uuid_bytes,
+        objc_pointers: ob,
+    };
+
+    let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
+    write(out_so, &elf_bytes)?;
+    Ok(serde_json::json!({
+        "soname": soname,
+        "output": out_so,
+        "elfBytes": elf_bytes.len(),
+        "imageSHA256": hash(&b),
+        "cacheUUID": uuid_hex,
+        "span": end - base,
+        "entryOffset": entry_offset,
+        "entryWitnessInstalled": entry_witness_installed,
+        "pureRustElf": true,
+    }))
+}
 pub(super) fn uuid(b: &[u8]) -> Result<String> {
     let n = u32le(b, 16)?;
     let mut p = 32;
