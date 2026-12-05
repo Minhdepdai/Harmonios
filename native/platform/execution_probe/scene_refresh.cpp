@@ -1,4 +1,6 @@
 #include "scene.h"
+#include "webkit_bridge.h"
+#include "jsvm_bridge.h"
 #include "../guest_registry.h"
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
@@ -1700,6 +1702,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }
     if (geometryChanged) updateLayer(window, true);
     updateLayer(view, true);
+    EnsureWebKitBridgeInstalled(*this);
+    EnsureJsvmBridgeInstalled(*this);
+    SyncWebViewGeometries(session, *this, window);
     // A guest tap may have mutated SwiftUI state through a control callback.
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.

@@ -66,6 +66,8 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/signal_router.cpp"
     "${HM_ROOT}/native/platform/execution_probe/syscall.cpp"
     "${HM_ROOT}/native/platform/execution_probe/text_editing.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/webkit_bridge.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/jsvm_bridge.cpp"
     "${HM_ROOT}/native/platform/execution_probe/workers.cpp"
 )
 

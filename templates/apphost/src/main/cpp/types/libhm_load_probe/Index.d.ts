@@ -104,6 +104,8 @@ export interface RuntimeExports {
   dispatchGuestSessionTouch: (handle: number, type: number, x: number, y: number) => boolean;
   getGuestSessionTextFocus: (handle: number) => boolean;
   dispatchGuestSessionText: (handle: number, operation: number, text: string, count: number) => boolean;
+  pollGuestSessionWebViews: (handle: number) => string;
+  postGuestSessionWebViewEvent: (handle: number, type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => boolean;
   runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
   getPrivateDiagnosticState: () => string;

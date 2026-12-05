@@ -212,6 +212,25 @@ bool hm_guest_registry_text_input(uint64_t id,int32_t operation,const std::strin
         hm_process_post_scene_event(session.g_activeProcess);
     return true;
 }
+std::string hm_guest_registry_poll_webviews(uint64_t id) {
+    auto record=Find(id);
+    if(!record || record->owner->session.stopRequested.load()) return {};
+    return hm::probe::PollSessionWebViewsJson(record->owner->session);
+}
+bool hm_guest_registry_webview_event(uint64_t id, const std::string &type, uint32_t webViewId,
+    uint32_t evalId, const std::string &arg1, const std::string &arg2, const std::string &arg3, uint32_t flags) {
+    auto record=Find(id);
+    if(!record || record->owner->session.stopRequested.load()) return false;
+    hm::probe::WebViewHostEvent ev;
+    ev.type = type;
+    ev.webViewId = webViewId;
+    ev.evalId = evalId;
+    ev.arg1 = arg1;
+    ev.arg2 = arg2;
+    ev.arg3 = arg3;
+    ev.flags = flags;
+    return hm::probe::EnqueueSessionWebViewEvent(record->owner->session, std::move(ev));
+}
 std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
     auto record=Find(id);if(!record)return "{\"found\":false}";
     auto &owner=*record->owner;auto &session=owner.session;

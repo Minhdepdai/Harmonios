@@ -938,6 +938,31 @@ napi_value GuestTextInput(napi_env env,napi_callback_info info) {
     }
     napi_get_boolean(env,hm_guest_registry_text_input(handle,operation,text,count),&result);return result;
 }
+napi_value GuestWebViewPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    return Text(env, hm_guest_registry_poll_webviews(handle));
+}
+napi_value GuestWebViewEvent(napi_env env, napi_callback_info info) {
+    size_t argc = 8; napi_value args[8], result; uint64_t handle = 0;
+    uint32_t webViewId = 0, evalId = 0, flags = 0;
+    std::string type, arg1, arg2, arg3;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 8 || !ReadGuestHandle(env, args[0], handle) || !ReadString(env, args[1], type) ||
+        napi_get_value_uint32(env, args[2], &webViewId) != napi_ok ||
+        napi_get_value_uint32(env, args[3], &evalId) != napi_ok ||
+        !ReadString(env, args[4], arg1) || !ReadString(env, args[5], arg2) ||
+        !ReadString(env, args[6], arg3) || napi_get_value_uint32(env, args[7], &flags) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Expected handle, type, webViewId, evalId, arg1, arg2, arg3, flags");
+        return nullptr;
+    }
+    napi_get_boolean(env, hm_guest_registry_webview_event(handle, type, webViewId, evalId, arg1, arg2, arg3, flags), &result);
+    return result;
+}
 
 // Liquid Glass switch (host Settings tab). Default OFF; applies to the
 // guest render path on the next frame without restarting the guest.
@@ -972,6 +997,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchGuestSessionTouch",nullptr,GuestRegistryTouch,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"getGuestSessionTextFocus",nullptr,GuestTextFocus,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"dispatchGuestSessionText",nullptr,GuestTextInput,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionWebViews",nullptr,GuestWebViewPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionWebViewEvent",nullptr,GuestWebViewEvent,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},

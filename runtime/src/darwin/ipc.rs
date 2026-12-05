@@ -621,7 +621,11 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             bytes,
             size,
             complex,
-        }) => (bytes, size as u32, complex),
+        }) => (bytes[..size].to_vec(), size as u32, complex),
+        Some(crate::mig::MigReply::LargeBuffer { bytes, complex }) => {
+            let size = bytes.len() as u32;
+            (bytes, size, complex)
+        }
         None => return None,
     };
     let reply_bits = if is_complex { 0x8000_1200 } else { 0x1200 };
@@ -3534,7 +3538,14 @@ mod tests {
         assert_eq!(word(&memory, 4), 36);
         assert_eq!(word(&memory, 32), 5);
         frame = request(&mut memory, local, 8);
-        memory[32..36].copy_from_slice(&1u32.to_le_bytes());
+        memory[32..36].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(message2(&process, &frame), None);
+        // HOST_BASIC_INFO (flavor 1, 12 natural_t words = 48 bytes payload -> 88-byte MIG reply)
+        frame = request(&mut memory, local, 12);
+        memory[32..36].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), 88);
+        assert_eq!(word(&memory, 32), 0);
+        assert_eq!(word(&memory, 36), 12);
     }
 }

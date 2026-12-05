@@ -1,0 +1,956 @@
+#include "jsvm_bridge.h"
+#include "scene.h"
+#include "session_state.h"
+#include "internal.h"
+#include <ark_runtime/jsvm.h>
+#include <dlfcn.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+namespace hm::probe {
+namespace {
+
+struct JsvmApi {
+    bool loaded = false;
+    bool available = false;
+    void *handle = nullptr;
+
+    decltype(&OH_JSVM_Init) Init = nullptr;
+    decltype(&OH_JSVM_GetVMInfo) GetVMInfo = nullptr;
+    decltype(&OH_JSVM_CreateVM) CreateVM = nullptr;
+    decltype(&OH_JSVM_DestroyVM) DestroyVM = nullptr;
+    decltype(&OH_JSVM_OpenVMScope) OpenVMScope = nullptr;
+    decltype(&OH_JSVM_CloseVMScope) CloseVMScope = nullptr;
+    decltype(&OH_JSVM_CreateEnv) CreateEnv = nullptr;
+    decltype(&OH_JSVM_DestroyEnv) DestroyEnv = nullptr;
+    decltype(&OH_JSVM_OpenEnvScope) OpenEnvScope = nullptr;
+    decltype(&OH_JSVM_CloseEnvScope) CloseEnvScope = nullptr;
+    decltype(&OH_JSVM_OpenHandleScope) OpenHandleScope = nullptr;
+    decltype(&OH_JSVM_CloseHandleScope) CloseHandleScope = nullptr;
+    decltype(&OH_JSVM_CreateStringUtf8) CreateStringUtf8 = nullptr;
+    decltype(&OH_JSVM_CreateDouble) CreateDouble = nullptr;
+    decltype(&OH_JSVM_GetBoolean) GetBoolean = nullptr;
+    decltype(&OH_JSVM_GetNull) GetNull = nullptr;
+    decltype(&OH_JSVM_GetUndefined) GetUndefined = nullptr;
+    decltype(&OH_JSVM_CompileScript) CompileScript = nullptr;
+    decltype(&OH_JSVM_RunScript) RunScript = nullptr;
+    decltype(&OH_JSVM_Typeof) Typeof = nullptr;
+    decltype(&OH_JSVM_IsArray) IsArray = nullptr;
+    decltype(&OH_JSVM_GetValueBool) GetValueBool = nullptr;
+    decltype(&OH_JSVM_GetValueDouble) GetValueDouble = nullptr;
+    decltype(&OH_JSVM_GetValueStringUtf8) GetValueStringUtf8 = nullptr;
+    decltype(&OH_JSVM_CoerceToString) CoerceToString = nullptr;
+    decltype(&OH_JSVM_JsonStringify) JsonStringify = nullptr;
+    decltype(&OH_JSVM_JsonParse) JsonParse = nullptr;
+    decltype(&OH_JSVM_GetGlobal) GetGlobal = nullptr;
+    decltype(&OH_JSVM_SetNamedProperty) SetNamedProperty = nullptr;
+    decltype(&OH_JSVM_GetNamedProperty) GetNamedProperty = nullptr;
+    decltype(&OH_JSVM_GetAndClearLastException) GetAndClearLastException = nullptr;
+};
+
+JsvmApi gJsvmApi;
+std::once_flag gJsvmInitOnce;
+
+bool EnsureJsvmApiReady()
+{
+    std::call_once(gJsvmInitOnce, [] {
+        gJsvmApi.loaded = true;
+        gJsvmApi.handle = dlopen("libjsvm.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!gJsvmApi.handle) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosJSVM",
+                "dlopen(libjsvm.so) failed: %{public}s", dlerror());
+            return;
+        }
+#define LOAD_SYM(field, sym) \
+        gJsvmApi.field = reinterpret_cast<decltype(gJsvmApi.field)>(dlsym(gJsvmApi.handle, #sym)); \
+        if (!gJsvmApi.field) { \
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosJSVM", "missing symbol " #sym); \
+            return; \
+        }
+        LOAD_SYM(Init, OH_JSVM_Init);
+        LOAD_SYM(GetVMInfo, OH_JSVM_GetVMInfo);
+        LOAD_SYM(CreateVM, OH_JSVM_CreateVM);
+        LOAD_SYM(DestroyVM, OH_JSVM_DestroyVM);
+        LOAD_SYM(OpenVMScope, OH_JSVM_OpenVMScope);
+        LOAD_SYM(CloseVMScope, OH_JSVM_CloseVMScope);
+        LOAD_SYM(CreateEnv, OH_JSVM_CreateEnv);
+        LOAD_SYM(DestroyEnv, OH_JSVM_DestroyEnv);
+        LOAD_SYM(OpenEnvScope, OH_JSVM_OpenEnvScope);
+        LOAD_SYM(CloseEnvScope, OH_JSVM_CloseEnvScope);
+        LOAD_SYM(OpenHandleScope, OH_JSVM_OpenHandleScope);
+        LOAD_SYM(CloseHandleScope, OH_JSVM_CloseHandleScope);
+        LOAD_SYM(CreateStringUtf8, OH_JSVM_CreateStringUtf8);
+        LOAD_SYM(CreateDouble, OH_JSVM_CreateDouble);
+        LOAD_SYM(GetBoolean, OH_JSVM_GetBoolean);
+        LOAD_SYM(GetNull, OH_JSVM_GetNull);
+        LOAD_SYM(GetUndefined, OH_JSVM_GetUndefined);
+        LOAD_SYM(CompileScript, OH_JSVM_CompileScript);
+        LOAD_SYM(RunScript, OH_JSVM_RunScript);
+        LOAD_SYM(Typeof, OH_JSVM_Typeof);
+        LOAD_SYM(IsArray, OH_JSVM_IsArray);
+        LOAD_SYM(GetValueBool, OH_JSVM_GetValueBool);
+        LOAD_SYM(GetValueDouble, OH_JSVM_GetValueDouble);
+        LOAD_SYM(GetValueStringUtf8, OH_JSVM_GetValueStringUtf8);
+        LOAD_SYM(CoerceToString, OH_JSVM_CoerceToString);
+        LOAD_SYM(JsonStringify, OH_JSVM_JsonStringify);
+        LOAD_SYM(JsonParse, OH_JSVM_JsonParse);
+        LOAD_SYM(GetGlobal, OH_JSVM_GetGlobal);
+        LOAD_SYM(SetNamedProperty, OH_JSVM_SetNamedProperty);
+        LOAD_SYM(GetNamedProperty, OH_JSVM_GetNamedProperty);
+        LOAD_SYM(GetAndClearLastException, OH_JSVM_GetAndClearLastException);
+#undef LOAD_SYM
+        const JSVM_Status initStatus = gJsvmApi.Init(nullptr);
+        JSVM_VMInfo vmInfo {};
+        const JSVM_Status infoStatus = gJsvmApi.GetVMInfo(&vmInfo);
+        gJsvmApi.available = true;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosJSVM",
+            "HarmonyOS JSVM ready init=%{public}d info=%{public}d engine=%{public}s version=%{public}s api=%{public}u",
+            int(initStatus), int(infoStatus),
+            vmInfo.engine ? vmInfo.engine : "unknown",
+            vmInfo.version ? vmInfo.version : "unknown",
+            vmInfo.apiVersion);
+    });
+    return gJsvmApi.available;
+}
+
+enum class JsvmValKind : int32_t {
+    Undefined = 0,
+    Null = 1,
+    Boolean = 2,
+    Number = 3,
+    String = 4,
+    Object = 5,
+    Array = 6,
+};
+
+struct HMValueRecord {
+    JsvmValKind kind = JsvmValKind::Undefined;
+    bool boolVal = false;
+    double numVal = NAN;
+    std::string strVal;
+    void *objRetained = nullptr;
+    void *context = nullptr;
+};
+
+struct JsvmContextEntry {
+    JSVM_VM vm = nullptr;
+    JSVM_Env env = nullptr;
+    std::thread::id ownerThread {};
+    void *exceptionRetained = nullptr;
+    void *exceptionHandlerRetained = nullptr;
+    void *nameRetained = nullptr;
+};
+
+struct JsvmBridgeGlobals {
+    std::mutex mutex;
+    uint64_t cacheBase = 0;
+    bool installed = false;
+    void *nsObjectInit = nullptr;
+    void *nsObjectDealloc = nullptr;
+    void *hmValueClass = nullptr;
+    std::unordered_map<void *, JsvmContextEntry> contexts;
+    std::unordered_map<void *, HMValueRecord> values;
+};
+
+JsvmBridgeGlobals gJsvm;
+thread_local JSVM_VM gThreadVm = nullptr;
+
+std::string GuestNSStringToUtf8(const GuestSceneCalls &calls, void *nsStr)
+{
+    if (!nsStr) return {};
+    const auto *utf8 = reinterpret_cast<const char *>(calls.callObject(nsStr, "UTF8String"));
+    return utf8 ? std::string(utf8) : std::string();
+}
+
+void *Utf8ToGuestNSString(const GuestSceneCalls &calls, const std::string &str)
+{
+    void *nsStringCls = calls.getClass("NSString");
+    if (!nsStringCls) return nullptr;
+    void *imp = calls.lookup(nsStringCls, "stringWithUTF8String:");
+    if (!imp) return nullptr;
+    using Fn = void *(*)(void *, void *, const char *);
+    return reinterpret_cast<Fn>(imp)(nsStringCls, calls.selector("stringWithUTF8String:"), str.c_str());
+}
+
+void *MakeNSNumberDouble(const GuestSceneCalls &calls, double v)
+{
+    void *cls = calls.getClass("NSNumber");
+    if (!cls) return nullptr;
+    void *imp = calls.lookup(cls, "numberWithDouble:");
+    if (!imp) return nullptr;
+    using Fn = void *(*)(void *, void *, double);
+    return reinterpret_cast<Fn>(imp)(cls, calls.selector("numberWithDouble:"), v);
+}
+
+void *MakeNSNumberBool(const GuestSceneCalls &calls, bool v)
+{
+    void *cls = calls.getClass("NSNumber");
+    if (!cls) return nullptr;
+    void *imp = calls.lookup(cls, "numberWithBool:");
+    if (!imp) return nullptr;
+    using Fn = void *(*)(void *, void *, bool);
+    return reinterpret_cast<Fn>(imp)(cls, calls.selector("numberWithBool:"), v);
+}
+
+std::string JsvmValueToUtf8(JSVM_Env env, JSVM_Value val)
+{
+    size_t len = 0;
+    if (gJsvmApi.GetValueStringUtf8(env, val, nullptr, 0, &len) != JSVM_OK) return {};
+    std::string out(len, '\0');
+    size_t copied = 0;
+    if (gJsvmApi.GetValueStringUtf8(env, val, out.data(), len + 1, &copied) != JSVM_OK) return {};
+    out.resize(copied);
+    return out;
+}
+
+bool LookupHMValue(void *self, HMValueRecord &out)
+{
+    std::lock_guard<std::mutex> lock(gJsvm.mutex);
+    auto it = gJsvm.values.find(self);
+    if (it == gJsvm.values.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void *HMValInit(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (gJsvm.nsObjectInit) {
+        return reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+    }
+    return self;
+}
+
+void HMValDealloc(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    void *toRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.values.find(self);
+        if (it != gJsvm.values.end()) {
+            toRelease = it->second.objRetained;
+            gJsvm.values.erase(it);
+        }
+    }
+    if (toRelease) {
+        GuestSceneCalls calls;
+        calls.callObject(toRelease, "release");
+    }
+    if (gJsvm.nsObjectDealloc) {
+        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+    }
+}
+
+void *HMValContext(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) ? r.context : nullptr; }
+bool HMValIsUndefined(void *self, void *) { GuestX18Guard g; HMValueRecord r; return !LookupHMValue(self, r) || r.kind == JsvmValKind::Undefined; }
+bool HMValIsNull(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) && r.kind == JsvmValKind::Null; }
+bool HMValIsBoolean(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) && r.kind == JsvmValKind::Boolean; }
+bool HMValIsNumber(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) && r.kind == JsvmValKind::Number; }
+bool HMValIsString(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) && r.kind == JsvmValKind::String; }
+bool HMValIsArray(void *self, void *) { GuestX18Guard g; HMValueRecord r; return LookupHMValue(self, r) && r.kind == JsvmValKind::Array; }
+bool HMValIsObject(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    return LookupHMValue(self, r) && (r.kind == JsvmValKind::Object || r.kind == JsvmValKind::Array);
+}
+
+void *HMValToObject(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r) || !r.objRetained) return nullptr;
+    GuestSceneCalls calls;
+    return calls.callObject(calls.callObject(r.objRetained, "retain"), "autorelease");
+}
+
+void *HMValToString(void *self, void *)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r)) return Utf8ToGuestNSString(calls, "undefined");
+    return Utf8ToGuestNSString(calls, r.strVal);
+}
+
+double HMValToDouble(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r)) return NAN;
+    if (r.kind == JsvmValKind::Null) return 0.0;
+    if (r.kind == JsvmValKind::Boolean) return r.boolVal ? 1.0 : 0.0;
+    if (r.kind == JsvmValKind::Number) return r.numVal;
+    if (r.kind == JsvmValKind::String) {
+        char *end = nullptr;
+        const double v = std::strtod(r.strVal.c_str(), &end);
+        return (end && end != r.strVal.c_str()) ? v : NAN;
+    }
+    return NAN;
+}
+
+int32_t HMValToInt32(void *self, void *)
+{
+    const double d = HMValToDouble(self, nullptr);
+    if (!std::isfinite(d) || d == 0.0) return 0;
+    return static_cast<int32_t>(static_cast<int64_t>(std::trunc(d)));
+}
+
+uint32_t HMValToUInt32(void *self, void *)
+{
+    const double d = HMValToDouble(self, nullptr);
+    if (!std::isfinite(d) || d == 0.0) return 0;
+    return static_cast<uint32_t>(static_cast<int64_t>(std::trunc(d)));
+}
+
+bool HMValToBool(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r)) return false;
+    switch (r.kind) {
+        case JsvmValKind::Undefined:
+        case JsvmValKind::Null: return false;
+        case JsvmValKind::Boolean: return r.boolVal;
+        case JsvmValKind::Number: return std::isfinite(r.numVal) && r.numVal != 0.0;
+        case JsvmValKind::String: return !r.strVal.empty();
+        case JsvmValKind::Object:
+        case JsvmValKind::Array: return true;
+    }
+    return false;
+}
+
+void *HMValToNumber(void *self, void *)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    return MakeNSNumberDouble(calls, HMValToDouble(self, nullptr));
+}
+
+void *HMValToArray(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r) || r.kind != JsvmValKind::Array || !r.objRetained) return nullptr;
+    GuestSceneCalls calls;
+    return calls.callObject(calls.callObject(r.objRetained, "retain"), "autorelease");
+}
+
+void *HMValToDictionary(void *self, void *)
+{
+    GuestX18Guard g;
+    HMValueRecord r;
+    if (!LookupHMValue(self, r) || r.kind != JsvmValKind::Object || !r.objRetained) return nullptr;
+    GuestSceneCalls calls;
+    return calls.callObject(calls.callObject(r.objRetained, "retain"), "autorelease");
+}
+
+void *EnsureHMValueClass(GuestSceneCalls &calls)
+{
+    if (gJsvm.hmValueClass) return gJsvm.hmValueClass;
+    if (void *existing = calls.getClass("HMJSVMValue")) {
+        gJsvm.hmValueClass = existing;
+        return existing;
+    }
+    void *superCls = calls.getClass("JSValue");
+    if (!superCls) superCls = calls.getClass("NSObject");
+    if (!superCls) return nullptr;
+
+    using AllocClassFn = void *(*)(void *, const char *, size_t);
+    using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+    using RegisterClassFn = void (*)(void *);
+    const auto allocClass = reinterpret_cast<AllocClassFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto regClass = reinterpret_cast<RegisterClassFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    if (!allocClass || !addMethod || !regClass) return nullptr;
+
+    void *cls = allocClass(superCls, "HMJSVMValue", 0);
+    if (!cls) return nullptr;
+    addMethod(cls, calls.selector("init"), reinterpret_cast<void *>(&HMValInit), "@@:");
+    addMethod(cls, calls.selector("dealloc"), reinterpret_cast<void *>(&HMValDealloc), "v@:");
+    addMethod(cls, calls.selector("context"), reinterpret_cast<void *>(&HMValContext), "@@:");
+    addMethod(cls, calls.selector("isUndefined"), reinterpret_cast<void *>(&HMValIsUndefined), "B@:");
+    addMethod(cls, calls.selector("isNull"), reinterpret_cast<void *>(&HMValIsNull), "B@:");
+    addMethod(cls, calls.selector("isBoolean"), reinterpret_cast<void *>(&HMValIsBoolean), "B@:");
+    addMethod(cls, calls.selector("isNumber"), reinterpret_cast<void *>(&HMValIsNumber), "B@:");
+    addMethod(cls, calls.selector("isString"), reinterpret_cast<void *>(&HMValIsString), "B@:");
+    addMethod(cls, calls.selector("isObject"), reinterpret_cast<void *>(&HMValIsObject), "B@:");
+    addMethod(cls, calls.selector("isArray"), reinterpret_cast<void *>(&HMValIsArray), "B@:");
+    addMethod(cls, calls.selector("toBool"), reinterpret_cast<void *>(&HMValToBool), "B@:");
+    addMethod(cls, calls.selector("toInt32"), reinterpret_cast<void *>(&HMValToInt32), "i@:");
+    addMethod(cls, calls.selector("toUInt32"), reinterpret_cast<void *>(&HMValToUInt32), "I@:");
+    addMethod(cls, calls.selector("toDouble"), reinterpret_cast<void *>(&HMValToDouble), "d@:");
+    addMethod(cls, calls.selector("toNumber"), reinterpret_cast<void *>(&HMValToNumber), "@@:");
+    addMethod(cls, calls.selector("toString"), reinterpret_cast<void *>(&HMValToString), "@@:");
+    addMethod(cls, calls.selector("description"), reinterpret_cast<void *>(&HMValToString), "@@:");
+    addMethod(cls, calls.selector("toObject"), reinterpret_cast<void *>(&HMValToObject), "@@:");
+    addMethod(cls, calls.selector("toArray"), reinterpret_cast<void *>(&HMValToArray), "@@:");
+    addMethod(cls, calls.selector("toDictionary"), reinterpret_cast<void *>(&HMValToDictionary), "@@:");
+    regClass(cls);
+    gJsvm.hmValueClass = cls;
+    return cls;
+}
+
+void *CreateHMValue(GuestSceneCalls &calls, void *jsContext, HMValueRecord rec)
+{
+    void *cls = EnsureHMValueClass(calls);
+    if (!cls) return nullptr;
+    void *raw = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    if (!raw) return nullptr;
+    if (rec.objRetained) calls.callObject(rec.objRetained, "retain");
+    rec.context = jsContext;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        gJsvm.values[raw] = std::move(rec);
+    }
+    return calls.callObject(raw, "autorelease");
+}
+
+void *CreateUndefinedHMValue(GuestSceneCalls &calls, void *jsContext)
+{
+    HMValueRecord rec;
+    rec.kind = JsvmValKind::Undefined;
+    rec.strVal = "undefined";
+    return CreateHMValue(calls, jsContext, std::move(rec));
+}
+
+JsvmContextEntry GetOrCreateJsvmContext(void *jsContext)
+{
+    if (!jsContext || !EnsureJsvmApiReady()) return {};
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(jsContext);
+        if (it != gJsvm.contexts.end()) return it->second;
+    }
+
+    if (!gThreadVm) {
+        JSVM_CreateVMOptions opts {};
+        if (gJsvmApi.CreateVM(&opts, &gThreadVm) != JSVM_OK || !gThreadVm) {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosJSVM", "OH_JSVM_CreateVM failed");
+            return {};
+        }
+    }
+    JSVM_VMScope vmScope = nullptr;
+    if (gJsvmApi.OpenVMScope(gThreadVm, &vmScope) != JSVM_OK) return {};
+    JSVM_Env env = nullptr;
+    const JSVM_Status st = gJsvmApi.CreateEnv(gThreadVm, 0, nullptr, &env);
+    gJsvmApi.CloseVMScope(gThreadVm, vmScope);
+    if (st != JSVM_OK || !env) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosJSVM", "OH_JSVM_CreateEnv failed st=%{public}d", int(st));
+        return {};
+    }
+    JsvmContextEntry entry {};
+    entry.vm = gThreadVm;
+    entry.env = env;
+    entry.ownerThread = std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        gJsvm.contexts[jsContext] = entry;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosJSVM",
+        "Created HarmonyOS JSVM env=%{public}p for JSContext=%{public}p", env, jsContext);
+    return entry;
+}
+
+void *JsvmValueToGuestJSValue(GuestSceneCalls &calls, void *jsContext, JSVM_Env env, JSVM_Value val)
+{
+    JSVM_ValueType type = JSVM_UNDEFINED;
+    if (gJsvmApi.Typeof(env, val, &type) != JSVM_OK) {
+        return CreateUndefinedHMValue(calls, jsContext);
+    }
+    std::string coercedStr;
+    JSVM_Value strVal = nullptr;
+    if (gJsvmApi.CoerceToString(env, val, &strVal) == JSVM_OK && strVal) {
+        coercedStr = JsvmValueToUtf8(env, strVal);
+    }
+    HMValueRecord rec;
+    rec.strVal = coercedStr;
+    switch (type) {
+        case JSVM_UNDEFINED:
+            rec.kind = JsvmValKind::Undefined;
+            rec.strVal = "undefined";
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        case JSVM_NULL: {
+            void *nsNullCls = calls.getClass("NSNull");
+            rec.kind = JsvmValKind::Null;
+            rec.numVal = 0.0;
+            rec.strVal = "null";
+            rec.objRetained = nsNullCls ? calls.callObject(nsNullCls, "null") : nullptr;
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        }
+        case JSVM_BOOLEAN: {
+            bool b = false;
+            gJsvmApi.GetValueBool(env, val, &b);
+            rec.kind = JsvmValKind::Boolean;
+            rec.boolVal = b;
+            rec.numVal = b ? 1.0 : 0.0;
+            rec.strVal = b ? "true" : "false";
+            rec.objRetained = MakeNSNumberBool(calls, b);
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        }
+        case JSVM_NUMBER: {
+            double d = 0.0;
+            gJsvmApi.GetValueDouble(env, val, &d);
+            rec.kind = JsvmValKind::Number;
+            rec.numVal = d;
+            rec.boolVal = std::isfinite(d) && d != 0.0;
+            rec.objRetained = MakeNSNumberDouble(calls, d);
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        }
+        case JSVM_STRING: {
+            const std::string s = JsvmValueToUtf8(env, val);
+            rec.kind = JsvmValKind::String;
+            rec.strVal = s;
+            rec.objRetained = Utf8ToGuestNSString(calls, s);
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        }
+        case JSVM_OBJECT: {
+            bool isArr = false;
+            gJsvmApi.IsArray(env, val, &isArr);
+            rec.kind = isArr ? JsvmValKind::Array : JsvmValKind::Object;
+            JSVM_Value jsonVal = nullptr;
+            if (gJsvmApi.JsonStringify(env, val, &jsonVal) == JSVM_OK && jsonVal) {
+                const std::string jsonStr = JsvmValueToUtf8(env, jsonVal);
+                void *nsDataCls = calls.getClass("NSData");
+                void *jsonCls = calls.getClass("NSJSONSerialization");
+                if (nsDataCls && jsonCls && !jsonStr.empty()) {
+                    using DataWithBytesFn = void *(*)(void *, void *, const void *, unsigned long);
+                    using ParseFn = void *(*)(void *, void *, void *, uint64_t, void **);
+                    void *dataImp = calls.lookup(nsDataCls, "dataWithBytes:length:");
+                    void *jsonImp = calls.lookup(jsonCls, "JSONObjectWithData:options:error:");
+                    if (dataImp && jsonImp) {
+                        void *data = reinterpret_cast<DataWithBytesFn>(dataImp)(
+                            nsDataCls, calls.selector("dataWithBytes:length:"), jsonStr.data(), jsonStr.size());
+                        void *err = nullptr;
+                        rec.objRetained = data ? reinterpret_cast<ParseFn>(jsonImp)(
+                            jsonCls, calls.selector("JSONObjectWithData:options:error:"), data, 4ULL, &err) : nullptr;
+                    }
+                }
+            }
+            return CreateHMValue(calls, jsContext, std::move(rec));
+        }
+        default:
+            rec.kind = JsvmValKind::Undefined;
+            return CreateHMValue(calls, jsContext, std::move(rec));
+    }
+}
+
+void *EvaluateWithJsvm(void *self, void *scriptObj)
+{
+    GuestSceneCalls calls;
+    const auto entry = GetOrCreateJsvmContext(self);
+    if (!entry.vm || !entry.env) return CreateUndefinedHMValue(calls, self);
+    const std::string code = GuestNSStringToUtf8(calls, scriptObj);
+
+    JSVM_VMScope vmScope = nullptr;
+    if (gJsvmApi.OpenVMScope(entry.vm, &vmScope) != JSVM_OK) return CreateUndefinedHMValue(calls, self);
+    JSVM_EnvScope envScope = nullptr;
+    if (gJsvmApi.OpenEnvScope(entry.env, &envScope) != JSVM_OK) {
+        gJsvmApi.CloseVMScope(entry.vm, vmScope);
+        return CreateUndefinedHMValue(calls, self);
+    }
+    JSVM_HandleScope handleScope = nullptr;
+    gJsvmApi.OpenHandleScope(entry.env, &handleScope);
+
+    void *guestResult = nullptr;
+    JSVM_Value jsSrc = nullptr;
+    JSVM_Script compiled = nullptr;
+    JSVM_Value jsVal = nullptr;
+    bool cacheRejected = false;
+    JSVM_Status st = gJsvmApi.CreateStringUtf8(entry.env, code.data(), code.size(), &jsSrc);
+    if (st == JSVM_OK) {
+        st = gJsvmApi.CompileScript(entry.env, jsSrc, nullptr, 0, false, &cacheRejected, &compiled);
+    }
+    if (st == JSVM_OK) {
+        st = gJsvmApi.RunScript(entry.env, compiled, &jsVal);
+    }
+    if (st == JSVM_OK && jsVal) {
+        guestResult = JsvmValueToGuestJSValue(calls, self, entry.env, jsVal);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosJSVM",
+            "Evaluated script len=%{public}zu via HarmonyOS V8 JSVM ok", code.size());
+    } else {
+        JSVM_Value exc = nullptr;
+        std::string errMsg = "JSVM execution error";
+        if (gJsvmApi.GetAndClearLastException(entry.env, &exc) == JSVM_OK && exc) {
+            JSVM_Value msgProp = nullptr;
+            if (gJsvmApi.GetNamedProperty(entry.env, exc, "message", &msgProp) == JSVM_OK && msgProp) {
+                JSVM_ValueType mt = JSVM_UNDEFINED;
+                if (gJsvmApi.Typeof(entry.env, msgProp, &mt) == JSVM_OK && mt == JSVM_STRING) {
+                    errMsg = JsvmValueToUtf8(entry.env, msgProp);
+                }
+            }
+        }
+        HMValueRecord errRec;
+        errRec.kind = JsvmValKind::String;
+        errRec.strVal = errMsg;
+        errRec.objRetained = Utf8ToGuestNSString(calls, errMsg);
+        void *errVal = CreateHMValue(calls, self, std::move(errRec));
+        if (errVal) calls.callObject(errVal, "retain");
+        void *oldExc = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(gJsvm.mutex);
+            auto it = gJsvm.contexts.find(self);
+            if (it != gJsvm.contexts.end()) {
+                oldExc = it->second.exceptionRetained;
+                it->second.exceptionRetained = errVal;
+            }
+        }
+        if (oldExc) calls.callObject(oldExc, "release");
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosJSVM",
+            "JSVM exception: %{public}s", errMsg.c_str());
+        guestResult = CreateUndefinedHMValue(calls, self);
+    }
+
+    if (handleScope) gJsvmApi.CloseHandleScope(entry.env, handleScope);
+    gJsvmApi.CloseEnvScope(entry.env, envScope);
+    gJsvmApi.CloseVMScope(entry.vm, vmScope);
+    return guestResult;
+}
+
+void *HookJSVirtualMachineInit(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (gJsvm.nsObjectInit) {
+        return reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+    }
+    return self;
+}
+
+void HookJSVirtualMachineDealloc(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (gJsvm.nsObjectDealloc) {
+        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+    }
+}
+
+void *HookJSContextInit(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (gJsvm.nsObjectInit) {
+        self = reinterpret_cast<void *(*)(void *, void *)>(gJsvm.nsObjectInit)(self, sel);
+    }
+    if (self) GetOrCreateJsvmContext(self);
+    return self;
+}
+
+void *HookJSContextInitWithVM(void *self, void *sel, void *)
+{
+    return HookJSContextInit(self, sel);
+}
+
+void *HookJSContextEvaluateScript(void *self, void *, void *scriptObj)
+{
+    GuestX18Guard x18Guard;
+    return EvaluateWithJsvm(self, scriptObj);
+}
+
+void *HookJSContextEvaluateScriptWithURL(void *self, void *, void *scriptObj, void *)
+{
+    GuestX18Guard x18Guard;
+    return EvaluateWithJsvm(self, scriptObj);
+}
+
+void HookJSContextSetObjectForKeyedSubscript(void *self, void *, void *obj, void *keyObj)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    const auto entry = GetOrCreateJsvmContext(self);
+    if (!entry.vm || !entry.env || !keyObj) return;
+    const std::string key = GuestNSStringToUtf8(calls, keyObj);
+    if (key.empty()) return;
+
+    JSVM_VMScope vmScope = nullptr;
+    if (gJsvmApi.OpenVMScope(entry.vm, &vmScope) != JSVM_OK) return;
+    JSVM_EnvScope envScope = nullptr;
+    if (gJsvmApi.OpenEnvScope(entry.env, &envScope) == JSVM_OK) {
+        JSVM_HandleScope hs = nullptr;
+        gJsvmApi.OpenHandleScope(entry.env, &hs);
+        JSVM_Value global = nullptr;
+        JSVM_Value val = nullptr;
+        bool synced = false;
+        if (gJsvmApi.GetGlobal(entry.env, &global) == JSVM_OK && global) {
+            if (!obj) {
+                synced = gJsvmApi.GetNull(entry.env, &val) == JSVM_OK;
+            } else {
+                const char *clsName = calls.getClassName(calls.getObjectClass(obj));
+                if (clsName && std::strstr(clsName, "String")) {
+                    const std::string s = GuestNSStringToUtf8(calls, obj);
+                    synced = gJsvmApi.CreateStringUtf8(entry.env, s.data(), s.size(), &val) == JSVM_OK;
+                } else if (clsName && std::strstr(clsName, "Number")) {
+                    if (std::strstr(clsName, "Boolean")) {
+                        bool b = calls.callCount(obj, "boolValue") != 0;
+                        synced = gJsvmApi.GetBoolean(entry.env, b, &val) == JSVM_OK;
+                    } else if (void *imp = calls.lookup(obj, "doubleValue")) {
+                        double d = reinterpret_cast<double (*)(void *, void *)>(imp)(obj, calls.selector("doubleValue"));
+                        synced = gJsvmApi.CreateDouble(entry.env, d, &val) == JSVM_OK;
+                    }
+                } else if (clsName && (std::strstr(clsName, "Array") || std::strstr(clsName, "Dictionary"))) {
+                    void *jsonCls = calls.getClass("NSJSONSerialization");
+                    if (jsonCls) {
+                        if (void *imp = calls.lookup(jsonCls, "dataWithJSONObject:options:error:")) {
+                            void *err = nullptr;
+                            using SerializeFn = void *(*)(void *, void *, void *, uint64_t, void **);
+                            void *data = reinterpret_cast<SerializeFn>(imp)(
+                                jsonCls, calls.selector("dataWithJSONObject:options:error:"), obj, 0ULL, &err);
+                            if (data) {
+                                const char *bytes = reinterpret_cast<const char *>(calls.callObject(data, "bytes"));
+                                const auto len = calls.callCount(data, "length");
+                                JSVM_Value jstr = nullptr;
+                                if (bytes && gJsvmApi.CreateStringUtf8(entry.env, bytes, len, &jstr) == JSVM_OK) {
+                                    synced = gJsvmApi.JsonParse(entry.env, jstr, &val) == JSVM_OK;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (synced && val) {
+                gJsvmApi.SetNamedProperty(entry.env, global, key.c_str(), val);
+            }
+        }
+        if (hs) gJsvmApi.CloseHandleScope(entry.env, hs);
+        gJsvmApi.CloseEnvScope(entry.env, envScope);
+    }
+    gJsvmApi.CloseVMScope(entry.vm, vmScope);
+}
+
+void *HookJSContextObjectForKeyedSubscript(void *self, void *, void *keyObj)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    const auto entry = GetOrCreateJsvmContext(self);
+    if (!entry.vm || !entry.env || !keyObj) return CreateUndefinedHMValue(calls, self);
+    const std::string key = GuestNSStringToUtf8(calls, keyObj);
+    if (key.empty()) return CreateUndefinedHMValue(calls, self);
+
+    void *res = nullptr;
+    JSVM_VMScope vmScope = nullptr;
+    if (gJsvmApi.OpenVMScope(entry.vm, &vmScope) == JSVM_OK) {
+        JSVM_EnvScope envScope = nullptr;
+        if (gJsvmApi.OpenEnvScope(entry.env, &envScope) == JSVM_OK) {
+            JSVM_HandleScope hs = nullptr;
+            gJsvmApi.OpenHandleScope(entry.env, &hs);
+            JSVM_Value global = nullptr;
+            JSVM_Value val = nullptr;
+            if (gJsvmApi.GetGlobal(entry.env, &global) == JSVM_OK && global &&
+                gJsvmApi.GetNamedProperty(entry.env, global, key.c_str(), &val) == JSVM_OK && val) {
+                res = JsvmValueToGuestJSValue(calls, self, entry.env, val);
+            }
+            if (hs) gJsvmApi.CloseHandleScope(entry.env, hs);
+            gJsvmApi.CloseEnvScope(entry.env, envScope);
+        }
+        gJsvmApi.CloseVMScope(entry.vm, vmScope);
+    }
+    return res ? res : CreateUndefinedHMValue(calls, self);
+}
+
+void *HookJSContextException(void *self, void *)
+{
+    GuestX18Guard g;
+    void *exc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(self);
+        if (it != gJsvm.contexts.end()) exc = it->second.exceptionRetained;
+    }
+    if (!exc) return nullptr;
+    GuestSceneCalls calls;
+    return calls.callObject(calls.callObject(exc, "retain"), "autorelease");
+}
+
+void HookJSContextSetException(void *self, void *, void *val)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    if (val) calls.callObject(val, "retain");
+    void *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(self);
+        if (it != gJsvm.contexts.end()) {
+            old = it->second.exceptionRetained;
+            it->second.exceptionRetained = val;
+        }
+    }
+    if (old) calls.callObject(old, "release");
+}
+
+void *HookJSContextExceptionHandler(void *self, void *)
+{
+    GuestX18Guard g;
+    std::lock_guard<std::mutex> lock(gJsvm.mutex);
+    auto it = gJsvm.contexts.find(self);
+    return it != gJsvm.contexts.end() ? it->second.exceptionHandlerRetained : nullptr;
+}
+
+void HookJSContextSetExceptionHandler(void *self, void *, void *val)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    if (val) calls.callObject(val, "retain");
+    void *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(self);
+        if (it != gJsvm.contexts.end()) {
+            old = it->second.exceptionHandlerRetained;
+            it->second.exceptionHandlerRetained = val;
+        }
+    }
+    if (old) calls.callObject(old, "release");
+}
+
+void *HookJSContextName(void *self, void *)
+{
+    GuestX18Guard g;
+    std::lock_guard<std::mutex> lock(gJsvm.mutex);
+    auto it = gJsvm.contexts.find(self);
+    return it != gJsvm.contexts.end() ? it->second.nameRetained : nullptr;
+}
+
+void HookJSContextSetName(void *self, void *, void *val)
+{
+    GuestX18Guard g;
+    GuestSceneCalls calls;
+    if (val) calls.callObject(val, "retain");
+    void *old = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(self);
+        if (it != gJsvm.contexts.end()) {
+            old = it->second.nameRetained;
+            it->second.nameRetained = val;
+        }
+    }
+    if (old) calls.callObject(old, "release");
+}
+
+void HookJSContextDealloc(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    JsvmContextEntry entry {};
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        auto it = gJsvm.contexts.find(self);
+        if (it != gJsvm.contexts.end()) {
+            entry = it->second;
+            gJsvm.contexts.erase(it);
+        }
+    }
+    if (entry.env && entry.vm && entry.ownerThread == std::this_thread::get_id()) {
+        JSVM_VMScope vmScope = nullptr;
+        if (gJsvmApi.OpenVMScope(entry.vm, &vmScope) == JSVM_OK) {
+            gJsvmApi.DestroyEnv(entry.env);
+            gJsvmApi.CloseVMScope(entry.vm, vmScope);
+        }
+    }
+    GuestSceneCalls calls;
+    if (entry.exceptionRetained) calls.callObject(entry.exceptionRetained, "release");
+    if (entry.exceptionHandlerRetained) calls.callObject(entry.exceptionHandlerRetained, "release");
+    if (entry.nameRetained) calls.callObject(entry.nameRetained, "release");
+    if (gJsvm.nsObjectDealloc) {
+        reinterpret_cast<void (*)(void *, void *)>(gJsvm.nsObjectDealloc)(self, sel);
+    }
+}
+
+void *ReplaceJscMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *replacement)
+{
+    if (!cls || !replacement) return nullptr;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getImp || !setImp) return nullptr;
+    void *method = getMethod(cls, calls.selector(selName));
+    if (!method) return nullptr;
+    const uint64_t orig = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
+    if (!orig || orig == reinterpret_cast<uint64_t>(replacement)) return reinterpret_cast<void *>(orig);
+    setImp(method, replacement);
+    return reinterpret_cast<void *>(orig);
+}
+
+void *GetInstanceImp(GuestSceneCalls &calls, void *cls, const char *selName)
+{
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    if (!cls || !getMethod || !getImp) return nullptr;
+    void *method = getMethod(cls, calls.selector(selName));
+    if (!method) return nullptr;
+    const uint64_t imp = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
+    return reinterpret_cast<void *>(imp);
+}
+
+} // namespace
+
+void EnsureJsvmBridgeInstalled(GuestSceneCalls &calls)
+{
+    if (!hm_guest_pac_is_stripped()) return;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        if (gJsvm.cacheBase == base && gJsvm.installed) return;
+    }
+    void *jsCtxCls = calls.getClass("JSContext");
+    void *nsObjCls = calls.getClass("NSObject");
+    if (!jsCtxCls || !nsObjCls) return;
+    if (!EnsureJsvmApiReady()) return;
+
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        if (gJsvm.cacheBase != base) {
+            gJsvm.contexts.clear();
+            gJsvm.values.clear();
+            gJsvm.hmValueClass = nullptr;
+            gJsvm.cacheBase = base;
+            gJsvm.installed = false;
+        }
+        gJsvm.nsObjectInit = GetInstanceImp(calls, nsObjCls, "init");
+        gJsvm.nsObjectDealloc = GetInstanceImp(calls, nsObjCls, "dealloc");
+    }
+
+    if (void *jsVmCls = calls.getClass("JSVirtualMachine")) {
+        ReplaceJscMethod(calls, jsVmCls, "init", reinterpret_cast<void *>(&HookJSVirtualMachineInit));
+        ReplaceJscMethod(calls, jsVmCls, "dealloc", reinterpret_cast<void *>(&HookJSVirtualMachineDealloc));
+    }
+
+    ReplaceJscMethod(calls, jsCtxCls, "init", reinterpret_cast<void *>(&HookJSContextInit));
+    ReplaceJscMethod(calls, jsCtxCls, "initWithVirtualMachine:", reinterpret_cast<void *>(&HookJSContextInitWithVM));
+    ReplaceJscMethod(calls, jsCtxCls, "evaluateScript:", reinterpret_cast<void *>(&HookJSContextEvaluateScript));
+    ReplaceJscMethod(calls, jsCtxCls, "evaluateScript:withSourceURL:", reinterpret_cast<void *>(&HookJSContextEvaluateScriptWithURL));
+    ReplaceJscMethod(calls, jsCtxCls, "setObject:forKeyedSubscript:", reinterpret_cast<void *>(&HookJSContextSetObjectForKeyedSubscript));
+    ReplaceJscMethod(calls, jsCtxCls, "objectForKeyedSubscript:", reinterpret_cast<void *>(&HookJSContextObjectForKeyedSubscript));
+    ReplaceJscMethod(calls, jsCtxCls, "exception", reinterpret_cast<void *>(&HookJSContextException));
+    ReplaceJscMethod(calls, jsCtxCls, "setException:", reinterpret_cast<void *>(&HookJSContextSetException));
+    ReplaceJscMethod(calls, jsCtxCls, "exceptionHandler", reinterpret_cast<void *>(&HookJSContextExceptionHandler));
+    ReplaceJscMethod(calls, jsCtxCls, "setExceptionHandler:", reinterpret_cast<void *>(&HookJSContextSetExceptionHandler));
+    ReplaceJscMethod(calls, jsCtxCls, "name", reinterpret_cast<void *>(&HookJSContextName));
+    ReplaceJscMethod(calls, jsCtxCls, "setName:", reinterpret_cast<void *>(&HookJSContextSetName));
+    ReplaceJscMethod(calls, jsCtxCls, "dealloc", reinterpret_cast<void *>(&HookJSContextDealloc));
+
+    EnsureHMValueClass(calls);
+    {
+        std::lock_guard<std::mutex> lock(gJsvm.mutex);
+        gJsvm.installed = true;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosJSVM",
+        "Installed direct JSContext/JSValue -> HarmonyOS V8 JSVM bridge jsCtxCls=%{public}p", jsCtxCls);
+}
+
+} // namespace hm::probe
+#else
+namespace hm::probe {
+void EnsureJsvmBridgeInstalled(GuestSceneCalls &) {}
+} // namespace hm::probe
+#endif

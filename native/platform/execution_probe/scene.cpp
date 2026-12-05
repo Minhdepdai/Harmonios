@@ -1,4 +1,6 @@
 #include "scene.h"
+#include "webkit_bridge.h"
+#include "jsvm_bridge.h"
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
 #include "render_server.h"
@@ -1029,6 +1031,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Existing SwiftUI window detected; skipping duplicate willConnect");
                         }
+                        EnsureWebKitBridgeInstalled(*this);
+                        EnsureJsvmBridgeInstalled(*this);
                         if (!hasExistingWindow && curDelegate && respondsToSelector(getObjectClass(curDelegate), selector("scene:willConnectToSession:options:"))) {
                             void *earlyContext = callObject(getClass("CAContext"), "localContext");
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

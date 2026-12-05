@@ -506,20 +506,35 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
     const auto *cache = static_cast<const HmCacheImage *>(context);
-    if (!cache || !cache->memory || setMaximum) return 46;
+    if (!cache || !cache->memory) return 46;
     auto &dataPager = cache->memory->dataPager;
     if (protection & ~0x17U || (protection & 6) == 6 || address % 0x4000 || size % 0x4000) return 4;
     if (!size) return 0;
-    const auto aot = hm_objc_aot_protect(cache,address, size, protection & 7);
+    const auto aot = hm_objc_aot_protect(cache, address, size, protection & 7);
     if (aot >= 0) return static_cast<uint32_t>(aot);
+    // When setMaximum != 0 (e.g. WTF::permanentlyFreezePages freezing config
+    // pages to VM_PROT_READ), enforce subset-of-maximum and clamp current
+    // protection to the new upper bound per XNU vm_map_protect semantics.
     if (dataPager.Contains(address, size)) return dataPager.Protect(address, size, protection & 7);
     const auto view = FindMapping(cache, address, size);
     if (!view.pages) return 1; // KERN_INVALID_ADDRESS
     if ((view.protection & (protection & 7)) != (protection & 7)) return 2;
     // VM_PROT_COPY asks for a private copy; ELF data mappings already use COW.
-    if (mprotect(reinterpret_cast<void *>(address), size, protection & 7)) return 2;
+    const uint32_t targetProt = protection & 7;
+    if (setMaximum) {
+        const size_t first = view.offset / 0x4000;
+        for (size_t i = 0; i < size / 0x4000; ++i) {
+            const uint32_t clamped = view.pages[first + i] & targetProt;
+            if (clamped != view.pages[first + i]) {
+                if (mprotect(reinterpret_cast<void *>(address + i * 0x4000), 0x4000, clamped)) return 2;
+                view.pages[first + i] = clamped;
+            }
+        }
+        return 0;
+    }
+    if (mprotect(reinterpret_cast<void *>(address), size, targetProt)) return 2;
     const size_t first = view.offset / 0x4000;
-    for (size_t i = first; i < first + size / 0x4000; ++i) view.pages[i] = protection & 7;
+    for (size_t i = first; i < first + size / 0x4000; ++i) view.pages[i] = targetProt;
     return 0;
 #else
     return 46;
@@ -649,7 +664,7 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
     const auto aotReservation = hm_objc_aot_reserve(cache,addressPointer, size, mask, flags, protection);
     if (aotReservation >= 0) return static_cast<uint32_t>(aotReservation);
     const auto userFlags = flags & 0x00ffffffU;
-    if (userFlags == 0x4000) {
+    if ((userFlags & ~0x80U) == 0x4000) {
         const uint64_t address = *addressPointer;
         if (!address || address % 0x4000 || address > UINT64_MAX - rounded) return 4;
         const uint64_t end = address + rounded;
@@ -662,7 +677,18 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
                 break;
             }
         }
-        if (!contained) return 1;
+        if (!contained) {
+            auto &dataPager = cache->memory->dataPager;
+            const auto cacheBase = reinterpret_cast<uintptr_t>(cache->base);
+            if (cacheBase && address >= cacheBase && dataPager.Contains(address, rounded)) {
+                auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,
+                    protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
+                if (mapped == MAP_FAILED || reinterpret_cast<uintptr_t>(mapped) != address) return 3;
+                dataPager.MarkLoaded(address - cacheBase, rounded, static_cast<uint8_t>(protection));
+                return 0;
+            }
+            return 1;
+        }
         if (hm_guest_vm_deallocate(context, address, rounded)) return 1;
         auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
@@ -679,7 +705,8 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         slot->base = mapped;
         return 0;
     }
-    if (userFlags != 1 && userFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
+    const auto allocFlags = userFlags & ~0x88U; // Allow optional RANDOM_ADDR (0x08) / PERMANENT (0x80).
+    if (allocFlags != 1 && allocFlags != 3) return 46; // ANYWHERE [| PURGABLE], plus alias tag.
     Anonymous *slot = nullptr;
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
     if (!slot) return 3;

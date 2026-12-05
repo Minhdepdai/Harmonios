@@ -1,0 +1,70 @@
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hm::probe {
+
+struct GuestSessionState;
+struct GuestSceneCalls;
+
+struct WebViewCommand {
+    uint32_t webViewId = 0;
+    uint32_t evalId = 0;
+    std::string op;     // loadHtml, loadUrl, evalJs, reload, goBack, goForward, stopLoading, setHandlers, destroy
+    std::string arg1;   // html / url / script / comma-separated handler names
+    std::string arg2;   // baseUrl
+};
+
+struct WebViewHostEvent {
+    std::string type;   // didStart, didFinish, didFail, titleChanged, evalResult, scriptMessage
+    uint32_t webViewId = 0;
+    uint32_t evalId = 0;
+    std::string arg1;   // url / resultJson / handlerName / errorMsg
+    std::string arg2;   // title / bodyJson / errorCode
+    std::string arg3;   // extra
+    uint32_t flags = 0; // bit0=ok, bit1=canGoBack, bit2=canGoForward
+};
+
+struct WebViewRecord {
+    uint32_t id = 0;
+    void *guestWebView = nullptr;
+    void *userContentController = nullptr;
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
+    bool visible = false;
+    bool isLoading = false;
+    bool canGoBack = false;
+    bool canGoForward = false;
+    std::string url;
+    std::string title;
+    std::vector<std::string> handlerNames;
+    std::unordered_map<std::string, void *> handlers; // guest-retained WKScriptMessageHandler
+};
+
+struct WebViewBridgeState {
+    std::mutex mutex;
+    uint32_t nextViewId = 1;
+    uint32_t nextEvalId = 1;
+    std::unordered_map<uint32_t, WebViewRecord> views;
+    std::unordered_map<void *, uint32_t> viewIdByGuest;
+    // Handlers registered on a WKUserContentController before initWithFrame:configuration:
+    std::unordered_map<void *, std::unordered_map<std::string, void *>> handlersByController;
+    std::unordered_map<uint32_t, void *> pendingEvalBlocks; // copied ObjC blocks
+    std::deque<WebViewCommand> hostCommands;
+    std::deque<WebViewHostEvent> guestEvents;
+};
+
+void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls);
+void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, void *window);
+bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls);
+std::string PollSessionWebViewsJson(GuestSessionState &session);
+bool EnqueueSessionWebViewEvent(GuestSessionState &session, WebViewHostEvent event);
+
+} // namespace hm::probe

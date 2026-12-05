@@ -1040,8 +1040,13 @@ impl Process {
                 return true;
             }
         }
-        if number == 202 {
-            if let Some(error) = sysctl::query(self, frame) {
+        if number == 202 || number == 274 {
+            let error = if number == 202 {
+                sysctl::query(self, frame)
+            } else {
+                sysctl::query_by_name(self, frame)
+            };
+            if let Some(error) = error {
                 frame.result = [error as u64, 0];
                 if error == 0 {
                     frame.nzcv &= !CARRY;

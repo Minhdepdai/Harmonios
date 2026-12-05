@@ -20,6 +20,9 @@ bool hm_guest_registry_stop(uint64_t handle);
 bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
 bool hm_guest_registry_text_focus(uint64_t handle);
 bool hm_guest_registry_text_input(uint64_t handle,int32_t operation,const std::string &text,int32_t count);
+std::string hm_guest_registry_poll_webviews(uint64_t handle);
+bool hm_guest_registry_webview_event(uint64_t handle, const std::string &type, uint32_t webViewId,
+    uint32_t evalId, const std::string &arg1, const std::string &arg2, const std::string &arg3, uint32_t flags);
 std::string hm_guest_registry_state(uint64_t handle, bool sampleRoot = false);
 
 std::string hm_guest_registry_frames(uint64_t handle);

@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_schedule.h"
+#include "webkit_bridge.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -187,6 +188,7 @@ struct GuestSessionState {
     double textMenuX = 0.0, textMenuY = 0.0, textMenuW = 0.0, textMenuH = 0.0;
     std::mutex guestTextMutex;
     std::deque<GuestTextEvent> guestTextEvents;
+    WebViewBridgeState webViewBridge;
     std::atomic<bool> caRendererProbeAttempted {0};
     std::atomic<bool> g_swiftUIRedLayerReady {0};
     std::atomic<int32_t> interfaceStyle {0};

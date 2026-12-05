@@ -79,6 +79,11 @@ pub enum MigReply {
         size: usize,
         complex: bool,
     },
+    /// Larger inline reply bytes (> 72 bytes, e.g. HOST_BASIC_INFO = 88 bytes)
+    LargeBuffer {
+        bytes: Vec<u8>,
+        complex: bool,
+    },
     /// Direct error code returned to the trap frame without writing a Mach reply body
     Status(u32),
 }

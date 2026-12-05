@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
 import inputMethod from '@ohos.inputMethod';
 import { BenchmarkTrace } from '../BenchmarkTrace';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe___HM_MODULE_NAME__.so';
@@ -65,6 +66,167 @@ interface StagingMarker {
   bytes: number;
 }
 
+interface WebViewSnapshot {
+  id: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  visible: boolean;
+  handlers: string[];
+}
+
+interface WebViewCommand {
+  id: number;
+  evalId: number;
+  op: string;
+  arg1: string;
+  arg2: string;
+}
+
+interface WebViewPollPayload {
+  views?: WebViewSnapshot[];
+  commands?: WebViewCommand[];
+}
+
+class WebViewBridgeProxy {
+  private onPost: (name: string, bodyJson: string) => void;
+
+  constructor(onPost: (name: string, bodyJson: string) => void) {
+    this.onPost = onPost;
+  }
+
+  post(name: string, bodyJson: string): void {
+    this.onPost(name, bodyJson);
+  }
+}
+
+@Observed
+class HostWebViewOverlay {
+  id: number;
+  x: number = 0;
+  y: number = 0;
+  w: number = 1;
+  h: number = 1;
+  visible: boolean = false;
+  attached: boolean = false;
+  hasLoaded: boolean = false;
+  handlers: string[] = [];
+  pendingCommands: WebViewCommand[] = [];
+  controller: webview.WebviewController = new webview.WebviewController();
+
+  constructor(id: number) {
+    this.id = id;
+  }
+}
+
+function buildWebKitBridgeShim(handlers: string[]): string {
+  const namesJson = JSON.stringify(handlers);
+  return `(function(){if(!window.webkit)window.webkit={};if(!window.webkit.messageHandlers)window.webkit.messageHandlers={};` +
+    `var names=${namesJson};for(var i=0;i<names.length;i++){(function(n){` +
+    `window.webkit.messageHandlers[n]={postMessage:function(b){try{var j=(b===undefined)?'null':JSON.stringify(b);` +
+    `if(window.__hmBridge&&window.__hmBridge.post){window.__hmBridge.post(n,j);}}catch(e){}}};})(names[i]);}})();`;
+}
+
+function injectShimIntoHtml(html: string, handlers: string[]): string {
+  const tag = `<script>${buildWebKitBridgeShim(handlers)}</script>`;
+  const headIdx = html.search(/<head(\s[^>]*)?>/i);
+  if (headIdx >= 0) {
+    const closeIdx = html.indexOf('>', headIdx);
+    if (closeIdx >= 0) {
+      return html.slice(0, closeIdx + 1) + tag + html.slice(closeIdx + 1);
+    }
+  }
+  return tag + html;
+}
+
+@Component
+struct HostWebViewItem {
+  @ObjectLink item: HostWebViewOverlay;
+  @Prop hostVisible: boolean = true;
+  onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
+    () => {};
+  onExecuteCommand: (item: HostWebViewOverlay, cmd: WebViewCommand) => void = () => {};
+
+  private proxy: WebViewBridgeProxy = new WebViewBridgeProxy((name: string, bodyJson: string) => {
+    this.onPostEvent('scriptMessage', this.item.id, 0, name, bodyJson, '', 0);
+  });
+
+  private injectShim(): void {
+    if (!this.item.attached) return;
+    try {
+      this.item.controller.runJavaScript(buildWebKitBridgeShim(this.item.handlers)).catch(() => {});
+    } catch (_) {}
+  }
+
+  private navFlags(): number {
+    let flags = 0;
+    try {
+      if (this.item.controller.accessBackward()) flags |= 2;
+      if (this.item.controller.accessForward()) flags |= 4;
+    } catch (_) {}
+    return flags;
+  }
+
+  build() {
+    Web({ src: '', controller: this.item.controller })
+      .position({ x: this.item.x, y: this.item.y })
+      .width(Math.max(1, this.item.w))
+      .height(Math.max(1, this.item.h))
+      .visibility(this.hostVisible && this.item.visible ? Visibility.Visible : Visibility.None)
+      .hitTestBehavior(this.hostVisible && this.item.visible ? HitTestMode.Default : HitTestMode.None)
+      .javaScriptAccess(true)
+      .domStorageAccess(true)
+      .fileAccess(true)
+      .metaViewport(true)
+      .mixedMode(MixedMode.All)
+      .javaScriptProxy({
+        object: this.proxy,
+        name: '__hmBridge',
+        methodList: ['post'],
+        controller: this.item.controller
+      })
+      .onControllerAttached(() => {
+        this.item.attached = true;
+        if (this.item.w >= 2 && this.item.h >= 2) {
+          const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
+          for (const cmd of queued) {
+            this.onExecuteCommand(this.item, cmd);
+          }
+        }
+      })
+      .onPageBegin((event: OnPageBeginEvent) => {
+        if (!this.item.hasLoaded) return;
+        const url = event.url || '';
+        if (url === '' || url === 'about:blank') return;
+        this.injectShim();
+        this.onPostEvent('didStart', this.item.id, 0, url, '', '', 0);
+      })
+      .onPageEnd((event: OnPageEndEvent) => {
+        if (!this.item.hasLoaded) return;
+        const url = event.url || '';
+        if (url === '' || url === 'about:blank') return;
+        this.injectShim();
+        let title = '';
+        try { title = this.item.controller.getTitle() || ''; } catch (_) {}
+        this.onPostEvent('didFinish', this.item.id, 0, url, title, '', this.navFlags());
+      })
+      .onTitleReceive((event: OnTitleReceiveEvent) => {
+        if (!this.item.hasLoaded) return;
+        this.onPostEvent('titleChanged', this.item.id, 0, event.title || '', '', '', 0);
+      })
+      .onErrorReceive((event: OnErrorReceiveEvent) => {
+        if (!this.item.hasLoaded) return;
+        try {
+          if (event.request && !event.request.isMainFrame()) return;
+        } catch (_) {}
+        let info = 'Load error';
+        try { info = event.error.getErrorInfo() || info; } catch (_) {}
+        this.onPostEvent('didFail', this.item.id, 0, info, '', '', 0);
+      })
+  }
+}
+
 @Entry({ useSharedStorage: true })
 @Component
 struct AppRunner {
@@ -77,6 +239,7 @@ struct AppRunner {
   @State launchFailure: string = '';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
+  @State webViews: HostWebViewOverlay[] = [];
 
   @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
@@ -94,6 +257,7 @@ struct AppRunner {
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
   private textFocusTimer: number = -1;
+  private webViewTimer: number = -1;
   private inputAttached: boolean = false;
   private inputAttaching: boolean = false;
   private inputPageActive: boolean = false;
@@ -176,12 +340,132 @@ struct AppRunner {
     this.managedStateTimer = -1;
     if (this.textFocusTimer >= 0) clearInterval(this.textFocusTimer);
     this.textFocusTimer = -1;
+    if (this.webViewTimer >= 0) clearInterval(this.webViewTimer);
+    this.webViewTimer = -1;
+    this.webViews = [];
     if (this.inputAttached) {
       this.inputAttached = false;
       this.removeInputListeners();
       this.inputController.detach().catch(() => {});
     }
   }
+  private postWebViewEvent(type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number): void {
+    if (this.managedHandle <= 0 || !this.runtime) return;
+    try {
+      this.runtime.postGuestSessionWebViewEvent(this.managedHandle, type, webViewId, evalId, arg1, arg2, arg3, flags);
+    } catch (error) {
+      hilog.error(0x484d, 'HarmoniosWebKit', 'postWebViewEvent failed: %{public}s', String(error));
+    }
+  }
+
+  private executeWebViewCommand(item: HostWebViewOverlay, cmd: WebViewCommand): void {
+    if (!item.attached || item.w < 2 || item.h < 2) {
+      item.pendingCommands.push(cmd);
+      return;
+    }
+    try {
+      if (cmd.op === 'loadHtml') {
+        item.hasLoaded = true;
+        const baseUrl = cmd.arg2 && cmd.arg2.length > 0 ? cmd.arg2 : 'https://harmonios.local/';
+        const html = injectShimIntoHtml(cmd.arg1 || '', item.handlers);
+        item.controller.loadData(html, 'text/html', 'UTF-8', baseUrl, baseUrl);
+      } else if (cmd.op === 'loadUrl') {
+        item.hasLoaded = true;
+        item.controller.loadUrl(cmd.arg1 || 'about:blank');
+      } else if (cmd.op === 'evalJs') {
+        const evalId = cmd.evalId;
+        const id = item.id;
+        item.controller.runJavaScript(cmd.arg1 || '').then((result: string) => {
+          this.postWebViewEvent('evalResult', id, evalId, result ?? 'null', '', '', 1);
+        }).catch((err: Object) => {
+          this.postWebViewEvent('evalResult', id, evalId, String(err), '', '', 0);
+        });
+      } else if (cmd.op === 'reload') {
+        item.controller.refresh();
+      } else if (cmd.op === 'goBack') {
+        if (item.controller.accessBackward()) item.controller.backward();
+      } else if (cmd.op === 'goForward') {
+        if (item.controller.accessForward()) item.controller.forward();
+      } else if (cmd.op === 'stopLoading') {
+        item.controller.stop();
+      }
+    } catch (error) {
+      hilog.error(0x484d, 'HarmoniosWebKit', 'Command %{public}s failed id=%{public}d: %{public}s',
+        cmd.op, item.id, String(error));
+      if (cmd.op === 'evalJs') {
+        this.postWebViewEvent('evalResult', item.id, cmd.evalId, String(error), '', '', 0);
+      }
+    }
+  }
+
+  private pollWebViews(): void {
+    if (this.managedHandle <= 0 || !this.runtime) return;
+    let raw = '';
+    try {
+      raw = this.runtime.pollGuestSessionWebViews(this.managedHandle);
+    } catch (_) {
+      return;
+    }
+    if (!raw || raw.length === 0) {
+      if (this.webViews.length > 0) this.webViews = [];
+      return;
+    }
+    let payload: WebViewPollPayload;
+    try {
+      payload = JSON.parse(raw) as WebViewPollPayload;
+    } catch (_) {
+      return;
+    }
+    const views = payload.views ?? [];
+    const commands = payload.commands ?? [];
+    const activeIds = new Set<number>();
+    let listChanged = false;
+    const nextList = this.webViews.slice();
+    for (const snap of views) {
+      activeIds.add(snap.id);
+      let existing = nextList.find((v) => v.id === snap.id);
+      if (!existing) {
+        existing = new HostWebViewOverlay(snap.id);
+        nextList.push(existing);
+        listChanged = true;
+      }
+      if (Math.abs(existing.x - snap.x) > 0.25) existing.x = snap.x;
+      if (Math.abs(existing.y - snap.y) > 0.25) existing.y = snap.y;
+      if (Math.abs(existing.w - snap.w) > 0.25) existing.w = snap.w;
+      if (Math.abs(existing.h - snap.h) > 0.25) existing.h = snap.h;
+      if (existing.visible !== snap.visible) existing.visible = snap.visible;
+      const nextHandlers = snap.handlers ?? [];
+      if (JSON.stringify(existing.handlers) !== JSON.stringify(nextHandlers)) {
+        existing.handlers = nextHandlers.slice();
+        if (existing.attached && existing.hasLoaded) {
+          try {
+            existing.controller.runJavaScript(buildWebKitBridgeShim(existing.handlers)).catch(() => {});
+          } catch (_) {}
+        }
+      }
+    }
+    const filtered = nextList.filter((v) => activeIds.has(v.id));
+    if (filtered.length !== nextList.length) listChanged = true;
+    if (listChanged) {
+      this.webViews = filtered;
+    }
+    for (const view of filtered) {
+      if (view.attached && view.w >= 2 && view.h >= 2 && view.pendingCommands.length > 0) {
+        const queued = view.pendingCommands.splice(0, view.pendingCommands.length);
+        for (const q of queued) {
+          this.executeWebViewCommand(view, q);
+        }
+      }
+    }
+    for (const cmd of commands) {
+      if (cmd.op === 'destroy') continue;
+      const target = filtered.find((v) => v.id === cmd.id);
+      if (target) {
+        this.executeWebViewCommand(target, cmd);
+      }
+    }
+  }
+
   private safeAreaChanged(): void {
     if (this.managedHandle > 0) this.runtime?.setGuestSessionSafeArea(this.managedHandle, this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
     else if (!this.managedTarget) this.runtime?.setGuestSafeArea(this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
@@ -523,6 +807,7 @@ struct AppRunner {
           hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         }, 2000);
         this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
+        this.webViewTimer = setInterval(() => { this.pollWebViews(); }, 33);
         return;
       }
       const privateGuest = this.currentWant?.parameters?.privateGuest === true;
@@ -658,6 +943,18 @@ struct AppRunner {
             }
           }
         })
+      ForEach(this.webViews, (item: HostWebViewOverlay) => {
+        HostWebViewItem({
+          item: item,
+          hostVisible: this.guestActive && this.frameVisible,
+          onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
+            this.postWebViewEvent(type, webViewId, evalId, arg1, arg2, arg3, flags);
+          },
+          onExecuteCommand: (target: HostWebViewOverlay, cmd: WebViewCommand) => {
+            this.executeWebViewCommand(target, cmd);
+          }
+        })
+      }, (item: HostWebViewOverlay) => String(item.id))
       if (!this.frameVisible) {
         Column({ space: 14 }) {
           if (!this.launchFailure) {

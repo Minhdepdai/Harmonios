@@ -1,3 +1,23 @@
+### 2026-12-06 WebKit（ArkWeb）与 JavaScriptCore（鸿蒙 JSVM V8 JIT）双桥接打通
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-wk7`（SHA-256 `22930219...dab849a5`）完成 `WebKit.framework` 启动排障以及 `WKWebView` ↔ 鸿蒙原生 `ArkWeb`、`JSContext` ↔ 鸿蒙原生 `JSVM`（V8 `14.4.258.16` 系统级 JIT）双桥接全链路实机验证：
+1. **打通 `WebKit.framework` / `WTF` / `bmalloc` 启动期 4 个 Darwin/VM 阻塞点**：
+   - `runtime/src/darwin/sysctl.rs` 与 `darwin.rs` 实现 `CTL_HW`/`CTL_KERN` 及 BSD syscall `274`（`sysctlbyname`），解决 `WTF::pageSize()` 崩溃；
+   - `native/platform/cache_image.cpp` 扩展 `hm_guest_vm_map`（支持 `0x4080` 覆写 `dataPager` 与 `0x88` 随机/永久标志）与 `hm_cache_vm_protect`（支持 `setMaximum=1`），打通 `WTF::makePagesFreezable` 与 `WTF::permanentlyFreezePages`；
+   - `runtime/src/mig/message.rs`、`darwin/ipc.rs`、`mig/interfaces/host.rs` 新增 `MigReply::LargeBuffer` 并实现 `HOST_BASIC_INFO (1)`、`HOST_SCHED_INFO (3)`、`HOST_CAN_HAS_DEBUGGER (11)`，打通 `bmalloc` `host_info` 查询。
+2. **`WKWebView` ↔ 鸿蒙原生 `ArkWeb` 双向桥接**：
+   - 新增 `native/platform/execution_probe/webkit_bridge.{h,cpp}`，经 `guest_registry.{h,cpp}` 与 `napi_init.cpp`（`pollGuestSessionWebViews`/`postGuestSessionWebViewEvent`）对接 `templates/apphost/src/main/ets/pages/AppRunner.ets` 的 `@kit.ArkWeb` `Web` 叠层（`@Observed` 几何同步、`metaViewport(true)`、延迟至有效宽高再加载防 3.5x 缩放、`__hmBridge.post` + `window.webkit.messageHandlers.<name>.postMessage` shim、回调置位 `guestTapCompleted` + `hm_frame_schedule_arm_settle` 驱动 SwiftUI 重绘）。
+3. **独立 `JSContext` ↔ 鸿蒙原生 `JSVM`（V8 14.4.258.16 JIT）**：
+   - 新增 `native/platform/execution_probe/jsvm_bridge.{h,cpp}`，动态加载 `libjsvm.so`，直接接管 `JSVirtualMachine` / `JSContext` 构造与脚本求值，并通过动态 `JSValue` 子类 `HMJSVMValue`（C++ 映射表管理值生命周期）彻底绕过无 JIT 权限且访问 `0x16fe00000` 的 Apple `JSC::VM::create()`。
+
+MRT-AL10 真机以 `runtime-wk7` 与 `WebKitProbe` v3（`guest_webkit_probe_a8d6e5c1`）验收全部通过：
+- 冷启动首屏 1.0x 清晰渲染 HTML/CSS/JS 卡片（`WEBKIT LIVE` / `JS Ready: 42` / `Count: 1` / `Status: Loaded (#1)`）；
+- 网页内点击 `"Tap JS Counter"` → DOM 更新 `Count: 2` 且 `WKScriptMessageHandler` 实时回传 SwiftUI `JS: Msg: count=2`；点击 SwiftUI `"Eval"` → 26 ms 往返执行 `evaluateJavaScript("bump()")` 更新 `Count: 3` / `JS: JS=3`；点击 `"Web"` 通过真实 HTTPS 完整加载 `https://example.com/`；
+- `JSContext` 经鸿蒙 V8 `JSVM 14.4.258.16` 10–12 ms 完成 `fib(24)` + 3000 素数筛与全局变量读写（`fib24=46368, pSum=593823, scaled=20993, lp=2999`）；
+- 回归全过：`NavigationStackPath` `--scenario full` **14/14 步全过**（`HOST_PID=58002`，中位帧间隔 `11.52 ms`）；本地单测 `runtime` **347 passed**、`converter` **64 passed**、`run_renderer_checks.py` **3/3 通过**。
+- 边界说明：`JSContext` 暂未支持向 V8 导出原生 ObjC Block / `JSExport` 协议回调，`WKWebView` 暂未覆盖 `decidePolicyForNavigationAction` / `WKUIDelegate` / 自定义 `WKURLSchemeHandler`。
+详见 [WebKit 与鸿蒙 JSVM 双桥接研发记录](webkit-jsvm-bridge-2026-12-06.md)。
+
 ### 2026-12-05 NavigationStack 全套渲染与交互修复（14/14 两轮连过，73–113 FPS）
 
 在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-v33`（SHA-256 `e8e85bc3...153609bd`）完成 4 套 Navigation 应用（`NavigationStackPath`、`NavigationStackDepth`、`NavigationStackProbe`、`swiftui-navigation`）全链路修复，并消除 `Packing List` 点击红色 `Delete` 按钮的 `NSInternalInconsistencyException`：

@@ -1,5 +1,7 @@
 #include "scene.h"
 #include "text_editing.h"
+#include "webkit_bridge.h"
+#include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
 #include <ctime>
@@ -400,6 +402,10 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         }
         if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
             session.stopRequested.load(std::memory_order_acquire)) return;
+        {
+            GuestSceneCalls calls;
+            DispatchWebViewEvents(session, calls);
+        }
         if (HasPendingGuestTouch()) {
             session.sceneEventDispatching = true;
             GuestSceneCalls calls;
@@ -815,7 +821,8 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
         }
     }
     const bool deliveredTouch = deferTouchToUpdateLink ? false : DispatchSceneTouches(*session, calls);
-    const bool delivered = DispatchSceneText(*session, calls) || deliveredTouch;
+    const bool deliveredWeb = DispatchWebViewEvents(*session, calls);
+    const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredTouch;
     // A display-driver wake with no touch pending is a refresh tick: let the
     // timer callbacks that just became due (and any label invalidation they
     // caused) reach the screen. Same guarded path a touch uses.
