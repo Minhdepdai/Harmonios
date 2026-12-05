@@ -1,0 +1,1321 @@
+use crate::parsers::{
+    build_hiperf_profile, parse_async_present_ms, parse_async_readback_ms, parse_continuous_frame,
+    parse_frame_timeline, parse_gpu_audit, parse_hidumper_mem, parse_hilog_header, parse_jpeg_size,
+    parse_paint_stages, parse_proc_stat_line, parse_render_stages, round1, round2, GpuAudit,
+    LogEntry, MemSnapshot, PaintStages, ProfilerResult, RenderStages,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const BUNDLE_NAME: &str = "fun.oboard.hamintosh";
+const REMOTE_MIRROR_PATH: &str = "/data/local/tmp/hm_inspector_mirror.jpeg";
+const REMOTE_PERF_PREFIX: &str = "/data/local/tmp/hm_inspector_perf_";
+
+fn now_sec() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn find_hdc() -> String {
+    if let Ok(sdk) = std::env::var("DEVECO_SDK_HOME") {
+        let p = PathBuf::from(sdk).join("default/openharmony/toolchains/hdc");
+        if p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+    let candidates = [
+        "/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc",
+        "/opt/homebrew/bin/hdc",
+        "/usr/local/bin/hdc",
+    ];
+    for c in candidates {
+        if Path::new(c).exists() {
+            return c.to_string();
+        }
+    }
+    "hdc".to_string()
+}
+
+fn find_repo_root() -> Option<PathBuf> {
+    let mut cur = std::env::current_dir().ok()?;
+    for _ in 0..8 {
+        if cur.join("runtime/Cargo.toml").exists() && cur.join("hmruntime").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    // Fallback to compile-time manifest dir (tools/inspector/ext/harmonios-inspector-native)
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest.ancestors().nth(4).map(|p| p.to_path_buf());
+    root.filter(|p| p.join("runtime/Cargo.toml").exists())
+}
+
+fn run_hdc(hdc: &str, target: Option<&str>, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new(hdc);
+    if let Some(t) = target {
+        if !t.is_empty() {
+            cmd.arg("-t").arg(t);
+        }
+    }
+    cmd.args(args);
+    match cmd.output() {
+        Ok(out) => (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
+        Err(e) => (false, String::new(), e.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCandidate {
+    pub target: String,
+    pub model: String,
+    pub host_pid: Option<u64>,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceListResponse {
+    pub hdc_path: String,
+    pub devices: Vec<DeviceCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetricPoint {
+    pub t: f64,
+    pub pid: u64,
+    pub fps: f64,
+    pub proc_cpu: f64,
+    pub sys_cpu: f64,
+    pub threads: u64,
+    pub total_pss_mb: f64,
+    pub gl_mb: f64,
+    pub graph_mb: f64,
+    pub native_heap_mb: f64,
+    pub gpu_used_mb: f64,
+    pub vk_image_mb: f64,
+    pub vk_buffer_mb: f64,
+    pub vk_default_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FramePoint {
+    pub seq: u64,
+    pub ts_ns: u64,
+    pub dt_ms: f64,
+    pub fps: f64,
+    pub walk_ms: f64,
+    pub flush_ms: f64,
+    pub render_ms: f64,
+    pub present_mode: String,
+    pub wall: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadInfo {
+    pub tid: u64,
+    pub name: String,
+    pub state: String,
+    pub cpu: f64,
+    pub total_ticks: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GuestApp {
+    pub module: String,
+    pub ability: String,
+    pub label: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatestCounters {
+    pub guest: u64,
+    pub paints: u64,
+    pub tls: u64,
+    pub signals: u64,
+    pub timer_receives: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameStats {
+    pub count: usize,
+    pub avg_ms: f64,
+    pub p95_ms: f64,
+    pub jank_pct: f64,
+    pub async_count: u64,
+    pub sync_fallback_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorInfo {
+    pub width: u32,
+    pub height: u32,
+    pub seq: u64,
+    pub error: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfilerStatusView {
+    pub status: String,
+    pub error: String,
+    pub elapsed_sec: f64,
+    pub duration: u32,
+    pub has_result: bool,
+    pub total_samples: u64,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectorState {
+    pub connected: bool,
+    pub target: String,
+    pub devices: Vec<String>,
+    pub bundle: String,
+    pub host_pid: Option<u64>,
+    pub nproc: u64,
+    pub live_fps: f64,
+    pub frame_stats: FrameStats,
+    pub latest_paint: PaintStages,
+    pub latest_render: RenderStages,
+    pub latest_async_readback_ms: f64,
+    pub latest_async_present_ms: f64,
+    pub latest_gpu_audit: GpuAudit,
+    pub latest_counters: LatestCounters,
+    pub latest_mem: MemSnapshot,
+    pub threads: Vec<ThreadInfo>,
+    pub metrics_history: Vec<MetricPoint>,
+    pub frame_history: Vec<FramePoint>,
+    pub mirror: MirrorInfo,
+    pub profiler: ProfilerStatusView,
+    pub apps: Vec<GuestApp>,
+    pub flags: BTreeMap<String, String>,
+}
+
+struct MirrorCache {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    seq: u64,
+    last_ts: f64,
+    error: String,
+}
+
+struct InnerState {
+    hdc: String,
+    repo_root: Option<PathBuf>,
+    target: Option<String>,
+    connected: bool,
+    host_pid: Option<u64>,
+    nproc: u64,
+    apps: Vec<GuestApp>,
+    flags: BTreeMap<String, String>,
+
+    metrics_history: VecDeque<MetricPoint>,
+    frame_history: VecDeque<FramePoint>,
+    logs: VecDeque<LogEntry>,
+    seen_frame_seqs: HashSet<u64>,
+    last_frame_ts_ns: Option<u64>,
+    last_frame_seq: u64,
+
+    latest_paint: PaintStages,
+    latest_render: RenderStages,
+    latest_async_readback_ms: f64,
+    latest_async_present_ms: f64,
+    latest_gpu_audit: GpuAudit,
+    latest_counters: LatestCounters,
+    latest_mem: MemSnapshot,
+    latest_threads: Vec<ThreadInfo>,
+    sync_fallback_count: u64,
+    async_present_count: u64,
+
+    prev_sys_total: Option<u64>,
+    prev_sys_idle: Option<u64>,
+    prev_proc_ticks: Option<u64>,
+    prev_thread_ticks: HashMap<u64, u64>,
+    prev_sample_ts: f64,
+    last_proc_cpu: f64,
+    last_sys_cpu: f64,
+    last_thread_count: u64,
+
+    profiler_status: String,
+    profiler_error: String,
+    profiler_started_at: f64,
+    profiler_duration: u32,
+    profiler_result: Option<ProfilerResult>,
+
+    mirror_base_url: String,
+}
+
+impl InnerState {
+    fn new() -> Self {
+        Self {
+            hdc: find_hdc(),
+            repo_root: find_repo_root(),
+            target: None,
+            connected: false,
+            host_pid: None,
+            nproc: 8,
+            apps: Vec::new(),
+            flags: BTreeMap::new(),
+            metrics_history: VecDeque::with_capacity(185),
+            frame_history: VecDeque::with_capacity(145),
+            logs: VecDeque::with_capacity(610),
+            seen_frame_seqs: HashSet::new(),
+            last_frame_ts_ns: None,
+            last_frame_seq: 0,
+            latest_paint: PaintStages::default(),
+            latest_render: RenderStages::default(),
+            latest_async_readback_ms: 0.0,
+            latest_async_present_ms: 0.0,
+            latest_gpu_audit: GpuAudit::default(),
+            latest_counters: LatestCounters::default(),
+            latest_mem: MemSnapshot::default(),
+            latest_threads: Vec::new(),
+            sync_fallback_count: 0,
+            async_present_count: 0,
+            prev_sys_total: None,
+            prev_sys_idle: None,
+            prev_proc_ticks: None,
+            prev_thread_ticks: HashMap::new(),
+            prev_sample_ts: 0.0,
+            last_proc_cpu: 0.0,
+            last_sys_cpu: 0.0,
+            last_thread_count: 0,
+            profiler_status: "idle".into(),
+            profiler_error: String::new(),
+            profiler_started_at: 0.0,
+            profiler_duration: 5,
+            profiler_result: None,
+            mirror_base_url: String::new(),
+        }
+    }
+
+    fn reset_telemetry(&mut self) {
+        self.host_pid = None;
+        self.apps.clear();
+        self.flags.clear();
+        self.metrics_history.clear();
+        self.frame_history.clear();
+        self.logs.clear();
+        self.seen_frame_seqs.clear();
+        self.last_frame_ts_ns = None;
+        self.last_frame_seq = 0;
+        self.latest_paint = PaintStages::default();
+        self.latest_render = RenderStages::default();
+        self.latest_async_readback_ms = 0.0;
+        self.latest_async_present_ms = 0.0;
+        self.latest_gpu_audit = GpuAudit::default();
+        self.latest_counters = LatestCounters::default();
+        self.latest_mem = MemSnapshot::default();
+        self.latest_threads.clear();
+        self.sync_fallback_count = 0;
+        self.async_present_count = 0;
+        self.prev_sys_total = None;
+        self.prev_sys_idle = None;
+        self.prev_proc_ticks = None;
+        self.prev_thread_ticks.clear();
+        self.prev_sample_ts = 0.0;
+        self.last_proc_cpu = 0.0;
+        self.last_sys_cpu = 0.0;
+        self.last_thread_count = 0;
+        self.profiler_status = "idle".into();
+        self.profiler_error.clear();
+        self.profiler_result = None;
+    }
+
+    fn compute_live_fps(&self) -> f64 {
+        let now = now_sec();
+        let recent: Vec<&FramePoint> = self
+            .frame_history
+            .iter()
+            .filter(|f| now - f.wall <= 2.0)
+            .collect();
+        if recent.len() >= 2 {
+            let span = recent.last().unwrap().ts_ns.saturating_sub(recent[0].ts_ns);
+            if span > 0 {
+                return round1((recent.len() - 1) as f64 * 1_000_000_000.0 / span as f64);
+            }
+        }
+        if let Some(last) = self.frame_history.back() {
+            if now - last.wall <= 2.5 {
+                return last.fps;
+            }
+        }
+        0.0
+    }
+}
+
+pub struct Backend {
+    state: Mutex<InnerState>,
+    mirror: Mutex<MirrorCache>,
+    generation: AtomicU64,
+    mem_sampling: AtomicBool,
+    hilog_child: Mutex<Option<Child>>,
+    mirror_server_started: AtomicBool,
+}
+
+impl Backend {
+    pub fn global() -> &'static Arc<Backend> {
+        static INSTANCE: OnceLock<Arc<Backend>> = OnceLock::new();
+        INSTANCE.get_or_init(|| {
+            Arc::new(Backend {
+                state: Mutex::new(InnerState::new()),
+                mirror: Mutex::new(MirrorCache {
+                    bytes: Vec::new(),
+                    width: 1272,
+                    height: 2860,
+                    seq: 0,
+                    last_ts: 0.0,
+                    error: String::new(),
+                }),
+                generation: AtomicU64::new(0),
+                mem_sampling: AtomicBool::new(false),
+                hilog_child: Mutex::new(None),
+                mirror_server_started: AtomicBool::new(false),
+            })
+        })
+    }
+
+    fn ensure_mirror_server(self: &Arc<Self>) -> String {
+        if !self.mirror_server_started.swap(true, Ordering::AcqRel) {
+            if let Ok(listener) = TcpListener::bind("127.0.0.1:0") {
+                if let Ok(addr) = listener.local_addr() {
+                    let url = format!("http://127.0.0.1:{}", addr.port());
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.mirror_base_url = url.clone();
+                    }
+                    let backend = Arc::clone(self);
+                    thread::Builder::new()
+                        .name("hm-mirror-http".into())
+                        .spawn(move || {
+                            for stream in listener.incoming().flatten() {
+                                let b = Arc::clone(&backend);
+                                thread::spawn(move || {
+                                    b.handle_mirror_http(stream);
+                                });
+                            }
+                        })
+                        .ok();
+                    return url;
+                }
+            }
+            self.mirror_server_started.store(false, Ordering::Release);
+        }
+        self.state.lock().unwrap().mirror_base_url.clone()
+    }
+
+    fn handle_mirror_http(&self, mut stream: std::net::TcpStream) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let (bytes, w, h, err) = self.capture_mirror_frame();
+        if bytes.is_empty() {
+            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", err.replace('"', "'"));
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            return;
+        }
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Frame-Width: {}\r\nX-Frame-Height: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            w,
+            h,
+            bytes.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&bytes);
+    }
+
+    fn capture_mirror_frame(&self) -> (Vec<u8>, u32, u32, String) {
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(target_str) = target else {
+            return (Vec::new(), 1272, 2860, "no device selected".into());
+        };
+        let mut cache = self.mirror.lock().unwrap();
+        let now = now_sec();
+        if !cache.bytes.is_empty() && now - cache.last_ts < 0.22 {
+            return (cache.bytes.clone(), cache.width, cache.height, String::new());
+        }
+        let snap_cmd = format!("snapshot_display -f {REMOTE_MIRROR_PATH}");
+        let (ok1, _, err1) = run_hdc(&hdc, Some(&target_str), &["shell", &snap_cmd]);
+        if !ok1 {
+            cache.error = format!("snapshot_display failed: {}", err1.trim());
+            return (cache.bytes.clone(), cache.width, cache.height, cache.error.clone());
+        }
+        let tmp_path = std::env::temp_dir().join(format!("hm_inspector_mirror_{}.jpeg", std::process::id()));
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        let (ok2, _, err2) = run_hdc(&hdc, Some(&target_str), &["file", "recv", REMOTE_MIRROR_PATH, &tmp_str]);
+        if !ok2 || !tmp_path.exists() {
+            cache.error = format!("file recv failed: {}", err2.trim());
+            return (cache.bytes.clone(), cache.width, cache.height, cache.error.clone());
+        }
+        if let Ok(data) = std::fs::read(&tmp_path) {
+            let (w, h) = parse_jpeg_size(&data);
+            if w > 0 && h > 0 {
+                cache.width = w;
+                cache.height = h;
+            }
+            cache.bytes = data;
+            cache.seq += 1;
+            cache.last_ts = now_sec();
+            cache.error.clear();
+        }
+        (cache.bytes.clone(), cache.width, cache.height, cache.error.clone())
+    }
+
+    pub fn list_devices(&self) -> DeviceListResponse {
+        let hdc = self.state.lock().unwrap().hdc.clone();
+        let (ok, out, _) = run_hdc(&hdc, None, &["list", "targets"]);
+        let mut devices = Vec::new();
+        if ok {
+            for raw in out.lines() {
+                let target = raw.trim();
+                if target.is_empty() || target.contains("[Empty]") || target == "Empty" {
+                    continue;
+                }
+                // Query device model + active Harmonios PID in one fast shell command
+                let probe = format!(
+                    "echo MODEL=$(param get const.product.model 2>/dev/null); RAW=$(pidof {BUNDLE_NAME} 2>/dev/null); set -- $RAW; echo PID=$1"
+                );
+                let (ok_p, out_p, _) = run_hdc(&hdc, Some(target), &["shell", &probe]);
+                let mut model = String::new();
+                let mut host_pid = None;
+                if ok_p {
+                    for line in out_p.lines() {
+                        if let Some(m) = line.strip_prefix("MODEL=") {
+                            model = m.trim().to_string();
+                        } else if let Some(p) = line.strip_prefix("PID=") {
+                            host_pid = p.trim().parse::<u64>().ok();
+                        }
+                    }
+                }
+                devices.push(DeviceCandidate {
+                    target: target.to_string(),
+                    model: if model.is_empty() {
+                        "HarmonyOS Device".into()
+                    } else {
+                        model
+                    },
+                    host_pid,
+                    online: ok_p,
+                });
+            }
+        }
+        DeviceListResponse {
+            hdc_path: hdc,
+            devices,
+        }
+    }
+
+    pub fn connect_address(&self, addr: &str) -> (bool, String) {
+        let hdc = self.state.lock().unwrap().hdc.clone();
+        let (ok, out, err) = run_hdc(&hdc, None, &["tconn", addr.trim()]);
+        let msg = format!("{out} {err}").trim().to_string();
+        (ok && !msg.to_ascii_lowercase().contains("fail"), msg)
+    }
+
+    fn kill_hilog_child(&self) {
+        if let Some(mut child) = self.hilog_child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn disconnect_device(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.kill_hilog_child();
+        let (hdc, target) = {
+            let mut st = self.state.lock().unwrap();
+            let old = st.target.take();
+            st.connected = false;
+            st.reset_telemetry();
+            (st.hdc.clone(), old)
+        };
+        if let Some(t) = target {
+            thread::spawn(move || {
+                let rm = format!("rm -f {REMOTE_MIRROR_PATH} {REMOTE_PERF_PREFIX}*");
+                let _ = run_hdc(&hdc, Some(&t), &["shell", &rm]);
+            });
+        }
+    }
+
+    pub fn select_device(self: &Arc<Self>, target: String) -> (bool, String, String) {
+        let mirror_url = self.ensure_mirror_server();
+        let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.kill_hilog_child();
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.reset_telemetry();
+            st.target = Some(target.clone());
+            st.connected = true;
+            st.mirror_base_url = mirror_url.clone();
+        }
+        {
+            let mut m = self.mirror.lock().unwrap();
+            m.bytes.clear();
+            m.last_ts = 0.0;
+            m.error.clear();
+        }
+
+        // Initial apps & flags load in background so select_device returns instantly
+        let b_init = Arc::clone(self);
+        thread::Builder::new()
+            .name("hm-init".into())
+            .spawn(move || {
+                b_init.refresh_apps();
+                b_init.refresh_flags();
+            })
+            .ok();
+
+        // Spawn 1 Hz CPU / threads / hidumper sampler
+        let b_samp = Arc::clone(self);
+        let t_samp = target.clone();
+        thread::Builder::new()
+            .name("hm-sampler".into())
+            .spawn(move || {
+                b_samp.sampler_loop(my_gen, t_samp);
+            })
+            .ok();
+
+        // Spawn live hilog streamer
+        let b_log = Arc::clone(self);
+        let t_log = target.clone();
+        thread::Builder::new()
+            .name("hm-hilog".into())
+            .spawn(move || {
+                b_log.hilog_loop(my_gen, t_log);
+            })
+            .ok();
+
+        (true, target, mirror_url)
+    }
+
+    fn sampler_loop(self: &Arc<Self>, my_gen: u64, target: String) {
+        let mut tick: u64 = 0;
+        let hdc = self.state.lock().unwrap().hdc.clone();
+        while self.generation.load(Ordering::Acquire) == my_gen {
+            tick += 1;
+            let cmd = format!(
+                "RAW_PID=$(pidof {BUNDLE_NAME} 2>/dev/null); \
+                 set -- $RAW_PID; PID=$1; \
+                 echo \"PID=$PID\"; \
+                 echo \"NPROC=$(nproc 2>/dev/null || echo 8)\"; \
+                 head -n 1 /proc/stat 2>/dev/null; \
+                 if [ -n \"$PID\" ]; then \
+                   echo \"PROC=$(cat /proc/$PID/stat 2>/dev/null)\"; \
+                   for t in $(ls /proc/$PID/task 2>/dev/null); do echo \"TASK=$(cat /proc/$PID/task/$t/stat 2>/dev/null)\"; done; \
+                 fi"
+            );
+            let (ok, out, _) = run_hdc(&hdc, Some(&target), &["shell", &cmd]);
+            let now = now_sec();
+            if ok && !out.is_empty() {
+                self.ingest_cpu_sample(&out, now);
+            }
+
+            let pid = self.state.lock().unwrap().host_pid;
+            if let Some(p) = pid {
+                if tick % 2 == 1 && !self.mem_sampling.swap(true, Ordering::AcqRel) {
+                    let b = Arc::clone(self);
+                    let h = hdc.clone();
+                    let tg = target.clone();
+                    thread::spawn(move || {
+                        let mem_cmd = format!("hidumper --mem {p} --show-gpumem");
+                        let (ok_m, out_m, _) = run_hdc(&h, Some(&tg), &["shell", &mem_cmd]);
+                        if ok_m && out_m.contains("Total") && b.generation.load(Ordering::Acquire) == my_gen {
+                            let parsed = parse_hidumper_mem(&out_m);
+                            let mut st = b.state.lock().unwrap();
+                            st.latest_mem = parsed;
+                        }
+                        b.mem_sampling.store(false, Ordering::Release);
+                    });
+                }
+            }
+
+            {
+                let mut st = self.state.lock().unwrap();
+                if self.generation.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let fps = st.compute_live_fps();
+                let pt = MetricPoint {
+                    t: round2(now),
+                    pid: st.host_pid.unwrap_or(0),
+                    fps,
+                    proc_cpu: st.last_proc_cpu,
+                    sys_cpu: st.last_sys_cpu,
+                    threads: st.last_thread_count,
+                    total_pss_mb: st.latest_mem.total_pss_mb,
+                    gl_mb: st.latest_mem.gl_mb,
+                    graph_mb: st.latest_mem.graph_mb,
+                    native_heap_mb: st.latest_mem.native_heap_mb,
+                    gpu_used_mb: st.latest_mem.gpu_used_mb,
+                    vk_image_mb: st.latest_mem.vk_image_mb,
+                    vk_buffer_mb: st.latest_mem.vk_buffer_mb,
+                    vk_default_mb: st.latest_mem.vk_default_mb,
+                };
+                if st.metrics_history.len() >= 180 {
+                    st.metrics_history.pop_front();
+                }
+                st.metrics_history.push_back(pt);
+            }
+
+            for _ in 0..10 {
+                if self.generation.load(Ordering::Acquire) != my_gen {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    fn ingest_cpu_sample(&self, output: &str, now: f64) {
+        let mut pid: Option<u64> = None;
+        let mut nproc: u64 = 8;
+        let mut sys_total: Option<u64> = None;
+        let mut sys_idle: Option<u64> = None;
+        let mut proc_info = None;
+        let mut tasks = Vec::new();
+
+        for line in output.lines() {
+            if let Some(rest) = line.strip_prefix("PID=") {
+                pid = rest.split_whitespace().next().and_then(|s| s.parse().ok());
+            } else if let Some(rest) = line.strip_prefix("NPROC=") {
+                if let Ok(n) = rest.trim().parse::<u64>() {
+                    if n > 0 {
+                        nproc = n;
+                    }
+                }
+            } else if line.starts_with("cpu ") {
+                let nums: Vec<u64> = line
+                    .split_whitespace()
+                    .skip(1)
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .collect();
+                if nums.len() >= 4 {
+                    sys_total = Some(nums.iter().sum());
+                    sys_idle = Some(nums[3] + nums.get(4).copied().unwrap_or(0));
+                }
+            } else if let Some(rest) = line.strip_prefix("PROC=") {
+                proc_info = parse_proc_stat_line(rest);
+            } else if let Some(rest) = line.strip_prefix("TASK=") {
+                if let Some(ps) = parse_proc_stat_line(rest) {
+                    tasks.push(ps);
+                }
+            }
+        }
+
+        let mut st = self.state.lock().unwrap();
+        if pid != st.host_pid {
+            st.host_pid = pid;
+            st.prev_proc_ticks = None;
+            st.prev_thread_ticks.clear();
+        }
+        st.nproc = nproc;
+
+        let mut sys_cpu = 0.0;
+        if let (Some(tot), Some(idle), Some(ptot), Some(pidle)) =
+            (sys_total, sys_idle, st.prev_sys_total, st.prev_sys_idle)
+        {
+            let dt = tot.saturating_sub(ptot).max(1);
+            let di = idle.saturating_sub(pidle);
+            sys_cpu = round1(100.0 * dt.saturating_sub(di) as f64 / dt as f64);
+        }
+        st.prev_sys_total = sys_total;
+        st.prev_sys_idle = sys_idle;
+
+        let dt_wall = if st.prev_sample_ts > 0.0 {
+            (now - st.prev_sample_ts).max(0.2)
+        } else {
+            1.0
+        };
+        st.prev_sample_ts = now;
+
+        let mut proc_cpu = 0.0;
+        if let Some(ref pi) = proc_info {
+            let ticks = pi.utime + pi.stime;
+            if let Some(prev) = st.prev_proc_ticks {
+                if ticks >= prev {
+                    let delta = ticks - prev;
+                    proc_cpu = round1(((delta as f64 / (100.0 * dt_wall)) * 100.0).min(100.0 * nproc as f64));
+                }
+            }
+            st.prev_proc_ticks = Some(ticks);
+            st.last_thread_count = pi.threads;
+        } else {
+            st.last_thread_count = 0;
+        }
+
+        let mut new_ticks = HashMap::new();
+        let mut thread_rows = Vec::new();
+        for t in tasks {
+            let ticks = t.utime + t.stime;
+            new_ticks.insert(t.tid, ticks);
+            let t_cpu = st
+                .prev_thread_ticks
+                .get(&t.tid)
+                .filter(|&&prev| ticks >= prev)
+                .map(|&prev| round1((((ticks - prev) as f64 / (100.0 * dt_wall)) * 100.0).min(100.0)))
+                .unwrap_or(0.0);
+            thread_rows.push(ThreadInfo {
+                tid: t.tid,
+                name: t.name,
+                state: t.state,
+                cpu: t_cpu,
+                total_ticks: ticks,
+            });
+        }
+        st.prev_thread_ticks = new_ticks;
+        thread_rows.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.total_ticks.cmp(&a.total_ticks))
+        });
+        thread_rows.truncate(18);
+        st.latest_threads = thread_rows;
+        st.last_proc_cpu = proc_cpu;
+        st.last_sys_cpu = sys_cpu;
+    }
+
+    fn hilog_loop(self: &Arc<Self>, my_gen: u64, target: String) {
+        let hdc = self.state.lock().unwrap().hdc.clone();
+        while self.generation.load(Ordering::Acquire) == my_gen {
+            let child = Command::new(&hdc)
+                .arg("-t")
+                .arg(&target)
+                .arg("shell")
+                .arg("hilog -T HarmoniosClock,HarmoniosScene,HarmoniosGpuAudit,HarmoniosRender,HarmoniosRefresh,HarmoniosPerf,HarmoniosDisplay,HarmoniosViewTree")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn();
+
+            let Ok(mut child) = child else {
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            };
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                thread::sleep(Duration::from_secs(1));
+                continue;
+            };
+            *self.hilog_child.lock().unwrap() = Some(child);
+
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                if self.generation.load(Ordering::Acquire) != my_gen {
+                    break;
+                }
+                let Ok(raw) = line else { break };
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    self.ingest_hilog_line(trimmed);
+                }
+            }
+            self.kill_hilog_child();
+            if self.generation.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn ingest_hilog_line(&self, line: &str) {
+        let Some(entry) = parse_hilog_header(line) else {
+            return;
+        };
+        let now = now_sec();
+        let mut st = self.state.lock().unwrap();
+
+        if !(entry.tag == "HarmoniosRender" && entry.msg.starts_with("PresentInternal: frame presented")) {
+            if st.logs.len() >= 600 {
+                st.logs.pop_front();
+            }
+            st.logs.push_back(entry.clone());
+        }
+
+        match entry.tag.as_str() {
+            "HarmoniosClock" => {
+                if let Some(paint) = parse_paint_stages(&entry.msg, now) {
+                    if paint.present_mode == "async" {
+                        st.async_present_count += 1;
+                    } else {
+                        st.sync_fallback_count += 1;
+                    }
+                    st.latest_paint = paint;
+                } else if let Some(render) = parse_render_stages(&entry.msg, now) {
+                    st.latest_render = render;
+                } else if let Some(ms) = parse_async_readback_ms(&entry.msg) {
+                    st.latest_async_readback_ms = ms;
+                } else if let Some(ms) = parse_async_present_ms(&entry.msg) {
+                    st.latest_async_present_ms = ms;
+                }
+            }
+            "HarmoniosGpuAudit" => {
+                if let Some(audit) = parse_gpu_audit(&entry.msg, now) {
+                    st.latest_gpu_audit = audit;
+                }
+            }
+            "HarmoniosScene" => {
+                if let Some(pairs) = parse_frame_timeline(&entry.msg) {
+                    for (seq, ts_ns) in pairs {
+                        if st.seen_frame_seqs.contains(&seq) {
+                            continue;
+                        }
+                        if seq < st.last_frame_seq {
+                            st.seen_frame_seqs.clear();
+                            st.last_frame_ts_ns = None;
+                        }
+                        st.seen_frame_seqs.insert(seq);
+                        if st.seen_frame_seqs.len() > 1000 {
+                            let mut sorted: Vec<u64> = st.seen_frame_seqs.iter().copied().collect();
+                            sorted.sort_unstable();
+                            let keep_from = sorted.len().saturating_sub(300);
+                            st.seen_frame_seqs = sorted[keep_from..].iter().copied().collect();
+                        }
+                        let dt_ms = st
+                            .last_frame_ts_ns
+                            .filter(|&prev| ts_ns > prev)
+                            .map(|prev| round2((ts_ns - prev) as f64 / 1_000_000.0))
+                            .unwrap_or(0.0);
+                        st.last_frame_ts_ns = Some(ts_ns);
+                        st.last_frame_seq = seq;
+                        if dt_ms > 0.0 && dt_ms < 2000.0 {
+                            let fp = FramePoint {
+                                seq,
+                                ts_ns,
+                                dt_ms,
+                                fps: round1(1000.0 / dt_ms.max(1.0)),
+                                walk_ms: st.latest_paint.walk_ms,
+                                flush_ms: st.latest_paint.flush_ms,
+                                render_ms: st.latest_paint.render_ms,
+                                present_mode: if st.latest_paint.present_mode.is_empty() {
+                                    "async".into()
+                                } else {
+                                    st.latest_paint.present_mode.clone()
+                                },
+                                wall: round2(now),
+                            };
+                            if st.frame_history.len() >= 140 {
+                                st.frame_history.pop_front();
+                            }
+                            st.frame_history.push_back(fp);
+                        }
+                    }
+                } else if let Some((guest, timers, paints, tls, sigs)) =
+                    parse_continuous_frame(&entry.msg)
+                {
+                    st.latest_counters.guest = guest;
+                    st.latest_counters.timer_receives = timers;
+                    st.latest_counters.paints = paints;
+                    if let Some(t) = tls {
+                        st.latest_counters.tls = t;
+                    }
+                    if let Some(s) = sigs {
+                        st.latest_counters.signals = s;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn refresh_apps(&self) -> Vec<GuestApp> {
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(t) = target else {
+            return Vec::new();
+        };
+        let cmd = format!("bm dump -n {BUNDLE_NAME}");
+        let (ok, out, _) = run_hdc(&hdc, Some(&t), &["shell", &cmd]);
+        if !ok {
+            return self.state.lock().unwrap().apps.clone();
+        }
+        let Some(idx) = out.find('{') else {
+            return self.state.lock().unwrap().apps.clone();
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&out[idx..]) else {
+            return self.state.lock().unwrap().apps.clone();
+        };
+        let mut apps = Vec::new();
+        if let Some(mods) = val.get("hapModuleInfos").and_then(|v| v.as_array()) {
+            for m in mods {
+                let mod_name = m.get("moduleName").and_then(|v| v.as_str()).unwrap_or("");
+                let ab_name = m
+                    .get("abilityInfos")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|a| a.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if mod_name.is_empty() || ab_name.is_empty() {
+                    continue;
+                }
+                let is_guest = mod_name.starts_with("guest_");
+                let label = if is_guest {
+                    let mut parts: Vec<&str> = mod_name["guest_".len()..].split('_').collect();
+                    if parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 8) {
+                        parts.pop();
+                    }
+                    parts
+                        .into_iter()
+                        .map(|p| {
+                            let mut cs = p.chars();
+                            match cs.next() {
+                                Some(first) => format!("{}{}", first.to_uppercase(), cs.as_str()),
+                                None => String::new(),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                } else {
+                    mod_name.to_string()
+                };
+                apps.push(GuestApp {
+                    module: mod_name.to_string(),
+                    ability: ab_name.to_string(),
+                    label,
+                    kind: if is_guest { "guest".into() } else { "host".into() },
+                });
+            }
+        }
+        apps.sort_by(|a, b| {
+            let ka = if a.kind == "guest" { 0 } else { 1 };
+            let kb = if b.kind == "guest" { 0 } else { 1 };
+            ka.cmp(&kb).then_with(|| a.label.cmp(&b.label))
+        });
+        let mut st = self.state.lock().unwrap();
+        st.apps = apps.clone();
+        apps
+    }
+
+    pub fn refresh_flags(&self) -> BTreeMap<String, String> {
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(t) = target else {
+            return BTreeMap::new();
+        };
+        let names = [
+            "harmonios-fast-sigtrap",
+            "harmonios-performance",
+            "harmonios-frame-diag",
+            "harmonios-skip-display",
+        ];
+        let script = names
+            .iter()
+            .map(|n| {
+                format!(
+                    "printf \"{n}=\"; cat /data/app/el2/100/base/{BUNDLE_NAME}/files/{n} 2>/dev/null || echo \"(unset)\"; echo \"\""
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let (ok, out, _) = run_hdc(&hdc, Some(&t), &["shell", &script]);
+        let mut flags = BTreeMap::new();
+        if ok {
+            for line in out.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if names.contains(&k) {
+                        let val = v.trim();
+                        flags.insert(
+                            k.to_string(),
+                            if val.is_empty() {
+                                "(unset)".to_string()
+                            } else {
+                                val.to_string()
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.flags = flags.clone();
+        flags
+    }
+
+    pub fn set_flag(&self, name: &str, value: &str) -> (bool, String) {
+        let allowed = [
+            "harmonios-fast-sigtrap",
+            "harmonios-performance",
+            "harmonios-frame-diag",
+            "harmonios-skip-display",
+        ];
+        if !allowed.contains(&name) {
+            return (false, "unknown flag".into());
+        }
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(t) = target else {
+            return (false, "no device selected".into());
+        };
+        let tmp = std::env::temp_dir().join(format!("hm_flag_{}_{}.txt", std::process::id(), name));
+        if std::fs::write(&tmp, format!("{}\n", value.trim())).is_err() {
+            return (false, "failed to write temp flag".into());
+        }
+        let dest = format!("data/storage/el2/base/files/{name}");
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        let (ok, out, err) = run_hdc(&hdc, Some(&t), &["file", "send", "-b", BUNDLE_NAME, &tmp_str, &dest]);
+        let _ = std::fs::remove_file(&tmp);
+        self.refresh_flags();
+        (ok, format!("{out} {err}").trim().to_string())
+    }
+
+    pub fn start_profile(self: &Arc<Self>, duration: u32, frequency: u32, tid: u32) -> (bool, String) {
+        let (hdc, target, pid, repo_root) = {
+            let mut st = self.state.lock().unwrap();
+            if st.profiler_status == "recording" || st.profiler_status == "analyzing" {
+                return (false, "profiler already running".into());
+            }
+            let Some(t) = st.target.clone() else {
+                return (false, "no device selected".into());
+            };
+            let Some(p) = st.host_pid else {
+                return (false, format!("{BUNDLE_NAME} is not running on device"));
+            };
+            let dur = duration.clamp(1, 20);
+            st.profiler_status = "recording".into();
+            st.profiler_error.clear();
+            st.profiler_started_at = now_sec();
+            st.profiler_duration = dur;
+            (st.hdc.clone(), t, p, st.repo_root.clone())
+        };
+
+        let dur = duration.clamp(1, 20);
+        let freq = frequency.clamp(100, 4000);
+        let tid_opt = if tid > 0 { Some(tid as u64) } else { None };
+        let b = Arc::clone(self);
+
+        thread::Builder::new()
+            .name("hm-hiperf".into())
+            .spawn(move || {
+                let ts = now_sec() as u64;
+                let remote_file = format!("{REMOTE_PERF_PREFIX}{ts}.perf");
+                let selector = match tid_opt {
+                    Some(t) => format!("-t {t}"),
+                    None => format!("-p {pid}"),
+                };
+                let rec_cmd = format!(
+                    "hiperf record {selector} -d {dur} -f {freq} --clockid monotonic -s fp -o {remote_file}"
+                );
+                let (ok_rec, out_rec, err_rec) = run_hdc(&hdc, Some(&target), &["shell", &rec_cmd]);
+                if !ok_rec {
+                    let mut st = b.state.lock().unwrap();
+                    st.profiler_status = "error".into();
+                    st.profiler_error = format!("{err_rec} {out_rec}").trim().to_string();
+                    let _ = run_hdc(&hdc, Some(&target), &["shell", &format!("rm -f {remote_file}")]);
+                    return;
+                }
+                {
+                    let mut st = b.state.lock().unwrap();
+                    st.profiler_status = "analyzing".into();
+                }
+                let dump_cmd = format!("hiperf dump -i {remote_file}");
+                let (ok_dump, dump_out, err_dump) = run_hdc(&hdc, Some(&target), &["shell", &dump_cmd]);
+                let _ = run_hdc(&hdc, Some(&target), &["shell", &format!("rm -f {remote_file}")]);
+                if !ok_dump || dump_out.is_empty() {
+                    let mut st = b.state.lock().unwrap();
+                    st.profiler_status = "error".into();
+                    st.profiler_error = if err_dump.trim().is_empty() {
+                        "hiperf dump empty".into()
+                    } else {
+                        err_dump.trim().to_string()
+                    };
+                    return;
+                }
+                let secs = ts % 86400;
+                let rec_at = format!("{:02}:{:02}:{:02}", (secs / 3600 + 8) % 24, (secs % 3600) / 60, secs % 60);
+                let parsed = build_hiperf_profile(
+                    &dump_out,
+                    repo_root.as_deref(),
+                    pid,
+                    tid_opt,
+                    dur,
+                    freq,
+                    rec_at,
+                );
+                let mut st = b.state.lock().unwrap();
+                st.profiler_result = Some(parsed);
+                st.profiler_status = "ready".into();
+            })
+            .ok();
+
+        (true, "recording started".into())
+    }
+
+    pub fn get_profile_result_json(&self) -> String {
+        let st = self.state.lock().unwrap();
+        serde_json::json!({
+            "status": st.profiler_status,
+            "error": st.profiler_error,
+            "result": st.profiler_result,
+        })
+        .to_string()
+    }
+
+    pub fn run_shell_async(&self, shell_cmd: String) -> (bool, String) {
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(t) = target else {
+            return (false, "no device selected".into());
+        };
+        thread::spawn(move || {
+            let _ = run_hdc(&hdc, Some(&t), &["shell", &shell_cmd]);
+        });
+        (true, "dispatched".into())
+    }
+
+    pub fn get_logs_json(&self, tag: &str, level: &str, query: &str) -> String {
+        let q = query.trim().to_ascii_lowercase();
+        let st = self.state.lock().unwrap();
+        let filtered: Vec<&LogEntry> = st
+            .logs
+            .iter()
+            .filter(|r| {
+                if !tag.is_empty() && tag != "All" && r.tag != tag {
+                    return false;
+                }
+                if !level.is_empty() && level != "All" && r.level != level {
+                    return false;
+                }
+                if !q.is_empty()
+                    && !r.msg.to_ascii_lowercase().contains(&q)
+                    && !r.tag.to_ascii_lowercase().contains(&q)
+                {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        let start = filtered.len().saturating_sub(200);
+        serde_json::json!({ "logs": &filtered[start..] }).to_string()
+    }
+
+    pub fn clear_logs(&self) -> bool {
+        self.state.lock().unwrap().logs.clear();
+        true
+    }
+
+    pub fn get_state_json(&self) -> String {
+        let st = self.state.lock().unwrap();
+        let m = self.mirror.lock().unwrap();
+        let frames: Vec<FramePoint> = st.frame_history.iter().cloned().collect();
+        let mut dts: Vec<f64> = frames.iter().filter(|f| f.dt_ms > 0.0).map(|f| f.dt_ms).collect();
+        let avg_ms = if dts.is_empty() {
+            0.0
+        } else {
+            round1(dts.iter().sum::<f64>() / dts.len() as f64)
+        };
+        dts.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p95_ms = if dts.is_empty() {
+            0.0
+        } else {
+            round1(dts[(dts.len() as f64 * 0.95).min((dts.len() - 1) as f64) as usize])
+        };
+        let jank_count = dts.iter().filter(|&&d| d > 33.4).count();
+        let jank_pct = if dts.is_empty() {
+            0.0
+        } else {
+            round1(100.0 * jank_count as f64 / dts.len() as f64)
+        };
+        let tail_start = frames.len().saturating_sub(100);
+        let elapsed_sec = if st.profiler_status == "recording" || st.profiler_status == "analyzing" {
+            round1((now_sec() - st.profiler_started_at).max(0.0))
+        } else {
+            0.0
+        };
+
+        let view = InspectorState {
+            connected: st.connected,
+            target: st.target.clone().unwrap_or_default(),
+            devices: st.target.clone().into_iter().collect(),
+            bundle: BUNDLE_NAME.into(),
+            host_pid: st.host_pid,
+            nproc: st.nproc,
+            live_fps: st.compute_live_fps(),
+            frame_stats: FrameStats {
+                count: frames.len(),
+                avg_ms,
+                p95_ms,
+                jank_pct,
+                async_count: st.async_present_count,
+                sync_fallback_count: st.sync_fallback_count,
+            },
+            latest_paint: st.latest_paint.clone(),
+            latest_render: st.latest_render.clone(),
+            latest_async_readback_ms: st.latest_async_readback_ms,
+            latest_async_present_ms: st.latest_async_present_ms,
+            latest_gpu_audit: st.latest_gpu_audit.clone(),
+            latest_counters: st.latest_counters.clone(),
+            latest_mem: st.latest_mem.clone(),
+            threads: st.latest_threads.clone(),
+            metrics_history: st.metrics_history.iter().cloned().collect(),
+            frame_history: frames[tail_start..].to_vec(),
+            mirror: MirrorInfo {
+                width: m.width,
+                height: m.height,
+                seq: m.seq,
+                error: m.error.clone(),
+                base_url: st.mirror_base_url.clone(),
+            },
+            profiler: ProfilerStatusView {
+                status: st.profiler_status.clone(),
+                error: st.profiler_error.clone(),
+                elapsed_sec,
+                duration: st.profiler_duration,
+                has_result: st.profiler_result.is_some(),
+                total_samples: st.profiler_result.as_ref().map(|r| r.total_samples).unwrap_or(0),
+                recorded_at: st
+                    .profiler_result
+                    .as_ref()
+                    .map(|r| r.recorded_at.clone())
+                    .unwrap_or_default(),
+            },
+            apps: st.apps.clone(),
+            flags: st.flags.clone(),
+        };
+        serde_json::to_string(&view).unwrap_or_else(|_| "{}".into())
+    }
+}

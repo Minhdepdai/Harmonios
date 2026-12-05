@@ -1,3 +1,25 @@
+### 2026-12-05 Harmonios Inspector (`nsh.dev` + 内嵌 Rust `nshm`) 可视化调试工具
+
+使用 Native Shell (`nsh` 0.8.1) `mixed` 模式在 `tools/inspector/` 构建了无需任何外部
+Python 服务的自包含可视化 Inspector：遥测、镜像、触控注入与 `hiperf` 采样全部由内嵌
+Rust `nshm` crate（`tools/inspector/ext/harmonios-inspector-native/`）直接运行在宿主
+进程内，直接执行 `nsh dev tools/inspector` 或 `nsh run tools/inspector` 即可打开。
+
+打开首屏为 **设备选择页（Device Picker）**：自动通过 `hdc list targets` 发现真机
+（展示机型如 `MRT-AL10`、目标地址与当前 `fun.oboard.hamintosh` PID），支持无线
+`hdc tconn` 连接与离线 Demo 模式；选中设备后进入 6 个 Flutter-DevTools 风格视图
+（Performance 帧时间柱状图/同步回退标记/渲染管线瀑布图/FPS 曲线、CPU Profiler 一键
+`hiperf` 采样与 `libharmonios.so` 符号化可缩放火焰图、Memory & GPU 多曲线与
+`HarmoniosGpuAudit` 泄漏状态、可右侧停靠的实时 Screen Mirror、Apps & Flags 与实时
+`hilog` 终端），顶栏可随时 `Switch Device` 切换设备。
+
+已验收：`nsh check tools/inspector` 零错误并自动生成 `harmonios-inspector-native.d.ts`；
+`nsh test tools/inspector` 4 passed（含 3 项 Rust 解析单测 + 首屏设备选择/Demo/全 Tab/
+切换设备 TSX 端到端测试）；`nsh build tools/inspector` 通过；真机 MRT-AL10
+（`10.0.0.140:37269`）通过内嵌 Rust 模块实测自动发现 `MRT-AL10 (PID 31075)`、点击
+`Inspect` 实时拉取 FPS / Frame Timing / Metal Draws / `1272×2860` 镜像并切换回设备页。
+详见 [Harmonios Inspector README](../tools/inspector/README.md)。
+
 ### 2026-12-05 真实 SwiftUI 应用中文输入、提交、保存与切回真机闭环
 
 目标应用 `Packing List`（`probes/TaskLists/TaskLists.swift`，`org.harmonios.tasklist.swiftui`）

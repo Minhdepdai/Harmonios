@@ -1,0 +1,11 @@
+{
+  "name": "Harmonios Inspector",
+  "id": "org.harmonios.inspector",
+  "version": "0.1.0",
+  "build": 1,
+  "dependencies": {
+    "harmonios-inspector-native": {
+      "path": "ext/harmonios-inspector-native"
+    }
+  }
+}

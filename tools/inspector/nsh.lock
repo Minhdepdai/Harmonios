@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "harmonios-inspector-native",
+      "version": "0.1.0",
+      "path": "ext/harmonios-inspector-native",
+      "module": "harmonios-inspector-native"
+    }
+  ]
+}
