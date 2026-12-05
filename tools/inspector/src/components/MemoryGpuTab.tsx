@@ -1,6 +1,8 @@
 import { Canvas, Scroll, Text, View, signal } from "nsh";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "nsh/base";
 import { drawTimeSeriesChart } from "../charts";
 import type { InspectorState } from "../types";
+import { GBadge, GCard, GCheckbox, GKpiCard, GProgress, chartPalette } from "../ui";
 
 export interface MemoryGpuTabProps {
   state: () => InspectorState;
@@ -18,41 +20,42 @@ export function MemoryGpuTab(props: MemoryGpuTabProps) {
 
   const memSeries = () => {
     const hist = props.state().metricsHistory;
+    const pal = chartPalette();
     const out = [];
     if (showPss()) {
       out.push({
         label: "Total PSS",
-        color: "#38bdf8",
-        fill: "#38bdf818",
+        color: pal.info,
+        fill: pal.infoFill,
         values: hist.map((m) => m.totalPssMb),
       });
     }
     if (showGl()) {
       out.push({
         label: "GL / GPU",
-        color: "#f59e0b",
-        fill: "#f59e0b22",
+        color: pal.warn,
+        fill: pal.warnFill,
         values: hist.map((m) => m.glMb),
       });
     }
     if (showVkImage()) {
       out.push({
         label: "VkImage",
-        color: "#a855f7",
+        color: pal.violet,
         values: hist.map((m) => m.vkImageMb),
       });
     }
     if (showNativeHeap()) {
       out.push({
         label: "Native Heap",
-        color: "#10b981",
+        color: pal.up,
         values: hist.map((m) => m.nativeHeapMb),
       });
     }
     if (showGraph()) {
       out.push({
         label: "Graph / DMA",
-        color: "#f43f5e",
+        color: pal.down,
         values: hist.map((m) => m.graphMb),
       });
     }
@@ -69,161 +72,158 @@ export function MemoryGpuTab(props: MemoryGpuTabProps) {
     return h.length > 0 ? h[h.length - 1]! : null;
   };
 
+  const isLeaking = () => liveImages() > 64 || (mem().vkImageMb ?? 0) > 400;
+
   return (
-    <Scroll class="flex-1 bg-[#090d14]" contentClass="p-4 gap-4">
+    <Scroll class="flex-1 bg-background" contentClass="p-4 gap-4">
       {/* Memory & GPU Summary Cards */}
-      <View class="flex-row gap-3">
-        <View class="flex-1 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-1">
-          <Text class="text-[11px] text-slate-400">Total PSS</Text>
-          <Text class="text-2xl font-bold text-sky-400">{`${(mem().totalPssMb ?? 0).toFixed(1)} MB`}</Text>
-          <Text class="text-[11px] text-slate-500">{`Native Heap: ${(mem().nativeHeapMb ?? 0).toFixed(1)} MB`}</Text>
-        </View>
-
-        <View class="flex-1 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-1">
-          <Text class="text-[11px] text-slate-400">GL / Vulkan Device</Text>
-          <Text class="text-2xl font-bold text-amber-400">{`${(mem().glMb ?? 0).toFixed(1)} MB`}</Text>
-          <Text class="text-[11px] text-slate-500">
-            {`Used ${(mem().gpuUsedMb ?? 0).toFixed(1)} / Alloc ${(mem().gpuAllocMb ?? 0).toFixed(1)} MB`}
-          </Text>
-        </View>
-
-        <View class="flex-1 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-1">
-          <Text class="text-[11px] text-slate-400">Vulkan Image / Buffer</Text>
-          <Text class="text-2xl font-bold text-purple-400">
-            {`${(mem().vkImageMb ?? 0).toFixed(0)} / ${(mem().vkBufferMb ?? 0).toFixed(0)} MB`}
-          </Text>
-          <Text class="text-[11px] text-slate-500">{`Graph/DMA: ${(mem().graphMb ?? 0).toFixed(1)} MB`}</Text>
-        </View>
-
-        <View class="flex-1 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-1">
-          <Text class="text-[11px] text-slate-400">Host Process CPU</Text>
-          <Text class="text-2xl font-bold text-emerald-400">
-            {`${(latestCpu()?.procCpu ?? 0).toFixed(1)}%`}
-          </Text>
-          <Text class="text-[11px] text-slate-500">
-            {`System: ${(latestCpu()?.sysCpu ?? 0).toFixed(1)}% · ${latestCpu()?.threads ?? 0} threads`}
-          </Text>
-        </View>
+      <View class="flex-row flex-wrap gap-3">
+        <GKpiCard
+          label="Total PSS"
+          value={`${(mem().totalPssMb ?? 0).toFixed(1)} MB`}
+          hint={`Native Heap: ${(mem().nativeHeapMb ?? 0).toFixed(1)} MB`}
+          tone="info"
+        />
+        <GKpiCard
+          label="GL / Vulkan Device"
+          value={`${(mem().glMb ?? 0).toFixed(1)} MB`}
+          hint={`Used ${(mem().gpuUsedMb ?? 0).toFixed(1)} / Alloc ${(mem().gpuAllocMb ?? 0).toFixed(1)} MB`}
+          tone="warn"
+        />
+        <GKpiCard
+          label="Vulkan Image / Buffer"
+          value={`${(mem().vkImageMb ?? 0).toFixed(0)} / ${(mem().vkBufferMb ?? 0).toFixed(0)} MB`}
+          hint={`Graph/DMA: ${(mem().graphMb ?? 0).toFixed(1)} MB`}
+          tone="violet"
+        />
+        <GKpiCard
+          label="Host Process CPU"
+          value={`${(latestCpu()?.procCpu ?? 0).toFixed(1)}%`}
+          hint={`System: ${(latestCpu()?.sysCpu ?? 0).toFixed(1)}% · ${latestCpu()?.threads ?? 0} threads`}
+          tone="brand"
+        />
       </View>
 
-      {/* Memory & GPU Curve */}
-      <View class="bg-[#111827] border border-slate-800 rounded-lg p-3 gap-2">
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Text class="text-sm font-semibold text-slate-100">Memory & Vulkan GPU Timeline (MB)</Text>
-          <View class="flex-row items-center gap-1.5">
-            <View
-              role="button"
-              onPress={() => showPss.update((v) => !v)}
-              class={`px-2 py-0.5 rounded border ${showPss() ? "bg-sky-500/20 border-sky-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${showPss() ? "text-sky-300" : "text-slate-500"}`}>Total PSS</Text>
-            </View>
-            <View
-              role="button"
-              onPress={() => showGl.update((v) => !v)}
-              class={`px-2 py-0.5 rounded border ${showGl() ? "bg-amber-500/20 border-amber-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${showGl() ? "text-amber-300" : "text-slate-500"}`}>GL/GPU</Text>
-            </View>
-            <View
-              role="button"
-              onPress={() => showVkImage.update((v) => !v)}
-              class={`px-2 py-0.5 rounded border ${showVkImage() ? "bg-purple-500/20 border-purple-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${showVkImage() ? "text-purple-300" : "text-slate-500"}`}>VkImage</Text>
-            </View>
-            <View
-              role="button"
-              onPress={() => showNativeHeap.update((v) => !v)}
-              class={`px-2 py-0.5 rounded border ${showNativeHeap() ? "bg-emerald-500/20 border-emerald-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${showNativeHeap() ? "text-emerald-300" : "text-slate-500"}`}>Native Heap</Text>
-            </View>
-            <View
-              role="button"
-              onPress={() => showGraph.update((v) => !v)}
-              class={`px-2 py-0.5 rounded border ${showGraph() ? "bg-rose-500/20 border-rose-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${showGraph() ? "text-rose-300" : "text-slate-500"}`}>Graph/DMA</Text>
-            </View>
+      {/* Memory & GPU Curve with nsh/base Checkbox series toggles */}
+      <GCard
+        title="Memory & Vulkan GPU Timeline (MB)"
+        subtitle="Sampled from hidumper --mem --show-gpumem"
+        right={
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <GCheckbox checked={showPss()} label="Total PSS" dotColor={chartPalette().info} onChange={(c) => showPss.set(c)} />
+            <GCheckbox checked={showGl()} label="GL/GPU" dotColor={chartPalette().warn} onChange={(c) => showGl.set(c)} />
+            <GCheckbox checked={showVkImage()} label="VkImage" dotColor={chartPalette().violet} onChange={(c) => showVkImage.set(c)} />
+            <GCheckbox checked={showNativeHeap()} label="Native Heap" dotColor={chartPalette().up} onChange={(c) => showNativeHeap.set(c)} />
+            <GCheckbox checked={showGraph()} label="Graph/DMA" dotColor={chartPalette().down} onChange={(c) => showGraph.set(c)} />
           </View>
-        </View>
-        <View class="h-48 rounded overflow-hidden border border-slate-800">
+        }
+      >
+        <View class="h-48 rounded-lg overflow-hidden border border-border">
           <Canvas
             class="flex-1"
             draw={(cx, size) => drawTimeSeriesChart(cx, size, memSeries(), { unit: "M", minMax: 100 })}
           />
         </View>
-      </View>
+      </GCard>
 
-      {/* CPU Curve + Thread Breakdown */}
-      <View class="flex-row gap-3">
-        <View class="flex-1 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-2">
-          <View class="flex-row items-center justify-between">
-            <Text class="text-sm font-semibold text-slate-100">CPU Utilization Curve</Text>
-            <View class="flex-row gap-3">
-              <Text class="text-[11px] text-emerald-400">Process %</Text>
-              <Text class="text-[11px] text-indigo-400">System %</Text>
+      {/* CPU Curve + Active Host Threads Table */}
+      <View class="flex-row flex-wrap gap-3">
+        <GCard
+          title="CPU Utilization Curve"
+          subtitle="Host process & total system CPU %"
+          right={
+            <View class="flex-row items-center gap-1.5">
+              <GBadge label="Process %" tone="brand" dot={true} />
+              <GBadge label="System %" tone="info" dot={true} />
             </View>
-          </View>
-          <View class="h-48 rounded overflow-hidden border border-slate-800">
+          }
+          class="flex-1 min-w-72"
+        >
+          <View class="h-48 rounded-lg overflow-hidden border border-border">
             <Canvas
               class="flex-1"
-              draw={(cx, size) =>
+              draw={(cx, size) => {
+                const pal = chartPalette();
                 drawTimeSeriesChart(
                   cx,
                   size,
                   [
                     {
                       label: "Process CPU",
-                      color: "#34d399",
-                      fill: "#10b98126",
+                      color: pal.brand,
+                      fill: pal.brandFill,
                       values: props.state().metricsHistory.map((m) => m.procCpu),
                     },
                     {
                       label: "System CPU",
-                      color: "#818cf8",
+                      color: pal.info,
                       values: props.state().metricsHistory.map((m) => m.sysCpu),
                     },
                   ],
                   { unit: "%", minMax: 100 },
-                )
-              }
+                );
+              }}
             />
           </View>
-        </View>
+        </GCard>
 
-        <View class="w-80 bg-[#111827] border border-slate-800 rounded-lg p-3 gap-2">
-          <Text class="text-sm font-semibold text-slate-100">Active Host Threads</Text>
-          <View class="flex-row border-b border-slate-800 pb-1">
-            <Text class="w-16 text-[10px] font-semibold text-slate-400">TID</Text>
-            <Text class="flex-1 text-[10px] font-semibold text-slate-400">Name</Text>
-            <Text class="w-14 text-[10px] font-semibold text-slate-400 text-right">CPU %</Text>
-          </View>
-          <Each of={props.state().threads.slice(0, 10)} key={(t) => t.tid}>
-            {(t) => (
-              <View class="flex-row items-center py-0.5 border-b border-slate-800/50">
-                <Text class="w-16 text-[11px] text-slate-400">{t().tid}</Text>
-                <Text class="flex-1 text-[11px] text-slate-200 line-clamp-1">{t().name}</Text>
-                <Text class={`w-14 text-[11px] font-semibold text-right ${t().cpu > 30 ? "text-amber-300" : "text-emerald-400"}`}>
-                  {`${t().cpu.toFixed(1)}%`}
-                </Text>
-              </View>
-            )}
-          </Each>
-        </View>
+        <GCard title="Active Host Threads" subtitle="Per-thread /proc CPU load" class="w-80">
+          <Table accessibilityLabel="Active Host Threads" class="w-full">
+            <TableHeader class="border-b border-border">
+              <TableRow class="flex-row py-1">
+                <TableHead class="w-16">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">TID</Text>
+                </TableHead>
+                <TableHead class="flex-1">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">Name</Text>
+                </TableHead>
+                <TableHead class="w-16 items-end">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">CPU %</Text>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={props.state().threads.slice(0, 10)} key={(t) => t.tid}>
+                {(t) => (
+                  <TableRow class="flex-col py-1 border-b border-border/50 gap-1">
+                    <View class="flex-row items-center">
+                      <TableCell class="w-16">
+                        <Text class="text-[11px] text-muted-foreground">{t().tid}</Text>
+                      </TableCell>
+                      <TableCell class="flex-1 pr-1">
+                        <Text class="text-[11px] text-foreground line-clamp-1">{t().name}</Text>
+                      </TableCell>
+                      <TableCell class="w-16 items-end">
+                        <Text class="text-[11px] font-semibold text-foreground">
+                          {`${t().cpu.toFixed(1)}%`}
+                        </Text>
+                      </TableCell>
+                    </View>
+                    <GProgress
+                      value={t().cpu / 100}
+                      tone={t().cpu > 50 ? "warn" : "primary"}
+                      label={`CPU for ${t().name}`}
+                    />
+                  </TableRow>
+                )}
+              </Each>
+            </TableBody>
+          </Table>
+        </GCard>
       </View>
 
       {/* Vulkan / GPU Leak Audit Panel */}
-      <View class="bg-[#111827] border border-slate-800 rounded-lg p-3 gap-2">
-        <View class="flex-row items-center justify-between">
-          <Text class="text-sm font-semibold text-slate-100">Harmonios GPU Resource Audit</Text>
-          <View class={`px-2 py-0.5 rounded border ${liveImages() > 64 || (mem().vkImageMb ?? 0) > 400 ? "bg-rose-500/20 border-rose-500" : "bg-emerald-500/20 border-emerald-500/60"}`}>
-            <Text class={`text-[11px] font-semibold ${liveImages() > 64 || (mem().vkImageMb ?? 0) > 400 ? "text-rose-300" : "text-emerald-300"}`}>
-              {liveImages() > 64 || (mem().vkImageMb ?? 0) > 400 ? "Leak Warning" : "Bounded / Healthy"}
-            </Text>
-          </View>
-        </View>
+      <GCard
+        title="Harmonios GPU Resource Audit"
+        subtitle="Live Vulkan image & memory allocation counters"
+        right={
+          <GBadge
+            label={isLeaking() ? "Leak Warning" : "Bounded / Healthy"}
+            tone={isLeaking() ? "down" : "up"}
+            dot={true}
+          />
+        }
+      >
         <View class="flex-row flex-wrap gap-2">
           {[
             { k: "Images Made", v: `${audit().imagesMade ?? 0}` },
@@ -236,13 +236,13 @@ export function MemoryGpuTab(props: MemoryGpuTabProps) {
             { k: "Shader Modules", v: `${(mem().vkShaderMb ?? 0).toFixed(1)} MB` },
             { k: "Anon / .so", v: `${(mem().anonOtherMb ?? 0).toFixed(0)} / ${(mem().soMb ?? 0).toFixed(0)} MB` },
           ].map((item) => (
-            <View class="bg-[#0b0f17] border border-slate-800 rounded px-3 py-2 min-w-36">
-              <Text class="text-[10px] text-slate-500">{item.k}</Text>
-              <Text class="text-xs font-semibold text-slate-200">{item.v}</Text>
+            <View class="bg-muted/50 border border-border rounded-lg px-3 py-2 min-w-36 gap-0.5">
+              <Text class="text-[10px] text-muted-foreground">{item.k}</Text>
+              <Text class="text-xs font-semibold text-foreground">{item.v}</Text>
             </View>
           ))}
         </View>
-      </View>
+      </GCard>
     </Scroll>
   );
 }

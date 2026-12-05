@@ -1,5 +1,13 @@
-import { Text, View, cleanup, effect, mount, setColorScheme, signal } from "nsh";
-import { Window } from "nsh/desktop";
+import { Text, View, cleanup, effect, mount, signal } from "nsh";
+import {
+  ResizablePanel,
+  ResizablePanelGroup,
+  TitleBar as WindowTitleBar,
+  Toolbar,
+  ToolbarGroup,
+  ToolbarSeparator,
+} from "nsh/base";
+import { Window, isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { InspectorNative } from "harmonios-inspector-native";
 import { AppsTab, LogsTab } from "./src/components/AppsLogsTabs";
 import { CpuProfilerTab } from "./src/components/CpuProfilerTab";
@@ -16,14 +24,25 @@ import {
   type ProfilerResult,
   type TabId,
 } from "./src/types";
+import {
+  GBadge,
+  GButton,
+  GLogo,
+  GSwitch,
+  GTabs,
+  GToaster,
+  isDark,
+  pushToast,
+  toggleAppearance,
+} from "./src/ui";
 
-const TABS: { id: TabId; label: string }[] = [
-  { id: "performance", label: "Performance" },
-  { id: "profiler", label: "CPU Profiler" },
-  { id: "memory", label: "Memory & GPU" },
-  { id: "mirror", label: "Screen Mirror" },
-  { id: "apps", label: "Apps & Flags" },
-  { id: "logs", label: "Logs" },
+const TABS: { id: TabId; label: string; group: string }[] = [
+  { id: "performance", label: "Performance", group: "Telemetry" },
+  { id: "profiler", label: "CPU Profiler", group: "Telemetry" },
+  { id: "memory", label: "Memory & GPU", group: "Telemetry" },
+  { id: "mirror", label: "Screen Mirror", group: "Device" },
+  { id: "apps", label: "Apps & Flags", group: "Device" },
+  { id: "logs", label: "Logs", group: "Device" },
 ];
 
 function safeJson<T>(raw: string, fallback: T): T {
@@ -35,8 +54,6 @@ function safeJson<T>(raw: string, fallback: T): T {
 }
 
 export function App() {
-  setColorScheme("dark");
-
   // Always land on the Device Picker first
   const screen = signal<"picker" | "inspector">("picker");
   const demoMode = signal(false);
@@ -53,12 +70,12 @@ export function App() {
   const profile = signal<ProfilerResult | null>(null);
   const logs = signal<LogEntry[]>([]);
   const paused = signal(false);
+  const sidebarOpen = signal(true);
   const mirrorDocked = signal(true);
   const liveMirror = signal(true);
   const mirrorSeq = signal(1);
   const logTag = signal("All");
   const logSearch = signal("");
-  const statusBanner = signal("Connected via embedded Rust HDC backend");
   const lastFetchedProfileAt = signal("");
 
   const scanDevices = () => {
@@ -74,7 +91,7 @@ export function App() {
       devices.set(list);
       pickerStatus.set(
         list.length > 0
-          ? `Found ${list.length} device${list.length > 1 ? "s" : ""}. Select one to start inspecting.`
+          ? `Found ${list.length} device${list.length > 1 ? "s" : ""}. Select one to inspect.`
           : "No devices detected via HDC. Connect via USB or hdc tconn below.",
       );
     } catch (err) {
@@ -91,6 +108,11 @@ export function App() {
       { ok: false, message: "invalid response" },
     );
     pickerStatus.set(res.ok ? `Connected ${addr}` : `Connect failed: ${res.message || "unknown"}`);
+    pushToast({
+      title: res.ok ? `Connected ${addr}` : `Failed to connect ${addr}`,
+      description: res.message,
+      tone: res.ok ? "success" : "error",
+    });
     scanDevices();
   };
 
@@ -104,11 +126,16 @@ export function App() {
       { ok: false },
     );
     if (res.ok) {
-      statusBanner.set(`Inspecting ${target} (embedded Rust backend)`);
       pollLiveState();
       screen.set("inspector");
+      pushToast({
+        title: `Inspecting ${target}`,
+        description: "Embedded Rust telemetry & mirror active",
+        tone: "success",
+      });
     } else {
       pickerStatus.set(`Failed to attach to ${target}`);
+      pushToast({ title: `Failed to attach to ${target}`, tone: "error" });
     }
   };
 
@@ -134,7 +161,6 @@ export function App() {
         msg: "async readback guest=1000 ok=1 getBytes=18.5ms · async present=5.2ms",
       },
     ]);
-    statusBanner.set("Demo Mode — click Switch Device to attach to real hardware");
     screen.set("inspector");
   };
 
@@ -161,6 +187,11 @@ export function App() {
       if (pr.result) {
         profile.set(pr.result);
         lastFetchedProfileAt.set(next.profiler.recordedAt);
+        pushToast({
+          title: "CPU Profile Ready",
+          description: `${pr.result.totalSamples} samples captured`,
+          tone: "success",
+        });
       }
     }
     if (activeTab() === "logs") {
@@ -172,7 +203,6 @@ export function App() {
     }
   };
 
-  // Scan devices on initial mount; run live polling while inspecting
   effect(() => {
     scanDevices();
     const pollTimer = setInterval(() => {
@@ -198,11 +228,15 @@ export function App() {
 
   const runAction = (fn: () => string, label: string) => {
     if (demoMode()) {
-      statusBanner.set(`Demo mode: ${label}`);
+      pushToast({ title: `Demo: ${label}`, tone: "info" });
       return;
     }
     const res = safeJson<{ ok?: boolean; message?: string }>(fn(), { ok: false });
-    statusBanner.set(`${label}: ${res.message || (res.ok ? "ok" : "failed")}`);
+    pushToast({
+      title: label,
+      description: res.message || (res.ok ? "ok" : "failed"),
+      tone: res.ok ? "success" : "error",
+    });
     pollLiveState();
   };
 
@@ -211,8 +245,78 @@ export function App() {
     return hist.length > 0 ? hist[hist.length - 1]! : null;
   };
 
+  const titleContent = () => (
+    <View
+      style={{ height: (hasWindow ? titleBar().height : 0) || 44 }}
+      class="flex-1 flex-row items-center justify-between px-3 gap-2"
+    >
+      <View class="flex-row items-center gap-2">
+        <GLogo size={22} />
+        <Text class="text-xs font-semibold text-foreground">Harmonios Inspector</Text>
+        <If when={screen() === "inspector"}>
+          <GBadge
+            label={state().connected ? `Live · ${state().target}` : "Demo / Offline"}
+            tone={state().connected ? "up" : "warn"}
+            dot={true}
+          />
+          <Text class="text-[11px] text-muted-foreground">{`PID ${state().hostPid ?? "-"}`}</Text>
+        </If>
+      </View>
+
+      <Toolbar class="flex-row items-center gap-1.5">
+        <If when={screen() === "inspector"}>
+          <ToolbarGroup class="flex-row items-center gap-1.5">
+            <GBadge
+              label={`${state().liveFps.toFixed(1)} FPS`}
+              tone={state().liveFps >= 55 ? "up" : "warn"}
+            />
+            <GBadge label={`CPU ${(latestMetric()?.procCpu ?? 0).toFixed(0)}%`} tone="brand" />
+            <GBadge label={`PSS ${(state().latestMem.totalPssMb ?? 0).toFixed(0)}M`} tone="info" />
+            <GBadge label={`GPU ${(state().latestMem.glMb ?? 0).toFixed(0)}M`} tone="violet" />
+            <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
+            <GSwitch checked={!paused()} label={paused() ? "Paused" : "Live"} onChange={(v) => paused.set(!v)} />
+            <GButton
+              label={sidebarOpen() ? "Hide Nav" : "Show Nav"}
+              variant="ghost"
+              size="xs"
+              onPress={() => sidebarOpen.update((v) => !v)}
+            />
+            <GButton
+              label={mirrorDocked() ? "Hide Mirror" : "Show Mirror"}
+              variant="outline"
+              size="xs"
+              onPress={() => mirrorDocked.update((v) => !v)}
+            />
+            <GButton label="Switch Device" variant="secondary" size="xs" onPress={leaveDevice} />
+          </ToolbarGroup>
+          <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
+        </If>
+        <GButton
+          label={isDark() ? "Light" : "Dark"}
+          variant="ghost"
+          size="xs"
+          onPress={toggleAppearance}
+        />
+      </Toolbar>
+    </View>
+  );
+
   return (
-    <View class="flex-1 flex-col bg-[#090d14] text-slate-100">
+    <View class="flex-1 flex-col bg-background text-foreground">
+      {/* Gallery-style integrated macOS TitleBar (falls back cleanly to top bar in headless tests) */}
+      <If
+        when={hasWindow}
+        else={
+          <View class="bg-card border-b border-border flex-row flex-wrap items-center">
+            {titleContent()}
+          </View>
+        }
+      >
+        <WindowTitleBar class="bg-card border-b border-border">
+          {titleContent()}
+        </WindowTitleBar>
+      </If>
+
       <If
         when={screen() === "inspector"}
         else={
@@ -228,191 +332,183 @@ export function App() {
           />
         }
       >
-        <View class="flex-1 flex-col">
-          {/* Top DevTools Header Bar */}
-          <View class="flex-row flex-wrap items-center justify-between px-3 py-2 bg-[#0f1623] border-b border-slate-800 gap-2">
-            <View class="flex-row flex-wrap items-center gap-2">
-              <View class="px-2 py-1 rounded bg-blue-600/20 border border-blue-500/50">
-                <Text class="text-xs font-bold text-blue-300">Harmonios Inspector</Text>
-              </View>
-              <View class={`flex-row items-center gap-1.5 px-2 py-0.5 rounded-full border ${state().connected ? "bg-emerald-500/15 border-emerald-500/50" : "bg-amber-500/15 border-amber-500/50"}`}>
-                <View class={`w-2 h-2 rounded-full ${state().connected ? "bg-emerald-400" : "bg-amber-400"}`} />
-                <Text class={`text-[11px] font-medium ${state().connected ? "text-emerald-300" : "text-amber-300"}`}>
-                  {state().connected ? `Live · ${state().target}` : "Demo / Offline"}
-                </Text>
-              </View>
-              <Text class="text-[11px] text-slate-400">
-                {`PID ${state().hostPid ?? "-"}`}
-              </Text>
-              <View
-                role="button"
-                onPress={leaveDevice}
-                class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-              >
-                <Text class="text-[11px] text-slate-200">Switch Device</Text>
-              </View>
-            </View>
-
-            {/* Quick Live Telemetry Pills */}
-            <View class="flex-row flex-wrap items-center gap-2">
-              <View class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
-                <Text class={`text-[11px] font-semibold ${state().liveFps >= 55 ? "text-emerald-400" : "text-amber-300"}`}>
-                  {`${state().liveFps.toFixed(1)} FPS`}
-                </Text>
-              </View>
-              <View class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
-                <Text class="text-[11px] font-semibold text-cyan-300">
-                  {`CPU ${(latestMetric()?.procCpu ?? 0).toFixed(0)}%`}
-                </Text>
-              </View>
-              <View class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
-                <Text class="text-[11px] font-semibold text-sky-300">
-                  {`PSS ${(state().latestMem.totalPssMb ?? 0).toFixed(0)}M`}
-                </Text>
-              </View>
-              <View class="px-2 py-0.5 rounded bg-slate-900 border border-slate-800">
-                <Text class="text-[11px] font-semibold text-purple-300">
-                  {`GPU ${(state().latestMem.glMb ?? 0).toFixed(0)}M`}
-                </Text>
-              </View>
-
-              <View
-                role="button"
-                onPress={() => paused.update((v) => !v)}
-                class={`px-2 py-1 rounded border ${paused() ? "bg-amber-500/20 border-amber-500" : "bg-slate-800 border-slate-700"}`}
-              >
-                <Text class={`text-[11px] ${paused() ? "text-amber-300" : "text-slate-200"}`}>
-                  {paused() ? "Paused" : "Live"}
-                </Text>
-              </View>
-
-              <View
-                role="button"
-                onPress={() => mirrorDocked.update((v) => !v)}
-                class={`px-2 py-1 rounded border ${mirrorDocked() ? "bg-cyan-500/20 border-cyan-500/60" : "bg-slate-800 border-slate-700"}`}
-              >
-                <Text class={`text-[11px] ${mirrorDocked() ? "text-cyan-300" : "text-slate-300"}`}>
-                  {mirrorDocked() ? "Hide Mirror" : "Show Mirror"}
-                </Text>
-              </View>
-            </View>
-          </View>
-
-          {/* Flutter-DevTools Navigation Tab Bar */}
-          <View class="flex-row flex-wrap items-center justify-between px-3 bg-[#0c111b] border-b border-slate-800 gap-1">
-            <View class="flex-1 flex-row flex-wrap items-center gap-1">
-              {TABS.map((tab) => (
-                <View
-                  role="button"
-                  onPress={() => {
-                    activeTab.set(tab.id);
-                    if (tab.id === "logs") pollLiveState();
-                  }}
-                  class={`px-2.5 py-2 border-b-2 ${activeTab() === tab.id ? "border-blue-500 bg-blue-500/10" : "border-transparent"}`}
-                >
-                  <Text class={`text-xs font-medium ${activeTab() === tab.id ? "text-blue-300" : "text-slate-400"}`}>
-                    {tab.label}
+        {/* Gallery-style Resizable 3-Pane Shell: Sidebar | Main Tabs + Content | Docked Mirror */}
+        <ResizablePanelGroup
+          axis="horizontal"
+          class="flex-1"
+          handleClass="w-1 bg-border hover:bg-primary/60"
+        >
+          {/* Left Navigation Sidebar */}
+          <ResizablePanel size={200} minSize={160} maxSize={280} fixed={true} visible={sidebarOpen()}>
+            <View testID="inspector-sidebar" class="flex-1 flex-col bg-sidebar border-r border-sidebar-border p-2.5 gap-3">
+              {["Telemetry", "Device"].map((group) => (
+                <View class="gap-1">
+                  <Text class="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground px-2 py-1">
+                    {group}
                   </Text>
+                  {TABS.filter((t) => t.group === group).map((tab) => (
+                    <View
+                      role="button"
+                      onPress={() => {
+                        activeTab.set(tab.id);
+                        if (tab.id === "logs") pollLiveState();
+                      }}
+                      class={`px-2.5 py-1.5 rounded-lg flex-row items-center justify-between ${
+                        activeTab() === tab.id
+                          ? "bg-sidebar-accent border border-sidebar-border"
+                          : "hover:bg-accent/50"
+                      }`}
+                    >
+                      <Text
+                        class={`text-xs ${
+                          activeTab() === tab.id
+                            ? "font-semibold text-sidebar-accent-foreground"
+                            : "text-sidebar-foreground"
+                        }`}
+                      >
+                        {tab.label}
+                      </Text>
+                      <If when={activeTab() === tab.id}>
+                        <View class="w-1.5 h-1.5 rounded-full bg-primary" />
+                      </If>
+                    </View>
+                  ))}
                 </View>
               ))}
-            </View>
-            <Text class="text-[11px] text-slate-500 line-clamp-1">
-              {statusBanner()}
-            </Text>
-          </View>
 
-          {/* Main Content + Docked Live Screen Mirror */}
-          <View class="flex-1 flex-row overflow-hidden">
-            <View class="flex-1 flex-col overflow-hidden">
-              <If when={activeTab() === "performance"}>
-                <PerformanceTab state={state} />
-              </If>
-              <If when={activeTab() === "profiler"}>
-                <CpuProfilerTab
-                  state={state}
-                  profile={profile}
-                  onStartRecord={(dur, tid) =>
-                    runAction(() => InspectorNative.startProfile(dur, 1000, tid ?? 0), `hiperf ${dur}s`)
-                  }
-                />
-              </If>
-              <If when={activeTab() === "memory"}>
-                <MemoryGpuTab state={state} />
-              </If>
-              <If when={activeTab() === "mirror"}>
-                <MirrorPane
-                  mirrorBaseUrl={() => state().mirror.baseUrl ?? ""}
-                  connected={() => state().connected}
-                  frameWidth={() => state().mirror.width}
-                  frameHeight={() => state().mirror.height}
-                  liveMirror={liveMirror}
-                  mirrorSeq={mirrorSeq}
-                  onToggleLive={() => liveMirror.update((v) => !v)}
-                  onManualRefresh={() => mirrorSeq.update((n) => n + 1)}
-                  onTap={(x, y) => runAction(() => InspectorNative.sendTap(x, y), `Tap (${x}, ${y})`)}
-                  onSwipe={(x1, y1, x2, y2, dur) =>
-                    runAction(() => InspectorNative.sendSwipe(x1, y1, x2, y2, dur), "Swipe")
-                  }
-                  onKey={(key) => runAction(() => InspectorNative.sendKey(key), `Key ${key}`)}
-                  onText={(text) => runAction(() => InspectorNative.sendText(text), `Text "${text}"`)}
-                />
-              </If>
-              <If when={activeTab() === "apps"}>
-                <AppsTab
-                  state={state}
-                  onLaunchApp={(app: GuestApp) =>
-                    runAction(() => InspectorNative.launchApp(app.module, app.ability), `Launch ${app.label}`)
-                  }
-                  onStopHost={() => runAction(() => InspectorNative.stopHost(), "Force Stop Host")}
-                  onRefreshApps={() => runAction(() => InspectorNative.refreshApps(), "Refresh Apps")}
-                  onSetFlag={(name, value) =>
-                    runAction(() => InspectorNative.setFlag(name, value), `Set ${name}=${value}`)
-                  }
-                />
-              </If>
-              <If when={activeTab() === "logs"}>
-                <LogsTab
-                  logs={logs}
-                  selectedTag={logTag}
-                  searchQuery={logSearch}
-                  onSelectTag={(t) => {
-                    logTag.set(t);
-                    pollLiveState();
-                  }}
-                  onSearchChange={(q) => logSearch.set(q)}
-                  onClearLogs={() => {
-                    logs.set([]);
-                    if (!demoMode()) InspectorNative.clearLogs();
-                  }}
-                />
-              </If>
-            </View>
+              <View class="flex-1" />
 
-            {/* Right Docked Live Mirror Sidebar */}
-            <If when={mirrorDocked() && activeTab() !== "mirror"}>
-              <View class="w-72 flex-col">
-                <MirrorPane
-                  mirrorBaseUrl={() => state().mirror.baseUrl ?? ""}
-                  connected={() => state().connected}
-                  frameWidth={() => state().mirror.width}
-                  frameHeight={() => state().mirror.height}
-                  liveMirror={liveMirror}
-                  mirrorSeq={mirrorSeq}
-                  compact={true}
-                  onToggleLive={() => liveMirror.update((v) => !v)}
-                  onManualRefresh={() => mirrorSeq.update((n) => n + 1)}
-                  onTap={(x, y) => runAction(() => InspectorNative.sendTap(x, y), `Tap (${x}, ${y})`)}
-                  onSwipe={(x1, y1, x2, y2, dur) =>
-                    runAction(() => InspectorNative.sendSwipe(x1, y1, x2, y2, dur), "Swipe")
-                  }
-                  onKey={(key) => runAction(() => InspectorNative.sendKey(key), `Key ${key}`)}
-                  onText={(text) => runAction(() => InspectorNative.sendText(text), `Text "${text}"`)}
+              {/* Compact Device Card at Bottom of Sidebar */}
+              <View class="bg-card border border-border rounded-xl p-2.5 gap-1.5">
+                <Text class="text-[11px] font-semibold text-foreground line-clamp-1">
+                  {state().connected ? state().target : "Demo Mode"}
+                </Text>
+                <Text class="text-[10px] text-muted-foreground">
+                  {`Host PID: ${state().hostPid ?? "-"} · ${state().nproc} cores`}
+                </Text>
+                <GButton
+                  label="Force Stop Host"
+                  variant="destructive"
+                  size="xs"
+                  class="w-full"
+                  onPress={() => runAction(() => InspectorNative.stopHost(), "Force Stop Host")}
                 />
               </View>
-            </If>
-          </View>
-        </View>
+            </View>
+          </ResizablePanel>
+
+          {/* Center Main Content Pane with nsh/base Tabs strip */}
+          <ResizablePanel minSize={320}>
+            <View class="flex-1 flex-col bg-background overflow-hidden">
+              <View testID="inspector-tabs" class="px-3 py-1.5 bg-card border-b border-border">
+                <GTabs
+                  items={TABS}
+                  active={activeTab}
+                  onSelect={(id) => {
+                    activeTab.set(id);
+                    if (id === "logs") pollLiveState();
+                  }}
+                />
+              </View>
+
+              <View class="flex-1 flex-col overflow-hidden">
+                <If when={activeTab() === "performance"}>
+                  <PerformanceTab state={state} />
+                </If>
+                <If when={activeTab() === "profiler"}>
+                  <CpuProfilerTab
+                    state={state}
+                    profile={profile}
+                    onStartRecord={(dur, tid) =>
+                      runAction(() => InspectorNative.startProfile(dur, 1000, tid ?? 0), `hiperf ${dur}s`)
+                    }
+                  />
+                </If>
+                <If when={activeTab() === "memory"}>
+                  <MemoryGpuTab state={state} />
+                </If>
+                <If when={activeTab() === "mirror"}>
+                  <MirrorPane
+                    mirrorBaseUrl={() => state().mirror.baseUrl ?? ""}
+                    connected={() => state().connected}
+                    frameWidth={() => state().mirror.width}
+                    frameHeight={() => state().mirror.height}
+                    liveMirror={liveMirror}
+                    mirrorSeq={mirrorSeq}
+                    onToggleLive={() => liveMirror.update((v) => !v)}
+                    onManualRefresh={() => mirrorSeq.update((n) => n + 1)}
+                    onTap={(x, y) => runAction(() => InspectorNative.sendTap(x, y), `Tap (${x}, ${y})`)}
+                    onSwipe={(x1, y1, x2, y2, dur) =>
+                      runAction(() => InspectorNative.sendSwipe(x1, y1, x2, y2, dur), "Swipe")
+                    }
+                    onKey={(key) => runAction(() => InspectorNative.sendKey(key), `Key ${key}`)}
+                    onText={(text) => runAction(() => InspectorNative.sendText(text), `Text "${text}"`)}
+                  />
+                </If>
+                <If when={activeTab() === "apps"}>
+                  <AppsTab
+                    state={state}
+                    onLaunchApp={(app: GuestApp) =>
+                      runAction(() => InspectorNative.launchApp(app.module, app.ability), `Launch ${app.label}`)
+                    }
+                    onStopHost={() => runAction(() => InspectorNative.stopHost(), "Force Stop Host")}
+                    onRefreshApps={() => runAction(() => InspectorNative.refreshApps(), "Refresh Apps")}
+                    onSetFlag={(name, value) =>
+                      runAction(() => InspectorNative.setFlag(name, value), `Set ${name}=${value}`)
+                    }
+                  />
+                </If>
+                <If when={activeTab() === "logs"}>
+                  <LogsTab
+                    logs={logs}
+                    selectedTag={logTag}
+                    searchQuery={logSearch}
+                    onSelectTag={(t) => {
+                      logTag.set(t);
+                      pollLiveState();
+                    }}
+                    onSearchChange={(q) => logSearch.set(q)}
+                    onClearLogs={() => {
+                      logs.set([]);
+                      if (!demoMode()) InspectorNative.clearLogs();
+                    }}
+                  />
+                </If>
+              </View>
+            </View>
+          </ResizablePanel>
+
+          {/* Right Resizable Docked Live Mirror Pane */}
+          <ResizablePanel
+            size={288}
+            minSize={240}
+            maxSize={420}
+            fixed={true}
+            visible={mirrorDocked() && activeTab() !== "mirror"}
+          >
+            <MirrorPane
+              mirrorBaseUrl={() => state().mirror.baseUrl ?? ""}
+              connected={() => state().connected}
+              frameWidth={() => state().mirror.width}
+              frameHeight={() => state().mirror.height}
+              liveMirror={liveMirror}
+              mirrorSeq={mirrorSeq}
+              compact={true}
+              onToggleLive={() => liveMirror.update((v) => !v)}
+              onManualRefresh={() => mirrorSeq.update((n) => n + 1)}
+              onTap={(x, y) => runAction(() => InspectorNative.sendTap(x, y), `Tap (${x}, ${y})`)}
+              onSwipe={(x1, y1, x2, y2, dur) =>
+                runAction(() => InspectorNative.sendSwipe(x1, y1, x2, y2, dur), "Swipe")
+              }
+              onKey={(key) => runAction(() => InspectorNative.sendKey(key), `Key ${key}`)}
+              onText={(text) => runAction(() => InspectorNative.sendText(text), `Text "${text}"`)}
+            />
+          </ResizablePanel>
+        </ResizablePanelGroup>
       </If>
+
+      {/* Gallery-style Toast Notifications Overlay */}
+      <GToaster />
     </View>
   );
 }

@@ -1,6 +1,17 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { Input } from "nsh/base";
+import {
+  Input,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Toolbar,
+  ToolbarGroup,
+} from "nsh/base";
 import type { GuestApp, InspectorState, LogEntry } from "../types";
+import { GBadge, GButton, GCard, GSegmented } from "../ui";
 
 export interface AppsTabProps {
   state: () => InspectorState;
@@ -10,102 +21,105 @@ export interface AppsTabProps {
   onSetFlag: (name: string, value: string) => void;
 }
 
-const FLAG_PRESETS: { name: string; desc: string; options: string[] }[] = [
-  { name: "harmonios-fast-sigtrap", desc: "ARM64 TLS fast breakpoint route", options: ["0", "1:input", "1:continuous"] },
-  { name: "harmonios-performance", desc: "Render phase instrumentation mode", options: ["off", "baseline", "skip-layer-layout", "skip-layer-display"] },
-  { name: "harmonios-frame-diag", desc: "Pixel hash sampling diagnostics", options: ["0", "1", "2"] },
-  { name: "harmonios-skip-display", desc: "Skip displayIfNeeded during walk", options: ["0", "1"] },
+const FLAG_PRESETS: { name: string; desc: string; options: { value: string; label: string }[] }[] = [
+  {
+    name: "harmonios-fast-sigtrap",
+    desc: "ARM64 TLS fast breakpoint route",
+    options: [
+      { value: "0", label: "0" },
+      { value: "1:input", label: "1:input" },
+      { value: "1:continuous", label: "1:continuous" },
+    ],
+  },
+  {
+    name: "harmonios-performance",
+    desc: "Render phase instrumentation mode",
+    options: [
+      { value: "off", label: "off" },
+      { value: "baseline", label: "baseline" },
+      { value: "skip-layer-layout", label: "skip-layout" },
+      { value: "skip-layer-display", label: "skip-display" },
+    ],
+  },
+  {
+    name: "harmonios-frame-diag",
+    desc: "Pixel hash sampling diagnostics",
+    options: [
+      { value: "0", label: "0" },
+      { value: "1", label: "1" },
+      { value: "2", label: "2" },
+    ],
+  },
+  {
+    name: "harmonios-skip-display",
+    desc: "Skip displayIfNeeded during walk",
+    options: [
+      { value: "0", label: "0" },
+      { value: "1", label: "1" },
+    ],
+  },
 ];
 
 export function AppsTab(props: AppsTabProps) {
   return (
-    <Scroll class="flex-1 bg-[#090d14]" contentClass="p-4 gap-4">
-      <View class="bg-[#111827] border border-slate-800 rounded-lg p-3 gap-3">
-        <View class="flex-row items-center justify-between">
-          <View>
-            <Text class="text-sm font-semibold text-slate-100">Installed Harmonios Guest Modules</Text>
-            <Text class="text-[11px] text-slate-400">
-              {`Bundle: ${props.state().bundle} · Host PID: ${props.state().hostPid ?? "stopped"} · ${props.state().apps.length} modules`}
-            </Text>
-          </View>
-          <View class="flex-row gap-2">
-            <View
-              role="button"
-              onPress={props.onRefreshApps}
-              class="px-2.5 py-1.5 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-            >
-              <Text class="text-xs text-slate-200">Refresh</Text>
-            </View>
-            <View
-              role="button"
-              onPress={props.onStopHost}
-              class="px-2.5 py-1.5 rounded bg-rose-600/20 border border-rose-500/60 active:bg-rose-600/40"
-            >
-              <Text class="text-xs font-medium text-rose-300">Force Stop Host</Text>
-            </View>
-          </View>
-        </View>
-
+    <Scroll class="flex-1 bg-background" contentClass="p-4 gap-4">
+      <GCard
+        title="Installed Harmonios Guest Modules"
+        subtitle={`Bundle: ${props.state().bundle} · Host PID: ${props.state().hostPid ?? "stopped"} · ${props.state().apps.length} modules`}
+        right={
+          <Toolbar class="flex-row items-center gap-2">
+            <ToolbarGroup class="flex-row items-center gap-1.5">
+              <GButton label="Refresh" variant="outline" size="sm" onPress={props.onRefreshApps} />
+              <GButton label="Force Stop Host" variant="destructive" size="sm" onPress={props.onStopHost} />
+            </ToolbarGroup>
+          </Toolbar>
+        }
+      >
         <View class="flex-row flex-wrap gap-2.5">
           <Each of={props.state().apps} key={(a) => a.module}>
             {(app) => (
-              <View class="w-60 bg-[#0b0f17] border border-slate-800 rounded-lg p-3 gap-2">
-                <View class="flex-row items-center justify-between">
-                  <Text class="text-xs font-semibold text-slate-100 line-clamp-1">{app().label}</Text>
-                  <View class={`px-1.5 py-0.5 rounded ${app().kind === "guest" ? "bg-blue-500/20" : "bg-slate-700"}`}>
-                    <Text class={`text-[10px] ${app().kind === "guest" ? "text-blue-300" : "text-slate-300"}`}>
-                      {app().kind}
-                    </Text>
-                  </View>
+              <View class="w-60 bg-muted/40 border border-border rounded-xl p-3 gap-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs font-semibold text-foreground line-clamp-1 flex-1">{app().label}</Text>
+                  <GBadge label={app().kind} tone={app().kind === "guest" ? "brand" : "neutral"} />
                 </View>
-                <Text class="text-[10px] text-slate-500 line-clamp-1">{app().module}</Text>
-                <View
-                  role="button"
+                <Text class="text-[10px] text-muted-foreground line-clamp-1">{app().module}</Text>
+                <GButton
+                  label="Launch"
+                  variant="primary"
+                  size="sm"
+                  class="w-full"
                   onPress={() => props.onLaunchApp(app())}
-                  class="items-center py-1.5 rounded bg-blue-600 active:bg-blue-500"
-                >
-                  <Text class="text-xs font-medium text-white">Launch</Text>
-                </View>
+                />
               </View>
             )}
           </Each>
         </View>
-      </View>
+      </GCard>
 
-      {/* Runtime Control Flags */}
-      <View class="bg-[#111827] border border-slate-800 rounded-lg p-3 gap-3">
-        <View>
-          <Text class="text-sm font-semibold text-slate-100">Runtime Control Flags</Text>
-          <Text class="text-[11px] text-slate-400">
-            Written to /data/storage/el2/base/files/ (takes effect on next cold host start)
-          </Text>
-        </View>
+      {/* Runtime Control Flags with nsh/base ToggleGroup */}
+      <GCard
+        title="Runtime Control Flags"
+        subtitle="Written to /data/storage/el2/base/files/ (takes effect on next cold host start)"
+      >
         <View class="gap-2">
           {FLAG_PRESETS.map((preset) => (
-            <View class="flex-row items-center justify-between bg-[#0b0f17] border border-slate-800 rounded p-2.5">
+            <View class="flex-row flex-wrap items-center justify-between bg-muted/40 border border-border rounded-xl p-3 gap-2">
               <View class="gap-0.5">
-                <Text class="text-xs font-semibold text-slate-200">{preset.name}</Text>
-                <Text class="text-[11px] text-slate-500">
+                <Text class="text-xs font-semibold text-foreground">{preset.name}</Text>
+                <Text class="text-[11px] text-muted-foreground">
                   {`${preset.desc} · Current: ${props.state().flags[preset.name] ?? "(unset)"}`}
                 </Text>
               </View>
-              <View class="flex-row gap-1.5">
-                {preset.options.map((opt) => (
-                  <View
-                    role="button"
-                    onPress={() => props.onSetFlag(preset.name, opt)}
-                    class={`px-2 py-1 rounded border ${props.state().flags[preset.name] === opt ? "bg-emerald-500/20 border-emerald-500" : "bg-slate-900 border-slate-700"}`}
-                  >
-                    <Text class={`text-[11px] ${props.state().flags[preset.name] === opt ? "text-emerald-300" : "text-slate-300"}`}>
-                      {opt}
-                    </Text>
-                  </View>
-                ))}
-              </View>
+              <GSegmented
+                options={preset.options}
+                value={() => props.state().flags[preset.name] ?? ""}
+                onChange={(opt) => props.onSetFlag(preset.name, opt)}
+              />
             </View>
           ))}
         </View>
-      </View>
+      </GCard>
     </Scroll>
   );
 }
@@ -119,15 +133,15 @@ export interface LogsTabProps {
   onClearLogs: () => void;
 }
 
-const LOG_TAGS = [
-  "All",
-  "HarmoniosClock",
-  "HarmoniosScene",
-  "HarmoniosGpuAudit",
-  "HarmoniosRender",
-  "HarmoniosRefresh",
-  "HarmoniosPerf",
-];
+const LOG_TAG_OPTIONS = [
+  { value: "All", label: "All" },
+  { value: "HarmoniosClock", label: "Clock" },
+  { value: "HarmoniosScene", label: "Scene" },
+  { value: "HarmoniosGpuAudit", label: "GpuAudit" },
+  { value: "HarmoniosRender", label: "Render" },
+  { value: "HarmoniosRefresh", label: "Refresh" },
+  { value: "HarmoniosPerf", label: "Perf" },
+] as const;
 
 export function LogsTab(props: LogsTabProps) {
   const paused = signal(false);
@@ -143,67 +157,85 @@ export function LogsTab(props: LogsTabProps) {
   };
 
   return (
-    <View class="flex-1 flex-col bg-[#090d14] p-4 gap-3">
-      {/* Filter Toolbar */}
-      <View class="flex-col bg-[#111827] border border-slate-800 rounded-lg p-2.5 gap-2">
-        <View class="flex-row flex-wrap items-center gap-1">
-          {LOG_TAGS.map((tag) => (
-            <View
-              role="button"
-              onPress={() => props.onSelectTag(tag)}
-              class={`px-2 py-1 rounded border ${props.selectedTag() === tag ? "bg-blue-600/30 border-blue-500" : "bg-slate-900 border-slate-700"}`}
-            >
-              <Text class={`text-[11px] ${props.selectedTag() === tag ? "text-blue-300" : "text-slate-400"}`}>
-                {tag.replace("Harmonios", "") || "All"}
-              </Text>
-            </View>
-          ))}
-        </View>
-
+    <View class="flex-1 flex-col bg-background p-4 gap-3">
+      <GCard class="p-3 gap-2">
+        <GSegmented
+          options={LOG_TAG_OPTIONS}
+          value={props.selectedTag}
+          onChange={(tag) => props.onSelectTag(tag)}
+        />
         <View class="flex-row items-center gap-2">
           <Input
             value={props.searchQuery()}
-            placeholder="Filter logs..."
+            placeholder="Filter hilog messages..."
             onChange={(e) => props.onSearchChange(e.value)}
-            class="flex-1 min-w-0 h-7 px-2 rounded bg-[#070a10] border border-slate-700 text-xs text-slate-200"
+            class="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-background border border-input text-xs text-foreground"
           />
-          <View
-            role="button"
+          <GButton
+            label={paused() ? "Resume" : "Pause"}
+            variant="outline"
+            size="sm"
             onPress={() => paused.update((v) => !v)}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700"
-          >
-            <Text class="text-[11px] text-slate-300">{paused() ? "Resume" : "Pause"}</Text>
-          </View>
-          <View
-            role="button"
-            onPress={props.onClearLogs}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700"
-          >
-            <Text class="text-[11px] text-slate-300">Clear</Text>
-          </View>
+          />
+          <GButton label="Clear" variant="secondary" size="sm" onPress={props.onClearLogs} />
         </View>
-      </View>
+      </GCard>
 
-      {/* Log Console */}
-      <Scroll class="flex-1 bg-[#070a10] border border-slate-800 rounded-lg" contentClass="p-2.5 gap-1">
+      <Scroll class="flex-1 bg-card border border-border rounded-xl" contentClass="p-2.5">
         <If
           when={visibleLogs().length > 0}
-          else={<Text class="text-xs text-slate-500 p-4">No matching hilog entries yet.</Text>}
+          else={<Text class="text-xs text-muted-foreground p-4">No matching hilog entries yet.</Text>}
         >
-          <Each of={visibleLogs().slice(-150)} key={(row, idx) => `${idx}-${row.ts}-${row.tid}`}>
-            {(row) => (
-              <View class="flex-row items-start gap-2 py-0.5 border-b border-slate-900">
-                <Text class="w-24 text-[10px] text-slate-500">{row().ts.slice(6)}</Text>
-                <Text class={`w-4 text-[10px] font-bold ${row().level === "E" ? "text-rose-400" : row().level === "W" ? "text-amber-400" : "text-emerald-400"}`}>
-                  {row().level}
-                </Text>
-                <Text class="w-28 text-[10px] text-cyan-400 line-clamp-1">
-                  {row().tag.replace("Harmonios", "")}
-                </Text>
-                <Text class="flex-1 text-[11px] text-slate-200">{row().msg}</Text>
-              </View>
-            )}
-          </Each>
+          <Table accessibilityLabel="Device Logs" class="w-full">
+            <TableHeader class="border-b border-border">
+              <TableRow class="flex-row py-1">
+                <TableHead class="w-24">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">Time</Text>
+                </TableHead>
+                <TableHead class="w-6">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">L</Text>
+                </TableHead>
+                <TableHead class="w-24">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">Tag</Text>
+                </TableHead>
+                <TableHead class="flex-1">
+                  <Text class="text-[10px] font-semibold text-muted-foreground">Message</Text>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              <Each of={visibleLogs().slice(-150)} key={(row, idx) => `${idx}-${row.ts}-${row.tid}`}>
+                {(row) => (
+                  <TableRow class="flex-row items-start py-1 border-b border-border/40">
+                    <TableCell class="w-24">
+                      <Text class="text-[10px] text-muted-foreground">{row().ts.slice(6)}</Text>
+                    </TableCell>
+                    <TableCell class="w-6">
+                      <Text
+                        class={`text-[10px] font-bold ${
+                          row().level === "E"
+                            ? "text-destructive"
+                            : row().level === "W"
+                              ? "text-amber-500"
+                              : "text-emerald-500"
+                        }`}
+                      >
+                        {row().level}
+                      </Text>
+                    </TableCell>
+                    <TableCell class="w-24 pr-1">
+                      <Text class="text-[10px] font-medium text-foreground line-clamp-1">
+                        {row().tag.replace("Harmonios", "")}
+                      </Text>
+                    </TableCell>
+                    <TableCell class="flex-1">
+                      <Text class="text-[11px] text-foreground">{row().msg}</Text>
+                    </TableCell>
+                  </TableRow>
+                )}
+              </Each>
+            </TableBody>
+          </Table>
         </If>
       </Scroll>
     </View>

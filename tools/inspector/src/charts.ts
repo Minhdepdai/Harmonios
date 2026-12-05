@@ -1,5 +1,6 @@
 import type { CanvasRenderingContext2D, CanvasSize } from "nsh";
 import type { FlameRect, FramePoint } from "./types";
+import { chartPalette, type ChartPalette } from "./ui";
 
 export interface SeriesConfig {
   label: string;
@@ -23,6 +24,7 @@ export function drawTimeSeriesChart(
   const h = size.height;
   if (w < 20 || h < 20) return;
 
+  const pal = chartPalette();
   const padL = 48;
   const padR = 12;
   const padT = 12;
@@ -30,8 +32,7 @@ export function drawTimeSeriesChart(
   const plotW = Math.max(10, w - padL - padR);
   const plotH = Math.max(10, h - padT - padB);
 
-  // Dark canvas backdrop
-  cx.fillStyle = "#0b0f17";
+  cx.fillStyle = pal.bg;
   cx.fillRect(0, 0, w, h);
 
   let maxVal = options.minMax ?? 10;
@@ -43,12 +44,10 @@ export function drawTimeSeriesChart(
   if (options.fixedMax !== undefined) {
     maxVal = options.fixedMax;
   } else {
-    // Round up nicely
     const step = maxVal > 200 ? 100 : maxVal > 50 ? 25 : 10;
     maxVal = Math.ceil((maxVal * 1.12) / step) * step;
   }
 
-  // Horizontal grid lines + Y axis ticks
   cx.font = "10px Menlo, Monaco, monospace";
   cx.textAlign = "right";
   cx.textBaseline = "middle";
@@ -57,19 +56,18 @@ export function drawTimeSeriesChart(
     const frac = i / ticks;
     const y = padT + plotH * (1 - frac);
     const val = maxVal * frac;
-    cx.strokeStyle = i === 0 ? "#243045" : "#182131";
+    cx.strokeStyle = i === 0 ? pal.axisLine : pal.grid;
     cx.lineWidth = 1;
     cx.beginPath();
     cx.moveTo(padL, y);
     cx.lineTo(w - padR, y);
     cx.stroke();
 
-    cx.fillStyle = "#64748b";
+    cx.fillStyle = pal.text;
     const text = val >= 100 ? `${Math.round(val)}` : val.toFixed(val % 1 === 0 ? 0 : 1);
     cx.fillText(`${text}${options.unit}`, padL - 6, y);
   }
 
-  // Optional reference lines (e.g., 60 FPS / 120 FPS)
   if (options.refLines) {
     for (const ref of options.refLines) {
       if (ref.value <= 0 || ref.value > maxVal) continue;
@@ -89,7 +87,6 @@ export function drawTimeSeriesChart(
     }
   }
 
-  // Draw each series
   for (const s of series) {
     const vals = s.values;
     if (vals.length < 2) continue;
@@ -120,22 +117,20 @@ export function drawTimeSeriesChart(
       else cx.lineTo(x, y);
     }
     cx.strokeStyle = s.color;
-    cx.lineWidth = 1.75;
+    cx.lineWidth = 1.85;
     cx.lineJoin = "round";
     cx.stroke();
 
-    // Live terminal dot
     const lastVal = Math.max(0, Math.min(maxVal, vals[vals.length - 1] ?? 0));
     const lx = padL + (vals.length - 1) * stepX;
     const ly = padT + plotH * (1 - lastVal / maxVal);
     cx.fillStyle = s.color;
     cx.beginPath();
-    cx.arc(lx, ly, 3, 0, Math.PI * 2);
+    cx.arc(lx, ly, 3.2, 0, Math.PI * 2);
     cx.fill();
   }
 
-  // Bottom time label
-  cx.fillStyle = "#475569";
+  cx.fillStyle = pal.text;
   cx.textAlign = "left";
   cx.textBaseline = "bottom";
   cx.fillText(`-${Math.max(1, series[0]?.values.length ?? 0)}s`, padL, h - 4);
@@ -153,6 +148,7 @@ export function drawFrameTimelineChart(
   const h = size.height;
   if (w < 20 || h < 20) return;
 
+  const pal = chartPalette();
   const padL = 44;
   const padR = 12;
   const padT = 14;
@@ -160,13 +156,12 @@ export function drawFrameTimelineChart(
   const plotW = Math.max(10, w - padL - padR);
   const plotH = Math.max(10, h - padT - padB);
 
-  cx.fillStyle = "#0b0f17";
+  cx.fillStyle = pal.bg;
   cx.fillRect(0, 0, w, h);
 
   const visible = frames.slice(-90);
   const maxDt = Math.max(50, ...visible.map((f) => Math.min(120, f.dtMs)));
 
-  // Grid + budget lines
   cx.font = "10px Menlo, Monaco, monospace";
   cx.textAlign = "right";
   cx.textBaseline = "middle";
@@ -176,9 +171,9 @@ export function drawFrameTimelineChart(
     cx.save();
     if (ms === 16.7 || ms === 33.3) {
       cx.setLineDash([4, 3]);
-      cx.strokeStyle = ms === 16.7 ? "#10b98188" : "#f59e0b88";
+      cx.strokeStyle = ms === 16.7 ? pal.up : pal.warn;
     } else {
-      cx.strokeStyle = "#1e293b";
+      cx.strokeStyle = pal.grid;
     }
     cx.lineWidth = 1;
     cx.beginPath();
@@ -187,12 +182,12 @@ export function drawFrameTimelineChart(
     cx.stroke();
     cx.restore();
 
-    cx.fillStyle = ms === 16.7 ? "#34d399" : ms === 33.3 ? "#fbbf24" : "#64748b";
+    cx.fillStyle = ms === 16.7 ? pal.up : ms === 33.3 ? pal.warn : pal.text;
     cx.fillText(`${ms}ms`, padL - 5, y);
   }
 
   if (visible.length === 0) {
-    cx.fillStyle = "#64748b";
+    cx.fillStyle = pal.text;
     cx.textAlign = "center";
     cx.fillText("Waiting for presented frames (interact with device)...", w / 2, h / 2);
     return;
@@ -209,22 +204,21 @@ export function drawFrameTimelineChart(
     const barH = Math.max(2, (clamped / maxDt) * plotH);
     const y = padT + plotH - barH;
 
-    let color = "#10b981"; // <= 16.7ms (60fps+)
-    if (f.dtMs > 33.4) color = "#f43f5e"; // jank (<30fps)
-    else if (f.dtMs > 16.8) color = "#f59e0b"; // 30-60fps
+    let color = pal.up;
+    if (f.dtMs > 33.4) color = pal.down;
+    else if (f.dtMs > 16.8) color = pal.warn;
 
     const isSelected = selectedSeq !== null && f.seq === selectedSeq;
-    cx.fillStyle = isSelected ? "#38bdf8" : color;
+    cx.fillStyle = isSelected ? pal.brand : color;
     cx.fillRect(x, y, barW, barH);
 
     if (f.presentMode === "sync") {
-      // Top red cap marks synchronous getBytes fallback
-      cx.fillStyle = "#fda4af";
-      cx.fillRect(x, Math.max(padT, y - 2), barW, 2);
+      cx.fillStyle = pal.down;
+      cx.fillRect(x, Math.max(padT, y - 2.5), barW, 2.5);
     }
   }
 
-  cx.fillStyle = "#64748b";
+  cx.fillStyle = pal.text;
   cx.textAlign = "left";
   cx.textBaseline = "bottom";
   cx.fillText(`#${visible[0]?.seq ?? 0}`, padL, h - 4);
@@ -258,10 +252,11 @@ export function drawPipelineWaterfall(
   const h = size.height;
   if (w < 40 || h < 40) return;
 
-  cx.fillStyle = "#0b0f17";
+  const pal = chartPalette();
+  cx.fillStyle = pal.bg;
   cx.fillRect(0, 0, w, h);
 
-  const labelW = 118;
+  const labelW = 122;
   const valW = 54;
   const barAreaW = Math.max(20, w - labelW - valW - 12);
   const rowH = Math.min(22, Math.floor((h - 14) / Math.max(1, stages.length)));
@@ -275,32 +270,35 @@ export function drawPipelineWaterfall(
     const y = 8 + i * rowH;
     const cy = y + rowH / 2;
 
-    cx.fillStyle = "#94a3b8";
+    cx.fillStyle = pal.text;
     cx.textAlign = "left";
     cx.fillText(s.label, 8, cy);
 
-    // Track background
-    cx.fillStyle = "#141b29";
+    cx.fillStyle = pal.track;
     cx.fillRect(labelW, y + 3, barAreaW, Math.max(6, rowH - 6));
 
-    // Filled bar
     const bw = Math.max(s.ms > 0 ? 3 : 0, (Math.min(maxMs, s.ms) / maxMs) * barAreaW);
     cx.fillStyle = s.color;
     cx.fillRect(labelW, y + 3, bw, Math.max(6, rowH - 6));
 
-    // Duration text
-    cx.fillStyle = s.ms > 15 ? "#fda4af" : "#e2e8f0";
+    cx.fillStyle = s.ms > 15 ? pal.down : pal.textStrong;
     cx.textAlign = "right";
     cx.fillText(`${s.ms.toFixed(1)}ms`, w - 8, cy);
   }
 }
 
-export const CATEGORY_COLORS: Record<string, string> = {
-  harmonios: "#2563eb",
-  ios: "#9333ea",
-  gpu: "#d97706",
-  system: "#475569",
-};
+export function categoryColor(category: string, pal: ChartPalette): string {
+  switch (category) {
+    case "harmonios":
+      return pal.info;
+    case "ios":
+      return pal.violet;
+    case "gpu":
+      return pal.warn;
+    default:
+      return pal.system;
+  }
+}
 
 export function drawFlameChart(
   cx: CanvasRenderingContext2D,
@@ -314,11 +312,12 @@ export function drawFlameChart(
   const h = size.height;
   if (w < 20 || h < 20) return;
 
-  cx.fillStyle = "#0b0f17";
+  const pal = chartPalette();
+  cx.fillStyle = pal.bg;
   cx.fillRect(0, 0, w, h);
 
   if (rects.length === 0) {
-    cx.fillStyle = "#64748b";
+    cx.fillStyle = pal.text;
     cx.font = "12px -apple-system, sans-serif";
     cx.textAlign = "center";
     cx.textBaseline = "middle";
@@ -326,7 +325,7 @@ export function drawFlameChart(
     return;
   }
 
-  const rowH = 20;
+  const rowH = 21;
   const span = Math.max(0.0001, zoomX1 - zoomX0);
   cx.font = "10px Menlo, Monaco, monospace";
   cx.textAlign = "left";
@@ -347,11 +346,11 @@ export function drawFlameChart(
       selected.x0 === r.x0 &&
       selected.name === r.name;
 
-    cx.fillStyle = isSelected ? "#06b6d4" : (CATEGORY_COLORS[r.category] ?? "#475569");
+    cx.fillStyle = isSelected ? pal.brand : categoryColor(r.category, pal);
     cx.fillRect(px0 + 0.5, y, Math.max(1, rw - 1), rowH);
 
     if (isSelected) {
-      cx.strokeStyle = "#ffffff";
+      cx.strokeStyle = pal.textStrong;
       cx.lineWidth = 1.2;
       cx.strokeRect(px0 + 0.5, y, Math.max(1, rw - 1), rowH);
     }
@@ -360,7 +359,7 @@ export function drawFlameChart(
       const maxChars = Math.max(3, Math.floor((rw - 8) / 6.2));
       const fullLabel = `${r.name} (${r.pct.toFixed(1)}%)`;
       const label = fullLabel.length > maxChars ? fullLabel.slice(0, maxChars - 1) + "…" : fullLabel;
-      cx.fillStyle = "#f8fafc";
+      cx.fillStyle = isSelected ? "#13160c" : "#ffffff";
       cx.fillText(label, px0 + 4, y + rowH / 2);
     }
   }
@@ -375,7 +374,7 @@ export function hitTestFlameRect(
   zoomX1: number,
 ): FlameRect | null {
   if (width <= 0) return null;
-  const rowH = 20;
+  const rowH = 21;
   const depth = Math.floor((y - 6) / (rowH + 2));
   if (depth < 0) return null;
   const normX = zoomX0 + (x / width) * Math.max(0.0001, zoomX1 - zoomX0);

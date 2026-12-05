@@ -1,5 +1,6 @@
 import { Image, Text, View, signal } from "nsh";
-import { Input } from "nsh/base";
+import { Input, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
+import { GBadge, GButton, GSwitch } from "../ui";
 
 export interface MirrorPaneProps {
   mirrorBaseUrl: () => string;
@@ -63,66 +64,54 @@ export function MirrorPane(props: MirrorPaneProps) {
     const base = props.mirrorBaseUrl();
     return base ? `${base}/mirror.jpg?seq=${props.mirrorSeq()}` : "";
   };
-  const frameW = () => (props.compact ? 248 : 340);
+  const frameW = () => (props.compact ? 244 : 336);
   const frameH = () => {
     const ratio = (props.frameHeight() || 2860) / Math.max(1, props.frameWidth() || 1272);
     return Math.round(frameW() * ratio);
   };
 
   return (
-    <View class="flex-1 flex-col bg-[#0d121c] border-l border-slate-800 p-3 gap-2">
+    <View class="flex-1 flex-col bg-sidebar p-3 gap-2.5">
       {/* Mirror Header */}
-      <View class="flex-row items-center justify-between">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
         <View class="flex-row items-center gap-2">
-          <View class={`w-2 h-2 rounded-full ${props.connected() && props.liveMirror() ? "bg-emerald-400" : "bg-slate-600"}`} />
-          <Text class="text-xs font-semibold text-slate-200">Device Mirror</Text>
-          <Text class="text-[11px] text-slate-500">
-            {`${props.frameWidth()}×${props.frameHeight()}`}
-          </Text>
+          <Text class="text-xs font-semibold text-sidebar-foreground">Device Mirror</Text>
+          <GBadge label={`${props.frameWidth()}×${props.frameHeight()}`} tone="neutral" />
         </View>
-        <View class="flex-row items-center gap-1.5">
-          <View
-            role="button"
-            onPress={props.onToggleLive}
-            class={`px-2 py-1 rounded border ${props.liveMirror() ? "bg-emerald-500/20 border-emerald-500/50" : "bg-slate-800 border-slate-700"}`}
-          >
-            <Text class={`text-[11px] font-medium ${props.liveMirror() ? "text-emerald-300" : "text-slate-300"}`}>
-              {props.liveMirror() ? "Live ON" : "Live OFF"}
-            </Text>
-          </View>
-          <View
-            role="button"
-            onPress={props.onManualRefresh}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-          >
-            <Text class="text-[11px] text-slate-200">Snap</Text>
-          </View>
+        <View class="flex-row items-center gap-2">
+          <GSwitch
+            checked={props.liveMirror()}
+            label={props.liveMirror() ? "Live" : "Paused"}
+            onChange={() => props.onToggleLive()}
+          />
+          <GButton label="Snap" variant="outline" size="xs" onPress={props.onManualRefresh} />
         </View>
       </View>
 
       {/* Phone viewport */}
-      <View class="flex-1 items-center justify-center bg-[#070a10] rounded-lg border border-slate-800 p-2 overflow-hidden">
+      <View class="flex-1 items-center justify-center bg-background rounded-xl border border-border p-2 overflow-hidden">
         <If
           when={props.connected() && Boolean(props.mirrorBaseUrl())}
           else={
             <View class="items-center justify-center p-4 gap-2">
-              <Text class="text-xs font-semibold text-slate-300">Demo Mode (No Device)</Text>
-              <Text class="text-[11px] text-slate-500 text-center">
-                Click "Switch Device" in the top bar and select a connected HarmonyOS device to enable live mirroring and remote touch.
+              <GBadge label="Demo Mode" tone="warn" dot={true} />
+              <Text class="text-xs font-semibold text-foreground">No Live Device Attached</Text>
+              <Text class="text-[11px] text-muted-foreground text-center">
+                Use "Switch Device" in the title bar to connect a HarmonyOS device for live mirroring and remote touch.
               </Text>
             </View>
           }
         >
           <View
-            style={{ width: frameW(), height: Math.min(frameH(), props.compact ? 540 : 720) }}
-            class="relative rounded-xl overflow-hidden border border-slate-700 bg-black"
+            style={{ width: frameW(), height: Math.min(frameH(), props.compact ? 520 : 700) }}
+            class="relative rounded-2xl overflow-hidden border border-border bg-black"
             onLayout={(e) => layoutSize.set({ width: e.bounds.size.width, height: e.bounds.size.height })}
             onPress={(e) => handleTap(e.position.x, e.position.y)}
           >
             <Image
               src={imageUrl()}
               fadeDuration={0}
-              style={{ width: frameW(), height: Math.min(frameH(), props.compact ? 540 : 720) }}
+              style={{ width: frameW(), height: Math.min(frameH(), props.compact ? 520 : 700) }}
             />
             <If when={lastTap()}>
               {(tap) => (
@@ -134,7 +123,7 @@ export function MirrorPane(props: MirrorPaneProps) {
                     width: 16,
                     height: 16,
                   }}
-                  class="rounded-full border-2 border-cyan-400 bg-cyan-400/20"
+                  class="rounded-full border-2 border-primary bg-primary/25"
                 />
               )}
             </If>
@@ -142,60 +131,52 @@ export function MirrorPane(props: MirrorPaneProps) {
         </If>
       </View>
 
-      {/* Tap Coordinate Readout + Hardware Keys */}
-      <View class="flex-row items-center justify-between gap-1">
-        <Text class="text-[11px] text-slate-400">
+      {/* Hardware Key Toolbar */}
+      <View class="flex-row flex-wrap items-center justify-between gap-1.5">
+        <Text class="text-[11px] text-muted-foreground">
           {lastTap() ? `Tap: (${lastTap()!.x}, ${lastTap()!.y})` : "Click screen to tap"}
         </Text>
-        <View class="flex-row gap-1">
-          <View
-            role="button"
-            onPress={() => {
-              props.onKey("back");
-              setTimeout(() => props.onManualRefresh(), 260);
-            }}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-          >
-            <Text class="text-[11px] text-slate-200">Back</Text>
-          </View>
-          <View
-            role="button"
-            onPress={() => {
-              props.onKey("home");
-              setTimeout(() => props.onManualRefresh(), 260);
-            }}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-          >
-            <Text class="text-[11px] text-slate-200">Home</Text>
-          </View>
-          <View
-            role="button"
-            onPress={() => {
-              props.onKey("enter");
-              setTimeout(() => props.onManualRefresh(), 260);
-            }}
-            class="px-2 py-1 rounded bg-slate-800 border border-slate-700 active:bg-slate-700"
-          >
-            <Text class="text-[11px] text-slate-200">Done</Text>
-          </View>
-        </View>
+        <Toolbar class="flex-row items-center gap-1">
+          <ToolbarGroup class="flex-row items-center gap-1">
+            <GButton
+              label="Back"
+              variant="outline"
+              size="xs"
+              onPress={() => {
+                props.onKey("back");
+                setTimeout(() => props.onManualRefresh(), 260);
+              }}
+            />
+            <GButton
+              label="Home"
+              variant="outline"
+              size="xs"
+              onPress={() => {
+                props.onKey("home");
+                setTimeout(() => props.onManualRefresh(), 260);
+              }}
+            />
+            <ToolbarSeparator class="w-px h-3.5 bg-border" />
+            <GButton
+              label="Done"
+              variant="primary"
+              size="xs"
+              onPress={() => {
+                props.onKey("enter");
+                setTimeout(() => props.onManualRefresh(), 260);
+              }}
+            />
+          </ToolbarGroup>
+        </Toolbar>
       </View>
 
       {/* Quick Swipes */}
       <View class="flex-row items-center gap-1">
-        <Text class="text-[11px] text-slate-500 mr-1">Swipe:</Text>
-        <View role="button" onPress={() => handleSwipe("up")} class="flex-1 items-center py-1 rounded bg-slate-800/80 border border-slate-700">
-          <Text class="text-[11px] text-slate-300">Up</Text>
-        </View>
-        <View role="button" onPress={() => handleSwipe("down")} class="flex-1 items-center py-1 rounded bg-slate-800/80 border border-slate-700">
-          <Text class="text-[11px] text-slate-300">Down</Text>
-        </View>
-        <View role="button" onPress={() => handleSwipe("left")} class="flex-1 items-center py-1 rounded bg-slate-800/80 border border-slate-700">
-          <Text class="text-[11px] text-slate-300">Left</Text>
-        </View>
-        <View role="button" onPress={() => handleSwipe("right")} class="flex-1 items-center py-1 rounded bg-slate-800/80 border border-slate-700">
-          <Text class="text-[11px] text-slate-300">Right</Text>
-        </View>
+        <Text class="text-[11px] text-muted-foreground mr-1">Swipe:</Text>
+        <GButton label="Up" variant="secondary" size="xs" class="flex-1" onPress={() => handleSwipe("up")} />
+        <GButton label="Down" variant="secondary" size="xs" class="flex-1" onPress={() => handleSwipe("down")} />
+        <GButton label="Left" variant="secondary" size="xs" class="flex-1" onPress={() => handleSwipe("left")} />
+        <GButton label="Right" variant="secondary" size="xs" class="flex-1" onPress={() => handleSwipe("right")} />
       </View>
 
       {/* Text Injection */}
@@ -205,15 +186,9 @@ export function MirrorPane(props: MirrorPaneProps) {
           placeholder="Inject text to focused field..."
           onChange={(e) => textDraft.set(e.value)}
           onSubmit={() => sendText()}
-          class="flex-1 min-w-0 h-7 px-2 rounded bg-[#070a10] border border-slate-700 text-xs text-slate-200"
+          class="flex-1 min-w-0 h-7.5 px-2.5 rounded-lg bg-card border border-input text-xs text-foreground"
         />
-        <View
-          role="button"
-          onPress={sendText}
-          class="px-2.5 h-7 items-center justify-center rounded bg-blue-600 active:bg-blue-500"
-        >
-          <Text class="text-[11px] font-medium text-white">Send</Text>
-        </View>
+        <GButton label="Send" variant="primary" size="xs" onPress={sendText} />
       </View>
     </View>
   );
