@@ -11,9 +11,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BUNDLE_NAME: &str = "fun.oboard.hamintosh";
 const REMOTE_MIRROR_PATH: &str = "/data/local/tmp/hm_inspector_mirror.jpeg";
@@ -175,6 +175,10 @@ pub struct MirrorInfo {
     pub width: u32,
     pub height: u32,
     pub seq: u64,
+    pub bytes: usize,
+    pub capture_ms: u64,
+    pub fps: f64,
+    pub active: bool,
     pub error: String,
     pub base_url: String,
 }
@@ -223,6 +227,8 @@ struct MirrorCache {
     width: u32,
     height: u32,
     seq: u64,
+    capture_ms: u64,
+    fps: f64,
     last_ts: f64,
     error: String,
 }
@@ -379,6 +385,9 @@ pub struct Backend {
     mem_sampling: AtomicBool,
     hilog_child: Mutex<Option<Child>>,
     mirror_server_started: AtomicBool,
+    mirror_active: AtomicBool,
+    mirror_interval_ms: AtomicU64,
+    mirror_wake: (Mutex<u64>, Condvar),
 }
 
 impl Backend {
@@ -392,6 +401,8 @@ impl Backend {
                     width: 1272,
                     height: 2860,
                     seq: 0,
+                    capture_ms: 0,
+                    fps: 0.0,
                     last_ts: 0.0,
                     error: String::new(),
                 }),
@@ -399,8 +410,75 @@ impl Backend {
                 mem_sampling: AtomicBool::new(false),
                 hilog_child: Mutex::new(None),
                 mirror_server_started: AtomicBool::new(false),
+                mirror_active: AtomicBool::new(true),
+                mirror_interval_ms: AtomicU64::new(150),
+                mirror_wake: (Mutex::new(0), Condvar::new()),
             })
         })
+    }
+
+    pub fn wake_mirror(&self) {
+        let (lock, cvar) = &self.mirror_wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    pub fn set_mirror_config(&self, active: bool, interval_ms: u32) {
+        self.mirror_active.store(active, Ordering::Release);
+        self.mirror_interval_ms
+            .store((interval_ms as u64).clamp(80, 3000), Ordering::Release);
+        self.wake_mirror();
+    }
+
+    pub fn get_mirror_meta_json(&self) -> String {
+        let base_url = self.state.lock().unwrap().mirror_base_url.clone();
+        let m = self.mirror.lock().unwrap();
+        let info = MirrorInfo {
+            width: m.width,
+            height: m.height,
+            seq: m.seq,
+            bytes: m.bytes.len(),
+            capture_ms: m.capture_ms,
+            fps: m.fps,
+            active: self.mirror_active.load(Ordering::Acquire),
+            error: m.error.clone(),
+            base_url,
+        };
+        serde_json::to_string(&info).unwrap_or_else(|_| "{}".into())
+    }
+
+    pub fn save_screenshot(&self) -> (bool, String, usize) {
+        let (target, bytes) = {
+            let st = self.state.lock().unwrap();
+            let t = st.target.clone().unwrap_or_else(|| "device".into());
+            let m = self.mirror.lock().unwrap();
+            (t, m.bytes.clone())
+        };
+        if bytes.is_empty() {
+            return (false, "no frame captured yet".into(), 0);
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let downloads = PathBuf::from(&home).join("Downloads");
+        let dir = if downloads.exists() {
+            downloads
+        } else {
+            std::env::temp_dir()
+        };
+        let safe_target: String = target
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let out_path = dir.join(format!("harmony-{safe_target}-{ts}.jpeg"));
+        match std::fs::write(&out_path, &bytes) {
+            Ok(_) => (true, out_path.to_string_lossy().into_owned(), bytes.len()),
+            Err(e) => (false, format!("write failed: {e}"), 0),
+        }
     }
 
     fn ensure_mirror_server(self: &Arc<Self>) -> String {
@@ -432,13 +510,18 @@ impl Backend {
         self.state.lock().unwrap().mirror_base_url.clone()
     }
 
+    /// Serve the latest in-memory JPEG frame instantaneously (<1ms, never blocks on hdc).
     fn handle_mirror_http(&self, mut stream: std::net::TcpStream) {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let mut req_buf = [0u8; 1024];
         let _ = stream.read(&mut req_buf);
-        let (bytes, w, h, err) = self.capture_mirror_frame();
+        let (bytes, w, h, seq, err) = {
+            let m = self.mirror.lock().unwrap();
+            (m.bytes.clone(), m.width, m.height, m.seq, m.error.clone())
+        };
         if bytes.is_empty() {
-            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", err.replace('"', "'"));
+            let msg = if err.is_empty() { "waiting for first frame".into() } else { err };
+            let body = format!("{{\"ok\":false,\"error\":\"{}\"}}", msg.replace('"', "'"));
             let resp = format!(
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -448,53 +531,109 @@ impl Backend {
             return;
         }
         let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nX-Frame-Width: {}\r\nX-Frame-Height: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nX-Frame-Width: {}\r\nX-Frame-Height: {}\r\nX-Frame-Seq: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             w,
             h,
+            seq,
             bytes.len()
         );
         let _ = stream.write_all(header.as_bytes());
         let _ = stream.write_all(&bytes);
     }
 
-    fn capture_mirror_frame(&self) -> (Vec<u8>, u32, u32, String) {
-        let (hdc, target) = {
-            let st = self.state.lock().unwrap();
-            (st.hdc.clone(), st.target.clone())
-        };
-        let Some(target_str) = target else {
-            return (Vec::new(), 1272, 2860, "no device selected".into());
-        };
-        let mut cache = self.mirror.lock().unwrap();
-        let now = now_sec();
-        if !cache.bytes.is_empty() && now - cache.last_ts < 0.22 {
-            return (cache.bytes.clone(), cache.width, cache.height, String::new());
-        }
-        let snap_cmd = format!("snapshot_display -f {REMOTE_MIRROR_PATH}");
-        let (ok1, _, err1) = run_hdc(&hdc, Some(&target_str), &["shell", &snap_cmd]);
+    /// Capture one JPEG frame via `snapshot_display -f ... -t jpeg` + `hdc file recv`
+    /// without holding `self.mirror` mutex during I/O.
+    fn capture_once(&self, hdc: &str, target: &str) {
+        let started = Instant::now();
+        // Match harmony-workbench-dsh: pass `-t jpeg` explicitly and never pass `-w`.
+        let snap_cmd = format!("snapshot_display -f {REMOTE_MIRROR_PATH} -t jpeg");
+        let (ok1, out1, err1) = run_hdc(hdc, Some(target), &["shell", &snap_cmd]);
         if !ok1 {
-            cache.error = format!("snapshot_display failed: {}", err1.trim());
-            return (cache.bytes.clone(), cache.width, cache.height, cache.error.clone());
+            let detail = if !err1.trim().is_empty() { err1.trim() } else { out1.trim() };
+            let mut cache = self.mirror.lock().unwrap();
+            cache.error = format!("snapshot_display failed: {detail}");
+            return;
         }
-        let tmp_path = std::env::temp_dir().join(format!("hm_inspector_mirror_{}.jpeg", std::process::id()));
+        let tmp_path = std::env::temp_dir()
+            .join(format!("hm_inspector_mirror_{}.jpeg", std::process::id()));
         let tmp_str = tmp_path.to_string_lossy().into_owned();
-        let (ok2, _, err2) = run_hdc(&hdc, Some(&target_str), &["file", "recv", REMOTE_MIRROR_PATH, &tmp_str]);
+        let (ok2, out2, err2) = run_hdc(hdc, Some(target), &["file", "recv", REMOTE_MIRROR_PATH, &tmp_str]);
         if !ok2 || !tmp_path.exists() {
-            cache.error = format!("file recv failed: {}", err2.trim());
-            return (cache.bytes.clone(), cache.width, cache.height, cache.error.clone());
+            let detail = if !err2.trim().is_empty() { err2.trim() } else { out2.trim() };
+            let mut cache = self.mirror.lock().unwrap();
+            cache.error = format!("file recv failed: {detail}");
+            return;
         }
-        if let Ok(data) = std::fs::read(&tmp_path) {
-            let (w, h) = parse_jpeg_size(&data);
-            if w > 0 && h > 0 {
-                cache.width = w;
-                cache.height = h;
+        match std::fs::read(&tmp_path) {
+            Ok(data) if data.len() > 16 && data[0] == 0xff && data[1] == 0xd8 => {
+                let (w, h) = parse_jpeg_size(&data);
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let now = now_sec();
+                let mut cache = self.mirror.lock().unwrap();
+                if w > 0 && h > 0 {
+                    cache.width = w;
+                    cache.height = h;
+                }
+                let dt = now - cache.last_ts;
+                if cache.last_ts > 0.0 && dt > 0.02 && dt < 10.0 {
+                    let inst = 1.0 / dt;
+                    cache.fps = if cache.fps <= 0.0 {
+                        round1(inst)
+                    } else {
+                        round1(cache.fps * 0.65 + inst * 0.35)
+                    };
+                }
+                cache.bytes = data;
+                cache.seq += 1;
+                cache.capture_ms = elapsed_ms;
+                cache.last_ts = now;
+                cache.error.clear();
             }
-            cache.bytes = data;
-            cache.seq += 1;
-            cache.last_ts = now_sec();
-            cache.error.clear();
+            Ok(_) => {
+                let mut cache = self.mirror.lock().unwrap();
+                cache.error = "captured frame is not a valid JPEG".into();
+            }
+            Err(e) => {
+                let mut cache = self.mirror.lock().unwrap();
+                cache.error = format!("read frame failed: {e}");
+            }
         }
-        (cache.bytes.clone(), cache.width, cache.height, cache.error.clone())
+    }
+
+    /// Dedicated background mirror capture loop (decoupled from HTTP serving).
+    fn mirror_loop(self: &Arc<Self>, my_gen: u64, target: String) {
+        let hdc = self.state.lock().unwrap().hdc.clone();
+        let mut last_wake = {
+            let (lock, _) = &self.mirror_wake;
+            *lock.lock().unwrap()
+        };
+        while self.generation.load(Ordering::Acquire) == my_gen {
+            let active = self.mirror_active.load(Ordering::Acquire);
+            let current_wake = {
+                let (lock, _) = &self.mirror_wake;
+                *lock.lock().unwrap()
+            };
+            let triggered = current_wake != last_wake;
+            if triggered {
+                last_wake = current_wake;
+            }
+            if active || triggered {
+                self.capture_once(&hdc, &target);
+            }
+            if self.generation.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+            let wait_ms = if self.mirror_active.load(Ordering::Acquire) {
+                self.mirror_interval_ms.load(Ordering::Acquire).clamp(80, 3000)
+            } else {
+                450
+            };
+            let (lock, cvar) = &self.mirror_wake;
+            let guard = lock.lock().unwrap();
+            if *guard == last_wake {
+                let _ = cvar.wait_timeout(guard, Duration::from_millis(wait_ms));
+            }
+        }
     }
 
     pub fn list_devices(&self) -> DeviceListResponse {
@@ -557,6 +696,7 @@ impl Backend {
 
     pub fn disconnect_device(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
+        self.wake_mirror();
         self.kill_hilog_child();
         let (hdc, target) = {
             let mut st = self.state.lock().unwrap();
@@ -588,9 +728,23 @@ impl Backend {
         {
             let mut m = self.mirror.lock().unwrap();
             m.bytes.clear();
+            m.seq = 0;
+            m.capture_ms = 0;
+            m.fps = 0.0;
             m.last_ts = 0.0;
             m.error.clear();
         }
+        self.wake_mirror();
+
+        // Spawn dedicated non-blocking mirror capture thread
+        let b_mirror = Arc::clone(self);
+        let t_mirror = target.clone();
+        thread::Builder::new()
+            .name("hm-mirror-capture".into())
+            .spawn(move || {
+                b_mirror.mirror_loop(my_gen, t_mirror);
+            })
+            .ok();
 
         // Initial apps & flags load in background so select_device returns instantly
         let b_init = Arc::clone(self);
@@ -1207,6 +1361,40 @@ impl Backend {
         (true, "dispatched".into())
     }
 
+    /// Run an input command (primary `uitest uiInput`, optional `uinput` fallback)
+    /// asynchronously and immediately wake the mirror capture thread once done.
+    pub fn run_input_async(
+        self: &Arc<Self>,
+        primary_cmd: String,
+        fallback_cmd: Option<String>,
+    ) -> (bool, String) {
+        let (hdc, target) = {
+            let st = self.state.lock().unwrap();
+            (st.hdc.clone(), st.target.clone())
+        };
+        let Some(t) = target else {
+            return (false, "no device selected".into());
+        };
+        let backend = Arc::clone(self);
+        thread::spawn(move || {
+            let (ok, out, err) = run_hdc(&hdc, Some(&t), &["shell", &primary_cmd]);
+            let combined = format!("{out} {err}").to_ascii_lowercase();
+            let looks_failed = !ok
+                || combined.contains("unknown")
+                || combined.contains("missing parameter")
+                || combined.contains("error:")
+                || combined.contains("fail");
+            if looks_failed {
+                if let Some(fb) = fallback_cmd {
+                    let _ = run_hdc(&hdc, Some(&t), &["shell", &fb]);
+                }
+            }
+            thread::sleep(Duration::from_millis(90));
+            backend.wake_mirror();
+        });
+        (true, "dispatched".into())
+    }
+
     pub fn get_logs_json(&self, tag: &str, level: &str, query: &str) -> String {
         let q = query.trim().to_ascii_lowercase();
         let st = self.state.lock().unwrap();
@@ -1297,6 +1485,10 @@ impl Backend {
                 width: m.width,
                 height: m.height,
                 seq: m.seq,
+                bytes: m.bytes.len(),
+                capture_ms: m.capture_ms,
+                fps: m.fps,
+                active: self.mirror_active.load(Ordering::Acquire),
                 error: m.error.clone(),
                 base_url: st.mirror_base_url.clone(),
             },

@@ -118,20 +118,26 @@ Rust `nshm` crate（`tools/inspector/ext/harmonios-inspector-native/`）直接�
 `HarmoniosGpuAudit` 泄漏状态、可右侧停靠的实时 Screen Mirror、Apps & Flags 与实时
 `hilog` 终端），顶栏可随时 `Switch Device` 切换设备。
 
-界面主题与组件已对齐 [`longbridge/nsh/examples/gallery`](https://github.com/longbridge/nsh/tree/main/examples/gallery)：
-引入 `tools/inspector/theme.json`（Gallery 浅/深双套色板 + lime-volt 主色 `#c6ef6a`/`#c4ec6a`）、
-macOS 隐藏标题栏 `TitleBar` 与深浅色实时切换（`<Canvas>` 图表同步响应 `chartPalette()`），
-并全面采用 `nsh/base` 组件（`ResizablePanelGroup` 三栏拖拽布局、`Tabs`、`Toolbar`、
-`Table`、`Accordion`、`Switch`、`Checkbox`、`ToggleGroup`、`Progress`、`ToastStack`）。
+界面主题、原生动画与组件已完整对齐 [`longbridge/nsh/examples/gallery`](https://github.com/longbridge/nsh/tree/main/examples/gallery)：
+同步 Gallery 全套 `theme.json` + `finishes.json` + Canvas 矢量 `icons.tsx` + `Scrollbar.setTheme`，
+补齐 UI 线程弹簧与动效（`follow` 弹簧 `Switch` 滑块与 `Checkbox` 勾选缩放、`pressSink(0.97)` 按钮按压下沉、
+`GAppear` 卡片错峰淡入上浮、胶囊 `Tabs`/`Segmented` 弹簧滑动 `finish.thumb` 且顶部无绿色下划线、
+`AccordionPanel reveal` 与 `Collapsible reveal` 弹簧高度展开 + 旋转箭头、`Progress` 180ms 滑行与无限往返 `keyframes` 扫描条、
+`popInStyles`/`PopIn` 150ms 弹层缩放淡入、可缩放拖拽手柄 `handleThumbClass`、点击波纹及可右滑关闭的 `Toast` 过渡），
+并接入全套 `nsh/base` 组件（`TitleBar`、`ResizablePanelGroup`、`Tabs`、`Toolbar`、`Table`、`Accordion`、
+`Collapsible`、`Switch`、`Checkbox`、`Select`、`Slider`、`Command` `⌘K` 命令面板、`Dialog`、`AlertDialog`、
+`Menu`、`Popover`、`Progress`、`Scrollbar`、`ToastStack`）。
 
 已验收：`RUSTC_WRAPPER="" nsh check tools/inspector` 零错误零告警并自动生成
-`harmonios-inspector-native.d.ts`；`RUSTC_WRAPPER="" nsh test tools/inspector` 4 passed
-（含 3 项 Rust 解析单测 + 设备选择/深浅色切换/Demo/可拖拽侧栏/全 Tab/`Accordion`/`Table`/
-切换设备 TSX 端到端测试）；`RUSTC_WRAPPER="" nsh build tools/inspector` 通过
-（`115.8 KB js, 540.0 KB bytecode`）；首版内嵌 Rust 模块已在真机 MRT-AL10
-（`10.0.0.140:37269`）实测自动发现 `MRT-AL10 (PID 31075)`、点击 `Inspect` 实时拉取
-FPS / Frame Timing / Metal Draws / `1272×2860` 镜像并切换回设备页（Gallery UI 改版后未重新真机联调，
-仅完成上述 check/test/build 验证）。
+`harmonios-inspector-native.d.ts`；`RUSTC_WRAPPER="" nsh test tools/inspector` 4 passed 零警告
+（含 3 项 Rust 解析单测 + 设备选择/`Collapsible`/深浅色切换/Demo/`AccordionPanel reveal`/`Command` 面板/
+`Select`/`Slider`/弹簧 `Segmented`/胶囊 `Tabs`/`Switch`/`Checkbox`/可拖拽侧栏/切换设备 TSX 端到端测试）；
+`RUSTC_WRAPPER="" nsh build tools/inspector` 通过；镜像与触控参照 `tools/harmony-workbench-dsh` 完成重构：
+补齐 `nsh.json` 的 `capabilities.network.hosts: ["127.0.0.1", "localhost"]`（修复 `<Image>` 访问本地回环被拒绝的根因），
+Rust 改为独立后台抓帧线程 `hm-mirror-capture`（`snapshot_display -f ... -t jpeg` + `hdc file recv`）与 `<1ms` 内存 HTTP 直出，
+`MirrorPane` 升级为双缓冲零闪烁 `<Image>` + 等比自适应手机外框 + 画面直接点击/长按/拖拽滑动（带实时轨迹线与波纹）+ 一键存图，
+输入注入升级为 `uitest uiInput click/longClick/swipe/keyEvent/text`（带 `uinput` 回退与操作后自动唤醒抓帧），
+并在真机 MRT-AL10（`10.0.0.140:37269`）实测通过连续抓取 `1272×2860` JPEG（`109.6 KB`、`error=""`）、`uitest uiInput click/swipe`（`No Error, EXIT=0`）与截图落盘。
 详见 [Harmonios Inspector README](../tools/inspector/README.md)。
 
 ### 2026-12-05 真实 SwiftUI 应用中文输入、提交、保存与切回真机闭环

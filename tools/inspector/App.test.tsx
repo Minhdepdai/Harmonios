@@ -1,11 +1,13 @@
 import { expect, open, test } from "nsh/test";
 
-test("lands on Device Picker, enters Demo Mode, exercises Gallery components & tabs, and switches back", async () => {
+test("lands on Device Picker, enters Demo Mode, exercises Gallery components, animations & tabs, and switches back", async () => {
   const app = await open("./App.tsx", { width: 1440, height: 900, platform: "macos" });
 
-  // Landing screen must be the Device Picker
+  // Landing screen must be the Device Picker with Gallery Halftone Banner & Collapsible
   expect(app.texts()).toContain("Select a HarmonyOS Device");
   expect(app.texts()).toContain("Demo Mode");
+  await app.press("Wireless Debugging & Quick Shortcuts");
+  expect(app.texts().some((t) => t.includes("Wireless debugging"))).toBe(true);
 
   // Toggle theme (Light <-> Dark)
   const initialHasDarkBtn = app.texts().includes("Dark");
@@ -19,36 +21,47 @@ test("lands on Device Picker, enters Demo Mode, exercises Gallery components & t
   expect(app.texts()).toContain("Metal2Vulkan Backend Counters");
   expect(app.texts()).toContain("Device Mirror");
 
+  // Toggle AccordionPanel reveal on Performance tab
+  await app.press("id:accordion-metal");
+  await app.press("id:accordion-metal");
+  expect(app.texts().some((t) => t.startsWith("Draws:"))).toBe(true);
+
+  // Open & use Command Palette (nsh/base Command inside Dialog)
+  await app.press("id:command-palette-trigger");
+  expect(app.texts()).toContain("Open CPU Profiler");
+  await app.press("Open CPU Profiler");
+  expect(app.texts()).toContain("CPU Flame Chart (Top-Down Call Tree)");
+
+  // Exercise Gallery Segmented (spring Tabs), Select & Slider on CPU Profiler
+  expect(app.texts()).toContain("All Host Threads");
+  await app.press("Top-Down (Total)");
+  expect(app.texts()).toContain("Sampled Threads");
+
   // Toggle left navigation sidebar (ResizablePanel)
   await app.press("Hide Nav");
   expect(app.texts()).toContain("Show Nav");
   await app.press("Show Nav");
   expect(app.texts()).toContain("Hide Nav");
 
-  // CPU Profiler tab via Tabs bar (ToggleGroup, Table, Progress)
-  await app.press("id:inspector-tabs >> CPU Profiler");
-  expect(app.texts()).toContain("CPU Flame Chart (Top-Down Call Tree)");
-  await app.press("Top-Down (Total)");
-  expect(app.texts()).toContain("Sampled Threads");
-
-  // Memory & GPU tab via Sidebar (Checkbox, Table, Progress)
+  // Memory & GPU tab via Sidebar (Spring Checkbox, Collapsible reveal, Table, Progress)
   await app.press("id:inspector-sidebar >> Memory & GPU");
   expect(app.texts()).toContain("Memory & Vulkan GPU Timeline (MB)");
   expect(app.texts()).toContain("CPU Utilization Curve");
   expect(app.texts()).toContain("Harmonios GPU Resource Audit");
 
-  // Apps & Flags tab (ToggleGroup, Button)
+  // Apps & Flags tab via Gallery Capsule Tabs (Spring Segmented, Button)
   await app.press("id:inspector-tabs >> Apps & Flags");
   expect(app.texts()).toContain("Installed Harmonios Guest Modules");
   expect(app.texts()).toContain("Runtime Control Flags");
 
-  // Logs tab (Table, Input, ToggleGroup)
+  // Logs tab (Select level filter, Segmented tags, Input, Table)
   await app.press("id:inspector-sidebar >> Logs");
+  expect(app.texts()).toContain("All Levels");
   expect(app.texts()).toContain("Clear");
   await app.press("Clear");
   expect(app.texts()).toContain("No matching hilog entries yet.");
 
-  // Toggle docked mirror sidebar (ResizablePanel)
+  // Toggle docked mirror sidebar (ResizablePanel with animated handleThumb)
   await app.press("Hide Mirror");
   expect(app.texts()).toContain("Show Mirror");
   await app.press("Show Mirror");

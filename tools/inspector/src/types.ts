@@ -189,6 +189,10 @@ export interface InspectorState {
     width: number;
     height: number;
     seq: number;
+    bytes?: number;
+    captureMs?: number;
+    fps?: number;
+    active?: boolean;
     error: string;
     baseUrl?: string;
   };
@@ -337,7 +341,7 @@ export function createDemoState(): InspectorState {
     ],
     metricsHistory,
     frameHistory,
-    mirror: { width: 1272, height: 2860, seq: 0, error: "" },
+    mirror: { width: 1272, height: 2860, seq: 0, bytes: 0, captureMs: 0, fps: 0, active: false, error: "" },
     profiler: {
       status: "ready",
       error: "",

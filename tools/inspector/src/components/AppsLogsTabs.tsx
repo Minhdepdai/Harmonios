@@ -1,6 +1,6 @@
 import { Scroll, Text, View, signal } from "nsh";
 import {
-  Input,
+  type SelectItem,
   Table,
   TableBody,
   TableCell,
@@ -11,7 +11,17 @@ import {
   ToolbarGroup,
 } from "nsh/base";
 import type { GuestApp, InspectorState, LogEntry } from "../types";
-import { GBadge, GButton, GCard, GSegmented } from "../ui";
+import {
+  GAppear,
+  GBadge,
+  GButton,
+  GCard,
+  GInput,
+  GSegmented,
+  GSelect,
+  colors,
+  finish,
+} from "../ui";
 
 export interface AppsTabProps {
   state: () => InspectorState;
@@ -63,63 +73,91 @@ const FLAG_PRESETS: { name: string; desc: string; options: { value: string; labe
 export function AppsTab(props: AppsTabProps) {
   return (
     <Scroll class="flex-1 bg-background" contentClass="p-4 gap-4">
-      <GCard
-        title="Installed Harmonios Guest Modules"
-        subtitle={`Bundle: ${props.state().bundle} · Host PID: ${props.state().hostPid ?? "stopped"} · ${props.state().apps.length} modules`}
-        right={
-          <Toolbar class="flex-row items-center gap-2">
-            <ToolbarGroup class="flex-row items-center gap-1.5">
-              <GButton label="Refresh" variant="outline" size="sm" onPress={props.onRefreshApps} />
-              <GButton label="Force Stop Host" variant="destructive" size="sm" onPress={props.onStopHost} />
-            </ToolbarGroup>
-          </Toolbar>
-        }
-      >
-        <View class="flex-row flex-wrap gap-2.5">
-          <Each of={props.state().apps} key={(a) => a.module}>
-            {(app) => (
-              <View class="w-60 bg-muted/40 border border-border rounded-xl p-3 gap-2">
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="text-xs font-semibold text-foreground line-clamp-1 flex-1">{app().label}</Text>
-                  <GBadge label={app().kind} tone={app().kind === "guest" ? "brand" : "neutral"} />
+      <GAppear index={0}>
+        <GCard
+          title="Installed Harmonios Guest Modules"
+          subtitle={`Bundle: ${props.state().bundle} · Host PID: ${props.state().hostPid ?? "stopped"} · ${props.state().apps.length} modules`}
+          icon="apps"
+          right={
+            <Toolbar class="flex-row items-center gap-2">
+              <ToolbarGroup class="flex-row items-center gap-1.5">
+                <GButton label="Refresh" icon="refresh" variant="secondary" size="sm" onPress={props.onRefreshApps} />
+                <GButton label="Force Stop Host" icon="stop" variant="destructive" size="sm" onPress={props.onStopHost} />
+              </ToolbarGroup>
+            </Toolbar>
+          }
+        >
+          <View class="flex-row flex-wrap gap-2.5">
+            <Each of={props.state().apps} key={(a) => a.module}>
+              {(app) => (
+                <View
+                  class="w-60 p-3 gap-2 transition-colors duration-150 hover:bg-hover"
+                  style={{
+                    backgroundColor: colors.inset,
+                    borderWidth: 1,
+                    borderColor: colors.line,
+                    borderRadius: 11,
+                    borderCurve: "continuous",
+                    ...finish.inset,
+                  }}
+                >
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-xs font-semibold text-foreground line-clamp-1 flex-1">{app().label}</Text>
+                    <GBadge label={app().kind} tone={app().kind === "guest" ? "brand" : "neutral"} />
+                  </View>
+                  <Text class="text-[10px] text-muted-foreground line-clamp-1 font-mono">{app().module}</Text>
+                  <GButton
+                    label="Launch"
+                    icon="play"
+                    variant="primary"
+                    size="sm"
+                    class="w-full"
+                    onPress={() => props.onLaunchApp(app())}
+                  />
                 </View>
-                <Text class="text-[10px] text-muted-foreground line-clamp-1">{app().module}</Text>
-                <GButton
-                  label="Launch"
-                  variant="primary"
-                  size="sm"
-                  class="w-full"
-                  onPress={() => props.onLaunchApp(app())}
+              )}
+            </Each>
+          </View>
+        </GCard>
+      </GAppear>
+
+      {/* Runtime Control Flags with Gallery Spring Segmented Control */}
+      <GAppear index={1}>
+        <GCard
+          title="Runtime Control Flags"
+          subtitle="Written to /data/storage/el2/base/files/ (takes effect on next cold host start)"
+          icon="sliders"
+        >
+          <View class="gap-2">
+            {FLAG_PRESETS.map((preset) => (
+              <View
+                class="flex-row flex-wrap items-center justify-between p-3 gap-2"
+                style={{
+                  backgroundColor: colors.inset,
+                  borderWidth: 1,
+                  borderColor: colors.line,
+                  borderRadius: 10,
+                  borderCurve: "continuous",
+                  ...finish.inset,
+                }}
+              >
+                <View class="gap-0.5">
+                  <Text class="text-xs font-semibold text-foreground font-mono">{preset.name}</Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    {`${preset.desc} · Current: ${props.state().flags[preset.name] ?? "(unset)"}`}
+                  </Text>
+                </View>
+                <GSegmented
+                  options={preset.options}
+                  value={() => props.state().flags[preset.name] ?? ""}
+                  size="small"
+                  onChange={(opt) => props.onSetFlag(preset.name, opt)}
                 />
               </View>
-            )}
-          </Each>
-        </View>
-      </GCard>
-
-      {/* Runtime Control Flags with nsh/base ToggleGroup */}
-      <GCard
-        title="Runtime Control Flags"
-        subtitle="Written to /data/storage/el2/base/files/ (takes effect on next cold host start)"
-      >
-        <View class="gap-2">
-          {FLAG_PRESETS.map((preset) => (
-            <View class="flex-row flex-wrap items-center justify-between bg-muted/40 border border-border rounded-xl p-3 gap-2">
-              <View class="gap-0.5">
-                <Text class="text-xs font-semibold text-foreground">{preset.name}</Text>
-                <Text class="text-[11px] text-muted-foreground">
-                  {`${preset.desc} · Current: ${props.state().flags[preset.name] ?? "(unset)"}`}
-                </Text>
-              </View>
-              <GSegmented
-                options={preset.options}
-                value={() => props.state().flags[preset.name] ?? ""}
-                onChange={(opt) => props.onSetFlag(preset.name, opt)}
-              />
-            </View>
-          ))}
-        </View>
-      </GCard>
+            ))}
+          </View>
+        </GCard>
+      </GAppear>
     </Scroll>
   );
 }
@@ -143,14 +181,25 @@ const LOG_TAG_OPTIONS = [
   { value: "HarmoniosPerf", label: "Perf" },
 ] as const;
 
+const LEVEL_ITEMS: SelectItem[] = [
+  { value: "all", title: "All Levels" },
+  { value: "I", title: "Info+" },
+  { value: "W", title: "Warn+" },
+  { value: "E", title: "Errors Only" },
+];
+
 export function LogsTab(props: LogsTabProps) {
   const paused = signal(false);
+  const levelFilter = signal<string>("all");
 
   const visibleLogs = () => {
     const q = props.searchQuery().trim().toLowerCase();
     const tag = props.selectedTag();
+    const lvl = levelFilter();
     return props.logs().filter((row) => {
       if (tag !== "All" && row.tag !== tag) return false;
+      if (lvl === "E" && row.level !== "E") return false;
+      if (lvl === "W" && row.level !== "W" && row.level !== "E") return false;
       if (q && !row.msg.toLowerCase().includes(q) && !row.tag.toLowerCase().includes(q)) return false;
       return true;
     });
@@ -158,86 +207,106 @@ export function LogsTab(props: LogsTabProps) {
 
   return (
     <View class="flex-1 flex-col bg-background p-4 gap-3">
-      <GCard class="p-3 gap-2">
-        <GSegmented
-          options={LOG_TAG_OPTIONS}
-          value={props.selectedTag}
-          onChange={(tag) => props.onSelectTag(tag)}
-        />
-        <View class="flex-row items-center gap-2">
-          <Input
-            value={props.searchQuery()}
-            placeholder="Filter hilog messages..."
-            onChange={(e) => props.onSearchChange(e.value)}
-            class="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-background border border-input text-xs text-foreground"
-          />
-          <GButton
-            label={paused() ? "Resume" : "Pause"}
-            variant="outline"
-            size="sm"
-            onPress={() => paused.update((v) => !v)}
-          />
-          <GButton label="Clear" variant="secondary" size="sm" onPress={props.onClearLogs} />
-        </View>
-      </GCard>
+      <GAppear index={0}>
+        <GCard class="p-3 gap-2.5">
+          <View class="flex-row flex-wrap items-center justify-between gap-2">
+            <GSegmented
+              options={LOG_TAG_OPTIONS}
+              value={props.selectedTag}
+              size="small"
+              onChange={(tag) => props.onSelectTag(tag)}
+            />
+            <GBadge label={`${visibleLogs().length} lines`} tone="neutral" />
+          </View>
+          <View class="flex-row items-center gap-2">
+            <GInput
+              value={props.searchQuery()}
+              placeholder="Filter hilog messages..."
+              onChange={(v) => props.onSearchChange(v)}
+              class="flex-1 min-w-0"
+            />
+            <GSelect
+              items={LEVEL_ITEMS}
+              value={levelFilter()}
+              onChange={(v) => levelFilter.set(v ?? "all")}
+              placeholder="All Levels"
+              minWidth={120}
+              accessibilityLabel="Minimum log level"
+            />
+            <GButton
+              label={paused() ? "Resume" : "Pause"}
+              icon={paused() ? "play" : "pause"}
+              variant="secondary"
+              size="sm"
+              onPress={() => paused.update((v) => !v)}
+            />
+            <GButton label="Clear" icon="trash" variant="secondary" size="sm" onPress={props.onClearLogs} />
+          </View>
+        </GCard>
+      </GAppear>
 
-      <Scroll class="flex-1 bg-card border border-border rounded-xl" contentClass="p-2.5">
-        <If
-          when={visibleLogs().length > 0}
-          else={<Text class="text-xs text-muted-foreground p-4">No matching hilog entries yet.</Text>}
+      <GAppear index={1} flex={true}>
+        <Scroll
+          class="flex-1 bg-card border border-border rounded-xl"
+          contentClass="p-2.5"
         >
-          <Table accessibilityLabel="Device Logs" class="w-full">
-            <TableHeader class="border-b border-border">
-              <TableRow class="flex-row py-1">
-                <TableHead class="w-24">
-                  <Text class="text-[10px] font-semibold text-muted-foreground">Time</Text>
-                </TableHead>
-                <TableHead class="w-6">
-                  <Text class="text-[10px] font-semibold text-muted-foreground">L</Text>
-                </TableHead>
-                <TableHead class="w-24">
-                  <Text class="text-[10px] font-semibold text-muted-foreground">Tag</Text>
-                </TableHead>
-                <TableHead class="flex-1">
-                  <Text class="text-[10px] font-semibold text-muted-foreground">Message</Text>
-                </TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              <Each of={visibleLogs().slice(-150)} key={(row, idx) => `${idx}-${row.ts}-${row.tid}`}>
-                {(row) => (
-                  <TableRow class="flex-row items-start py-1 border-b border-border/40">
-                    <TableCell class="w-24">
-                      <Text class="text-[10px] text-muted-foreground">{row().ts.slice(6)}</Text>
-                    </TableCell>
-                    <TableCell class="w-6">
-                      <Text
-                        class={`text-[10px] font-bold ${
-                          row().level === "E"
-                            ? "text-destructive"
-                            : row().level === "W"
-                              ? "text-amber-500"
-                              : "text-emerald-500"
-                        }`}
-                      >
-                        {row().level}
-                      </Text>
-                    </TableCell>
-                    <TableCell class="w-24 pr-1">
-                      <Text class="text-[10px] font-medium text-foreground line-clamp-1">
-                        {row().tag.replace("Harmonios", "")}
-                      </Text>
-                    </TableCell>
-                    <TableCell class="flex-1">
-                      <Text class="text-[11px] text-foreground">{row().msg}</Text>
-                    </TableCell>
-                  </TableRow>
-                )}
-              </Each>
-            </TableBody>
-          </Table>
-        </If>
-      </Scroll>
+          <If
+            when={visibleLogs().length > 0}
+            else={<Text class="text-xs text-muted-foreground p-4">No matching hilog entries yet.</Text>}
+          >
+            <Table accessibilityLabel="Device Logs" class="w-full">
+              <TableHeader class="border-b border-border">
+                <TableRow class="flex-row py-1">
+                  <TableHead class="w-24">
+                    <Text class="text-[10px] font-semibold text-muted-foreground">Time</Text>
+                  </TableHead>
+                  <TableHead class="w-6">
+                    <Text class="text-[10px] font-semibold text-muted-foreground">L</Text>
+                  </TableHead>
+                  <TableHead class="w-24">
+                    <Text class="text-[10px] font-semibold text-muted-foreground">Tag</Text>
+                  </TableHead>
+                  <TableHead class="flex-1">
+                    <Text class="text-[10px] font-semibold text-muted-foreground">Message</Text>
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                <Each of={visibleLogs().slice(-150)} key={(row, idx) => `${idx}-${row.ts}-${row.tid}`}>
+                  {(row) => (
+                    <TableRow class="flex-row items-start py-1 px-1 rounded-md border-b border-line transition-colors duration-100 hover:bg-hover">
+                      <TableCell class="w-24">
+                        <Text class="text-[10px] text-muted-foreground tabular-nums">{row().ts.slice(6)}</Text>
+                      </TableCell>
+                      <TableCell class="w-6">
+                        <Text
+                          class={`text-[10px] font-bold ${
+                            row().level === "E"
+                              ? "text-destructive"
+                              : row().level === "W"
+                                ? "text-warn"
+                                : "text-up"
+                          }`}
+                        >
+                          {row().level}
+                        </Text>
+                      </TableCell>
+                      <TableCell class="w-24 pr-1">
+                        <Text class="text-[10px] font-medium text-foreground line-clamp-1">
+                          {row().tag.replace("Harmonios", "")}
+                        </Text>
+                      </TableCell>
+                      <TableCell class="flex-1">
+                        <Text class="text-[11px] text-foreground">{row().msg}</Text>
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Each>
+              </TableBody>
+            </Table>
+          </If>
+        </Scroll>
+      </GAppear>
     </View>
   );
 }

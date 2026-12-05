@@ -1,6 +1,19 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { Input, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
-import { GBadge, GButton, GCard, GLogo, GProgress } from "../ui";
+import { Collapsible, Toolbar, ToolbarGroup, ToolbarSeparator } from "nsh/base";
+import { Icon } from "../icons";
+import {
+  DisclosureChevron,
+  GAppear,
+  GBadge,
+  GButton,
+  GCard,
+  GHalftoneBanner,
+  GInput,
+  GProgress,
+  colors,
+  finish,
+  radius,
+} from "../ui";
 
 export interface DeviceCandidate {
   target: string;
@@ -22,6 +35,7 @@ export interface DevicePickerProps {
 
 export function DevicePicker(props: DevicePickerProps) {
   const addrInput = signal("");
+  const tipsOpen = signal(false);
 
   const submitAddr = () => {
     const v = addrInput().trim();
@@ -31,60 +45,81 @@ export function DevicePicker(props: DevicePickerProps) {
   };
 
   return (
-    <View class="flex-1 flex-col bg-background items-center justify-center p-6">
+    <Scroll class="flex-1 bg-background" contentClass="grow items-center justify-center p-6">
       <View class="w-full max-w-2xl gap-4">
-        <GCard class="p-6 gap-5">
-          {/* Header */}
-          <View class="flex-row flex-wrap items-center justify-between gap-3">
-            <View class="flex-row items-center gap-3">
-              <GLogo size={36} />
-              <View class="gap-0.5">
-                <View class="flex-row items-center gap-2">
-                  <Text class="text-lg font-bold text-foreground">Select a HarmonyOS Device</Text>
-                  <GBadge label="Rust nshm" tone="brand" />
-                </View>
-                <Text class="text-xs text-muted-foreground line-clamp-1">
-                  {`HDC: ${props.hdcPath() || "auto-detect"}`}
-                </Text>
-              </View>
-            </View>
+        {/* Gallery Halftone Hero Banner */}
+        <GAppear index={0}>
+          <GHalftoneBanner
+            title="Select a HarmonyOS Device"
+            subtitle="Embedded Rust nshm · Zero Python Daemon"
+            description={`HDC binary: ${props.hdcPath() || "auto-detect"} · Pick a connected target below or enter Demo Mode to explore charts, profiler, and mirror.`}
+            right={
+              <Toolbar class="flex-row items-center gap-2">
+                <ToolbarGroup class="flex-row items-center gap-1.5">
+                  <GButton
+                    label={props.scanning() ? "Scanning..." : "Refresh"}
+                    icon="refresh"
+                    variant="secondary"
+                    disabled={props.scanning()}
+                    onPress={props.onRefresh}
+                  />
+                  <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
+                  <GButton
+                    label="Demo Mode"
+                    icon="spark"
+                    variant="primary"
+                    onPress={props.onOpenDemo}
+                  />
+                </ToolbarGroup>
+              </Toolbar>
+            }
+          />
+        </GAppear>
 
-            <Toolbar class="flex-row items-center gap-2">
-              <ToolbarGroup class="flex-row items-center gap-1.5">
-                <GButton
-                  label={props.scanning() ? "Scanning..." : "Refresh"}
-                  variant="outline"
-                  busy={props.scanning()}
-                  onPress={props.onRefresh}
-                />
-                <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
-                <GButton label="Demo Mode" variant="secondary" onPress={props.onOpenDemo} />
-              </ToolbarGroup>
-            </Toolbar>
-          </View>
+        {/* Discovered Devices & Wireless Connect Card */}
+        <GAppear index={1}>
+          <GCard
+            title={`Connected Targets (${props.devices().length})`}
+            subtitle={props.statusMessage() || "Auto-discovered via hdc list targets"}
+            icon="mobile"
+            right={
+              <GBadge
+                label={props.scanning() ? "Scanning" : `${props.devices().length} online`}
+                tone={props.devices().length > 0 ? "up" : "neutral"}
+                dot={true}
+                pulse={props.scanning()}
+              />
+            }
+            class="p-5 gap-4"
+          >
+            <If when={props.scanning()}>
+              <GProgress value={0} indeterminate={true} label="Scanning HDC targets" />
+            </If>
 
-          <If when={props.scanning()}>
-            <GProgress value={0} indeterminate={true} label="Scanning HDC targets" />
-          </If>
-
-          {/* Discovered Devices List */}
-          <View class="gap-2">
-            <View class="flex-row items-center justify-between">
-              <Text class="text-xs font-semibold text-foreground">
-                {`Connected Targets (${props.devices().length})`}
-              </Text>
-              <If when={props.statusMessage()}>
-                <Text class="text-[11px] text-muted-foreground line-clamp-1">{props.statusMessage()}</Text>
-              </If>
-            </View>
             <Scroll
-              class="max-h-72 bg-muted/50 border border-border rounded-xl"
+              class="max-h-72 rounded-xl border border-border bg-inset"
               contentClass="p-2.5 gap-2"
             >
               <If
                 when={props.devices().length > 0}
                 else={
-                  <View class="items-center justify-center py-8 gap-1.5">
+                  <View class="items-center justify-center py-8 gap-2">
+                    <View
+                      style={{
+                        width: 40,
+                        height: 40,
+                        borderRadius: 12,
+                        borderCurve: "continuous",
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        backgroundColor: colors.raised,
+                        ...finish.raised,
+                        alignItems: "center",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Icon name="mobile" size={20} tint={colors.muted} />
+                    </View>
                     <Text class="text-sm font-medium text-foreground">
                       {props.scanning() ? "Scanning HDC targets..." : "No HarmonyOS devices found"}
                     </Text>
@@ -96,7 +131,17 @@ export function DevicePicker(props: DevicePickerProps) {
               >
                 <Each of={props.devices()} key={(d) => d.target}>
                   {(dev) => (
-                    <View class="flex-row items-center justify-between bg-card border border-border rounded-xl p-3.5 gap-3">
+                    <View
+                      class="flex-row items-center justify-between p-3.5 gap-3 transition-colors duration-150 hover:bg-hover"
+                      style={{
+                        backgroundColor: colors.surface,
+                        borderWidth: 1,
+                        borderColor: colors.border,
+                        borderRadius: radius.inset,
+                        borderCurve: "continuous",
+                        ...finish.card,
+                      }}
+                    >
                       <View class="flex-1 gap-1">
                         <View class="flex-row flex-wrap items-center gap-2">
                           <Text class="text-sm font-semibold text-foreground">
@@ -106,13 +151,15 @@ export function DevicePicker(props: DevicePickerProps) {
                             label={dev().hostPid ? `PID ${dev().hostPid}` : "Host idle"}
                             tone={dev().hostPid ? "up" : "neutral"}
                             dot={true}
+                            pulse={Boolean(dev().hostPid)}
                           />
                         </View>
-                        <Text class="text-xs text-muted-foreground">{dev().target}</Text>
+                        <Text class="text-xs text-muted-foreground font-mono">{dev().target}</Text>
                       </View>
 
                       <GButton
                         label="Inspect"
+                        icon="play"
                         variant="primary"
                         size="md"
                         onPress={() => props.onSelectDevice(dev().target)}
@@ -122,24 +169,60 @@ export function DevicePicker(props: DevicePickerProps) {
                 </Each>
               </If>
             </Scroll>
-          </View>
 
-          {/* Wireless Connect (hdc tconn) */}
-          <View class="gap-1.5 pt-1 border-t border-border">
-            <Text class="text-xs font-semibold text-foreground">Connect Wireless Target (hdc tconn)</Text>
-            <View class="flex-row items-center gap-2">
-              <Input
-                value={addrInput()}
-                placeholder="e.g. 10.0.0.140:37269"
-                onChange={(e) => addrInput.set(e.value)}
-                onSubmit={submitAddr}
-                class="flex-1 min-w-0 h-8 px-3 rounded-lg bg-background border border-input text-xs text-foreground"
-              />
-              <GButton label="Connect" variant="outline" size="sm" onPress={submitAddr} />
+            {/* Wireless Connect (hdc tconn) */}
+            <View class="gap-2 pt-2 border-t border-line">
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="wifi" size={14} tint={colors.muted} />
+                <Text class="text-xs font-semibold text-foreground">
+                  Connect Wireless Target (hdc tconn)
+                </Text>
+              </View>
+              <View class="flex-row items-center gap-2">
+                <GInput
+                  value={addrInput()}
+                  placeholder="e.g. 10.0.0.140:37269"
+                  onChange={(v) => addrInput.set(v)}
+                  onSubmit={submitAddr}
+                  class="flex-1 min-w-0"
+                />
+                <GButton label="Connect" icon="wifi" variant="secondary" size="sm" onPress={submitAddr} />
+              </View>
             </View>
-          </View>
-        </GCard>
+
+            {/* Collapsible Connection Guide (nsh/base Collapsible with spring reveal) */}
+            <Collapsible
+              open={tipsOpen()}
+              reveal={true}
+              class="border-t border-line pt-2"
+              content={
+                <View class="pt-2 pb-1 gap-1.5">
+                  <Text class="text-[11px] text-muted-foreground">
+                    1. On HarmonyOS device: Settings → System → Developer options → Wireless debugging.
+                  </Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    2. Enter the IP:port shown on device above, then click Connect to run embedded hdc tconn.
+                  </Text>
+                  <Text class="text-[11px] text-muted-foreground">
+                    3. Press ⌘K inside Inspector at any time to open the quick Command Palette.
+                  </Text>
+                </View>
+              }
+            >
+              <View
+                role="button"
+                onPress={() => tipsOpen.update((v) => !v)}
+                class="flex-row items-center justify-between py-1 px-1.5 -mx-1.5 rounded-md transition-colors duration-150 hover:bg-hover active:opacity-70"
+              >
+                <Text class="text-[11px] font-medium text-muted-foreground">
+                  Wireless Debugging & Quick Shortcuts
+                </Text>
+                <DisclosureChevron open={tipsOpen()} />
+              </View>
+            </Collapsible>
+          </GCard>
+        </GAppear>
       </View>
-    </View>
+    </Scroll>
   );
 }

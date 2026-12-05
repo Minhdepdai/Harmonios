@@ -77,41 +77,88 @@ impl InspectorNative {
         Backend::global().get_profile_result_json()
     }
 
-    /// Inject a touch tap at device pixel coordinates `(x, y)`.
+    /// Inject a touch tap at device pixel coordinates `(x, y)` via `uitest uiInput click`.
     pub fn send_tap(x: i32, y: i32) -> String {
-        let (ok, msg) = Backend::global().run_shell_async(format!("uinput -T -c {x} {y}"));
+        let (ok, msg) = Backend::global().run_input_async(
+            format!("uitest uiInput click {x} {y}"),
+            Some(format!("uinput -T -c {x} {y}")),
+        );
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
     }
 
-    /// Inject a touch swipe from `(x1, y1)` to `(x2, y2)`.
+    /// Inject a long press at device pixel coordinates `(x, y)` via `uitest uiInput longClick`.
+    pub fn send_long_press(x: i32, y: i32) -> String {
+        let (ok, msg) = Backend::global().run_input_async(
+            format!("uitest uiInput longClick {x} {y}"),
+            Some(format!("uinput -T -m {x} {y} {x} {y} 650")),
+        );
+        serde_json::json!({ "ok": ok, "message": msg }).to_string()
+    }
+
+    /// Inject a touch swipe from `(x1, y1)` to `(x2, y2)` via `uitest uiInput swipe`.
     pub fn send_swipe(x1: i32, y1: i32, x2: i32, y2: i32, duration_ms: i32) -> String {
-        let dur = duration_ms.clamp(50, 2000);
-        let (ok, msg) = Backend::global().run_shell_async(format!("uinput -T -m {x1} {y1} {x2} {y2} {dur}"));
+        let dur = duration_ms.clamp(80, 2000);
+        let dist = (((x2 - x1) as f64).hypot((y2 - y1) as f64)).max(40.0);
+        let velocity = ((dist / (dur as f64 / 1000.0)).round() as i32).clamp(250, 12000);
+        let (ok, msg) = Backend::global().run_input_async(
+            format!("uitest uiInput swipe {x1} {y1} {x2} {y2} {velocity}"),
+            Some(format!("uinput -T -m {x1} {y1} {x2} {y2} {dur}")),
+        );
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
     }
 
-    /// Inject a hardware key (`home`, `back`, `enter`, `delete`).
+    /// Inject a hardware key (`home`, `back`, `power`, `enter`, `delete`, `vol_up`, `vol_down`).
     pub fn send_key(key: String) -> String {
-        let code = match key.as_str() {
-            "home" => "1",
-            "back" => "2",
-            "enter" => "2054",
-            "delete" => "2055",
+        let (primary, fallback) = match key.as_str() {
+            "home" => ("uitest uiInput keyEvent Home", "uinput -K -c 1"),
+            "back" => ("uitest uiInput keyEvent Back", "uinput -K -c 2"),
+            "power" => ("uitest uiInput keyEvent Power", "uinput -K -c 18"),
+            "enter" => ("uitest uiInput keyEvent 2054", "uinput -K -c 2054"),
+            "delete" => ("uitest uiInput keyEvent 2055", "uinput -K -c 2055"),
+            "vol_up" => ("uitest uiInput keyEvent 16", "uinput -K -c 16"),
+            "vol_down" => ("uitest uiInput keyEvent 17", "uinput -K -c 17"),
             _ => return "{\"ok\":false,\"message\":\"unknown key\"}".into(),
         };
-        let (ok, msg) = Backend::global().run_shell_async(format!("uinput -K -c {code}"));
+        let (ok, msg) = Backend::global()
+            .run_input_async(primary.to_string(), Some(fallback.to_string()));
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
     }
 
-    /// Inject UTF-8 text into the currently focused field.
+    /// Inject UTF-8 text into the currently focused field via `uitest uiInput text`.
     pub fn send_text(text: String) -> String {
-        let clean = text.replace('"', "").replace('\'', "");
-        if clean.is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return "{\"ok\":false,\"message\":\"empty text\"}".into();
         }
-        let (ok, msg) = Backend::global()
-            .run_shell_async(format!("uitest uiInput inputText 1 1 \"{clean}\""));
+        let escaped = trimmed.replace('\'', "'\\''");
+        let (ok, msg) = Backend::global().run_input_async(
+            format!("uitest uiInput text '{escaped}'"),
+            Some(format!("uinput -T '{escaped}'")),
+        );
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
+    }
+
+    /// Configure background mirror capture thread (`active` & inter-frame sleep `interval_ms`).
+    pub fn set_mirror_config(active: bool, interval_ms: u32) -> bool {
+        Backend::global().set_mirror_config(active, interval_ms);
+        true
+    }
+
+    /// Wake the background mirror thread immediately to capture a fresh frame now.
+    pub fn trigger_mirror_capture() -> bool {
+        Backend::global().wake_mirror();
+        true
+    }
+
+    /// Fast non-blocking snapshot of latest mirror frame metadata (seq, dimensions, size, fps).
+    pub fn get_mirror_meta() -> String {
+        Backend::global().get_mirror_meta_json()
+    }
+
+    /// Save the latest mirror JPEG frame to ~/Downloads.
+    pub fn save_screenshot() -> String {
+        let (ok, path, bytes) = Backend::global().save_screenshot();
+        serde_json::json!({ "ok": ok, "path": path, "bytes": bytes }).to_string()
     }
 
     /// Launch an installed Harmonios guest module & ability.
