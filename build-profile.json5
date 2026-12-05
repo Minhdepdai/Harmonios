@@ -96,6 +96,8 @@
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_notes_demo_adcf2764", "srcPath": "./apps/guest_notes_demo_adcf2764",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
+    { "name": "guest_packing_list_1bc4f62d", "srcPath": "./apps/guest_packing_list_1bc4f62d",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_packing_list_4ef9781d", "srcPath": "./apps/guest_packing_list_4ef9781d",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_packing_list_f771a708", "srcPath": "./apps/guest_packing_list_f771a708",

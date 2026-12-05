@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "text_editing.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
 #include <ctime>
@@ -139,24 +140,38 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
         std::chrono::duration_cast<std::chrono::nanoseconds>(until.time_since_epoch()).count()),
         std::memory_order_release);
     calls.DispatchPendingTouches(window, application, session.g_activeGuest, session.g_guestBegin);
-    unsigned remaining = 2048;
-    void *responder = session.guestTextTarget;
-    if (responder && calls.callObject(responder, "window") != window) {
-        calls.callObject(responder, "release");
-        responder = session.guestTextTarget = nullptr;
-        std::lock_guard<std::mutex> lock(session.guestTextMutex);
-        session.guestTextEvents.clear();
-        session.guestTextFocused.store(false, std::memory_order_release);
+    // Avoid walking the entire UIKit/SwiftUI view hierarchy on touch Down/Move:
+    // text fields focus on touch completion (when persistentTouch clears).
+    const bool checkFocus = session.guestTextTarget != nullptr || session.persistentTouch == nullptr;
+    if (checkFocus) {
+        unsigned remaining = 2048;
+        void *responder = session.guestTextTarget;
+        if (responder && calls.callObject(responder, "window") != window) {
+            ClearTextEditingVisuals(session, calls);
+            calls.callObject(responder, "release");
+            responder = session.guestTextTarget = nullptr;
+            std::lock_guard<std::mutex> lock(session.guestTextMutex);
+            session.guestTextEvents.clear();
+            session.guestTextFocused.store(false, std::memory_order_release);
+        }
+        if (!responder) {
+            void *winFirst = calls.callObject(window, "firstResponder");
+            if (winFirst && calls.lookup(winFirst, "insertText:") && calls.lookup(winFirst, "deleteBackward")) {
+                responder = winFirst;
+            } else {
+                responder = FindTextFirstResponder(calls, window, 0, remaining);
+            }
+        }
+        const bool focused = responder != nullptr;
+        const bool previous = session.guestTextFocused.exchange(focused, std::memory_order_acq_rel);
+        if (previous != focused) {
+            const char *name = responder ? calls.getClassName(calls.getObjectClass(responder)) : "none";
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+                "guest=%{public}llu textFocus=%{public}d class=%{public}s",
+                (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown");
+        }
     }
-    if (!responder) responder = FindTextFirstResponder(calls, window, 0, remaining);
-    const bool focused = responder != nullptr;
-    const bool previous = session.guestTextFocused.exchange(focused, std::memory_order_acq_rel);
-    if (previous != focused) {
-        const char *name = responder ? calls.getClassName(calls.getObjectClass(responder)) : "none";
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
-            "guest=%{public}llu textFocus=%{public}d class=%{public}s",
-            (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown");
-    }
+    FlushGuestX18Audit(session);
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     hm_frame_schedule_request(session.frameSchedule);
     return true;
@@ -211,6 +226,7 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
             } else {
                 notifyDidEndEditing();
             }
+            ClearTextEditingVisuals(session, calls);
             calls.callObject(target, "release");
             session.guestTextTarget = nullptr;
             std::lock_guard<std::mutex> lock(session.guestTextMutex);
@@ -218,18 +234,7 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
             session.guestTextFocused.store(false, std::memory_order_release);
             break;
         }
-        if (event.operation == 0) {
-            void *string = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
-                const_cast<char *>(event.text.c_str()));
-            if (string) calls.callObjects(target, "insertText:", string);
-        } else if (event.operation == 1) {
-            for (int32_t i = 0; i < event.count; ++i) calls.callObject(target, "deleteBackward");
-        }
-        // Text entered without UIKit's keyboard still needs the control's
-        // editing-changed action so SwiftUI and target/action observers see it.
-        if (calls.lookup(target, "sendActionsForControlEvents:"))
-            calls.callObjects(target, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 17));
-
+        ApplyGuestTextEdit(session, calls, window, target, event);
     }
     session.sceneNeedsFrame.store(true, std::memory_order_release);
     session.guestTapCompleted.store(true, std::memory_order_release);
@@ -376,10 +381,11 @@ namespace {
 template <unsigned Phase>
 void ObserveUpdatePhase(void *, void *, void *, void *)
 {
+    GuestX18Guard x18Guard;
     auto &session = CurrentSession();
     if (guestWorker || session.rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid))) return;
     const uint64_t count = ++session.sceneUpdatePhaseHits[Phase];
-    if (count <= 8 || (count & (count - 1)) == 0) {
+    if (count <= 8 || (count & (count - 1)) == 0 || session.guestTapCompleted.load(std::memory_order_acquire)) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosClock",
             "UIKit update phase guest=%{public}llu phase=%{public}u count=%{public}llu snapshot=%{public}d paints=%{public}llu",
             (unsigned long long)session.logicalPid, Phase, (unsigned long long)count,
@@ -506,6 +512,7 @@ using VelocitySample = void (*)(void *, void *, VelocityPoint, double);
 
 void ObserveVelocitySample(void *receiver, void *selector, VelocityPoint point, double modelTime)
 {
+    GuestX18Guard x18Guard;
     auto &session = CurrentSession();
     const auto original = reinterpret_cast<VelocitySample>(session.velocitySampleOriginal);
     const auto count = session.velocitySampleCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -571,6 +578,53 @@ void InstallHoldEventProbe()
 }
 #endif
 
+using DisplayLinkCreateFn = void *(*)(void *, void *, void *, void *, void *, bool);
+
+void *GuardDisplayLinkCreate(void *self, void *selector, void *display, void *target, void *targetSel, bool skipsOverrides)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!display) {
+        GuestSceneCalls calls;
+        void *caDisplayClass = calls.getClass("CADisplay");
+        display = caDisplayClass ? calls.callObject(caDisplayClass, "mainDisplay") : nullptr;
+        static std::atomic<unsigned> nilLogs {0};
+        if (nilLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const char *targetCls = target ? calls.getClassName(calls.getObjectClass(target)) : "nil";
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "CADisplayLink nil display fallback -> mainDisplay=%{public}p target=%{public}s",
+                display, targetCls ? targetCls : "unknown");
+        }
+    }
+    const auto original = reinterpret_cast<DisplayLinkCreateFn>(session.displayLinkCreateOriginal);
+    if (!original || !display) return nullptr;
+    return original(self, selector, display, target, targetSel, skipsOverrides);
+}
+
+void InstallDisplayLinkGuard()
+{
+    auto &session = CurrentSession();
+    if (session.displayLinkCreateOriginal || !hm_guest_pac_is_stripped()) return;
+    using MethodOperation = void *(*)(void *, void *);
+    const auto find = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto replace = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!find || !replace) return;
+    GuestSceneCalls calls;
+    void *cls = calls.getClass("CADisplayLink");
+    void *meta = cls ? calls.getObjectClass(cls) : nullptr;
+    void *selector = calls.selector("_displayLinkWithDisplay:target:selector:skipsOverrides:");
+    void *method = meta && selector ? find(meta, selector) : nullptr;
+    if (!method) return;
+    session.displayLinkCreateOriginal = hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(calls.getImplementation(meta, selector)));
+    if (session.displayLinkCreateOriginal) {
+        replace(method, reinterpret_cast<void *>(&GuardDisplayLinkCreate));
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+            "Installed CADisplayLink nil-display guard orig=0x%{public}llx",
+            (unsigned long long)session.displayLinkCreateOriginal);
+    }
+}
+
 void InstallVelocityClockProbe()
 {
     auto &session = CurrentSession();
@@ -592,6 +646,7 @@ void InstallVelocityClockProbe()
 
 void SceneBeforeWaiting(void *, uint64_t activity, void *info)
 {
+    GuestX18Guard x18Guard;
     auto *session = static_cast<GuestSessionState *>(info);
     constexpr uint64_t beforeSources = 1ULL << 2;
     constexpr uint64_t beforeWaiting = 1ULL << 5;
@@ -654,7 +709,8 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     const uint64_t driverPosts = session->sceneDisplayDriverPosts.load(std::memory_order_relaxed);
     const bool driverAdvanced = driverPosts != session->sceneLastDriverPost;
     session->sceneLastDriverPost = driverPosts;
-    const bool activityAdvanced = timerAdvanced || driverAdvanced || (runloopWake &&
+    const bool scheduleActive = hm_frame_schedule_remaining(session->frameSchedule) > 0;
+    const bool activityAdvanced = timerAdvanced || (driverAdvanced && scheduleActive) || (runloopWake &&
         session->sceneRunloopWakeCountdown > 0);
     // Experiment: the gate admits about one callback in ten. Removing it answers
     // whether the remaining callbacks are being refused while the guest actually
@@ -666,7 +722,8 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
         std::fclose(file); return parsed && value == 1;
     }();
     if (!gateBypass && !activityAdvanced && !session->sceneNeedsFrame.load(std::memory_order_acquire) &&
-            !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) return;
+            !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
+            !session->guestSurfaceNeedsPresent.load(std::memory_order_acquire)) return;
     {
         std::lock_guard<std::mutex> lock(session->surface->mutex);
         if (!session->surface->visible || !session->surface->window) return;
@@ -680,6 +737,7 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
 
 void SceneEventReceived(void *, void *message, int64_t size, void *info)
 {
+    GuestX18Guard x18Guard;
     auto *session = static_cast<GuestSessionState *>(info);
     if (!session) return;
     if (&CurrentSession() != session || guestWorker ||
@@ -739,18 +797,32 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                     int(session->scenePainting));
         }
         if (visible && session->renderer->layerTarget.frames.load(std::memory_order_acquire)) {
-            // The walk skips when nothing asked for a frame; a refresh tick is
-            // exactly that ask, otherwise the paint short-circuits and the
-            // label never updates.
-            // The walk skip keys off the countdown as well as needsFrame, and
-            // needsFrame is consumed earlier in this callback. Arm a short
-            // countdown so the refresh actually paints (and keeps painting
-            // for the next few ticks, covering a label that lands mid-burst).
-            session->sceneNeedsFrame.store(true, std::memory_order_release);
-            hm_frame_schedule_arm_settle(session->frameSchedule);
-            session->scenePainting = true;
-            if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
-            session->scenePainting = false;
+            const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
+            const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
+            if (timerAdvanced) {
+                session->sceneLastTimerDelivery = deliveries;
+                session->sceneNeedsFrame.store(true, std::memory_order_release);
+                hm_frame_schedule_arm_settle(session->frameSchedule);
+            }
+            static thread_local uint32_t idleTicks = 0;
+            const bool scheduleActive = hm_frame_schedule_remaining(session->frameSchedule) > 0;
+            const bool needsFrame = session->sceneNeedsFrame.load(std::memory_order_acquire) ||
+                session->guestSurfaceGeometryChanged.load(std::memory_order_acquire) ||
+                session->guestSurfaceNeedsPresent.load(std::memory_order_acquire);
+            const bool bootWarmup = session->scenePaints.load(std::memory_order_relaxed) < 16;
+            const bool periodicAsyncCheck = (!scheduleActive && !needsFrame && (++idleTicks >= 20));
+            if (periodicAsyncCheck) {
+                idleTicks = 0;
+                hm_frame_schedule_request(session->frameSchedule);
+            } else if (scheduleActive || needsFrame || timerAdvanced) {
+                idleTicks = 0;
+            }
+            if (timerAdvanced || scheduleActive || needsFrame || bootWarmup || periodicAsyncCheck) {
+                session->sceneNeedsFrame.store(false, std::memory_order_release);
+                session->scenePainting = true;
+                if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
+                session->scenePainting = false;
+            }
         }
     }
     session->sceneEventDispatching = false;
@@ -905,6 +977,7 @@ void InstallGuestSceneEventSource()
         "Guest main event source ready guest=%{public}llu port=%{public}u",
         (unsigned long long)session.logicalPid, getPort(session.sceneEventPortObject));
     InstallVelocityClockProbe();
+    InstallDisplayLinkGuard();
 #ifdef HM_CA_HOLD_EVENT_PROBE
     InstallHoldEventProbe();
 #endif

@@ -591,10 +591,25 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     // hierarchy. The current store needs conversion even at a seen address.
     const Rect bounds = boundsMethod(layer, calls.selector("bounds"));
     const double scale = scaleMethod(layer, calls.selector("contentsScale"));
+    if (std::isfinite(bounds.size.width) && std::isfinite(bounds.size.height) &&
+            (bounds.size.width <= 0.0 || bounds.size.height <= 0.0)) {
+        // Zero-area leaf layers (e.g. hidden scroll indicators or empty labels)
+        // have no pixels to rasterize; skipping them must not abort the frame.
+        return true;
+    }
     const double pw = std::ceil(bounds.size.width * scale), ph = std::ceil(bounds.size.height * scale);
     constexpr double maxBytes = 64.0 * 1024 * 1024;
     if (!std::isfinite(pw) || !std::isfinite(ph) || !std::isfinite(scale) || scale <= 0 ||
-            pw <= 0 || ph <= 0 || pw > maxBytes / 4 || ph > maxBytes / 4 || pw * ph > maxBytes / 4) return false;
+            pw <= 0 || ph <= 0 || pw > maxBytes / 4 || ph > maxBytes / 4 || pw * ph > maxBytes / 4) {
+        static std::atomic<unsigned> rasterFailLogs {0};
+        if (rasterFailLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            const char *cls = calls.getClassName(calls.getObjectClass(layer));
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "RasterizeBackingStore rejected layer=%{public}s bounds=(%{public}.1f,%{public}.1f) scale=%{public}.2f",
+                cls ? cls : "unknown", bounds.size.width, bounds.size.height, scale);
+        }
+        return false;
+    }
     const size_t width = static_cast<size_t>(pw), height = static_cast<size_t>(ph);
     auto *target = &raster.targets[0];
     for (auto &candidate : raster.targets) {
@@ -1279,6 +1294,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     void *layer = windowLayer ? windowLayer : viewLayer;
     if (!layer) return false;
     const bool geometryChanged = session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel);
+    const bool forcePresent = geometryChanged ||
+        session.guestSurfaceNeedsPresent.load(std::memory_order_acquire);
     if (geometryChanged) {
         ReapplyGuestSafeArea(*this, controller);
         const auto assign = [&](void *object, const char *name) {
@@ -1443,7 +1460,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         return flag && flag[0] == '1';
     }();
     if (!rootBackgroundChanged && !walkSkipDisabled && hm_frame_schedule_skip_walk(session.frameSchedule, postInput,
-            session.guestSurfaceGeometryChanged.load(std::memory_order_acquire),
+            forcePresent || session.guestSurfaceGeometryChanged.load(std::memory_order_acquire),
             session.scenePaints.load(std::memory_order_relaxed) > 0)) {
         session.sceneWalkSkips.fetch_add(1, std::memory_order_relaxed);
         {
@@ -1471,7 +1488,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // first `bootstrapFrames` paints after a tap query everything so the flag
     // gets seeded; without that seed a layer that starts moving while clean is
     // skipped forever.
-    struct FrameRecord { std::array<float, 4> rect; uint64_t generation; bool moving; };
+    struct FrameRecord {
+        std::array<float, 4> rect;
+        std::array<float, 2> boundsOrigin;
+        uint64_t generation;
+        bool moving;
+    };
     static std::unordered_map<void *, FrameRecord> lastWindowFrames;
     static uint64_t frameGeneration = 0;
     const uint64_t thisGeneration = ++frameGeneration;
@@ -1486,7 +1508,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     };
     bool hasModernSwitch = false;
     const bool flatAppearance = UsesFlatAppearance(session);
-    const auto displayTree = [&](auto &self, void *current, float ox, float oy, bool inSwitch) -> void {
+    const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch) -> void {
         if (!current || !backingReady) return;
         auto *layerDelegate = callObject(current, "delegate");
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
@@ -1566,17 +1588,32 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // its old and new area even when its backing store is unchanged
         // (the switch sprite strip slides by frame origin alone).
         float wx = ox, wy = oy, ww = 0, wh = 0;
+        float fx = 0, fy = 0;
         bool haveFrame = false;
         if (const auto frameMethod = reinterpret_cast<GetRect>(lookup(current, "frame"))) {
             const auto f = frameMethod(current, selector("frame"));
-            wx = ox + f.origin.x; wy = oy + f.origin.y;
+            fx = f.origin.x; fy = f.origin.y;
+            wx = ox + fx; wy = oy + fy;
             ww = f.size.width; wh = f.size.height;
             haveFrame = std::isfinite(wx) && std::isfinite(wy) && ww > 0 && wh > 0;
+        }
+        // Container layers (especially UIScrollView) scroll and rubber-band
+        // bounce by mutating bounds.origin while leaving frame unchanged.
+        float modelBx = 0, modelBy = 0;
+        if (count) {
+            if (const auto boundsMethod = reinterpret_cast<GetRect>(lookup(current, "bounds"))) {
+                const auto b = boundsMethod(current, selector("bounds"));
+                if (std::isfinite(b.origin.x) && std::isfinite(b.origin.y)) {
+                    modelBx = b.origin.x;
+                    modelBy = b.origin.y;
+                }
+            }
         }
         // The ON-screen rect comes from the presentation layer: during a
         // UIKit animation the model frame stays put while the presentation
         // moves, and the update rect must follow the pixels.
-        float px = wx, py = wy, pw = ww, ph = wh;
+        float px = pox + fx, py = poy + fy, pw = ww, ph = wh;
+        float presBx = modelBx, presBy = modelBy;
         bool havePresentation = haveFrame;
         static const bool presentationAlways = [] {
             const char *flag = getenv("HM_CA_ALWAYS_PRESENTATION");
@@ -1595,17 +1632,29 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             const auto previousRecord = lastWindowFrames.find(current);
             wereMoving = previousRecord != lastWindowFrames.end() && previousRecord->second.moving;
         }
-        const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving;
+        const bool hasScrollOrigin = std::abs(modelBx) > 0.5f || std::abs(modelBy) > 0.5f;
+        const bool queryPresentation = presentationAlways || bootstrapping || dirty || wereMoving || hasScrollOrigin;
         bool frameDiffersFromModel = false;
         if (queryPresentation)
         if (const auto presentation = callObject(current, "presentationLayer")) {
             if (const auto pFrameMethod = reinterpret_cast<GetRect>(lookup(presentation, "frame"))) {
                 const auto pf = pFrameMethod(presentation, selector("frame"));
-                const float cx = ox + pf.origin.x, cy = oy + pf.origin.y;
+                const float cx = pox + pf.origin.x, cy = poy + pf.origin.y;
                 if (std::isfinite(cx) && std::isfinite(cy) && pf.size.width > 0 && pf.size.height > 0) {
                     frameDiffersFromModel = std::abs(cx - wx) > 0.5f || std::abs(cy - wy) > 0.5f ||
                         std::abs(pf.size.width - ww) > 0.5f || std::abs(pf.size.height - wh) > 0.5f;
                     px = cx; py = cy; pw = pf.size.width; ph = pf.size.height;
+                }
+            }
+            if (count) {
+                if (const auto pBoundsMethod = reinterpret_cast<GetRect>(lookup(presentation, "bounds"))) {
+                    const auto pb = pBoundsMethod(presentation, selector("bounds"));
+                    if (std::isfinite(pb.origin.x) && std::isfinite(pb.origin.y)) {
+                        presBx = pb.origin.x;
+                        presBy = pb.origin.y;
+                        frameDiffersFromModel |= std::abs(presBx - modelBx) > 0.5f ||
+                            std::abs(presBy - modelBy) > 0.5f;
+                    }
                 }
             }
         } else {
@@ -1616,6 +1665,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const bool trackable = haveFrame || havePresentation;
         if (trackable) {
             std::array<float, 4> key {px, py, pw, ph};
+            std::array<float, 2> boundsKey {presBx, presBy};
             {
                 std::lock_guard<std::mutex> lock(frameDiffMutex);
                 const auto it = lastWindowFrames.find(current);
@@ -1623,12 +1673,14 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     moved = std::abs(it->second.rect[0] - px) > 0.5f ||
                         std::abs(it->second.rect[1] - py) > 0.5f ||
                         std::abs(it->second.rect[2] - pw) > 0.5f ||
-                        std::abs(it->second.rect[3] - ph) > 0.5f;
+                        std::abs(it->second.rect[3] - ph) > 0.5f ||
+                        std::abs(it->second.boundsOrigin[0] - presBx) > 0.5f ||
+                        std::abs(it->second.boundsOrigin[1] - presBy) > 0.5f;
                     previous = it->second.rect;
-                    it->second = {key, thisGeneration, frameDiffersFromModel};
+                    it->second = {key, boundsKey, thisGeneration, frameDiffersFromModel};
                 } else {
                     if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                    lastWindowFrames.emplace(current, FrameRecord {key, thisGeneration, frameDiffersFromModel});
+                    lastWindowFrames.emplace(current, FrameRecord {key, boundsKey, thisGeneration, frameDiffersFromModel});
                     // A layer seen for the first time (SwiftUI inserted it,
                     // e.g. the tap that grows the tree 16 -> 32 layers) must
                     // repaint its area; without this the region render was
@@ -1655,10 +1707,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         } else if ((appeared && trackable) || didRasterize || trackChanged) {
             markDirty(px, py, pw, ph);
         }
+        const float childOx = wx - modelBx, childOy = wy - modelBy;
+        const float childPox = px - presBx, childPoy = py - presBy;
         for (unsigned long index = 0; index < count; ++index)
-            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)), wx, wy, inSwitch);
+            self(self, callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index)),
+                childOx, childOy, childPox, childPoy, inSwitch);
     };
-    displayTree(displayTree, layer, 0, 0, false);
+    displayTree(displayTree, layer, 0, 0, 0, 0, false);
     if (!backingReady) return false;
     auto &trackFrames = session.renderer->roundedTrackFrames;
     for (auto it = trackFrames.begin(); it != trackFrames.end();) {
@@ -1724,11 +1779,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     const uint64_t timerDeliveriesForCut =
         session.g_activeProcess ? hm_process_timer_delivery_count(session.g_activeProcess) : 0;
     const bool idleSkipAllowed = !skipIdleDisabled &&
+            !forcePresent &&
             !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire) &&
             session.scenePaints.load(std::memory_order_relaxed) > 0 &&
             (session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4 ||
              session.presentSlot.completed.load(std::memory_order_relaxed) > 0);
-    if (rootBackgroundChanged) markDirty(0, 0, logicalWidth, logicalHeight);
+    if (rootBackgroundChanged || forcePresent) markDirty(0, 0, logicalWidth, logicalHeight);
     if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, !dirtyRects.empty(),
             timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
         session.sceneIdleSkips.fetch_add(1, std::memory_order_relaxed);
@@ -1793,7 +1849,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // A navigation transition contains newly exposed areas and removes
     // layers as the stack changes. Partial update rects cannot describe
     // those old pixels, and can retain a partially transitioned page.
-    const bool navigationTransition = postInput || session.walkMoved.load(std::memory_order_relaxed) > 0;
+    const bool navigationTransition = postInput || forcePresent || session.walkMoved.load(std::memory_order_relaxed) > 0;
     if (havePreviousFrame && !forceFullReadback && !navigationTransition) {
         // Merge overlapping rects and keep the union bounded.
         std::sort(dirtyRects.begin(), dirtyRects.end());
@@ -1877,6 +1933,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             layer, nullptr, width, height, logicalWidth, logicalHeight,
             &hm_harmony_surface_present_vk_texture, error, sizeof(error));
         if (vkResult == 0) {
+            session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
             const auto renderDoneVk = std::chrono::steady_clock::now();
             session.presentSlot.completed.fetch_add(1, std::memory_order_relaxed);
             const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1921,6 +1978,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             if (directResult == 0 && copyBuffer &&
                     SubmitReadbackBufferToPresenter(session, readbackBuf,
                         reinterpret_cast<uint64_t>(copyBuffer), width, height, readStride)) {
+                session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
                 const auto renderDoneDeferred = std::chrono::steady_clock::now();
                 using Ms = std::chrono::duration<double, std::milli>;
                 const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1965,6 +2023,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (deferredResult == 0 && renderedTexture &&
                 SubmitTextureToPresenter(session, renderedTexture,
                     reinterpret_cast<uint64_t>(copyBuffer), width, height)) {
+            session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
             const auto renderDoneDeferred = std::chrono::steady_clock::now();
             using Ms = std::chrono::duration<double, std::milli>;
             const auto paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -2059,6 +2118,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.dirtyAreaPixels.store(0, std::memory_order_relaxed);
     }
     if (!presented.success) return false;
+    session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
     const uint64_t paints = session.scenePaints.fetch_add(1, std::memory_order_relaxed) + 1;
     // One native record fits hilog and binds identity/hash/sequence to the
     // actual submitted frame. This also preserves presented/replayed flags.

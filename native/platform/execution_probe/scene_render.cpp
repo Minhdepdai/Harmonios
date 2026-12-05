@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "text_editing.h"
 #include "harmony_surface.h"
 #include "bgra_frame.h"
 #include "ca_layer_renderer.h"
@@ -181,20 +182,46 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
     using CFReleaseFn = void (*)(const void *);
     using MachAbsTime = uint64_t (*)();
 
-    const auto createDigitizer = dlsym ? reinterpret_cast<IOHIDEventCreateDigitizerEventFn>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventCreateDigitizerEvent")) : nullptr;
-    const auto createFinger = dlsym ? reinterpret_cast<IOHIDEventCreateDigitizerFingerEventWithQualityFn>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventCreateDigitizerFingerEventWithQuality")) : nullptr;
-    const auto setInteger = dlsym ? reinterpret_cast<IOHIDEventSetIntegerValueFn>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventSetIntegerValue")) : nullptr;
-    const auto appendEvent = dlsym ? reinterpret_cast<IOHIDEventAppendEventFn>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "IOHIDEventAppendEvent")) : nullptr;
-    const auto cfRelease = dlsym ? reinterpret_cast<CFReleaseFn>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
-    const auto machAbs = dlsym ? reinterpret_cast<MachAbsTime>(
-        dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "mach_absolute_time")) : nullptr;
-
-    void *touchClass = getClass("UITouch");
+    struct TouchSymbolCache {
+        uint64_t base = 0;
+        IOHIDEventCreateDigitizerEventFn createDigitizer = nullptr;
+        IOHIDEventCreateDigitizerFingerEventWithQualityFn createFinger = nullptr;
+        IOHIDEventSetIntegerValueFn setInteger = nullptr;
+        IOHIDEventAppendEventFn appendEvent = nullptr;
+        CFReleaseFn cfRelease = nullptr;
+        MachAbsTime machAbs = nullptr;
+        void *touchClass = nullptr;
+    };
+    static thread_local TouchSymbolCache symCache;
+    const uint64_t cacheBase = CurrentSession().g_guestBegin;
+    if (symCache.base != cacheBase || !symCache.touchClass) {
+        SyncCurrentGuestX18();
+        symCache = {};
+        symCache.base = cacheBase;
+        if (dlsym) {
+            auto *global = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            symCache.createDigitizer = reinterpret_cast<IOHIDEventCreateDigitizerEventFn>(
+                dlsym(global, "IOHIDEventCreateDigitizerEvent"));
+            symCache.createFinger = reinterpret_cast<IOHIDEventCreateDigitizerFingerEventWithQualityFn>(
+                dlsym(global, "IOHIDEventCreateDigitizerFingerEventWithQuality"));
+            symCache.setInteger = reinterpret_cast<IOHIDEventSetIntegerValueFn>(
+                dlsym(global, "IOHIDEventSetIntegerValue"));
+            symCache.appendEvent = reinterpret_cast<IOHIDEventAppendEventFn>(
+                dlsym(global, "IOHIDEventAppendEvent"));
+            symCache.cfRelease = reinterpret_cast<CFReleaseFn>(
+                dlsym(global, "CFRelease"));
+            symCache.machAbs = reinterpret_cast<MachAbsTime>(
+                dlsym(global, "mach_absolute_time"));
+        }
+        symCache.touchClass = getClass("UITouch");
+    }
+    const auto createDigitizer = symCache.createDigitizer;
+    const auto createFinger = symCache.createFinger;
+    const auto setInteger = symCache.setInteger;
+    const auto appendEvent = symCache.appendEvent;
+    const auto cfRelease = symCache.cfRelease;
+    const auto machAbs = symCache.machAbs;
+    void *touchClass = symCache.touchClass;
     if (!touchClass) return;
 
 
@@ -222,6 +249,14 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             continue;
         }
         activeProbe = &touchJump;
+
+        if (HandleTextEditMenuTouch(CurrentSession(), *this, window, phase, touchX, touchY)) {
+            if (phase == 3 || phase == 4) {
+                CurrentSession().persistentTouch = nullptr;
+            }
+            activeProbe = prevProbe;
+            continue;
+        }
 
         void *touch = CurrentSession().persistentTouch;
         if (phase == 0 || !touch) {
@@ -417,6 +452,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 };
                 auditContainer(container);
 #endif
+#ifdef HM_INPUT_DIAGNOSTICS
                 auto *ancestor = container;
                 for (unsigned index = 0; ancestor && index < 6; ++index) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
@@ -433,6 +469,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     }
                     ancestor = callObject(ancestor, "superview");
                 }
+#endif
             }
             void *addTouchImp = lookup(event, "_addTouch:forDelayedDelivery:");
             if (addTouchImp) {
@@ -450,20 +487,6 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             const bool hostText = targetView && lookup(targetView, "insertText:") &&
                 lookup(targetView, "deleteBackward") && lookup(targetView, "setText:") &&
                 callCount(targetView, "canBecomeFirstResponder");
-            auto endTextEditing = [&](void *previous) {
-                if (!previous) return;
-                void *prevDelegate = callObject(previous, "delegate");
-                if (lookup(previous, "sendActionsForControlEvents:"))
-                    callObjects(previous, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 18));
-                if (prevDelegate && lookup(prevDelegate, "textFieldDidEndEditing:reason:")) {
-                    using EndWithReason = void (*)(void *, void *, void *, int64_t);
-                    reinterpret_cast<EndWithReason>(lookup(prevDelegate, "textFieldDidEndEditing:reason:"))(
-                        prevDelegate, selector("textFieldDidEndEditing:reason:"), previous, 0);
-                } else if (prevDelegate && lookup(prevDelegate, "textFieldDidEndEditing:")) {
-                    callObjects(prevDelegate, "textFieldDidEndEditing:", previous);
-                }
-                callObject(previous, "release");
-            };
             if (phase == 0 && !hostText && CurrentSession().guestTextTarget) {
                 void *previous = CurrentSession().guestTextTarget;
                 CurrentSession().guestTextTarget = nullptr;
@@ -472,22 +495,10 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     CurrentSession().guestTextEvents.clear();
                     CurrentSession().guestTextFocused.store(false, std::memory_order_release);
                 }
-                endTextEditing(previous);
+                EndHostTextEditing(CurrentSession(), *this, previous);
             }
-            if (phase == 3 && hostText && CurrentSession().guestTextTarget != targetView) {
-                void *previous = CurrentSession().guestTextTarget;
-                CurrentSession().guestTextTarget = callObject(targetView, "retain");
-                {
-                    std::lock_guard<std::mutex> textLock(CurrentSession().guestTextMutex);
-                    CurrentSession().guestTextEvents.clear();
-                    CurrentSession().guestTextFocused.store(CurrentSession().guestTextTarget != nullptr, std::memory_order_release);
-                }
-                endTextEditing(previous);
-                void *delegate = callObject(targetView, "delegate");
-                if (delegate && lookup(delegate, "textFieldDidBeginEditing:"))
-                    callObjects(delegate, "textFieldDidBeginEditing:", targetView);
-                if (lookup(targetView, "sendActionsForControlEvents:"))
-                    callObjects(targetView, "sendActionsForControlEvents:", reinterpret_cast<void *>(1ULL << 16));
+            if (hostText) {
+                HandleHostTextTouch(CurrentSession(), *this, window, targetView, phase, touchX, touchY, timestampNs);
             }
             if (phase == 3 && targetView) {
                 const char *name = getClassName(getObjectClass(targetView));
@@ -572,7 +583,15 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             if (!hostText) callObjects(application, "sendEvent:", event);
             if (phase != 1) auditGestures("after", timestampNs);
 #else
+            timespec sendStart {}, sendEnd {};
+            const bool measureSend = (phase == 0 || phase == 3) && clock_gettime(CLOCK_MONOTONIC, &sendStart) == 0;
             if (!hostText) callObjects(application, "sendEvent:", event);
+            if (measureSend && clock_gettime(CLOCK_MONOTONIC, &sendEnd) == 0) {
+                const double sendMs = (double(sendEnd.tv_sec - sendStart.tv_sec) * 1e3) +
+                    (double(sendEnd.tv_nsec - sendStart.tv_nsec) * 1e-6);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                    "sendEvent finished phase=%{public}lld elapsedMs=%{public}.2f", phase, sendMs);
+            }
 #endif
             if (phase == 3 && targetView) {
                 const char *targetName = getClassName(getObjectClass(targetView));
@@ -631,31 +650,64 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                 auto *actionIvar = findIvar && longPress ? findIvar(longPress, "_enoughTimeElapsed") : nullptr;
                 auto *timerIvar = findIvar && heldAction ? findIvar(heldAction, "m_timer") : nullptr;
                 if (getIvar && actionIvar && timerIvar && currentLoop && addTimer && removeTimer && runMode) {
+                    using IsKindOfClass = bool (*)(void *, void *, void *);
+                    using DoubleGetter = double (*)(void *, void *);
                     auto *recognizers = callObject(touch, "gestureRecognizers");
                     const auto count = callCount(recognizers, "count");
                     for (unsigned long i = 0; i < count && i < 8; ++i) {
                         auto *recognizer = callObjects(recognizers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
-                        if (!recognizer || !callObjects(recognizer, "isKindOfClass:", longPress)) continue;
+                        if (!recognizer) continue;
+                        const auto isKind = reinterpret_cast<IsKindOfClass>(lookup(recognizer, "isKindOfClass:"));
+                        if (!isKind || !isKind(recognizer, selector("isKindOfClass:"), longPress)) continue;
                         auto *action = getIvar(recognizer, actionIvar);
                         auto *timer = action ? getIvar(action, timerIvar) : nullptr;
                         if (!timer || !callCount(timer, "isValid")) continue;
+                        auto *fireDate = callObject(timer, "fireDate");
+                        const auto untilFn = fireDate ? reinterpret_cast<DoubleGetter>(lookup(fireDate, "timeIntervalSinceNow")) : nullptr;
+                        const double remainingSec = untilFn ? untilFn(fireDate, selector("timeIntervalSinceNow")) : 0.0;
+                        const char *recClass = getClassName(getObjectClass(recognizer));
+                        // Short taps only need zero/short-delay press recognizers (e.g. UISwitch /
+                        // SwiftUI button press) to arm before Ended. Never block waiting for a
+                        // 0.5s long-press recognizer (e.g. UICollectionView / UIContextMenu).
+                        if (remainingSec > 0.05) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                                "Skipped long isolated touch timer class=%{public}s remainingSec=%{public}.3f",
+                                recClass ? recClass : "?", remainingSec);
+                            continue;
+                        }
                         auto *mode = callObjects(getClass("NSString"), "stringWithUTF8String:",
                             const_cast<char *>("org.harmonios.touch-timer"));
                         auto *loop = currentLoop();
                         if (!mode || !loop) continue;
+                        timespec timerStart {}, timerEnd {};
+                        clock_gettime(CLOCK_MONOTONIC, &timerStart);
                         callObject(timer, "retain");
                         addTimer(loop, timer, mode);
-                        const int result = runMode(mode, 0.016, false);
+                        const double waitSec = remainingSec > 0.0 ? (remainingSec + 0.002) : 0.0;
+                        const int result = runMode(mode, waitSec, true);
                         removeTimer(loop, timer, mode);
                         callObject(timer, "release");
+                        clock_gettime(CLOCK_MONOTONIC, &timerEnd);
+                        const double elapsedMs = (double(timerEnd.tv_sec - timerStart.tv_sec) * 1e3) +
+                            (double(timerEnd.tv_nsec - timerStart.tv_nsec) * 1e-6);
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
-                            "Isolated touch timer returned %{public}d state=%{public}lu", result, callCount(recognizer, "state"));
+                            "Isolated touch timer class=%{public}s remainingSec=%{public}.3f elapsedMs=%{public}.2f returned %{public}d state=%{public}lu",
+                            recClass ? recClass : "?", remainingSec, elapsedMs, result, callCount(recognizer, "state"));
                     }
                 }
                 using Update = void (*)(void *);
                 const auto update = reinterpret_cast<Update>(GuestObjcRuntimeSymbol("UIGestureEnvironment.update"));
                 auto *environment = callObject(application, "_gestureEnvironment");
-                if (update && environment) update(environment);
+                if (update && environment) {
+                    timespec updStart {}, updEnd {};
+                    clock_gettime(CLOCK_MONOTONIC, &updStart);
+                    update(environment);
+                    clock_gettime(CLOCK_MONOTONIC, &updEnd);
+                    const double updMs = (double(updEnd.tv_sec - updStart.tv_sec) * 1e3) +
+                        (double(updEnd.tv_nsec - updStart.tv_nsec) * 1e-6);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGesture",
+                        "UIGestureEnvironment.update elapsedMs=%{public}.2f", updMs);
+                }
             }
 
         }
@@ -704,14 +756,33 @@ static void *CreateSystemFontFromDisk(const char *path, double size) {
 
 
 static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
+    GuestX18Guard x18Guard;
     using Dlsym = void *(*)(void *, const char *);
-    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
     using CTFontCreateUIFontFn = void *(*)(uint32_t, double, void *);
-    const auto ctFontCreateUI = dlsym ? reinterpret_cast<CTFontCreateUIFontFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CTFontCreateUIFontForLanguage")) : nullptr;
     using CFStringCreate = void *(*)(void *, const char *, uint32_t);
-    const auto cfStringCreate = dlsym ? reinterpret_cast<CFStringCreate>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFStringCreateWithCString")) : nullptr;
     using CFReleaseFn = void (*)(const void *);
-    const auto cfRelease = dlsym ? reinterpret_cast<CFReleaseFn>(dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CFRelease")) : nullptr;
+    struct FontSymbolCache {
+        uint64_t base = 0;
+        CTFontCreateUIFontFn ctFontCreateUI = nullptr;
+        CFStringCreate cfStringCreate = nullptr;
+        CFReleaseFn cfRelease = nullptr;
+    };
+    static thread_local FontSymbolCache fontCache;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (fontCache.base != base || !fontCache.ctFontCreateUI) {
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+        fontCache = {};
+        fontCache.base = base;
+        if (dlsym) {
+            auto *global = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            fontCache.ctFontCreateUI = reinterpret_cast<CTFontCreateUIFontFn>(dlsym(global, "CTFontCreateUIFontForLanguage"));
+            fontCache.cfStringCreate = reinterpret_cast<CFStringCreate>(dlsym(global, "CFStringCreateWithCString"));
+            fontCache.cfRelease = reinterpret_cast<CFReleaseFn>(dlsym(global, "CFRelease"));
+        }
+    }
+    const auto ctFontCreateUI = fontCache.ctFontCreateUI;
+    const auto cfStringCreate = fontCache.cfStringCreate;
+    const auto cfRelease = fontCache.cfRelease;
 
     if (ctFontCreateUI && cfStringCreate) {
         void *zhStr = cfStringCreate(nullptr, "zh-Hans", 0x08000100);
@@ -728,6 +799,7 @@ static void *Hooked_systemFontOfSize(void *self, void *_cmd, double size) {
 
 
 static void *Hooked_preferredLanguages(void *self, void *_cmd) {
+    GuestX18Guard x18Guard;
     void *arrClass = GuestSceneCalls().getClass("NSArray");
     void *strClass = GuestSceneCalls().getClass("NSString");
     if (arrClass && strClass) {

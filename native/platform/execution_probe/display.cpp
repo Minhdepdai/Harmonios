@@ -182,13 +182,16 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
                 configuration,pixels.width,pixels.height,actualScale,actualRate,valid?1:0,
                 calls.callObject(configuration,"CADisplay"),initName);
             if (valid) { if (validOut) *validOut=true; return configuration; }
-            if (equal(pixels.width,width) && equal(pixels.height,height) &&
-                    equal(actualRate,double(hz))) {
+            if (equal(pixels.width,width) && equal(pixels.height,height)) {
                 const hm::graphics::CGSize logical{width/scale,height/scale};
                 const hm::graphics::CGSize physical{double(width),double(height)};
                 // FBS derives the logical bounds from native pixels and mode scale.
                 const hm::graphics::CGRect bounds{{0,0},physical};
-                const double rate=hz;
+                // LTPO panels often step between 120Hz (at launcher tap) and 60Hz
+                // (seconds later during guest boot). Keep CADisplay's negotiated
+                // refresh rate so copyWithOverrideMode preserves the live CADisplay
+                // instead of falling back to a virtual configuration with CADisplay=nil.
+                const double rate=(std::isfinite(actualRate) && actualRate>0) ? actualRate : double(hz);
                 void *mode=InvokeObject(calls,calls.callObject(configuration,"currentMode"),
                     "_copyWithOverrideSize:scale:refreshRate:",{Arg(physical),Arg(scale),Arg(rate)});
                 if (mode) {
@@ -200,12 +203,13 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
                         const auto geometry=Rect(calls,copy,"bounds");
                         auto *display=calls.callObject(copy,"CADisplay");
                         const auto pointScale=Number(calls,copy,"pointScale");
+                        const auto copyRate=Number(calls,copy,"refreshRate");
                         const bool usable=display && equal(size.width,width) && equal(size.height,height) &&
                             equal(geometry.size.width,logical.width) && equal(geometry.size.height,logical.height) &&
-                            equal(pointScale,scale) && equal(Number(calls,copy,"refreshRate"),rate);
+                            equal(pointScale,scale) && std::isfinite(copyRate) && copyRate>0;
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
-                            "Native display override usable=%{public}d CADisplay=%{public}p scale=%{public}.3f bounds=%{public}.3fx%{public}.3f",
-                            int(usable),display,pointScale,geometry.size.width,geometry.size.height);
+                            "Native display override usable=%{public}d CADisplay=%{public}p scale=%{public}.3f rate=%{public}.1f hostHz=%{public}u bounds=%{public}.3fx%{public}.3f",
+                            int(usable),display,pointScale,copyRate,hz,geometry.size.width,geometry.size.height);
                         if (usable) {
                             calls.callObject(configuration,"release");
                             if (validOut) *validOut=true;

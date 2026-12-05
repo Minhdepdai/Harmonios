@@ -53,6 +53,7 @@ static_assert(decltype(publishedBreakpointRoute)::is_always_lock_free);
 
 void RouteBreakpoint(int number, siginfo_t *info, void *context)
 {
+    if (TryFastGuestTlsBreakpoint(info, context)) return;
     // Published before the kernel can call this wrapper. Immutable after that.
     const auto &route = *publishedBreakpointRoute.load(std::memory_order_acquire);
     if (!route.filter(info, context)) {
@@ -71,7 +72,9 @@ void InstallBreakpointRoute(GuestSignalHandler handler, GuestBreakpointFilter fi
     const auto scope = [] {
         const int fd = open("/data/storage/el2/base/files/harmonios-fast-sigtrap",
             O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0;
+        // Enable fast SIGTRAP routing by default (native-input scope) so fresh
+        // installs avoid HarmonyOS sigchain overhead on every guest TLS read.
+        if (fd < 0) return 2;
         char value[16] {};
         const auto count = read(fd, value, sizeof(value) - 1);
         close(fd);

@@ -101,6 +101,85 @@ pub struct TrapFrame {
     pub nzcv: u64,
 }
 
+const MAX_WORK_INTERVALS: usize = 64;
+
+pub(crate) struct WorkIntervals {
+    next_id: AtomicU64,
+    ids: [AtomicU64; MAX_WORK_INTERVALS],
+    // Low 32 bits: Mach send port name (0 if not joinable). High 32 bits: create flags.
+    meta: [AtomicU64; MAX_WORK_INTERVALS],
+}
+
+impl WorkIntervals {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            ids: std::array::from_fn(|_| AtomicU64::new(0)),
+            meta: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn insert(&self, port: u32, flags: u32) -> u64 {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let packed = u64::from(port) | (u64::from(flags) << 32);
+        for slot in 0..MAX_WORK_INTERVALS {
+            if self.ids[slot]
+                .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.meta[slot].store(packed, Ordering::Release);
+                return id;
+            }
+        }
+        let slot = (id as usize) % MAX_WORK_INTERVALS;
+        self.meta[slot].store(packed, Ordering::Release);
+        self.ids[slot].store(id, Ordering::Release);
+        id
+    }
+
+    fn remove(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        for slot in 0..MAX_WORK_INTERVALS {
+            if self.ids[slot].load(Ordering::Acquire) == id {
+                self.meta[slot].store(0, Ordering::Release);
+                self.ids[slot].store(0, Ordering::Release);
+                break;
+            }
+        }
+    }
+
+    fn lookup_by_id(&self, id: u64) -> Option<(u64, u32, u32)> {
+        if id == 0 {
+            return None;
+        }
+        for slot in 0..MAX_WORK_INTERVALS {
+            if self.ids[slot].load(Ordering::Acquire) == id {
+                let packed = self.meta[slot].load(Ordering::Acquire);
+                return Some((id, packed as u32, (packed >> 32) as u32));
+            }
+        }
+        None
+    }
+
+    fn lookup_by_port(&self, port: u32) -> Option<(u64, u32, u32)> {
+        if port == 0 {
+            return None;
+        }
+        for slot in 0..MAX_WORK_INTERVALS {
+            let id = self.ids[slot].load(Ordering::Acquire);
+            if id != 0 {
+                let packed = self.meta[slot].load(Ordering::Acquire);
+                if (packed as u32) == port {
+                    return Some((id, port, (packed >> 32) as u32));
+                }
+            }
+        }
+        None
+    }
+}
+
 pub struct Process {
     pub(crate) pid: u32,
     pub(crate) parent_pid: u32,
@@ -166,6 +245,7 @@ pub struct Process {
     pub(crate) ordinary_kqueue: ordinary_kqueue::State,
     pub(crate) root_threads: workqueue::State,
     pub(crate) thread_objects: threads::Objects,
+    pub(crate) work_intervals: WorkIntervals,
     pub(crate) validate_dynamic_thread: Option<ValidateDynamicThread>,
     pub(crate) vm_protect: Option<VmProtect>,
     pub(crate) get_entropy: Option<GetEntropy>,
@@ -337,6 +417,7 @@ impl Process {
             ordinary_kqueue: ordinary_kqueue::State::default(),
             root_threads: workqueue::State::default(),
             thread_objects: threads::Objects::default(),
+            work_intervals: WorkIntervals::new(),
             validate_dynamic_thread: None,
             vm_protect: None,
             get_entropy: None,
@@ -1572,6 +1653,135 @@ impl Process {
                     frame.result = [u64::from(error), 0];
                     frame.nzcv |= CARRY;
                 }
+            }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == 499 {
+            // __work_interval_ctl(operation, work_interval_id, arg, len)
+            const WORK_INTERVAL_OP_CREATE: u64 = 1;
+            const WORK_INTERVAL_OP_DESTROY: u64 = 2;
+            const WORK_INTERVAL_OP_NOTIFY: u64 = 3;
+            const WORK_INTERVAL_OP_CREATE2: u64 = 4;
+            const WORK_INTERVAL_OP_JOIN: u64 = 5;
+            const WORK_INTERVAL_OP_GET_FLAGS: u64 = 6;
+            const WORK_INTERVAL_OP_INSTANCE_CREATE: u64 = 7;
+            const WORK_INTERVAL_OP_INSTANCE_UPDATE: u64 = 8;
+            const WORK_INTERVAL_OP_GET_FLAGS_FROM_PORT: u64 = 9;
+            const WORK_INTERVAL_FLAG_JOINABLE: u32 = 0x1;
+
+            let op = frame.arguments[0];
+            let id_or_port = frame.arguments[1];
+            let arg = frame.arguments[2];
+            let len = frame.arguments[3];
+
+            let error: u64 = match op {
+                WORK_INTERVAL_OP_CREATE => {
+                    if arg == 0 || len < 8 {
+                        22 // EINVAL
+                    } else if let Some(write) = self.copy_out {
+                        let id = self.work_intervals.insert(0, 0);
+                        let bytes = id.to_le_bytes();
+                        if unsafe { write(self.host_context, arg, bytes.as_ptr(), bytes.len()) }
+                            != 0
+                        {
+                            14 // EFAULT
+                        } else {
+                            0
+                        }
+                    } else {
+                        14
+                    }
+                }
+                WORK_INTERVAL_OP_CREATE2 => {
+                    if arg == 0 || len < 16 {
+                        22 // EINVAL
+                    } else if let (Some(read), Some(write)) = (self.copy_in, self.copy_out) {
+                        let mut params = [0u8; 16];
+                        if unsafe { read(self.host_context, arg, params.as_mut_ptr(), 16) } != 0 {
+                            14 // EFAULT
+                        } else {
+                            let create_flags =
+                                u32::from_le_bytes(params[12..16].try_into().unwrap());
+                            let port = if (create_flags & WORK_INTERVAL_FLAG_JOINABLE) != 0 {
+                                match self.ports.construct_send() {
+                                    Some(p) => p,
+                                    None => 0,
+                                }
+                            } else {
+                                0
+                            };
+                            if (create_flags & WORK_INTERVAL_FLAG_JOINABLE) != 0 && port == 0 {
+                                12 // ENOMEM
+                            } else {
+                                let id = self.work_intervals.insert(port, create_flags);
+                                params[0..8].copy_from_slice(&id.to_le_bytes());
+                                params[8..12].copy_from_slice(&port.to_le_bytes());
+                                params[12..16].copy_from_slice(&create_flags.to_le_bytes());
+                                if unsafe { write(self.host_context, arg, params.as_ptr(), 16) }
+                                    != 0
+                                {
+                                    self.work_intervals.remove(id);
+                                    14 // EFAULT
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                    } else {
+                        14
+                    }
+                }
+                WORK_INTERVAL_OP_DESTROY => {
+                    self.work_intervals.remove(id_or_port);
+                    0
+                }
+                WORK_INTERVAL_OP_NOTIFY
+                | WORK_INTERVAL_OP_JOIN
+                | WORK_INTERVAL_OP_INSTANCE_CREATE
+                | WORK_INTERVAL_OP_INSTANCE_UPDATE => 0,
+                WORK_INTERVAL_OP_GET_FLAGS | WORK_INTERVAL_OP_GET_FLAGS_FROM_PORT => {
+                    if arg == 0 || len < 4 {
+                        22 // EINVAL
+                    } else if let Some(write) = self.copy_out {
+                        let (id, port, flags) = if op == WORK_INTERVAL_OP_GET_FLAGS_FROM_PORT {
+                            self.work_intervals
+                                .lookup_by_port(id_or_port as u32)
+                                .unwrap_or((0, id_or_port as u32, 0))
+                        } else {
+                            self.work_intervals
+                                .lookup_by_id(id_or_port)
+                                .unwrap_or((id_or_port, 0, 0))
+                        };
+                        if len >= 16 {
+                            let mut params = [0u8; 16];
+                            params[0..8].copy_from_slice(&id.to_le_bytes());
+                            params[8..12].copy_from_slice(&port.to_le_bytes());
+                            params[12..16].copy_from_slice(&flags.to_le_bytes());
+                            if unsafe { write(self.host_context, arg, params.as_ptr(), 16) } != 0 {
+                                14
+                            } else {
+                                0
+                            }
+                        } else {
+                            let bytes = flags.to_le_bytes();
+                            if unsafe { write(self.host_context, arg, bytes.as_ptr(), 4) } != 0 {
+                                14
+                            } else {
+                                0
+                            }
+                        }
+                    } else {
+                        14
+                    }
+                }
+                _ => 22, // EINVAL
+            };
+            frame.result = [error, 0];
+            if error == 0 {
+                frame.nzcv &= !CARRY;
+            } else {
+                frame.nzcv |= CARRY;
             }
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -3397,6 +3607,109 @@ mod tests {
             assert_eq!(frame.result[0], port);
         }
         assert_eq!(process.handled.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn work_interval_ctl_creates_queries_and_destroys_intervals() {
+        unsafe extern "C" fn read(
+            context: *const c_void,
+            address: u64,
+            out: *mut u8,
+            size: usize,
+        ) -> u32 {
+            let offset = address as usize;
+            if offset + size > 64 {
+                return 14;
+            }
+            std::ptr::copy_nonoverlapping(context.cast::<u8>().add(offset), out, size);
+            0
+        }
+        unsafe extern "C" fn write(
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            let offset = address as usize;
+            if offset + size > 64 {
+                return 14;
+            }
+            std::ptr::copy_nonoverlapping(data, (context as *mut u8).add(offset), size);
+            0
+        }
+
+        let mut memory = [0u8; 64];
+        let create_flags: u32 = 0x20001; // COREANIMATION | JOINABLE
+        memory[28..32].copy_from_slice(&create_flags.to_le_bytes());
+
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+
+        // CREATE2 (op=4) at guest address 16
+        let mut frame = TrapFrame {
+            number: 499,
+            arguments: [4, 0, 16, 16, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        let id = u64::from_le_bytes(memory[16..24].try_into().unwrap());
+        let port = u32::from_le_bytes(memory[24..28].try_into().unwrap());
+        let out_flags = u32::from_le_bytes(memory[28..32].try_into().unwrap());
+        assert_ne!(id, 0);
+        assert_ne!(port, 0);
+        assert!(process.ports.has_send(port));
+        assert_eq!(out_flags, create_flags);
+
+        // GET_FLAGS_FROM_PORT (op=9) at guest address 32
+        let mut frame = TrapFrame {
+            number: 499,
+            arguments: [9, u64::from(port), 32, 16, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert_eq!(
+            u32::from_le_bytes(memory[44..48].try_into().unwrap()),
+            create_flags
+        );
+
+        // NOTIFY (op=3), JOIN (op=5), INSTANCE_UPDATE (op=8)
+        for op in [3u64, 5, 8] {
+            let mut frame = TrapFrame {
+                number: 499,
+                arguments: [op, id, 0, 0, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result[0], 0);
+            assert_eq!(frame.nzcv & CARRY, 0);
+        }
+
+        // Invalid length on CREATE2 returns EINVAL (22)
+        let mut frame = TrapFrame {
+            number: 499,
+            arguments: [4, 0, 16, 8, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 22);
+        assert_ne!(frame.nzcv & CARRY, 0);
+
+        // DESTROY (op=2)
+        let mut frame = TrapFrame {
+            number: 499,
+            arguments: [2, id, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result[0], 0);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert!(process.work_intervals.lookup_by_id(id).is_none());
     }
 }
 

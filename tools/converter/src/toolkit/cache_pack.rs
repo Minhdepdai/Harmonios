@@ -931,20 +931,22 @@ pub fn pack(
                     }
                     let replacement =
                         if matches!(at - c.preferred_base, 0x2eb28e60 | 0x2eb28eb0 | 0x2eb28edc) {
-                            Some((0xd65f03c0, "dispatch-void-stub-brk".into()))
+                            Some((0xd65f03c0, "dispatch-void-stub-brk".into(), "ret".into()))
                         } else if w == 0xd4001001 {
-                            Some((0xd42909a0, "svc #0x80".into()))
+                            Some((0xd42909a0, "svc #0x80".into(), "brk #0x484d".into()))
                         } else if w & !31 == 0xd53bd060 {
+                            let reg = w & 31;
                             Some((
-                                0xd4294000 | ((w & 31) << 5),
-                                format!("mrs x{}, tpidrro_el0", w & 31),
+                                0xaa1203e0 | reg,
+                                format!("mrs x{reg}, tpidrro_el0"),
+                                format!("mov x{reg}, x18"),
                             ))
                         } else {
                             None
                         };
-                    if let Some((v, original)) = replacement {
+                    if let Some((v, original, desc)) = replacement {
                         b[p..p + 4].copy_from_slice(&v.to_le_bytes());
-                        patches.push(j!({"offset":at-c.preferred_base,"original":original,"replacement":format!("brk #{:#x}",(v>>5)&65535)}));
+                        patches.push(j!({"offset":at-c.preferred_base,"original":original,"replacement":desc}));
                         handled = true;
                     }
                     // Global PAC strip: dyld runs an arm64 main executable with

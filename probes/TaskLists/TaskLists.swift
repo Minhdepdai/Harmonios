@@ -116,6 +116,20 @@ final class TasksController: UIViewController, UITableViewDataSource, UITableVie
             status.text = "Could not update the item: \(error.localizedDescription)"
         }
     }
+
+    func tableView(
+        _ tableView: UITableView, commit editingStyle: UITableViewCell.EditingStyle,
+        forRowAt indexPath: IndexPath
+    ) {
+        guard editingStyle == .delete, canSave else { return }
+        do {
+            try store.delete(at: IndexSet(integer: indexPath.row))
+            status.text = store.items.isEmpty ? "No items yet" : nil
+            tableView.deleteRows(at: [indexPath], with: .automatic)
+        } catch {
+            status.text = "Could not delete the item: \(error.localizedDescription)"
+        }
+    }
 }
 #else
 import SwiftUI
@@ -155,13 +169,18 @@ struct TasksView: View {
             } else if store.items.isEmpty {
                 Text("No items yet").foregroundStyle(.secondary)
             }
-            List(store.items) { item in
-                Button {
-                    update { try store.toggle(item.id) }
-                } label: {
-                    Label(item.title, systemImage: item.completed ? "checkmark.circle.fill" : "circle")
+            List {
+                ForEach(store.items) { item in
+                    Button {
+                        update { try store.toggle(item.id) }
+                    } label: {
+                        Label(item.title, systemImage: item.completed ? "checkmark.circle.fill" : "circle")
+                    }
+                    .accessibilityValue(item.completed ? "Completed" : "Open")
                 }
-                .accessibilityValue(item.completed ? "Completed" : "Open")
+                .onDelete { offsets in
+                    update { try store.delete(at: offsets) }
+                }
             }
             .listStyle(.plain)
         }

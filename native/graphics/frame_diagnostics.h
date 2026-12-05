@@ -110,3 +110,7 @@ size_t hm_frame_diagnostics_timeline(uint64_t session_id, HmFrameTimelineEntry *
 void hm_frame_diagnostics_record_visibility(HmFrameSource source,uint32_t width,uint32_t height,
     uint32_t source_stride,uint32_t buffer_stride,uint32_t pixel_format,
     const uint8_t *pixels,size_t size,bool presented,bool replayed);
+
+// Records a zero-copy GPU swapchain presentation without CPU pixel readback.
+void hm_frame_diagnostics_record_gpu_present(HmFrameSource source, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t pixel_format);

@@ -167,11 +167,13 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             process
                 .timer_arms
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
-            return Some(
-                process
-                    .ports
-                    .arm_timer(frame.arguments[0] as u32, frame.arguments[1]),
-            );
+            let result = process
+                .ports
+                .arm_timer(frame.arguments[0] as u32, frame.arguments[1]);
+            if result == 0 {
+                process.xpc.notify();
+            }
+            return Some(result);
         }
         MachTrap::TimerArmLeeway => {
             // mk_timer_arm_leeway(name, flags, expire_time, leeway): flags and
@@ -179,11 +181,13 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             process
                 .timer_arms
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
-            return Some(
-                process
-                    .ports
-                    .arm_timer(frame.arguments[0] as u32, frame.arguments[2]),
-            );
+            let result = process
+                .ports
+                .arm_timer(frame.arguments[0] as u32, frame.arguments[2]);
+            if result == 0 {
+                process.xpc.notify();
+            }
+            return Some(result);
         }
         MachTrap::TimerCancel => {
             process

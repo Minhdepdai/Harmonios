@@ -14,19 +14,97 @@ namespace {
 struct GuestTsdCache {
     const HmProcess *process = nullptr;
     uint64_t base = 0;
+    std::atomic<uint64_t> *tlsCounter = nullptr;
+    std::atomic<uint64_t> *x18Matches = nullptr;
+    GuestSessionState *session = nullptr;
     bool valid = false;
+    bool fastReady = false;
 };
 thread_local GuestTsdCache guestTsdCache;
+
+void RecordGuestX18Mismatch(GuestSessionState &session, uint64_t pc, uint64_t lr, uint64_t got, uint64_t expected) noexcept
+{
+    const auto idx = session.tlsX18Mismatches.fetch_add(1, std::memory_order_relaxed);
+    if (idx < std::size(session.tlsX18MismatchLog)) {
+        session.tlsX18MismatchLog[idx] = {pc, lr, got, expected};
+    }
+}
 
 uint64_t GuestTsdBase(HmProcess *process)
 {
     if (!guestTsdCache.valid || guestTsdCache.process != process) {
+        guestTsdCache.fastReady = false;
         guestTsdCache.process = process;
         guestTsdCache.base = hm_process_tsd_base(process);
         guestTsdCache.valid = true;
     }
     return guestTsdCache.base;
 }
+}
+
+#if defined(__aarch64__)
+void SyncCurrentGuestX18() noexcept
+{
+    uint64_t tsd = guestTsdCache.valid ? guestTsdCache.base : 0;
+    if (!tsd && activeProcess) tsd = hm_process_tsd_base(activeProcess);
+    if (tsd) hm_set_guest_x18(tsd);
+}
+
+void FlushGuestX18Audit(GuestSessionState &session)
+{
+    const auto matches = session.tlsX18Matches.load(std::memory_order_relaxed);
+    const auto mismatches = session.tlsX18Mismatches.load(std::memory_order_relaxed);
+    const auto prevLogged = session.tlsX18LoggedMismatches.exchange(mismatches, std::memory_order_relaxed);
+    if (mismatches > prevLogged || (matches > 0 && prevLogged == 0 && (matches % 50000ULL) < 2000ULL)) {
+        const auto gBegin = session.g_guestBegin;
+        OH_LOG_Print(LOG_APP, mismatches ? LOG_WARN : LOG_INFO, 0x484d, "HarmoniosTlsX18",
+            "guest=%{public}llu x18Audit matches=%{public}llu mismatches=%{public}llu",
+            (unsigned long long)session.logicalPid,
+            (unsigned long long)matches, (unsigned long long)mismatches);
+        const size_t limit = std::min<size_t>(mismatches, std::size(session.tlsX18MismatchLog));
+        for (size_t i = prevLogged; i < limit; ++i) {
+            const auto &m = session.tlsX18MismatchLog[i];
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosTlsX18",
+                "x18Mismatch[%{public}zu] pc=0x%{public}llx (cache+0x%{public}llx) lr=0x%{public}llx got=0x%{public}llx expected=0x%{public}llx",
+                i, (unsigned long long)m.pc,
+                (unsigned long long)(m.pc >= gBegin ? m.pc - gBegin : 0ULL),
+                (unsigned long long)m.lr,
+                (unsigned long long)m.got, (unsigned long long)m.expected);
+        }
+    }
+}
+#endif
+
+bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept
+{
+#if defined(__OHOS__) && defined(__aarch64__)
+    if (!guestTsdCache.fastReady || !context || !info || info->si_code != TRAP_BRKPT ||
+            guestTsdCache.process != activeProcess || !activeProbe ||
+            (guestStopping && guestStopping->load(std::memory_order_relaxed))) {
+        return false;
+    }
+    auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+    const auto pc = static_cast<uintptr_t>(state.pc);
+    if (pc < guestBegin || pc >= guestEnd || (pc & 3)) return false;
+    const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+    if ((instruction & 0xfffffc1fU) != 0xd4294000U) return false;
+    const auto reg = (instruction >> 5) & 31;
+    const uint64_t expected = guestTsdCache.base;
+    if (state.regs[18] == expected) {
+        if (guestTsdCache.x18Matches) guestTsdCache.x18Matches->fetch_add(1, std::memory_order_relaxed);
+    } else {
+        if (guestTsdCache.session) RecordGuestX18Mismatch(*guestTsdCache.session, pc, state.regs[30], state.regs[18], expected);
+        state.regs[18] = expected;
+    }
+    if (reg != 31) state.regs[reg] = expected;
+    state.pc = pc + 4;
+    if (guestTsdCache.tlsCounter) guestTsdCache.tlsCounter->fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    (void)info;
+    (void)context;
+    return false;
+#endif
 }
 
 bool InAppCode(uintptr_t address)
@@ -124,12 +202,21 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
         !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
 #endif
     const auto reg = (instruction >> 5) & 31;
-    if (reg != 31) state.regs[reg] = GuestTsdBase(proc);
+    const uint64_t expectedTsd = GuestTsdBase(proc);
+    auto &tlsSession = CurrentSession();
+    if (expectedTsd) {
+        if (state.regs[18] == expectedTsd) {
+            tlsSession.tlsX18Matches.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            RecordGuestX18Mismatch(tlsSession, pc, state.regs[30], state.regs[18], expectedTsd);
+            state.regs[18] = expectedTsd;
+        }
+    }
+    if (reg != 31) state.regs[reg] = expectedTsd;
     if (!CurrentSession().appCodeExecuted.load(std::memory_order_relaxed))
         MarkAppCodeExecuted(pc);
     state.pc = pc + 4;
     trapCount.fetch_add(1, std::memory_order_relaxed);
-    auto &tlsSession = CurrentSession();
     const auto fastTraps = tlsSession.tlsFastTraps.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(HM_HAS_AOT_TARGET)
     if (!guestWorker && sceneInjectionAllowed && !CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire) && CurrentSession().appCodeExecuted &&
@@ -143,12 +230,10 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     }
 #endif
     // CARenderServerGetServerPort gate experiment (v2): write -1 to
-    // [0x1e7024000+4016] at the FIRST fast trap (dyld stage, long
-    // before CA init) so CA's display query takes the bootstrap
-    // path. run44's probe-time write was too late (CA had already
-    // cached the empty result).
+    // [0x1e7024000+4016] early (dyld stage, long before CA init) so CA's
+    // display query takes the bootstrap path.
     static bool gate4016Early = false;
-    if (!gate4016Early && activeGuest && fastTraps == 1) {
+    if (!gate4016Early && activeGuest && gBegin) {
         gate4016Early = true;
         const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
         const int werr = hm_guest_copy_out(activeGuest,
@@ -157,6 +242,17 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
             "TSDGate4016 early-write err=%{public}d", werr);
     }
+#if defined(HM_HAS_AOT_TARGET)
+    if (gate4016Early && activeProcess && guestTsdCache.valid &&
+            guestTsdCache.process == activeProcess &&
+            tlsSession.appCodeExecuted.load(std::memory_order_relaxed) &&
+            tlsSession.sceneEventSourceReady.load(std::memory_order_acquire)) {
+        guestTsdCache.tlsCounter = &tlsSession.tlsFastTraps;
+        guestTsdCache.x18Matches = &tlsSession.tlsX18Matches;
+        guestTsdCache.session = &tlsSession;
+        guestTsdCache.fastReady = true;
+    }
+#endif
     return true;
 #else
     (void)context;
@@ -319,6 +415,16 @@ bool DispatchDarwinTrap(int number, void *context)
     // guest's mach_port_type gate then passes and CA connects to the local stub.
     // Keep this one-time probe and the dynamic-session gate off the frequent
     // TPIDRRO_EL0 trap path above.
+    // Ensure TSDGate4016 is written on first Darwin syscall even if TLS traps
+    // are eliminated in libhm_ioscache.so.
+    static bool gate4016Syscall = false;
+    if (!gate4016Syscall && activeGuest && gBegin) {
+        gate4016Syscall = true;
+        const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
+        (void)hm_guest_copy_out(activeGuest,
+            gBegin + 0x67024000ULL + 4016,
+            reinterpret_cast<const uint8_t *>(&neg1), sizeof(neg1));
+    }
     if (activeGuest) EnsureRenderServerPort(activeGuest, proc);
     DynamicGuestGateGuard dynamicGate;
     MarkAppCodeExecuted(pc);
@@ -714,6 +820,9 @@ bool DispatchDarwinTrap(int number, void *context)
     state.regs[0] = frame.result[0];
     state.regs[1] = frame.result[1];
     state.pstate = frame.nzcv;
+    if (const uint64_t updatedTsd = GuestTsdBase(proc)) {
+        state.regs[18] = updatedTsd;
+    }
     const auto resumePc = hm_process_resume_pc(proc, state.pc + 4);
     const bool idleMachReceive = hm_is_idle_mach_receive(frame.number, frame.arguments[1],
         frame.arguments[2], frame.arguments[4], frame.arguments[5], frame.result[0]);

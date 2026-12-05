@@ -5,6 +5,7 @@ namespace hm::probe {
 extern "C" uint64_t hm_scene_probe_from_guest()
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+    GuestX18Guard x18Guard;
     auto *previousProbe = activeProbe;
     const bool previousInspecting = inspectingUiSnapshot;
     const auto previousSignal = caughtSignal;

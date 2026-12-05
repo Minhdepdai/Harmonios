@@ -139,9 +139,12 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 hm_process_pop_manager_event(process, event);
             const bool anonymousEvent = timerEvent || managerEvent;
             if (managerEvent) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                    "Dispatch manager delivery: worker=%{public}llu call=%{public}llu",
-                    (unsigned long long)id, (unsigned long long)(worker.calls + 1));
+                const uint64_t call = worker.calls + 1;
+                if (call <= 8 || (call & (call - 1)) == 0) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Dispatch manager delivery: worker=%{public}llu call=%{public}llu",
+                        (unsigned long long)id, (unsigned long long)call);
+                }
             }
             const bool eventUpcall = workloopUpcall || anonymousEvent;
             if (!eventUpcall && !hm_process_pop_root_thread(process, &priority)) {
@@ -197,6 +200,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // Registered ARM64e C function pointers use IA/zero. Failed
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
+                hm_set_guest_x18(self + tsd);
                 hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated), eventList - 0x1008,
                     reinterpret_cast<void *>(self), port,
                     reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
@@ -367,6 +371,7 @@ void GuestWorkers::RunDynamic() {
                 // Let the creator and other native workers run while this guest
                 // thread executes. Trap entry reacquires the same gate.
                 GuestWaitLeave();
+                start.state.x[18] = initialTsd ? initialTsd : hm_process_tsd_base(process);
                 hm_enter_guest_state(&start.state);
                 dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
             }

@@ -63,6 +63,16 @@ inline uint64_t hm_pac_auth_function(uint64_t pointer)
 {
     return hm_guest_pac_is_stripped() ? hm_pac_strip_instruction(pointer) : hm_hardware_pac_auth_function(pointer);
 }
+inline void hm_set_guest_x18(uint64_t tsd) noexcept
+{
+    if (tsd) asm volatile("mov x18, %0" :: "r"(tsd));
+}
+inline uint64_t hm_read_guest_x18() noexcept
+{
+    uint64_t value = 0;
+    asm volatile("mov %0, x18" : "=r"(value));
+    return value;
+}
 #endif
 
 static_assert(sizeof(HmDynamicThreadState) == 272, "ARM_THREAD_STATE64 ABI");
@@ -286,6 +296,16 @@ void RestoreExceptionObserver();
 #if defined(__aarch64__)
 extern "C" void GuestWaitLeave();
 extern "C" void GuestWaitEnter();
+void SyncCurrentGuestX18() noexcept;
+void FlushGuestX18Audit(GuestSessionState &session);
+struct GuestX18Guard {
+    uint64_t saved;
+    GuestX18Guard() noexcept : saved(hm_read_guest_x18()) {}
+    ~GuestX18Guard() noexcept {
+        if (saved) hm_set_guest_x18(saved);
+        else SyncCurrentGuestX18();
+    }
+};
 struct DynamicGuestGateGuard {
     DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitEnter(); }
     ~DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitLeave(); }

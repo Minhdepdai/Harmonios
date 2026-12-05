@@ -67,6 +67,18 @@ impl FrameSchedule {
         self.complete_invalidation();
         if post_input || had_dirty || timer_advanced {
             self.idle_dirty_streak.store(0, Relaxed);
+            if had_dirty {
+                // Keep painting while continuous motion (e.g. scroll deceleration
+                // or rubber-band bounce) is still producing dirty geometry past
+                // the initial post-touch countdown.
+                let _ = self.remaining.fetch_update(Relaxed, Relaxed, |remaining| {
+                    if remaining < SETTLE_REPAINTS {
+                        Some(SETTLE_REPAINTS)
+                    } else {
+                        None
+                    }
+                });
+            }
         } else {
             let streak = self.idle_dirty_streak.fetch_add(1, Relaxed).wrapping_add(1);
             if streak >= cut_streak && self.remaining.swap(0, Relaxed) != 0 {
@@ -112,6 +124,8 @@ pub unsafe extern "C" fn hm_frame_schedule_destroy(schedule: *mut FrameSchedule)
 pub unsafe extern "C" fn hm_frame_schedule_arm_touch(schedule: *const FrameSchedule) {
     let schedule = unsafe { &*schedule };
     schedule.remaining.store(TOUCH_REPAINTS, Relaxed);
+    schedule.idle_dirty_streak.store(0, Relaxed);
+    schedule.last_walk_had_dirty.store(true, Relaxed);
     schedule.frame_requested.store(true, Relaxed);
 }
 
@@ -119,6 +133,8 @@ pub unsafe extern "C" fn hm_frame_schedule_arm_touch(schedule: *const FrameSched
 pub unsafe extern "C" fn hm_frame_schedule_arm_settle(schedule: *const FrameSchedule) {
     let schedule = unsafe { &*schedule };
     schedule.remaining.store(SETTLE_REPAINTS, Relaxed);
+    schedule.idle_dirty_streak.store(0, Relaxed);
+    schedule.last_walk_had_dirty.store(true, Relaxed);
     schedule.frame_requested.store(true, Relaxed);
 }
 
@@ -276,5 +292,36 @@ mod tests {
         assert!(schedule.skip_walk(false, false, true));
         schedule.request_invalidation();
         assert!(!schedule.skip_walk(false, false, true));
+    }
+
+    #[test]
+    fn arm_settle_resets_stale_idle_streak_for_surface_reattach() {
+        let schedule = FrameSchedule::default();
+        for _ in 0..10 {
+            schedule.after_walk(false, false, 0, 8, true);
+        }
+        assert!(schedule.skip_walk(false, false, true));
+        unsafe { hm_frame_schedule_arm_settle(&schedule) };
+        assert!(!schedule.skip_walk(false, false, true));
+        // First clean walk after arm_settle must not be immediately cut by the old streak.
+        assert!(!schedule.after_walk(false, false, 0, 8, true));
+        assert_eq!(schedule.remaining.load(Relaxed), SETTLE_REPAINTS);
+    }
+
+    #[test]
+    fn continuous_dirty_motion_keeps_schedule_alive_past_initial_countdown() {
+        let schedule = FrameSchedule::default();
+        unsafe { hm_frame_schedule_arm_settle(&schedule) };
+        for _ in 0..10 {
+            assert!(!schedule.after_walk(false, true, 0, 8, true));
+            let _ = schedule.advance_update();
+        }
+        assert!(schedule.remaining.load(Relaxed) >= SETTLE_REPAINTS - 1);
+        // Once motion stops, clean walks cut cleanly to idle.
+        for _ in 0..7 {
+            assert!(!schedule.after_walk(false, false, 0, 8, true));
+        }
+        assert!(schedule.after_walk(false, false, 0, 8, true));
+        assert_eq!(schedule.remaining.load(Relaxed), 0);
     }
 }

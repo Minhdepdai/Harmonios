@@ -108,6 +108,7 @@ struct GuestSceneCalls {
     };
     void *callObject(void *receiver, const char *name) const {
         if (!receiver) return nullptr;
+        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
@@ -116,6 +117,7 @@ struct GuestSceneCalls {
     void *callObjects(void *receiver, const char *name, void *a0 = nullptr,
             void *a1 = nullptr, void *a2 = nullptr, void *a3 = nullptr, void *a4 = nullptr) const {
         if (!receiver) return nullptr;
+        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
@@ -124,6 +126,7 @@ struct GuestSceneCalls {
     };
     unsigned long callCount(void *receiver, const char *name) const {
         if (!receiver) return 0;
+        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return 0;

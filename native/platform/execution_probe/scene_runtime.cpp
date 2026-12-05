@@ -70,6 +70,7 @@ void *CallGuestObject(void *receiver, const char *name, void *a0 = nullptr,
 
 void WorkspaceDefinitionInvoke(WorkspaceDefinitionBlock *block, void *definition)
 {
+    GuestX18Guard x18Guard;
     if (!block || !definition) return;
     void *identity = CallGuestObject(block->identityClass, "identityForIdentifier:", block->uuid);
     CallGuestObject(definition, "setIdentity:", identity);
@@ -83,6 +84,7 @@ void WorkspaceDefinitionInvoke(WorkspaceDefinitionBlock *block, void *definition
 // This method is installed in the managed guest's private Objective-C cache.
 static bool GuestRendersLocally(void *, void *)
 {
+    GuestX18Guard x18Guard;
     return CurrentSession().logicalPid != 0;
 }
 
@@ -119,6 +121,7 @@ struct SceneSettingsBlock {
 
 static void SetGuestVisibility(SceneSettingsBlock *block, void *settings, void *)
 {
+    GuestX18Guard x18Guard;
     GuestSceneCalls calls;
     using SetBool = void (*)(void *, void *, bool);
     auto set = [&](const char *name, bool value) {
@@ -131,6 +134,7 @@ static void SetGuestVisibility(SceneSettingsBlock *block, void *settings, void *
 
 static void SetGuestInterfaceStyle(SceneSettingsBlock *block, void *settings, void *)
 {
+    GuestX18Guard x18Guard;
     GuestSceneCalls calls;
     constexpr auto name = "setUserInterfaceStyle:";
     if (auto setter = calls.lookup(settings, name)) {

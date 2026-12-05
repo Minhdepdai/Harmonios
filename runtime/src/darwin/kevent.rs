@@ -32,6 +32,7 @@ const EV_RECEIPT: u16 = 0x0040;
 const EV_ONESHOT: u16 = 0x0010;
 const EV_ERROR: u16 = 0x4000;
 
+const EVFILT_SIGNAL: i16 = -6;
 const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
 const EVFILT_USER: i16 = -10;
@@ -54,7 +55,9 @@ const IDENT_MASK: u64 = REDRIVE - 1;
 const KEVENT_QOS_SIZE: usize = 72;
 const MAX_CHANGES: i32 = 64;
 const MAX_EVENTS: i32 = 64;
-const MACHPORT_CAPACITY: usize = 32;
+const WORKLOOP_CAPACITY: usize = 256;
+const MACHPORT_CAPACITY: usize = 128;
+const TIMER_CAPACITY: usize = 64;
 
 struct WorkTimer {
     state: AtomicU32,
@@ -100,14 +103,34 @@ impl Default for MachportRegistration {
     }
 }
 
-#[derive(Default)]
+struct WorkloopGuard<'a>(&'a AtomicBool);
+
+impl<'a> WorkloopGuard<'a> {
+    fn lock(flag: &'a AtomicBool) -> Self {
+        while flag
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for WorkloopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct State {
     sync: workloop_sync::State,
-    pub(super) workloop_requests: [AtomicU64; 32],
-    workloop_events: [[AtomicU64; 9]; 32],
+    workloop_lock: AtomicBool,
+    pub(super) workloop_requests: [AtomicU64; WORKLOOP_CAPACITY],
+    workloop_events: [[AtomicU64; 9]; WORKLOOP_CAPACITY],
     machports: [MachportRegistration; MACHPORT_CAPACITY],
     machport_leases: [AtomicU64; MACHPORT_CAPACITY],
-    timers: [WorkTimer; 16],
+    timers: [WorkTimer; TIMER_CAPACITY],
     manager_event: [AtomicU64; 9],
     manager_leased: AtomicBool,
     manager_epoch: AtomicU64,
@@ -120,6 +143,32 @@ pub struct State {
     pub(super) udata: AtomicU64,
     pub(super) fflags: AtomicU32,
     pub(super) data: AtomicU64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            sync: workloop_sync::State::default(),
+            workloop_lock: AtomicBool::new(false),
+            workloop_requests: std::array::from_fn(|_| AtomicU64::new(0)),
+            workloop_events: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            machports: std::array::from_fn(|_| MachportRegistration::default()),
+            machport_leases: std::array::from_fn(|_| AtomicU64::new(0)),
+            timers: std::array::from_fn(|_| WorkTimer::default()),
+            manager_event: std::array::from_fn(|_| AtomicU64::new(0)),
+            manager_leased: AtomicBool::new(false),
+            manager_epoch: AtomicU64::new(0),
+            manager_lease_epoch: AtomicU64::new(0),
+            present: AtomicBool::new(false),
+            enabled: AtomicBool::new(false),
+            pending: AtomicBool::new(false),
+            clear: AtomicBool::new(false),
+            ident: AtomicU64::new(0),
+            udata: AtomicU64::new(0),
+            fflags: AtomicU32::new(0),
+            data: AtomicU64::new(0),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,7 +186,12 @@ impl UserNote {
         let filter = i16::from_le_bytes(bytes[8..10].try_into().ok()?);
         if !matches!(
             filter,
-            EVFILT_TIMER | EVFILT_MACHPORT | EVFILT_USER | EVFILT_MEMORYSTATUS | EVFILT_WORKLOOP
+            EVFILT_SIGNAL
+                | EVFILT_TIMER
+                | EVFILT_MACHPORT
+                | EVFILT_USER
+                | EVFILT_MEMORYSTATUS
+                | EVFILT_WORKLOOP
         ) {
             return None;
         }
@@ -501,6 +555,7 @@ impl State {
             if note.ident == 0 || note.ident > IDENT_MASK {
                 return Err(EINVAL);
             }
+            let _guard = WorkloopGuard::lock(&self.workloop_lock);
             if note.flags & EV_DELETE != 0 {
                 for slot in &self.workloop_requests {
                     let value = slot.load(Ordering::Acquire);
@@ -510,19 +565,13 @@ impl State {
                         } else {
                             0
                         };
-                        let _ = slot.compare_exchange(
-                            value,
-                            replacement,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
+                        slot.store(replacement, Ordering::Release);
                     }
                 }
                 return Ok(());
             }
-            // Reserve a slot while publishing all nine ABI words, so a
-            // consumer never observes a partially copied event. Guest
-            // execution is serialized by the native scheduler gate.
+            // Serialize slot updates with pop/finish via the signal-safe spinlock
+            // so concurrent pokes never race into spurious EAGAIN or leaked LEASED slots.
             let slot = self
                 .workloop_requests
                 .iter()
@@ -536,9 +585,6 @@ impl State {
                 return Err(35);
             };
             let previous = self.workloop_requests[index].load(Ordering::Acquire);
-            self.workloop_requests[index]
-                .compare_exchange(previous, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
-                .map_err(|_| 35u32)?;
             for (i, word) in self.workloop_events[index].iter().enumerate() {
                 word.store(read_u64(event, i * 8), Ordering::Relaxed);
             }
@@ -548,7 +594,7 @@ impl State {
             );
             return Ok(());
         }
-        if matches!(note.filter, EVFILT_MEMORYSTATUS | EVFILT_TIMER) {
+        if matches!(note.filter, EVFILT_SIGNAL | EVFILT_MEMORYSTATUS | EVFILT_TIMER) {
             const CONTROL_FLAGS: u16 = EV_ADD
                 | EV_DELETE
                 | EV_ENABLE
@@ -559,12 +605,17 @@ impl State {
                 | 0x0080
                 | 0x0100
                 | 0x0200;
-            if note.flags & !CONTROL_FLAGS != 0 || note.flags & (EV_ADD | EV_DELETE) == 0 {
+            let required = if note.filter == EVFILT_SIGNAL {
+                EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE
+            } else {
+                EV_ADD | EV_DELETE
+            };
+            if note.flags & !CONTROL_FLAGS != 0 || note.flags & required == 0 {
                 return Err(EINVAL);
             }
-            // Memory-pressure and timer knotes are control objects for framework
-            // event sources. Registration and soft-delete receipts are valid,
-            // but this boundary does not synthesize pressure or expiry events.
+            // Signal, memory-pressure and timer knotes are control objects for
+            // framework event sources. Registration and soft-delete receipts
+            // are valid, without synthesizing pressure/signal events here.
             return Ok(());
         }
         let present = self.matches(note);
@@ -870,15 +921,10 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
     if process.workqueue.pop_timer(process, output) {
         return true;
     }
+    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
     for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {
         let ident = slot.load(Ordering::Acquire);
         if ident == 0 || ident & LEASED != 0 {
-            continue;
-        }
-        if slot
-            .compare_exchange(ident, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
             continue;
         }
         let mut bytes = [0u8; KEVENT_QOS_SIZE];
@@ -912,11 +958,12 @@ pub unsafe extern "C" fn hm_process_finish_workloop(process: *const Process, ide
             slot.store(0, Ordering::Release);
         }
     }
+    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
     for slot in &process.workqueue.workloop_requests {
         let value = slot.load(Ordering::Acquire);
         if value & IDENT_MASK == ident && value & LEASED != 0 {
             let next = if value & REDRIVE != 0 { ident } else { 0 };
-            let _ = slot.compare_exchange(value, next, Ordering::AcqRel, Ordering::Acquire);
+            slot.store(next, Ordering::Release);
             return;
         }
     }
@@ -1234,13 +1281,14 @@ mod tests {
             .unwrap();
         let mut request = manager_note(EV_ADD, 1);
         request.filter = EVFILT_WORKLOOP;
-        for ident in 2..=33 {
+        let last_ident = 1 + WORKLOOP_CAPACITY as u64;
+        for ident in 2..=last_ident {
             request.ident = ident;
             state.apply(request).unwrap();
         }
         // Duplicate registration does not consume another slot.
         state.apply(request).unwrap();
-        request.ident = 34;
+        request.ident = last_ident + 1;
         assert_eq!(state.apply(request), Err(35));
         assert_eq!(state.ident.load(Ordering::Acquire), 1);
         assert!(state.pending.load(Ordering::Acquire));
@@ -1248,7 +1296,7 @@ mod tests {
         request.ident = 5;
         request.flags = EV_DELETE;
         state.apply(request).unwrap();
-        request.ident = 34;
+        request.ident = last_ident + 1;
         request.flags = EV_ADD;
         state.apply(request).unwrap();
         let ids: Vec<_> = state
@@ -1257,7 +1305,74 @@ mod tests {
             .map(|slot| slot.load(Ordering::Acquire))
             .collect();
         assert!(!ids.contains(&5));
-        assert!(ids.contains(&2) && ids.contains(&33) && ids.contains(&34));
+        assert!(ids.contains(&2) && ids.contains(&last_ident) && ids.contains(&(last_ident + 1)));
+    }
+
+    #[test]
+    fn concurrent_workloop_pokes_never_race_into_eagain_or_leak_slots() {
+        use std::thread;
+
+        #[derive(Clone, Copy)]
+        struct SendProcess(*const Process);
+        impl SendProcess {
+            fn ptr(self) -> *const Process {
+                self.0
+            }
+        }
+        unsafe impl Sync for SendProcess {}
+        unsafe impl Send for SendProcess {}
+
+        let mut memory = Memory(vec![0; 0x200]);
+        let process = process(&mut memory);
+        let shared = SendProcess(&process);
+
+        thread::scope(|scope| {
+            let poker = scope.spawn(move || {
+                let proc_ref = unsafe { &*shared.ptr() };
+                let mut request = manager_note(EV_ADD, 1);
+                request.filter = EVFILT_WORKLOOP;
+                for round in 0..400u64 {
+                    for ident in 1..=16u64 {
+                        request.ident = 0x1000 + ident + (round % 4) * 16;
+                        proc_ref
+                            .workqueue
+                            .apply(request)
+                            .expect("concurrent workloop poke must not fail with EAGAIN");
+                    }
+                }
+            });
+
+            let worker = scope.spawn(move || {
+                let mut event = [0u8; KEVENT_QOS_SIZE];
+                for _ in 0..20_000 {
+                    unsafe {
+                        if hm_process_pop_workloop_event(shared.ptr(), event.as_mut_ptr()) {
+                            let ident = read_u64(&event, 0);
+                            hm_process_finish_workloop(shared.ptr(), ident);
+                        } else {
+                            thread::yield_now();
+                        }
+                    }
+                }
+            });
+
+            poker.join().unwrap();
+            worker.join().unwrap();
+        });
+
+        // Drain any remaining queued or redriven workloops and verify zero slots leak.
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        unsafe {
+            while hm_process_pop_workloop_event(&process, event.as_mut_ptr()) {
+                let ident = read_u64(&event, 0);
+                hm_process_finish_workloop(&process, ident);
+            }
+        }
+        assert!(process
+            .workqueue
+            .workloop_requests
+            .iter()
+            .all(|slot| slot.load(Ordering::Acquire) == 0));
     }
 
     #[test]
@@ -1979,5 +2094,43 @@ mod tests {
         trap.arguments[6] = BASE + 0x108;
         assert!(process.dispatch(&mut trap));
         assert_eq!(trap.result, [ENOTSUP as u64, 0]);
+    }
+
+    #[test]
+    fn workloop_accepts_signal_source_registration_and_removal() {
+        let mut memory = Memory(vec![0u8; 0x300]);
+        let mut note = manager_note(EV_ADD | EV_ENABLE | EV_RECEIPT, 0x42);
+        note.filter = EVFILT_SIGNAL;
+        note.ident = 30; // SIGUSR1
+        write_event(&mut memory, 0, note);
+        let proc_add = process(&mut memory);
+        let mut trap = TrapFrame {
+            number: 375,
+            arguments: [
+                0x6000,
+                BASE,
+                1,
+                BASE + 0x100,
+                1,
+                0,
+                0,
+                u64::from(KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS),
+            ],
+            ..Default::default()
+        };
+        assert!(proc_add.dispatch(&mut trap));
+        assert_eq!(trap.result, [1, 0]);
+        assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert_eq!(read_u64(&memory.0, 0x120), 0);
+
+        let mut remove = manager_note(EV_DELETE | EV_RECEIPT, 0x42);
+        remove.filter = EVFILT_SIGNAL;
+        remove.ident = 30;
+        write_event(&mut memory, 0, remove);
+        let proc_del = process(&mut memory);
+        assert!(proc_del.dispatch(&mut trap));
+        assert_eq!(trap.result, [1, 0]);
+        assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert_eq!(read_u64(&memory.0, 0x120), 0);
     }
 }

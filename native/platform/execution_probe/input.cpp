@@ -73,6 +73,45 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
     const GuestTouchEvent event {type, x, y, uint64_t(now.tv_sec) * 1000000000ULL + now.tv_nsec};
     std::lock_guard<std::mutex> lock(CurrentSession().sceneEventMutex);
+    auto &session = CurrentSession();
+    if (type == 0) {
+        session.touchActive = true;
+        session.touchMoved = false;
+        session.touchLongPressSent = false;
+        session.touchDownNs = event.timestampNs;
+        session.touchDownX = session.touchLastX = x;
+        session.touchDownY = session.touchLastY = y;
+    } else if (type == 2) {
+        if (session.touchActive) {
+            const double dxDown = x - session.touchDownX;
+            const double dyDown = y - session.touchDownY;
+            const bool textLongPressReady =
+                session.guestTextFocused.load(std::memory_order_acquire) &&
+                !session.touchLongPressSent &&
+                event.timestampNs >= session.touchDownNs + 280000000ULL;
+            if (textLongPressReady) {
+                session.touchLongPressSent = true;
+                session.touchLastX = x;
+                session.touchLastY = y;
+            } else {
+                if (!session.touchMoved && (dxDown * dxDown + dyDown * dyDown) < 1.0) {
+                    return true;
+                }
+                if (session.touchMoved &&
+                        std::fabs(x - session.touchLastX) < 0.01 &&
+                        std::fabs(y - session.touchLastY) < 0.01) {
+                    return true;
+                }
+                session.touchMoved = true;
+                session.touchLastX = x;
+                session.touchLastY = y;
+            }
+        }
+    } else {
+        session.touchActive = false;
+        session.touchMoved = false;
+        session.touchLongPressSent = false;
+    }
     // First touch arms the pager-fault address table: boot already fills
     // the 16 slots with one-shot page faults, so clear them here to make
     // the table and overflow counter describe the touch-triggered phase.
@@ -111,6 +150,8 @@ extern "C" void hm_cancel_execution_probe()
         hm_process_stop_threads(CurrentSession().g_activeProcess);
     }
     CurrentSession().g_establishedWindow.store(0, std::memory_order_release);
+    CurrentSession().touchActive = false;
+    CurrentSession().touchMoved = false;
     hm_touch_queue_clear(CurrentSession().guestTouchQueue);
 }
 

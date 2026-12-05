@@ -1,3 +1,53 @@
+### 2026-12-05 垂直滚动回弹/防卡死、右滑删除、后台清理重开与输入框交互闭环
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成 `Packing List` 从启动器 `Open` 全链路交互与生命周期稳定性修复（最终候选 `runtime-v14`，SHA-256 `669bc473...7ff3d1855`）：
+1. **滚动回弹与连续滑动防卡死**：
+   - `runtime/src/darwin.rs`：新增无锁 `WorkIntervals` 表并实现 BSD 系统调用 #499（`SYS_work_interval_ctl`），消除 `NSInternalInconsistencyException: Failed to create work interval`。
+   - `runtime/src/darwin/kevent.rs`：接入 `EVFILT_SIGNAL (-6)` 源控制；扩充 `WORKLOOP_CAPACITY=256`、`MACHPORT_CAPACITY=128`、`TIMER_CAPACITY=64` 并用信号安全 `WorkloopGuard` 串行化 `EVFILT_WORKLOOP` 的 `apply`/`pop`/`finish`，根治连续滑动中途 `libdispatch::__dispatch_event_loop_poke+0x1b8` 因并发 CAS 竞争返回伪 `EAGAIN (35)` / `LEASED` 槽位泄漏触发 `brk #1` 导致的画面卡死（`kevent` 单测 26/26 通过）。
+   - `native/platform/execution_probe/display.cpp`、`scene_events.cpp`、`scene_render.cpp`、`scene_refresh.cpp`、`runtime/src/frame_schedule.rs`：取消 `display.cpp` 对 LTPO 瞬时帧率 `120Hz ↔ 60/90Hz` 的强等校验以保留真实 `CADisplay`（使原生 `UIUpdateCycle` 驱动回弹），补充 `GuardDisplayLinkCreate` 防空指针钩子，撤销破坏手势速度和右滑识别的 `TouchMove` 合批，并在 `displayTree` 中纳入 `bounds.origin` / `presentationLayer.bounds.origin` 脏区检测与 `frame_schedule` 防提前截停；`cache_image.cpp` 将 `anonymousRegions` 由 64 扩至 512 槽位，`RasterizeBackingStore` 放行零面积叶图层。
+2. **后台清理卡片后二次点 `Open` 不再卡 `"Preparing guest"`**：
+   - `runtime/src/frame_diagnostics.rs`、`native/graphics/frame_diagnostics.{h,cpp}`、`harmony_surface.cpp`、`guest_registry.cpp`、`scene_events.cpp`、`scene_refresh.cpp`：新增 `hm_rust_frame_record_gpu_present` 记录零拷贝 Vulkan swapchain 有效呈现帧（持续推进 `validFrameCount`，满足既有 HAP `AppRunner.ets` 检测），并引入 `guestSurfaceNeedsPresent` 标志且修复 `guestSurfaceGeometryChanged` 提前清空缺陷，确保重绑新 `OHNativeWindow` 后强制全屏重绘呈现。
+3. **完整输入框交互与右滑删除**：
+   - 修复 `scene_events.cpp` 焦点回退缺陷，新增 `text_editing.{h,cpp}` 实现原生蓝线光标、长按/拖动移光标中间插入、点击弹出悬浮 `[全选 | 拷贝 | 剪切 | 粘贴]` 并打通 HarmonyOS 系统剪贴板（`libpasteboard.so` + `libudmf.so`）；`probes/TaskLists` 补充 `.onDelete` 并卸载设备上旧的重复模块 `guest_packing_list_4ef9781d`（仅留 `guest_packing_list_1bc4f62d`）。
+
+MRT-AL10 真机以 `runtime-v14`（宿主 `PID 52035`）端到端验收全部通过（`running=true`、`finished=false`、`scenePaintFailures=0`、`terminalSignal=0`、`validFrameCount=851`）：
+- 连续 20 次高速上下滑动压测零卡死/零崩溃，顶部与底部 ~450px 越界拖动松手均平滑完整回弹；
+- 右向左滑动滑出原生红色 `Delete` 按钮，点击 `Delete` 真实删除目标行；
+- 鸿蒙最近任务上滑销毁 `Packing List` 卡片（`HarmoniosSpecifiedAbility onDestroy`，`PID 52035` 保持存活）后，切回 `果易通` 再次点击 `Open` 立即呈现活界面并可正常滚动，不再卡 `"Preparing guest"`；
+- 输入框聚焦、蓝色光标、鸿蒙软键盘、长按拖移光标中间插入及悬浮操作菜单/系统剪贴板闭环正常。
+- 本地全量回归通过：`runtime` **342 passed**、`converter` **56 passed**、`run_renderer_checks.py` 3 场景 0 像素差异。
+详见 [滚动、右滑删除与输入框交互记录](scroll-swipe-text-ux-2026-12-05.md)。
+
+### 2026-12-05 `Packing List` 点击输入延迟定位与零陷入 `x18` TLS 优化（1,152–1,303 ms -> 62–91 ms）
+
+针对真机点击 `Packing List` 列表项响应缓慢问题，在 MRT-AL10 上结合时间轴追踪与 `hiperf --offcpu`
+硬件剖析完成了两阶段优化：
+1. **事件与调度去阻塞（`latency-v2`：`1,152–1,303 ms` -> `443–499 ms`）**：
+   - `scene_render.cpp`：短点击隔离计时器跳过 `remainingSec > 0.05` 的长按/拖拽识别器，修复
+     `isKindOfClass:` `bool` 签名并收口按下路径 12 行祖先日志，消除 `531–564 ms` 长按阻塞。
+   - `runtime/src/darwin/xpc.rs` 与 `ports.rs`：`xpc::receive` 按最近 `mk_timer` 截止时间唤醒
+     （`[250µs, 20ms]`）并在 `TimerArm` 时 `xpc.notify()`；`scene_events.cpp` 消除空闲 35 FPS 盲绘；
+     `signal_router.cpp`/`darwin_dispatch.cpp` 默认启用内联 `TryFastGuestTlsBreakpoint`。
+2. **真实手指优化 + 零陷入 `x18` 客体 TLS（`runtime-v3b` + `x18 ioscache` -> `62–91 ms`）**：
+   - `input.cpp` 过滤真实手指按下期间的静止/亚 1pt 抖动 `TouchMove`（消除 +54 ms 冗余 `phase=1`
+     并恢复短点击合并）；`scene_render.cpp` 缓存触摸/字体 `dlsym` 符号；`scene_events.cpp` 按下/移动
+     期跳过全树 `FindTextFirstResponder`。
+   - 利用 Apple ARM64 ABI 与 OpenHarmony LLVM 均保留 `x18` 且 MRT-AL10 未启用 `x18` SCS 的特性，
+     在 `runtime-v3b` 中跨 207 万次真机 TLS 读取实测验证 `x18 == guest_tsd` 零失配，随后在
+     `tools/converter/src/toolkit/cache_pack.rs` 与 `ioscache`（43,464 处）将 `mrs xN, tpidrro_el0`
+     改写为单周期 `mov xN, x18`（`0xaa1203e0 | reg`），保留 `TryFastGuestTlsBreakpoint` 兼容回退。
+
+MRT-AL10 真机以 `runtime-v3b`（SHA-256 `7d49adf1...0581903`）+ `x18 ioscache`（SHA-256
+`ba3a198a...583b234b`）实测验收：
+- `Packing List`（9 行，含 70 ms 静止/1px 抖动模拟真实手指点击）：松手到首帧由 **`1,152–1,303 ms`**
+  （真实手指 `v2` `546 ms`）降至 **`62–63 ms`**（首击 `91 ms`，约 **18x–20x 提速**），动画帧率达
+  **`50–70 FPS`**，3 行连续点击截屏全部准确翻转，列表滑动正常；空闲态 0 FPS 盲绘。
+- `SwiftUI Toggle`：松手到首帧 **`26 ms`**，动画帧率 **`67–115 FPS`**，红切蓝渲染与 Vulkan
+  swapchain 零拷贝正常；双应用同 PID（`45508`）`GL = 204.6 MB` 有界稳定。
+- 本地全量回归通过（`runtime` 336 passed、`converter` 56 passed、`run_renderer_checks.py` 3 场景
+  0 像素差异）。
+详见 [输入延迟定位与优化记录](input-latency-2026-12-05.md)。
+
 ### 2026-12-05 零拷贝 `VK_OHOS_surface` Vulkan Swapchain 帧率翻倍优化
 
 在不修改 `external_refs/metal2vulkan` 一行代码的前提下，基于其公开 interop API 新增

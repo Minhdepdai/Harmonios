@@ -15,6 +15,7 @@ struct RustFrameProgress {
 };
 extern "C" uint64_t hm_rust_frame_fnv1a(const uint8_t *, size_t);
 extern "C" void hm_rust_frame_record(HmFrameDiagnosticRecord, const uint8_t *, size_t, uint32_t, uint64_t);
+extern "C" void hm_rust_frame_record_gpu_present(HmFrameDiagnosticRecord, uint64_t);
 extern "C" RustFrameProgress hm_rust_frame_progress(uint64_t, bool, uint64_t);
 extern "C" size_t hm_rust_frame_snapshot(uint64_t, bool, size_t, HmFrameDiagnosticRecord *);
 
@@ -92,6 +93,18 @@ void hm_frame_diagnostics_record_visibility(HmFrameSource source, uint32_t width
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
     const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
     hm_rust_frame_record(record, pixels, size, DiagnosticsMode(), timestamp);
+}
+
+void hm_frame_diagnostics_record_gpu_present(HmFrameSource source, uint32_t width, uint32_t height,
+    uint32_t stride, uint32_t pixel_format) {
+    HmFrameDiagnosticRecord record {
+        0, source, width, height, stride, stride, pixel_format,
+        0, 0, 0, 0, 0, 0, hm::probe::CurrentSession().logicalPid,
+        true, false, true,
+    };
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    hm_rust_frame_record_gpu_present(record, timestamp);
 }
 
 extern "C" void hm_rust_frame_reset(void);

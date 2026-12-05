@@ -180,7 +180,12 @@ pub fn audit(primary: &Path, package: &Path, out: &Path) -> Result<Value> {
                     0xd42909a0
                 } else if w & !31 == 0xd53bd060 {
                     tls += 1;
-                    0xd4294000 | ((w & 31) << 5)
+                    let reg = w & 31;
+                    if got == (0xaa1203e0 | reg) {
+                        0xaa1203e0 | reg
+                    } else {
+                        0xd4294000 | (reg << 5)
+                    }
                 } else if pacstrip::may_contain_pac(w) {
                     match pacstrip::rewrite_word(w) {
                         (Some(replacement), Some(_)) => {

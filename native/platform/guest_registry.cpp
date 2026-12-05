@@ -399,22 +399,33 @@ std::string hm_guest_registry_frames(uint64_t id) {
 
 HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t id,const HmGuestSurfaceOptions &surface) {
     auto record=Find(id);if(!record)return {false,"guest-not-found"};
-    hm::probe::GuestSessionScope scope(record->owner->session);
+    auto &session=record->owner->session;
+    hm::probe::GuestSessionScope scope(session);
     auto result=hm_harmony_surface_attach(surface.id.c_str(),surface.width,surface.height);
     if(result.success) {
+        session.guestSurfaceNeedsPresent.store(true,std::memory_order_release);
         hm_guest_surface_geometry_changed(surface.pixelRatio);
+        if(session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
         bool visible=false;
-        {std::lock_guard<std::mutex> lock(record->owner->session.surface->mutex);visible=record->owner->session.surface->visible;}
-        if(visible)hm_harmony_surface_set_visible(true);
+        {std::lock_guard<std::mutex> lock(session.surface->mutex);visible=session.surface->visible;}
+        if(visible) hm_harmony_surface_set_visible(true);
+        std::lock_guard<std::mutex> lock(session.sceneEventMutex);
+        if(session.sceneEventSourceReady.load(std::memory_order_acquire)&&session.g_activeProcess)
+            hm_process_post_scene_event(session.g_activeProcess);
     }
     return result;
 }
 HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t id,bool visible) {
     auto record=Find(id);if(!record)return {false,"guest-not-found"};
-    hm::probe::GuestSessionScope scope(record->owner->session);
-    auto result=hm_harmony_surface_set_visible(visible);
     auto &session=record->owner->session;
-    session.sceneNeedsFrame.store(true,std::memory_order_release);
+    hm::probe::GuestSessionScope scope(session);
+    auto result=hm_harmony_surface_set_visible(visible);
+    if(visible) {
+        session.sceneNeedsFrame.store(true,std::memory_order_release);
+        if(session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+    } else {
+        session.sceneNeedsFrame.store(true,std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lock(session.sceneEventMutex);
         if(session.sceneEventSourceReady.load(std::memory_order_acquire)&&session.g_activeProcess)

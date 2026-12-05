@@ -341,9 +341,8 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
     if (!presented.load(std::memory_order_relaxed)) {
         presented.store(true, std::memory_order_release);
     }
-    hm_frame_diagnostics_record_visibility(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,
-        width, height, width * 4, width * 4, NATIVEBUFFER_PIXEL_FMT_BGRA_8888,
-        nullptr, 0, true, false);
+    hm_frame_diagnostics_record_gpu_present(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,
+        width, height, width * 4, NATIVEBUFFER_PIXEL_FMT_BGRA_8888);
     return true;
 }
 
@@ -412,6 +411,12 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
         Surface().id=parsed;
         Surface().width=width;Surface().height=height;
     }
+    {
+        auto &session = hm::probe::CurrentSession();
+        session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+        session.sceneNeedsFrame.store(true, std::memory_order_release);
+        if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
     return {true, "surface-attached"};
 }
 
@@ -436,6 +441,7 @@ HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible)
     if(!visible)return {true,"surface-background"};
     if(surface.swapchainUsed || surface.lastPixels.empty()) {
         auto &session = hm::probe::CurrentSession();
+        session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
         session.sceneNeedsFrame.store(true, std::memory_order_release);
         if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
         return {true, surface.swapchainUsed ? "surface-visible-swapchain" : "surface-visible-no-frame"};

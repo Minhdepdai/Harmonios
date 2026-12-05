@@ -92,6 +92,9 @@ struct GuestSessionState {
     bool sceneEventInstallAttempted = false, sceneEventDispatching = false;
     bool sceneEventDeferred = false;
     std::atomic<bool> sceneFrameObserverReady {false}, sceneNeedsFrame {false};
+    // Set whenever a new OHNativeWindow is attached or becomes visible in swapchain mode;
+    // bypasses walk/idle skips until at least one complete frame has been presented to it.
+    std::atomic<bool> guestSurfaceNeedsPresent {false};
     // A completed guest tap can change SwiftUI state without the hosting view
     // ever being told to lay out; consume this once on the next refresh.
     std::atomic<bool> guestTapCompleted {false};
@@ -162,6 +165,24 @@ struct GuestSessionState {
     // The guest root thread owns the retained UIKit object. Other threads
     // communicate only through the bounded event queue and focus flag.
     void *guestTextTarget = nullptr;
+    // Guest-root-owned text editing state (cursor, selection, overlays, actions menu).
+    uint64_t textCursorOffset = 0;
+    uint64_t textSelectStart = 0;
+    uint64_t textSelectEnd = 0;
+    bool textTouchActive = false;
+    bool textTouchWasFocused = false;
+    bool textCursorDragging = false;
+    uint64_t textTouchDownNs = 0;
+    double textTouchDownX = 0.0, textTouchDownY = 0.0;
+    void *textCaretView = nullptr;
+    void *textCaretHandleView = nullptr;
+    void *textSelectionView = nullptr;
+    void *textMenuView = nullptr;
+    void *textMenuSlotViews[4] {};
+    int32_t textMenuActions[4] {};
+    int32_t textMenuActionCount = 0;
+    int32_t textMenuPressedIndex = -1;
+    double textMenuX = 0.0, textMenuY = 0.0, textMenuW = 0.0, textMenuH = 0.0;
     std::mutex guestTextMutex;
     std::deque<GuestTextEvent> guestTextEvents;
     std::atomic<bool> caRendererProbeAttempted {0};
@@ -216,6 +237,7 @@ struct GuestSessionState {
     // Display-query probe: one-shot guard (QuartzCore CASGetDisplays).
     bool displayQueryProbeAttempted = false;
     uint64_t velocitySampleOriginal = 0;
+    uint64_t displayLinkCreateOriginal = 0;
     bool sceneUpdateProbeAttempted = false;
     uint64_t sceneUpdatePhaseHits[3] {};
     bool sceneUpdatePaintedAfterInput = false;
@@ -236,6 +258,23 @@ struct GuestSessionState {
     // pending flag live in the Rust-owned per-session queue.
     std::mutex sceneEventMutex;
     HmTouchQueue *guestTouchQueue;
+    // Stationary touch-move filter (protected by sceneEventMutex): real touch
+    // hardware emits TouchMove every ~16 ms even with 0 pt movement during a
+    // tap, wasting ~50+ ms and breaking short-tap coalescing.
+    bool touchActive = false;
+    bool touchMoved = false;
+    bool touchLongPressSent = false;
+    uint64_t touchDownNs = 0;
+    double touchDownX = 0.0, touchDownY = 0.0;
+    double touchLastX = 0.0, touchLastY = 0.0;
+    // Passive x18 guest-TSD invariant telemetry (for zero-trap TLS readiness).
+    struct X18Mismatch {
+        uint64_t pc = 0, lr = 0, got = 0, expected = 0;
+    };
+    std::atomic<uint64_t> tlsX18Matches {0};
+    std::atomic<uint64_t> tlsX18Mismatches {0};
+    std::atomic<uint64_t> tlsX18LoggedMismatches {0};
+    X18Mismatch tlsX18MismatchLog[8] {};
     bool renderServerAttempted=false;
     unsigned renderServerEnsureCalls=0;
     uint64_t renderWatchTraps=0;

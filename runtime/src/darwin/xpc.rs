@@ -1512,12 +1512,34 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // so libdispatch's _dispatch_mach_send_and_wait_for_reply cleans up the
         // reply port instead of deadlocking the guest main thread forever.
         if !is_port_set && !is_scene_port && started.elapsed() >= Duration::from_millis(500) {
+            console_line(
+                process,
+                format_args!(
+                    "XpcReceive reply timeout port=0x{port:x} elapsedMs={}",
+                    started.elapsed().as_millis()
+                ),
+            );
             return Some(0x1000_4006);
         }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
         if *epoch != observed {
             continue;
         }
+        // Wake near the earliest armed Mach timer on this port/set instead of
+        // polling at a fixed 20ms quantum, while clamping to >=250us so a
+        // racing timer deadline can never spin the host CPU.
+        let wait = match (process.clock, process.ports.earliest_timer_deadline(port)) {
+            (Some(clock), Some(deadline)) => {
+                let mut now = 0u64;
+                if unsafe { clock(process.host_context, 0, &mut now) } == 0 {
+                    Duration::from_nanos(deadline.saturating_sub(now))
+                        .clamp(Duration::from_micros(250), Duration::from_millis(20))
+                } else {
+                    Duration::from_millis(20)
+                }
+            }
+            _ => Duration::from_millis(20),
+        };
         // As with ulock, let another guest worker execute while the calling
         // thread waits for a real reply or local message. Never hold the
         // notification mutex while reacquiring the guest execution gate.
@@ -1527,7 +1549,7 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let (epoch, _) = process
             .xpc
             .ready
-            .wait_timeout(epoch, Duration::from_millis(20))
+            .wait_timeout(epoch, wait)
             .unwrap_or_else(|e| e.into_inner());
         drop(epoch);
         unsafe {
@@ -1870,6 +1892,40 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(receive(&process, &frame), Some(0x1000_4006));
+    }
+
+    #[test]
+    fn blocking_receive_wakes_near_short_timer_deadline() {
+        use std::time::Instant;
+        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        unsafe extern "C" fn clock(_context: *const c_void, _kind: u32, output: *mut u64) -> u32 {
+            let origin = ORIGIN.get_or_init(Instant::now);
+            unsafe { *output = origin.elapsed().as_nanos() as u64 + 1_000_000 };
+            0
+        }
+        unsafe extern "C" fn leave() {}
+        unsafe extern "C" fn enter() {}
+        let mut memory = [0u8; 8192];
+        let mut process = Process::new(42, 1, 99);
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_out = Some(write);
+        process.clock = Some(clock);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let timer = process.ports.construct_timer().unwrap();
+        let set = process.ports.allocate_port_set().unwrap();
+        assert_eq!(process.ports.insert_member(timer, set), 0);
+        let mut now = 0u64;
+        assert_eq!(unsafe { clock(std::ptr::null(), 0, &mut now) }, 0);
+        assert_eq!(process.ports.arm_timer(timer, now + 3_000_000), 0);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [4096, 0x0700_420e, 0, 0, 0, u64::from(set) << 32, 512, 0],
+            ..Default::default()
+        };
+        let started = Instant::now();
+        assert_eq!(receive(&process, &frame), Some(0));
+        assert!(started.elapsed() < Duration::from_millis(15));
     }
 
     #[test]

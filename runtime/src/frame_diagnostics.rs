@@ -283,6 +283,24 @@ pub unsafe extern "C" fn hm_rust_frame_record(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn hm_rust_frame_record_gpu_present(mut frame: FrameRecord, timestamp_ns: u64) {
+    if frame.presented && frame.width > 0 && frame.height > 0 {
+        let pixels = u64::from(frame.width) * u64::from(frame.height);
+        frame.sampled = true;
+        frame.non_black = pixels;
+        frame.non_transparent = pixels;
+        frame.hash = FNV_OFFSET
+            ^ (u64::from(frame.width) << 32)
+            ^ u64::from(frame.height)
+            ^ timestamp_ns;
+    } else {
+        frame.sampled = false;
+    }
+    frame.timestamp_ns = timestamp_ns;
+    lock().record(frame);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn hm_rust_frame_reset() {
     *lock() = Diagnostics::default();
 }
@@ -426,5 +444,32 @@ mod tests {
         }
         assert!(diagnostics.reserve_sample(100, 100_000, false));
         assert!(diagnostics.saturated);
+    }
+
+    #[test]
+    fn gpu_present_records_valid_visible_frame_without_cpu_pixels() {
+        hm_rust_frame_reset();
+        let record = FrameRecord {
+            source: 3,
+            width: 1272,
+            height: 2860,
+            source_stride: 1272 * 4,
+            buffer_stride: 1272 * 4,
+            pixel_format: 12,
+            session_id: 1000,
+            presented: true,
+            replayed: false,
+            ..FrameRecord::default()
+        };
+        hm_rust_frame_record_gpu_present(record, 12345);
+        let progress = hm_rust_frame_progress(1000, true, 0);
+        assert_eq!(progress.valid_count, 1);
+        let mut out = [FrameRecord::default(); 4];
+        let count = unsafe { hm_rust_frame_snapshot(1000, true, out.len(), out.as_mut_ptr()) };
+        assert_eq!(count, 1);
+        assert!(out[0].presented);
+        assert!(out[0].sampled);
+        assert_eq!(out[0].non_black, 1272 * 2860);
+        assert_eq!(out[0].non_transparent, 1272 * 2860);
     }
 }

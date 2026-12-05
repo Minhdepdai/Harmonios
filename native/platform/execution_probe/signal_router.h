@@ -11,6 +11,7 @@ void ConfigureGuestBreakpointScope(int scope) noexcept;
 // The scope the host selected for the breakpoint route. The route itself is
 // unconditional; the value is kept for diagnostics.
 int GuestBreakpointScope() noexcept;
+bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept;
 // Install once for the lifetime of this loaded runtime, before any guest runs.
 // The calling module must remain loaded. A different/replaced handler is an
 // error; never overwrite a handler owned by another component on a later call.

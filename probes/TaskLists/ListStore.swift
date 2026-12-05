@@ -50,6 +50,15 @@ struct ListStore {
         try save(updated)
     }
 
+    mutating func delete(at offsets: IndexSet) throws {
+        var updated = items
+        for index in offsets.sorted(by: >) {
+            guard updated.indices.contains(index) else { continue }
+            updated.remove(at: index)
+        }
+        try save(updated)
+    }
+
     private mutating func save(_ updated: [ListItem]) throws {
         let url = try storageURL()
         do {
