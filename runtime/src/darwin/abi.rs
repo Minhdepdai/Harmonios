@@ -1,0 +1,838 @@
+//! Strongly-typed Darwin ARM64 syscall, Mach trap, error, and sub-operation enums.
+//!
+//! All enums carry an explicit primitive `#[repr(...)]` matching the XNU ABI so
+//! decoding and dispatching compile to direct integer switches with zero runtime
+//! overhead while preventing accidental cross-domain confusion (for example,
+//! returning a BSD `Errno` where a Mach `KernReturn` is required).
+
+/// ARM64 NZCV carry flag bit used by Darwin BSD syscalls to signal an errno result.
+pub(crate) const CARRY: u64 = 1 << 29;
+
+/// HarmonyOS application sandbox identity reported to Darwin guests.
+pub(crate) const SANDBOX_UID: u64 = 2000;
+pub(crate) const SANDBOX_GID: u64 = 20;
+
+/// Darwin `AT_FDCWD` sentinel passed to `*at` syscalls.
+pub(crate) const AT_FDCWD: i32 = -2;
+
+/// Standard POSIX file descriptors and the first guest-allocated descriptor.
+pub(crate) const STDOUT_FD: u32 = 1;
+pub(crate) const STDERR_FD: u32 = 2;
+pub(crate) const FIRST_REGULAR_FD: u64 = 3;
+
+/// Maximum signal number accepted by `__pthread_kill` (Darwin `NSIG = 32`).
+pub(crate) const MAX_SIGNAL_NUMBER: u64 = 32;
+
+/// Darwin ARM64 16 KiB VM page mask and read/write protection mask.
+pub(crate) const ARM64_PAGE_MASK: u64 = 0x3fff;
+pub(crate) const VM_PROT_READ_WRITE: u32 = 3;
+
+/// `mach_port_construct` option flags (`mach/port.h`).
+pub(crate) const MPO_CONTEXT_AS_GUARD: u32 = 0x01;
+pub(crate) const MPO_QLIMIT: u32 = 0x02;
+pub(crate) const MPO_INSERT_SEND_RIGHT: u32 = 0x10;
+pub(crate) const MPO_CONNECTION_PORT: u32 = 0x0800;
+pub(crate) const MPO_REPLY_PORT: u32 = 0x1000;
+pub(crate) const MPO_PORT_TYPE_MASK: u32 = 0x1c00;
+pub(crate) const MPO_OPTIONS_MASK: u32 = 0x23ff;
+
+/// `bsdthread_register` feature bitmasks returned to `libpthread` / `libdispatch`.
+pub(crate) const PTHREAD_FEATURE_BASE: u64 = 0x4000_001e;
+pub(crate) const PTHREAD_FEATURE_WORKLOOP: u64 = 0x80;
+
+/// `bsdthread_register` validation bounds (`libpthread/kern/kern_internal.h`).
+pub(crate) const MIN_PTHREAD_SIZE: u64 = 8;
+pub(crate) const MAX_PTHREAD_SIZE: u64 = 32768;
+pub(crate) const MIN_PTHREAD_REG_LEN: u64 = 36;
+pub(crate) const MAX_PTHREAD_REG_LEN: u64 = 4096;
+pub(crate) const PTHREAD_REG_COPYIN_SIZE: usize = 60;
+
+/// `BSDTHREAD_CTL_QOS_MAX_PARALLELISM` validation constants.
+pub(crate) const QOS_MAX_PARALLELISM_FLAGS_MASK: u64 = 0x3;
+pub(crate) const QOS_PARALLELISM_REALTIME: u64 = 0x2;
+pub(crate) const QOS_CLASS_MAX: u32 = 7;
+
+/// `fcntl` file flag and record-lock constants (`sys/fcntl.h`).
+pub(crate) const O_RDWR: u64 = 0x2;
+pub(crate) const O_NONBLOCK: u64 = 0x4;
+pub(crate) const PROTECTION_CLASS_D: u64 = 4;
+pub(crate) const F_UNLCK: i16 = 2;
+pub(crate) const FLOCK_L_TYPE_OFFSET: u64 = 20;
+
+/// `work_interval_ctl` creation flags.
+pub(crate) const WORK_INTERVAL_FLAG_JOINABLE: u32 = 0x1;
+
+/// `host_create_mach_voucher_trap` recipe size upper bound (`MACH_VOUCHER_ATTR_MAX_RAW_RECIPE_ARRAY_SIZE`).
+pub(crate) const MAX_VOUCHER_RECIPE_SIZE: i32 = 5120;
+
+/// Darwin `struct statfs64` layout constants reported for the local APFS root.
+pub(crate) const STATFS64_SIZE: usize = 2168;
+pub(crate) const APFS_FS_TYPE: u32 = 0x19;
+pub(crate) const MNT_LOCAL: u32 = 0x0000_1000;
+
+/// Per-process fixed Mach identity port names (index in high bits, generation 3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum IdentityPort {
+    Task = 0x103,
+    Thread = 0x203,
+    Host = 0x303,
+}
+
+impl IdentityPort {
+    pub(crate) const fn raw(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self as u32 as u64
+    }
+}
+
+/// Host clock selector passed to the native `Clock` callback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum ClockKind {
+    Monotonic = 0,
+    Continuous = 1,
+    #[allow(dead_code)]
+    Realtime = 2,
+}
+
+impl ClockKind {
+    pub(crate) const fn raw(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Mach port right selector (`mach/port.h`, `MACH_PORT_RIGHT_*`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum MachPortRight {
+    Send = 0,
+}
+
+impl MachPortRight {
+    pub(crate) const fn raw(self) -> u64 {
+        self as u64
+    }
+}
+
+/// Darwin BSD error numbers (`sys/errno.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum Errno {
+    Enoent = 2,
+    Esrch = 3,
+    #[allow(dead_code)]
+    Eintr = 4,
+    Eio = 5,
+    Enxio = 6,
+    Ebadf = 9,
+    Enomem = 12,
+    #[allow(dead_code)]
+    Eacces = 13,
+    Efault = 14,
+    Einval = 22,
+    Emfile = 24,
+    Erange = 34,
+    Eagain = 35,
+    Enotsup = 45,
+    Enametoolong = 63,
+    Enosys = 78,
+    Enoattr = 93,
+}
+
+impl Errno {
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self as u32 as u64
+    }
+}
+
+/// Mach kernel return codes (`mach/kern_return.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum KernReturn {
+    Success = 0,
+    InvalidAddress = 1,
+    #[allow(dead_code)]
+    NoSpace = 3,
+    InvalidArgument = 4,
+    Failure = 5,
+    ResourceShortage = 6,
+    MemoryError = 10,
+    #[allow(dead_code)]
+    AlreadyInSet = 11,
+    #[allow(dead_code)]
+    NotInSet = 12,
+    #[allow(dead_code)]
+    InvalidName = 15,
+    #[allow(dead_code)]
+    InvalidRight = 17,
+    NotSupported = 46,
+    #[allow(dead_code)]
+    OperationTimedOut = 49,
+}
+
+impl KernReturn {
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub(crate) const fn as_u64(self) -> u64 {
+        self as u32 as u64
+    }
+}
+
+/// Darwin `fcntl(2)` command selectors (`sys/fcntl.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum FcntlCommand {
+    GetFd = 1,
+    SetFd = 2,
+    GetFl = 3,
+    SetFl = 4,
+    GetLk = 7,
+    SetLk = 8,
+    SetLkW = 9,
+    SetLkWTimeout = 10,
+    Preallocate = 42,
+    RdAhead = 45,
+    NoCache = 48,
+    Log2Phys = 49,
+    GetPath = 50,
+    FullFsync = 51,
+    GetProtectionClass = 63,
+    SetProtectionClass = 64,
+    BarrierFsync = 85,
+    OfdSetLk = 90,
+    OfdSetLkW = 91,
+    OfdGetLk = 92,
+    OfdSetLkWTimeout = 93,
+    SetConfined = 95,
+    AddFileSigsReturn = 97,
+    CheckLv = 98,
+    NoCacheExt = 112,
+    RdAdviseV = 116,
+}
+
+impl FcntlCommand {
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            1 => Self::GetFd,
+            2 => Self::SetFd,
+            3 => Self::GetFl,
+            4 => Self::SetFl,
+            7 => Self::GetLk,
+            8 => Self::SetLk,
+            9 => Self::SetLkW,
+            10 => Self::SetLkWTimeout,
+            42 => Self::Preallocate,
+            45 => Self::RdAhead,
+            48 => Self::NoCache,
+            49 => Self::Log2Phys,
+            50 => Self::GetPath,
+            51 => Self::FullFsync,
+            63 => Self::GetProtectionClass,
+            64 => Self::SetProtectionClass,
+            85 => Self::BarrierFsync,
+            90 => Self::OfdSetLk,
+            91 => Self::OfdSetLkW,
+            92 => Self::OfdGetLk,
+            93 => Self::OfdSetLkWTimeout,
+            95 => Self::SetConfined,
+            97 => Self::AddFileSigsReturn,
+            98 => Self::CheckLv,
+            112 => Self::NoCacheExt,
+            116 => Self::RdAdviseV,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn raw(self) -> u64 {
+        self as u64
+    }
+}
+
+/// `__work_interval_ctl` operation selectors (`sys/work_interval.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum WorkIntervalOp {
+    Create = 1,
+    Destroy = 2,
+    Notify = 3,
+    Create2 = 4,
+    Join = 5,
+    GetFlags = 6,
+    InstanceCreate = 7,
+    InstanceUpdate = 8,
+    GetFlagsFromPort = 9,
+}
+
+impl WorkIntervalOp {
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            1 => Self::Create,
+            2 => Self::Destroy,
+            3 => Self::Notify,
+            4 => Self::Create2,
+            5 => Self::Join,
+            6 => Self::GetFlags,
+            7 => Self::InstanceCreate,
+            8 => Self::InstanceUpdate,
+            9 => Self::GetFlagsFromPort,
+            _ => return None,
+        })
+    }
+}
+
+/// `workq_kernreturn` operation selectors (`pthread/workqueue_syscalls.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum WorkqOp {
+    ThreadReturn = 0x4,
+    QueueReqThreads = 0x20,
+    QueueReqThreads2 = 0x30,
+    ThreadKeventReturn = 0x40,
+    ThreadWorkloopReturn = 0x100,
+    SetupDispatch = 0x400,
+}
+
+impl WorkqOp {
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            0x4 => Self::ThreadReturn,
+            0x20 => Self::QueueReqThreads,
+            0x30 => Self::QueueReqThreads2,
+            0x40 => Self::ThreadKeventReturn,
+            0x100 => Self::ThreadWorkloopReturn,
+            0x400 => Self::SetupDispatch,
+            _ => return None,
+        })
+    }
+}
+
+/// `__bsdthread_ctl` command selectors (`pthread/bsdthread_private.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum BsdthreadCtlOp {
+    QosMaxParallelism = 0x800,
+    WorkqAllowKill = 0x1000,
+}
+
+impl BsdthreadCtlOp {
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            0x800 => Self::QosMaxParallelism,
+            0x1000 => Self::WorkqAllowKill,
+            _ => return None,
+        })
+    }
+}
+
+/// ARM64 machine-dependent fast-trap selectors (`x3` when `w16 == i32::MIN`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub(crate) enum Arm64MachineOp {
+    ThreadFastSetCthreadSelf = 2,
+    ThreadFastGetCthreadSelf = 3,
+}
+
+impl Arm64MachineOp {
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        Some(match raw {
+            2 => Self::ThreadFastSetCthreadSelf,
+            3 => Self::ThreadFastGetCthreadSelf,
+            _ => return None,
+        })
+    }
+}
+
+/// Unified Darwin ARM64 trap / syscall table (`w16` register).
+///
+/// Positive values follow XNU `bsd/kern/syscalls.master`, negative values follow
+/// XNU `osfmk/kern/syscall_sw.c`, and `i32::MIN` (`0x8000_0000`) is the ARM64
+/// machine-dependent fast trap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(clippy::enum_variant_names)]
+#[repr(i32)]
+pub(crate) enum Syscall {
+    // ARM64 machine-dependent fast trap.
+    Arm64MachineTrap = i32::MIN,
+
+    // Mach traps (negative).
+    MkTimerArmLeeway = -95,
+    MkTimerCancel = -94,
+    MkTimerArm = -93,
+    MkTimerDestroy = -92,
+    MkTimerCreate = -91,
+    MachTimebaseInfo = -89,
+    MachPortRequestNotification = -77,
+    MachPortType = -76,
+    HostCreateMachVoucher = -70,
+    ThreadGetSpecialReplyPort = -50,
+    MachMsg2 = -47,
+    TaskNameForPid = -44,
+    MachGenerateActivityId = -43,
+    MachPortUnguard = -42,
+    MachPortGuard = -41,
+    MachPortGetAttributes = -40,
+    SemaphoreTimedwait = -38,
+    SemaphoreWait = -36,
+    SemaphoreSignalAll = -34,
+    SemaphoreSignal = -33,
+    MachMsg = -31,
+    HostSelf = -29,
+    TaskSelf = -28,
+    ThreadSelf = -27,
+    MachReplyPort = -26,
+    MachPortDestruct = -25,
+    MachPortConstruct = -24,
+    MachPortExtractMember = -23,
+    MachPortInsertMember = -22,
+    MachPortInsertRight = -21,
+    MachPortModRefs = -19,
+    MachPortDeallocate = -18,
+    MachPortAllocate = -16,
+    MachVmMap = -15,
+    MachVmProtect = -14,
+    TaskDyldProcessInfoNotifyGet = -13,
+    MachVmDeallocate = -12,
+    MachVmPurgableControl = -11,
+    MachVmAllocate = -10,
+    MachContinuousTime = -4,
+    MachAbsoluteTime = -3,
+
+    // BSD syscalls (positive).
+    Read = 3,
+    Write = 4,
+    Open = 5,
+    Close = 6,
+    Unlink = 10,
+    Chmod = 15,
+    Getpid = 20,
+    Getuid = 24,
+    Geteuid = 25,
+    Recvfrom = 29,
+    Access = 33,
+    CrossarchTrap = 38,
+    Getppid = 39,
+    Dup = 41,
+    Pipe = 42,
+    Getegid = 43,
+    Sigaction = 46,
+    Getgid = 47,
+    Sigprocmask = 48,
+    Munmap = 73,
+    Mprotect = 74,
+    Fcntl = 92,
+    Select = 93,
+    Fsync = 95,
+    Socket = 97,
+    Connect = 98,
+    Gettimeofday = 116,
+    Getsockopt = 118,
+    Fchown = 123,
+    Rename = 128,
+    Flock = 131,
+    Sendto = 133,
+    Shutdown = 134,
+    Mkdir = 136,
+    Rmdir = 137,
+    Pread = 153,
+    Pwrite = 154,
+    Statfs = 157,
+    Fstatfs = 158,
+    Csops = 169,
+    Fdatasync = 187,
+    Mmap = 197,
+    Lseek = 199,
+    Ftruncate = 201,
+    Sysctl = 202,
+    OpenDprotectedNp = 216,
+    OpenatDprotectedNp = 218,
+    Getattrlist = 220,
+    Poll = 230,
+    Getxattr = 234,
+    Fgetxattr = 235,
+    Setxattr = 236,
+    Fsetxattr = 237,
+    Removexattr = 238,
+    Fremovexattr = 239,
+    Listxattr = 240,
+    Flistxattr = 241,
+    Sysctlbyname = 274,
+    Gettid = 286,
+    SharedRegionCheckNp = 294,
+    PsynchMutexwait = 301,
+    PsynchMutexdrop = 302,
+    PsynchCvbroad = 303,
+    PsynchCvsignal = 304,
+    PsynchCvwait = 305,
+    PsynchCvclrprepost = 312,
+    Issetugid = 327,
+    PthreadKill = 328,
+    PthreadSigmask = 329,
+    SemwaitSignal = 334,
+    ProcInfo = 336,
+    Stat64 = 338,
+    Fstat64 = 339,
+    Lstat64 = 340,
+    Getdirentries64 = 344,
+    Statfs64 = 345,
+    Fstatfs64 = 346,
+    GuardedFtruncateNp = 352,
+    BsdthreadCreate = 360,
+    Kqueue = 362,
+    Kevent = 363,
+    BsdthreadRegister = 366,
+    WorkqOpen = 367,
+    WorkqKernreturn = 368,
+    ThreadSelfid = 372,
+    KeventQos = 374,
+    KeventId = 375,
+    MacSyscall = 381,
+    ReadNocancel = 396,
+    WriteNocancel = 397,
+    OpenNocancel = 398,
+    CloseNocancel = 399,
+    RecvfromNocancel = 403,
+    FcntlNocancel = 406,
+    SelectNocancel = 407,
+    FsyncNocancel = 408,
+    ConnectNocancel = 409,
+    SigsuspendNocancel = 410,
+    SendtoNocancel = 413,
+    PreadNocancel = 414,
+    PwriteNocancel = 415,
+    PollNocancel = 417,
+    SemwaitSignalNocancel = 423,
+    Fsgetpath = 427,
+    FileportMakeport = 430,
+    FileportMakefd = 431,
+    GuardedOpenNp = 441,
+    GuardedCloseNp = 442,
+    GuardedKqueueNp = 443,
+    ChangeFdguardNp = 444,
+    Openat = 463,
+    OpenatNocancel = 464,
+    Renameat = 465,
+    Faccessat = 466,
+    Fchmodat = 467,
+    Fstatat64 = 470,
+    Unlinkat = 472,
+    Mkdirat = 475,
+    BsdthreadCtl = 478,
+    GuardedOpenDprotectedNp = 484,
+    GuardedWriteNp = 485,
+    GuardedPwriteNp = 486,
+    RenameatxNp = 488,
+    WorkIntervalCtl = 499,
+    Getentropy = 500,
+    UlockWait = 515,
+    UlockWake = 516,
+    OsFaultWithPayload = 529,
+    UlockWait2 = 544,
+}
+
+impl Syscall {
+    pub(crate) const fn from_raw(raw: i32) -> Option<Self> {
+        Some(match raw {
+            i32::MIN => Self::Arm64MachineTrap,
+            -95 => Self::MkTimerArmLeeway,
+            -94 => Self::MkTimerCancel,
+            -93 => Self::MkTimerArm,
+            -92 => Self::MkTimerDestroy,
+            -91 => Self::MkTimerCreate,
+            -89 => Self::MachTimebaseInfo,
+            -77 => Self::MachPortRequestNotification,
+            -76 => Self::MachPortType,
+            -70 => Self::HostCreateMachVoucher,
+            -50 => Self::ThreadGetSpecialReplyPort,
+            -47 => Self::MachMsg2,
+            -44 => Self::TaskNameForPid,
+            -43 => Self::MachGenerateActivityId,
+            -42 => Self::MachPortUnguard,
+            -41 => Self::MachPortGuard,
+            -40 => Self::MachPortGetAttributes,
+            -38 => Self::SemaphoreTimedwait,
+            -36 => Self::SemaphoreWait,
+            -34 => Self::SemaphoreSignalAll,
+            -33 => Self::SemaphoreSignal,
+            -31 => Self::MachMsg,
+            -29 => Self::HostSelf,
+            -28 => Self::TaskSelf,
+            -27 => Self::ThreadSelf,
+            -26 => Self::MachReplyPort,
+            -25 => Self::MachPortDestruct,
+            -24 => Self::MachPortConstruct,
+            -23 => Self::MachPortExtractMember,
+            -22 => Self::MachPortInsertMember,
+            -21 => Self::MachPortInsertRight,
+            -19 => Self::MachPortModRefs,
+            -18 => Self::MachPortDeallocate,
+            -16 => Self::MachPortAllocate,
+            -15 => Self::MachVmMap,
+            -14 => Self::MachVmProtect,
+            -13 => Self::TaskDyldProcessInfoNotifyGet,
+            -12 => Self::MachVmDeallocate,
+            -11 => Self::MachVmPurgableControl,
+            -10 => Self::MachVmAllocate,
+            -4 => Self::MachContinuousTime,
+            -3 => Self::MachAbsoluteTime,
+            3 => Self::Read,
+            4 => Self::Write,
+            5 => Self::Open,
+            6 => Self::Close,
+            10 => Self::Unlink,
+            15 => Self::Chmod,
+            20 => Self::Getpid,
+            24 => Self::Getuid,
+            25 => Self::Geteuid,
+            29 => Self::Recvfrom,
+            33 => Self::Access,
+            38 => Self::CrossarchTrap,
+            39 => Self::Getppid,
+            41 => Self::Dup,
+            42 => Self::Pipe,
+            43 => Self::Getegid,
+            46 => Self::Sigaction,
+            47 => Self::Getgid,
+            48 => Self::Sigprocmask,
+            73 => Self::Munmap,
+            74 => Self::Mprotect,
+            92 => Self::Fcntl,
+            93 => Self::Select,
+            95 => Self::Fsync,
+            97 => Self::Socket,
+            98 => Self::Connect,
+            116 => Self::Gettimeofday,
+            118 => Self::Getsockopt,
+            123 => Self::Fchown,
+            128 => Self::Rename,
+            131 => Self::Flock,
+            133 => Self::Sendto,
+            134 => Self::Shutdown,
+            136 => Self::Mkdir,
+            137 => Self::Rmdir,
+            153 => Self::Pread,
+            154 => Self::Pwrite,
+            157 => Self::Statfs,
+            158 => Self::Fstatfs,
+            169 => Self::Csops,
+            187 => Self::Fdatasync,
+            197 => Self::Mmap,
+            199 => Self::Lseek,
+            201 => Self::Ftruncate,
+            202 => Self::Sysctl,
+            216 => Self::OpenDprotectedNp,
+            218 => Self::OpenatDprotectedNp,
+            220 => Self::Getattrlist,
+            230 => Self::Poll,
+            234 => Self::Getxattr,
+            235 => Self::Fgetxattr,
+            236 => Self::Setxattr,
+            237 => Self::Fsetxattr,
+            238 => Self::Removexattr,
+            239 => Self::Fremovexattr,
+            240 => Self::Listxattr,
+            241 => Self::Flistxattr,
+            274 => Self::Sysctlbyname,
+            286 => Self::Gettid,
+            294 => Self::SharedRegionCheckNp,
+            301 => Self::PsynchMutexwait,
+            302 => Self::PsynchMutexdrop,
+            303 => Self::PsynchCvbroad,
+            304 => Self::PsynchCvsignal,
+            305 => Self::PsynchCvwait,
+            312 => Self::PsynchCvclrprepost,
+            327 => Self::Issetugid,
+            328 => Self::PthreadKill,
+            329 => Self::PthreadSigmask,
+            334 => Self::SemwaitSignal,
+            336 => Self::ProcInfo,
+            338 => Self::Stat64,
+            339 => Self::Fstat64,
+            340 => Self::Lstat64,
+            344 => Self::Getdirentries64,
+            345 => Self::Statfs64,
+            346 => Self::Fstatfs64,
+            352 => Self::GuardedFtruncateNp,
+            360 => Self::BsdthreadCreate,
+            362 => Self::Kqueue,
+            363 => Self::Kevent,
+            366 => Self::BsdthreadRegister,
+            367 => Self::WorkqOpen,
+            368 => Self::WorkqKernreturn,
+            372 => Self::ThreadSelfid,
+            374 => Self::KeventQos,
+            375 => Self::KeventId,
+            381 => Self::MacSyscall,
+            396 => Self::ReadNocancel,
+            397 => Self::WriteNocancel,
+            398 => Self::OpenNocancel,
+            399 => Self::CloseNocancel,
+            403 => Self::RecvfromNocancel,
+            406 => Self::FcntlNocancel,
+            407 => Self::SelectNocancel,
+            408 => Self::FsyncNocancel,
+            409 => Self::ConnectNocancel,
+            410 => Self::SigsuspendNocancel,
+            413 => Self::SendtoNocancel,
+            414 => Self::PreadNocancel,
+            415 => Self::PwriteNocancel,
+            417 => Self::PollNocancel,
+            423 => Self::SemwaitSignalNocancel,
+            427 => Self::Fsgetpath,
+            430 => Self::FileportMakeport,
+            431 => Self::FileportMakefd,
+            441 => Self::GuardedOpenNp,
+            442 => Self::GuardedCloseNp,
+            443 => Self::GuardedKqueueNp,
+            444 => Self::ChangeFdguardNp,
+            463 => Self::Openat,
+            464 => Self::OpenatNocancel,
+            465 => Self::Renameat,
+            466 => Self::Faccessat,
+            467 => Self::Fchmodat,
+            470 => Self::Fstatat64,
+            472 => Self::Unlinkat,
+            475 => Self::Mkdirat,
+            478 => Self::BsdthreadCtl,
+            484 => Self::GuardedOpenDprotectedNp,
+            485 => Self::GuardedWriteNp,
+            486 => Self::GuardedPwriteNp,
+            488 => Self::RenameatxNp,
+            499 => Self::WorkIntervalCtl,
+            500 => Self::Getentropy,
+            515 => Self::UlockWait,
+            516 => Self::UlockWake,
+            529 => Self::OsFaultWithPayload,
+            544 => Self::UlockWait2,
+            _ => return None,
+        })
+    }
+
+    pub(crate) const fn raw(self) -> i32 {
+        self as i32
+    }
+
+    /// Collapse `*_nocancel` and `fdatasync` aliases to their canonical syscall.
+    ///
+    /// Cancellation is handled by the guest pthread wrappers; the nocancel
+    /// variants share the same ABI and ownership checks in this kernel.
+    pub(crate) const fn normalize(self) -> Self {
+        match self {
+            Self::WriteNocancel => Self::Write,
+            Self::OpenNocancel => Self::Open,
+            Self::CloseNocancel => Self::Close,
+            Self::RecvfromNocancel => Self::Recvfrom,
+            Self::FcntlNocancel => Self::Fcntl,
+            Self::SelectNocancel => Self::Select,
+            Self::Fdatasync | Self::FsyncNocancel => Self::Fsync,
+            Self::ConnectNocancel => Self::Connect,
+            Self::SendtoNocancel => Self::Sendto,
+            Self::PwriteNocancel => Self::Pwrite,
+            Self::PollNocancel => Self::Poll,
+            Self::OpenatNocancel => Self::Openat,
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn abi_enums_are_zero_overhead_primitive_representations() {
+        assert_eq!(size_of::<Syscall>(), size_of::<i32>());
+        assert_eq!(size_of::<Errno>(), size_of::<u32>());
+        assert_eq!(size_of::<KernReturn>(), size_of::<u32>());
+        assert_eq!(size_of::<IdentityPort>(), size_of::<u32>());
+        assert_eq!(size_of::<ClockKind>(), size_of::<u32>());
+        assert_eq!(size_of::<FcntlCommand>(), size_of::<u64>());
+        assert_eq!(size_of::<WorkIntervalOp>(), size_of::<u64>());
+        assert_eq!(size_of::<WorkqOp>(), size_of::<u64>());
+        assert_eq!(size_of::<BsdthreadCtlOp>(), size_of::<u64>());
+        assert_eq!(size_of::<Arm64MachineOp>(), size_of::<u64>());
+        assert_eq!(size_of::<MachPortRight>(), size_of::<u64>());
+    }
+
+    #[test]
+    fn syscall_round_trip_and_normalization_match_darwin_abi() {
+        let samples = [
+            Syscall::Arm64MachineTrap,
+            Syscall::MachAbsoluteTime,
+            Syscall::MachContinuousTime,
+            Syscall::MachVmAllocate,
+            Syscall::MachPortConstruct,
+            Syscall::TaskSelf,
+            Syscall::ThreadSelf,
+            Syscall::HostSelf,
+            Syscall::MachMsg,
+            Syscall::MachMsg2,
+            Syscall::HostCreateMachVoucher,
+            Syscall::MachTimebaseInfo,
+            Syscall::Read,
+            Syscall::Write,
+            Syscall::Open,
+            Syscall::Close,
+            Syscall::Fcntl,
+            Syscall::Pipe,
+            Syscall::WorkIntervalCtl,
+            Syscall::Getentropy,
+            Syscall::UlockWait2,
+        ];
+        for syscall in samples {
+            assert_eq!(Syscall::from_raw(syscall.raw()), Some(syscall));
+        }
+        assert_eq!(Syscall::from_raw(0x7fff), None);
+        assert_eq!(Syscall::from_raw(-0x7fff), None);
+
+        assert_eq!(Syscall::WriteNocancel.normalize(), Syscall::Write);
+        assert_eq!(Syscall::OpenNocancel.normalize(), Syscall::Open);
+        assert_eq!(Syscall::CloseNocancel.normalize(), Syscall::Close);
+        assert_eq!(Syscall::RecvfromNocancel.normalize(), Syscall::Recvfrom);
+        assert_eq!(Syscall::FcntlNocancel.normalize(), Syscall::Fcntl);
+        assert_eq!(Syscall::SelectNocancel.normalize(), Syscall::Select);
+        assert_eq!(Syscall::Fdatasync.normalize(), Syscall::Fsync);
+        assert_eq!(Syscall::FsyncNocancel.normalize(), Syscall::Fsync);
+        assert_eq!(Syscall::ConnectNocancel.normalize(), Syscall::Connect);
+        assert_eq!(Syscall::SendtoNocancel.normalize(), Syscall::Sendto);
+        assert_eq!(Syscall::PwriteNocancel.normalize(), Syscall::Pwrite);
+        assert_eq!(Syscall::PollNocancel.normalize(), Syscall::Poll);
+        assert_eq!(Syscall::OpenatNocancel.normalize(), Syscall::Openat);
+        assert_eq!(Syscall::ReadNocancel.normalize(), Syscall::ReadNocancel);
+    }
+
+    #[test]
+    fn sub_operation_enums_decode_known_and_reject_unknown_values() {
+        assert_eq!(FcntlCommand::from_raw(50), Some(FcntlCommand::GetPath));
+        assert_eq!(FcntlCommand::from_raw(95), Some(FcntlCommand::SetConfined));
+        assert_eq!(FcntlCommand::from_raw(999), None);
+
+        assert_eq!(WorkIntervalOp::from_raw(4), Some(WorkIntervalOp::Create2));
+        assert_eq!(WorkIntervalOp::from_raw(99), None);
+
+        assert_eq!(WorkqOp::from_raw(0x400), Some(WorkqOp::SetupDispatch));
+        assert_eq!(WorkqOp::from_raw(0xdead), None);
+
+        assert_eq!(
+            BsdthreadCtlOp::from_raw(0x800),
+            Some(BsdthreadCtlOp::QosMaxParallelism)
+        );
+        assert_eq!(BsdthreadCtlOp::from_raw(0), None);
+
+        assert_eq!(
+            Arm64MachineOp::from_raw(2),
+            Some(Arm64MachineOp::ThreadFastSetCthreadSelf)
+        );
+        assert_eq!(Arm64MachineOp::from_raw(0), None);
+    }
+}

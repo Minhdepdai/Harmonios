@@ -1,3 +1,16 @@
+### 2026-12-06 `runtime/src/darwin.rs` 魔法数字抽离为强类型零开销 ABI 枚举模块
+
+将 `runtime/src/darwin.rs` 中散落的系统调用号、Mach Trap、错误码及子操作魔法数字全部抽离至独立模块 `runtime/src/darwin/abi.rs` 并重构 `Process::dispatch`：
+1. **独立零开销强类型枚举（`runtime/src/darwin/abi.rs`）**：
+   - 定义 11 个显式 `#[repr(i32/u32/u64)]` 枚举：`Syscall`（完整覆盖 ARM64 机器快速 Trap、Mach Trap 与 BSD 系统调用，并内置 `from_raw` / `normalize` 合并 `*_nocancel` 与 `fdatasync`）、`Errno`、`KernReturn`、`FcntlCommand`、`WorkIntervalOp`、`WorkqOp`、`BsdthreadCtlOp`、`Arm64MachineOp`、`IdentityPort`、`ClockKind`、`MachPortRight`，以及对应的命名 ABI 常量；
+   - 通过独立单测验证所有枚举与原生整数等宽（`size_of::<Syscall>() == size_of::<i32>()` 等，零运行时开销），编译期杜绝重复编号与跨枚举混用。
+2. **分发逻辑重构与隐藏 Bug 顺带修复（`runtime/src/darwin.rs`）**：
+   - `Process::dispatch` 改为先解码并归一化为 `Syscall`，再通过穷尽 `match syscall` 与按职责拆分的辅助方法（`dispatch_fcntl`、`dispatch_open`、`dispatch_work_interval_ctl`、`dispatch_workq_kernreturn` 等）分发，消除大量线性 `if number == ...` 判断与重复的 `frame.result`/`CARRY`/`handled` 样板代码；
+   - 类型检查直接暴露并修复了 `host_create_mach_voucher_trap (-70)` 端口分配失败分支此前误返回 `12`（BSD `ENOMEM` / Mach `KERN_NOT_IN_SET`）而非 `KernReturn::ResourceShortage (6)` 的隐藏魔法数字错误。
+3. **验证证据**：
+   - `RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml` 全量通过：**382 passed / 0 failed**（`lib` 361 passed + `cache` 5 + `fixups` 6 + `macho` 10，含新增 3 项 `darwin::abi::tests`）；
+   - `cargo clippy --manifest-path runtime/Cargo.toml --lib -- -W clippy::all` 确认 `runtime/src/darwin/abi.rs` 与重构代码段零告警。
+
 ### 2026-12-06 Harmonios Installer 极简 4 步向导重构、3 步自动化鸿蒙签名向导与独立安装包重建
 
 根据实机界面反馈，将 `tools/installer/` 从重型 Studio 多标签/多框体布局彻底重构为极简 4 步向导，并重建 macOS 安装包：
