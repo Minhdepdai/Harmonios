@@ -1454,6 +1454,33 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 "Making visible window key (single attempt)");
             callObject(window, "makeKeyWindow");
         }
+        if (rootViewController && lookup(rootViewController, "_appearState") &&
+            lookup(rootViewController, "endAppearanceTransition")) {
+            const auto isKind = [&](const char *clsName) -> bool {
+                void *cls = getClass(clsName);
+                return cls && callObjects(rootViewController, "isKindOfClass:", cls) != nullptr;
+            };
+            const bool isContainer = isKind("UISplitViewController") ||
+                                     isKind("UINavigationController") ||
+                                     isKind("UITabBarController");
+            const auto appearState = static_cast<int>(callCount(rootViewController, "_appearState"));
+            if (!isContainer && appearState == 1) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Finishing leaf rootVC appearance transition: rootVC=%{public}s appearState=%{public}d",
+                    rootVCName ? rootVCName : "null", appearState);
+                sigjmp_buf appearJump {};
+                auto *savedProbe = activeProbe;
+                activeProbe = &appearJump;
+                if (sigsetjmp(appearJump, 1) == 0) {
+                    callObject(rootViewController, "endAppearanceTransition");
+                } else {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Leaf rootVC endAppearanceTransition faulted for %{public}s; continuing",
+                        rootVCName ? rootVCName : "null");
+                }
+                activeProbe = savedProbe;
+            }
+        }
         {
             void *contents = layer ? callObject(layer, "contents") : nullptr;
             void *layerBackground = layer ? callObject(layer, "backgroundColor") : nullptr;

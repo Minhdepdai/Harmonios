@@ -46,6 +46,8 @@ struct WebViewRecord {
     std::string title;
     std::vector<std::string> handlerNames;
     std::unordered_map<std::string, void *> handlers; // guest-retained WKScriptMessageHandler
+    std::vector<std::string> userScripts;
+    std::vector<std::string> customSchemes;
 };
 
 struct WebViewBridgeState {
@@ -54,8 +56,11 @@ struct WebViewBridgeState {
     uint32_t nextEvalId = 1;
     std::unordered_map<uint32_t, WebViewRecord> views;
     std::unordered_map<void *, uint32_t> viewIdByGuest;
-    // Handlers registered on a WKUserContentController before initWithFrame:configuration:
+    // Handlers & scripts registered on a WKUserContentController before initWithFrame:configuration:
     std::unordered_map<void *, std::unordered_map<std::string, void *>> handlersByController;
+    std::unordered_map<void *, std::vector<std::string>> scriptsByController;
+    // Custom URL schemes registered on a WKWebViewConfiguration before initWithFrame:configuration:
+    std::unordered_map<void *, std::vector<std::string>> schemesByConfig;
     std::unordered_map<uint32_t, void *> pendingEvalBlocks; // copied ObjC blocks
     std::deque<WebViewCommand> hostCommands;
     std::deque<WebViewHostEvent> guestEvents;

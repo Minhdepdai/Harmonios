@@ -99,6 +99,13 @@ uint32_t OpenDataParent(const HmCacheImage &image, std::string relative, int &pa
 
 uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor)
 {
+    if (!std::strcmp(guest, "/dev/urandom") || !std::strcmp(guest, "/dev/random") || !std::strcmp(guest, "/dev/null")) {
+        const char *dev = !std::strcmp(guest, "/dev/null") ? "/dev/null" : "/dev/urandom";
+        const int fd = open(dev, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return DarwinError(errno);
+        *descriptor = fd;
+        return 0;
+    }
     if (const char *relative = DataRelative(image, guest)) {
         return OpenBelow(image->dataRoot.c_str(), relative, flags | O_NONBLOCK, descriptor);
     }
@@ -121,7 +128,11 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         return OpenBelow(bundle, guest + bundleLength + (guest[bundleLength] == '/'),
             flags, descriptor);
     }
-    return OpenBelow(image->sysroot, guest + 1, flags, descriptor);
+    uint32_t err = OpenBelow(image->sysroot, guest + 1, flags, descriptor);
+    if (err == 2 && !std::strncmp(guest, "/usr/share/icu/", 15) && guest[15] != '\0') {
+        err = OpenBelow(image->sysroot, guest + 15, flags, descriptor);
+    }
+    return err;
 }
 
 void FillDarwinStat(const struct stat &info, uint8_t *output)
@@ -162,8 +173,8 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (!S_ISDIR(info.st_mode)) return 20;
     }
     if (const char *relative = DataRelative(image, path)) {
-        constexpr uint32_t commonFlags = 0x21100104;
-        constexpr uint32_t mutationFlags = 0x00000e0b;
+        constexpr uint32_t commonFlags = 0x29528134U;
+        constexpr uint32_t mutationFlags = 0x00000e0bU;
         if ((flags & ~(commonFlags | mutationFlags)) || (flags & 3) == 3) return 45;
         if (relative[strspn(relative, "/")] == '\0' && (flags & mutationFlags)) return 21;
         int native = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
@@ -175,9 +186,10 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (flags & 0x00100000) native |= O_DIRECTORY;
         return OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
     }
-    // O_CLOEXEC, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW and O_NONBLOCK
-    // are all compatible with this read-only, confined mount.
-    if (flags & ~0x21100104U) return 45;
+    // O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
+    // O_EVTONLY, O_NOCTTY, O_DSYNC and advisory lock flags are compatible with
+    // this read-only, confined mount.
+    if (flags & ~0x29528134U) return 45;
     int nativeFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
     if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
     int fd = -1;

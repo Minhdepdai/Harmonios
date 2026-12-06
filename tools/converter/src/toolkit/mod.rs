@@ -307,6 +307,7 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
         ),
         "prepare-ipa" => fixtures::prepare_ipa(a.get(1).map(Path::new)),
         "pack-probe" => fixtures::pack_probe(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),
+        "pack-cache-overlay" => fixtures::pack_cache_overlay(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),
         "pack-darwin-probe" => fixtures::darwin(Path::new(arg(&a, 1)?)),
         "make-bootstrap-fixture" => fixtures::bootstrap(
             Path::new(arg(&a, 1)?),

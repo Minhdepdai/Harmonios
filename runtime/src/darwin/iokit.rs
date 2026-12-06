@@ -91,6 +91,18 @@ fn matching(bytes: &[u8]) -> Option<Matching> {
                         | b"IOPMrootDomain\0"
                         | b"AppleMobileFileIntegrity"
                         | b"AppleMobileFileIntegrity\0"
+                        | b"AppleM2ScalerCSCDriver"
+                        | b"AppleM2ScalerCSCDriver\0"
+                        | b"AppleJPEGDriver"
+                        | b"AppleJPEGDriver\0"
+                        | b"AppleAVE2Driver"
+                        | b"AppleAVE2Driver\0"
+                        | b"AppleAVD"
+                        | b"AppleAVD\0"
+                        | b"AppleProResHW"
+                        | b"AppleProResHW\0"
+                        | b"IOMobileFramebuffer"
+                        | b"IOMobileFramebuffer\0"
                 ) {
                     return None;
                 }
@@ -502,6 +514,24 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     && !dictionary
                         .windows(b"AppleMobileFileIntegrity".len())
                         .any(|window| window == b"AppleMobileFileIntegrity")
+                    && !dictionary
+                        .windows(b"AppleM2ScalerCSCDriver".len())
+                        .any(|window| window == b"AppleM2ScalerCSCDriver")
+                    && !dictionary
+                        .windows(b"AppleJPEGDriver".len())
+                        .any(|window| window == b"AppleJPEGDriver")
+                    && !dictionary
+                        .windows(b"AppleAVE2Driver".len())
+                        .any(|window| window == b"AppleAVE2Driver")
+                    && !dictionary
+                        .windows(b"AppleAVD".len())
+                        .any(|window| window == b"AppleAVD")
+                    && !dictionary
+                        .windows(b"AppleProResHW".len())
+                        .any(|window| window == b"AppleProResHW")
+                    && !dictionary
+                        .windows(b"IOMobileFramebuffer".len())
+                        .any(|window| window == b"IOMobileFramebuffer")
                 {
                     return None;
                 }
@@ -1502,5 +1532,45 @@ mod tests {
         let mut changed = bytes;
         changed.extend([0; 4]);
         assert_eq!(matching(&changed), None);
+    }
+
+    #[test]
+    fn video_toolbox_scaler_matching_returns_not_found() {
+        let mut dict = Vec::new();
+        push_word(&mut dict, 0xd3);
+        push_word(&mut dict, 0x81000001);
+        text(&mut dict, 0x08000000, b"IOProviderClass\0");
+        text(&mut dict, 0x89000000, b"AppleM2ScalerCSCDriver\0");
+        assert_eq!(dict.len(), 0x38);
+        assert_eq!(matching(&dict), Some(Matching::default()));
+
+        let mut memory = [0u8; 1024];
+        let (process, io_main, reply, _) = setup(&mut memory);
+        memory.fill(0);
+        let total = 36 + dict.len();
+        memory[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        memory[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        memory[8..12].copy_from_slice(&io_main.to_le_bytes());
+        memory[12..16].copy_from_slice(&reply.to_le_bytes());
+        memory[20..24].copy_from_slice(&2880u32.to_le_bytes());
+        memory[24..32].copy_from_slice(&NDR);
+        memory[32..36].copy_from_slice(&(dict.len() as u32).to_le_bytes());
+        memory[36..36 + dict.len()].copy_from_slice(&dict);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                0x1513 | ((total as u64) << 32),
+                u64::from(io_main) | (u64::from(reply) << 32),
+                2880u64 << 32,
+                u64::from(reply) << 32,
+                96,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 32), Some(0xe000_02f0));
     }
 }

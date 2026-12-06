@@ -34,6 +34,9 @@ struct WebKitHookImps {
     void *origAddHandler = nullptr;
     void *origAddHandlerWorld = nullptr;
     void *origRemoveHandler = nullptr;
+    void *origAddUserScript = nullptr;
+    void *origRemoveAllUserScripts = nullptr;
+    void *origSetSchemeHandler = nullptr;
     void *scriptMessageClass = nullptr;
 };
 
@@ -235,12 +238,23 @@ uint32_t EnsureWebViewRegistered(GuestSessionState &session, GuestSceneCalls &ca
                 rec.handlers[name] = handler;
             }
         }
+        const auto sit = bridge.scriptsByController.find(ucc);
+        if (sit != bridge.scriptsByController.end()) {
+            rec.userScripts = sit->second;
+        }
+    }
+    if (config) {
+        const auto scit = bridge.schemesByConfig.find(config);
+        if (scit != bridge.schemesByConfig.end()) {
+            rec.customSchemes = scit->second;
+        }
     }
     bridge.viewIdByGuest[wv] = id;
     bridge.views[id] = std::move(rec);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
-        "Registered WKWebView id=%{public}u ptr=%{public}p handlers=%{public}zu",
-        id, wv, bridge.views[id].handlerNames.size());
+        "Registered WKWebView id=%{public}u ptr=%{public}p handlers=%{public}zu scripts=%{public}zu schemes=%{public}zu",
+        id, wv, bridge.views[id].handlerNames.size(), bridge.views[id].userScripts.size(),
+        bridge.views[id].customSchemes.size());
     return id;
 }
 
@@ -336,6 +350,78 @@ void HookRemoveScriptMessageHandler(void *self, void *sel, void *nameObj)
     if (gWebKitHooks.origRemoveHandler) {
         using Fn = void (*)(void *, void *, void *);
         reinterpret_cast<Fn>(gWebKitHooks.origRemoveHandler)(self, sel, nameObj);
+    }
+}
+
+void HookAddUserScript(void *self, void *sel, void *userScriptObj)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    if (self && userScriptObj) {
+        void *srcObj = calls.callObject(userScriptObj, "source");
+        const std::string src = GuestNSStringToUtf8(calls, srcObj);
+        if (!src.empty()) {
+            auto &bridge = CurrentSession().webViewBridge;
+            std::lock_guard<std::mutex> lock(bridge.mutex);
+            auto &vec = bridge.scriptsByController[self];
+            if (vec.size() < 32) {
+                vec.push_back(src);
+                for (auto &[id, rec] : bridge.views) {
+                    if (rec.userContentController == self) {
+                        rec.userScripts.push_back(src);
+                    }
+                }
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                "addUserScript ucc=%{public}p len=%{public}zu", self, src.size());
+        }
+    }
+    if (gWebKitHooks.origAddUserScript) {
+        using Fn = void (*)(void *, void *, void *);
+        reinterpret_cast<Fn>(gWebKitHooks.origAddUserScript)(self, sel, userScriptObj);
+    }
+}
+
+void HookRemoveAllUserScripts(void *self, void *sel)
+{
+    GuestX18Guard x18Guard;
+    if (self) {
+        auto &bridge = CurrentSession().webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.scriptsByController.erase(self);
+        for (auto &[id, rec] : bridge.views) {
+            if (rec.userContentController == self) {
+                rec.userScripts.clear();
+            }
+        }
+    }
+    if (gWebKitHooks.origRemoveAllUserScripts) {
+        using Fn = void (*)(void *, void *);
+        reinterpret_cast<Fn>(gWebKitHooks.origRemoveAllUserScripts)(self, sel);
+    }
+}
+
+void HookSetURLSchemeHandler(void *self, void *sel, void *handler, void *schemeObj)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    std::string scheme = GuestNSStringToUtf8(calls, schemeObj);
+    std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (self && !scheme.empty()) {
+        auto &bridge = CurrentSession().webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        auto &schemes = bridge.schemesByConfig[self];
+        if (std::find(schemes.begin(), schemes.end(), scheme) == schemes.end()) {
+            schemes.push_back(scheme);
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+            "setURLSchemeHandler cfg=%{public}p scheme=%{public}s handler=%{public}p",
+            self, scheme.c_str(), handler);
+    }
+    if (gWebKitHooks.origSetSchemeHandler) {
+        using Fn = void (*)(void *, void *, void *, void *);
+        reinterpret_cast<Fn>(gWebKitHooks.origSetSchemeHandler)(self, sel, handler, schemeObj);
     }
 }
 
@@ -632,6 +718,14 @@ void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
             "addScriptMessageHandler:contentWorld:name:", reinterpret_cast<void *>(&HookAddScriptMessageHandlerWorld));
         gWebKitHooks.origRemoveHandler = ReplaceMethod(calls, uccCls,
             "removeScriptMessageHandlerForName:", reinterpret_cast<void *>(&HookRemoveScriptMessageHandler));
+        gWebKitHooks.origAddUserScript = ReplaceMethod(calls, uccCls,
+            "addUserScript:", reinterpret_cast<void *>(&HookAddUserScript));
+        gWebKitHooks.origRemoveAllUserScripts = ReplaceMethod(calls, uccCls,
+            "removeAllUserScripts", reinterpret_cast<void *>(&HookRemoveAllUserScripts));
+    }
+    if (void *cfgCls = calls.getClass("WKWebViewConfiguration")) {
+        gWebKitHooks.origSetSchemeHandler = ReplaceMethod(calls, cfgCls,
+            "setURLSchemeHandler:forURLScheme:", reinterpret_cast<void *>(&HookSetURLSchemeHandler));
     }
 
     gWebKitHooks.origInitWithFrameConfig = ReplaceMethod(calls, wkCls,
@@ -882,6 +976,16 @@ std::string PollSessionWebViewsJson(GuestSessionState &session)
         for (size_t i = 0; i < rec.handlerNames.size(); ++i) {
             if (i) out.push_back(',');
             AppendJsonEscaped(out, rec.handlerNames[i]);
+        }
+        out += "],\"schemes\":[";
+        for (size_t i = 0; i < rec.customSchemes.size(); ++i) {
+            if (i) out.push_back(',');
+            AppendJsonEscaped(out, rec.customSchemes[i]);
+        }
+        out += "],\"userScripts\":[";
+        for (size_t i = 0; i < rec.userScripts.size(); ++i) {
+            if (i) out.push_back(',');
+            AppendJsonEscaped(out, rec.userScripts[i]);
         }
         out += "]}";
     }

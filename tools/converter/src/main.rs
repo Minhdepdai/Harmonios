@@ -248,6 +248,7 @@ fn main() {
         | "stage-system-resources"
         | "pack-cache-data"
         | "pack-objc-trampolines"
+        | "pack-cache-overlay"
         | "run-device"
         | "collect-device"
         | "audit-libsystem-shim"

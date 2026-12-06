@@ -7,15 +7,52 @@
 
 架构见 [v1 方案](docs/v1.md)。当前已打通 ArkUI → C++ → Rust、真机 Gate 0、Mach-O 签名 ELF 打包和原版 iOS dyld 引导，并持续补齐 MIG、XPC、Swift ABI 与图形输出。
 
-**最新进展（2026-10-28）：**
-- **宿主全屏表面已验证**：已有蓝色地球和 Hello World 测试画面来自宿主绘制，不能作为原版 SwiftUI 首帧证据。自动提交固定画面的路径已停用；显式宿主演示使用 `test-pixels` 来源。
-- **统一 Rust 工具链**：`harmonios` 负责 IPA 准备、AOT/缓存打包、签名构建、真机部署和报告采集。新 Gallery IPA 已进入 App 代码，仍在完善 ARM64/ARM64e ABI 边界。工具命令和迁移验证见 [工具链](docs/toolchain.md)。
-- **Specified 独立实例启动模式**：基于 `AbilityStage` 与 `SpecifiedAbility` 架构，实现任意 iOS App 独立窗口生命周期管理，主窗口全屏沉浸式无边框接管，支持系统原生侧滑全局返回手势。
-- **IPA 动态图标与元数据自适应解析**：`tools/converter` CLI 自动解析 `Info.plist` 与 IPA 内置资产，支持 Apple 专有 CgBI 优化 PNG 自动规整解码与实时展示，精准呈现 `版本号 · Bundle ID · 体积` 标准描述。
-- **OpenHarmony 标准 uiMaterial 沉浸式桌面**：
-  - 全英文界面（English UI）与暗色材质自适应。
-  - 纯色高反差 Apple 经典圆角矩形安装按钮（`#0A84FF`）。
-  - 双项悬浮胶囊圆角毛玻璃导航栏（`｜🏠 Home ｜ ⚙️ Settings｜`，28vp 药丸造型，`BlurStyle.Thin` 实时背板高斯模糊）。
+**最新进展（2026-12-06）：**
+- **零拷贝 Vulkan Swapchain + 原生 Kit 桥接**：CoreAnimation `CARenderer` 直接渲染至 `VK_OHOS_surface / VK_KHR_swapchain`；新增 `HarmoniosKits` 原生 NDK 桥接层（振动、音频、通知、定位、传感器、网络状态）与安全占位兼容层（CloudKit、Photos、LocalAuthentication、StoreKit、CoreBluetooth）。
+- **文字状态更新颠倒闪烁修复**：在 `scene_refresh.cpp` 中为脏层及时触发 `displayIfNeeded` 并在 `CATransaction flush` 后即时收口新生成的 `CABackingStore`/`CGImage`，彻底消除 SwiftUI `Text` 与 UIKit `UILabel` 状态刷新时的瞬间上下颠倒闪烁。
+- **第三方开源 IPA 批量实机验证**：在 MRT-AL10 真机上完成 27 款开源/工具类 IPA 与源码项目的安装与运行测试（详见下方兼容性总表与 [2026-12-06 实机实验记录](docs/ipa-suite-2026-12-06.md)）。
+- **宿主与工具链**：`tools/converter`（`harmonios`）统一负责 IPA 准备、内嵌 `@rpath` 框架 AOT 打包与预签名、真机部署和报告采集；支持 Specified 独立实例启动、CgBI 图标解析、崩溃日志查看与复制弹窗。
+
+---
+
+## IPA 兼容性测试总表
+
+以下为在 HarmonyOS 真机（MRT-AL10，当前验证运行时 `runtime-ipa45`）上实测的开源 iOS 应用与工具兼容性状态，均基于真机截屏与运行日志核验：
+
+> 状态说明：
+> - ✅ **完美运行**：真机冷启动零崩溃，原生 UI 与核心交互正常运行。
+> - 🟡 **部分运行**：完成打包安装并成功启动进入应用代码/渲染阶段，但受特定框架或子系统限制未达完整交互。
+> - ❌ **暂未支持**：受本地缓存缺页或打包安全校验阻塞，尚未完成启动运行。
+
+| 层级 | 应用 | 来源 | 兼容性状态 | 实测说明 |
+|---|---|---|---|---|
+| Level 1 | **SwiftUI Calculator** | [c12n/swiftui-calculator](https://github.com/c12n/swiftui-calculator) | ✅ 完美运行 | Liquid Glass 计算器完整渲染，`7 + 8 = 15` 交互与刷新正常（`88 frames`，零崩溃） |
+| Level 1 | **SwiftUI 2048** | [unixzii/SwiftUI-2048](https://github.com/unixzii/SwiftUI-2048) | ✅ 完美运行 | 4x4 棋盘完整渲染，滑动手势与方块合并正常（`65 frames`，零崩溃） |
+| Level 1 | **2048** | [LeTarrask/2048](https://github.com/LeTarrask/2048) | ✅ 完美运行 | 补齐 ICU 78 数据后滑动零崩溃持续运行（`92 frames`；注：`IsoRoundedBorder` 渐变描边叠加层存在灰框样式差异） |
+| Level 1 | **ToDoList** | [rursache/ToDoList](https://github.com/rursache/ToDoList) | ✅ 完美运行 | 补齐 `_SwiftData_SwiftUI` 缓存叠加与持久化 `NSUserDefaults` 桥接后，真实打开 `ToDoList.store` 并完整渲染 5-Tab（Inbox / Today / Upcoming / Settings / Search）界面与交互（`12 frames`，零崩溃） |
+| Level 2 | **LBox** | [Lolendor/LBox](https://github.com/Lolendor/LBox/releases) | ✅ 完美运行 | 完整渲染 Store / Apps / Download / Settings 4-Tab 界面与交互（`157 frames`，零崩溃） |
+| Level 2 | **Aidoku** | [Aidoku/Aidoku](https://github.com/Aidoku/Aidoku/releases) | ✅ 完美运行 | SQLite WAL `-shm` 与 CoreData 完整打通，5-Tab 漫画阅读器 UI 与交互正常（`216 frames`，零崩溃） |
+| Level 2 | **Feather** | [claration/feather](https://github.com/claration/feather/releases) | ✅ 完美运行 | CoreData 持久化加载正常，Sources / Library / Settings 3-Tab 原生 UI 完整渲染（`180 frames`，零崩溃） |
+| Level 2 | **iTorrent** | [XITRIX/iTorrent](https://github.com/XITRIX/iTorrent/releases) | ✅ 完美运行 | 含 `LibTorrent` / `OpenSSL` 等 6 个内嵌框架，暗色 UI 渲染正常且后台引擎线程稳定运行（零崩溃） |
+| Level 2 | **AppDB** | [n3d1117/appdb](https://github.com/n3d1117/appdb/releases) | ✅ 完美运行 | 37 个内嵌框架全部加载，5-Tab 界面与 Settings 交互正常（`11 frames`，零崩溃） |
+| Level 2 | **SideStore** | [SideStore/SideStore](https://github.com/SideStore/SideStore/releases) | ✅ 完美运行 | 补齐 Swift Concurrency 协作线程池（`WQ_FLAG_THREAD_COOPERATIVE` / `WQOPS_QUEUE_REQTHREADS2`）、`NSFileCoordinator` 进程内桥接、合成 `embedded.mobileprovision` 与叶节点 `endAppearanceTransition` 后，真实打开 `AltStore.sqlite` 并完整进入 5-Tab（News / Sources / Browse / My Apps / Settings）主界面（`245 frames`，零崩溃） |
+| Level 3 | **Pocket8** | [jevonlipsey/pico-ios](https://github.com/jevonlipsey/pico-ios/releases) | 🟡 部分运行 | 零崩溃拉起 `Capacitor` + `WKWebView -> ArkWeb` 并注册 `bridge` handler，支持基础 `WKURLSchemeHandler` 桥接，页面资源加载仍在完善 |
+| Level 3 | **Mirarr** | [mirarr-app/mirarr](https://github.com/mirarr-app/mirarr/releases) | 🟡 部分运行 | 完整跑通 Flutter + Dart AOT + Storyboard + Vulkan `MTLDevice`，受上游只读依赖 `external_refs/metal2vulkan` 报 `Container(BadTag)` 阻塞 Impeller 着色器编译 |
+| Level 3 | **Spotube 5 (Flutter)** | [team-spotube/spotube](https://github.com/team-spotube/spotube/releases/tag/v5.1.2) | 🟡 部分运行 | 47 个内嵌框架加载成功并跑通 Flutter 全栈，零崩溃，与 Mirarr 同阻塞于 `metal2vulkan` `Container(BadTag)` |
+| Level 3 | **Spotube 6 (KMP)** | [team-spotube/spotube](https://github.com/team-spotube/spotube/releases/tag/v6.1.0) | 🟡 部分运行 | 已创建 `UIWindow` 且主线程零崩溃，受后台 `libdispatch` workqueue 线程中断阻塞初始化 |
+| Level 3 | **Delta** | [rileytestut/Delta](https://github.com/rileytestut/Delta/releases) | 🟡 部分运行 | 通过海量 ObjC 类打包与 BKHID 激活进入 `AppCode`，受后台 `libdispatch` manager 锁断言阻塞场景创建 |
+| Level 3 | **Yattee** | [yattee/yattee](https://github.com/yattee/yattee/releases) | 🟡 部分运行 | 28 个音视频/着色器框架加载并进入 `AppCode`，早期 `CloudKit` 路径触发 `abort()`（待补测 `HarmoniosKits` 占位层） |
+| Level 4 | **iSH** | [ish-app/ish](https://github.com/ish-app/ish/releases) | 🟡 部分运行 | 通过 App Group 回退进入 `AppCode`，`-[Roots init]` 归档导入失败导致 `defaultRoot == nil` |
+| Level 4 | **PPSSPP** | [hrydgard/ppsspp](https://github.com/hrydgard/ppsspp/releases) | 🟡 部分运行 | 成功加载 `libMoltenVK.dylib` 并拉起多个模拟器后台线程（零崩溃），主线程等待图形后端初始化 |
+| Level 4 | **PojavLauncher** | [PojavLauncherTeam/PojavLauncher_iOS](https://github.com/PojavLauncherTeam/PojavLauncher_iOS/releases) | 🟡 部分运行 | 21 个框架（含 `MetalANGLE` / OpenJDK）加载并进入 `AppCode`（零崩溃，停留在启动期等待） |
+| Level 4 | **Reynard Browser** | [minh-ton/reynard-browser](https://github.com/minh-ton/reynard-browser/releases) | 🟡 部分运行 | 支持无后缀 230 MB `Frameworks/XUL` 打包并映射 `GeckoView`，动态库初始化期触发 `SIGSEGV` |
+| Level 4 | **UTM SE** | [utmapp/UTM](https://github.com/utmapp/UTM/releases) | 🟡 部分运行 | 全部 56 个 QEMU/GStreamer 框架完成打包安装与加载，框架静态 constructor 触发 `abort()` |
+| Level 4 | **LiveContainer** | [LiveContainer/LiveContainer](https://github.com/LiveContainer/LiveContainer/releases) | 🟡 部分运行 | 打包安装成功，dyld 补丁/JIT 注入 constructor 触发 `abort()`（宿主崩溃日志弹窗可正常捕获并复制） |
+| Level 4 | **Code App** | [thebaselab/codeapp](https://github.com/thebaselab/codeapp/releases) | ❌ 暂未支持 | IPA 内置工具链 ZIP 含 POSIX 符号链接成员，被转换器安全策略拒绝暂存 |
+| 工具 / 其他 | **Filza (NoURLScheme 4.0.2)** | [TIGI Software (Filza)](https://www.tigisoftware.com/default/?p=439) | ✅ 完美运行 | 文件浏览、底部 5 项工具栏图标、设置页 SafeArea 正常渲染与交互（`11 frames`，零崩溃） |
+| 工具 / 其他 | **Breeze** | [breeze-project-org/Breeze](https://github.com/breeze-project-org/Breeze/releases) | 🟡 部分运行 | 9 个 Flutter 框架跑通至 `metal2vulkan` `Container(BadTag)`，零崩溃 |
+| 工具 / 其他 | **TwinDesk** | [InukaAsith/TwinDesk](https://github.com/InukaAsith/TwinDesk/releases) | 🟡 部分运行 | 打包安装并启动，`_PhotosUI_SwiftUI` 初始化抛出 ObjC 异常 |
+| 工具 / 其他 | **MusicDL** | [guohuiyuan/go-music-dl](https://github.com/guohuiyuan/go-music-dl/releases) | 🟡 部分运行 | 支持 Fat/Universal Mach-O 切片签名并进入 `AppCode`，旧版 Go 1.12 runtime `tlsg` 扫描触发 `SIGSEGV` |
 
 ---
 

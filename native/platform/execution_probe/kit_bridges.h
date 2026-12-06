@@ -1,0 +1,14 @@
+#pragma once
+
+namespace hm::probe {
+
+struct GuestSceneCalls;
+
+// Installs HarmonyOS-backed Kit bridges (Haptics, AVAudioSession, UserNotifications,
+// CoreLocation, CoreMotion, Network Reachability) and safe non-crashing placeholders
+// for daemon-dependent Apple Kits (CloudKit, Photos, LocalAuthentication, StoreKit,
+// CoreBluetooth, CoreData/NSPersistentCloudKitContainer). Safe to call repeatedly as
+// frameworks load lazily.
+void EnsureKitBridgesInstalled(GuestSceneCalls &calls);
+
+} // namespace hm::probe

@@ -4,7 +4,7 @@
 
 use super::{macho, Result};
 use crate::sha256::sha256_hex;
-use crate::unpacker::{extract_bundle_to_dir, normalize_png_if_cgbi, unpack_ipa};
+use crate::unpacker::{extract_bundle_to_dir, unpack_ipa};
 use harmonios_runtime::macho as rt_macho;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -356,46 +356,7 @@ fn detect_macho_platform(bytes: &[u8], slice_offset: usize) -> (String, bool) {
 }
 
 fn find_icon_png_in_app_dir(app_dir: &Path, preferred: Option<&str>) -> Option<Vec<u8>> {
-    let mut candidates = Vec::new();
-    if let Some(p) = preferred {
-        candidates.push(app_dir.join(p));
-    }
-    if let Ok(rd) = fs::read_dir(app_dir) {
-        let mut pngs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.ends_with(".png") && n.to_ascii_lowercase().contains("icon"))
-            })
-            .collect();
-        pngs.sort_by_key(|p| std::cmp::Reverse(p.metadata().map(|m| m.len()).unwrap_or(0)));
-        candidates.extend(pngs);
-    }
-    for cand in candidates {
-        if !cand.is_file() {
-            continue;
-        }
-        // Normalize CgBI PNG in a temp copy so we never mutate the user's original `.app`
-        let tmp = std::env::temp_dir().join(format!(
-            "hm-icon-{}-{}.png",
-            std::process::id(),
-            cand.file_name().and_then(|n| n.to_str()).unwrap_or("icon")
-        ));
-        if fs::copy(&cand, &tmp).is_ok() {
-            normalize_png_if_cgbi(&tmp);
-            let bytes = fs::read(&tmp).ok();
-            let _ = fs::remove_file(&tmp);
-            if let Some(b) = bytes {
-                if b.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    return Some(b);
-                }
-            }
-        }
-    }
-    None
+    crate::unpacker::select_best_icon_from_app_dir(app_dir, preferred).map(|(_, bytes)| bytes)
 }
 
 /// Inspect an `.ipa`, `.tipa` (AirDrop-friendly IPA), or `.app` bundle without modifying it.
@@ -766,14 +727,17 @@ pub fn repack_guest_hap(
                     ab["name"] = json!(new_ability);
                 }
             }
-            let meta_val = json!({
+            let mut meta_obj = json!({
                 "abilityName": new_ability,
                 "bundleId": inspected.bundle_id,
                 "moduleName": new_module,
                 "name": inspected.name,
                 "version": inspected.version,
-            })
-            .to_string();
+            });
+            if icon_png.is_some() {
+                meta_obj["icon"] = json!("target/icon.png");
+            }
+            let meta_val = meta_obj.to_string();
             mj["module"]["metadata"] = json!([{
                 "name": "harmonios.guest",
                 "value": meta_val,
@@ -813,6 +777,7 @@ pub fn repack_guest_hap(
             out_zip.start_file(&name, opts).map_err(|e| e.to_string())?;
             out_zip.write_all(&patched).map_err(|e| e.to_string())?;
         } else if (name == "resources/base/media/foreground.png"
+            || name == "resources/base/media/background.png"
             || name == "resources/base/media/startIcon.png")
             && icon_png.is_some()
         {
@@ -865,7 +830,17 @@ pub fn repack_guest_hap(
         .map_err(|e| e.to_string())?;
     out_zip.write_all(&exec_bytes).map_err(|e| e.to_string())?;
 
-    let target_manifest = json!({
+    if let Some(ref icon_bytes) = icon_png {
+        out_zip
+            .start_file(
+                "resources/rawfile/target/icon.png",
+                FileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .map_err(|e| e.to_string())?;
+        out_zip.write_all(icon_bytes).map_err(|e| e.to_string())?;
+    }
+
+    let mut target_manifest = json!({
         "name": inspected.name,
         "bundleId": inspected.bundle_id,
         "minimumOS": inspected.minimum_os,
@@ -876,6 +851,9 @@ pub fn repack_guest_hap(
         "bundleDirectory": format!("{}.app", inspected.name),
         "bundleFiles": bundle_files,
     });
+    if icon_png.is_some() {
+        target_manifest["icon"] = json!("target/icon.png");
+    }
     let manifest_bytes = serde_json::to_vec_pretty(&target_manifest).map_err(|e| e.to_string())?;
     out_zip
         .start_file(

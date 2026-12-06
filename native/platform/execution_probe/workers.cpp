@@ -210,7 +210,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             const uint64_t flags = (workloopUpcall ? (0x00400000 | 0x00080000) :
                 anonymousEvent ? (0x00100000 | 0x00080000) : 0) | 0x00200000 | 0x00040000 |
                 0x00004000 | qos | (initialized ? 0x00020000 : 0) |
-                ((priority & 0x80000000U) ? 0x00010000 : 0);
+                ((priority & 0x80000000U) ? 0x00010000 : 0) |
+                ((priority & 0x08000000U) ? 0x01000000 : 0);
             ++worker.calls;
             if (!eventUpcall) ++worker.rootCalls;
             if (sigsetjmp(jump, 1) == 0) {

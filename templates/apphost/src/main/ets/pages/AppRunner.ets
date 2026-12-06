@@ -92,6 +92,8 @@ interface WebViewSnapshot {
   h: number;
   visible: boolean;
   handlers: string[];
+  schemes?: string[];
+  userScripts?: string[];
 }
 
 interface WebViewCommand {
@@ -130,6 +132,8 @@ class HostWebViewOverlay {
   attached: boolean = false;
   hasLoaded: boolean = false;
   handlers: string[] = [];
+  schemes: string[] = [];
+  userScripts: string[] = [];
   pendingCommands: WebViewCommand[] = [];
   controller: webview.WebviewController = new webview.WebviewController();
 
@@ -146,16 +150,21 @@ function buildWebKitBridgeShim(handlers: string[]): string {
     `if(window.__hmBridge&&window.__hmBridge.post){window.__hmBridge.post(n,j);}}catch(e){}}};})(names[i]);}})();`;
 }
 
-function injectShimIntoHtml(html: string, handlers: string[]): string {
-  const tag = `<script>${buildWebKitBridgeShim(handlers)}</script>`;
+function injectShimIntoHtml(html: string, handlers: string[], userScripts: string[] = []): string {
+  let scripts = `<script>${buildWebKitBridgeShim(handlers)}</script>`;
+  for (const s of userScripts) {
+    if (s && s.length > 0) {
+      scripts += `<script>${s}</script>`;
+    }
+  }
   const headIdx = html.search(/<head(\s[^>]*)?>/i);
   if (headIdx >= 0) {
     const closeIdx = html.indexOf('>', headIdx);
     if (closeIdx >= 0) {
-      return html.slice(0, closeIdx + 1) + tag + html.slice(closeIdx + 1);
+      return html.slice(0, closeIdx + 1) + scripts + html.slice(closeIdx + 1);
     }
   }
-  return tag + html;
+  return scripts + html;
 }
 
 @Component
@@ -174,6 +183,11 @@ struct HostWebViewItem {
     if (!this.item.attached) return;
     try {
       this.item.controller.runJavaScript(buildWebKitBridgeShim(this.item.handlers)).catch(() => {});
+      for (const s of this.item.userScripts) {
+        if (s && s.length > 0) {
+          this.item.controller.runJavaScript(s).catch(() => {});
+        }
+      }
     } catch (_) {}
   }
 
@@ -510,7 +524,7 @@ struct AppRunner {
       if (cmd.op === 'loadHtml') {
         item.hasLoaded = true;
         const baseUrl = cmd.arg2 && cmd.arg2.length > 0 ? cmd.arg2 : 'https://harmonios.local/';
-        const html = injectShimIntoHtml(cmd.arg1 || '', item.handlers);
+        const html = injectShimIntoHtml(cmd.arg1 || '', item.handlers, item.userScripts);
         item.controller.loadData(html, 'text/html', 'UTF-8', baseUrl, baseUrl);
       } else if (cmd.op === 'loadUrl') {
         item.hasLoaded = true;
@@ -585,6 +599,14 @@ struct AppRunner {
             existing.controller.runJavaScript(buildWebKitBridgeShim(existing.handlers)).catch(() => {});
           } catch (_) {}
         }
+      }
+      const nextSchemes = snap.schemes ?? [];
+      if (JSON.stringify(existing.schemes) !== JSON.stringify(nextSchemes)) {
+        existing.schemes = nextSchemes.slice();
+      }
+      const nextUserScripts = snap.userScripts ?? [];
+      if (JSON.stringify(existing.userScripts) !== JSON.stringify(nextUserScripts)) {
+        existing.userScripts = nextUserScripts.slice();
       }
     }
     const filtered = nextList.filter((v) => activeIds.has(v.id));

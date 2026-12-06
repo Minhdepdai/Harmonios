@@ -612,6 +612,42 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && state.pc == gBase + 0x2eb069c4ULL &&
+            (state.regs[8] == 0 || state.regs[8] >= 0xfffffffffffffff0ULL)) {
+            // libdispatch _dispatch_lane_serial_drain reads TSD[27] (DISPATCH_WLH_ANON = -4)
+            // on a dynamic bsdthread_create pthread and executes `ldr x0, [x8, #48]; cbz x0, exit`.
+            // Zero x0 and advance past the load so the worker exits cleanly instead of faulting.
+            static std::atomic<int> wlhLogs {0};
+            if (wlhLogs.fetch_add(1, std::memory_order_relaxed) < 3) {
+                uint64_t fp = state.regs[29], f[6] {};
+                for (int i = 0; i < 6 && fp >= 0x10000ULL && !(fp & 7); ++i) {
+                    uint64_t pair[2] {};
+                    if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(pair), sizeof(pair))) break;
+                    f[i] = hm_pac_strip_instruction(pair[1]);
+                    if (pair[0] <= fp) break;
+                    fp = pair[0];
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "libdispatch WLH_ANON 0x2eb069c4 recovered lrOff=0x%{public}llx x20=0x%{public}llx f0=0x%{public}llx f1=0x%{public}llx f2=0x%{public}llx f3=0x%{public}llx",
+                    (unsigned long long)(state.regs[30] - gBase), (unsigned long long)state.regs[20],
+                    (unsigned long long)(f[0] - gBase), (unsigned long long)(f[1] - gBase),
+                    (unsigned long long)(f[2] - gBase), (unsigned long long)(f[3] - gBase));
+            }
+            state.regs[0] = 0;
+            state.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && state.pc == gBase + 0x2eaf8744ULL &&
+            (state.regs[8] == 0 || state.regs[8] >= 0xfffffffffffffff0ULL)) {
+            // libdispatch _dispatch_lane_serial_drain WLH priority check reads TSD[27]
+            // (DISPATCH_WLH_ANON = -4) when draining a workloop queue on a root-queue worker.
+            // Jump to 0x2eaf8758 (the exact branch target of `tbz w21, #0x14, 0x2eaf8758`)
+            // so the serial drain continues cleanly.
+            state.pc = gBase + 0x2eaf8758ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
     if (number == SIGTRAP && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;

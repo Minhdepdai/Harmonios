@@ -1,6 +1,10 @@
 #include "scene.h"
+#if defined(__linux__) || defined(__OHOS__)
+#include <sys/syscall.h>
+#endif
 #include "webkit_bridge.h"
 #include "jsvm_bridge.h"
+#include "kit_bridges.h"
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
 #include "render_server.h"
@@ -594,6 +598,9 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 auto *previousWorkspaceProbe = activeProbe;
                 if (sigsetjmp(workspaceJump, 1) == 0) {
                     activeProbe = &workspaceJump;
+                    StartSamplerWatchdog();
+                    gSamplerTid.store(static_cast<pid_t>(syscall(SYS_gettid)), std::memory_order_release);
+                    MarkSamplerProgress();
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Workspace createScene begin");
                     using Dlsym = void *(*)(void *, const char *);
                     const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
@@ -1111,6 +1118,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         }
                         EnsureWebKitBridgeInstalled(*this);
                         EnsureJsvmBridgeInstalled(*this);
+                        EnsureKitBridgesInstalled(*this);
                         if (!hasExistingWindow && curDelegate && respondsToSelector(getObjectClass(curDelegate), selector("scene:willConnectToSession:options:"))) {
                             void *earlyContext = callObject(getClass("CAContext"), "localContext");
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
@@ -1230,8 +1238,40 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Calling _finishSceneConnection");
                         uiSnapshot.stage = 29;
-                        callObject(scene, "_finishSceneConnection");
-                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_finishSceneConnection done");
+                        bool finishConnectionFaulted = false;
+                        {
+                            sigjmp_buf finishJump;
+                            auto *prevFinishProbe = activeProbe;
+                            if (sigsetjmp(finishJump, 1) == 0) {
+                                activeProbe = &finishJump;
+                                callObject(scene, "_finishSceneConnection");
+                                activeProbe = prevFinishProbe;
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "_finishSceneConnection done");
+                            } else {
+                                activeProbe = prevFinishProbe;
+                                finishConnectionFaulted = true;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "_finishSceneConnection faulted; continuing scene activation");
+                            }
+                        }
+                        if (finishConnectionFaulted && curDelegate) {
+                            sigjmp_buf fgJump;
+                            auto *prevFgProbe = activeProbe;
+                            if (sigsetjmp(fgJump, 1) == 0) {
+                                activeProbe = &fgJump;
+                                if (lookup(curDelegate, "sceneWillEnterForeground:")) {
+                                    callObjects(curDelegate, "sceneWillEnterForeground:", scene);
+                                }
+                                if (lookup(curDelegate, "sceneDidBecomeActive:")) {
+                                    callObjects(curDelegate, "sceneDidBecomeActive:", scene);
+                                }
+                                activeProbe = prevFgProbe;
+                            } else {
+                                activeProbe = prevFgProbe;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "Fallback sceneWillEnterForeground/sceneDidBecomeActive faulted; continuing");
+                            }
+                        }
                         if (rendersLocally) {
                             auto &owner = CurrentSession();
                             bool visible;

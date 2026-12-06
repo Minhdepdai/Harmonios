@@ -1,6 +1,7 @@
 #include "scene.h"
 #include "webkit_bridge.h"
 #include "jsvm_bridge.h"
+#include "kit_bridges.h"
 #include "../guest_registry.h"
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
@@ -692,8 +693,9 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
     calls.callObjects(layer, "renderInContext:", target->context);
     raster.restore(target->context);
+    void *pixels = raster.data ? raster.data(target->context) : nullptr;
     if (raster.conversions.load(std::memory_order_relaxed) < 16) {
-        const auto *data = raster.data ? static_cast<const uint8_t *>(raster.data(target->context)) : nullptr;
+        const auto *data = static_cast<const uint8_t *>(pixels);
         const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
         raster.lastPixelHash.store(hash, std::memory_order_relaxed);
         // Which way up are the glyphs? For a line of text the ink is denser at
@@ -727,40 +729,16 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
             (unsigned long long)leftInk, (unsigned long long)rightInk);
     }
 
+    // renderInContext: draws into the bottom-left CGBitmapContext in layer
+    // coordinates, producing rows that already match UIKit/SwiftUI's
+    // contentsAreFlipped=YES convention. Install the CGImage snapshot with
+    // actions disabled so CoreAnimation never cross-fades the backing store.
     void *image = raster.createImage(target->context);
     if (!image) return false;
-    // CoreAnimation decides whether to flip a CGImage for a layer by asking the
-    // layer, so the value of contentsAreFlipped on this host-written image is
-    // what would turn a correctly rasterised block upside down. Nothing in this
-    // file reads it on the raster path, so print it once per layer geometry
-    // alongside the class name to see whether the label path differs from the
-    // title path, which renders upright.
     {
-        static std::atomic<unsigned> flipLogs {0};
-        if (flipLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
-            uint8_t flipped = 0;
-            if (calls.lookup(layer, "contentsAreFlipped"))
-                flipped = static_cast<uint8_t>(calls.callCount(layer, "contentsAreFlipped"));
-            const char *cls = calls.getClassName(calls.getObjectClass(layer));
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Raster layer class=%{public}s contentsAreFlipped=%{public}u %{public}zux%{public}zu",
-                cls ? cls : "?", unsigned(flipped), width, height);
-        }
+        WithoutLayerActions actions(calls);
+        calls.callObjects(layer, "setContents:", image);
     }
-    // The raster above is drawn the right way up - the ink profile puts it in
-    // bands three to eight and the rows read in order - but this layer answers
-    // contentsAreFlipped with yes, so CoreAnimation flips it again on the way to
-    // the screen and the letterforms come out mirrored. The rows this host
-    // writes are already oriented the way the layer wants, so clear the flag for
-    // this write.
-    {
-        if (calls.lookup(layer, "setContentsAreFlipped:")) {
-            using SetBool = void (*)(void *, void *, uint8_t);
-            auto *implementation = reinterpret_cast<SetBool>(calls.lookup(layer, "setContentsAreFlipped:"));
-            implementation(layer, calls.selector("setContentsAreFlipped:"), 0);
-        }
-    }
-    calls.callObjects(layer, "setContents:", image);
     const bool prepared = RememberPreparedGuestImage(calls, layer, image);
     raster.release(image); // CALayer owns the snapshot; context stays reusable.
     didRasterize = true;
@@ -1721,6 +1699,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     updateLayer(view, true);
     EnsureWebKitBridgeInstalled(*this);
     EnsureJsvmBridgeInstalled(*this);
+    EnsureKitBridgesInstalled(*this);
     SyncWebViewGeometries(session, *this, window);
     // A guest tap may have mutated SwiftUI state through a control callback.
     // Drag the changed host view and its SwiftUI children through layout once,
@@ -2004,7 +1983,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 frame.size.width, frame.size.height, callCount(current, "isHidden"),
                 getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
         }
-        if (!skipDisplayDeferred &&
+        const bool dirtyNow = dirty || (needs && needs(current, selNeedsDisplay));
+        if ((dirtyNow || !skipDisplayDeferred) &&
                 performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
             updateLayer(current, false);
         if (text && session.sceneLayerAudits.fetch_add(1, std::memory_order_relaxed) < 16) {
@@ -2039,7 +2019,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *leafContents = callObjectFast(current, layerCls, selContents);
             prefetchedContents = leafContents;
             hasPrefetchedContents = true;
-            if (!dirty && leafContents && leafContents == prevPreparedContents) {
+            if (!dirtyNow && leafContents && leafContents == prevPreparedContents) {
                 // Already verified/rasterized immutable CGImage from a prior pass.
                 finalPreparedContents = leafContents;
             } else {
@@ -2354,6 +2334,57 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             session.presentSlot.inFlight.load(std::memory_order_acquire) < 2))) {
         RenderPerformancePhase flush("flush");
         callObject(getClass("CATransaction"), "flush");
+        // SwiftUI commit handlers and layout-triggered display callbacks run
+        // inside CATransaction flush and can populate fresh CABackingStore or
+        // CGImage contents right before CARenderer renders. If CARenderer sees
+        // a raw CABackingStore for even one frame, Text layers flash upside
+        // down until the next frame rasterizes them. Catch any newly updated
+        // backing stores immediately before rendering and flush once more.
+        bool postFlushUpdated = false;
+        const auto finalizePostFlush = [&](auto &self, void *cur) -> void {
+            if (!cur) return;
+            void *const cls = getObjectClass(cur);
+            void *children = callObjectFast(cur, cls, selSublayers);
+            void *childrenCls = children ? getObjectClass(children) : nullptr;
+            const auto count = children ? callCountFast(children, childrenCls, selCount) : 0;
+            void *c = callObjectFast(cur, cls, selContents);
+            if (c) {
+                const auto it = lastWindowFrames.find(cur);
+                const bool unchanged = (it != lastWindowFrames.end() && it->second.preparedContents == c);
+                if (!unchanged) {
+                    void *del = callObjectFast(cur, cls, selDelegate);
+                    const char *lcls = getClassName(cls);
+                    void *prefetched = c;
+                    bool hasPrefetched = true;
+                    PrepareGuestImageLayer(*this, cur, del, lcls, prefetched, hasPrefetched);
+                    bool didRast = false;
+                    if (!count) {
+                        RasterizeBackingStore(*this, cur, didRast, prefetched, hasPrefetched);
+                    }
+                    void *after = didRast ? callObjectFast(cur, cls, selContents) : prefetched;
+                    if (after != c || didRast) {
+                        postFlushUpdated = true;
+                        anyDirty = true;
+                    }
+                    if (it != lastWindowFrames.end()) {
+                        it->second.preparedContents = after;
+                    }
+                }
+            }
+            if (count) {
+                using SubscriptFn = void *(*)(void *, void *, void *);
+                const auto subscriptFn = reinterpret_cast<SubscriptFn>(lookupClassSelector(childrenCls, selSubscript));
+                if (subscriptFn) {
+                    for (unsigned long idx = 0; idx < count; ++idx) {
+                        self(self, subscriptFn(children, selSubscript, reinterpret_cast<void *>(idx)));
+                    }
+                }
+            }
+        };
+        finalizePostFlush(finalizePostFlush, layer);
+        if (postFlushUpdated) {
+            callObject(getClass("CATransaction"), "flush");
+        }
     }
     const auto flushDone = std::chrono::steady_clock::now();
     const auto priorPaints = session.scenePaints.load(std::memory_order_relaxed);

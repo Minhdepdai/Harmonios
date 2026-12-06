@@ -240,7 +240,20 @@ fn stage_bundle(
     super::macho::ensure_embedded_dylibs_signed(&imported);
     let binary = read(&imported.join(exe))?;
     write(&target.join("executable"), &binary)?;
-    let manifest = serde_json::json!({"name":get("CFBundleDisplayName").or_else(||get("CFBundleName")).unwrap_or(exe),"bundleId":get("CFBundleIdentifier").ok_or("missing bundle ID")?,"executable":exe,"version":get("CFBundleShortVersionString").unwrap_or("unknown"),"minimumOS":get("MinimumOSVersion").unwrap_or("unknown"),"sdk":get("DTSDKName").unwrap_or("unknown"),"sha256":hash(&binary),"sourceIPA":source.canonicalize().map_err(|e|e.to_string())?,"bundleDirectory":dir.to_string_lossy(),"bundleFiles":files});
+    let icon_path = target.join("icon.png");
+    let icon_entry = if let Some((_, icon_bytes)) =
+        crate::unpacker::select_best_icon_from_app_dir(&staged, None)
+    {
+        write(&icon_path, &icon_bytes)?;
+        Some("target/icon.png")
+    } else {
+        let _ = std::fs::remove_file(&icon_path);
+        None
+    };
+    let mut manifest = serde_json::json!({"name":get("CFBundleDisplayName").or_else(||get("CFBundleName")).unwrap_or(exe),"bundleId":get("CFBundleIdentifier").ok_or("missing bundle ID")?,"executable":exe,"version":get("CFBundleShortVersionString").unwrap_or("unknown"),"minimumOS":get("MinimumOSVersion").unwrap_or("unknown"),"sdk":get("DTSDKName").unwrap_or("unknown"),"sha256":hash(&binary),"sourceIPA":source.canonicalize().map_err(|e|e.to_string())?,"bundleDirectory":dir.to_string_lossy(),"bundleFiles":files});
+    if let Some(icon) = icon_entry {
+        manifest["icon"] = serde_json::json!(icon);
+    }
     write_json(&target.join("manifest.json"), &manifest)?;
     println!("{}", serde_json::to_string_pretty(&manifest).unwrap());
     Ok(())
@@ -459,6 +472,70 @@ pub fn bootstrap(out: &Path, clang: &str, objcopy: &str) -> Result<()> {
     b.extend(payload);
     b[..header.len()].copy_from_slice(&header);
     write(&out.join("bootstrap.macho"), b)
+}
+
+pub fn pack_cache_overlay(subcache: &Path, out_dir: &Path) -> Result<()> {
+    use std::io::Seek as _;
+    const FILE_OFF: u64 = 0x5ed_0000;
+    const LEN: usize = 0x2_8000;
+    const HEADER_OFF: usize = 0x2000;
+    const TEXT_OFF: usize = 0x3830;
+    const TEXT_LEN: usize = 0x1_d584;
+
+    let mut file = std::fs::File::open(subcache)
+        .map_err(|e| format!("open subcache {}: {e}", subcache.display()))?;
+    file.seek(std::io::SeekFrom::Start(FILE_OFF))
+        .map_err(|e| format!("seek subcache: {e}"))?;
+    let mut buf = vec![0u8; LEN];
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read subcache overlay: {e}"))?;
+    let magic = u32::from_le_bytes(buf[HEADER_OFF..HEADER_OFF + 4].try_into().unwrap());
+    if magic != 0xfeed_facf {
+        return Err(format!(
+            "unexpected _SwiftData_SwiftUI Mach-O magic: {magic:#x}"
+        ));
+    }
+    let probe_word = u32::from_le_bytes(buf[0x1_2ba4..0x1_2ba8].try_into().unwrap());
+    if probe_word == 0 {
+        return Err(format!(
+            "subcache {} has zero-punched _SwiftData_SwiftUI __text pages",
+            subcache.display()
+        ));
+    }
+    let mut rewritten = 0usize;
+    let mut off = TEXT_OFF;
+    while off + 4 <= TEXT_OFF + TEXT_LEN {
+        let word = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        if super::pacstrip::may_contain_pac(word) {
+            let (replacement, _class) = super::pacstrip::rewrite_word(word);
+            if let Some(new_word) = replacement {
+                buf[off..off + 4].copy_from_slice(&new_word.to_le_bytes());
+                rewritten += 1;
+            }
+        }
+        off += 4;
+    }
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("create overlay out dir {}: {e}", out_dir.display()))?;
+    let bin_path = out_dir.join("swiftdata_overlay.bin");
+    write(&bin_path, &buf)?;
+    let bin_abs = std::fs::canonicalize(&bin_path).unwrap_or(bin_path);
+    let asm = format!(
+        ".section .text.hm_cache_overlay,\"ax\",%progbits\n\
+         .p2align 14\n\
+         .global hm_swiftdata_overlay_begin\n\
+         .hidden hm_swiftdata_overlay_begin\n\
+         hm_swiftdata_overlay_begin:\n\
+         .incbin \"{}\"\n\
+         .global hm_swiftdata_overlay_end\n\
+         .hidden hm_swiftdata_overlay_end\n\
+         hm_swiftdata_overlay_end:\n\
+         /* rewritten_pac_words={} */\n",
+        bin_abs.display(),
+        rewritten
+    );
+    write(&out_dir.join("swiftdata_overlay.S"), asm)?;
+    Ok(())
 }
 
 #[cfg(test)]

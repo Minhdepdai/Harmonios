@@ -32,6 +32,10 @@ const EV_RECEIPT: u16 = 0x0040;
 const EV_ONESHOT: u16 = 0x0010;
 const EV_ERROR: u16 = 0x4000;
 
+const EVFILT_READ: i16 = -1;
+const EVFILT_WRITE: i16 = -2;
+const EVFILT_VNODE: i16 = -4;
+const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
 const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
@@ -186,7 +190,11 @@ impl UserNote {
         let filter = i16::from_le_bytes(bytes[8..10].try_into().ok()?);
         if !matches!(
             filter,
-            EVFILT_SIGNAL
+            EVFILT_READ
+                | EVFILT_WRITE
+                | EVFILT_VNODE
+                | EVFILT_PROC
+                | EVFILT_SIGNAL
                 | EVFILT_TIMER
                 | EVFILT_MACHPORT
                 | EVFILT_USER
@@ -234,9 +242,7 @@ impl State {
 
     fn apply_timer(&self, process: &Process, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
         let note = UserNote::from_bytes(event).ok_or(ENOTSUP)?;
-        if note.fflags & NOTE_ABSOLUTE != 0 && note.fflags & NOTE_MACHTIME == 0 {
-            return Err(ENOTSUP);
-        }
+        let wall_absolute = note.fflags & NOTE_ABSOLUTE != 0 && note.fflags & NOTE_MACHTIME == 0;
         let existing = self.timers.iter().position(|timer| {
             timer.state.load(Ordering::Acquire) & TIMER_USED != 0
                 && timer.ident.load(Ordering::Acquire) == note.ident
@@ -264,9 +270,15 @@ impl State {
         if note.flags & EV_ADD != 0 && note.data > i64::MAX as u64 {
             return Err(EINVAL);
         }
-        let interval = scale_interval(note.data as i64, note.fflags)?;
+        let interval = scale_interval(note.data as i64, note.fflags & !NOTE_ABSOLUTE)?;
         let now = clock_now(process)?;
-        let deadline = if note.fflags & NOTE_ABSOLUTE != 0 {
+        let deadline = if wall_absolute {
+            let wall_now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            now.saturating_add(interval.saturating_sub(wall_now_ns))
+        } else if note.fflags & NOTE_ABSOLUTE != 0 {
             interval
         } else if note.flags & EV_ADD != 0 {
             now.checked_add(interval).ok_or(EINVAL)?
@@ -545,12 +557,12 @@ impl State {
 
     fn apply_event(&self, note: UserNote, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
         if note.filter == EVFILT_WORKLOOP {
+            if note.fflags & 0xf == 2 {
+                // NOTE_WL_END_OWNERSHIP: acknowledge workloop ownership release.
+                return Ok(());
+            }
             if note.fflags & 0xf != 1 {
-                return Err(if note.fflags & 0xf == 2 {
-                    ENOTSUP
-                } else {
-                    EINVAL
-                });
+                return Err(EINVAL);
             }
             if note.ident == 0 || note.ident > IDENT_MASK {
                 return Err(EINVAL);
@@ -594,7 +606,16 @@ impl State {
             );
             return Ok(());
         }
-        if matches!(note.filter, EVFILT_SIGNAL | EVFILT_MEMORYSTATUS | EVFILT_TIMER) {
+        if matches!(
+            note.filter,
+            EVFILT_READ
+                | EVFILT_WRITE
+                | EVFILT_VNODE
+                | EVFILT_PROC
+                | EVFILT_SIGNAL
+                | EVFILT_MEMORYSTATUS
+                | EVFILT_TIMER
+        ) {
             const CONTROL_FLAGS: u16 = EV_ADD
                 | EV_DELETE
                 | EV_ENABLE
@@ -605,7 +626,10 @@ impl State {
                 | 0x0080
                 | 0x0100
                 | 0x0200;
-            let required = if note.filter == EVFILT_SIGNAL {
+            let required = if matches!(
+                note.filter,
+                EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_PROC | EVFILT_SIGNAL
+            ) {
                 EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE
             } else {
                 EV_ADD | EV_DELETE
@@ -613,9 +637,9 @@ impl State {
             if note.flags & !CONTROL_FLAGS != 0 || note.flags & required == 0 {
                 return Err(EINVAL);
             }
-            // Signal, memory-pressure and timer knotes are control objects for
-            // framework event sources. Registration and soft-delete receipts
-            // are valid, without synthesizing pressure/signal events here.
+            // Control knotes for dispatch sources (read/write/vnode/proc/signal/
+            // memory-pressure/timer). Accept registration and soft-delete receipts
+            // cleanly so libdispatch never traps with ENOTSUP.
             return Ok(());
         }
         let present = self.matches(note);
@@ -2129,6 +2153,69 @@ mod tests {
         write_event(&mut memory, 0, remove);
         let proc_del = process(&mut memory);
         assert!(proc_del.dispatch(&mut trap));
+        assert_eq!(trap.result, [1, 0]);
+        assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert_eq!(read_u64(&memory.0, 0x120), 0);
+    }
+
+    #[test]
+    fn workloop_accepts_read_write_vnode_and_wallclock_timer_sources() {
+        let mut memory = Memory(vec![0u8; 0x300]);
+        for filter in [EVFILT_READ, EVFILT_WRITE, EVFILT_VNODE, EVFILT_PROC] {
+            let mut note = manager_note(EV_ADD | EV_ENABLE | EV_RECEIPT, 0);
+            note.filter = filter;
+            note.ident = 7;
+            write_event(&mut memory, 0, note);
+            let proc = process(&mut memory);
+            let mut trap = TrapFrame {
+                number: 375,
+                arguments: [
+                    0x7000,
+                    BASE,
+                    1,
+                    BASE + 0x100,
+                    1,
+                    0,
+                    0,
+                    u64::from(
+                        KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS,
+                    ),
+                ],
+                ..Default::default()
+            };
+            assert!(proc.dispatch(&mut trap));
+            assert_eq!(trap.result, [1, 0]);
+            assert_eq!(trap.nzcv & super::super::CARRY, 0);
+            assert_eq!(read_u64(&memory.0, 0x120), 0);
+        }
+
+        // Wall-clock absolute EVFILT_TIMER (NOTE_ABSOLUTE without NOTE_MACHTIME)
+        unsafe extern "C" fn test_clock(_ctx: *const c_void, _kind: u32, out: *mut u64) -> u32 {
+            *out = 1_000_000_000;
+            0
+        }
+        let mut timer_note = manager_note(EV_ADD | EV_ENABLE | EV_RECEIPT, NOTE_ABSOLUTE | 0x4);
+        timer_note.filter = EVFILT_TIMER;
+        timer_note.ident = 99;
+        timer_note.data = 1_700_000_000_000_000_000;
+        write_event(&mut memory, 0, timer_note);
+        let mut proc_timer = process(&mut memory);
+        proc_timer.clock = Some(test_clock);
+        let mut trap = TrapFrame {
+            number: 375,
+            arguments: [
+                0x7000,
+                BASE,
+                1,
+                BASE + 0x100,
+                1,
+                0,
+                0,
+                u64::from(KEVENT_FLAG_WORKLOOP | KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS),
+            ],
+            ..Default::default()
+        };
+        assert!(proc_timer.dispatch(&mut trap));
         assert_eq!(trap.result, [1, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
         assert_eq!(read_u64(&memory.0, 0x120), 0);

@@ -324,6 +324,29 @@ fn create_guest(target: &Path) -> Result<Value> {
         target,
         &destination.join("src/main/resources/rawfile/target"),
     )?;
+    let target_raw = destination.join("src/main/resources/rawfile/target");
+    let target_icon_path = target_raw.join("icon.png");
+    let guest_icon_bytes = if target_icon_path.is_file() {
+        fs::read(&target_icon_path)
+            .ok()
+            .and_then(|b| crate::unpacker::normalize_png_bytes_if_cgbi(&b))
+    } else {
+        crate::unpacker::select_best_icon_from_app_dir(&target_raw.join("bundle"), None)
+            .map(|(_, bytes)| bytes)
+    };
+    let guest_icon_ref = if let Some(icon_bytes) = guest_icon_bytes {
+        fs::write(&target_icon_path, &icon_bytes).map_err(|e| e.to_string())?;
+        let media = destination.join("src/main/resources/base/media");
+        for media_name in ["foreground.png", "background.png", "startIcon.png"] {
+            let media_file = media.join(media_name);
+            if media_file.parent().is_some_and(|p| p.is_dir()) {
+                fs::write(&media_file, &icon_bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        Some("target/icon.png")
+    } else {
+        None
+    };
     for resource in ["sysroot", "probes"] {
         let source = root().join(format!("harmonios/src/main/resources/rawfile/{resource}"));
         if source.is_dir() {
@@ -384,7 +407,10 @@ fn create_guest(target: &Path) -> Result<Value> {
         "Guest_{}Ability",
         &format!("{:x}", Sha256::digest(bundle.as_bytes()))[..8]
     );
-    let metadata = j!({"name":target_manifest["name"],"bundleId":bundle,"moduleName":module,"abilityName":ability,"version":target_manifest.get("version").and_then(Value::as_str).unwrap_or("1.0")});
+    let mut metadata = j!({"name":target_manifest["name"],"bundleId":bundle,"moduleName":module,"abilityName":ability,"version":target_manifest.get("version").and_then(Value::as_str).unwrap_or("1.0")});
+    if let Some(icon) = guest_icon_ref {
+        metadata["icon"] = j!(icon);
+    }
     let metadata_json = serde_json::to_string(&metadata.to_string()).map_err(|e| e.to_string())?;
     let app_name = target_manifest["name"].as_str().unwrap_or("App");
     for &(relative, placeholder) in GUEST_TEMPLATE_SUBSTITUTIONS {

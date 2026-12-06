@@ -400,12 +400,176 @@ struct Index {
     this.loadInstalledApps();
   }
 
-  private resolveGuestIcon(manifestIcon?: string): ResourceStr {
-    const icon = manifestIcon?.trim();
-    if (!icon) {
-      return $r('app.media.startIcon');
+  private isStandardPng(bytes: Uint8Array): boolean {
+    if (bytes.length < 24) {
+      return false;
     }
-    return icon.startsWith('/') ? `file://${icon}` : icon;
+    if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47 ||
+      bytes[4] !== 0x0d || bytes[5] !== 0x0a || bytes[6] !== 0x1a || bytes[7] !== 0x0a) {
+      return false;
+    }
+    // Reject Apple CgBI PNGs (first chunk "CgBI"), which standard libpng cannot decode.
+    if (bytes[12] === 0x43 && bytes[13] === 0x67 && bytes[14] === 0x42 && bytes[15] === 0x49) {
+      return false;
+    }
+    return true;
+  }
+
+  private fnv1aHex(bytes: Uint8Array): string {
+    let hash = 2166136261;
+    for (let i = 0; i < bytes.length; ++i) {
+      hash = Math.imul(hash ^ bytes[i], 16777619);
+    }
+    return (hash >>> 0).toString(16).padStart(8, '0');
+  }
+
+  private writeCachedGuestIcon(
+    context: common.UIAbilityContext,
+    moduleName: string,
+    bytes: Uint8Array
+  ): string | undefined {
+    try {
+      const directory = `${context.filesDir}/guest-icons`;
+      if (!fs.accessSync(directory)) {
+        fs.mkdirSync(directory, true);
+      }
+      const fileName = `${moduleName}_${this.fnv1aHex(bytes)}.png`;
+      const iconPath = `${directory}/${fileName}`;
+      if (!fs.accessSync(iconPath)) {
+        const prefix = `${moduleName}_`;
+        try {
+          for (const existing of fs.listFileSync(directory)) {
+            if (existing.startsWith(prefix) && existing.endsWith('.png') && existing !== fileName) {
+              try {
+                fs.unlinkSync(`${directory}/${existing}`);
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+        this.write(iconPath, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+      }
+      return `file://${iconPath}`;
+    } catch (error) {
+      hilog.warn(0x484d, 'Harmonios', 'Failed to cache guest icon for %{public}s: %{public}s',
+        moduleName, String(error));
+      return undefined;
+    }
+  }
+
+  private readGuestIconBytes(moduleContext: common.Context, manifestIcon?: string): Uint8Array | undefined {
+    const tryRawFile = (rawPath: string): Uint8Array | undefined => {
+      try {
+        const bytes = moduleContext.resourceManager.getRawFileContentSync(rawPath);
+        if (this.isStandardPng(bytes)) {
+          return bytes;
+        }
+      } catch (_) {}
+      return undefined;
+    };
+
+    const trimmed = manifestIcon?.trim();
+    if (trimmed && !trimmed.startsWith('/') && !trimmed.startsWith('file://') && !trimmed.startsWith('data:')) {
+      const fromMeta = tryRawFile(trimmed);
+      if (fromMeta) {
+        return fromMeta;
+      }
+    }
+
+    const fromStandardRaw = tryRawFile('target/icon.png');
+    if (fromStandardRaw) {
+      return fromStandardRaw;
+    }
+
+    // Fallback for already-installed guest HAPs without target/icon.png:
+    // look up a standard (non-CgBI) primary icon from target/manifest.json.
+    try {
+      const manifestRaw = moduleContext.resourceManager.getRawFileContentSync('target/manifest.json');
+      const manifestText = util.TextDecoder.create('utf-8').decodeToString(
+        new Uint8Array(manifestRaw.buffer.slice(manifestRaw.byteOffset, manifestRaw.byteOffset + manifestRaw.byteLength))
+      );
+      const manifest = JSON.parse(manifestText) as TargetManifest;
+      if (manifest.icon) {
+        const fromManifest = tryRawFile(manifest.icon);
+        if (fromManifest) {
+          return fromManifest;
+        }
+      }
+      const candidates = (manifest.bundleFiles || []).filter((f: string) => {
+        if (f.includes('/')) {
+          return false;
+        }
+        const lower = f.toLowerCase();
+        if (!lower.endsWith('.png')) {
+          return false;
+        }
+        if (lower.includes('doc_icon') || lower.includes('noicon') ||
+          lower.includes('extensionicon') || lower.includes('launchimage')) {
+          return false;
+        }
+        return lower.startsWith('appicon') || lower.includes('icon');
+      });
+      const scoreName = (name: string): number => {
+        const lower = name.toLowerCase();
+        let score = lower.startsWith('appicon') ? 1000 : 100;
+        if (lower.includes('60x60@3x') || lower.includes('180')) {
+          score += 500;
+        } else if (lower.includes('83.5x83.5@2x')) {
+          score += 450;
+        } else if (lower.includes('76x76@2x') || lower.includes('152')) {
+          score += 400;
+        } else if (lower.includes('60x60@2x') || lower.includes('120')) {
+          score += 350;
+        }
+        if (!lower.includes('~ipad')) {
+          score += 10;
+        }
+        return score;
+      };
+      candidates.sort((a: string, b: string) => scoreName(b) - scoreName(a));
+      for (const candidate of candidates) {
+        const bytes = tryRawFile(`target/bundle/${candidate}`);
+        if (bytes) {
+          return bytes;
+        }
+      }
+    } catch (_) {}
+
+    return undefined;
+  }
+
+  private resolveGuestIcon(
+    context: common.UIAbilityContext | undefined,
+    guest: GuestMetadata
+  ): ResourceStr {
+    const icon = guest.icon?.trim();
+    if (icon) {
+      if (icon.startsWith('file://') || icon.startsWith('data:')) {
+        return icon;
+      }
+      if (icon.startsWith('/')) {
+        try {
+          if (fs.accessSync(icon)) {
+            return `file://${icon}`;
+          }
+        } catch (_) {}
+      }
+    }
+    if (context && guest.moduleName) {
+      try {
+        const moduleContext = context.createModuleContext(guest.moduleName);
+        const bytes = this.readGuestIconBytes(moduleContext, icon);
+        if (bytes) {
+          const cached = this.writeCachedGuestIcon(context, guest.moduleName, bytes);
+          if (cached) {
+            return cached;
+          }
+        }
+      } catch (error) {
+        hilog.warn(0x484d, 'Harmonios', 'Failed to resolve icon for %{public}s: %{public}s',
+          guest.moduleName, String(error));
+      }
+    }
+    return $r('app.media.startIcon');
   }
 
   private async copyMissingTree(source: string, destination: string): Promise<void> {
@@ -442,6 +606,10 @@ struct Index {
 
   private loadInstalledApps(): void {
     const byBundle = new Map<string, AppItem>();
+    let hostContext: common.UIAbilityContext | undefined;
+    try {
+      hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    } catch (_) {}
     try {
       const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
         bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
@@ -469,7 +637,7 @@ struct Index {
               bundleId: guest.bundleId,
               moduleName: guest.moduleName,
               abilityName: guest.abilityName,
-              icon: this.resolveGuestIcon(guest.icon),
+              icon: this.resolveGuestIcon(hostContext, guest),
               versionInfo: versionInfo,
               isRunnable: true
             });
@@ -942,6 +1110,7 @@ struct Index {
             Row({ space: 14 }) {
               // Real iOS App Icon
               Image(app.icon)
+                .alt($r('app.media.startIcon'))
                 .width(52)
                 .height(52)
                 .borderRadius(13)

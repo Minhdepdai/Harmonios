@@ -154,6 +154,15 @@ bool SceneIdleStackMatches(const State &state)
             const auto &range = HM_TARGET_SCENE_IDLE_RANGES[index];
             if (offset >= range.begin && offset < range.end) return true;
         }
+        // Fallback CoreFoundation __CFRunLoopRun / __CFRunLoopServiceMachPort
+        // idle ranges when a target binary was packed against a raw cache whose
+        // symbol table only emitted the 3 minimal ranges.
+        if (HM_TARGET_SCENE_IDLE_RANGE_COUNT < 10) {
+            if ((offset >= 6508144ULL && offset < 6515028ULL) ||
+                (offset >= 6571040ULL && offset < 6571920ULL)) {
+                return true;
+            }
+        }
         // For retries: match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
         if (uiSnapshot.retryCount > 0) {
             if ((offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
@@ -414,7 +423,14 @@ bool DispatchDarwinTrap(int number, void *context)
                 state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
         CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        state.pc += 4;
+        if (sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+            HM_TARGET_ENTRY_OFFSET != 16384) {
+            earlyHooksPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            state.pc += 4;
+        }
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }

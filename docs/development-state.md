@@ -11,6 +11,57 @@
    - `RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml` 全量通过：**382 passed / 0 failed**（`lib` 361 passed + `cache` 5 + `fixups` 6 + `macho` 10，含新增 3 项 `darwin::abi::tests`）；
    - `cargo clippy --manifest-path runtime/Cargo.toml --lib -- -W clippy::all` 确认 `runtime/src/darwin/abi.rs` 与重构代码段零告警。
 
+### 2026-12-06 Level 1 & Level 2 全部 10/10 开源应用真机全通过（`runtime-ipa45`，含 `ToDoList` SwiftData 与 `SideStore` Swift Concurrency / CoreData）
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-ipa45`（SHA-256 `6e324065d5b7aa5db53887d04aa113eae2bbfbcd9bc2284ca631a8b8b42cfcde`）打通最后 2 款阻塞应用（`ToDoList` 与 `SideStore`）并修复 `iTorrent` 启动回归，实现 Level 1（4/4）+ Level 2（6/6）+ 核心回归（4/4）**14/14 同运行时真机全通过**：
+1. **持久化 `NSUserDefaults` 全 12 方法桥接与 `siglongjmp` 锁安全（`native/platform/execution_probe/kit_bridges.cpp`）**：
+   - 将 `gKitHooks` 改为进程级加锁共享，swizzle `objectForKey:` / `setObject:forKey:` / `removeObjectForKey:` 及 `boolForKey:` 等全部 9 项类型读取方法并持久化到 `/var/mobile/Library/Preferences/hm_defaults_<suite>.plist`，通过 `WithSigSafeUserDefaultsLock` 防止 worker 线程 `siglongjmp` 泄露宿主互斥锁；配合 `pack-cache-overlay` 补齐缺失 `_SwiftData_SwiftUI` 代码页，直接打通 **`ToDoList`**（真实打开 `ToDoList.store`，进入 5-Tab `Inbox` / `Today` / `Upcoming` / `Settings` / `Search` 主界面）。
+2. **Swift Concurrency 协作线程池、`NSFileCoordinator` 无锁桥接、合成 `embedded.mobileprovision` 与 8 路 workqueue（`workers.{h,cpp}`, `runtime/src/darwin.rs`, `signal.cpp`, `kit_bridges.cpp`, `scene_render.cpp`）**：
+   - `workers.cpp` 传递 `WQ_FLAG_THREAD_COOPERATIVE (0x01000000)`、`darwin.rs` 接纳 `WQOPS_QUEUE_REQTHREADS2 (0x30)`、`signal.cpp` 恢复 `DISPATCH_WLH_ANON`（`cache+0x2eb069c4` / `cache+0x2eaf8744`），激活 Swift Concurrency 协作线程池；
+   - `kit_bridges.cpp` 新增无宿主互斥锁的进程内 `NSFileCoordinator` 桥接与带 `"HARMONIOS-CMS-WRAPPER\n"` 前缀的合成 `embedded.mobileprovision`（覆盖 `.app` 与 `PlugIns/*.appex`），`scene_render.cpp` 仅为非容器叶节点 `rootViewController` 补发 `endAppearanceTransition`，直接打通 **`SideStore`**（真实打开 `AltStore.sqlite` 并从启动页完整进入 5-Tab `News` / `Sources` / `Browse` / `My Apps` / `Settings` 主界面）；
+   - 将 `workers[4]` 扩容至 `workers[8]` 并移除 `gFileCoordinatorMutex`，根治 `iTorrent` 启动期 4 次后台故障耗尽全部工作线程导致的 `Workspace createScene` 挂死。
+3. **验证证据**：
+   - 真机 14/14 全通（`runtime-ipa45`）：`Calculator`（13f）、`SwiftUI-2048`（9f）、`2048`（13f）、`ToDoList`（12f）、`LBox`（176f）、`Aidoku`（340f）、`Feather`（159f）、`iTorrent`（1f+，`Welcome to iTorrent`）、`SideStore`（245f，5-Tab 主界面）、`AppDB`（11f）、`DualCounterA`（47f）、`Filza`（11f）、`NavigationStack`（15f）、`WebKitProbe`（16f）全部 `running=true, crashed=false`；
+   - 本地测试：`runtime` **382 passed / 0 failed**、`run_renderer_checks.py` **3/3 零误差**、`tools/converter` 全量通过。
+   - **后续待优项**：`Calculator` 与 `LeTarrask/2048` 使用的 iOS 26/27 `Liquid Glass`（`glassEffect`）胶囊背景/描边/着色视觉还原待下一阶段补齐。
+详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
+
+### 2026-12-06 iOS 应用图标全链路提取、纯 Rust CgBI 解码与 Harmonios 主界面图标显示修复
+
+定位并修复工具链安装后的 iOS 应用在 Harmonios 主界面（`Index.ets`）与鸿蒙系统资源（`foreground`/`background`/`startIcon`）中始终回退默认图标、不显示应用真实图标的问题：
+1. **根因**：
+   - `tools/converter/src/toolkit/fixtures.rs`（`stage_bundle`）与 `native_install.rs`（`create_guest`）从未提取/规范化 iOS 应用图标，既未写入 `resources/rawfile/target/icon.png` 和 `resources/base/media/{foreground,background,startIcon}.png`，也未在 `harmonios.guest` 元数据中写入 `icon` 字段；
+   - `tools/converter/src/toolkit/hap_repack.rs` 虽替换了 `foreground.png`/`startIcon.png`，但未解析 `Info.plist` `CFBundlePrimaryIcon`（导致 Filza 误选更大的 `doc_iconfz_320.png` 而非 `AppIcon60x60@3x.png`），且未写入 `background.png`、`target/icon.png` 与 `harmonios.guest.icon`；
+   - `harmonios/src/main/ets/pages/Index.ets` 此前仅读取 `guest.icon` 绝对路径，未通过 `context.createModuleContext(guest.moduleName)` 读取 guest HAP 内置图标资源，导致所有工具链安装的 app 全部回退 `$r('app.media.startIcon')`；此外 19/22 款真实 iOS 应用（含 Filza）的 `AppIcon*.png` 为 Apple 私有 `CgBI` PNG 格式，鸿蒙 `Image`/libpng 无法直接解码。
+2. **修复**：
+   - `tools/converter/src/unpacker.rs`：实现纯 Rust 跨平台 `CgBI -> 标准 RGBA PNG` 转换器（`normalize_png_bytes_if_cgbi`，正确先按行解滤再反预乘 BGRA→RGBA 并重封装 zlib `IDAT`）以及按 `Info.plist` `CFBundlePrimaryIcon`（`CFBundleIconFiles` / `CFBundleIconName`）+ `IHDR` 真实尺寸选优的主图标解析器（`select_best_icon_from_app_dir`）；
+   - `tools/converter/src/toolkit/{fixtures.rs,native_install.rs,hap_repack.rs}`：在 Hvigor 构建链路与纯 Rust 重打包链路中统一写入规范化 `resources/rawfile/target/icon.png`、替换 `resources/base/media/{foreground,background,startIcon}.png`，并在 `target/manifest.json` 与 `harmonios.guest` 元数据写入 `"icon": "target/icon.png"`（无图标应用自动清理残留 `target/icon.png`）；
+   - `harmonios/src/main/ets/pages/Index.ets`：`resolveGuestIcon` 通过 `context.createModuleContext(guest.moduleName)` 读取 `guest.icon` / `target/icon.png`（并对旧安装 HAP 回退扫描 `target/manifest.json` 中的标准非 `CgBI` `AppIcon*.png`），以内容哈希缓存至 `${context.filesDir}/guest-icons/<module>_<hash>.png` 并传给 `Image(app.icon)`（带 `.alt($r('app.media.startIcon'))`）与 `Home` 桌面快捷方式。
+3. **验证证据**：
+   - 本地单测：`tools/converter` `cargo test --lib` 与 `--bin harmonios` 均 **68 passed / 0 failed**（含新增 `normalizes_cgbi_png_to_standard_rgba` 与 `selects_primary_app_icon_ignoring_larger_doc_or_alternate_icons`）；
+   - MRT-AL10（`10.0.0.140:37269`）实机验证：使用更新后 `harmonios install artifacts/Filza_NoURLScheme_4.0.2.ipa` 重装 Filza 及更新后 `harmonios` 启动器，`bm dump` 确认 `guest_filza_d39e15cf` 携带 `"icon":"target/icon.png"`，生成 `180×180` 标准 RGBA PNG（`12,162 B`）；实机截屏确认主界面 `Filza` 清晰显示蓝色文件夹+放大镜图标（且已安装的非 CgBI 应用 `Aidoku`、`Feather`、`iSH` 等也自动显示真实图标），点击 `Open` 正常启动进入 Filza `Documents` 页面无回归。
+   - **边界说明**：此前已安装在设备上的旧 HAP 若其内部 `AppIcon*.png` 仍为未转换的 `CgBI` 格式（如旧版 `Calculator`/`Delta`/`appdb`），需用更新后工具链重新安装一次即可自动转换为标准 PNG 并显示真实图标。
+
+### 2026-12-06 鸿蒙原生 Kit 桥接、Level 1/2 兼容推进（8/10 完美运行）、Text 状态刷新颠倒闪烁根治与 README 兼容性总表
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-ipa34`（SHA-256 `e39eac09910cb23868ee2d2f3ec383d5c6dbbddecc6ccfb7ac0925da5542f3af`）完成以下核心修复与真机验收：
+1. **文字组件状态刷新瞬间上下颠倒闪烁根治（`native/platform/execution_probe/scene_refresh.cpp`）**：
+   - 根因定位：`skipDisplayDeferred=true` 导致脏层（`needsDisplay == YES`）在 `displayTree` 期间未调用 `displayIfNeeded`，直到 `CATransaction flush` 时才生成新的 `CABackingStore` 并直接送入当帧 `CARenderer`（产生 1 帧上下颠倒），下一帧才被 `RasterizeBackingStore` 转为 `CGImage` 恢复正立；同时 `RasterizeBackingStore` 此前未禁用隐式 `contents` 动画。
+   - 修复：在 `displayTree` 中仅对 `needsDisplay == YES` 脏层即时执行 `displayIfNeeded`，在 `RasterizeBackingStore` 中使用 `WithoutLayerActions` 禁用隐式动画并移除无效的 `setContentsAreFlipped:` 调用，并在 `CATransaction flush` 后新增轻量收口遍历（仅对 `contents` 指针发生变化的叶子层执行 `PrepareGuestImageLayer` / `RasterizeBackingStore` 并补一次 `flush`），确保任何框架（含 SwiftUI `DisplayList` commit handler）新生成的 `CABackingStore` 均在送入 `CARenderer` 前当帧光栅化。
+2. **鸿蒙原生 NDK Kit 桥接与安全占位层（`native/platform/execution_probe/kit_bridges.{h,cpp}`、`harmonios/src/main/module.json5`、`templates/apphost/src/main/module.json5`、`webkit_bridge.{h,cpp}`）**：
+   - 通过 `dlopen` 接入 6 项鸿蒙原生 NDK 后端（`libohvibrator.z.so` 触觉、`libohaudio.so` 音频、`libohnotification.so` 通知、`liblocation_ndk.so` 定位、`libohsensor.so` 传感器、`libnet_connection.so` 网络在线态；已补齐 `VIBRATE` / `GET_NETWORK_INFO` 权限，实测 `vibrator=1 audio=1 notif=1 loc=1 sensor=1 net=1 (online=1)`）与安全占位兼容层（`CloudKit`、`NSPersistentStoreDescription.setCloudKitContainerOptions:`、`PHPhotoLibrary`、`LAContext`、`StoreKit`、`CoreBluetooth`）；扩展 `WKWebView` `WKUserScript` / `WKURLSchemeHandler` 桥接。
+3. **Level 1 / Level 2 关键系统调用与运行时补齐（`runtime/src/darwin{,.rs,/kevent.rs,/iokit.rs}`、`native/platform/{guest_files.cpp,execution_probe/darwin_dispatch.cpp,execution_probe/scene.cpp}`）**：
+   - `kevent_id` 支持 `EVFILT_READ/WRITE/VNODE/PROC`、`NOTE_WL_END_OWNERSHIP` 与墙钟 `EVFILT_TIMER`（`NOTE_ABSOLUTE` 掩码修复）；
+   - 补齐 `guarded_open_np (441)` / `guarded_open_dprotected_np (484)` 等 guarded I/O、`fcntl` `F_OFD_* (90..93)` / `95` / `F_NOCACHE_EXT`、`O_CLOFORK (0x08000000)` 与 `/dev/urandom`（直接打通 **`Feather` CoreData 完整运行**）；
+   - 推送 `/usr/share/icu/icudt78l.dat` 并增加 `guest_files.cpp` `/usr/share/icu/` 回退（打通 **`LeTarrask/2048`** 零崩溃滑动）；
+   - 补齐 `LC_MAIN` 早期钩子触发与最小 `__CFRunLoopRun` 空闲区间回退（打通 **`SwiftUI-2048`** 完整运行并使 `ToDoList` 通过 `SwiftData`/`CloudKit` 初始化）；
+   - 补齐 VideoToolbox IOKit matching 与 `stage 29` `_finishSceneConnection` 隔离（使 **`SideStore`** 60 FPS 稳定渲染启动页 418+ 帧，零崩溃）。
+4. **顶层 README 兼容性总表与明确边界**：
+   - 已在最外层 [README.md](../README.md) 新增 27 款已测开源/工具类 IPA 兼容性总表（展示来源链接、验证状态与实测说明）；
+   - **当前 Level 1+2 清晰边界（8/10 完美运行 + 1 部分运行 + 1 缓存缺页阻塞）**：`Calculator`、`SwiftUI-2048`、`2048`、`LBox`、`Aidoku`、`Feather`、`iTorrent`、`AppDB` 全部实机零崩溃完整通过；`SideStore` 停留在 `Starting...`（受 `libdispatch` 动态 pthread `TSD[27]` 空指针 `cache+0x2eb069c4` 与 manager 锁断言 `cache+0x2eb033cc` 影响）；`ToDoList` 阻塞于本地 `artifacts/navigation-deepfix-20261128/ipsw-cache/dyld_shared_cache_arm64e.46` 中 `_SwiftData_SwiftUI.framework` 代码页（`0x24e2d4000..0x24e2f0000`）已归零缺失，需原版 iOS 27 IPSW 重提。
+   - **已验证全量回归**：`runtime` **379 passed / 0 failed**、`tools/converter` **78 passed / 0 failed**、`run_renderer_checks.py` **3/3 通过**；真机 `DualCounterA`（168帧，3次点击无闪烁）、`Calculator`（87帧，`7+8=15`）、`Feather`（163帧）、`iTorrent`（正常进入欢迎页）、`SwiftUI-2048`、`2048`、`LBox`、`Aidoku`、`AppDB`、`Filza`、`NavigationStack`、`WebKitProbe` 全部零崩溃；磁盘剩余 `44 GiB`。
+详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
+
 ### 2026-12-06 Harmonios Installer 极简 4 步向导重构、3 步自动化鸿蒙签名向导与独立安装包重建
 
 根据实机界面反馈，将 `tools/installer/` 从重型 Studio 多标签/多框体布局彻底重构为极简 4 步向导，并重建 macOS 安装包：

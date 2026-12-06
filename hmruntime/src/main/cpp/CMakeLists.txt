@@ -68,6 +68,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/text_editing.cpp"
     "${HM_ROOT}/native/platform/execution_probe/webkit_bridge.cpp"
     "${HM_ROOT}/native/platform/execution_probe/jsvm_bridge.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kit_bridges.cpp"
     "${HM_ROOT}/native/platform/execution_probe/workers.cpp"
 )
 
@@ -161,6 +162,16 @@ if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")
             DEPENDS "${HM_OBJC_DYLIB}" ${HM_TOOL_SOURCES} VERBATIM)
         list(APPEND HM_NATIVE_SOURCES "${HM_OBJC_DIR}/objc_trampolines.S")
     endif()
+    set(HM_SWIFTDATA_SUBCACHE "/Volumes/Rave24A437.D28SystemCryptex/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.46")
+    if(EXISTS "${HM_SWIFTDATA_SUBCACHE}")
+        set(HM_OVERLAY_DIR "${CMAKE_CURRENT_BINARY_DIR}/cache-overlay")
+        add_custom_command(OUTPUT "${HM_OVERLAY_DIR}/swiftdata_overlay.S" "${HM_OVERLAY_DIR}/swiftdata_overlay.bin"
+            COMMAND ${HM_TOOL_COMMAND} pack-cache-overlay
+                "${HM_SWIFTDATA_SUBCACHE}" "${HM_OVERLAY_DIR}"
+            DEPENDS "${HM_SWIFTDATA_SUBCACHE}" ${HM_TOOL_SOURCES} VERBATIM)
+        list(APPEND HM_NATIVE_SOURCES "${HM_OVERLAY_DIR}/swiftdata_overlay.S")
+        set(HM_HAS_SWIFTDATA_OVERLAY_FLAG 1)
+    endif()
 endif()
 
 add_library(harmonios SHARED ${HM_NATIVE_SOURCES})
@@ -215,6 +226,9 @@ if(DEFINED HM_DYLD_DIR)
     target_compile_definitions(harmonios PRIVATE HM_HAS_BOOT_DYLD=1)
     target_link_options(harmonios PRIVATE "-Wl,-T,${HM_DYLD_DIR}/packed_dyld.ld")
     set_property(TARGET harmonios APPEND PROPERTY LINK_DEPENDS "${HM_DYLD_DIR}/packed_dyld.ld")
+endif()
+if(HM_HAS_SWIFTDATA_OVERLAY_FLAG)
+    target_compile_definitions(harmonios PRIVATE HM_HAS_SWIFTDATA_OVERLAY=1)
 endif()
 target_include_directories(harmonios PRIVATE "${HM_ROOT}/include" "${HM_ROOT}/native/include"
     "${HM_ROOT}/native/platform" "${HM_ROOT}/native/graphics")

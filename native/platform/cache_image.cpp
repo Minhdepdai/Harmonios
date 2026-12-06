@@ -19,6 +19,12 @@
 #include <sys/stat.h>
 #if defined(__aarch64__)
 #include <dlfcn.h>
+#if defined(HM_HAS_SWIFTDATA_OVERLAY)
+#include <elf.h>
+#include <fcntl.h>
+extern "C" const uint8_t hm_swiftdata_overlay_begin[];
+extern "C" const uint8_t hm_swiftdata_overlay_end[];
+#endif
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
 extern "C" const uint64_t hm_ios_cache_pac_mode __attribute__((weak));
 #endif
@@ -310,6 +316,53 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
         std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
     }
+#ifdef HM_HAS_SWIFTDATA_OVERLAY
+    {
+        constexpr uint64_t kOverlayOffset = 0xce2d0000ULL;
+        constexpr uint64_t kOverlaySize = 0x28000ULL;
+        const size_t embeddedSize = static_cast<size_t>(
+            reinterpret_cast<uintptr_t>(hm_swiftdata_overlay_end) -
+            reinterpret_cast<uintptr_t>(hm_swiftdata_overlay_begin));
+        if (embeddedSize >= kOverlaySize && kOverlayOffset + kOverlaySize <= span &&
+            !Contains(ranges, kOverlayOffset, kOverlaySize, 5)) {
+            Dl_info overlayInfo {};
+            if (dladdr(reinterpret_cast<const void *>(hm_swiftdata_overlay_begin), &overlayInfo) &&
+                overlayInfo.dli_fname && overlayInfo.dli_fbase) {
+                const int overlayFd = open(overlayInfo.dli_fname, O_RDONLY | O_CLOEXEC);
+                if (overlayFd >= 0) {
+                    Elf64_Ehdr ehdr {};
+                    const uintptr_t symVaddr =
+                        reinterpret_cast<uintptr_t>(hm_swiftdata_overlay_begin) -
+                        reinterpret_cast<uintptr_t>(overlayInfo.dli_fbase);
+                    if (pread(overlayFd, &ehdr, sizeof(ehdr), 0) == sizeof(ehdr) &&
+                        ehdr.e_phentsize == sizeof(Elf64_Phdr) && ehdr.e_phnum > 0 && ehdr.e_phnum <= 64) {
+                        std::vector<Elf64_Phdr> phdrs(ehdr.e_phnum);
+                        const ssize_t phBytes = static_cast<ssize_t>(phdrs.size() * sizeof(Elf64_Phdr));
+                        if (pread(overlayFd, phdrs.data(), phBytes, ehdr.e_phoff) == phBytes) {
+                            for (const auto &ph : phdrs) {
+                                if (ph.p_type == PT_LOAD && (ph.p_flags & PF_X) &&
+                                    symVaddr >= ph.p_vaddr &&
+                                    symVaddr + kOverlaySize <= ph.p_vaddr + ph.p_filesz) {
+                                    const off_t fileOff = static_cast<off_t>(ph.p_offset + (symVaddr - ph.p_vaddr));
+                                    if (mmap(base + kOverlayOffset, kOverlaySize, PROT_READ | PROT_EXEC,
+                                            MAP_PRIVATE | MAP_FIXED, overlayFd, fileOff) != MAP_FAILED) {
+                                        Range overlayRange {kOverlayOffset, kOverlaySize, 5, nullptr, {}};
+                                        overlayRange.pageProtection.assign((kOverlaySize + 0x3fff) / 0x4000, 5);
+                                        auto it = std::lower_bound(ranges.begin(), ranges.end(), kOverlayOffset,
+                                            [](const Range &r, uint64_t s) { return r.start < s; });
+                                        ranges.insert(it, std::move(overlayRange));
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    close(overlayFd);
+                }
+            }
+        }
+    }
+#endif
     for (const auto &relocation : cacheTemplate->relocations) {
         const auto storage = reinterpret_cast<uintptr_t>(base) + relocation.storage;
         uint64_t value = reinterpret_cast<uintptr_t>(base) + relocation.target;

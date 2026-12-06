@@ -1,4 +1,5 @@
 #include "scene.h"
+#include "kit_bridges.h"
 #include <cmath>
 #include <ctime>
 #if defined(__aarch64__)
@@ -452,6 +453,7 @@ void InstallGuestEarlyRuntimeHooks()
     InstallGuestBackgroundSessionFallback(calls);
     InstallGuestByteCountFormatterFallback(calls);
     InstallGuestDateFormatterFallback(calls);
+    EnsureKitBridgesInstalled(calls);
     CacheGuestStubSelectors(calls);
     InstallExceptionObserver();
 }
