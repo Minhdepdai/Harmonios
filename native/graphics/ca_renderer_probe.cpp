@@ -232,9 +232,164 @@ int32_t hm_metal_objc_encoder_draw_indexed(uint64_t encoder, uint64_t primitive_
     uint64_t index_buffer_offset, uint64_t instance_count, int64_t base_vertex,
     uint64_t base_instance);
 int32_t hm_metal_objc_encoder_end(uint64_t encoder);
+
+struct HmMetalRenderPassColorInfoEx {
+    HmMetalRenderPassColorInfo base;
+    uint64_t resolve_texture, resolve_level, resolve_slice, resolve_depth_plane;
+};
+struct HmMetalRenderPassDepthInfo {
+    uint64_t texture, level, slice, depth_plane;
+    uint64_t resolve_texture, resolve_level, resolve_slice, resolve_depth_plane;
+    uint64_t load_action, store_action, store_action_options;
+    double clear_depth;
+};
+struct HmMetalRenderPassStencilInfo {
+    uint64_t texture, level, slice, depth_plane;
+    uint64_t resolve_texture, resolve_level, resolve_slice, resolve_depth_plane;
+    uint64_t load_action, store_action, store_action_options;
+    uint32_t clear_stencil, _pad;
+};
+struct HmMetalRenderPassInfoEx {
+    HmMetalRenderPassColorInfoEx colors[8];
+    HmMetalRenderPassDepthInfo depth;
+    HmMetalRenderPassStencilInfo stencil;
+    uint64_t render_target_array_length;
+    uint64_t render_target_width, render_target_height;
+    uint64_t default_raster_sample_count;
+};
+struct HmMetalStencilInfo {
+    uint64_t compare_function, stencil_failure_operation, depth_failure_operation, depth_stencil_pass_operation;
+    uint32_t read_mask, write_mask;
+};
+struct HmMetalDepthStencilInfo {
+    uint64_t depth_compare_function, depth_write_enabled, has_front_stencil, has_back_stencil;
+    HmMetalStencilInfo front_stencil, back_stencil;
+};
+
+uint64_t hm_metal_objc_device_new_texture_ex(uint64_t device, uint64_t width, uint64_t height,
+    uint64_t depth, uint64_t mipmap_level_count, uint64_t array_length, uint64_t sample_count,
+    uint64_t texture_type, uint32_t usage, uint64_t pixel_format, uint64_t storage_mode);
+uint64_t hm_metal_objc_device_new_render_pipeline_ex(uint64_t device, uint64_t vertex,
+    uint64_t fragment, const HmMetalColorAttachmentInfo *attachment,
+    const HmMetalVertexAttributeInfo *attributes, uint64_t attribute_count,
+    const HmMetalVertexLayoutInfo *layouts, uint64_t layout_count,
+    uint64_t depth_pixel_format, uint64_t stencil_pixel_format, uint64_t raster_sample_count);
+uint64_t hm_metal_objc_device_new_depth_stencil_state(uint64_t device, const HmMetalDepthStencilInfo *info);
+void hm_metal_objc_depth_stencil_release(uint64_t state);
+uint64_t hm_metal_objc_command_buffer_render_encoder_ex(uint64_t command_buffer,
+    const HmMetalRenderPassInfoEx *pass);
+int32_t hm_metal_objc_encoder_set_bytes(uint64_t encoder, const uint8_t *bytes, uint64_t length,
+    uint64_t index, uint64_t fragment);
+int32_t hm_metal_objc_encoder_set_vertex_texture(uint64_t encoder, uint64_t texture, uint64_t index);
+int32_t hm_metal_objc_encoder_set_vertex_sampler(uint64_t encoder, uint64_t sampler, uint64_t index);
+int32_t hm_metal_objc_encoder_set_depth_stencil_state(uint64_t encoder, uint64_t state);
+int32_t hm_metal_objc_encoder_set_stencil_reference_value(uint64_t encoder, uint32_t value);
+int32_t hm_metal_objc_encoder_set_stencil_reference_values(uint64_t encoder, uint32_t front, uint32_t back);
+int32_t hm_metal_objc_encoder_set_cull_mode(uint64_t encoder, uint64_t mode);
+int32_t hm_metal_objc_encoder_set_front_facing_winding(uint64_t encoder, uint64_t winding);
+int32_t hm_metal_objc_encoder_set_triangle_fill_mode(uint64_t encoder, uint64_t mode);
+int32_t hm_metal_objc_encoder_set_depth_clip_mode(uint64_t encoder, uint64_t mode);
+int32_t hm_metal_objc_encoder_set_blend_color(uint64_t encoder, float r, float g, float b, float a);
+uint64_t hm_metal_objc_command_buffer_blit_encoder(uint64_t command_buffer);
+void hm_metal_objc_blit_release(uint64_t encoder);
+int32_t hm_metal_objc_blit_end(uint64_t encoder);
+int32_t hm_metal_objc_blit_copy_buffer_to_buffer(uint64_t encoder, uint64_t src_buffer,
+    uint64_t src_offset, uint64_t dst_buffer, uint64_t dst_offset, uint64_t size);
+int32_t hm_metal_objc_blit_copy_buffer_to_texture(uint64_t encoder, uint64_t src_buffer,
+    uint64_t src_offset, uint64_t src_bytes_per_row, uint64_t src_bytes_per_image,
+    uint64_t w, uint64_t h, uint64_t d, uint64_t dst_texture, uint64_t dst_slice,
+    uint64_t dst_level, uint64_t dst_x, uint64_t dst_y, uint64_t dst_z);
+int32_t hm_metal_objc_blit_copy_texture_to_buffer(uint64_t encoder, uint64_t src_texture,
+    uint64_t src_slice, uint64_t src_level, uint64_t src_x, uint64_t src_y, uint64_t src_z,
+    uint64_t w, uint64_t h, uint64_t d, uint64_t dst_buffer, uint64_t dst_offset,
+    uint64_t dst_bytes_per_row, uint64_t dst_bytes_per_image);
+int32_t hm_metal_objc_blit_copy_texture_to_texture(uint64_t encoder, uint64_t src_texture,
+    uint64_t src_slice, uint64_t src_level, uint64_t src_x, uint64_t src_y, uint64_t src_z,
+    uint64_t w, uint64_t h, uint64_t d, uint64_t dst_texture, uint64_t dst_slice,
+    uint64_t dst_level, uint64_t dst_x, uint64_t dst_y, uint64_t dst_z);
+int32_t hm_metal_objc_blit_generate_mipmaps(uint64_t encoder, uint64_t texture);
+bool hm_metal_objc_device_supports_family(uint64_t device, int64_t family);
+int32_t hm_metal_objc_glass_render(uint64_t device, uint64_t queue, uint64_t target_texture,
+    uint64_t prev_cmd, uint64_t next_cmd, const HmGlassDescriptor *desc, uint64_t blur_epoch);
 }
 
 namespace {
+
+// ============================================================================
+// Inline GPU Vulkan Frosted Glass & Liquid Glass registry + encoder state
+// ============================================================================
+struct GlassBufSlot {
+    uint64_t handle = 0;
+    uint64_t offset = 0;
+    std::vector<uint8_t> inlineBytes {};
+    bool isBytes = false;
+    bool bound = false;
+};
+
+struct GlassEncoderState {
+    HmMetalRenderPassInfoEx passInfo {};
+    void *cmdBufFacade = nullptr;
+    uint64_t targetTexture = 0;
+    uint8_t boundGlassId = 0;
+    uint64_t nonGlassDraws = 0;
+    uint64_t pipeline = 0;
+    bool hasViewport = false;
+    double viewport[6] {};
+    bool hasScissor = false;
+    uint64_t scissor[4] {};
+    GlassBufSlot vBuf[8] {};
+    GlassBufSlot fBuf[8] {};
+    uint64_t fTex[8] {};
+    bool fTexBound[8] {};
+    uint8_t fTexGlassId[8] {};
+    uint64_t fSamp[8] {};
+    bool fSampBound[8] {};
+    uint64_t depthStencil = 0;
+    bool hasDepthStencil = false;
+    uint32_t stencilFront = 0, stencilBack = 0;
+    bool hasStencilRef = false;
+    uint64_t cullMode = 0;
+    bool hasCull = false;
+    uint64_t frontFace = 0;
+    bool hasFrontFace = false;
+    float blendColor[4] {};
+    bool hasBlendColor = false;
+};
+
+std::mutex gGlassMutex;
+HmGlassDescriptor gGlassTable[256] {};
+uint8_t gGlassNextId = 1;
+std::unordered_map<void *, GlassEncoderState> gGlassEncoders;
+std::atomic<uint64_t> gGlassFrameEpoch {1};
+
+static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, uint64_t h, uint64_t bytesPerRow)
+{
+    if (!b || w != 2 || h != 2 || bytesPerRow < 8 || len < bytesPerRow + 8) return 0;
+    const uint8_t *r0 = b;
+    const uint8_t *r1 = b + bytesPerRow;
+    const uint8_t *px[4] = {r0, r0 + 4, r1, r1 + 4};
+    // Check RGBA (0x48, 0x4D, id, 0xFF) or BGRA (id, 0x4D, 0x48, 0xFF) across all 4 pixels.
+    if (px[0][0] == 0x48 && px[0][1] == 0x4D && px[0][3] == 0xFF && px[0][2] >= 1 && px[0][2] <= 254) {
+        const uint8_t id = px[0][2];
+        for (int p = 1; p < 4; ++p) {
+            if (px[p][0] != 0x48 || px[p][1] != 0x4D || px[p][2] != id || px[p][3] != 0xFF)
+                return 0;
+        }
+        return id;
+    }
+    if (px[0][2] == 0x48 && px[0][1] == 0x4D && px[0][3] == 0xFF && px[0][0] >= 1 && px[0][0] <= 254) {
+        const uint8_t id = px[0][0];
+        for (int p = 1; p < 4; ++p) {
+            if (px[p][0] != id || px[p][1] != 0x4D || px[p][2] != 0x48 || px[p][3] != 0xFF)
+                return 0;
+        }
+        return id;
+    }
+    return 0;
+}
+
+static bool TryRunInlineGlassDraw(void *encoderFacade);
+
 
 constexpr uint64_t kWidth = 256;
 constexpr uint64_t kHeight = 256;
@@ -279,17 +434,22 @@ static const bool facadeBaseLogged = [] {
     return true;
 }();
 
+inline bool FacadeVerbose()
+{
+    static const bool verbose = [] {
+        const char *flag = getenv("HM_CA_FACADE_VERBOSE");
+        return flag && flag[0] == '1';
+    }();
+    return verbose;
+}
+
 void Log(const char *level, const std::string &message)
 {
     // INFO diagnostics are off by default: the encode path logs per draw
     // and per buffer binding (hundreds of hilog writes per frame cost
     // 30-150ms of the ~150ms render stage). Enable with
     // HM_CA_FACADE_VERBOSE=1 for per-call traces; errors always emit.
-    static const bool verbose = [] {
-        const char *flag = getenv("HM_CA_FACADE_VERBOSE");
-        return flag && flag[0] == '1';
-    }();
-    if (!verbose && std::strcmp(level, "ERROR") != 0) return;
+    if (!FacadeVerbose() && std::strcmp(level, "ERROR") != 0) return;
 #if HM_CA_HAS_HILOG
     OH_LOG_Print(LOG_APP, std::strcmp(level, "ERROR") == 0 ? LOG_ERROR : LOG_INFO,
         0x484d, "HarmoniosCARenderer", "%{public}s: %{public}s", level, message.c_str());
@@ -483,6 +643,8 @@ bool EnsureRuntime()
     ResolveRuntime(api.dlopen, "_dlopen", missing);
     ResolveRuntime(api.dlsym, "_dlsym", missing);
     if (api.dlsym) {
+        api.method_setImplementation = CodePointer<decltype(api.method_setImplementation)>(reinterpret_cast<uint64_t>(
+            api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "method_setImplementation")));
         api.object_dispose = CodePointer<decltype(api.object_dispose)>(reinterpret_cast<uint64_t>(
             api.dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "object_dispose")));
         if (!api.object_dispose) missing.push_back("object_dispose");
@@ -597,6 +759,23 @@ float CallFloat(void *receiver, const char *name)
     void *implementation = Lookup(receiver, name);
     if (!implementation) return 0;
     using Method = float (*)(void *, void *);
+    return reinterpret_cast<Method>(implementation)(receiver, Selector(name));
+}
+
+double CallDouble(void *receiver, const char *name)
+{
+    void *implementation = Lookup(receiver, name);
+    if (!implementation) return 0;
+    using Method = double (*)(void *, void *);
+    return reinterpret_cast<Method>(implementation)(receiver, Selector(name));
+}
+
+CGSize CallSize(void *receiver, const char *name)
+{
+    CGSize value {};
+    void *implementation = Lookup(receiver, name);
+    if (!implementation) return value;
+    using Method = CGSize (*)(void *, void *);
     return reinterpret_cast<Method>(implementation)(receiver, Selector(name));
 }
 
@@ -741,6 +920,8 @@ constexpr const char *kFacadeProtocols[kFacadeCount][3] = {
     {"MTLBuffer", "MTLResource", nullptr},
     {"MTLRenderCommandEncoder", "MTLCommandEncoder", nullptr},
     {"MTLSamplerState", "MTLAllocation", nullptr},
+    {"MTLBlitCommandEncoder", "MTLCommandEncoder", nullptr},
+    {"MTLDepthStencilState", nullptr, nullptr},
 };
 
 void *MethodSignatureForSelector(void *self, void *, void *selector)
@@ -795,7 +976,8 @@ const std::array<const char *, kFacadeCount> g_facadeNames {{
     "HarmoniosMetalCommandQueue", "HarmoniosMetalCommandBuffer",
     "HarmoniosMetalLibrary", "HarmoniosMetalFunction", "HarmoniosMetalRenderPipelineState",
     "HarmoniosMetalBuffer", "HarmoniosMetalRenderCommandEncoder",
-    "HarmoniosMetalSamplerState"
+    "HarmoniosMetalSamplerState", "HarmoniosMetalBlitCommandEncoder",
+    "HarmoniosMetalDepthStencilState"
 }};
 
 
@@ -826,6 +1008,9 @@ uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = null
     }
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
+    for (void *drawable : entry.presentDrawables) {
+        if (drawable) CallVoid(drawable, "release");
+    }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     if (snapshot) *snapshot = entry.snapshotTarget;
     else if (entry.snapshotTarget) hm_metal_objc_texture_release(entry.snapshotTarget);
@@ -864,6 +1049,8 @@ void ReleaseRustHandle(FacadeKind kind, uint64_t handle)
     case FacadeKind::Buffer: hm_metal_objc_buffer_release(handle); break;
     case FacadeKind::RenderEncoder: hm_metal_objc_encoder_release(handle); break;
     case FacadeKind::Sampler: hm_metal_objc_sampler_release(handle); break;
+    case FacadeKind::BlitEncoder: hm_metal_objc_blit_release(handle); break;
+    case FacadeKind::DepthStencil: hm_metal_objc_depth_stencil_release(handle); break;
     case FacadeKind::Count: break;
     }
 }
@@ -905,6 +1092,9 @@ void Dealloc(void *self, void *)
 #endif
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
+    for (void *drawable : entry.presentDrawables) {
+        if (drawable) CallVoid(drawable, "release");
+    }
 }
 
 struct MethodSpec { const char *name; void *implementation; const char *types; };
@@ -944,6 +1134,9 @@ bool AddProtocol(void *cls, const char *name)
 void *MakeFacade(FacadeKind kind, uint64_t handle, void *parent = nullptr);
 
 void *DeviceNewTexture(void *self, void *, void *descriptor);
+void *DeviceNewTextureIOSurface(void *self, void *, void *descriptor, void *, uint64_t) {
+    return DeviceNewTexture(self, nullptr, descriptor);
+}
 void *DeviceNewQueue(void *self, void *);
 void *DeviceNewQueueDescriptor(void *self, void *, void *);
 void *DeviceName(void *self, void *);
@@ -953,20 +1146,59 @@ uint64_t DeviceMaxBufferLength(void *self, void *);
 uint64_t DevicePrivateCount(void *self, void *selector);
 uint64_t DeviceMaxColorAttachments(void *self, void *);
 bool DeviceSupportsVertexAmplification(void *, void *, uint64_t) { return false; }
+bool DeviceSupportsTextureSampleCount(void *, void *, uint64_t sampleCount) { return sampleCount == 1; }
+bool DeviceSupportsFamily(void *self, void *, int64_t family)
+{
+    const bool ok = (family == 1001 || family == 1002 || family == 3001)
+        ? true
+        : hm_metal_objc_device_supports_family(Handle(self), family);
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> logs {0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLDevice supportsFamily:%{public}lld -> %{public}d", (long long)family, int(ok));
+    }
+#endif
+    return ok;
+}
+bool DeviceSupportsFeatureSet(void *, void *, uint64_t featureSet)
+{
+    const bool ok = featureSet <= 5;
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> logs {0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLDevice supportsFeatureSet:%{public}llu -> %{public}d", (unsigned long long)featureSet, int(ok));
+    }
+#endif
+    return ok;
+}
 void *DeviceNewDepthStencil(void *self, void *, void *descriptor);
 void *DeviceNewLibraryURL(void *self, void *, void *url, void **error);
 void *DeviceNewLibraryData(void *self, void *, void *data, void **error);
 void *DeviceNewDefaultLibrary(void *self, void *);
 void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **error);
+void DeviceNewRenderPipelineAsync(void *self, void *, void *descriptor, void *completionHandler);
+void *DeviceNewRenderPipelineOptionsReflection(void *self, void *, void *descriptor,
+    uint64_t options, void **reflection, void **error);
+void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
+    uint64_t options, void *completionHandler);
+void DeviceNewComputePipelineOptionsAsync(void *self, void *, void *descriptor,
+    uint64_t options, void *completionHandler);
 void *DeviceNewSampler(void *self, void *, void *descriptor);
 void *SamplerDevice(void *, void *);
 void *SamplerLabel(void *, void *);
 void *LibraryNewFunction(void *self, void *, void *name);
+void *LibraryNewFunctionConstants(void *self, void *, void *name, void *constantValues, void **error);
+void LibraryNewFunctionConstantsAsync(void *self, void *, void *name, void *constantValues, void *completionHandler);
 void *LibraryNewFunctionDescriptor(void *self, void *, void *descriptor, void *archive, void **error);
+void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler);
 void *FunctionName(void *self, void *);
 uint64_t FunctionType(void *self, void *);
 void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive,
     void *cache, void **error);
+void FunctionNewSpecializedAsync(void *self, void *, void *descriptor, void *archive,
+    void *cache, bool sync, void *completionHandler);
 void *PipelineDevice(void *, void *);
 void *PipelineLabel(void *, void *);
 void *DepthLabel(void *, void *);
@@ -1042,15 +1274,39 @@ bool CommandBufferRetainedReferences(void *, void *) { return true; }
 void CommandBufferSetProtectionOptions(void *self, void *, uint64_t options);
 uint64_t CommandBufferProtectionOptions(void *self, void *);
 void CommandBufferSetResponsibleTaskIDs(void *self, void *, const uint32_t *ids, uint32_t count);
+void CommandBufferPresentDrawable(void *self, void *, void *drawable);
+void CommandBufferPresentDrawableAtTime(void *self, void *, void *drawable, double time);
+void CommandBufferPresentDrawableAfterMinDuration(void *self, void *, void *drawable, double duration);
 void *CommandBufferRenderEncoder(void *self, void *, void *descriptor);
+void *CommandBufferBlitEncoder(void *self, void *);
+void *CommandBufferBlitEncoderDescriptor(void *self, void *, void *);
 void EncoderSetLabel(void *self, void *, void *label);
 void *EncoderLabel(void *self, void *);
 void EncoderSetViewport(void *self, void *, MTLViewport viewport);
 void EncoderSetScissor(void *self, void *, MTLScissorRect rect);
 void EncoderSetVertexBufferOffset(void *self, void *, uint64_t offset, uint64_t index);
 void EncoderSetFragmentBufferOffset(void *self, void *, uint64_t offset, uint64_t index);
+void EncoderSetVertexBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index);
+void EncoderSetFragmentBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index);
+void EncoderSetVertexTexture(void *self, void *, void *texture, uint64_t index);
+void EncoderSetVertexSampler(void *self, void *, void *sampler, uint64_t index);
+void EncoderSetDepthStencilState(void *self, void *, void *state);
+void EncoderSetStencilReferenceValue(void *self, void *, uint32_t value);
+void EncoderSetStencilFrontBackReference(void *self, void *, uint32_t front, uint32_t back);
+void EncoderSetCullMode(void *self, void *, uint64_t mode);
+void EncoderSetFrontFacingWinding(void *self, void *, uint64_t winding);
+void EncoderSetTriangleFillMode(void *self, void *, uint64_t mode);
+void EncoderSetDepthClipMode(void *self, void *, uint64_t mode);
+void EncoderSetBlendColor(void *self, void *, float r, float g, float b, float a);
+void EncoderNoOpObject(void *, void *, void *) {}
+void EncoderNoOpVoid(void *, void *) {}
 void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset);
+void EncoderDrawIndexedInstances(void *self, void *, uint64_t primitive, uint64_t count,
+    uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount);
+void EncoderDrawIndexedBaseVertex(void *self, void *, uint64_t primitive, uint64_t count,
+    uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount,
+    int64_t baseVertex, uint64_t baseInstance);
 void EncoderSetPipeline(void *self, void *, void *pipeline);
 void EncoderSetVertexBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index);
 void EncoderSetFragmentBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index);
@@ -1062,6 +1318,24 @@ void EncoderDrawInstances(void *self, void *, uint64_t primitive, uint64_t start
 void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t start,
     uint64_t count, uint64_t instances, uint64_t baseInstance);
 void EncoderEnd(void *self, void *);
+void BlitSetLabel(void *self, void *, void *label);
+void *BlitLabel(void *self, void *);
+void BlitCopyBufferToBuffer(void *self, void *, void *src, uint64_t srcOff, void *dst, uint64_t dstOff, uint64_t size);
+void BlitCopyBufferToTexture(void *self, void *, void *src, uint64_t srcOff, uint64_t bpr, uint64_t bpi,
+    MTLSize size, void *dst, uint64_t slice, uint64_t level, MTLOrigin origin);
+void BlitCopyBufferToTextureOptions(void *self, void *, void *src, uint64_t srcOff, uint64_t bpr, uint64_t bpi,
+    MTLSize size, void *dst, uint64_t slice, uint64_t level, MTLOrigin origin, uint64_t options);
+void BlitCopyTextureToBuffer(void *self, void *, void *src, uint64_t slice, uint64_t level,
+    MTLOrigin origin, MTLSize size, void *dst, uint64_t dstOff, uint64_t bpr, uint64_t bpi);
+void BlitCopyTextureToBufferOptions(void *self, void *, void *src, uint64_t slice, uint64_t level,
+    MTLOrigin origin, MTLSize size, void *dst, uint64_t dstOff, uint64_t bpr, uint64_t bpi, uint64_t options);
+void BlitCopyTextureToTexture(void *self, void *, void *src, uint64_t srcSlice, uint64_t srcLevel,
+    MTLOrigin srcOrigin, MTLSize srcSize, void *dst, uint64_t dstSlice, uint64_t dstLevel, MTLOrigin dstOrigin);
+void BlitGenerateMipmaps(void *self, void *, void *texture);
+void BlitSynchronizeResource(void *, void *, void *) {}
+void BlitEnd(void *self, void *);
+void EnsureMetalLayerBridge();
+void PresentMetalDrawable(void *drawable);
 
 bool EnsureFacades()
 {
@@ -1074,6 +1348,7 @@ bool EnsureFacades()
 
     const MethodSpec deviceMethods[] = {
         {"newTextureWithDescriptor:", reinterpret_cast<void *>(&DeviceNewTexture), "@24@0:8@16"},
+        {"newTextureWithDescriptor:iosurface:plane:", reinterpret_cast<void *>(&DeviceNewTextureIOSurface), "@40@0:8@16^{__IOSurface=}24Q32"},
         {"newCommandQueue", reinterpret_cast<void *>(&DeviceNewQueue), "@16@0:8"},
         {"newCommandQueueWithDescriptor:", reinterpret_cast<void *>(&DeviceNewQueueDescriptor), "@24@0:8@16"},
         {"name", reinterpret_cast<void *>(&DeviceName), "@16@0:8"},
@@ -1111,6 +1386,9 @@ bool EnsureFacades()
         {"maxTotalComputeThreadsPerThreadgroup", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"maxViewportCount", reinterpret_cast<void *>(&DevicePrivateCount), "Q16@0:8"},
         {"supportsVertexAmplificationCount:", reinterpret_cast<void *>(&DeviceSupportsVertexAmplification), "B24@0:8Q16"},
+        {"supportsTextureSampleCount:", reinterpret_cast<void *>(&DeviceSupportsTextureSampleCount), "B24@0:8Q16"},
+        {"supportsFamily:", reinterpret_cast<void *>(&DeviceSupportsFamily), "B24@0:8q16"},
+        {"supportsFeatureSet:", reinterpret_cast<void *>(&DeviceSupportsFeatureSet), "B24@0:8Q16"},
         {"newLibraryWithURL:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
         {"newLibraryWithFile:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
         {"newLibraryWithData:error:", reinterpret_cast<void *>(&DeviceNewLibraryData), "@32@0:8@16^@24"},
@@ -1119,6 +1397,14 @@ bool EnsureFacades()
         {"newBufferWithLength:options:", reinterpret_cast<void *>(&DeviceNewBufferLength), "@32@0:8Q16Q24"},
         {"newBufferWithBytes:length:options:", reinterpret_cast<void *>(&DeviceNewBufferBytes), "@40@0:8r^v16Q24Q32"},
         {"newRenderPipelineStateWithDescriptor:error:", reinterpret_cast<void *>(&DeviceNewRenderPipeline), "@32@0:8@16^@24"},
+        {"newRenderPipelineStateWithDescriptor:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewRenderPipelineAsync), "v32@0:8@16@?24"},
+        {"newRenderPipelineStateWithDescriptor:options:reflection:error:",
+            reinterpret_cast<void *>(&DeviceNewRenderPipelineOptionsReflection), "@48@0:8@16Q24^@32^@40"},
+        {"newRenderPipelineStateWithDescriptor:options:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewRenderPipelineOptionsAsync), "v40@0:8@16Q24@?32"},
+        {"newComputePipelineStateWithDescriptor:options:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewComputePipelineOptionsAsync), "v40@0:8@16Q24@?32"},
         {"newSamplerStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewSampler), "@24@0:8@16"},
         {"newDepthStencilStateWithDescriptor:", reinterpret_cast<void *>(&DeviceNewDepthStencil), "@24@0:8@16"},
     };
@@ -1175,21 +1461,32 @@ bool EnsureFacades()
         {"setProtectionOptions:", reinterpret_cast<void *>(&CommandBufferSetProtectionOptions), "v24@0:8Q16"},
         {"protectionOptions", reinterpret_cast<void *>(&CommandBufferProtectionOptions), "Q16@0:8"},
         {"renderCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&CommandBufferRenderEncoder), "@24@0:8@16"},
-        {"blitCommandEncoder", reinterpret_cast<void *>(&UnsupportedObject), "@16@0:8"},
+        {"presentDrawable:", reinterpret_cast<void *>(&CommandBufferPresentDrawable), "v24@0:8@16"},
+        {"presentDrawable:atTime:", reinterpret_cast<void *>(&CommandBufferPresentDrawableAtTime), "v32@0:8@16d24"},
+        {"presentDrawable:afterMinimumDuration:", reinterpret_cast<void *>(&CommandBufferPresentDrawableAfterMinDuration), "v32@0:8@16d24"},
+        {"blitCommandEncoder", reinterpret_cast<void *>(&CommandBufferBlitEncoder), "@16@0:8"},
         {"computeCommandEncoder", reinterpret_cast<void *>(&UnsupportedObject), "@16@0:8"},
         {"computeCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&UnsupportedObjectObject), "@24@0:8@16"},
-        {"blitCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&UnsupportedObjectObject), "@24@0:8@16"},
+        {"blitCommandEncoderWithDescriptor:", reinterpret_cast<void *>(&CommandBufferBlitEncoderDescriptor), "@24@0:8@16"},
     };
     const MethodSpec libraryMethods[] = {
         {"newFunctionWithName:", reinterpret_cast<void *>(&LibraryNewFunction), "@24@0:8@16"},
+        {"newFunctionWithName:constantValues:error:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstants), "@40@0:8@16@24^@32"},
+        {"newFunctionWithName:constantValues:completionHandler:",
+            reinterpret_cast<void *>(&LibraryNewFunctionConstantsAsync), "v40@0:8@16@24@?32"},
         {"newFunctionWithDescriptor:destinationArchive:error:",
             reinterpret_cast<void *>(&LibraryNewFunctionDescriptor), "@40@0:8@16@24^@32"},
+        {"newFunctionWithDescriptor:completionHandler:",
+            reinterpret_cast<void *>(&LibraryNewFunctionDescriptorAsync), "v32@0:8@16@?24"},
     };
     const MethodSpec functionMethods[] = {
         {"name", reinterpret_cast<void *>(&FunctionName), "@16@0:8"},
         {"functionType", reinterpret_cast<void *>(&FunctionType), "Q16@0:8"},
         {"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:error:",
             reinterpret_cast<void *>(&FunctionNewSpecialized), "@48@0:8@16@24@32^@40"},
+        {"newSpecializedFunctionWithDescriptor:destinationArchive:functionCache:sync:completionHandler:",
+            reinterpret_cast<void *>(&FunctionNewSpecializedAsync), "v52@0:8@16@24@32B40@?44"},
     };
     const MethodSpec pipelineMethods[] = {
         {"label", reinterpret_cast<void *>(&PipelineLabel), "@16@0:8"},
@@ -1206,11 +1503,28 @@ bool EnsureFacades()
     const MethodSpec encoderMethods[] = {
         {"setLabel:", reinterpret_cast<void *>(&EncoderSetLabel), "v24@0:8@16"},
         {"label", reinterpret_cast<void *>(&EncoderLabel), "@16@0:8"},
+        {"pushDebugGroup:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
+        {"popDebugGroup", reinterpret_cast<void *>(&EncoderNoOpVoid), "v16@0:8"},
+        {"insertDebugSignpost:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
         {"setViewport:", reinterpret_cast<void *>(&EncoderSetViewport), "v64@0:8{?=dddddd}16"},
         {"setScissorRect:", reinterpret_cast<void *>(&EncoderSetScissor), "v48@0:8{?=QQQQ}16"},
         {"setVertexBufferOffset:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexBufferOffset), "v32@0:8Q16Q24"},
         {"setFragmentBufferOffset:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentBufferOffset), "v32@0:8Q16Q24"},
+        {"setVertexBytes:length:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexBytes), "v40@0:8r^v16Q24Q32"},
+        {"setFragmentBytes:length:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentBytes), "v40@0:8r^v16Q24Q32"},
+        {"setVertexTexture:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexTexture), "v32@0:8@16Q24"},
+        {"setVertexSamplerState:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexSampler), "v32@0:8@16Q24"},
+        {"setDepthStencilState:", reinterpret_cast<void *>(&EncoderSetDepthStencilState), "v24@0:8@16"},
+        {"setStencilReferenceValue:", reinterpret_cast<void *>(&EncoderSetStencilReferenceValue), "v20@0:8I16"},
+        {"setStencilFrontReferenceValue:backReferenceValue:", reinterpret_cast<void *>(&EncoderSetStencilFrontBackReference), "v24@0:8I16I20"},
+        {"setCullMode:", reinterpret_cast<void *>(&EncoderSetCullMode), "v24@0:8Q16"},
+        {"setFrontFacingWinding:", reinterpret_cast<void *>(&EncoderSetFrontFacingWinding), "v24@0:8Q16"},
+        {"setTriangleFillMode:", reinterpret_cast<void *>(&EncoderSetTriangleFillMode), "v24@0:8Q16"},
+        {"setDepthClipMode:", reinterpret_cast<void *>(&EncoderSetDepthClipMode), "v24@0:8Q16"},
+        {"setBlendColorRed:green:blue:alpha:", reinterpret_cast<void *>(&EncoderSetBlendColor), "v32@0:8f16f20f24f28"},
         {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:", reinterpret_cast<void *>(&EncoderDrawIndexed), "v56@0:8Q16Q24Q32@40Q48"},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:", reinterpret_cast<void *>(&EncoderDrawIndexedInstances), "v64@0:8Q16Q24Q32@40Q48Q56"},
+        {"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:", reinterpret_cast<void *>(&EncoderDrawIndexedBaseVertex), "v80@0:8Q16Q24Q32@40Q48Q56q64Q72"},
         {"setRenderPipelineState:", reinterpret_cast<void *>(&EncoderSetPipeline), "v24@0:8@16"},
         {"setVertexBuffer:offset:atIndex:", reinterpret_cast<void *>(&EncoderSetVertexBuffer), "v40@0:8@16Q24Q32"},
         {"setFragmentBuffer:offset:atIndex:", reinterpret_cast<void *>(&EncoderSetFragmentBuffer), "v40@0:8@16Q24Q32"},
@@ -1225,21 +1539,53 @@ bool EnsureFacades()
         {"label", reinterpret_cast<void *>(&SamplerLabel), "@16@0:8"},
         {"device", reinterpret_cast<void *>(&SamplerDevice), "@16@0:8"},
     };
+    const MethodSpec blitMethods[] = {
+        {"setLabel:", reinterpret_cast<void *>(&BlitSetLabel), "v24@0:8@16"},
+        {"label", reinterpret_cast<void *>(&BlitLabel), "@16@0:8"},
+        {"pushDebugGroup:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
+        {"popDebugGroup", reinterpret_cast<void *>(&EncoderNoOpVoid), "v16@0:8"},
+        {"insertDebugSignpost:", reinterpret_cast<void *>(&EncoderNoOpObject), "v24@0:8@16"},
+        {"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:", reinterpret_cast<void *>(&BlitCopyBufferToBuffer), "v56@0:8@16Q24@32Q40Q48"},
+        {"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", reinterpret_cast<void *>(&BlitCopyBufferToTexture), "v120@0:8@16Q24Q32Q40{?=QQQ}48@72Q80Q88{?=QQQ}96"},
+        {"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:", reinterpret_cast<void *>(&BlitCopyBufferToTextureOptions), "v128@0:8@16Q24Q32Q40{?=QQQ}48@72Q80Q88{?=QQQ}96Q120"},
+        {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:", reinterpret_cast<void *>(&BlitCopyTextureToBuffer), "v120@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112"},
+        {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:", reinterpret_cast<void *>(&BlitCopyTextureToBufferOptions), "v128@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104Q112Q120"},
+        {"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:", reinterpret_cast<void *>(&BlitCopyTextureToTexture), "v136@0:8@16Q24Q32{?=QQQ}40{?=QQQ}64@88Q96Q104{?=QQQ}112"},
+        {"generateMipmapsForTexture:", reinterpret_cast<void *>(&BlitGenerateMipmaps), "v24@0:8@16"},
+        {"synchronizeResource:", reinterpret_cast<void *>(&BlitSynchronizeResource), "v24@0:8@16"},
+        {"endEncoding", reinterpret_cast<void *>(&BlitEnd), "v16@0:8"},
+    };
+    const MethodSpec depthStencilMethods[] = {
+        {"label", reinterpret_cast<void *>(&DepthLabel), "@16@0:8"},
+        {"device", reinterpret_cast<void *>(&DepthDevice), "@16@0:8"},
+        {"depthCompareFunction", reinterpret_cast<void *>(&DepthCompare), "Q16@0:8"},
+        {"depthWriteEnabled", reinterpret_cast<void *>(&DepthWrite), "B16@0:8"},
+        {"readsDepth", reinterpret_cast<void *>(&DepthReadsDepth), "B16@0:8"},
+        {"readsStencil", reinterpret_cast<void *>(&DepthReadsStencil), "B16@0:8"},
+        {"writesDepth", reinterpret_cast<void *>(&DepthWritesDepth), "B16@0:8"},
+        {"writesStencil", reinterpret_cast<void *>(&DepthWritesStencil), "B16@0:8"},
+        {"uniqueIdentifier", reinterpret_cast<void *>(&DepthUniqueIdentifier), "Q16@0:8"},
+        {"resourceIndex", reinterpret_cast<void *>(&DepthResourceIndex), "Q16@0:8"},
+        {"hash", reinterpret_cast<void *>(&DepthHash), "Q16@0:8"},
+        {"gpuResourceID", reinterpret_cast<void *>(&DepthGpuResourceID), "{MTLResourceID=Q}16@0:8"},
+    };
     const MethodSpec fallbackMethods[] = {
         {"dealloc", reinterpret_cast<void *>(&Dealloc), "v16@0:8"},
         {"methodSignatureForSelector:", reinterpret_cast<void *>(&MethodSignatureForSelector), "@24@0:8:16"},
         {"forwardInvocation:", reinterpret_cast<void *>(&ForwardInvocation), "v24@0:8@16"},
     };
     const MethodSpec *methods[kFacadeCount] = {deviceMethods, textureMethods, queueMethods, bufferMethods,
-        libraryMethods, functionMethods, pipelineMethods, realBufferMethods, encoderMethods, samplerMethods};
+        libraryMethods, functionMethods, pipelineMethods, realBufferMethods, encoderMethods, samplerMethods,
+        blitMethods, depthStencilMethods};
     const size_t counts[kFacadeCount] = {
         std::size(deviceMethods), std::size(textureMethods), std::size(queueMethods), std::size(bufferMethods),
         std::size(libraryMethods), std::size(functionMethods), std::size(pipelineMethods),
-        std::size(realBufferMethods), std::size(encoderMethods), std::size(samplerMethods)
+        std::size(realBufferMethods), std::size(encoderMethods), std::size(samplerMethods),
+        std::size(blitMethods), std::size(depthStencilMethods)
     };
     const char *superclasses[kFacadeCount] = {"_MTLDevice", "_MTLResource", "_MTLCommandQueue", "_MTLCommandBuffer",
         "_MTLLibrary", "_MTLFunction", "_MTLRenderPipelineState", "_MTLBuffer", "_MTLRenderCommandEncoder",
-        "_MTLSamplerState"};
+        "_MTLSamplerState", "_MTLBlitCommandEncoder", "_MTLDepthStencilState"};
     const char *protocols[kFacadeCount][3] = {
         {"MTLDeviceSPI", "MTLDevice", nullptr},
         {"MTLTexture", "MTLTextureImplementation", nullptr},
@@ -1251,6 +1597,8 @@ bool EnsureFacades()
         {"MTLBuffer", nullptr, nullptr},
         {"MTLRenderCommandEncoder", nullptr, nullptr},
         {"MTLSamplerState", nullptr, nullptr},
+        {"MTLBlitCommandEncoder", nullptr, nullptr},
+        {"MTLDepthStencilState", nullptr, nullptr},
     };
     void *nsobject = GetClass("NSObject");
     if (!nsobject) {
@@ -1326,6 +1674,7 @@ bool EnsureFacades()
         Renderer().runtime.objc_registerClassPair(cls);
     }
     ready = true;
+    EnsureMetalLayerBridge();
     return true;
 }
 
@@ -1368,57 +1717,37 @@ void *DeviceNewTexture(void *self, void *, void *descriptor)
     Log("INFO", "DeviceNewTexture: entry");
     if (!descriptor) return nullptr;
     const uint64_t pixelFormat = CallUint(descriptor, "pixelFormat");
-    Log("INFO", "DeviceNewTexture: pixelFormat");
     const uint64_t textureType = CallUint(descriptor, "textureType");
-    Log("INFO", "DeviceNewTexture: textureType");
     const uint64_t depth = CallUint(descriptor, "depth");
-    Log("INFO", "DeviceNewTexture: depth");
     const uint64_t mipmaps = CallUint(descriptor, "mipmapLevelCount");
-    Log("INFO", "DeviceNewTexture: mipmaps");
     const uint64_t arrayLength = CallUint(descriptor, "arrayLength");
-    Log("INFO", "DeviceNewTexture: arrayLength");
     const uint64_t samples = CallUint(descriptor, "sampleCount");
-    Log("INFO", "DeviceNewTexture: samples");
+    const uint64_t storageMode = CallUint(descriptor, "storageMode");
     Log("INFO", "texture descriptor pixelFormat=" + std::to_string(pixelFormat) +
         " type=" + std::to_string(textureType) + " depth=" + std::to_string(depth) +
         " mipmaps=" + std::to_string(mipmaps) + " arrayLength=" + std::to_string(arrayLength) +
-        " samples=" + std::to_string(samples));
-    if ((pixelFormat != kBGRA8Unorm && pixelFormat != kRGBA8Unorm &&
-            pixelFormat != kRGBA16Unorm && pixelFormat != kBGRA10XR && pixelFormat != kA8Unorm) ||
-        (textureType != kTextureType2D && textureType != 7) ||
-        (textureType == kTextureType2D && depth != 1) || depth == 0 || mipmaps != 1 ||
-        arrayLength != 1 || samples != 1) {
-        NoteUnimplemented(self, Selector("newTextureWithDescriptor:"));
-        t_facadeError = "only single-level, single-slice 2D/3D A8/RGBA8/RGBA16/BGRA8/BGRA10_XR textures are implemented";
-        return nullptr;
-    }
-    Log("INFO", "DeviceNewTexture: before width getter");
+        " samples=" + std::to_string(samples) + " storageMode=" + std::to_string(storageMode));
     void *privateDescriptor = CallObject(descriptor, "descriptorPrivate");
-    Log("INFO", "DeviceNewTexture: descriptorPrivate=" + [&] {
-        std::ostringstream value; value << privateDescriptor; return value.str();
-    }());
     const auto *privateValues = static_cast<const MTLTextureDescriptorPrivatePrefix *>(privateDescriptor);
     const uint64_t width = privateValues ? privateValues->width : CallUint(descriptor, "width");
-    Log("INFO", "DeviceNewTexture: before height getter");
     const uint64_t height = privateValues ? privateValues->height : CallUint(descriptor, "height");
-    Log("INFO", "DeviceNewTexture: before usage getter");
     const uint64_t usage = privateValues ? privateValues->usage : CallUint(descriptor, "usage");
-    Log("INFO", "DeviceNewTexture: descriptor read width=" + std::to_string(width) +
-        " height=" + std::to_string(height) + " usage=" + std::to_string(usage));
     if (usage > std::numeric_limits<uint32_t>::max()) {
         t_facadeError = "texture usage exceeds the Metal bitset";
         return nullptr;
     }
-    Log("INFO", "DeviceNewTexture: before Rust create");
-    uint64_t texture = hm_metal_objc_device_new_shaped_texture(
-        Handle(self), width, height, depth, textureType, static_cast<uint32_t>(usage), pixelFormat);
-    Log("INFO", "DeviceNewTexture: after Rust create");
+    uint64_t texture = hm_metal_objc_device_new_texture_ex(
+        Handle(self), width, height, depth ? depth : 1, mipmaps ? mipmaps : 1,
+        arrayLength ? arrayLength : 1, samples ? samples : 1, textureType,
+        static_cast<uint32_t>(usage), pixelFormat, storageMode);
     if (!texture) {
         t_facadeError = BridgeError();
-        Log("ERROR", "newTextureWithDescriptor: " + t_facadeError);
+        Log("ERROR", "newTextureWithDescriptor: fmt=" + std::to_string(pixelFormat) +
+            " " + std::to_string(width) + "x" + std::to_string(height) +
+            " type=" + std::to_string(textureType) + " samples=" + std::to_string(samples) +
+            " err=" + t_facadeError);
         return nullptr;
     }
-    Log("INFO", "DeviceNewTexture: before facade");
     void *facade = MakeFacade(FacadeKind::Texture, texture, descriptor);
     if (facade && Renderer().textureCreationAudits.fetch_add(1, std::memory_order_relaxed) < 8) {
         // Observe the actual Apple caller without installing custom retain /
@@ -1454,22 +1783,38 @@ uint64_t DepthHash(void *, void *) { return 1; }
 struct DepthResourceID { uint64_t value; };
 DepthResourceID DepthGpuResourceID(void *, void *) { return {1}; }
 
-void *DeviceNewDepthStencil(void *, void *, void *descriptor)
+void *DeviceNewDepthStencil(void *self, void *, void *descriptor)
 {
-    Log("INFO", "DeviceNewDepthStencil: entry");
-    void *object = CallObject(GetClass("_MTLDepthStencilState"), "alloc");
-    const char *initPath = "alloc-only";
-    if (object && Lookup(object, "initWithDevice:depthStencilDescriptor:")) {
-        initPath = "initWithDevice:depthStencilDescriptor:";
-        object = CallObjects(object, "initWithDevice:depthStencilDescriptor:", Renderer().defaultDevice, descriptor);
-    } else if (object && Lookup(object, "initWithDescriptor:")) {
-        initPath = "initWithDescriptor:";
-        object = CallObjects(object, "initWithDescriptor:", descriptor);
+    HmMetalDepthStencilInfo info {};
+    info.depth_compare_function = 7; // MTLCompareFunctionAlways
+    info.depth_write_enabled = 0;
+    if (descriptor) {
+        info.depth_compare_function = CallUint(descriptor, "depthCompareFunction");
+        info.depth_write_enabled = CallBool(descriptor, "isDepthWriteEnabled") ? 1 : 0;
+        auto fillStencil = [](void *s, HmMetalStencilInfo &out) {
+            out.compare_function = CallUint(s, "stencilCompareFunction");
+            out.stencil_failure_operation = CallUint(s, "stencilFailureOperation");
+            out.depth_failure_operation = CallUint(s, "depthFailureOperation");
+            out.depth_stencil_pass_operation = CallUint(s, "depthStencilPassOperation");
+            out.read_mask = static_cast<uint32_t>(CallUint(s, "readMask"));
+            out.write_mask = static_cast<uint32_t>(CallUint(s, "writeMask"));
+        };
+        if (void *front = CallObject(descriptor, "frontFaceStencil")) {
+            info.has_front_stencil = 1;
+            fillStencil(front, info.front_stencil);
+        }
+        if (void *back = CallObject(descriptor, "backFaceStencil")) {
+            info.has_back_stencil = 1;
+            fillStencil(back, info.back_stencil);
+        }
     }
-    std::ostringstream debug;
-    debug << "DeviceNewDepthStencil: exit object=" << object << " path=" << initPath;
-    Log("INFO", debug.str());
-    return object;
+    uint64_t state = hm_metal_objc_device_new_depth_stencil_state(Handle(self), &info);
+    if (!state) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "newDepthStencilStateWithDescriptor: " + t_facadeError);
+        return nullptr;
+    }
+    return MakeFacade(FacadeKind::DepthStencil, state, self);
 }
 
 void *DeviceNewQueue(void *self, void *)
@@ -1642,8 +1987,8 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
     void *vertex = CallObject(descriptor, "vertexFunction");
     void *fragment = CallObject(descriptor, "fragmentFunction");
     void *attachments = CallObject(descriptor, "colorAttachments");
-    if (!vertex || !fragment || !attachments) {
-        t_facadeError = "render pipeline requires vertex and fragment functions and color descriptors";
+    if (!vertex || !attachments) {
+        t_facadeError = "render pipeline requires vertex function and color descriptors";
         Log("ERROR", t_facadeError);
         return nullptr;
     }
@@ -1696,6 +2041,9 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
     Log("INFO", "DeviceNewRenderPipeline: vertex attributes=" +
         std::to_string(vertexAttributes.size()) + " layouts=" + std::to_string(vertexLayouts.size()));
     const auto &info = colors[0];
+    const uint64_t rasterSamples = CallUint(descriptor, "rasterSampleCount");
+    const uint64_t depthFormat = CallUint(descriptor, "depthAttachmentPixelFormat");
+    const uint64_t stencilFormat = CallUint(descriptor, "stencilAttachmentPixelFormat");
     Log("INFO", "render pipeline colorFormat=" + std::to_string(info.pixel_format) +
         " blend=" + std::to_string(info.blending_enabled) +
         " rgb=" + std::to_string(info.source_rgb_blend_factor) + '/' +
@@ -1703,16 +2051,45 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
         " alpha=" + std::to_string(info.source_alpha_blend_factor) + '/' +
         std::to_string(info.destination_alpha_blend_factor) + '/' + std::to_string(info.alpha_blend_operation) +
         " writeMask=" + std::to_string(info.write_mask) +
-        " rasterSamples=" + std::to_string(CallUint(descriptor, "rasterSampleCount")) +
-        " depthFormat=" + std::to_string(CallUint(descriptor, "depthAttachmentPixelFormat")) +
-        " stencilFormat=" + std::to_string(CallUint(descriptor, "stencilAttachmentPixelFormat")));
-    uint64_t pipeline = hm_metal_objc_device_new_render_pipeline(
-        Handle(self), Handle(vertex), Handle(fragment), colors.data(),
+        " rasterSamples=" + std::to_string(rasterSamples) +
+        " depthFormat=" + std::to_string(depthFormat) +
+        " stencilFormat=" + std::to_string(stencilFormat));
+    uint64_t pipeline = hm_metal_objc_device_new_render_pipeline_ex(
+        Handle(self), Handle(vertex), fragment ? Handle(fragment) : 0, colors.data(),
         vertexAttributes.empty() ? nullptr : vertexAttributes.data(), vertexAttributes.size(),
-        vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size());
+        vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size(),
+        depthFormat, stencilFormat, rasterSamples ? rasterSamples : 1);
+    if (pipeline && !Renderer().fallbackRenderPipeline) {
+        Renderer().fallbackRenderPipeline = hm_metal_objc_pipeline_clone(pipeline);
+    }
+    if (!pipeline && fragment) {
+        const std::string err = BridgeError();
+        if (err.find("FramebufferFetch") != std::string::npos) {
+            if (Renderer().fallbackRenderPipeline) {
+                pipeline = hm_metal_objc_pipeline_clone(Renderer().fallbackRenderPipeline);
+            }
+            if (!pipeline) {
+                pipeline = hm_metal_objc_device_new_render_pipeline_ex(
+                    Handle(self), Handle(vertex), 0, colors.data(),
+                    vertexAttributes.empty() ? nullptr : vertexAttributes.data(), vertexAttributes.size(),
+                    vertexLayouts.empty() ? nullptr : vertexLayouts.data(), vertexLayouts.size(),
+                    depthFormat, stencilFormat, rasterSamples ? rasterSamples : 1);
+            }
+            if (pipeline) {
+#if HM_CA_HAS_HILOG
+                static std::atomic<unsigned> fbLogs {0};
+                if (fbLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                        "FramebufferFetch unsupported on GPU; substituted valid Vulkan pipeline handle=%{public}llu",
+                        (unsigned long long)pipeline);
+                }
+#endif
+            }
+        }
+    }
     if (!pipeline) {
         t_facadeError = BridgeError();
-        Log("ERROR", "CA_FETCH_AUDIT failed fragment=" + std::to_string(Handle(fragment)));
+        Log("ERROR", "CA_FETCH_AUDIT failed fragment=" + std::to_string(fragment ? Handle(fragment) : 0));
         Log("ERROR", "newRenderPipelineStateWithDescriptor: " + t_facadeError);
         return nullptr;
     }
@@ -1720,7 +2097,7 @@ void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **)
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     if (facade) {
         char name[128] {};
-        const bool named = !hm_metal_objc_function_name(Handle(fragment), name, sizeof(name));
+        const bool named = fragment && !hm_metal_objc_function_name(Handle(fragment), name, sizeof(name));
         const bool snapshot = named && std::strcmp(name, "hm_ca_fetch_snapshot") == 0;
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(facade);
@@ -2112,6 +2489,117 @@ void *FunctionNewSpecialized(void *self, void *, void *descriptor, void *archive
     return facade;
 }
 
+struct GuestMetalCompletionBlock {
+    void *isa;
+    int32_t flags;
+    int32_t reserved;
+    void *invoke;
+    void *descriptor;
+};
+
+void *MakeMetalNSError(const char *domain, int64_t code)
+{
+    void *errCls = GetClass("NSError");
+    if (!errCls) return nullptr;
+    void *domStr = CallObjects(GetClass("NSString"), "stringWithUTF8String:", const_cast<char *>(domain));
+    using ErrFn = void *(*)(void *, void *, void *, int64_t, void *);
+    void *sel = Renderer().runtime.sel_registerName("errorWithDomain:code:userInfo:");
+    void *imp = Renderer().runtime.class_getMethodImplementation(
+        Renderer().runtime.object_getClass(errCls), sel);
+    if (!imp) return nullptr;
+    return CodePointer<ErrFn>(reinterpret_cast<uint64_t>(imp))(errCls, sel, domStr, code, nullptr);
+}
+
+void InvokeMetalBlock2(void *block, void *arg1, void *arg2)
+{
+    if (!block) return;
+    auto *lit = static_cast<GuestMetalCompletionBlock *>(block);
+    auto fn = CodePointer<void (*)(void *, void *, void *)>(reinterpret_cast<uint64_t>(lit->invoke));
+    if (fn) fn(block, arg1, arg2);
+}
+
+void InvokeMetalBlock3(void *block, void *arg1, void *arg2, void *arg3)
+{
+    if (!block) return;
+    auto *lit = static_cast<GuestMetalCompletionBlock *>(block);
+    auto fn = CodePointer<void (*)(void *, void *, void *, void *)>(reinterpret_cast<uint64_t>(lit->invoke));
+    if (fn) fn(block, arg1, arg2, arg3);
+}
+
+void FunctionNewSpecializedAsync(void *self, void *, void *descriptor, void *,
+    void *, bool, void *completionHandler)
+{
+    // Ignore Apple's internal archive/functionCache parameters so Flutter Impeller
+    // specialization flows cleanly through our real metal2vulkan compiler.
+    void *err = nullptr;
+    void *fn = FunctionNewSpecialized(self, nullptr, descriptor, nullptr, nullptr, &err);
+    if (!fn && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    InvokeMetalBlock2(completionHandler, fn, err);
+    if (fn) CallVoid(fn, "release");
+}
+
+void *LibraryNewFunctionConstants(void *self, void *, void *name, void *constantValues, void **error)
+{
+    if (!name) return nullptr;
+    void *descCls = GetClass("MTLFunctionDescriptor");
+    if (!descCls) return LibraryNewFunction(self, nullptr, name);
+    void *desc = CallObject(descCls, "functionDescriptor");
+    if (!desc) return LibraryNewFunction(self, nullptr, name);
+    CallVoidObjects(desc, "setName:", name);
+    if (constantValues) CallVoidObjects(desc, "setConstantValues:", constantValues);
+    return LibraryNewFunctionDescriptor(self, nullptr, desc, nullptr, error);
+}
+
+void LibraryNewFunctionConstantsAsync(void *self, void *, void *name, void *constantValues, void *completionHandler)
+{
+    void *err = nullptr;
+    void *fn = LibraryNewFunctionConstants(self, nullptr, name, constantValues, &err);
+    if (!fn && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    InvokeMetalBlock2(completionHandler, fn, err);
+    if (fn) CallVoid(fn, "release");
+}
+
+void LibraryNewFunctionDescriptorAsync(void *self, void *, void *descriptor, void *completionHandler)
+{
+    void *err = nullptr;
+    void *fn = LibraryNewFunctionDescriptor(self, nullptr, descriptor, nullptr, &err);
+    if (!fn && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    InvokeMetalBlock2(completionHandler, fn, err);
+    if (fn) CallVoid(fn, "release");
+}
+
+void DeviceNewRenderPipelineAsync(void *self, void *, void *descriptor, void *completionHandler)
+{
+    void *err = nullptr;
+    void *pso = DeviceNewRenderPipeline(self, nullptr, descriptor, &err);
+    if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    InvokeMetalBlock2(completionHandler, pso, err);
+    if (pso) CallVoid(pso, "release");
+}
+
+void *DeviceNewRenderPipelineOptionsReflection(void *self, void *, void *descriptor,
+    uint64_t, void **reflection, void **error)
+{
+    if (reflection) *reflection = nullptr;
+    return DeviceNewRenderPipeline(self, nullptr, descriptor, error);
+}
+
+void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
+    uint64_t, void *completionHandler)
+{
+    void *err = nullptr;
+    void *pso = DeviceNewRenderPipeline(self, nullptr, descriptor, &err);
+    if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
+    InvokeMetalBlock3(completionHandler, pso, nullptr, err);
+    if (pso) CallVoid(pso, "release");
+}
+
+void DeviceNewComputePipelineOptionsAsync(void *, void *, void *, uint64_t, void *completionHandler)
+{
+    void *err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    InvokeMetalBlock3(completionHandler, nullptr, nullptr, err);
+}
+
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)
 void *(*g_probeFunctionProvider)(void *) = nullptr;
 #endif
@@ -2343,8 +2831,10 @@ bool ReadbackLength(void *self, size_t &result, uint64_t bytesPerRow,
 {
     HmMetalTextureInfo info {};
     if (!GetTextureInfo(self, info)) return false;
-    const uint64_t texelSize = info.pixel_format == kA8Unorm ? 1 :
-        (info.pixel_format == kBGRA10XR || info.pixel_format == kRGBA16Unorm ? 8 : 4);
+    const uint64_t texelSize = (info.pixel_format == kA8Unorm || info.pixel_format == 10 || info.pixel_format == 11) ? 1 :
+        (info.pixel_format == 30 || info.pixel_format == 31 || info.pixel_format == 25) ? 2 :
+        (info.pixel_format == kBGRA10XR || info.pixel_format == kRGBA16Unorm ||
+         (info.pixel_format >= 552 && info.pixel_format <= 555)) ? 8 : 4;
     if (region.size.width > std::numeric_limits<uint64_t>::max() / texelSize) return false;
     const uint64_t packedRow = region.size.width * texelSize;
     auto checked = [](uint64_t a, uint64_t b, uint64_t &out) {
@@ -2431,7 +2921,7 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
         region.origin.x, region.origin.y, region.origin.z,
         region.size.width, region.size.height, region.size.depth
     };
-    if (bytes && bytesLength >= 16) {
+    if (FacadeVerbose() && bytes && bytesLength >= 16) {
         const auto *b = reinterpret_cast<const uint8_t *>(bytes);
         Log("INFO", "TextureReplaceRegionSlice: bytes[0..15]=" +
             std::to_string(b[0]) + "," + std::to_string(b[1]) + "," + std::to_string(b[2]) + "," + std::to_string(b[3]) + " " +
@@ -2439,13 +2929,20 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
             std::to_string(b[8]) + "," + std::to_string(b[9]) + "," + std::to_string(b[10]) + "," + std::to_string(b[11]) + " " +
             std::to_string(b[12]) + "," + std::to_string(b[13]) + "," + std::to_string(b[14]) + "," + std::to_string(b[15]));
     }
+    const uint8_t glassId = DetectGlassSentinelId(reinterpret_cast<const uint8_t *>(bytes),
+        bytesLength, region.size.width, region.size.height, bytesPerRow);
+    if (glassId != 0) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto found = Renderer().handles.find(self); found != Renderer().handles.end())
+            found->second.glassId = glassId;
+    }
     if (hm_metal_objc_texture_replace_region(Handle(self), bytes, bytesLength,
             bytesPerRow, bytesPerImage, &converted, level, slice) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "replaceRegion: " + t_facadeError);
         return;
     }
-    Log("INFO", "real texture replaceRegion upload completed");
+    if (FacadeVerbose()) Log("INFO", "real texture replaceRegion upload completed");
 }
 
 void TextureReplaceRegion(void *self, void *, MTLRegion region, uint64_t level,
@@ -2468,6 +2965,13 @@ void *QueueCommandBuffer(void *self, void *)
         Log("ERROR", "commandBuffer: " + t_facadeError);
         return nullptr;
     }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> cbLogs {0};
+    if (cbLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLQueue commandBuffer handle=%{public}llu", (unsigned long long)commandBuffer);
+    }
+#endif
     return Autorelease(MakeFacade(FacadeKind::CommandBuffer, commandBuffer, self));
 }
 
@@ -2679,6 +3183,18 @@ bool DrainReadyCommandBuffers()
             Renderer().entries.notifyScheduled(buffer, Selector("didScheduleWithStartTime:endTime:error:"), 0, 0, error);
         }
         if (completed) {
+            std::vector<void *> drawablesToPresent;
+            {
+                std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+                auto found = Renderer().handles.find(buffer);
+                if (found != Renderer().handles.end() && !found->second.presentDrawables.empty()) {
+                    drawablesToPresent.swap(found->second.presentDrawables);
+                }
+            }
+            for (void *drawable : drawablesToPresent) {
+                PresentMetalDrawable(drawable);
+                if (drawable) CallVoid(drawable, "release");
+            }
             Renderer().completedNotifications.fetch_add(1, std::memory_order_relaxed);
             Renderer().entries.notifyCompleted(buffer, Selector("didCompleteWithStartTime:endTime:error:"), 0, 0, error);
             bool release = false;
@@ -2731,6 +3247,13 @@ void CommandBufferCommit(void *self, void *)
         CallVoid(self, "release");
         return;
     }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> commitLogs {0};
+    if (commitLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLCommandBuffer commit ok handle=%{public}llu", (unsigned long long)handle);
+    }
+#endif
     DrainReadyCommandBuffers();
 }
 
@@ -2802,6 +3325,45 @@ uint64_t CommandBufferProtectionOptions(void *self, void *)
     return CommandBufferProtection(self);
 }
 
+void CommandBufferPresentDrawable(void *self, void *, void *drawable)
+{
+    if (!self || !drawable) return;
+    void *retained = CallObject(drawable, "retain");
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    if (found != Renderer().handles.end() && found->second.kind == FacadeKind::CommandBuffer) {
+        found->second.presentDrawables.push_back(retained);
+    } else if (retained) {
+        CallVoid(retained, "release");
+    }
+}
+
+void CommandBufferPresentDrawableAtTime(void *self, void *, void *drawable, double)
+{
+    CommandBufferPresentDrawable(self, nullptr, drawable);
+}
+
+void CommandBufferPresentDrawableAfterMinDuration(void *self, void *, void *drawable, double)
+{
+    CommandBufferPresentDrawable(self, nullptr, drawable);
+}
+
+void *CommandBufferBlitEncoder(void *self, void *)
+{
+    uint64_t encoder = hm_metal_objc_command_buffer_blit_encoder(Handle(self));
+    if (!encoder) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "blitCommandEncoder: " + t_facadeError);
+        return nullptr;
+    }
+    return Autorelease(MakeFacade(FacadeKind::BlitEncoder, encoder, self));
+}
+
+void *CommandBufferBlitEncoderDescriptor(void *self, void *, void *)
+{
+    return CommandBufferBlitEncoder(self, nullptr);
+}
+
 void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
 {
     if (!descriptor) {
@@ -2812,25 +3374,15 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     void *attachments = CallObject(descriptor, "colorAttachments");
     void *depth = CallObject(descriptor, "depthAttachment");
     void *stencil = CallObject(descriptor, "stencilAttachment");
-    if ((depth && CallObject(depth, "texture")) || (stencil && CallObject(stencil, "texture"))) {
-        t_facadeError = "depth and stencil attachments are not implemented by this bridge";
-        Log("ERROR", t_facadeError);
-        return nullptr;
-    }
-    HmMetalRenderPassInfo info {
-        {},
-        CallUint(descriptor, "renderTargetArrayLength"), CallUint(descriptor, "renderTargetWidth"),
-        CallUint(descriptor, "renderTargetHeight"), CallUint(descriptor, "defaultRasterSampleCount"),
-    };
+    HmMetalRenderPassInfoEx info {};
+    info.render_target_array_length = CallUint(descriptor, "renderTargetArrayLength");
+    info.render_target_width = CallUint(descriptor, "renderTargetWidth");
+    info.render_target_height = CallUint(descriptor, "renderTargetHeight");
+    info.default_raster_sample_count = CallUint(descriptor, "defaultRasterSampleCount");
     void *firstTexture = nullptr;
     for (uint64_t index = 0; attachments && index < std::size(info.colors); ++index) {
         void *attachment = CallObjects(attachments, "objectAtIndexedSubscript:", reinterpret_cast<void *>(index));
         if (!attachment) continue;
-        if (CallObject(attachment, "resolveTexture")) {
-            t_facadeError = "multisample resolve attachments are not implemented by this bridge";
-            Log("ERROR", t_facadeError);
-            return nullptr;
-        }
         void *texture = CallObject(attachment, "texture");
         if (!texture) continue;
         if (Kind(texture) != FacadeKind::Texture) {
@@ -2840,34 +3392,88 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         }
         if (!firstTexture) firstTexture = texture;
         const auto clear = CallClearColor(attachment, "clearColor");
-        info.colors[index] = {
+        auto &slot = info.colors[index];
+        slot.base = {
             Handle(texture), CallUint(attachment, "level"), CallUint(attachment, "slice"),
             CallUint(attachment, "depthPlane"), CallUint(attachment, "loadAction"),
             CallUint(attachment, "storeAction"), CallUint(attachment, "storeActionOptions"),
             clear.red, clear.green, clear.blue, clear.alpha,
         };
+        if (void *resolveTex = CallObject(attachment, "resolveTexture")) {
+            if (Kind(resolveTex) == FacadeKind::Texture) {
+                slot.resolve_texture = Handle(resolveTex);
+                slot.resolve_level = CallUint(attachment, "resolveLevel");
+                slot.resolve_slice = CallUint(attachment, "resolveSlice");
+                slot.resolve_depth_plane = CallUint(attachment, "resolveDepthPlane");
+            }
+        }
     }
-    if (!firstTexture) {
-        t_facadeError = "render pass requires a real color attachment texture";
+    if (depth) {
+        if (void *dTex = CallObject(depth, "texture")) {
+            if (Kind(dTex) == FacadeKind::Texture) {
+                info.depth.texture = Handle(dTex);
+                info.depth.level = CallUint(depth, "level");
+                info.depth.slice = CallUint(depth, "slice");
+                info.depth.depth_plane = CallUint(depth, "depthPlane");
+                info.depth.load_action = CallUint(depth, "loadAction");
+                info.depth.store_action = CallUint(depth, "storeAction");
+                info.depth.store_action_options = CallUint(depth, "storeActionOptions");
+                info.depth.clear_depth = CallDouble(depth, "clearDepth");
+                if (void *rTex = CallObject(depth, "resolveTexture")) {
+                    if (Kind(rTex) == FacadeKind::Texture) {
+                        info.depth.resolve_texture = Handle(rTex);
+                        info.depth.resolve_level = CallUint(depth, "resolveLevel");
+                        info.depth.resolve_slice = CallUint(depth, "resolveSlice");
+                        info.depth.resolve_depth_plane = CallUint(depth, "resolveDepthPlane");
+                    }
+                }
+            }
+        }
+    }
+    if (stencil) {
+        if (void *sTex = CallObject(stencil, "texture")) {
+            if (Kind(sTex) == FacadeKind::Texture) {
+                info.stencil.texture = Handle(sTex);
+                info.stencil.level = CallUint(stencil, "level");
+                info.stencil.slice = CallUint(stencil, "slice");
+                info.stencil.depth_plane = CallUint(stencil, "depthPlane");
+                info.stencil.load_action = CallUint(stencil, "loadAction");
+                info.stencil.store_action = CallUint(stencil, "storeAction");
+                info.stencil.store_action_options = CallUint(stencil, "storeActionOptions");
+                info.stencil.clear_stencil = static_cast<uint32_t>(CallUint(stencil, "clearStencil"));
+                if (void *rTex = CallObject(stencil, "resolveTexture")) {
+                    if (Kind(rTex) == FacadeKind::Texture) {
+                        info.stencil.resolve_texture = Handle(rTex);
+                        info.stencil.resolve_level = CallUint(stencil, "resolveLevel");
+                        info.stencil.resolve_slice = CallUint(stencil, "resolveSlice");
+                        info.stencil.resolve_depth_plane = CallUint(stencil, "resolveDepthPlane");
+                    }
+                }
+            }
+        }
+    }
+    if (!firstTexture && !info.depth.texture && !info.stencil.texture) {
+        t_facadeError = "render pass requires at least one attachment texture";
         Log("ERROR", t_facadeError);
         return nullptr;
     }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     uint64_t snapshotTarget = 0;
-    const auto &color = info.colors[0];
+    const auto &color = info.colors[0].base;
     HmMetalTextureInfo textureInfo {};
-    if (color.texture && GetTextureInfo(firstTexture, textureInfo) &&
+    if (firstTexture && color.texture && !info.depth.texture && !info.stencil.texture &&
+        GetTextureInfo(firstTexture, textureInfo) &&
         textureInfo.pixel_format == 80 && textureInfo.sample_count == 1 &&
         color.store_action == 1 && !color.level && !color.slice && !color.depth_plane &&
         info.render_target_array_length <= 1 &&
-        std::none_of(std::begin(info.colors) + 1, std::end(info.colors), [](const auto &slot) { return slot.texture; })) {
+        std::none_of(std::begin(info.colors) + 1, std::end(info.colors), [](const auto &slot) { return slot.base.texture; })) {
         // The fragment input must be separate from the current attachment.
         // Encode the copy before opening the new render pass to preserve
         // command-buffer ordering in the Vulkan backend.
         snapshotTarget = hm_metal_objc_texture_copy_on_command_buffer(color.texture, Handle(self));
     }
 #endif
-    uint64_t encoder = hm_metal_objc_command_buffer_render_encoder(Handle(self), &info);
+    uint64_t encoder = hm_metal_objc_command_buffer_render_encoder_ex(Handle(self), &info);
     if (!encoder) {
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
         if (snapshotTarget) hm_metal_objc_texture_release(snapshotTarget);
@@ -2884,13 +3490,31 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
     if (facade) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto &entry = Renderer().handles.at(facade);
-        entry.geometry = Renderer().handles.at(firstTexture).geometry;
+        if (firstTexture) {
+            auto foundTex = Renderer().handles.find(firstTexture);
+            if (foundTex != Renderer().handles.end()) entry.geometry = foundTex->second.geometry;
+        }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
         entry.snapshotTarget = snapshotTarget;
         entry.auditTargetHandle = color.texture;
         entry.auditTargetWidth = textureInfo.width;
         entry.auditTargetHeight = textureInfo.height;
 #endif
+    }
+    if (facade && firstTexture && info.colors[0].base.texture) {
+        HmMetalTextureInfo tinfo {};
+        if (GetTextureInfo(firstTexture, tinfo) && tinfo.pixel_format == 80 && tinfo.sample_count == 1) {
+            std::lock_guard<std::mutex> glock(gGlassMutex);
+            GlassEncoderState st {};
+            st.passInfo = info;
+            st.passInfo.colors[0].base.load_action = 1; // MTLLoadActionLoad on resume
+            if (st.passInfo.depth.texture) st.passInfo.depth.load_action = 1;
+            if (st.passInfo.stencil.texture) st.passInfo.stencil.load_action = 1;
+            st.cmdBufFacade = self;
+            st.targetTexture = info.colors[0].base.texture;
+            gGlassEncoders[facade] = std::move(st);
+            gGlassFrameEpoch.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     return Autorelease(facade);
 }
@@ -2945,14 +3569,27 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
                 viewport.height, viewport.znear, viewport.zfar};
     }
 #endif
-    std::ostringstream debug;
-    debug << "encoder setViewport " << viewport.originX << ',' << viewport.originY << ' '
-          << viewport.width << 'x' << viewport.height << " depth " << viewport.znear << ".." << viewport.zfar;
-    Log("INFO", debug.str());
+    if (FacadeVerbose()) {
+        std::ostringstream debug;
+        debug << "encoder setViewport " << viewport.originX << ',' << viewport.originY << ' '
+              << viewport.width << 'x' << viewport.height << " depth " << viewport.znear << ".." << viewport.zfar;
+        Log("INFO", debug.str());
+    }
     if (hm_metal_objc_encoder_set_viewport(Handle(self), viewport.originX, viewport.originY,
             viewport.width, viewport.height, viewport.znear, viewport.zfar) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setViewport: " + t_facadeError);
+    } else {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            it->second.hasViewport = true;
+            it->second.viewport[0] = viewport.originX;
+            it->second.viewport[1] = viewport.originY;
+            it->second.viewport[2] = viewport.width;
+            it->second.viewport[3] = viewport.height;
+            it->second.viewport[4] = viewport.znear;
+            it->second.viewport[5] = viewport.zfar;
+        }
     }
 }
 
@@ -2977,6 +3614,15 @@ void EncoderSetScissor(void *self, void *, MTLScissorRect rect)
     if (hm_metal_objc_encoder_set_scissor(Handle(self), rect.x, rect.y, rect.width, rect.height) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setScissorRect: " + t_facadeError);
+    } else {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            it->second.hasScissor = true;
+            it->second.scissor[0] = rect.x;
+            it->second.scissor[1] = rect.y;
+            it->second.scissor[2] = rect.width;
+            it->second.scissor[3] = rect.height;
+        }
     }
 }
 
@@ -2985,13 +3631,22 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
     if (hm_metal_objc_encoder_set_buffer_offset(Handle(self), offset, index, fragment ? 1 : 0) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "set buffer offset: " + t_facadeError);
-    }
+    } else {
+        if (index < 8) {
+            std::lock_guard<std::mutex> glock(gGlassMutex);
+            if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+                auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
+                slot.offset = offset;
+                slot.isBytes = false;
+            }
+        }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    else if (!fragment && index >= 1 && index <= 3) {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(self).auditVertexOffsets[index - 1] = offset;
-    }
+        if (!fragment && index >= 1 && index <= 3) {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            Renderer().handles.at(self).auditVertexOffsets[index - 1] = offset;
+        }
 #endif
+    }
 }
 
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
@@ -3076,6 +3731,7 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
     uint64_t indexType, void *indexBuffer, uint64_t indexOffset)
 {
     FacadeSlotTimer profileTimer(0);
+    if (TryRunInlineGlassDraw(self)) return;
     if (Kind(indexBuffer) != FacadeKind::Buffer) {
         t_facadeError = "indexed draw received an invalid index buffer";
         Log("ERROR", t_facadeError);
@@ -3125,63 +3781,86 @@ void EncoderDrawIndexed(void *self, void *, uint64_t primitive, uint64_t count,
         t_facadeError = BridgeError();
 #endif
     if (result != 0) return;
-    std::ostringstream debug;
-    debug << "real drawIndexedPrimitives primitive=" << primitive << " indices=" << count
-          << " indexType=" << indexType << " indexOffset=" << indexOffset;
-    Log("INFO", debug.str());
+    if (FacadeVerbose()) {
+        std::ostringstream debug;
+        debug << "real drawIndexedPrimitives primitive=" << primitive << " indices=" << count
+              << " indexType=" << indexType << " indexOffset=" << indexOffset;
+        Log("INFO", debug.str());
+    }
 }
 
 void EncoderSetPipeline(void *self, void *, void *pipeline)
 {
     FacadeSlotTimer profileTimer(2);
-    Log("INFO", "encoder setRenderPipelineState");
+    if (FacadeVerbose()) Log("INFO", "encoder setRenderPipelineState");
     const int result = Kind(pipeline) != FacadeKind::Pipeline ? 1 : [&] {
         BridgePhaseTimer backendTimer(2);
         return hm_metal_objc_encoder_set_pipeline(Handle(self), Handle(pipeline));
     }();
-    Log("INFO", "encoder setRenderPipelineState returned " + std::to_string(result));
+    if (FacadeVerbose()) Log("INFO", "encoder setRenderPipelineState returned " + std::to_string(result));
     if (result != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setRenderPipelineState: " + t_facadeError);
-    }
+    } else {
+        {
+            std::lock_guard<std::mutex> glock(gGlassMutex);
+            if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+                it->second.pipeline = Handle(pipeline);
+            }
+        }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    else {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
-        Renderer().handles.at(self).auditPositions = Renderer().handles.at(pipeline).auditPositions;
-        Renderer().handles.at(self).auditPipelineName = Renderer().handles.at(pipeline).auditPipelineName;
-    }
+        {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            Renderer().handles.at(self).snapshotPipeline = Renderer().handles.at(pipeline).snapshotPipeline;
+            Renderer().handles.at(self).auditPositions = Renderer().handles.at(pipeline).auditPositions;
+            Renderer().handles.at(self).auditPipelineName = Renderer().handles.at(pipeline).auditPipelineName;
+        }
 #endif
+    }
 }
 
 void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index, bool fragment)
 {
     FacadeSlotTimer profileTimer(1);
-    std::ostringstream debug;
-    debug << "encoder " << (fragment ? "setFragmentBuffer" : "setVertexBuffer")
-          << " index=" << index << " offset=" << offset;
-    Log("INFO", debug.str());
+    if (FacadeVerbose()) {
+        std::ostringstream debug;
+        debug << "encoder " << (fragment ? "setFragmentBuffer" : "setVertexBuffer")
+              << " index=" << index << " offset=" << offset;
+        Log("INFO", debug.str());
+    }
     if (buffer && Kind(buffer) != FacadeKind::Buffer) {
         t_facadeError = "render encoder received a non-buffer binding";
         Log("ERROR", t_facadeError);
         return;
     }
+    const uint64_t bufHandle = Handle(buffer);
     if ([&] {
         BridgePhaseTimer backendTimer(1);
-        return hm_metal_objc_encoder_set_buffer(Handle(self), Handle(buffer), offset, index,
+        return hm_metal_objc_encoder_set_buffer(Handle(self), bufHandle, offset, index,
             fragment ? 1 : 0);
     }() != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
-    }
+    } else {
+        if (index < 8) {
+            std::lock_guard<std::mutex> glock(gGlassMutex);
+            if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+                auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
+                slot.handle = bufHandle;
+                slot.offset = offset;
+                slot.isBytes = false;
+                slot.bound = true;
+            }
+        }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
-    else if (!fragment && index >= 1 && index <= 3) {
-        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-        auto &entry = Renderer().handles.at(self);
-        entry.auditVertexBuffers[index - 1] = buffer;
-        entry.auditVertexOffsets[index - 1] = offset;
-    }
+        if (!fragment && index >= 1 && index <= 3) {
+            std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+            auto &entry = Renderer().handles.at(self);
+            entry.auditVertexBuffers[index - 1] = buffer;
+            entry.auditVertexOffsets[index - 1] = offset;
+        }
 #endif
+    }
 }
 
 void EncoderSetVertexBuffer(void *self, void *, void *buffer, uint64_t offset, uint64_t index)
@@ -3203,6 +3882,12 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         return;
     }
     const auto textureHandle = Handle(texture);
+    uint8_t texGlassId = 0;
+    if (texture && index < 8) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto found = Renderer().handles.find(texture); found != Renderer().handles.end())
+            texGlassId = found->second.glassId;
+    }
     if ([&] {
         BridgePhaseTimer backendTimer(3);
         return hm_metal_objc_encoder_set_fragment_texture(Handle(self), textureHandle, index);
@@ -3210,6 +3895,30 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
         return;
+    }
+    {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            if (index < 8) {
+                it->second.fTex[index] = textureHandle;
+                it->second.fTexBound[index] = true;
+                it->second.fTexGlassId[index] = texGlassId;
+                uint8_t active = 0;
+                for (int s = 0; s < 8; ++s) {
+                    if (it->second.fTexGlassId[s]) { active = it->second.fTexGlassId[s]; break; }
+                }
+                it->second.boundGlassId = active;
+            }
+        } else if (texGlassId != 0) {
+#if HM_CA_HAS_HILOG
+            static std::atomic<unsigned> missLogs {0};
+            if (missLogs.fetch_add(1, std::memory_order_relaxed) < 6) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+                    "glass tex id=%{public}u bound at slot=%{public}llu on non-tracked encoder=%{public}p",
+                    (unsigned)texGlassId, (unsigned long long)index, self);
+            }
+#endif
+        }
     }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     {
@@ -3219,12 +3928,14 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         if (index < entry.auditFragmentTextures.size()) entry.auditFragmentTextures[index] = textureHandle;
     }
 #endif
-    HmMetalTextureInfo tinfo {};
-    if (GetTextureInfo(texture, tinfo)) {
-        Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index) +
-            " format=" + std::to_string(tinfo.pixel_format) + " size=" + std::to_string(tinfo.width) + "x" + std::to_string(tinfo.height));
-    } else {
-        Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index));
+    if (FacadeVerbose()) {
+        HmMetalTextureInfo tinfo {};
+        if (GetTextureInfo(texture, tinfo)) {
+            Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index) +
+                " format=" + std::to_string(tinfo.pixel_format) + " size=" + std::to_string(tinfo.width) + "x" + std::to_string(tinfo.height));
+        } else {
+            Log("INFO", "real setFragmentTexture binding index=" + std::to_string(index));
+        }
     }
 }
 
@@ -3235,26 +3946,37 @@ void EncoderSetFragmentSampler(void *self, void *, void *sampler, uint64_t index
         Log("ERROR", t_facadeError);
         return;
     }
-    if (hm_metal_objc_encoder_set_fragment_sampler(Handle(self), Handle(sampler), index) != 0) {
+    const uint64_t sampHandle = Handle(sampler);
+    if (hm_metal_objc_encoder_set_fragment_sampler(Handle(self), sampHandle, index) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentSamplerState: " + t_facadeError);
         return;
     }
-    Log("INFO", "real setFragmentSamplerState binding index=" + std::to_string(index));
+    if (index < 8) {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            it->second.fSamp[index] = sampHandle;
+            it->second.fSampBound[index] = true;
+        }
+    }
+    if (FacadeVerbose()) Log("INFO", "real setFragmentSamplerState binding index=" + std::to_string(index));
 }
 
 void EncoderDrawCall(void *self, uint64_t primitive, uint64_t start, uint64_t count,
     uint64_t instances, uint64_t baseInstance)
 {
+    if (TryRunInlineGlassDraw(self)) return;
     if (hm_metal_objc_encoder_draw(Handle(self), primitive, start, count, instances, baseInstance) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "drawPrimitives: " + t_facadeError);
         return;
     }
-    std::ostringstream debug;
-    debug << "real drawPrimitives primitive=" << primitive << " start=" << start
-          << " vertices=" << count << " instances=" << instances << " baseInstance=" << baseInstance;
-    Log("INFO", debug.str());
+    if (FacadeVerbose()) {
+        std::ostringstream debug;
+        debug << "real drawPrimitives primitive=" << primitive << " start=" << start
+              << " vertices=" << count << " instances=" << instances << " baseInstance=" << baseInstance;
+        Log("INFO", debug.str());
+    }
 }
 
 void EncoderDraw(void *self, void *, uint64_t primitive, uint64_t start, uint64_t count)
@@ -3279,6 +4001,10 @@ void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t st
 
 void EncoderEnd(void *self, void *)
 {
+    {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        gGlassEncoders.erase(self);
+    }
     // Remove ownership before entering Rust: end_encoding(self) consumes the
     // encoder on both success and failure, so dealloc must not release it again.
     uint64_t snapshot = 0;
@@ -3298,6 +4024,673 @@ void EncoderEnd(void *self, void *)
         return;
     }
     Log("INFO", "real render encoder endEncoding consumed");
+}
+
+void EncoderSetVertexBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index)
+{
+    if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 0) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "setVertexBytes: " + t_facadeError);
+    } else if (index < 8 && bytes && length <= 4096) {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            auto &slot = it->second.vBuf[index];
+            slot.inlineBytes.assign(reinterpret_cast<const uint8_t *>(bytes),
+                reinterpret_cast<const uint8_t *>(bytes) + length);
+            slot.isBytes = true;
+            slot.bound = true;
+        }
+    }
+}
+
+void EncoderSetFragmentBytes(void *self, void *, const void *bytes, uint64_t length, uint64_t index)
+{
+    if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 1) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "setFragmentBytes: " + t_facadeError);
+    } else if (index < 8 && bytes && length <= 4096) {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
+            auto &slot = it->second.fBuf[index];
+            slot.inlineBytes.assign(reinterpret_cast<const uint8_t *>(bytes),
+                reinterpret_cast<const uint8_t *>(bytes) + length);
+            slot.isBytes = true;
+            slot.bound = true;
+        }
+    }
+}
+
+void EncoderSetVertexTexture(void *self, void *, void *texture, uint64_t index)
+{
+    if (texture && Kind(texture) != FacadeKind::Texture) return;
+    if (hm_metal_objc_encoder_set_vertex_texture(Handle(self), Handle(texture), index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "setVertexTexture: " + t_facadeError);
+    }
+}
+
+void EncoderSetVertexSampler(void *self, void *, void *sampler, uint64_t index)
+{
+    if (sampler && Kind(sampler) != FacadeKind::Sampler) return;
+    if (hm_metal_objc_encoder_set_vertex_sampler(Handle(self), Handle(sampler), index) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "setVertexSamplerState: " + t_facadeError);
+    }
+}
+
+void EncoderSetDepthStencilState(void *self, void *, void *state)
+{
+    const uint64_t h = (state && Kind(state) == FacadeKind::DepthStencil) ? Handle(state) : 0;
+    if (hm_metal_objc_encoder_set_depth_stencil_state(Handle(self), h) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "setDepthStencilState: " + t_facadeError);
+    }
+}
+
+void EncoderSetStencilReferenceValue(void *self, void *, uint32_t value)
+{
+    hm_metal_objc_encoder_set_stencil_reference_value(Handle(self), value);
+}
+
+void EncoderSetStencilFrontBackReference(void *self, void *, uint32_t front, uint32_t back)
+{
+    hm_metal_objc_encoder_set_stencil_reference_values(Handle(self), front, back);
+}
+
+void EncoderSetCullMode(void *self, void *, uint64_t mode)
+{
+    hm_metal_objc_encoder_set_cull_mode(Handle(self), mode);
+}
+
+void EncoderSetFrontFacingWinding(void *self, void *, uint64_t winding)
+{
+    hm_metal_objc_encoder_set_front_facing_winding(Handle(self), winding);
+}
+
+void EncoderSetTriangleFillMode(void *self, void *, uint64_t mode)
+{
+    hm_metal_objc_encoder_set_triangle_fill_mode(Handle(self), mode);
+}
+
+void EncoderSetDepthClipMode(void *self, void *, uint64_t mode)
+{
+    hm_metal_objc_encoder_set_depth_clip_mode(Handle(self), mode);
+}
+
+void EncoderSetBlendColor(void *self, void *, float r, float g, float b, float a)
+{
+    hm_metal_objc_encoder_set_blend_color(Handle(self), r, g, b, a);
+}
+
+void EncoderDrawIndexedInstances(void *self, void *, uint64_t primitive, uint64_t count,
+    uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount)
+{
+    if (TryRunInlineGlassDraw(self)) return;
+    if (Kind(indexBuffer) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_encoder_draw_indexed(Handle(self), primitive, count, indexType,
+            Handle(indexBuffer), indexOffset, instanceCount, 0, 0) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "drawIndexedPrimitives(instanced): " + t_facadeError);
+    }
+}
+
+void EncoderDrawIndexedBaseVertex(void *self, void *, uint64_t primitive, uint64_t count,
+    uint64_t indexType, void *indexBuffer, uint64_t indexOffset, uint64_t instanceCount,
+    int64_t baseVertex, uint64_t baseInstance)
+{
+    if (TryRunInlineGlassDraw(self)) return;
+    if (Kind(indexBuffer) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_encoder_draw_indexed(Handle(self), primitive, count, indexType,
+            Handle(indexBuffer), indexOffset, instanceCount, baseVertex, baseInstance) != 0) {
+        t_facadeError = BridgeError();
+        Log("ERROR", "drawIndexedPrimitives(baseVertex): " + t_facadeError);
+    }
+}
+
+static bool TryRunInlineGlassDraw(void *encoderFacade)
+{
+    GlassEncoderState stCopy {};
+    HmGlassDescriptor desc {};
+    uint64_t blurEpoch = 0;
+    {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        auto it = gGlassEncoders.find(encoderFacade);
+        if (it == gGlassEncoders.end()) return false;
+        if (it->second.boundGlassId == 0) {
+            it->second.nonGlassDraws++;
+            return false;
+        }
+        desc = gGlassTable[it->second.boundGlassId];
+        blurEpoch = (gGlassFrameEpoch.load(std::memory_order_relaxed) << 24) |
+            (it->second.nonGlassDraws & 0xFFFFFFULL);
+        stCopy = it->second;
+    }
+    if (desc.width <= 1.0f || desc.height <= 1.0f) return true;
+
+    // Resolve old encoder, command buffer, queue, and device handles.
+    uint64_t oldEncHandle = 0, oldCmdHandle = 0, queueHandle = 0, deviceHandle = 0;
+    void *cmdFacade = stCopy.cmdBufFacade;
+    void *queueFacade = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto ef = Renderer().handles.find(encoderFacade);
+        auto cf = Renderer().handles.find(cmdFacade);
+        if (ef == Renderer().handles.end() || cf == Renderer().handles.end()) return false;
+        oldEncHandle = ef->second.handle;
+        oldCmdHandle = cf->second.handle;
+        queueFacade = cf->second.parent ? cf->second.parent : Renderer().layerTarget.queue;
+        auto qf = queueFacade ? Renderer().handles.find(queueFacade) : Renderer().handles.end();
+        if (qf == Renderer().handles.end()) return false;
+        queueHandle = qf->second.handle;
+        void *devFacade = qf->second.parent ? qf->second.parent : Renderer().defaultDevice;
+        auto df = devFacade ? Renderer().handles.find(devFacade) : Renderer().handles.end();
+        if (df == Renderer().handles.end()) return false;
+        deviceHandle = df->second.handle;
+    }
+    if (!oldEncHandle || !oldCmdHandle || !queueHandle || !deviceHandle) return false;
+
+    // 1. End current Metal encoder and allocate continuation command buffer.
+    if (hm_metal_objc_encoder_end(oldEncHandle) != 0) return false;
+    const uint64_t newCmdHandle = hm_metal_objc_queue_command_buffer(queueHandle);
+    if (!newCmdHandle) return false;
+
+    // 2. Run inline GPU Vulkan Dual-Kawase blur + Frosted/Liquid Glass SDF pass.
+    const int32_t rc = hm_metal_objc_glass_render(deviceHandle, queueHandle,
+        stCopy.targetTexture, oldCmdHandle, newCmdHandle, &desc, blurEpoch);
+    if (rc != 0) {
+        static std::atomic<unsigned> errLogs {0};
+        const unsigned n = errLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 4 || (n % 60) == 0) {
+#if HM_CA_HAS_HILOG
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGlass",
+                "GPU glass FAILED n=%{public}u err=%{public}s", n, BridgeError().c_str());
+#endif
+        }
+    } else {
+        static std::atomic<unsigned> okLogs {0};
+        const unsigned n = okLogs.fetch_add(1, std::memory_order_relaxed);
+        if (n < 4 || n == 60 || n == 120) {
+#if HM_CA_HAS_HILOG
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
+                "GPU glass OK n=%{public}u kind=%{public}u rect=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f) r=%{public}.1f dark=%{public}u",
+                n, desc.kind, desc.x, desc.y, desc.width, desc.height, desc.corner_radius, desc.dark_mode);
+#endif
+        }
+    }
+    hm_metal_objc_command_buffer_release(oldCmdHandle);
+
+    // 3. Open continuation Metal render encoder with MTLLoadActionLoad and swap handles.
+    const uint64_t newEncHandle = hm_metal_objc_command_buffer_render_encoder_ex(
+        newCmdHandle, &stCopy.passInfo);
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto cf = Renderer().handles.find(cmdFacade); cf != Renderer().handles.end())
+            cf->second.handle = newCmdHandle;
+        if (auto ef = Renderer().handles.find(encoderFacade); ef != Renderer().handles.end())
+            ef->second.handle = newEncHandle;
+    }
+    if (!newEncHandle) return true;
+
+    // 4. Replay bound Metal encoder state onto the resumed encoder.
+    if (stCopy.pipeline) hm_metal_objc_encoder_set_pipeline(newEncHandle, stCopy.pipeline);
+    if (stCopy.hasViewport) {
+        hm_metal_objc_encoder_set_viewport(newEncHandle, stCopy.viewport[0], stCopy.viewport[1],
+            stCopy.viewport[2], stCopy.viewport[3], stCopy.viewport[4], stCopy.viewport[5]);
+    }
+    if (stCopy.hasScissor) {
+        hm_metal_objc_encoder_set_scissor(newEncHandle, stCopy.scissor[0], stCopy.scissor[1],
+            stCopy.scissor[2], stCopy.scissor[3]);
+    }
+    for (uint64_t i = 0; i < 8; ++i) {
+        if (stCopy.vBuf[i].bound) {
+            if (stCopy.vBuf[i].isBytes) {
+                hm_metal_objc_encoder_set_bytes(newEncHandle, stCopy.vBuf[i].inlineBytes.data(),
+                    stCopy.vBuf[i].inlineBytes.size(), i, 0);
+            } else {
+                hm_metal_objc_encoder_set_buffer(newEncHandle, stCopy.vBuf[i].handle, stCopy.vBuf[i].offset, i, 0);
+            }
+        }
+        if (stCopy.fBuf[i].bound) {
+            if (stCopy.fBuf[i].isBytes) {
+                hm_metal_objc_encoder_set_bytes(newEncHandle, stCopy.fBuf[i].inlineBytes.data(),
+                    stCopy.fBuf[i].inlineBytes.size(), i, 1);
+            } else {
+                hm_metal_objc_encoder_set_buffer(newEncHandle, stCopy.fBuf[i].handle, stCopy.fBuf[i].offset, i, 1);
+            }
+        }
+        if (stCopy.fTexBound[i]) hm_metal_objc_encoder_set_fragment_texture(newEncHandle, stCopy.fTex[i], i);
+        if (stCopy.fSampBound[i]) hm_metal_objc_encoder_set_fragment_sampler(newEncHandle, stCopy.fSamp[i], i);
+    }
+    if (stCopy.hasDepthStencil) hm_metal_objc_encoder_set_depth_stencil_state(newEncHandle, stCopy.depthStencil);
+    if (stCopy.hasStencilRef) hm_metal_objc_encoder_set_stencil_reference_values(newEncHandle, stCopy.stencilFront, stCopy.stencilBack);
+    if (stCopy.hasCull) hm_metal_objc_encoder_set_cull_mode(newEncHandle, stCopy.cullMode);
+    if (stCopy.hasFrontFace) hm_metal_objc_encoder_set_front_facing_winding(newEncHandle, stCopy.frontFace);
+    if (stCopy.hasBlendColor) {
+        hm_metal_objc_encoder_set_blend_color(newEncHandle,
+            stCopy.blendColor[0], stCopy.blendColor[1], stCopy.blendColor[2], stCopy.blendColor[3]);
+    }
+    return true;
+}
+
+void BlitSetLabel(void *self, void *, void *label)
+{
+    void *retained = label ? CallObject(label, "retain") : nullptr;
+    void *previous = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        auto found = Renderer().handles.find(self);
+        if (found != Renderer().handles.end() && found->second.kind == FacadeKind::BlitEncoder) {
+            previous = found->second.label;
+            found->second.label = retained;
+            retained = nullptr;
+        }
+    }
+    if (retained) CallVoid(retained, "release");
+    if (previous) CallVoid(previous, "release");
+}
+
+void *BlitLabel(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+    auto found = Renderer().handles.find(self);
+    return found != Renderer().handles.end() && found->second.kind == FacadeKind::BlitEncoder
+        ? found->second.label : nullptr;
+}
+
+void BlitCopyBufferToBuffer(void *self, void *, void *src, uint64_t srcOff, void *dst, uint64_t dstOff, uint64_t size)
+{
+    if (Kind(src) != FacadeKind::Buffer || Kind(dst) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_blit_copy_buffer_to_buffer(Handle(self), Handle(src), srcOff, Handle(dst), dstOff, size) != 0) {
+        Log("ERROR", "blit copyBufferToBuffer: " + BridgeError());
+    }
+}
+
+void BlitCopyBufferToTexture(void *self, void *, void *src, uint64_t srcOff, uint64_t bpr, uint64_t bpi,
+    MTLSize size, void *dst, uint64_t slice, uint64_t level, MTLOrigin origin)
+{
+    if (Kind(src) != FacadeKind::Buffer || Kind(dst) != FacadeKind::Texture) return;
+    if (size.width == 2 && size.height == 2) {
+        const uint64_t srcHandle = Handle(src);
+        const uint64_t srcLen = hm_metal_objc_buffer_length(srcHandle);
+        const auto *base = static_cast<const uint8_t *>(hm_metal_objc_buffer_contents(srcHandle));
+        uint8_t glassId = 0;
+        if (base && srcOff < srcLen) {
+            glassId = DetectGlassSentinelId(base + srcOff, srcLen - srcOff,
+                size.width, size.height, bpr);
+            if (glassId != 0) {
+                std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+                if (auto found = Renderer().handles.find(dst); found != Renderer().handles.end())
+                    found->second.glassId = glassId;
+            }
+        }
+    }
+    if (hm_metal_objc_blit_copy_buffer_to_texture(Handle(self), Handle(src), srcOff, bpr, bpi,
+            size.width, size.height, size.depth, Handle(dst), slice, level, origin.x, origin.y, origin.z) != 0) {
+        Log("ERROR", "blit copyBufferToTexture: " + BridgeError());
+    }
+}
+
+void BlitCopyBufferToTextureOptions(void *self, void *, void *src, uint64_t srcOff, uint64_t bpr, uint64_t bpi,
+    MTLSize size, void *dst, uint64_t slice, uint64_t level, MTLOrigin origin, uint64_t)
+{
+    BlitCopyBufferToTexture(self, nullptr, src, srcOff, bpr, bpi, size, dst, slice, level, origin);
+}
+
+void BlitCopyTextureToBuffer(void *self, void *, void *src, uint64_t slice, uint64_t level,
+    MTLOrigin origin, MTLSize size, void *dst, uint64_t dstOff, uint64_t bpr, uint64_t bpi)
+{
+    if (Kind(src) != FacadeKind::Texture || Kind(dst) != FacadeKind::Buffer) return;
+    if (hm_metal_objc_blit_copy_texture_to_buffer(Handle(self), Handle(src), slice, level,
+            origin.x, origin.y, origin.z, size.width, size.height, size.depth, Handle(dst), dstOff, bpr, bpi) != 0) {
+        Log("ERROR", "blit copyTextureToBuffer: " + BridgeError());
+    }
+}
+
+void BlitCopyTextureToBufferOptions(void *self, void *, void *src, uint64_t slice, uint64_t level,
+    MTLOrigin origin, MTLSize size, void *dst, uint64_t dstOff, uint64_t bpr, uint64_t bpi, uint64_t)
+{
+    BlitCopyTextureToBuffer(self, nullptr, src, slice, level, origin, size, dst, dstOff, bpr, bpi);
+}
+
+void BlitCopyTextureToTexture(void *self, void *, void *src, uint64_t srcSlice, uint64_t srcLevel,
+    MTLOrigin srcOrigin, MTLSize srcSize, void *dst, uint64_t dstSlice, uint64_t dstLevel, MTLOrigin dstOrigin)
+{
+    if (Kind(src) != FacadeKind::Texture || Kind(dst) != FacadeKind::Texture) return;
+    if (hm_metal_objc_blit_copy_texture_to_texture(Handle(self), Handle(src), srcSlice, srcLevel,
+            srcOrigin.x, srcOrigin.y, srcOrigin.z, srcSize.width, srcSize.height, srcSize.depth,
+            Handle(dst), dstSlice, dstLevel, dstOrigin.x, dstOrigin.y, dstOrigin.z) != 0) {
+        Log("ERROR", "blit copyTextureToTexture: " + BridgeError());
+    }
+}
+
+void BlitGenerateMipmaps(void *self, void *, void *texture)
+{
+    if (Kind(texture) != FacadeKind::Texture) return;
+    if (hm_metal_objc_blit_generate_mipmaps(Handle(self), Handle(texture)) != 0) {
+        Log("ERROR", "blit generateMipmaps: " + BridgeError());
+    }
+}
+
+void BlitEnd(void *self, void *)
+{
+    const uint64_t encoder = TakeHandle(self, FacadeKind::BlitEncoder);
+    if (!encoder) return;
+    if (hm_metal_objc_blit_end(encoder) != 0) {
+        Log("ERROR", "blit endEncoding: " + BridgeError());
+    }
+}
+
+void *DrawableTexture(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    return it != Renderer().metalDrawables.end() ? it->second.texture : nullptr;
+}
+
+void *DrawableLayer(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    return it != Renderer().metalDrawables.end() ? it->second.layer : nullptr;
+}
+
+uint64_t DrawableID(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    return it != Renderer().metalDrawables.end() ? it->second.drawableId : 0;
+}
+
+double DrawablePresentedTime(void *, void *)
+{
+    return Renderer().entries.currentMediaTime ? Renderer().entries.currentMediaTime() : 0.0;
+}
+
+void DrawableAddPresentedHandler(void *, void *, void *) {}
+
+void PresentMetalDrawable(void *drawable)
+{
+    if (!drawable) return;
+    void *texture = nullptr;
+    void *layer = nullptr;
+    uint32_t w = 0, h = 0;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        auto it = Renderer().metalDrawables.find(drawable);
+        if (it == Renderer().metalDrawables.end() || it->second.presented) return;
+        it->second.presented = true;
+        texture = it->second.texture;
+        layer = it->second.layer;
+        w = it->second.width;
+        h = it->second.height;
+    }
+    if (!texture || !layer || !w || !h) return;
+    const uint64_t texHandle = Handle(texture);
+    if (!texHandle) return;
+    std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
+    const HmMetalRegion region {0, 0, 0, w, h, 1};
+    int rc = 0;
+    {
+        GraphicsWaitScope wait;
+        rc = hm_metal_objc_texture_get_bytes(texHandle, pixels.data(), pixels.size(),
+            static_cast<uint64_t>(w) * 4, 0, &region, 0, 0);
+    }
+    if (rc != 0) {
+        Log("ERROR", "CAMetalDrawable present readback failed: " + BridgeError());
+        return;
+    }
+    void *retainedLayer = CallObject(layer, "retain");
+    void *oldLayer = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        auto it = Renderer().pendingMetalFrames.find(layer);
+        if (it != Renderer().pendingMetalFrames.end()) {
+            oldLayer = it->second.layer;
+            it->second.layer = retainedLayer;
+            it->second.pixels = std::move(pixels);
+            it->second.width = w;
+            it->second.height = h;
+        } else {
+            Renderer().pendingMetalFrames.emplace(layer,
+                PendingMetalLayerFrame {retainedLayer, std::move(pixels), w, h});
+        }
+    }
+    if (oldLayer) CallVoid(oldLayer, "release");
+    const uint64_t count = Renderer().metalLayerPresentCount.fetch_add(1, std::memory_order_relaxed) + 1;
+#if HM_CA_HAS_HILOG
+    if (count <= 16 || (count & 31) == 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "CAMetalDrawable presented count=%{public}llu layer=%{public}p size=%{public}ux%{public}u",
+            (unsigned long long)count, layer, w, h);
+    }
+#endif
+}
+
+void DrawablePresent(void *self, void *) { PresentMetalDrawable(self); }
+void DrawablePresentAtTime(void *self, void *, double) { PresentMetalDrawable(self); }
+void DrawablePresentAfterMinDuration(void *self, void *, double) { PresentMetalDrawable(self); }
+
+void DrawableDealloc(void *self, void *)
+{
+    MetalDrawableEntry entry {};
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        auto it = Renderer().metalDrawables.find(self);
+        if (it != Renderer().metalDrawables.end()) {
+            entry = it->second;
+            Renderer().metalDrawables.erase(it);
+        }
+    }
+    if (entry.texture) CallVoid(entry.texture, "release");
+    if (entry.layer) CallVoid(entry.layer, "release");
+    void *nsobject = GetClass("NSObject");
+    void *superDealloc = nsobject ? Renderer().runtime.class_getMethodImplementation(nsobject, Selector("dealloc")) : nullptr;
+    if (superDealloc) {
+        using Dispose = void (*)(void *, void *);
+        CodePointer<Dispose>(reinterpret_cast<uint64_t>(superDealloc))(self, Selector("dealloc"));
+    } else if (Renderer().runtime.object_dispose) {
+        Renderer().runtime.object_dispose(self);
+    }
+}
+
+bool RegisterDefaultDevice(std::string &error);
+bool EnsureScene1EntryPoints();
+
+void *HookMetalLayerNextDrawable(void *self, void *)
+{
+    if (!self) return nullptr;
+    CGSize sz = CallSize(self, "drawableSize");
+    double wD = sz.width, hD = sz.height;
+    if (!std::isfinite(wD) || !std::isfinite(hD) || wD < 1.0 || hD < 1.0) {
+        const CGRect bounds = CallRect(self, "bounds");
+        double scale = CallDouble(self, "contentsScale");
+        if (!std::isfinite(scale) || scale <= 0.0) scale = 1.0;
+        wD = std::round(bounds.size.width * scale);
+        hD = std::round(bounds.size.height * scale);
+    }
+    if (!std::isfinite(wD) || wD < 1.0) wD = 1.0;
+    if (!std::isfinite(hD) || hD < 1.0) hD = 1.0;
+    const uint32_t w = static_cast<uint32_t>(std::min(wD, 4096.0));
+    const uint32_t h = static_cast<uint32_t>(std::min(hD, 4096.0));
+    uint64_t pixelFormat = CallUint(self, "pixelFormat");
+    if (!pixelFormat) pixelFormat = kBGRA8Unorm;
+    void *device = CallObject(self, "device");
+    if (!device || Kind(device) != FacadeKind::Device) device = Renderer().defaultDevice;
+    if (!device) {
+        std::string err;
+        RegisterDefaultDevice(err);
+        device = Renderer().defaultDevice;
+    }
+    if (!device) return nullptr;
+
+    void *descCls = GetClass("MTLTextureDescriptor");
+    void *desc = nullptr;
+    if (descCls) {
+        using MakeDesc = void *(*)(void *, void *, uint64_t, uint64_t, uint64_t, bool);
+        if (void *imp = Lookup(descCls, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")) {
+            desc = reinterpret_cast<MakeDesc>(imp)(descCls,
+                Selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                pixelFormat, w, h, false);
+        }
+    }
+    if (desc) {
+        SetUint(desc, "setUsage:", kTextureUsageRenderTarget | kTextureUsageShaderRead);
+    }
+    void *texture = desc ? DeviceNewTexture(device, nullptr, desc) : nullptr;
+    if (!texture) {
+        uint64_t texHandle = hm_metal_objc_device_new_texture_ex(Handle(device), w, h, 1, 1, 1, 1,
+            kTextureType2D, static_cast<uint32_t>(kTextureUsageRenderTarget | kTextureUsageShaderRead),
+            pixelFormat, 0);
+        if (!texHandle) return nullptr;
+        texture = MakeFacade(FacadeKind::Texture, texHandle);
+    }
+    if (!texture) return nullptr;
+
+    void *drawableCls = Renderer().metalDrawableClass;
+    if (!drawableCls) {
+        CallVoid(texture, "release");
+        return nullptr;
+    }
+    void *drawable = CallObject(drawableCls, "alloc");
+    if (drawable) drawable = CallObject(drawable, "init");
+    if (!drawable) {
+        CallVoid(texture, "release");
+        return nullptr;
+    }
+    const uint64_t id = Renderer().metalDrawableIdSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+    void *retainedLayer = CallObject(self, "retain");
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        Renderer().metalDrawables.emplace(drawable,
+            MetalDrawableEntry {texture, retainedLayer, w, h, pixelFormat, id, false});
+    }
+#if HM_CA_HAS_HILOG
+    if (id <= 16) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "CAMetalLayer nextDrawable id=%{public}llu layer=%{public}p size=%{public}ux%{public}u fmt=%{public}llu",
+            (unsigned long long)id, self, w, h, (unsigned long long)pixelFormat);
+    }
+#endif
+    return Autorelease(drawable);
+}
+
+void EnsureMetalLayerBridge()
+{
+    if (Renderer().metalLayerBridgeReady) return;
+    if (!Renderer().runtimeReady) return;
+    void *nsobject = GetClass("NSObject");
+    if (!nsobject) return;
+    void *drawableCls = GetClass("HarmoniosMetalDrawable");
+    if (!drawableCls) {
+        drawableCls = Renderer().runtime.objc_allocateClassPair(nsobject, "HarmoniosMetalDrawable", 0);
+        if (!drawableCls) return;
+        const MethodSpec drawableMethods[] = {
+            {"texture", reinterpret_cast<void *>(&DrawableTexture), "@16@0:8"},
+            {"layer", reinterpret_cast<void *>(&DrawableLayer), "@16@0:8"},
+            {"drawableID", reinterpret_cast<void *>(&DrawableID), "Q16@0:8"},
+            {"presentedTime", reinterpret_cast<void *>(&DrawablePresentedTime), "d16@0:8"},
+            {"addPresentedHandler:", reinterpret_cast<void *>(&DrawableAddPresentedHandler), "v24@0:8@?16"},
+            {"present", reinterpret_cast<void *>(&DrawablePresent), "v16@0:8"},
+            {"presentAtTime:", reinterpret_cast<void *>(&DrawablePresentAtTime), "v24@0:8d16"},
+            {"presentAfterMinimumDuration:", reinterpret_cast<void *>(&DrawablePresentAfterMinDuration), "v24@0:8d16"},
+            {"dealloc", reinterpret_cast<void *>(&DrawableDealloc), "v16@0:8"},
+        };
+        if (!AddMethods(drawableCls, drawableMethods, std::size(drawableMethods))) return;
+        AddProtocol(drawableCls, "CAMetalDrawable");
+        AddProtocol(drawableCls, "MTLDrawable");
+        Renderer().runtime.objc_registerClassPair(drawableCls);
+    }
+    Renderer().metalDrawableClass = drawableCls;
+
+    if (Renderer().runtime.method_setImplementation) {
+        void *sel = Selector("nextDrawable");
+        for (const char *layerClassName : {"CAMetalLayer", "FlutterMetalLayer", "CMPMetalLayer"}) {
+            void *metalLayerCls = GetClass(layerClassName);
+            if (!metalLayerCls) continue;
+            void *method = Renderer().runtime.class_getInstanceMethod(metalLayerCls, sel);
+            const char *types = method ? Renderer().runtime.method_getTypeEncoding(method) : "@16@0:8";
+            if (!Renderer().runtime.class_addMethod(metalLayerCls, sel,
+                    reinterpret_cast<void *>(&HookMetalLayerNextDrawable), types ? types : "@16@0:8") && method) {
+                Renderer().runtime.method_setImplementation(method,
+                    reinterpret_cast<void *>(&HookMetalLayerNextDrawable));
+            }
+#if HM_CA_HAS_HILOG
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                "Installed %{public}s nextDrawable bridge (cls=%{public}p drawableCls=%{public}p)",
+                layerClassName, metalLayerCls, drawableCls);
+#endif
+        }
+    }
+    Renderer().metalLayerBridgeReady = true;
+}
+
+extern "C" bool hm_ca_renderer_flush_metal_layers()
+{
+    if (!Renderer().runtimeReady || !Renderer().facadesReady) return false;
+    DrainReadyCommandBuffers();
+    std::vector<PendingMetalLayerFrame> frames;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        if (Renderer().pendingMetalFrames.empty()) return false;
+        frames.reserve(Renderer().pendingMetalFrames.size());
+        for (auto &kv : Renderer().pendingMetalFrames) {
+            frames.push_back(std::move(kv.second));
+        }
+        Renderer().pendingMetalFrames.clear();
+    }
+    if (frames.empty()) return false;
+    if (!EnsureScene1EntryPoints()) {
+        for (auto &f : frames) {
+            if (f.layer) CallVoid(f.layer, "release");
+        }
+        return false;
+    }
+    if (!Renderer().cfDataCreate && Renderer().runtime.dlsym) {
+        void *const rtlDDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        Renderer().cfDataCreate = CodePointer<void *(*)(void *, const uint8_t *, int64_t)>(
+            reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, "CFDataCreate")));
+        Renderer().cgDataProviderCreateWithCFData = CodePointer<void *(*)(void *)>(
+            reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, "CGDataProviderCreateWithCFData")));
+        Renderer().cfRelease = CodePointer<void (*)(void *)>(
+            reinterpret_cast<uint64_t>(Renderer().runtime.dlsym(rtlDDefault, "CFRelease")));
+    }
+    if (!Renderer().cfDataCreate || !Renderer().cgDataProviderCreateWithCFData || !Renderer().cfRelease) {
+        for (auto &f : frames) {
+            if (f.layer) CallVoid(f.layer, "release");
+        }
+        return false;
+    }
+    void *txCls = GetClass("CATransaction");
+    if (txCls) {
+        CallVoid(txCls, "begin");
+        SetBool(txCls, "setDisableActions:", true);
+    }
+    bool updated = false;
+    void *colorSpace = Renderer().entries.colorSpaceCreateDeviceRGB();
+    for (auto &f : frames) {
+        if (f.layer && f.width && f.height && !f.pixels.empty() && colorSpace) {
+            void *cfData = Renderer().cfDataCreate(nullptr, f.pixels.data(),
+                static_cast<int64_t>(f.pixels.size()));
+            void *provider = cfData ? Renderer().cgDataProviderCreateWithCFData(cfData) : nullptr;
+            // BGRA8 premultiplied little-endian = kCGBitmapByteOrder32Little (0x2000) | kCGImageAlphaPremultipliedFirst (2)
+            void *image = provider ? Renderer().entries.imageCreate(
+                f.width, f.height, 8, 32, static_cast<size_t>(f.width) * 4,
+                colorSpace, 0x2002u, provider, nullptr, false, 0) : nullptr;
+            if (image) {
+                CallVoidObjects(f.layer, "setContents:", image);
+                Renderer().entries.imageRelease(image);
+                updated = true;
+            }
+            if (provider) Renderer().entries.dataProviderRelease(provider);
+            if (cfData) Renderer().cfRelease(cfData);
+        }
+        if (f.layer) CallVoid(f.layer, "release");
+    }
+    if (colorSpace) Renderer().entries.colorSpaceRelease(colorSpace);
+    if (txCls) {
+        CallVoid(txCls, "commit");
+    }
+    return updated;
 }
 
 
@@ -4516,6 +5909,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     std::string setupError;
     if (!EnsureEntryPoints() || !EnsureFacades() || !RegisterDefaultDevice(setupError))
         return fail(setupError.empty() ? "could not initialize the real CARenderer facade" : setupError);
+    (void)hm_ca_renderer_flush_metal_layers();
     auto &target = Renderer().layerTarget;
     if (target.poisoned.load(std::memory_order_acquire))
         return fail("layer target is poisoned by an earlier incomplete render");
@@ -5167,3 +6561,16 @@ extern "C" void *hm_ca_probe_import_function(const uint8_t *bytes, size_t length
     return MakeFacade(FacadeKind::Function, functionHandle);
 }
 #endif
+
+extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlassDescriptor *desc)
+{
+    if (!desc) return 0;
+    std::lock_guard<std::mutex> glock(gGlassMutex);
+    uint8_t id = existingId;
+    if (id == 0 || id > 254) {
+        id = gGlassNextId++;
+        if (gGlassNextId == 0 || gGlassNextId > 254) gGlassNextId = 1;
+    }
+    gGlassTable[id] = *desc;
+    return id;
+}

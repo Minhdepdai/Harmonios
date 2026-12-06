@@ -223,6 +223,7 @@ struct KitHooksState {
     bool userDefaults = false;
     bool fileCoordinator = false;
     bool provisioningProfile = false;
+    bool openGLES = false;
 
     void *origAddPersistentStore = nullptr;
     void *origCloudKitLoadStores = nullptr;
@@ -335,16 +336,27 @@ void *SwizzleInstanceMethod(GuestSceneCalls &calls, void *cls, const char *selNa
 void *SwizzleClassMethod(GuestSceneCalls &calls, void *cls, const char *selName, void *newImp)
 {
     if (!cls || !selName || !newImp) return nullptr;
+    using GetObjCls = void *(*)(void *);
     using GetMethod = void *(*)(void *, void *);
     using SetImp = void *(*)(void *, void *);
-    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
+    const auto getObjCls = reinterpret_cast<GetObjCls>(GuestObjcRuntimeSymbol("_object_getClass"));
+    const auto getInstMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getClsMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getClassMethod"));
     const auto setImp = reinterpret_cast<SetImp>(GuestObjcRuntimeSymbol("_method_setImplementation"));
-    if (!getMethod || !setImp) return nullptr;
+    if (!setImp) return nullptr;
     void *sel = calls.selector(selName);
     if (!sel) return nullptr;
-    void *m = getMethod(cls, sel);
-    if (!m) return nullptr;
     SyncCurrentGuestX18();
+    void *m = nullptr;
+    if (getObjCls && getInstMethod) {
+        if (void *meta = getObjCls(cls)) {
+            m = getInstMethod(meta, sel);
+        }
+    }
+    if (!m && getClsMethod) {
+        m = getClsMethod(cls, sel);
+    }
+    if (!m) return nullptr;
     void *orig = setImp(m, newImp);
     return reinterpret_cast<void *>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)));
 }
@@ -499,6 +511,368 @@ bool HookAudioSessionSetCategory4(void *, void *, void *, void *, uint64_t, uint
     return true;
 }
 
+bool HookAudioSessionSetMode(void *, void *, void *, void **errorOut)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    return true;
+}
+
+bool HookAudioSessionOverridePort(void *, void *, uint64_t, void **errorOut)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    return true;
+}
+
+bool HookAudioSessionSetDoubleErr(void *, void *, double, void **errorOut)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    return true;
+}
+
+bool HookAudioSessionSetIntErr(void *, void *, int64_t, void **errorOut)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    return true;
+}
+
+bool HookAudioSessionSetBoolErr(void *, void *, bool, void **errorOut)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    return true;
+}
+
+void *HookAudioSessionCategory(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "AVAudioSessionCategoryPlayback");
+}
+
+void *HookAudioSessionMode(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "AVAudioSessionModeDefault");
+}
+
+float HookAudioSessionVolume(void *, void *)
+{
+    GuestX18Guard guard;
+    return 1.0f;
+}
+
+double HookAudioSessionSampleRate(void *, void *)
+{
+    GuestX18Guard guard;
+    return 48000.0;
+}
+
+double HookAudioSessionBufferDuration(void *, void *)
+{
+    GuestX18Guard guard;
+    return 0.005;
+}
+
+int64_t HookAudioSessionChannels(void *, void *)
+{
+    GuestX18Guard guard;
+    return 2;
+}
+
+int64_t HookAudioSessionZeroInt(void *, void *)
+{
+    GuestX18Guard guard;
+    return 0;
+}
+
+bool HookAudioSessionFalse(void *, void *)
+{
+    GuestX18Guard guard;
+    return false;
+}
+
+void *HookAudioSessionEmptyArray(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return CreateGuestEmptyArray(calls);
+}
+
+void HookAudioSessionRequestPerm(void *, void *, void *block)
+{
+    GuestX18Guard guard;
+    if (block) {
+        using PermBlock = void (*)(void *, bool);
+        struct BlockLit { void *isa; int32_t flags; int32_t reserved; void *invoke; };
+        auto *lit = reinterpret_cast<BlockLit *>(block);
+        if (lit && lit->invoke) {
+            reinterpret_cast<PermBlock>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke)))(block, false);
+        }
+    }
+}
+
+uint64_t gStubAudioCacheBase = 0;
+void *gStubAudioSession = nullptr;
+void *gStubAudioRoute = nullptr;
+
+bool HookAudioSessionIsKindOfClass(void *, void *, void *cls)
+{
+    GuestX18Guard guard;
+    if (!cls) return false;
+    GuestSceneCalls calls;
+    void *avCls = calls.getClass("AVAudioSession");
+    void *nsCls = calls.getClass("NSObject");
+    return cls == avCls || cls == nsCls;
+}
+
+void *HookAudioRouteEmptyArray(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return CreateGuestEmptyArray(calls);
+}
+
+void *EnsureStubAudioRoute(GuestSceneCalls &calls)
+{
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (gStubAudioCacheBase == base && gStubAudioRoute) return gStubAudioRoute;
+    void *cls = calls.getClass("HMStubAudioSessionRoute");
+    if (!cls) {
+        using AllocClsFn = void *(*)(void *, const char *, size_t);
+        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+        using RegClsFn = void (*)(void *);
+        const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        if (!allocCls || !addMethod || !regCls) return nullptr;
+        cls = allocCls(calls.getClass("NSObject"), "HMStubAudioSessionRoute", 0);
+        if (!cls) return nullptr;
+        addMethod(cls, calls.selector("inputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
+        addMethod(cls, calls.selector("outputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
+        regCls(cls);
+    }
+    void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    if (obj) calls.callObject(obj, "retain");
+    gStubAudioRoute = obj;
+    return obj;
+}
+
+void *HookAudioSessionCurrentRoute(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return EnsureStubAudioRoute(calls);
+}
+
+void *HookAudioSessionSharedInstance(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (gStubAudioCacheBase == base && gStubAudioSession) return gStubAudioSession;
+    if (gStubAudioCacheBase != base) {
+        gStubAudioSession = nullptr;
+        gStubAudioRoute = nullptr;
+        gStubAudioCacheBase = base;
+    }
+    EnsureStubAudioRoute(calls);
+    void *cls = calls.getClass("HMStubAudioSession");
+    if (!cls) {
+        using AllocClsFn = void *(*)(void *, const char *, size_t);
+        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+        using RegClsFn = void (*)(void *);
+        const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        if (!allocCls || !addMethod || !regCls) return nullptr;
+        cls = allocCls(calls.getClass("NSObject"), "HMStubAudioSession", 0);
+        if (!cls) return nullptr;
+        addMethod(cls, calls.selector("isKindOfClass:"), reinterpret_cast<void *>(&HookAudioSessionIsKindOfClass), "B@:#");
+        addMethod(cls, calls.selector("setActive:error:"), reinterpret_cast<void *>(&HookAudioSessionSetActive), "B@:B^@");
+        addMethod(cls, calls.selector("setActive:withOptions:error:"), reinterpret_cast<void *>(&HookAudioSessionSetActiveOpts), "B@:BQ^@");
+        addMethod(cls, calls.selector("setCategory:error:"), reinterpret_cast<void *>(&HookAudioSessionSetCategory1), "B@:@^@");
+        addMethod(cls, calls.selector("setCategory:withOptions:error:"), reinterpret_cast<void *>(&HookAudioSessionSetCategory2), "B@:@Q^@");
+        addMethod(cls, calls.selector("setCategory:mode:options:error:"), reinterpret_cast<void *>(&HookAudioSessionSetCategory3), "B@:@@Q^@");
+        addMethod(cls, calls.selector("setCategory:mode:routeSharingPolicy:options:error:"), reinterpret_cast<void *>(&HookAudioSessionSetCategory4), "B@:@@QQ^@");
+        addMethod(cls, calls.selector("setMode:error:"), reinterpret_cast<void *>(&HookAudioSessionSetMode), "B@:@^@");
+        addMethod(cls, calls.selector("overrideOutputAudioPort:error:"), reinterpret_cast<void *>(&HookAudioSessionOverridePort), "B@:Q^@");
+        addMethod(cls, calls.selector("setPreferredSampleRate:error:"), reinterpret_cast<void *>(&HookAudioSessionSetDoubleErr), "B@:d^@");
+        addMethod(cls, calls.selector("setPreferredIOBufferDuration:error:"), reinterpret_cast<void *>(&HookAudioSessionSetDoubleErr), "B@:d^@");
+        addMethod(cls, calls.selector("setPreferredOutputNumberOfChannels:error:"), reinterpret_cast<void *>(&HookAudioSessionSetIntErr), "B@:q^@");
+        addMethod(cls, calls.selector("setPreferredInputNumberOfChannels:error:"), reinterpret_cast<void *>(&HookAudioSessionSetIntErr), "B@:q^@");
+        addMethod(cls, calls.selector("setAllowHapticsAndSystemSoundsDuringRecording:error:"), reinterpret_cast<void *>(&HookAudioSessionSetBoolErr), "B@:B^@");
+        addMethod(cls, calls.selector("setPrefersNoInterruptionsFromSystemAlerts:error:"), reinterpret_cast<void *>(&HookAudioSessionSetBoolErr), "B@:B^@");
+        addMethod(cls, calls.selector("category"), reinterpret_cast<void *>(&HookAudioSessionCategory), "@@:");
+        addMethod(cls, calls.selector("mode"), reinterpret_cast<void *>(&HookAudioSessionMode), "@@:");
+        addMethod(cls, calls.selector("categoryOptions"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("routeSharingPolicy"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("recordPermission"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("outputVolume"), reinterpret_cast<void *>(&HookAudioSessionVolume), "f@:");
+        addMethod(cls, calls.selector("sampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
+        addMethod(cls, calls.selector("preferredSampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
+        addMethod(cls, calls.selector("IOBufferDuration"), reinterpret_cast<void *>(&HookAudioSessionBufferDuration), "d@:");
+        addMethod(cls, calls.selector("preferredIOBufferDuration"), reinterpret_cast<void *>(&HookAudioSessionBufferDuration), "d@:");
+        addMethod(cls, calls.selector("outputLatency"), reinterpret_cast<void *>(&HookAudioSessionBufferDuration), "d@:");
+        addMethod(cls, calls.selector("inputLatency"), reinterpret_cast<void *>(&HookAudioSessionBufferDuration), "d@:");
+        addMethod(cls, calls.selector("outputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
+        addMethod(cls, calls.selector("maximumOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
+        addMethod(cls, calls.selector("preferredOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
+        addMethod(cls, calls.selector("inputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
+        addMethod(cls, calls.selector("maximumInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
+        addMethod(cls, calls.selector("isOtherAudioPlaying"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("secondaryAudioShouldBeSilencedHint"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("isInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("availableCategories"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
+        addMethod(cls, calls.selector("availableModes"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
+        addMethod(cls, calls.selector("availableInputs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
+        addMethod(cls, calls.selector("currentRoute"), reinterpret_cast<void *>(&HookAudioSessionCurrentRoute), "@@:");
+        addMethod(cls, calls.selector("requestRecordPermission:"), reinterpret_cast<void *>(&HookAudioSessionRequestPerm), "v@:@?");
+        regCls(cls);
+    }
+    void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    if (obj) calls.callObject(obj, "retain");
+    gStubAudioSession = obj;
+    return obj;
+}
+
+// ============================================================================
+// 15. OpenGLES (EAGLContext) & GLKit (GLKView) compatibility bridge
+// ============================================================================
+
+std::mutex gEaglMutex;
+std::unordered_map<void *, uint64_t> gEaglApis;
+std::unordered_map<void *, void *> gGlkViewContexts;
+thread_local void *gCurrentEaglContext = nullptr;
+void *gCachedEaglSharegroup = nullptr;
+
+void *HookEaglInitWithApi(void *self, void *, uint64_t api)
+{
+    GuestX18Guard guard;
+    if (!self) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gEaglMutex);
+        gEaglApis[self] = api ? api : 2;
+    }
+    static std::atomic<unsigned> logs {0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "EAGLContext initWithAPI:%{public}llu bridged self=%{public}p",
+            (unsigned long long)api, self);
+    }
+    return self;
+}
+
+void *HookEaglInitWithApiSharegroup(void *self, void *, uint64_t api, void *)
+{
+    return HookEaglInitWithApi(self, nullptr, api);
+}
+
+uint64_t HookEaglApi(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gEaglMutex);
+    auto it = gEaglApis.find(self);
+    return it != gEaglApis.end() ? it->second : 2;
+}
+
+void *HookEaglSharegroup(void *, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gEaglMutex);
+    if (!gCachedEaglSharegroup) {
+        GuestSceneCalls calls;
+        if (void *sgCls = calls.getClass("EAGLSharegroup")) {
+            gCachedEaglSharegroup = calls.callObject(sgCls, "alloc");
+        } else if (void *objCls = calls.getClass("NSObject")) {
+            gCachedEaglSharegroup = calls.callObject(calls.callObject(objCls, "alloc"), "init");
+        }
+    }
+    return gCachedEaglSharegroup;
+}
+
+bool HookEaglSetCurrentContext(void *, void *, void *ctx)
+{
+    GuestX18Guard guard;
+    gCurrentEaglContext = ctx;
+    return true;
+}
+
+void *HookEaglCurrentContext(void *, void *)
+{
+    GuestX18Guard guard;
+    return gCurrentEaglContext;
+}
+
+bool HookEaglReturnYes1(void *, void *, uint64_t)
+{
+    GuestX18Guard guard;
+    return true;
+}
+
+bool HookEaglReturnYes2(void *, void *, uint64_t, void *)
+{
+    GuestX18Guard guard;
+    return true;
+}
+
+bool HookEaglReturnNo(void *, void *)
+{
+    GuestX18Guard guard;
+    return false;
+}
+
+void HookEaglSetBoolNoop(void *, void *, bool)
+{
+    GuestX18Guard guard;
+}
+
+void HookEaglDealloc(void *self, void *)
+{
+    GuestX18Guard guard;
+    if (self) {
+        std::lock_guard<std::mutex> lock(gEaglMutex);
+        gEaglApis.erase(self);
+        if (gCurrentEaglContext == self) gCurrentEaglContext = nullptr;
+    }
+    using FreeFn = void (*)(void *);
+    if (const auto dispose = reinterpret_cast<FreeFn>(HmGuestObjcRuntimeSymbol("_object_dispose"))) {
+        dispose(self);
+    }
+}
+
+void HookGlkViewSetContext(void *self, void *, void *ctx)
+{
+    GuestX18Guard guard;
+    if (!self) return;
+    GuestSceneCalls calls;
+    void *prev = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gEaglMutex);
+        auto it = gGlkViewContexts.find(self);
+        if (it != gGlkViewContexts.end()) prev = it->second;
+        if (ctx) {
+            calls.callObject(ctx, "retain");
+            gGlkViewContexts[self] = ctx;
+        } else {
+            gGlkViewContexts.erase(self);
+        }
+    }
+    if (prev) calls.callObject(prev, "release");
+}
+
+void *HookGlkViewContext(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gEaglMutex);
+    auto it = gGlkViewContexts.find(self);
+    return it != gGlkViewContexts.end() ? it->second : nullptr;
+}
+
 // ============================================================================
 // 3. UserNotifications (-> OH_Notification_IsNotificationEnabled)
 // ============================================================================
@@ -570,6 +944,27 @@ void HookMotionStartUpdatesToQueue(void *, void *, void *, void *)
 // 6. CloudKit & NSPersistentCloudKitContainer (Safe Local Fallback + Diag)
 // ============================================================================
 
+void *gStubCKContainer = nullptr;
+void *gStubCKDatabase = nullptr;
+uint64_t gStubCKCacheBase = 0;
+
+void *CreateCKNotAuthError(const GuestSceneCalls &calls)
+{
+    // CKErrorDomain / CKErrorNotAuthenticated = 9
+    return CreateGuestNSError(calls, "CKErrorDomain", 9);
+}
+
+void InvokeBlockThreePtrs(void *block, void *arg1, void *arg2, void *arg3)
+{
+    if (!block) return;
+    auto *lit = static_cast<GuestBlockLiteral *>(block);
+    uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+    if (!fnAddr) return;
+    SyncCurrentGuestX18();
+    using Fn = void (*)(void *, void *, void *, void *);
+    reinterpret_cast<Fn>(fnAddr)(block, arg1, arg2, arg3);
+}
+
 void HookCKAccountStatus(void *, void *, void *completion)
 {
     GuestX18Guard guard;
@@ -577,9 +972,252 @@ void HookCKAccountStatus(void *, void *, void *completion)
     if (completion) InvokeBlockInt64Ptr(completion, 3, nullptr);
 }
 
-void HookCKAddOperation(void *, void *, void *)
+void HookCKPermissionStatus(void *, void *, uint64_t, void *completion)
 {
     GuestX18Guard guard;
+    // CKApplicationPermissionStatusDenied = 2
+    if (completion) InvokeBlockInt64Ptr(completion, 2, nullptr);
+}
+
+void HookCKCompleteWithNotAuthError(void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (!completion) return;
+    GuestSceneCalls calls;
+    InvokeBlockTwoPtrs(completion, nullptr, CreateCKNotAuthError(calls));
+}
+
+void HookCKCompleteArgWithNotAuthError(void *, void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (!completion) return;
+    GuestSceneCalls calls;
+    InvokeBlockTwoPtrs(completion, nullptr, CreateCKNotAuthError(calls));
+}
+
+void HookCKCompleteEmptyArray(void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (!completion) return;
+    GuestSceneCalls calls;
+    InvokeBlockTwoPtrs(completion, CreateGuestEmptyArray(calls), nullptr);
+}
+
+void HookCKPerformQuery(void *, void *, void *, void *, void *completion)
+{
+    GuestX18Guard guard;
+    if (!completion) return;
+    GuestSceneCalls calls;
+    InvokeBlockTwoPtrs(completion, CreateGuestEmptyArray(calls), nullptr);
+}
+
+void HookCKAddOperation(void *, void *, void *op)
+{
+    GuestX18Guard guard;
+    if (!op) return;
+    GuestSceneCalls calls;
+    void *err = CreateCKNotAuthError(calls);
+    // Resume common CloudKit operation completion blocks (including Swift async
+    // overlays) with CKErrorNotAuthenticated so callers never hang awaiting cloudd.
+    if (calls.lookup(op, "modifyRecordZonesCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "modifyRecordZonesCompletionBlock")) {
+            InvokeBlockThreePtrs(blk, nullptr, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "modifyRecordsCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "modifyRecordsCompletionBlock")) {
+            InvokeBlockThreePtrs(blk, nullptr, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "fetchRecordZonesCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "fetchRecordZonesCompletionBlock")) {
+            InvokeBlockTwoPtrs(blk, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "fetchRecordsCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "fetchRecordsCompletionBlock")) {
+            InvokeBlockTwoPtrs(blk, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "queryCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "queryCompletionBlock")) {
+            InvokeBlockTwoPtrs(blk, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "fetchDatabaseChangesCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "fetchDatabaseChangesCompletionBlock")) {
+            InvokeBlockThreePtrs(blk, nullptr, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "fetchRecordZoneChangesCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "fetchRecordZoneChangesCompletionBlock")) {
+            InvokeBlockVoidPtr(blk, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "modifySubscriptionsCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "modifySubscriptionsCompletionBlock")) {
+            InvokeBlockThreePtrs(blk, nullptr, nullptr, err);
+            return;
+        }
+    }
+    if (calls.lookup(op, "fetchSubscriptionsCompletionBlock")) {
+        if (void *blk = calls.callObject(op, "fetchSubscriptionsCompletionBlock")) {
+            InvokeBlockTwoPtrs(blk, nullptr, err);
+            return;
+        }
+    }
+}
+
+int64_t HookCKDatabaseScope(void *, void *)
+{
+    return 2; // CKDatabaseScopePrivate
+}
+
+void *HookCKContainerIdentifier(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "iCloud.harmonios.local");
+}
+
+bool HookCKContainerIsKindOfClass(void *self, void *, void *cls)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (!cls) return false;
+    void *ckCls = calls.getClass("CKContainer");
+    void *nsCls = calls.getClass("NSObject");
+    if (cls == ckCls || cls == nsCls) return true;
+    using GetClsFn = void *(*)(void *);
+    const auto getCls = reinterpret_cast<GetClsFn>(GuestObjcRuntimeSymbol("_object_getClass"));
+    return getCls && getCls(self) == cls;
+}
+
+bool HookCKDatabaseIsKindOfClass(void *self, void *, void *cls)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    if (!cls) return false;
+    void *dbCls = calls.getClass("CKDatabase");
+    void *nsCls = calls.getClass("NSObject");
+    if (cls == dbCls || cls == nsCls) return true;
+    using GetClsFn = void *(*)(void *);
+    const auto getCls = reinterpret_cast<GetClsFn>(GuestObjcRuntimeSymbol("_object_getClass"));
+    return getCls && getCls(self) == cls;
+}
+
+void *EnsureStubCKDatabase(GuestSceneCalls &calls)
+{
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (gStubCKCacheBase == base && gStubCKDatabase) return gStubCKDatabase;
+    void *cls = calls.getClass("HMStubCKDatabase");
+    if (!cls) {
+        using AllocClsFn = void *(*)(void *, const char *, size_t);
+        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+        using RegClsFn = void (*)(void *);
+        const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        if (!allocCls || !addMethod || !regCls) return nullptr;
+        cls = allocCls(calls.getClass("NSObject"), "HMStubCKDatabase", 0);
+        if (!cls) return nullptr;
+        addMethod(cls, calls.selector("isKindOfClass:"), reinterpret_cast<void *>(&HookCKDatabaseIsKindOfClass), "B@:#");
+        addMethod(cls, calls.selector("databaseScope"), reinterpret_cast<void *>(&HookCKDatabaseScope), "q@:");
+        addMethod(cls, calls.selector("addOperation:"), reinterpret_cast<void *>(&HookCKAddOperation), "v@:@");
+        addMethod(cls, calls.selector("fetchAllRecordZonesWithCompletionHandler:"), reinterpret_cast<void *>(&HookCKCompleteEmptyArray), "v@:@?");
+        addMethod(cls, calls.selector("fetchAllSubscriptionsWithCompletionHandler:"), reinterpret_cast<void *>(&HookCKCompleteEmptyArray), "v@:@?");
+        addMethod(cls, calls.selector("performQuery:inZoneWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKPerformQuery), "v@:@@@?");
+        addMethod(cls, calls.selector("fetchRecordWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("saveRecord:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("deleteRecordWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("fetchRecordZoneWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("saveRecordZone:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("deleteRecordZoneWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("saveSubscription:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        addMethod(cls, calls.selector("deleteSubscriptionWithID:completionHandler:"), reinterpret_cast<void *>(&HookCKCompleteArgWithNotAuthError), "v@:@@?");
+        regCls(cls);
+    }
+    void *inst = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    gStubCKCacheBase = base;
+    gStubCKDatabase = inst;
+    return inst;
+}
+
+void *HookCKGetDatabase(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return EnsureStubCKDatabase(calls);
+}
+
+void *HookCKGetDatabaseForScope(void *, void *, int64_t)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return EnsureStubCKDatabase(calls);
+}
+
+void *EnsureStubCKContainer(GuestSceneCalls &calls)
+{
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (gStubCKCacheBase == base && gStubCKContainer) return gStubCKContainer;
+    if (gStubCKCacheBase != base) {
+        gStubCKContainer = nullptr;
+        gStubCKDatabase = nullptr;
+    }
+    EnsureStubCKDatabase(calls);
+    void *cls = calls.getClass("HMStubCKContainer");
+    if (!cls) {
+        using AllocClsFn = void *(*)(void *, const char *, size_t);
+        using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+        using RegClsFn = void (*)(void *);
+        const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        if (!allocCls || !addMethod || !regCls) return nullptr;
+        cls = allocCls(calls.getClass("NSObject"), "HMStubCKContainer", 0);
+        if (!cls) return nullptr;
+        addMethod(cls, calls.selector("isKindOfClass:"), reinterpret_cast<void *>(&HookCKContainerIsKindOfClass), "B@:#");
+        addMethod(cls, calls.selector("containerIdentifier"), reinterpret_cast<void *>(&HookCKContainerIdentifier), "@@:");
+        addMethod(cls, calls.selector("privateCloudDatabase"), reinterpret_cast<void *>(&HookCKGetDatabase), "@@:");
+        addMethod(cls, calls.selector("publicCloudDatabase"), reinterpret_cast<void *>(&HookCKGetDatabase), "@@:");
+        addMethod(cls, calls.selector("sharedCloudDatabase"), reinterpret_cast<void *>(&HookCKGetDatabase), "@@:");
+        addMethod(cls, calls.selector("databaseWithDatabaseScope:"), reinterpret_cast<void *>(&HookCKGetDatabaseForScope), "@@:q");
+        addMethod(cls, calls.selector("accountStatusWithCompletionHandler:"), reinterpret_cast<void *>(&HookCKAccountStatus), "v@:@?");
+        addMethod(cls, calls.selector("accountInfoWithCompletionHandler:"), reinterpret_cast<void *>(&HookCKCompleteWithNotAuthError), "v@:@?");
+        addMethod(cls, calls.selector("fetchUserRecordIDWithCompletionHandler:"), reinterpret_cast<void *>(&HookCKCompleteWithNotAuthError), "v@:@?");
+        addMethod(cls, calls.selector("statusForApplicationPermission:completionHandler:"), reinterpret_cast<void *>(&HookCKPermissionStatus), "v@:Q@?");
+        addMethod(cls, calls.selector("requestApplicationPermission:completionHandler:"), reinterpret_cast<void *>(&HookCKPermissionStatus), "v@:Q@?");
+        addMethod(cls, calls.selector("addOperation:"), reinterpret_cast<void *>(&HookCKAddOperation), "v@:@");
+        regCls(cls);
+    }
+    void *inst = calls.callObject(calls.callObject(cls, "alloc"), "init");
+    gStubCKCacheBase = base;
+    gStubCKContainer = inst;
+    return inst;
+}
+
+void *HookCKDefaultContainer(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKit", "CloudKit defaultContainer -> local stub");
+    return EnsureStubCKContainer(calls);
+}
+
+void *HookCKContainerWithIdentifier(void *, void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKit", "CloudKit containerWithIdentifier -> local stub");
+    return EnsureStubCKContainer(calls);
 }
 
 void HookSetCloudKitContainerOptions(void *self, void *cmd, void *options)
@@ -1272,8 +1910,16 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     if (gKitHooks.cacheBase != cacheBase) {
         gKitHooks = KitHooksState {};
         gKitHooks.cacheBase = cacheBase;
-        std::lock_guard<std::recursive_mutex> udLock(gUserDefaultsMutex);
-        gUserDefaultsSuites.clear();
+        {
+            std::lock_guard<std::recursive_mutex> udLock(gUserDefaultsMutex);
+            gUserDefaultsSuites.clear();
+        }
+        {
+            std::lock_guard<std::mutex> eaglLock(gEaglMutex);
+            gEaglApis.clear();
+            gGlkViewContexts.clear();
+            gCachedEaglSharegroup = nullptr;
+        }
     }
 
     KitBackend().EnsureLoaded();
@@ -1306,12 +1952,15 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     // 2. AVFoundation AVAudioSession
     if (!gKitHooks.audioSession) {
         if (void *cls = calls.getClass("AVAudioSession")) {
+            SwizzleClassMethod(calls, cls, "sharedInstance", reinterpret_cast<void *>(HookAudioSessionSharedInstance));
             SwizzleInstanceMethod(calls, cls, "setActive:error:", reinterpret_cast<void *>(HookAudioSessionSetActive));
             SwizzleInstanceMethod(calls, cls, "setActive:withOptions:error:", reinterpret_cast<void *>(HookAudioSessionSetActiveOpts));
             SwizzleInstanceMethod(calls, cls, "setCategory:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory1));
             SwizzleInstanceMethod(calls, cls, "setCategory:withOptions:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory2));
             SwizzleInstanceMethod(calls, cls, "setCategory:mode:options:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory3));
             SwizzleInstanceMethod(calls, cls, "setCategory:mode:routeSharingPolicy:options:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory4));
+            SwizzleInstanceMethod(calls, cls, "setMode:error:", reinterpret_cast<void *>(HookAudioSessionSetMode));
+            SwizzleInstanceMethod(calls, cls, "overrideOutputAudioPort:error:", reinterpret_cast<void *>(HookAudioSessionOverridePort));
             gKitHooks.audioSession = true;
             ++installedNow;
         }
@@ -1367,10 +2016,14 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         }
     }
 
-    // 6. CloudKit
+    // 6. CloudKit (safe no-account local stub prevents CKException on missing entitlements)
     if (!gKitHooks.cloudKit) {
         if (void *cls = calls.getClass("CKContainer")) {
+            SwizzleClassMethod(calls, cls, "defaultContainer", reinterpret_cast<void *>(HookCKDefaultContainer));
+            SwizzleClassMethod(calls, cls, "containerWithIdentifier:", reinterpret_cast<void *>(HookCKContainerWithIdentifier));
+            SwizzleInstanceMethod(calls, cls, "initWithContainerID:", reinterpret_cast<void *>(HookCKContainerWithIdentifier));
             SwizzleInstanceMethod(calls, cls, "accountStatusWithCompletionHandler:", reinterpret_cast<void *>(HookCKAccountStatus));
+            SwizzleInstanceMethod(calls, cls, "fetchUserRecordIDWithCompletionHandler:", reinterpret_cast<void *>(HookCKCompleteWithNotAuthError));
             if (void *dbCls = calls.getClass("CKDatabase")) {
                 SwizzleInstanceMethod(calls, dbCls, "addOperation:", reinterpret_cast<void *>(HookCKAddOperation));
             }
@@ -1501,13 +2154,39 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         gKitHooks.provisioningProfile = true;
     }
 
+    // 15. OpenGLES (EAGLContext) & GLKit (GLKView) bridge
+    if (!gKitHooks.openGLES) {
+        if (void *eaglCls = calls.getClass("EAGLContext")) {
+            SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:", reinterpret_cast<void *>(HookEaglInitWithApi));
+            SwizzleInstanceMethod(calls, eaglCls, "initWithAPI:sharegroup:", reinterpret_cast<void *>(HookEaglInitWithApiSharegroup));
+            SwizzleInstanceMethod(calls, eaglCls, "API", reinterpret_cast<void *>(HookEaglApi));
+            SwizzleInstanceMethod(calls, eaglCls, "sharegroup", reinterpret_cast<void *>(HookEaglSharegroup));
+            SwizzleInstanceMethod(calls, eaglCls, "renderbufferStorage:fromDrawable:", reinterpret_cast<void *>(HookEaglReturnYes2));
+            SwizzleInstanceMethod(calls, eaglCls, "presentRenderbuffer:", reinterpret_cast<void *>(HookEaglReturnYes1));
+            SwizzleInstanceMethod(calls, eaglCls, "isMultiThreaded", reinterpret_cast<void *>(HookEaglReturnNo));
+            SwizzleInstanceMethod(calls, eaglCls, "setMultiThreaded:", reinterpret_cast<void *>(HookEaglSetBoolNoop));
+            SwizzleInstanceMethod(calls, eaglCls, "dealloc", reinterpret_cast<void *>(HookEaglDealloc));
+            SwizzleClassMethod(calls, eaglCls, "setCurrentContext:", reinterpret_cast<void *>(HookEaglSetCurrentContext));
+            SwizzleClassMethod(calls, eaglCls, "currentContext", reinterpret_cast<void *>(HookEaglCurrentContext));
+            if (void *glkCls = calls.getClass("GLKView")) {
+                SwizzleInstanceMethod(calls, glkCls, "setContext:", reinterpret_cast<void *>(HookGlkViewSetContext));
+                SwizzleInstanceMethod(calls, glkCls, "context", reinterpret_cast<void *>(HookGlkViewContext));
+                SwizzleInstanceMethod(calls, glkCls, "display", reinterpret_cast<void *>(HookNoopVoid));
+                SwizzleInstanceMethod(calls, glkCls, "bindDrawable", reinterpret_cast<void *>(HookNoopVoid));
+                SwizzleInstanceMethod(calls, glkCls, "deleteDrawable", reinterpret_cast<void *>(HookNoopVoid));
+            }
+            gKitHooks.openGLES = true;
+            ++installedNow;
+        }
+    }
+
     if (installedNow > 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-            "Installed %{public}d Kit bridges (haptics=%{public}d audio=%{public}d notif=%{public}d loc=%{public}d motion=%{public}d ck=%{public}d cd=%{public}d photos=%{public}d la=%{public}d sk=%{public}d bt=%{public}d ud=%{public}d fc=%{public}d)",
+            "Installed %{public}d Kit bridges (haptics=%{public}d audio=%{public}d notif=%{public}d loc=%{public}d motion=%{public}d ck=%{public}d cd=%{public}d photos=%{public}d la=%{public}d sk=%{public}d bt=%{public}d ud=%{public}d fc=%{public}d gles=%{public}d)",
             installedNow, gKitHooks.haptics, gKitHooks.audioSession, gKitHooks.userNotifications,
             gKitHooks.coreLocation, gKitHooks.coreMotion, gKitHooks.cloudKit, gKitHooks.coreData,
             gKitHooks.photos, gKitHooks.localAuth, gKitHooks.storeKit, gKitHooks.bluetooth,
-            gKitHooks.userDefaults, gKitHooks.fileCoordinator);
+            gKitHooks.userDefaults, gKitHooks.fileCoordinator, gKitHooks.openGLES);
     }
 }
 

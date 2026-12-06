@@ -4,6 +4,7 @@
 #include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
+#include "ca_layer_renderer.h"
 #include <ctime>
 #include <sys/syscall.h>
 
@@ -396,6 +397,16 @@ void PrepareNavigationObservation(GuestSceneCalls &calls, void *window)
 
 namespace {
 
+bool HasPendingPhaseTransitionTouch(GuestSessionState &session)
+{
+    GuestTouchEvent pending {};
+    return session.guestTouchQueue &&
+        hm_touch_queue_front(session.guestTouchQueue, &pending) &&
+        pending.type != 2;
+}
+
+void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls);
+
 template <unsigned Phase>
 void ObserveUpdatePhase(void *, void *, void *, void *)
 {
@@ -421,6 +432,7 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         {
             GuestSceneCalls calls;
             DispatchWebViewEvents(session, calls);
+            TickGuestDisplayLinks(session, calls);
         }
         if (HasPendingGuestTouch()) {
             session.sceneEventDispatching = true;
@@ -439,10 +451,10 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
     if constexpr (Phase == 2) {
         if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
             session.stopRequested.load(std::memory_order_acquire)) return;
-        // If another phase-transition touch is queued (e.g. a tap UP after DOWN),
-        // defer painting to the next VSync so Phase 0 delivers it inside UIKit's
-        // update cycle before we render.
-        if (HasPendingGuestTouch()) return;
+        // Only defer painting when a phase-transition touch (DOWN/UP/CANCEL) is
+        // queued so Phase 0 delivers it first. Continuous TouchMove events during
+        // a 90-120Hz drag must NOT starve rendering.
+        if (HasPendingPhaseTransitionTouch(session)) return;
         const auto remaining = hm_frame_schedule_advance_update(session.frameSchedule);
         if (remaining < 0 && !session.sceneNeedsFrame.load(std::memory_order_acquire)) return;
         session.sceneNeedsFrame.store(false, std::memory_order_release);
@@ -623,13 +635,36 @@ void InstallHoldEventProbe()
 #endif
 
 using DisplayLinkCreateFn = void *(*)(void *, void *, void *, void *, void *, bool);
+using DisplayLinkAddFn = void (*)(void *, void *, void *, void *);
+using DisplayLinkSetBoolFn = void (*)(void *, void *, bool);
+using DisplayLinkVoidFn = void (*)(void *, void *);
+using DisplayLinkDoubleFn = double (*)(void *, void *);
+
+double CurrentGuestMediaTime(GuestSessionState &session)
+{
+    if (!session.caCurrentMediaTimeFn) {
+        using Dlsym = void *(*)(void *, const char *);
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+        if (dlsym) {
+            void *sym = dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "CACurrentMediaTime");
+            if (sym) {
+                session.caCurrentMediaTimeFn = reinterpret_cast<double (*)()>(
+                    hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym)));
+            }
+        }
+    }
+    if (session.caCurrentMediaTimeFn) return session.caCurrentMediaTimeFn();
+    timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+}
 
 void *GuardDisplayLinkCreate(void *self, void *selector, void *display, void *target, void *targetSel, bool skipsOverrides)
 {
     GuestX18Guard x18Guard;
     auto &session = CurrentSession();
+    GuestSceneCalls calls;
     if (!display) {
-        GuestSceneCalls calls;
         void *caDisplayClass = calls.getClass("CADisplay");
         display = caDisplayClass ? calls.callObject(caDisplayClass, "mainDisplay") : nullptr;
         static std::atomic<unsigned> nilLogs {0};
@@ -642,16 +677,267 @@ void *GuardDisplayLinkCreate(void *self, void *selector, void *display, void *ta
     }
     const auto original = reinterpret_cast<DisplayLinkCreateFn>(session.displayLinkCreateOriginal);
     if (!original || !display) return nullptr;
-    return original(self, selector, display, target, targetSel, skipsOverrides);
+    void *link = original(self, selector, display, target, targetSel, skipsOverrides);
+    if (link && target && targetSel) {
+        const double now = CurrentGuestMediaTime(session);
+        {
+            std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+            session.displayLinks[link] = GuestSessionState::DisplayLinkEntry {
+                link, target, targetSel, false, false, false, now, now + (1.0 / 60.0), 1.0 / 60.0
+            };
+        }
+        static std::atomic<unsigned> createLogs {0};
+        if (createLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+            const char *targetCls = calls.getClassName(calls.getObjectClass(target));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "CADisplayLink created link=%{public}p target=%{public}s sel=%{public}p",
+                link, targetCls ? targetCls : "unknown", targetSel);
+        }
+    }
+    return link;
 }
 
-void InstallDisplayLinkGuard()
+void HookDisplayLinkAddToRunLoop(void *self, void *selector, void *runLoop, void *mode)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (session.displayLinkAddOriginal) {
+        reinterpret_cast<DisplayLinkAddFn>(session.displayLinkAddOriginal)(self, selector, runLoop, mode);
+    }
+    if (!self) return;
+    GuestSceneCalls calls;
+    void *nsRunLoopCls = calls.getClass("NSRunLoop");
+    void *mainLoop = nsRunLoopCls ? calls.callObject(nsRunLoopCls, "mainRunLoop") : nullptr;
+    const bool isMain = (!mainLoop || !runLoop || runLoop == mainLoop);
+    if (isMain) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end()) {
+            it->second.addedToMainRunLoop = true;
+            static std::atomic<unsigned> addLogs {0};
+            if (addLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                    "CADisplayLink armed on mainRunLoop link=%{public}p paused=%{public}d",
+                    self, int(it->second.paused));
+            }
+        }
+    }
+}
+
+void HookDisplayLinkRemoveFromRunLoop(void *self, void *selector, void *runLoop, void *mode)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (session.displayLinkRemoveOriginal) {
+        reinterpret_cast<DisplayLinkAddFn>(session.displayLinkRemoveOriginal)(self, selector, runLoop, mode);
+    }
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+    auto it = session.displayLinks.find(self);
+    if (it != session.displayLinks.end()) it->second.addedToMainRunLoop = false;
+}
+
+void HookDisplayLinkSetPaused(void *self, void *selector, bool paused)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (session.displayLinkSetPausedOriginal) {
+        reinterpret_cast<DisplayLinkSetBoolFn>(session.displayLinkSetPausedOriginal)(self, selector, paused);
+    }
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+    auto it = session.displayLinks.find(self);
+    if (it != session.displayLinks.end()) {
+        const bool changed = it->second.paused != paused;
+        it->second.paused = paused;
+        static std::atomic<unsigned> pauseLogs {0};
+        if (changed && pauseLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                "CADisplayLink setPaused:%{public}d link=%{public}p armed=%{public}d",
+                int(paused), self, int(it->second.addedToMainRunLoop));
+        }
+    }
+}
+
+void HookDisplayLinkInvalidate(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (self) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        session.displayLinks.erase(self);
+    }
+    if (session.displayLinkInvalidateOriginal) {
+        reinterpret_cast<DisplayLinkVoidFn>(session.displayLinkInvalidateOriginal)(self, selector);
+    }
+}
+
+void HookDisplayLinkDealloc(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (self) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        session.displayLinks.erase(self);
+    }
+    if (session.displayLinkDeallocOriginal) {
+        reinterpret_cast<DisplayLinkVoidFn>(session.displayLinkDeallocOriginal)(self, selector);
+    }
+}
+
+double HookDisplayLinkTimestamp(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (self) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end() && it->second.timestamp > 0.0) {
+            return it->second.timestamp;
+        }
+    }
+    if (session.displayLinkTimestampOriginal) {
+        const double v = reinterpret_cast<DisplayLinkDoubleFn>(session.displayLinkTimestampOriginal)(self, selector);
+        if (v > 0.0) return v;
+    }
+    return CurrentGuestMediaTime(session);
+}
+
+double HookDisplayLinkTargetTimestamp(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (self) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end() && it->second.targetTimestamp > 0.0) {
+            return it->second.targetTimestamp;
+        }
+    }
+    if (session.displayLinkTargetTimestampOriginal) {
+        const double v = reinterpret_cast<DisplayLinkDoubleFn>(session.displayLinkTargetTimestampOriginal)(self, selector);
+        if (v > 0.0) return v;
+    }
+    return CurrentGuestMediaTime(session) + (1.0 / 60.0);
+}
+
+double HookDisplayLinkDuration(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (self) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end() && it->second.duration > 0.0) {
+            return it->second.duration;
+        }
+    }
+    if (session.displayLinkDurationOriginal) {
+        const double v = reinterpret_cast<DisplayLinkDoubleFn>(session.displayLinkDurationOriginal)(self, selector);
+        if (v > 0.0) return v;
+    }
+    return 1.0 / 60.0;
+}
+
+using StateIntFn = int64_t (*)(void *, void *);
+
+int64_t HookApplicationState(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (session.surface && session.surface->visible &&
+        session.sceneActivatedReady.load(std::memory_order_acquire)) {
+        return 0; // UIApplicationStateActive
+    }
+    if (session.appStateOriginal) {
+        return reinterpret_cast<StateIntFn>(session.appStateOriginal)(self, selector);
+    }
+    return 2; // UIApplicationStateBackground
+}
+
+int64_t HookSceneActivationState(void *self, void *selector)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (session.surface && session.surface->visible &&
+        session.sceneActivatedReady.load(std::memory_order_acquire)) {
+        return 0; // UISceneActivationStateForegroundActive
+    }
+    if (session.sceneActivationStateOriginal) {
+        return reinterpret_cast<StateIntFn>(session.sceneActivationStateOriginal)(self, selector);
+    }
+    return -1; // UISceneActivationStateUnattached
+}
+
+void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls)
+{
+    timespec tickTs {};
+    uint64_t tickNs = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &tickTs) == 0) {
+        tickNs = uint64_t(tickTs.tv_sec) * 1000000000ULL + tickTs.tv_nsec;
+        // Both the UIUpdateLink phase 0 and the scene event callback tick links;
+        // never fire twice within one 120Hz frame.
+        if (session.lastDisplayLinkTickNs != 0 && tickNs > session.lastDisplayLinkTickNs &&
+            (tickNs - session.lastDisplayLinkTickNs) < 6000000ULL) {
+            return;
+        }
+    }
+    struct ActiveLink { void *link; void *target; void *selector; };
+    std::vector<ActiveLink> active;
+    const double now = CurrentGuestMediaTime(session);
+    {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        if (session.displayLinks.empty()) return;
+        for (auto &kv : session.displayLinks) {
+            auto &e = kv.second;
+            if (!e.addedToMainRunLoop || e.paused || e.invalidated || !e.link || !e.target || !e.selector) continue;
+            e.timestamp = now;
+            e.targetTimestamp = now + e.duration;
+            active.push_back({e.link, e.target, e.selector});
+        }
+    }
+    if (active.empty()) return;
+    if (tickNs != 0) session.lastDisplayLinkTickNs = tickNs;
+    for (const auto &item : active) {
+        calls.callObject(item.link, "retain");
+    }
+    static std::atomic<unsigned> tickLogs {0};
+    for (const auto &item : active) {
+        bool stillActive = false;
+        {
+            std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+            auto it = session.displayLinks.find(item.link);
+            stillActive = it != session.displayLinks.end() && it->second.addedToMainRunLoop &&
+                !it->second.paused && !it->second.invalidated;
+        }
+        if (stillActive && item.target && item.selector) {
+            void *cls = calls.getObjectClass(item.target);
+            void *imp = cls ? calls.getImplementation(cls, item.selector) : nullptr;
+            if (imp) {
+                if (tickLogs.fetch_add(1, std::memory_order_relaxed) < 12) {
+                    const char *tName = calls.getClassName(cls);
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
+                        "CADisplayLink tick link=%{public}p target=%{public}s now=%{public}.4f",
+                        item.link, tName ? tName : "unknown", now);
+                }
+                using CallbackFn = void (*)(void *, void *, void *);
+                reinterpret_cast<CallbackFn>(hm_pac_strip_instruction(reinterpret_cast<uint64_t>(imp)))(
+                    item.target, item.selector, item.link);
+            }
+        }
+        calls.callObject(item.link, "release");
+    }
+}
+
+void InstallDisplayLinkHooks()
 {
     auto &session = CurrentSession();
     if (session.displayLinkCreateOriginal || !hm_guest_pac_is_stripped()) return;
     using MethodOperation = void *(*)(void *, void *);
+    using SuperFn = void *(*)(void *);
     const auto find = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
     const auto replace = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    const auto getSuper = reinterpret_cast<SuperFn>(GuestObjcRuntimeSymbol("_class_getSuperclass"));
     if (!find || !replace) return;
     GuestSceneCalls calls;
     void *cls = calls.getClass("CADisplayLink");
@@ -663,9 +949,52 @@ void InstallDisplayLinkGuard()
         reinterpret_cast<uint64_t>(calls.getImplementation(meta, selector)));
     if (session.displayLinkCreateOriginal) {
         replace(method, reinterpret_cast<void *>(&GuardDisplayLinkCreate));
+        void *superCls = getSuper ? getSuper(cls) : nullptr;
+        auto hookInst = [&](const char *name, void *fn, uint64_t &origOut) {
+            void *s = calls.selector(name);
+            void *m = s ? find(cls, s) : nullptr;
+            if (!m) return;
+            if (superCls && find(superCls, s) == m) return;
+            origOut = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(calls.getImplementation(cls, s)));
+            if (origOut) replace(m, fn);
+        };
+        hookInst("addToRunLoop:forMode:", reinterpret_cast<void *>(&HookDisplayLinkAddToRunLoop), session.displayLinkAddOriginal);
+        hookInst("removeFromRunLoop:forMode:", reinterpret_cast<void *>(&HookDisplayLinkRemoveFromRunLoop), session.displayLinkRemoveOriginal);
+        hookInst("setPaused:", reinterpret_cast<void *>(&HookDisplayLinkSetPaused), session.displayLinkSetPausedOriginal);
+        hookInst("invalidate", reinterpret_cast<void *>(&HookDisplayLinkInvalidate), session.displayLinkInvalidateOriginal);
+        hookInst("dealloc", reinterpret_cast<void *>(&HookDisplayLinkDealloc), session.displayLinkDeallocOriginal);
+        hookInst("timestamp", reinterpret_cast<void *>(&HookDisplayLinkTimestamp), session.displayLinkTimestampOriginal);
+        hookInst("targetTimestamp", reinterpret_cast<void *>(&HookDisplayLinkTargetTimestamp), session.displayLinkTargetTimestampOriginal);
+        hookInst("duration", reinterpret_cast<void *>(&HookDisplayLinkDuration), session.displayLinkDurationOriginal);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
-            "Installed CADisplayLink nil-display guard orig=0x%{public}llx",
-            (unsigned long long)session.displayLinkCreateOriginal);
+            "Installed CADisplayLink host-driven VSync driver orig=0x%{public}llx add=0x%{public}llx ts=0x%{public}llx",
+            (unsigned long long)session.displayLinkCreateOriginal,
+            (unsigned long long)session.displayLinkAddOriginal,
+            (unsigned long long)session.displayLinkTimestampOriginal);
+    }
+    if (!session.appStateOriginal) {
+        if (void *appCls = calls.getClass("UIApplication")) {
+            void *s = calls.selector("applicationState");
+            void *m = s ? find(appCls, s) : nullptr;
+            if (m) {
+                session.appStateOriginal = hm_pac_strip_instruction(
+                    reinterpret_cast<uint64_t>(calls.getImplementation(appCls, s)));
+                if (session.appStateOriginal) replace(m, reinterpret_cast<void *>(&HookApplicationState));
+            }
+        }
+        if (void *sceneCls = calls.getClass("UIScene")) {
+            void *s = calls.selector("activationState");
+            void *m = s ? find(sceneCls, s) : nullptr;
+            if (m) {
+                session.sceneActivationStateOriginal = hm_pac_strip_instruction(
+                    reinterpret_cast<uint64_t>(calls.getImplementation(sceneCls, s)));
+                if (session.sceneActivationStateOriginal) replace(m, reinterpret_cast<void *>(&HookSceneActivationState));
+            }
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Installed foreground state hooks appState=0x%{public}llx sceneState=0x%{public}llx",
+            (unsigned long long)session.appStateOriginal,
+            (unsigned long long)session.sceneActivationStateOriginal);
     }
 }
 
@@ -729,9 +1058,9 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
     }
     // Preserve the one-shot post-input layout until the native update phase.
     if (activity == beforeSources && hm_frame_schedule_remaining(session->frameSchedule)) return;
-    // A queued release must reach UIKit before synchronous GPU readback.
-    // Leave the frame request armed for the next pass.
-    if (HasPendingGuestTouch()) return;
+    // A queued phase-transition release must reach UIKit before synchronous
+    // GPU readback. Continuous TouchMove events must not starve rendering.
+    if (HasPendingPhaseTransitionTouch(*session)) return;
     const uint64_t deliveries = hm_process_timer_delivery_count(session->g_activeProcess);
     const bool timerAdvanced = deliveries != session->sceneLastTimerDelivery;
     session->sceneLastTimerDelivery = deliveries;
@@ -839,6 +1168,70 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     const bool deliveredTouch = deferTouchToUpdateLink ? false : DispatchSceneTouches(*session, calls);
     const bool deliveredWeb = DispatchWebViewEvents(*session, calls);
     const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredTouch;
+    if (!guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
+        if (!session->sceneActivatedPosted &&
+            session->surface && session->surface->visible &&
+            session->renderer->layerTarget.frames.load(std::memory_order_acquire) > 0) {
+            auto *window = reinterpret_cast<void *>(session->g_establishedWindow.load(std::memory_order_acquire));
+            if (window) {
+                session->sceneActivatedPosted = true;
+                session->sceneActivatedReady.store(true, std::memory_order_release);
+                void *appObj = calls.callObject(calls.getClass("UIApplication"), "sharedApplication");
+                void *windowScene = calls.callObject(window, "windowScene");
+                void *ncCls = calls.getClass("NSNotificationCenter");
+                void *nc = ncCls ? calls.callObject(ncCls, "defaultCenter") : nullptr;
+                void *nsStrCls = calls.getClass("NSString");
+                if (nc && nsStrCls) {
+                    sigjmp_buf actJump {};
+                    auto *savedProbe = activeProbe;
+                    activeProbe = &actJump;
+                    if (sigsetjmp(actJump, 1) == 0) {
+                        if (appObj) {
+                            void *appFgName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
+                                const_cast<char *>("UIApplicationWillEnterForegroundNotification"));
+                            if (appFgName) calls.callObjects(nc, "postNotificationName:object:", appFgName, appObj);
+                        }
+                        if (windowScene) {
+                            void *sceneFgName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
+                                const_cast<char *>("UISceneWillEnterForegroundNotification"));
+                            if (sceneFgName) calls.callObjects(nc, "postNotificationName:object:", sceneFgName, windowScene);
+                        }
+                        if (appObj) {
+                            void *appActName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
+                                const_cast<char *>("UIApplicationDidBecomeActiveNotification"));
+                            if (appActName) calls.callObjects(nc, "postNotificationName:object:", appActName, appObj);
+                        }
+                        if (windowScene) {
+                            void *sceneActName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
+                                const_cast<char *>("UISceneDidActivateNotification"));
+                            if (sceneActName) calls.callObjects(nc, "postNotificationName:object:", sceneActName, windowScene);
+                        }
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                            "Posted deferred foreground activation notifications (WillEnterForeground+DidBecomeActive): appState=%{public}lu sceneState=%{public}lu",
+                            appObj ? calls.callCount(appObj, "applicationState") : 99UL,
+                            windowScene ? calls.callCount(windowScene, "activationState") : 99UL);
+                        void *rootVC = calls.callObject(window, "rootViewController");
+                        if (rootVC && calls.lookup(rootVC, "surfaceUpdated:")) {
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Triggering FlutterViewController viewDidLayoutSubviews after foreground activation");
+                            calls.callObject(rootVC, "viewDidLayoutSubviews");
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "FlutterViewController viewDidLayoutSubviews completed");
+                        }
+                    } else {
+                        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                            "Posting deferred foreground activation notifications faulted; continuing");
+                    }
+                    activeProbe = savedProbe;
+                }
+                session->sceneNeedsFrame.store(true, std::memory_order_release);
+            }
+        }
+        TickGuestDisplayLinks(*session, calls);
+        if (hm_ca_renderer_flush_metal_layers()) {
+            session->sceneNeedsFrame.store(true, std::memory_order_release);
+        }
+    }
     // A display-driver wake with no touch pending is a refresh tick: let the
     // timer callbacks that just became due (and any label invalidation they
     // caused) reach the screen. Same guarded path a touch uses.
@@ -919,6 +1312,11 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     }
 }
 } // namespace
+
+void InstallDisplayLinkGuard()
+{
+    InstallDisplayLinkHooks();
+}
 
 void InstallGuestSceneEventSource()
 {

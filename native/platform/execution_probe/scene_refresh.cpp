@@ -29,6 +29,7 @@ extern "C" uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize);
 extern "C" int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
     uint64_t dstBuffer, uint32_t dstStride, char *error, size_t errorSize, void **outCopyBuffer);
+extern "C" bool hm_ca_renderer_flush_metal_layers();
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
 extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
@@ -371,6 +372,119 @@ bool ReadPendingColorMatrix(GuestSceneCalls &calls, void *layer, GuestColorMatri
     return true;
 }
 
+const char kGlassIdKey = 0;
+
+void *GetGlassSentinelImage(uint8_t glassId)
+{
+    if (glassId == 0 || glassId > 254) return nullptr;
+    static std::mutex sentinelMutex;
+    static void *cachedImages[256] {};
+    std::lock_guard<std::mutex> lock(sentinelMutex);
+    if (cachedImages[glassId]) return cachedImages[glassId];
+
+    using CreateCS = void *(*)();
+    using CreateCtx = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+    using CreateImg = void *(*)(void *);
+    using ReleaseFn = void (*)(void *);
+    const auto createCS = reinterpret_cast<CreateCS>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
+    const auto createCtx = reinterpret_cast<CreateCtx>(SceneGraphicsSymbol("CGBitmapContextCreate"));
+    const auto createImg = reinterpret_cast<CreateImg>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
+    const auto release = reinterpret_cast<ReleaseFn>(SceneGraphicsSymbol("CFRelease"));
+    if (!createCS || !createCtx || !createImg || !release) return nullptr;
+
+    void *cs = createCS();
+    if (!cs) return nullptr;
+    uint8_t pixels[16];
+    for (int p = 0; p < 4; ++p) {
+        pixels[p * 4 + 0] = 0x48;
+        pixels[p * 4 + 1] = 0x4D;
+        pixels[p * 4 + 2] = glassId;
+        pixels[p * 4 + 3] = 0xFF;
+    }
+    void *ctx = createCtx(pixels, 2, 2, 8, 8, cs, 1 /* kCGImageAlphaPremultipliedLast */);
+    release(cs);
+    if (!ctx) return nullptr;
+    void *img = createImg(ctx);
+    release(ctx);
+    if (img) cachedImages[glassId] = img;
+    return img;
+}
+
+bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics::CGRect &outRectPx, double &outScale)
+{
+    if (!layer) return false;
+    void *root = layer;
+    for (int depth = 0; depth < 64; ++depth) {
+        void *sup = calls.callObject(root, "superlayer");
+        if (!sup || sup == root) break;
+        root = sup;
+    }
+    using GetRect = hm::graphics::CGRect (*)(void *, void *);
+    using ConvertRect = hm::graphics::CGRect (*)(void *, void *, hm::graphics::CGRect, void *);
+    const auto getBounds = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+    const auto convRect = reinterpret_cast<ConvertRect>(calls.lookup(layer, "convertRect:toLayer:"));
+    if (!getBounds || !convRect) return false;
+    const auto b = getBounds(layer, calls.selector("bounds"));
+    if (!std::isfinite(b.size.width) || !std::isfinite(b.size.height) || b.size.width <= 0.5 || b.size.height <= 0.5)
+        return false;
+    const auto winRect = convRect(layer, calls.selector("convertRect:toLayer:"), b, root);
+    const double scale = hm_process_display_scale(CurrentSession().g_activeProcess);
+    if (!std::isfinite(scale) || scale <= 0.0) return false;
+    outScale = scale;
+    outRectPx = {
+        {winRect.origin.x * scale, winRect.origin.y * scale},
+        {winRect.size.width * scale, winRect.size.height * scale},
+    };
+    return std::isfinite(outRectPx.origin.x) && std::isfinite(outRectPx.origin.y) &&
+           outRectPx.size.width > 1.0 && outRectPx.size.height > 1.0;
+}
+
+bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusPts, uint32_t kind,
+    float r, float g, float b, float a, bool darkMode)
+{
+    hm::graphics::CGRect rectPx {};
+    double scale = 1.0;
+    if (!ComputeLayerWindowRectPx(calls, layer, rectPx, scale)) return false;
+
+    uint8_t existingId = 0;
+    if (void *hd = GetAssociatedObj(layer, &kGlassIdKey)) {
+        ReadNSDataBytes(calls, hd, &existingId, sizeof(existingId));
+    }
+    HmGlassDescriptor desc {};
+    desc.x = static_cast<float>(rectPx.origin.x);
+    desc.y = static_cast<float>(rectPx.origin.y);
+    desc.width = static_cast<float>(rectPx.size.width);
+    desc.height = static_cast<float>(rectPx.size.height);
+    desc.corner_radius = static_cast<float>(std::max(0.0, radiusPts) * scale);
+    desc.kind = kind;
+    desc.dark_mode = darkMode ? 1u : 0u;
+    desc.flags = 0;
+    desc.tint_r = r;
+    desc.tint_g = g;
+    desc.tint_b = b;
+    desc.tint_a = a;
+    const uint8_t id = hm_ca_glass_alloc_or_update(existingId, &desc);
+    if (id == 0) return false;
+
+    void *sentinel = GetGlassSentinelImage(id);
+    if (!sentinel) return false;
+
+    if (id != existingId) {
+        if (void *hd = MakeNSDataCopy(calls, &id, sizeof(id)))
+            SetAssociatedObj(layer, &kGlassIdKey, hd, 1);
+    }
+    if (calls.callObject(layer, "contents") != sentinel) {
+        WithoutLayerActions actions(calls);
+        calls.callObjects(layer, "setContents:", sentinel);
+        calls.callObjects(layer, "setBackgroundColor:", nullptr);
+        using SetDouble = void (*)(void *, void *, double);
+        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+            setBW(layer, calls.selector("setBorderWidth:"), 0.0);
+        RememberPreparedGuestImage(calls, layer, sentinel);
+    }
+    return true;
+}
+
 void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphics::CGRect &frame,
     double radius, float r, float g, float b, float a, bool darkMode, float tintStrength)
 {
@@ -388,6 +502,11 @@ void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphic
         void *curve = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
             const_cast<char *>("continuous"));
         if (curve) calls.callObjects(pill, "setCornerCurve:", curve);
+    }
+    // Use real GPU Vulkan Liquid Glass SDF shader (blur + rim refraction + specular highlight)
+    // when the pill is attached to the window; fall back to flat tint only if unattached.
+    if (InstallGpuGlassSentinel(calls, pill, radius, 1 /* Liquid Glass */, r, g, b, a, darkMode)) {
+        return;
     }
     const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
     if (void *bg = CreateSRGBColor(r, g, b, a)) {
@@ -671,6 +790,16 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
     if (void *hd = GetAssociatedObj(sdfHost, &kGlassProxyHashKey)) {
         if (ReadNSDataBytes(calls, hd, &prevFp, sizeof(prevFp)) && prevFp == fp && existingProxy) {
             ensureProxyBehind();
+            // Refresh live screen-space glass rects for scrolling / animations.
+            if (void *curSubs = calls.callObject(existingProxy, "sublayers")) {
+                const unsigned long curCount = calls.callCount(curSubs, "count");
+                for (size_t i = 0; i < pills.size() && i < curCount; ++i) {
+                    void *pillLayer = calls.callObjects(curSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (!pillLayer) continue;
+                    const auto &p = pills[i];
+                    InstallGpuGlassSentinel(calls, pillLayer, p.radius, 1 /* Liquid Glass */, p.r, p.g, p.b, p.a, darkMode);
+                }
+            }
             return;
         }
     }
@@ -783,19 +912,69 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
 
         if (hasGlassBg) {
-            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
-            return;
+            // Only hide CABackdropLayer(glassBackground) when a parent SwiftUI.SDFLayer
+            // already synthesizes Liquid Glass proxy pills for it; standalone UIKit
+            // glass backdrops (e.g. iOS 26 UITabBar / UINavigationBar floating pills)
+            // should render via our GPU Vulkan Liquid Glass shader!
+            bool insideSdfHost = false;
+            void *p = calls.callObject(layer, "superlayer");
+            for (int d = 0; p && d < 6; ++d) {
+                const char *pcls = calls.getClassName(calls.getObjectClass(p));
+                if (pcls && std::strcmp(pcls, "SwiftUI.SDFLayer") == 0) {
+                    insideSdfHost = true;
+                    break;
+                }
+                p = calls.callObject(p, "superlayer");
+            }
+            if (insideSdfHost) {
+                calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+                return;
+            }
         }
-        float r = darkMode ? 0.165f : 0.955f;
-        float g = darkMode ? 0.165f : 0.955f;
-        float b = darkMode ? 0.175f : 0.970f;
-        float a = darkMode ? 0.90f : 0.92f;
-        if (hasMat) {
+        using GetDouble = double (*)(void *, void *);
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        const auto getBounds = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+        const auto lb = getBounds ? getBounds(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+        const auto getR = reinterpret_cast<GetDouble>(calls.lookup(layer, "cornerRadius"));
+        double rad = getR ? getR(layer, calls.selector("cornerRadius")) : 0.0;
+        if (rad <= 0.0) {
+            if (void *mask = calls.callObject(layer, "mask")) {
+                if (const auto getMR = reinterpret_cast<GetDouble>(calls.lookup(mask, "cornerRadius")))
+                    rad = getMR(mask, calls.selector("cornerRadius"));
+            }
+        }
+        if (rad <= 0.0) {
+            void *sup = calls.callObject(layer, "superlayer");
+            for (int d = 0; sup && d < 3 && rad <= 0.0; ++d) {
+                if (const auto getSupR = reinterpret_cast<GetDouble>(calls.lookup(sup, "cornerRadius")))
+                    rad = getSupR(sup, calls.selector("cornerRadius"));
+                sup = calls.callObject(sup, "superlayer");
+            }
+        }
+        // Compact pill-shaped backdrop (e.g. iOS 26 UITabBar active selection lens)
+        // sits in front of the active tab icon: render as crystal-clear Liquid Glass
+        // pill so the icon remains crisp inside a refractive specular capsule.
+        const bool isCompactLens = lb.size.width > 20.0 && lb.size.width <= 150.0 &&
+                                   lb.size.height > 18.0 && lb.size.height <= 80.0;
+        const bool useLiquidGlass = hasGlassBg || isCompactLens;
+        if (useLiquidGlass && rad <= 0.0 && lb.size.height > 0.0) {
+            rad = std::min(lb.size.width, lb.size.height) * 0.5;
+        }
+        float r = darkMode ? 0.16f : 0.96f;
+        float g = darkMode ? 0.16f : 0.96f;
+        float b = darkMode ? 0.18f : 0.98f;
+        float a = isCompactLens ? (darkMode ? 0.16f : 0.20f)
+                                : (hasGlassBg ? (darkMode ? 0.34f : 0.40f)
+                                              : (darkMode ? 0.52f : 0.58f));
+        if (hasMat && !isCompactLens) {
             const float bg = darkMode ? 0.08f : 0.96f;
-            r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.145f : 0.88f, darkMode ? 0.35f : 0.98f);
-            g = std::clamp(mat.m[6] * bg + mat.m[9], darkMode ? 0.145f : 0.88f, darkMode ? 0.35f : 0.98f);
-            b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.155f : 0.90f, darkMode ? 0.37f : 0.99f);
-            a = std::clamp(mat.m[18] + mat.m[19], 0.72f, 0.96f);
+            r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.12f : 0.88f, darkMode ? 0.35f : 0.99f);
+            g = std::clamp(mat.m[6] * bg + mat.m[9], darkMode ? 0.12f : 0.88f, darkMode ? 0.35f : 0.99f);
+            b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
+            a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
+        }
+        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode)) {
+            return;
         }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
             (static_cast<uint64_t>(std::lround(r * 255.0f)) << 8) |
@@ -866,21 +1045,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
     }
 
-    // Container CALayers with shadowOpacity > 0 and shadowPath == nil trigger an
-    // offscreen shadow render pass in QuartzCore CARenderer whose blur/shadow
-    // blit is not supported by our local Vulkan shader table and paints an opaque
-    // black/gray rectangle covering all sublayers (e.g. SwiftUI .shadow() in 2048).
+    // CALayers with shadowOpacity > 0 trigger an offscreen shadow blur pass in
+    // QuartzCore CARenderer whose framebuffer-fetch shader is unsupported on
+    // Maleoon Vulkan and falls back to an unblurred sharp silhouette (painting
+    // sharp square corner artifacts on rounded tiles and 1px bevels while adding
+    // 100+ extra draw/pipeline calls per frame, e.g. SwiftUI .shadow() in 2048).
     using GetFloat = float (*)(void *, void *);
     using SetFloat = void (*)(void *, void *, float);
     const auto getShadowOp = reinterpret_cast<GetFloat>(calls.lookup(layer, "shadowOpacity"));
-    if (getShadowOp && getShadowOp(layer, calls.selector("shadowOpacity")) > 0.0f &&
-            !calls.callObject(layer, "shadowPath")) {
-        void *children = calls.callObject(layer, "sublayers");
-        if (children && calls.callCount(children, "count") > 0) {
-            if (const auto setShadowOp = reinterpret_cast<SetFloat>(calls.lookup(layer, "setShadowOpacity:"))) {
-                WithoutLayerActions actions(calls);
-                setShadowOp(layer, calls.selector("setShadowOpacity:"), 0.0f);
-            }
+    if (getShadowOp && getShadowOp(layer, calls.selector("shadowOpacity")) > 0.0f) {
+        if (const auto setShadowOp = reinterpret_cast<SetFloat>(calls.lookup(layer, "setShadowOpacity:"))) {
+            WithoutLayerActions actions(calls);
+            setShadowOp(layer, calls.selector("setShadowOpacity:"), 0.0f);
         }
     }
 }
@@ -1473,40 +1649,6 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
         ApplyMatrixToPixelsABGR(static_cast<uint8_t *>(pixels), width, height, pendingMat);
         if (void *hd = MakeNSDataCopy(calls, &pendingMatHash, sizeof(pendingMatHash)))
             SetAssociatedObj(layer, &kAppliedColorMatrixHashKey, hd, 1);
-    }
-    if (raster.conversions.load(std::memory_order_relaxed) < 16) {
-        const auto *data = static_cast<const uint8_t *>(pixels);
-        const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
-        raster.lastPixelHash.store(hash, std::memory_order_relaxed);
-        // Which way up are the glyphs? For a line of text the ink is denser at
-        // the baseline than at the cap height, so comparing the bottom sixth of
-        // the bitmap against the top sixth says whether the raster is the right
-        // way up before CoreAnimation ever sees it. This is the one thing the
-        // row-order experiments could not distinguish.
-        uint64_t topInk = 0, bottomInk = 0, leftInk = 0, rightInk = 0;
-        if (data && width && height) {
-            const size_t sixth = height / 6 ? height / 6 : 1;
-            const size_t columns = width / 6 ? width / 6 : 1;
-            for (size_t y = 0; y < height; ++y) {
-                const uint8_t *row = data + y * width * 4;
-                for (size_t x = 0; x < width; ++x) {
-                    const uint8_t *pixel = row + x * 4;
-                    // Ink is bright text on a dark field here; count any pixel
-                    // that is clearly not the background.
-                    const bool ink = pixel[0] > 128 && pixel[1] > 128 && pixel[2] > 128;
-                    if (!ink) continue;
-                    if (y < sixth) ++topInk;
-                    else if (y >= height - sixth) ++bottomInk;
-                    if (x < columns) ++leftInk;
-                    else if (x >= width - columns) ++rightInk;
-                }
-            }
-        }
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Backing pixels audit guest=%{public}llu width=%{public}zu height=%{public}zu hash=0x%{public}llx topInk=%{public}llu bottomInk=%{public}llu leftInk=%{public}llu rightInk=%{public}llu",
-            (unsigned long long)CurrentSession().logicalPid, width, height, hash,
-            (unsigned long long)topInk, (unsigned long long)bottomInk,
-            (unsigned long long)leftInk, (unsigned long long)rightInk);
     }
 
     // renderInContext: draws into the bottom-left CGBitmapContext in layer
@@ -2144,6 +2286,96 @@ struct AnimDidStopHookState {
 };
 
 thread_local AnimDidStopHookState gAnimHook;
+// Process-wide: the CALayer method swizzle applies to every guest thread.
+std::atomic<void *> gOrigLayerAddAnimationImp {nullptr};
+
+void EnsureAnimationDidStopHook(GuestSceneCalls &calls, void *delegate);
+
+// Track every delegate-bearing CAAnimation at the moment it is attached, not
+// only when the render walk happens to visit its layer. A deleted
+// UICollectionViewCell leaves the visible tree mid-animation; without this its
+// UIViewAnimationState never completes and keeps the scroll view's
+// removedOnCompletion=NO bounds animation pinned, freezing scrolling.
+void GuardLayerAddAnimation(void *self, void *selector, void *anim, void *key)
+{
+    GuestX18Guard x18Guard;
+    using AddAnimFn = void (*)(void *, void *, void *, void *);
+    if (void *orig = gOrigLayerAddAnimationImp.load(std::memory_order_acquire)) {
+        reinterpret_cast<AddAnimFn>(orig)(self, selector, anim, key);
+    }
+    // Bookkeeping lives on the guest main (render) thread only.
+    if (guestWorker || !self || !anim || !key ||
+            CurrentSession().rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid))) return;
+    GuestSceneCalls calls;
+    void *stored = calls.callObjects(self, "animationForKey:", key);
+    if (!stored) return;
+    void *delegate = calls.callObject(stored, "delegate");
+    if (!delegate) return;
+    void *animCls = calls.getObjectClass(stored);
+    using GetDoubleFn = double (*)(void *, void *);
+    using GetFloatFn = float (*)(void *, void *);
+    const auto getDouble = [&](const char *name) -> double {
+        const auto imp = reinterpret_cast<GetDoubleFn>(calls.lookupClassSelector(animCls, calls.selector(name)));
+        return imp ? imp(stored, calls.selector(name)) : 0.0;
+    };
+    const auto getFloat = [&](const char *name) -> float {
+        const auto imp = reinterpret_cast<GetFloatFn>(calls.lookupClassSelector(animCls, calls.selector(name)));
+        return imp ? imp(stored, calls.selector(name)) : 0.0f;
+    };
+    const float repeatCount = getFloat("repeatCount");
+    const double repeatDuration = getDouble("repeatDuration");
+    if (repeatCount >= 1e5f || repeatDuration >= 1e5) return;
+    float animSpeed = getFloat("speed");
+    if (!std::isfinite(animSpeed) || std::abs(animSpeed) <= 0.001f) return; // paused/scrubbed
+    double duration = getDouble("duration");
+    if (duration <= 0.0 && calls.lookupClassSelector(animCls, calls.selector("settlingDuration"))) {
+        duration = getDouble("settlingDuration");
+    }
+    if (!std::isfinite(duration) || duration < 0.0) duration = 0.25;
+    if (calls.callCountFast(stored, animCls, calls.selector("autoreverses")) != 0) duration *= 2.0;
+    if (repeatCount > 0.0f) duration *= double(repeatCount);
+    if (repeatDuration > 0.0) duration = repeatDuration;
+    using MediaTimeFn = double (*)();
+    const auto mediaFn = reinterpret_cast<MediaTimeFn>(SceneGraphicsSymbol("CACurrentMediaTime"));
+    const double mediaTime = mediaFn ? mediaFn() : 0.0;
+    if (!std::isfinite(mediaTime) || mediaTime <= 0.0) return;
+    double beginTime = getDouble("beginTime");
+    const double start = (beginTime > mediaTime) ? beginTime : mediaTime;
+    const double endMediaTime = start + (duration / double(std::abs(animSpeed)));
+    EnsureAnimationDidStopHook(calls, delegate);
+    auto trackedIt = gAnimHook.trackedRemovedAnims.find(stored);
+    if (trackedIt == gAnimHook.trackedRemovedAnims.end()) {
+        const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+        if (!retain) return;
+        retain(stored);
+        retain(delegate);
+        gAnimHook.trackedRemovedAnims.emplace(stored, TrackedRemovedAnim {delegate, endMediaTime, false});
+    } else {
+        trackedIt->second.endMediaTime = endMediaTime;
+    }
+}
+
+void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
+{
+    if (gOrigLayerAddAnimationImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
+    void *cls = calls.getClass("CALayer");
+    if (!cls) return;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getImp || !setImp) return;
+    void *method = getMethod(cls, calls.selector("addAnimation:forKey:"));
+    if (!method) return;
+    const uint64_t origAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
+    if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardLayerAddAnimation)) return;
+    gOrigLayerAddAnimationImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
+    setImp(method, reinterpret_cast<void *>(&GuardLayerAddAnimation));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
+        "Hooked CALayer addAnimation:forKey: orig=0x%{public}llx", (unsigned long long)origAddr);
+}
 
 void ResetAnimHookIfSessionChanged(uint64_t cacheBase)
 {
@@ -2325,7 +2557,8 @@ void InspectLayerAnimations(GuestSceneCalls &calls, void *layer, void *animKeys,
         const double endTime = startTime + (duration / double(std::abs(animSpeed)));
         const double endMediaTime = mediaTime + (endTime - localNow) / layerSpeed;
         const bool removedOnCompletion = (calls.callCountFast(anim, animCls, calls.selector("isRemovedOnCompletion")) & 0xFF) != 0;
-        if (removedOnCompletion) {
+        (void)removedOnCompletion;
+        {
             auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
             if (trackedIt == gAnimHook.trackedRemovedAnims.end()) {
                 void *delegate = calls.callObject(anim, "delegate");
@@ -2392,7 +2625,10 @@ bool CompleteExpiredAnimations(GuestSceneCalls &calls,
             fired = true;
         } else if (gAnimHook.completedNonRemovedAnims.insert(item.animation).second) {
             fired = true;
-            if (delegate) {
+            auto trackedIt = gAnimHook.trackedRemovedAnims.find(item.animation);
+            const bool alreadyStopped = trackedIt != gAnimHook.trackedRemovedAnims.end() && trackedIt->second.didStopCalled;
+            if (trackedIt != gAnimHook.trackedRemovedAnims.end()) trackedIt->second.didStopCalled = true;
+            if (delegate && !alreadyStopped) {
                 using DidStopFn = void (*)(void *, void *, void *, bool);
                 if (void *imp = calls.lookup(delegate, "animationDidStop:finished:")) {
                     reinterpret_cast<DidStopFn>(imp)(delegate, calls.selector("animationDidStop:finished:"),
@@ -2416,29 +2652,37 @@ bool CompleteExpiredAnimations(GuestSceneCalls &calls,
             release(item.layer);
         }
     }
-    // Sweep vanished animations; if CARenderer silently stripped an expired
-    // removedOnCompletion=YES animation between displayTree and render without
-    // calling animationDidStop:, deliver finished:YES once here.
+    // Sweep: forget per-frame bookkeeping for animations no longer on any
+    // visited layer, then deliver finished:YES for tracked animations whose
+    // layer left the tree (deleted cell) once their end time has passed, so a
+    // shared UIViewAnimationState completes and releases the scroll view.
     std::vector<std::pair<void *, void *>> silentlyExpired;
     for (auto it = gAnimHook.firstSeenGeneration.begin(); it != gAnimHook.firstSeenGeneration.end();) {
         if (it->second != generation) {
             void *anim = it->first;
-            auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
-            if (trackedIt != gAnimHook.trackedRemovedAnims.end()) {
-                if (!trackedIt->second.didStopCalled && trackedIt->second.delegate &&
-                    mediaTime > 0.0 && mediaTime >= trackedIt->second.endMediaTime - 0.025) {
-                    trackedIt->second.didStopCalled = true;
-                    silentlyExpired.emplace_back(anim, trackedIt->second.delegate);
-                } else if (release) {
-                    release(trackedIt->second.delegate);
-                    release(anim);
-                }
-                gAnimHook.trackedRemovedAnims.erase(trackedIt);
-            }
             gAnimHook.firstSeenStartTimes.erase(anim);
             gAnimHook.startedAnims.erase(anim);
             gAnimHook.completedNonRemovedAnims.erase(anim);
             it = gAnimHook.firstSeenGeneration.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = gAnimHook.trackedRemovedAnims.begin(); it != gAnimHook.trackedRemovedAnims.end();) {
+        void *anim = it->first;
+        const bool seenThisFrame = gAnimHook.firstSeenGeneration.count(anim) != 0;
+        if (seenThisFrame) { ++it; continue; }
+        if (it->second.didStopCalled) {
+            if (release) {
+                if (it->second.delegate) release(it->second.delegate);
+                release(anim);
+            }
+            it = gAnimHook.trackedRemovedAnims.erase(it);
+        } else if (mediaTime > 0.0 && mediaTime >= it->second.endMediaTime - 0.015) {
+            it->second.didStopCalled = true;
+            if (it->second.delegate) silentlyExpired.emplace_back(anim, it->second.delegate);
+            else if (release) release(anim);
+            it = gAnimHook.trackedRemovedAnims.erase(it);
         } else {
             ++it;
         }
@@ -2805,6 +3049,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     void *const selContents = selector("contents");
     void *const selMask = selector("mask");
     ResetAnimHookIfSessionChanged(session.g_guestBegin);
+    EnsureLayerAddAnimationHook(*this);
     double animMediaTime = 0.0;
     bool anyActiveFiniteAnimation = false;
     std::vector<ExpiredLayerAnimation> expiredAnimations;
@@ -3102,6 +3347,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (navigationLayoutFrames < 3) navigationLayoutFrames = 3;
         postCompletionLayoutPending = true;
     }
+    if (!anyActiveFiniteAnimation) {
+        // Offscreen/detached tracked animations still need frames until their
+        // end time so the sweep can complete them.
+        for (const auto &kv : gAnimHook.trackedRemovedAnims) {
+            if (!kv.second.didStopCalled) { anyActiveFiniteAnimation = true; break; }
+        }
+    }
     if (anyActiveFiniteAnimation || completedAnimations) {
         anyDirty = true;
         hm_frame_schedule_arm_settle(session.frameSchedule);
@@ -3174,6 +3426,10 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             session.scenePaints.load(std::memory_order_relaxed) > 0 &&
             (session.sceneFramePixels.size() == static_cast<size_t>(width) * height * 4 ||
              session.presentSlot.completed.load(std::memory_order_relaxed) > 0);
+    if (hm_ca_renderer_flush_metal_layers()) {
+        anyDirty = true;
+        markDirty(0, 0, logicalWidth, logicalHeight);
+    }
     if (rootBackgroundChanged || forcePresent) markDirty(0, 0, logicalWidth, logicalHeight);
     if (hm_frame_schedule_after_walk(session.frameSchedule, postInput, anyDirty,
             timerDeliveriesForCut, cutStreak, idleSkipAllowed)) {
@@ -3245,61 +3501,69 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // down until the next frame rasterizes them. Catch any newly updated
         // backing stores immediately before rendering and flush once more.
         bool postFlushUpdated = false;
+        const bool skipGlassChecks = session.designCompatActive.load(std::memory_order_relaxed);
         const auto finalizePostFlush = [&](auto &self, void *cur) -> void {
             if (!cur) return;
             void *const cls = getObjectClass(cur);
-            const char *lcls = getClassName(cls);
-            const bool isGlassLayer = lcls && (std::strcmp(lcls, "SwiftUI.SDFLayer") == 0 ||
-                std::strcmp(lcls, "CASDFLayer") == 0 || std::strcmp(lcls, "CABackdropLayer") == 0 ||
-                std::strstr(lcls, "PortalLayer") != nullptr);
-            if (isGlassLayer || callObject(cur, "filters")) {
-                void *del = callObjectFast(cur, cls, selDelegate);
-                const char *delCls = del ? getClassName(getObjectClass(del)) : nullptr;
-                void *subsBefore = isGlassLayer ? callObjectFast(cur, cls, selSublayers) : nullptr;
-                void *firstBefore = (subsBefore && callCountFast(subsBefore, getObjectClass(subsBefore), selCount) > 0)
-                    ? callObjects(subsBefore, "objectAtIndexedSubscript:", nullptr) : nullptr;
-                PrepareCompatibleLayer(*this, cur, lcls, delCls);
-                if (isGlassLayer) {
-                    void *subsAfter = callObjectFast(cur, cls, selSublayers);
-                    void *firstAfter = (subsAfter && callCountFast(subsAfter, getObjectClass(subsAfter), selCount) > 0)
-                        ? callObjects(subsAfter, "objectAtIndexedSubscript:", nullptr) : nullptr;
-                    if (firstAfter != firstBefore) postFlushUpdated = true;
+            const char *lcls = nullptr;
+            if (!skipGlassChecks) {
+                lcls = getClassName(cls);
+                const bool isGlassLayer = lcls && (std::strcmp(lcls, "SwiftUI.SDFLayer") == 0 ||
+                    std::strcmp(lcls, "CASDFLayer") == 0 || std::strcmp(lcls, "CABackdropLayer") == 0 ||
+                    std::strstr(lcls, "PortalLayer") != nullptr);
+                if (isGlassLayer || callObject(cur, "filters")) {
+                    void *del = callObjectFast(cur, cls, selDelegate);
+                    const char *delCls = del ? getClassName(getObjectClass(del)) : nullptr;
+                    void *subsBefore = isGlassLayer ? callObjectFast(cur, cls, selSublayers) : nullptr;
+                    void *firstBefore = (subsBefore && callCountFast(subsBefore, getObjectClass(subsBefore), selCount) > 0)
+                        ? callObjects(subsBefore, "objectAtIndexedSubscript:", nullptr) : nullptr;
+                    PrepareCompatibleLayer(*this, cur, lcls, delCls);
+                    if (isGlassLayer) {
+                        void *subsAfter = callObjectFast(cur, cls, selSublayers);
+                        void *firstAfter = (subsAfter && callCountFast(subsAfter, getObjectClass(subsAfter), selCount) > 0)
+                            ? callObjects(subsAfter, "objectAtIndexedSubscript:", nullptr) : nullptr;
+                        if (firstAfter != firstBefore) postFlushUpdated = true;
+                    }
                 }
             }
             void *children = callObjectFast(cur, cls, selSublayers);
             void *childrenCls = children ? getObjectClass(children) : nullptr;
             const auto count = children ? callCountFast(children, childrenCls, selCount) : 0;
             void *c = callObjectFast(cur, cls, selContents);
-            const bool shapePending = !count && lookup(cur, "path") && callObject(cur, "path") &&
-                ((lookup(cur, "fillColor") && callObject(cur, "fillColor")) ||
-                 (lookup(cur, "strokeColor") && callObject(cur, "strokeColor")) ||
-                 GetAssociatedObj(cur, &kShapeRasterPathKey) != callObject(cur, "path"));
-            if (c || shapePending) {
-                const auto it = lastWindowFrames.find(cur);
-                GuestColorMatrix pmCheck {};
-                uint64_t phCheck = 0;
-                bool pmUnapplied = false;
-                const bool needsMat = ReadPendingColorMatrix(*this, cur, pmCheck, phCheck, pmUnapplied) && pmUnapplied;
-                const bool unchanged = (!needsMat && !shapePending && it != lastWindowFrames.end() && it->second.preparedContents == c);
-                if (!unchanged) {
-                    void *del = callObjectFast(cur, cls, selDelegate);
-                    void *prefetched = c;
-                    bool hasPrefetched = true;
-                    PrepareGuestImageLayer(*this, cur, del, lcls, prefetched, hasPrefetched);
-                    bool didRast = false;
-                    if (!count) {
-                        RasterizeBackingStore(*this, cur, didRast, prefetched, hasPrefetched);
-                        if (!didRast) {
-                            RasterizeShapeLayer(*this, cur, didRast);
+            const auto it = lastWindowFrames.find(cur);
+            const bool contentsUnchanged = (c && it != lastWindowFrames.end() && it->second.preparedContents == c);
+            if (!contentsUnchanged) {
+                if (!lcls) lcls = getClassName(cls);
+                const bool isShapeLayer = !count && lcls && std::strstr(lcls, "Shape") != nullptr;
+                const bool shapePending = isShapeLayer && callObject(cur, "path") &&
+                    (callObject(cur, "fillColor") || callObject(cur, "strokeColor") ||
+                     GetAssociatedObj(cur, &kShapeRasterPathKey) != callObject(cur, "path"));
+                if (c || shapePending) {
+                    GuestColorMatrix pmCheck {};
+                    uint64_t phCheck = 0;
+                    bool pmUnapplied = false;
+                    const bool needsMat = ReadPendingColorMatrix(*this, cur, pmCheck, phCheck, pmUnapplied) && pmUnapplied;
+                    const bool unchanged = (!needsMat && !shapePending && it != lastWindowFrames.end() && it->second.preparedContents == c);
+                    if (!unchanged) {
+                        void *del = callObjectFast(cur, cls, selDelegate);
+                        void *prefetched = c;
+                        bool hasPrefetched = true;
+                        PrepareGuestImageLayer(*this, cur, del, lcls, prefetched, hasPrefetched);
+                        bool didRast = false;
+                        if (!count) {
+                            RasterizeBackingStore(*this, cur, didRast, prefetched, hasPrefetched);
+                            if (!didRast) {
+                                RasterizeShapeLayer(*this, cur, didRast);
+                            }
                         }
-                    }
-                    void *after = didRast ? callObjectFast(cur, cls, selContents) : prefetched;
-                    if (after != c || didRast) {
-                        postFlushUpdated = true;
-                        anyDirty = true;
-                    }
-                    if (it != lastWindowFrames.end()) {
-                        it->second.preparedContents = after;
+                        void *after = didRast ? callObjectFast(cur, cls, selContents) : prefetched;
+                        if (after != c || didRast) {
+                            postFlushUpdated = true;
+                            anyDirty = true;
+                        }
+                        if (it != lastWindowFrames.end()) {
+                            it->second.preparedContents = after;
+                        }
                     }
                 }
             }

@@ -33,6 +33,7 @@ struct RuntimeApi {
     void *(*class_getMethodImplementation)(void *, void *) = nullptr;
     bool (*class_respondsToSelector)(void *, void *) = nullptr;
     const char *(*method_getTypeEncoding)(void *) = nullptr;
+    void *(*method_setImplementation)(void *, void *) = nullptr;
     void *(*objc_getProtocol)(const char *) = nullptr;
     void **(*objc_copyProtocolList)(unsigned *) = nullptr;
     const char *(*protocol_getName)(void *) = nullptr;
@@ -53,7 +54,7 @@ struct CATransform3D { double m[16]; };
 
 enum class FacadeKind {
     Device, Texture, Queue, CommandBuffer, Library, Function, Pipeline, Buffer, RenderEncoder,
-    Sampler, Count
+    Sampler, BlitEncoder, DepthStencil, Count
 };
 constexpr size_t kFacadeCount = static_cast<size_t>(FacadeKind::Count);
 
@@ -72,6 +73,7 @@ struct HandleEntry {
     uint64_t commitSequence = 0;
     bool committed = false, completionRetain = false;
     bool scheduledNotified = false, completedNotified = false;
+    std::vector<void *> presentDrawables {};
     // Keep layout identical in every translation unit that owns a facade.
     uint64_t snapshotTarget = 0;
     bool snapshotPipeline = false;
@@ -84,6 +86,7 @@ struct HandleEntry {
     uint64_t auditTargetWidth = 0, auditTargetHeight = 0;
     std::array<double, 6> originalViewport {0, 0, 0, 0, 0, 1};
     bool auditPositions = false;
+    uint8_t glassId = 0;
 };
 
 struct EntryPoints {
@@ -165,10 +168,35 @@ struct RoundedTrackFrame {
     uint64_t generation = 0;
 };
 
+struct MetalDrawableEntry {
+    void *texture = nullptr;
+    void *layer = nullptr;
+    uint32_t width = 0, height = 0;
+    uint64_t pixelFormat = 80;
+    uint64_t drawableId = 0;
+    bool presented = false;
+};
+
+struct PendingMetalLayerFrame {
+    void *layer = nullptr;
+    std::vector<uint8_t> pixels;
+    uint32_t width = 0, height = 0;
+};
+
 struct RendererSessionState {
     LayerRenderTarget layerTarget;
     BackingRasterState backingRaster;
     std::unordered_map<void *, RoundedTrackFrame> roundedTrackFrames;
+    std::mutex metalLayerMutex;
+    std::unordered_map<void *, MetalDrawableEntry> metalDrawables;
+    std::unordered_map<void *, PendingMetalLayerFrame> pendingMetalFrames;
+    void *metalDrawableClass = nullptr;
+    bool metalLayerBridgeReady = false;
+    std::atomic<uint64_t> metalDrawableIdSeq {0};
+    std::atomic<uint64_t> metalLayerPresentCount {0};
+    void *(*cfDataCreate)(void *, const uint8_t *, int64_t) = nullptr;
+    void *(*cgDataProviderCreateWithCFData)(void *) = nullptr;
+    void (*cfRelease)(void *) = nullptr;
     std::atomic<uint64_t> imageOrientationConversions {0};
     bool walkCheckedPresentationModifiers = false;
     bool hasPresentationModifiers = true;
@@ -183,6 +211,7 @@ struct RendererSessionState {
     std::unordered_map<void *, HandleEntry> handles;
     EntryPoints entries;
     void *registeredDevice = nullptr, *defaultDevice = nullptr;
+    uint64_t fallbackRenderPipeline = 0;
     uint64_t devicesBeforeRegistration = 0;
     std::atomic<uint64_t> commandBufferDisposals {0};
     std::atomic<uint64_t> commandBufferCommitSequence {0};

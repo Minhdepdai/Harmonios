@@ -7,23 +7,25 @@
 
 use metal2vulkan::bind::SamplerDescriptor;
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
+use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
-    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, DataType, FunctionOptions,
-    IndexType, PixelFormat, PrimitiveType, SamplerAddressMode, SamplerBorderColor,
-    SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode, TextureType, TextureUsage,
-    VertexFormat, VertexStepFunction,
+    BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType,
+    DepthClipMode, FunctionOptions, IndexType, PixelFormat, PrimitiveType, SamplerAddressMode,
+    SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, SamplerReductionMode,
+    StencilOperation, TextureType, TextureUsage, TriangleFillMode, VertexFormat,
+    VertexStepFunction, Winding,
 };
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, RenderPipelineDescriptor, StageSource, VertexAttributeDescriptor,
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    Buffer, ClearColor, CommandBuffer, CommandBufferStatus, CommandQueue, CpuCacheMode, Device,
-    DeviceOptions, Function, FunctionDescriptor as RuntimeFunctionDescriptor, HazardTrackingMode,
-    Library, LoadAction, PipelineOptions, PrivateCount, Region, RenderCommandEncoder,
-    RenderPassDescriptor, RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions,
-    ScissorRect, StorageMode, StoreAction, StoreActionOptions, Texture, TextureDescriptor,
-    Viewport,
+    BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer, CommandBufferStatus,
+    CommandQueue, CpuCacheMode, DepthStencilState, Device, DeviceOptions, Function,
+    FunctionDescriptor as RuntimeFunctionDescriptor, HazardTrackingMode, Library, LoadAction,
+    Origin, PipelineOptions, PrivateCount, Region, RenderCommandEncoder, RenderPassDescriptor,
+    RenderPipelineState, ResourceOptions, SamplerState, SamplerStateOptions, ScissorRect, Size,
+    StorageMode, StoreAction, StoreActionOptions, Texture, TextureDescriptor, Viewport,
 };
 use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_void};
@@ -92,6 +94,85 @@ pub struct HmMetalRenderPassInfo {
     pub render_target_width: u64,
     pub render_target_height: u64,
     pub default_raster_sample_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalRenderPassColorInfoEx {
+    pub base: HmMetalRenderPassColorInfo,
+    pub resolve_texture: u64,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalRenderPassDepthInfo {
+    pub texture: u64,
+    pub level: u64,
+    pub slice: u64,
+    pub depth_plane: u64,
+    pub resolve_texture: u64,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
+    pub load_action: u64,
+    pub store_action: u64,
+    pub store_action_options: u64,
+    pub clear_depth: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalRenderPassStencilInfo {
+    pub texture: u64,
+    pub level: u64,
+    pub slice: u64,
+    pub depth_plane: u64,
+    pub resolve_texture: u64,
+    pub resolve_level: u64,
+    pub resolve_slice: u64,
+    pub resolve_depth_plane: u64,
+    pub load_action: u64,
+    pub store_action: u64,
+    pub store_action_options: u64,
+    pub clear_stencil: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalRenderPassInfoEx {
+    pub colors: [HmMetalRenderPassColorInfoEx; 8],
+    pub depth: HmMetalRenderPassDepthInfo,
+    pub stencil: HmMetalRenderPassStencilInfo,
+    pub render_target_array_length: u64,
+    pub render_target_width: u64,
+    pub render_target_height: u64,
+    pub default_raster_sample_count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalStencilInfo {
+    pub compare_function: u64,
+    pub stencil_failure_operation: u64,
+    pub depth_failure_operation: u64,
+    pub depth_stencil_pass_operation: u64,
+    pub read_mask: u32,
+    pub write_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HmMetalDepthStencilInfo {
+    pub depth_compare_function: u64,
+    pub depth_write_enabled: u64,
+    pub has_front_stencil: u64,
+    pub has_back_stencil: u64,
+    pub front_stencil: HmMetalStencilInfo,
+    pub back_stencil: HmMetalStencilInfo,
 }
 
 /// `MTLRenderPipelineColorAttachmentDescriptor`'s real blend state.
@@ -590,13 +671,6 @@ fn new_shaped_texture(
         return Err("only 2D and 3D texture shapes are supported".into());
     }
     let pixel_format = PixelFormat::try_from(pixel_format).map_err(|e| e.to_string())?;
-    eprintln!(
-        "hm texture create begin format={} width={} height={} usage={}",
-        pixel_format.as_raw(),
-        width,
-        height,
-        usage
-    );
     let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
     let mut descriptor = TextureDescriptor::texture_2d(pixel_format, width, height, false);
     descriptor.texture_type = if texture_type == 7 {
@@ -614,10 +688,6 @@ fn new_shaped_texture(
     let texture = unsafe { handle_ref::<Device>(device, "device")? }
         .new_texture(&descriptor)
         .map_err(|e| e.to_string())?;
-    eprintln!(
-        "hm texture create completed format={}",
-        texture.pixel_format().as_raw()
-    );
     Ok(owned_handle(texture))
 }
 
@@ -1175,6 +1245,54 @@ pub unsafe extern "C" fn hm_metal_objc_command_buffer_error(
     })
 }
 
+/// Apple's Metal 2.x `metallib` linker (used by Flutter Impeller) omits the
+/// empty 4-byte `ENDT` extended-header terminator when `entries_end ==
+/// public_metadata.offset`, whereas `metal2vulkan-air` unconditionally reads an
+/// extended tag list at `entries_end`. Insert an empty `ENDT` sentinel and
+/// shift the subsequent section offsets by +4 so `metal2vulkan` parses the
+/// container without touching `external_refs/metal2vulkan`.
+pub(crate) fn normalize_mtlb_extended_header(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 88 || &bytes[0..4] != b"MTLB" {
+        return None;
+    }
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap())
+    };
+    let file_size = read_u64(16);
+    if file_size != bytes.len() as u64 {
+        return None;
+    }
+    let fl_off = read_u64(24);
+    let fl_sz = read_u64(32);
+    let pm_off = read_u64(40);
+    let pr_off = read_u64(56);
+    let bc_off = read_u64(72);
+    let entries_end = fl_off.checked_add(4)?.checked_add(fl_sz)?;
+    if entries_end != pm_off || entries_end < 88 || entries_end + 4 > file_size {
+        return None;
+    }
+    let split = usize::try_from(entries_end).ok()?;
+    if &bytes[split..split + 4] == b"ENDT" {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() + 4);
+    out.extend_from_slice(&bytes[..split]);
+    out.extend_from_slice(b"ENDT");
+    out.extend_from_slice(&bytes[split..]);
+    let bump = |buf: &mut [u8], off: usize, val: u64| {
+        buf[off..off + 8].copy_from_slice(&(val + 4).to_le_bytes());
+    };
+    bump(&mut out, 16, file_size);
+    bump(&mut out, 40, pm_off);
+    if pr_off >= entries_end {
+        bump(&mut out, 56, pr_off);
+    }
+    if bc_off >= entries_end {
+        bump(&mut out, 72, bc_off);
+    }
+    Some(out)
+}
+
 /// Create a real Metal library from metallib bytes.
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
@@ -1187,8 +1305,19 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
             return Err("library data is empty".into());
         }
         let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
-        let library = unsafe { handle_ref::<Device>(device, "device")? }
-            .new_library_with_data(bytes)
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        // Normalize Metal 1.x/2.x MTLB containers (such as Flutter Impeller's
+        // prebuilt shaders): insert missing empty ENDT sentinel if needed, and
+        // upgrade any LLVM Bitcode v1 shader modules to Bitcode v2 (STRTAB_BLOCK)
+        // so metal2vulkan compiles them cleanly.
+        let mut owned_bytes: Option<Vec<u8>> = normalize_mtlb_extended_header(bytes);
+        let candidate = owned_bytes.as_deref().unwrap_or(bytes);
+        if let Some(upgraded) = crate::air_v1_to_v2::upgrade_mtlb_bitcode_v1_to_v2(candidate) {
+            owned_bytes = Some(upgraded);
+        }
+        let final_bytes = owned_bytes.as_deref().unwrap_or(bytes);
+        let library = dev
+            .new_library_with_data(final_bytes)
             .map_err(|e| e.to_string())?;
         Ok(owned_handle(library))
     })
@@ -1741,15 +1870,10 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_release(encoder: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_encoder_set_pipeline(encoder: u64, pipeline: u64) -> i32 {
     protect(1, || {
-        eprintln!(
-            "hm set pipeline begin encoder={} pipeline={}",
-            encoder, pipeline
-        );
         let pipeline = unsafe { handle_ref::<RenderPipelineState>(pipeline, "pipeline")? };
         unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
             .set_render_pipeline_state(pipeline)
             .map_err(|e| e.to_string())?;
-        eprintln!("hm set pipeline completed encoder={}", encoder);
         Ok(0)
     })
 }
@@ -1982,6 +2106,757 @@ pub unsafe extern "C" fn hm_metal_objc_encoder_draw_indexed(
                 base_instance,
             )
             .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+fn is_depth_or_stencil_format(raw_format: u32) -> bool {
+    matches!(raw_format, 250 | 252 | 253 | 255 | 260 | 261 | 262)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_texture_ex(
+    device: u64,
+    width: u64,
+    height: u64,
+    depth: u64,
+    mipmap_level_count: u64,
+    array_length: u64,
+    sample_count: u64,
+    texture_type: u64,
+    usage: u32,
+    pixel_format: u64,
+    storage_mode: u64,
+) -> u64 {
+    protect(0, || {
+        if width == 0 || height == 0 || depth == 0 {
+            return Err("texture dimensions must be nonzero".into());
+        }
+        let raw_fmt = u32::try_from(pixel_format).map_err(|e| e.to_string())?;
+        let pixel_format = PixelFormat::try_from(raw_fmt).map_err(|e| e.to_string())?;
+        let usage = TextureUsage::try_from(usage).map_err(|e| e.to_string())?;
+        let tex_type = TextureType::try_from(u32::try_from(texture_type).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut descriptor = TextureDescriptor::texture_2d(
+            pixel_format,
+            width,
+            height,
+            mipmap_level_count > 1,
+        );
+        descriptor.texture_type = tex_type;
+        descriptor.depth = depth;
+        descriptor.mipmap_level_count = mipmap_level_count.max(1);
+        descriptor.array_length = array_length.max(1);
+        descriptor.sample_count = sample_count.max(1);
+        descriptor.usage = usage;
+        // Depth/stencil and multisample textures must use Private storage on Vulkan.
+        // Color textures use Shared unless Private/Memoryless was explicitly requested
+        // (except keep Shared when ShaderRead or RenderTarget color may be read back).
+        let sm = if is_depth_or_stencil_format(raw_fmt)
+            || sample_count > 1
+            || texture_type == 4
+            || storage_mode == 3
+        {
+            StorageMode::Private
+        } else {
+            StorageMode::Shared
+        };
+        descriptor.resource_options = ResourceOptions::new(
+            sm,
+            CpuCacheMode::DefaultCache,
+            HazardTrackingMode::Default,
+        );
+        let texture = unsafe { handle_ref::<Device>(device, "device")? }
+            .new_texture(&descriptor)
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(texture))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_render_pipeline_ex(
+    device: u64,
+    vertex: u64,
+    fragment: u64,
+    attachment_info: *const HmMetalColorAttachmentInfo,
+    attributes: *const HmMetalVertexAttributeInfo,
+    attribute_count: u64,
+    layouts: *const HmMetalVertexLayoutInfo,
+    layout_count: u64,
+    depth_pixel_format: u64,
+    stencil_pixel_format: u64,
+    raster_sample_count: u64,
+) -> u64 {
+    protect(0, || {
+        if attachment_info.is_null() {
+            return Err("null render pipeline color attachment".into());
+        }
+        let vertex = unsafe { handle_ref::<Function>(vertex, "vertex function")? };
+        fn raw(value: u64) -> Result<u32, String> {
+            u32::try_from(value).map_err(|e| e.to_string())
+        }
+        let mut descriptor =
+            RenderPipelineDescriptor::new(StageSource::Function(vertex.function_descriptor()));
+        if fragment != 0 {
+            let fragment = unsafe { handle_ref::<Function>(fragment, "fragment function")? };
+            descriptor.fragment = Some(StageSource::Function(fragment.function_descriptor()));
+        } else {
+            descriptor.fragment = None;
+        }
+        let attachments = unsafe { std::slice::from_raw_parts(attachment_info, 8) };
+        for (slot, info) in descriptor.color_attachments.iter_mut().zip(attachments) {
+            if info.pixel_format == 0 {
+                continue;
+            }
+            let pixel_format =
+                PixelFormat::try_from(raw(info.pixel_format)?).map_err(|e| e.to_string())?;
+            let mut color = ColorAttachmentDescriptor::new(pixel_format);
+            color.blending_enabled = info.blending_enabled != 0;
+            color.source_rgb_blend_factor =
+                BlendFactor::try_from(raw(info.source_rgb_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.destination_rgb_blend_factor =
+                BlendFactor::try_from(raw(info.destination_rgb_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.rgb_blend_operation = BlendOperation::try_from(raw(info.rgb_blend_operation)?)
+                .map_err(|e| e.to_string())?;
+            color.source_alpha_blend_factor =
+                BlendFactor::try_from(raw(info.source_alpha_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.destination_alpha_blend_factor =
+                BlendFactor::try_from(raw(info.destination_alpha_blend_factor)?)
+                    .map_err(|e| e.to_string())?;
+            color.alpha_blend_operation =
+                BlendOperation::try_from(raw(info.alpha_blend_operation)?)
+                    .map_err(|e| e.to_string())?;
+            color.write_mask =
+                ColorWriteMask::try_from(raw(info.write_mask)?).map_err(|e| e.to_string())?;
+            *slot = Some(color);
+        }
+        if depth_pixel_format != 0 {
+            descriptor.depth_format = Some(
+                PixelFormat::try_from(raw(depth_pixel_format)?).map_err(|e| e.to_string())?,
+            );
+        }
+        if stencil_pixel_format != 0 {
+            descriptor.stencil_format = Some(
+                PixelFormat::try_from(raw(stencil_pixel_format)?).map_err(|e| e.to_string())?,
+            );
+        }
+        if raster_sample_count > 1 {
+            descriptor.raster_sample_count = raw(raster_sample_count)?;
+        }
+        if attribute_count != 0 {
+            if attributes.is_null() || (layout_count != 0 && layouts.is_null()) {
+                return Err("null vertex descriptor array".into());
+            }
+            let attribute_count = usize::try_from(attribute_count).map_err(|e| e.to_string())?;
+            let layout_count = usize::try_from(layout_count).map_err(|e| e.to_string())?;
+            let attributes = unsafe { std::slice::from_raw_parts(attributes, attribute_count) };
+            let layouts = if layout_count == 0 {
+                &[][..]
+            } else {
+                unsafe { std::slice::from_raw_parts(layouts, layout_count) }
+            };
+            let mut vertex_descriptor = VertexDescriptor::new();
+            for attribute in attributes {
+                let index = u32::try_from(attribute.index).map_err(|e| e.to_string())?;
+                let format =
+                    VertexFormat::try_from(raw(attribute.format)?).map_err(|e| e.to_string())?;
+                let offset = u32::try_from(attribute.offset).map_err(|e| e.to_string())?;
+                let buffer_index =
+                    u32::try_from(attribute.buffer_index).map_err(|e| e.to_string())?;
+                vertex_descriptor.attributes.insert(
+                    index,
+                    VertexAttributeDescriptor::new(format, offset, buffer_index),
+                );
+            }
+            for layout in layouts {
+                let buffer_index = u32::try_from(layout.buffer_index).map_err(|e| e.to_string())?;
+                let stride = if layout.stride == u64::MAX {
+                    None
+                } else {
+                    Some(u32::try_from(layout.stride).map_err(|e| e.to_string())?)
+                };
+                let step_function = VertexStepFunction::try_from(raw(layout.step_function)?)
+                    .map_err(|e| e.to_string())?;
+                let step_rate = u32::try_from(layout.step_rate).map_err(|e| e.to_string())?;
+                let mut converted = VertexBufferLayoutDescriptor::new(stride);
+                converted.step_function = step_function;
+                converted.step_rate = step_rate;
+                vertex_descriptor.layouts.insert(buffer_index, converted);
+            }
+            descriptor.vertex_descriptor = Some(vertex_descriptor);
+        }
+        let pipeline = unsafe { handle_ref::<Device>(device, "device")? }
+            .new_render_pipeline_state(&descriptor, &PipelineOptions::default())
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(pipeline))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_depth_stencil_state(
+    device: u64,
+    info: *const HmMetalDepthStencilInfo,
+) -> u64 {
+    protect(0, || {
+        if info.is_null() {
+            return Err("null depth stencil descriptor".into());
+        }
+        let info = unsafe { *info };
+        fn raw(value: u64) -> Result<u32, String> {
+            u32::try_from(value).map_err(|e| e.to_string())
+        }
+        fn make_stencil(s: HmMetalStencilInfo) -> Result<StencilDescriptor, String> {
+            let mut out = StencilDescriptor::default();
+            out.stencil_compare_function =
+                CompareFunction::try_from(raw(s.compare_function)?).map_err(|e| e.to_string())?;
+            out.stencil_failure_operation =
+                StencilOperation::try_from(raw(s.stencil_failure_operation)?)
+                    .map_err(|e| e.to_string())?;
+            out.depth_failure_operation =
+                StencilOperation::try_from(raw(s.depth_failure_operation)?)
+                    .map_err(|e| e.to_string())?;
+            out.depth_stencil_pass_operation =
+                StencilOperation::try_from(raw(s.depth_stencil_pass_operation)?)
+                    .map_err(|e| e.to_string())?;
+            out.read_mask = s.read_mask;
+            out.write_mask = s.write_mask;
+            Ok(out)
+        }
+        let mut desc = DepthStencilDescriptor::default();
+        desc.depth_compare_function =
+            CompareFunction::try_from(raw(info.depth_compare_function)?)
+                .map_err(|e| e.to_string())?;
+        desc.depth_write_enabled = info.depth_write_enabled != 0;
+        if info.has_front_stencil != 0 {
+            desc.front_face_stencil = make_stencil(info.front_stencil)?;
+        }
+        if info.has_back_stencil != 0 {
+            desc.back_face_stencil = make_stencil(info.back_stencil)?;
+        }
+        let state = unsafe { handle_ref::<Device>(device, "device")? }
+            .new_depth_stencil_state(&desc)
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(state))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_depth_stencil_release(state: u64) {
+    protect((), || {
+        unsafe { release_handle::<DepthStencilState>(state) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_command_buffer_render_encoder_ex(
+    command_buffer: u64,
+    pass_info: *const HmMetalRenderPassInfoEx,
+) -> u64 {
+    protect(0, || {
+        if pass_info.is_null() {
+            return Err("null render pass descriptor".into());
+        }
+        let info = unsafe { *pass_info };
+        let mut pass = RenderPassDescriptor::new();
+        for (color, slot) in pass.color_attachments.iter_mut().zip(info.colors) {
+            if slot.base.texture == 0 {
+                continue;
+            }
+            color.texture =
+                Some(unsafe { handle_ref::<Texture>(slot.base.texture, "texture")? }.clone());
+            color.level = slot.base.level;
+            color.slice = slot.base.slice;
+            color.depth_plane = slot.base.depth_plane;
+            if slot.resolve_texture != 0 {
+                color.resolve_texture = Some(
+                    unsafe { handle_ref::<Texture>(slot.resolve_texture, "resolve texture")? }
+                        .clone(),
+                );
+                color.resolve_level = slot.resolve_level;
+                color.resolve_slice = slot.resolve_slice;
+                color.resolve_depth_plane = slot.resolve_depth_plane;
+            }
+            color.load_action =
+                LoadAction::from_raw(slot.base.load_action).map_err(|e| e.to_string())?;
+            color.store_action =
+                StoreAction::from_raw(slot.base.store_action).map_err(|e| e.to_string())?;
+            color.store_action_options =
+                StoreActionOptions::from_raw(slot.base.store_action_options)
+                    .map_err(|e| e.to_string())?;
+            color.clear_color = ClearColor::new(
+                slot.base.clear_red,
+                slot.base.clear_green,
+                slot.base.clear_blue,
+                slot.base.clear_alpha,
+            );
+        }
+        if info.depth.texture != 0 {
+            let d = &mut pass.depth_attachment;
+            d.texture =
+                Some(unsafe { handle_ref::<Texture>(info.depth.texture, "depth texture")? }.clone());
+            d.level = info.depth.level;
+            d.slice = info.depth.slice;
+            d.depth_plane = info.depth.depth_plane;
+            if info.depth.resolve_texture != 0 {
+                d.resolve_texture = Some(
+                    unsafe {
+                        handle_ref::<Texture>(info.depth.resolve_texture, "depth resolve texture")?
+                    }
+                    .clone(),
+                );
+                d.resolve_level = info.depth.resolve_level;
+                d.resolve_slice = info.depth.resolve_slice;
+                d.resolve_depth_plane = info.depth.resolve_depth_plane;
+            }
+            d.load_action =
+                LoadAction::from_raw(info.depth.load_action).map_err(|e| e.to_string())?;
+            d.store_action =
+                StoreAction::from_raw(info.depth.store_action).map_err(|e| e.to_string())?;
+            d.store_action_options =
+                StoreActionOptions::from_raw(info.depth.store_action_options)
+                    .map_err(|e| e.to_string())?;
+            d.clear_depth = info.depth.clear_depth;
+        }
+        if info.stencil.texture != 0 {
+            let s = &mut pass.stencil_attachment;
+            s.texture = Some(
+                unsafe { handle_ref::<Texture>(info.stencil.texture, "stencil texture")? }.clone(),
+            );
+            s.level = info.stencil.level;
+            s.slice = info.stencil.slice;
+            s.depth_plane = info.stencil.depth_plane;
+            if info.stencil.resolve_texture != 0 {
+                s.resolve_texture = Some(
+                    unsafe {
+                        handle_ref::<Texture>(
+                            info.stencil.resolve_texture,
+                            "stencil resolve texture",
+                        )?
+                    }
+                    .clone(),
+                );
+                s.resolve_level = info.stencil.resolve_level;
+                s.resolve_slice = info.stencil.resolve_slice;
+                s.resolve_depth_plane = info.stencil.resolve_depth_plane;
+            }
+            s.load_action =
+                LoadAction::from_raw(info.stencil.load_action).map_err(|e| e.to_string())?;
+            s.store_action =
+                StoreAction::from_raw(info.stencil.store_action).map_err(|e| e.to_string())?;
+            s.store_action_options =
+                StoreActionOptions::from_raw(info.stencil.store_action_options)
+                    .map_err(|e| e.to_string())?;
+            s.clear_stencil = info.stencil.clear_stencil;
+        }
+        pass.render_target_array_length = info.render_target_array_length;
+        pass.render_target_width = info.render_target_width;
+        pass.render_target_height = info.render_target_height;
+        pass.default_raster_sample_count = info.default_raster_sample_count;
+        let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
+            .render_command_encoder(&pass)
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(encoder))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_bytes(
+    encoder: u64,
+    bytes: *const u8,
+    length: u64,
+    index: u64,
+    fragment: u64,
+) -> i32 {
+    protect(1, || {
+        if bytes.is_null() && length > 0 {
+            return Err("null inline bytes pointer".into());
+        }
+        let len = usize::try_from(length).map_err(|e| e.to_string())?;
+        let slice = if len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(bytes, len) }
+        };
+        let index = u32::try_from(index).map_err(|e| e.to_string())?;
+        let encoder = unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? };
+        if fragment != 0 {
+            encoder.set_fragment_bytes(slice, index)
+        } else {
+            encoder.set_vertex_bytes(slice, index)
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_texture(
+    encoder: u64,
+    texture: u64,
+    index: u64,
+) -> i32 {
+    protect(1, || {
+        let texture = if texture == 0 {
+            None
+        } else {
+            Some(unsafe { handle_ref::<Texture>(texture, "texture")? })
+        };
+        let index = u32::try_from(index).map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_vertex_texture(texture, index)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_vertex_sampler(
+    encoder: u64,
+    sampler: u64,
+    index: u64,
+) -> i32 {
+    protect(1, || {
+        let sampler = if sampler == 0 {
+            None
+        } else {
+            Some(unsafe { handle_ref::<SamplerState>(sampler, "sampler")? })
+        };
+        let index = u32::try_from(index).map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_vertex_sampler_state(sampler, index)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_stencil_state(
+    encoder: u64,
+    state: u64,
+) -> i32 {
+    protect(1, || {
+        let state = if state == 0 {
+            None
+        } else {
+            Some(unsafe { handle_ref::<DepthStencilState>(state, "depth stencil state")? })
+        };
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_depth_stencil_state(state)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_value(
+    encoder: u64,
+    value: u32,
+) -> i32 {
+    protect(1, || {
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_stencil_reference_value(value);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_stencil_reference_values(
+    encoder: u64,
+    front: u32,
+    back: u32,
+) -> i32 {
+    protect(1, || {
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_stencil_reference_values(front, back);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_cull_mode(encoder: u64, mode: u64) -> i32 {
+    protect(1, || {
+        let mode = CullMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_cull_mode(mode);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_front_facing_winding(
+    encoder: u64,
+    winding: u64,
+) -> i32 {
+    protect(1, || {
+        let winding = Winding::try_from(u32::try_from(winding).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_front_facing_winding(winding);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_triangle_fill_mode(
+    encoder: u64,
+    mode: u64,
+) -> i32 {
+    protect(1, || {
+        let mode = TriangleFillMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_triangle_fill_mode(mode)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_depth_clip_mode(
+    encoder: u64,
+    mode: u64,
+) -> i32 {
+    protect(1, || {
+        let mode = DepthClipMode::try_from(u32::try_from(mode).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_depth_clip_mode(mode)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_encoder_set_blend_color(
+    encoder: u64,
+    red: f32,
+    green: f32,
+    blue: f32,
+    alpha: f32,
+) -> i32 {
+    protect(1, || {
+        unsafe { handle_mut::<RenderCommandEncoder>(encoder, "render encoder")? }
+            .set_blend_color(red, green, blue, alpha);
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_command_buffer_blit_encoder(command_buffer: u64) -> u64 {
+    protect(0, || {
+        let encoder = unsafe { handle_ref::<CommandBuffer>(command_buffer, "command buffer")? }
+            .blit_command_encoder()
+            .map_err(|e| e.to_string())?;
+        Ok(owned_handle(encoder))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_release(encoder: u64) {
+    protect((), || {
+        unsafe { release_handle::<BlitCommandEncoder>(encoder) };
+        Ok(())
+    });
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_end(encoder: u64) -> i32 {
+    protect(1, || {
+        if encoder == 0 || encoder > usize::MAX as u64 {
+            return Err(format!("invalid blit encoder handle {encoder:#x}"));
+        }
+        let encoder = unsafe { Box::from_raw(encoder as usize as *mut BlitCommandEncoder) };
+        (*encoder).end_encoding().map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_buffer(
+    encoder: u64,
+    src_buffer: u64,
+    src_offset: u64,
+    dst_buffer: u64,
+    dst_offset: u64,
+    size: u64,
+) -> i32 {
+    protect(1, || {
+        let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
+        let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
+        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+            .copy_from_buffer_to_buffer(src, src_offset, dst, dst_offset, size)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_copy_buffer_to_texture(
+    encoder: u64,
+    src_buffer: u64,
+    src_offset: u64,
+    src_bytes_per_row: u64,
+    src_bytes_per_image: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    dst_texture: u64,
+    dst_slice: u64,
+    dst_level: u64,
+    dst_x: u64,
+    dst_y: u64,
+    dst_z: u64,
+) -> i32 {
+    protect(1, || {
+        let src = unsafe { handle_ref::<Buffer>(src_buffer, "source buffer")? };
+        let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
+        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+            .copy_from_buffer_to_texture(
+                src,
+                src_offset,
+                src_bytes_per_row,
+                src_bytes_per_image,
+                Size::new(w, h, d),
+                dst,
+                dst_slice,
+                dst_level,
+                Origin::new(dst_x, dst_y, dst_z),
+                BlitOption::None,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_buffer(
+    encoder: u64,
+    src_texture: u64,
+    src_slice: u64,
+    src_level: u64,
+    src_x: u64,
+    src_y: u64,
+    src_z: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    dst_buffer: u64,
+    dst_offset: u64,
+    dst_bytes_per_row: u64,
+    dst_bytes_per_image: u64,
+) -> i32 {
+    protect(1, || {
+        let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
+        let dst = unsafe { handle_ref::<Buffer>(dst_buffer, "destination buffer")? };
+        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+            .copy_from_texture_to_buffer(
+                src,
+                src_slice,
+                src_level,
+                Origin::new(src_x, src_y, src_z),
+                Size::new(w, h, d),
+                dst,
+                dst_offset,
+                dst_bytes_per_row,
+                dst_bytes_per_image,
+                BlitOption::None,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_copy_texture_to_texture(
+    encoder: u64,
+    src_texture: u64,
+    src_slice: u64,
+    src_level: u64,
+    src_x: u64,
+    src_y: u64,
+    src_z: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    dst_texture: u64,
+    dst_slice: u64,
+    dst_level: u64,
+    dst_x: u64,
+    dst_y: u64,
+    dst_z: u64,
+) -> i32 {
+    protect(1, || {
+        let src = unsafe { handle_ref::<Texture>(src_texture, "source texture")? };
+        let dst = unsafe { handle_ref::<Texture>(dst_texture, "destination texture")? };
+        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+            .copy_from_texture_to_texture(
+                src,
+                src_slice,
+                src_level,
+                Origin::new(src_x, src_y, src_z),
+                Size::new(w, h, d),
+                dst,
+                dst_slice,
+                dst_level,
+                Origin::new(dst_x, dst_y, dst_z),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_blit_generate_mipmaps(
+    encoder: u64,
+    texture: u64,
+) -> i32 {
+    protect(1, || {
+        let tex = unsafe { handle_ref::<Texture>(texture, "texture")? };
+        unsafe { handle_mut::<BlitCommandEncoder>(encoder, "blit encoder")? }
+            .generate_mipmaps(tex)
+            .map_err(|e| e.to_string())?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, family: i64) -> bool {
+    protect(false, || {
+        Ok(unsafe { handle_ref::<Device>(device, "device")? }.supports_family(family))
+    })
+}
+
+/// Execute an inline GPU Vulkan Frosted Glass or Liquid Glass pass on `target_texture`,
+/// chained asynchronously between `prev_cmd` (committed here) and `next_cmd` via Vulkan
+/// binary semaphores so foreground layers draw sharply on top with zero CPU stalls.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_glass_render(
+    device: u64,
+    queue: u64,
+    target_texture: u64,
+    prev_cmd: u64,
+    next_cmd: u64,
+    desc: *const crate::glass_renderer::HmGlassDescriptor,
+    blur_epoch: u64,
+) -> i32 {
+    protect(1, || {
+        if desc.is_null() {
+            return Err("glass descriptor is null".into());
+        }
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let q = unsafe { handle_ref::<CommandQueue>(queue, "command queue")? };
+        let tex = unsafe { handle_ref::<Texture>(target_texture, "target texture")? };
+        let prev = unsafe { handle_ref::<CommandBuffer>(prev_cmd, "prev command buffer")? };
+        let next = unsafe { handle_ref::<CommandBuffer>(next_cmd, "next command buffer")? };
+        let d = unsafe { &*desc };
+        unsafe {
+            crate::glass_renderer::render_glass_pass(device, dev, q, tex, prev, next, d, blur_epoch)
+        }?;
         Ok(0)
     })
 }
@@ -2251,6 +3126,61 @@ mod volume_texture_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn normalize_mtlb_inserts_endt_and_shifts_section_offsets() {
+        // Minimal synthetic MTLB where entries_end == pm_off without ENDT.
+        let mut raw = vec![0u8; 108];
+        raw[0..4].copy_from_slice(b"MTLB");
+        raw[16..24].copy_from_slice(&(108u64).to_le_bytes()); // file_size
+        raw[24..32].copy_from_slice(&(88u64).to_le_bytes());  // fl_off
+        raw[32..40].copy_from_slice(&(4u64).to_le_bytes());   // fl_sz -> entries_end = 96
+        raw[40..48].copy_from_slice(&(96u64).to_le_bytes());  // pm_off == entries_end
+        raw[56..64].copy_from_slice(&(100u64).to_le_bytes()); // pr_off
+        raw[72..80].copy_from_slice(&(104u64).to_le_bytes()); // bc_off
+        raw[96..100].copy_from_slice(b"VATT");
+        let norm = normalize_mtlb_extended_header(&raw).expect("should insert ENDT");
+        assert_eq!(norm.len(), 112);
+        assert_eq!(&norm[96..100], b"ENDT");
+        assert_eq!(&norm[100..104], b"VATT");
+        assert_eq!(u64::from_le_bytes(norm[16..24].try_into().unwrap()), 112);
+        assert_eq!(u64::from_le_bytes(norm[40..48].try_into().unwrap()), 100);
+        assert_eq!(u64::from_le_bytes(norm[56..64].try_into().unwrap()), 104);
+        assert_eq!(u64::from_le_bytes(norm[72..80].try_into().unwrap()), 108);
+        // Already normalized bytes must not be modified again.
+        assert!(normalize_mtlb_extended_header(&norm).is_none());
+    }
+
+    #[test]
+    fn flutter_impeller_metallibs_parse_after_endt_normalization() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../artifacts/ipa-suite/level3");
+        for (name, expected_min) in [("Mirarr.ipa", 50usize), ("Spotube5.ipa", 45usize)] {
+            let path = dir.join(name);
+            if !path.exists() {
+                continue;
+            }
+            // Extract Flutter metallib only if zip bytes happen to be pre-extracted
+            // in an adjacent `.metallib` fixture; synthetic test above always runs.
+            let lib_path = path.with_extension("metallib");
+            let Ok(raw) = std::fs::read(&lib_path) else {
+                continue;
+            };
+            assert!(
+                metal2vulkan::library::Library::parse(&raw).is_err(),
+                "{name} expected raw parse to fail before normalization"
+            );
+            let norm = normalize_mtlb_extended_header(&raw)
+                .unwrap_or_else(|| panic!("{name} expected ENDT normalization"));
+            let lib = metal2vulkan::library::Library::parse(&norm)
+                .unwrap_or_else(|e| panic!("{name} normalized parse failed: {e}"));
+            let count = lib.functions().count();
+            assert!(
+                count >= expected_min,
+                "{name} parsed only {count} functions (expected >= {expected_min})"
+            );
         }
     }
 }

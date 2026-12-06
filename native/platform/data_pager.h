@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -56,4 +57,5 @@ private:
     std::shared_ptr<const HmDataIndex> index_;
     const char *error_ = "";
     std::vector<Mapping> mappings_;
+    std::atomic_flag lock_ = ATOMIC_FLAG_INIT;
 };

@@ -290,14 +290,49 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
 }
 
 bool HmDataPager::Fault(uint64_t address) {
+    struct SpinGuard {
+        std::atomic_flag &flag;
+        explicit SpinGuard(std::atomic_flag &f) : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+                asm volatile("yield" ::: "memory");
+#endif
+            }
+        }
+        ~SpinGuard() { flag.clear(std::memory_order_release); }
+    } guard(lock_);
     auto *m = Find(address, 1);
     if (!m) return false;
     const auto index = (address - reinterpret_cast<uintptr_t>(base_) - m->start) / PAGE;
-    if (m->loaded[index] || !m->permissions[index]) return false;
+    if (!m->permissions[index]) return false;
+    static thread_local uint64_t lastConcurrentRetryPage = 0;
+    const uint64_t pageAddr = reinterpret_cast<uintptr_t>(base_) + m->start + index * PAGE;
+    if (m->loaded[index]) {
+        // Another guest thread may have faulted on and loaded this exact page
+        // concurrently right before we acquired lock_. Allow one retry on the
+        // newly-loaded page; a second consecutive fault on the same loaded page
+        // is a genuine protection violation (e.g. write to RO page).
+        if (lastConcurrentRetryPage != pageAddr) {
+            lastConcurrentRetryPage = pageAddr;
+            return true;
+        }
+        lastConcurrentRetryPage = 0;
+        return false;
+    }
+    lastConcurrentRetryPage = 0;
     return Load(*m, index);
 }
 
 bool HmDataPager::Access(uint64_t address, uint64_t size, uint8_t protection) {
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    struct Unlock {
+        std::atomic_flag &flag;
+        ~Unlock() { flag.clear(std::memory_order_release); }
+    } unlock {lock_};
     if (!Contains(address, size)) return false;
     while (size) {
         auto *m = Find(address, 1);
@@ -310,6 +345,15 @@ bool HmDataPager::Access(uint64_t address, uint64_t size, uint8_t protection) {
 }
 
 uint32_t HmDataPager::Protect(uint64_t address, uint64_t size, uint32_t protection) {
+    while (lock_.test_and_set(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#endif
+    }
+    struct Unlock {
+        std::atomic_flag &flag;
+        ~Unlock() { flag.clear(std::memory_order_release); }
+    } unlock {lock_};
     if (!Contains(address, size) || address % PAGE || size % PAGE) return 1;
     for (auto at = address; at < address + size; at += PAGE) if (protection & ~Find(at, 1)->maximum) return 2;
     for (auto at = address; at < address + size; at += PAGE) {

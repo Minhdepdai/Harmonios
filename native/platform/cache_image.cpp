@@ -173,7 +173,7 @@ struct Anonymous {
 struct HmCacheMemory {
     std::vector<Range> ranges, bootstrapRanges, targetRanges;
     HmDataPager dataPager;
-    std::array<Anonymous, 512> anonymousRegions;
+    std::array<Anonymous, 2048> anonymousRegions;
     std::shared_ptr<HmObjcAotState> objc;
     ~HmCacheMemory() {
         for (auto &region : anonymousRegions) if (region.base) munmap(region.base, region.size);

@@ -103,6 +103,10 @@ fn matching(bytes: &[u8]) -> Option<Matching> {
                         | b"AppleProResHW\0"
                         | b"IOMobileFramebuffer"
                         | b"IOMobileFramebuffer\0"
+                        | b"AppleVideoToolboxParavirtualizationDriver"
+                        | b"AppleVideoToolboxParavirtualizationDriver\0"
+                        | b"AppleParavirtGPU"
+                        | b"AppleParavirtGPU\0"
                 ) {
                     return None;
                 }
@@ -532,6 +536,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     && !dictionary
                         .windows(b"IOMobileFramebuffer".len())
                         .any(|window| window == b"IOMobileFramebuffer")
+                    && !dictionary
+                        .windows(b"AppleVideoToolboxParavirtualizationDriver".len())
+                        .any(|window| window == b"AppleVideoToolboxParavirtualizationDriver")
+                    && !dictionary
+                        .windows(b"AppleParavirtGPU".len())
+                        .any(|window| window == b"AppleParavirtGPU")
                 {
                     return None;
                 }

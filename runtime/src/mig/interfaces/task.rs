@@ -14,7 +14,7 @@ impl MigSubsystem for TaskSubsystem {
     fn can_handle(&self, id: u32) -> bool {
         matches!(
             id,
-            3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3457 | 3458 | 8000 | 8001
+            3402 | 3405 | 3409 | 3410 | 3411 | 3412 | 3418 | 3419 | 3457 | 3458 | 8000 | 8001
         )
     }
 
@@ -84,41 +84,80 @@ impl MigSubsystem for TaskSubsystem {
                     complex: true,
                 })
             }
-            3405 => {
-                if request.size != 40
-                    || !request.has_ndr_at(24)
-                    || request.word(32)? != 15
-                    || request.word(36)? < 8
-                {
+            3402 => {
+                // task_threads: return KERN_FAILURE cleanly instead of terminating worker.
+                if request.size != 24 || request.is_complex() {
                     return None;
                 }
-                const TOKEN_WORDS: u32 = 8;
-                const REPLY_SIZE: u32 = 40 + TOKEN_WORDS * 4;
-                if (a[6] as u32) < REPLY_SIZE {
+                if (a[6] as u32) < 36 {
                     return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
                 }
-                let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
-                MigEncoder::write_word(&mut reply, 32, 0);
-                MigEncoder::write_word(&mut reply, 36, TOKEN_WORDS);
-                let token = [
-                    u32::MAX,    // unset audit id
-                    501,         // effective uid
-                    501,         // effective gid
-                    501,         // real uid
-                    501,         // real gid
-                    process.pid, // process id
-                    100,         // default audit session id
-                    process.thread_id as u32,
-                ];
-                for (index, value) in token.into_iter().enumerate() {
-                    MigEncoder::write_word(&mut reply, 40 + index * 4, value);
+                Some(MigReply::failure(5))
+            }
+            3405 => {
+                if request.size != 40 || !request.has_ndr_at(24) {
+                    return None;
                 }
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: REPLY_SIZE as usize,
-                    complex: false,
-                })
+                let flavor = request.word(32)?;
+                let count = request.word(36)?;
+                if flavor == 15 {
+                    if count < 8 {
+                        return None;
+                    }
+                    const TOKEN_WORDS: u32 = 8;
+                    const REPLY_SIZE: u32 = 40 + TOKEN_WORDS * 4;
+                    if (a[6] as u32) < REPLY_SIZE {
+                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    }
+                    let mut reply = [0u8; 72];
+                    reply[24..32].copy_from_slice(&NDR);
+                    MigEncoder::write_word(&mut reply, 32, 0);
+                    MigEncoder::write_word(&mut reply, 36, TOKEN_WORDS);
+                    let token = [
+                        u32::MAX,    // unset audit id
+                        501,         // effective uid
+                        501,         // effective gid
+                        501,         // real uid
+                        501,         // real gid
+                        process.pid, // process id
+                        100,         // default audit session id
+                        process.thread_id as u32,
+                    ];
+                    for (index, value) in token.into_iter().enumerate() {
+                        MigEncoder::write_word(&mut reply, 40 + index * 4, value);
+                    }
+                    return Some(MigReply::Buffer {
+                        bytes: reply,
+                        size: REPLY_SIZE as usize,
+                        complex: false,
+                    });
+                }
+                if flavor == 20 {
+                    // MACH_TASK_BASIC_INFO: 48 bytes (12 natural_t words).
+                    const BASIC_WORDS: u32 = 12;
+                    const REPLY_SIZE: u32 = 40 + BASIC_WORDS * 4;
+                    if count < BASIC_WORDS {
+                        return None;
+                    }
+                    if (a[6] as u32) < REPLY_SIZE {
+                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    }
+                    let mut reply = vec![0u8; REPLY_SIZE as usize];
+                    reply[24..32].copy_from_slice(&NDR);
+                    MigEncoder::write_word(&mut reply, 32, 0);
+                    MigEncoder::write_word(&mut reply, 36, BASIC_WORDS);
+                    // virtual_size (u64), resident_size (u64), resident_size_max (u64)
+                    reply[40..48].copy_from_slice(&(512u64 * 1024 * 1024).to_le_bytes());
+                    reply[48..56].copy_from_slice(&(128u64 * 1024 * 1024).to_le_bytes());
+                    reply[56..64].copy_from_slice(&(128u64 * 1024 * 1024).to_le_bytes());
+                    // user_time (8), system_time (8), policy (4 = POLICY_TIMESHARE=1), suspend_count (4 = 0)
+                    MigEncoder::write_word(&mut reply, 80, 1);
+                    return Some(MigReply::LargeBuffer {
+                        bytes: reply,
+                        complex: false,
+                    });
+                }
+                None
             }
             3411 => {
                 if request.size != 24 || request.is_complex() {
@@ -298,6 +337,23 @@ impl MigSubsystem for TaskSubsystem {
                     bytes: reply,
                     size: size as usize,
                     complex: true,
+                })
+            }
+            3419 => {
+                // semaphore_destroy(task, semaphore)
+                if request.size != 40 || !request.is_complex() {
+                    return None;
+                }
+                if (a[6] as u32) < 36 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                let mut reply = [0u8; 72];
+                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_word(&mut reply, 32, 0);
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 36,
+                    complex: false,
                 })
             }
             8000 => {

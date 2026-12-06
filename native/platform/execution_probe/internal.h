@@ -45,6 +45,7 @@ extern "C" bool hm_process_pop_machport_event(const HmProcess *, uint64_t, uint8
 extern "C" bool hm_process_next_manager_event(const HmProcess *);
 extern "C" bool hm_process_pop_manager_event(const HmProcess *, uint8_t *);
 extern "C" void hm_process_finish_manager(const HmProcess *);
+extern "C" void hm_process_finish_timer(const HmProcess *);
 extern "C" void hm_scene_trampoline();
 extern "C" uint64_t hm_scene_probe_from_guest();
 extern "C" uint64_t hm_darwin_debug_port(void *, uint32_t);
@@ -287,8 +288,16 @@ bool DispatchGuestTlsBreakpoint(void *, uint32_t);
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept;
 // Logging-only SIGUSR2 PC sampler for pure-compute spin loops (no traps).
 void InstallSampleSignalHandler();
+void InstallDisplayLinkGuard();
 extern std::atomic<pid_t> gSamplerTid;
 extern std::atomic<bool> gSamplerFirstFramePresented;
+extern std::atomic<int64_t> gRootActiveDarwinSyscall;
+extern std::atomic<uint64_t> gRootActiveDarwinPc;
+extern std::atomic<uint64_t> gRootActiveDarwinLr;
+extern std::atomic<uint64_t> gRootActiveDarwinArg0;
+extern std::atomic<uint64_t> gRootActiveDarwinArg1;
+extern std::atomic<uint64_t> gRootActiveDarwinArg2;
+extern std::atomic<uint64_t> gRootGuestBegin;
 void StartSamplerWatchdog();
 void MarkSamplerProgress();
 uint64_t GuestObjcRuntimeSymbol(const char *name);

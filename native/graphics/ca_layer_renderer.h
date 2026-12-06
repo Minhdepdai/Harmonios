@@ -13,3 +13,14 @@ using HmVkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
 extern "C" bool hm_ca_renderer_present_current_target_to_swapchain(
     uint32_t width, uint32_t height, HmVkSwapchainPresentFn presentFn);
 extern "C" bool hm_ca_renderer_register_default_metal_device();
+extern "C" bool hm_ca_renderer_flush_metal_layers();
+
+struct HmGlassDescriptor {
+    float x, y, width, height;
+    float corner_radius;
+    uint32_t kind;      // 0 = Frosted Glass (CABackdropLayer), 1 = Liquid Glass (SDFLayer)
+    uint32_t dark_mode; // 1 = Dark Mode, 0 = Light Mode
+    uint32_t flags;
+    float tint_r, tint_g, tint_b, tint_a;
+};
+extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlassDescriptor *desc);

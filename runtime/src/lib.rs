@@ -8,6 +8,10 @@ pub mod guest_session;
 pub mod mach;
 pub mod macho;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
+mod air_v1_to_v2;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
+pub mod glass_renderer;
+#[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_objc;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod metal_probe;

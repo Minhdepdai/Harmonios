@@ -367,7 +367,7 @@ bool DispatchDarwinTrap(int number, void *context)
                 "AppCode entered via UIApplicationMain (lr=0x%{public}llx, traps=%{public}llu)",
                 (unsigned long long)callerPc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
         }
-        if (sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
             sceneResumePc = pc + 4;
@@ -381,7 +381,7 @@ bool DispatchDarwinTrap(int number, void *context)
     if (pc == guestBegin + 0x6d8d68ULL) {
         // UIApplication and the original App entry now exist. Start scene
         // delivery before the original continuous RunLoop begins.
-        if (sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -397,7 +397,7 @@ bool DispatchDarwinTrap(int number, void *context)
         // The packer replaces dispatch_main's initial NOP. This is a stable
         // lifecycle boundary: UIApplication exists, but the main queue has not
         // started its long-running service loop yet.
-        if (sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
+        if (!guestWorker && sceneInjectionAllowed && !sceneBootstrapAttempted && CurrentSession().appCodeExecuted && HM_TARGET_ENTRY_OFFSET != 16384) {
             sceneBootstrapAttempted = true;
             uiSnapshot.attempted = true;
             uiSnapshot.stage = 90;
@@ -423,7 +423,7 @@ bool DispatchDarwinTrap(int number, void *context)
                 state.sp, state.regs, std::size(state.regs), HM_TARGET_ENTRY_ORIGINAL_WORD)) return false;
         CurrentSession().entryWitnessTrapCount.fetch_add(1, std::memory_order_relaxed);
         MarkAppCodeExecuted(pc);
-        if (sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
             sceneResumePc = pc + 4;
@@ -618,8 +618,10 @@ bool DispatchDarwinTrap(int number, void *context)
             uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
             hm_process_get_bsdthread_registration(proc, &start, &entry, &tsd, &dq);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "BSD thread create layout size=%{public}u machSelfOffset=%{public}u tsd=%{public}llu dq=%{public}llu",
-                layout[0], layout[1], (unsigned long long)tsd, (unsigned long long)dq);
+                "BSD thread create layout size=%{public}u machSelfOffset=%{public}u tsd=%{public}llu dq=%{public}llu func=0x%{public}llx lr=0x%{public}llx",
+                layout[0], layout[1], (unsigned long long)tsd, (unsigned long long)dq,
+                (unsigned long long)frame.arguments[0],
+                (unsigned long long)state.regs[30]);
         }
     }
     if (dynamicGuest && frame.number == 361) {
@@ -636,7 +638,19 @@ bool DispatchDarwinTrap(int number, void *context)
         CurrentSession().scenePaints.load(std::memory_order_relaxed);
     const auto timerDeliveriesBefore = auditReceive ? hm_process_timer_delivery_count(proc) : 0;
 #endif
+    if (!guestWorker) {
+        gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
+        gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
+        gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+        gRootActiveDarwinArg0.store(frame.arguments[0], std::memory_order_relaxed);
+        gRootActiveDarwinArg1.store(frame.arguments[1], std::memory_order_relaxed);
+        gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);
+        gRootActiveDarwinSyscall.store(frame.number, std::memory_order_release);
+    }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
+    if (!guestWorker) {
+        gRootActiveDarwinSyscall.store(0, std::memory_order_release);
+    }
 #ifdef HM_CA_HOLD_EVENT_PROBE
     if (!guestWorker && (frame.number >= -95 && frame.number <= -91) &&
             CurrentSession().scenePaints.load(std::memory_order_relaxed)) {
@@ -730,7 +744,7 @@ bool DispatchDarwinTrap(int number, void *context)
                 (unsigned long long)frame.result[0], dispatched);
         }
     }
-    if (dynamicGuest && dynamicSyscallLogCount < 64) {
+    if (dynamicGuest && dynamicSyscallLogCount < 16) {
         ++dynamicSyscallLogCount;
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "Dynamic syscall number=%{public}lld id=0x%{public}x a0=0x%{public}llx a1=0x%{public}llx result=0x%{public}llx dispatched=%{public}d",
@@ -849,6 +863,26 @@ bool DispatchDarwinTrap(int number, void *context)
         // their individual return conventions and remain explicit stop points.
         // A requested abort is always terminal for this guest attempt.
         if (static_cast<int32_t>(frame.number) < 0 || static_cast<int32_t>(frame.number) == 521) {
+            uint32_t msghId = 0, remotePort = 0;
+            uint8_t rawHead[40] {};
+            if (frame.number == -47) {
+                msghId = static_cast<uint32_t>(frame.arguments[4] >> 32);
+                remotePort = static_cast<uint32_t>(frame.arguments[3] >> 32);
+                if (activeGuest && frame.arguments[0]) {
+                    hm_guest_copy_in(activeGuest, frame.arguments[0], rawHead, sizeof(rawHead));
+                    if (!msghId) std::memcpy(&msghId, rawHead + 20, 4);
+                    if (!remotePort) std::memcpy(&remotePort, rawHead + 8, 4);
+                }
+            }
+            const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "Unhandled Mach trap number=%{public}lld id=%{public}u remote=0x%{public}x a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx pcOff=0x%{public}llx lrOff=0x%{public}llx worker=%{public}d",
+                (long long)frame.number, msghId, remotePort,
+                (unsigned long long)frame.arguments[0], (unsigned long long)frame.arguments[1],
+                (unsigned long long)frame.arguments[2],
+                (unsigned long long)(gBase && pc >= gBase ? pc - gBase : pc),
+                (unsigned long long)(gBase && state.regs[30] >= gBase ? hm_pac_strip_instruction(state.regs[30]) - gBase : state.regs[30]),
+                int(guestWorker));
             if (!inspectingUiSnapshot) unsupportedDarwinCall = true;
             return false;
         }

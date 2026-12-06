@@ -36,6 +36,21 @@ uint64_t GuestObjcRuntimeSymbol(const char *name)
     // UIKit's objc_direct hit-test method is outside the selector table.
     if (!std::strcmp(name, "UITouch.rehitTest")) return base + 0x5ea7010ULL;
     if (!std::strcmp(name, "UIGestureEnvironment.update")) return base + 0x565ea70ULL;
+    // Dynamic fallback via guest _dlsym for ObjC runtime helpers not in the
+    // static descriptor table (e.g. _class_getClassMethod, _objc_allocateClassPair,
+    // _class_addMethod, _objc_registerClassPair, _method_getTypeEncoding).
+    if (name && name[0] == '_' && std::strcmp(name, "_dlsym") != 0) {
+        for (size_t i = 0; i < HM_TARGET_OBJC_RUNTIME_SYMBOL_COUNT; ++i) {
+            const auto &symbol = HM_TARGET_OBJC_RUNTIME_SYMBOLS[i];
+            if (!std::strcmp("_dlsym", symbol.name)) {
+                using DlsymFn = void *(*)(void *, const char *);
+                const auto dlsymFn = reinterpret_cast<DlsymFn>(hm_pac_sign_pointer(base + symbol.offset, 0, 0));
+                SyncCurrentGuestX18();
+                void *resolved = dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name + 1);
+                return hm_pac_strip_instruction(reinterpret_cast<uint64_t>(resolved));
+            }
+        }
+    }
     return 0;
 }
 

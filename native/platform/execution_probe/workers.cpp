@@ -233,6 +233,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (!eventUpcall) ++worker.rootParks;
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
+                if (timerEvent) hm_process_finish_timer(process);
             } else {
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
@@ -324,6 +325,7 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     hostSignalStack.ss_flags);
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
+                if (timerEvent) hm_process_finish_timer(process);
                 if (retireWorker) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
                         "Retired startup worker=%{public}llu after a bounded guest fault; root remains live",
@@ -349,17 +351,20 @@ void GuestWorkers::RunDynamic() {
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
         while (!stopping.load(std::memory_order_acquire)) {
-            GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
             HmDynamicThreadStart start {};
             uint32_t slot = 0;
             for (; slot < DynamicSlots; ++slot) {
                 if (hm_process_pop_dynamic_thread(process, slot, &start)) break;
             }
             if (slot == DynamicSlots) {
-                GuestWaitLeave();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
+            }
+            GuestWaitEnter();
+            if (stopping.load(std::memory_order_acquire)) {
+                hm_process_finish_dynamic_thread(process, slot);
+                GuestWaitLeave();
+                break;
             }
             {
                 std::lock_guard<std::mutex> dynLock(dynamicMutex);

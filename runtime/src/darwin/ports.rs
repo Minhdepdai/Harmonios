@@ -31,6 +31,9 @@ enum MachTrap {
     PortExtractMember = -23,
     PortGuard = -41,
     PortUnguard = -42,
+    SwtchPri = -59,
+    Swtch = -60,
+    ThreadSwitch = -61,
     TimerCreate = -91,
     TimerDestroy = -92,
     TimerArm = -93,
@@ -51,6 +54,9 @@ impl MachTrap {
             -23 => Self::PortExtractMember,
             -41 => Self::PortGuard,
             -42 => Self::PortUnguard,
+            -59 => Self::SwtchPri,
+            -60 => Self::Swtch,
+            -61 => Self::ThreadSwitch,
             -91 => Self::TimerCreate,
             -92 => Self::TimerDestroy,
             -93 => Self::TimerArm,
@@ -163,6 +169,10 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         MachTrap::TimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
+        }
+        MachTrap::SwtchPri | MachTrap::Swtch | MachTrap::ThreadSwitch => {
+            std::thread::yield_now();
+            return Some(KernReturn::Success.code());
         }
         MachTrap::TimerDestroy => return Some(process.ports.destroy(frame.arguments[0] as u32)),
         MachTrap::TimerArm => {

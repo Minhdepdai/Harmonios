@@ -25,6 +25,13 @@ namespace hm::probe {
 std::atomic<pid_t> gSamplerTid {0};
 std::atomic<uint64_t> gSamplerProgressNs {0};
 std::atomic<bool> gSamplerFirstFramePresented {false};
+std::atomic<int64_t> gRootActiveDarwinSyscall {0};
+std::atomic<uint64_t> gRootActiveDarwinPc {0};
+std::atomic<uint64_t> gRootActiveDarwinLr {0};
+std::atomic<uint64_t> gRootActiveDarwinArg0 {0};
+std::atomic<uint64_t> gRootActiveDarwinArg1 {0};
+std::atomic<uint64_t> gRootActiveDarwinArg2 {0};
+std::atomic<uint64_t> gRootGuestBegin {0};
 
 namespace {
 std::atomic<bool> gSamplerRunning {false};
@@ -105,9 +112,20 @@ void SamplerWatchdog()
         if (noFirstFrame && progressNs != 0 && nowNs > progressNs &&
                 nowNs - progressNs > 10'000'000'000ULL &&
                 nowNs - lastStallSampleNs > 2'000'000'000ULL) {
+            const int64_t activeSys = gRootActiveDarwinSyscall.load(std::memory_order_acquire);
+            const uint64_t activePc = gRootActiveDarwinPc.load(std::memory_order_relaxed);
+            const uint64_t activeLr = gRootActiveDarwinLr.load(std::memory_order_relaxed);
+            const uint64_t activeA0 = gRootActiveDarwinArg0.load(std::memory_order_relaxed);
+            const uint64_t activeA1 = gRootActiveDarwinArg1.load(std::memory_order_relaxed);
+            const uint64_t activeA2 = gRootActiveDarwinArg2.load(std::memory_order_relaxed);
+            const uint64_t gBase = gRootGuestBegin.load(std::memory_order_relaxed);
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                "StallSample tid=%{public}d noProgressMs=%{public}llu",
-                tid, (unsigned long long)((nowNs - progressNs) / 1000000ULL));
+                "StallSample tid=%{public}d noProgressMs=%{public}llu activeSys=%{public}lld pcOff=0x%{public}llx lrOff=0x%{public}llx a0=0x%{public}llx a1=0x%{public}llx a2=0x%{public}llx",
+                tid, (unsigned long long)((nowNs - progressNs) / 1000000ULL),
+                (long long)activeSys,
+                (unsigned long long)(gBase && activePc >= gBase ? activePc - gBase : activePc),
+                (unsigned long long)(gBase && activeLr >= gBase ? activeLr - gBase : activeLr),
+                (unsigned long long)activeA0, (unsigned long long)activeA1, (unsigned long long)activeA2);
             syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
             lastStallSampleNs = nowNs;
         }

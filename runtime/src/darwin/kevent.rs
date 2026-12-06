@@ -59,9 +59,9 @@ const IDENT_MASK: u64 = REDRIVE - 1;
 const KEVENT_QOS_SIZE: usize = 72;
 const MAX_CHANGES: i32 = 64;
 const MAX_EVENTS: i32 = 64;
-const WORKLOOP_CAPACITY: usize = 256;
-const MACHPORT_CAPACITY: usize = 128;
-const TIMER_CAPACITY: usize = 64;
+const WORKLOOP_CAPACITY: usize = 512;
+const MACHPORT_CAPACITY: usize = 256;
+const TIMER_CAPACITY: usize = 256;
 
 struct WorkTimer {
     state: AtomicU32,
@@ -305,6 +305,13 @@ impl State {
     }
 
     fn pop_timer(&self, process: &Process, output: *mut u8) -> bool {
+        // EVFILT_TIMER upcalls run on libdispatch's singleton _dispatch_mgr_q
+        // just like EVFILT_USER manager events. Serialize both with
+        // manager_leased so two workers never contend on _dispatch_mgr_q
+        // ("BUG IN LIBDISPATCH: Locking the manager should not fail").
+        if self.manager_leased.load(Ordering::Acquire) {
+            return false;
+        }
         let Ok(now) = clock_now(process) else {
             return false;
         };
@@ -316,6 +323,13 @@ impl State {
             let deadline = timer.deadline_ns.load(Ordering::Acquire);
             if deadline > now {
                 continue;
+            }
+            if self
+                .manager_leased
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return false;
             }
             let interval = timer.interval_ns.load(Ordering::Acquire);
             let expirations = if interval == 0 {
@@ -397,6 +411,10 @@ impl State {
         let redrive = self.manager_epoch.load(Ordering::Acquire)
             != self.manager_lease_epoch.load(Ordering::Acquire);
         self.pending.store(redrive, Ordering::Release);
+        self.manager_leased.store(false, Ordering::Release);
+    }
+
+    fn finish_timer(&self) {
         self.manager_leased.store(false, Ordering::Release);
     }
 
@@ -1048,6 +1066,18 @@ pub unsafe extern "C" fn hm_process_finish_manager(process: *const Process) {
         return;
     };
     process.workqueue.finish_manager();
+}
+
+/// Release the _dispatch_mgr_q serialization lease held by a timer upcall
+/// without clearing any pending EVFILT_USER manager trigger.
+/// # Safety
+/// The process is live and native guest execution is serialized by its gate.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_finish_timer(process: *const Process) {
+    let Some(process) = process.as_ref() else {
+        return;
+    };
+    process.workqueue.finish_timer();
 }
 
 /// Pop one real EVFILT_MACHPORT readiness record and lease its workloop until
@@ -1811,7 +1841,7 @@ mod tests {
         let full = register_machport(
             &process,
             &mut memory,
-            0x100,
+            MACHPORT_CAPACITY as u64 + 1,
             port,
             EV_ADD | EV_ENABLE | EV_RECEIPT,
         );
@@ -1820,7 +1850,7 @@ mod tests {
         let invalid = register_machport(
             &process,
             &mut memory,
-            0x101,
+            MACHPORT_CAPACITY as u64 + 2,
             0xdead,
             EV_ADD | EV_ENABLE | EV_RECEIPT,
         );

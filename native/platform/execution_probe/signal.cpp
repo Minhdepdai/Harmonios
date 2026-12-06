@@ -580,6 +580,17 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (gBase && state.pc == gBase + 0x41a7d8ULL && state.regs[0] == 0) {
+            // libobjc class helper called with NULL class while holding runtimeLock
+            // (e.g. Network.framework OS_nw_* class realization): jump to stack-balanced
+            // NULL-return epilogue at 0x41a818 so runtimeLock is released cleanly.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "libobjc NULL-class helper recovered pcOff=0x41a7d8 lrOff=0x%{public}llx",
+                (unsigned long long)(state.regs[30] >= gBase ? state.regs[30] - gBase : state.regs[30]));
+            state.pc = gBase + 0x41a818ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
             // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
@@ -603,8 +614,60 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && state.pc == gBase + 0x43ec808ULL) {
-            // QuartzCore render_layer nil pointer dereference -> jump to function exit (returns 0)
+        if (gBase && info && reinterpret_cast<uintptr_t>(info->si_addr) == state.pc &&
+            state.pc >= gBase && state.pc < guestEnd && (state.pc & 3) == 0) {
+            const uint64_t retLr = hm_pac_strip_instruction(state.regs[30]);
+            const bool isFallthroughSamePage = state.pc > retLr && (state.pc - retLr) <= 0x1000ULL;
+            if (!isFallthroughSamePage && retLr > 0x100000004ULL && (retLr & 3) == 0 && retLr != state.pc) {
+                uint32_t callInsn = 0;
+                const bool callerIsCall =
+                    hm_guest_copy_in(activeGuest, retLr - 4, reinterpret_cast<uint8_t *>(&callInsn), sizeof(callInsn)) == 0 &&
+                    (((callInsn & 0xfc000000U) == 0x94000000U) || // BL
+                     ((callInsn & 0xfffffc1fU) == 0xd63f0000U) || // BLR
+                     ((callInsn & 0xfffffc00U) == 0xd73f0800U));  // BLRAA/BLRAB
+                uint32_t insn = 0;
+                const bool unmappedSubcache =
+                    hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn)) != 0;
+                if (callerIsCall && (unmappedSubcache || insn == 0xd503237fU)) {
+                    // Stripped unmapped or non-executable dyld subcache function (e.g.
+                    // VideoToolbox hardware codec plugin registration, CoreMedia/AVFAudio
+                    // optional subcache entrypoints): return 0 cleanly so frameworks fall back.
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                        "Stripped dyld subcache function recovered pcOff=0x%{public}llx lrOff=0x%{public}llx unmapped=%{public}d insn=0x%{public}08x",
+                        (unsigned long long)(state.pc - gBase),
+                        (unsigned long long)(retLr >= gBase ? retLr - gBase : retLr),
+                        int(unmappedSubcache), insn);
+                    state.regs[0] = 0;
+                    state.pc = retLr;
+                    trapCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        if (gBase && state.pc == gBase + 0x1ed0853cULL && state.regs[0] == 0) {
+            // AudioToolboxCore + 0x1753c dereferences NULL AudioComponent singleton
+            // returned from stripped subcache call at 0x1ed08538: unwind [sp..sp+0x30]
+            // (x22,x21 at +0x00, x20,x19 at +0x10, x29,x30 at +0x20) and return 0.
+            uint64_t saved[6] {};
+            if (hm_guest_copy_in(activeGuest, state.sp, reinterpret_cast<uint8_t *>(saved), sizeof(saved)) == 0) {
+                state.regs[22] = saved[0];
+                state.regs[21] = saved[1];
+                state.regs[20] = saved[2];
+                state.regs[19] = saved[3];
+                state.regs[29] = saved[4];
+                state.regs[30] = saved[5];
+                state.sp += 0x30;
+                state.regs[0] = 0;
+                state.pc = hm_pac_strip_instruction(saved[5]);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "AudioToolboxCore NULL singleton recovered pcOff=0x1ed0853c retOff=0x%{public}llx",
+                    (unsigned long long)(state.pc >= gBase ? state.pc - gBase : state.pc));
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        if (gBase && (state.pc == gBase + 0x43ec808ULL || state.pc == gBase + 0x43ec814ULL)) {
+            // QuartzCore render_layer nil/corrupt pointer dereference -> jump to function exit (returns 0)
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "QuartzCore render_layer nil dereference recovered, jumped to exit pc=0x%{public}llx",
                 (unsigned long long)state.pc);
@@ -691,6 +754,19 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         if (gBase && (state.pc == gBase + 0x1a251610ULL || state.pc == gBase + 0x1a24c6ccULL)) {
             // Restore bypassed NOP at CTFontDescriptorCreateForUIType or CTFontCreateWithFontDescriptor
             state.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && state.pc == gBase + 0x2eb286f8ULL &&
+            hm_pac_strip_instruction(state.regs[30]) == gBase + 0x2eaf9e58ULL &&
+            state.regs[0] == 0x1ffe1000000000ULL) {
+            // libdispatch _dispatch_workloop_dispose sees DISPATCH_QUEUE_DIRTY (1<<36)
+            // still set on an idle workloop being disposed (e.g. nw_connection teardown).
+            // Stack has already been restored by the cold trap helper; jump to normal dispose tail.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "libdispatch workloop dispose DIRTY state recovered state=0x%{public}llx",
+                (unsigned long long)state.regs[0]);
+            state.pc = gBase + 0x2eaf9e2cULL;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }

@@ -1152,6 +1152,7 @@ impl Process {
         }
     }
 
+    #[cfg(unix)]
     fn dispatch_pipe(&self, frame: &mut TrapFrame) -> bool {
         // Darwin SYS_pipe(): returns [read_fd, write_fd] in x0, x1.
         extern "C" {
@@ -1181,6 +1182,11 @@ impl Process {
             }
         }
         self.complete_bsd_errno(frame, Errno::Emfile)
+    }
+
+    #[cfg(not(unix))]
+    fn dispatch_pipe(&self, frame: &mut TrapFrame) -> bool {
+        self.complete_bsd_errno(frame, Errno::Enosys)
     }
 
     fn dispatch_open(&self, frame: &mut TrapFrame, syscall: Syscall) -> Option<bool> {
@@ -1988,6 +1994,9 @@ impl Process {
             | Syscall::MachPortGuard
             | Syscall::MachPortUnguard
             | Syscall::MachPortType
+            | Syscall::SwtchPri
+            | Syscall::Swtch
+            | Syscall::ThreadSwitch
             | Syscall::MkTimerCreate
             | Syscall::MkTimerDestroy
             | Syscall::MkTimerArm

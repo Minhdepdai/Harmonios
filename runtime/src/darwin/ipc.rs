@@ -490,7 +490,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let deferred_reclamation = remote == 0x103 && id == 90;
     let valid_destination = matches!(
         (remote, id),
-        (0x303, 200 | 205 | 206 | 412)
+        (0x303, 200 | 205 | 206 | 217 | 412)
             | (
                 0x103,
                 3201 | 3205
@@ -502,12 +502,14 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     | 3229
                     | 3231
                     | 3232
+                    | 3402
                     | 3405
                     | 3409
                     | 3410
                     | 3411
                     | 3412
                     | 3418
+                    | 3419
                     | 3457
                     | 3458
                     | 4807
@@ -535,7 +537,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return None;
     }
     let (read, write) = (process.copy_in?, process.copy_out?);
-    if id == 3418 && !process.ports.has_send(remote) {
+    if matches!(id, 3402 | 3418 | 3419) && !process.ports.has_send(remote) {
         if !process.ports.acquire_send(remote) {
             return Some(0x10000003);
         }

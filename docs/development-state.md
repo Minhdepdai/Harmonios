@@ -1,3 +1,47 @@
+### 2026-12-07 真 GPU Vulkan 毛玻璃与液态玻璃渲染、Packing List 滚锁与帧率修复、2048/Filza 真机验证
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成基础应用体验攻坚与真 GPU 玻璃渲染引擎实现：
+1. **Packing List 滑到底部右滑删除后滚锁根因修复 + 滚动帧率优化（真机 `runtime-pl-2` 验证通过）**：
+   - **滚锁根因**：滑到底部后删除末行，`UIViewAnimationState` 同时挂在 `UIScrollView.layer`（`bounds` 动画 `removedOnCompletion=NO`）与被删 cell 图层上；cell 离树后旧巡检遗漏其完成回调，导致 `bounds` 动画永久滞留并锁死滚动。
+   - **修复（`native/platform/execution_probe/{scene_refresh.cpp,scene_events.cpp,session_state.h}`）**：hook `-[CALayer addAnimation:forKey:]`（进程级原子 `gOrigLayerAddAnimationImp`）完整追踪带 delegate 的有限动画直至 `endMediaTime` 并补发 `animationDidStop:finished:YES`；新增 `HasPendingPhaseTransitionTouch` 仅对 `DOWN/UP/CANCEL` 让位（消除 `TouchMove` 帧饿死）；在 `ObserveUpdatePhase<0>` 以 6 ms 节流驱动 `TickGuestDisplayLinks` 恢复惯性减速 60–120 Hz；优化 `finalizePostFlush` 跳过重复遍历。
+   - **验证**：真机滑到底部右滑删除后可正常滚回顶部；滚动与删除全程从原先 7.5–33.8 FPS 提升至稳定 **60.0–68.3 FPS**（中位 14.6–16.7 ms，`p90=17.9–20.6 ms`）。
+2. **2048 A/B 帧率与渲染优化 + 全局 Metal/Vulkan 编码器热路径清理 + Filza 设置验证（真机 `runtime-pl-3`）**：
+   - 移除 `runtime/src/metal_objc.rs` 中 `set_pipeline` / `new_texture` 每次调用的 4 处无条件 `eprintln!`，并在 `native/graphics/ca_renderer_probe.cpp` 热路径用 `FacadeVerbose()` 保护 `std::ostringstream` 与 `GetTextureInfo` 构造，`pipeline` 绑定开销下降 **6–9 倍**；
+   - 移除 `scene_refresh.cpp` `RasterizeBackingStore` 遗留的 5 MB `Backing pixels audit` CPU 像素全扫调试循环；在 `PrepareCompatibleLayer` 统一屏蔽 Maleoon Vulkan 不支持 `fc_framebuffer_fetch` 的离屏 `shadowOpacity` 通道。
+   - **验证**：`2048 B` 中位帧率从 36–49 FPS（`p90=86–123 ms`）提升至 **58.3 FPS（`med=17.1 ms, p90=26.9 ms`）**；`2048 A` 中位 **58.6 FPS（`med=17.1 ms`）**（待后续优化 `1120×1120` `CABackingStore` 的 `renderInContext:` 尖刺与 `2048 B` 格子四角描边）；**Filza** 设置页（打开、滚动、进入 `Advanced options`、关闭再打开）全程 `running=true, crashed=false, scenePaints=276`。
+3. **真 GPU Vulkan 毛玻璃与液态玻璃内联 Z 序渲染引擎（真机 `runtime-glass-7` ~ `runtime-glass-9` 验证通过）**：
+   - **架构（`runtime/src/glass_renderer.rs`、`runtime/src/metal_objc.rs`、`native/graphics/{ca_layer_renderer.h,ca_renderer_state.h,ca_renderer_probe.cpp}`、`native/platform/execution_probe/scene_refresh.cpp`）**：
+     - `scene_refresh.cpp` 为 `CABackdropLayer`（毛玻璃 `kind=0`）与 `SwiftUI.SDFLayer` / 独立 UIKit 玻璃胶囊（液态玻璃 `kind=1`）分配稳定 `glassId`，安装 2×2 Sentinel `CGImage`（`{0x48, 0x4D, id, 0xFF}`）并每帧同步窗口像素坐标；
+     - `ca_renderer_probe.cpp` 在 `TextureReplaceRegionSlice`（按 `bytesPerRow` 对齐）与 `BlitCopyBufferToTexture` 识别 Sentinel 纹理，在 `CARenderer` 绘制玻璃层的精确 Z 序瞬间暂停编码器、通过 Vulkan 二值信号量零 CPU 阻塞串联 GPU 通道（`prev_cmd.encode_signal_vk_semaphore` + `wait_until_scheduled` → `vkQueueSubmit` → `next_cmd.encode_wait_for_vk_semaphore`），再以 `MTLLoadActionLoad` 恢复编码器并重放状态，确保前景文字与图标 100% 锐利绘制在玻璃之上；
+     - `glass_renderer.rs` 内建无分支 SPIR-V 1.0 着色器：1/2 分辨率清晰背景抓拍 + 同帧共享的 1/4 分辨率 3-pass Dual-Kawase 模糊 + 解析圆角矩形 SDF 着色器（毛玻璃：饱和度提亮 + 材质着色 + 细内边；液态玻璃：边缘光学折射 + RGB 色散 + 定向 Fresnel 镜面高光边）。
+   - **真机验证（MRT-AL10，Feather 开启 Liquid Glass）**：顶部导航栏与底部栏对下方滚动内容（红心、紫色 `Donate` 按钮、`Appearance` 列表项）实现真实 GPU 实时毛玻璃模糊，前景文字与图标 100% 锐利；右上角 `+` 按钮与底部胶囊呈现圆角液态玻璃与高光边；全程稳定 **59.3–61.1 FPS**；已知待打磨项：UIKit 底部选中 tab 胶囊后方自带一层不透明白色底板导致选中态胶囊偏白，后续可进一步透明化处理。
+4. **本地测试与空间**：
+   - 修正 `runtime/src/darwin/kevent.rs` 容量扩容后的单测边界（`MACHPORT_CAPACITY + 1`）；
+   - `runtime`（`--features metal-renderer`）**365 passed / 0 failed**（含 `glass_renderer::tests::spirv_shaders_are_structurally_valid`）；`tools/converter` 全量通过；`run_renderer_checks.py` 3/3 零像素误差通过；临时 `runtime-*` 目录已清理。
+
+### 2026-12-07 Harmonios Installer 安装顺序重排：先由 iOS 镜像生成并安装 ioscache，再装运行时
+
+**用户反馈（Windows / SLY-AL00 新机）**：第 2 步点击「安装基础运行时」报 `code:9568305 error: Failed to install the HAP or HSP because the dependent module does not exist. hmruntime's dependent module: ioscache does not exist`（`harmonios` 同样报错）。
+1. **根因**：
+   - `harmonios`（HAP）与 `hmruntime`（HSP）的 `oh-package.json5` 都依赖共享模块 `ioscache`；设备要求 ioscache 已安装（同签名）或与它们同一批 `hdc install`；
+   - 旧流程把基础运行时放在第 2 步（选择 iOS 镜像之前）安装，而 ioscache 只能由 iOS 镜像转换生成；新机 + 新电脑本地没有 `libhm_ioscache.so` 时 `resolve_ioscache_hsp` 返回 `None`，只把 harmonios + hmruntime 发给设备，必然被拒；
+   - 更深一层：安装器第 3 步此前只提取 `dyld_shared_cache` 与资源，**从未真正由镜像生成 `libhm_ioscache.so`**（只在开发机 `artifacts/ios27-aot/` 存在时可用）。
+2. **新步骤（1 连接设备 → 2 签名配置 → 3 iOS 镜像与环境 → 4 安装应用）**：
+   - 第 2 步只负责签名与状态展示；按依赖顺序显示「① ioscache（由 iOS 镜像生成，需最先安装）」「② 基础运行时（依赖 ioscache）」；ioscache 不可用时主按钮改为「下一步：选择 iOS 镜像」；
+   - 第 3 步作业：签名预检 → 提取 `dyld_shared_cache_arm64e` → 本机纯 Rust 生成 `~/.harmonios-installer/ioscache-build/libhm_ioscache.so`（按镜像 UUID 复用）→ 生成 `cache-data.pack` → **ioscache 置于首位，与 hmruntime + harmonios 同一批 `hdc install -r`** → 推送资源 → 校验三个模块均已安装（缺任何一个即报错）；
+   - 签名不一致需「卸载并重装」且本机无 ioscache 时，不再先卸载，而是跳转第 3 步并带 `reinstallClean` 重新生成后再重装。
+3. **实现**：
+   - `tools/converter/src/toolkit/cache_pack.rs`：新增 `STANDARD_APP_IMAGES`、`derive_standard_demand`（与具体 App 无关的标准框架闭包 + 运行时服务；`overrides.primaryUUID` 不匹配时丢弃按构建的 pages/ranges/instructionPatches/breakpoints）、`build_standard_ioscache`、`cache_primary_uuid`；修复纯 Rust ELF 写出器最多 7 个固定程序头而 `coalesce` 只预留 4 个导致的 `invalid/excessive program header table`；指令补丁不匹配错误补充 expected/found；
+   - `backend.rs`：`plan_base_install` 纯函数（先于任何卸载 fail-fast，返回明确的「需要先安装 ioscache」）、`ensure_local_ioscache_from_cache`、`ensure_local_data_pack`、`EnvironmentReport.local_ioscache_ready`、`ready_for_base_install` 需 ioscache 可用；内嵌 `tools/cache-demand-overrides.json`（其按构建补丁仅对 UUID `55c72a0a0bfa3cd1b18ca83ff3411ac3` 生效）；
+   - `StepEnvironment.tsx`、`StepFirmware.tsx`、`App.tsx`、`types.ts`：步骤标题/文案、按钮逻辑与 `pendingReinstallClean`。
+4. **验证证据**：
+   - `plans_ioscache_before_runtime_on_fresh_and_resigned_devices`：覆盖新机无镜像（报错）、新机有 ioscache（同批安装）、仅升级运行时、clean 重装无/有 ioscache、签名不一致、已是最新；
+   - 真实 iOS 27 缓存端到端（`--ignored builds_standard_ioscache_pure_rust_from_real_ios27_cache`，release）：**44 s、峰值 RSS 811 MB、产出 2,480,118,120 B ELF**（与开发机 `artifacts/ios27-aot/libhm_ioscache.so` 2,479,832,720 B 同量级）；
+   - 测试汇总：`tools/converter --lib` **71 passed / 0 failed / 9 ignored**；`cargo xwin check --target x86_64-pc-windows-msvc` 0 errors；`nsh check` 0 errors；`nsh test tools/installer` **10 passed / 0 failed**；
+   - 新产物：macOS `Harmonios-Installer-0.2.0-macos-arm64.dmg`（46 MB，SHA-256 `86bdcd4e3dc2a142c5002e10eb9a82c08baad316a566dd5e3e58cc55b45f22f4`，`codesign --verify --deep --strict` 与 `hdiutil verify` 通过）；Windows `Harmonios-Installer-0.2.0-windows-x64.zip`（42 MB，SHA-256 `d398c6e6687e5509cced7ec28d944509d69ae0093d24e73ef11d7c6ec3e2b970`，`unzip -t` 通过）；
+   - **未验证 / 已知边界**：工作区缓存副本 `artifacts/navigation-deepfix-20261128/ipsw-cache` 在 `0x1806d8d68` 等处代码页已归零（found `0x00000000`，expected `nop`），因此按构建指令补丁无法在本机校验，上述端到端测试为跳过补丁模式（`HM_IOSCACHE_KEEP_PATCHES=1` 可在原版 IPSW 提取物上启用）；由安装器生成的 ioscache 尚未在真机上跑过 guest 应用，需用户以原版 IPSW 在 Windows / 新机实测；
+   - 顺带修复 `ipsw_fs` 测试 `dual_source_blocks_mismatched_simulator_build_for_sfsymbols`：上次提交在 `BUILD_LOCKED_RESOURCE_FILES` 头部插入 `usr/lib/dyld` 等条目后测试仍用 `[0]` 指代 SFSymbols，改为按名称引用并把匹配构建时的期望值改为 3（含 `SystemVersion.plist`）。
+
 ### 2026-12-07 Harmonios Installer 运行时/ioscache 版本比对升级、签名页单选表单重构与 Windows OAuth 回调根因修复
 
 针对桌面安装器实测反馈完成 3 项关键修复与全链路重编验证：

@@ -13,7 +13,7 @@ impl MigSubsystem for HostSubsystem {
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 200 | 205 | 206 | 412)
+        matches!(id, 200 | 205 | 206 | 217 | 412)
     }
 
     fn dispatch(
@@ -239,6 +239,13 @@ impl MigSubsystem for HostSubsystem {
                     size: 40,
                     complex: true,
                 })
+            }
+            217 => {
+                // host_create_mach_voucher: return KERN_NOT_SUPPORTED cleanly.
+                if (a[6] as u32) < 36 {
+                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                }
+                Some(MigReply::failure(46))
             }
             _ => None,
         }

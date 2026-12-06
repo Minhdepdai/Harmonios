@@ -1023,7 +1023,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // Apple private RenderBox shaders (e.g. Liquid Glass path_clear_frag_lph)
                     // through metal2vulkan.
                     if (getClass("FlutterEngine") || getClass("FlutterViewController") ||
-                            getClass("FlutterAppDelegate")) {
+                            getClass("FlutterAppDelegate") || getClass("CMPMetalLayer") ||
+                            getClass("CMPMetalDrawablesHandler")) {
                         sigjmp_buf mtlJump;
                         auto *prevMtlProbe = activeProbe;
                         if (sigsetjmp(mtlJump, 1) == 0) {
@@ -1038,6 +1039,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                 "Early Metal device registration faulted; continuing");
                         }
                     }
+                    InstallDisplayLinkGuard();
                     uiSnapshot.stage = 24;
                     InstallExceptionObserver();
                     void *scene = nullptr;
