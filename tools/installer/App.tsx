@@ -226,9 +226,10 @@ export function App() {
     if (res.ok) {
       if (res.csrPath) generatedCsrPath.set(res.csrPath);
       if (res.config) signing.set(res.config);
+      profile.set(null);
       pushToast({
-        title: "已自动生成密钥库与 CSR",
-        description: res.csrPath || res.message,
+        title: "已生成新密钥库与 CSR",
+        description: "请上传此 .csr 到华为 AGC 下载配套的新 .cer 和 .p7b",
         tone: "success",
       });
       refreshEnvironment();

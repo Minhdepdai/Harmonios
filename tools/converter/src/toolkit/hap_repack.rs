@@ -359,10 +359,51 @@ fn find_icon_png_in_app_dir(app_dir: &Path, preferred: Option<&str>) -> Option<V
     crate::unpacker::select_best_icon_from_app_dir(app_dir, preferred).map(|(_, bytes)| bytes)
 }
 
+/// Resolve the effective iOS `.app` root directory, handling Apple Silicon
+/// `WrappedBundle` / `Wrapper/*.app` layouts and rejecting macOS or incomplete `.app` dirs
+/// with clear diagnostic messages.
+fn resolve_ios_app_bundle_dir(path: &Path) -> Result<PathBuf> {
+    if path.join("Info.plist").is_file() {
+        return Ok(path.to_path_buf());
+    }
+    let wrapped = path.join("WrappedBundle");
+    if wrapped.join("Info.plist").is_file() {
+        return Ok(wrapped);
+    }
+    let wrapper_dir = path.join("Wrapper");
+    if wrapper_dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&wrapper_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    && p.join("Info.plist").is_file()
+                {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    if path.join("Contents/Info.plist").is_file() {
+        return Err(
+            "这是一个 macOS 应用包（包含 Contents/Info.plist），请选择 iOS 的 .ipa / .tipa / .app 包"
+                .into(),
+        );
+    }
+    Err(format!(
+        "无效的 .app 应用包：{} 内缺少 Info.plist（该目录可能不是完整的 iOS 应用构建产物）",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    ))
+}
+
 /// Inspect an `.ipa`, `.tipa` (AirDrop-friendly IPA), or `.app` bundle without modifying it.
 pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
     if !path.exists() {
-        return Err(format!("path does not exist: {}", path.display()));
+        return Err(format!("文件不存在: {}", path.display()));
     }
 
     let ext_lower = path
@@ -371,14 +412,15 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
         .map(|s| s.to_ascii_lowercase());
     let (source_kind, name, bundle_id, version, minimum_os, executable, exec_bytes, sha, size_bytes, icon_bytes) =
         if path.is_dir() && ext_lower.as_deref() == Some("app") {
-            let info_path = path.join("Info.plist");
+            let app_root = resolve_ios_app_bundle_dir(path)?;
+            let info_path = app_root.join("Info.plist");
             let info = plist::Value::from_file(&info_path)
-                .map_err(|e| format!("read {}: {e}", info_path.display()))?;
-            let dict = info.as_dictionary().ok_or("Info.plist not a dict")?;
+                .map_err(|e| format!("无法解析 Info.plist: {e}"))?;
+            let dict = info.as_dictionary().ok_or("Info.plist 格式无效")?;
             let bundle_id = dict
                 .get("CFBundleIdentifier")
                 .and_then(plist::Value::as_string)
-                .ok_or("missing CFBundleIdentifier")?
+                .ok_or("Info.plist 缺少 CFBundleIdentifier")?
                 .to_string();
             let name = dict
                 .get("CFBundleDisplayName")
@@ -389,7 +431,7 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
             let executable = dict
                 .get("CFBundleExecutable")
                 .and_then(plist::Value::as_string)
-                .ok_or("missing CFBundleExecutable")?
+                .ok_or("Info.plist 缺少 CFBundleExecutable")?
                 .to_string();
             let version = dict
                 .get("CFBundleShortVersionString")
@@ -402,10 +444,16 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
                 .and_then(plist::Value::as_string)
                 .unwrap_or("15.0")
                 .to_string();
-            let exec_bytes = fs::read(path.join(&executable))
-                .map_err(|e| format!("read executable {executable}: {e}"))?;
+            let exec_path = app_root.join(&executable);
+            if !exec_path.is_file() {
+                return Err(format!(
+                    "无效的 .app 应用包：缺少可执行文件 {executable}（该目录可能未编译完整）"
+                ));
+            }
+            let exec_bytes = fs::read(&exec_path)
+                .map_err(|e| format!("读取可执行文件 {executable} 失败: {e}"))?;
             let sha = sha256_hex(&exec_bytes);
-            let icon = find_icon_png_in_app_dir(path, None);
+            let icon = find_icon_png_in_app_dir(&app_root, None);
             (
                 "app".to_string(),
                 name,
@@ -415,7 +463,7 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
                 executable,
                 exec_bytes,
                 sha,
-                dir_size(path),
+                dir_size(&app_root),
                 icon,
             )
         } else {
@@ -644,7 +692,8 @@ pub fn repack_guest_hap(
     let app_stage = work_dir.join("bundle");
     fs::create_dir_all(&app_stage).map_err(|e| e.to_string())?;
     if ipa_or_app.is_dir() {
-        copy_dir_all(ipa_or_app, &app_stage)?;
+        let app_root = resolve_ios_app_bundle_dir(ipa_or_app)?;
+        copy_dir_all(&app_root, &app_stage)?;
     } else {
         extract_bundle_to_dir(ipa_or_app, &app_stage)?;
     }
@@ -1641,6 +1690,34 @@ mod tests {
         assert!(inspected.platform_supported);
         assert!(!inspected.encrypted);
         assert!(inspected.installable, "blockers={:?}", inspected.blockers);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_wrapped_ios_app_and_rejects_macos_or_incomplete_app() {
+        let dir = std::env::temp_dir().join(format!("hm-app-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Incomplete .app (like an aborted Xcode build with no Info.plist)
+        let incomplete = dir.join("Broken.app");
+        fs::create_dir_all(&incomplete).unwrap();
+        let err = resolve_ios_app_bundle_dir(&incomplete).unwrap_err();
+        assert!(err.contains("缺少 Info.plist"), "err={err}");
+
+        // 2. macOS .app (Contents/Info.plist)
+        let macos_app = dir.join("Desktop.app");
+        fs::create_dir_all(macos_app.join("Contents")).unwrap();
+        fs::write(macos_app.join("Contents/Info.plist"), b"<plist/>").unwrap();
+        let err = resolve_ios_app_bundle_dir(&macos_app).unwrap_err();
+        assert!(err.contains("macOS"), "err={err}");
+
+        // 3. Apple Silicon Wrapped iOS .app (Wrapper/Inner.app/Info.plist)
+        let wrapped = dir.join("Wrapped.app");
+        let inner = wrapped.join("Wrapper/Inner.app");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("Info.plist"), b"<plist/>").unwrap();
+        assert_eq!(resolve_ios_app_bundle_dir(&wrapped).unwrap(), inner);
 
         let _ = fs::remove_dir_all(&dir);
     }

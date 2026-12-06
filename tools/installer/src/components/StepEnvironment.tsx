@@ -96,8 +96,12 @@ export function StepEnvironment(props: StepEnvironmentProps) {
   const signingSummary = () => {
     const s = props.signing();
     const p = props.profile();
+    const hostCheck = props.env().hostChecks.find((c) => c.id === "signing-material");
     if (signingOk()) {
       return `已就绪 · ${s.bundleName || p?.bundleName || "已配置"}（当前设备已授权）`;
+    }
+    if (hostCheck?.detail) {
+      return hostCheck.detail;
     }
     if (p && p.deviceAuthorized === false) {
       return "当前手机 UDID 尚未加入调试 Profile (.p7b)，请先在下方更新";
@@ -302,9 +306,26 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                         点击选择 .cer / .p7b / .p12 文件，或直接拖拽到此处
                       </Text>
                       <Text class="text-[11px] text-muted-foreground font-mono">
-                        .p12: {props.signing().keystoreFile ? "已选" : "未选"} · .cer:{" "}
-                        {props.signing().appCertFile ? "已选" : "未选"} · .p7b:{" "}
-                        {props.signing().profileFile ? "已选" : "未选"}
+                        .p12:{" "}
+                        {props.signing().keystoreFile
+                          ? props.signing().keystoreFile.split(/[\\/]/).pop()
+                          : "未选"}{" "}
+                        · 密码:{" "}
+                        {props.signing().passwordIsDevecoEncrypted
+                          ? "DevEco密文(不可用)"
+                          : props.signing().keystorePwd
+                            ? "已就绪"
+                            : "未填"}
+                      </Text>
+                      <Text class="text-[11px] text-muted-foreground font-mono">
+                        .cer:{" "}
+                        {props.signing().appCertFile
+                          ? props.signing().appCertFile.split(/[\\/]/).pop()
+                          : "未选"}{" "}
+                        · .p7b:{" "}
+                        {props.signing().profileFile
+                          ? props.signing().profileFile.split(/[\\/]/).pop()
+                          : "未选"}
                       </Text>
                     </View>
                   </Button>
@@ -410,13 +431,22 @@ export function StepEnvironment(props: StepEnvironmentProps) {
             <If
               when={baseRuntimeOk()}
               else={
-                <View class="flex-row items-center gap-3 w-full justify-end">
+                <View class="flex-row items-center justify-between gap-3 w-full">
+                  <Text class="text-xs text-muted-foreground flex-1">
+                    {!javaOk()
+                      ? "缺少 Java (JDK/JRE 17+)，请先安装 Java"
+                      : !templatesOk()
+                        ? "缺少内置 HAP/HSP 运行时模板"
+                        : !signingOk()
+                          ? `无法安装：${signingSummary()}`
+                          : "签名与模板已就绪，点击右侧按钮安装基础运行时"}
+                  </Text>
                   <GButton
                     testID="btn-install-base-runtime"
                     label={props.job().running ? "正在安装..." : "安装基础运行时"}
                     icon="play"
                     variant="primary"
-                    disabled={props.job().running || !signingOk() || !templatesOk()}
+                    disabled={props.job().running || !signingOk() || !templatesOk() || !javaOk()}
                     onPress={props.onInstallBaseRuntime}
                   />
                 </View>

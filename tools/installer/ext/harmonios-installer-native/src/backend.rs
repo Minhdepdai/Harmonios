@@ -395,8 +395,15 @@ impl InstallerBackend {
     pub fn save_signing_config(&self, config_json: &str) -> (bool, String) {
         let mut parsed: SavedSigningConfig = match serde_json::from_str(config_json) {
             Ok(c) => c,
-            Err(e) => return (false, format!("Invalid signing config JSON: {e}")),
+            Err(e) => return (false, format!("签名配置 JSON 格式无效: {e}")),
         };
+        if parsed.keystore_pwd.starts_with("0000001B") || parsed.key_pwd.starts_with("0000001B") {
+            return (
+                false,
+                "你填入的是 DevEco 的加密密文 (0000001B...)，不是 .p12 明文密码。请点「一键生成密钥与 CSR」后去华为 AGC 下载配套 .cer/.p7b，或输入你手动创建 .p12 时设置的明文密码。"
+                    .into(),
+            );
+        }
         if parsed.key_pwd.is_empty() && !parsed.keystore_pwd.is_empty() {
             parsed.key_pwd = parsed.keystore_pwd.clone();
         }
@@ -407,21 +414,29 @@ impl InstallerBackend {
                 }
             }
         }
-        if parsed.key_alias.trim().is_empty()
-            && !parsed.keystore_file.is_empty()
-            && !parsed.keystore_pwd.is_empty()
-            && !parsed.keystore_pwd.starts_with("0000001B")
-        {
-            if let Some(alias) = detect_p12_alias(
-                self.toolchain().java.as_deref(),
-                Path::new(&parsed.keystore_file),
-                &parsed.keystore_pwd,
-            ) {
-                parsed.key_alias = alias;
+        if !parsed.keystore_file.is_empty() && !parsed.keystore_pwd.is_empty() {
+            let ks = Path::new(&parsed.keystore_file);
+            if ks.is_file() {
+                let detected_alias = detect_p12_alias(
+                    self.toolchain().java.as_deref(),
+                    ks,
+                    &parsed.keystore_pwd,
+                );
+                if detected_alias.is_none() {
+                    return (
+                        false,
+                        "该密码无法解锁当前 .p12 密钥库（请确认输入的是该 .p12 的明文密码，而不是 DevEco 加密串或其它密钥库密码）。"
+                            .into(),
+                    );
+                }
+                if parsed.key_alias.trim().is_empty() {
+                    if let Some(alias) = detected_alias {
+                        parsed.key_alias = alias;
+                    }
+                }
             }
         }
-        parsed.password_is_deveco_encrypted = parsed.keystore_pwd.starts_with("0000001B")
-            || parsed.key_pwd.starts_with("0000001B");
+        parsed.password_is_deveco_encrypted = false;
         if let Some(path) = signing_config_file_path() {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -507,11 +522,24 @@ impl InstallerBackend {
                 _ => "Missing hap-sign-tool.jar or java runtime".into(),
             },
         });
-        let sig_ready = !sig.keystore_file.is_empty()
+        let sig_files_present = !sig.keystore_file.is_empty()
             && !sig.app_cert_file.is_empty()
             && !sig.profile_file.is_empty()
             && !sig.password_is_deveco_encrypted
             && !sig.keystore_pwd.is_empty();
+        let pair_error = if sig_files_present {
+            verify_p12_matches_cer(
+                tc.java.as_deref(),
+                Path::new(&sig.keystore_file),
+                &sig.key_alias,
+                &sig.keystore_pwd,
+                Path::new(&sig.app_cert_file),
+            )
+            .err()
+        } else {
+            None
+        };
+        let sig_ready = sig_files_present && pair_error.is_none();
         let udid_ok = profile
             .as_ref()
             .and_then(|p| p.device_authorized)
@@ -522,20 +550,26 @@ impl InstallerBackend {
             ok: sig_ready && udid_ok,
             status: if sig_ready && udid_ok {
                 "ok"
+            } else if pair_error.is_some() || !udid_ok {
+                "warn"
             } else if !sig.profile_file.is_empty() && sig.password_is_deveco_encrypted {
                 "warn"
             } else {
                 "missing"
             }
             .into(),
-            detail: if !udid_ok {
-                format!("Device UDID {} not authorized in .p7b profile", device_udid)
+            detail: if let Some(ref err) = pair_error {
+                err.clone()
+            } else if !udid_ok {
+                format!("当前设备 UDID ({device_udid}) 尚未加入调试 Profile (.p7b)")
             } else if sig.password_is_deveco_encrypted {
-                "Loaded paths from build-profile.json5; enter plaintext keystore/key passwords in Signing tab for standalone hap-sign-tool".into()
+                "当前密码是 DevEco 加密密文 (0000001B...)，无法用于独立签名；请点击「一键生成密钥与 CSR」再去华为 AGC 下载配套 .cer/.p7b，或输入外部 .p12 的明文密码".into()
             } else if sig_ready {
                 format!("{} ({})", sig.key_alias, sig.bundle_name)
+            } else if !sig.keystore_file.is_empty() && (sig.app_cert_file.is_empty() || sig.profile_file.is_empty()) {
+                "密钥库 (.p12) 已就绪；请上传对应 .csr 到华为 AGC 下载配套 .cer 和 .p7b 并拖入下方".into()
             } else {
-                "Configure .p12 / .cer / .p7b in Signing tab".into()
+                "请配置配套的 .p12 / .cer / .p7b 调试签名".into()
             },
         });
         let templates_ok = tc.launcher_template_hap.is_some()
@@ -1045,10 +1079,17 @@ impl InstallerBackend {
         }
         if sig.password_is_deveco_encrypted || sig.keystore_pwd.is_empty() {
             return Err(
-                "Standalone hap-sign-tool requires plaintext keystore/key passwords (DevEco build-profile.json5 stores encrypted 0000001B... strings). Enter your .p12 passwords in the Signing tab."
+                "未设置 .p12 明文密码：请在「2. 检查环境 → 鸿蒙调试签名」中输入密码或一键生成新密钥。"
                     .into(),
             );
         }
+        verify_p12_matches_cer(
+            Some(java),
+            Path::new(&sig.keystore_file),
+            &sig.key_alias,
+            &sig.keystore_pwd,
+            Path::new(&sig.app_cert_file),
+        )?;
         let material = SigningMaterial {
             keystore_file: sig.keystore_file.clone(),
             keystore_pwd: sig.keystore_pwd.clone(),
@@ -1589,6 +1630,9 @@ impl InstallerBackend {
             guard.keystore_pwd = auto_pwd.clone();
             guard.key_alias = alias.to_string();
             guard.key_pwd = auto_pwd;
+            // Clear stale .cer/.p7b because a brand-new keypair requires matching AGC certs for this CSR
+            guard.app_cert_file.clear();
+            guard.profile_file.clear();
             guard.sign_alg = "SHA256withECDSA".into();
             guard.password_is_deveco_encrypted = false;
             guard.clone()
@@ -1606,7 +1650,7 @@ impl InstallerBackend {
             "csrPath": csr_path,
             "keyAlias": alias,
             "config": updated,
-            "message": "已自动生成密钥库与 CSR，并自动记住密码与别名。"
+            "message": "已生成新密钥库与 CSR（已清空旧证书，请上传此 .csr 到华为 AGC 下载配套的新 .cer 和 .p7b）。"
         })
         .to_string()
     }
@@ -1980,7 +2024,12 @@ pub fn normalize_dropped_path(raw: &str) -> String {
         .strip_prefix("file://localhost")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    percent_decode(stripped)
+    let decoded = percent_decode(stripped);
+    if decoded.len() > 1 {
+        decoded.trim_end_matches('/').to_string()
+    } else {
+        decoded
+    }
 }
 
 fn percent_decode(input: &str) -> String {
@@ -2003,8 +2052,8 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn detect_p12_alias(java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
-    let keytool = java_bin
+fn resolve_keytool(java_bin: Option<&str>) -> PathBuf {
+    java_bin
         .and_then(|j| Path::new(j).parent())
         .map(|bin_dir| {
             bin_dir.join(if cfg!(windows) {
@@ -2014,7 +2063,133 @@ fn detect_p12_alias(java_bin: Option<&str>, keystore: &Path, password: &str) -> 
             })
         })
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "keytool.exe" } else { "keytool" }));
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "keytool.exe" } else { "keytool" }))
+}
+
+fn decode_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
+    let mut ders = Vec::new();
+    for chunk in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
+        let Some((body, _)) = chunk.split_once("-----END CERTIFICATE-----") else {
+            continue;
+        };
+        let b64: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if let Some(bytes) = decode_base64(&b64) {
+            ders.push(bytes);
+        }
+    }
+    ders
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn extract_ec_uncompressed_pubkey(der: &[u8]) -> Option<&[u8]> {
+    // EC P-256 (65-byte uncompressed point): ASN.1 BIT STRING 03 42 00 04 <64 bytes>
+    if let Some(pos) = der.windows(4).position(|w| w == [0x03, 0x42, 0x00, 0x04]) {
+        if pos + 3 + 65 <= der.len() {
+            return Some(&der[pos + 3..pos + 3 + 65]);
+        }
+    }
+    // EC P-384 (97-byte uncompressed point): ASN.1 BIT STRING 03 62 00 04 <96 bytes>
+    if let Some(pos) = der.windows(4).position(|w| w == [0x03, 0x62, 0x00, 0x04]) {
+        if pos + 3 + 97 <= der.len() {
+            return Some(&der[pos + 3..pos + 3 + 97]);
+        }
+    }
+    None
+}
+
+/// Verify that the `.p12` keystore password/alias works and its public key matches a certificate
+/// inside the Huawei AGC `.cer` file. Catches stale `.cer`/`.p12` mismatches immediately.
+fn verify_p12_matches_cer(
+    java_bin: Option<&str>,
+    keystore: &Path,
+    alias: &str,
+    password: &str,
+    cer_path: &Path,
+) -> std::result::Result<(), String> {
+    if !keystore.is_file() {
+        return Err(format!("找不到密钥库文件: {}", keystore.display()));
+    }
+    if !cer_path.is_file() {
+        return Err(format!("找不到调试证书文件: {}", cer_path.display()));
+    }
+    let keytool = resolve_keytool(java_bin);
+    let mut cmd = Command::new(&keytool);
+    cmd.args(["-exportcert", "-rfc", "-keystore"])
+        .arg(keystore)
+        .args(["-storepass", password]);
+    if !alias.trim().is_empty() {
+        cmd.args(["-alias", alias.trim()]);
+    }
+    let Ok(out) = cmd.output() else {
+        // If keytool itself is unavailable on host, defer validation to hap-sign-tool.
+        return Ok(());
+    };
+    if !out.status.success() {
+        let detail = format!(
+            "{} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if detail.contains("password was incorrect") || detail.contains("keystore password") {
+            return Err("密钥库 (.p12) 密码错误，请重新输入。".into());
+        }
+        return Err(format!(
+            "无法从密钥库读取别名 '{}'：请检查 .p12 密码或 keyAlias 是否正确。",
+            alias
+        ));
+    }
+    let p12_pem = String::from_utf8_lossy(&out.stdout);
+    let p12_ders = decode_pem_certificates(&p12_pem);
+    let Some(p12_der) = p12_ders.first() else {
+        return Ok(());
+    };
+    let Some(p12_pub) = extract_ec_uncompressed_pubkey(p12_der) else {
+        return Ok(());
+    };
+    let Ok(cer_pem) = fs::read_to_string(cer_path) else {
+        return Ok(());
+    };
+    let cer_ders = decode_pem_certificates(&cer_pem);
+    if cer_ders.is_empty() {
+        return Ok(());
+    }
+    let matched = cer_ders
+        .iter()
+        .any(|d| extract_ec_uncompressed_pubkey(d) == Some(p12_pub));
+    if !matched {
+        return Err(
+            "密钥库 (.p12) 与当前调试证书 (.cer) 不匹配！请把该 .p12 对应的 .csr 上传到华为 AGC 下载配套的新 .cer 和 .p7b，或导入原 .cer 对应的 .p12。"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn detect_p12_alias(java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
+    let keytool = resolve_keytool(java_bin);
     let out = Command::new(keytool)
         .args(["-list", "-keystore"])
         .arg(keystore)
