@@ -4,6 +4,7 @@
 #include "harmony_surface.h"
 #include "harmony_surface_state.h"
 #include "render_server.h"
+#include "ca_layer_renderer.h"
 
 extern "C" unsigned hm_iokit_rejected_tokens(unsigned char *, unsigned);
 
@@ -316,11 +317,12 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     uiSnapshot.windows = reinterpret_cast<uint64_t>(windows);
     uiSnapshot.windowCount = windows ? callCount(windows, "count") : 0;
     uiSnapshot.inspected = true;
-    if (uiSnapshot.windowCount == 0 && uiSnapshot.uiScene == 0) {
+    if (uiSnapshot.windowCount == 0) {
         // UIKit may initialize BackBoard HID while the scene configuration is
         // updated, before the original stage-20 scene factory. Establish the
         // local HID server first so that path does not hit the bootstrap assert.
-        if (hm_guest_pac_is_stripped() && !uiSnapshot.appleHidServerActivated) {
+        if (hm_guest_pac_is_stripped() && !CurrentSession().appleHidSetupFaulted && !uiSnapshot.appleHidServerActivated &&
+                CurrentSession().appleHidManagerServer.load(std::memory_order_acquire) == 0) {
             sigjmp_buf earlyHidJump;
             auto *prevHidProbe = activeProbe;
             if (sigsetjmp(earlyHidJump, 1) == 0) {
@@ -364,6 +366,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 activeProbe = prevHidProbe;
             } else {
                 activeProbe = prevHidProbe;
+                CurrentSession().appleHidSetupFaulted = true;
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                     "Early Apple HID setup trap tolerated; scene configuration continues");
             }
@@ -388,12 +391,41 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         const auto stringWithUTF8 = selector("stringWithUTF8String:");
         const auto stringImplementation = stringClass ? lookup(stringClass, "stringWithUTF8String:") : nullptr;
         using StringWithUTF8 = void *(*)(void *, void *, const char *);
-        void *configurationName = stringImplementation ?
-            reinterpret_cast<StringWithUTF8>(stringImplementation)(
-                stringClass, stringWithUTF8, "Default Configuration") : nullptr;
+        void *configurationName = nullptr;
+        void *storyboardNameFromPlist = nullptr;
+        if (stringImplementation) {
+            auto makeNS = [&](const char *s) -> void * {
+                return reinterpret_cast<StringWithUTF8>(stringImplementation)(stringClass, stringWithUTF8, s);
+            };
+            void *bundleCls = getClass("NSBundle");
+            void *mainBundle = bundleCls ? callObject(bundleCls, "mainBundle") : nullptr;
+            void *infoDict = mainBundle ? callObject(mainBundle, "infoDictionary") : nullptr;
+            if (infoDict) {
+                void *manifest = callObjects(infoDict, "objectForKey:", makeNS("UIApplicationSceneManifest"));
+                if (manifest) {
+                    void *configs = callObjects(manifest, "objectForKey:", makeNS("UISceneConfigurations"));
+                    if (configs) {
+                        void *appConfigs = callObjects(configs, "objectForKey:", makeNS("UIWindowSceneSessionRoleApplication"));
+                        if (appConfigs && callCount(appConfigs, "count") > 0) {
+                            void *firstCfg = callObject(appConfigs, "firstObject");
+                            if (firstCfg) {
+                                configurationName = callObjects(firstCfg, "objectForKey:", makeNS("UISceneConfigurationName"));
+                                storyboardNameFromPlist = callObjects(firstCfg, "objectForKey:", makeNS("UISceneStoryboardFile"));
+                            }
+                        }
+                    }
+                }
+                if (!storyboardNameFromPlist) {
+                    storyboardNameFromPlist = callObjects(infoDict, "objectForKey:", makeNS("UIMainStoryboardFile"));
+                }
+            }
+            if (!configurationName) {
+                configurationName = makeNS("Default Configuration");
+            }
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "SceneSession prerequisites: sessionClass=%{public}p uuid=%{public}p configurationName=%{public}p",
-            sessionClass, uuid, configurationName);
+            "SceneSession prerequisites: sessionClass=%{public}p uuid=%{public}p configurationName=%{public}p storyboard=%{public}p",
+            sessionClass, uuid, configurationName, storyboardNameFromPlist);
 
         if (!session && sessionClass && uuid && configurationName) {
             void *role = callObjects(stringClass, "stringWithUTF8String:",
@@ -477,7 +509,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // (BRK #0). Guard it independently of scene creation and
                     // stop retrying once an attempt has faulted.
                     auto &appleHidSetupFaulted = CurrentSession().appleHidSetupFaulted;
-                    if (!appleHidSetupFaulted && !uiSnapshot.appleHidServerActivated) {
+                    if (!appleHidSetupFaulted && !uiSnapshot.appleHidServerActivated &&
+                            CurrentSession().appleHidManagerServer.load(std::memory_order_acquire) == 0) {
                         sigjmp_buf hidSetupJump;
                         auto *prevHidProbe = activeProbe;
                         if (sigsetjmp(hidSetupJump, 1) == 0) {
@@ -705,6 +738,11 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     "BKSHIDEventDeliveryManager sharedInstance=%{public}p", bksDelivery);
                 if (fbsScene) {
                     const bool rendersLocally = InstallGuestLocalRendering(*this);
+                    InstallGuestByteCountFormatterFallback(*this);
+                    InstallGuestDateFormatterFallback(*this);
+                    InstallGuestBackgroundSessionFallback(*this);
+                    InstallGuestAppGroupContainerFallback(*this);
+                    CacheGuestStubSelectors(*this);
                     void *checkSettings = callObject(fbsScene, "settings");
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "fbsScene settings check: %{public}p", checkSettings);
                     // The pseudo scene starts without any display configuration, so
@@ -899,6 +937,24 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // can reenter FrontBoard's settings coalescing.
                     const int32_t style = CurrentSession().interfaceStyle.load(std::memory_order_acquire);
                     if (style != 0) PublishGuestInterfaceStyle(*this, fbsScene, style);
+                    {
+                        auto &sess = CurrentSession();
+                        const double safeTop = sess.g_safeTop.load(std::memory_order_acquire);
+                        const double safeLeft = sess.g_safeLeft.load(std::memory_order_acquire);
+                        const double safeBottom = sess.g_safeBottom.load(std::memory_order_acquire);
+                        const double safeRight = sess.g_safeRight.load(std::memory_order_acquire);
+                        uint32_t pw = 0, ph = 0;
+                        double logicalW = 0, logicalH = 0;
+                        if (hm_harmony_surface_get_geometry(&pw, &ph) && pw && ph) {
+                            const double scale = hm_process_display_scale(activeProcess ? activeProcess : sess.g_activeProcess);
+                            const double effScale = (scale > 0.5 && scale <= 6.0) ? scale : 3.0;
+                            logicalW = double(pw) / effScale;
+                            logicalH = double(ph) / effScale;
+                        }
+                        if (safeTop > 0 || safeBottom > 0 || safeLeft > 0 || safeRight > 0 || (logicalW > 0 && logicalH > 0)) {
+                            PublishGuestSafeArea(*this, fbsScene, safeTop, safeLeft, safeBottom, safeRight, logicalW, logicalH);
+                        }
+                    }
                     void *transitionClass = callObject(specification, "transitionContextClass");
                     void *transition = transitionClass ? callObject(transitionClass, "new") : nullptr;
                     void *actions = callObject(getClass("NSSet"), "set");
@@ -953,6 +1009,28 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         "ConnectionOptions: context=%{public}p init=%{public}s options=%{public}p",
                         context, initName ? initName : "unresolved", options);
                     uiSnapshot.connectionOptions = reinterpret_cast<uint64_t>(options);
+                    // Register our Vulkan-backed MTLDevice before scene/storyboard creation
+                    // ONLY for frameworks like Flutter (rendering_api_selection.mm) that
+                    // require MTLCreateSystemDefaultDevice() before UIWindow creation.
+                    // Leaving it unregistered for native SwiftUI/UIKit apps avoids routing
+                    // Apple private RenderBox shaders (e.g. Liquid Glass path_clear_frag_lph)
+                    // through metal2vulkan.
+                    if (getClass("FlutterEngine") || getClass("FlutterViewController") ||
+                            getClass("FlutterAppDelegate")) {
+                        sigjmp_buf mtlJump;
+                        auto *prevMtlProbe = activeProbe;
+                        if (sigsetjmp(mtlJump, 1) == 0) {
+                            activeProbe = &mtlJump;
+                            const bool mtlOk = hm_ca_renderer_register_default_metal_device();
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Early Metal device registration: ok=%{public}d", mtlOk ? 1 : 0);
+                            activeProbe = prevMtlProbe;
+                        } else {
+                            activeProbe = prevMtlProbe;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Early Metal device registration faulted; continuing");
+                        }
+                    }
                     uiSnapshot.stage = 24;
                     InstallExceptionObserver();
                     void *scene = nullptr;
@@ -1037,6 +1115,41 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             void *earlyContext = callObject(getClass("CAContext"), "localContext");
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Early local CAContext before willConnect: %{public}p", earlyContext);
+                            // If the scene configuration or Info.plist declares a Storyboard
+                            // (e.g. Flutter's Main.storyboard -> FlutterViewController), load it
+                            // and attach the window BEFORE willConnectToSession:options: just like
+                            // UIKit's real scene connection flow.
+                            void *sb = uiSnapshot.sceneConfiguration
+                                ? callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "storyboard")
+                                : nullptr;
+                            if (!sb && storyboardNameFromPlist) {
+                                void *sbCls = getClass("UIStoryboard");
+                                if (sbCls) {
+                                    sb = callObjects(sbCls, "storyboardWithName:bundle:", storyboardNameFromPlist, nullptr);
+                                }
+                            }
+                            if (sb) {
+                                void *initialVC = callObject(sb, "instantiateInitialViewController");
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Storyboard %{public}p initialVC=%{public}p", sb, initialVC);
+                                if (initialVC) {
+                                    void *winCls = getClass("UIWindow");
+                                    void *sbWin = winCls ? callObject(winCls, "alloc") : nullptr;
+                                    if (sbWin) {
+                                        sbWin = callObjects(sbWin, "initWithWindowScene:", scene);
+                                        if (sbWin) {
+                                            callObjects(sbWin, "setRootViewController:", initialVC);
+                                            if (respondsToSelector(getObjectClass(curDelegate), selector("setWindow:"))) {
+                                                callObjects(curDelegate, "setWindow:", sbWin);
+                                            }
+                                            callObject(sbWin, "makeKeyAndVisible");
+                                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                                "Attached Storyboard window %{public}p to scene %{public}p and delegate %{public}p",
+                                                sbWin, scene, curDelegate);
+                                        }
+                                    }
+                                }
+                            }
                             uiSnapshot.stage = 28;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Calling scene:willConnectToSession:options: on %{public}p", curDelegate);
@@ -1047,6 +1160,67 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Invoking scene delegate directly on the main guest thread");
                             callObjects(curDelegate, "scene:willConnectToSession:options:", scene, session, options);
+                        } else if (!hasExistingWindow && !curDelegate) {
+                            // Classic pre-UIScene UIKit app (no UIApplicationSceneManifest / UISceneDelegate):
+                            // load UIMainStoryboardFile (if declared) and invoke UIApplicationDelegate launch callbacks.
+                            void *appDel = callObject(application, "delegate");
+                            if (appDel) {
+                                uiSnapshot.stage = 28;
+                                void *appDelCls = getObjectClass(appDel);
+                                if (storyboardNameFromPlist) {
+                                    void *existingAppWin = respondsToSelector(appDelCls, selector("window"))
+                                        ? callObject(appDel, "window") : nullptr;
+                                    if (!existingAppWin) {
+                                        void *sbCls = getClass("UIStoryboard");
+                                        void *sb = sbCls ? callObjects(sbCls, "storyboardWithName:bundle:", storyboardNameFromPlist, nullptr) : nullptr;
+                                        void *initialVC = sb ? callObject(sb, "instantiateInitialViewController") : nullptr;
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Classic Storyboard %{public}p initialVC=%{public}p", sb, initialVC);
+                                        if (initialVC) {
+                                            void *winCls = getClass("UIWindow");
+                                            void *sbWin = winCls ? callObject(winCls, "alloc") : nullptr;
+                                            if (sbWin) {
+                                                sbWin = scene ? callObjects(sbWin, "initWithWindowScene:", scene) : callObject(sbWin, "init");
+                                                if (sbWin) {
+                                                    callObjects(sbWin, "setRootViewController:", initialVC);
+                                                    if (respondsToSelector(appDelCls, selector("setWindow:"))) {
+                                                        callObjects(appDel, "setWindow:", sbWin);
+                                                    }
+                                                    callObject(sbWin, "makeKeyAndVisible");
+                                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                                        "Attached classic Storyboard window %{public}p to appDelegate %{public}p",
+                                                        sbWin, appDel);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (respondsToSelector(appDelCls, selector("application:willFinishLaunchingWithOptions:"))) {
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Calling application:willFinishLaunchingWithOptions: on %{public}p", appDel);
+                                    callObjects(appDel, "application:willFinishLaunchingWithOptions:", application, nullptr);
+                                }
+                                if (respondsToSelector(appDelCls, selector("application:didFinishLaunchingWithOptions:"))) {
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Calling application:didFinishLaunchingWithOptions: on %{public}p", appDel);
+                                    callObjects(appDel, "application:didFinishLaunchingWithOptions:", application, nullptr);
+                                }
+                                void *win = callObject(appDel, "window");
+                                if (!win) win = callObject(application, "keyWindow");
+                                if (!win) {
+                                    void *appWins = callObject(application, "windows");
+                                    if (appWins && callCount(appWins, "count") > 0) win = callObject(appWins, "firstObject");
+                                }
+                                if (win && scene && !callObject(win, "windowScene") &&
+                                    respondsToSelector(getObjectClass(win), selector("setWindowScene:"))) {
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "Attaching classic UIWindow %{public}p to scene %{public}p", win, scene);
+                                    callObjects(win, "setWindowScene:", scene);
+                                }
+                                if (respondsToSelector(appDelCls, selector("applicationDidBecomeActive:"))) {
+                                    callObjects(appDel, "applicationDidBecomeActive:", application);
+                                }
+                            }
                         }
                         if (!rendersLocally && lookup(curDelegate, "sceneWillEnterForeground:")) {
                             callObjects(curDelegate, "sceneWillEnterForeground:", scene);
@@ -1065,9 +1239,19 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                 std::lock_guard<std::mutex> lock(owner.surface->mutex);
                                 visible = owner.surface->visible;
                             }
-                            if (PublishGuestVisibility(*this, fbsScene, visible)) {
-                                owner.sceneVisibilityTarget = fbsScene;
-                                owner.scenePublishedVisible = visible;
+                            sigjmp_buf visJump;
+                            auto *prevVisProbe = activeProbe;
+                            if (sigsetjmp(visJump, 1) == 0) {
+                                activeProbe = &visJump;
+                                if (PublishGuestVisibility(*this, fbsScene, visible)) {
+                                    owner.sceneVisibilityTarget = fbsScene;
+                                    owner.scenePublishedVisible = visible;
+                                }
+                                activeProbe = prevVisProbe;
+                            } else {
+                                activeProbe = prevVisProbe;
+                                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                    "PublishGuestVisibility faulted; continuing scene setup");
                             }
                         }
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

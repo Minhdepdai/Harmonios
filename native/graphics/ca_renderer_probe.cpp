@@ -1562,14 +1562,67 @@ void *DeviceNewLibraryURL(void *self, void *, void *url, void **)
     return MakeFacade(FacadeKind::Library, library);
 }
 
-void *DeviceNewLibraryData(void *self, void *, void *data, void **)
+void *DeviceNewLibraryData(void *self, void *, void *data, void **outError)
 {
-    const void *bytes = data ? CallObject(data, "bytes") : nullptr;
-    const uint64_t length = data ? CallUint(data, "length") : 0;
-    if (!bytes || !length) return nullptr;
-    uint64_t library = hm_metal_objc_device_new_library_with_data(Handle(self),
-        reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(length));
-    return library ? MakeFacade(FacadeKind::Library, library) : nullptr;
+    if (outError) *outError = nullptr;
+    if (!data) return nullptr;
+    const void *bytes = nullptr;
+    uint64_t length = 0;
+    void *mappedDispatchData = nullptr;
+    if (Lookup(data, "bytes") && Lookup(data, "length")) {
+        bytes = CallObject(data, "bytes");
+        length = CallUint(data, "length");
+    }
+    if ((!bytes || !length) && Renderer().runtime.dlsym) {
+        using DispatchDataCreateMap = void *(*)(void *, const void **, size_t *);
+        void *const rtlDDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+        auto mapFn = CodePointer<DispatchDataCreateMap>(reinterpret_cast<uint64_t>(
+            Renderer().runtime.dlsym(rtlDDefault, "dispatch_data_create_map")));
+        if (mapFn) {
+            const void *buf = nullptr;
+            size_t sz = 0;
+            mappedDispatchData = mapFn(data, &buf, &sz);
+            if (buf && sz) {
+                bytes = buf;
+                length = sz;
+            }
+        }
+    }
+    uint64_t library = (bytes && length)
+        ? hm_metal_objc_device_new_library_with_data(Handle(self),
+            reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(length))
+        : 0;
+    if (mappedDispatchData) CallVoid(mappedDispatchData, "release");
+    if (!library) {
+        const std::string errStr = (!bytes || !length)
+            ? "empty dispatch_data/NSData"
+            : BridgeError();
+        Log("ERROR", "DeviceNewLibraryData failed (len=" + std::to_string(length) + "): " + errStr);
+        if (outError) {
+            void *nsErrorCls = GetClass("NSError");
+            void *nsStringCls = GetClass("NSString");
+            void *nsDictCls = GetClass("NSDictionary");
+            if (nsErrorCls && nsStringCls && nsDictCls) {
+                void *domain = CallObjects(nsStringCls, "stringWithUTF8String:",
+                    const_cast<char *>("MTLLibraryErrorDomain"));
+                void *descKey = CallObjects(nsStringCls, "stringWithUTF8String:",
+                    const_cast<char *>("NSLocalizedDescription"));
+                void *descVal = CallObjects(nsStringCls, "stringWithUTF8String:",
+                    const_cast<char *>(errStr.empty() ? "Unsupported metallib" : errStr.c_str()));
+                void *info = (descKey && descVal)
+                    ? CallObjects(nsDictCls, "dictionaryWithObject:forKey:", descVal, descKey)
+                    : nullptr;
+                using ErrorWithDomain = void *(*)(void *, void *, void *, int64_t, void *);
+                if (void *imp = Lookup(nsErrorCls, "errorWithDomain:code:userInfo:")) {
+                    *outError = CodePointer<ErrorWithDomain>(reinterpret_cast<uint64_t>(imp))(
+                        nsErrorCls, Selector("errorWithDomain:code:userInfo:"), domain, 1, info);
+                }
+            }
+        }
+        return nullptr;
+    }
+    Log("INFO", "DeviceNewLibraryData loaded len=" + std::to_string(length));
+    return MakeFacade(FacadeKind::Library, library);
 }
 
 void *DeviceNewDefaultLibrary(void *self, void *)
@@ -5059,6 +5112,23 @@ extern "C" int hm_ca_renderer_probe_scene2(char *json, size_t len)
 extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len)
 {
     return RunProbeEntry(json, len, 3);
+}
+
+extern "C" bool hm_ca_renderer_register_default_metal_device()
+{
+    std::string setupError;
+    if (!EnsureEntryPoints() || !EnsureFacades() || !RegisterDefaultDevice(setupError)) {
+        if (!setupError.empty()) {
+            Log("WARN", "register_default_metal_device: " + setupError);
+        }
+        return false;
+    }
+    if (Renderer().defaultDevice && Renderer().entries.addDevice &&
+        (!Renderer().entries.createDefaultDevice || !Renderer().entries.createDefaultDevice())) {
+        Renderer().entries.addDevice(Renderer().defaultDevice);
+        Log("INFO", "Registered Harmonios Vulkan MTLDevice via MTLAddDevice");
+    }
+    return Renderer().defaultDevice != nullptr;
 }
 
 #if defined(HM_CA_APPLE_SPECIALIZATION_PROBE)

@@ -477,12 +477,18 @@ pub(super) fn write(process: &Process, frame: &TrapFrame) -> Option<Result<u64, 
 
 pub(super) fn fcntl(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
     let guest = u32::try_from(frame.arguments[0]).ok()?;
+    if process.ordinary_kqueue.contains(guest) {
+        return None;
+    }
     match process.files.kind(guest) {
         Some(DescriptorKind::Socket) => {}
         Some(DescriptorKind::File) => return None,
         None => return Some(Err(EBADF)),
     }
     let command = frame.arguments[1] as u32;
+    if matches!(command, 1 | 2) {
+        return Some(Ok(0));
+    }
     if !matches!(command, 3 | 4) {
         // TODO: socket-specific Darwin fcntl commands beyond F_GETFL/F_SETFL.
         return Some(Err(ENOTSUP));

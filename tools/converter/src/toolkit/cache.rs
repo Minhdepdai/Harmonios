@@ -587,6 +587,39 @@ pub fn value_witness_export(c: &CacheSet, path: &str, name: &str) -> Result<u64>
     location(c, address, 88)?;
     Ok(offset)
 }
+pub(crate) fn find_image<'a>(
+    c: &'a CacheSet,
+    path: &str,
+) -> Option<&'a harmonios_runtime::cache::CachedImage> {
+    if let Some(img) = c.images.iter().find(|i| i.path == path) {
+        return Some(img);
+    }
+    if let Some(stem) = path
+        .strip_prefix("/usr/lib/swift/libswift")
+        .and_then(|s| s.strip_suffix(".dylib"))
+    {
+        let candidates = [
+            format!("/System/Library/Frameworks/{stem}.framework/{stem}"),
+            format!("/System/Library/PrivateFrameworks/{stem}.framework/{stem}"),
+            match stem {
+                "Dispatch" => "/usr/lib/system/libdispatch.dylib".to_string(),
+                "ObjectiveC" => "/usr/lib/libobjc.A.dylib".to_string(),
+                "Darwin" | "os" => "/usr/lib/libSystem.B.dylib".to_string(),
+                "UIKit" => "/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore".to_string(),
+                _ => String::new(),
+            },
+        ];
+        for cand in &candidates {
+            if !cand.is_empty() {
+                if let Some(img) = c.images.iter().find(|i| i.path == *cand) {
+                    return Some(img);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve(
     c: &CacheSet,
     path: &str,
@@ -600,10 +633,7 @@ fn resolve(
     if !seen.insert((path.into(), symbol.into())) {
         return Ok(None);
     }
-    let header = c
-        .images
-        .iter()
-        .find(|i| i.path == path)
+    let header = find_image(c, path)
         .ok_or_else(|| format!("missing cache image: {path}"))?
         .address;
     let i = image(c, header)?;

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "scene.h"
 
 namespace hm::probe {
 
@@ -6,6 +7,23 @@ extern "C" uint64_t hm_scene_probe_from_guest()
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     GuestX18Guard x18Guard;
+    if (earlyHooksPending) {
+        earlyHooksPending = false;
+        auto *previousProbe = activeProbe;
+        const bool previousInspecting = inspectingUiSnapshot;
+        sigjmp_buf hookJump;
+        if (sigsetjmp(hookJump, 1) == 0) {
+            activeProbe = &hookJump;
+            inspectingUiSnapshot = true;
+            InstallGuestEarlyRuntimeHooks();
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                "Early runtime hooks faulted; continuing UIApplicationMain");
+        }
+        activeProbe = previousProbe;
+        inspectingUiSnapshot = previousInspecting;
+        return sceneResumePc;
+    }
     auto *previousProbe = activeProbe;
     const bool previousInspecting = inspectingUiSnapshot;
     const auto previousSignal = caughtSignal;

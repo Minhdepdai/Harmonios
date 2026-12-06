@@ -1,8 +1,8 @@
 //! Bounded chained-pointer decoding and relocation planning for dyld bootstrap.
 //! No dependency loading or Objective-C/Swift initialization occurs here.
-use super::{range, string, u32le, u64le, Image};
+use super::{range, string, u32le, u64le, DyldInfoData, Image};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -218,6 +218,9 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
         ..Default::default()
     };
     let Some(command) = &image.chained_fixups_data else {
+        if let Some(dyld_info) = &image.legacy_dyld_info_data {
+            return parse_legacy_dyld_info(bytes, image, dyld_info, base);
+        }
         return Ok(plan);
     };
     let file = range(bytes, image.slice_offset, image.slice_size)?;
@@ -340,6 +343,309 @@ pub fn parse(bytes: &[u8], image: &Image) -> Result<Plan, String> {
     Ok(plan)
 }
 
+fn read_uleb128(data: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *data.get(*pos).ok_or("truncated uleb128")?;
+        *pos += 1;
+        let slice = (byte & 0x7f) as u64;
+        if shift >= 64 || (shift == 63 && slice > 1) {
+            return Err("uleb128 overflow".into());
+        }
+        result |= slice << shift;
+        if byte & 0x80 == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+}
+
+fn read_sleb128(data: &[u8], pos: &mut usize) -> Result<i64, String> {
+    let mut result = 0i64;
+    let mut shift = 0u32;
+    let mut byte;
+    loop {
+        byte = *data.get(*pos).ok_or("truncated sleb128")?;
+        *pos += 1;
+        if shift >= 64 {
+            return Err("sleb128 overflow".into());
+        }
+        result |= ((byte & 0x7f) as i64) << shift;
+        shift += 7;
+        if byte & 0x80 == 0 {
+            break;
+        }
+    }
+    if shift < 64 && (byte & 0x40) != 0 {
+        result |= !0i64 << shift;
+    }
+    Ok(result)
+}
+
+fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String, String> {
+    let tail = data.get(*pos..).ok_or("truncated bind symbol")?;
+    let end = tail
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("unterminated bind symbol")?;
+    let s = String::from_utf8(tail[..end].to_vec()).map_err(|_| "invalid UTF-8 bind symbol")?;
+    *pos += end + 1;
+    Ok(s)
+}
+
+fn parse_legacy_dyld_info(
+    bytes: &[u8],
+    image: &Image,
+    info: &DyldInfoData,
+    base: u64,
+) -> Result<Plan, String> {
+    let file = range(bytes, image.slice_offset, image.slice_size)?;
+    let mut plan = Plan {
+        preferred_base: base,
+        ..Default::default()
+    };
+    let mut slot_index: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut import_index: BTreeMap<(i32, String, bool), usize> = BTreeMap::new();
+
+    let mut intern_import = |plan: &mut Plan, ordinal: i32, name: String, weak: bool| -> Result<usize, String> {
+        if ordinal > image.dependencies.len() as i32 || ordinal < -3 {
+            return Err(format!("legacy bind has invalid library ordinal {ordinal}"));
+        }
+        let key = (ordinal, name, weak);
+        if let Some(&idx) = import_index.get(&key) {
+            return Ok(idx);
+        }
+        let idx = plan.imports.len();
+        plan.imports.push(Import {
+            library_ordinal: key.0,
+            name: key.1.clone(),
+            weak: key.2,
+            addend: 0,
+        });
+        import_index.insert(key, idx);
+        Ok(idx)
+    };
+
+    // 1. Decode REBASE opcodes
+    if info.rebase.size > 0 {
+        let stream = range(file, info.rebase.file_offset as usize, info.rebase.size as usize)?;
+        let mut pos = 0usize;
+        let mut kind = 0u8;
+        let mut seg_idx = 0usize;
+        let mut seg_off = 0u64;
+        let mut emit_rebase = |seg_idx: usize, seg_off: u64, kind: u8| -> Result<(), String> {
+            if kind != 1 {
+                return Err(format!("unsupported legacy rebase type {kind}"));
+            }
+            let seg = image
+                .segments
+                .get(seg_idx)
+                .ok_or("legacy rebase segment out of range")?;
+            if seg_off.checked_add(8).filter(|&e| e <= seg.file_size).is_none() {
+                return Err("legacy rebase escapes segment file bytes".into());
+            }
+            let vm_offset = seg
+                .vm_address
+                .checked_sub(base)
+                .and_then(|s| s.checked_add(seg_off))
+                .ok_or("legacy rebase vm_offset overflow")?;
+            let file_offset = seg.file_offset + seg_off;
+            let raw = u64le(file, file_offset as usize)?;
+            let high8 = (raw >> 56) as u8;
+            let addr = raw & 0x00ff_ffff_ffff_ffff;
+            let offset = addr
+                .checked_sub(base)
+                .ok_or("legacy rebase target below image")?;
+            if !image.segments.iter().any(|s| {
+                s.protection != 0 && addr >= s.vm_address && addr <= s.vm_address + s.vm_size
+            }) {
+                return Err("legacy rebase target outside mapped image".into());
+            }
+            if plan.fixups.len() >= 1_000_000 {
+                return Err("excessive legacy fixup locations".into());
+            }
+            let fixup = Fixup {
+                vm_offset,
+                file_offset,
+                original: raw,
+                target: Target::Rebase { offset, high8 },
+                authentication: None,
+            };
+            if let Some(&idx) = slot_index.get(&vm_offset) {
+                plan.fixups[idx] = fixup;
+            } else {
+                let idx = plan.fixups.len();
+                plan.fixups.push(fixup);
+                slot_index.insert(vm_offset, idx);
+            }
+            Ok(())
+        };
+
+        while pos < stream.len() {
+            let b = stream[pos];
+            pos += 1;
+            let op = b & 0xf0;
+            let imm = b & 0x0f;
+            match op {
+                0x00 => break,
+                0x10 => kind = imm,
+                0x20 => {
+                    seg_idx = imm as usize;
+                    seg_off = read_uleb128(stream, &mut pos)?;
+                }
+                0x30 => seg_off = seg_off.wrapping_add(read_uleb128(stream, &mut pos)?),
+                0x40 => seg_off = seg_off.wrapping_add((imm as u64) * 8),
+                0x50 => {
+                    for _ in 0..imm {
+                        emit_rebase(seg_idx, seg_off, kind)?;
+                        seg_off = seg_off.wrapping_add(8);
+                    }
+                }
+                0x60 => {
+                    let count = read_uleb128(stream, &mut pos)?;
+                    for _ in 0..count {
+                        emit_rebase(seg_idx, seg_off, kind)?;
+                        seg_off = seg_off.wrapping_add(8);
+                    }
+                }
+                0x70 => {
+                    emit_rebase(seg_idx, seg_off, kind)?;
+                    let skip = read_uleb128(stream, &mut pos)?;
+                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                }
+                0x80 => {
+                    let count = read_uleb128(stream, &mut pos)?;
+                    let skip = read_uleb128(stream, &mut pos)?;
+                    for _ in 0..count {
+                        emit_rebase(seg_idx, seg_off, kind)?;
+                        seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                    }
+                }
+                _ => return Err(format!("unsupported legacy rebase opcode {op:#x}")),
+            }
+        }
+    }
+
+    // 2. Decode BIND and LAZY_BIND opcodes
+    for (region, is_lazy) in [(&info.bind, false), (&info.lazy_bind, true)] {
+        if region.size == 0 {
+            continue;
+        }
+        let stream = range(file, region.file_offset as usize, region.size as usize)?;
+        let mut pos = 0usize;
+        let mut ordinal = 0i32;
+        let mut symbol = String::new();
+        let mut weak = false;
+        let mut kind = 1u8;
+        let mut addend = 0i64;
+        let mut seg_idx = 0usize;
+        let mut seg_off = 0u64;
+
+        while pos < stream.len() {
+            let b = stream[pos];
+            pos += 1;
+            let op = b & 0xf0;
+            let imm = b & 0x0f;
+            let mut do_bind = |plan: &mut Plan, seg_idx: usize, seg_off: u64| -> Result<(), String> {
+                if kind != 1 {
+                    return Err(format!("unsupported legacy bind type {kind}"));
+                }
+                let seg = image
+                    .segments
+                    .get(seg_idx)
+                    .ok_or("legacy bind segment out of range")?;
+                if seg_off.checked_add(8).filter(|&e| e <= seg.file_size).is_none() {
+                    return Err("legacy bind escapes segment file bytes".into());
+                }
+                let vm_offset = seg
+                    .vm_address
+                    .checked_sub(base)
+                    .and_then(|s| s.checked_add(seg_off))
+                    .ok_or("legacy bind vm_offset overflow")?;
+                let file_offset = seg.file_offset + seg_off;
+                let raw = u64le(file, file_offset as usize)?;
+                let import = intern_import(plan, ordinal, symbol.clone(), weak)?;
+                let fixup = Fixup {
+                    vm_offset,
+                    file_offset,
+                    original: raw,
+                    target: Target::Bind { import, addend },
+                    authentication: None,
+                };
+                if let Some(&idx) = slot_index.get(&vm_offset) {
+                    plan.fixups[idx] = fixup;
+                } else {
+                    if plan.fixups.len() >= 1_000_000 {
+                        return Err("excessive legacy fixup locations".into());
+                    }
+                    let idx = plan.fixups.len();
+                    plan.fixups.push(fixup);
+                    slot_index.insert(vm_offset, idx);
+                }
+                Ok(())
+            };
+
+            match op {
+                0x00 => {
+                    if !is_lazy {
+                        break;
+                    }
+                    ordinal = 0;
+                    symbol.clear();
+                    weak = false;
+                    kind = 1;
+                    addend = 0;
+                }
+                0x10 => ordinal = imm as i32,
+                0x20 => ordinal = read_uleb128(stream, &mut pos)? as i32,
+                0x30 => {
+                    ordinal = if imm == 0 {
+                        0
+                    } else {
+                        ((0xf0u8 | imm) as i8) as i32
+                    };
+                }
+                0x40 => {
+                    weak = (imm & 1) != 0;
+                    symbol = read_cstr(stream, &mut pos)?;
+                }
+                0x50 => kind = imm,
+                0x60 => addend = read_sleb128(stream, &mut pos)?,
+                0x70 => {
+                    seg_idx = imm as usize;
+                    seg_off = read_uleb128(stream, &mut pos)?;
+                }
+                0x80 => seg_off = seg_off.wrapping_add(read_uleb128(stream, &mut pos)?),
+                0x90 => {
+                    do_bind(&mut plan, seg_idx, seg_off)?;
+                    seg_off = seg_off.wrapping_add(8);
+                }
+                0xa0 => {
+                    do_bind(&mut plan, seg_idx, seg_off)?;
+                    let skip = read_uleb128(stream, &mut pos)?;
+                    seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                }
+                0xb0 => {
+                    do_bind(&mut plan, seg_idx, seg_off)?;
+                    seg_off = seg_off.wrapping_add(8).wrapping_add((imm as u64) * 8);
+                }
+                0xc0 => {
+                    let count = read_uleb128(stream, &mut pos)?;
+                    let skip = read_uleb128(stream, &mut pos)?;
+                    for _ in 0..count {
+                        do_bind(&mut plan, seg_idx, seg_off)?;
+                        seg_off = seg_off.wrapping_add(8).wrapping_add(skip);
+                    }
+                }
+                _ => return Err(format!("unsupported legacy bind opcode {op:#x}")),
+            }
+        }
+    }
+
+    Ok(plan)
+}
+
 impl Plan {
     /// Resolve all pointers before any writes. Missing imports and PAC support fail atomically.
     pub fn resolve(
@@ -388,5 +694,163 @@ impl Plan {
             writes.push((fixup.vm_offset, value));
         }
         Ok(writes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macho::{DyldInfoData, Image, LinkeditData, Segment};
+
+    #[test]
+    fn legacy_dyld_info_decodes_rebase_bind_and_lazy_bind() {
+        // Synthetic image with __TEXT (0x1_0000_0000..0x1_0000_4000) and
+        // __DATA (0x1_0000_4000..0x1_0000_8000), plus __LINKEDIT opcodes.
+        let mut file = vec![0u8; 0x9000];
+        let base = 0x1_0000_0000u64;
+        // Put two raw pointers in __DATA at offset 0x4000 and 0x4008 for rebase.
+        file[0x4000..0x4008].copy_from_slice(&(base + 0x1234).to_le_bytes());
+        file[0x4008..0x4010].copy_from_slice(&((0xab_u64 << 56) | (base + 0x2000)).to_le_bytes());
+
+        // Rebase opcodes at file offset 0x8000:
+        // SET_TYPE_IMM(POINTER=1), SET_SEGMENT_AND_OFFSET_ULEB(seg=1, off=0),
+        // DO_REBASE_IMM_TIMES(2), DONE
+        let rebase_ops: &[u8] = &[0x11, 0x21, 0x00, 0x52, 0x00];
+        file[0x8000..0x8000 + rebase_ops.len()].copy_from_slice(rebase_ops);
+
+        // Bind opcodes at file offset 0x8100:
+        // SET_DYLIB_ORDINAL_IMM(1), SET_SYMBOL_TRAILING_FLAGS_IMM(0, "_objc_msgSend\0"),
+        // SET_TYPE_IMM(1), SET_SEGMENT_AND_OFFSET_ULEB(seg=1, off=0x10),
+        // DO_BIND, DONE
+        let mut bind_ops = vec![0x11, 0x40];
+        bind_ops.extend_from_slice(b"_objc_msgSend\0");
+        bind_ops.extend_from_slice(&[0x51, 0x71, 0x10, 0x90, 0x00]);
+        file[0x8100..0x8100 + bind_ops.len()].copy_from_slice(&bind_ops);
+
+        // Lazy bind opcodes at file offset 0x8200:
+        // SET_SEGMENT_AND_OFFSET_ULEB(seg=1, off=0x18), SET_DYLIB_ORDINAL_IMM(2),
+        // SET_SYMBOL_TRAILING_FLAGS_IMM(0, "_malloc\0"), DO_BIND, DONE
+        let mut lazy_ops = vec![0x71, 0x18, 0x12, 0x40];
+        lazy_ops.extend_from_slice(b"_malloc\0");
+        lazy_ops.extend_from_slice(&[0x90, 0x00]);
+        file[0x8200..0x8200 + lazy_ops.len()].copy_from_slice(&lazy_ops);
+
+        let image = Image {
+            architecture: "arm64",
+            cpu_subtype: 0,
+            file_type: 2,
+            slice_offset: 0,
+            slice_size: file.len(),
+            entry_file_offset: Some(0x1000),
+            entry_vm_address: Some(base + 0x1000),
+            entry_command: Some("LC_MAIN"),
+            flags: 0,
+            mapped_vm_span: 0x8000,
+            interpreter: None,
+            minimum_os: Some("12.0.0".into()),
+            platform: Some(2),
+            encrypted: false,
+            chained_fixups: false,
+            chained_fixups_data: None,
+            exports_trie: false,
+            legacy_dyld_info: true,
+            legacy_dyld_info_data: Some(DyldInfoData {
+                rebase: LinkeditData {
+                    file_offset: 0x8000,
+                    size: rebase_ops.len() as u32,
+                },
+                bind: LinkeditData {
+                    file_offset: 0x8100,
+                    size: bind_ops.len() as u32,
+                },
+                weak_bind: LinkeditData {
+                    file_offset: 0,
+                    size: 0,
+                },
+                lazy_bind: LinkeditData {
+                    file_offset: 0x8200,
+                    size: lazy_ops.len() as u32,
+                },
+                export: LinkeditData {
+                    file_offset: 0,
+                    size: 0,
+                },
+            }),
+            segments: vec![
+                Segment {
+                    name: "__TEXT".into(),
+                    vm_address: base,
+                    vm_size: 0x4000,
+                    file_offset: 0,
+                    file_size: 0x4000,
+                    protection: 5,
+                },
+                Segment {
+                    name: "__DATA".into(),
+                    vm_address: base + 0x4000,
+                    vm_size: 0x4000,
+                    file_offset: 0x4000,
+                    file_size: 0x4000,
+                    protection: 3,
+                },
+            ],
+            sections: vec![],
+            dependencies: vec![
+                crate::macho::Dependency {
+                    path: "/usr/lib/libobjc.A.dylib".into(),
+                    weak: false,
+                    reexport: false,
+                },
+                crate::macho::Dependency {
+                    path: "/usr/lib/libSystem.B.dylib".into(),
+                    weak: false,
+                    reexport: false,
+                },
+            ],
+            rpaths: vec![],
+            undefined_symbols: vec![],
+        };
+
+        let plan = parse(&file, &image).expect("legacy dyld info should parse");
+        assert_eq!(plan.preferred_base, base);
+        assert_eq!(plan.imports.len(), 2);
+        assert_eq!(plan.imports[0].name, "_objc_msgSend");
+        assert_eq!(plan.imports[0].library_ordinal, 1);
+        assert_eq!(plan.imports[1].name, "_malloc");
+        assert_eq!(plan.imports[1].library_ordinal, 2);
+        assert_eq!(plan.fixups.len(), 4);
+
+        assert_eq!(plan.fixups[0].vm_offset, 0x4000);
+        assert!(matches!(
+            plan.fixups[0].target,
+            Target::Rebase {
+                offset: 0x1234,
+                high8: 0
+            }
+        ));
+        assert_eq!(plan.fixups[1].vm_offset, 0x4008);
+        assert!(matches!(
+            plan.fixups[1].target,
+            Target::Rebase {
+                offset: 0x2000,
+                high8: 0xab
+            }
+        ));
+        assert_eq!(plan.fixups[2].vm_offset, 0x4010);
+        assert!(matches!(
+            plan.fixups[2].target,
+            Target::Bind {
+                import: 0,
+                addend: 0
+            }
+        ));
+        assert_eq!(plan.fixups[3].vm_offset, 0x4018);
+        assert!(matches!(
+            plan.fixups[3].target,
+            Target::Bind {
+                import: 1,
+                addend: 0
+            }
+        ));
     }
 }

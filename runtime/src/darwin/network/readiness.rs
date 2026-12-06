@@ -344,10 +344,17 @@ pub(crate) fn socket_readiness(
     guest: u32,
     events: u32,
 ) -> Result<(u32, i64), u32> {
-    let host = host_socket(process, guest as u64)?;
+    let host_lease = match host_socket(process, guest as u64) {
+        Ok(h) => h,
+        Err(super::ENOTSOCK) => process
+            .files
+            .lease(guest, process.host_context, process.close)
+            .ok_or(EBADF)?,
+        Err(err) => return Err(err),
+    };
     let callback = process.net_poll.ok_or(ENOSYS)?;
     let mut record = HmNetPollFd {
-        descriptor: host.host(),
+        descriptor: host_lease.host(),
         events: input_events(events)?,
         ..Default::default()
     };

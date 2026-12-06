@@ -107,6 +107,28 @@ impl MigSubsystem for HostSubsystem {
                             complex: false,
                         })
                     }
+                    12 => {
+                        // HOST_PREFERRED_USER_ARCH (2 words: cpu_type=ARM64, cpu_subtype=ALL)
+                        let size = if count >= 2 { 48 } else { 36 };
+                        if (a[6] as u32) < size {
+                            return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                        }
+                        let mut reply = [0u8; 72];
+                        reply[24..32].copy_from_slice(&NDR);
+                        if count < 2 {
+                            MigEncoder::write_word(&mut reply, 32, 5);
+                        } else {
+                            MigEncoder::write_word(&mut reply, 32, 0);
+                            MigEncoder::write_word(&mut reply, 36, 2);
+                            MigEncoder::write_word(&mut reply, 40, 0x0100_000c); // CPU_TYPE_ARM64
+                            MigEncoder::write_word(&mut reply, 44, 0);           // CPU_SUBTYPE_ARM64_ALL
+                        }
+                        Some(MigReply::Buffer {
+                            bytes: reply,
+                            size: size as usize,
+                            complex: false,
+                        })
+                    }
                     5 => {
                         // HOST_PRIORITY_INFO (8 words)
                         let size = if count >= 8 { 72 } else { 36 };
@@ -219,6 +241,44 @@ impl MigSubsystem for HostSubsystem {
                 })
             }
             _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::darwin::{Process, TrapFrame};
+
+    #[test]
+    fn host_info_preferred_user_arch_returns_arm64() {
+        let process = Process::new(100, 1, 2);
+        let mut raw = [0u8; 40];
+        raw[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        raw[4..8].copy_from_slice(&40u32.to_le_bytes());
+        raw[8..12].copy_from_slice(&0x303u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&0x203u32.to_le_bytes());
+        raw[20..24].copy_from_slice(&200u32.to_le_bytes());
+        raw[24..32].copy_from_slice(&NDR);
+        raw[32..36].copy_from_slice(&12u32.to_le_bytes()); // HOST_PREFERRED_USER_ARCH
+        raw[36..40].copy_from_slice(&2u32.to_le_bytes()); // count
+        let req = MachMessage::parse(&raw).expect("valid mach message");
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [0, 0x2_0000_0003, (40 << 32) | 0x1513, 0, 200 << 32, 0, 128, 0],
+            ..Default::default()
+        };
+        let reply = HostSubsystem.dispatch(&process, &frame, &req).expect("reply");
+        match reply {
+            MigReply::Buffer { bytes, size, complex } => {
+                assert!(!complex);
+                assert_eq!(size, 48);
+                assert_eq!(u32::from_le_bytes(bytes[32..36].try_into().unwrap()), 0);
+                assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 2);
+                assert_eq!(u32::from_le_bytes(bytes[40..44].try_into().unwrap()), 0x0100_000c);
+                assert_eq!(u32::from_le_bytes(bytes[44..48].try_into().unwrap()), 0);
+            }
+            other => panic!("unexpected reply: {other:?}"),
         }
     }
 }

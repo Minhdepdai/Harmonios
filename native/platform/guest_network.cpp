@@ -305,8 +305,7 @@ extern "C" uint32_t hm_guest_net_poll(const void *, HmNetPollFd *items,
             (revents & (kDarwinPollIn | kDarwinPollErr | kDarwinPollHup))) {
             int available = 0;
             if (ioctl(items[index].descriptor, FIONREAD, &available) != 0) {
-                *ready_count = 0;
-                return HmDarwinError(errno);
+                available = (revents & kDarwinPollIn) ? 1 : 0;
             }
             items[index].data = available;
         }

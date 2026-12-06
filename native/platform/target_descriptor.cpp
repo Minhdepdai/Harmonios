@@ -45,6 +45,13 @@ const HmTargetDescriptor descriptor {
     HM_TARGET_OBJC_CACHE_UUID,
     HM_TARGET_OBJC_POINTERS,
     HM_TARGET_OBJC_POINTER_COUNT,
+#ifdef HM_TARGET_EMBEDDED_DYLIB_COUNT
+    HM_TARGET_EMBEDDED_DYLIBS,
+    HM_TARGET_EMBEDDED_DYLIB_COUNT,
+#else
+    nullptr,
+    0,
+#endif
 };
 }
 

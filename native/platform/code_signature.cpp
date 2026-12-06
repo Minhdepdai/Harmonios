@@ -10,6 +10,9 @@
 
 namespace {
 constexpr uint32_t MachMagic64 = 0xfeedfacf;
+constexpr uint32_t FatMagic = 0xcafebabe;
+constexpr uint32_t FatCigam = 0xbebafeca;
+constexpr uint32_t CpuTypeArm64 = 0x0100000c;
 constexpr uint32_t CodeSignatureCommand = 0x1d;
 constexpr uint32_t EmbeddedSignatureMagic = 0xfade0cc0;
 constexpr uint32_t XmlEntitlementsMagic = 0xfade7171;
@@ -42,16 +45,47 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
     if (fd < 0) return "code-signature-open-failed";
     struct stat info {};
     uint8_t header[32] {};
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size < 32 || !ReadAt(fd, 0, header, sizeof(header)) ||
-        Le32(header) != MachMagic64) {
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size < 32 || !ReadAt(fd, 0, header, sizeof(header))) {
+        close(fd); return "code-signature-mach-o-header-invalid";
+    }
+    uint64_t sliceOffset = 0;
+    uint64_t sliceSize = static_cast<uint64_t>(info.st_size);
+    const uint32_t rawMagic = Le32(header);
+    if (rawMagic == FatCigam || rawMagic == FatMagic) {
+        const uint32_t nfat = Be32(header + 4);
+        if (nfat == 0 || nfat > 16 || 8ULL + uint64_t(nfat) * 20ULL > sliceSize) {
+            close(fd); return "code-signature-mach-o-header-invalid";
+        }
+        std::vector<uint8_t> arches(nfat * 20);
+        if (!ReadAt(fd, 8, arches.data(), arches.size())) {
+            close(fd); return "code-signature-mach-o-header-invalid";
+        }
+        bool foundArm64 = false;
+        for (uint32_t i = 0; i < nfat; ++i) {
+            const uint8_t *entry = arches.data() + i * 20;
+            const uint32_t cpuType = Be32(entry);
+            const uint32_t off = Be32(entry + 8);
+            const uint32_t sz = Be32(entry + 12);
+            if (cpuType == CpuTypeArm64 && sz >= 32 && uint64_t(off) + uint64_t(sz) <= sliceSize) {
+                sliceOffset = off;
+                sliceSize = sz;
+                foundArm64 = true;
+                break;
+            }
+        }
+        if (!foundArm64 || !ReadAt(fd, sliceOffset, header, sizeof(header))) {
+            close(fd); return "code-signature-mach-o-header-invalid";
+        }
+    }
+    if (Le32(header) != MachMagic64) {
         close(fd); return "code-signature-mach-o-header-invalid";
     }
     const uint32_t commands = Le32(header + 16), commandBytes = Le32(header + 20);
-    if (commands == 0 || commands > 4096 || commandBytes > MaxCommandBytes || commandBytes > uint64_t(info.st_size) - 32) {
+    if (commands == 0 || commands > 4096 || commandBytes > MaxCommandBytes || commandBytes > sliceSize - 32) {
         close(fd); return "code-signature-load-command-limit";
     }
     std::vector<uint8_t> loadCommands(commandBytes);
-    if (!ReadAt(fd, 32, loadCommands.data(), loadCommands.size())) {
+    if (!ReadAt(fd, sliceOffset + 32, loadCommands.data(), loadCommands.size())) {
         close(fd); return "code-signature-load-command-read-failed";
     }
     uint32_t signatureOffset = 0, signatureSize = 0;
@@ -66,12 +100,18 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
         }
         at += size;
     }
+    if (!signatureOffset && !signatureSize) {
+        // Unsigned Mach-O (e.g. open-source IPA built with CODE_SIGNING_ALLOWED=NO).
+        // Leave entitlementsXml/entitlementsDer empty instead of failing startup.
+        close(fd);
+        return {};
+    }
     if (!signatureOffset || signatureSize < 12 || signatureSize > MaxSignatureBytes ||
-        signatureSize > uint64_t(info.st_size) || signatureOffset > uint64_t(info.st_size) - signatureSize) {
+        signatureSize > sliceSize || signatureOffset > sliceSize - signatureSize) {
         close(fd); return "code-signature-range-invalid";
     }
     std::vector<uint8_t> signature(signatureSize);
-    if (!ReadAt(fd, signatureOffset, signature.data(), signature.size())) {
+    if (!ReadAt(fd, sliceOffset + signatureOffset, signature.data(), signature.size())) {
         close(fd); return "code-signature-read-failed";
     }
     close(fd);
@@ -96,6 +136,7 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
         auto &blob = type == 5 ? image.entitlementsXml : image.entitlementsDer;
         blob.assign(signature.begin() + offset, signature.begin() + offset + length);
     }
-    if (image.entitlementsXml.empty() && image.entitlementsDer.empty()) return "code-signature-entitlements-missing";
+    // Ad-hoc signed IPAs (e.g. Feather, AppDB) legitimately carry a valid
+    // LC_CODE_SIGNATURE superblob without XML/DER entitlement blobs.
     return {};
 }

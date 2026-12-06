@@ -81,6 +81,16 @@ fn matching(bytes: &[u8]) -> Option<Matching> {
                         | b"IOPlatformExpertDevice\0"
                         | b"IOCoreSurfaceRoot"
                         | b"IOCoreSurfaceRoot\0"
+                        | b"AppleKeyStore"
+                        | b"AppleKeyStore\0"
+                        | b"AppleSEPKeyStore"
+                        | b"AppleSEPKeyStore\0"
+                        | b"AppleCredentialManager"
+                        | b"AppleCredentialManager\0"
+                        | b"IOPMrootDomain"
+                        | b"IOPMrootDomain\0"
+                        | b"AppleMobileFileIntegrity"
+                        | b"AppleMobileFileIntegrity\0"
                 ) {
                     return None;
                 }
@@ -232,7 +242,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (id == 2862 && a[5] as u32 > 2)
         || a[6] >> 32 != 0
         || a[7] != 0
-        || !(24..=512).contains(&size)
+        || !(24..=if id == 2865 { 4096 } else { 512 }).contains(&size)
     {
         return None;
     }
@@ -257,7 +267,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(0x10004002);
     }
     let (read, write) = (process.copy_in?, process.copy_out?);
-    let mut request = [0; 512];
+    let mut request = [0; 4096];
     if unsafe { read(process.host_context, a[0], request.as_mut_ptr(), size) } != 0 {
         return Some(INVALID_DATA);
     }
@@ -327,6 +337,38 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                         || quad(request, 68)? != 0
                         || quad(request, 76)? != 0
                     {
+                        return None;
+                    }
+                    let bytes = status_reply(id, local, 0xe000_02c7);
+                    if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) }
+                        != 0
+                    {
+                        return Some(0x10004008);
+                    }
+                    return Some(0);
+                }
+                // IOSurface creation (selector 0, kIOSurfaceMethodCreate):
+                // Harmonios does not back Apple kernel IOSurface objects.
+                // Return kIOReturnUnsupported so IOSurfaceCreate returns null
+                // and CoreUI / ImageIO cleanly fall back to software CGImage.
+                if selector == 0 {
+                    if word(request, 0)? != 0x1513
+                        || request.get(24..32)? != NDR
+                        || a[5] as u32 != 0
+                    {
+                        return None;
+                    }
+                    let scalar_in_cnt = word(request, 36)? as usize;
+                    if scalar_in_cnt > 16 {
+                        return None;
+                    }
+                    let inband_cnt_off = 40 + scalar_in_cnt * 8;
+                    let inband_in_cnt = word(request, inband_cnt_off)? as usize;
+                    let expected_size = inband_cnt_off
+                        .checked_add(4)?
+                        .checked_add(align(inband_in_cnt)?)?
+                        .checked_add(40)?;
+                    if size != expected_size {
                         return None;
                     }
                     let bytes = status_reply(id, local, 0xe000_02c7);
@@ -445,6 +487,21 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 if !dictionary
                     .windows(b"AGXAccelerator".len())
                     .any(|window| window == b"AGXAccelerator")
+                    && !dictionary
+                        .windows(b"AppleKeyStore".len())
+                        .any(|window| window == b"AppleKeyStore")
+                    && !dictionary
+                        .windows(b"AppleSEPKeyStore".len())
+                        .any(|window| window == b"AppleSEPKeyStore")
+                    && !dictionary
+                        .windows(b"AppleCredentialManager".len())
+                        .any(|window| window == b"AppleCredentialManager")
+                    && !dictionary
+                        .windows(b"IOPMrootDomain".len())
+                        .any(|window| window == b"IOPMrootDomain")
+                    && !dictionary
+                        .windows(b"AppleMobileFileIntegrity".len())
+                        .any(|window| window == b"AppleMobileFileIntegrity")
                 {
                     return None;
                 }
@@ -1003,6 +1060,56 @@ mod tests {
     }
 
     #[test]
+    fn io_surface_create_returns_iokit_unsupported() {
+        let mut memory = [0; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        memory.fill(0);
+        // Captured AppDB 320-byte IOConnectMethod(selector 0, kIOSurfaceMethodCreate) request.
+        let mut captured = hex(concat!(
+            "131500004001000003410000030a000000000000310b0000",
+            "000000000100000000000000010000000000000000000000",
+            "e4000000d30000000600008119000008494f537572666163",
+            "654279746573506572456c656d656e740000000020000004",
+            "02000000000000000f000008494f53757266616365576964",
+            "7468000020000004fc0000000000000010000008494f5375",
+            "72666163654865696768740020000004c200000000000000",
+            "15000008494f537572666163654279746573506572526f77",
+            "0000000020000004000200000000000015000008494f5375",
+            "7266616365506978656c466f726d61740000000020000004",
+            "3830414c000000000e000008494f537572666163654e616d",
+            "6500000006000089436f7265554900000000000000000000",
+            "0000000000000000680c0000000000000000000000000000",
+            "0000000000000000"
+        ));
+        assert_eq!(captured.len(), 320);
+        captured[8..12].copy_from_slice(&main.to_le_bytes());
+        captured[12..16].copy_from_slice(&local.to_le_bytes());
+        memory[..320].copy_from_slice(&captured);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (320 << 32) | 0x1513,
+                ((local as u64) << 32) | main as u64,
+                2865 << 32,
+                (local as u64) << 32,
+                1024,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4), Some(36));
+        assert_eq!(word(&memory, 20), Some(2965));
+        assert_eq!(word(&memory, 32), Some(0xe000_02c7));
+        // Malformed scalar count must still be rejected.
+        memory[..320].copy_from_slice(&captured);
+        put(&mut memory, 36, 99);
+        assert_eq!(message2(&process, &frame), None);
+    }
+
+    #[test]
     fn io_surface_trace_page_returns_iokit_unsupported() {
         let mut memory = [0; 1024];
         let (process, main, local, _) = setup(&mut memory);
@@ -1323,6 +1430,46 @@ mod tests {
         process.iokit.reap(&process);
         assert_eq!(used(&process), 0);
         assert!(!process.ports.has_send(wake));
+    }
+
+    #[test]
+    fn apple_keystore_matching_returns_not_found() {
+        let mut dict = Vec::new();
+        push_word(&mut dict, 0xd3);
+        push_word(&mut dict, 0x81000001);
+        text(&mut dict, 0x08000000, b"IOProviderClass\0");
+        text(&mut dict, 0x89000000, b"AppleKeyStore\0");
+        assert_eq!(dict.len(), 0x30);
+        assert_eq!(matching(&dict), Some(Matching::default()));
+
+        let mut memory = [0u8; 1024];
+        let (process, io_main, reply, _) = setup(&mut memory);
+        memory.fill(0);
+        memory[0..4].copy_from_slice(&0x1513u32.to_le_bytes());
+        memory[4..8].copy_from_slice(&0x54u32.to_le_bytes());
+        memory[8..12].copy_from_slice(&io_main.to_le_bytes());
+        memory[12..16].copy_from_slice(&reply.to_le_bytes());
+        memory[20..24].copy_from_slice(&2880u32.to_le_bytes());
+        memory[24..32].copy_from_slice(&NDR);
+        memory[32..36].copy_from_slice(&0x30u32.to_le_bytes());
+        memory[36..84].copy_from_slice(&dict);
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                0x1513 | (0x54u64 << 32),
+                u64::from(io_main) | (u64::from(reply) << 32),
+                2880u64 << 32,
+                u64::from(reply) << 32,
+                96,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), Some(2980));
+        assert_eq!(word(&memory, 32), Some(0xe000_02f0));
     }
 
     #[test]

@@ -26,7 +26,15 @@ void *AppleHidManagerForClient(void *, void *, void *token);
 void *AppleHidObserverForClient(void *, void *, void *token);
 void *CreateAppleHidDeliveryManager(GuestSceneCalls &);
 bool InstallGuestLocalRendering(GuestSceneCalls &);
+bool InstallGuestByteCountFormatterFallback(GuestSceneCalls &);
+bool InstallGuestDateFormatterFallback(GuestSceneCalls &);
+bool InstallGuestBackgroundSessionFallback(GuestSceneCalls &);
+bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &);
+void InstallGuestEarlyRuntimeHooks();
+void CacheGuestStubSelectors(GuestSceneCalls &);
 bool PublishGuestInterfaceStyle(GuestSceneCalls &, void *scene, int32_t style);
+bool PublishGuestSafeArea(GuestSceneCalls &, void *scene, double top, double left, double bottom, double right,
+    double logicalWidth, double logicalHeight);
 bool PublishGuestVisibility(GuestSceneCalls &, void *scene, bool visible);
 uint64_t AppleHidPermittedRules(void *, void *, void *token);
 void DumpGuestConnectionClass(const char *name);
@@ -55,8 +63,18 @@ struct GuestSceneCalls {
     using GetMethodImplementation = void *(*)(void *, void *);
     using UnaryMethod = void *(*)(void *, void *);
     using CountMethod = unsigned long (*)(void *, void *);
-    GetClass getClass = reinterpret_cast<GetClass>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_objc_getClass"), 0, 0));
-    GetObjectClass getObjectClass = reinterpret_cast<GetObjectClass>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_object_getClass"), 0, 0));
+    GetClass rawGetClass = reinterpret_cast<GetClass>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_objc_getClass"), 0, 0));
+    GetObjectClass rawGetObjectClass = reinterpret_cast<GetObjectClass>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_object_getClass"), 0, 0));
+    void *getClass(const char *name) const {
+        if (!rawGetClass) return nullptr;
+        SyncCurrentGuestX18();
+        return rawGetClass(name);
+    }
+    void *getObjectClass(void *object) const {
+        if (!rawGetObjectClass) return nullptr;
+        SyncCurrentGuestX18();
+        return rawGetObjectClass(object);
+    }
     using GetClassName = const char *(*)(void *);
     GetClassName getClassName = reinterpret_cast<GetClassName>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getName"), 0, 0));
     using CopyIvarList = void **(*)(void *, unsigned int *);
@@ -72,6 +90,7 @@ struct GuestSceneCalls {
         static thread_local std::unordered_map<const char *, void *> selectors;
         const auto found = selectors.find(name);
         if (found != selectors.end()) return found->second;
+        SyncCurrentGuestX18();
         auto *registered = reinterpret_cast<void *>(hm_pac_strip_data(
             reinterpret_cast<uint64_t>(registerSelector(name))));
         selectors.emplace(name, registered);
@@ -97,10 +116,12 @@ struct GuestSceneCalls {
         const Key key{cls, methodSelector};
         const auto found = cache.find(key);
         if (found != cache.end()) return found->second;
+        SyncCurrentGuestX18();
         if (!respondsToSelector(cls, methodSelector)) {
             cache.emplace(key, nullptr);
             return nullptr;
         }
+        SyncCurrentGuestX18();
         const auto implementation = getImplementation(cls, methodSelector);
         if (!implementation) {
             cache.emplace(key, nullptr);
@@ -118,38 +139,40 @@ struct GuestSceneCalls {
         if (!receiver || !cls) return nullptr;
         const auto implementation = lookupClassSelector(cls, methodSelector);
         if (!implementation) return nullptr;
+        SyncCurrentGuestX18();
         return reinterpret_cast<UnaryMethod>(implementation)(receiver, methodSelector);
     };
     unsigned long callCountFast(void *receiver, void *cls, void *methodSelector) const {
         if (!receiver || !cls) return 0;
         const auto implementation = lookupClassSelector(cls, methodSelector);
         if (!implementation) return 0;
+        SyncCurrentGuestX18();
         return reinterpret_cast<CountMethod>(implementation)(receiver, methodSelector);
     };
     void *callObject(void *receiver, const char *name) const {
         if (!receiver) return nullptr;
-        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
+        SyncCurrentGuestX18();
         return reinterpret_cast<UnaryMethod>(implementation)(receiver, methodSelector);
     };
     void *callObjects(void *receiver, const char *name, void *a0 = nullptr,
             void *a1 = nullptr, void *a2 = nullptr, void *a3 = nullptr, void *a4 = nullptr) const {
         if (!receiver) return nullptr;
-        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return nullptr;
         using ObjectMethod = void *(*)(void *, void *, void *, void *, void *, void *, void *);
+        SyncCurrentGuestX18();
         return reinterpret_cast<ObjectMethod>(implementation)(receiver, methodSelector, a0, a1, a2, a3, a4);
     };
     unsigned long callCount(void *receiver, const char *name) const {
         if (!receiver) return 0;
-        SyncCurrentGuestX18();
         const auto methodSelector = selector(name);
         const auto implementation = lookupSelector(receiver, methodSelector);
         if (!implementation) return 0;
+        SyncCurrentGuestX18();
         return reinterpret_cast<CountMethod>(implementation)(receiver, methodSelector);
     };
 

@@ -11,6 +11,9 @@ const EFAULT: u32 = 14;
 const ERANGE: u32 = 34;
 const GET_CONTAINER_PATH: u64 = 4;
 const GET_CONTAINER_EXPECTED: u64 = 67;
+const AMFI_CHECK_DYLD_POLICY_SELF: u64 = 90;
+// AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (0x1) | AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS (0x8)
+const AMFI_DYLD_ALLOW_AT_AND_FALLBACK: u64 = 0x9;
 const GUEST_ROOT: &[u8] = b"/\0";
 
 fn read_u64(bytes: &[u8], offset: usize) -> u64 {
@@ -100,12 +103,44 @@ fn get_container_path(process: &Process, arguments: u64) -> u32 {
     0
 }
 
+fn amfi_check_dyld_policy(process: &Process, policy_ptr: u64, arguments: u64) -> Option<u32> {
+    let (Some(copy_in), Some(copy_out)) = (process.copy_in, process.copy_out) else {
+        return Some(super::DARWIN_ENOSYS as u32);
+    };
+    let mut policy = [0u8; 5];
+    if policy_ptr == 0
+        || unsafe { copy_in(process.host_context, policy_ptr, policy.as_mut_ptr(), policy.len()) }
+            != 0
+        || &policy != b"AMFI\0"
+    {
+        return None;
+    }
+    let mut values = [0u8; 16];
+    if arguments == 0
+        || unsafe { copy_in(process.host_context, arguments, values.as_mut_ptr(), values.len()) }
+            != 0
+    {
+        return Some(EFAULT);
+    }
+    let output_ptr = read_u64(&values, 8);
+    if output_ptr == 0 {
+        return Some(EFAULT);
+    }
+    if let Some(error) = write_u64(process, copy_out, output_ptr, AMFI_DYLD_ALLOW_AT_AND_FALLBACK) {
+        return Some(error);
+    }
+    Some(0)
+}
+
 /// Dispatch the audited `sandbox_ms` operations. `None` identifies an
 /// unsupported operation; the caller maps that to Darwin ENOSYS.
 pub(super) fn sandbox_ms(process: &Process, frame: &TrapFrame) -> Option<u32> {
     match frame.arguments[1] {
         GET_CONTAINER_PATH => Some(get_container_path(process, frame.arguments[2])),
         GET_CONTAINER_EXPECTED => Some(get_container_expected(process, frame.arguments[2])),
+        AMFI_CHECK_DYLD_POLICY_SELF => {
+            amfi_check_dyld_policy(process, frame.arguments[0], frame.arguments[2])
+        }
         _ => None,
     }
 }
@@ -239,6 +274,24 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn amfi_dyld_policy_allows_embedded_at_paths() {
+        let mut memory = Memory(vec![0u8; 0x200]);
+        memory.0[0x80..0x85].copy_from_slice(b"AMFI\0");
+        store_u64(&mut memory, 0, 0);
+        store_u64(&mut memory, 8, BASE + 0x100);
+        let process = process(&mut memory);
+        let mut trap = TrapFrame {
+            number: 381,
+            arguments: [BASE + 0x80, AMFI_CHECK_DYLD_POLICY_SELF, BASE, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result, [0, 0]);
+        assert_eq!(trap.nzcv & super::super::CARRY, 0);
+        assert_eq!(read_u64(&memory.0, 0x100), AMFI_DYLD_ALLOW_AT_AND_FALLBACK);
     }
 
     #[test]

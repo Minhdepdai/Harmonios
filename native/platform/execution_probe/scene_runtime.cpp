@@ -1,4 +1,6 @@
 #include "scene.h"
+#include <cmath>
+#include <ctime>
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -111,6 +113,376 @@ bool InstallGuestLocalRendering(GuestSceneCalls &calls)
     return rendersLocally;
 }
 
+static void *FormatByteCountString(long long byteCount, int64_t countStyle)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    const bool binary = (countStyle == 1 /* Memory */ || countStyle == 3 /* Binary */);
+    const double base = binary ? 1024.0 : 1000.0;
+    const bool negative = byteCount < 0;
+    const double absBytes = negative ? -static_cast<double>(byteCount) : static_cast<double>(byteCount);
+    char buf[64] {};
+    if (byteCount == 0) {
+        std::snprintf(buf, sizeof(buf), "Zero KB");
+    } else if (absBytes < base) {
+        if (byteCount == 1 || byteCount == -1) {
+            std::snprintf(buf, sizeof(buf), "%s1 byte", negative ? "-" : "");
+        } else {
+            std::snprintf(buf, sizeof(buf), "%lld bytes", byteCount);
+        }
+    } else {
+        static constexpr const char *units[] = {"KB", "MB", "GB", "TB", "PB", "EB"};
+        double val = absBytes / base;
+        size_t idx = 0;
+        while (val >= base && idx + 1 < std::size(units)) {
+            val /= base;
+            ++idx;
+        }
+        const char *sign = negative ? "-" : "";
+        if (idx == 0) {
+            std::snprintf(buf, sizeof(buf), "%s%.0f %s", sign, std::round(val), units[idx]);
+        } else if (idx == 1) {
+            std::snprintf(buf, sizeof(buf), "%s%.1f %s", sign, val, units[idx]);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%s%.2f %s", sign, val, units[idx]);
+        }
+    }
+    return calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:", buf);
+}
+
+static void *GuestByteCountFormatterClassString(void *, void *, long long byteCount, int64_t countStyle)
+{
+    return FormatByteCountString(byteCount, countStyle);
+}
+
+static void *GuestByteCountFormatterInstanceString(void *self, void *, long long byteCount)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    const int64_t style = static_cast<int64_t>(calls.callCount(self, "countStyle"));
+    return FormatByteCountString(byteCount, style);
+}
+
+bool InstallGuestByteCountFormatterFallback(GuestSceneCalls &calls)
+{
+    // Foundation's NSByteCountFormatter loads format strings from
+    // Foundation.framework's localized Formatter.loctable on disk. When the
+    // minimal sysroot omits Foundation.framework resources, Foundation passes
+    // nil to -[NSPlaceholderString initWithFormat:locale:arguments:] and aborts
+    // any app that formats file sizes (e.g. Filza listing regular files).
+    void *formatterClass = calls.getClass("NSByteCountFormatter");
+    if (!formatterClass) return false;
+    void *bundle = calls.callObjects(calls.getClass("NSBundle"), "bundleForClass:", formatterClass);
+    if (bundle) {
+        void *resName = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+            const_cast<char *>("Formatter"));
+        void *resType = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+            const_cast<char *>("loctable"));
+        if (resName && resType && calls.callObjects(bundle, "pathForResource:ofType:", resName, resType)) {
+            return true; // Real Foundation.framework localization bundle is present.
+        }
+    }
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return false;
+
+    void *meta = calls.getObjectClass(formatterClass);
+    bool installed = false;
+    if (void *m = meta ? getMethod(meta, calls.selector("stringFromByteCount:countStyle:")) : nullptr) {
+        setImplementation(m, reinterpret_cast<void *>(GuestByteCountFormatterClassString));
+        installed = true;
+    }
+    if (void *m = getMethod(formatterClass, calls.selector("stringFromByteCount:"))) {
+        setImplementation(m, reinterpret_cast<void *>(GuestByteCountFormatterInstanceString));
+        installed = true;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Installed NSByteCountFormatter fallback guest=%{public}llu installed=%{public}d",
+        (unsigned long long)CurrentSession().logicalPid, int(installed));
+    return installed;
+}
+
+static void *FormatDateFallbackString(GuestSceneCalls &calls, void *date, int64_t dateStyle, int64_t timeStyle)
+{
+    if (!date) return nullptr;
+    using IntervalFn = double (*)(void *, void *);
+    const auto intervalImp = reinterpret_cast<IntervalFn>(calls.lookup(date, "timeIntervalSince1970"));
+    if (!intervalImp) return nullptr;
+    SyncCurrentGuestX18();
+    const double seconds = intervalImp(date, calls.selector("timeIntervalSince1970"));
+    if (!std::isfinite(seconds)) return nullptr;
+    const time_t epoch = static_cast<time_t>(std::floor(seconds));
+    struct tm localTm {};
+    if (!localtime_r(&epoch, &localTm)) return nullptr;
+    const char *dateFmt = "";
+    switch (dateStyle) {
+        case 1: dateFmt = "%Y/%m/%d"; break;       // NSDateFormatterShortStyle
+        case 2: dateFmt = "%b %d, %Y"; break;      // NSDateFormatterMediumStyle
+        case 3: dateFmt = "%B %d, %Y"; break;      // NSDateFormatterLongStyle
+        case 4: dateFmt = "%A, %B %d, %Y"; break;  // NSDateFormatterFullStyle
+        default: dateFmt = ""; break;
+    }
+    const char *timeFmt = "";
+    switch (timeStyle) {
+        case 1: timeFmt = "%H:%M"; break;          // NSDateFormatterShortStyle
+        case 2: timeFmt = "%H:%M:%S"; break;       // NSDateFormatterMediumStyle
+        case 3:
+        case 4: timeFmt = "%H:%M:%S %Z"; break;    // Long / Full
+        default: timeFmt = ""; break;
+    }
+    char fmt[64] {};
+    if (dateFmt[0] && timeFmt[0]) {
+        std::snprintf(fmt, sizeof(fmt), "%s %s", dateFmt, timeFmt);
+    } else if (dateFmt[0]) {
+        std::snprintf(fmt, sizeof(fmt), "%s", dateFmt);
+    } else if (timeFmt[0]) {
+        std::snprintf(fmt, sizeof(fmt), "%s", timeFmt);
+    } else {
+        std::snprintf(fmt, sizeof(fmt), "%s", "%Y-%m-%d %H:%M");
+    }
+    char buf[128] {};
+    if (std::strftime(buf, sizeof(buf), fmt, &localTm) == 0) {
+        std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+            localTm.tm_year + 1900, localTm.tm_mon + 1, localTm.tm_mday);
+    }
+    return calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:", buf);
+}
+
+static void *GuestDateFormatterStringFromDate(void *self, void *cmd, void *date)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origDateFormatterStringFromDate.load(std::memory_order_acquire);
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *, void *);
+        SyncCurrentGuestX18();
+        void *res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, cmd, date);
+        if (res || !date) return res;
+    }
+    if (!date) return nullptr;
+    GuestSceneCalls calls;
+    const int64_t dateStyle = static_cast<int64_t>(calls.callCount(self, "dateStyle"));
+    const int64_t timeStyle = static_cast<int64_t>(calls.callCount(self, "timeStyle"));
+    return FormatDateFallbackString(calls, date, dateStyle, timeStyle);
+}
+
+static void *GuestDateFormatterLocalizedString(void *self, void *cmd, void *date, int64_t dateStyle, int64_t timeStyle)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origDateFormatterLocalizedString.load(std::memory_order_acquire);
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *, void *, int64_t, int64_t);
+        SyncCurrentGuestX18();
+        void *res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, cmd, date, dateStyle, timeStyle);
+        if (res || !date) return res;
+    }
+    if (!date) return nullptr;
+    GuestSceneCalls calls;
+    return FormatDateFallbackString(calls, date, dateStyle, timeStyle);
+}
+
+bool InstallGuestDateFormatterFallback(GuestSceneCalls &calls)
+{
+    // On minimal sysroot without full ICU/locale tables, NSDateFormatter
+    // stringFromDate: can return nil for valid NSDate instances, causing apps
+    // like Filza (-[FileAttributes reloadAttributes]) to throw
+    // NSInvalidArgumentException when inserting the formatted date into a
+    // dictionary. Call Apple's original IMP first and fall back only on nil.
+    auto &session = CurrentSession();
+    void *formatterClass = calls.getClass("NSDateFormatter");
+    if (!formatterClass) return false;
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return false;
+
+    bool installed = false;
+    if (!session.origDateFormatterStringFromDate.load(std::memory_order_acquire)) {
+        if (void *m = getMethod(formatterClass, calls.selector("stringFromDate:"))) {
+            SyncCurrentGuestX18();
+            void *orig = setImplementation(m, reinterpret_cast<void *>(GuestDateFormatterStringFromDate));
+            session.origDateFormatterStringFromDate.store(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+            installed = true;
+        }
+    }
+    if (!session.origDateFormatterLocalizedString.load(std::memory_order_acquire)) {
+        void *meta = calls.getObjectClass(formatterClass);
+        if (void *m = meta ? getMethod(meta, calls.selector("localizedStringFromDate:dateStyle:timeStyle:")) : nullptr) {
+            SyncCurrentGuestX18();
+            void *orig = setImplementation(m, reinterpret_cast<void *>(GuestDateFormatterLocalizedString));
+            session.origDateFormatterLocalizedString.store(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+            installed = true;
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Installed NSDateFormatter fallback guest=%{public}llu installed=%{public}d",
+        (unsigned long long)session.logicalPid, int(installed));
+    return installed;
+}
+
+static void *GuestBackgroundSessionConfiguration(void *self, void *, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return calls.callObject(self, "defaultSessionConfiguration");
+}
+
+bool InstallGuestBackgroundSessionFallback(GuestSceneCalls &calls)
+{
+    // Background NSURLSession configurations require Apple's out-of-process
+    // nsurlsessiond daemon (plus MobileKeyBag/AppleKeyStore) and call abort()
+    // inside CFNetwork when that daemon is absent. Downgrading to an in-process
+    // defaultSessionConfiguration lets NSURLSessionDownloadDelegate / data tasks
+    // run directly through the guest networking stack.
+    void *configClass = calls.getClass("NSURLSessionConfiguration");
+    if (!configClass) return false;
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return false;
+
+    void *meta = calls.getObjectClass(configClass);
+    if (!meta) return false;
+    bool installed = false;
+    for (const char *sel : {"backgroundSessionConfigurationWithIdentifier:", "backgroundSessionConfiguration:"}) {
+        if (void *m = getMethod(meta, calls.selector(sel))) {
+            SyncCurrentGuestX18();
+            setImplementation(m, reinterpret_cast<void *>(GuestBackgroundSessionConfiguration));
+            installed = true;
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Installed NSURLSession background fallback guest=%{public}llu installed=%{public}d",
+        (unsigned long long)CurrentSession().logicalPid, int(installed));
+    return installed;
+}
+
+static void *GuestAppGroupContainerURL(void *self, void *cmd, void *groupIdentifier)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    const uint64_t origAddr = session.origContainerUrlForGroup.load(std::memory_order_acquire);
+    if (origAddr) {
+        using OrigFn = void *(*)(void *, void *, void *);
+        SyncCurrentGuestX18();
+        void *res = reinterpret_cast<OrigFn>(hm_pac_sign_pointer(origAddr, 0, 0))(self, cmd, groupIdentifier);
+        if (res) return res;
+    }
+    if (!groupIdentifier) return nullptr;
+    GuestSceneCalls calls;
+    const char *raw = reinterpret_cast<const char *>(calls.callObject(groupIdentifier, "UTF8String"));
+    if (!raw || !raw[0]) return nullptr;
+    char safe[160] {};
+    size_t len = 0;
+    for (size_t i = 0; raw[i] && len + 1 < sizeof(safe); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(raw[i]);
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-') {
+            safe[len++] = static_cast<char>(ch);
+        } else {
+            safe[len++] = '_';
+        }
+    }
+    if (len == 0 || std::strstr(safe, "..")) return nullptr;
+    void *urls = calls.callObjects(self, "URLsForDirectory:inDomains:",
+        reinterpret_cast<void *>(5), // NSLibraryDirectory
+        reinterpret_cast<void *>(1)); // NSUserDomainMask
+    void *libUrl = urls ? calls.callObject(urls, "firstObject") : nullptr;
+    if (!libUrl) return nullptr;
+    void *nsStringClass = calls.getClass("NSString");
+    void *groupsName = calls.callObjects(nsStringClass, "stringWithUTF8String:",
+        const_cast<char *>("ApplicationGroupContainers"));
+    void *groupName = calls.callObjects(nsStringClass, "stringWithUTF8String:", safe);
+    if (!groupsName || !groupName) return nullptr;
+    void *groupsUrl = calls.callObjects(libUrl, "URLByAppendingPathComponent:isDirectory:",
+        groupsName, reinterpret_cast<void *>(1));
+    void *groupUrl = groupsUrl ? calls.callObjects(groupsUrl, "URLByAppendingPathComponent:isDirectory:",
+        groupName, reinterpret_cast<void *>(1)) : nullptr;
+    if (!groupUrl) return nullptr;
+    calls.callObjects(self, "createDirectoryAtURL:withIntermediateDirectories:attributes:error:",
+        groupUrl, reinterpret_cast<void *>(1), nullptr, nullptr);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "App Group container fallback guest=%{public}llu group=%{public}s url=%{public}p",
+        (unsigned long long)session.logicalPid, safe, groupUrl);
+    return groupUrl;
+}
+
+bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &calls)
+{
+    // Apps with App Groups (iSH, SideStore, Feather, Delta, UTM, LiveContainer)
+    // call -[NSFileManager containerURLForSecurityApplicationGroupIdentifier:].
+    // Without Apple's containermanagerd daemon, Foundation returns nil and apps
+    // panic during didFinishLaunchingWithOptions:. Map missing App Group
+    // containers to <sandbox>/Library/ApplicationGroupContainers/<groupId>.
+    auto &session = CurrentSession();
+    if (session.origContainerUrlForGroup.load(std::memory_order_acquire)) return true;
+    void *fmClass = calls.getClass("NSFileManager");
+    if (!fmClass) return false;
+    using GetMethod = void *(*)(void *, void *);
+    using SetImplementation = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !setImplementation) return false;
+    if (void *m = getMethod(fmClass, calls.selector("containerURLForSecurityApplicationGroupIdentifier:"))) {
+        SyncCurrentGuestX18();
+        void *orig = setImplementation(m, reinterpret_cast<void *>(GuestAppGroupContainerURL));
+        session.origContainerUrlForGroup.store(
+            hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Installed NSFileManager App Group fallback guest=%{public}llu",
+            (unsigned long long)session.logicalPid);
+        return true;
+    }
+    return false;
+}
+
+void InstallGuestEarlyRuntimeHooks()
+{
+    auto &session = CurrentSession();
+    if (session.earlyRuntimeHooksInstalled.exchange(true, std::memory_order_acq_rel)) return;
+    GuestSceneCalls calls;
+    InstallGuestAppGroupContainerFallback(calls);
+    InstallGuestBackgroundSessionFallback(calls);
+    InstallGuestByteCountFormatterFallback(calls);
+    InstallGuestDateFormatterFallback(calls);
+    CacheGuestStubSelectors(calls);
+    InstallExceptionObserver();
+}
+
+void CacheGuestStubSelectors(GuestSceneCalls &calls)
+{
+    auto &session = CurrentSession();
+    uint64_t msgSend = hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_objc_msgSend"));
+    if (!msgSend) {
+        using Dlsym = void *(*)(void *, const char *);
+        if (const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"))) {
+            SyncCurrentGuestX18();
+            void *sym = dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), "objc_msgSend");
+            msgSend = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym));
+        }
+    }
+    if (msgSend) session.cachedObjcMsgSend.store(msgSend, std::memory_order_release);
+    session.cachedSelValueWithBytesObjCType.store(
+        reinterpret_cast<uint64_t>(calls.selector("initWithBytes:objCType:")), std::memory_order_release);
+    session.cachedSelObjCType.store(
+        reinterpret_cast<uint64_t>(calls.selector("objCType")), std::memory_order_release);
+    session.cachedSelGetValueSize.store(
+        reinterpret_cast<uint64_t>(calls.selector("getValue:size:")), std::memory_order_release);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Cached subCache33 stub symbols msgSend=0x%{public}llx sel1=0x%{public}llx sel2=0x%{public}llx sel3=0x%{public}llx",
+        (unsigned long long)msgSend,
+        (unsigned long long)session.cachedSelValueWithBytesObjCType.load(std::memory_order_relaxed),
+        (unsigned long long)session.cachedSelObjCType.load(std::memory_order_relaxed),
+        (unsigned long long)session.cachedSelGetValueSize.load(std::memory_order_relaxed));
+}
+
 struct SceneSettingsBlock {
     void *isa;
     uint32_t flags, reserved;
@@ -165,6 +537,73 @@ bool PublishGuestInterfaceStyle(GuestSceneCalls &calls, void *scene, int32_t sty
         "Guest scene appearance: guest=%{public}llu requested=%{public}d readback=%{public}lu",
         (unsigned long long)CurrentSession().logicalPid, style, readback);
     return calls.lookup(settings, "userInterfaceStyle") && readback == static_cast<unsigned long>(style);
+}
+
+struct SceneSafeAreaBlock {
+    void *isa;
+    uint32_t flags, reserved;
+    void (*invoke)(SceneSafeAreaBlock *, void *, void *);
+    WorkspaceBlockDescriptor *descriptor;
+    double top, left, bottom, right;
+    double width, height;
+};
+
+static void SetGuestSafeAreaSettings(SceneSafeAreaBlock *block, void *settings, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    using SetEdges = void (*)(void *, void *, double, double, double, double);
+    using SetRect = void (*)(void *, void *, double, double, double, double);
+    using SetInt = void (*)(void *, void *, int64_t);
+    if (block->width > 0 && block->height > 0) {
+        if (auto imp = calls.lookup(settings, "setFrame:")) {
+            reinterpret_cast<SetRect>(imp)(settings, calls.selector("setFrame:"),
+                0.0, 0.0, block->width, block->height);
+        }
+    }
+    if (auto imp = calls.lookup(settings, "setInterfaceOrientation:")) {
+        reinterpret_cast<SetInt>(imp)(settings, calls.selector("setInterfaceOrientation:"), 1);
+    }
+    if (auto imp = calls.lookup(settings, "setSafeAreaInsetsPortrait:")) {
+        reinterpret_cast<SetEdges>(imp)(settings, calls.selector("setSafeAreaInsetsPortrait:"),
+            block->top, block->left, block->bottom, block->right);
+    }
+    if (auto imp = calls.lookup(settings, "setPeripheryInsets:")) {
+        reinterpret_cast<SetEdges>(imp)(settings, calls.selector("setPeripheryInsets:"),
+            block->top, block->left, block->bottom, block->right);
+    }
+    if (block->top > 0 && block->width > 0) {
+        if (auto imp = calls.lookup(settings, "setStatusBarAvoidanceFrame:")) {
+            reinterpret_cast<SetRect>(imp)(settings, calls.selector("setStatusBarAvoidanceFrame:"),
+                0.0, 0.0, block->width, block->top);
+        }
+    }
+}
+
+bool PublishGuestSafeArea(GuestSceneCalls &calls, void *scene, double top, double left, double bottom, double right,
+    double logicalWidth, double logicalHeight)
+{
+    using Dlsym = void *(*)(void *, const char *);
+    const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym || !calls.lookup(scene, "updateSettings:")) return false;
+    void *isa = dlsym(reinterpret_cast<void *>(intptr_t(-2)), "_NSConcreteStackBlock");
+    if (!isa) return false;
+    WorkspaceBlockDescriptor descriptor {0, sizeof(SceneSafeAreaBlock)};
+    SceneSafeAreaBlock block {isa, 0, 0, SetGuestSafeAreaSettings, &descriptor, top, left, bottom, right, logicalWidth, logicalHeight};
+    calls.callObjects(scene, "updateSettings:", &block);
+    void *settings = calls.callObject(scene, "settings");
+    struct Edges { double top, left, bottom, right; };
+    Edges readback {};
+    if (settings && calls.lookup(settings, "safeAreaInsetsPortrait")) {
+        using GetEdges = Edges (*)(void *, void *);
+        readback = reinterpret_cast<GetEdges>(calls.lookup(settings, "safeAreaInsetsPortrait"))(
+            settings, calls.selector("safeAreaInsetsPortrait"));
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Guest scene safeArea: guest=%{public}llu requested=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f) size=(%{public}.1f,%{public}.1f) readback=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f)",
+        (unsigned long long)CurrentSession().logicalPid, top, left, bottom, right, logicalWidth, logicalHeight,
+        readback.top, readback.left, readback.bottom, readback.right);
+    return readback.top > 0 || readback.bottom > 0 || (top == 0 && bottom == 0);
 }
 
 bool PublishGuestVisibility(GuestSceneCalls &calls, void *scene, bool visible)
@@ -364,47 +803,71 @@ void DumpGuestConnectionClass(const char *name)
 
 void RestoreExceptionObserver()
 {
+    GuestX18Guard x18Guard;
     if (!CurrentSession().exceptionObserverInstalled) return;
     using SetPreprocessor = uint64_t (*)(uint64_t);
-    reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(CurrentSession().previousExceptionPreprocessor);
+    const auto setter = GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor");
+    if (!setter) {
+        CurrentSession().exceptionObserverInstalled = false;
+        return;
+    }
+    SyncCurrentGuestX18();
+    reinterpret_cast<SetPreprocessor>(setter)(CurrentSession().previousExceptionPreprocessor);
     CurrentSession().exceptionObserverInstalled = false;
 }
 
 void *ObserveSceneException(void *exception)
 {
-    const auto previous = CurrentSession().previousExceptionPreprocessor;
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    const auto previous = session.previousExceptionPreprocessor;
     RestoreExceptionObserver();
     if (previous && hm_pac_strip_instruction(previous) !=
             hm_pac_strip_instruction(reinterpret_cast<uint64_t>(ObserveSceneException))) {
         using Preprocessor = void *(*)(void *);
+        SyncCurrentGuestX18();
         exception = reinterpret_cast<Preprocessor>(hm_pac_auth_function(previous))(exception);
     }
-    if (!exception) return exception;
+    if (!exception) {
+        InstallExceptionObserver();
+        return exception;
+    }
+    const auto *guest = activeGuest ? activeGuest : session.g_activeGuest;
     uiSnapshot.exceptionObject = reinterpret_cast<uint64_t>(exception);
+    std::memset(uiSnapshot.exceptionName, 0, sizeof(uiSnapshot.exceptionName));
+    std::memset(uiSnapshot.exceptionReason, 0, sizeof(uiSnapshot.exceptionReason));
+    uiSnapshot.exceptionFrameCount = 0;
     using RegisterSelector = void *(*)(const char *);
     using GetClass = void *(*)(void *);
     using GetImp = uint64_t (*)(void *, void *);
     using Unary = void *(*)(void *, void *);
     auto call = [](void *object, const char *name) -> void * {
         if (!object) return nullptr;
+        SyncCurrentGuestX18();
         auto selector = reinterpret_cast<void *>(hm_pac_strip_data(reinterpret_cast<uint64_t>(
             reinterpret_cast<RegisterSelector>(GuestObjcRuntimeSymbol("_sel_registerName"))(name))));
+        SyncCurrentGuestX18();
         auto cls = reinterpret_cast<GetClass>(GuestObjcRuntimeSymbol("_object_getClass"))(object);
+        if (!cls) return nullptr;
+        SyncCurrentGuestX18();
         auto imp = reinterpret_cast<GetImp>(GuestObjcRuntimeSymbol("_class_getMethodImplementation"))(cls, selector);
-        return imp ? reinterpret_cast<Unary>(hm_pac_auth_function(imp))(object, selector) : nullptr;
+        if (!imp) return nullptr;
+        SyncCurrentGuestX18();
+        return reinterpret_cast<Unary>(hm_pac_auth_function(imp))(object, selector);
     };
     auto copy = [&](const char *property, char *output, size_t capacity) {
+        if (!guest) return;
         const auto text = reinterpret_cast<uint64_t>(call(call(exception, property), "UTF8String"));
         for (size_t n = 0; text && n + 1 < capacity; ++n) {
             uint8_t byte = 0;
-            if (hm_guest_copy_in(activeGuest, text + n, &byte, 1) || !byte) break;
+            if (hm_guest_copy_in(guest, text + n, &byte, 1) || !byte) break;
             output[n] = byte >= 32 || byte == '\n' ? static_cast<char>(byte) : '?';
         }
     };
     uint64_t frame = reinterpret_cast<uint64_t>(__builtin_frame_address(0));
-    while (uiSnapshot.exceptionFrameCount < std::size(uiSnapshot.exceptionFrames)) {
+    while (guest && uiSnapshot.exceptionFrameCount < std::size(uiSnapshot.exceptionFrames)) {
         uint64_t record[2];
-        if ((frame & 15) || hm_guest_copy_in(activeGuest, frame,
+        if ((frame & 15) || hm_guest_copy_in(guest, frame,
                 reinterpret_cast<uint8_t *>(record), sizeof(record))) break;
         uiSnapshot.exceptionFrames[uiSnapshot.exceptionFrameCount++] = hm_pac_strip_instruction(record[1]);
         const auto next = hm_pac_strip_data(record[0]);
@@ -417,24 +880,41 @@ void *ObserveSceneException(void *exception)
         "ObserveSceneException: name=%{public}s reason=%{public}s",
         uiSnapshot.exceptionName, uiSnapshot.exceptionReason);
     std::ostringstream observedFrames;
-    for (size_t index=0;index<uiSnapshot.exceptionFrameCount;++index)
+    for (size_t index = 0; index < uiSnapshot.exceptionFrameCount; ++index)
         observedFrames << " 0x" << std::hex << uiSnapshot.exceptionFrames[index];
-    OH_LOG_Print(LOG_APP,LOG_ERROR,0x484d,"HarmoniosException",
-        "Exception frames:%{public}s",observedFrames.str().c_str());
+    const std::string framesText = observedFrames.str();
+    OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosException",
+        "Exception frames:%{public}s", framesText.c_str());
+    {
+        timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        std::lock_guard<std::mutex> lock(session.exceptionMutex);
+        session.lastExceptionName = uiSnapshot.exceptionName;
+        session.lastExceptionReason = uiSnapshot.exceptionReason;
+        session.lastExceptionFrames = framesText;
+        session.lastExceptionTimestampNs = uint64_t(ts.tv_sec) * 1000000000ULL + ts.tv_nsec;
+    }
 
-    if (activeProbe && inspectingUiSnapshot && CurrentSession().sceneEventCallbacks.load()==0) {
+    if (activeProbe && inspectingUiSnapshot && session.sceneEventCallbacks.load() == 0) {
         RestoreExceptionObserver();
         siglongjmp(*activeProbe, 1);
     }
+    // Re-install so subsequent unhandled exceptions after caught app exceptions
+    // (such as Filza's internal license check) are still captured for crash logs.
+    InstallExceptionObserver();
     return exception;
 }
 
 void InstallExceptionObserver()
 {
+    GuestX18Guard x18Guard;
     if (CurrentSession().exceptionObserverInstalled) return;
     using SetPreprocessor = uint64_t (*)(uint64_t);
+    const auto setter = GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor");
+    if (!setter) return;
     const auto observer = hm_pac_sign_pointer(reinterpret_cast<uint64_t>(ObserveSceneException), 0, 0);
-    CurrentSession().previousExceptionPreprocessor = reinterpret_cast<SetPreprocessor>(GuestObjcRuntimeSymbol("_objc_setExceptionPreprocessor"))(observer);
+    SyncCurrentGuestX18();
+    CurrentSession().previousExceptionPreprocessor = reinterpret_cast<SetPreprocessor>(setter)(observer);
     CurrentSession().exceptionObserverInstalled = true;
 }
 #endif

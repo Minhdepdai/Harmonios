@@ -12,7 +12,7 @@ static_assert(decltype(boundTarget)::is_always_lock_free, "Target reads in traps
 bool hm_target_descriptor_valid(const HmTargetDescriptor *descriptor)
 {
     if (!descriptor || descriptor->abiVersion != HM_TARGET_DESCRIPTOR_ABI_VERSION ||
-        descriptor->structSize < sizeof(HmTargetDescriptor) || !descriptor->image || !descriptor->span ||
+        descriptor->structSize < offsetof(HmTargetDescriptor, embeddedDylibs) || !descriptor->image || !descriptor->span ||
         descriptor->span > (1ULL << 36) || descriptor->entryOffset >= descriptor->span ||
         !descriptor->segments || !descriptor->segmentCount || descriptor->segmentCount > 16384) return false;
     const auto *segments=static_cast<const HmTargetSegment *>(descriptor->segments);

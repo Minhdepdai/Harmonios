@@ -21,9 +21,11 @@ fn span(a: u64, n: u64, b: u64, len: u64) -> bool {
             .is_some_and(|(e, l)| e <= l)
 }
 fn section<'a>(m: &'a Image, a: u64, n: u64, name: &str) -> Option<&'a macho::Section> {
-    m.sections
-        .iter()
-        .find(|s| s.segment_name == "__TEXT" && s.name == name && span(a, n, s.vm_address, s.size))
+    m.sections.iter().find(|s| {
+        s.segment_name == "__TEXT"
+            && (s.name == name || (name == "__constg_swiftt" && s.name == "__const"))
+            && span(a, n, s.vm_address, s.size)
+    })
 }
 fn bytes<'a>(b: &'a [u8], m: &Image, a: u64, n: usize, name: &str) -> Result<&'a [u8]> {
     let s = section(m, a, n as u64, name)
@@ -56,8 +58,13 @@ fn binding(f: &Plan, slot: u64) -> Option<(&Fixup, &macho::fixups::Import)> {
         None
     }
 }
-fn checked_library<'a>(m: &'a Image, b: &Fixup, i: &macho::fixups::Import) -> Result<&'a str> {
-    if i.weak
+fn checked_library_with_weak<'a>(
+    m: &'a Image,
+    b: &Fixup,
+    i: &macho::fixups::Import,
+    allow_weak: bool,
+) -> Result<&'a str> {
+    if (!allow_weak && i.weak)
         || i.addend != 0
         || b.authentication.is_some()
         || !matches!(b.target, Target::Bind { addend: 0, .. })
@@ -73,6 +80,9 @@ fn checked_library<'a>(m: &'a Image, b: &Fixup, i: &macho::fixups::Import) -> Re
         .map(|d| d.path.as_str())
         .ok_or_else(|| "invalid Swift library ordinal".into())
 }
+fn checked_library<'a>(m: &'a Image, b: &Fixup, i: &macho::fixups::Import) -> Result<&'a str> {
+    checked_library_with_weak(m, b, i, false)
+}
 fn data(m: &Image, base: u64, o: u64, n: u64, writable: bool) -> bool {
     base.checked_add(o).is_some_and(|a| {
         m.segments.iter().any(|s| {
@@ -87,8 +97,9 @@ struct Swift {
     opaque: Vec<(u64, u64, u64)>,
     local: Vec<(u64, u64, u64)>,
     vwt: Vec<(u64, u32, u32)>,
-    witness: Vec<(u64, u64, String, String)>,
+    witness: Vec<(u64, u64, String, String, bool)>,
     protocols: Vec<(u64, String, String, u64)>,
+    weak_protocols: Vec<(u64, String, String, u64)>,
     types: Vec<(u64, u64, u64, u64)>,
     nominal: Vec<(u64, u64, u64)>,
     local_vwt: Vec<(u64, u64, u64, u64, Vec<u64>)>,
@@ -346,8 +357,9 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                 out.witness.push((
                     ds,
                     a + 12 - base,
-                    checked_library(m, bd, di)?.into(),
+                    checked_library_with_weak(m, bd, di, true)?.into(),
                     di.name.clone(),
+                    di.weak,
                 ))
             }
         }
@@ -369,10 +381,17 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
             continue;
         };
         if i.name.starts_with("_$s") {
-            // Weak Swift bindings (e.g. SwiftUI's optional Playgrounds
-            // protocol descriptors) resolve to a null slot when absent; dyld
-            // tolerates them and so does this audit.
+            // Weak Swift bindings (e.g. iOS 26 GlassEffectContainer or optional
+            // Playgrounds descriptors) resolve to a null slot when absent; record
+            // them in weak_protocols so pack_macho signs them when present in the
+            // target cache and skips them cleanly when absent.
             if i.weak {
+                if let Ok(lib) = checked_library_with_weak(m, bf, i, true) {
+                    if bf.vm_offset % 8 == 0 && data(m, base, bf.vm_offset, 8, true) {
+                        out.weak_protocols
+                            .push((bf.vm_offset, lib.into(), i.name.clone(), diversity));
+                    }
+                }
                 continue;
             }
             let lib = checked_library(m, bf, i)?;
@@ -393,6 +412,8 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
     out.witness.dedup();
     out.protocols.sort();
     out.protocols.dedup();
+    out.weak_protocols.sort();
+    out.weak_protocols.dedup();
     out.addresses.sort();
     out.addresses.dedup();
     Ok(out)
@@ -416,7 +437,7 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
             let o = s.vm_address - base;
             if !o.is_multiple_of(8)
                 || s.size % 8 != 0
-                || s.size > 32768
+                || s.size > 524288
                 || !data(m, base, o, s.size, false)
             {
                 return Err("invalid ObjC class list".into());
@@ -432,7 +453,7 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
         if !classes.insert(o) {
             continue;
         }
-        if classes.len() > 4096 || o % 8 != 0 || !data(m, base, o, 40, true) {
+        if classes.len() > 131072 || o % 8 != 0 || !data(m, base, o, 40, true) {
             return Err("class escapes App data".into());
         }
         let ro = rebase(f, o + 32)?.ok_or("missing class RO")?;
@@ -456,11 +477,21 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
                     }
                     Target::Bind { import, addend: 0 } => {
                         let i = &f.imports[import];
-                        if !i.name.starts_with("_OBJC_") {
+                        if !i.name.starts_with("_OBJC_") && !i.name.starts_with("_$s") {
                             return Err("invalid class import".into());
                         }
-                        let lib = checked_library(m, b, i)?;
-                        result.push((o + field, cache::export(c, lib, &i.name, false)?, div, 1))
+                        let lib = checked_library_with_weak(m, b, i, true)?;
+                        if lib.starts_with("@rpath/")
+                            || lib.starts_with("@executable_path/")
+                            || lib.starts_with("@loader_path/")
+                        {
+                            continue;
+                        }
+                        match cache::export(c, lib, &i.name, false) {
+                            Ok(off) => result.push((o + field, off, div, 1)),
+                            Err(_) if i.weak => continue,
+                            Err(err) => return Err(err),
+                        }
                     }
                     _ => return Err("unsupported class relationship".into()),
                 }
@@ -645,6 +676,333 @@ pub fn prepare_arm64e_experiment(input: &Path, output: &Path) -> Result<serde_js
     )
 }
 
+const DARWIN_SVC_80: u32 = 0xd4001001;
+const HARMONIOS_SVC_BRK: u32 = 0xd42909a0;
+
+fn parse_dylib_signature(b: &[u8], slice_offset: usize, slice_size: usize) -> (u32, u32, u64) {
+    let default_end = ((slice_size as u64) + 0x3fff) & !0x3fff;
+    let slice = match b.get(slice_offset..slice_offset + slice_size) {
+        Some(s) if s.len() >= 32 => s,
+        _ => return (0, 0, default_end),
+    };
+    let ncmds = u32le(slice, 16).unwrap_or(0);
+    let cmd_bytes = u32le(slice, 20).unwrap_or(0) as usize;
+    let end = 32usize.saturating_add(cmd_bytes).min(slice.len());
+    let mut at = 32usize;
+    let mut sig_off = 0u32;
+    let mut sig_sz = 0u32;
+    for _ in 0..ncmds {
+        if at + 8 > end {
+            break;
+        }
+        let cmd = u32le(slice, at).unwrap_or(0);
+        let sz = u32le(slice, at + 4).unwrap_or(0) as usize;
+        if sz < 8 || at + sz > end {
+            break;
+        }
+        if cmd == 0x1d && sz >= 16 {
+            sig_off = u32le(slice, at + 8).unwrap_or(0);
+            sig_sz = u32le(slice, at + 12).unwrap_or(0);
+            break;
+        }
+        at += sz;
+    }
+    if sig_off == 0 || sig_sz < 12 || (sig_off as usize) + (sig_sz as usize) > slice.len() {
+        return (0, 0, default_end);
+    }
+    let off = sig_off as usize;
+    let be32 = |p: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(slice.get(p..p + 4)?.try_into().ok()?))
+    };
+    let mut code_end = ((sig_off as u64) + 0xfff) & !0xfff;
+    if be32(off) == Some(0xfade0cc0) {
+        let sb_len = be32(off + 4).unwrap_or(0) as usize;
+        let slots = be32(off + 8).unwrap_or(0) as usize;
+        if sb_len <= sig_sz as usize && slots <= 64 && 12 + slots * 8 <= sb_len {
+            for i in 0..slots {
+                let kind = be32(off + 12 + i * 8).unwrap_or(u32::MAX);
+                let rel = be32(off + 16 + i * 8).unwrap_or(0) as usize;
+                if kind == 0 && rel + 44 <= sb_len {
+                    let cd = off + rel;
+                    if be32(cd) == Some(0xfade0c02) {
+                        let limit = be32(cd + 32).unwrap_or(sig_off) as u64;
+                        let shift = slice[cd + 39];
+                        if shift <= 16 {
+                            let page = 1u64 << shift;
+                            code_end = (limit + page - 1) & !(page - 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (sig_off, sig_sz, code_end)
+}
+
+fn collect_framework_candidates(bundle_dir: &Path) -> Vec<(String, std::path::PathBuf)> {
+    let fw_dir = bundle_dir.join("Frameworks");
+    let Ok(entries) = std::fs::read_dir(&fw_dir) else {
+        return vec![];
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if p.is_file() {
+            // Accept both *.dylib and extensionless MH_DYLIB binaries (e.g., Gecko's Frameworks/XUL);
+            // downstream callers verify Mach-O arm64 MH_DYLIB before signing or packing.
+            found.push((format!("Frameworks/{name}"), p));
+        } else if p.is_dir() && name.ends_with(".framework") {
+            let stem = name.trim_end_matches(".framework");
+            let direct = p.join(stem);
+            if direct.is_file() {
+                found.push((format!("Frameworks/{name}/{stem}"), direct));
+            } else {
+                let ver_a = p.join("Versions/A").join(stem);
+                if ver_a.is_file() {
+                    found.push((format!("Frameworks/{name}/Versions/A/{stem}"), ver_a));
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+pub fn ensure_embedded_dylibs_signed(bundle_dir: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        for (_, raw_path) in collect_framework_candidates(bundle_dir) {
+            let Ok(canon) = raw_path.canonicalize() else {
+                continue;
+            };
+            let Ok(bytes) = read(&canon) else {
+                continue;
+            };
+            let Ok(m) = macho::parse(&bytes) else {
+                continue;
+            };
+            if m.architecture != "arm64" || m.encrypted || m.file_type != 6 {
+                continue;
+            }
+            let slice_size = bytes.len().saturating_sub(m.slice_offset);
+            let (sig_off, sig_sz, _) = parse_dylib_signature(&bytes, m.slice_offset, slice_size);
+            if sig_off == 0 && sig_sz == 0 {
+                if let Ok(meta) = std::fs::metadata(&canon) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&canon, perms);
+                    }
+                }
+                let _ = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--timestamp=none"])
+                    .arg(&canon)
+                    .output();
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bundle_dir;
+    }
+}
+
+fn emit_embedded_dylibs(
+    target_exe: &Path,
+    asm: &mut String,
+    ld: &mut String,
+    h: &mut String,
+) -> Result<()> {
+    h.push_str(
+        "#ifndef HM_EMBEDDED_DYLIB_TYPES_DEFINED\n#define HM_EMBEDDED_DYLIB_TYPES_DEFINED\n\
+         struct HmEmbeddedDylibSegment { uint64_t vmOffset, vmSize, fileOffset, fileSize; uint32_t protection, reserved; };\n\
+         struct HmEmbeddedDylibDescriptor { const char *relativePath; const uint8_t *image; uint64_t span, fileSize, sliceOffset; uint32_t signatureOffset, signatureSize; uint64_t codeEnd; const HmEmbeddedDylibSegment *segments; uint64_t segmentCount; };\n\
+         #endif\n",
+    );
+    let Some(bundle_dir) = target_exe.parent().map(|p| p.join("bundle")) else {
+        h.push_str("#define HM_TARGET_EMBEDDED_DYLIB_COUNT 0U\nstatic constexpr HmEmbeddedDylibDescriptor HM_TARGET_EMBEDDED_DYLIBS[] = {{nullptr,nullptr,0,0,0,0,0,0,nullptr,0}};\n");
+        return Ok(());
+    };
+    let candidates = collect_framework_candidates(&bundle_dir);
+    let mut rows = Vec::new();
+    let mut total_bytes = 0u64;
+    for (rel, raw_path) in candidates {
+        let Ok(canon) = raw_path.canonicalize() else {
+            continue;
+        };
+        let Ok(mut bytes) = read(&canon) else {
+            continue;
+        };
+        let Ok(mut m) = macho::parse(&bytes) else {
+            continue;
+        };
+        if m.architecture != "arm64" || m.encrypted || m.file_type != 6 {
+            continue;
+        }
+        let slice_size = bytes.len().saturating_sub(m.slice_offset);
+        let (mut sig_off, mut sig_sz, mut code_end) =
+            parse_dylib_signature(&bytes, m.slice_offset, slice_size);
+        if sig_off == 0 && sig_sz == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(meta) = std::fs::metadata(&canon) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&canon, perms);
+                    }
+                }
+                let signed = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--timestamp=none"])
+                    .arg(&canon)
+                    .output();
+                if let Ok(out) = signed {
+                    if out.status.success() {
+                        if let Ok(reloaded) = read(&canon) {
+                            if let Ok(reparsed) = macho::parse(&reloaded) {
+                                bytes = reloaded;
+                                m = reparsed;
+                                let new_slice = bytes.len().saturating_sub(m.slice_offset);
+                                (sig_off, sig_sz, code_end) =
+                                    parse_dylib_signature(&bytes, m.slice_offset, new_slice);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut segs: Vec<_> = m
+            .segments
+            .iter()
+            .filter(|s| s.protection != 0 && s.vm_size != 0 && (s.protection & 6) != 6)
+            .collect();
+        segs.sort_by_key(|s| s.vm_address);
+        let Some(text) = segs.first() else {
+            continue;
+        };
+        if text.name != "__TEXT" || text.file_offset != 0 {
+            continue;
+        }
+        let dylib_base = text.vm_address;
+        let dylib_end = segs
+            .iter()
+            .map(|s| s.vm_address + s.vm_size)
+            .max()
+            .unwrap_or(dylib_base);
+        let span = (dylib_end - dylib_base + 0x3fff) & !0x3fff;
+        if span == 0 || span > 512 * 1024 * 1024 || total_bytes + span > 900 * 1024 * 1024 {
+            continue;
+        }
+        total_bytes += span;
+        let k = rows.len();
+        let quoted = canon
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        writeln!(h, "extern \"C\" const uint8_t hm_dylib_{k}_image[];").unwrap();
+        writeln!(
+            h,
+            "static constexpr HmEmbeddedDylibSegment HM_TARGET_EMBEDDED_DYLIB_SEGMENTS_{k}[] = {{"
+        )
+        .unwrap();
+        for (i, s) in segs.iter().enumerate() {
+            let flags = if s.protection & 4 != 0 {
+                "ax"
+            } else if s.protection & 2 != 0 {
+                "aw"
+            } else {
+                "a"
+            };
+            writeln!(
+                asm,
+                ".section .hm_dylib_{k}_{i},\"{flags}\",%progbits\n.p2align 2"
+            )
+            .unwrap();
+            if i == 0 {
+                writeln!(
+                    asm,
+                    ".global hm_dylib_{k}_image\n.hidden hm_dylib_{k}_image\nhm_dylib_{k}_image:"
+                )
+                .unwrap();
+            }
+            if s.file_size > 0 {
+                let start = m.slice_offset as u64 + s.file_offset;
+                let end = start + s.file_size;
+                if (s.protection & 4) != 0 {
+                    // Rewrite any direct `svc #0x80` instructions in executable segments
+                    // to `brk #0x484d` so they trap cleanly into Harmonios Darwin dispatch.
+                    let mut at = start;
+                    let mut scan = start as usize;
+                    let scan_end = (end as usize).min(bytes.len());
+                    while scan + 4 <= scan_end {
+                        if u32::from_le_bytes(bytes[scan..scan + 4].try_into().unwrap())
+                            == DARWIN_SVC_80
+                        {
+                            let off = scan as u64;
+                            if off > at {
+                                writeln!(asm, ".incbin \"{quoted}\", {at}, {}", off - at).unwrap();
+                            }
+                            writeln!(asm, ".word {HARMONIOS_SVC_BRK:#x}").unwrap();
+                            at = off + 4;
+                        }
+                        scan += 4;
+                    }
+                    if at < end {
+                        writeln!(asm, ".incbin \"{quoted}\", {at}, {}", end - at).unwrap();
+                    }
+                } else {
+                    writeln!(asm, ".incbin \"{quoted}\", {start}, {}", s.file_size).unwrap();
+                }
+            }
+            if s.vm_size > s.file_size {
+                writeln!(asm, ".zero {}", s.vm_size - s.file_size).unwrap();
+            }
+            let placement = if i == 0 {
+                "ALIGN(0x4000)".to_string()
+            } else {
+                format!("(ADDR(.hm_dylib_{k}_0) + {})", s.vm_address - dylib_base)
+            };
+            writeln!(
+                ld,
+                "  .hm_dylib_{k}_{i} {placement} : {{ KEEP(*(.hm_dylib_{k}_{i})) }}"
+            )
+            .unwrap();
+            writeln!(
+                h,
+                "  {{{}ULL, {}ULL, {}ULL, {}ULL, {}U, 0U}},",
+                s.vm_address - dylib_base,
+                s.vm_size,
+                s.file_offset,
+                s.file_size,
+                s.protection
+            )
+            .unwrap();
+        }
+        h.push_str("};\n");
+        let rel_escaped = rel.replace('\\', "\\\\").replace('"', "\\\"");
+        rows.push(format!(
+            "  {{\"{rel_escaped}\", hm_dylib_{k}_image, {span}ULL, {}ULL, {}ULL, {sig_off}U, {sig_sz}U, {code_end}ULL, HM_TARGET_EMBEDDED_DYLIB_SEGMENTS_{k}, {}U}},",
+            bytes.len(),
+            m.slice_offset,
+            segs.len()
+        ));
+    }
+    writeln!(h, "#define HM_TARGET_EMBEDDED_DYLIB_COUNT {}U", rows.len()).unwrap();
+    h.push_str("static constexpr HmEmbeddedDylibDescriptor HM_TARGET_EMBEDDED_DYLIBS[] = {\n");
+    if rows.is_empty() {
+        h.push_str("  {nullptr, nullptr, 0, 0, 0, 0, 0, 0, nullptr, 0},\n");
+    } else {
+        for r in rows {
+            writeln!(h, "{r}").unwrap();
+        }
+    }
+    h.push_str("};\n");
+    Ok(())
+}
+
 pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     if !matches!(role, "target" | "bootstrap" | "dyld") {
         return Err("invalid Mach-O role".into());
@@ -748,35 +1106,39 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
             let mut at = m.slice_offset as u64 + s.file_offset;
             let end = at + s.file_size;
             if let Some((_, swift)) = &target_plan {
-                for &(_, file, _, _) in &swift.addresses {
-                    if file < at || file + 4 > end {
-                        continue;
-                    }
-                    if file > at {
-                        writeln!(asm, ".incbin \"{quoted}\", {at}, {}", file - at).unwrap()
-                    }
-                    writeln!(asm, ".word {VWT_ADDRESS_BRK:#x}").unwrap();
-                    at = file + 4;
-                }
-                if i == 0 && role == "target" {
+                let mut patches: Vec<(u64, u32)> = swift
+                    .addresses
+                    .iter()
+                    .filter(|&&(_, file, _, _)| file >= at && file + 4 <= end)
+                    .map(|&(_, file, _, _)| (file, VWT_ADDRESS_BRK))
+                    .collect();
+                if i == 0 && role == "target" && entry_witness_installed {
                     let entry = entry_offset;
                     // Observe only exact prologues that native can replay
                     // losslessly. Other entry instructions remain unchanged.
-                    if entry_witness_installed {
-                        if entry < at
-                            || entry + 4 > end
-                            || cache::u32le(&b, entry as usize)? != entry_original_word
-                        {
-                            return Err(
-                                "entry witness metadata does not match its emission site".into()
-                            );
-                        }
-                        if entry > at {
-                            writeln!(asm, ".incbin \"{quoted}\", {at}, {}", entry - at).unwrap();
-                        }
-                        writeln!(asm, ".word 0xd43fffc0").unwrap();
-                        at = entry + 4;
+                    if entry < at
+                        || entry + 4 > end
+                        || cache::u32le(&b, entry as usize)? != entry_original_word
+                        || patches.iter().any(|&(off, _)| off == entry)
+                    {
+                        return Err(
+                            "entry witness metadata does not match its emission site".into()
+                        );
                     }
+                    patches.push((entry, 0xd43fffc0));
+                }
+                patches.sort_unstable_by_key(|&(off, _)| off);
+                for (off, word) in patches {
+                    if off < at || off + 4 > end {
+                        return Err(
+                            "overlapping target patch site during Mach-O emission".into()
+                        );
+                    }
+                    if off > at {
+                        writeln!(asm, ".incbin \"{quoted}\", {at}, {}", off - at).unwrap();
+                    }
+                    writeln!(asm, ".word {word:#x}").unwrap();
+                    at = off + 4;
                 }
             }
             if at < end {
@@ -852,9 +1214,18 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
             "{0,0,0}",
         );
         let mut wit = vec![];
-        for (slot, caller, lib, name) in &s.witness {
-            let t = cache::export(&c, lib, name, true)?;
-            wit.push(format!("{{{slot}ULL, {t}ULL, {caller}ULL}}"))
+        for (slot, caller, lib, name, weak) in &s.witness {
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
+            match cache::export(&c, lib, name, true) {
+                Ok(t) => wit.push(format!("{{{slot}ULL, {t}ULL, {caller}ULL}}")),
+                Err(_) if *weak => continue,
+                Err(err) => return Err(err),
+            }
         }
         array(
             &mut h,
@@ -865,16 +1236,44 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
         );
         let mut pro = vec![];
         let mut plan = vec![];
+        let mut resolved_libs = BTreeSet::new();
         for (slot, lib, name, diversity) in &s.protocols {
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
             let t = if *diversity == 0x2e3f {
                 cache::value_witness_export(&c, lib, name)?
             } else {
                 cache::export(&c, lib, name, true)?
             };
+            resolved_libs.insert(lib.clone());
             pro.push(format!(
                 "{{{slot}ULL, {t}ULL,1ULL,0ULL,0ULL,{diversity}ULL}}"
             ));
             plan.push(serde_json::json!({"slot":slot,"target":t,"library":lib,"symbol":name,"key":"DA","diversity":diversity}))
+        }
+        for (slot, lib, name, diversity) in &s.weak_protocols {
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
+            let resolved = if *diversity == 0x2e3f {
+                cache::value_witness_export(&c, lib, name)
+            } else {
+                cache::export(&c, lib, name, true)
+            };
+            if let Ok(t) = resolved {
+                resolved_libs.insert(lib.clone());
+                pro.push(format!(
+                    "{{{slot}ULL, {t}ULL,1ULL,0ULL,0ULL,{diversity}ULL}}"
+                ));
+                plan.push(serde_json::json!({"slot":slot,"target":t,"library":lib,"symbol":name,"key":"DA","diversity":diversity}));
+            }
         }
         for (slot, target, first, second) in &s.types {
             pro.push(format!(
@@ -895,11 +1294,7 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
             pro,
             "{0,0,0,0,0,0}",
         );
-        let mut libraries = s
-            .protocols
-            .iter()
-            .map(|(_, lib, _, _)| lib.clone())
-            .collect::<BTreeSet<_>>();
+        let mut libraries = resolved_libs;
         libraries.insert("/usr/lib/swift/libswiftCore.dylib".into());
         let selected_path = root().join("artifacts/ios27-aot/package.json");
         if selected_path.is_file() {
@@ -915,19 +1310,22 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
         }
         let mut auth_sites = vec![];
         for library in libraries {
-            let image = c
-                .images
-                .iter()
-                .find(|i| i.path == library)
-                .ok_or("missing metadata library")?;
-            for sec in cache::image(&c, image.address)?.sections {
+            let Some(image) = cache::find_image(&c, &library) else {
+                continue;
+            };
+            let Ok(img) = cache::image(&c, image.address) else {
+                continue;
+            };
+            for sec in img.sections {
                 if sec.flags & 0x80000400 == 0 {
                     continue;
                 }
                 for offset in (0..sec.size).step_by(16 * 1024 * 1024) {
                     let start = offset.saturating_sub(12);
                     let end = (offset + 16 * 1024 * 1024 + 16).min(sec.size);
-                    let code = cache::vm(&c, sec.address + start, (end - start) as usize)?;
+                    let Ok(code) = cache::vm(&c, sec.address + start, (end - start) as usize) else {
+                        continue;
+                    };
                     for at in (12..code.len().saturating_sub(15)).step_by(4) {
                         let checked = u32le(&code, at + 4)? == 0xaa1003f1
                             && u32le(&code, at + 8)? == 0xdac147f1
@@ -1045,6 +1443,7 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
                 .collect(),
             "{0,0,0,0}",
         );
+        emit_embedded_dylibs(&path, &mut asm, &mut ld, &mut h)?;
         write_json(
             &out.join("abi-plan.json"),
             &serde_json::json!({"imageSHA256":hash(&b),"cacheUUID":uuid,"entryOffset":entry_offset,"entryOriginalWord":format!("{entry_original_word:#010x}"),"entryReplayKind":replay_kind,"entryWitnessInstalled":entry_witness_installed,"entryWitnessInstruction":"0xd43fffc0","abiDataReferences":plan,"abiDataAuthSites":auth_sites,"sceneIdleRanges":idle_ranges,"localTypes":s.nominal,"localConformances":s.local,"valueWitnessLoads":s.vwt,"valueWitnessAddressBridges":s.addresses,"bridgeInstruction":VWT_ADDRESS_BRK,"opaqueThunks":s.opaque,"objcPointers":ob}),
@@ -1173,19 +1572,35 @@ pub fn build_target_elf_file(
     let ob = objc(&m, &f, &c)?;
 
     let mut witnesses = Vec::with_capacity(s.witness.len());
-    for (slot, caller, lib, name) in &s.witness {
-        let t = cache::export(&c, lib, name, true)?;
-        witnesses.push((*slot, t, *caller));
+    for (slot, caller, lib, name, weak) in &s.witness {
+        match cache::export(&c, lib, name, true) {
+            Ok(t) => witnesses.push((*slot, t, *caller)),
+            Err(_) if *weak => continue,
+            Err(err) => return Err(err),
+        }
     }
 
     let mut abi_refs = Vec::new();
+    let mut resolved_libs = BTreeSet::new();
     for (slot, lib, name, diversity) in &s.protocols {
         let t = if *diversity == 0x2e3f {
             cache::value_witness_export(&c, lib, name)?
         } else {
             cache::export(&c, lib, name, true)?
         };
+        resolved_libs.insert(lib.clone());
         abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
+    }
+    for (slot, lib, name, diversity) in &s.weak_protocols {
+        let resolved = if *diversity == 0x2e3f {
+            cache::value_witness_export(&c, lib, name)
+        } else {
+            cache::export(&c, lib, name, true)
+        };
+        if let Ok(t) = resolved {
+            resolved_libs.insert(lib.clone());
+            abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
+        }
     }
     for &(slot, target, first, second) in &s.types {
         abi_refs.push((slot, target, 0u64, first, second, 44678u64));
@@ -1194,11 +1609,7 @@ pub fn build_target_elf_file(
         abi_refs.push((*slot, *target, 2u64, *kind, *descriptor, 11839u64));
     }
 
-    let mut libraries = s
-        .protocols
-        .iter()
-        .map(|(_, lib, _, _)| lib.clone())
-        .collect::<BTreeSet<_>>();
+    let mut libraries = resolved_libs;
     libraries.insert("/usr/lib/swift/libswiftCore.dylib".into());
     let selected_path = root().join("artifacts/ios27-aot/package.json");
     if selected_path.is_file() {
@@ -1214,7 +1625,7 @@ pub fn build_target_elf_file(
     }
     let mut auth_sites = vec![];
     for library in libraries {
-        let Some(image) = c.images.iter().find(|i| i.path == library) else {
+        let Some(image) = cache::find_image(&c, &library) else {
             continue;
         };
         for sec in cache::image(&c, image.address)?.sections {
@@ -1224,7 +1635,9 @@ pub fn build_target_elf_file(
             for offset in (0..sec.size).step_by(16 * 1024 * 1024) {
                 let start = offset.saturating_sub(12);
                 let end_s = (offset + 16 * 1024 * 1024 + 16).min(sec.size);
-                let code = cache::vm(&c, sec.address + start, (end_s - start) as usize)?;
+                let Ok(code) = cache::vm(&c, sec.address + start, (end_s - start) as usize) else {
+                    continue;
+                };
                 for at in (12..code.len().saturating_sub(15)).step_by(4) {
                     let checked = u32le(&code, at + 4)? == 0xaa1003f1
                         && u32le(&code, at + 8)? == 0xdac147f1

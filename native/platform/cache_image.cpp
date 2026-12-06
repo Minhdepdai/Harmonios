@@ -249,8 +249,10 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     auto &ranges = image.memory->ranges;
     auto &targetRanges = image.memory->targetRanges;
     if (target) {
-        image.target=std::make_shared<HmTargetDescriptor>(*target);
-        image.targetBase=const_cast<uint8_t *>(target->image);
+        auto copied = std::make_shared<HmTargetDescriptor>();
+        std::memcpy(copied.get(), target, std::min<size_t>(target->structSize, sizeof(HmTargetDescriptor)));
+        image.target = copied;
+        image.targetBase = const_cast<uint8_t *>(target->image);
     }
 #ifdef HM_HAS_BOOT_DYLD
     auto &bootstrapRanges = image.memory->bootstrapRanges;
@@ -744,7 +746,6 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     if (!size || size > (1ULL << 30) || offset > UINT64_MAX - size || offset % 0x4000) return 22;
     if (protection & ~3U) return 45; // Signed AOT images own executable mappings.
     if (flags != 1 && flags != 2) return 22;
-    if (flags == 1 && (protection & 2)) return 45;
     const uint64_t rounded = (size + 0x3fff) & ~0x3fffULL;
     Anonymous *slot = nullptr;
     for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
@@ -780,6 +781,9 @@ extern "C" uint32_t hm_guest_map_file(const void *context, uint64_t *address,
     slot->size = rounded;
     std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
     *address = reinterpret_cast<uintptr_t>(mapped);
+    if (offset == 0 && protection == 1) {
+        hm_objc_aot_note_mapped_fd(context, descriptor);
+    }
     return 0;
 #else
     return 46;

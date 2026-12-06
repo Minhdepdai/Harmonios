@@ -47,7 +47,7 @@ struct Member {
     zip: Option<usize>,
     file: Option<PathBuf>,
 }
-const STAGING_LIMIT: u64 = 512 * 1024 * 1024;
+const STAGING_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 fn is_top_level_info_plist(name: &str) -> bool {
     name.starts_with("Payload/")
         && name.ends_with(".app/Info.plist")
@@ -223,7 +223,10 @@ fn stage_bundle(
         let Some(rel) = m.name.strip_prefix(&prefix) else {
             continue;
         };
-        if rel.split('/').any(|component| component.starts_with("._")) {
+        // HarmonyOS restool/hvigor strips hidden dotfiles from rawfile/ trees;
+        // exclude them from staging and manifest.json so runtime never fails on
+        // missing .DS_Store or dot-prefixed entries.
+        if rel.split('/').any(|component| component.starts_with('.')) {
             continue;
         }
         let rel = rel.to_owned();
@@ -233,6 +236,8 @@ fn stage_bundle(
         files.push(rel)
     }
     files.sort();
+    super::macho::ensure_embedded_dylibs_signed(&staged);
+    super::macho::ensure_embedded_dylibs_signed(&imported);
     let binary = read(&imported.join(exe))?;
     write(&target.join("executable"), &binary)?;
     let manifest = serde_json::json!({"name":get("CFBundleDisplayName").or_else(||get("CFBundleName")).unwrap_or(exe),"bundleId":get("CFBundleIdentifier").ok_or("missing bundle ID")?,"executable":exe,"version":get("CFBundleShortVersionString").unwrap_or("unknown"),"minimumOS":get("MinimumOSVersion").unwrap_or("unknown"),"sdk":get("DTSDKName").unwrap_or("unknown"),"sha256":hash(&binary),"sourceIPA":source.canonicalize().map_err(|e|e.to_string())?,"bundleDirectory":dir.to_string_lossy(),"bundleFiles":files});

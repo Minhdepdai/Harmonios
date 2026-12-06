@@ -835,6 +835,148 @@ static void *Hooked_systemFontOfSizeWeight(void *self, void *_cmd, double size, 
     return Hooked_systemFontOfSize(self, _cmd, size);
 }
 
+static bool IsLastResortGuestFont(void *font) {
+    if (!font) return false;
+    GuestSceneCalls calls;
+    std::string fontName;
+    if (void *nameObj = calls.callObject(font, "fontName")) {
+        if (const auto *utf8 = reinterpret_cast<const char *>(calls.callObject(nameObj, "UTF8String"))) {
+            fontName = utf8;
+            if (std::strstr(utf8, "LastResort")) return true;
+        }
+    }
+    if (void *famObj = calls.callObject(font, "familyName")) {
+        if (const auto *utf8 = reinterpret_cast<const char *>(calls.callObject(famObj, "UTF8String"))) {
+            if (std::strstr(utf8, "LastResort")) return true;
+        }
+    }
+    // Minimal sysroots omit optional fonts like Menlo.ttc / Courier.ttc while
+    // CoreText metadata still knows their descriptor names. Check the underlying
+    // CGFont's PostScript name (which resolves to ".LastResort" when the font
+    // file is absent) and verify named glyph "A" exists for non-icon/emoji fonts.
+    if (fontName.find("Emoji") == std::string::npos &&
+        fontName.find("Symbol") == std::string::npos &&
+        fontName.find("Icon") == std::string::npos &&
+        fontName.find("Dingbat") == std::string::npos) {
+        using Dlsym = void *(*)(void *, const char *);
+        using CopyGraphicsFontFn = void *(*)(void *, void **);
+        using CGFontCopyPSNameFn = void *(*)(void *);
+        using GetGlyphWithNameFn = uint16_t (*)(void *, void *);
+        using CFStringCreateFn = void *(*)(void *, const char *, uint32_t);
+        using CFReleaseFn = void (*)(const void *);
+        struct CheckSyms {
+            uint64_t base = 0;
+            CopyGraphicsFontFn copyCg = nullptr;
+            CGFontCopyPSNameFn cgPsName = nullptr;
+            GetGlyphWithNameFn glyphWithName = nullptr;
+            CFStringCreateFn cfStr = nullptr;
+            CFReleaseFn cfRelease = nullptr;
+            void *strA = nullptr;
+        };
+        static thread_local CheckSyms syms;
+        const uint64_t base = CurrentSession().g_guestBegin;
+        if (syms.base != base) {
+            syms = {};
+            syms.base = base;
+            const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+            if (dlsym) {
+                auto *global = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+                syms.copyCg = reinterpret_cast<CopyGraphicsFontFn>(dlsym(global, "CTFontCopyGraphicsFont"));
+                syms.cgPsName = reinterpret_cast<CGFontCopyPSNameFn>(dlsym(global, "CGFontCopyPostScriptName"));
+                syms.glyphWithName = reinterpret_cast<GetGlyphWithNameFn>(dlsym(global, "CTFontGetGlyphWithName"));
+                syms.cfStr = reinterpret_cast<CFStringCreateFn>(dlsym(global, "CFStringCreateWithCString"));
+                syms.cfRelease = reinterpret_cast<CFReleaseFn>(dlsym(global, "CFRelease"));
+                if (syms.cfStr) {
+                    SyncCurrentGuestX18();
+                    syms.strA = syms.cfStr(nullptr, "A", 0x08000100);
+                }
+            }
+        }
+        if (syms.copyCg && syms.cgPsName) {
+            SyncCurrentGuestX18();
+            if (void *cg = syms.copyCg(font, nullptr)) {
+                SyncCurrentGuestX18();
+                void *psObj = syms.cgPsName(cg);
+                bool isLastResort = false;
+                if (psObj) {
+                    if (const auto *psUtf8 = reinterpret_cast<const char *>(calls.callObject(psObj, "UTF8String"))) {
+                        if (std::strstr(psUtf8, "LastResort")) isLastResort = true;
+                    }
+                    if (syms.cfRelease) { SyncCurrentGuestX18(); syms.cfRelease(psObj); }
+                }
+                if (syms.cfRelease) { SyncCurrentGuestX18(); syms.cfRelease(cg); }
+                if (isLastResort) return true;
+            }
+        }
+        if (syms.glyphWithName && syms.strA) {
+            SyncCurrentGuestX18();
+            if (syms.glyphWithName(font, syms.strA) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static double GuestFontPointSize(void *font, double fallback) {
+    if (fallback > 0.0) return fallback;
+    if (!font) return 14.0;
+    GuestSceneCalls calls;
+    if (void *imp = calls.lookup(font, "pointSize")) {
+        void *sel = calls.selector("pointSize");
+        SyncCurrentGuestX18();
+        const double pt = reinterpret_cast<double (*)(void *, void *)>(imp)(font, sel);
+        if (pt > 0.0) return pt;
+    }
+    return 14.0;
+}
+
+static void *Hooked_fontWithNameSize(void *self, void *_cmd, void *nameObj, double size) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_fontWithNameSize) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_fontWithNameSize(self, _cmd, nameObj, size);
+    }
+    if (font && !IsLastResortGuestFont(font)) return font;
+    if (!font && nameObj) {
+        GuestSceneCalls calls;
+        const auto *utf8 = reinterpret_cast<const char *>(calls.callObject(nameObj, "UTF8String"));
+        if (!utf8 || (!std::strstr(utf8, "Courier") && !std::strstr(utf8, "Menlo") &&
+                      !std::strstr(utf8, "Mono") && !std::strstr(utf8, "Helvetica") &&
+                      !std::strstr(utf8, "Arial") && !std::strstr(utf8, "Times"))) {
+            return nullptr;
+        }
+    }
+    return Hooked_systemFontOfSize(self, _cmd, GuestFontPointSize(font, size));
+}
+
+static void *Hooked_fontWithDescriptorSize(void *self, void *_cmd, void *descriptor, double size) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_fontWithDescriptorSize) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_fontWithDescriptorSize(self, _cmd, descriptor, size);
+    }
+    if (font && IsLastResortGuestFont(font)) {
+        return Hooked_systemFontOfSize(self, _cmd, GuestFontPointSize(font, size));
+    }
+    return font;
+}
+
+static void *Hooked_monospacedSystemFontOfSizeWeight(void *self, void *_cmd, double size, double weight) {
+    GuestX18Guard x18Guard;
+    void *font = nullptr;
+    if (CurrentSession().g_orig_monospacedSystemFontOfSizeWeight) {
+        SyncCurrentGuestX18();
+        font = CurrentSession().g_orig_monospacedSystemFontOfSizeWeight(self, _cmd, size, weight);
+    }
+    if (!font || IsLastResortGuestFont(font)) {
+        return Hooked_systemFontOfSize(self, _cmd, size > 0.0 ? size : 14.0);
+    }
+    return font;
+}
+
 void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
     if (CurrentSession().fontsRegistered) return;
     CurrentSession().fontsRegistered = true;
@@ -871,6 +1013,18 @@ void GuestSceneCalls::EnsureFontsInitialized(uint64_t base) {
             CurrentSession().g_orig_systemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
                 methodSetImp(m2, reinterpret_cast<void *>(&Hooked_systemFontOfSizeWeight)));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Swizzled [UIFont systemFontOfSize:weight:] -> Hooked_systemFontOfSizeWeight (orig=%{public}p)", CurrentSession().g_orig_systemFontOfSizeWeight);
+        }
+        if (void *m3 = classGetInstanceMethod(uiFontMetaClass, selector("fontWithName:size:"))) {
+            CurrentSession().g_orig_fontWithNameSize = reinterpret_cast<void *(*)(void *, void *, void *, double)>(
+                methodSetImp(m3, reinterpret_cast<void *>(&Hooked_fontWithNameSize)));
+        }
+        if (void *m4 = classGetInstanceMethod(uiFontMetaClass, selector("fontWithDescriptor:size:"))) {
+            CurrentSession().g_orig_fontWithDescriptorSize = reinterpret_cast<void *(*)(void *, void *, void *, double)>(
+                methodSetImp(m4, reinterpret_cast<void *>(&Hooked_fontWithDescriptorSize)));
+        }
+        if (void *m5 = classGetInstanceMethod(uiFontMetaClass, selector("monospacedSystemFontOfSize:weight:"))) {
+            CurrentSession().g_orig_monospacedSystemFontOfSizeWeight = reinterpret_cast<void *(*)(void *, void *, double, double)>(
+                methodSetImp(m5, reinterpret_cast<void *>(&Hooked_monospacedSystemFontOfSizeWeight)));
         }
 
         void *localeClass = getClass("NSLocale");
@@ -1173,16 +1327,25 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             const double safeLeft = CurrentSession().g_safeLeft.load(std::memory_order_acquire);
             const double safeBottom = CurrentSession().g_safeBottom.load(std::memory_order_acquire);
             const double safeRight = CurrentSession().g_safeRight.load(std::memory_order_acquire);
-            if (safeTop > 0 || safeBottom > 0 || safeLeft > 0 || safeRight > 0) {
-                const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
-                if (setInsetsImp) {
-                    using SetInsets = void (*)(void *, void *, double, double, double, double);
-                    reinterpret_cast<SetInsets>(setInsetsImp)(rootViewController,
-                        selector("setAdditionalSafeAreaInsets:"), safeTop, safeLeft, safeBottom, safeRight);
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                        "Applied guest safe area: top=%{public}f bottom=%{public}f left=%{public}f right=%{public}f",
-                        safeTop, safeBottom, safeLeft, safeRight);
-                }
+            struct Insets { double top, left, bottom, right; };
+            Insets winSafe {};
+            if (lookup(window, "safeAreaInsets")) {
+                using GetInsets = Insets (*)(void *, void *);
+                winSafe = reinterpret_cast<GetInsets>(lookup(window, "safeAreaInsets"))(window, selector("safeAreaInsets"));
+            }
+            const double addTop = std::max(0.0, safeTop - winSafe.top);
+            const double addLeft = std::max(0.0, safeLeft - winSafe.left);
+            const double addBottom = std::max(0.0, safeBottom - winSafe.bottom);
+            const double addRight = std::max(0.0, safeRight - winSafe.right);
+            const auto setInsetsImp = lookup(rootViewController, "setAdditionalSafeAreaInsets:");
+            if (setInsetsImp && (addTop > 0 || addBottom > 0 || addLeft > 0 || addRight > 0 || winSafe.top > 0 || winSafe.bottom > 0)) {
+                using SetInsets = void (*)(void *, void *, double, double, double, double);
+                reinterpret_cast<SetInsets>(setInsetsImp)(rootViewController,
+                    selector("setAdditionalSafeAreaInsets:"), addTop, addLeft, addBottom, addRight);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Applied guest safe area: win=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f) additional=(%{public}.1f,%{public}.1f,%{public}.1f,%{public}.1f)",
+                    winSafe.top, winSafe.bottom, winSafe.left, winSafe.right,
+                    addTop, addBottom, addLeft, addRight);
             }
         }
         void *rootView = rootViewController ? callObject(rootViewController, "view") : nullptr;
@@ -1749,7 +1912,7 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                 std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4, 0);
                 void *colorSpace = createColorSpace ? createColorSpace() : nullptr;
                 void *ctx = (colorSpace && createBitmapCtx) ? createBitmapCtx(
-                    pixels.data(), width, height, 8, width * 4, colorSpace, 0x2001) : nullptr;
+                    pixels.data(), width, height, 8, width * 4, colorSpace, 0x4001) : nullptr;
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                     "BitmapCtx: cs=%{public}p ctx=%{public}p", colorSpace, ctx);
                 if (ctx) {

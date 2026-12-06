@@ -17,6 +17,7 @@ thread_local bool cancelledByScheduler = false;
 thread_local bool sceneBootstrapAttempted = false;
 thread_local uint64_t sceneRetryAfterNs = 0;
 thread_local uint64_t sceneResumePc = 0;
+thread_local bool earlyHooksPending = false;
 thread_local uint64_t idleMachReceiveCount = 0;
 thread_local uint32_t lastIdleMachReceivePort = 0;
 thread_local uint64_t lastIdleTrapCount = 0;

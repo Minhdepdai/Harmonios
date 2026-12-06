@@ -101,9 +101,11 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     if(!error.empty())return "private-cache-"+error;
     error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;
-    error=hm_map_signed_guest_view(target->image,targetView,0,{512ULL<<20,256});
+    error=hm_map_signed_guest_view(target->image,targetView,0,{1024ULL<<20,1024});
     if(!error.empty())return "private-target-"+error;
-    descriptor=*target;descriptor.image=static_cast<uint8_t *>(targetView.entry);
+    descriptor={};
+    std::memcpy(&descriptor,target,std::min<size_t>(target->structSize,sizeof(descriptor)));
+    descriptor.image=static_cast<uint8_t *>(targetView.entry);
     const auto *segments=static_cast<const HmTargetSegment *>(target->segments);
     for(size_t i=0;i<target->segmentCount;++i) {
         auto &s=segments[i];auto at=reinterpret_cast<uintptr_t>(descriptor.image)+s.offset;
@@ -119,6 +121,34 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
         if(!runtimeView.Contains(reinterpret_cast<uintptr_t>(bootstrap)+s.offset,s.size,flags))return "private-bootstrap-envelope";
     }
     HmObjcAotMapping objc;
+    if (descriptor.structSize >= sizeof(HmTargetDescriptor) && descriptor.embeddedDylibs && descriptor.embeddedDylibCount) {
+        const auto *dylibs = static_cast<const HmEmbeddedDylibDescriptor *>(descriptor.embeddedDylibs);
+        for (size_t i = 0; i < descriptor.embeddedDylibCount; ++i) {
+            const auto &d = dylibs[i];
+            if (!d.image || !d.span || !d.relativePath) continue;
+            auto *aliased = targetView.Alias(d.image);
+            if (!aliased) return "private-embedded-dylib-anchor";
+            HmEmbeddedDylibView ev;
+            ev.relativePath = d.relativePath;
+            ev.image = aliased;
+            ev.span = d.span;
+            ev.fileSize = d.fileSize;
+            ev.sliceOffset = d.sliceOffset;
+            ev.signatureOffset = d.signatureOffset;
+            ev.signatureSize = d.signatureSize;
+            ev.codeEnd = d.codeEnd;
+            if (d.segments && d.segmentCount) {
+                ev.segments.assign(d.segments, d.segments + d.segmentCount);
+                for (const auto &s : ev.segments) {
+                    const uint32_t flags = (s.protection & 1 ? PF_R : 0) | (s.protection & 2 ? PF_W : 0) | (s.protection & 4 ? PF_X : 0);
+                    if (!targetView.Contains(reinterpret_cast<uintptr_t>(aliased) + s.vmOffset, s.vmSize, flags)) {
+                        return "private-embedded-dylib-envelope";
+                    }
+                }
+            }
+            objc.embedded.push_back(std::move(ev));
+        }
+    }
 #ifdef HM_HAS_OBJC_AOT
     objc.image=runtimeView.Alias(hm_objc_image);
     if(!objc.image)return "private-objc-anchor";

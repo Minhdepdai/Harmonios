@@ -33,9 +33,67 @@ std::atomic<bool> hm_liquidGlassEnabled{false};
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <chrono>
+#include <sys/stat.h>
 #include <unistd.h>
 extern "C" bool hm_process_post_scene_event(const HmProcess *);
 namespace {
+std::string JsonEscape(const std::string &input) {
+    std::string out;
+    out.reserve(input.size() + 16);
+    for (unsigned char c : input) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
+const char *SignalName(int sig) {
+    switch (sig) {
+        case 4: return "SIGILL";
+        case 5: return "SIGTRAP";
+        case 6: return "SIGABRT";
+        case 7: return "SIGBUS";
+        case 8: return "SIGFPE";
+        case 11: return "SIGSEGV";
+        default: return "SIGNAL";
+    }
+}
+
+void ResolvePcModule(uint64_t pc, std::string &modulePath, uint64_t &moduleOffset) {
+    modulePath.clear();
+    moduleOffset = 0;
+    if (!pc) return;
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long lo = 0, hi = 0;
+        if (std::sscanf(line.c_str(), " %llx-%llx", &lo, &hi) != 2) continue;
+        if (pc >= lo && pc < hi) {
+            const size_t pathPos = line.find(" /");
+            modulePath = pathPos != std::string::npos ? line.substr(pathPos + 1) : "anonymous";
+            moduleOffset = pc - lo;
+            return;
+        }
+    }
+    modulePath = "unmapped";
+}
+
 struct GuestRecord {
     uint64_t id=0;
     const uint8_t *sourceImage=nullptr;
@@ -45,6 +103,11 @@ struct GuestRecord {
     std::mutex statusMutex,joinMutex;
     HmProbeResult result;
     bool finished=false;
+    bool crashed=false;
+    std::string crashLogPath;
+    std::string crashSummary;
+    std::string crashExceptionName;
+    std::string crashExceptionReason;
 };
 struct Registry {
     std::mutex mutex;
@@ -175,7 +238,137 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
             if(frames!=std::string::npos) OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
                 "Managed root return frames handle=%{public}llu %{public}s",
                 (unsigned long long)record->id,result.message.substr(frames,1024).c_str());
-            std::lock_guard<std::mutex> status(record->statusMutex);record->result=std::move(result);record->finished=true;
+
+            const bool stopRequested = owner.session.stopRequested.load(std::memory_order_acquire);
+            const bool cleanExit = stopRequested || result.status == "passed" || result.status == "execution-cancelled";
+            bool crashed = false;
+            std::string crashLogPath, crashSummary, crashExcName, crashExcReason;
+            if (!cleanExit) {
+                crashed = true;
+                std::string excFrames;
+                uint64_t excTsNs = 0;
+                {
+                    std::lock_guard<std::mutex> excLock(owner.session.exceptionMutex);
+                    crashExcName = owner.session.lastExceptionName;
+                    crashExcReason = owner.session.lastExceptionReason;
+                    excFrames = owner.session.lastExceptionFrames;
+                    excTsNs = owner.session.lastExceptionTimestampNs;
+                }
+                const int effectiveSignal = result.signal ? result.signal : result.sceneSignal;
+                const uint64_t effectiveFaultPc = result.faultPc ? result.faultPc : result.sceneFaultPc;
+                const uint64_t effectiveFaultAddr = result.faultAddress ? result.faultAddress : result.sceneFaultPc;
+                const uint64_t cacheBase = reinterpret_cast<uintptr_t>(owner.cache.base);
+                const uint64_t targetBase = reinterpret_cast<uintptr_t>(owner.descriptor.image);
+                const uint64_t cacheOffset = (effectiveFaultPc && cacheBase && effectiveFaultPc >= cacheBase)
+                    ? (effectiveFaultPc - cacheBase) : 0;
+                const uint64_t appOffset = (effectiveFaultPc && targetBase && effectiveFaultPc >= targetBase &&
+                    effectiveFaultPc < targetBase + owner.descriptor.span)
+                    ? (effectiveFaultPc - targetBase) : 0;
+                std::string pcModule;
+                uint64_t pcModuleOffset = 0;
+                ResolvePcModule(effectiveFaultPc, pcModule, pcModuleOffset);
+
+                if (!crashExcName.empty()) {
+                    crashSummary = crashExcName;
+                    if (!crashExcReason.empty()) {
+                        crashSummary += ": ";
+                        crashSummary += crashExcReason.substr(0, 140);
+                    }
+                } else if (effectiveSignal > 0) {
+                    char buf[256] {};
+                    if (appOffset) {
+                        std::snprintf(buf, sizeof(buf), "%s(%d) at app+0x%llx",
+                            SignalName(effectiveSignal), effectiveSignal, (unsigned long long)appOffset);
+                    } else if (cacheOffset) {
+                        std::snprintf(buf, sizeof(buf), "%s(%d) at cache+0x%llx",
+                            SignalName(effectiveSignal), effectiveSignal, (unsigned long long)cacheOffset);
+                    } else {
+                        std::snprintf(buf, sizeof(buf), "%s(%d) at 0x%llx",
+                            SignalName(effectiveSignal), effectiveSignal, (unsigned long long)effectiveFaultPc);
+                    }
+                    crashSummary = buf;
+                } else {
+                    crashSummary = result.status;
+                    if (!result.detail.empty()) {
+                        crashSummary += ": ";
+                        crashSummary += result.detail.substr(0, 120);
+                    }
+                }
+
+                std::string filesDir, bundleId = "unknown";
+                const std::string &dataRoot = owner.cache.dataRoot;
+                const auto gdPos = dataRoot.find("/guest-data/");
+                if (gdPos != std::string::npos) {
+                    filesDir = dataRoot.substr(0, gdPos);
+                    bundleId = dataRoot.substr(gdPos + sizeof("/guest-data/") - 1);
+                } else if (!owner.sysroot.empty()) {
+                    const auto slash = owner.sysroot.rfind('/');
+                    filesDir = slash != std::string::npos ? owner.sysroot.substr(0, slash) : owner.sysroot;
+                }
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                if (!filesDir.empty()) {
+                    const std::string logDir = filesDir + "/crash-logs";
+                    ::mkdir(logDir.c_str(), 0755);
+                    std::string safeBundle = bundleId;
+                    for (char &ch : safeBundle) {
+                        if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '.' || ch == '-' || ch == '_')) ch = '_';
+                    }
+                    crashLogPath = logDir + "/crash-" + std::to_string(nowMs) + "-" + safeBundle + ".json";
+                    const std::string latestPath = logDir + "/latest-crash.json";
+
+                    std::ostringstream report;
+                    report << "{"
+                           << "\"timestampMs\":" << nowMs
+                           << ",\"bundleId\":\"" << JsonEscape(bundleId) << "\""
+                           << ",\"executable\":\"" << JsonEscape(owner.executable) << "\""
+                           << ",\"handle\":" << record->id
+                           << ",\"hostPid\":" << getpid()
+                           << ",\"status\":\"" << JsonEscape(result.status) << "\""
+                           << ",\"signal\":" << effectiveSignal
+                           << ",\"signalName\":\"" << SignalName(effectiveSignal) << "\""
+                           << ",\"summary\":\"" << JsonEscape(crashSummary) << "\""
+                           << ",\"faultPc\":\"0x" << std::hex << effectiveFaultPc << "\""
+                           << ",\"faultAddress\":\"0x" << effectiveFaultAddr << "\""
+                           << ",\"cacheBase\":\"0x" << cacheBase << "\""
+                           << ",\"cacheOffset\":\"0x" << cacheOffset << "\""
+                           << ",\"targetBase\":\"0x" << targetBase << "\""
+                           << ",\"appOffset\":\"0x" << appOffset << "\""
+                           << ",\"pcModule\":\"" << JsonEscape(pcModule) << "\""
+                           << ",\"pcModuleOffset\":\"0x" << pcModuleOffset << "\""
+                           << std::dec
+                           << ",\"syscall\":" << result.syscall
+                           << ",\"exceptionName\":\"" << JsonEscape(crashExcName) << "\""
+                           << ",\"exceptionReason\":\"" << JsonEscape(crashExcReason) << "\""
+                           << ",\"exceptionFrames\":\"" << JsonEscape(excFrames) << "\""
+                           << ",\"exceptionTimestampNs\":" << excTsNs
+                           << ",\"detail\":\"" << JsonEscape(result.detail.substr(0, 2048)) << "\""
+                           << ",\"message\":\"" << JsonEscape(result.message.substr(0, 2048)) << "\""
+                           << ",\"unsupportedCalls\":\"" << JsonEscape(result.unsupportedCalls.substr(0, 4096)) << "\""
+                           << ",\"requestPath\":\"" << JsonEscape(result.requestPath.substr(0, 512)) << "\""
+                           << "}\n";
+                    const std::string payload = report.str();
+                    auto writeFile = [&](const std::string &path) {
+                        std::ofstream outFile(path, std::ios::out | std::ios::trunc);
+                        if (outFile) outFile.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+                    };
+                    writeFile(crashLogPath);
+                    writeFile(latestPath);
+                }
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosCrash",
+                    "Guest crashed bundle=%{public}s handle=%{public}llu status=%{public}s signal=%{public}d summary=%{public}s log=%{public}s",
+                    bundleId.c_str(), (unsigned long long)record->id, result.status.c_str(),
+                    effectiveSignal, crashSummary.c_str(), crashLogPath.c_str());
+            }
+
+            std::lock_guard<std::mutex> status(record->statusMutex);
+            record->crashed = crashed;
+            record->crashLogPath = std::move(crashLogPath);
+            record->crashSummary = std::move(crashSummary);
+            record->crashExceptionName = std::move(crashExcName);
+            record->crashExceptionReason = std::move(crashExcReason);
+            record->result=std::move(result);
+            record->finished=true;
         });
     } catch(...) {registry.records.erase(record->id);error="guest-root-thread-create";return 0;}
     return record->id;
@@ -407,7 +600,12 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
         if(!located) out<<",\"terminalPcModule\":\"unmapped\"";
         out<<std::dec;
     }
-    out<<",\"fullTwoAppAcceptance\":false}";
+    out<<",\"crashed\":"<<(record->crashed?"true":"false")
+       <<",\"crashSummary\":\""<<JsonEscape(record->crashSummary)<<"\""
+       <<",\"crashLogPath\":\""<<JsonEscape(record->crashLogPath)<<"\""
+       <<",\"crashExceptionName\":\""<<JsonEscape(record->crashExceptionName)<<"\""
+       <<",\"crashExceptionReason\":\""<<JsonEscape(record->crashExceptionReason)<<"\""
+       <<",\"fullTwoAppAcceptance\":false}";
     return out.str();
 }
 

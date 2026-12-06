@@ -233,9 +233,17 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Ok(size) => size,
         Err(error) => return Some(error),
     };
-    let in_data_home = path[..size]
-        .strip_prefix(crate::bootstrap::GUEST_DATA_HOME.as_bytes())
-        .is_some_and(|relative| relative.is_empty() || relative[0] == b'/');
+    let in_data_home = [
+        crate::bootstrap::GUEST_DATA_HOME.as_bytes(),
+        b"/var/mobile",
+        b"/private/var/mobile",
+    ]
+    .iter()
+    .any(|prefix| {
+        path[..size]
+            .strip_prefix(*prefix)
+            .is_some_and(|relative| relative.is_empty() || relative[0] == b'/')
+    });
     let mut list = [0u8; 24];
     if unsafe {
         copy_in(

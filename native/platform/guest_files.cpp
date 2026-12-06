@@ -63,16 +63,23 @@ uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descr
     return 0;
 }
 
-constexpr std::string_view kDataHome = "/HarmoniosData";
+constexpr std::string_view kMobileHomes[] = {
+    "/HarmoniosData",
+    "/var/mobile",
+    "/private/var/mobile",
+};
 
 const char *DataRelative(const HmCacheImage *image, const char *path)
 {
     if (!image || image->dataRoot.empty()) return nullptr;
     const std::string_view guest(path);
-    if (guest == kDataHome) return path + kDataHome.size();
-    if (guest.substr(0, kDataHome.size()) == kDataHome &&
-        guest.size() > kDataHome.size() && guest[kDataHome.size()] == '/') {
-        return path + kDataHome.size() + 1;
+    for (const auto prefix : kMobileHomes) {
+        if (guest == prefix) return path + prefix.size();
+        if (guest.size() > prefix.size() &&
+            guest.substr(0, prefix.size()) == prefix &&
+            guest[prefix.size()] == '/') {
+            return path + prefix.size() + 1;
+        }
     }
     return nullptr;
 }
@@ -292,6 +299,12 @@ extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
 extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor)
 {
     return fsync(descriptor) ? DarwinError(errno) : 0;
+}
+
+extern "C" uint32_t hm_guest_file_truncate(const void *, int32_t descriptor, uint64_t length)
+{
+    if (length > static_cast<uint64_t>(INT64_MAX)) return 22;
+    return ftruncate(descriptor, static_cast<off_t>(length)) ? DarwinError(errno) : 0;
 }
 
 extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation,

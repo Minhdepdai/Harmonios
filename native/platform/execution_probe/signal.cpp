@@ -530,6 +530,35 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (number == SIGSEGV && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+        const uintptr_t faultAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+        if (gBase && state.pc == faultAddr &&
+                state.pc >= gBase + 0x148000000ULL && state.pc < gBase + 0x14801c000ULL) {
+            // SubCache 33 objc_msgSend$ selector stubs (0x148000000..0x14801c000) are
+            // omitted from libhm_ioscache.so (LOAD 285 begins at 0x14801c000).
+            // Emulate libswiftQuartzCore's 3 NSValue stubs async-signal-safely using
+            // pre-cached selectors & _objc_msgSend (e.g. NavigationStack back-button
+            // long-press history menu).
+            auto &session = CurrentSession();
+            const uint64_t stubOff = state.pc - gBase;
+            uint64_t sel = 0;
+            switch (stubOff) {
+                case 0x148007780ULL: sel = session.cachedSelValueWithBytesObjCType.load(std::memory_order_acquire); break;
+                case 0x148004e20ULL: sel = session.cachedSelObjCType.load(std::memory_order_acquire); break;
+                case 0x148007770ULL: sel = session.cachedSelGetValueSize.load(std::memory_order_acquire); break;
+                default: break;
+            }
+            const uint64_t msgSend = session.cachedObjcMsgSend.load(std::memory_order_acquire);
+            if (sel && msgSend) {
+                state.regs[1] = sel;
+                state.pc = msgSend;
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "Unmapped subCache33 objc_msgSend$ stub offset=0x%{public}llx lrOffset=0x%{public}llx sel=0x%{public}llx msgSend=0x%{public}llx",
+                (unsigned long long)stubOff, (unsigned long long)(state.regs[30] - gBase),
+                (unsigned long long)sel, (unsigned long long)msgSend);
+        }
         if (gBase && state.pc == gBase + 0x5b4584ULL && state.regs[1] == 0) {
             // libxpc reply handler block without reply dictionary (x1 == NULL).
             // Skip the invocation and jump straight to the function epilogue at 0x5b46d0.

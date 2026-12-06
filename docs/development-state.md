@@ -1,3 +1,64 @@
+### 2026-12-06 第三方开源 IPA 套件（Level 1–4 共 26 项）批量下载、全链路实机测试与通用兼容修复
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成开源 iOS IPA 测试套件（`artifacts/ipa-suite/{level1,level2,level3,level4,extra}/`，共 23 个预构建开源 IPA + 3 个 Level 1 源码编译项目，剔除修改版商业应用与越狱漏洞工具）的系统性实机测试与共性兼容修复，最终验证运行时为 `runtime-ipa26`（SHA-256 `455cd1db8fc98ed989ba3dcbc27afefe98ec319c7e6a7345e2fe8fcbeea1bc43`）：
+1. **转换器与多框架 AOT 打包能力跃升（`tools/converter/src/toolkit/{macho.rs,fixtures.rs,cache.rs}`、`native/platform/{objc_aot.cpp,guest_session_owner.cpp,code_signature.cpp}`）**：
+   - 修复 `entry witness` 与 `swift.addresses` 偏移排序冲突；支持 `@rpath` 内嵌 `.framework`/`.dylib` 及无后缀 `MH_DYLIB`（如 Gecko `Frameworks/XUL`）的自动收集、`hvigor` 前自动补签（`ensure_embedded_dylibs_signed`）与 AOT 打包；
+   - 放宽 ObjC 类上限（4,096 → 131,072）、支持 Swift `_$s` 类继承与弱绑定、补齐 iOS 12–16 `__TEXT,__const` Swift 描述符回退、Fat/无签名/ad-hoc Mach-O 验签、合并 iOS 26/27 Swift overlay 映射，并将 IPA 暂存上限放宽至 2 GiB。
+2. **Darwin Runtime / MIG / IOKit / POSIX 核心能力补齐（`runtime/src/{darwin.rs,darwin/{iokit.rs,memory.rs,sandbox.rs,network.rs,network/readiness.rs,ordinary_kqueue.rs},mig/interfaces/host.rs}`）**：
+   - 实现 `SYS_pipe (42)`、`ordinary_kqueue`/socket `fcntl` 透传与 `kqueue` pipe 就绪轮询，打通 Dart VM EventHandler 与 LibTorrent 后台线程；
+   - 实现 MIG `host_info` `HOST_PREFERRED_USER_ARCH (flavor 12)`、IOKit `IOSurface` `selector == 0 -> kIOReturnUnsupported` 及 5 项安全服务 `kIOReturnNotFound`、AMFI `__mac_syscall("AMFI", 90)`；
+   - 开放沙盒 VFS 文件 `MAP_SHARED | PROT_WRITE` 映射（禁 `PROT_EXEC`）并补齐 `open_dprotected_np`/`fdatasync`/`statfs64`/xattr 与非致命 `os_fault_with_payload (529)`。
+3. **Scene / Storyboard / Flutter 与回归护栏修复（`native/platform/execution_probe/{scene.cpp,scene_runtime.cpp}`、`native/graphics/ca_renderer_probe.cpp`）**：
+   - 支持无窗口 `UIWindowScene` 连接、`UISceneStoryboardFile`/`UIMainStoryboardFile` 自动实例化、`NSURLSession` 后台会话进程内降级与 App Group 容器回退；
+   - 修复 `Early Apple HID` 失败/重复激活导致的 `os_unfair_lock` 死锁；按需为 Flutter 框架经 `MTLAddDevice` 注册 Vulkan `MTLDevice`（严格限定 Flutter，避免破坏 SwiftUI `Liquid Glass` `RenderBox`）并支持 `dispatch_data_t` `newLibraryWithData:error:`。
+4. **实机结果与全量回归证据（`runtime-ipa26`）**：
+   - **完整交互 PASS（5 款新增第三方开源应用）**：`Calculator`（Level 1）、`LBox`、`Aidoku`（CoreData + `AsyncDisplayKit`）、`iTorrent`（6 框架 + LibTorrent/OpenSSL）、`AppDB`（37 框架 + iOS 16.4 SDK）；
+   - **关键进展与清晰边界**：3 款 Flutter 应用（`Mirarr`、`Spotube5`、`Breeze`）100% 跑通 Dart AOT/VM/Scene/Vulkan `MTLDevice`，统一收敛于只读外部依赖 `external_refs/metal2vulkan` 的 Impeller Metal 3/4 `Container(BadTag)`；`Pocket8` 拉起 `CAPBridgeViewController` + `ArkWeb`（待补 `WKURLSchemeHandler`）；`Delta`/`Yattee`/`Spotube6`/`SideStore`/`Feather`/`iSH`/`PPSSPP`/`PojavLauncher`/`Reynard`/`UTM-SE`/`LiveContainer`/`2048`/`TwinDesk`/`MusicDL` 均完成实机分层定位；`ToDoList`/`SwiftUI-2048`/`CodeApp` 明确记录前置阻塞；
+   - **真机零回归（`runtime-ipa26`）**：`Calculator`（13帧）、`Filza`（11帧）、`LBox`（182帧）、`Aidoku`（212帧）、`iTorrent`（1+帧）、`AppDB`（3+帧）、`WebKitProbe`（19帧）、`NavigationStack`（10帧）全部 `running` 且 `crashed=False`；
+   - **本地全量测试**：`runtime` **355 passed / 0 failed**（含 4 项新增单测）、`tools/converter` **64 unit + 10 integration passed**、`run_renderer_checks.py` **3/3 零像素误差通过**。
+详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
+
+### 2026-12-06 `NavigationStack` 长按历史菜单、Filza 返回键闪烁/Info 崩溃修复与可复制崩溃日志页
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-filza26`（SHA-256 `75b1683b...02fc3c36`）及更新后的 `guest_filza_d39e15cf` / `guest_navigationstack_1a7a96f1` HAP 完成 4 项交互与稳定性修复：
+1. **崩溃日志落盘 + 应用内可复制崩溃日志页**：
+   - `session_state.h`、`scene_runtime.cpp` 为 `ObserveSceneException` 补充 `GuestX18Guard`、会话级异常缓存并重装观测钩子（避免已捕获异常屏蔽后续崩溃）；`guest_registry.cpp` 合并 `sceneSignal`/`sceneFaultPc` 生成结构化 JSON 落盘至 `<filesDir>/crash-logs/crash-<ts>-<bundleId>.json` 与 `latest-crash.json` 并输出 `HarmoniosCrash` hilog；
+   - `templates/apphost/src/main/ets/pages/AppRunner.ets`（已同步至 Filza 与 NavigationStackPath HAP）每 400 ms 监测 `finished && !stopRequested`，发生异常时停止会话并在应用内停留展示可滚动的完整崩溃日志页，提供 `pasteboard` 一键「复制日志」与「退出应用」按钮（不再无响应卡死，也不自动退回桌面）。
+2. **`NavigationStack` 左上角返回键长按历史菜单修复**：
+   - `scene_runtime.cpp` + `signal.cpp` 预缓存 `objc_msgSend` 及 subCache 33 缺失区间（`0x148000000..0x14801c000`）3 个 `NSValue` 选择器（`initWithBytes:objCType:`、`objCType`、`getValue:size:`），异步信号安全恢复 `libswiftQuartzCore` 调用；
+   - `workers.h`、`workers.cpp` 将动态 BSD pthread 执行线程由 1 条扩容为 8 条并发 `dynamicHosts[8]`，消除第 2 条 `pthread_create` 无法启动导致的 Mach 信号量死锁。真机长按 `< Detail 2` 清晰弹出 `Detail 2` / `Detail 1` / `Home` 历史菜单并正常跳转（`v26/v26_nav_holding.jpeg`、`v26_nav_released.jpeg`）。
+3. **Filza 左上角返回按钮消失/闪烁修复**：
+   - 根因：Filza 启用 `UIDesignRequiresCompatibility` 跳过 `PrepareFlatLayer`，导致 `_UIButtonBarButton` 内部 `_UIBackButtonMaskView` 保留 `destinationOut` `compositingFilter`，使本地 `CARenderer`/Vulkan 在 `_UINavigationBarContentView` 稳定进入 `masksToBounds=YES` 时将整个返回按钮组渲染为空白。
+   - 修复：`scene_refresh.cpp` 在 `displayTree` 无条件清除 `_UIBackButtonMaskView` 的 `compositingFilter` 并隐藏之。真机验证冷启动、点击空白处、返回与滚动全程 10 帧像素零掉帧/零闪烁（`v26/filza_cold_docs.jpeg`）。
+4. **Filza `(i)` 文件信息页崩溃修复**：
+   - `scene_runtime.cpp` + `scene.cpp` 新增 `InstallGuestDateFormatterFallback`（先调原 IMP，仅非空 `NSDate` 返回 `nil` 时用 `localtime_r` 格式化回退），修复 `-[FileAttributes reloadAttributes]` `NSInvalidArgumentException`。真机 `(i)` 页清晰显示 `Size: 0 B` 与 `Date: Dec 06, 2026` / `Time: 00:51:32`（`v26/filza_info_scrolled.jpeg`）。
+   - 同时移除 `native/platform/guest_files.cpp` 未使用常量 `kDataHome` 编译告警；`WebKitProbe` 真机回归通过（`v26/v26_webkit_reg.jpeg`）；注：连续关闭模态 Sheet 后 1 秒内再弹出新 Sheet 时偶发 `UIDimmingView` 拦截触摸，暂记为已知待修项。
+详见 [Filza 4.0.2 安装与全链路排障研发记录（第四节）](filza-bringup-2026-12-06.md)。
+
+### 2026-12-06 Filza 4.0.2（第三方真实 IPA）安装启动、图标/安全区/Workqueue 排障与 JSVM 代码查看器打通
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-filza22`（SHA-256 `df9e2791...21df7933`）完成真实第三方 iOS 应用 `artifacts/Filza_NoURLScheme_4.0.2.ipa`（`com.tigisoftware.Filza000`，模块 `guest_filza_d39e15cf` / `Guest_0442ebd2Ability`）的全链路安装启动与排障：
+1. **经典 ARM64 Mach-O 与打包兼容**：
+   - `runtime/src/macho.rs`、`macho/fixups.rs` 补齐 `LC_VERSION_MIN_IPHONEOS (0x25)` 与 `LC_DYLD_INFO_ONLY`（rebase/bind/lazy_bind）字节码解码；
+   - `tools/converter/src/toolkit/fixtures.rs` 过滤 `.DS_Store` 等隐藏点文件、`AppRunner.ets` 增加 `.hm-bundle-marker` 3,016 文件缓存复用；
+   - `native/platform/execution_probe/scene.cpp` 补齐经典 Pre-UIScene `UIApplicationDelegate` 启动回调；`guest_files.cpp` 与 `runtime/src/darwin/files.rs` 将 `/var/mobile`、`/private/var/mobile` 映射至可写 `dataRoot`。
+2. **全部 PNG 图标不可见修复**：
+   - 根因：`ImageIO` PNG 解码通过 `MAP_SHARED | MAP_ANON`（含 `VM_FLAGS_PURGABLE`）申请缓冲区被 `runtime/src/darwin/memory.rs` 拒为 `ENOTSUP (45)`；同时 `scene_refresh.cpp` 将 1 通道 `kCGImageAlphaOnly (7)` 模板图绘制到 RGBA 上下文导致着色变黑。
+   - 修复：`memory.rs` 允许匿名 `MAP_SHARED | MAP_ANON` 经 `vm_map` 分配；`scene_refresh.cpp` 保持单通道 `kCGImageAlphaOnly` 翻转。底部 5 图标、排序栏、文件夹/文档/`(i)`/Favorites 图标全部清晰恢复。
+3. **模态 Sheet 安全区越过状态栏修复**：
+   - 根因：安全区此前仅写入 `rootViewController.additionalSafeAreaInsets`，`FBSScene` 的 `UIApplicationSceneSettings` 仍为 `0`，导致 `UIWindow.safeAreaInsets == 0`、`UIPageSheetPresentationController` 弹窗（Preferences / Favorites）顶到状态栏下方。
+   - 修复：`scene_runtime.cpp`/`scene.cpp` 新增 `PublishGuestSafeArea` 将 `frame`、`interfaceOrientation`、`safeAreaInsetsPortrait`、`peripheryInsets`、`statusBarAvoidanceFrame` 写入 `FBSScene`；`scene_events.cpp`/`scene_render.cpp` 扣除 `window.safeAreaInsets` 避免双倍内边距。实测 `readback=(48.0,0.0,28.0,0.0)`、`additional=(0.0,0.0,0.0,0.0)`。
+4. **目录浏览、Tabs、Workqueue 稳定性与内置语法高亮编辑器打通**：
+   - `scene_runtime.cpp` 补齐极简 sysroot 缺失 `Formatter.loctable` 时的 `NSByteCountFormatter` 回退；`runtime/src/darwin/semaphore.rs` 实现 Mach trap `-38`（`semaphore_timedwait_trap`）与 `-34`（`semaphore_signal_all_trap`），打通 Tabs 3D 标签页切换。
+   - 根治 `pthread_t was corrupted`：`workers.cpp` 将 `eventList` 从 `self - 72` 扩大为 `self - 0x1000` 避免多条延迟 kevent 写穿 `self->sig`（实测 `0xffffffffffffff03`），并对所有 upcall 清理残留 `DISPATCH_WLH_ANON`；`darwin_dispatch.cpp` 在良性 `ENOENT (2)`/`ESTALE (70)` 延迟 kevent 时正常停驻 worker；`scene.h`/`jsvm_bridge.cpp` 在每次客体 ObjC 调用前瞬间恢复 `x18`。
+   - `jsvm_bridge.cpp` 扩展 `JSValue` 元类工厂、`JSVM_Ref` 活对象引用、属性下标与 `invokeMethod:withArguments:`/`callWithArguments:`，使 Filza `HHighlightr` 经鸿蒙 V8 `JSVM 14.4.258.16` 61 ms 编译执行 `682,553` 字节 `highlight.min.js`；`scene_render.cpp` 增补缺失字体文件（如 `Menlo`）的 `CTFontCopyGraphicsFont`/命名字形 `"A"` 检测回退至 `SFUI` + `PingFangSC`，内置文本编辑器清晰呈现 `/cache-data.pack.json` 行号与内容。
+
+MRT-AL10 真机验收与回归证据（`runtime-filza22`，SHA-256 `df9e2791...21df7933`）：
+- Filza 首页/目录/图标（`filza_v19_root.jpeg`）、Preferences/Favorites 安全区（`filza_v20_settings.jpeg`、`filza_v16_fav.jpeg`）、Tabs 3D 标签页（`filza_v20_tabs.jpeg`）及 `/cache-data.pack.json` 文本查看器（`filza_v22_json.jpeg`）全部实机通过，零崩溃、零 `pthread_t` 破坏。
+- `WebKitProbe` 回归通过（`reg_webkit_v22.jpeg`：`JSVM: fib24=46368,pSum=593823,scaled=20993 (lp=2999, 11ms)`）；`NavigationStackPath` 实机 `push-detail-1`/`system-back`（102.2 FPS）/`push-detail-2`/`push-three-at-once` 视觉与交互无回归（注：修复 `kCGImageAlphaOnly` 后真蓝 `<` 箭头在 `tesseract` 对 `< Detail 1`/`< Detail 2` 识别为 `<€`，现有基准脚本仅归一化 `('€','‹')`）。
+- 本地全量单测：`runtime` **350 passed**（含新增 `legacy_dyld_info`、`shared_anonymous_mmap` 与 `semaphore` 单测）、`converter` **64 passed**、`run_renderer_checks.py` **3/3 通过**；磁盘剩余 `67 GiB`。
+详见 [Filza 4.0.2 安装与全链路排障研发记录](filza-bringup-2026-12-06.md)。
+
 ### 2026-12-06 WebKit（ArkWeb）与 JavaScriptCore（鸿蒙 JSVM V8 JIT）双桥接打通
 
 在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-wk7`（SHA-256 `22930219...dab849a5`）完成 `WebKit.framework` 启动排障以及 `WKWebView` ↔ 鸿蒙原生 `ArkWeb`、`JSContext` ↔ 鸿蒙原生 `JSVM`（V8 `14.4.258.16` 系统级 JIT）双桥接全链路实机验证：

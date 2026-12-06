@@ -2,6 +2,7 @@
 //! the guest gate is released only while waiting for an actual notification.
 use super::{Process, TrapFrame};
 use std::sync::{atomic::Ordering, Mutex};
+use std::time::{Duration, Instant};
 
 const LIMIT: usize = 32;
 const WAITERS: usize = 16;
@@ -106,6 +107,20 @@ impl State {
             .find(|e| e.name == name)
             .map_or(4, Self::grant)
     }
+    fn signal_all(&self, name: u32) -> u32 {
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        pool.signals += 1;
+        pool.last_signal = name;
+        let Some(entry) = pool.entries.iter_mut().find(|e| e.name == name) else {
+            return 4;
+        };
+        for waiter in &mut entry.waiters {
+            if waiter.state == 1 {
+                waiter.state = 2;
+            }
+        }
+        0
+    }
     fn begin(&self, name: u32) -> Result<u64, u32> {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pool.waits += 1;
@@ -157,7 +172,7 @@ impl State {
 }
 
 pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    if !matches!(frame.number, -33 | -36) {
+    if !matches!(frame.number, -33 | -34 | -36 | -38) {
         return None;
     }
     let name = frame.arguments[0] as u32;
@@ -172,6 +187,21 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         process.xpc.notify();
         return Some(result);
     }
+    if frame.number == -34 {
+        let result = process.semaphores.signal_all(name);
+        process.xpc.notify();
+        return Some(result);
+    }
+    let timeout = if frame.number == -38 {
+        let sec = frame.arguments[1] as u32;
+        let nsec = frame.arguments[2] as u32 as i32;
+        if !(0..1_000_000_000).contains(&nsec) {
+            return Some(4); // KERN_INVALID_ARGUMENT
+        }
+        Some(Duration::new(u64::from(sec), nsec as u32))
+    } else {
+        None
+    };
     let id = match process.semaphores.begin(name) {
         Ok(id) => id,
         Err(e) => return Some(e),
@@ -179,21 +209,40 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if id == 0 {
         return Some(0);
     }
+    if let Some(duration) = timeout {
+        if duration.is_zero() {
+            process.semaphores.poll(name, id, true);
+            return Some(49); // KERN_OPERATION_TIMED_OUT
+        }
+    }
     let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
         process.semaphores.poll(name, id, true);
         return None;
     };
+    let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
     loop {
         let observed = process.xpc.notification_epoch();
-        if let Some(result) =
-            process
-                .semaphores
-                .poll(name, id, process.stopping.load(Ordering::Acquire))
-        {
+        let stopping = process.stopping.load(Ordering::Acquire);
+        if let Some(result) = process.semaphores.poll(name, id, stopping) {
             return Some(result);
         }
+        let remaining = match deadline {
+            Some(end) => {
+                let now = Instant::now();
+                if now >= end {
+                    let result = process.semaphores.poll(name, id, true);
+                    return Some(match result {
+                        Some(14) => 49, // KERN_OPERATION_TIMED_OUT
+                        Some(other) => other,
+                        None => 49,
+                    });
+                }
+                Some(end - now)
+            }
+            None => None,
+        };
         unsafe { leave() };
-        process.xpc.wait_for_notification(observed, None);
+        process.xpc.wait_for_notification(observed, remaining);
         unsafe { enter() };
     }
 }
@@ -352,5 +401,22 @@ mod tests {
             assert!(left > 0);
             assert_eq!(left, entered);
         });
+    }
+    #[test]
+    fn timedwait_handles_immediate_timeout_real_timeout_and_signal_wake() {
+        let mut process = Process::new(1, 0, 1);
+        process.wait_leave = Some(leave);
+        process.wait_enter = Some(enter);
+        let name = process.semaphores.create(&process, 0, 0).unwrap();
+        let timed = |sec: u64, nsec: u64| TrapFrame {
+            number: -38,
+            arguments: [u64::from(name), sec, nsec, 0, 0, 0, 0, 0],
+            ..TrapFrame::default()
+        };
+        assert_eq!(dispatch(&process, &timed(0, 1_000_000_000)), Some(4));
+        assert_eq!(dispatch(&process, &timed(0, 0)), Some(49));
+        assert_eq!(dispatch(&process, &timed(0, 5_000_000)), Some(49));
+        assert_eq!(dispatch(&process, &frame(-33, name)), Some(0));
+        assert_eq!(dispatch(&process, &timed(0, 0)), Some(0));
     }
 }

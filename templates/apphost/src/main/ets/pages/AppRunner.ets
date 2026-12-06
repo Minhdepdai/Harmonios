@@ -1,4 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -60,10 +61,27 @@ interface ManagedLaunchTiming {
   appEntryNs: number;
 }
 
+interface ManagedGuestStateSnapshot {
+  finished?: boolean;
+  stopRequested?: boolean;
+  crashed?: boolean;
+  status?: string;
+  terminalSignal?: number;
+  crashSummary?: string;
+  crashLogPath?: string;
+  crashExceptionName?: string;
+  crashExceptionReason?: string;
+}
+
 interface StagingMarker {
   contentId?: string;
   files: string;
   bytes: number;
+}
+
+interface BundleStagingMarker {
+  sha256: string;
+  count: number;
 }
 
 interface WebViewSnapshot {
@@ -237,6 +255,10 @@ struct AppRunner {
   @State bundleId: string = 'devplaceholder.HDPAWPTN.SwiftUIHelloWorld';
   @State rendererStatus: string = 'Connecting';
   @State launchFailure: string = '';
+  @State showCrashScreen: boolean = false;
+  @State crashSummaryText: string = '';
+  @State crashLogFilePath: string = '';
+  @State crashLogText: string = '';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
   @State webViews: HostWebViewOverlay[] = [];
@@ -256,6 +278,8 @@ struct AppRunner {
   private managedTarget?: GuestTargetDescriptor;
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
+  private managedStateLogTicks: number = 0;
+  private crashHandled: boolean = false;
   private textFocusTimer: number = -1;
   private webViewTimer: number = -1;
   private inputAttached: boolean = false;
@@ -333,6 +357,125 @@ struct AppRunner {
     try { this.inputController.off('sendKeyboardStatus', this.onKeyboardStatus); } catch (_) {}
     try { this.inputController.off('sendFunctionKey', this.onKeyboardDone); } catch (_) {}
   }
+  private readCrashReportFile(path: string): string {
+    if (!path || path.length === 0) return '';
+    try {
+      if (!fs.accessSync(path)) return '';
+      const stat = fs.statSync(path);
+      const size = Math.min(Math.max(stat.size, 0), 65536);
+      if (size <= 0) return '';
+      const file = fs.openSync(path, fs.OpenMode.READ_ONLY);
+      try {
+        const buffer = new ArrayBuffer(size);
+        const readLen = fs.readSync(file.fd, buffer, { length: size });
+        const raw = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buffer.slice(0, readLen)));
+        try {
+          return JSON.stringify(JSON.parse(raw), null, 2);
+        } catch (_) {
+          return raw;
+        }
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (_) {
+      return '';
+    }
+  }
+
+  private copyCrashLog(): void {
+    const content = this.crashLogText || this.crashSummaryText || this.launchFailure;
+    if (!content) return;
+    try {
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, content);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        try {
+          this.getUIContext().getPromptAction().showToast({
+            message: '已复制崩溃日志到剪贴板',
+            duration: 2000
+          });
+        } catch (_) {}
+      }).catch((err: Object) => {
+        hilog.error(0x484d, 'HarmoniosCrash', 'Copy crash log failed: %{public}s', String(err));
+      });
+    } catch (err) {
+      hilog.error(0x484d, 'HarmoniosCrash', 'Copy crash log exception: %{public}s', String(err));
+    }
+  }
+
+  private exitAfterCrash(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      context.terminateSelf().catch(() => {});
+    } catch (_) {}
+  }
+
+  private handleGuestCrash(rawState: string, snapshot: ManagedGuestStateSnapshot): void {
+    if (this.crashHandled) return;
+    this.crashHandled = true;
+    const handle = this.managedHandle;
+    this.managedHandle = 0;
+    if (this.managedStateTimer >= 0) { clearInterval(this.managedStateTimer); this.managedStateTimer = -1; }
+    if (this.textFocusTimer >= 0) { clearInterval(this.textFocusTimer); this.textFocusTimer = -1; }
+    if (this.webViewTimer >= 0) { clearInterval(this.webViewTimer); this.webViewTimer = -1; }
+    this.webViews = [];
+    if (this.inputAttached) {
+      this.inputAttached = false;
+      this.removeInputListeners();
+      this.inputController.detach().catch(() => {});
+    }
+    const detail = snapshot.crashSummary && snapshot.crashSummary.length > 0
+      ? snapshot.crashSummary
+      : (snapshot.status || `signal ${snapshot.terminalSignal ?? 0}`);
+    const logPath = snapshot.crashLogPath ?? '';
+    hilog.error(0x484d, 'HarmoniosCrash',
+      'Guest terminated unexpectedly app=%{public}s bundle=%{public}s detail=%{public}s log=%{public}s',
+      this.appName, this.bundleId, detail, logPath);
+    hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s',
+      this.bundleId, rawState);
+    const reportBody = this.readCrashReportFile(logPath);
+    const header =
+      `App: ${this.appName} (${this.bundleId})\n` +
+      `Summary: ${detail}\n` +
+      (logPath ? `Log File: ${logPath}\n` : '');
+    this.crashSummaryText = detail;
+    this.crashLogFilePath = logPath;
+    this.crashLogText = reportBody ? `${header}\n${reportBody}` : `${header}\n${rawState}`;
+    this.showCrashScreen = true;
+    this.frameVisible = false;
+    this.launchFailure = detail;
+    this.rendererStatus = `Crashed: ${detail}`;
+    try {
+      this.getUIContext().getPromptAction().showToast({
+        message: `${this.appName} 发生崩溃，可查看或复制日志`,
+        duration: 2500
+      });
+    } catch (_) {}
+    if (handle > 0 && this.runtime) {
+      this.runtime.stopGuestSession(handle).catch(() => {});
+    }
+  }
+
+  private pollManagedState(): void {
+    if (this.managedHandle <= 0 || this.crashHandled) return;
+    let rawState = '';
+    try {
+      rawState = this.ensureRuntime().getGuestSessionState(this.managedHandle);
+    } catch (_) {
+      return;
+    }
+    this.managedStateLogTicks++;
+    if (this.managedStateLogTicks % 5 === 0) {
+      hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s',
+        this.bundleId, rawState);
+    }
+    try {
+      const snapshot = JSON.parse(rawState) as ManagedGuestStateSnapshot;
+      if (snapshot.finished && !snapshot.stopRequested) {
+        this.handleGuestCrash(rawState, snapshot);
+      }
+    } catch (_) {}
+  }
+
   aboutToDisappear(): void {
     this.inputPageActive = false;
     this.inputPageGeneration++;
@@ -673,29 +816,52 @@ struct AppRunner {
       if (!fs.accessSync(appDirectory)) {
         fs.mkdirSync(appDirectory, true);
       }
-      for (const relative of manifest.bundleFiles) {
-        if (relative.startsWith('/') || relative.split('/').includes('..')) {
-          throw new Error('Target bundle manifest contains an invalid path');
-        }
-        const path = `${appDirectory}/${relative}`;
-        const parent = path.substring(0, path.lastIndexOf('/'));
-        if (!fs.accessSync(parent)) {
-          fs.mkdirSync(parent, true);
-        }
-        const bytes = await readRawFile(`target/bundle/${relative}`);
-        const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      const bundleMarkerPath = `${appDirectory}/.hm-bundle-marker`;
+      let bundleCurrent = false;
+      if (fs.accessSync(bundleMarkerPath) && fs.accessSync(`${appDirectory}/${manifest.executable}`)) {
         try {
-          fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-        } finally {
-          fs.closeSync(file);
-        }
+          const marker = JSON.parse(readTextFile(bundleMarkerPath)) as BundleStagingMarker;
+          bundleCurrent = marker.sha256 === manifest.sha256 && marker.count === manifest.bundleFiles.length;
+        } catch (_) {}
       }
-      const manifestPath = `${appDirectory}/manifest.json`;
-      const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      try {
-        fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
-      } finally {
-        fs.closeSync(manifestFile);
+      if (!bundleCurrent) {
+        hilog.info(0x484d, 'AppRunner', 'Staging %{public}d app bundle files', manifest.bundleFiles.length);
+        for (const relative of manifest.bundleFiles) {
+          if (relative.startsWith('/') || relative.split('/').includes('..')) {
+            throw new Error('Target bundle manifest contains an invalid path');
+          }
+          const path = `${appDirectory}/${relative}`;
+          const parent = path.substring(0, path.lastIndexOf('/'));
+          if (!fs.accessSync(parent)) {
+            fs.mkdirSync(parent, true);
+          }
+          let bytes: Uint8Array;
+          try {
+            bytes = await readRawFile(`target/bundle/${relative}`);
+          } catch (rawErr) {
+            if (relative !== manifest.executable && relative.split('/').some((part) => part.startsWith('.'))) {
+              hilog.warn(0x484d, 'AppRunner', 'Skipping stripped dotfile rawfile %{public}s', relative);
+              continue;
+            }
+            throw rawErr as Error;
+          }
+          const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+          try {
+            fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          } finally {
+            fs.closeSync(file);
+          }
+        }
+        const manifestPath = `${appDirectory}/manifest.json`;
+        const manifestFile = fs.openSync(manifestPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try {
+          fs.writeSync(manifestFile.fd, JSON.stringify(manifest));
+        } finally {
+          fs.closeSync(manifestFile);
+        }
+        writeTextFile(bundleMarkerPath, JSON.stringify({ sha256: manifest.sha256, count: manifest.bundleFiles.length }));
+      } else {
+        hilog.info(0x484d, 'AppRunner', 'Reusing previously staged app bundle at %{public}s', appDirectory);
       }
       const sysrootDirectory = `${context.getApplicationContext().filesDir}/sysroot`;
       let packagedSysroot = true;
@@ -802,10 +968,12 @@ struct AppRunner {
         this.guestInterfaceStyleChanged();
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
+        this.crashHandled = false;
+        this.managedStateLogTicks = 0;
         hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
         this.managedStateTimer = setInterval(() => {
-          hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId, this.ensureRuntime().getGuestSessionState(this.managedHandle));
-        }, 2000);
+          this.pollManagedState();
+        }, 400);
         this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
         this.webViewTimer = setInterval(() => { this.pollWebViews(); }, 33);
         return;
@@ -848,7 +1016,9 @@ struct AppRunner {
       const reason = err.message || String(e);
       this.launchFailure = reason === 'guest-session-capacity'
         ? '当前宿主已占用两个 iOS 应用会话。重新启动果易通后再打开此应用。'
-        : reason;
+        : (reason === 'guest-session-closed'
+          ? `${this.appName} 上次运行已异常退出，请关闭果易通后台后重新打开。`
+          : reason);
       this.benchmark?.mark('launch-failed');
       this.reportGuestStartup('failed', reason);
       hilog.error(0x484d, 'AppRunner', 'runApp error: %{public}s | name=%{public}s message=%{public}s stack=%{public}s',
@@ -955,7 +1125,73 @@ struct AppRunner {
           }
         })
       }, (item: HostWebViewOverlay) => String(item.id))
-      if (!this.frameVisible) {
+      if (this.showCrashScreen) {
+        Column({ space: 12 }) {
+          Column({ space: 6 }) {
+            Text(`${this.appName} 发生异常`)
+              .fontSize(20)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('sys.color.ohos_id_color_warning'))
+              .width('100%')
+            Text(this.crashSummaryText)
+              .fontSize(14)
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              .width('100%')
+              .maxLines(4)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.crashLogFilePath) {
+              Text(`日志文件: ${this.crashLogFilePath}`)
+                .fontSize(11)
+                .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+                .width('100%')
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Scroll() {
+            Text(this.crashLogText)
+              .fontSize(12)
+              .fontFamily('monospace')
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              .copyOption(CopyOptions.LocalDevice)
+              .width('100%')
+          }
+          .layoutWeight(1)
+          .width('100%')
+          .padding(12)
+          .borderRadius(12)
+          .backgroundColor($r('sys.color.ohos_id_color_card_bg'))
+          .scrollBar(BarState.Auto)
+
+          Row({ space: 12 }) {
+            Button('复制日志')
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(44)
+              .onClick(() => this.copyCrashLog())
+            Button('退出应用')
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(44)
+              .backgroundColor($r('sys.color.ohos_id_color_button_normal'))
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
+              .onClick(() => this.exitAfterCrash())
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .height('100%')
+        .padding({
+          top: Math.max(this.safeTop, 44) + 12,
+          bottom: Math.max(this.safeBottom, 24) + 12,
+          left: 16,
+          right: 16
+        })
+        .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
+      } else if (!this.frameVisible) {
         Column({ space: 14 }) {
           if (!this.launchFailure) {
             LoadingProgress()

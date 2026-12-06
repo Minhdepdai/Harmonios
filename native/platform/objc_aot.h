@@ -3,16 +3,30 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "target_descriptor.h"
 struct HmCacheImage;
 struct HmObjcAotState;
-// Borrowed regions of the owner's already-signed runtime ELF alias.
+struct HmEmbeddedDylibView {
+    std::string relativePath;
+    uint8_t *image = nullptr;
+    uint64_t span = 0;
+    uint64_t fileSize = 0;
+    uint64_t sliceOffset = 0;
+    uint32_t signatureOffset = 0;
+    uint32_t signatureSize = 0;
+    uint64_t codeEnd = 0;
+    std::vector<HmEmbeddedDylibSegment> segments;
+};
+// Borrowed regions of the owner's already-signed runtime/target ELF aliases.
 // No executable bytes are allocated or copied by this runtime API.
 struct HmObjcAotMapping {
     const uint8_t *image=nullptr;
     std::vector<uint8_t *> pools;
+    std::vector<HmEmbeddedDylibView> embedded;
 };
 
 std::string hm_prepare_objc_aot(HmCacheImage &, const HmObjcAotMapping *, bool legacy);
+void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor);
 int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t size, uint64_t mask,
     uint32_t flags, uint32_t protection);
 bool hm_objc_aot_access(const void *context, uint64_t address, size_t size, uint32_t protection);

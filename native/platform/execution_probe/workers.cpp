@@ -159,12 +159,12 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // slot used by libdispatch for current-queue identity.
                 std::memcpy(reinterpret_cast<void *>(self + tsd + dq), &workloop, sizeof(workloop));
             }
-            if (workloopUpcall) {
+            {
                 // When a worker previously parked via WQOPS_THREAD_KEVENT_RETURN
-                // after an anonymous timer/manager event, libdispatch left
-                // DISPATCH_WLH_ANON (~3, low bit optional) in TSD+216
-                // (__TSD_DISPATCH_WORKLOOP_WLH). Reusing the worker for a
-                // workloop upcall with that stale sentinel trips
+                // or exited abnormally during an anonymous timer/manager event,
+                // libdispatch can leave DISPATCH_WLH_ANON (~3, low bit optional)
+                // in TSD+216 (__TSD_DISPATCH_WORKLOOP_WLH). Reusing the worker
+                // with that stale sentinel trips
                 // "BUG IN LIBDISPATCH: Lingering DISPATCH_WLH_ANON" (brk #1).
                 uint64_t wlh = 0;
                 std::memcpy(&wlh, reinterpret_cast<const void *>(self + tsd + 216), sizeof(wlh));
@@ -194,8 +194,12 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 HmDarwinTrap identity {}; identity.number = -27;
                 hm_darwin_dispatch(process, &identity); port = identity.result[0];
             }
-            // The ABI places the workloop ID immediately before its event list.
-            auto *eventList = reinterpret_cast<uint8_t *>(self - 72);
+            // Reserve a full page below `self` (`pthread_t`) for the event list so
+            // libdispatch can write multiple deferred kevent_qos_s entries back
+            // in-place without overflowing into `self->sig` (which caused
+            // "pthread_t was corrupted"). The ABI places the 8-byte workloop ID
+            // immediately before the event list.
+            auto *eventList = reinterpret_cast<uint8_t *>(self - 0x1000);
             std::memcpy(eventList - 8, &workloop, 8);
             std::memcpy(eventList, event, sizeof(event));
             sigjmp_buf jump;
@@ -215,15 +219,15 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
                 hm_set_guest_x18(self + tsd);
-                hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated), eventList - 0x1008,
+                hm_enter_workqueue_thread(reinterpret_cast<void *>(authenticated), eventList - 0x100,
                     reinterpret_cast<void *>(self), port,
                     reinterpret_cast<void *>(worker.allocation + Guard), eventUpcall ? eventList : nullptr,
                     flags, eventUpcall ? 1 : 0);
                 worker.diagnostics = "pthread-entry-returned-unexpectedly";
             }
             activeProbe = nullptr;
-            initialized = true;
             if (workerParked) {
+                initialized = true;
                 ++worker.parks;
                 if (!eventUpcall) ++worker.rootParks;
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
@@ -247,9 +251,19 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                                 reinterpret_cast<uint8_t *>(&byte), 1) || !byte) break;
                         abortReason[i] = byte >= 32 && byte < 127 ? byte : '?';
                     }
+                    uint64_t sigWord = 0;
+                    std::memcpy(&sigWord, reinterpret_cast<const void *>(self), sizeof(sigWord));
                     OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                        "Workqueue abort_with_payload: reason='%{public}s' code=0x%{public}llx",
-                        abortReason, (unsigned long long)faultArguments[1]);
+                        "Workqueue abort_with_payload: reason='%{public}s' code=0x%{public}llx self=0x%{public}llx sig=0x%{public}llx x18=0x%{public}llx init=%{public}d calls=%{public}llu parks=%{public}llu frames=%{public}zu f0=0x%{public}llx f1=0x%{public}llx f2=0x%{public}llx f3=0x%{public}llx",
+                        abortReason, (unsigned long long)faultArguments[1],
+                        (unsigned long long)self, (unsigned long long)sigWord,
+                        (unsigned long long)faultVolatile[10], initialized ? 1 : 0,
+                        (unsigned long long)worker.calls, (unsigned long long)worker.parks,
+                        faultFrameCount,
+                        faultFrameCount > 0 ? (unsigned long long)(faultFrames[0] - guestBegin) : 0ULL,
+                        faultFrameCount > 1 ? (unsigned long long)(faultFrames[1] - guestBegin) : 0ULL,
+                        faultFrameCount > 2 ? (unsigned long long)(faultFrames[2] - guestBegin) : 0ULL,
+                        faultFrameCount > 3 ? (unsigned long long)(faultFrames[3] - guestBegin) : 0ULL);
                 }
                 std::ostringstream detail;
                 detail << "args" << std::hex;
@@ -346,7 +360,10 @@ void GuestWorkers::RunDynamic() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
-            ++dynamicCalls;
+            {
+                std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                ++dynamicCalls;
+            }
             uint64_t ignoredStart = 0, ignoredEntry = 0, tsdOffset = 224, ignoredDispatchQueue = 0;
             hm_process_get_bsdthread_registration(process, &ignoredStart, &ignoredEntry, &tsdOffset, &ignoredDispatchQueue);
             const uint64_t initialTsd = start.slot & 0x80000000U ? start.state.x[0] + tsdOffset : 0;
@@ -357,8 +374,11 @@ void GuestWorkers::RunDynamic() {
                 detail << "dynamic-thread-attachment-failed id=0x" << std::hex << start.id
                     << " slot=" << std::dec << slot << " expectedPort=0x" << std::hex << start.port
                     << " attachedPort=" << port;
-                dynamicDiagnostics = detail.str();
-                dynamicPrimaryFault = Stop();
+                {
+                    std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                    dynamicDiagnostics = detail.str();
+                    dynamicPrimaryFault = Stop();
+                }
                 // Finish owns object-aware detach/TLS cleanup even when attach
                 // failed, and consumes the runner's reference exactly once.
                 hm_process_finish_dynamic_thread(process, slot);
@@ -387,7 +407,10 @@ void GuestWorkers::RunDynamic() {
                 GuestWaitLeave();
                 start.state.x[18] = initialTsd ? initialTsd : hm_process_tsd_base(process);
                 hm_enter_guest_state(&start.state);
-                dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
+                {
+                    std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                    dynamicDiagnostics = "dynamic-guest-state-entry-returned-unexpectedly";
+                }
             }
             GuestWaitEnter();
             activeProbe = nullptr;
@@ -396,22 +419,30 @@ void GuestWorkers::RunDynamic() {
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
                 const bool startupFault =
                     !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
-                if (startupFault) {
-                    ++dynamicStartupFaults;
-                    dynamicPrimaryFault = dynamicStartupFaults == 1;
-                    dynamicRetired = dynamicStartupFaults >= 2;
+                bool localPrimary = false, localRetired = false;
+                uint32_t localStartupFaults = 0;
+                {
+                    std::lock_guard<std::mutex> dynLock(dynamicMutex);
+                    if (startupFault) {
+                        ++dynamicStartupFaults;
+                        dynamicPrimaryFault = dynamicStartupFaults == 1;
+                        dynamicRetired = dynamicStartupFaults >= 2;
+                    }
+                    localPrimary = dynamicPrimaryFault;
+                    localRetired = dynamicRetired;
+                    localStartupFaults = dynamicStartupFaults;
+                    if (dynamicDiagnostics.empty()) {
+                        std::ostringstream detail;
+                        detail << "dynamic-guest-exit-fault signal=" << caughtSignal
+                            << " syscall=" << lastSyscall << " pc=0x" << std::hex << faultPc;
+                        dynamicDiagnostics = detail.str();
+                    }
                 }
-                const bool retireWorker = startupFault && !dynamicRetired;
-                if (dynamicDiagnostics.empty()) {
-                    std::ostringstream detail;
-                    detail << "dynamic-guest-exit-fault signal=" << caughtSignal
-                        << " syscall=" << lastSyscall << " pc=0x" << std::hex << faultPc;
-                    dynamicDiagnostics = detail.str();
-                }
+                const bool retireWorker = startupFault && !localRetired;
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
                     "Dynamic worker exit: slot=%{public}u first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx",
-                    slot, dynamicPrimaryFault ? 1 : 0, dynamicRetired ? 1 : 0,
-                    dynamicStartupFaults, caughtSignal,
+                    slot, localPrimary ? 1 : 0, localRetired ? 1 : 0,
+                    localStartupFaults, caughtSignal,
                     (long long)lastSyscall, (unsigned long long)faultPc);
                 std::ostringstream faultDetails;
                 faultDetails << "lr=0x" << std::hex << faultLr << " args=";
@@ -461,7 +492,8 @@ bool GuestWorkers::Start() {
         guestStopping = &stopping;
         for (size_t i = 0; i < std::size(workers); ++i)
             workers[i].host = std::thread([this, i] { Run(workers[i], 0x10000 + i); });
-        dynamicHost = std::thread([this] { RunDynamic(); });
+        for (size_t i = 0; i < std::size(dynamicHosts); ++i)
+            dynamicHosts[i] = std::thread([this] { RunDynamic(); });
         timer = std::thread([this] {
             GuestSessionScope sessionScope(*session);
             std::unique_lock<std::mutex> lock(timerMutex);
@@ -481,7 +513,7 @@ std::string GuestWorkers::Finish() {
         timerCondition.notify_all();
         GuestWaitLeave();
         for (auto &worker : workers) if (worker.host.joinable()) worker.host.join();
-        if (dynamicHost.joinable()) dynamicHost.join();
+        for (auto &host : dynamicHosts) if (host.joinable()) host.join();
         hm_process_set_dynamic_thread_validator(process, nullptr);
         if (timer.joinable()) timer.join();
         guestStopping = nullptr;

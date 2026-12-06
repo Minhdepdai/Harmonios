@@ -367,10 +367,26 @@ void ReapplyGuestSafeArea(GuestSceneCalls &calls, void *controller)
     auto &session = CurrentSession();
     const auto setter = calls.lookup(controller, "setAdditionalSafeAreaInsets:");
     if (!setter) return;
+    const double safeTop = session.g_safeTop.load(std::memory_order_acquire);
+    const double safeLeft = session.g_safeLeft.load(std::memory_order_acquire);
+    const double safeBottom = session.g_safeBottom.load(std::memory_order_acquire);
+    const double safeRight = session.g_safeRight.load(std::memory_order_acquire);
+    struct Insets { double top, left, bottom, right; };
+    Insets winSafe {};
+    void *win = nullptr;
+    if (void *view = calls.callObject(controller, "viewIfLoaded")) win = calls.callObject(view, "window");
+    if (!win) win = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    if (win && calls.lookup(win, "safeAreaInsets")) {
+        using GetInsets = Insets (*)(void *, void *);
+        winSafe = reinterpret_cast<GetInsets>(calls.lookup(win, "safeAreaInsets"))(win, calls.selector("safeAreaInsets"));
+    }
+    const double addTop = std::max(0.0, safeTop - winSafe.top);
+    const double addLeft = std::max(0.0, safeLeft - winSafe.left);
+    const double addBottom = std::max(0.0, safeBottom - winSafe.bottom);
+    const double addRight = std::max(0.0, safeRight - winSafe.right);
     using SetInsets = void (*)(void *, void *, double, double, double, double);
     reinterpret_cast<SetInsets>(setter)(controller, calls.selector("setAdditionalSafeAreaInsets:"),
-        session.g_safeTop.load(std::memory_order_acquire), session.g_safeLeft.load(std::memory_order_acquire),
-        session.g_safeBottom.load(std::memory_order_acquire), session.g_safeRight.load(std::memory_order_acquire));
+        addTop, addLeft, addBottom, addRight);
 }
 
 void PrepareNavigationObservation(GuestSceneCalls &calls, void *window)

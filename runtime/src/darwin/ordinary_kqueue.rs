@@ -42,8 +42,8 @@ const EVENT_FLAGS: u16 =
     EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_ONESHOT | EV_CLEAR | EV_RECEIPT;
 
 const KEVENT_SIZE: u64 = 32;
-const MAX_CHANGES: i32 = 64;
-const MAX_EVENTS: i32 = 64;
+const MAX_CHANGES: i32 = 256;
+const MAX_EVENTS: i32 = 256;
 const QUEUES: usize = 8;
 const TIMERS: usize = 16;
 const FD_BASE: u32 = 0x4f51_0000;

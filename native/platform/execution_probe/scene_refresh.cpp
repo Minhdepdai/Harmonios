@@ -130,8 +130,14 @@ const char preparedImageHashKey = 0;
 
 bool UsesFlatAppearance(const GuestSessionState &session)
 {
-    return !hm_liquidGlassEnabled.load(std::memory_order_relaxed) &&
-        !session.designCompatActive.load(std::memory_order_relaxed);
+    (void)session;
+    // Strip unsupported CAFilter/backdrop/glass filter chains whenever Liquid
+    // Glass is OFF, even if UIDesignRequiresCompatibility is injected: apps
+    // that explicitly call SwiftUI .glassEffect() / GlassEffectContainer or
+    // UIVisualEffectView still attach CAFilter chains whose Metal shader specs
+    // (e.g. PBGRABsov_TvcmXfc_Iclr) are absent from default.metallib and cause
+    // QuartzCore CARenderer to abort_with_payload(521).
+    return !hm_liquidGlassEnabled.load(std::memory_order_relaxed);
 }
 
 bool IsModernSwitch(const char *delegateClass)
@@ -320,6 +326,7 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     const auto widthFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetWidth"));
     const auto heightFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetHeight"));
     const auto bitsFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetBitsPerComponent"));
+    const auto alphaFn = reinterpret_cast<uint32_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetAlphaInfo"));
     if (!widthFn || !heightFn || !bitsFn) return false;
     // The current UI render target is eight bits per component. Leave HDR
     // image formats outside this compatibility path rather than truncate them.
@@ -327,6 +334,8 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     const size_t width = widthFn(contents), height = heightFn(contents);
     constexpr size_t maxPixels = 64 * 1024 * 1024 / 4;
     if (!width || !height || width > maxPixels || height > maxPixels / width) return false;
+    const uint32_t alphaInfo = alphaFn ? alphaFn(contents) : 0;
+    const bool alphaOnly = (alphaInfo == 7 /* kCGImageAlphaOnly */);
     const auto colorSpace = reinterpret_cast<void *(*)()>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
     const auto create = reinterpret_cast<void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t)>(SceneGraphicsSymbol("CGBitmapContextCreate"));
     const auto draw = reinterpret_cast<void (*)(void *, hm::graphics::CGRect, void *)>(SceneGraphicsSymbol("CGContextDrawImage"));
@@ -334,9 +343,17 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     const auto scale = reinterpret_cast<void (*)(void *, double, double)>(SceneGraphicsSymbol("CGContextScaleCTM"));
     const auto makeImage = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
     if (!colorSpace || !create || !draw || !translate || !scale || !makeImage || !release) return false;
-    void *cs = colorSpace();
-    void *context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
-    if (cs) release(cs);
+    void *context = nullptr;
+    if (alphaOnly) {
+        // Preserve 1-channel kCGImageAlphaOnly template masks! Drawing an
+        // alpha-only CGImage into a DeviceRGB RGBA bitmap context fills RGB
+        // with (0,0,0), turning tinted toolbar/back-chevron template icons black.
+        context = create(nullptr, width, height, 8, width, nullptr, 7 /* kCGImageAlphaOnly */);
+    } else {
+        void *cs = colorSpace();
+        context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
+        if (cs) release(cs);
+    }
     if (!context) return false;
     // Reflect image rows only. Model geometry, cap insets, contentsRect,
     // contentsCenter and the UIKit-owned flip flags remain untouched.
@@ -364,8 +381,8 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
     }
     const auto n = CurrentSession().renderer->imageOrientationConversions.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-        "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu layer=%{public}s",
-        (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height,
+        "Prepared image orientation guest=%{public}llu count=%{public}llu pixels=%{public}zux%{public}zu alpha=%{public}u layer=%{public}s",
+        (unsigned long long)CurrentSession().logicalPid, (unsigned long long)n, width, height, alphaInfo,
         layerClass ? layerClass : "unknown");
     release(image);
     return true;
@@ -1934,14 +1951,26 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }();
     const bool trackPerfLayout = performance.frame.id != 0;
     const bool skipLayerLayout = performance.frame.mode == RenderPerformanceMode::skipLayerLayout;
-    const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch) -> void {
+    const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch, bool inNavBar) -> void {
         if (!current || !backingReady) return;
         void *const layerCls = getObjectClass(current);
         auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
         inSwitch |= IsModernSwitch(delegateClass);
+        inNavBar |= delegateClass && std::strstr(delegateClass, "NavigationBar") != nullptr;
         hasModernSwitch |= inSwitch;
         if (flatAppearance) PrepareFlatLayer(*this, current, delegateClass);
+        // UIKit's _UIBackButtonMaskView attaches a destinationOut compositingFilter
+        // inside _UIButtonBarButton. When UIDesignRequiresCompatibility is active
+        // (flatAppearance == false), that compositingFilter causes our local
+        // CARenderer/Vulkan path to drop the back button group to blank whenever
+        // _UINavigationBarContentView settles with masksToBounds=YES.
+        if (delegateClass && std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0) {
+            if (callObject(current, "compositingFilter"))
+                callObjects(current, "setCompositingFilter:", nullptr);
+            if (!callCount(current, "isHidden"))
+                callObjects(current, "setHidden:", reinterpret_cast<void *>(1));
+        }
         // Text retrieval is only used by the rate-limited backing store audit.
         const bool auditThisLayer = session.sceneLayerAudits.load(std::memory_order_relaxed) < 16;
         void *delegate = auditThisLayer ? layerDelegate : nullptr;
@@ -2141,22 +2170,29 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         if (void *maskLayer = callObjectFast(current, layerCls, selMask); maskLayer && maskLayer != current) {
             void *mCls = getObjectClass(maskLayer);
+            void *mDelegate = callObjectFast(maskLayer, mCls, selDelegate);
+            const char *mDelegateClass = mDelegate ? getClassName(getObjectClass(mDelegate)) : nullptr;
             void *mContents = callObjectFast(maskLayer, mCls, selContents);
             void *mSubs = callObjectFast(maskLayer, mCls, selSublayers);
             const auto mSubCount = mSubs ? callCountFast(mSubs, getObjectClass(mSubs), selCount) : 0;
             // UISwipeOccurrence attaches a plain rectangular CALayer mask to a
-            // swiped UICollectionViewCell (which backs UIView.maskView). Our local
-            // CARenderer/Vulkan path drops masked layers to blank, so record it
-            // here and detach it ONLY across CATransaction flush + CARenderer
-            // render, then immediately restore cell.layer.mask before returning
-            // to UIKit (otherwise tapping Delete throws NSInternalInconsistencyException:
-            // "did not receive a swiped view or mask as expected").
+            // swiped UICollectionViewCell (which backs UIView.maskView), and
+            // UINavigationBar attaches clipping masks to transition wrappers.
+            // Our local CARenderer/Vulkan path drops masked layers to blank, so
+            // detach them ONLY across CATransaction flush + CARenderer render,
+            // then immediately restore layer.mask before returning to UIKit.
             const bool isPlainRectCellMask = !mContents && mSubCount == 0 &&
                 delegateClass && std::strstr(delegateClass, "CollectionViewCell") != nullptr;
-            if (isPlainRectCellMask) {
+            const bool isNavBarBackMask = inNavBar ||
+                (mDelegateClass && (std::strstr(mDelegateClass, "BackButton") != nullptr ||
+                                    std::strstr(mDelegateClass, "NavigationBar") != nullptr)) ||
+                (delegateClass && (std::strstr(delegateClass, "ButtonBarButton") != nullptr ||
+                                   std::strstr(delegateClass, "BackButton") != nullptr ||
+                                   std::strstr(delegateClass, "NavigationBar") != nullptr));
+            if (isPlainRectCellMask || isNavBarBackMask) {
                 hiddenCellMasks.emplace_back(current, maskLayer);
             }
-            self(self, maskLayer, wx, wy, px, py, inSwitch);
+            self(self, maskLayer, wx, wy, px, py, inSwitch, inNavBar);
         }
         if (count) {
             const float childOx = wx - modelBx, childOy = wy - modelBy;
@@ -2166,11 +2202,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             if (subscriptFn) {
                 for (unsigned long index = 0; index < count; ++index)
                     self(self, subscriptFn(children, selSubscript, reinterpret_cast<void *>(index)),
-                        childOx, childOy, childPox, childPoy, inSwitch);
+                        childOx, childOy, childPox, childPoy, inSwitch, inNavBar);
             }
         }
     };
-    displayTree(displayTree, layer, 0, 0, 0, 0, false);
+    displayTree(displayTree, layer, 0, 0, 0, 0, false, false);
     if (!backingReady) return false;
     const bool completedAnimations = CompleteExpiredAnimations(*this, expiredAnimations, animMediaTime, thisGeneration);
     if (completedAnimations) {

@@ -35,11 +35,21 @@ pub struct Section {
     pub flags: u32,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkeditData {
     pub file_offset: u32,
     pub size: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DyldInfoData {
+    pub rebase: LinkeditData,
+    pub bind: LinkeditData,
+    pub weak_bind: LinkeditData,
+    pub lazy_bind: LinkeditData,
+    pub export: LinkeditData,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,6 +73,7 @@ pub struct Image {
     pub chained_fixups_data: Option<LinkeditData>,
     pub exports_trie: bool,
     pub legacy_dyld_info: bool,
+    pub legacy_dyld_info_data: Option<DyldInfoData>,
     pub segments: Vec<Segment>,
     pub sections: Vec<Section>,
     pub dependencies: Vec<Dependency>,
@@ -181,6 +192,7 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
         chained_fixups_data: None,
         exports_trie: false,
         legacy_dyld_info: false,
+        legacy_dyld_info_data: None,
         segments: vec![],
         sections: vec![],
         dependencies: vec![],
@@ -308,6 +320,15 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
             }
             0xe => image.interpreter = Some(command_string(cmd, 12)?),
             0x8000_001c => image.rpaths.push(command_string(cmd, 12)?),
+            0x25 => {
+                range(cmd, 0, 16)?;
+                if image.platform.is_none() {
+                    image.platform = Some(2);
+                }
+                if image.minimum_os.is_none() {
+                    image.minimum_os = Some(version(u32le(cmd, 8)?));
+                }
+            }
             0x32 => {
                 range(cmd, 0, 24)?;
                 image.platform = Some(u32le(cmd, 8)?);
@@ -338,6 +359,13 @@ pub fn parse(bytes: &[u8]) -> Result<Image, String> {
                     range(b, u32le(cmd, i)? as usize, u32le(cmd, i + 4)? as usize)?;
                 }
                 image.legacy_dyld_info = true;
+                image.legacy_dyld_info_data = Some(DyldInfoData {
+                    rebase: LinkeditData { file_offset: u32le(cmd, 8)?, size: u32le(cmd, 12)? },
+                    bind: LinkeditData { file_offset: u32le(cmd, 16)?, size: u32le(cmd, 20)? },
+                    weak_bind: LinkeditData { file_offset: u32le(cmd, 24)?, size: u32le(cmd, 28)? },
+                    lazy_bind: LinkeditData { file_offset: u32le(cmd, 32)?, size: u32le(cmd, 36)? },
+                    export: LinkeditData { file_offset: u32le(cmd, 40)?, size: u32le(cmd, 44)? },
+                });
             }
             0x2 => {
                 range(cmd, 0, 24)?;

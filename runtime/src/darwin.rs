@@ -77,6 +77,7 @@ pub type FileWrite =
 pub type FileMutate =
     unsafe extern "C" fn(*const c_void, u32, *const u8, usize, *const u8, usize, u32) -> u32;
 pub type FileSync = unsafe extern "C" fn(*const c_void, i32) -> u32;
+pub type FileTruncate = unsafe extern "C" fn(*const c_void, i32, u64) -> u32;
 pub type FileSeek = unsafe extern "C" fn(*const c_void, i32, i64, u32, *mut i64) -> u32;
 pub type FileStat =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, u32, *mut u8, usize) -> u32;
@@ -276,6 +277,7 @@ pub struct Process {
     pub(crate) file_write: Option<FileWrite>,
     pub(crate) file_mutate: Option<FileMutate>,
     file_sync: Option<FileSync>,
+    file_truncate: Option<FileTruncate>,
     pub(crate) file_seek: Option<FileSeek>,
     pub(crate) net_socket: Option<NetSocketCreate>,
     pub(crate) net_connect: Option<NetConnect>,
@@ -450,6 +452,7 @@ impl Process {
             file_write: None,
             file_mutate: None,
             file_sync: None,
+            file_truncate: None,
             file_seek: None,
             net_socket: None,
             net_connect: None,
@@ -526,7 +529,7 @@ impl Process {
             403 => 29,
             406 => 92,
             407 => 93,
-            408 => 95,
+            187 | 408 => 95,
             409 => 98,
             413 => 133,
             415 => 154,
@@ -675,6 +678,78 @@ impl Process {
                     .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
                     .map_or(9, |file| unsafe { sync(self.host_context, file.host()) })
             }),
+            201 => self.file_truncate.map(|trunc| {
+                u32::try_from(frame.arguments[0]).ok()
+                    .and_then(|fd| self.files.lease(fd, self.host_context, self.close))
+                    .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
+                    .map_or(9, |file| unsafe {
+                        trunc(self.host_context, file.host(), frame.arguments[1])
+                    })
+            }),
+            131 => Some(
+                u32::try_from(frame.arguments[0])
+                    .ok()
+                    .and_then(|fd| self.files.lease(fd, self.host_context, self.close))
+                    .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
+                    .map_or(9, |_| 0),
+            ),
+            123 => Some(
+                u32::try_from(frame.arguments[0])
+                    .ok()
+                    .and_then(|fd| self.files.lease(fd, self.host_context, self.close))
+                    .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
+                    .map_or(9, |_| 0),
+            ),
+            15 | 467 => Some(0),
+            234 | 235 => {
+                frame.result = [93, 0]; // ENOATTR
+                frame.nzcv |= CARRY;
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            236 | 237 | 238 | 239 | 240 | 241 => Some(0),
+            157 | 158 | 345 | 346 => {
+                // statfs64(path, buf) / fstatfs64(fd, buf): report a local APFS
+                // filesystem so SQLite WAL / CoreData / Foundation volume queries succeed.
+                if (number == 158 || number == 346) && self.files.host(frame.arguments[0] as u32).is_none() {
+                    frame.result = [9, 0]; // EBADF
+                    frame.nzcv |= CARRY;
+                    self.handled.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                let out_addr = frame.arguments[1];
+                let mut buf = [0u8; 2168];
+                buf[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
+                buf[4..8].copy_from_slice(&65536i32.to_le_bytes()); // f_iosize
+                buf[8..16].copy_from_slice(&(16u64 * 1024 * 1024).to_le_bytes()); // f_blocks (64 GiB)
+                buf[16..24].copy_from_slice(&(8u64 * 1024 * 1024).to_le_bytes()); // f_bfree (32 GiB)
+                buf[24..32].copy_from_slice(&(8u64 * 1024 * 1024).to_le_bytes()); // f_bavail (32 GiB)
+                buf[32..40].copy_from_slice(&1_000_000u64.to_le_bytes()); // f_files
+                buf[40..48].copy_from_slice(&900_000u64.to_le_bytes()); // f_ffree
+                buf[48..52].copy_from_slice(&1u32.to_le_bytes()); // f_fsid.val[0]
+                buf[52..56].copy_from_slice(&0x19u32.to_le_bytes()); // f_fsid.val[1]
+                buf[56..60].copy_from_slice(&501u32.to_le_bytes()); // f_owner
+                buf[60..64].copy_from_slice(&0x19u32.to_le_bytes()); // f_type (APFS)
+                buf[64..68].copy_from_slice(&0x0000_1000u32.to_le_bytes()); // f_flags (MNT_LOCAL)
+                buf[72..76].copy_from_slice(b"apfs");
+                buf[88..89].copy_from_slice(b"/");
+                buf[1112..1124].copy_from_slice(b"/dev/disk1s1");
+                let err = self.copy_out.map_or(14, |write| unsafe {
+                    if write(self.host_context, out_addr, buf.as_ptr(), buf.len()) == 0 {
+                        0
+                    } else {
+                        14
+                    }
+                });
+                if err == 0 {
+                    Some(0)
+                } else {
+                    frame.result = [err, 0];
+                    frame.nzcv |= CARRY;
+                    self.handled.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+            }
             220 => files::getattrlist(self, frame),
             _ => None,
         };
@@ -1301,11 +1376,129 @@ impl Process {
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
+        if number == 92 {
+            let cmd = frame.arguments[1];
+            if self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                && matches!(cmd, 1 | 2 | 3 | 4)
+            {
+                frame.result = [0, 0];
+                frame.nzcv &= !CARRY;
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            // Regular-file fcntl commands needed by SQLite, CoreData, SwiftData,
+            // and libarchive (POSIX advisory locking, fullfsync, protection class,
+            // nocache, descriptor/status flags).
+            if matches!(cmd, 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 42 | 45 | 48 | 49 | 51 | 63 | 64 | 85)
+            {
+                let res: Result<u64, u32> = match u32::try_from(frame.arguments[0])
+                    .ok()
+                    .and_then(|fd| self.files.lease(fd, self.host_context, self.close))
+                    .filter(|file| file.kind() == crate::vfs::DescriptorKind::File)
+                {
+                    None => Err(9), // EBADF
+                    Some(file) => match cmd {
+                        1 | 2 | 8 | 9 | 10 | 42 | 45 | 48 | 49 | 64 => Ok(0),
+                        3 => Ok(0x2), // O_RDWR
+                        4 => {
+                            if (frame.arguments[2] & 0x4) != 0 {
+                                if let Some(net_fcntl) = self.net_fcntl {
+                                    let mut out = 0u64;
+                                    let _ = unsafe {
+                                        net_fcntl(
+                                            self.host_context,
+                                            file.host(),
+                                            4,
+                                            frame.arguments[2],
+                                            &mut out,
+                                        )
+                                    };
+                                }
+                            }
+                            Ok(0)
+                        }
+                        63 => Ok(4),  // PROTECTION_CLASS_D
+                        7 => {
+                            // F_GETLK: single-process guest has no conflicting external lock.
+                            // Darwin struct flock has l_type (i16) at offset 20; F_UNLCK = 2.
+                            if let Some(write) = self.copy_out {
+                                let unlck = 2i16.to_le_bytes();
+                                let err = unsafe {
+                                    write(
+                                        self.host_context,
+                                        frame.arguments[2].wrapping_add(20),
+                                        unlck.as_ptr(),
+                                        unlck.len(),
+                                    )
+                                };
+                                if err == 0 { Ok(0) } else { Err(14) }
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        51 | 85 => {
+                            // F_FULLFSYNC / F_BARRIERFSYNC
+                            if let Some(sync) = self.file_sync {
+                                let err = unsafe { sync(self.host_context, file.host()) };
+                                if err == 0 { Ok(0) } else { Err(err) }
+                            } else {
+                                Ok(0)
+                            }
+                        }
+                        _ => Err(78),
+                    },
+                };
+                match res {
+                    Ok(value) => {
+                        frame.result = [value, 0];
+                        frame.nzcv &= !CARRY;
+                    }
+                    Err(error) => {
+                        frame.result = [error as u64, 0];
+                        frame.nzcv |= CARRY;
+                    }
+                }
+                self.handled.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if number == 42 {
+            // Darwin SYS_pipe(): returns [read_fd, write_fd] in x0, x1.
+            extern "C" {
+                fn pipe(fds: *mut i32) -> i32;
+                fn close(fd: i32) -> i32;
+            }
+            let mut fds = [-1i32; 2];
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                if let Some(rfd) = self.files.insert(fds[0]) {
+                    if let Some(wfd) = self.files.insert(fds[1]) {
+                        frame.result = [rfd as u64, wfd as u64];
+                        frame.nzcv &= !CARRY;
+                        self.handled.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    if let Some(close_cb) = self.close {
+                        let _ = self.files.close(rfd, self.host_context, close_cb);
+                    }
+                }
+                unsafe {
+                    if fds[0] >= 0 { close(fds[0]); }
+                    if fds[1] >= 0 { close(fds[1]); }
+                }
+                frame.result = [24, 0]; // EMFILE
+            } else {
+                frame.result = [24, 0]; // EMFILE
+            }
+            frame.nzcv |= CARRY;
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         if let (Some(open), Some(close)) = (self.open, self.close) {
-            if number == 5 || number == 463 {
+            if matches!(number, 5 | 463 | 216 | 218) {
+                let is_at = number == 463 || number == 218;
                 let mut path = [0u8; 1024];
                 let mut length = None;
-                let address = frame.arguments[if number == 5 { 0 } else { 1 }];
+                let address = frame.arguments[if is_at { 1 } else { 0 }];
                 if let Some(read) = self.copy_in {
                     for i in 0..path.len() {
                         if unsafe {
@@ -1329,7 +1522,7 @@ impl Process {
                     }
                 }
                 let mut parent = -1;
-                if number == 463 && length.is_some() && path[0] != b'/' {
+                if is_at && length.is_some() && path[0] != b'/' {
                     let dir = frame.arguments[0] as u32 as i32;
                     let mut combined = [0u8; 1024];
                     let prefix = if dir == -2 {
@@ -1376,13 +1569,22 @@ impl Process {
                 let mut host = -1;
                 let mut error = if let Some(length) = length {
                     unsafe {
+                        let (flags_idx, mode_idx) = match number {
+                            5 => (1, 2),
+                            463 => (2, 3),
+                            216 => (1, 4),
+                            218 => (2, 5),
+                            441 => (3, 4), // guarded_open_np(path, guard, guardflags, flags, mode)
+                            484 => (3, 6), // guarded_open_dprotected_np(path, guard, guardflags, flags, class, dpflags, mode)
+                            _ => (1, 2),
+                        };
                         open(
                             self.host_context,
                             parent,
                             path.as_ptr(),
                             length,
-                            frame.arguments[if number == 5 { 1 } else { 2 }] as u32,
-                            frame.arguments[if number == 5 { 2 } else { 3 }] as u32,
+                            frame.arguments[flags_idx] as u32,
+                            frame.arguments[mode_idx] as u32,
                             &mut host,
                         )
                     }
@@ -1659,6 +1861,17 @@ impl Process {
                     frame.nzcv |= CARRY;
                 }
             }
+            self.handled.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        if number == 529 {
+            // os_fault_with_payload(reason_namespace, reason_code, payload,
+            // payload_size, reason_string, reason_flags) is a non-fatal XNU
+            // telemetry/diagnostic syscall (used by QuartzCore/SwiftUI when a
+            // shader/material spec falls back). Acknowledge it with 0 instead
+            // of terminating the guest on an unhandled trap.
+            frame.result = [0, 0];
+            frame.nzcv &= !CARRY;
             self.handled.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -2562,6 +2775,18 @@ pub unsafe extern "C" fn hm_process_set_file_mutation(
         process.file_write = write;
         process.file_mutate = mutate;
         process.file_sync = sync;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution. Callback must remain valid for the life of the process.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_file_truncate(
+    process: *mut Process,
+    truncate: Option<FileTruncate>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.file_truncate = truncate;
     }
 }
 
@@ -3598,6 +3823,57 @@ mod tests {
         assert_eq!(frame.result[0], 0);
         assert_eq!(u32::from_le_bytes(memory[16..20].try_into().unwrap()), 2000);
         assert_eq!(u32::from_le_bytes(memory[32..36].try_into().unwrap()), 20);
+    }
+
+    #[test]
+    fn pipe_fcntl_and_os_fault_with_payload_succeed() {
+        extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe extern "C" fn host_close(_: *const c_void, fd: i32) -> u32 {
+            if close(fd) == 0 {
+                0
+            } else {
+                9
+            }
+        }
+        let mut process = Process::new(100, 1, 2);
+        process.close = Some(host_close);
+        let mut pipe_frame = TrapFrame {
+            number: 42,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut pipe_frame));
+        assert_eq!(pipe_frame.nzcv & CARRY, 0);
+        let rfd = pipe_frame.result[0];
+        let wfd = pipe_frame.result[1];
+        assert!(rfd >= 3 && wfd >= 3 && rfd != wfd);
+
+        // fcntl F_SETFD(FD_CLOEXEC) on pipe fd
+        let mut setfd = TrapFrame {
+            number: 92,
+            arguments: [rfd, 2, 1, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut setfd));
+        assert_eq!(setfd.nzcv & CARRY, 0);
+
+        // Clean up both pipe fds via VFS close
+        for fd in [rfd, wfd] {
+            assert_eq!(
+                process.files.close(fd as u32, std::ptr::null(), host_close),
+                Some(0)
+            );
+        }
+
+        // os_fault_with_payload (529) returns 0 non-fatally
+        let mut fault_frame = TrapFrame {
+            number: 529,
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut fault_frame));
+        assert_eq!(fault_frame.nzcv & CARRY, 0);
+        assert_eq!(fault_frame.result[0], 0);
     }
 
     #[test]

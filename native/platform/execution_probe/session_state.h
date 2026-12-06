@@ -287,11 +287,28 @@ struct GuestSessionState {
     void *persistentTouch=nullptr;
     void *(*g_orig_systemFontOfSize)(void *,void *,double)=nullptr;
     void *(*g_orig_systemFontOfSizeWeight)(void *,void *,double,double)=nullptr;
+    void *(*g_orig_fontWithNameSize)(void *,void *,void *,double)=nullptr;
+    void *(*g_orig_fontWithDescriptorSize)(void *,void *,void *,double)=nullptr;
+    void *(*g_orig_monospacedSystemFontOfSizeWeight)(void *,void *,double,double)=nullptr;
     void *(*g_orig_preferredLanguages)(void *,void *)=nullptr;
     void *(*g_orig_preferredLanguagesForCurrentUser)(void *,void *,bool)=nullptr;
     bool fontsRegistered=false;
     uint64_t previousExceptionPreprocessor=0;
     bool exceptionObserverInstalled=false;
+    std::mutex exceptionMutex;
+    std::string lastExceptionName;
+    std::string lastExceptionReason;
+    std::string lastExceptionFrames;
+    uint64_t lastExceptionTimestampNs=0;
+    // Cached ObjC runtime symbols for async-signal-safe stub recovery & formatters.
+    std::atomic<uint64_t> cachedObjcMsgSend {0};
+    std::atomic<uint64_t> cachedSelValueWithBytesObjCType {0};
+    std::atomic<uint64_t> cachedSelObjCType {0};
+    std::atomic<uint64_t> cachedSelGetValueSize {0};
+    std::atomic<uint64_t> origDateFormatterStringFromDate {0};
+    std::atomic<uint64_t> origDateFormatterLocalizedString {0};
+    std::atomic<uint64_t> origContainerUrlForGroup {0};
+    std::atomic<bool> earlyRuntimeHooksInstalled {false};
     std::atomic<uint64_t> appleHidDeliveryManager {0};
     std::atomic<uint64_t> appleHidObserverServer {0};
     std::atomic<uint64_t> appleHidManagerServer {0};

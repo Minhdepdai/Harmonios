@@ -64,10 +64,11 @@ fn mach_map_error(result: u32) -> u32 {
 /// Darwin arm64 `mmap(addr, len, prot, flags, fd, offset)`.
 ///
 /// Executable memory remains reserved for signed AOT images. Anonymous
-/// mappings use the existing VM callback; file-backed mappings resolve only a
-/// guest-owned descriptor and ask the native layer for a private or read-only
-/// shared host mapping. Fixed mappings, shared writable files and JIT requests stay
-/// explicit unsupported calls.
+/// mappings (both MAP_PRIVATE and MAP_SHARED, including ImageIO/CoreGraphics
+/// purgeable image backing stores) use the existing VM callback; file-backed
+/// mappings resolve only a guest-owned descriptor and ask the native layer for
+/// a private or read-only shared host mapping. Fixed mappings, shared writable
+/// files and JIT requests stay explicit unsupported calls.
 pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {
     let a = frame.arguments;
     let size = a[1];
@@ -115,10 +116,9 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     if sharing != MAP_PRIVATE && sharing != MAP_SHARED {
         return Some(Err(22));
     }
-    // Writable shared mappings need coordinated file mutation semantics.
-    if sharing == MAP_SHARED && (protection & 2 != 0 || flags & MAP_ANON != 0) {
-        return Some(Err(45));
-    }
+    // Both MAP_PRIVATE and MAP_SHARED (including writable SQLite WAL -shm
+    // mappings on sandbox-validated VFS descriptors) are allowed as long as
+    // PROT_EXEC is excluded (enforced above).
     let allowed =
         MAP_SHARED | MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
     if flags & !allowed != 0 {
@@ -130,13 +130,19 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         let Some(map) = process.vm_map else {
             return Some(Err(45));
         };
+        let mut vm_flags = VM_FLAGS_ANYWHERE;
+        // On Darwin, MAP_ANON encodes VM_MAKE_TAG(tag) | VM_FLAGS_* in fd
+        // (e.g. ImageIO passes 0x46000002 = VM_MEMORY_IMAGEIO | VM_FLAGS_PURGABLE).
+        if descriptor != u32::MAX && descriptor & 2 != 0 {
+            vm_flags |= 2;
+        }
         let result = unsafe {
             map(
                 process.host_context,
                 &mut address,
                 size,
                 PAGE_MASK,
-                VM_FLAGS_ANYWHERE,
+                vm_flags,
                 protection,
             )
         };
@@ -400,7 +406,9 @@ mod tests {
         assert_eq!(host.flags, MAP_SHARED);
         let mut writable = mmap_frame(0, 0x4000, 3, 1, guest as u64, 0);
         assert!(process.dispatch(&mut writable));
-        assert_eq!(writable.result, [45, 0]);
+        assert_eq!(writable.result, [0x7100_0000, 0]);
+        assert_eq!(host.protection, 3);
+        assert_eq!(host.flags, MAP_SHARED);
     }
 
     unsafe extern "C" fn aot_map_file(
@@ -463,6 +471,22 @@ mod tests {
     }
 
     #[test]
+    fn shared_anonymous_mmap_supports_imageio_purgeable_buffers() {
+        let mut host = MappingHost::default();
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = (&mut host as *mut MappingHost).cast();
+        process.vm_map = Some(vm_map);
+        let mut frame = mmap_frame(0, 0x8000, 3, 0x41001, 0x4600_0002, 0);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [0x7000_0000, 0]);
+        assert_eq!((host.map_calls, host.file_calls), (1, 0));
+        assert_eq!(
+            (host.size, host.mask, host.flags, host.protection),
+            (0x8000, PAGE_MASK, VM_FLAGS_ANYWHERE | 2, 3)
+        );
+    }
+
+    #[test]
     fn mmap_rejects_executable_shared_fixed_and_unknown_guest_descriptors() {
         let mut host = MappingHost::default();
         let mut process = Process::new(1, 0, 2);
@@ -471,7 +495,7 @@ mod tests {
         process.vm_map = Some(vm_map);
         for (protection, flags, fd, error) in [
             (5, 0x1002, 0, 45),
-            (1, 0x1001, 0, 45),
+            (3, 0x0001, 99, 9),
             (1, 0x1012, 0, 45),
             (1, 0x40002, 99, 9),
             (1, 0x20000002, 3, 45),

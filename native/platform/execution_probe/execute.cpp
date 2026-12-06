@@ -123,6 +123,7 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     sceneBootstrapAttempted = false;
     sceneRetryAfterNs = 0;
     sceneResumePc = 0;
+    earlyHooksPending = false;
     idleMachReceiveCount = 0;
     lastIdleMachReceivePort = 0;
     lastIdleTrapCount = 0;

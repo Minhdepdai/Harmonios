@@ -45,8 +45,8 @@ uint64_t GuestTsdBase(HmProcess *process)
 #if defined(__aarch64__)
 void SyncCurrentGuestX18() noexcept
 {
-    uint64_t tsd = guestTsdCache.valid ? guestTsdCache.base : 0;
-    if (!tsd && activeProcess) tsd = hm_process_tsd_base(activeProcess);
+    uint64_t tsd = (guestTsdCache.valid && guestTsdCache.process == activeProcess) ? guestTsdCache.base : 0;
+    if (!tsd && activeProcess) tsd = GuestTsdBase(activeProcess);
     if (tsd) hm_set_guest_x18(tsd);
 }
 
@@ -342,9 +342,30 @@ bool DispatchDarwinTrap(int number, void *context)
     // can match, since they only ever fire once each at startup.
     if (instruction == 0xd43fffc0U) {
     if (pc == guestBegin + 0x491407cULL) {
-        // UIApplicationMain is observed only: sharedApplication is still nil at
-        // this early point, so scene creation belongs at CFRunLoopRun below.
-        state.pc = pc + 4;
+        // UIApplicationMain is exclusively entered from the guest app's main().
+        // Apps compiled without an entry-witness-compatible first instruction
+        // (e.g. ObjC/C main() starting with `stp`) have HM_TARGET_ENTRY_WITNESS_INSTALLED == 0,
+        // so mark appCodeExecuted here (using LR if in AppCode) to unblock both
+        // early ObjC runtime hooks and CFRunLoopRun scene injection!
+        const uintptr_t callerPc = static_cast<uintptr_t>(hm_pac_strip_instruction(state.regs[30]));
+        if (InAppCode(callerPc)) {
+            MarkAppCodeExecuted(callerPc);
+        } else if (!CurrentSession().appCodeExecuted.exchange(true, std::memory_order_acq_rel)) {
+            uint64_t appEntryNs = 0;
+            hm_guest_clock(nullptr, 0, &appEntryNs);
+            CurrentSession().appEntryNs.store(appEntryNs, std::memory_order_release);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "AppCode entered via UIApplicationMain (lr=0x%{public}llx, traps=%{public}llu)",
+                (unsigned long long)callerPc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
+        }
+        if (sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+            HM_TARGET_ENTRY_OFFSET != 16384) {
+            earlyHooksPending = true;
+            sceneResumePc = pc + 4;
+            state.pc = reinterpret_cast<uintptr_t>(&hm_scene_trampoline);
+        } else {
+            state.pc = pc + 4;
+        }
         trapCount.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
@@ -479,7 +500,12 @@ bool DispatchDarwinTrap(int number, void *context)
                     "Deferred kevent failed: syscall=%{public}lld ident=0x%{public}llx dispatch=%{public}d result=0x%{public}llx flags=0x%{public}llx",
                     (long long)changes.number, (unsigned long long)changes.arguments[0], deferredResult,
                     (unsigned long long)changes.result[0], (unsigned long long)changes.arguments[7]);
-                return false;
+                // Benign changelist errors (ENOENT=2 on EV_DELETE of an already-removed
+                // kevent, ESTALE=70 on workloop debounce) must still park the worker
+                // rather than falling back to SIGTRAP after libpthread tore down state.
+                if (deferredResult != 0 || (changes.result[0] != 2 && changes.result[0] != 70)) {
+                    return false;
+                }
             }
         }
         RecordTrap(pc, state.regs[30], frame, true);

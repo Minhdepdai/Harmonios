@@ -12,3 +12,4 @@ using HmVkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
     uint64_t texture, uint32_t width, uint32_t height);
 extern "C" bool hm_ca_renderer_present_current_target_to_swapchain(
     uint32_t width, uint32_t height, HmVkSwapchainPresentFn presentFn);
+extern "C" bool hm_ca_renderer_register_default_metal_device();

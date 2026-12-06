@@ -2,11 +2,19 @@
 #include "cache_image.h"
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <hilog/log.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef HM_HAS_OBJC_AOT
 #include "objc_trampolines.h"
+struct HmEmbeddedDylibRuntime {
+    HmEmbeddedDylibView view;
+    bool reserved = false;
+    std::vector<uint8_t> permissions;
+    std::vector<uint8_t> maxPermissions;
+};
 struct HmObjcAotState {
     bool pendingImage=false,imageReserved=false;
     const uint8_t *image=nullptr;
@@ -14,6 +22,8 @@ struct HmObjcAotState {
     std::array<uint8_t,HM_OBJC_SPAN/0x4000> imagePermissions {};
     std::array<bool,HM_OBJC_POOL_COUNT> poolsReserved {};
     std::array<std::array<uint8_t,4>,HM_OBJC_POOL_COUNT> poolPermissions {};
+    int pendingEmbedded = -1;
+    std::vector<HmEmbeddedDylibRuntime> embedded;
 };
 namespace {
 constexpr size_t Page=0x4000;
@@ -54,17 +64,55 @@ bool MatchesFile(int fd)
     return true;
 }
 
-struct View { uint64_t base, size; uint8_t *permissions; bool image; };
+int MatchEmbeddedFd(const HmObjcAotState *state, int fd)
+{
+    if (!state || state->embedded.empty() || fd < 0) return -1;
+    struct stat info {};
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode)) return -1;
+    const uint64_t fsize = static_cast<uint64_t>(info.st_size);
+    char procPath[64] {};
+    std::snprintf(procPath, sizeof(procPath), "/proc/self/fd/%d", fd);
+    char linkBuf[1024] {};
+    const ssize_t linkLen = readlink(procPath, linkBuf, sizeof(linkBuf) - 1);
+    if (linkLen > 0) linkBuf[linkLen] = '\0';
+    for (size_t i = 0; i < state->embedded.size(); ++i) {
+        const auto &e = state->embedded[i].view;
+        if (e.fileSize != fsize || !e.image || !e.span) continue;
+        if (linkLen > 0 && !e.relativePath.empty()) {
+            const size_t rlen = e.relativePath.size();
+            if (static_cast<size_t>(linkLen) > rlen &&
+                linkBuf[linkLen - rlen - 1] == '/' &&
+                std::memcmp(linkBuf + linkLen - rlen, e.relativePath.c_str(), rlen) == 0) {
+                return static_cast<int>(i);
+            }
+        }
+        uint8_t head[4096] {};
+        const size_t checkLen = std::min<size_t>(sizeof(head), static_cast<size_t>(std::min<uint64_t>(e.span, fsize - e.sliceOffset)));
+        if (checkLen >= 32 && pread(fd, head, checkLen, static_cast<off_t>(e.sliceOffset)) == static_cast<ssize_t>(checkLen) &&
+            std::memcmp(head, e.image, checkLen) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+struct View { uint64_t base, size; uint8_t *permissions; const uint8_t *maxPermissions; bool image; int embeddedIndex; };
 View Find(HmObjcAotState *state, uint64_t address, uint64_t size)
 {
     if (!state) return {};
     const auto base = reinterpret_cast<uintptr_t>(state->image);
     if (state->imageReserved && Contains(base, HM_OBJC_SPAN, address, size))
-        return {base, HM_OBJC_SPAN, state->imagePermissions.data(), true};
+        return {base, HM_OBJC_SPAN, state->imagePermissions.data(), nullptr, true, -1};
     for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
         const auto pool = reinterpret_cast<uintptr_t>(state->pools[i]);
         if (state->poolsReserved[i] && Contains(pool, 4 * Page, address, size))
-            return {pool, 4 * Page, state->poolPermissions[i].data(), false};
+            return {pool, 4 * Page, state->poolPermissions[i].data(), nullptr, false, -1};
+    }
+    for (size_t i = 0; i < state->embedded.size(); ++i) {
+        auto &e = state->embedded[i];
+        const auto ebase = reinterpret_cast<uintptr_t>(e.view.image);
+        if (e.reserved && Contains(ebase, e.view.span, address, size))
+            return {ebase, e.view.span, e.permissions.data(), e.maxPermissions.data(), false, static_cast<int>(i)};
     }
     return {};
 }
@@ -97,11 +145,45 @@ std::string hm_prepare_objc_aot(HmCacheImage &image,const HmObjcAotMapping *mapp
     }
     // All immutable code was checked before modifying this guest's data pages.
     for (auto *pool:state->pools) std::memset(pool,0,Page);
+    if (mapping && !mapping->embedded.empty()) {
+        for (const auto &ev : mapping->embedded) {
+            if (!ev.image || !ev.span || (ev.span % Page) != 0) continue;
+            HmEmbeddedDylibRuntime rt;
+            rt.view = ev;
+            const size_t pages = static_cast<size_t>(ev.span / Page);
+            rt.permissions.assign(pages, 0);
+            rt.maxPermissions.assign(pages, 0);
+            for (const auto &s : ev.segments) {
+                const size_t first = static_cast<size_t>(s.vmOffset / Page);
+                const size_t count = static_cast<size_t>((s.vmSize + Page - 1) / Page);
+                for (size_t p = first; p < first + count && p < pages; ++p) {
+                    rt.maxPermissions[p] = static_cast<uint8_t>(s.protection & 7U);
+                }
+            }
+            state->embedded.push_back(std::move(rt));
+        }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+            "Prepared %{public}zu embedded AOT dylibs", state->embedded.size());
+    }
     image.objc=std::move(state);
 #else
     image.objc.reset();
 #endif
     return {};
+}
+
+void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor)
+{
+#ifdef HM_HAS_OBJC_AOT
+    auto *state = State(context);
+    if (!state || state->embedded.empty()) return;
+    const int idx = MatchEmbeddedFd(state, descriptor);
+    if (idx >= 0 && !state->embedded[idx].reserved) {
+        state->pendingEmbedded = idx;
+    }
+#else
+    (void)context; (void)descriptor;
+#endif
 }
 
 int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t size, uint64_t mask,
@@ -117,6 +199,21 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
         state->pendingImage = false;
         state->imagePermissions.fill(0);
         return 0;
+    }
+    if (state->pendingEmbedded >= 0 && static_cast<size_t>(state->pendingEmbedded) < state->embedded.size() &&
+        (tag == 60 || tag == 0)) {
+        auto &e = state->embedded[state->pendingEmbedded];
+        const uint64_t rounded = (size + Page - 1) & ~(Page - 1);
+        if (!e.reserved && rounded == e.view.span) {
+            *address = reinterpret_cast<uintptr_t>(e.view.image);
+            e.reserved = true;
+            std::fill(e.permissions.begin(), e.permissions.end(), 0);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "Reserved embedded AOT dylib %{public}s at 0x%{public}llx (span=0x%{public}llx)",
+                e.view.relativePath.c_str(), (unsigned long long)*address, (unsigned long long)e.view.span);
+            state->pendingEmbedded = -1;
+            return 0;
+        }
     }
     // Apple's block IMP allocator reserves data + the entire TEXT segment.
     if (state->imageReserved && size == Page + HM_OBJC_TEXTSIZE && tag == 41 && protection == 3) {
@@ -161,7 +258,9 @@ int32_t hm_objc_aot_protect(const void *context, uint64_t address, uint64_t size
     if (address % Page || size % Page || protection & ~7U) return 4;
     const auto first = (address - view.base) / Page;
     for (size_t i = first; i < first + size / Page; ++i) {
-        const uint32_t maximum = view.image ? (i < 3 ? 5 : 1) : (i == 0 ? 3 : 5);
+        const uint32_t maximum = view.maxPermissions
+            ? uint32_t(view.maxPermissions[i])
+            : (view.image ? (i < 3 ? 5 : 1) : (i == 0 ? 3 : 5));
         if (protection & ~maximum) return 2;
     }
     std::fill_n(view.permissions + first, size / Page, protection);
@@ -178,7 +277,11 @@ int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t s
     const auto view = Find(state,address, size);
     if (!view.permissions) return -1;
     if (address != view.base || size != view.size) return 4;
-    if (view.image) { state->imageReserved = false; state->imagePermissions.fill(0); }
+    if (view.embeddedIndex >= 0) {
+        auto &e = state->embedded[view.embeddedIndex];
+        e.reserved = false;
+        std::fill(e.permissions.begin(), e.permissions.end(), 0);
+    } else if (view.image) { state->imageReserved = false; state->imagePermissions.fill(0); }
     else {
         for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) if (address == reinterpret_cast<uintptr_t>(state->pools[i])) {
             state->poolsReserved[i] = false;
@@ -199,14 +302,26 @@ extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
 #ifdef HM_HAS_OBJC_AOT
     auto *state=State(context); if (!state) return 45;
     if (command != 97 && command != 98) return 78;
-    if (!MatchesFile(descriptor)) return 45;
-    if (command == 98) return 0; // The exact signed HAP image satisfies local library validation.
-    uint64_t signature[3];
+    if (MatchesFile(descriptor)) {
+        if (command == 98) return 0; // The exact signed HAP image satisfies local library validation.
+        uint64_t signature[3];
+        if (hm_guest_copy_in(context, argument, reinterpret_cast<uint8_t *>(signature), sizeof(signature))) return 14;
+        if (signature[0] || signature[1] != HM_OBJC_SIGNATUREOFFSET || signature[2] != HM_OBJC_SIGNATURESIZE) return 22;
+        const uint64_t end = HM_OBJC_CODEEND;
+        if (hm_guest_copy_out(context, argument, reinterpret_cast<const uint8_t *>(&end), sizeof(end))) return 14;
+        state->pendingImage = true;
+        return 0;
+    }
+    const int idx = MatchEmbeddedFd(state, descriptor);
+    if (idx < 0) return 45;
+    if (command == 98) return 0;
+    auto &e = state->embedded[idx];
+    uint64_t signature[3] {};
     if (hm_guest_copy_in(context, argument, reinterpret_cast<uint8_t *>(signature), sizeof(signature))) return 14;
-    if (signature[0] || signature[1] != HM_OBJC_SIGNATUREOFFSET || signature[2] != HM_OBJC_SIGNATURESIZE) return 22;
-    const uint64_t end = HM_OBJC_CODEEND;
+    if (signature[0] != e.view.sliceOffset) return 22;
+    const uint64_t end = e.view.codeEnd;
     if (hm_guest_copy_out(context, argument, reinterpret_cast<const uint8_t *>(&end), sizeof(end))) return 14;
-    state->pendingImage = true;
+    state->pendingEmbedded = idx;
     return 0;
 #else
     return 78;
@@ -218,12 +333,25 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
 {
 #ifdef HM_HAS_OBJC_AOT
     auto *state=State(context); if (!state) return 45;
-    if (!address || !state->imageReserved || !MatchesFile(descriptor)) return 45;
+    if (!address) return 45;
     if (flags != 0x12 && flags != 0x40012) return 45; // PRIVATE | FIXED [| UNIX03]
-    const auto base = reinterpret_cast<uintptr_t>(state->image);
-    if (!size || offset % Page || size % Page || offset > HM_OBJC_SPAN || size > HM_OBJC_SPAN - offset ||
-        *address != base + offset) return 22;
-    const auto result = hm_objc_aot_protect(context,*address, size, protection);
+    if (state->imageReserved && MatchesFile(descriptor)) {
+        const auto base = reinterpret_cast<uintptr_t>(state->image);
+        if (!size || offset % Page || size % Page || offset > HM_OBJC_SPAN || size > HM_OBJC_SPAN - offset ||
+            *address != base + offset) return 22;
+        const auto result = hm_objc_aot_protect(context,*address, size, protection);
+        return result < 0 ? 45 : static_cast<uint32_t>(result);
+    }
+    const int idx = MatchEmbeddedFd(state, descriptor);
+    if (idx < 0 || !state->embedded[idx].reserved) return 45;
+    auto &e = state->embedded[idx];
+    const auto base = reinterpret_cast<uintptr_t>(e.view.image);
+    const uint64_t rounded = (size + Page - 1) & ~(Page - 1);
+    if (!size || *address < base || ((*address - base) % Page) != 0 ||
+        (*address - base) > e.view.span || rounded > e.view.span - (*address - base)) {
+        return 22;
+    }
+    const auto result = hm_objc_aot_protect(context, *address, rounded, protection);
     return result < 0 ? 45 : static_cast<uint32_t>(result);
 #else
     return 45;
