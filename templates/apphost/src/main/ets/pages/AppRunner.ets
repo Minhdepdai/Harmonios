@@ -726,11 +726,24 @@ struct AppRunner {
     try {
       hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
       hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
-      // Liquid Glass switch (host Settings tab). AppStorage is the
-      // process-wide store; default OFF strips the glass filter chain so
-      // QuartzCore never builds the multi-pass backdrop/blur effect.
+      // Read the persisted host Settings switch (default ON) so standalone
+      // guest processes always respect the user's Liquid Glass setting.
       try {
-        const enabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
+        let enabled = true;
+        try {
+          const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+          const filesDir = hostContext?.getApplicationContext()?.filesDir;
+          if (filesDir) {
+            const path = `${filesDir}/harmonios-settings.json`;
+            if (fs.accessSync(path)) {
+              const parsed = JSON.parse(fs.readTextSync(path)) as Record<string, Object>;
+              if (typeof parsed['liquidGlassEnabled'] === 'boolean') {
+                enabled = parsed['liquidGlassEnabled'] as boolean;
+              }
+            }
+          }
+        } catch (_) {}
+        AppStorage.setOrCreate('liquidGlassEnabled', enabled);
         const applied = this.ensureRuntime().setLiquidGlassEnabled(enabled);
         hilog.info(0x484d, 'AppRunner', 'Liquid Glass applied=%{public}s (requested=%{public}s)',
           String(applied), String(enabled));

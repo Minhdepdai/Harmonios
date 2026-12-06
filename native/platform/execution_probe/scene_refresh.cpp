@@ -128,39 +128,761 @@ void *SceneGraphicsSymbol(const char *name)
 
 const char preparedImageKey = 0;
 const char preparedImageHashKey = 0;
+const char kOrigFillColorKey = 0;
+const char kLastAppliedFillColorKey = 0;
+const char kPendingColorMatrixKey = 0;
+const char kAppliedColorMatrixHashKey = 0;
+const char kSavedSdfKindKey = 0;
+const char kSavedSdfTintKey = 0;
+const char kGlassProxyContainerKey = 0;
+const char kGlassProxyHashKey = 0;
+const char kBackdropHashKey = 0;
+const char kShapeRasterImageKey = 0;
+const char kShapeRasterPathKey = 0;
+const char kShapeRasterFillKey = 0;
+const char kShapeRasterStrokeKey = 0;
 
-bool UsesFlatAppearance(const GuestSessionState &session)
-{
-    (void)session;
-    // Strip unsupported CAFilter/backdrop/glass filter chains whenever Liquid
-    // Glass is OFF, even if UIDesignRequiresCompatibility is injected: apps
-    // that explicitly call SwiftUI .glassEffect() / GlassEffectContainer or
-    // UIVisualEffectView still attach CAFilter chains whose Metal shader specs
-    // (e.g. PBGRABsov_TvcmXfc_Iclr) are absent from default.metallib and cause
-    // QuartzCore CARenderer to abort_with_payload(521).
-    return !hm_liquidGlassEnabled.load(std::memory_order_relaxed);
-}
+struct GuestColorMatrix {
+    float m[20];
+};
+
+struct GlassRGBA {
+    float r = 0, g = 0, b = 0, a = 0;
+};
 
 bool IsModernSwitch(const char *delegateClass)
 {
     return delegateClass && std::strcmp(delegateClass, "UISwitchModernVisualElement") == 0;
 }
 
-void PrepareFlatLayer(GuestSceneCalls &calls, void *layer, const char *delegateClass)
+void *CreateSRGBColor(float r, float g, float b, float a)
 {
-    static constexpr struct { const char *get; const char *set; } glassProperties[] = {
-        {"filters", "setFilters:"},
-        {"backgroundFilters", "setBackgroundFilters:"},
-        {"compositingFilter", "setCompositingFilter:"},
-    };
-    for (const auto &property : glassProperties) {
-        if (calls.callObject(layer, property.get))
-            calls.callObjects(layer, property.set, nullptr);
+    using CreateSRGB = void *(*)(double, double, double, double);
+    static thread_local CreateSRGB createSRGB = nullptr;
+    if (!createSRGB) createSRGB = reinterpret_cast<CreateSRGB>(SceneGraphicsSymbol("CGColorCreateSRGB"));
+    if (createSRGB) {
+        return createSRGB(std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f),
+            std::clamp(b, 0.0f, 1.0f), std::clamp(a, 0.0f, 1.0f));
     }
-    // Without the glass filters the lens would still sample the backdrop.
-    if (delegateClass && std::strcmp(delegateClass, "_UILiquidLensView") == 0 &&
-            !calls.callCount(layer, "isHidden"))
-        calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+    using CreateCS = void *(*)();
+    using CreateCol = void *(*)(void *, const double *);
+    using ReleaseFn = void (*)(void *);
+    const auto createCS = reinterpret_cast<CreateCS>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
+    const auto createCol = reinterpret_cast<CreateCol>(SceneGraphicsSymbol("CGColorCreate"));
+    const auto release = reinterpret_cast<ReleaseFn>(SceneGraphicsSymbol("CFRelease"));
+    if (!createCS || !createCol || !release) return nullptr;
+    void *cs = createCS();
+    if (!cs) return nullptr;
+    const double comps[4] {
+        std::clamp(r, 0.0f, 1.0f), std::clamp(g, 0.0f, 1.0f),
+        std::clamp(b, 0.0f, 1.0f), std::clamp(a, 0.0f, 1.0f)
+    };
+    void *col = createCol(cs, comps);
+    release(cs);
+    return col;
+}
+
+bool ReadCGColorRGBA(void *cgColor, float &r, float &g, float &b, float &a)
+{
+    if (!cgColor) return false;
+    using GetComp = const double *(*)(void *);
+    using GetNumComp = size_t (*)(void *);
+    static thread_local GetComp getComp = nullptr;
+    static thread_local GetNumComp getNum = nullptr;
+    if (!getComp) getComp = reinterpret_cast<GetComp>(SceneGraphicsSymbol("CGColorGetComponents"));
+    if (!getNum) getNum = reinterpret_cast<GetNumComp>(SceneGraphicsSymbol("CGColorGetNumberOfComponents"));
+    if (!getComp || !getNum) return false;
+    const size_t n = getNum(cgColor);
+    const double *c = getComp(cgColor);
+    if (!c || n == 0) return false;
+    if (n >= 4) {
+        r = static_cast<float>(c[0]); g = static_cast<float>(c[1]);
+        b = static_cast<float>(c[2]); a = static_cast<float>(c[3]);
+        return true;
+    }
+    if (n == 2) {
+        r = g = b = static_cast<float>(c[0]); a = static_cast<float>(c[1]);
+        return true;
+    }
+    r = g = b = static_cast<float>(c[0]); a = 1.0f;
+    return true;
+}
+
+bool ExtractColorMatrixFromFilters(GuestSceneCalls &calls, void *filters, GuestColorMatrix &outMat,
+    bool &hasGlassBackground, bool &hasVibrantMatrix)
+{
+    hasGlassBackground = false;
+    hasVibrantMatrix = false;
+    if (!filters) return false;
+    const unsigned long count = calls.callCount(filters, "count");
+    if (!count) return false;
+    bool found = false;
+    void *kMatrix = nullptr;
+    for (unsigned long i = 0; i < count && i < 8; ++i) {
+        void *flt = calls.callObjects(filters, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+        if (!flt) continue;
+        void *typeObj = calls.lookup(flt, "type") ? calls.callObject(flt, "type") : nullptr;
+        const char *typeStr = (typeObj && calls.lookup(typeObj, "UTF8String"))
+            ? reinterpret_cast<const char *>(calls.callObject(typeObj, "UTF8String")) : nullptr;
+        if (!typeStr) continue;
+        if (std::strcmp(typeStr, "glassBackground") == 0) {
+            hasGlassBackground = true;
+            continue;
+        }
+        if (std::strcmp(typeStr, "vibrantColorMatrix") == 0 || std::strcmp(typeStr, "colorMatrix") == 0) {
+            if (!kMatrix) {
+                kMatrix = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+                    const_cast<char *>("inputColorMatrix"));
+            }
+            void *val = (kMatrix && calls.lookup(flt, "valueForKey:"))
+                ? calls.callObjects(flt, "valueForKey:", kMatrix) : nullptr;
+            if (val && calls.lookup(val, "getValue:")) {
+                using GetVal = void (*)(void *, void *, void *);
+                reinterpret_cast<GetVal>(calls.lookup(val, "getValue:"))(val, calls.selector("getValue:"), &outMat);
+                found = true;
+                if (std::strcmp(typeStr, "vibrantColorMatrix") == 0) hasVibrantMatrix = true;
+            }
+        }
+    }
+    return found;
+}
+
+void *GetAssociatedObj(void *obj, const void *key)
+{
+    static thread_local auto get = reinterpret_cast<void *(*)(void *, const void *)>(
+        SceneGraphicsSymbol("objc_getAssociatedObject"));
+    return (get && obj) ? get(obj, key) : nullptr;
+}
+
+void SetAssociatedObj(void *obj, const void *key, void *val, uintptr_t policy = 1 /* OBJC_ASSOCIATION_RETAIN_NONATOMIC */)
+{
+    static thread_local auto set = reinterpret_cast<void (*)(void *, const void *, void *, uintptr_t)>(
+        SceneGraphicsSymbol("objc_setAssociatedObject"));
+    if (set && obj) set(obj, key, val, policy);
+}
+
+void *MakeNSDataCopy(GuestSceneCalls &calls, const void *bytes, size_t len)
+{
+    using Fn = void *(*)(void *, void *, const void *, unsigned long);
+    void *cls = calls.getClass("NSData");
+    const auto fn = reinterpret_cast<Fn>(calls.lookup(cls, "dataWithBytes:length:"));
+    return fn ? fn(cls, calls.selector("dataWithBytes:length:"), bytes, len) : nullptr;
+}
+
+bool ReadNSDataBytes(GuestSceneCalls &calls, void *nsData, void *out, size_t expectedLen)
+{
+    if (!nsData) return false;
+    if (calls.callCount(nsData, "length") != expectedLen) return false;
+    const void *p = calls.callObject(nsData, "bytes");
+    if (!p) return false;
+    std::memcpy(out, p, expectedLen);
+    return true;
+}
+
+void ApplyMatrixToPixelsABGR(uint8_t *pixels, size_t width, size_t height, const GuestColorMatrix &mat)
+{
+    if (!pixels || !width || !height) return;
+    const float *m = mat.m;
+    const size_t total = width * height;
+    for (size_t i = 0; i < total; ++i) {
+        uint8_t *px = pixels + i * 4;
+        const uint8_t a8 = px[0];
+        if (a8 == 0) continue;
+        const float a = a8 * (1.0f / 255.0f);
+        const float invA = 1.0f / a;
+        const float r = px[3] * (1.0f / 255.0f) * invA;
+        const float g = px[2] * (1.0f / 255.0f) * invA;
+        const float b = px[1] * (1.0f / 255.0f) * invA;
+        const float nr = std::clamp(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0f, 1.0f);
+        const float ng = std::clamp(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0f, 1.0f);
+        const float nb = std::clamp(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0f, 1.0f);
+        const float na = std::clamp(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0f, 1.0f);
+        px[0] = static_cast<uint8_t>(std::lround(na * 255.0f));
+        px[1] = static_cast<uint8_t>(std::lround(nb * na * 255.0f));
+        px[2] = static_cast<uint8_t>(std::lround(ng * na * 255.0f));
+        px[3] = static_cast<uint8_t>(std::lround(nr * na * 255.0f));
+    }
+}
+
+void ApplyVibrantMatrixToLayer(GuestSceneCalls &calls, void *layer, const GuestColorMatrix &mat)
+{
+    // 1. CAShapeLayer (e.g. SwiftUI.ColorShapeLayer for SF Symbol shapes):
+    //    transform fillColor directly without double-applying across frames.
+    if (calls.lookup(layer, "fillColor") && calls.lookup(layer, "setFillColor:")) {
+        void *curFill = calls.callObject(layer, "fillColor");
+        if (!curFill) curFill = GetAssociatedObj(layer, &kShapeRasterFillKey);
+        void *lastApplied = GetAssociatedObj(layer, &kLastAppliedFillColorKey);
+        void *origFill = GetAssociatedObj(layer, &kOrigFillColorKey);
+        if (!origFill || (curFill && curFill != lastApplied)) {
+            origFill = curFill;
+            SetAssociatedObj(layer, &kOrigFillColorKey, origFill, 1);
+        }
+        float r = 0, g = 0, b = 0, a = 0;
+        if (ReadCGColorRGBA(origFill, r, g, b, a)) {
+            const float *m = mat.m;
+            const float nr = std::clamp(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0f, 1.0f);
+            const float ng = std::clamp(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0f, 1.0f);
+            const float nb = std::clamp(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0f, 1.0f);
+            const float na = std::clamp(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0f, 1.0f);
+            if (void *newCol = CreateSRGBColor(nr, ng, nb, na)) {
+                WithoutLayerActions actions(calls);
+                calls.callObjects(layer, "setFillColor:", newCol);
+                SetAssociatedObj(layer, &kLastAppliedFillColorKey, newCol, 1);
+                if (const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease")))
+                    rel(newCol);
+            }
+        }
+        return;
+    }
+
+    // 2. Bitmap/text drawing layer (e.g. SwiftUI.CGDrawingLayer):
+    //    store matrix for RasterizeBackingStore to bake once into the cached CGImage.
+    const uint64_t matHash = hm_frame_fnv1a_64(reinterpret_cast<const uint8_t *>(&mat), sizeof(mat));
+    if (void *existing = GetAssociatedObj(layer, &kPendingColorMatrixKey)) {
+        GuestColorMatrix prev {};
+        if (ReadNSDataBytes(calls, existing, &prev, sizeof(prev)) &&
+                std::memcmp(&prev, &mat, sizeof(mat)) == 0) {
+            return;
+        }
+    }
+    if (void *data = MakeNSDataCopy(calls, &mat, sizeof(mat))) {
+        SetAssociatedObj(layer, &kPendingColorMatrixKey, data, 1);
+    }
+    uint64_t appliedHash = 0;
+    if (void *ah = GetAssociatedObj(layer, &kAppliedColorMatrixHashKey)) {
+        ReadNSDataBytes(calls, ah, &appliedHash, sizeof(appliedHash));
+    }
+    if (appliedHash != matHash) {
+        // Trigger one-time re-rasterization if contents was already cached before matrix arrived.
+        SetAssociatedObj(layer, &preparedImageKey, nullptr, 1);
+    }
+}
+
+bool ReadPendingColorMatrix(GuestSceneCalls &calls, void *layer, GuestColorMatrix &outMat, uint64_t &outHash, bool &outUnapplied)
+{
+    void *data = GetAssociatedObj(layer, &kPendingColorMatrixKey);
+    if (!data || !ReadNSDataBytes(calls, data, &outMat, sizeof(outMat))) return false;
+    outHash = hm_frame_fnv1a_64(reinterpret_cast<const uint8_t *>(&outMat), sizeof(outMat));
+    uint64_t appliedHash = 0;
+    if (void *ah = GetAssociatedObj(layer, &kAppliedColorMatrixHashKey)) {
+        ReadNSDataBytes(calls, ah, &appliedHash, sizeof(appliedHash));
+    }
+    outUnapplied = (appliedHash != outHash);
+    return true;
+}
+
+void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphics::CGRect &frame,
+    double radius, float r, float g, float b, float a, bool darkMode, float tintStrength)
+{
+    using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
+    using SetDouble = void (*)(void *, void *, double);
+    using SetFloat = void (*)(void *, void *, float);
+    const auto setFrame = reinterpret_cast<SetRect>(calls.lookup(pill, "setFrame:"));
+    const auto setRadius = reinterpret_cast<SetDouble>(calls.lookup(pill, "setCornerRadius:"));
+    const auto setBorderW = reinterpret_cast<SetDouble>(calls.lookup(pill, "setBorderWidth:"));
+    const auto setOpacity = reinterpret_cast<SetFloat>(calls.lookup(pill, "setOpacity:"));
+    if (setFrame) setFrame(pill, calls.selector("setFrame:"), frame);
+    if (setRadius) setRadius(pill, calls.selector("setCornerRadius:"), radius);
+    if (setOpacity) setOpacity(pill, calls.selector("setOpacity:"), 1.0f);
+    if (calls.lookup(pill, "setCornerCurve:")) {
+        void *curve = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+            const_cast<char *>("continuous"));
+        if (curve) calls.callObjects(pill, "setCornerCurve:", curve);
+    }
+    const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+    if (void *bg = CreateSRGBColor(r, g, b, a)) {
+        calls.callObjects(pill, "setBackgroundColor:", bg);
+        if (rel) rel(bg);
+    }
+    if (setBorderW) setBorderW(pill, calls.selector("setBorderWidth:"), 0.85);
+    const float br = darkMode ? 1.0f : 0.0f;
+    const float bgC = darkMode ? 1.0f : 0.0f;
+    const float bb = darkMode ? 1.0f : 0.0f;
+    const float ba = darkMode ? (tintStrength > 0.5f ? 0.22f : 0.16f)
+                              : (tintStrength > 0.5f ? 0.06f : 0.11f);
+    if (void *bc = CreateSRGBColor(br, bgC, bb, ba)) {
+        calls.callObjects(pill, "setBorderColor:", bc);
+        if (rel) rel(bc);
+    }
+}
+
+void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
+{
+    struct GlassPill {
+        hm::graphics::CGRect frame {};
+        double radius = 0.0;
+        float r = 0, g = 0, b = 0, a = 1.0f;
+        float maxTintA = 0.0f;
+    };
+    struct TintGroup {
+        GlassRGBA tint {};
+        std::vector<hm::graphics::CGRect> rects;
+    };
+
+    const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+    const float baseR = darkMode ? 0.165f : 0.955f;
+    const float baseG = darkMode ? 0.165f : 0.955f;
+    const float baseB = darkMode ? 0.175f : 0.970f;
+    const float baseA = darkMode ? 0.94f : 0.96f;
+
+    std::vector<GlassPill> pills;
+    std::vector<TintGroup> tintGroups;
+
+    using GetRect = hm::graphics::CGRect (*)(void *, void *);
+    using GetDouble = double (*)(void *, void *);
+
+    // Collect visible CASDFElementLayer geometry inside a CASDFLayer subtree.
+    const auto collectElements = [&](auto &self, void *node, std::vector<std::pair<hm::graphics::CGRect, double>> &out) -> void {
+        if (!node) return;
+        const char *cls = calls.getClassName(calls.getObjectClass(node));
+        if (cls && std::strcmp(cls, "CASDFElementLayer") == 0) {
+            if (!calls.callCount(node, "isHidden")) {
+                const auto getF = reinterpret_cast<GetRect>(calls.lookup(node, "frame"));
+                const auto getR = reinterpret_cast<GetDouble>(calls.lookup(node, "cornerRadius"));
+                const auto f = getF ? getF(node, calls.selector("frame")) : hm::graphics::CGRect{};
+                const double rad = getR ? getR(node, calls.selector("cornerRadius")) : 0.0;
+                if (f.size.width > 1.0 && f.size.height > 1.0) out.emplace_back(f, rad);
+            }
+            return;
+        }
+        void *subs = calls.callObject(node, "sublayers");
+        const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+        for (unsigned long i = 0; i < n; ++i)
+            self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), out);
+    };
+
+    // Walk the SwiftUI.SDFLayer tree to extract base glass pills + tint groups,
+    // saving kind & tint metadata before neutralizing CASDFLayer/CABackdropLayer.
+    void *existingProxy = GetAssociatedObj(sdfHost, &kGlassProxyContainerKey);
+    const auto walkSdf = [&](auto &self, void *node, bool underGlassBackdrop) -> void {
+        if (!node || node == existingProxy) return;
+        const char *cls = calls.getClassName(calls.getObjectClass(node));
+        if (!cls) return;
+
+        if (std::strcmp(cls, "CABackdropLayer") == 0) {
+            void *flts = calls.callObject(node, "filters");
+            GuestColorMatrix mat {};
+            bool isGlassBg = false, isVib = false;
+            ExtractColorMatrixFromFilters(calls, flts, mat, isGlassBg, isVib);
+            const bool glassBd = underGlassBackdrop || isGlassBg || calls.callCount(node, "isHidden") != 0;
+            // Walk children first to capture base CASDFLayer before hiding.
+            void *subs = calls.callObject(node, "sublayers");
+            const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+            for (unsigned long i = 0; i < n; ++i)
+                self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), glassBd);
+            // Neutralize CABackdropLayer so CARenderer never runs glassBackground shader.
+            if (calls.lookup(node, "setEnabled:"))
+                calls.callObjects(node, "setEnabled:", nullptr);
+            if (calls.callObject(node, "filters")) calls.callObjects(node, "setFilters:", nullptr);
+            if (calls.callObject(node, "backgroundFilters")) calls.callObjects(node, "setBackgroundFilters:", nullptr);
+            if (calls.callObject(node, "compositingFilter")) calls.callObjects(node, "setCompositingFilter:", nullptr);
+            if (!calls.callCount(node, "isHidden")) calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
+            return;
+        }
+
+        if (std::strcmp(cls, "CASDFLayer") == 0) {
+            uint8_t kind = 0;
+            if (void *kd = GetAssociatedObj(node, &kSavedSdfKindKey)) {
+                ReadNSDataBytes(calls, kd, &kind, sizeof(kind));
+            }
+            GlassRGBA savedTint {};
+            bool hasSavedTint = false;
+            if (void *td = GetAssociatedObj(node, &kSavedSdfTintKey)) {
+                hasSavedTint = ReadNSDataBytes(calls, td, &savedTint, sizeof(savedTint));
+            }
+
+            void *eff = calls.lookup(node, "effect") ? calls.callObject(node, "effect") : nullptr;
+            const char *effCls = eff ? calls.getClassName(calls.getObjectClass(eff)) : nullptr;
+            void *comp = calls.callObject(node, "compositingFilter");
+            bool isDestIn = false;
+            if (comp) {
+                void *d = calls.callObject(comp, "description");
+                const char *s = d ? reinterpret_cast<const char *>(calls.callObject(d, "UTF8String")) : nullptr;
+                if (s && std::strstr(s, "destIn")) isDestIn = true;
+            }
+            GuestColorMatrix mat {};
+            bool isGlassBg = false, isVib = false;
+            const bool hasMat = ExtractColorMatrixFromFilters(calls, calls.callObject(node, "filters"), mat, isGlassBg, isVib);
+
+            if (kind == 0) {
+                if (isDestIn) {
+                    kind = 3;
+                } else if (underGlassBackdrop || (effCls && std::strcmp(effCls, "CASDFOutputEffect") == 0)) {
+                    kind = 1;
+                } else if (hasMat || (effCls && std::strcmp(effCls, "CASDFGradientEffect") == 0)) {
+                    kind = 2;
+                } else {
+                    kind = 3;
+                }
+                if (void *kd = MakeNSDataCopy(calls, &kind, sizeof(kind)))
+                    SetAssociatedObj(node, &kSavedSdfKindKey, kd, 1);
+            }
+            if (kind == 2 && hasMat) {
+                const float *m = mat.m;
+                const float bg = darkMode ? 0.08f : 0.96f;
+                savedTint.r = std::clamp(m[0] * bg + m[1] * bg + m[2] * bg + m[3] + m[4], 0.0f, 1.0f);
+                savedTint.g = std::clamp(m[5] * bg + m[6] * bg + m[7] * bg + m[8] + m[9], 0.0f, 1.0f);
+                savedTint.b = std::clamp(m[10] * bg + m[11] * bg + m[12] * bg + m[13] + m[14], 0.0f, 1.0f);
+                savedTint.a = std::clamp(m[18] + m[19], 0.0f, 1.0f);
+                hasSavedTint = true;
+                if (void *td = MakeNSDataCopy(calls, &savedTint, sizeof(savedTint)))
+                    SetAssociatedObj(node, &kSavedSdfTintKey, td, 1);
+            }
+
+            if (kind == 1) {
+                std::vector<std::pair<hm::graphics::CGRect, double>> elems;
+                collectElements(collectElements, node, elems);
+                for (const auto &[f, rad] : elems) {
+                    pills.push_back(GlassPill{f, rad, baseR, baseG, baseB, baseA, 0.0f});
+                }
+            } else if (kind == 2 && hasSavedTint && savedTint.a > 0.005f) {
+                std::vector<std::pair<hm::graphics::CGRect, double>> elems;
+                collectElements(collectElements, node, elems);
+                if (!elems.empty()) {
+                    TintGroup tg;
+                    tg.tint = savedTint;
+                    for (const auto &[f, rad] : elems) tg.rects.push_back(f);
+                    tintGroups.push_back(std::move(tg));
+                }
+            }
+
+            // Neutralize CASDFLayer so CARenderer never invokes unsupported SDF shaders.
+            if (eff && calls.lookup(node, "setEffect:"))
+                calls.callObjects(node, "setEffect:", nullptr);
+            if (calls.callObject(node, "filters")) calls.callObjects(node, "setFilters:", nullptr);
+            if (calls.callObject(node, "backgroundFilters")) calls.callObjects(node, "setBackgroundFilters:", nullptr);
+            if (comp) calls.callObjects(node, "setCompositingFilter:", nullptr);
+            if (!calls.callCount(node, "isHidden")) calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
+            // Also neutralize any nested SDFPortalLayer (CAPortalLayer) children so
+            // hidesSourceLayer=YES does not hide the foreground button labels!
+            void *sdfSubs = calls.callObject(node, "sublayers");
+            const unsigned long sdfN = sdfSubs ? calls.callCount(sdfSubs, "count") : 0;
+            for (unsigned long si = 0; si < sdfN; ++si)
+                self(self, calls.callObjects(sdfSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(si)), underGlassBackdrop);
+            return;
+        }
+
+        // Neutralize SwiftUI SDFPortalLayer (CAPortalLayer): interactive glass
+        // attaches a portal with hidesSourceLayer=YES pointing at the foreground
+        // label container. Since CASDFLayer is neutralized, leaving hidesSourceLayer
+        // enabled hides all foreground labels in CARenderer!
+        if (std::strstr(cls, "PortalLayer") != nullptr || calls.lookup(node, "setHidesSourceLayer:")) {
+            if (calls.lookup(node, "setHidesSourceLayer:"))
+                calls.callObjects(node, "setHidesSourceLayer:", nullptr);
+            if (calls.lookup(node, "setSourceLayer:"))
+                calls.callObjects(node, "setSourceLayer:", nullptr);
+            if (!calls.callCount(node, "isHidden"))
+                calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
+            return;
+        }
+
+        void *subs = calls.callObject(node, "sublayers");
+        const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+        for (unsigned long i = 0; i < n; ++i)
+            self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), underGlassBackdrop);
+    };
+    walkSdf(walkSdf, sdfHost, false);
+
+    // Composite tint groups onto matching base glass pills.
+    for (const auto &tg : tintGroups) {
+        for (const auto &tr : tg.rects) {
+            for (auto &pill : pills) {
+                if (std::abs(pill.frame.origin.x - tr.origin.x) < 1.5 &&
+                    std::abs(pill.frame.origin.y - tr.origin.y) < 1.5 &&
+                    std::abs(pill.frame.size.width - tr.size.width) < 1.5 &&
+                    std::abs(pill.frame.size.height - tr.size.height) < 1.5) {
+                    const float ta = tg.tint.a;
+                    pill.r = pill.r * (1.0f - ta) + tg.tint.r * ta;
+                    pill.g = pill.g * (1.0f - ta) + tg.tint.g * ta;
+                    pill.b = pill.b * (1.0f - ta) + tg.tint.b * ta;
+                    pill.maxTintA = std::max(pill.maxTintA, ta);
+                }
+            }
+        }
+    }
+
+    // Fingerprint steady-state geometry + tint + theme to make frames 2..N zero-cost.
+    uint64_t fp = darkMode ? 0xcbf29ce484222325ULL : 0x100000001b3ULL;
+    auto mix = [&](uint64_t v) { fp ^= v; fp *= 0x100000001b3ULL; };
+    mix(pills.size());
+    for (const auto &p : pills) {
+        mix(static_cast<uint64_t>(std::lround(p.frame.origin.x * 4.0)));
+        mix(static_cast<uint64_t>(std::lround(p.frame.origin.y * 4.0)));
+        mix(static_cast<uint64_t>(std::lround(p.frame.size.width * 4.0)));
+        mix(static_cast<uint64_t>(std::lround(p.frame.size.height * 4.0)));
+        mix(static_cast<uint64_t>(std::lround(p.radius * 4.0)));
+        mix(static_cast<uint64_t>(std::lround(p.r * 255.0f)) |
+            (static_cast<uint64_t>(std::lround(p.g * 255.0f)) << 8) |
+            (static_cast<uint64_t>(std::lround(p.b * 255.0f)) << 16) |
+            (static_cast<uint64_t>(std::lround(p.a * 255.0f)) << 24));
+    }
+
+    void *sdfParent = calls.callObject(sdfHost, "superlayer");
+    if (!sdfParent) return;
+    const auto getHostFrame = reinterpret_cast<GetRect>(calls.lookup(sdfHost, "frame"));
+    const hm::graphics::CGRect hostFrame = getHostFrame ? getHostFrame(sdfHost, calls.selector("frame")) : hm::graphics::CGRect{};
+    const bool hostHidden = calls.callCount(sdfHost, "isHidden") != 0;
+
+    auto ensureProxyBehind = [&]() -> bool {
+        if (!existingProxy || !sdfParent) return false;
+        using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
+        const auto getPF = reinterpret_cast<GetRect>(calls.lookup(existingProxy, "frame"));
+        const auto curPF = getPF ? getPF(existingProxy, calls.selector("frame")) : hm::graphics::CGRect{};
+        const bool frameDiff = std::abs(curPF.origin.x - hostFrame.origin.x) > 0.25 ||
+            std::abs(curPF.origin.y - hostFrame.origin.y) > 0.25 ||
+            std::abs(curPF.size.width - hostFrame.size.width) > 0.25 ||
+            std::abs(curPF.size.height - hostFrame.size.height) > 0.25;
+        const bool curHidden = calls.callCount(existingProxy, "isHidden") != 0;
+        const bool wantHidden = hostHidden || pills.empty();
+        bool needReorder = (calls.callObject(existingProxy, "superlayer") != sdfParent);
+        if (!needReorder) {
+            void *pSubs = calls.callObject(sdfParent, "sublayers");
+            const unsigned long pCnt = pSubs ? calls.callCount(pSubs, "count") : 0;
+            long idxProxy = -1, idxHost = -1;
+            for (unsigned long i = 0; i < pCnt; ++i) {
+                void *it = calls.callObjects(pSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                if (it == existingProxy) idxProxy = static_cast<long>(i);
+                else if (it == sdfHost) idxHost = static_cast<long>(i);
+            }
+            if (idxProxy < 0 || idxHost < 0 || idxProxy > idxHost) needReorder = true;
+        }
+        if (!frameDiff && curHidden == wantHidden && !needReorder) return false;
+        WithoutLayerActions act(calls);
+        if (frameDiff) {
+            if (const auto setF = reinterpret_cast<SetRect>(calls.lookup(existingProxy, "setFrame:")))
+                setF(existingProxy, calls.selector("setFrame:"), hostFrame);
+        }
+        if (curHidden != wantHidden) {
+            calls.callObjects(existingProxy, "setHidden:", reinterpret_cast<void *>(wantHidden ? 1 : 0));
+        }
+        if (needReorder) {
+            if (calls.lookup(sdfParent, "insertSublayer:below:")) {
+                calls.callObjects(sdfParent, "insertSublayer:below:", existingProxy, sdfHost);
+            } else {
+                using InsertIdx = void (*)(void *, void *, void *, unsigned);
+                if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:")))
+                    ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
+            }
+        }
+        return true;
+    };
+
+    uint64_t prevFp = 0;
+    if (void *hd = GetAssociatedObj(sdfHost, &kGlassProxyHashKey)) {
+        if (ReadNSDataBytes(calls, hd, &prevFp, sizeof(prevFp)) && prevFp == fp && existingProxy) {
+            ensureProxyBehind();
+            return;
+        }
+    }
+
+    WithoutLayerActions actions(calls);
+    if (pills.empty()) {
+        if (existingProxy) {
+            calls.callObjects(existingProxy, "setHidden:", reinterpret_cast<void *>(1));
+        }
+        if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
+            SetAssociatedObj(sdfHost, &kGlassProxyHashKey, hd, 1);
+        return;
+    }
+
+    void *caLayerCls = calls.getClass("CALayer");
+    if (!existingProxy) {
+        existingProxy = calls.callObject(caLayerCls, "layer");
+        if (!existingProxy) return;
+        using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
+        if (const auto setF = reinterpret_cast<SetRect>(calls.lookup(existingProxy, "setFrame:")))
+            setF(existingProxy, calls.selector("setFrame:"), hostFrame);
+        if (calls.lookup(sdfParent, "insertSublayer:below:")) {
+            calls.callObjects(sdfParent, "insertSublayer:below:", existingProxy, sdfHost);
+        } else {
+            using InsertIdx = void (*)(void *, void *, void *, unsigned);
+            if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:")))
+                ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
+        }
+        SetAssociatedObj(sdfHost, &kGlassProxyContainerKey, existingProxy, 1);
+    } else if (calls.callCount(existingProxy, "isHidden") && !hostHidden) {
+        calls.callObjects(existingProxy, "setHidden:", nullptr);
+    }
+
+    void *curSubs = calls.callObject(existingProxy, "sublayers");
+    unsigned long curCount = curSubs ? calls.callCount(curSubs, "count") : 0;
+    while (curCount > pills.size()) {
+        void *last = calls.callObjects(curSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(curCount - 1));
+        if (last) calls.callObject(last, "removeFromSuperlayer");
+        --curCount;
+    }
+    while (curCount < pills.size()) {
+        if (void *p = calls.callObject(caLayerCls, "layer"))
+            calls.callObjects(existingProxy, "addSublayer:", p);
+        ++curCount;
+    }
+    curSubs = calls.callObject(existingProxy, "sublayers");
+    curCount = curSubs ? calls.callCount(curSubs, "count") : 0;
+    for (size_t i = 0; i < pills.size() && i < curCount; ++i) {
+        void *pillLayer = calls.callObjects(curSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+        if (!pillLayer) continue;
+        const auto &p = pills[i];
+        StyleLayerAsGlassPill(calls, pillLayer, p.frame, p.radius, p.r, p.g, p.b, p.a, darkMode, p.maxTintA);
+    }
+    if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
+        SetAssociatedObj(sdfHost, &kGlassProxyHashKey, hd, 1);
+    ensureProxyBehind();
+}
+
+void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *layerClass, const char *delegateClass)
+{
+    if (!layer) return;
+
+    // 1. SwiftUI.SDFLayer (iOS 26/27 Liquid Glass container): synthesize fast
+    //    hardware CALayer glass pills with exact geometry, cornerRadius, and tint,
+    //    then neutralize nested CASDFLayer/CABackdropLayer so CARenderer runs at 60 FPS.
+    if (layerClass && std::strcmp(layerClass, "SwiftUI.SDFLayer") == 0) {
+        SyncGlassProxyForSDFLayer(calls, layer);
+        return;
+    }
+
+    // 2. Standalone CASDFLayer outside SwiftUI.SDFLayer (e.g. UIKit glass chrome):
+    //    neutralize SDF effect so CARenderer never aborts on missing SDF shaders.
+    if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) {
+        if (calls.lookup(layer, "effect") && calls.callObject(layer, "effect") && calls.lookup(layer, "setEffect:"))
+            calls.callObjects(layer, "setEffect:", nullptr);
+        if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
+        if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+        if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
+        if (!calls.callCount(layer, "isHidden")) calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+        return;
+    }
+
+    // 2b. SwiftUI SDFPortalLayer (CAPortalLayer) created during interactive glass
+    //     presses sets hidesSourceLayer=YES on the foreground label container.
+    //     Clear hidesSourceLayer/sourceLayer and hide the portal so foreground
+    //     labels stay visible in CARenderer!
+    if (layerClass && (std::strstr(layerClass, "PortalLayer") != nullptr || calls.lookup(layer, "setHidesSourceLayer:"))) {
+        if (calls.lookup(layer, "setHidesSourceLayer:"))
+            calls.callObjects(layer, "setHidesSourceLayer:", nullptr);
+        if (calls.lookup(layer, "setSourceLayer:"))
+            calls.callObjects(layer, "setSourceLayer:", nullptr);
+        if (!calls.callCount(layer, "isHidden"))
+            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+        return;
+    }
+
+    // 3. Standalone CABackdropLayer (e.g. SwiftUI .ultraThinMaterial/.regularMaterial
+    //    or UIKit UIVisualEffectView): replace expensive/unsupported backdrop pass
+    //    with a clean frosted fill + specular border at 60 FPS.
+    if (layerClass && std::strcmp(layerClass, "CABackdropLayer") == 0) {
+        if (calls.callCount(layer, "isHidden")) return;
+        const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+        GuestColorMatrix mat {};
+        bool hasGlassBg = false, hasVib = false;
+        const bool hasMat = ExtractColorMatrixFromFilters(calls, calls.callObject(layer, "filters"), mat, hasGlassBg, hasVib);
+        if (calls.lookup(layer, "setEnabled:"))
+            calls.callObjects(layer, "setEnabled:", nullptr);
+        if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
+        if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+        if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
+
+        if (hasGlassBg) {
+            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+            return;
+        }
+        float r = darkMode ? 0.165f : 0.955f;
+        float g = darkMode ? 0.165f : 0.955f;
+        float b = darkMode ? 0.175f : 0.970f;
+        float a = darkMode ? 0.90f : 0.92f;
+        if (hasMat) {
+            const float bg = darkMode ? 0.08f : 0.96f;
+            r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.145f : 0.88f, darkMode ? 0.35f : 0.98f);
+            g = std::clamp(mat.m[6] * bg + mat.m[9], darkMode ? 0.145f : 0.88f, darkMode ? 0.35f : 0.98f);
+            b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.155f : 0.90f, darkMode ? 0.37f : 0.99f);
+            a = std::clamp(mat.m[18] + mat.m[19], 0.72f, 0.96f);
+        }
+        const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
+            (static_cast<uint64_t>(std::lround(r * 255.0f)) << 8) |
+            (static_cast<uint64_t>(std::lround(g * 255.0f)) << 16) |
+            (static_cast<uint64_t>(std::lround(b * 255.0f)) << 24) |
+            (static_cast<uint64_t>(std::lround(a * 255.0f)) << 32);
+        uint64_t prevFp = 0;
+        if (void *hd = GetAssociatedObj(layer, &kBackdropHashKey)) {
+            if (ReadNSDataBytes(calls, hd, &prevFp, sizeof(prevFp)) && prevFp == fp) return;
+        }
+        WithoutLayerActions actions(calls);
+        const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+        if (void *bgCol = CreateSRGBColor(r, g, b, a)) {
+            calls.callObjects(layer, "setBackgroundColor:", bgCol);
+            if (rel) rel(bgCol);
+        }
+        using SetDouble = void (*)(void *, void *, double);
+        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+            setBW(layer, calls.selector("setBorderWidth:"), 0.75);
+        if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
+                darkMode ? 0.14f : 0.08f)) {
+            calls.callObjects(layer, "setBorderColor:", bc);
+            if (rel) rel(bc);
+        }
+        if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
+            SetAssociatedObj(layer, &kBackdropHashKey, hd, 1);
+        return;
+    }
+
+    // 4. Preserve vibrantColorMatrix / colorMatrix on foreground glyph & shape layers
+    //    before stripping CAFilters (prevents invisible black-on-dark / white-on-light text).
+    if (void *filters = calls.callObject(layer, "filters")) {
+        GuestColorMatrix mat {};
+        bool hasGlassBg = false, hasVib = false;
+        if (ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib)) {
+            ApplyVibrantMatrixToLayer(calls, layer, mat);
+        }
+        calls.callObjects(layer, "setFilters:", nullptr);
+    }
+    if (calls.callObject(layer, "backgroundFilters"))
+        calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+    if (calls.callObject(layer, "compositingFilter"))
+        calls.callObjects(layer, "setCompositingFilter:", nullptr);
+
+    // In iOS 26/27 Liquid Glass, UISwitch uses _UILiquidLensView as its pill thumb.
+    // Instead of hiding it (which makes UISwitch thumb invisible), render it as a
+    // clean white frosted pill matching the iOS 26 elongated switch knob.
+    if (delegateClass && std::strcmp(delegateClass, "_UILiquidLensView") == 0) {
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        using SetDouble = void (*)(void *, void *, double);
+        const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+        const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+        if (b.size.width > 4.0 && b.size.height > 4.0 && b.size.width <= 96.0 && b.size.height <= 64.0) {
+            WithoutLayerActions actions(calls);
+            const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+            if (void *bg = CreateSRGBColor(1.0f, 1.0f, 1.0f, 0.98f)) {
+                calls.callObjects(layer, "setBackgroundColor:", bg);
+                if (rel) rel(bg);
+            }
+            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                setR(layer, calls.selector("setCornerRadius:"), b.size.height * 0.5);
+            if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+                setBW(layer, calls.selector("setBorderWidth:"), 0.5);
+            if (void *bc = CreateSRGBColor(0.0f, 0.0f, 0.0f, 0.12f)) {
+                calls.callObjects(layer, "setBorderColor:", bc);
+                if (rel) rel(bc);
+            }
+        }
+    }
+
+    // Container CALayers with shadowOpacity > 0 and shadowPath == nil trigger an
+    // offscreen shadow render pass in QuartzCore CARenderer whose blur/shadow
+    // blit is not supported by our local Vulkan shader table and paints an opaque
+    // black/gray rectangle covering all sublayers (e.g. SwiftUI .shadow() in 2048).
+    using GetFloat = float (*)(void *, void *);
+    using SetFloat = void (*)(void *, void *, float);
+    const auto getShadowOp = reinterpret_cast<GetFloat>(calls.lookup(layer, "shadowOpacity"));
+    if (getShadowOp && getShadowOp(layer, calls.selector("shadowOpacity")) > 0.0f &&
+            !calls.callObject(layer, "shadowPath")) {
+        void *children = calls.callObject(layer, "sublayers");
+        if (children && calls.callCount(children, "count") > 0) {
+            if (const auto setShadowOp = reinterpret_cast<SetFloat>(calls.lookup(layer, "setShadowOpacity:"))) {
+                WithoutLayerActions actions(calls);
+                setShadowOp(layer, calls.selector("setShadowOpacity:"), 0.0f);
+            }
+        }
+    }
 }
 
 void AuditSwitchLayers(GuestSceneCalls &calls, void *root, uint64_t paint)
@@ -605,6 +1327,11 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     if (!raster.ready) return false;
     void *contents = hasPrefetchedContents ? prefetchedContents : calls.callObject(layer, "contents");
     if (!contents) return true;
+    GuestColorMatrix pendingMat {};
+    uint64_t pendingMatHash = 0;
+    bool pendingMatUnapplied = false;
+    const bool hasPendingMat = ReadPendingColorMatrix(calls, layer, pendingMat, pendingMatHash, pendingMatUnapplied);
+
     const uint64_t type = raster.typeID(contents);
     static thread_local uint64_t cgImageType = 0;
     if (!cgImageType) {
@@ -612,7 +1339,55 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
             cgImageType = imgTypeFn();
         }
     }
-    if (cgImageType && type == cgImageType) return true;
+    const bool isCGImage = (cgImageType && type == cgImageType);
+    if (isCGImage) {
+        if (!hasPendingMat || !pendingMatUnapplied) return true;
+        // Apply pending vibrantColorMatrix once to an already-rasterized CGImage
+        // without changing its row orientation.
+        const auto widthFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetWidth"));
+        const auto heightFn = reinterpret_cast<size_t (*)(void *)>(SceneGraphicsSymbol("CGImageGetHeight"));
+        const auto drawFn = reinterpret_cast<void (*)(void *, hm::graphics::CGRect, void *)>(SceneGraphicsSymbol("CGContextDrawImage"));
+        if (!widthFn || !heightFn || !drawFn) return true;
+        const size_t width = widthFn(contents), height = heightFn(contents);
+        constexpr size_t maxPixels = 64 * 1024 * 1024 / 4;
+        if (!width || !height || width > maxPixels || height > maxPixels / width) return true;
+        auto *target = &raster.targets[0];
+        for (auto &candidate : raster.targets) {
+            if (candidate.context && candidate.width == width && candidate.height == height) {
+                target = &candidate; break;
+            }
+            if (candidate.used < target->used) target = &candidate;
+        }
+        if (!target->context || target->width != width || target->height != height) {
+            if (target->context) raster.release(target->context);
+            target->context = nullptr;
+            if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
+            if (!raster.colorSpace) return false;
+            target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2001);
+            if (!target->context) return false;
+            target->width = width; target->height = height;
+            raster.contextCreates.fetch_add(1, std::memory_order_relaxed);
+        }
+        target->used = ++raster.epoch;
+        raster.clear(target->context, {{0, 0}, {double(width), double(height)}});
+        drawFn(target->context, {{0, 0}, {double(width), double(height)}}, contents);
+        if (void *pixels = raster.data ? raster.data(target->context) : nullptr) {
+            ApplyMatrixToPixelsABGR(static_cast<uint8_t *>(pixels), width, height, pendingMat);
+        }
+        void *image = raster.createImage(target->context);
+        if (!image) return false;
+        {
+            WithoutLayerActions actions(calls);
+            calls.callObjects(layer, "setContents:", image);
+        }
+        if (void *hd = MakeNSDataCopy(calls, &pendingMatHash, sizeof(pendingMatHash)))
+            SetAssociatedObj(layer, &kAppliedColorMatrixHashKey, hd, 1);
+        const bool prepared = RememberPreparedGuestImage(calls, layer, image);
+        raster.release(image);
+        didRasterize = true;
+        raster.conversions.fetch_add(1, std::memory_order_relaxed);
+        return prepared;
+    }
     if (!raster.backingStoreType) {
         void *description = raster.describeType(type);
         const char *name = description ? reinterpret_cast<const char *>(calls.callObject(description, "UTF8String")) : nullptr;
@@ -694,6 +1469,11 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     calls.callObjects(layer, "renderInContext:", target->context);
     raster.restore(target->context);
     void *pixels = raster.data ? raster.data(target->context) : nullptr;
+    if (hasPendingMat && pixels) {
+        ApplyMatrixToPixelsABGR(static_cast<uint8_t *>(pixels), width, height, pendingMat);
+        if (void *hd = MakeNSDataCopy(calls, &pendingMatHash, sizeof(pendingMatHash)))
+            SetAssociatedObj(layer, &kAppliedColorMatrixHashKey, hd, 1);
+    }
     if (raster.conversions.load(std::memory_order_relaxed) < 16) {
         const auto *data = static_cast<const uint8_t *>(pixels);
         const uint64_t hash = data ? hm_frame_fnv1a_64(data, width * height * 4) : 0;
@@ -744,6 +1524,120 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     didRasterize = true;
     raster.conversions.fetch_add(1, std::memory_order_relaxed);
     return prepared;
+}
+
+// Local CARenderer/Vulkan lacks GPU CAShapeLayer fill shaders and falls back to
+// hollow/dithered strokes on SwiftUI.ColorShapeLayer (e.g. SF Symbols like +/-,
+// %, +, -, x, /, =). Rasterize leaf CAShapeLayers once into crisp CGImage
+// contents via CoreGraphics renderInContext:, then clear fillColor/strokeColor
+// so CARenderer draws only the hardware-accelerated CGImage quad at 60 FPS.
+bool RasterizeShapeLayer(GuestSceneCalls &calls, void *layer, bool &didRasterize)
+{
+    if (!layer || !calls.lookup(layer, "path")) return true;
+    void *path = calls.callObject(layer, "path");
+    if (!path) return true;
+    void *curFill = calls.lookup(layer, "fillColor") ? calls.callObject(layer, "fillColor") : nullptr;
+    void *curStroke = calls.lookup(layer, "strokeColor") ? calls.callObject(layer, "strokeColor") : nullptr;
+    void *prevImg = GetAssociatedObj(layer, &kShapeRasterImageKey);
+    void *prevPath = GetAssociatedObj(layer, &kShapeRasterPathKey);
+    void *curContents = calls.callObject(layer, "contents");
+
+    if (!curFill && !curStroke) {
+        if (prevImg && curContents == prevImg && prevPath == path) return true;
+        if (!prevImg) return true;
+        curFill = GetAssociatedObj(layer, &kShapeRasterFillKey);
+        curStroke = GetAssociatedObj(layer, &kShapeRasterStrokeKey);
+        if (!curFill && !curStroke) return true;
+    }
+
+    auto &raster = CurrentSession().renderer->backingRaster;
+    if (!raster.attempted) {
+        raster.attempted = true;
+        using Dlsym = void *(*)(void *, const char *);
+        const auto dlsym = reinterpret_cast<Dlsym>(HmGuestObjcRuntimeSymbol("_dlsym"));
+        if (!dlsym) return true;
+        const auto symbol = [&](const char *name) { return dlsym(reinterpret_cast<void *>(static_cast<intptr_t>(-2)), name); };
+        raster.typeID = reinterpret_cast<decltype(raster.typeID)>(symbol("CFGetTypeID"));
+        raster.describeType = reinterpret_cast<decltype(raster.describeType)>(symbol("CFCopyTypeIDDescription"));
+        raster.release = reinterpret_cast<decltype(raster.release)>(symbol("CFRelease"));
+        raster.createColorSpace = reinterpret_cast<decltype(raster.createColorSpace)>(symbol("CGColorSpaceCreateDeviceRGB"));
+        raster.createContext = reinterpret_cast<decltype(raster.createContext)>(symbol("CGBitmapContextCreate"));
+        raster.createImage = reinterpret_cast<decltype(raster.createImage)>(symbol("CGBitmapContextCreateImage"));
+        raster.data = reinterpret_cast<decltype(raster.data)>(symbol("CGBitmapContextGetData"));
+        raster.save = reinterpret_cast<decltype(raster.save)>(symbol("CGContextSaveGState"));
+        raster.restore = reinterpret_cast<decltype(raster.restore)>(symbol("CGContextRestoreGState"));
+        raster.clear = reinterpret_cast<decltype(raster.clear)>(symbol("CGContextClearRect"));
+        raster.scale = reinterpret_cast<decltype(raster.scale)>(symbol("CGContextScaleCTM"));
+        raster.translate = reinterpret_cast<decltype(raster.translate)>(symbol("CGContextTranslateCTM"));
+        raster.ready = raster.typeID && raster.describeType && raster.release && raster.createColorSpace &&
+            raster.createContext && raster.createImage && raster.save && raster.restore && raster.clear &&
+            raster.scale && raster.translate;
+    }
+    if (!raster.ready || !calls.lookup(layer, "renderInContext:")) return true;
+
+    using Rect = hm::graphics::CGRect;
+    using GetRect = Rect (*)(void *, void *);
+    using GetScale = double (*)(void *, void *);
+    const auto boundsMethod = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+    const auto scaleMethod = reinterpret_cast<GetScale>(calls.lookup(layer, "contentsScale"));
+    if (!boundsMethod || !scaleMethod) return true;
+    const Rect bounds = boundsMethod(layer, calls.selector("bounds"));
+    double scale = scaleMethod(layer, calls.selector("contentsScale"));
+    if (!std::isfinite(scale) || scale <= 0.0) scale = 2.0;
+    if (!std::isfinite(bounds.size.width) || !std::isfinite(bounds.size.height) ||
+            bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return true;
+    const double pw = std::ceil(bounds.size.width * scale);
+    const double ph = std::ceil(bounds.size.height * scale);
+    if (!std::isfinite(pw) || !std::isfinite(ph) || pw <= 0 || ph <= 0 || pw > 2048 || ph > 2048) return true;
+
+    const size_t width = static_cast<size_t>(pw), height = static_cast<size_t>(ph);
+    auto *target = &raster.targets[0];
+    for (auto &candidate : raster.targets) {
+        if (candidate.context && candidate.width == width && candidate.height == height) {
+            target = &candidate; break;
+        }
+        if (candidate.used < target->used) target = &candidate;
+    }
+    if (!target->context || target->width != width || target->height != height) {
+        if (target->context) raster.release(target->context);
+        target->context = nullptr;
+        if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
+        if (!raster.colorSpace) return true;
+        target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2001);
+        if (!target->context) return true;
+        target->width = width; target->height = height;
+        raster.contextCreates.fetch_add(1, std::memory_order_relaxed);
+    }
+    target->used = ++raster.epoch;
+
+    SetAssociatedObj(layer, &kShapeRasterPathKey, path, 1);
+    SetAssociatedObj(layer, &kShapeRasterFillKey, curFill, 1);
+    SetAssociatedObj(layer, &kShapeRasterStrokeKey, curStroke, 1);
+    {
+        WithoutLayerActions actions(calls);
+        if (curContents && curContents == prevImg) calls.callObjects(layer, "setContents:", nullptr);
+        if (curFill && calls.callObject(layer, "fillColor") != curFill) calls.callObjects(layer, "setFillColor:", curFill);
+        if (curStroke && calls.callObject(layer, "strokeColor") != curStroke) calls.callObjects(layer, "setStrokeColor:", curStroke);
+    }
+    raster.clear(target->context, {{0, 0}, {double(width), double(height)}});
+    raster.save(target->context);
+    raster.scale(target->context, scale, scale);
+    raster.translate(target->context, -bounds.origin.x, -bounds.origin.y);
+    calls.callObjects(layer, "renderInContext:", target->context);
+    raster.restore(target->context);
+    void *image = raster.createImage(target->context);
+    if (!image) return true;
+    {
+        WithoutLayerActions actions(calls);
+        calls.callObjects(layer, "setContents:", image);
+        if (calls.lookup(layer, "setFillColor:")) calls.callObjects(layer, "setFillColor:", nullptr);
+        if (calls.lookup(layer, "setStrokeColor:")) calls.callObjects(layer, "setStrokeColor:", nullptr);
+    }
+    SetAssociatedObj(layer, &kShapeRasterImageKey, image, 1);
+    raster.release(image);
+    didRasterize = true;
+    raster.conversions.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 } // namespace
 
@@ -1917,7 +2811,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     std::vector<std::pair<void *, void *>> hiddenCellMasks;
     bool hasModernSwitch = false;
     bool anyPresentationModifiers = false;
-    const bool flatAppearance = UsesFlatAppearance(session);
     static const bool skipDisplayDeferred = [] {
         FILE *file = std::fopen("/data/storage/el2/base/files/harmonios-skip-display", "r");
         if (!file) return true;
@@ -1933,12 +2826,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch, bool inNavBar) -> void {
         if (!current || !backingReady) return;
         void *const layerCls = getObjectClass(current);
+        const char *layerClass = getClassName(layerCls);
         auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
         inSwitch |= IsModernSwitch(delegateClass);
         inNavBar |= delegateClass && std::strstr(delegateClass, "NavigationBar") != nullptr;
         hasModernSwitch |= inSwitch;
-        if (flatAppearance) PrepareFlatLayer(*this, current, delegateClass);
+        PrepareCompatibleLayer(*this, current, layerClass, delegateClass);
         // UIKit's _UIBackButtonMaskView attaches a destinationOut compositingFilter
         // inside _UIButtonBarButton. When UIDesignRequiresCompatibility is active
         // (flatAppearance == false), that compositingFilter causes our local
@@ -1968,7 +2862,6 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
             }
         }
-        const char *layerClass = getClassName(layerCls);
         static unsigned drawingLogs = 0;
         if (drawingLogs < 80 && layerClass && std::strstr(layerClass, "CGDrawingLayer")) {
             using GetRect = hm::graphics::CGRect (*)(void *, void *);
@@ -2019,7 +2912,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *leafContents = callObjectFast(current, layerCls, selContents);
             prefetchedContents = leafContents;
             hasPrefetchedContents = true;
-            if (!dirtyNow && leafContents && leafContents == prevPreparedContents) {
+            GuestColorMatrix pendingMatCheck {};
+            uint64_t pendingHashCheck = 0;
+            bool unappliedMatCheck = false;
+            const bool needsMatApply = ReadPendingColorMatrix(*this, current, pendingMatCheck, pendingHashCheck, unappliedMatCheck) && unappliedMatCheck;
+            const bool isShapeNeedingRaster = lookup(current, "path") && callObject(current, "path") &&
+                ((lookup(current, "fillColor") && callObject(current, "fillColor")) ||
+                 (lookup(current, "strokeColor") && callObject(current, "strokeColor")) ||
+                 GetAssociatedObj(current, &kShapeRasterPathKey) != callObject(current, "path"));
+            if (!dirtyNow && !needsMatApply && !isShapeNeedingRaster && leafContents && leafContents == prevPreparedContents) {
                 // Already verified/rasterized immutable CGImage from a prior pass.
                 finalPreparedContents = leafContents;
             } else {
@@ -2028,6 +2929,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
                 if (!RasterizeBackingStore(*this, current, didRasterize, prefetchedContents, hasPrefetchedContents)) {
                     backingReady = false; return;
+                }
+                if (!didRasterize) {
+                    RasterizeShapeLayer(*this, current, didRasterize);
                 }
                 finalPreparedContents = didRasterize
                     ? callObjectFast(current, layerCls, selContents)
@@ -2344,22 +3248,50 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const auto finalizePostFlush = [&](auto &self, void *cur) -> void {
             if (!cur) return;
             void *const cls = getObjectClass(cur);
+            const char *lcls = getClassName(cls);
+            const bool isGlassLayer = lcls && (std::strcmp(lcls, "SwiftUI.SDFLayer") == 0 ||
+                std::strcmp(lcls, "CASDFLayer") == 0 || std::strcmp(lcls, "CABackdropLayer") == 0 ||
+                std::strstr(lcls, "PortalLayer") != nullptr);
+            if (isGlassLayer || callObject(cur, "filters")) {
+                void *del = callObjectFast(cur, cls, selDelegate);
+                const char *delCls = del ? getClassName(getObjectClass(del)) : nullptr;
+                void *subsBefore = isGlassLayer ? callObjectFast(cur, cls, selSublayers) : nullptr;
+                void *firstBefore = (subsBefore && callCountFast(subsBefore, getObjectClass(subsBefore), selCount) > 0)
+                    ? callObjects(subsBefore, "objectAtIndexedSubscript:", nullptr) : nullptr;
+                PrepareCompatibleLayer(*this, cur, lcls, delCls);
+                if (isGlassLayer) {
+                    void *subsAfter = callObjectFast(cur, cls, selSublayers);
+                    void *firstAfter = (subsAfter && callCountFast(subsAfter, getObjectClass(subsAfter), selCount) > 0)
+                        ? callObjects(subsAfter, "objectAtIndexedSubscript:", nullptr) : nullptr;
+                    if (firstAfter != firstBefore) postFlushUpdated = true;
+                }
+            }
             void *children = callObjectFast(cur, cls, selSublayers);
             void *childrenCls = children ? getObjectClass(children) : nullptr;
             const auto count = children ? callCountFast(children, childrenCls, selCount) : 0;
             void *c = callObjectFast(cur, cls, selContents);
-            if (c) {
+            const bool shapePending = !count && lookup(cur, "path") && callObject(cur, "path") &&
+                ((lookup(cur, "fillColor") && callObject(cur, "fillColor")) ||
+                 (lookup(cur, "strokeColor") && callObject(cur, "strokeColor")) ||
+                 GetAssociatedObj(cur, &kShapeRasterPathKey) != callObject(cur, "path"));
+            if (c || shapePending) {
                 const auto it = lastWindowFrames.find(cur);
-                const bool unchanged = (it != lastWindowFrames.end() && it->second.preparedContents == c);
+                GuestColorMatrix pmCheck {};
+                uint64_t phCheck = 0;
+                bool pmUnapplied = false;
+                const bool needsMat = ReadPendingColorMatrix(*this, cur, pmCheck, phCheck, pmUnapplied) && pmUnapplied;
+                const bool unchanged = (!needsMat && !shapePending && it != lastWindowFrames.end() && it->second.preparedContents == c);
                 if (!unchanged) {
                     void *del = callObjectFast(cur, cls, selDelegate);
-                    const char *lcls = getClassName(cls);
                     void *prefetched = c;
                     bool hasPrefetched = true;
                     PrepareGuestImageLayer(*this, cur, del, lcls, prefetched, hasPrefetched);
                     bool didRast = false;
                     if (!count) {
                         RasterizeBackingStore(*this, cur, didRast, prefetched, hasPrefetched);
+                        if (!didRast) {
+                            RasterizeShapeLayer(*this, cur, didRast);
+                        }
                     }
                     void *after = didRast ? callObjectFast(cur, cls, selContents) : prefetched;
                     if (after != c || didRast) {

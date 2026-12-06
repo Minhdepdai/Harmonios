@@ -8,16 +8,17 @@
 架构见 [v1 方案](docs/v1.md)。当前已打通 ArkUI → C++ → Rust、真机 Gate 0、Mach-O 签名 ELF 打包和原版 iOS dyld 引导，并持续补齐 MIG、XPC、Swift ABI 与图形输出。
 
 **最新进展（2026-12-06）：**
+- **iOS 26/27 Liquid Glass 全链路激活（60–90 FPS）与宿主设置持久化**：动态合成 `/System/Library/FeatureFlags/*` 与 `CoreMaterial.framework` 材质配方，实现 60–90 FPS 高性能玻璃胶囊代理、`vibrantColorMatrix` 物理着色、叶子 `CAShapeLayer` 矢量符号光栅化、`SDFPortalLayer` 门户修复与 `AttributeGraph` 通用 `mach_vm_remap`；宿主 Settings 页支持跨进程磁盘持久化（`${filesDir}/harmonios-settings.json`）切换 Liquid Glass / 经典模式。
 - **零拷贝 Vulkan Swapchain + 原生 Kit 桥接**：CoreAnimation `CARenderer` 直接渲染至 `VK_OHOS_surface / VK_KHR_swapchain`；新增 `HarmoniosKits` 原生 NDK 桥接层（振动、音频、通知、定位、传感器、网络状态）与安全占位兼容层（CloudKit、Photos、LocalAuthentication、StoreKit、CoreBluetooth）。
 - **文字状态更新颠倒闪烁修复**：在 `scene_refresh.cpp` 中为脏层及时触发 `displayIfNeeded` 并在 `CATransaction flush` 后即时收口新生成的 `CABackingStore`/`CGImage`，彻底消除 SwiftUI `Text` 与 UIKit `UILabel` 状态刷新时的瞬间上下颠倒闪烁。
-- **第三方开源 IPA 批量实机验证**：在 MRT-AL10 真机上完成 27 款开源/工具类 IPA 与源码项目的安装与运行测试（详见下方兼容性总表与 [2026-12-06 实机实验记录](docs/ipa-suite-2026-12-06.md)）。
+- **第三方开源 IPA 批量实机验证**：在 MRT-AL10 真机上完成 27 款开源/工具类 IPA 与源码项目的安装与运行测试，Level 1（4/4）与 Level 2（6/6）**10/10 全部完美运行**（详见下方兼容性总表与 [2026-12-06 实机实验记录](docs/ipa-suite-2026-12-06.md)）。
 - **宿主与工具链**：`tools/converter`（`harmonios`）统一负责 IPA 准备、内嵌 `@rpath` 框架 AOT 打包与预签名、真机部署和报告采集；支持 Specified 独立实例启动、CgBI 图标解析、崩溃日志查看与复制弹窗。
 
 ---
 
 ## IPA 兼容性测试总表
 
-以下为在 HarmonyOS 真机（MRT-AL10，当前验证运行时 `runtime-ipa45`）上实测的开源 iOS 应用与工具兼容性状态，均基于真机截屏与运行日志核验：
+以下为在 HarmonyOS 真机（MRT-AL10，当前验证运行时 `runtime-glass20`）上实测的开源 iOS 应用与工具兼容性状态，均基于真机截屏与运行日志核验：
 
 > 状态说明：
 > - ✅ **完美运行**：真机冷启动零崩溃，原生 UI 与核心交互正常运行。
@@ -26,9 +27,9 @@
 
 | 层级 | 应用 | 来源 | 兼容性状态 | 实测说明 |
 |---|---|---|---|---|
-| Level 1 | **SwiftUI Calculator** | [c12n/swiftui-calculator](https://github.com/c12n/swiftui-calculator) | ✅ 完美运行 | Liquid Glass 计算器完整渲染，`7 + 8 = 15` 交互与刷新正常（`88 frames`，零崩溃） |
-| Level 1 | **SwiftUI 2048** | [unixzii/SwiftUI-2048](https://github.com/unixzii/SwiftUI-2048) | ✅ 完美运行 | 4x4 棋盘完整渲染，滑动手势与方块合并正常（`65 frames`，零崩溃） |
-| Level 1 | **2048** | [LeTarrask/2048](https://github.com/LeTarrask/2048) | ✅ 完美运行 | 补齐 ICU 78 数据后滑动零崩溃持续运行（`92 frames`；注：`IsoRoundedBorder` 渐变描边叠加层存在灰框样式差异） |
+| Level 1 | **SwiftUI Calculator** | [c12n/swiftui-calculator](https://github.com/c12n/swiftui-calculator) | ✅ 完美运行 | 暗色/亮色双模 1:1 还原 iOS 26/27 Liquid Glass 视觉，实心矢量符号清晰无闪烁，`7 + 8 = 15` 交互实测 60–90 FPS 零崩溃 |
+| Level 1 | **SwiftUI 2048** | [unixzii/SwiftUI-2048](https://github.com/unixzii/SwiftUI-2048) | ✅ 完美运行 | 4x4 棋盘完整渲染，滑动手势与方块合并正常（零崩溃） |
+| Level 1 | **2048** | [LeTarrask/2048](https://github.com/LeTarrask/2048) | ✅ 完美运行 | 补齐 ICU 78 数据并清理无 `shadowPath` 容器阴影通道，启动页与 4x4 棋盘像素还原且滑动零崩溃 |
 | Level 1 | **ToDoList** | [rursache/ToDoList](https://github.com/rursache/ToDoList) | ✅ 完美运行 | 补齐 `_SwiftData_SwiftUI` 缓存叠加与持久化 `NSUserDefaults` 桥接后，真实打开 `ToDoList.store` 并完整渲染 5-Tab（Inbox / Today / Upcoming / Settings / Search）界面与交互（`12 frames`，零崩溃） |
 | Level 2 | **LBox** | [Lolendor/LBox](https://github.com/Lolendor/LBox/releases) | ✅ 完美运行 | 完整渲染 Store / Apps / Download / Settings 4-Tab 界面与交互（`157 frames`，零崩溃） |
 | Level 2 | **Aidoku** | [Aidoku/Aidoku](https://github.com/Aidoku/Aidoku/releases) | ✅ 完美运行 | SQLite WAL `-shm` 与 CoreData 完整打通，5-Tab 漫画阅读器 UI 与交互正常（`216 frames`，零崩溃） |

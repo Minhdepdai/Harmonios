@@ -1,3 +1,29 @@
+### 2026-12-06 iOS 26/27 Liquid Glass 真机全链路激活（60–90 FPS）、Calculator 亮/暗双模视觉 1:1 还原、宿主设置页重构与持久化
+
+在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-glass20`（SHA-256 `1ffa4f6ce140dd86ebc902102169aca153a862e247d93d2e309318b3e8f887b8`）与新版 `harmonios` 启动器完成 iOS 26/27 Liquid Glass 系统常量注入、高性能 60 FPS 玻璃合成代理、矢量符号/交互门户修复、`AttributeGraph` 通用 `mach_vm_remap` 及宿主设置页重做与磁盘持久化：
+1. **根因定位——为何此前所有应用都未真正开启 Liquid Glass**：
+   - iOS 26/27 `SwiftUICore` / `UIKitCore` / `DesignLibrary` 启动时通过 `_os_feature_enabled_impl`（`libsystem_featureflags.dylib`）读取 `/System/Library/FeatureFlags/{Global.plist,GlobalDisclosures.plist,Domain/SwiftUI.plist,Domain/UIKit.plist}`；因 sysroot 中缺失该目录，`Solarium`、`SolariumQFA`、`Calistoga`、`containerContextStylingEnabled` 等开关全部返回 `false`；同时 `.ultraThinMaterial` / `.regularMaterial` 依赖 `/System/Library/PrivateFrameworks/CoreMaterial.framework/{Info.plist,*.materialrecipe}`，缺失时 `cmBundle == nil` 不生成任何材质图层；
+   - 宿主设置开关此前未落盘且被多处覆写：`harmonios/src/main/ets/pages/Index.ets` 仅写入进程内 `AppStorage`，`harmonios/src/main/ets/pages/AppRunner.ets` 在每次启动时硬编码 `AppStorage.setOrCreate('liquidGlassEnabled', false)`，而独立进程运行的 `templates/apphost/src/main/ets/pages/AppRunner.ets` 读到的 `AppStorage` 恒为 `undefined`（`false`）。
+2. **原生 Liquid Glass 激活与高性能 60 FPS 渲染修复**：
+   - **系统 FeatureFlags 与 CoreMaterial 合成（`native/platform/{cache_image.h,guest_files.cpp}`、`kit_bridges.cpp`）**：按 `liquidGlassEnabled` 在应用可写沙盒 `dataRoot/.hm_sys/` 下动态合成 `/System/Library/FeatureFlags/*` 与 `/System/Library/PrivateFrameworks/CoreMaterial.framework/{Info.plist,*.materialrecipe}` 并在 `OpenConfined` 中虚拟映射；`kit_bridges.cpp` 在 Liquid Glass 开启时为 `com.apple.SwiftUI.IgnoreSolariumHardwareCheck` 返回 `YES`，完整解锁 SwiftUI / UIKit 真实 `SwiftUI.SDFLayer` + `CASDFLayer` + `CABackdropLayer` + `vibrantColorMatrix` 图层树；
+   - **60 FPS 玻璃代理与 `vibrantColorMatrix` 物理着色（`native/platform/execution_probe/scene_refresh.cpp`）**：
+     - `SyncGlassProxyForSDFLayer` 从 `SwiftUI.SDFLayer` 内嵌套的 `CASDFOutputEffect` / `CASDFGradientEffect` 提取精确胶囊几何、`cornerRadius` 与 `vibrantColorMatrix` 混合着色（统一采用 `mat * (bg, bg, bg, 1)`，同时精确还原暗色与亮色模式橙/灰/磨砂玻璃色），在 `sdfHost.superlayer` 中位于 `sdfHost` 正下方合成硬件 `CALayer` 胶囊代理并按状态指纹稳态缓存；
+     - 清除交互态 `SwiftUI.SDFPortalLayer`（`CAPortalLayer`）的 `hidesSourceLayer` / `sourceLayer`，彻底解决点击任意按钮后 19 个按键前景标签被 portal 隐藏的问题；
+     - `ApplyVibrantMatrixToLayer` + `RasterizeBackingStore` 将前景文字的 `vibrantColorMatrix` 一次性烘焙进 `CGImage`（按验证后的 CoreGraphics `0x2001` `[A,B,G,R]` 通道序）；
+     - 新增 `RasterizeShapeLayer` 将叶子 `CAShapeLayer`（如 `SwiftUI.ColorShapeLayer` 的 `+/-`、`%`、`÷`、`×`、`-`、`+`、`=`）经 CoreGraphics `renderInContext:` 一次性光栅化为实心抗锯齿 `CGImage`，消除 Vulkan `CARenderer` 空心矢量描边；
+     - 为 `_UILiquidLensView` 保留白色胶囊滑块样式（替代旧版隐藏逻辑），修复 Liquid Glass 模式下 `UISwitch` 滑块不可见；
+     - 清理无 `shadowPath` 容器层的 `shadowOpacity`，修复 `LeTarrask/2048` 灰框遮挡；
+   - **通用 RW 数据 `mach_vm_remap` 支持（`native/platform/objc_aot.cpp`）**：扩展 `hm_objc_aot_remap` 在保留 libobjc trampoline 池逻辑之外支持通用匿名 RW 页 `VM_FLAGS_OVERWRITE (0x4000)` / `VM_FLAGS_ANYWHERE (0x1)` 迁移，根治 SwiftUI `AttributeGraph`（`AG::Data::table::grow_region`）状态更新扩容时因 `vm_remap failure: 0x4` 触发的 `SIGTRAP(5) at cache+0x7f78a08`。
+3. **宿主 Settings 界面、文案与跨进程磁盘持久化（`harmonios/src/main/ets/pages/{Index.ets,AppRunner.ets}`、`templates/apphost/src/main/ets/pages/AppRunner.ets`、`native/platform/guest_registry.cpp`）**：
+   - 将开关状态持久化至 `${filesDir}/harmonios-settings.json`（默认开启 `true`），宿主启动器、`AppRunner` 与 `hm_guest_registry_start` 原生层均读取同一配置文件，使所有已安装独立 guest HAP 无需重装即可立即响应开关切换；
+   - 修复 Settings 页分组标题居中、暗色模式 `Toggle` 选中态白底白点不可见（改为 `#34C759` + 白色滑块）及中英混杂描述，统一为清晰左对齐分组卡片与规范英文文案。
+4. **真机与本地全量验证证据**：
+   - **Calculator 双模与帧率（MRT-AL10，`runtime-glass20`）**：暗色模式与亮色模式界面（顶部 4 枚圆角工具按钮、显示区胶囊卡片、功能键/数字键/橙色运算符胶囊与实心符号）均与 iOS 27 参考图高度一致；双模下执行 `7 + 8 = 15` 全程零崩溃、标签无闪烁/无消失，实测帧间隔 11–17 ms（**60–90 FPS**）；
+   - **Settings 持久化与开关生效（MRT-AL10）**：亮/暗色设置页截屏验收通过；切换 OFF → `aa force-stop` → 冷重启设置页仍保持 OFF（`Liquid Glass set to false`），启动 `Calculator` 走经典模式（`enabled=0 designCompat=1`）；切回 ON → 冷重启保持 ON（`Liquid Glass set to true`）；
+   - **Liquid Glass 开启下多应用回归**：`SwiftUI Toggle`（呈现 iOS 26 细长白色胶囊滑块）、`NavigationStack`、`Aidoku`、`AppDB`、`Feather`、`LBox`、`SideStore`、`ToDoList`、`iTorrent` 全部零崩溃正常渲染；
+   - **本地三套测试全过**：`runtime` **365 unit passed / 0 failed**、`tools/converter` **70 unit + 10 integration passed / 0 failed**、`run_renderer_checks.py` **3/3 零像素误差通过**；磁盘清理后剩余 `38 GiB`。
+详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
+
 ### 2026-12-06 `runtime/src/darwin.rs` 魔法数字抽离为强类型零开销 ABI 枚举模块
 
 将 `runtime/src/darwin.rs` 中散落的系统调用号、Mach Trap、错误码及子操作魔法数字全部抽离至独立模块 `runtime/src/darwin/abi.rs` 并重构 `Process::dispatch`：
@@ -62,6 +88,19 @@
    - **已验证全量回归**：`runtime` **379 passed / 0 failed**、`tools/converter` **78 passed / 0 failed**、`run_renderer_checks.py` **3/3 通过**；真机 `DualCounterA`（168帧，3次点击无闪烁）、`Calculator`（87帧，`7+8=15`）、`Feather`（163帧）、`iTorrent`（正常进入欢迎页）、`SwiftUI-2048`、`2048`、`LBox`、`Aidoku`、`AppDB`、`Filza`、`NavigationStack`、`WebKitProbe` 全部零崩溃；磁盘剩余 `44 GiB`。
 详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
 
+### 2026-12-06 Harmonios Installer 运行时包去污染、`runtime/` 与 `templates/` 分离及中性空壳模板改造
+
+审计桌面安装包与 `hvigorw` 构建产物时发现 3 项打包污染隐患，已全部根治并重编验证：
+1. **根因与修复**：
+   - **宿主包与模板夹带 Apple 闭源 `sysroot/` 与多余 `x86_64` / `probes`**：此前 `harmonios-unsigned.hap`（5.33 MB）与 `guest-template-unsigned.hap`（3.88 MB）仍含 `resources/rawfile/sysroot/`（13 个文件、2.35 MB，含 Apple `usr/lib/dyld`、`dyld_shared_cache_arm64e`、`libobjc-trampolines.dylib` 与 CoreUI `.car`）及 `libs/x86_64/*`、`resources/rawfile/probes/*`。现已统一在 `tools/installer/scripts/prepare_bundle_resources.py` 与 `tools/converter/src/toolkit/hap_repack.rs`（`repack_base_hap_or_hsp`、`repack_guest_hap`）强制剥离，并在 `tools/converter/src/toolkit/ipsw_fs.rs` 的 `BUILD_LOCKED_RESOURCE_FILES` / `BUILD_LOCKED_RESOURCE_TREES` 补齐 `usr/lib/dyld`、`usr/lib/libobjc-trampolines.dylib`、`SystemVersion.plist`、`dyld_shared_cache_arm64e` 与 `CoreUI.framework/{Info.plist,DesignLibrary-iOS.bundle}`，确保所有 Apple 系统文件 100% 由用户第 3 步从 IPSW 提取推送至手机 `files/sysroot/`；
+   - **目录角色分离与中性 Guest 空壳**：将包内资源拆分为 `runtime/`（第 2 步安装到手机的 `harmonios-unsigned.hap` 与 `hmruntime-unsigned.hsp`）和 `templates/`（留在电脑端供第 3/4 步零 DevEco 重打包的 `guest-shell-unsigned.hap` 与 `ioscache-shell-unsigned.hsp`）；`prepare_bundle_resources.py` 自动选取最新 `AppRunner.ets` 构建的 Guest HAP 并彻底中性化为 `guest_shell_00000000`（原位修补 `ets/modules.abc` + 重算 Adler-32、`libhm_load_probe_guest_shell_00000000.so`、`module.json`、`pack.info`、`pkgContextInfo.json`、`resources.index` 及中性图标），并加入硬性 `audit_package_cleanliness()` 门禁（任一文件检测到 `target/`、`sysroot/`、`probes/`、`x86_64/`、`dyld`、`.dylib`、`.car`、`libhm_target_`、`libhm_ioscache.so` 或源 Guest 名称残留即立即中止打包）；
+   - **顺带修复 `RestoolV2` `resources.index` 包 ID 高字节硬编码缺陷**：`audit_package_cleanliness()` 首次运行即抓出旧 `rewrite_resources_index` 硬编码 `0x1b000004/05` 导致 `0x13` 前缀模块（如 `guest_filza_d39e15cf`）标签未被重写的问题，已改为掩码匹配 `rid & 0x00ff_ffff`（`0x000004`/`0x000005`），同步修复 `hap_repack.rs` 与 `prepare_bundle_resources.py`。
+2. **验证证据**：
+   - `tools/converter` `cargo test hap_repack` **8 passed / 0 failed**（含更新后的 `repacks_base_hap_or_hsp_rewriting_bundle_and_stripping_target` 与 `discovers_bundled_resources_without_workspace_root`），`harmonios-installer-native` `cargo check` 通过；
+   - 4 个分发包全量 ZIP 审计均为 `target=0 sysroot=0 probes=0 x86=0 apple=0`：`runtime/harmonios-unsigned.hap` 瘦身至 **1.69 MB**（13 项）、`runtime/hmruntime-unsigned.hsp` **32.07 MB**（10 项）、`templates/guest-shell-unsigned.hap` 瘦身至 **1.57 MB**（12 项，`module=guest_shell_00000000`，零源 Guest 残留）、`templates/ioscache-shell-unsigned.hsp` **0.16 MB**（9 项）；
+   - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`45 MB`，SHA-256 `3e29bd13f725d5e19072531f733a93981c73e1f515c1b4653245f97c21cb1091`，`hdiutil verify` `VALID`，`.app` `codesign --verify --deep --strict` 通过）；
+   - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`42 MB`，SHA-256 `a1c02b9055179fd53463dd9aa1c14abecca5dbca7e513fe3755e2ccdfb9245fb`，`unzip -t` 全部 `OK`；注：为本机 macOS `cargo-xwin` 交叉编译产物，尚未在 Windows 真机运行 GUI 实测）。
+
 ### 2026-12-06 Harmonios Installer 极简 4 步向导重构、3 步自动化鸿蒙签名向导与独立安装包重建
 
 根据实机界面反馈，将 `tools/installer/` 从重型 Studio 多标签/多框体布局彻底重构为极简 4 步向导，并重建 macOS 安装包：
@@ -76,7 +115,8 @@
    - 全链路新增 `.tipa`（AirDrop-friendly IPA）格式支持：`tools/converter/src/toolkit/{apps.rs,hap_repack.rs}`、`tools/converter/src/main.rs`、`tools/installer`（macOS/Windows/Linux 原生文件选择器与拖拽主界面）及鸿蒙启动器 `harmonios/src/main/ets/pages/Index.ets`（`fileSuffixFilters` 增加 `.tipa`）；
    - 安装器全部图标替换为 `github:huacnlee/nsh-icon`（`nsh-icon` v0.2.4 + `nsh-icon-lucide` v0.2.4），彻底移除 `tools/installer/src/icons.tsx` 中的手绘 `<Canvas>` 图形；
    - `nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**（覆盖 4 步全流转、无线连接展开、3 步签名向导、iOS 27 列表 + Others 与虚线框点选）；`tools/converter` `cargo test --bin harmonios` **69 passed / 0 failed**（含新增 `inspects_tipa_archive_identically_to_ipa`）；
-   - 重新打包并校验 `tools/installer/dist/macos/Harmonios Installer.app` 与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB`，SHA-256 `50f7617e8413c0cf853829fda2c3af20bce65d3b3e0e1514ba3b3131f8dca7e6`）；Windows 端 `package_windows.ps1` 与 `OpenFileDialog` 仍待 Windows 实机或 CI 验证。
+   - 重新打包并校验 `tools/installer/dist/macos/Harmonios Installer.app` 与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB`，SHA-256 `d00917b5797d33202cf8bef8bc43f0bf602ee422367b98a603f85bfe09363d03`）；
+   - **Windows x64 独立安装包在本机 macOS 交叉编译完成**：修复 `runtime/src/darwin.rs` 中 `dispatch_pipe` 缺失 `#[cfg(unix)]` 导致的 Windows MSVC 链接缺失 `pipe` 符号问题；通过 `nsh package --target windows`（`cargo-xwin` + `x86_64-pc-windows-msvc`）交叉编译出原生 `Harmonios Installer.exe`（`37 MB` PE32+ GUI x86-64），从华为云 OpenHarmony 7.0 SDK 流式提取官方 `hdc.exe`（`5.5 MB` PE32+）与 `libusb_shared.dll`（`198 KB` PE32+ DLL），嵌入 4 个 HAP/HSP 运行时模板与 `hap-sign-tool.jar`，生成绿色免安装压缩包 `tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`44 MB`，`unzip -t` 通过，SHA-256 `bda54ecf352343e9f664273f7bb5b92a95645474f2dbc7ed2611a9d3c8e312e1`）。边界：Windows 真机 GUI 启动与 Inno Setup `.exe` 向导安装包需在 Windows 机器或 GitHub Actions `windows-latest` 上运行验收。
 
 ### 2026-12-06 Harmonios Installer 独立分发安装包（内置 HAP/HSP 运行时，macOS `.dmg` 已实测构建 + Windows 安装包脚本与 CI）
 

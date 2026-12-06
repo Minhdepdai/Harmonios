@@ -2,6 +2,7 @@
 #include "scene.h"
 #include "session_state.h"
 #include "internal.h"
+#include "../guest_registry.h"
 
 #include <atomic>
 #include <cstdint>
@@ -832,6 +833,11 @@ void *HookUserDefaultsObjectForKey(void *self, void *cmd, void *key)
     }
 
     GuestSceneCalls calls;
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+        if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
+            return calls.callObjects(calls.getClass("NSNumber"), "numberWithBool:", reinterpret_cast<void *>(1));
+        }
+    }
     void *val = nullptr;
     bool removed = false;
     if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
@@ -854,6 +860,11 @@ bool HookUserDefaultsBoolForKey(void *self, void *cmd, void *key)
         return orig ? orig(self, cmd, key) : false;
     }
     GuestSceneCalls calls;
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+        if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
+            return true;
+        }
+    }
     void *val = nullptr;
     bool removed = false;
     if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {

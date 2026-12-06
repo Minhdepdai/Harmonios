@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <hilog/log.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef HM_HAS_OBJC_AOT
@@ -362,22 +363,41 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
     uint64_t size, uint64_t mask, uint32_t flags, uint64_t source, uint32_t copy,
     uint32_t *current, uint32_t *maximum, uint32_t inheritance)
 {
+    if (!address || !current || !maximum || !size || !source) return 4;
 #ifdef HM_HAS_OBJC_AOT
-    auto *state=State(context); if (!state) return 45;
-    if (!address || !current || !maximum || mask || flags != 0x4000 || copy != 1 || inheritance != 0) return 4;
-    if (!state->imageReserved || source != reinterpret_cast<uintptr_t>(state->image) || size != HM_OBJC_TEXTSIZE) return 46;
-    for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
-        if (!state->poolsReserved[i] || *address != reinterpret_cast<uintptr_t>(state->pools[i] + Page)) continue;
-        // The copied instruction pages were already embedded and signed at
-        // build time. Only the data page is mutable; no RX mapping or code
-        // copying happens at runtime.
-        if (std::memcmp(state->pools[i] + Page, state->image, HM_OBJC_TEXTSIZE)) return 2;
-        std::fill(state->poolPermissions[i].begin()+1, state->poolPermissions[i].end(), 5);
-        *current = *maximum = 5;
-        return 0;
+    auto *state = State(context);
+    if (state && state->imageReserved && source == reinterpret_cast<uintptr_t>(state->image) &&
+            size == HM_OBJC_TEXTSIZE && !mask && flags == 0x4000 && copy == 1 && inheritance == 0) {
+        for (size_t i = 0; i < HM_OBJC_POOL_COUNT; ++i) {
+            if (!state->poolsReserved[i] || *address != reinterpret_cast<uintptr_t>(state->pools[i] + Page)) continue;
+            // The copied instruction pages were already embedded and signed at
+            // build time. Only the data page is mutable; no RX mapping or code
+            // copying happens at runtime.
+            if (std::memcmp(state->pools[i] + Page, state->image, HM_OBJC_TEXTSIZE)) return 2;
+            std::fill(state->poolPermissions[i].begin()+1, state->poolPermissions[i].end(), 5);
+            *current = *maximum = 5;
+            return 0;
+        }
+        return 1;
     }
-    return 1;
-#else
-    return 46;
 #endif
+    // General RW data mach_vm_remap (used by AttributeGraph AG::Data::table::grow_region
+    // and other Apple frameworks to grow or relocate anonymous data buffers via
+    // VM_FLAGS_OVERWRITE (0x4000) or VM_FLAGS_ANYWHERE (0x1)).
+    if ((source & 0xfffULL) != 0 || (size & 0xfffULL) != 0 || size > (256ULL << 20)) return 4;
+    if (flags & 0x1U /* VM_FLAGS_ANYWHERE */) {
+        void *dst = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (dst == MAP_FAILED) return 3; // KERN_NO_SPACE
+        *address = reinterpret_cast<uint64_t>(dst);
+    } else {
+        if (!*address || (*address & 0xfffULL) != 0) return 4;
+    }
+    if (*address != source) {
+        std::memcpy(reinterpret_cast<void *>(*address),
+            reinterpret_cast<const void *>(source), static_cast<size_t>(size));
+    }
+    *current = 3; // VM_PROT_READ | VM_PROT_WRITE
+    *maximum = 3;
+    return 0;
 }

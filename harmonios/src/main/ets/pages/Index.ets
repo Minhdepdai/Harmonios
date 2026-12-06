@@ -323,7 +323,8 @@ struct Index {
 
   private runtime?: RuntimeExports;
   private cacheMigrationStarted: boolean = false;
-  @State liquidGlassEnabled: boolean = false;
+  @State liquidGlassEnabled: boolean = true;
+  private liquidGlassSettingsLoaded: boolean = false;
   private handledNetworkProbeRequest: number = 0;
   private networkProbeInFlight: boolean = false;
 
@@ -344,9 +345,56 @@ struct Index {
     this.runStoredNetworkProbe();
   }
 
+  private settingsFilePath(): string | undefined {
+    try {
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = hostContext?.getApplicationContext()?.filesDir;
+      return filesDir ? `${filesDir}/harmonios-settings.json` : undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
+  private saveLiquidGlassSetting(enabled: boolean): void {
+    const path = this.settingsFilePath();
+    if (!path) return;
+    try {
+      const payload = JSON.stringify({ liquidGlassEnabled: enabled }) + '\n';
+      const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(file.fd, payload);
+      } finally {
+        fs.closeSync(file);
+      }
+    } catch (error) {
+      hilog.error(0x484d, 'Harmonios', 'Failed to persist Liquid Glass setting: %{public}s', String(error));
+    }
+  }
+
   private loadLiquidGlassSetting(): void {
-    this.liquidGlassEnabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
-    this.applyLiquidGlassSetting(this.liquidGlassEnabled);
+    let enabled = true;
+    let foundOnDisk = false;
+    const path = this.settingsFilePath();
+    if (path) {
+      try {
+        if (fs.accessSync(path)) {
+          const parsed = JSON.parse(fs.readTextSync(path)) as Record<string, Object>;
+          if (typeof parsed['liquidGlassEnabled'] === 'boolean') {
+            enabled = parsed['liquidGlassEnabled'] as boolean;
+            foundOnDisk = true;
+          }
+        }
+      } catch (error) {
+        hilog.warn(0x484d, 'Harmonios', 'Failed to read Liquid Glass setting: %{public}s', String(error));
+      }
+    }
+    this.liquidGlassEnabled = enabled;
+    this.liquidGlassSettingsLoaded = true;
+    AppStorage.setOrCreate('liquidGlassEnabled', enabled);
+    if (!foundOnDisk) {
+      this.saveLiquidGlassSetting(enabled);
+    }
+    this.applyLiquidGlassSetting(enabled);
   }
 
   private applyLiquidGlassSetting(enabled: boolean): void {
@@ -360,10 +408,14 @@ struct Index {
   }
 
   private onLiquidGlassToggle(enabled: boolean): void {
+    if (this.liquidGlassSettingsLoaded && enabled === this.liquidGlassEnabled) {
+      return;
+    }
     this.liquidGlassEnabled = enabled;
     AppStorage.setOrCreate('liquidGlassEnabled', enabled);
+    this.saveLiquidGlassSetting(enabled);
     this.applyLiquidGlassSetting(enabled);
-    this.appendLog('system', `Liquid Glass ${enabled ? 'enabled' : 'disabled (default)'}`);
+    this.appendLog('system', `Liquid Glass ${enabled ? 'enabled' : 'disabled'}`);
   }
 
   private onNetworkProbeRequest(): void {
@@ -1451,41 +1503,45 @@ struct Index {
       this.topHeader('Settings')
 
       List({ space: 16, scroller: this.settingsListScroller }) {
-        // Group 0: Liquid Glass switch (default OFF for render performance)
+        // Group 0: Appearance & Rendering
         ListItem() {
           Column({ space: 8 }) {
-            Text('Rendering')
+            Text('Appearance & Rendering')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
               .margin({ left: 4 })
 
-            Row() {
+            Row({ space: 12 }) {
               Column({ space: 4 }) {
-                Text('Liquid Glass 玻璃材质')
+                Text('Liquid Glass')
                   .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_primary'))
-                Text('关闭时剥离玻璃滤镜链，提升渲染帧率（默认关闭）')
-                  .fontSize(11)
+                Text('Use iOS 26 Liquid Glass materials and surfaces. Turn off for classic iOS styling. Takes effect on next app launch.')
+                  .fontSize(12)
+                  .lineHeight(17)
                   .fontColor($r('app.color.text_secondary'))
               }
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
               Toggle({ type: ToggleType.Switch, isOn: this.liquidGlassEnabled })
-                .selectedColor($r('app.color.text_primary'))
+                .selectedColor('#34C759')
+                .switchPointColor('#FFFFFF')
                 .onChange((enabled: boolean) => {
                   this.onLiquidGlassToggle(enabled);
                 })
             }
             .width('100%')
+            .alignItems(VerticalAlign.Center)
             .padding(16)
             .backgroundColor($r('app.color.card_background'))
             .borderRadius(16)
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
             .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
 
@@ -1506,6 +1562,7 @@ struct Index {
                 .fontColor($r('app.color.text_primary'))
                 .copyOption(CopyOptions.InApp)
             }
+            .alignItems(HorizontalAlign.Start)
             .width('100%')
             .padding(16)
             .backgroundColor($r('app.color.card_background'))
@@ -1513,6 +1570,7 @@ struct Index {
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
             .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
 
@@ -1533,6 +1591,7 @@ struct Index {
                 .fontColor($r('app.color.text_secondary'))
                 .copyOption(CopyOptions.InApp)
             }
+            .alignItems(HorizontalAlign.Start)
             .width('100%')
             .padding(16)
             .backgroundColor($r('app.color.card_background'))
@@ -1540,6 +1599,7 @@ struct Index {
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
             .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
 
@@ -1605,6 +1665,7 @@ struct Index {
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
             .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
+          .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
       }

@@ -161,10 +161,27 @@ struct AppRunner {
     return this.runtime;
   }
 
+  private readPersistedLiquidGlassSetting(): boolean {
+    try {
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      const filesDir = hostContext?.getApplicationContext()?.filesDir;
+      if (filesDir) {
+        const path = `${filesDir}/harmonios-settings.json`;
+        if (fs.accessSync(path)) {
+          const parsed = JSON.parse(fs.readTextSync(path)) as Record<string, Object>;
+          if (typeof parsed['liquidGlassEnabled'] === 'boolean') {
+            return parsed['liquidGlassEnabled'] as boolean;
+          }
+        }
+      }
+    } catch (_) {}
+    const stored = AppStorage.get<boolean>('liquidGlassEnabled');
+    return stored !== undefined ? stored : true;
+  }
+
   private applyLiquidGlassSetting(): void {
-    // AppStorage is the process-wide store shared by the launcher Settings
-    // tab and this runner. Default OFF: rendering runs the flat path.
-    const enabled = AppStorage.get<boolean>('liquidGlassEnabled') === true;
+    const enabled = this.readPersistedLiquidGlassSetting();
+    AppStorage.setOrCreate('liquidGlassEnabled', enabled);
     try {
       const applied = this.ensureRuntime().setLiquidGlassEnabled(enabled);
       hilog.info(0x484d, 'AppRunner', 'Liquid Glass applied=%{public}s (requested=%{public}s)',
@@ -185,7 +202,6 @@ struct AppRunner {
     try {
       hilog.info(0x484d, 'AppRunner', 'Vulkan preflight: %{public}s', this.ensureRuntime().vulkanPreflight());
       hilog.info(0x484d, 'AppRunner', 'Metal render probe: %{public}s', this.ensureRuntime().metalRenderProbe());
-      AppStorage.setOrCreate('liquidGlassEnabled', false);
       this.applyLiquidGlassSetting();
     } catch (error) {
       this.rendererStatus = `Runtime unavailable: ${String(error)}`;

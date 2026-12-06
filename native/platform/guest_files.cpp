@@ -97,6 +97,162 @@ uint32_t OpenDataParent(const HmCacheImage &image, std::string relative, int &pa
         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, &parent);
 }
 
+void WriteSyntheticFileIfChanged(const std::string &path, const char *content)
+{
+    const size_t len = std::strlen(content);
+    struct stat st {};
+    if (stat(path.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) == len) {
+        int rfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (rfd >= 0) {
+            std::string existing(len, '\0');
+            const ssize_t n = read(rfd, existing.data(), len);
+            close(rfd);
+            if (n == static_cast<ssize_t>(len) && std::memcmp(existing.data(), content, len) == 0)
+                return;
+        }
+    }
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, content, len);
+        close(fd);
+    }
+}
+
+void EnsureSyntheticSystemResources(const HmCacheImage *image)
+{
+    if (!image || image->dataRoot.empty()) return;
+    const std::string sysDir = image->dataRoot + "/.hm_sys";
+    const std::string ffDir = sysDir + "/FeatureFlags";
+    const std::string ffDomainDir = ffDir + "/Domain";
+    const std::string cmDir = sysDir + "/CoreMaterial.framework";
+    mkdir(sysDir.c_str(), 0755);
+    mkdir(ffDir.c_str(), 0755);
+    mkdir(ffDomainDir.c_str(), 0755);
+    mkdir(cmDir.c_str(), 0755);
+
+    const char *solBool = image->liquidGlassEnabled ? "<true/>" : "<false/>";
+    std::string swiftuiFf =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>Solarium</key><dict><key>Enabled</key>";
+    swiftuiFf += solBool;
+    swiftuiFf += "</dict>\n  <key>SolariumQFA</key><dict><key>Enabled</key>";
+    swiftuiFf += solBool;
+    swiftuiFf += "</dict>\n  <key>Calistoga</key><dict><key>Enabled</key>";
+    swiftuiFf += solBool;
+    swiftuiFf += "</dict>\n  <key>containerContextStylingEnabled</key><dict><key>Enabled</key>";
+    swiftuiFf += solBool;
+    swiftuiFf += "</dict>\n  <key>gestureContainer</key><dict><key>Enabled</key><true/></dict>\n"
+        "  <key>StackLayoutOptimizations</key><dict><key>Enabled</key><true/></dict>\n"
+        "</dict></plist>\n";
+
+    std::string uikitFf =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>Solarium</key><dict><key>Enabled</key>";
+    uikitFf += solBool;
+    uikitFf += "</dict>\n  <key>chromeless_bars</key><dict><key>Enabled</key><true/></dict>\n"
+        "  <key>uip_floating_tab_bar</key><dict><key>Enabled</key>";
+    uikitFf += solBool;
+    uikitFf += "</dict>\n  <key>keyboard_solarium_feedback</key><dict><key>Enabled</key>";
+    uikitFf += solBool;
+    uikitFf += "</dict>\n</dict></plist>\n";
+
+    std::string globalFf =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>SwiftUI</key><dict>\n"
+        "    <key>Solarium</key><dict><key>Enabled</key>";
+    globalFf += solBool;
+    globalFf += "</dict>\n    <key>SolariumQFA</key><dict><key>Enabled</key>";
+    globalFf += solBool;
+    globalFf += "</dict>\n    <key>Calistoga</key><dict><key>Enabled</key>";
+    globalFf += solBool;
+    globalFf += "</dict>\n    <key>containerContextStylingEnabled</key><dict><key>Enabled</key>";
+    globalFf += solBool;
+    globalFf += "</dict>\n  </dict>\n"
+        "  <key>UIKit</key><dict>\n"
+        "    <key>Solarium</key><dict><key>Enabled</key>";
+    globalFf += solBool;
+    globalFf += "</dict>\n    <key>chromeless_bars</key><dict><key>Enabled</key><true/></dict>\n"
+        "  </dict>\n</dict></plist>\n";
+
+    static const char kDisclosures[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>11ef4753-6bf4-a9ca-3916-08c28d4daa2d</key><dict><key>Disclosed</key><true/></dict>\n"
+        "  <key>97e5ff41-d710-2584-bf1f-c6124b9435e5</key><dict><key>Disclosed</key><true/></dict>\n"
+        "</dict></plist>\n";
+
+    WriteSyntheticFileIfChanged(ffDir + "/Global.plist", globalFf.c_str());
+    WriteSyntheticFileIfChanged(ffDir + "/GlobalDisclosures.plist", kDisclosures);
+    WriteSyntheticFileIfChanged(ffDomainDir + "/SwiftUI.plist", swiftuiFf.c_str());
+    WriteSyntheticFileIfChanged(ffDomainDir + "/UIKit.plist", uikitFf.c_str());
+
+    static const char kCmInfo[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>CFBundleIdentifier</key><string>com.apple.CoreMaterial</string>\n"
+        "  <key>CFBundleName</key><string>CoreMaterial</string>\n"
+        "  <key>CFBundlePackageType</key><string>FMWK</string>\n"
+        "  <key>CFBundleShortVersionString</key><string>1.0</string>\n"
+        "  <key>CFBundleVersion</key><string>1</string>\n"
+        "</dict></plist>\n";
+    WriteSyntheticFileIfChanged(cmDir + "/Info.plist", kCmInfo);
+
+    static const char kLightRecipe[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>materialSettingsVersion</key><integer>2</integer>\n"
+        "  <key>baseMaterial</key><dict>\n"
+        "    <key>tinting</key><dict>\n"
+        "      <key>tintAlpha</key><real>0.72</real>\n"
+        "      <key>tintColor</key><dict><key>red</key><real>0.96</real><key>green</key><real>0.96</real><key>blue</key><real>0.97</real><key>alpha</key><real>1.0</real></dict>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "</dict></plist>\n";
+    static const char kDarkRecipe[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>materialSettingsVersion</key><integer>2</integer>\n"
+        "  <key>baseMaterial</key><dict>\n"
+        "    <key>tinting</key><dict>\n"
+        "      <key>tintAlpha</key><real>0.78</real>\n"
+        "      <key>tintColor</key><dict><key>red</key><real>0.15</real><key>green</key><real>0.15</real><key>blue</key><real>0.16</real><key>alpha</key><real>1.0</real></dict>\n"
+        "    </dict>\n"
+        "  </dict>\n"
+        "</dict></plist>\n";
+    static const char *const kLightRecipes[] = {
+        "platformContentUltraThinLight.materialrecipe",
+        "platformContentThinLight.materialrecipe",
+        "platformContentLight.materialrecipe",
+        "platformContentThickLight.materialrecipe",
+        "platformChromeLight.materialrecipe",
+        "platformContentGlassLighter.materialrecipe",
+        "platters.materialrecipe",
+    };
+    static const char *const kDarkRecipes[] = {
+        "platformContentUltraThinDark.materialrecipe",
+        "platformContentThinDark.materialrecipe",
+        "platformContentDark.materialrecipe",
+        "platformContentThickDark.materialrecipe",
+        "platformChromeDark.materialrecipe",
+        "platformContentGlass.materialrecipe",
+        "platformContentGlassDarker.materialrecipe",
+        "platformContentGlassUltraDarker.materialrecipe",
+        "plattersDark.materialrecipe",
+    };
+    for (const char *name : kLightRecipes) WriteSyntheticFileIfChanged(cmDir + "/" + name, kLightRecipe);
+    for (const char *name : kDarkRecipes) WriteSyntheticFileIfChanged(cmDir + "/" + name, kDarkRecipe);
+}
+
 uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, int *descriptor)
 {
     if (!std::strcmp(guest, "/dev/urandom") || !std::strcmp(guest, "/dev/random") || !std::strcmp(guest, "/dev/null")) {
@@ -110,6 +266,27 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         return OpenBelow(image->dataRoot.c_str(), relative, flags | O_NONBLOCK, descriptor);
     }
     if (!image || !image->executable || !image->sysroot || guest[0] != '/') return 2;
+    if (!image->dataRoot.empty()) {
+        constexpr std::string_view kFfPrefix = "/System/Library/FeatureFlags";
+        constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
+        constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
+        const std::string_view gv(guest);
+        if (gv == kFfPrefix || (gv.size() > kFfPrefix.size() && gv.substr(0, kFfPrefix.size()) == kFfPrefix && gv[kFfPrefix.size()] == '/')) {
+            EnsureSyntheticSystemResources(image);
+            const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kFfPrefix.size()));
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
+        if (gv == kPrefFfPrefix || (gv.size() > kPrefFfPrefix.size() && gv.substr(0, kPrefFfPrefix.size()) == kPrefFfPrefix && gv[kPrefFfPrefix.size()] == '/')) {
+            EnsureSyntheticSystemResources(image);
+            const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kPrefFfPrefix.size()));
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
+        if (gv == kCmPrefix || (gv.size() > kCmPrefix.size() && gv.substr(0, kCmPrefix.size()) == kCmPrefix && gv[kCmPrefix.size()] == '/')) {
+            EnsureSyntheticSystemResources(image);
+            const std::string rel = ".hm_sys/CoreMaterial.framework" + std::string(gv.substr(kCmPrefix.size()));
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
+    }
     if (!std::strcmp(guest, image->executable)) {
         const int fd = open(guest, flags);
         if (fd < 0) return DarwinError(errno);

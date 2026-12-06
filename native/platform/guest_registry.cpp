@@ -17,9 +17,9 @@ extern unsigned hm_net_connect_call_count();
 // SwiftUI select the pre-iOS 26 design before dyld launches the app.
 extern "C" int hm_guest_patch_design_compatibility(const char *executable, bool glass_enabled);
 
-// Default OFF per product decision (2026-11-22): Liquid Glass is behind
-// an explicit Settings switch and rendering runs the flat path.
-std::atomic<bool> hm_liquidGlassEnabled{false};
+// Default ON: iOS 26/27 Liquid Glass uses high-FPS hardware CALayer glass proxies
+// so apps get authentic Liquid Glass appearance at 60 FPS unless disabled in Settings.
+std::atomic<bool> hm_liquidGlassEnabled{true};
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -141,6 +141,31 @@ std::shared_ptr<GuestRecord> Find(uint64_t id) {
     auto &registry=Sessions();std::lock_guard<std::mutex> lock(registry.mutex);
     auto at=registry.records.find(id);return at==registry.records.end()?nullptr:at->second;
 }
+std::string DeriveHostFilesDir(const std::string &dataRoot, const std::string &sysroot) {
+    const auto gdPos = dataRoot.find("/guest-data/");
+    if (gdPos != std::string::npos) return dataRoot.substr(0, gdPos);
+    if (!sysroot.empty()) {
+        const auto slash = sysroot.rfind('/');
+        return slash != std::string::npos ? sysroot.substr(0, slash) : sysroot;
+    }
+    return {};
+}
+bool ReadPersistedLiquidGlassSetting(const std::string &dataRoot, const std::string &sysroot, bool fallback) {
+    const std::string filesDir = DeriveHostFilesDir(dataRoot, sysroot);
+    if (filesDir.empty()) return fallback;
+    std::ifstream in(filesDir + "/harmonios-settings.json", std::ios::in);
+    if (!in) return fallback;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const auto keyPos = content.find("\"liquidGlassEnabled\"");
+    if (keyPos == std::string::npos) return fallback;
+    const auto colon = content.find(':', keyPos);
+    if (colon == std::string::npos) return fallback;
+    size_t i = colon + 1;
+    while (i < content.size() && (content[i] == ' ' || content[i] == '\t' || content[i] == '\r' || content[i] == '\n')) ++i;
+    if (content.compare(i, 4, "true") == 0) return true;
+    if (content.compare(i, 5, "false") == 0) return false;
+    return fallback;
+}
 std::string ExpectedTarget(const HmTargetDescriptor &d,const std::string &path,std::vector<uint8_t> &expected) {
     std::ifstream input(path,std::ios::binary|std::ios::ate);
     if(!input||input.tellg()<8||input.tellg()>(512LL<<20))return "guest-original-file";
@@ -210,13 +235,20 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         record->root=std::thread([record] {
             auto &owner=*record->owner;owner.session.rootTid.store(gettid());owner.executionActive=true;
             HmProbeResult result;
-            // The guest bundle reads Info.plist once at launch. Per the host
-        // Settings switch (default OFF), revert the design to the
-        // pre-iOS 26 appearance so no Liquid Glass pipeline is built.
-        const bool glassWanted = hm_liquidGlassEnabled.load(std::memory_order_relaxed);
-        const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
-        owner.session.designCompatActive.store(!glassWanted && patchResult == 0,
-            std::memory_order_relaxed);
+            // Read the persisted host Settings switch (default ON) so both host
+            // and standalone guest HAP processes always honor the user's choice
+            // (even previously built guest HAPs that haven't been reinstalled).
+            const bool glassWanted = ReadPersistedLiquidGlassSetting(
+                owner.cache.dataRoot, owner.sysroot, true);
+            hm_liquidGlassEnabled.store(glassWanted, std::memory_order_relaxed);
+            owner.cache.liquidGlassEnabled = glassWanted;
+            const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
+            owner.session.designCompatActive.store(!glassWanted && patchResult == 0,
+                std::memory_order_relaxed);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                "Liquid Glass launch setting handle=%{public}llu enabled=%{public}d designCompat=%{public}d",
+                (unsigned long long)record->id, glassWanted ? 1 : 0,
+                (!glassWanted && patchResult == 0) ? 1 : 0);
         try {result=hm_start_prepared_dyld(owner.cache,owner.descriptor.image,owner.executable,owner.sysroot,owner.session);}
             catch(...) {result.status="guest-root-host-exception";}
             owner.executionActive=false;
