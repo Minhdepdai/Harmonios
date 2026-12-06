@@ -25,14 +25,43 @@ RUSTC_WRAPPER="" nsh build tools/installer
 RUSTC_WRAPPER="" nsh dev tools/installer
 ```
 
-## Bundling Standalone Toolchains (Optional for Distribution)
+## Building Standalone Installers (macOS & Windows)
 
-Place the following files in `tools/installer/resources/` to distribute without requiring DevEco Studio on the user's machine:
+Both macOS and Windows packages embed the prebuilt HarmonyOS runtime HAP/HSP templates (with zero Apple proprietary `dyld_shared_cache` binaries) and standalone OpenHarmony toolchains (`hdc` + `libusb_shared` + `hap-sign-tool.jar`):
 
-- `resources/toolchains/hdc`
-- `resources/toolchains/hap-sign-tool.jar`
-- `resources/toolchains/jre/bin/java` (or use system Java)
-- `resources/templates/harmonios-unsigned.hap`
-- `resources/templates/hmruntime-unsigned.hsp`
-- `resources/templates/ioscache-template-unsigned.hsp`
-- `resources/templates/guest-template-unsigned.hap`
+- `templates/harmonios-unsigned.hap` — Launcher entry HAP (stripped of leftover test app rawfiles; zero `libharmonios.so`)
+- `templates/hmruntime-unsigned.hsp` — Shared Rust Darwin kernel + Metal2Vulkan runtime (`libharmonios.so` + `libc++_shared.so`)
+- `templates/ioscache-template-unsigned.hsp` — Metadata-only HSP shell (~160 KB; Apple cache is extracted locally on the user's computer from IPSW)
+- `templates/guest-template-unsigned.hap` — Guest app shell template (`ets/modules.abc` + `libhm_load_probe_*.so`; zero leftover target `.so`)
+- `toolchains/hdc` (`hdc.exe`) + `toolchains/libusb_shared.dylib` (`libusb_shared.dll`) + `toolchains/hap-sign-tool.jar`
+
+At runtime the installer discovers bundled resources automatically from `<App>.app/Contents/Resources/{templates,toolchains}` (macOS), `<AppDir>/{templates,toolchains}` (Windows), or `HARMONIOS_RESOURCES_DIR`, and repacks `harmonios-unsigned.hap` / `hmruntime-unsigned.hsp` for the user's `.p7b` `bundleName` before signing.
+
+### macOS (`.app` + drag-to-Applications `.dmg`)
+
+```sh
+RUSTC_WRAPPER="" ./tools/installer/scripts/package_macos.sh --version 0.2.0 --arch arm64
+```
+
+Outputs under `tools/installer/dist/macos/`:
+- `Harmonios Installer.app`
+- `Harmonios-Installer-0.2.0-macos-arm64.dmg`
+
+### Windows (Portable `.zip` + Inno Setup `.exe`)
+
+Run on Windows (`x64`) with `nsh`, Rust MSVC toolchain, Python 3, and optional Inno Setup 6 (`ISCC.exe`):
+
+```powershell
+.\tools\installer\scripts\package_windows.ps1 `
+  -AppVersion 0.2.0 `
+  -RuntimeDir C:\path\to\templates `
+  -ToolchainDir C:\path\to\ohos-windows-toolchains
+```
+
+Outputs under `tools/installer/dist/windows/`:
+- `Harmonios-Installer-0.2.0-windows-x64-portable.zip`
+- `Harmonios-Installer-Setup-0.2.0-windows-x64.exe` (when Inno Setup 6 is installed)
+
+### CI / Release
+
+See [`.github/workflows/installer-release.yml`](../../.github/workflows/installer-release.yml) for automated macOS (`macos-latest`) + Windows (`windows-latest`) packaging on `workflow_dispatch` or `installer-v*` tags.

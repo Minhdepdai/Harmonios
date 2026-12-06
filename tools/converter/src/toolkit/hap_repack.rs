@@ -893,6 +893,81 @@ pub fn repack_guest_hap(
     })
 }
 
+/// Repack a prebuilt base `harmonios-unsigned.hap` or `hmruntime-unsigned.hsp`
+/// template with the user's `host_bundle_name` and `version_code`, stripping
+/// any leftover test `resources/rawfile/target/` entries.
+pub fn repack_base_hap_or_hsp(
+    template_pkg: &Path,
+    host_bundle_name: &str,
+    version_code: u32,
+    output_unsigned: &Path,
+) -> Result<()> {
+    let tmpl_file = File::open(template_pkg)
+        .map_err(|e| format!("open base template {}: {e}", template_pkg.display()))?;
+    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
+    if let Some(parent) = output_unsigned.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let out_file = File::create(output_unsigned).map_err(|e| e.to_string())?;
+    let mut out_zip = ZipWriter::new(out_file);
+
+    for i in 0..tmpl_zip.len() {
+        let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.starts_with("resources/rawfile/target/") {
+            continue;
+        }
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        if name == "module.json" {
+            let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            mj["app"]["bundleName"] = json!(host_bundle_name);
+            mj["app"]["versionCode"] = json!(version_code);
+            if let Some(deps) = mj["module"]["dependencies"].as_array_mut() {
+                for dep in deps {
+                    dep["versionCode"] = json!(version_code);
+                }
+            }
+            let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(
+                    &name,
+                    FileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else if name == "pack.info" {
+            let mut pi: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            pi["summary"]["app"]["bundleName"] = json!(host_bundle_name);
+            pi["summary"]["app"]["version"]["code"] = json!(version_code);
+            let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(
+                    &name,
+                    FileOptions::default().compression_method(CompressionMethod::Deflated),
+                )
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        } else {
+            let method = if name.ends_with(".so")
+                || name.ends_with(".abc")
+                || name.ends_with(".png")
+                || name.starts_with("resources/rawfile/sysroot/")
+            {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            out_zip
+                .start_file(&name, FileOptions::default().compression_method(method))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&raw).map_err(|e| e.to_string())?;
+        }
+    }
+    out_zip.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Repack a prebuilt `ioscache` HSP template with a newly generated `libhm_ioscache.so`
 /// (streaming directly so even 2.5 GB caches never blow up memory), ZERO `hvigorw`.
 pub fn repack_ioscache_hsp(
@@ -1081,7 +1156,7 @@ pub fn inspect_p7b_profile(profile_path: &Path, device_udid: Option<&str>) -> Re
 }
 
 /// Discover bundled or host-installed `hdc`, `hap-sign-tool.jar`, `java`, `ipsw`,
-/// and prebuilt HAP/HSP templates without requiring DevEco Studio to be installed.
+/// and prebuilt HAP/HSP templates without requiring DevEco Studio or a git checkout.
 pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     let pick_first = |candidates: &[PathBuf]| -> Option<String> {
         candidates
@@ -1093,21 +1168,37 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
 
-    let mut bundled_roots = Vec::new();
+    // Search app-bundled directories FIRST (macOS .app/Contents/Resources and Windows app dir)
+    let mut bundled_toolchain_roots = Vec::new();
+    let mut bundled_template_roots = Vec::new();
+    if let Ok(custom_res) = std::env::var("HARMONIOS_RESOURCES_DIR") {
+        let r = PathBuf::from(custom_res);
+        bundled_toolchain_roots.push(r.join("toolchains"));
+        bundled_template_roots.push(r.join("templates"));
+    }
     if let Some(ref d) = exe_dir {
-        bundled_roots.push(d.join("toolchains"));
-        bundled_roots.push(d.join("../Resources/toolchains"));
+        // Windows portable / installed folder: <AppDir>/{toolchains,templates}
+        bundled_toolchain_roots.push(d.join("toolchains"));
+        bundled_toolchain_roots.push(d.join("resources/toolchains"));
+        bundled_template_roots.push(d.join("templates"));
+        bundled_template_roots.push(d.join("resources/templates"));
+        // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/{toolchains,templates}
+        bundled_toolchain_roots.push(d.join("../Resources/toolchains"));
+        bundled_toolchain_roots.push(d.join("../Resources/resources/toolchains"));
+        bundled_template_roots.push(d.join("../Resources/templates"));
+        bundled_template_roots.push(d.join("../Resources/resources/templates"));
     }
     if let Some(ws) = workspace_root {
-        bundled_roots.push(ws.join("tools/installer/resources/toolchains"));
-        bundled_roots.push(ws.join("artifacts/tools"));
+        bundled_toolchain_roots.push(ws.join("tools/installer/resources/toolchains"));
+        bundled_toolchain_roots.push(ws.join("artifacts/tools"));
+        bundled_template_roots.push(ws.join("tools/installer/resources/templates"));
     }
 
     let mut hdc_cands = Vec::new();
     if let Ok(v) = std::env::var("HARMONIOS_HDC") {
         hdc_cands.push(PathBuf::from(v));
     }
-    for r in &bundled_roots {
+    for r in &bundled_toolchain_roots {
         hdc_cands.push(r.join("hdc"));
         hdc_cands.push(r.join("hdc.exe"));
     }
@@ -1117,6 +1208,7 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     if let Ok(path_var) = std::env::var("PATH") {
         for p in std::env::split_paths(&path_var) {
             hdc_cands.push(p.join("hdc"));
+            hdc_cands.push(p.join("hdc.exe"));
         }
     }
 
@@ -1124,7 +1216,7 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     if let Ok(v) = std::env::var("HARMONIOS_SIGN_TOOL") {
         sign_cands.push(PathBuf::from(v));
     }
-    for r in &bundled_roots {
+    for r in &bundled_toolchain_roots {
         sign_cands.push(r.join("hap-sign-tool.jar"));
         sign_cands.push(r.join("lib/hap-sign-tool.jar"));
     }
@@ -1133,8 +1225,14 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     ));
 
     let mut java_cands = Vec::new();
-    for r in &bundled_roots {
+    for r in &bundled_toolchain_roots {
         java_cands.push(r.join("jre/bin/java"));
+        java_cands.push(r.join("jre/bin/java.exe"));
+        java_cands.push(r.join("jre/Contents/Home/bin/java"));
+    }
+    if let Ok(jh) = std::env::var("JAVA_HOME") {
+        java_cands.push(PathBuf::from(&jh).join("bin/java"));
+        java_cands.push(PathBuf::from(&jh).join("bin/java.exe"));
     }
     java_cands.push(PathBuf::from(
         "/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home/bin/java",
@@ -1142,16 +1240,19 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     if let Ok(path_var) = std::env::var("PATH") {
         for p in std::env::split_paths(&path_var) {
             java_cands.push(p.join("java"));
+            java_cands.push(p.join("java.exe"));
         }
     }
 
     let mut ipsw_cands = Vec::new();
-    for r in &bundled_roots {
+    for r in &bundled_toolchain_roots {
         ipsw_cands.push(r.join("ipsw"));
+        ipsw_cands.push(r.join("ipsw.exe"));
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for p in std::env::split_paths(&path_var) {
             ipsw_cands.push(p.join("ipsw"));
+            ipsw_cands.push(p.join("ipsw.exe"));
         }
     }
 
@@ -1160,20 +1261,22 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     let mut cache_cands = Vec::new();
     let mut guest_cands = Vec::new();
 
-    if let Some(ws) = workspace_root {
-        let tmpl = ws.join("tools/installer/resources/templates");
+    for tmpl in &bundled_template_roots {
         launcher_cands.push(tmpl.join("harmonios-unsigned.hap"));
+        runtime_cands.push(tmpl.join("hmruntime-unsigned.hsp"));
+        cache_cands.push(tmpl.join("ioscache-template-unsigned.hsp"));
+        guest_cands.push(tmpl.join("guest-template-unsigned.hap"));
+    }
+
+    if let Some(ws) = workspace_root {
         launcher_cands.push(ws.join("harmonios/build/default/outputs/default/harmonios-default-unsigned.hap"));
         launcher_cands.push(ws.join("harmonios/build/default/outputs/default/harmonios-default-signed.hap"));
 
-        runtime_cands.push(tmpl.join("hmruntime-unsigned.hsp"));
         runtime_cands.push(ws.join("hmruntime/build/default/outputs/default/hmruntime-default-unsigned.hsp"));
         runtime_cands.push(ws.join("hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp"));
 
-        cache_cands.push(tmpl.join("ioscache-template-unsigned.hsp"));
         cache_cands.push(ws.join("ioscache/build/default/outputs/default/ioscache-default-signed.hsp"));
 
-        guest_cands.push(tmpl.join("guest-template-unsigned.hap"));
         // Also scan any built guest HAP in apps/ as reusable template
         if let Ok(rd) = fs::read_dir(ws.join("apps")) {
             let mut built: Vec<PathBuf> = rd
@@ -1393,6 +1496,115 @@ mod tests {
         assert_eq!(info.device_authorized, Some(true));
         let info2 = inspect_p7b_profile(&p, Some("OTHER-UDID")).unwrap();
         assert_eq!(info2.device_authorized, Some(false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repacks_base_hap_or_hsp_rewriting_bundle_and_stripping_target() {
+        let dir = std::env::temp_dir().join(format!("hm-base-repack-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("harmonios-unsigned.hap");
+        let dst = dir.join("harmonios-repacked.hap");
+
+        {
+            let mut zw = ZipWriter::new(File::create(&src).unwrap());
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("module.json", opts).unwrap();
+            zw.write_all(
+                br#"{"app":{"bundleName":"fun.oboard.hamintosh","versionCode":1000001},"module":{"name":"harmonios","dependencies":[{"moduleName":"hmruntime","versionCode":1000001}]}}"#,
+            )
+            .unwrap();
+            zw.start_file("pack.info", opts).unwrap();
+            zw.write_all(
+                br#"{"summary":{"app":{"bundleName":"fun.oboard.hamintosh","version":{"code":1000001}}}}"#,
+            )
+            .unwrap();
+            zw.start_file("resources/rawfile/target/leftover.bin", opts)
+                .unwrap();
+            zw.write_all(b"stale-guest-data").unwrap();
+            zw.start_file("ets/modules.abc", FileOptions::default().compression_method(CompressionMethod::Stored))
+                .unwrap();
+            zw.write_all(b"PANDA\0\0\0").unwrap();
+            zw.finish().unwrap();
+        }
+
+        repack_base_hap_or_hsp(&src, "com.example.customhost", 2000099, &dst).unwrap();
+
+        let mut zr = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
+        assert!(zr.by_name("resources/rawfile/target/leftover.bin").is_err());
+        assert!(zr.by_name("ets/modules.abc").is_ok());
+
+        let mut mj_raw = String::new();
+        zr.by_name("module.json").unwrap().read_to_string(&mut mj_raw).unwrap();
+        let mj: Value = serde_json::from_str(&mj_raw).unwrap();
+        assert_eq!(mj["app"]["bundleName"], "com.example.customhost");
+        assert_eq!(mj["app"]["versionCode"], 2000099);
+        assert_eq!(mj["module"]["dependencies"][0]["versionCode"], 2000099);
+
+        let mut pi_raw = String::new();
+        zr.by_name("pack.info").unwrap().read_to_string(&mut pi_raw).unwrap();
+        let pi: Value = serde_json::from_str(&pi_raw).unwrap();
+        assert_eq!(pi["summary"]["app"]["bundleName"], "com.example.customhost");
+        assert_eq!(pi["summary"]["app"]["version"]["code"], 2000099);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_bundled_resources_without_workspace_root() {
+        let dir = std::env::temp_dir().join(format!("hm-bundle-discover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tmpl = dir.join("templates");
+        let tc = dir.join("toolchains");
+        fs::create_dir_all(&tmpl).unwrap();
+        fs::create_dir_all(&tc).unwrap();
+
+        let hdc_name = if cfg!(windows) { "hdc.exe" } else { "hdc" };
+        fs::write(tc.join(hdc_name), b"stub-hdc").unwrap();
+        fs::write(tc.join("hap-sign-tool.jar"), b"stub-jar").unwrap();
+        fs::write(tmpl.join("harmonios-unsigned.hap"), b"stub").unwrap();
+        fs::write(tmpl.join("hmruntime-unsigned.hsp"), b"stub").unwrap();
+        fs::write(tmpl.join("ioscache-template-unsigned.hsp"), b"stub").unwrap();
+        fs::write(tmpl.join("guest-template-unsigned.hap"), b"stub").unwrap();
+
+        let prev = std::env::var_os("HARMONIOS_RESOURCES_DIR");
+        std::env::set_var("HARMONIOS_RESOURCES_DIR", &dir);
+        let found = discover_toolchain(None);
+        match prev {
+            Some(v) => std::env::set_var("HARMONIOS_RESOURCES_DIR", v),
+            None => std::env::remove_var("HARMONIOS_RESOURCES_DIR"),
+        }
+
+        assert_eq!(
+            found.hdc.as_deref(),
+            Some(tc.join(hdc_name).to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            found.hap_sign_tool_jar.as_deref(),
+            Some(tc.join("hap-sign-tool.jar").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            found.launcher_template_hap.as_deref(),
+            Some(tmpl.join("harmonios-unsigned.hap").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            found.runtime_template_hsp.as_deref(),
+            Some(tmpl.join("hmruntime-unsigned.hsp").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            found.ioscache_template_hsp.as_deref(),
+            Some(
+                tmpl.join("ioscache-template-unsigned.hsp")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(
+            found.guest_template_hap.as_deref(),
+            Some(tmpl.join("guest-template-unsigned.hap").to_string_lossy().as_ref())
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

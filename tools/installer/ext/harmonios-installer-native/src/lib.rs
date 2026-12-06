@@ -123,4 +123,42 @@ impl InstallerNative {
     pub fn clear_logs() -> bool {
         InstallerBackend::global().clear_logs()
     }
+
+    /// Open native OS file browser dialog for "app" (.ipa/.app), "firmware" (.ipsw/.dmg), or "signing" (.p12/.cer/.p7b).
+    pub fn pick_files(kind: String) -> String {
+        InstallerBackend::global().pick_files(&kind)
+    }
+
+    /// Open a web URL in default browser or reveal a local file in Finder / Explorer.
+    pub fn open_external(target: String) -> String {
+        let (ok, message) = InstallerBackend::global().open_external(&target);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Copy text (such as device UDID) to the system clipboard.
+    pub fn copy_to_clipboard(text: String) -> String {
+        let (ok, message) = InstallerBackend::global().copy_to_clipboard(&text);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Generate a fresh ECC P-256 `.p12` keystore and `.csr` via bundled `hap-sign-tool.jar` and auto-save credentials.
+    pub fn generate_signing_key_and_csr(common_name: String) -> String {
+        InstallerBackend::global().generate_signing_key_and_csr(&common_name)
+    }
+
+    /// Import one or more signing files (`.p12`/`.jks`/`.cer`/`.p7b`), auto-classify, parse `.p7b` bundleName & UDID, and persist.
+    pub fn import_signing_files(paths_json: String, udid: String) -> String {
+        InstallerBackend::global().import_signing_files(&paths_json, &udid)
+    }
+
+    /// Return the catalog of supported iOS firmware images (starting with iOS 27.0 24A437) and local cache status.
+    pub fn get_firmware_catalog() -> String {
+        InstallerBackend::global().get_firmware_catalog()
+    }
+
+    /// Unified Step-3 job: download or import an iOS IPSW/DMG, convert/extract, install onto `target`, and verify environment.
+    pub fn install_firmware(target: String, options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().start_install_firmware(&target, &options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
 }

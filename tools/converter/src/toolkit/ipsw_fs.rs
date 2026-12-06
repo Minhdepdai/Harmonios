@@ -901,6 +901,27 @@ pub struct SysrootExtractionReport {
     pub items: Vec<ResourceResolution>,
 }
 
+/// Extract a single ZIP member (such as SystemOS `.dmg` or `.dmg.aea`) from a local `.ipsw`.
+pub fn extract_ipsw_member(ipsw_path: &Path, member: &str, out_path: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let file = File::open(ipsw_path)
+        .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
+    let mut entry = zip
+        .by_name(member)
+        .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = out_path.with_extension("extracting");
+    let mut out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+    std::io::copy(&mut entry, &mut out).map_err(|e| format!("extract {member}: {e}"))?;
+    out.flush().map_err(|e| e.to_string())?;
+    drop(out);
+    std::fs::rename(&tmp, out_path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Inspect a local `.ipsw` ZIP file without extracting it to disk.
 pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
     let file = File::open(path).map_err(|e| format!("open IPSW {}: {e}", path.display()))?;

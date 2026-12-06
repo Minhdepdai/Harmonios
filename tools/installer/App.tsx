@@ -1,52 +1,43 @@
-import { Text, View, cleanup, effect, mount, signal } from "nsh";
-import {
-  ResizablePanel,
-  ResizablePanelGroup,
-  TitleBar as WindowTitleBar,
-  Toolbar,
-  ToolbarGroup,
-  ToolbarSeparator,
-} from "nsh/base";
+import { Scroll, Text, View, cleanup, effect, mount, signal } from "nsh";
+import { Button, TitleBar as WindowTitleBar } from "nsh/base";
 import { Window, isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { InstallerNative } from "harmonios-installer-native";
-import { AppsInstallTab } from "./src/components/AppsInstallTab";
-import { DeviceWizard } from "./src/components/DeviceWizard";
-import { EnvironmentTab } from "./src/components/EnvironmentTab";
-import { FirmwareTab } from "./src/components/FirmwareTab";
-import { SigningLogsTab } from "./src/components/SigningLogsTab";
-import { Icon, type IconName } from "./src/icons";
+import { StepDevice } from "./src/components/StepDevice";
+import { StepEnvironment } from "./src/components/StepEnvironment";
+import { StepFirmware } from "./src/components/StepFirmware";
+import { StepInstallMain } from "./src/components/StepInstallMain";
+import { Icon } from "./src/icons";
 import {
   createDemoEnvironment,
+  createDemoFirmwareCatalog,
   createDemoQueue,
   createDemoSigning,
   type DeviceInfo,
   type EnvironmentReport,
+  type FirmwareCatalogItem,
   type InspectedAppPackage,
   type InstalledGuestApp,
-  type InstallerTabId,
+  type InstallerStep,
   type IpswSummary,
   type JobStatus,
   type ProfileInspection,
   type SavedSigningConfig,
 } from "./src/types";
 import {
-  GBadge,
   GButton,
-  GLogo,
-  GTabs,
+  GIconButton,
   GToaster,
   colors,
   isDark,
   pushToast,
-  resizableHandleLook,
   toggleAppearance,
 } from "./src/ui";
 
-const TABS: { id: InstallerTabId; label: string; icon: IconName }[] = [
-  { id: "setup", label: "Setup & Check", icon: "activity" },
-  { id: "apps", label: "Install IPA / .app", icon: "apps" },
-  { id: "firmware", label: "iOS Firmware", icon: "cpu" },
-  { id: "signing", label: "Signing & Logs", icon: "sliders" },
+const STEPS: { id: InstallerStep; num: string; label: string }[] = [
+  { id: "device", num: "1", label: "连接设备" },
+  { id: "environment", num: "2", label: "检查环境" },
+  { id: "firmware", num: "3", label: "iOS 镜像" },
+  { id: "install", num: "4", label: "安装应用" },
 ];
 
 function safeJson<T>(raw: string, fallback: T): T {
@@ -58,29 +49,28 @@ function safeJson<T>(raw: string, fallback: T): T {
 }
 
 export function App() {
-  const screen = signal<"wizard" | "main">("wizard");
+  const step = signal<InstallerStep>("device");
   const demoMode = signal(false);
-  const activeTab = signal<InstallerTabId>("setup");
-  const sidebarOpen = signal(true);
+  const showLogsDrawer = signal(false);
 
   const devices = signal<DeviceInfo[]>([]);
-  const hdcPath = signal("auto-detect");
   const scanning = signal(false);
-  const wizardStatus = signal("");
-
   const selectedTarget = signal("");
-  const env = signal<EnvironmentReport>(createDemoEnvironment());
-  const queued = signal<InspectedAppPackage[]>([]);
-  const ipswInfo = signal<IpswSummary | null>(null);
-  const preferSimulator = signal(true);
 
+  const env = signal<EnvironmentReport>(createDemoEnvironment());
   const signing = signal<SavedSigningConfig>(createDemoSigning());
   const profile = signal<ProfileInspection | null>(null);
+  const generatedCsrPath = signal("");
+
+  const firmwareCatalog = signal<FirmwareCatalogItem[]>(createDemoFirmwareCatalog());
+  const selectedLocalIpsw = signal<IpswSummary | null>(null);
+
+  const queued = signal<InspectedAppPackage[]>([]);
 
   const job = signal<JobStatus>({
     running: false,
     kind: "idle",
-    stage: "Ready",
+    stage: "就绪",
     progress: 0,
     succeeded: null,
     error: null,
@@ -90,38 +80,31 @@ export function App() {
 
   const scanDevices = () => {
     scanning.set(true);
-    wizardStatus.set("Scanning USB and wireless HarmonyOS devices...");
     try {
       const resp = safeJson<{ hdcPath?: string; devices?: DeviceInfo[] }>(
         InstallerNative.listDevices(),
-        { hdcPath: "hdc", devices: [] },
+        { devices: [] },
       );
-      hdcPath.set(resp.hdcPath || "hdc");
-      const list = resp.devices ?? [];
-      devices.set(list);
-      wizardStatus.set(
-        list.length > 0
-          ? `Detected ${list.length} HarmonyOS device${list.length > 1 ? "s" : ""}. Click Manage to begin.`
-          : "No HarmonyOS devices found via HDC. Plug in via USB or connect wirelessly below.",
-      );
+      devices.set(resp.devices ?? []);
     } catch (err) {
-      wizardStatus.set(`HDC error: ${String(err)}`);
+      pushToast({ title: "设备扫描失败", description: String(err), tone: "error" });
     } finally {
       scanning.set(false);
     }
   };
 
-  const connectAddress = (addr: string) => {
-    const res = safeJson<{ ok?: boolean; message?: string }>(
-      InstallerNative.connectAddress(addr),
-      { ok: false, message: "invalid response" },
+  const refreshFirmwareCatalog = () => {
+    if (demoMode()) {
+      firmwareCatalog.set(createDemoFirmwareCatalog());
+      return;
+    }
+    const resp = safeJson<{ ok?: boolean; items?: FirmwareCatalogItem[] }>(
+      InstallerNative.getFirmwareCatalog(),
+      { items: createDemoFirmwareCatalog() },
     );
-    pushToast({
-      title: res.ok ? `Connected ${addr}` : `Connection failed`,
-      description: res.message,
-      tone: res.ok ? "success" : "error",
-    });
-    scanDevices();
+    if (resp.items && resp.items.length > 0) {
+      firmwareCatalog.set(resp.items);
+    }
   };
 
   const refreshEnvironment = (target?: string) => {
@@ -132,25 +115,37 @@ export function App() {
       env(),
     );
     env.set(rep);
-    const sigResp = safeJson<{ config?: SavedSigningConfig; profile?: ProfileInspection | null }>(
-      InstallerNative.getSigningConfig(rep.deviceUdid || ""),
-      {},
-    );
+    const sigResp = safeJson<{
+      config?: SavedSigningConfig;
+      profile?: ProfileInspection | null;
+    }>(InstallerNative.getSigningConfig(rep.deviceUdid || ""), {});
     if (sigResp.config) signing.set(sigResp.config);
     profile.set(sigResp.profile ?? rep.profile ?? null);
+    refreshFirmwareCatalog();
   };
 
-  const enterDevice = (dev: DeviceInfo) => {
+  const connectAddress = (addr: string) => {
+    if (demoMode()) {
+      pushToast({ title: `已连接 ${addr} (演示)`, tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.connectAddress(addr),
+      { ok: false, message: "无效响应" },
+    );
+    pushToast({
+      title: res.ok ? `已连接 ${addr}` : "无线连接失败",
+      description: res.message,
+      tone: res.ok ? "success" : "error",
+    });
+    scanDevices();
+  };
+
+  const selectDevice = (dev: DeviceInfo) => {
     demoMode.set(false);
     selectedTarget.set(dev.target);
-    screen.set("main");
-    activeTab.set("setup");
+    step.set("environment");
     refreshEnvironment(dev.target);
-    pushToast({
-      title: `Selected ${dev.model}`,
-      description: `${dev.target} · ${dev.osVersion}`,
-      tone: "info",
-    });
   };
 
   const enterDemo = () => {
@@ -158,35 +153,265 @@ export function App() {
     selectedTarget.set("demo");
     const demoEnv = createDemoEnvironment();
     env.set(demoEnv);
-    queued.set(createDemoQueue());
     signing.set(createDemoSigning());
     profile.set(demoEnv.profile);
+    firmwareCatalog.set(createDemoFirmwareCatalog());
+    queued.set(createDemoQueue());
     job.set({
       running: false,
       kind: "idle",
-      stage: "Demo Mode Ready",
+      stage: "就绪",
       progress: 100,
       succeeded: true,
       error: null,
       result: null,
       logs: [
-        { seq: 1, ts: "23:45:01", level: "info", message: "Loaded zero-DevEco standalone toolchain (Pure-Rust ELF64 + hap-sign-tool)" },
-        { seq: 2, ts: "23:45:02", level: "info", message: "Connected MRT-AL10 (Demo) · UDID authorized in debug.p7b" },
+        { seq: 1, ts: "12:00:01", level: "info", message: "已加载独立内置运行时 HAP/HSP 与零 DevEco 签名工具链" },
+        { seq: 2, ts: "12:00:02", level: "info", message: "已连接 MRT-AL10 (演示模式)" },
       ],
     });
-    screen.set("main");
-    activeTab.set("setup");
+    step.set("environment");
+  };
+
+  const copyUdid = (udid: string) => {
+    if (!udid) return;
+    if (demoMode()) {
+      pushToast({ title: "已复制设备 UDID (演示)", description: udid, tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.copyToClipboard(udid),
+      { ok: false },
+    );
+    pushToast({
+      title: res.ok ? "已复制设备 UDID" : "复制失败",
+      description: res.ok ? udid : res.message,
+      tone: res.ok ? "success" : "error",
+    });
+  };
+
+  const openExternal = (target: string) => {
+    if (demoMode()) {
+      pushToast({ title: "打开外部位置 (演示)", description: target, tone: "info" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.openExternal(target),
+      { ok: false },
+    );
+    if (!res.ok) {
+      pushToast({ title: "无法打开", description: res.message, tone: "error" });
+    }
+  };
+
+  const generateKeyAndCsr = () => {
+    if (demoMode()) {
+      generatedCsrPath.set("~/.harmonios-installer/signing/harmonios-debug.csr");
+      pushToast({
+        title: "已生成密钥库与 CSR (演示)",
+        description: "密码与别名已自动保存",
+        tone: "success",
+      });
+      return;
+    }
+    const res = safeJson<{
+      ok?: boolean;
+      csrPath?: string;
+      config?: SavedSigningConfig;
+      message?: string;
+    }>(InstallerNative.generateSigningKeyAndCsr("Harmonios Debug"), {
+      ok: false,
+      message: "生成失败",
+    });
+    if (res.ok) {
+      if (res.csrPath) generatedCsrPath.set(res.csrPath);
+      if (res.config) signing.set(res.config);
+      pushToast({
+        title: "已自动生成密钥库与 CSR",
+        description: res.csrPath || res.message,
+        tone: "success",
+      });
+      refreshEnvironment();
+    } else {
+      pushToast({ title: "生成失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const importSigningPaths = (paths: string[]) => {
+    if (paths.length === 0) return;
+    if (demoMode()) {
+      pushToast({ title: "已导入签名证书 (演示)", tone: "success" });
+      return;
+    }
+    const res = safeJson<{
+      ok?: boolean;
+      config?: SavedSigningConfig;
+      profile?: ProfileInspection | null;
+      message?: string;
+    }>(
+      InstallerNative.importSigningFiles(JSON.stringify(paths), env().deviceUdid || ""),
+      { ok: false, message: "导入失败" },
+    );
+    if (res.ok) {
+      if (res.config) signing.set(res.config);
+      if (res.profile !== undefined) profile.set(res.profile);
+      pushToast({ title: res.message || "已导入签名文件", tone: "success" });
+      refreshEnvironment();
+    } else {
+      pushToast({ title: "导入失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const pickSigningFiles = () => {
+    if (demoMode()) {
+      pushToast({ title: "已打开签名文件选择器 (演示)", tone: "info" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; cancelled?: boolean; paths?: string[]; error?: string }>(
+      InstallerNative.pickFiles("signing"),
+      { ok: false, cancelled: true },
+    );
+    if (res.ok && res.paths && res.paths.length > 0) {
+      importSigningPaths(res.paths);
+    } else if (!res.cancelled && res.error) {
+      pushToast({ title: "无法打开文件浏览器", description: res.error, tone: "error" });
+    }
+  };
+
+  const saveSigningPassword = (password: string, keyAlias: string, keyPwd: string) => {
+    if (!password) {
+      pushToast({ title: "请输入 .p12 密钥库密码", tone: "error" });
+      return;
+    }
+    const next: SavedSigningConfig = {
+      ...signing(),
+      keystorePwd: password,
+      keyPwd: keyPwd || password,
+      keyAlias: keyAlias || signing().keyAlias,
+      passwordIsDevecoEncrypted: false,
+    };
+    signing.set(next);
+    if (demoMode()) {
+      pushToast({ title: "已保存密钥密码 (演示)", tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.saveSigningConfig(JSON.stringify(next)),
+      { ok: false, message: "保存失败" },
+    );
+    pushToast({
+      title: res.ok ? "签名密码已保存" : "保存失败",
+      description: res.message,
+      tone: res.ok ? "success" : "error",
+    });
+    refreshEnvironment();
+  };
+
+  const installBaseRuntime = () => {
+    if (demoMode()) {
+      pushToast({ title: "基础运行时已就绪 (演示)", tone: "success" });
+      step.set("firmware");
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.setupEnvironment(
+        selectedTarget(),
+        JSON.stringify({ force: false, preferSimulator: true }),
+      ),
+      { ok: false, message: "启动安装失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "安装失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const installCatalogFirmware = (fw: FirmwareCatalogItem) => {
+    if (demoMode()) {
+      pushToast({
+        title: `${fw.title} (${fw.build}) 安装并校验通过 (演示)`,
+        tone: "success",
+      });
+      step.set("install");
+      return;
+    }
+    const payload = fw.localCacheReady
+      ? { useLocalCache: true, preferSimulator: true }
+      : {
+          ipswUrl: fw.ipswUrl,
+          filename: fw.filename,
+          preferSimulator: true,
+        };
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.installFirmware(selectedTarget(), JSON.stringify(payload)),
+      { ok: false, message: "启动镜像安装失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "无法开始处理镜像", description: res.message, tone: "error" });
+    }
+  };
+
+  const handleLocalFirmwarePath = (rawPath: string) => {
+    if (!rawPath) return;
+    if (demoMode()) {
+      selectedLocalIpsw.set({
+        path: rawPath,
+        productVersion: "27.0",
+        buildVersion: "24A437",
+        systemOsMember: "090-12345.dmg",
+        rootfsMember: null,
+        ramdiskMember: null,
+        fileSize: 10_500_000_000,
+      });
+      pushToast({ title: "本地镜像安装并校验通过 (演示)", tone: "success" });
+      step.set("install");
+      return;
+    }
+    if (rawPath.toLowerCase().endsWith(".ipsw")) {
+      const inspected = safeJson<{ ok?: boolean; ipsw?: IpswSummary; error?: string }>(
+        InstallerNative.inspectPackage(rawPath),
+        { ok: false },
+      );
+      if (inspected.ok && inspected.ipsw) {
+        selectedLocalIpsw.set(inspected.ipsw);
+      }
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.installFirmware(
+        selectedTarget(),
+        JSON.stringify({ localPath: rawPath, preferSimulator: true }),
+      ),
+      { ok: false, message: "启动本地镜像转换失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "镜像处理失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const pickLocalFirmware = () => {
+    if (demoMode()) {
+      handleLocalFirmwarePath("/Users/demo/Downloads/iPhone14,8_27.0_24A437_Restore.ipsw");
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; cancelled?: boolean; paths?: string[]; error?: string }>(
+      InstallerNative.pickFiles("firmware"),
+      { ok: false, cancelled: true },
+    );
+    if (res.ok && res.paths && res.paths.length > 0) {
+      handleLocalFirmwarePath(res.paths[0]);
+    } else if (!res.cancelled && res.error) {
+      pushToast({ title: "无法打开文件浏览器", description: res.error, tone: "error" });
+    }
   };
 
   const addPackagePaths = (paths: string[]) => {
     for (const raw of paths) {
       if (demoMode()) {
-        const name = raw.split("/").pop() || "DroppedApp.ipa";
+        const name = raw.split(/[\\/]/).pop() || "DroppedApp.ipa";
         const newPkg: InspectedAppPackage = {
           sourcePath: raw,
           sourceKind: name.endsWith(".app") ? "app" : "ipa",
           name: name.replace(/\.(ipa|app)$/i, ""),
-          bundleId: `demo.dropped.${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
+          bundleId: `demo.app.${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
           version: "1.0",
           minimumOs: "27.0",
           executable: "AppBinary",
@@ -203,7 +428,7 @@ export function App() {
           installable: true,
         };
         queued.set([newPkg, ...queued().filter((p) => p.sourcePath !== newPkg.sourcePath)]);
-        pushToast({ title: `Inspected ${newPkg.name}`, description: "Ready to install (Demo)", tone: "success" });
+        pushToast({ title: `已就绪：${newPkg.name}`, tone: "success" });
         continue;
       }
 
@@ -213,90 +438,82 @@ export function App() {
         package?: InspectedAppPackage;
         ipsw?: IpswSummary;
         error?: string;
-      }>(InstallerNative.inspectPackage(raw), { ok: false, error: "Invalid native response" });
+      }>(InstallerNative.inspectPackage(raw), { ok: false, error: "解析失败" });
 
       if (!res.ok) {
-        pushToast({ title: "Inspection failed", description: res.error, tone: "error" });
+        pushToast({ title: "无法解析安装包", description: res.error, tone: "error" });
         continue;
       }
       if (res.kind === "ipsw" && res.ipsw) {
-        ipswInfo.set(res.ipsw);
-        activeTab.set("firmware");
-        pushToast({
-          title: `IPSW iOS ${res.ipsw.productVersion} (${res.ipsw.buildVersion})`,
-          description: "Opened in iOS Firmware tab",
-          tone: "info",
-        });
+        selectedLocalIpsw.set(res.ipsw);
+        step.set("firmware");
+        handleLocalFirmwarePath(raw);
       } else if (res.package) {
         const pkg = res.package;
         queued.set([pkg, ...queued().filter((p) => p.sourcePath !== pkg.sourcePath)]);
-        pushToast({
-          title: pkg.installable ? `Ready: ${pkg.name}` : `Blocked: ${pkg.name}`,
-          description: pkg.installable ? `${pkg.bundleId} · ${pkg.sizeLabel}` : pkg.blockers[0],
-          tone: pkg.installable ? "success" : "error",
-        });
+        if (!pkg.installable) {
+          pushToast({
+            title: `无法安装：${pkg.name}`,
+            description: pkg.blockers[0],
+            tone: "error",
+          });
+        }
       }
     }
   };
 
-  const runSetup = (force: boolean) => {
+  const pickAppFiles = () => {
     if (demoMode()) {
-      pushToast({ title: "Base environment verified (Demo)", tone: "success" });
+      addPackagePaths(["/Users/demo/Downloads/DemoSwiftUI.ipa"]);
       return;
     }
-    const res = safeJson<{ ok?: boolean; message?: string }>(
-      InstallerNative.setupEnvironment(
-        selectedTarget(),
-        JSON.stringify({ force, preferSimulator: preferSimulator() }),
-      ),
-      { ok: false, message: "unknown error" },
+    const res = safeJson<{ ok?: boolean; cancelled?: boolean; paths?: string[]; error?: string }>(
+      InstallerNative.pickFiles("app"),
+      { ok: false, cancelled: true },
     );
-    pushToast({
-      title: res.ok ? "Environment setup started" : "Setup could not start",
-      description: res.message,
-      tone: res.ok ? "info" : "error",
-    });
+    if (res.ok && res.paths && res.paths.length > 0) {
+      addPackagePaths(res.paths);
+    } else if (!res.cancelled && res.error) {
+      pushToast({ title: "无法打开文件浏览器", description: res.error, tone: "error" });
+    }
   };
 
-  const installQueued = (pkg: InspectedAppPackage, launchAfter: boolean) => {
+  const installQueued = (pkg: InspectedAppPackage) => {
     if (demoMode()) {
-      const next: InstalledGuestApp = {
+      const nextApp: InstalledGuestApp = {
         name: pkg.name,
         bundleId: pkg.bundleId,
-        moduleName: `guest_demo_${pkg.sha256.slice(0, 8)}`,
-        abilityName: `Guest_${pkg.sha256.slice(0, 8)}Ability`,
+        moduleName: `guest_${pkg.name.toLowerCase().replace(/[^a-z0-9]/g, "_")}_demo`,
+        abilityName: "Guest_demoAbility",
         version: pkg.version,
       };
-      const cur = env();
       env.set({
-        ...cur,
-        installedApps: [next, ...cur.installedApps.filter((a) => a.bundleId !== pkg.bundleId)],
+        ...env(),
+        installedApps: [
+          nextApp,
+          ...env().installedApps.filter((a) => a.bundleId !== nextApp.bundleId),
+        ],
       });
-      pushToast({
-        title: `Installed ${pkg.name} (Demo)`,
-        description: "Pure-Rust ELF64 + template HAP repacked",
-        tone: "success",
-      });
+      queued.set(queued().filter((p) => p.sourcePath !== pkg.sourcePath));
+      pushToast({ title: `已安装并打开 ${pkg.name} (演示)`, tone: "success" });
       return;
     }
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installPackage(
         selectedTarget(),
         pkg.sourcePath,
-        JSON.stringify({ launch: launchAfter }),
+        JSON.stringify({ launchAfter: true }),
       ),
-      { ok: false, message: "unknown error" },
+      { ok: false, message: "启动安装失败" },
     );
-    pushToast({
-      title: res.ok ? `Installing ${pkg.name}...` : "Install failed to start",
-      description: res.message,
-      tone: res.ok ? "info" : "error",
-    });
+    if (!res.ok) {
+      pushToast({ title: "安装失败", description: res.message, tone: "error" });
+    }
   };
 
   const launchInstalled = (app: InstalledGuestApp) => {
     if (demoMode()) {
-      pushToast({ title: `Launched ${app.name} (Demo)`, tone: "success" });
+      pushToast({ title: `正在手机上打开 ${app.name} (演示)`, tone: "success" });
       return;
     }
     const res = safeJson<{ ok?: boolean; message?: string }>(
@@ -304,20 +521,19 @@ export function App() {
       { ok: false },
     );
     pushToast({
-      title: res.ok ? `Launched ${app.name}` : `Launch failed`,
-      description: res.message,
+      title: res.ok ? `已启动 ${app.name}` : "启动失败",
+      description: res.ok ? undefined : res.message,
       tone: res.ok ? "success" : "error",
     });
   };
 
   const uninstallInstalled = (app: InstalledGuestApp) => {
     if (demoMode()) {
-      const cur = env();
       env.set({
-        ...cur,
-        installedApps: cur.installedApps.filter((a) => a.moduleName !== app.moduleName),
+        ...env(),
+        installedApps: env().installedApps.filter((a) => a.moduleName !== app.moduleName),
       });
-      pushToast({ title: `Uninstalled ${app.name} (Demo)`, tone: "info" });
+      pushToast({ title: `已卸载 ${app.name}`, tone: "info" });
       return;
     }
     const res = safeJson<{ ok?: boolean; message?: string }>(
@@ -325,306 +541,281 @@ export function App() {
       { ok: false },
     );
     pushToast({
-      title: res.ok ? `Uninstalled ${app.name}` : `Uninstall failed`,
-      description: res.message,
+      title: res.ok ? `已卸载 ${app.name}` : "卸载失败",
+      description: res.ok ? undefined : res.message,
       tone: res.ok ? "success" : "error",
     });
     refreshEnvironment();
   };
 
-  const stopHost = () => {
-    if (demoMode()) {
-      pushToast({ title: "Stopped host process (Demo)", tone: "info" });
-      return;
-    }
-    const res = safeJson<{ ok?: boolean; message?: string }>(
-      InstallerNative.stopHost(selectedTarget()),
-      { ok: false },
-    );
-    pushToast({
-      title: res.ok ? "Host stopped" : "Stop failed",
-      description: res.message,
-      tone: res.ok ? "info" : "error",
-    });
-  };
-
-  const saveSigning = (cfg: SavedSigningConfig) => {
-    signing.set(cfg);
-    if (demoMode()) {
-      pushToast({ title: "Signing configuration saved (Demo)", tone: "success" });
-      return;
-    }
-    const res = safeJson<{ ok?: boolean; message?: string }>(
-      InstallerNative.saveSigningConfig(JSON.stringify(cfg)),
-      { ok: false },
-    );
-    pushToast({
-      title: res.ok ? "Signing saved" : "Save failed",
-      description: res.message,
-      tone: res.ok ? "success" : "error",
-    });
-    refreshEnvironment();
-  };
-
+  // Initial device scan
   effect(() => {
-    if (screen() !== "main" || demoMode()) return;
-    let wasRunning = false;
-    const timer = setInterval(() => {
+    scanDevices();
+  });
+
+  // Poll background job progress & auto-advance after Step 3 verification succeeds
+  let wasRunning = false;
+  let lastJobKind = "";
+  effect(() => {
+    const id = setInterval(() => {
+      if (demoMode()) return;
       const st = safeJson<JobStatus>(InstallerNative.getJobStatus(), job());
       job.set(st);
-      if (wasRunning && !st.running) {
+      if (st.running) {
+        wasRunning = true;
+        lastJobKind = st.kind;
+      } else if (wasRunning) {
+        wasRunning = false;
         refreshEnvironment();
-        pushToast({
-          title: st.succeeded ? st.stage : `Failed: ${st.stage}`,
-          description: st.error || undefined,
-          tone: st.succeeded ? "success" : "error",
-        });
+        if (st.succeeded) {
+          pushToast({ title: st.stage || "操作完成", tone: "success" });
+          if (lastJobKind === "install-firmware") {
+            step.set("install");
+          } else if (lastJobKind === "install-app") {
+            queued.set([]);
+          }
+        } else if (st.error) {
+          pushToast({ title: st.stage || "执行失败", description: st.error, tone: "error" });
+        }
       }
-      wasRunning = st.running;
-    }, 650);
-    cleanup(() => clearInterval(timer));
+    }, 600);
+    cleanup(() => clearInterval(id));
   });
 
-  effect(() => {
-    if (screen() === "wizard") {
-      scanDevices();
-    }
-  });
+  const stepIndex = (id: InstallerStep) => STEPS.findIndex((s) => s.id === id);
 
-  const barMetrics = () => (hasWindow ? titleBar() : { height: 44, left: 0, right: 0 });
+  const canJumpTo = (targetStep: InstallerStep) => {
+    if (targetStep === "device") return true;
+    return Boolean(selectedTarget());
+  };
+
+  const firmwareReady = () => {
+    const checks = env().deviceChecks;
+    const has = (id: string) => checks.find((c) => c.id === id)?.ok ?? false;
+    return has("dev-ioscache") && has("dev-datapack") && has("dev-resources");
+  };
+
+  const titleBarContent = () => (
+    <View
+      style={{ height: (hasWindow ? titleBar().height : 0) || 44 }}
+      class="flex-1 flex-row items-center justify-between px-3 gap-3"
+    >
+      <View class="flex-row items-center gap-4">
+        <Text class="text-sm font-semibold text-foreground">Harmonios Installer</Text>
+
+        {/* Minimal 4-step indicator */}
+        <View class="flex-row items-center gap-1">
+          <Each of={STEPS}>
+            {(item) => {
+              const s = item();
+              return (
+                <Button
+                  testID={`step-nav-${s.id}`}
+                  disabled={!canJumpTo(s.id)}
+                  onPress={() => {
+                    if (canJumpTo(s.id)) step.set(s.id);
+                  }}
+                  style={{
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 6,
+                    backgroundColor: step() === s.id ? colors.inset : "transparent",
+                  }}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Text
+                      style={{
+                        fontSize: 11,
+                        fontWeight:
+                          step() === s.id || stepIndex(s.id) < stepIndex(step())
+                            ? "600"
+                            : "400",
+                        color:
+                          step() === s.id
+                            ? colors.accent
+                            : stepIndex(s.id) < stepIndex(step())
+                              ? colors.up
+                              : colors.muted,
+                      }}
+                    >
+                      {s.num}. {s.label}
+                    </Text>
+                  </View>
+                </Button>
+              );
+            }}
+          </Each>
+        </View>
+      </View>
+
+      <View class="flex-row items-center gap-1.5">
+        <If when={Boolean(selectedTarget())}>
+          <GButton
+            testID="btn-switch-device"
+            label={env().deviceModel || selectedTarget()}
+            icon="mobile"
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              step.set("device");
+              scanDevices();
+            }}
+          />
+        </If>
+        <GIconButton
+          testID="btn-toggle-logs"
+          icon="terminal"
+          label="运行日志"
+          on={showLogsDrawer()}
+          onPress={() => showLogsDrawer.set(!showLogsDrawer())}
+        />
+        <GIconButton
+          testID="btn-toggle-theme"
+          icon={isDark() ? "sun" : "moon"}
+          label={isDark() ? "浅色模式" : "深色模式"}
+          onPress={toggleAppearance}
+        />
+      </View>
+    </View>
+  );
 
   const renderBody = () => (
     <View class="flex-1 bg-background">
-      <WindowTitleBar
-        class="flex-row items-center justify-between border-b border-border bg-sidebar px-3"
-        style={{ height: Math.max(44, barMetrics().height) }}
-      >
-        <View
-          class="flex-row items-center gap-2.5"
-          style={{ paddingLeft: barMetrics().left > 0 ? barMetrics().left + 6 : 4 }}
-        >
-          <GLogo size={20} />
-          <Text class="text-xs font-bold text-foreground">Harmonios Installer</Text>
-          <If when={screen() === "main"}>
-            <GBadge
-              label={demoMode() ? "Demo Mode" : env().deviceModel || selectedTarget()}
-              tone={demoMode() ? "info" : "up"}
-              dot={true}
-            />
-          </If>
-        </View>
-
-        <Toolbar class="flex-row items-center gap-1.5">
-          <If when={screen() === "main"}>
-            <ToolbarGroup class="flex-row items-center gap-1.5">
-              <GButton
-                label={sidebarOpen() ? "Hide Nav" : "Show Nav"}
-                icon="sidebar"
-                variant="ghost"
-                onPress={() => sidebarOpen.set(!sidebarOpen())}
-              />
-              <GButton
-                label="Switch Device"
-                icon="switch-device"
-                variant="secondary"
-                onPress={() => screen.set("wizard")}
-              />
-              <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
-            </ToolbarGroup>
-          </If>
-          <GButton
-            label={isDark() ? "Light" : "Dark"}
-            icon={isDark() ? "sun" : "moon"}
-            variant="ghost"
-            onPress={toggleAppearance}
-          />
-        </Toolbar>
-      </WindowTitleBar>
-
       <If
-        when={screen() === "wizard"}
+        when={hasWindow}
         else={
-          <View class="flex-1">
-            <ResizablePanelGroup
-              axis="horizontal"
-              class="flex-1"
-              {...resizableHandleLook("horizontal")}
-            >
-              <ResizablePanel
-                size={220}
-                minSize={180}
-                maxSize={280}
-                fixed={true}
-                visible={sidebarOpen()}
-              >
-                <View
-                  testID="installer-sidebar"
-                  class="flex-1 bg-sidebar border-r border-border p-3 gap-1.5"
-                >
-                  <Text class="text-[10px] font-bold uppercase tracking-wider text-muted-foreground px-2 pb-1">
-                    Workflow
-                  </Text>
-                  <Each of={TABS} key={(t) => t.id}>
-                    {(tab) => {
-                      const active = () => activeTab() === tab().id;
-                      return (
-                        <View
-                          class={`flex-row items-center gap-2.5 rounded-lg px-2.5 py-2 hover:bg-hover ${
-                            active() ? "bg-sidebar-accent border border-border" : ""
-                          }`}
-                          onPress={() => activeTab.set(tab().id)}
-                        >
-                          <Icon
-                            name={tab().icon}
-                            size={14}
-                            tint={active() ? colors.accent : colors.muted}
-                          />
-                          <Text
-                            class={`text-xs ${
-                              active()
-                                ? "font-semibold text-foreground"
-                                : "text-muted-foreground"
-                            }`}
-                          >
-                            {tab().label}
-                          </Text>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
-              </ResizablePanel>
-
-              <ResizablePanel minSize={480}>
-                <View class="flex-1 bg-background">
-                  <View
-                    testID="installer-tabs"
-                    class="flex-row items-center justify-between border-b border-border bg-card px-4 py-2"
-                  >
-                    <GTabs
-                      active={activeTab}
-                      onSelect={(id) => activeTab.set(id)}
-                      items={TABS}
-                    />
-                    <If when={job().running}>
-                      <GBadge
-                        label={`${job().stage} (${job().progress}%)`}
-                        tone="info"
-                        dot={true}
-                        pulse={true}
-                      />
-                    </If>
-                  </View>
-
-                  <If when={activeTab() === "setup"}>
-                    <EnvironmentTab
-                      env={env}
-                      job={job}
-                      preferSimulator={preferSimulator}
-                      onTogglePreferSimulator={(v) => preferSimulator.set(v)}
-                      onRefreshEnv={() => refreshEnvironment()}
-                      onRunSetup={runSetup}
-                      onGoToApps={() => activeTab.set("apps")}
-                      onGoToSigning={() => activeTab.set("signing")}
-                    />
-                  </If>
-
-                  <If when={activeTab() === "apps"}>
-                    <AppsInstallTab
-                      queued={queued}
-                      installed={() => env().installedApps}
-                      job={job}
-                      onAddPaths={addPackagePaths}
-                      onRemoveQueued={(src) =>
-                        queued.set(queued().filter((p) => p.sourcePath !== src))
-                      }
-                      onInstallQueued={installQueued}
-                      onRefreshInstalled={() => refreshEnvironment()}
-                      onLaunchInstalled={launchInstalled}
-                      onUninstallInstalled={uninstallInstalled}
-                      onStopHost={stopHost}
-                    />
-                  </If>
-
-                  <If when={activeTab() === "firmware"}>
-                    <FirmwareTab
-                      env={env}
-                      job={job}
-                      preferSimulator={preferSimulator}
-                      onTogglePreferSimulator={(v) => preferSimulator.set(v)}
-                      ipswInfo={ipswInfo}
-                      onInspectIpsw={(p) => addPackagePaths([p])}
-                      onExtractFirmware={(dmgPath, extractCache, prefSim) => {
-                        if (demoMode()) {
-                          pushToast({
-                            title: "Extracted IPSW via Pure-Rust APFS (Demo)",
-                            tone: "success",
-                          });
-                          return;
-                        }
-                        const res = safeJson<{ ok?: boolean; message?: string }>(
-                          InstallerNative.extractFirmware(
-                            JSON.stringify({
-                              dmgPath,
-                              extractCache,
-                              preferSimulator: prefSim,
-                            }),
-                          ),
-                          { ok: false },
-                        );
-                        pushToast({
-                          title: res.ok ? "Extraction started" : "Extraction error",
-                          description: res.message,
-                          tone: res.ok ? "info" : "error",
-                        });
-                      }}
-                      onDownloadMember={(url, member, outPath) => {
-                        if (demoMode()) {
-                          pushToast({ title: "Range download started (Demo)", tone: "info" });
-                          return;
-                        }
-                        const res = safeJson<{ ok?: boolean; message?: string }>(
-                          InstallerNative.downloadIpswMember(url, member, outPath),
-                          { ok: false },
-                        );
-                        pushToast({
-                          title: res.ok ? "Download started" : "Download error",
-                          description: res.message,
-                          tone: res.ok ? "info" : "error",
-                        });
-                      }}
-                    />
-                  </If>
-
-                  <If when={activeTab() === "signing"}>
-                    <SigningLogsTab
-                      env={env}
-                      signing={signing}
-                      profile={profile}
-                      job={job}
-                      onSaveSigning={saveSigning}
-                      onClearLogs={() => {
-                        if (!demoMode()) InstallerNative.clearLogs();
-                        job.set({ ...job(), logs: [] });
-                      }}
-                    />
-                  </If>
-                </View>
-              </ResizablePanel>
-            </ResizablePanelGroup>
+          <View class="border-b border-line bg-background flex-row items-center">
+            {titleBarContent()}
           </View>
         }
       >
-        <DeviceWizard
-          devices={devices}
-          scanning={scanning}
-          hdcPath={hdcPath}
-          statusMessage={wizardStatus}
-          onRefresh={scanDevices}
-          onConnectAddress={connectAddress}
-          onSelectDevice={enterDevice}
-          onOpenDemo={enterDemo}
-        />
+        <WindowTitleBar class="border-b border-line bg-background">
+          {titleBarContent()}
+        </WindowTitleBar>
+      </If>
+
+      <View class="flex-1">
+        <If when={step() === "device"}>
+          <StepDevice
+            devices={devices}
+            scanning={scanning}
+            onRefresh={scanDevices}
+            onSelectDevice={selectDevice}
+            onConnectAddress={connectAddress}
+            onEnterDemo={enterDemo}
+          />
+        </If>
+
+        <If when={step() === "environment"}>
+          <StepEnvironment
+            env={env}
+            signing={signing}
+            profile={profile}
+            job={job}
+            generatedCsrPath={generatedCsrPath}
+            onRefresh={() => refreshEnvironment()}
+            onCopyUdid={copyUdid}
+            onOpenExternal={openExternal}
+            onGenerateKeyAndCsr={generateKeyAndCsr}
+            onPickSigningFiles={pickSigningFiles}
+            onImportSigningPaths={importSigningPaths}
+            onSaveSigningPassword={saveSigningPassword}
+            onInstallBaseRuntime={installBaseRuntime}
+            onGoFirmware={() => {
+              refreshFirmwareCatalog();
+              step.set("firmware");
+            }}
+            onGoInstall={() => step.set("install")}
+          />
+        </If>
+
+        <If when={step() === "firmware"}>
+          <StepFirmware
+            catalog={firmwareCatalog}
+            selectedLocalIpsw={selectedLocalIpsw}
+            job={job}
+            onSelectCatalogItem={installCatalogFirmware}
+            onPickLocalFirmware={pickLocalFirmware}
+            onDropLocalFirmware={handleLocalFirmwarePath}
+            onSkipToInstall={() => step.set("install")}
+            canSkip={firmwareReady}
+          />
+        </If>
+
+        <If when={step() === "install"}>
+          <StepInstallMain
+            queued={queued}
+            installed={() => env().installedApps}
+            job={job}
+            onPickAppFiles={pickAppFiles}
+            onAddPaths={addPackagePaths}
+            onRemoveQueued={(src) => queued.set(queued().filter((p) => p.sourcePath !== src))}
+            onInstallQueued={installQueued}
+            onLaunchInstalled={launchInstalled}
+            onUninstallInstalled={uninstallInstalled}
+          />
+        </If>
+      </View>
+
+      {/* Optional lightweight logs footer drawer (hidden by default) */}
+      <If when={showLogsDrawer()}>
+        <View
+          class="border-t border-line bg-inset px-4 py-3 gap-2"
+          style={{ height: 170 }}
+        >
+          <View class="flex-row items-center justify-between">
+            <View class="flex-row items-center gap-2">
+              <Icon name="terminal" size={13} tint={colors.muted} />
+              <Text class="text-xs font-semibold text-foreground">
+                运行日志（{job().logs.length}）
+              </Text>
+            </View>
+            <View class="flex-row items-center gap-1">
+              <GButton
+                label="清空"
+                variant="ghost"
+                size="sm"
+                onPress={() => {
+                  if (!demoMode()) InstallerNative.clearLogs();
+                  job.set({ ...job(), logs: [] });
+                }}
+              />
+              <GIconButton
+                icon="close"
+                label="关闭日志"
+                onPress={() => showLogsDrawer.set(false)}
+              />
+            </View>
+          </View>
+          <Scroll class="flex-1" contentClass="gap-1">
+            <If
+              when={job().logs.length > 0}
+              else={
+                <Text class="text-[11px] text-muted-foreground font-mono">
+                  暂无日志输出
+                </Text>
+              }
+            >
+              <Each of={job().logs}>
+                {(line) => (
+                  <Text
+                    class="text-[11px] font-mono"
+                    style={{
+                      color:
+                        line().level === "error"
+                          ? colors.danger
+                          : line().level === "warn"
+                            ? colors.warn
+                            : colors.muted,
+                    }}
+                  >
+                    [{line().ts}] {line().message}
+                  </Text>
+                )}
+              </Each>
+            </If>
+          </Scroll>
+        </View>
       </If>
 
       <GToaster />
@@ -636,8 +827,8 @@ export function App() {
       <Window
         id="main"
         title="Harmonios Installer"
-        defaultSize={{ width: 1240, height: 820 }}
-        minSize={{ width: 920, height: 640 }}
+        defaultSize={{ width: 840, height: 640 }}
+        minSize={{ width: 660, height: 500 }}
         titleBar={{ style: "hidden", height: 44 }}
       >
         {renderBody()}

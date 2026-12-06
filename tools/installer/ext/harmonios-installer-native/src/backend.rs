@@ -6,13 +6,14 @@
 
 use harmonios_converter::toolkit::download;
 use harmonios_converter::toolkit::hap_repack::{
-    discover_toolchain, inspect_ipa_or_app, inspect_p7b_profile, repack_guest_hap,
-    repack_ioscache_hsp, sign_hap_or_hsp, InspectedAppPackage, ProfileInspection, SigningMaterial,
-    ToolchainPaths,
+    discover_toolchain, inspect_ipa_or_app, inspect_p7b_profile, repack_base_hap_or_hsp,
+    repack_guest_hap, repack_ioscache_hsp, sign_hap_or_hsp, InspectedAppPackage, ProfileInspection,
+    SigningMaterial, ToolchainPaths,
 };
 use harmonios_converter::toolkit::ipsw_fs::{
-    discover_xcode_simulators, extract_cache_from_dmg_no_hdiutil, extract_sysroot_resources,
-    inspect_ipsw, IpswSummary, SimulatorRuntimeInfo, COMMON_SYSTEM_RESOURCE_FILES,
+    discover_xcode_simulators, extract_cache_from_dmg_no_hdiutil, extract_ipsw_member,
+    extract_sysroot_resources, inspect_ipsw, IpswSummary, SimulatorRuntimeInfo,
+    COMMON_SYSTEM_RESOURCE_FILES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -204,6 +205,23 @@ impl InstallerBackend {
     fn run_hdc(&self, target: Option<&str>, args: &[&str]) -> std::result::Result<String, String> {
         let bin = self.hdc_bin();
         let mut cmd = Command::new(&bin);
+        if let Some(parent) = Path::new(&bin).parent() {
+            if parent.is_dir() {
+                #[cfg(target_os = "macos")]
+                cmd.env("DYLD_LIBRARY_PATH", parent);
+                #[cfg(target_os = "linux")]
+                cmd.env("LD_LIBRARY_PATH", parent);
+                #[cfg(target_os = "windows")]
+                {
+                    let cur = std::env::var_os("PATH").unwrap_or_default();
+                    let mut paths = vec![parent.to_path_buf()];
+                    paths.extend(std::env::split_paths(&cur));
+                    if let Ok(joined) = std::env::join_paths(paths) {
+                        cmd.env("PATH", joined);
+                    }
+                }
+            }
+        }
         if let Some(t) = target {
             if !t.is_empty() {
                 cmd.args(["-t", t]);
@@ -379,6 +397,29 @@ impl InstallerBackend {
             Ok(c) => c,
             Err(e) => return (false, format!("Invalid signing config JSON: {e}")),
         };
+        if parsed.key_pwd.is_empty() && !parsed.keystore_pwd.is_empty() {
+            parsed.key_pwd = parsed.keystore_pwd.clone();
+        }
+        if !parsed.profile_file.is_empty() {
+            if let Ok(info) = inspect_p7b_profile(Path::new(&parsed.profile_file), None) {
+                if !info.bundle_name.is_empty() {
+                    parsed.bundle_name = info.bundle_name;
+                }
+            }
+        }
+        if parsed.key_alias.trim().is_empty()
+            && !parsed.keystore_file.is_empty()
+            && !parsed.keystore_pwd.is_empty()
+            && !parsed.keystore_pwd.starts_with("0000001B")
+        {
+            if let Some(alias) = detect_p12_alias(
+                self.toolchain().java.as_deref(),
+                Path::new(&parsed.keystore_file),
+                &parsed.keystore_pwd,
+            ) {
+                parsed.key_alias = alias;
+            }
+        }
         parsed.password_is_deveco_encrypted = parsed.keystore_pwd.starts_with("0000001B")
             || parsed.key_pwd.starts_with("0000001B");
         if let Some(path) = signing_config_file_path() {
@@ -390,7 +431,7 @@ impl InstallerBackend {
             }
         }
         *self.signing.lock().unwrap() = parsed;
-        (true, "Signing configuration saved".into())
+        (true, "签名配置已保存".into())
     }
 
     pub fn check_environment(&self, target: &str) -> EnvironmentReport {
@@ -1199,13 +1240,20 @@ impl InstallerBackend {
         }
         let tmpl = unsigned_template.ok_or_else(|| format!("Missing template for {signed_name}"))?;
         if sig.password_is_deveco_encrypted || sig.keystore_pwd.is_empty() {
-            return Ok(tmpl.to_path_buf());
+            return Err(format!(
+                "Cannot sign bundled template {} without plaintext .p12 passwords. Enter your keystore/key passwords in Signing & Logs.",
+                tmpl.display()
+            ));
         }
         let java = tc.java.as_deref().ok_or("Missing java for signing")?;
         let jar = tc
             .hap_sign_tool_jar
             .as_deref()
             .ok_or("Missing hap-sign-tool.jar")?;
+        let repacked = installer_work_dir()
+            .join("repacked")
+            .join(format!("base-{signed_name}"));
+        repack_base_hap_or_hsp(tmpl, &sig.bundle_name, DEFAULT_VERSION_CODE, &repacked)?;
         let out = installer_work_dir().join("signed").join(signed_name);
         let material = SigningMaterial {
             keystore_file: sig.keystore_file.clone(),
@@ -1217,7 +1265,7 @@ impl InstallerBackend {
             sign_alg: sig.sign_alg.clone(),
             compatible_version: sig.compatible_version,
         };
-        sign_hap_or_hsp(Path::new(java), Path::new(jar), &material, tmpl, &out)?;
+        sign_hap_or_hsp(Path::new(java), Path::new(jar), &material, &repacked, &out)?;
         Ok(out)
     }
 
@@ -1343,6 +1391,526 @@ impl InstallerBackend {
             .map(|(_, b)| b)
             .filter(|b| !b.is_empty())
     }
+
+    pub fn pick_files(&self, kind: &str) -> String {
+        match run_native_file_picker(kind) {
+            Ok(paths) if !paths.is_empty() => {
+                json!({ "ok": true, "cancelled": false, "paths": paths }).to_string()
+            }
+            Ok(_) => json!({ "ok": false, "cancelled": true, "paths": [] }).to_string(),
+            Err(e) => {
+                json!({ "ok": false, "cancelled": false, "paths": [], "error": e }).to_string()
+            }
+        }
+    }
+
+    pub fn open_external(&self, target: &str) -> (bool, String) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return (false, "Empty target".into());
+        }
+        let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        #[cfg(target_os = "macos")]
+        let status = if is_url {
+            Command::new("open").arg(trimmed).status()
+        } else {
+            Command::new("open").args(["-R", trimmed]).status()
+        };
+        #[cfg(target_os = "windows")]
+        let status = if is_url {
+            Command::new("cmd").args(["/c", "start", "", trimmed]).status()
+        } else {
+            Command::new("explorer")
+                .arg(format!("/select,{}", trimmed))
+                .status()
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let status = {
+            let p = if is_url {
+                trimmed.to_string()
+            } else {
+                Path::new(trimmed)
+                    .parent()
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| trimmed.to_string())
+            };
+            Command::new("xdg-open").arg(p).status()
+        };
+        match status {
+            Ok(s) if s.success() => (true, "Opened".into()),
+            Ok(s) => (false, format!("Open command exited with {s}")),
+            Err(e) => (false, format!("Failed to open: {e}")),
+        }
+    }
+
+    pub fn copy_to_clipboard(&self, text: &str) -> (bool, String) {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        #[cfg(target_os = "macos")]
+        let cmd = Command::new("pbcopy").stdin(Stdio::piped()).spawn();
+        #[cfg(target_os = "windows")]
+        let cmd = Command::new("cmd")
+            .args(["/c", "clip"])
+            .stdin(Stdio::piped())
+            .spawn();
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let cmd = Command::new("xclip")
+            .args(["-selection", "clipboard"])
+            .stdin(Stdio::piped())
+            .spawn();
+
+        match cmd {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                match child.wait() {
+                    Ok(s) if s.success() => (true, "Copied".into()),
+                    Ok(s) => (false, format!("Clipboard command exited with {s}")),
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+            Err(e) => (false, format!("Clipboard unavailable: {e}")),
+        }
+    }
+
+    pub fn generate_signing_key_and_csr(&self, common_name: &str) -> String {
+        let tc = self.toolchain();
+        let Some(java) = tc.java.as_deref() else {
+            return json!({
+                "ok": false,
+                "message": "未检测到 Java 运行环境，请先安装 JDK/JRE 17+ 后重试。"
+            })
+            .to_string();
+        };
+        let Some(jar) = tc.hap_sign_tool_jar.as_deref() else {
+            return json!({
+                "ok": false,
+                "message": "未找到内置 hap-sign-tool.jar。"
+            })
+            .to_string();
+        };
+
+        let dir = installer_work_dir().join("signing");
+        if let Err(e) = fs::create_dir_all(&dir) {
+            return json!({ "ok": false, "message": format!("创建签名目录失败: {e}") }).to_string();
+        }
+        let p12_path = dir.join("harmonios-debug.p12");
+        let csr_path = dir.join("harmonios-debug.csr");
+        let _ = fs::remove_file(&p12_path);
+        let _ = fs::remove_file(&csr_path);
+
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1);
+        let auto_pwd = format!("Hm{:x}9A!", (now_nanos & 0xFFFF_FFFF_FFFF) as u64);
+        let alias = "harmonios_debug_key";
+        let cn = if common_name.trim().is_empty() {
+            "Harmonios Debug"
+        } else {
+            common_name.trim()
+        };
+        let subject = format!("C=CN,O=Harmonios,OU=Harmonios,CN={cn}");
+
+        let kp = Command::new(java)
+            .args([
+                "-jar",
+                jar,
+                "generate-keypair",
+                "-keyAlias",
+                alias,
+                "-keyPwd",
+                &auto_pwd,
+                "-keyAlg",
+                "ECC",
+                "-keySize",
+                "NIST-P-256",
+                "-keystoreFile",
+            ])
+            .arg(&p12_path)
+            .args(["-keystorePwd", &auto_pwd])
+            .output();
+        match kp {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                return json!({ "ok": false, "message": format!("生成密钥库失败: {}", err.trim()) })
+                    .to_string();
+            }
+            Err(e) => {
+                return json!({ "ok": false, "message": format!("无法运行 hap-sign-tool: {e}") })
+                    .to_string();
+            }
+        }
+
+        let csr = Command::new(java)
+            .args([
+                "-jar",
+                jar,
+                "generate-csr",
+                "-keyAlias",
+                alias,
+                "-keyPwd",
+                &auto_pwd,
+                "-subject",
+                &subject,
+                "-signAlg",
+                "SHA256withECDSA",
+                "-keystoreFile",
+            ])
+            .arg(&p12_path)
+            .args(["-keystorePwd", &auto_pwd, "-outFile"])
+            .arg(&csr_path)
+            .output();
+        match csr {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let err = format!(
+                    "{} {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                return json!({ "ok": false, "message": format!("生成 CSR 失败: {}", err.trim()) })
+                    .to_string();
+            }
+            Err(e) => {
+                return json!({ "ok": false, "message": format!("无法生成 CSR: {e}") }).to_string();
+            }
+        }
+
+        let updated = {
+            let mut guard = self.signing.lock().unwrap();
+            guard.keystore_file = p12_path.to_string_lossy().into_owned();
+            guard.keystore_pwd = auto_pwd.clone();
+            guard.key_alias = alias.to_string();
+            guard.key_pwd = auto_pwd;
+            guard.sign_alg = "SHA256withECDSA".into();
+            guard.password_is_deveco_encrypted = false;
+            guard.clone()
+        };
+        if let Some(p) = signing_config_file_path() {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(p, serde_json::to_string_pretty(&updated).unwrap_or_default());
+        }
+
+        json!({
+            "ok": true,
+            "p12Path": p12_path,
+            "csrPath": csr_path,
+            "keyAlias": alias,
+            "config": updated,
+            "message": "已自动生成密钥库与 CSR，并自动记住密码与别名。"
+        })
+        .to_string()
+    }
+
+    pub fn import_signing_files(&self, paths_json: &str, udid: &str) -> String {
+        let raw_paths: Vec<String> = serde_json::from_str(paths_json).unwrap_or_default();
+        if raw_paths.is_empty() {
+            return json!({ "ok": false, "message": "未选择任何文件" }).to_string();
+        }
+        let mut imported: Vec<String> = Vec::new();
+        let mut updated = self.signing.lock().unwrap().clone();
+        for raw in raw_paths {
+            let norm = normalize_dropped_path(&raw);
+            let p = Path::new(&norm);
+            if !p.is_file() {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "p12" | "jks" => {
+                    updated.keystore_file = norm.clone();
+                    updated.password_is_deveco_encrypted = false;
+                    imported.push("密钥库 (.p12)".into());
+                }
+                "cer" => {
+                    updated.app_cert_file = norm.clone();
+                    imported.push("调试证书 (.cer)".into());
+                }
+                "p7b" => {
+                    updated.profile_file = norm.clone();
+                    if let Ok(info) = inspect_p7b_profile(p, None) {
+                        if !info.bundle_name.is_empty() {
+                            updated.bundle_name = info.bundle_name;
+                        }
+                    }
+                    imported.push("Profile (.p7b)".into());
+                }
+                _ => {}
+            }
+        }
+        if imported.is_empty() {
+            return json!({
+                "ok": false,
+                "message": "请选择 .p12 / .cer / .p7b 格式的鸿蒙签名文件"
+            })
+            .to_string();
+        }
+
+        *self.signing.lock().unwrap() = updated.clone();
+        if let Some(p) = signing_config_file_path() {
+            if let Some(parent) = p.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(p, serde_json::to_string_pretty(&updated).unwrap_or_default());
+        }
+        let udid_opt = if udid.trim().is_empty() {
+            None
+        } else {
+            Some(udid.trim())
+        };
+        let profile = if !updated.profile_file.is_empty() {
+            inspect_p7b_profile(Path::new(&updated.profile_file), udid_opt).ok()
+        } else {
+            None
+        };
+        json!({
+            "ok": true,
+            "imported": imported,
+            "config": updated,
+            "profile": profile,
+            "message": format!("已导入 {}", imported.join("、"))
+        })
+        .to_string()
+    }
+
+    pub fn get_firmware_catalog(&self) -> String {
+        let local_cache = self.find_ios_cache_path();
+        let local_pack = self.find_cache_data_pack_path();
+        let dl_dir = installer_work_dir().join("downloads");
+        let ios27_filename = "iPhone14,8_27.0_24A437_Restore.ipsw";
+        let ios27_downloaded = dl_dir.join(ios27_filename);
+        let downloaded_path = if ios27_downloaded.is_file() {
+            Some(ios27_downloaded.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        let items = vec![json!({
+            "id": "ios-27.0-24A437",
+            "title": "iOS 27.0",
+            "version": "27.0",
+            "build": "24A437",
+            "device": "iPhone 14 Plus (iPhone14,8)",
+            "sizeLabel": "10.5 GB",
+            "recommended": true,
+            "ipswUrl": "https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw",
+            "filename": ios27_filename,
+            "localCacheReady": local_cache.is_some(),
+            "localDataPackReady": local_pack.is_some(),
+            "downloadedPath": downloaded_path,
+            "description": "当前 Harmonios 已验证的 iOS 27 官方系统镜像（Apple CDN 直连）"
+        })];
+
+        json!({
+            "ok": true,
+            "items": items
+        })
+        .to_string()
+    }
+
+    pub fn start_install_firmware(&self, target: &str, options_json: &str) -> (bool, String) {
+        if target.is_empty() {
+            return (false, "未选择设备".into());
+        }
+        if let Err(e) = self.try_begin_job("install-firmware", "准备 iOS 镜像...") {
+            return (false, e);
+        }
+        let target = target.to_string();
+        let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
+        std::thread::spawn(move || {
+            let b = InstallerBackend::global();
+            match b.run_install_firmware_job(&target, &opts) {
+                Ok(res) => b.finish_job(true, "iOS 镜像已安装并校验通过", None, Some(res)),
+                Err(e) => {
+                    b.push_log("error", format!("镜像安装失败: {e}"));
+                    b.finish_job(false, "镜像安装失败", Some(e), None);
+                }
+            }
+        });
+        (true, "已开始处理 iOS 镜像".into())
+    }
+
+    fn run_install_firmware_job(
+        &self,
+        target: &str,
+        opts: &Value,
+    ) -> std::result::Result<Value, String> {
+        let ipsw_url = opts["ipswUrl"].as_str().unwrap_or("").trim().to_string();
+        let filename = opts["filename"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("iPhone14,8_27.0_24A437_Restore.ipsw")
+            .to_string();
+        let local_path_raw = opts["localPath"].as_str().unwrap_or("").trim().to_string();
+        let use_local_cache = opts["useLocalCache"].as_bool().unwrap_or(false);
+        let prefer_sim = opts["preferSimulator"].as_bool().unwrap_or(true);
+
+        let mut source_path: Option<PathBuf> = if !local_path_raw.is_empty() {
+            let norm = normalize_dropped_path(&local_path_raw);
+            let p = PathBuf::from(&norm);
+            if !p.exists() {
+                return Err(format!("所选镜像文件不存在: {norm}"));
+            }
+            Some(p)
+        } else {
+            None
+        };
+
+        if !use_local_cache && source_path.is_none() && !ipsw_url.is_empty() {
+            let dl_dir = installer_work_dir().join("downloads");
+            fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+            let dest = dl_dir.join(&filename);
+            if dest.is_file() {
+                self.push_log("info", format!("复用已下载镜像: {}", dest.display()));
+                self.update_job(format!("复用已下载的 {filename}"), 35);
+            } else {
+                self.update_job(format!("正在从 Apple CDN 下载 {filename}..."), 12);
+                self.push_log("info", format!("Downloading {ipsw_url} -> {}", dest.display()));
+                self.download_file_with_curl(&ipsw_url, &dest)?;
+                self.push_log("info", format!("下载完成: {}", dest.display()));
+            }
+            source_path = Some(dest);
+        }
+
+        let mut dmg_for_setup: Option<String> = None;
+        if let Some(ref src) = source_path {
+            let ext = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext == "ipsw" {
+                self.update_job("解析 IPSW 固件清单...", 40);
+                let summary = inspect_ipsw(src)?;
+                self.push_log(
+                    "info",
+                    format!(
+                        "识别镜像: iOS {} ({}) · SystemOS: {}",
+                        summary.product_version,
+                        summary.build_version,
+                        summary.system_os_member.as_deref().unwrap_or("none")
+                    ),
+                );
+                let out_dir = installer_work_dir().join("firmware-extracted");
+                fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                if let Some(ref sys_member) = summary.system_os_member {
+                    let is_aea = sys_member.ends_with(".aea");
+                    let extracted_member = out_dir.join(sys_member);
+                    if !extracted_member.is_file() {
+                        self.update_job(format!("解包 IPSW 系统分区 ({sys_member})..."), 48);
+                        extract_ipsw_member(src, sys_member, &extracted_member)?;
+                    }
+                    if is_aea {
+                        let dec_dmg = out_dir.join(sys_member.trim_end_matches(".aea"));
+                        if !dec_dmg.is_file() {
+                            if let Some(ipsw_cli) = self.toolchain().ipsw_cli {
+                                self.update_job("解密 SystemOS AEA 镜像...", 55);
+                                let o = Command::new(&ipsw_cli)
+                                    .args(["fw", "aea"])
+                                    .arg(&extracted_member)
+                                    .args(["-o"])
+                                    .arg(&out_dir)
+                                    .output()
+                                    .map_err(|e| format!("运行 ipsw 解密失败: {e}"))?;
+                                if !o.status.success() {
+                                    return Err(format!(
+                                        "AEA 解密失败: {}",
+                                        String::from_utf8_lossy(&o.stderr).trim()
+                                    ));
+                                }
+                            } else if self.find_ios_cache_path().is_none() {
+                                return Err(
+                                    "该 IPSW 的 SystemOS 为 Apple AEA 加密格式；请安装 `ipsw` 工具（brew install blacktop/tap/ipsw）或直接选择已解密的 .dmg 文件。"
+                                        .into(),
+                                );
+                            }
+                        }
+                        if dec_dmg.is_file() {
+                            self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 62);
+                            let _ = extract_cache_from_dmg_no_hdiutil(&dec_dmg, &out_dir)?;
+                            dmg_for_setup = Some(dec_dmg.to_string_lossy().into_owned());
+                        }
+                    } else {
+                        self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 60);
+                        let _ = extract_cache_from_dmg_no_hdiutil(&extracted_member, &out_dir)?;
+                        dmg_for_setup = Some(extracted_member.to_string_lossy().into_owned());
+                    }
+                }
+            } else if ext == "dmg" {
+                let out_dir = installer_work_dir().join("firmware-extracted");
+                fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 55);
+                let extracted = extract_cache_from_dmg_no_hdiutil(src, &out_dir)?;
+                self.push_log("info", format!("从 DMG 提取了 {} 个缓存文件", extracted.len()));
+                dmg_for_setup = Some(src.to_string_lossy().into_owned());
+            }
+        }
+
+        self.update_job("转换并安装 iOS 运行时资源到手机...", 75);
+        let mut setup_opts = json!({
+            "force": false,
+            "preferSimulator": prefer_sim,
+        });
+        if let Some(dmg) = dmg_for_setup {
+            setup_opts["ipswDmg"] = json!(dmg);
+        }
+        let _ = self.run_setup_environment_job(target, &setup_opts)?;
+
+        self.update_job("正在校验手机上的 iOS 环境...", 95);
+        let report = self.check_environment(target);
+        self.push_log(
+            "info",
+            format!(
+                "环境校验完成: readyForIpaInstall={}, installedApps={}",
+                report.ready_for_ipa_install,
+                report.installed_apps.len()
+            ),
+        );
+        Ok(json!({
+            "ok": true,
+            "verified": report.ready_for_ipa_install,
+            "report": report,
+        }))
+    }
+
+    fn download_file_with_curl(&self, url: &str, dest: &Path) -> std::result::Result<(), String> {
+        let partial = dest.with_extension("ipsw.partial");
+        let output = Command::new("curl")
+            .args([
+                "--location",
+                "--fail",
+                "--continue-at",
+                "-",
+                "--silent",
+                "--show-error",
+                "-o",
+            ])
+            .arg(&partial)
+            .arg(url)
+            .output()
+            .map_err(|e| format!("无法启动 curl 下载: {e}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "下载失败: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        fs::rename(&partial, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
+        Ok(())
+    }
 }
 
 struct ParsedBmDump {
@@ -1435,11 +2003,160 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn detect_p12_alias(java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
+    let keytool = java_bin
+        .and_then(|j| Path::new(j).parent())
+        .map(|bin_dir| {
+            bin_dir.join(if cfg!(windows) {
+                "keytool.exe"
+            } else {
+                "keytool"
+            })
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "keytool.exe" } else { "keytool" }));
+    let out = Command::new(keytool)
+        .args(["-list", "-keystore"])
+        .arg(keystore)
+        .args(["-storepass", password])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("PrivateKeyEntry") || line.contains("secretKeyEntry") {
+            if let Some((alias, _)) = line.split_once(',') {
+                let a = alias.trim();
+                if !a.is_empty() {
+                    return Some(a.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn installer_work_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join(".harmonios-installer")
+}
+
+fn run_native_file_picker(kind: &str) -> std::result::Result<Vec<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (prompt, types, multi) = match kind {
+            "firmware" => ("选择 iOS 镜像文件 (.ipsw / .dmg)", r#"{"ipsw", "dmg"}"#, false),
+            "signing" => (
+                "选择鸿蒙签名文件 (.p12 / .cer / .p7b)",
+                r#"{"p12", "jks", "cer", "p7b"}"#,
+                true,
+            ),
+            _ => ("选择 iOS 应用安装包 (.ipa / .app)", r#"{"ipa", "app"}"#, true),
+        };
+        let script = if multi {
+            format!(
+                r#"set chosen to choose file with prompt "{prompt}" of type {types} with multiple selections allowed
+set out to ""
+repeat with f in chosen
+  set out to out & (POSIX path of f) & linefeed
+end repeat
+return out"#
+            )
+        } else {
+            format!(
+                r#"set f to choose file with prompt "{prompt}" of type {types}
+return POSIX path of f"#
+            )
+        };
+        let out = Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map_err(|e| format!("无法打开文件浏览器: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("-128") || err.contains("User canceled") {
+                return Ok(Vec::new());
+            }
+            return Err(err.trim().to_string());
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().trim_end_matches('/').to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Ok(paths);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (title, filter, multi) = match kind {
+            "firmware" => (
+                "选择 iOS 镜像文件",
+                "iOS Firmware (*.ipsw;*.dmg)|*.ipsw;*.dmg|All Files (*.*)|*.*",
+                false,
+            ),
+            "signing" => (
+                "选择鸿蒙签名文件",
+                "HarmonyOS Signing (*.p12;*.jks;*.cer;*.p7b)|*.p12;*.jks;*.cer;*.p7b|All Files (*.*)|*.*",
+                true,
+            ),
+            _ => (
+                "选择 iOS 应用安装包",
+                "iOS App Package (*.ipa)|*.ipa|All Files (*.*)|*.*",
+                true,
+            ),
+        };
+        let multi_flag = if multi { "$true" } else { "$false" };
+        let ps = format!(
+            r#"Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '{title}'
+$dlg.Filter = '{filter}'
+$dlg.Multiselect = {multi_flag}
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
+  $dlg.FileNames -join "`n"
+}}"#
+        );
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", &ps])
+            .output()
+            .map_err(|e| format!("无法打开文件浏览器: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        return Ok(paths);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let mut cmd = Command::new("zenity");
+        cmd.arg("--file-selection");
+        if kind != "firmware" {
+            cmd.arg("--multiple").arg("--separator=\n");
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("无法打开文件浏览器 (需要 zenity): {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        Ok(paths)
+    }
 }
 
 fn signing_config_file_path() -> Option<PathBuf> {

@@ -1,54 +1,39 @@
 import { expect, open, test } from "nsh/test";
 
-test("Harmonios Installer wizard, health check, drag-drop IPA queue, firmware dual-source, signing & theme toggle", async () => {
-  const app = await open("./App.tsx", { width: 1280, height: 840, platform: "macos" });
+test("Harmonios Installer 4-step guided flow: device + wifi, environment + signing guide, iOS 27 firmware + Others, dashed IPA dropzone", async () => {
+  const app = await open("./App.tsx", { width: 820, height: 640, platform: "macos" });
 
-  // Landing screen: Device Connection Wizard
+  // Step 1: Minimal device screen without studio hero or fake icon
   expect(app.texts()).toContain("Harmonios Installer");
-  expect(app.texts()).toContain("Demo Mode");
-  await app.press("Phone Connection Guide (3 Steps)");
-  expect(app.texts().some((t) => t.includes("Developer Mode"))).toBe(true);
+  await app.press("id:btn-toggle-wifi");
+  expect(app.texts()).toContain("连接");
 
-  // Toggle Light <-> Dark theme
-  const hasDark = app.texts().includes("Dark");
-  await app.press(hasDark ? "Dark" : "Light");
-  expect(app.texts()).toContain(hasDark ? "Light" : "Dark");
+  // Enter demo mode -> Step 2: Environment Check
+  await app.press("id:btn-demo-mode");
+  expect(app.texts()).toContain("检查运行环境");
+  expect(app.texts()).toContain("鸿蒙调试签名");
 
-  // Enter Demo Mode -> Setup & Check tab
-  await app.press("Demo Mode");
-  expect(app.texts()).toContain("Environment Health Check & One-Click Setup");
-  expect(app.texts()).toContain("Device Runtime Status");
-  expect(app.texts()).toContain("Host Standalone Toolchain");
-  expect(app.texts()).toContain("One-Click Setup Environment");
+  // Open 3-step simplified signing guide
+  await app.press("id:btn-toggle-signing-guide");
+  expect(app.texts()).toContain("一键生成密钥与 CSR");
+  expect(app.texts()).toContain("打开华为 AGC");
 
-  // Navigate to Drag & Drop IPA / .app Installer
-  await app.press("Go to Drag & Drop IPA Installer");
-  expect(app.texts()).toContain("Drag & Drop .ipa or .app Here");
-  expect(app.texts()).toContain("Packing List");
-  expect(app.texts()).toContain("FairPlay Encrypted");
-  expect(app.texts()).toContain("Unencrypted");
-  expect(app.texts()).toContain("Installed iOS Apps in Harmonios (2)");
+  // Advance to Step 3: iOS Firmware list (iOS 27) + Others local file picker
+  await app.press("id:btn-next-firmware");
+  expect(app.texts()).toContain("下载或选择 iOS 镜像");
+  expect(app.texts()).toContain("iOS 27.0");
+  expect(app.texts()).toContain("Others（选择本地镜像文件…）");
 
-  // Navigate to iOS Firmware tab (Zero-hdiutil APFS + Simulator dual-source)
-  await app.press("id:installer-sidebar >> iOS Firmware");
-  expect(app.texts()).toContain("IPSW / Decrypted DMG Extractor (Zero-hdiutil Pure-Rust APFS)");
-  expect(app.texts()).toContain("Partial IPSW Range Downloader");
-  expect(app.texts().some((t) => t.startsWith("Auto-Detected Xcode Simulators"))).toBe(true);
+  // Click iOS 27 item -> verifies & transitions to Step 4 dashed dropbox main screen
+  await app.press("id:btn-download-ios-27.0-24A437");
+  expect(app.texts()).toContain("点击选择文件，或拖拽 IPA / APP 到此处安装");
 
-  // Navigate to Signing & Logs tab
-  await app.press("id:installer-sidebar >> Signing & Logs");
-  expect(app.texts()).toContain("HarmonyOS Signing Material (hap-sign-tool)");
-  expect(app.texts()).toContain("UDID Authorized");
-  expect(app.texts()).toContain("Resolved Standalone Toolchains & Templates");
+  // Clicking dashed dropzone in demo mode queues an app ready to install
+  await app.press("id:ipa-dropzone");
+  expect(app.texts()).toContain("DemoSwiftUI");
 
-  // Toggle sidebar visibility
-  await app.press("Hide Nav");
-  expect(app.texts()).toContain("Show Nav");
-  await app.press("Show Nav");
-  expect(app.texts()).toContain("Hide Nav");
-
-  // Return to Device Wizard
-  await app.press("Switch Device");
-  expect(app.texts()).toContain("Harmonios Installer");
-  expect(app.texts()).toContain("Demo Mode");
+  // Toggle optional logs drawer & theme
+  await app.press("id:btn-toggle-logs");
+  expect(app.texts().some((t) => t.startsWith("运行日志"))).toBe(true);
+  await app.press("id:btn-toggle-theme");
 });

@@ -1,3 +1,35 @@
+### 2026-12-06 Harmonios Installer 极简 4 步向导重构、3 步自动化鸿蒙签名向导与独立安装包重建
+
+根据实机界面反馈，将 `tools/installer/` 从重型 Studio 多标签/多框体布局彻底重构为极简 4 步向导，并重建 macOS 安装包：
+1. **去掉 Studio 风格、假图标与冗余框体（`App.tsx`、`src/components/Step{Device,Environment,Firmware,InstallMain}.tsx`）**：
+   - 删除顶部假 `[H]` 图标（`GLogo`）、Hero 横幅卡片、左侧侧边栏、旧版 `DeviceWizard`/`EnvironmentTab`/`FirmwareTab`/`AppsInstallTab`/`SigningLogsTab`，改用 `<WindowTitleBar>` 内置安全区避让 macOS 红绿灯与 Windows 窗口按钮（不再覆盖其左右 padding），修复顶栏 `<Each>` 步骤条与 `StatusRow` 细粒度响应式更新，列表项改为无外框纯分割线排布；
+   - **第 1 步（连接设备）**：无设备时直接提示 USB 调试连接并提供「无线连接」展开填写 IP 与端口；检测到设备后点击设备行直接进入下一步；
+   - **第 2 步（检查环境 + 3 步极简签名向导）**：参考 `HapSign` / `hap-installer` 简化流程，内置 `hap-sign-tool.jar generate-keypair` + `generate-csr` 一键自动生成 `.p12`/`.csr` 并自动记住密码与别名，提供一键复制设备 UDID + 打开华为 AGC 网页，拖入或系统文件浏览器多选 `.cer`/`.p7b`/`.p12` 自动分类、解析 `bundleName` 与校验 UDID（外部 `.p12` 仅需填单个密码并自动经 `keytool` 探测 `keyAlias`）；确认基础运行时就绪后推进下一步；
+   - **第 3 步（下载 / 选择 iOS 镜像并自动转换安装校验）**：列表化展示官方镜像（当前首推 Apple CDN 直连的 **iOS 27.0 · Build 24A437 · iPhone 14 Plus**，`curl -I` 实测 `HTTP/1.1 200 OK`、`Content-Length: 11231660298`），下方提供「Others（选择本地镜像文件…）」调起原生系统文件浏览器（macOS `osascript choose file` / Windows `OpenFileDialog`），转换安装并复检通过后自动切换至主界面；
+   - **第 4 步（主界面）**：核心为居中大尺寸虚线框（`borderStyle: "dashed"`），支持点击弹出系统文件浏览器或直接拖拽 `.ipa` / `.app` 安装，已安装应用低调收敛于下方。
+2. **验证证据**：
+   - 实测内置 `hap-sign-tool.jar` `generate-keypair` + `generate-csr` 成功产出 `harmonios-debug.p12` + PEM `harmonios-debug.csr`；
+   - `nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**（覆盖 4 步全流转、无线连接展开、3 步签名向导、iOS 27 列表 + Others 与虚线框点选）；`tools/converter` `cargo test --lib` **66 passed / 0 failed**；
+   - 重新打包并校验 `tools/installer/dist/macos/Harmonios Installer.app` 与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB`，SHA-256 `50f7617e8413c0cf853829fda2c3af20bce65d3b3e0e1514ba3b3131f8dca7e6`）；Windows 端 `package_windows.ps1` 与 `OpenFileDialog` 仍待 Windows 实机或 CI 验证。
+
+### 2026-12-06 Harmonios Installer 独立分发安装包（内置 HAP/HSP 运行时，macOS `.dmg` 已实测构建 + Windows 安装包脚本与 CI）
+
+完成 `Harmonios Installer` 面向终端用户的独立安装包构建与内嵌运行时改造（在提交 `da28738` 基础上扩展）：
+1. **无源码仓库的独立资源发现与基础运行时动态换包签名（`tools/converter/src/toolkit/hap_repack.rs`、`tools/installer/ext/harmonios-installer-native/src/backend.rs`）**：
+   - `discover_toolchain(None)` 优先从 `HARMONIOS_RESOURCES_DIR`、`<exe_dir>/{templates,toolchains}` 与 macOS `<App>.app/Contents/Resources/{templates,toolchains}` 自动定位内置运行时模板与工具链，支持 Windows `.exe` 与 `JAVA_HOME`；
+   - 新增 `repack_base_hap_or_hsp`：签名前按用户 `.p7b` 的 `bundleName` 与 `versionCode` 重写 `harmonios-unsigned.hap` / `hmruntime-unsigned.hsp` 的 `module.json` 与 `pack.info` 并剔除残留 `resources/rawfile/target/`；
+   - `run_hdc` 自动向子进程注入 `hdc` 所在目录的 `DYLD_LIBRARY_PATH` / `LD_LIBRARY_PATH` / `PATH`，保证随包分发的 `libusb_shared.dylib` / `libusb_shared.dll` 免 DevEco 独立运行。
+2. **洁净运行时模板打包器与双平台安装包脚本（`tools/installer/scripts/`）**：
+   - `prepare_bundle_resources.py`：提取并校验 4 个零 Apple 闭源二进制的鸿蒙运行时模板（`harmonios-unsigned.hap` 剔除 36.5 MB 残留测试应用并断言不含 `libharmonios.so`、`hmruntime-unsigned.hsp` 含 `libharmonios.so` + `libc++_shared.so`、`ioscache-template-unsigned.hsp` 剔除 2.5 GB `libhm_ioscache.so` 仅保留 162.9 KB 元数据壳、`guest-template-unsigned.hap` 剔除旧 `libhm_target_*.so` 与 `target/*`）及独立工具链（`hdc` + `libusb_shared` + `hap-sign-tool.jar`）并生成 `bundle-manifest.json`；
+   - `package_macos.sh`：调用 `nsh package --target macos` 打包 `Harmonios Installer.app`，嵌入 `Contents/Resources/{templates,toolchains,bundle-manifest.json}`，`codesign --force --deep` 重签并生成拖拽至 `/Applications` 的压缩 `.dmg`；
+   - `package_windows.ps1` + `harmonios-installer.iss`：在 Windows x64 上通过 `nsh package --target windows` 打包绿色便携 `.zip` 与 Inno Setup 6 安装向导 `.exe`；
+   - `.github/workflows/installer-release.yml`：配置 PR 双平台编译/单测校验及 `workflow_dispatch` / `installer-v*` 标签的 macOS（`.dmg`）+ Windows（`.zip` + `.exe`）自动构建发布流水线。
+3. **本机验证证据与清晰边界**：
+   - **macOS 安装包实机本机构建验证通过**：产出 `tools/installer/dist/macos/Harmonios Installer.app`（`arm64` 原生可执行文件 `31.4 MB`、`codesign --verify --deep --strict` 通过）与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB` / `49,291,233 B`，SHA-256 `0cb89406395410628014239c5bba9c3ba360d6b45b0149e90d3a09b1c3a3391f`，`hdiutil verify` 校验 `VALID`）；
+   - 包内 4 个 HAP/HSP 运行时（`harmonios-unsigned.hap` `5.58 MB`、`hmruntime-unsigned.hsp` `33.37 MB`、`ioscache-template-unsigned.hsp` `162.9 KB`、`guest-template-unsigned.hap` `4.07 MB`）逐项 ZIP 审计通过；在 `env -i` 零 DevEco 环境下直调包内 `Contents/Resources/toolchains/hdc version` 返回 `Ver: 3.2.0f`；
+   - **回归单测全过**：`tools/converter` `cargo test --lib` & `--bin harmonios` **66 passed / 0 failed**（含新增 `repacks_base_hap_or_hsp_rewriting_bundle_and_stripping_target` 与 `discovers_bundled_resources_without_workspace_root`）；`nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**；
+   - **待实机/CI 验证边界**：本机为 Apple Silicon macOS（无 Windows MSVC 宿主与 Inno Setup 环境），`package_windows.ps1` / `harmonios-installer.iss` 与 `.github/workflows/installer-release.yml` 尚未在 Windows 机器上实测运行，需在 Windows PC 或 GitHub Actions `windows-latest` runner 上执行验证并产出最终 Windows `.exe` / `.zip`（且 `hap-sign-tool.jar` 仍需用户系统或随包 JRE 提供 `java`）。
+
 ### 2026-12-06 第三方开源 IPA 套件（Level 1–4 共 26 项）批量下载、全链路实机测试与通用兼容修复
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成开源 iOS IPA 测试套件（`artifacts/ipa-suite/{level1,level2,level3,level4,extra}/`，共 23 个预构建开源 IPA + 3 个 Level 1 源码编译项目，剔除修改版商业应用与越狱漏洞工具）的系统性实机测试与共性兼容修复，最终验证运行时为 `runtime-ipa26`（SHA-256 `455cd1db8fc98ed989ba3dcbc27afefe98ec319c7e6a7345e2fe8fcbeea1bc43`）：

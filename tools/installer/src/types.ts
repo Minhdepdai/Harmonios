@@ -1,4 +1,42 @@
+export type InstallerStep = "device" | "environment" | "firmware" | "install";
 export type InstallerTabId = "setup" | "apps" | "firmware" | "signing";
+
+export interface FirmwareCatalogItem {
+  id: string;
+  title: string;
+  version: string;
+  build: string;
+  device: string;
+  sizeLabel: string;
+  recommended: boolean;
+  ipswUrl: string;
+  filename: string;
+  localCacheReady: boolean;
+  localDataPackReady: boolean;
+  downloadedPath: string | null;
+  description: string;
+}
+
+export function createDemoFirmwareCatalog(): FirmwareCatalogItem[] {
+  return [
+    {
+      id: "ios-27.0-24A437",
+      title: "iOS 27.0",
+      version: "27.0",
+      build: "24A437",
+      device: "iPhone 14 Plus (iPhone14,8)",
+      sizeLabel: "10.5 GB",
+      recommended: true,
+      ipswUrl:
+        "https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw",
+      filename: "iPhone14,8_27.0_24A437_Restore.ipsw",
+      localCacheReady: true,
+      localDataPackReady: true,
+      downloadedPath: null,
+      description: "当前 Harmonios 已验证的 iOS 27 官方系统镜像（Apple CDN 直连）",
+    },
+  ];
+}
 
 export interface DeviceInfo {
   target: string;
