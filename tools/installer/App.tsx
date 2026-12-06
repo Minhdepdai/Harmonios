@@ -407,10 +407,11 @@ export function App() {
     for (const raw of paths) {
       if (demoMode()) {
         const name = raw.split(/[\\/]/).pop() || "DroppedApp.ipa";
+        const lower = name.toLowerCase();
         const newPkg: InspectedAppPackage = {
           sourcePath: raw,
-          sourceKind: name.endsWith(".app") ? "app" : "ipa",
-          name: name.replace(/\.(ipa|app)$/i, ""),
+          sourceKind: lower.endsWith(".app") ? "app" : lower.endsWith(".tipa") ? "tipa" : "ipa",
+          name: name.replace(/\.(t?ipa|app)$/i, ""),
           bundleId: `demo.app.${name.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
           version: "1.0",
           minimumOs: "27.0",

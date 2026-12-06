@@ -16,7 +16,7 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa|App.app> [--device <id>] [--launch]
+    harmonios install <App.ipa|App.tipa|App.app> [--device <id>] [--launch]
     harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
@@ -29,11 +29,11 @@ Usage:
     debug defaults to run + report + screenshot; debug report/analyze work offline.
 
 Advanced commands:
-    harmonios convert <App.ipa> [--out <output_dir>]
-    harmonios inspect <App.ipa>
+    harmonios convert <App.ipa|App.tipa> [--out <output_dir>]
+    harmonios inspect <App.ipa|App.tipa>
     harmonios list [--device <id>]
     harmonios remove <app_dir_or_bundle> [--device <id>]
-    harmonios prepare-ipa <App.ipa>
+    harmonios prepare-ipa <App.ipa|App.tipa>
     harmonios pack-macho <Mach-O> <output_dir> [--role target|bootstrap|dyld]
     harmonios audit-arm64e-target <Mach-O>
     harmonios prepare-arm64e-experiment <Mach-O> <output>

@@ -251,7 +251,7 @@ pub fn rewrite_resources_index(
 #[serde(rename_all = "camelCase")]
 pub struct InspectedAppPackage {
     pub source_path: String,
-    pub source_kind: String, // "ipa" | "app"
+    pub source_kind: String, // "ipa" | "tipa" | "app"
     pub name: String,
     pub bundle_id: String,
     pub version: String,
@@ -398,14 +398,18 @@ fn find_icon_png_in_app_dir(app_dir: &Path, preferred: Option<&str>) -> Option<V
     None
 }
 
-/// Inspect either an `.ipa` file or an `.app` bundle directory without modifying it.
+/// Inspect an `.ipa`, `.tipa` (AirDrop-friendly IPA), or `.app` bundle without modifying it.
 pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
     if !path.exists() {
         return Err(format!("path does not exist: {}", path.display()));
     }
 
+    let ext_lower = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
     let (source_kind, name, bundle_id, version, minimum_os, executable, exec_bytes, sha, size_bytes, icon_bytes) =
-        if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
+        if path.is_dir() && ext_lower.as_deref() == Some("app") {
             let info_path = path.join("Info.plist");
             let info = plist::Value::from_file(&info_path)
                 .map_err(|e| format!("read {}: {e}", info_path.display()))?;
@@ -470,8 +474,13 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
             } else {
                 None
             };
+            let archive_kind = if ext_lower.as_deref() == Some("tipa") {
+                "tipa"
+            } else {
+                "ipa"
+            };
             (
-                "ipa".to_string(),
+                archive_kind.to_string(),
                 app.bundle_name,
                 app.bundle_id,
                 app.version,
@@ -1604,6 +1613,56 @@ mod tests {
             found.guest_template_hap.as_deref(),
             Some(tmpl.join("guest-template-unsigned.hap").to_string_lossy().as_ref())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspects_tipa_archive_identically_to_ipa() {
+        let dir = std::env::temp_dir().join(format!("hm-tipa-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tipa_path = dir.join("AirDropFriendly.tipa");
+
+        // Minimal ARM64 iOS Mach-O header (MH_MAGIC_64, CPU_TYPE_ARM64, MH_EXECUTE, LC_BUILD_VERSION platform=2 iOS)
+        let mut macho = vec![0u8; 64];
+        macho[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        macho[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        macho[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        macho[20..24].copy_from_slice(&24u32.to_le_bytes()); // sizeofcmds = 24
+        macho[32..36].copy_from_slice(&0x32u32.to_le_bytes()); // LC_BUILD_VERSION
+        macho[36..40].copy_from_slice(&24u32.to_le_bytes()); // cmdsize
+        macho[40..44].copy_from_slice(&2u32.to_le_bytes()); // PLATFORM_IOS
+
+        let plist_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.tipademo</string>
+  <key>CFBundleDisplayName</key><string>Tipa Demo</string>
+  <key>CFBundleExecutable</key><string>TipaDemo</string>
+  <key>CFBundleShortVersionString</key><string>2.1</string>
+  <key>MinimumOSVersion</key><string>16.0</string>
+</dict></plist>"#;
+
+        {
+            let mut zw = ZipWriter::new(File::create(&tipa_path).unwrap());
+            let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("Payload/TipaDemo.app/Info.plist", opts).unwrap();
+            zw.write_all(plist_xml).unwrap();
+            zw.start_file("Payload/TipaDemo.app/TipaDemo", opts).unwrap();
+            zw.write_all(&macho).unwrap();
+            zw.finish().unwrap();
+        }
+
+        let inspected = inspect_ipa_or_app(&tipa_path).unwrap();
+        assert_eq!(inspected.source_kind, "tipa");
+        assert_eq!(inspected.bundle_id, "com.example.tipademo");
+        assert_eq!(inspected.name, "Tipa Demo");
+        assert_eq!(inspected.architecture, "arm64");
+        assert!(inspected.platform_supported);
+        assert!(!inspected.encrypted);
+        assert!(inspected.installable, "blockers={:?}", inspected.blockers);
 
         let _ = fs::remove_dir_all(&dir);
     }

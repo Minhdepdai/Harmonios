@@ -15,6 +15,11 @@
   "dependencies": {
     "harmonios-installer-native": {
       "path": "ext/harmonios-installer-native"
-    }
+    },
+    "nsh-icon": {
+      "github": "huacnlee/nsh-icon",
+      "version": "^0.2.4"
+    },
+    "nsh-icon-lucide": "^0.2.4"
   }
 }

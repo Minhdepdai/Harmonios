@@ -22,7 +22,9 @@
    - **第 4 步（主界面）**：核心为居中大尺寸虚线框（`borderStyle: "dashed"`），支持点击弹出系统文件浏览器或直接拖拽 `.ipa` / `.app` 安装，已安装应用低调收敛于下方。
 2. **验证证据**：
    - 实测内置 `hap-sign-tool.jar` `generate-keypair` + `generate-csr` 成功产出 `harmonios-debug.p12` + PEM `harmonios-debug.csr`；
-   - `nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**（覆盖 4 步全流转、无线连接展开、3 步签名向导、iOS 27 列表 + Others 与虚线框点选）；`tools/converter` `cargo test --lib` **66 passed / 0 failed**；
+   - 全链路新增 `.tipa`（AirDrop-friendly IPA）格式支持：`tools/converter/src/toolkit/{apps.rs,hap_repack.rs}`、`tools/converter/src/main.rs`、`tools/installer`（macOS/Windows/Linux 原生文件选择器与拖拽主界面）及鸿蒙启动器 `harmonios/src/main/ets/pages/Index.ets`（`fileSuffixFilters` 增加 `.tipa`）；
+   - 安装器全部图标替换为 `github:huacnlee/nsh-icon`（`nsh-icon` v0.2.4 + `nsh-icon-lucide` v0.2.4），彻底移除 `tools/installer/src/icons.tsx` 中的手绘 `<Canvas>` 图形；
+   - `nsh check tools/installer` 0 errors，`nsh test tools/installer` **3 passed / 0 failed**（覆盖 4 步全流转、无线连接展开、3 步签名向导、iOS 27 列表 + Others 与虚线框点选）；`tools/converter` `cargo test --bin harmonios` **69 passed / 0 failed**（含新增 `inspects_tipa_archive_identically_to_ipa`）；
    - 重新打包并校验 `tools/installer/dist/macos/Harmonios Installer.app` 与 `tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`47 MB`，SHA-256 `50f7617e8413c0cf853829fda2c3af20bce65d3b3e0e1514ba3b3131f8dca7e6`）；Windows 端 `package_windows.ps1` 与 `OpenFileDialog` 仍待 Windows 实机或 CI 验证。
 
 ### 2026-12-06 Harmonios Installer 独立分发安装包（内置 HAP/HSP 运行时，macOS `.dmg` 已实测构建 + Windows 安装包脚本与 CI）

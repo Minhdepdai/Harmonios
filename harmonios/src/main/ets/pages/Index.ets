@@ -153,11 +153,11 @@ struct Index {
     const generation = ++this.ipaInspectionGeneration;
     this.ipaInspectionVisible = true;
     this.ipaInspectionBusy = true;
-    this.ipaInspectionStatus = 'Select an IPA to check its contents.';
+    this.ipaInspectionStatus = 'Select an IPA or TIPA to check its contents.';
     this.inspectedIpa = undefined;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const options = new picker.DocumentSelectOptions();
-    options.fileSuffixFilters = ['iOS application archive|.ipa'];
+    options.fileSuffixFilters = ['iOS application archive|.ipa,.tipa'];
     options.maxSelectNumber = 1;
     new picker.DocumentViewPicker(context).select(options).then(async (uris) => {
       if (generation !== this.ipaInspectionGeneration) return;

@@ -26,7 +26,7 @@ test("Harmonios Installer 4-step guided flow: device + wifi, environment + signi
 
   // Click iOS 27 item -> verifies & transitions to Step 4 dashed dropbox main screen
   await app.press("id:btn-download-ios-27.0-24A437");
-  expect(app.texts()).toContain("点击选择文件，或拖拽 IPA / APP 到此处安装");
+  expect(app.texts()).toContain("点击选择文件，或拖拽 IPA / TIPA / APP 到此处安装");
 
   // Clicking dashed dropzone in demo mode queues an app ready to install
   await app.press("id:ipa-dropzone");

@@ -115,7 +115,7 @@ export interface EnvironmentReport {
 
 export interface InspectedAppPackage {
   sourcePath: string;
-  sourceKind: "ipa" | "app" | string;
+  sourceKind: "ipa" | "tipa" | "app" | string;
   name: string;
   bundleId: string;
   version: string;

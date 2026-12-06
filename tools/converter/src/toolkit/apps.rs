@@ -9,7 +9,7 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.hamintosh";
-const HELP: &str = "harmonios install <App.ipa|App.app> [--device ID] [--launch]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const HELP: &str = "harmonios install <App.ipa|App.tipa|App.app> [--device ID] [--launch]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -754,7 +754,7 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             );
         }
         if o.guest_only {
-            return Err("--guest-only is no longer supported; use harmonios install <App.ipa|App.app> to build and install an independent guest HAP".into());
+            return Err("--guest-only is not supported; use harmonios install <App.ipa|App.tipa|App.app> to build and install an independent guest HAP".into());
         }
         if o.host.as_deref().is_some_and(|host| host != HOST_BUNDLE) {
             return Err(format!(
@@ -781,10 +781,14 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
                 .canonicalize()
                 .map_err(|e| format!("{input}: {e}"))?
         };
-        let is_app = match (source.extension().and_then(|s| s.to_str()), source.is_dir(), source.is_file()) {
+        let ext = source
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let is_app = match (ext.as_deref(), source.is_dir(), source.is_file()) {
             (Some("app"), true, _) => true,
-            (Some("ipa"), _, true) => false,
-            _ => return Err("install requires an .ipa file or .app directory".into()),
+            (Some("ipa" | "tipa"), _, true) => false,
+            _ => return Err("install requires an .ipa/.tipa file or .app directory".into()),
         };
         let device = crate::device::DeviceManager::new()?.resolve_deployment_device(o.device.as_deref())?;
         println!("==> preparing {} for {device}", source.display());
@@ -858,12 +862,12 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         return Err("--force applies only to setup".into());
     }
     if action == "run" && o.rebuild {
-        return Err("--rebuild is not supported for independent guest HAPs; reinstall with harmonios install <App.ipa|App.app>".into());
+        return Err("--rebuild is not supported for independent guest HAPs; reinstall with harmonios install <App.ipa|App.tipa|App.app>".into());
     }
     let entry = registry["apps"]
         .get(input)
         .ok_or_else(|| {
-            format!("unknown app {input}; use harmonios install <App.ipa|App.app> first")
+            format!("unknown app {input}; use harmonios install <App.ipa|App.tipa|App.app> first")
         })?
         .clone();
     if matches!(action, "report" | "frames" | "analyze") {

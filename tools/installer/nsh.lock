@@ -6,6 +6,28 @@
       "version": "0.1.0",
       "path": "ext/harmonios-installer-native",
       "module": "harmonios-installer-native"
+    },
+    {
+      "name": "nsh-icon",
+      "version": "0.2.4",
+      "source": "git+https://github.com/huacnlee/nsh-icon",
+      "commit": "d901a89aabfacfaa2391a3170579519ed855afe8",
+      "dir": "github.com/huacnlee/nsh-icon/0.2.4",
+      "module": "nsh-icon"
+    },
+    {
+      "name": "nsh-icon-lucide",
+      "version": "0.2.4",
+      "source": "crates.io",
+      "checksum": "sha256-51a28cff789bb4f16dea5f4ba40a0c0be676553d32ec0bef54c0b8019f940846",
+      "dir": "nsh-icon-lucide/0.2.4",
+      "module": "nsh-icon-lucide/native",
+      "exports": {
+        "nsh-icon-lucide": "tsx/index.ts"
+      },
+      "dependencies": [
+        "nsh-icon"
+      ]
     }
   ]
 }

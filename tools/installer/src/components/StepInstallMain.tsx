@@ -66,15 +66,15 @@ export function StepInstallMain(props: StepInstallMainProps) {
                   justifyContent: "center",
                 }}
               >
-                <Icon name="plus" size={26} tint={colors.accent} />
+                <Icon name="upload" size={26} tint={colors.accent} />
               </View>
               <Text class="text-lg font-semibold text-foreground text-center">
                 {dragging()
                   ? "松开即可解析并准备安装"
-                  : "点击选择文件，或拖拽 IPA / APP 到此处安装"}
+                  : "点击选择文件，或拖拽 IPA / TIPA / APP 到此处安装"}
               </Text>
               <Text class="text-xs text-muted-foreground text-center">
-                支持未加密 ARM64 的 .ipa 或 .app 应用包 · 自动转换、签名并安装至手机
+                支持未加密 ARM64 的 .ipa、.tipa 或 .app 应用包 · 自动转换、签名并安装至手机
               </Text>
             </View>
           </Button>

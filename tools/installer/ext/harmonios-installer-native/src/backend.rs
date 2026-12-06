@@ -2056,7 +2056,11 @@ fn run_native_file_picker(kind: &str) -> std::result::Result<Vec<String>, String
                 r#"{"p12", "jks", "cer", "p7b"}"#,
                 true,
             ),
-            _ => ("选择 iOS 应用安装包 (.ipa / .app)", r#"{"ipa", "app"}"#, true),
+            _ => (
+                "选择 iOS 应用安装包 (.ipa / .tipa / .app)",
+                r#"{"ipa", "tipa", "app"}"#,
+                true,
+            ),
         };
         let script = if multi {
             format!(
@@ -2107,7 +2111,7 @@ return POSIX path of f"#
             ),
             _ => (
                 "选择 iOS 应用安装包",
-                "iOS App Package (*.ipa)|*.ipa|All Files (*.*)|*.*",
+                "iOS App Package (*.ipa;*.tipa)|*.ipa;*.tipa|All Files (*.*)|*.*",
                 true,
             ),
         };
@@ -2141,6 +2145,10 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{
     {
         let mut cmd = Command::new("zenity");
         cmd.arg("--file-selection");
+        if kind == "app" {
+            cmd.arg("--file-filter=iOS Apps (*.ipa *.tipa) | *.ipa *.tipa")
+                .arg("--file-filter=All files | *");
+        }
         if kind != "firmware" {
             cmd.arg("--multiple").arg("--separator=\n");
         }
