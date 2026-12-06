@@ -1,3 +1,27 @@
+### 2026-12-07 Harmonios Installer 运行时/ioscache 版本比对升级、签名页单选表单重构与 Windows OAuth 回调根因修复
+
+针对桌面安装器实测反馈完成 3 项关键修复与全链路重编验证：
+1. **Windows 华为账号 OAuth 登录失败与 `localhost:<port>/callback` `ERR_CONNECTION_REFUSED` 根因修复**：
+   - **根因 1（`cmd /c start` 截断 `&` 参数并导致本地回调服务提前销毁）**：此前 `open_external` 在 Windows 上使用 `cmd /c start "" <url>`；华为 OAuth 登录链接含 `?port=<p>&appid=1007&code=<csrf>`，`cmd.exe` 将 `&` 视为命令分隔符并尝试把 `appid=1007` 当作外部命令执行，返回 `exit code: 1`，进而触发 `run_huawei_auto_sign_job` 立刻中止并释放 `TcpListener`；用户在已打开的 Edge 中点击「允许」后跳转 `http://localhost:<port>/callback` 即报 `ERR_CONNECTION_REFUSED`；
+   - **根因 2（IPv4 单栈监听不兼容 Windows `localhost -> ::1` 解析）**：Edge/Chrome 在 Windows 上常优先将 `localhost` 解析为 IPv6 `[::1]`，原 `bind_loopback_oauth` 仅绑定 `127.0.0.1:0`；
+   - **修复（`tools/installer/ext/harmonios-installer-native/src/{backend.rs,huawei_sign.rs}`）**：
+     - Windows 下 `open_external` 改用 Win32 `ShellExecuteW`（直链 `shell32`，零 `cmd.exe`、零 `&` 转义截断、零黑框），本地路径定位改用无黑框 `explorer.exe /select,<path>` 异步 `spawn`（避开 Explorer 常规返回码 `1`），剪贴板改用无黑框 `clip.exe`；
+     - `run_huawei_auto_sign_job` 在浏览器自动拉起失败时不再中止回调线程，而是保留 `authUrl` 并持续监听回调，同时在界面提供「重新打开浏览器登录页」与「复制登录链接」双按钮；
+     - `bind_loopback_oauth` / `wait_for_loopback_callback` 升级为 `LoopbackOAuthServer` 双栈监听（同端口同时绑定 `127.0.0.1:<port>` 与 `[::1]:<port>`，任一协议栈到达回调均正常处理）。
+2. **第 2 步签名面板重构为单选表单与内联高亮密码框（`tools/installer/src/components/StepEnvironment.tsx`、`App.tsx`）**：
+   - 改为互斥二选一单选表单（「自动签名（华为账号）」vs「手动签名 / 已有证书」），选中自动签名只展示华为账号自动签发，选中手动签名只展示已有证书单选列表与本地 `.p12`/`.cer`/`.p7b`/CSR 导入区；
+   - 当选中的证书（如自动发现的 DevEco 加密密文证书）需要明文密码时，自动切到手动页并在证书列表正下方以高亮边框直接展示 `.p12` 密码输入框与「保存密码」按钮（显示对应 `.p12` 文件名与原因说明）。
+3. **内置运行时与 `ioscache` 版本自动比对与原地升级（`tools/converter/src/toolkit/hap_repack.rs`、`tools/installer/scripts/prepare_bundle_resources.py`、`backend.rs`、`StepEnvironment.tsx`）**：
+   - 在打包与重打包 `harmonios`、`hmruntime`、`ioscache` 时向 `module.json` 注入 `harmonios.build` 元数据（含 `versionCode`、`versionName`、`payloadSha256`；对 `libhm_ioscache.so` 采用 `<2 ms` 首尾中抽样+大小指纹）；
+   - `check_environment` 自动对比设备 `bm dump` 与安装包内置版本/构建指纹，检测可升级时在第 2 步展示「升级运行时」（原地覆盖升级不清除已装 iOS 应用）与「升级 ioscache」按钮。
+4. **验证证据与最新双平台产物**：
+   - `cargo test --offline --manifest-path tools/converter/Cargo.toml hap_repack`：**8 passed / 0 failed**；
+   - `cargo test --offline --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml`：**8 passed / 0 failed**（含新增 IPv6 `[::1]` 回调、版本比对与已有证书归档测试）；
+   - `cargo xwin check --offline --target x86_64-pc-windows-msvc`：0 errors（验证 Win32 `unsafe extern "system" { fn ShellExecuteW(...) }` 链接通过）；
+   - `nsh check tools/installer` 0 errors，`nsh test tools/installer`：**9 passed / 0 failed**（覆盖自动/手动单选互斥、选中需密码证书后密码输入框立即可见、签名不一致弹窗与运行时升级）；
+   - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`46 MB`，SHA-256 `3fa56310b029bd4c99aef43b5d12134c5f27cdcb4e8b960cd4f189f72933af93`，`codesign --verify --deep --strict` 与 `hdiutil verify` `VALID`）；
+   - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`42 MB`，SHA-256 `1947e0aa73a35117b26fe4da0604c178e1efc6b3ab250eb77b56628d1b2ca915`，`unzip -t` 全部 `OK`，确认内含 `Harmonios Installer.exe`、`nsh/{app.json,icon.ico,bundle.nshc}`、`runtime/`、`templates/`、`toolchains/`；交叉编译产物，待 Windows 真机复测华为 OAuth 登录回调）。
+
 ### 2026-12-06 iOS 26/27 Liquid Glass 真机全链路激活（60–90 FPS）、Calculator 亮/暗双模视觉 1:1 还原、宿主设置页重构与持久化
 
 在 MRT-AL10（`10.0.0.140:37269`）上基于 `runtime-glass20`（SHA-256 `1ffa4f6ce140dd86ebc902102169aca153a862e247d93d2e309318b3e8f887b8`）与新版 `harmonios` 启动器完成 iOS 26/27 Liquid Glass 系统常量注入、高性能 60 FPS 玻璃合成代理、矢量符号/交互门户修复、`AttributeGraph` 通用 `mach_vm_remap` 及宿主设置页重做与磁盘持久化：
@@ -87,6 +111,29 @@
    - **当前 Level 1+2 清晰边界（8/10 完美运行 + 1 部分运行 + 1 缓存缺页阻塞）**：`Calculator`、`SwiftUI-2048`、`2048`、`LBox`、`Aidoku`、`Feather`、`iTorrent`、`AppDB` 全部实机零崩溃完整通过；`SideStore` 停留在 `Starting...`（受 `libdispatch` 动态 pthread `TSD[27]` 空指针 `cache+0x2eb069c4` 与 manager 锁断言 `cache+0x2eb033cc` 影响）；`ToDoList` 阻塞于本地 `artifacts/navigation-deepfix-20261128/ipsw-cache/dyld_shared_cache_arm64e.46` 中 `_SwiftData_SwiftUI.framework` 代码页（`0x24e2d4000..0x24e2f0000`）已归零缺失，需原版 iOS 27 IPSW 重提。
    - **已验证全量回归**：`runtime` **379 passed / 0 failed**、`tools/converter` **78 passed / 0 failed**、`run_renderer_checks.py` **3/3 通过**；真机 `DualCounterA`（168帧，3次点击无闪烁）、`Calculator`（87帧，`7+8=15`）、`Feather`（163帧）、`iTorrent`（正常进入欢迎页）、`SwiftUI-2048`、`2048`、`LBox`、`Aidoku`、`AppDB`、`Filza`、`NavigationStack`、`WebKitProbe` 全部零崩溃；磁盘剩余 `44 GiB`。
 详见 [第三方开源 IPA 批量测试与兼容修复记录](ipa-suite-2026-12-06.md)。
+
+### 2026-12-06 Harmonios Installer 华为账号一键自动签名（系统浏览器 OAuth + 127.0.0.1 回调 + 纯 Rust AGC 签发）
+
+参考 DevEco Studio 与社区开源项目 `guantw/HapSign` 的自动签名协议，在 `tools/installer` 实现零内嵌 Chromium、跨平台（macOS/Windows）的一键华为账号自动签名：
+1. **纯 Rust OAuth 回调与云端签发引擎（`tools/installer/ext/harmonios-installer-native/src/huawei_sign.rs`、`backend.rs`、`lib.rs`）**：
+   - 绑定本机临时端口 `127.0.0.1:0`（处理 `OPTIONS` CORS + Chrome/Edge `Access-Control-Allow-Private-Network: true` 预检、GET/POST `x-www-form-urlencoded` / `application/json` / `multipart/form-data`、常量时间 CSRF `code` 校验与 `302` 跳转 `loginSuccess`）；
+   - 拉起系统默认浏览器访问 `https://devecostudio.huawei.com/console/DevEcoIDE/apply?port=<port>&appid=1007&code=<csrf>`，收包后自动换取 `tempToken -> jwtToken -> accessToken + uid + userName` 并缓存至 `~/.harmonios-installer/signing/huawei-auth.json`（Unix `0600` 权限，支持 HTTP 401 / `code=4000` 自动刷新及过期无缝回退重新登录）；
+   - 通过 `ureq 3`（`native-tls-no-default` + `RootCerts::PlatformVerifier`，macOS 走 Security.framework、Windows 走 Schannel，零 OpenSSL 依赖）自动完成：`user-team-list` 查 `teamId`、`unrealname/agreement` 签协议、`hap-sign-tool.jar` 生成本地 EC P-256 `.p12`/`.csr`、`cert/add` + `reapply` 下载 `.cer`（含 `205389872` 配额满自动清理旧 `auto_debug_*` 重试）、`device/add` + `device/list` 自动注册并绑定手机 UDID（幂等兼容 `205389857`/`205389858`）、`ide/test/provision/add` + `reapply` 下载 `.p7b`（免 AGC 建应用、含 `205389938`/`205389845` 配额满清理重试与下载后清理远端临时记录），并在落盘前通过 `verify_p12_matches_cer` 与 `inspect_p7b_profile` 强校验；
+   - 导出 4 个原生桥接接口：`start_huawei_auto_sign`、`cancel_huawei_auto_sign`、`get_huawei_auth_status`、`logout_huawei_account`。
+2. **第 2 步极简交互（`tools/installer/src/components/StepEnvironment.tsx`、`App.tsx`、`src/types.ts`）**：
+   - 将原 3 步手操收敛为单按钮「登录华为账号，一键自动签名」（已登录态自动展示账号并支持一键重签或「切换华为账号」；等待浏览器登录时支持「重新打开浏览器登录页」与「取消」），原手动生成 CSR / 拖入 `.p12`/`.cer`/`.p7b` 折叠收纳至「手动导入已有证书」兜底入口。
+3. **集成测试与边界**：
+   - `cargo test --offline --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml`：**6 passed / 0 failed**（含本地真实 TCP 闭环 Mock 华为 Auth + AGC 服务端全链路集成测试：CORS/PNA 预检、错误 CSRF 拦截、JSON/Form/Multipart/GET 回调与取消、配额满自动清理重试、Token `code=4000` 自动刷新免重登，以及结合真实 `hap-sign-tool.jar` 生成 PEM CSR + `inspect_p7b_profile` 校验）；
+   - `nsh check tools/installer` 0 errors，`nsh test tools/installer`：**7 passed / 0 failed**（6 项 Rust + 完整 4 步 headless UI 集成测试）；`cargo xwin check --offline --target x86_64-pc-windows-msvc` 0 errors；
+   - **签名变化弹窗引导重装 + 已有证书选择与 Windows `nsh/` 漏包修复**：
+     - 从设备 `bm dump` 提取 `applicationInfo.fingerprint` 与本地 `.cer` 叶子证书 SHA-256 指纹比对，在进入环境检查、签发新证书或命中 `code:9568332 (install sign info inconsistent)` 时弹窗对比双方指纹，提供「选择已有证书」与「卸载并重装环境」（`reinstallClean: true` 自动 `hdc uninstall` 旧签名包后用当前证书重签安装）；同步修复 `resolve_ioscache_hsp` 在无本地 `libhm_ioscache.so` 时误传未签名模板的隐患；
+     - 每次自动签发/手动导入自动归档至 `~/.harmonios-installer/signing/archive/` + `profiles.json`，并自动扫描 `~/.ohos/config/` 与 `build-profile.json5`，第 2 步直接列出已有证书并置顶标注「与手机匹配」，支持一键切换（`list_signing_profiles` / `select_signing_profile`）；
+     - 修复 Windows 交叉打包漏拷贝 `nsh/{app.json,icon.ico,bundle.nshc}` 导致的启动报错 `Cannot read the app bundle in ...\nsh (os error 3)`，固化为 [package_windows_cross.sh](../tools/installer/scripts/package_windows_cross.sh) 并加入 `test -d "$FINAL_DIR/nsh"` 门禁；
+   - **最新双平台验证产物**：
+     - `nsh test tools/installer`：**8 passed / 0 failed**（7 项 Rust 单测/闭环集成测试 + 含已有证书选择与签名不一致弹窗的完整 UI 集成测试）；
+     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`46 MB`，SHA-256 `863c8b3b702e713cb492665f80cd66db80f6732b33795f8ab6668aa4ef444ab2`，`hdiutil verify` `VALID`，`.app` `codesign --verify --deep --strict` 通过）；
+     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`42 MB`，SHA-256 `bb193864d54a44e993643df88cc12e443cadc869af0ab5ca1c1c7b0bd88e0780`，`unzip -t` 全部 `OK`，已验证包含 `nsh/{app.json,icon.ico,bundle.nshc}`；交叉编译产物，待 Windows 真机启动验证）；
+   - **真机实测验证**：本机 macOS 使用真实华为账号点击「登录华为账号，一键自动签名」实测跑通华为线上 OAuth 回调、Token 缓存（`huawei-auth.json`）、本地 `.p12`/`.csr` 生成、云端 3 级调试证书 `.cer` 下载、MRT-AL10 UDID 自动注册与 `fun.oboard.hamintosh` 调试 `.p7b` 下发；并修复了最后一行 `verify_p12_matches_cer` 调用处 `&alias`/`&pwd` 传反导致的误报（`keytool -exportcert` 已实测正常导出自签名证书）。
 
 ### 2026-12-06 Harmonios Installer 运行时包去污染、`runtime/` 与 `templates/` 分离及中性空壳模板改造
 

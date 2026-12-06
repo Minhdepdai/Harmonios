@@ -12,6 +12,7 @@
 //!   (pure-Rust ELF64 generator + template HAP repacker + `hap-sign-tool`)
 
 mod backend;
+mod huawei_sign;
 
 use backend::InstallerBackend;
 use nsh_core::prelude::*;
@@ -160,5 +161,39 @@ impl InstallerNative {
     pub fn install_firmware(target: String, options_json: String) -> String {
         let (ok, message) = InstallerBackend::global().start_install_firmware(&target, &options_json);
         serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Start async one-click Huawei Account OAuth + automatic `.p12`/`.cer`/`.p7b` issuance for `target`.
+    pub fn start_huawei_auto_sign(target: String, force_relogin: bool) -> String {
+        let (ok, message) =
+            InstallerBackend::global().start_huawei_auto_sign(&target, force_relogin);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Cancel an in-progress Huawei Account OAuth login / auto-sign job.
+    pub fn cancel_huawei_auto_sign() -> String {
+        let (ok, message) = InstallerBackend::global().cancel_huawei_auto_sign();
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Return cached Huawei developer account login status (no tokens/secrets exposed).
+    pub fn get_huawei_auth_status() -> String {
+        InstallerBackend::global().get_huawei_auth_status()
+    }
+
+    /// Clear cached Huawei developer account login session.
+    pub fn logout_huawei_account() -> String {
+        let (ok, message) = InstallerBackend::global().logout_huawei_account();
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// List all saved & auto-discovered existing signing certificate sets (local archive + DevEco Studio).
+    pub fn list_signing_profiles(target: String) -> String {
+        InstallerBackend::global().list_signing_profiles(&target)
+    }
+
+    /// Switch active signing configuration to a previously saved or discovered existing certificate set.
+    pub fn select_signing_profile(profile_id: String, udid: String) -> String {
+        InstallerBackend::global().select_signing_profile(&profile_id, &udid)
     }
 }

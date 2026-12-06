@@ -20,7 +20,7 @@ on:
         required: false
         default: '0.2.0'
       runtime_bundle_url:
-        description: 'URL to .tar.gz or .zip containing harmonios-unsigned.hap, hmruntime-unsigned.hsp, ioscache-template-unsigned.hsp, guest-template-unsigned.hap'
+        description: 'URL to .tar.gz or .zip containing runtime/{harmonios-unsigned.hap,hmruntime-unsigned.hsp} and templates/{guest-shell-unsigned.hap,ioscache-shell-unsigned.hsp}'
         required: false
         default: ''
       ohos_toolchains_macos_url:
@@ -139,10 +139,10 @@ jobs:
       - name: Verify bundled macOS runtime and standalone hdc
         run: |
           APP="tools/installer/dist/macos/Harmonios Installer.app"
-          test -f "$APP/Contents/Resources/templates/harmonios-unsigned.hap"
-          test -f "$APP/Contents/Resources/templates/hmruntime-unsigned.hsp"
-          test -f "$APP/Contents/Resources/templates/ioscache-template-unsigned.hsp"
-          test -f "$APP/Contents/Resources/templates/guest-template-unsigned.hap"
+          test -f "$APP/Contents/Resources/runtime/harmonios-unsigned.hap"
+          test -f "$APP/Contents/Resources/runtime/hmruntime-unsigned.hsp"
+          test -f "$APP/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
+          test -f "$APP/Contents/Resources/templates/guest-shell-unsigned.hap"
           if [ -x "$APP/Contents/Resources/toolchains/hdc" ]; then
             "$APP/Contents/Resources/toolchains/hdc" version
           fi

@@ -73,9 +73,10 @@ if [ -z "$APP_BUNDLE" ] || [ ! -d "$APP_BUNDLE" ]; then
   exit 1
 fi
 
-echo "==> [3/4] Embedding runtime HAP/HSP templates & toolchains into $APP_BUNDLE/Contents/Resources/..."
+echo "==> [3/4] Embedding runtime HAP/HSP, neutral shell templates & toolchains into $APP_BUNDLE/Contents/Resources/..."
 RES_DIR="$APP_BUNDLE/Contents/Resources"
 mkdir -p "$RES_DIR"
+cp -R "$STAGE_RES/runtime" "$RES_DIR/runtime"
 cp -R "$STAGE_RES/templates" "$RES_DIR/templates"
 cp -R "$STAGE_RES/toolchains" "$RES_DIR/toolchains"
 cp "$STAGE_RES/bundle-manifest.json" "$RES_DIR/bundle-manifest.json"

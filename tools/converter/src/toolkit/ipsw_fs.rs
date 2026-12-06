@@ -34,6 +34,11 @@ pub const COMMON_SYSTEM_RESOURCE_FILES: &[&str] = &[
 /// Build-locked firmware resources that MUST match the exact `ProductBuildVersion`
 /// of the guest `dyld_shared_cache` (staging mismatched SFSymbols stalls scene bring-up).
 pub const BUILD_LOCKED_RESOURCE_FILES: &[&str] = &[
+    "usr/lib/dyld",
+    "usr/lib/libobjc-trampolines.dylib",
+    "System/Library/CoreServices/SystemVersion.plist",
+    "System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+    "System/Library/PrivateFrameworks/CoreUI.framework/Info.plist",
     "System/Library/PrivateFrameworks/SFSymbols.framework/Info.plist",
     "usr/share/langid/langid.inv",
     "System/Library/PrivateFrameworks/SFSymbols.framework/Localizable.loctable",
@@ -43,6 +48,7 @@ pub const BUILD_LOCKED_RESOURCE_FILES: &[&str] = &[
 ];
 
 pub const BUILD_LOCKED_RESOURCE_TREES: &[&str] = &[
+    "System/Library/PrivateFrameworks/CoreUI.framework/DesignLibrary-iOS.bundle",
     "System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle",
     "System/Library/PrivateFrameworks/UIKitCore.framework/BoundingPathData.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphs.bundle",
@@ -1153,6 +1159,11 @@ pub fn extract_sysroot_resources(
             resolved = Some("ipsw-apfs");
             from_ipsw += 1;
         } else if try_dir_file(local_firmware_dir, rel, &dest)? {
+            resolved = Some("local-firmware");
+            from_ipsw += 1;
+        } else if rel.ends_with("/dyld_shared_cache_arm64e")
+            && try_dir_file(local_firmware_dir, "cache/dyld_shared_cache_arm64e", &dest)?
+        {
             resolved = Some("local-firmware");
             from_ipsw += 1;
         } else if sim_matches_build && try_dir_file(simulator_root, rel, &dest)? {

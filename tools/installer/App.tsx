@@ -15,6 +15,7 @@ import {
   type DeviceInfo,
   type EnvironmentReport,
   type FirmwareCatalogItem,
+  type HuaweiAuthStatus,
   type InspectedAppPackage,
   type InstalledGuestApp,
   type InstallerStep,
@@ -22,6 +23,7 @@ import {
   type JobStatus,
   type ProfileInspection,
   type SavedSigningConfig,
+  type SigningProfileItem,
 } from "./src/types";
 import {
   GButton,
@@ -59,7 +61,28 @@ export function App() {
 
   const env = signal<EnvironmentReport>(createDemoEnvironment());
   const signing = signal<SavedSigningConfig>(createDemoSigning());
+  const signingProfiles = signal<SigningProfileItem[]>([]);
   const profile = signal<ProfileInspection | null>(null);
+  const forceExpandSigning = signal(false);
+  const signMismatchModal = signal<{
+    open: boolean;
+    deviceFp: string;
+    localFp: string;
+    reason: string;
+  }>({
+    open: false,
+    deviceFp: "",
+    localFp: "",
+    reason: "",
+  });
+  const huaweiAuth = signal<HuaweiAuthStatus>({
+    authenticated: false,
+    userName: "",
+    userId: "",
+    realName: false,
+    site: "",
+    updatedAtEpoch: 0,
+  });
   const generatedCsrPath = signal("");
 
   const firmwareCatalog = signal<FirmwareCatalogItem[]>(createDemoFirmwareCatalog());
@@ -121,6 +144,16 @@ export function App() {
     }>(InstallerNative.getSigningConfig(rep.deviceUdid || ""), {});
     if (sigResp.config) signing.set(sigResp.config);
     profile.set(sigResp.profile ?? rep.profile ?? null);
+    const authResp = safeJson<HuaweiAuthStatus>(
+      InstallerNative.getHuaweiAuthStatus(),
+      huaweiAuth(),
+    );
+    huaweiAuth.set(authResp);
+    const profilesResp = safeJson<{ ok?: boolean; profiles?: SigningProfileItem[] }>(
+      InstallerNative.listSigningProfiles(t),
+      { profiles: [] },
+    );
+    signingProfiles.set(profilesResp.profiles ?? []);
     refreshFirmwareCatalog();
   };
 
@@ -154,6 +187,62 @@ export function App() {
     const demoEnv = createDemoEnvironment();
     env.set(demoEnv);
     signing.set(createDemoSigning());
+    signingProfiles.set([
+      {
+        id: "demo_deveco_match",
+        name: "DevEco 证书 (Harmonios)",
+        source: "DevEco Studio",
+        bundleName: "fun.oboard.hamintosh",
+        fingerprint: demoEnv.deviceFingerprint,
+        keystoreFile: "~/.ohos/config/default_Harmonios.p12",
+        keystorePwd: "",
+        keyAlias: "debugKey",
+        keyPwd: "",
+        appCertFile: "~/.ohos/config/default_Harmonios.cer",
+        profileFile: "~/.ohos/config/default_Harmonios.p7b",
+        passwordIsDevecoEncrypted: false,
+        needsPassword: false,
+        active: true,
+        matchesDevice: true,
+        deviceAuthorized: true,
+      },
+      {
+        id: "demo_deveco_locked",
+        name: "DevEco 加密证书 (需输密码)",
+        source: "DevEco Studio",
+        bundleName: "fun.oboard.hamintosh",
+        fingerprint: demoEnv.deviceFingerprint,
+        keystoreFile: "~/.ohos/config/deveco_encrypted.p12",
+        keystorePwd: "",
+        keyAlias: "debugKey",
+        keyPwd: "",
+        appCertFile: "~/.ohos/config/deveco_encrypted.cer",
+        profileFile: "~/.ohos/config/deveco_encrypted.p7b",
+        passwordIsDevecoEncrypted: true,
+        needsPassword: true,
+        active: false,
+        matchesDevice: true,
+        deviceAuthorized: true,
+      },
+      {
+        id: "demo_huawei_new",
+        name: "华为自动签名 (demo@huawei)",
+        source: "华为自动签名",
+        bundleName: "fun.oboard.hamintosh",
+        fingerprint: "2E6B1A8F0F37998668686B585F7D940B4A2DDF22388E83F2E9A055D44619BBAB",
+        keystoreFile: "~/.harmonios-installer/signing/archive/2E6B1A8F0F37/cert.p12",
+        keystorePwd: "auto",
+        keyAlias: "harmonios_debug_key",
+        keyPwd: "auto",
+        appCertFile: "~/.harmonios-installer/signing/archive/2E6B1A8F0F37/cert.cer",
+        profileFile: "~/.harmonios-installer/signing/archive/2E6B1A8F0F37/cert.p7b",
+        passwordIsDevecoEncrypted: false,
+        needsPassword: false,
+        active: false,
+        matchesDevice: false,
+        deviceAuthorized: true,
+      },
+    ]);
     profile.set(demoEnv.profile);
     firmwareCatalog.set(createDemoFirmwareCatalog());
     queued.set(createDemoQueue());
@@ -190,6 +279,23 @@ export function App() {
     });
   };
 
+  const copyAuthUrl = (url: string) => {
+    if (!url) return;
+    if (demoMode()) {
+      pushToast({ title: "已复制华为登录链接 (演示)", description: url, tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.copyToClipboard(url),
+      { ok: false },
+    );
+    pushToast({
+      title: res.ok ? "已复制华为登录链接" : "复制失败",
+      description: res.ok ? "请在浏览器地址栏粘贴打开并完成登录" : res.message,
+      tone: res.ok ? "success" : "error",
+    });
+  };
+
   const openExternal = (target: string) => {
     if (demoMode()) {
       pushToast({ title: "打开外部位置 (演示)", description: target, tone: "info" });
@@ -201,6 +307,128 @@ export function App() {
     );
     if (!res.ok) {
       pushToast({ title: "无法打开", description: res.message, tone: "error" });
+    }
+  };
+
+  const startHuaweiAutoSign = (forceRelogin: boolean) => {
+    if (demoMode()) {
+      huaweiAuth.set({
+        authenticated: true,
+        userName: "demo@huawei",
+        userId: "DEMO-UID",
+        realName: true,
+        site: "CN",
+        updatedAtEpoch: Math.floor(Date.now() / 1000),
+      });
+      pushToast({
+        title: "华为账号自动签名已就绪 (演示)",
+        description: forceRelogin ? "已重新登录华为账号并自动签发证书" : "已自动签发调试证书与 Profile",
+        tone: "success",
+      });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.startHuaweiAutoSign(selectedTarget(), forceRelogin),
+      { ok: false, message: "无法启动华为账号自动签名" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "自动签名启动失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const cancelHuaweiAutoSign = () => {
+    if (demoMode()) return;
+    InstallerNative.cancelHuaweiAutoSign();
+  };
+
+  const logoutHuaweiAccount = () => {
+    if (demoMode()) {
+      huaweiAuth.set({
+        authenticated: false,
+        userName: "",
+        userId: "",
+        realName: false,
+        site: "",
+        updatedAtEpoch: 0,
+      });
+      return;
+    }
+    InstallerNative.logoutHuaweiAccount();
+    huaweiAuth.set({
+      authenticated: false,
+      userName: "",
+      userId: "",
+      realName: false,
+      site: "",
+      updatedAtEpoch: 0,
+    });
+    pushToast({ title: "已退出华为账号缓存", tone: "info" });
+  };
+
+  const selectSigningProfile = (profileId: string) => {
+    if (demoMode()) {
+      const next = signingProfiles().map((p) => ({ ...p, active: p.id === profileId }));
+      signingProfiles.set(next);
+      const picked = next.find((p) => p.id === profileId);
+      if (picked) {
+        signing.set({
+          ...signing(),
+          bundleName: picked.bundleName || signing().bundleName,
+          keystoreFile: picked.keystoreFile,
+          keystorePwd: picked.needsPassword ? "" : picked.keystorePwd || "demo-pwd",
+          keyAlias: picked.keyAlias || signing().keyAlias,
+          keyPwd: picked.needsPassword ? "" : picked.keyPwd || "demo-pwd",
+          appCertFile: picked.appCertFile,
+          profileFile: picked.profileFile,
+          passwordIsDevecoEncrypted: picked.passwordIsDevecoEncrypted,
+        });
+        const mismatch = Boolean(
+          env().deviceFingerprint &&
+            picked.fingerprint &&
+            picked.fingerprint !== env().deviceFingerprint,
+        );
+        env.set({
+          ...env(),
+          localCertFingerprint: picked.fingerprint,
+          signatureMismatch: mismatch,
+        });
+        if (mismatch) {
+          signMismatchModal.set({
+            open: true,
+            deviceFp: env().deviceFingerprint,
+            localFp: picked.fingerprint,
+            reason: "所选证书与手机上已安装的 Harmonios 环境签名不同。",
+          });
+        }
+        pushToast({
+          title: picked.needsPassword
+            ? `已切换到 ${picked.name}，请在下方输入密码`
+            : `已切换到证书：${picked.name}`,
+          tone: picked.needsPassword ? "info" : "success",
+        });
+      }
+      return;
+    }
+    const res = safeJson<{
+      ok?: boolean;
+      needsPassword?: boolean;
+      config?: SavedSigningConfig;
+      profile?: ProfileInspection | null;
+      message?: string;
+    }>(InstallerNative.selectSigningProfile(profileId, env().deviceUdid || ""), {
+      ok: false,
+      message: "切换证书失败",
+    });
+    if (res.ok) {
+      if (res.config) signing.set(res.config);
+      if (res.profile !== undefined) profile.set(res.profile);
+      pushToast({
+        title: res.message || "已切换证书",
+        tone: res.needsPassword ? "info" : "success",
+      });
+      refreshEnvironment();
+    } else {
+      pushToast({ title: "切换证书失败", description: res.message, tone: "error" });
     }
   };
 
@@ -293,6 +521,19 @@ export function App() {
     };
     signing.set(next);
     if (demoMode()) {
+      signingProfiles.set(
+        signingProfiles().map((p) =>
+          p.active
+            ? {
+                ...p,
+                keystorePwd: password,
+                keyPwd: keyPwd || password,
+                passwordIsDevecoEncrypted: false,
+                needsPassword: false,
+              }
+            : p,
+        ),
+      );
       pushToast({ title: "已保存密钥密码 (演示)", tone: "success" });
       return;
     }
@@ -323,6 +564,89 @@ export function App() {
     );
     if (!res.ok) {
       pushToast({ title: "安装失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const upgradeRuntime = () => {
+    if (demoMode()) {
+      env.set({
+        ...env(),
+        runtimeUpdateAvailable: false,
+        runtimeVersion: {
+          ...env().runtimeVersion,
+          deviceBuildHash: env().runtimeVersion.bundledBuildHash,
+          updateAvailable: false,
+          reason: "已是最新（v1000041 · 99aabbcc）",
+        },
+      });
+      pushToast({ title: "基础运行时已升级到最新版本 (演示)", tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.setupEnvironment(
+        selectedTarget(),
+        JSON.stringify({ force: true, reinstallClean: false, preferSimulator: true }),
+      ),
+      { ok: false, message: "启动升级失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "升级失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const upgradeIoscache = () => {
+    if (demoMode()) {
+      env.set({
+        ...env(),
+        ioscacheUpdateAvailable: false,
+        ioscacheVersion: {
+          ...env().ioscacheVersion,
+          deviceBuildHash: env().ioscacheVersion.bundledBuildHash,
+          updateAvailable: false,
+          reason: "已是最新",
+        },
+      });
+      pushToast({ title: "ioscache 已升级到最新版本 (演示)", tone: "success" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.setupEnvironment(
+        selectedTarget(),
+        JSON.stringify({
+          force: false,
+          reinstallClean: false,
+          upgradeIoscacheOnly: true,
+          preferSimulator: true,
+        }),
+      ),
+      { ok: false, message: "启动 ioscache 升级失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "升级 ioscache 失败", description: res.message, tone: "error" });
+    }
+  };
+
+  const reinstallCleanEnvironment = () => {
+    signMismatchModal.set({ open: false, deviceFp: "", localFp: "", reason: "" });
+    if (demoMode()) {
+      env.set({
+        ...env(),
+        deviceFingerprint: env().localCertFingerprint,
+        signatureMismatch: false,
+      });
+      pushToast({ title: "已使用新签名重装基础环境 (演示)", tone: "success" });
+      return;
+    }
+    step.set("environment");
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.setupEnvironment(
+        selectedTarget(),
+        JSON.stringify({ force: true, reinstallClean: true, preferSimulator: true }),
+      ),
+      { ok: false, message: "启动重装失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "重装失败", description: res.message, tone: "error" });
     }
   };
 
@@ -575,9 +899,35 @@ export function App() {
             step.set("install");
           } else if (lastJobKind === "install-app") {
             queued.set([]);
+          } else if (lastJobKind === "huawei-auto-sign" && env().signatureMismatch) {
+            signMismatchModal.set({
+              open: true,
+              deviceFp: env().deviceFingerprint,
+              localFp: env().localCertFingerprint,
+              reason: "刚刚签发的新证书与手机上已安装的 Harmonios 环境签名不同。",
+            });
           }
         } else if (st.error) {
-          pushToast({ title: st.stage || "执行失败", description: st.error, tone: "error" });
+          const resObj = (st.result ?? null) as {
+            signMismatch?: boolean;
+            deviceFingerprint?: string;
+            localCertFingerprint?: string;
+          } | null;
+          const isMismatch =
+            Boolean(resObj?.signMismatch) ||
+            st.error.includes("9568332") ||
+            st.error.toLowerCase().includes("sign info inconsistent");
+          if (isMismatch) {
+            signMismatchModal.set({
+              open: true,
+              deviceFp: resObj?.deviceFingerprint || env().deviceFingerprint,
+              localFp: resObj?.localCertFingerprint || env().localCertFingerprint,
+              reason:
+                "设备拒绝安装（code:9568332），因为当前证书与手机已有 Harmonios 环境签名不一致。",
+            });
+          } else {
+            pushToast({ title: st.stage || "执行失败", description: st.error, tone: "error" });
+          }
         }
       }
     }, 600);
@@ -712,17 +1062,28 @@ export function App() {
           <StepEnvironment
             env={env}
             signing={signing}
+            signingProfiles={signingProfiles}
             profile={profile}
+            huaweiAuth={huaweiAuth}
             job={job}
             generatedCsrPath={generatedCsrPath}
+            forceExpandSigning={forceExpandSigning}
             onRefresh={() => refreshEnvironment()}
             onCopyUdid={copyUdid}
+            onCopyAuthUrl={copyAuthUrl}
             onOpenExternal={openExternal}
+            onStartHuaweiAutoSign={startHuaweiAutoSign}
+            onCancelHuaweiAutoSign={cancelHuaweiAutoSign}
+            onLogoutHuaweiAccount={logoutHuaweiAccount}
+            onSelectSigningProfile={selectSigningProfile}
             onGenerateKeyAndCsr={generateKeyAndCsr}
             onPickSigningFiles={pickSigningFiles}
             onImportSigningPaths={importSigningPaths}
             onSaveSigningPassword={saveSigningPassword}
             onInstallBaseRuntime={installBaseRuntime}
+            onUpgradeRuntime={upgradeRuntime}
+            onUpgradeIoscache={upgradeIoscache}
+            onReinstallCleanEnvironment={reinstallCleanEnvironment}
             onGoFirmware={() => {
               refreshFirmwareCatalog();
               step.set("firmware");
@@ -817,6 +1178,89 @@ export function App() {
               </Each>
             </If>
           </Scroll>
+        </View>
+      </If>
+
+      {/* Signature mismatch recovery modal dialog */}
+      <If when={signMismatchModal().open}>
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <View
+            class="w-full max-w-[460px] rounded-2xl border border-line p-5 gap-4"
+            style={{ borderCurve: "continuous", backgroundColor: colors.surface }}
+          >
+            <View class="gap-1.5">
+              <Text class="text-base font-bold text-foreground">
+                签名发生变化，需要重新安装环境或切换已有证书
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                {signMismatchModal().reason ||
+                  "当前使用的签名证书与手机上已安装的 Harmonios 环境签名不一致。"}
+              </Text>
+            </View>
+
+            <If when={Boolean(signMismatchModal().deviceFp || signMismatchModal().localFp)}>
+              <View class="rounded-lg bg-inset px-3 py-2.5 gap-1">
+                <Text class="text-[11px] font-mono text-muted-foreground">
+                  手机已有签名：
+                  {signMismatchModal().deviceFp
+                    ? `${signMismatchModal().deviceFp.slice(0, 12)}...${signMismatchModal().deviceFp.slice(-8)}`
+                    : "未知"}
+                </Text>
+                <Text class="text-[11px] font-mono text-muted-foreground">
+                  当前本地证书：
+                  {signMismatchModal().localFp
+                    ? `${signMismatchModal().localFp.slice(0, 12)}...${signMismatchModal().localFp.slice(-8)}`
+                    : "未知"}
+                </Text>
+              </View>
+            </If>
+
+            <Text class="text-xs text-muted-foreground">
+              推荐先「选择已有证书」切回与手机匹配的旧证书以保留已安装的 iOS 应用；如果原证书已丢失，可点击「卸载并重装环境」使用新证书重建基础运行时（会清除手机上旧签名安装的 iOS 应用）。
+            </Text>
+
+            <View class="flex-row items-center justify-end gap-2 pt-1 flex-wrap">
+              <GButton
+                testID="btn-modal-dismiss"
+                label="取消"
+                variant="ghost"
+                size="sm"
+                onPress={() =>
+                  signMismatchModal.set({ open: false, deviceFp: "", localFp: "", reason: "" })
+                }
+              />
+              <GButton
+                testID="btn-modal-choose-existing"
+                label="选择已有证书"
+                variant="secondary"
+                size="sm"
+                onPress={() => {
+                  signMismatchModal.set({ open: false, deviceFp: "", localFp: "", reason: "" });
+                  forceExpandSigning.set(true);
+                  step.set("environment");
+                }}
+              />
+              <GButton
+                testID="btn-modal-reinstall-env"
+                label="卸载并重装环境"
+                variant="primary"
+                size="sm"
+                onPress={reinstallCleanEnvironment}
+              />
+            </View>
+          </View>
         </View>
       </If>
 

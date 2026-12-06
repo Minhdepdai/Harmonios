@@ -54,7 +54,8 @@ $ExeFile = Get-ChildItem -Path $NshOut -Recurse -Filter "*.exe" | Select-Object 
 if (-not $ExeFile) { throw "No .exe produced under $NshOut" }
 $AppDir = $ExeFile.Directory.FullName
 
-Write-Host "==> [3/4] Embedding runtime HAP/HSP templates & toolchains into $AppDir..."
+Write-Host "==> [3/4] Embedding runtime HAP/HSP, neutral shell templates & toolchains into $AppDir..."
+Copy-Item -Recurse -Force (Join-Path $StageRes "runtime") (Join-Path $AppDir "runtime")
 Copy-Item -Recurse -Force (Join-Path $StageRes "templates") (Join-Path $AppDir "templates")
 Copy-Item -Recurse -Force (Join-Path $StageRes "toolchains") (Join-Path $AppDir "toolchains")
 Copy-Item -Force (Join-Path $StageRes "bundle-manifest.json") (Join-Path $AppDir "bundle-manifest.json")

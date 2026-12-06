@@ -225,7 +225,10 @@ pub fn rewrite_resources_index(
     // Rebuild pool ordered by original offset
     entries.sort_by_key(|e| e.3);
     for (_, pos, rid, _, mut val) in entries {
-        if rid == 0x1b00_0005 || rid == 0x1b00_0004 {
+        // Match GuestAbility_label (*000005) and GuestAbility_desc (*000004)
+        // regardless of the module's RestoolV2 package-ID high byte (e.g. 0x13, 0x1b).
+        let low_id = rid & 0x00ff_ffff;
+        if low_id == 0x0000_05 || low_id == 0x0000_04 {
             val = app_label.to_string();
         } else if val.starts_with(&old_prefix) {
             val = format!("{new_prefix}{}", &val[old_prefix.len()..]);
@@ -724,9 +727,12 @@ pub fn repack_guest_hap(
         if entry.is_dir() {
             continue;
         }
-        // Drop old target ELF, old app rawfiles, and old signatures
+        // Drop old target ELF, old app rawfiles, embedded sysroot/probes, x86_64 libs, and sourceMaps
         if name == old_target_entry
             || name.starts_with("resources/rawfile/target/")
+            || name.starts_with("resources/rawfile/sysroot/")
+            || name.starts_with("resources/rawfile/probes/")
+            || name.starts_with("libs/x86_64/")
             || name == "ets/sourceMaps.map"
         {
             continue;
@@ -929,15 +935,149 @@ pub fn repack_guest_hap(
     })
 }
 
+/// Standardized per-module version and binary payload fingerprint embedded into
+/// `module.json` (`module.metadata[name="harmonios.build"]`) so Harmonios Installer
+/// can compare bundled runtime / ioscache versions against the device via `bm dump`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleBuildInfo {
+    pub module: String,
+    pub version_code: u32,
+    pub version_name: String,
+    pub payload_sha256: String,
+}
+
+/// Fast, deterministic content fingerprint for multi-GB files like `libhm_ioscache.so`:
+/// hashes `file_len` + first 1 MiB + last 1 MiB (takes <2 ms, changes on any rebuild).
+pub fn fast_file_fingerprint(path: &Path) -> Result<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut h = Sha256::new();
+    h.update(len.to_le_bytes());
+    let chunk = 1024 * 1024usize;
+    let mut buf = vec![0u8; chunk.min(len as usize)];
+    if !buf.is_empty() {
+        f.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        h.update(&buf);
+    }
+    if len as usize > chunk {
+        f.seek(SeekFrom::End(-(chunk as i64)))
+            .map_err(|e| e.to_string())?;
+        let mut tail = vec![0u8; chunk];
+        f.read_exact(&mut tail).map_err(|e| e.to_string())?;
+        h.update(&tail);
+    }
+    let hex = format!("{:x}", h.finalize());
+    Ok(hex[..16].to_string())
+}
+
+/// Read a HAP/HSP package's module name, `versionCode`, `versionName`, and deterministic
+/// 16-hex `payloadSha256` (from embedded `harmonios.build` metadata or key payload entries).
+pub fn read_package_build_info(pkg: &Path) -> Result<ModuleBuildInfo> {
+    let f = File::open(pkg).map_err(|e| format!("open {}: {e}", pkg.display()))?;
+    let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mj: Value = {
+        let mut entry = zip
+            .by_name("module.json")
+            .map_err(|e| format!("{} missing module.json: {e}", pkg.display()))?;
+        let mut s = String::new();
+        entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
+        serde_json::from_str(&s).map_err(|e| e.to_string())?
+    };
+    let module = mj["module"]["name"].as_str().unwrap_or("").to_string();
+    let version_code = mj["app"]["versionCode"].as_u64().unwrap_or(1000041) as u32;
+    let version_name = mj["app"]["versionName"]
+        .as_str()
+        .unwrap_or("1.0.0")
+        .to_string();
+
+    if let Some(metas) = mj["module"]["metadata"].as_array() {
+        for m in metas {
+            if m["name"].as_str() == Some("harmonios.build") {
+                if let Some(v) = m["value"].as_str() {
+                    if let Ok(parsed) = serde_json::from_str::<ModuleBuildInfo>(v) {
+                        if !parsed.payload_sha256.is_empty() {
+                            return Ok(ModuleBuildInfo {
+                                module: if parsed.module.is_empty() { module } else { parsed.module },
+                                version_code,
+                                version_name: if parsed.version_name.is_empty() {
+                                    version_name
+                                } else {
+                                    parsed.version_name
+                                },
+                                payload_sha256: parsed.payload_sha256,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute deterministic payload hash from key binaries inside the HAP/HSP
+    let mut h = Sha256::new();
+    let keys: &[&str] = match module.as_str() {
+        "hmruntime" => &["libs/arm64-v8a/libharmonios.so"],
+        "harmonios" => &["ets/modules.abc", "libs/arm64-v8a/libhm_load_probe.so"],
+        "ioscache" => &["libs/arm64-v8a/libhm_ioscache.so", "module.json"],
+        _ => &["ets/modules.abc", "module.json"],
+    };
+    let mut hashed_any = false;
+    for &k in keys {
+        if let Ok(mut entry) = zip.by_name(k) {
+            hashed_any = true;
+            h.update(k.as_bytes());
+            h.update(entry.size().to_le_bytes());
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                h.update(&buf[..n]);
+            }
+        }
+    }
+    if !hashed_any {
+        h.update(pkg.to_string_lossy().as_bytes());
+    }
+    let hex = format!("{:x}", h.finalize());
+    Ok(ModuleBuildInfo {
+        module,
+        version_code,
+        version_name,
+        payload_sha256: hex[..16].to_string(),
+    })
+}
+
+fn upsert_build_metadata(mj: &mut Value, info: &ModuleBuildInfo) {
+    let val_str = serde_json::to_string(info).unwrap_or_default();
+    let entry = json!({
+        "name": "harmonios.build",
+        "value": val_str,
+    });
+    if let Some(arr) = mj["module"]["metadata"].as_array_mut() {
+        arr.retain(|m| m["name"].as_str() != Some("harmonios.build"));
+        arr.push(entry);
+    } else {
+        mj["module"]["metadata"] = json!([entry]);
+    }
+}
+
 /// Repack a prebuilt base `harmonios-unsigned.hap` or `hmruntime-unsigned.hsp`
 /// template with the user's `host_bundle_name` and `version_code`, stripping
-/// any leftover test `resources/rawfile/target/` entries.
+/// any leftover test `resources/rawfile/{target,sysroot,probes}/` and `libs/x86_64/` entries,
+/// and embedding `harmonios.build` version metadata for upgrade detection.
 pub fn repack_base_hap_or_hsp(
     template_pkg: &Path,
     host_bundle_name: &str,
     version_code: u32,
     output_unsigned: &Path,
 ) -> Result<()> {
+    let mut build_info = read_package_build_info(template_pkg)?;
+    build_info.version_code = version_code;
+
     let tmpl_file = File::open(template_pkg)
         .map_err(|e| format!("open base template {}: {e}", template_pkg.display()))?;
     let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
@@ -950,7 +1090,13 @@ pub fn repack_base_hap_or_hsp(
     for i in 0..tmpl_zip.len() {
         let mut entry = tmpl_zip.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
-        if entry.is_dir() || name.starts_with("resources/rawfile/target/") {
+        if entry.is_dir()
+            || name.starts_with("resources/rawfile/target/")
+            || name.starts_with("resources/rawfile/sysroot/")
+            || name.starts_with("resources/rawfile/probes/")
+            || name.starts_with("libs/x86_64/")
+            || name == "ets/sourceMaps.map"
+        {
             continue;
         }
         let mut raw = Vec::new();
@@ -964,6 +1110,7 @@ pub fn repack_base_hap_or_hsp(
                     dep["versionCode"] = json!(version_code);
                 }
             }
+            upsert_build_metadata(&mut mj, &build_info);
             let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
             out_zip
                 .start_file(
@@ -1013,6 +1160,7 @@ pub fn repack_ioscache_hsp(
     version_code: u32,
     output_unsigned_hsp: &Path,
 ) -> Result<()> {
+    let cache_fp = fast_file_fingerprint(cache_so)?;
     let tmpl_file =
         File::open(template_hsp).map_err(|e| format!("open template HSP {}: {e}", template_hsp.display()))?;
     let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| e.to_string())?;
@@ -1032,8 +1180,21 @@ pub fn repack_ioscache_hsp(
         entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         if name == "module.json" {
             let mut mj: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+            let version_name = mj["app"]["versionName"]
+                .as_str()
+                .unwrap_or("1.0.0")
+                .to_string();
             mj["app"]["bundleName"] = json!(host_bundle_name);
             mj["app"]["versionCode"] = json!(version_code);
+            upsert_build_metadata(
+                &mut mj,
+                &ModuleBuildInfo {
+                    module: "ioscache".into(),
+                    version_code,
+                    version_name,
+                    payload_sha256: cache_fp.clone(),
+                },
+            );
             let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Deflated))
@@ -1206,27 +1367,34 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
 
     // Search app-bundled directories FIRST (macOS .app/Contents/Resources and Windows app dir)
     let mut bundled_toolchain_roots = Vec::new();
+    let mut bundled_runtime_roots = Vec::new();
     let mut bundled_template_roots = Vec::new();
     if let Ok(custom_res) = std::env::var("HARMONIOS_RESOURCES_DIR") {
         let r = PathBuf::from(custom_res);
         bundled_toolchain_roots.push(r.join("toolchains"));
+        bundled_runtime_roots.push(r.join("runtime"));
         bundled_template_roots.push(r.join("templates"));
     }
     if let Some(ref d) = exe_dir {
-        // Windows portable / installed folder: <AppDir>/{toolchains,templates}
+        // Windows portable / installed folder: <AppDir>/{runtime,templates,toolchains}
         bundled_toolchain_roots.push(d.join("toolchains"));
         bundled_toolchain_roots.push(d.join("resources/toolchains"));
+        bundled_runtime_roots.push(d.join("runtime"));
+        bundled_runtime_roots.push(d.join("resources/runtime"));
         bundled_template_roots.push(d.join("templates"));
         bundled_template_roots.push(d.join("resources/templates"));
-        // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/{toolchains,templates}
+        // macOS .app bundle: Contents/MacOS/<exe> -> Contents/Resources/{runtime,templates,toolchains}
         bundled_toolchain_roots.push(d.join("../Resources/toolchains"));
         bundled_toolchain_roots.push(d.join("../Resources/resources/toolchains"));
+        bundled_runtime_roots.push(d.join("../Resources/runtime"));
+        bundled_runtime_roots.push(d.join("../Resources/resources/runtime"));
         bundled_template_roots.push(d.join("../Resources/templates"));
         bundled_template_roots.push(d.join("../Resources/resources/templates"));
     }
     if let Some(ws) = workspace_root {
         bundled_toolchain_roots.push(ws.join("tools/installer/resources/toolchains"));
         bundled_toolchain_roots.push(ws.join("artifacts/tools"));
+        bundled_runtime_roots.push(ws.join("tools/installer/resources/runtime"));
         bundled_template_roots.push(ws.join("tools/installer/resources/templates"));
     }
 
@@ -1297,10 +1465,17 @@ pub fn discover_toolchain(workspace_root: Option<&Path>) -> ToolchainPaths {
     let mut cache_cands = Vec::new();
     let mut guest_cands = Vec::new();
 
+    for rt in &bundled_runtime_roots {
+        launcher_cands.push(rt.join("harmonios-unsigned.hap"));
+        runtime_cands.push(rt.join("hmruntime-unsigned.hsp"));
+    }
     for tmpl in &bundled_template_roots {
+        // Backwards-compatible fallback for older layouts that put runtime HAP/HSP under templates/
         launcher_cands.push(tmpl.join("harmonios-unsigned.hap"));
         runtime_cands.push(tmpl.join("hmruntime-unsigned.hsp"));
+        cache_cands.push(tmpl.join("ioscache-shell-unsigned.hsp"));
         cache_cands.push(tmpl.join("ioscache-template-unsigned.hsp"));
+        guest_cands.push(tmpl.join("guest-shell-unsigned.hap"));
         guest_cands.push(tmpl.join("guest-template-unsigned.hap"));
     }
 
@@ -1559,6 +1734,15 @@ mod tests {
             zw.start_file("resources/rawfile/target/leftover.bin", opts)
                 .unwrap();
             zw.write_all(b"stale-guest-data").unwrap();
+            zw.start_file("resources/rawfile/sysroot/usr/lib/dyld", opts)
+                .unwrap();
+            zw.write_all(b"apple-dyld").unwrap();
+            zw.start_file("resources/rawfile/probes/return42.macho", opts)
+                .unwrap();
+            zw.write_all(b"probe").unwrap();
+            zw.start_file("libs/x86_64/libc++_shared.so", opts)
+                .unwrap();
+            zw.write_all(b"x86-so").unwrap();
             zw.start_file("ets/modules.abc", FileOptions::default().compression_method(CompressionMethod::Stored))
                 .unwrap();
             zw.write_all(b"PANDA\0\0\0").unwrap();
@@ -1569,6 +1753,9 @@ mod tests {
 
         let mut zr = ZipArchive::new(File::open(&dst).unwrap()).unwrap();
         assert!(zr.by_name("resources/rawfile/target/leftover.bin").is_err());
+        assert!(zr.by_name("resources/rawfile/sysroot/usr/lib/dyld").is_err());
+        assert!(zr.by_name("resources/rawfile/probes/return42.macho").is_err());
+        assert!(zr.by_name("libs/x86_64/libc++_shared.so").is_err());
         assert!(zr.by_name("ets/modules.abc").is_ok());
 
         let mut mj_raw = String::new();
@@ -1591,18 +1778,20 @@ mod tests {
     fn discovers_bundled_resources_without_workspace_root() {
         let dir = std::env::temp_dir().join(format!("hm-bundle-discover-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        let rt = dir.join("runtime");
         let tmpl = dir.join("templates");
         let tc = dir.join("toolchains");
+        fs::create_dir_all(&rt).unwrap();
         fs::create_dir_all(&tmpl).unwrap();
         fs::create_dir_all(&tc).unwrap();
 
         let hdc_name = if cfg!(windows) { "hdc.exe" } else { "hdc" };
         fs::write(tc.join(hdc_name), b"stub-hdc").unwrap();
         fs::write(tc.join("hap-sign-tool.jar"), b"stub-jar").unwrap();
-        fs::write(tmpl.join("harmonios-unsigned.hap"), b"stub").unwrap();
-        fs::write(tmpl.join("hmruntime-unsigned.hsp"), b"stub").unwrap();
-        fs::write(tmpl.join("ioscache-template-unsigned.hsp"), b"stub").unwrap();
-        fs::write(tmpl.join("guest-template-unsigned.hap"), b"stub").unwrap();
+        fs::write(rt.join("harmonios-unsigned.hap"), b"stub").unwrap();
+        fs::write(rt.join("hmruntime-unsigned.hsp"), b"stub").unwrap();
+        fs::write(tmpl.join("ioscache-shell-unsigned.hsp"), b"stub").unwrap();
+        fs::write(tmpl.join("guest-shell-unsigned.hap"), b"stub").unwrap();
 
         let prev = std::env::var_os("HARMONIOS_RESOURCES_DIR");
         std::env::set_var("HARMONIOS_RESOURCES_DIR", &dir);
@@ -1622,23 +1811,23 @@ mod tests {
         );
         assert_eq!(
             found.launcher_template_hap.as_deref(),
-            Some(tmpl.join("harmonios-unsigned.hap").to_string_lossy().as_ref())
+            Some(rt.join("harmonios-unsigned.hap").to_string_lossy().as_ref())
         );
         assert_eq!(
             found.runtime_template_hsp.as_deref(),
-            Some(tmpl.join("hmruntime-unsigned.hsp").to_string_lossy().as_ref())
+            Some(rt.join("hmruntime-unsigned.hsp").to_string_lossy().as_ref())
         );
         assert_eq!(
             found.ioscache_template_hsp.as_deref(),
             Some(
-                tmpl.join("ioscache-template-unsigned.hsp")
+                tmpl.join("ioscache-shell-unsigned.hsp")
                     .to_string_lossy()
                     .as_ref()
             )
         );
         assert_eq!(
             found.guest_template_hap.as_deref(),
-            Some(tmpl.join("guest-template-unsigned.hap").to_string_lossy().as_ref())
+            Some(tmpl.join("guest-shell-unsigned.hap").to_string_lossy().as_ref())
         );
 
         let _ = fs::remove_dir_all(&dir);

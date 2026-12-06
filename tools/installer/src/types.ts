@@ -94,6 +94,19 @@ export interface ProfileInspection {
   deviceAuthorized: boolean | null;
 }
 
+export interface ModuleVersionStatus {
+  module: string;
+  installed: boolean;
+  deviceVersionCode: number | null;
+  bundledVersionCode: number | null;
+  deviceVersionName: string;
+  bundledVersionName: string;
+  deviceBuildHash: string;
+  bundledBuildHash: string;
+  updateAvailable: boolean;
+  reason: string;
+}
+
 export interface EnvironmentReport {
   target: string;
   bundleName: string;
@@ -101,6 +114,14 @@ export interface EnvironmentReport {
   deviceModel: string;
   deviceOs: string;
   versionCode: number | null;
+  deviceFingerprint: string;
+  localCertFingerprint: string;
+  signatureMismatch: boolean;
+  launcherVersion: ModuleVersionStatus;
+  runtimeVersion: ModuleVersionStatus;
+  ioscacheVersion: ModuleVersionStatus;
+  runtimeUpdateAvailable: boolean;
+  ioscacheUpdateAvailable: boolean;
   readyForBaseInstall: boolean;
   readyForIpaInstall: boolean;
   hostChecks: CheckItem[];
@@ -111,6 +132,25 @@ export interface EnvironmentReport {
   installedApps: InstalledGuestApp[];
   iosCachePath: string | null;
   cacheDataPackPath: string | null;
+}
+
+export interface SigningProfileItem {
+  id: string;
+  name: string;
+  source: string;
+  bundleName: string;
+  fingerprint: string;
+  keystoreFile: string;
+  keystorePwd: string;
+  keyAlias: string;
+  keyPwd: string;
+  appCertFile: string;
+  profileFile: string;
+  passwordIsDevecoEncrypted: boolean;
+  needsPassword: boolean;
+  active: boolean;
+  matchesDevice: boolean;
+  deviceAuthorized: boolean | null;
 }
 
 export interface InspectedAppPackage {
@@ -157,6 +197,15 @@ export interface SavedSigningConfig {
   passwordIsDevecoEncrypted: boolean;
 }
 
+export interface HuaweiAuthStatus {
+  authenticated: boolean;
+  userName: string;
+  userId: string;
+  realName: boolean;
+  site: string;
+  updatedAtEpoch: number;
+}
+
 export interface JobLogLine {
   seq: number;
   ts: string;
@@ -183,6 +232,47 @@ export function createDemoEnvironment(): EnvironmentReport {
     deviceModel: "MRT-AL10 (Demo)",
     deviceOs: "OpenHarmony-7.0.0.105",
     versionCode: 1000041,
+    deviceFingerprint: "947F66B7637CE423973648B01233DF3E1AC4E49B8AFBF890F647FAA3A2AA3A39",
+    localCertFingerprint: "947F66B7637CE423973648B01233DF3E1AC4E49B8AFBF890F647FAA3A2AA3A39",
+    signatureMismatch: false,
+    launcherVersion: {
+      module: "harmonios",
+      installed: true,
+      deviceVersionCode: 1000041,
+      bundledVersionCode: 1000041,
+      deviceVersionName: "1.0.0",
+      bundledVersionName: "1.0.0",
+      deviceBuildHash: "a1b2c3d4e5f60708",
+      bundledBuildHash: "a1b2c3d4e5f60708",
+      updateAvailable: false,
+      reason: "已是最新（v1000041 · a1b2c3d4）",
+    },
+    runtimeVersion: {
+      module: "hmruntime",
+      installed: true,
+      deviceVersionCode: 1000041,
+      bundledVersionCode: 1000041,
+      deviceVersionName: "1.0.0",
+      bundledVersionName: "1.0.0",
+      deviceBuildHash: "1122334455667788",
+      bundledBuildHash: "99aabbccddeeff00",
+      updateAvailable: true,
+      reason: "内容已更新：11223344 → 99aabbcc",
+    },
+    ioscacheVersion: {
+      module: "ioscache",
+      installed: true,
+      deviceVersionCode: 1000041,
+      bundledVersionCode: 1000041,
+      deviceVersionName: "1.0.0",
+      bundledVersionName: "1.0.0",
+      deviceBuildHash: "0011223344556677",
+      bundledBuildHash: "0011223344556677",
+      updateAvailable: false,
+      reason: "已是最新（v1000041 · 00112233）",
+    },
+    runtimeUpdateAvailable: true,
+    ioscacheUpdateAvailable: false,
     readyForBaseInstall: true,
     readyForIpaInstall: true,
     hostChecks: [
