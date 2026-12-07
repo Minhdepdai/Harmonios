@@ -52,6 +52,28 @@
    - 修正 `runtime/src/darwin/kevent.rs` 容量扩容后的单测边界（`MACHPORT_CAPACITY + 1`）；
    - `runtime`（`--features metal-renderer`）**365 passed / 0 failed**（含 `glass_renderer::tests::spirv_shaders_are_structurally_valid`）；`tools/converter` 全量通过；`run_renderer_checks.py` 3/3 零像素误差通过；临时 `runtime-*` 目录已清理。
 
+### 2026-12-07 Harmonios Installer 去 Java：内置纯 Rust 签名（hapsigner-rs）+ DevEco 密文本机解密
+
+**用户诉求**：不要让用户安装 Java，寻找开源签名实现。
+1. **方案选择**：
+   - OpenHarmony 官方 `developtools_hapsigner` 除 Java 版外有 `hapsigntool_cpp`，但需 OpenHarmony GN 全量编译、不便嵌入；
+   - 选用 MIT 许可的纯 Rust 库 [harmony-contrib/hapsigner-rs](https://github.com/harmony-contrib/hapsigner-rs)（crate `hapsigner` 0.2.0，提交 `3cc0e212`）：实现 HAP 签名块 V2/V3、CMS/PKCS#7、fs-verity 代码签名（`.abc`/`.so`）、PKCS#12/JKS、`generate-keypair`/`generate-csr`/`verify-app`；
+   - 因其固定 `time = "=0.3.44"` 与 `plist 1.10`（需 `time >= 0.3.47`）冲突，将其 vendored 到 `tools/installer/ext/hapsigner/`（仅放宽该版本约束，见 `VENDORED.md`；未复制测试/fixtures）。
+2. **替换点**（`tools/installer/ext/harmonios-installer-native/src/native_sign.rs`、`backend.rs`、`huawei_sign.rs`）：
+   - `sign-app -mode localSign -signCode 1` → `sign_hap_native`（guest HAP、harmonios/hmruntime、ioscache 三处）；
+   - `generate-keypair` + `generate-csr` → `generate_keystore_and_csr`（华为账号自动签名与「生成密钥与 CSR」）；
+   - `keytool -exportcert/-list` → `verify_keystore_matches_cert` / `detect_p12_alias`（按 Java PKCS12 语义大小写不敏感匹配别名：DevEco 写 `debugKey`，keystore 内为 `debugkey`）；
+   - 环境检查「签名工具」恒为内置可用，删除所有 Java / `hap-sign-tool.jar` 前置检查与文案；打包脚本不再拷贝 `hap-sign-tool.jar`（Windows 包加 `test ! -e` 门禁）。
+3. **DevEco 加密密码本机解密**：按 Hvigor `decipher-util.js` 实现 `decrypt_deveco_password`（`~/.ohos/config/material/{fd,ac,ce}`：fd 三分量与固定 component 异或 → PBKDF2-SHA256(10000, 16B) 得根密钥 → AES-128-GCM 解出工作密钥 → 再解出口令；数据帧为 `[len(ct+tag) u32 BE][iv 12B][ct][tag 16B]`）。用于工作区 `build-profile.json5`、已保存配置与用户粘贴的 `0000001B...` 密文。首版误把首 4 字节当 IV 长度导致解密失败，已按 Hvigor 源码改正。
+4. **验证证据**：
+   - 单测：`cargo test`（native crate）**11 passed / 1 ignored**；`nsh test tools/installer` **12 passed / 1 skipped**（含原生 CSR + 模拟华为 AGC 全流程、AES-GCM 帧、p12/CSR 生成与密码错误提示、5 步 UI 流程）；`cargo xwin check --target x86_64-pc-windows-msvc` 0 errors；
+   - 交叉验签：用 DevEco 证书（本机解密口令）原生签名 `com.c12n.calculator-unsigned.hap`，官方 `hap-sign-tool.jar verify-app` 输出 `Digest verify result: true` / `verify-app success`；
+   - **真机**：MRT-AL10（`10.0.0.140:37269`，设备指纹 `947F66B7...` 与该证书一致）`hdc install -r` → `install bundle successfully`，`aa start` 后 Calculator 完整渲染（含代码签名的 `libhm_target_*.so` 正常加载）；验证后已 `bm uninstall -m guest_calc_00f4e2fd` 移除测试模块，基础环境未受影响；
+   - **最新去 Java 双平台产物**（去掉 `12.6 MB` `hap-sign-tool.jar` 后体积均缩小 ~10 MB）：
+     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `12ec914c013542e5a6c7a92899d688f3b8d7546d74aa299a9b4f738e23ac4832`，`codesign --verify --deep --strict`、`hdiutil verify` `VALID`，`toolchains/` 仅含 `hdc`、`libusb_shared.dylib`）；
+     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `c10a2c577695ba18f9ffa821f437a897357c7678b3430f323363d23a0fb9d3ce`，`unzip -t` 通过，`toolchains/` 仅含 `hdc.exe`、`libusb_shared.dll`）；
+   - **边界**：ioscache（2.5 GB）与 harmonios/hmruntime 的原生签名尚未在真机单独安装验证（同一签名路径，guest HAP 已覆盖 `.so` 代码签名）；DevEco 证书列表项（`~/.ohos/config/*.p12`）本身不含密文，只有能找到对应 `build-profile.json5` 或用户粘贴密文时才可自动解密。
+
 ### 2026-12-07 Harmonios Installer 改为 5 步：签名 → 镜像生成 ioscache → 安装环境（先 ioscache 后运行时）→ 安装应用
 
 **用户反馈**：上一版虽然修正了安装顺序，但 ioscache / 运行时的状态与安装按钮仍放在「签名配置」页，而镜像处理又在第 3 步一口气装到手机，步骤语义混乱。期望：第 3 步下载镜像，第 4 步才安装 ioscache，再安装运行时。
@@ -61,7 +83,7 @@
    - `backend.rs`：`run_install_firmware_job` 去掉签名预检与设备安装，只返回 `{prepared, cacheSo, dataPack, ipswDmg}`，并把 SystemOS DMG 路径写入 `firmware-extracted/last-systemos-dmg.txt` 供第 4 步推送字体/SFSymbols；`run_setup_environment_job` 开头新增签名预检，结尾校验 ioscache/hmruntime/harmonios 三者均已安装；固件目录增加 `ioscacheReady`；
    - `App.tsx`：`STEPS` 改为 5 项并新增 `runtime` 步骤；镜像作业成功 → 跳第 4 步，安装环境作业成功 → 跳第 5 步；需要卸载重装但本机无 ioscache 时先去第 3 步，生成后回第 4 步继续；
    - `StepEnvironment.tsx` 删除 ioscache/运行时行与安装按钮；`StepFirmware.tsx` 文案与按钮改为「下载并生成 ioscache / 生成 ioscache / 重新生成 ioscache」及「ioscache 已生成，下一步：安装环境 →」。
-3. **验证**：`cargo xwin check --target x86_64-pc-windows-msvc` 0 errors；`nsh check` 0 errors；`nsh test tools/installer` **10 passed / 0 failed**（UI 用例覆盖：签名页不再出现运行时内容 → 第 3 步生成 ioscache 后自动进入第 4 步 → ①②③ 顺序行 → 升级运行时 → 进入第 5 步）。真机边界同下一节（安装器生成的 ioscache 尚未真机跑 guest 应用）。
+3. **验证**：`cargo xwin check --target x86_64-pc-windows-msvc` 0 errors；`nsh check` 0 errors；`nsh test tools/installer` **10 passed / 0 failed**（UI 用例覆盖：签名页不再出现运行时内容 → 第 3 步生成 ioscache 后自动进入第 4 步 → ①②③ 顺序行 → 升级运行时 → 进入第 5 步）。新产物：macOS dmg SHA-256 `03e7caf13f74973bb2ed631e3885321f6faa13f3e55e804ec5f7d6d0c877ab40`（codesign / hdiutil verify 通过），Windows zip SHA-256 `461db6bee5a59c03c8a669fc7bfcf63a25ca9da78b9a34399e571d42f960af07`（unzip -t 通过）。真机边界同下一节（安装器生成的 ioscache 尚未真机跑 guest 应用）。
 
 ### 2026-12-07 Harmonios Installer 安装顺序重排：先由 iOS 镜像生成并安装 ioscache，再装运行时
 

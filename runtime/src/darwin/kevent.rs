@@ -757,16 +757,20 @@ fn copy_out_event(
     (error == 0).then_some(()).ok_or(EFAULT)
 }
 
-fn log_rejected_event(process: &Process, event: &[u8; KEVENT_QOS_SIZE]) {
+fn log_rejected_event(process: &Process, event: &[u8; KEVENT_QOS_SIZE], workloop: bool, error: u32) {
     let Some(console) = process.console else {
         return;
     };
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut message = [b' '; 2 + 24 * 3 + 1];
+    let mut message = [b' '; 6 + 24 * 3 + 1];
     message[0] = b'K';
     message[1] = b'V';
+    message[2] = if workloop { b'W' } else { b'Q' };
+    message[3] = HEX[((error >> 4) & 15) as usize];
+    message[4] = HEX[(error & 15) as usize];
+    message[5] = b' ';
     for (index, byte) in event[..24].iter().copied().enumerate() {
-        let at = 2 + index * 3;
+        let at = 6 + index * 3;
         message[at] = HEX[(byte >> 4) as usize];
         message[at + 1] = HEX[(byte & 15) as usize];
         message[at + 2] = b' ';
@@ -855,7 +859,7 @@ fn dispatch_changes(
         let note = match UserNote::from_bytes(&event) {
             Some(note) => note,
             None => {
-                log_rejected_event(process, &event);
+                log_rejected_event(process, &event, workloop, ENOTSUP);
                 return Some(Err(ENOTSUP));
             }
         };
@@ -924,8 +928,8 @@ fn dispatch_changes(
         } else {
             apply()
         };
-        if result.is_err() {
-            log_rejected_event(process, &event);
+        if let Err(error) = result {
+            log_rejected_event(process, &event, workloop, error);
         }
         let wants_receipt = note.flags & EV_RECEIPT != 0 || result.is_err();
         if wants_receipt && output_count < nevents {

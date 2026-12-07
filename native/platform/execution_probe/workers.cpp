@@ -319,18 +319,18 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 worker.diagnostics += detail.str();
                 sigaltstack(nullptr, &hostSignalStack);
                 OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
-                    "Workqueue exit: worker=%{public}llu first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx stackLow=0x%{public}llx stackHigh=%{public}llx hostStackLow=0x%{public}llx hostStackHigh=0x%{public}llx signalStackLow=0x%{public}llx signalStackHigh=0x%{public}llx signalStackFlags=%{public}d",
+                    "Workqueue exit: worker=%{public}llu first=%{public}d retired=%{public}d faults=%{public}u signal=%{public}d syscall=%{public}lld pc=0x%{public}llx lr=0x%{public}llx address=0x%{public}llx frames=%{public}zu f0=0x%{public}llx f1=0x%{public}llx f2=0x%{public}llx f3=0x%{public}llx f4=0x%{public}llx f5=0x%{public}llx",
                     (unsigned long long)id, worker.primaryFault ? 1 : 0,
                     worker.retired ? 1 : 0, worker.startupFaults, worker.signal,
                     (long long)worker.syscall, (unsigned long long)worker.pc,
                     (unsigned long long)worker.lr, (unsigned long long)worker.address,
-                    (unsigned long long)(worker.allocation + Guard),
-                    (unsigned long long)(worker.allocation + Guard + Stack),
-                    (unsigned long long)reinterpret_cast<uintptr_t>(hostStackBase),
-                    (unsigned long long)(reinterpret_cast<uintptr_t>(hostStackBase) + hostStackSize),
-                    (unsigned long long)reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp),
-                    (unsigned long long)(reinterpret_cast<uintptr_t>(hostSignalStack.ss_sp) + hostSignalStack.ss_size),
-                    hostSignalStack.ss_flags);
+                    faultFrameCount,
+                    faultFrameCount > 0 ? (unsigned long long)faultFrames[0] : 0ULL,
+                    faultFrameCount > 1 ? (unsigned long long)faultFrames[1] : 0ULL,
+                    faultFrameCount > 2 ? (unsigned long long)faultFrames[2] : 0ULL,
+                    faultFrameCount > 3 ? (unsigned long long)faultFrames[3] : 0ULL,
+                    faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
+                    faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
                 if (timerEvent) hm_process_finish_timer(process);
