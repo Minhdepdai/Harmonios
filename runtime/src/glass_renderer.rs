@@ -511,6 +511,7 @@ fn build_glass_frag_spv() -> Vec<u32> {
 
     let c_0 = b.const_f32(t_f32, 0.0);
     let c_1 = b.const_f32(t_f32, 1.0);
+    let c_2 = b.const_f32(t_f32, 2.0);
     let c_half = b.const_f32(t_f32, 0.5);
     let c_eps = b.const_f32(t_f32, 0.0001);
     let c_uv_min = b.const_f32(t_f32, 0.002);
@@ -769,10 +770,37 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let sel_r = b.select(t_f32, is_liquid, lr, fr);
     let sel_g = b.select(t_f32, is_liquid, lg, fg);
     let sel_b = b.select(t_f32, is_liquid, lb, fb);
-    let out_r = b.glsl(t_f32, glsl, 43, &[sel_r, c_0, c_1]);
-    let out_g = b.glsl(t_f32, glsl, 43, &[sel_g, c_0, c_1]);
-    let out_b = b.glsl(t_f32, glsl, 43, &[sel_b, c_0, c_1]);
-    let out = b.construct(t_v4, &[out_r, out_g, out_b, mask]);
+    let clamped_r = b.glsl(t_f32, glsl, 43, &[sel_r, c_0, c_1]);
+    let clamped_g = b.glsl(t_f32, glsl, 43, &[sel_g, c_0, c_1]);
+    let clamped_b = b.glsl(t_f32, glsl, 43, &[sel_b, c_0, c_1]);
+    let clamped_rgb = b.construct(t_v3, &[clamped_r, clamped_g, clamped_b]);
+
+    // For top-corners-only sheet headers (top_only == true), sample the real
+    // dimmed status-bar background 2px above the sheet top edge so pixels
+    // outside the 38pt rounded top corners seamlessly match the status bar
+    // without any square-corner leak from oversized scroll/collection views.
+    let above_y_px = b.fsub(t_f32, ry, c_2);
+    let above_y_uv = b.fmul(t_f32, above_y_px, inv_h);
+    let uv_x = b.extract(t_f32, uv, 0);
+    let above_uv_raw = b.construct(t_v2, &[uv_x, above_y_uv]);
+    let above_uv = b.glsl(t_v2, glsl, 43, &[above_uv_raw, c_002v2, c_998v2]);
+    let above_s = b.sample(t_v4, sharp_tex, above_uv);
+    let ar = b.extract(t_f32, above_s, 0);
+    let ag = b.extract(t_f32, above_s, 1);
+    let ab = b.extract(t_f32, above_s, 2);
+    let above_rgb = b.construct(t_v3, &[ar, ag, ab]);
+
+    let mask_v3 = b.construct(t_v3, &[mask, mask, mask]);
+    let sheet_rgb = b.glsl(t_v3, glsl, 46, &[above_rgb, clamped_rgb, mask_v3]);
+    let sr_f = b.extract(t_f32, sheet_rgb, 0);
+    let sg_f = b.extract(t_f32, sheet_rgb, 1);
+    let sb_f = b.extract(t_f32, sheet_rgb, 2);
+
+    let out_r = b.select(t_f32, top_only, sr_f, clamped_r);
+    let out_g = b.select(t_f32, top_only, sg_f, clamped_g);
+    let out_b = b.select(t_f32, top_only, sb_f, clamped_b);
+    let out_a = b.select(t_f32, top_only, c_1, mask);
+    let out = b.construct(t_v4, &[out_r, out_g, out_b, out_a]);
     b.store(v_out, out);
     b.end_main();
 

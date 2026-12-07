@@ -3413,9 +3413,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 };
                 applyCorner(current, targetRadius, targetMask);
                 // Propagate to full-size background sublayers (depth 1..2 for cells,
-                // depth 1..8 for modal sheets) so leaf solid fills render rounded in
+                // depth 1..14 for modal sheets) so leaf solid fills render rounded in
                 // CARenderer without offscreen group masks.
-                const int maxDepth = isSheet ? 8 : 2;
+                const int maxDepth = isSheet ? 14 : 2;
                 const auto propagate = [&](auto &selfProp, void *parentLayer, int depth) -> void {
                     if (!parentLayer || depth > maxDepth) return;
                     void *subs = callObjectFast(parentLayer, getObjectClass(parentLayer), selSublayers);
