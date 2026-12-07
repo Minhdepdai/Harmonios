@@ -1,4 +1,4 @@
-export type InstallerStep = "device" | "environment" | "firmware" | "install";
+export type InstallerStep = "device" | "environment" | "firmware" | "runtime" | "install";
 export type InstallerTabId = "setup" | "apps" | "firmware" | "signing";
 
 export interface FirmwareCatalogItem {
@@ -13,6 +13,8 @@ export interface FirmwareCatalogItem {
   filename: string;
   localCacheReady: boolean;
   localDataPackReady: boolean;
+  /** libhm_ioscache.so already generated from an iOS image on this computer */
+  ioscacheReady?: boolean;
   downloadedPath: string | null;
   description: string;
 }
@@ -282,10 +284,10 @@ export function createDemoEnvironment(): EnvironmentReport {
       { id: "hdc", label: "HDC Bridge", ok: true, status: "ok", detail: "resources/toolchains/hdc" },
       {
         id: "signer",
-        label: "hap-sign-tool (Zero-DevEco Signer)",
+        label: "Built-in HAP signer (pure Rust, no Java)",
         ok: true,
         status: "ok",
-        detail: "resources/toolchains/hap-sign-tool.jar",
+        detail: "hapsigner-rs (HAP signing block V2/V3 + fs-verity code signing)",
       },
       {
         id: "signing-material",

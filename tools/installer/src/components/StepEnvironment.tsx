@@ -34,10 +34,6 @@ export interface StepEnvironmentProps {
   onPickSigningFiles: () => void;
   onImportSigningPaths: (paths: string[]) => void;
   onSaveSigningPassword: (password: string, keyAlias: string, keyPwd: string) => void;
-  onInstallBaseRuntime: () => void;
-  onUpgradeRuntime: () => void;
-  onUpgradeIoscache: () => void;
-  onReinstallCleanEnvironment: () => void;
   onGoFirmware: () => void;
   onGoInstall: () => void;
 }
@@ -100,11 +96,17 @@ export function StepEnvironment(props: StepEnvironmentProps) {
     props.env().deviceChecks.find((c) => c.id === id)?.ok ?? false;
 
   const signingOk = () => hasHostCheck("signing-material");
+  /** Signing is built in (pure Rust, no Java needed) */
   const javaOk = () => hasHostCheck("signer");
   const templatesOk = () => hasHostCheck("templates");
-  const baseRuntimeOk = () => hasDevCheck("dev-launcher") && hasDevCheck("dev-runtime");
-  const firmwareReadyOnPhone = () =>
-    hasDevCheck("dev-ioscache") && hasDevCheck("dev-datapack") && hasDevCheck("dev-resources");
+  /** Whole phone environment (ioscache + runtime + resources) is already installed */
+  const environmentReadyOnPhone = () =>
+    !props.env().signatureMismatch &&
+    hasDevCheck("dev-ioscache") &&
+    hasDevCheck("dev-launcher") &&
+    hasDevCheck("dev-runtime") &&
+    hasDevCheck("dev-datapack") &&
+    hasDevCheck("dev-resources");
 
   const needsPasswordOnly = () => {
     const s = props.signing();
@@ -157,45 +159,6 @@ export function StepEnvironment(props: StepEnvironmentProps) {
     return "登录华为账号即可自动签发个人免费调试证书，无需手动配置";
   };
 
-  const baseRuntimeDetail = () => {
-    if (baseRuntimeOk()) {
-      const rv = props.env().runtimeVersion;
-      const lv = props.env().launcherVersion;
-      if (props.env().runtimeUpdateAvailable) {
-        const diff = rv?.updateAvailable ? rv.reason : lv?.reason || "发现新版本运行时";
-        return `发现新版本可升级 · ${diff}（原地升级不清除已装 iOS 应用）`;
-      }
-      return rv?.reason
-        ? `已安装 Harmonios 容器与 Rust 运行时（${rv.reason}）`
-        : `已安装 Harmonios 容器与 Rust 运行时（v${props.env().versionCode ?? ""}）`;
-    }
-    if (!templatesOk()) {
-      return "未检测到内置 HAP/HSP 运行时模板";
-    }
-    if (!ioscacheAvailable()) {
-      return "等待 ioscache：选择 iOS 镜像后会先生成并安装 ioscache，再自动安装本运行时";
-    }
-    return "ioscache 已就绪，可安装容器 HAP 与内核 HSP";
-  };
-
-  const ioscacheInstalled = () =>
-    props.env().ioscacheVersion?.installed || hasDevCheck("dev-ioscache");
-  /** ioscache can satisfy hmruntime/harmonios: already on phone (same signature) or generated locally */
-  const ioscacheAvailable = () =>
-    (ioscacheInstalled() && !props.env().signatureMismatch) || Boolean(props.env().localIoscacheReady);
-  const ioscacheDetail = () => {
-    const cv = props.env().ioscacheVersion;
-    if (!ioscacheInstalled()) {
-      return props.env().localIoscacheReady
-        ? "已由 iOS 镜像生成，将先于运行时安装到手机"
-        : "尚未生成：它由 iOS 镜像转换而来，是基础运行时的前置依赖，请在下一步选择 iOS 镜像";
-    }
-    if (props.env().ioscacheUpdateAvailable) {
-      return `发现新版 iOS 系统缓存 · ${cv?.reason || "可升级"}`;
-    }
-    return cv?.reason ? `已安装 iOS 系统框架缓存（${cv.reason}）` : "已安装 iOS 系统框架缓存";
-  };
-
   const showSigningGuide = () =>
     !signingOk() || props.env().signatureMismatch || props.forceExpandSigning() || showSigningEditor();
   const shortFp = (fp: string) =>
@@ -207,9 +170,9 @@ export function StepEnvironment(props: StepEnvironmentProps) {
         <GAppear index={0}>
           <View class="flex-row items-end justify-between gap-3">
             <View class="gap-1">
-              <Text class="text-2xl font-bold text-foreground">签名与环境检查</Text>
+              <Text class="text-2xl font-bold text-foreground">签名配置</Text>
               <Text class="text-sm text-muted-foreground">
-                先配置调试签名；下一步选择 iOS 镜像，安装器会生成 ioscache 并先于运行时安装
+                配置鸿蒙调试签名。ioscache 与运行时会在第 3、4 步按顺序处理
               </Text>
             </View>
             <GButton
@@ -251,9 +214,9 @@ export function StepEnvironment(props: StepEnvironmentProps) {
               title="本地工具与内置运行时包"
               detail={
                 javaOk() && templatesOk()
-                  ? "内置 hdc、hap-sign-tool 与 HAP/HSP 运行时模板均已就绪"
+                  ? "内置 hdc、签名工具（无需 Java）与 HAP/HSP 运行时模板均已就绪"
                   : !javaOk()
-                    ? "需要本机安装 Java (JDK/JRE 17+) 以运行签名工具"
+                    ? "内置签名工具不可用"
                     : "缺少内置 HAP/HSP 运行时模板"
               }
             />
@@ -746,168 +709,49 @@ export function StepEnvironment(props: StepEnvironmentProps) {
               </View>
             </If>
 
-            {/* Dependency order: ioscache (from the iOS image) must be on the phone before hmruntime / harmonios */}
-            <StatusRow
-              ok={ioscacheInstalled() && !props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}
-              warn={
-                ioscacheInstalled()
-                  ? props.env().ioscacheUpdateAvailable || props.env().signatureMismatch
-                  : Boolean(props.env().localIoscacheReady)
-              }
-              title="① iOS 系统框架缓存 ioscache（由 iOS 镜像生成，需最先安装）"
-              detail={ioscacheDetail()}
-              right={
-                <If when={ioscacheInstalled() && props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}>
-                  <GButton
-                    testID="btn-upgrade-ioscache"
-                    label="升级 ioscache"
-                    variant="secondary"
-                    size="sm"
-                    disabled={props.job().running || !signingOk()}
-                    onPress={props.onUpgradeIoscache}
-                  />
-                </If>
-              }
-            />
-
-            <StatusRow
-              ok={baseRuntimeOk() && !props.env().signatureMismatch && !props.env().runtimeUpdateAvailable}
-              warn={baseRuntimeOk() && (props.env().signatureMismatch || props.env().runtimeUpdateAvailable)}
-              title="② 手机基础运行时（容器 HAP + 内核 HSP，依赖 ioscache）"
-              detail={
-                baseRuntimeOk() && props.env().signatureMismatch
-                  ? "手机上已安装旧签名版本；请上方切换回匹配证书，或点击右侧重新安装基础环境"
-                  : baseRuntimeDetail()
-              }
-              right={
-                <If
-                  when={baseRuntimeOk() && props.env().signatureMismatch}
-                  else={
-                    <If when={baseRuntimeOk() && props.env().runtimeUpdateAvailable}>
-                      <GButton
-                        testID="btn-upgrade-runtime"
-                        label="升级运行时"
-                        icon="spark"
-                        variant="primary"
-                        size="sm"
-                        disabled={props.job().running || !signingOk() || !ioscacheAvailable()}
-                        onPress={props.onUpgradeRuntime}
-                      />
-                    </If>
-                  }
-                >
-                  <GButton
-                    testID="btn-reinstall-mismatch-env"
-                    label="卸载并重装环境"
-                    variant="secondary"
-                    size="sm"
-                    disabled={props.job().running || !signingOk()}
-                    onPress={props.onReinstallCleanEnvironment}
-                  />
-                </If>
-              }
-            />
-
           </View>
         </GAppear>
 
-        <If when={props.job().running && (props.job().kind === "setup" || props.job().kind === "setup-env")}>
-          <View class="gap-2 py-2">
-            <View class="flex-row items-center justify-between">
-              <Text class="text-xs font-medium text-foreground">{props.job().stage}</Text>
-              <Text class="text-xs text-muted-foreground font-mono">{props.job().progress}%</Text>
-            </View>
-            <Progress value={props.job().progress / 100} />
-          </View>
-        </If>
-
         <GAppear index={2}>
           <View class="flex-row items-center justify-between gap-3 pt-2">
+            <Text class="text-xs text-muted-foreground flex-1">
+              {!javaOk()
+                ? "内置签名工具不可用"
+                : !signingOk()
+                  ? `请先完成签名配置：${signingSummary()}`
+                  : props.env().signatureMismatch
+                    ? "当前证书与手机已有环境签名不同：可在上方切换回匹配证书；继续下一步则会在「安装环境」中卸载重装"
+                    : "签名已就绪。下一步：选择 iOS 镜像（在本机生成 ioscache），再到「安装环境」按顺序安装"}
+            </Text>
             <If
-              when={baseRuntimeOk() && ioscacheInstalled() && !props.env().signatureMismatch}
+              when={signingOk() && environmentReadyOnPhone()}
               else={
-                <View class="flex-row items-center justify-between gap-3 w-full">
-                  <Text class="text-xs text-muted-foreground flex-1">
-                    {!javaOk()
-                      ? "缺少 Java (JDK/JRE 17+)，请先安装 Java"
-                      : !templatesOk()
-                        ? "缺少内置 HAP/HSP 运行时模板"
-                        : !signingOk()
-                          ? `请先完成签名配置：${signingSummary()}`
-                          : props.env().signatureMismatch
-                            ? props.env().localIoscacheReady
-                              ? "当前证书与手机已有环境签名不同：可切换回匹配证书，或用本地 ioscache 卸载重装"
-                              : "当前证书与手机已有环境签名不同：可切换回匹配证书，或重新选择 iOS 镜像生成 ioscache 后重装"
-                            : ioscacheAvailable()
-                              ? "ioscache 已就绪，可安装基础运行时"
-                              : "下一步：选择 iOS 镜像 → 生成 ioscache → 先装 ioscache，再装基础运行时"}
-                  </Text>
-                  <If
-                    when={signingOk() && (props.env().signatureMismatch || ioscacheAvailable())}
-                    else={
-                      <GButton
-                        testID="btn-next-firmware"
-                        label="下一步：选择 iOS 镜像"
-                        icon="chevron"
-                        variant="primary"
-                        disabled={props.job().running || !signingOk() || !javaOk()}
-                        onPress={props.onGoFirmware}
-                      />
-                    }
-                  >
-                    <GButton
-                      testID="btn-install-base-runtime"
-                      label={
-                        props.job().running
-                          ? "正在安装..."
-                          : props.env().signatureMismatch
-                            ? "卸载并重装基础环境"
-                            : "安装基础运行时"
-                      }
-                      icon="play"
-                      variant="primary"
-                      disabled={props.job().running || !signingOk() || !templatesOk() || !javaOk()}
-                      onPress={
-                        props.env().signatureMismatch
-                          ? props.onReinstallCleanEnvironment
-                          : props.onInstallBaseRuntime
-                      }
-                    />
-                  </If>
-                </View>
+                <GButton
+                  testID="btn-next-firmware"
+                  label="下一步：选择 iOS 镜像"
+                  icon="chevron"
+                  variant="primary"
+                  disabled={props.job().running || !signingOk() || !javaOk()}
+                  onPress={props.onGoFirmware}
+                />
               }
             >
-              <If
-                when={firmwareReadyOnPhone()}
-                else={
-                  <View class="flex-row items-center justify-end w-full">
-                    <GButton
-                      testID="btn-next-firmware"
-                      label="下一步：下载 iOS 镜像"
-                      icon="chevron"
-                      variant="primary"
-                      onPress={props.onGoFirmware}
-                    />
-                  </View>
-                }
-              >
-                <View class="flex-row items-center justify-between w-full">
-                  <GButton
-                    testID="btn-next-firmware"
-                    label="重新配置 iOS 镜像"
-                    variant="ghost"
-                    size="sm"
-                    onPress={props.onGoFirmware}
-                  />
-                  <GButton
-                    testID="btn-skip-to-install"
-                    label="环境已就绪，开始安装应用"
-                    icon="chevron"
-                    variant="primary"
-                    onPress={props.onGoInstall}
-                  />
-                </View>
-              </If>
+              <View class="flex-row items-center gap-2">
+                <GButton
+                  testID="btn-next-firmware"
+                  label="重新配置 iOS 镜像"
+                  variant="ghost"
+                  size="sm"
+                  onPress={props.onGoFirmware}
+                />
+                <GButton
+                  testID="btn-skip-to-install"
+                  label="环境已就绪，开始安装应用"
+                  icon="chevron"
+                  variant="primary"
+                  onPress={props.onGoInstall}
+                />
+              </View>
             </If>
           </View>
         </GAppear>

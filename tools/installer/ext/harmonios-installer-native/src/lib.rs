@@ -13,6 +13,7 @@
 
 mod backend;
 mod huawei_sign;
+mod native_sign;
 
 use backend::InstallerBackend;
 use nsh_core::prelude::*;

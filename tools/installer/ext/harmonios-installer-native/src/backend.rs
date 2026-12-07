@@ -4,6 +4,7 @@
 //! zero-`hvigorw` HAP/HSP template repacking, and zero-`hdiutil` IPSW/APFS +
 //! optional Xcode Simulator extraction.
 
+use crate::native_sign::sign_hap_native;
 use crate::huawei_sign::{
     auth_status_from_cache, clear_token_cache, execute_huawei_auto_sign, HuaweiEndpoints,
 };
@@ -12,7 +13,7 @@ use harmonios_converter::toolkit::{cache_pack, data_pack};
 use harmonios_converter::toolkit::hap_repack::{
     discover_toolchain, fast_file_fingerprint, inspect_ipa_or_app, inspect_p7b_profile,
     read_package_build_info, repack_base_hap_or_hsp, repack_guest_hap, repack_ioscache_hsp,
-    sign_hap_or_hsp, InspectedAppPackage, ModuleBuildInfo, ProfileInspection, SigningMaterial,
+    InspectedAppPackage, ModuleBuildInfo, ProfileInspection, SigningMaterial,
     ToolchainPaths,
 };
 use harmonios_converter::toolkit::ipsw_fs::{
@@ -457,6 +458,16 @@ impl InstallerBackend {
             Ok(c) => c,
             Err(e) => return (false, format!("签名配置 JSON 格式无效: {e}")),
         };
+        if is_deveco_encrypted_password(&parsed.keystore_pwd) {
+            if let Some(plain) = decrypt_deveco_for_keystore(&parsed.keystore_file, &parsed.keystore_pwd) {
+                parsed.keystore_pwd = plain;
+            }
+        }
+        if is_deveco_encrypted_password(&parsed.key_pwd) {
+            if let Some(plain) = decrypt_deveco_for_keystore(&parsed.keystore_file, &parsed.key_pwd) {
+                parsed.key_pwd = plain;
+            }
+        }
         if parsed.keystore_pwd.starts_with("0000001B") || parsed.key_pwd.starts_with("0000001B") {
             return (
                 false,
@@ -478,7 +489,7 @@ impl InstallerBackend {
             let ks = Path::new(&parsed.keystore_file);
             if ks.is_file() {
                 let detected_alias = detect_p12_alias(
-                    self.toolchain().java.as_deref(),
+                    None,
                     ks,
                     &parsed.keystore_pwd,
                 );
@@ -582,16 +593,12 @@ impl InstallerBackend {
             status: if tc.hdc.is_some() { "ok" } else { "missing" }.into(),
             detail: tc.hdc.clone().unwrap_or_else(|| "Not found (bundle hdc in resources/toolchains/)".into()),
         });
-        let signer_ok = tc.hap_sign_tool_jar.is_some() && tc.java.is_some();
         host_checks.push(CheckItem {
             id: "signer".into(),
-            label: "hap-sign-tool (Zero-DevEco Signer)".into(),
-            ok: signer_ok,
-            status: if signer_ok { "ok" } else { "missing" }.into(),
-            detail: match (&tc.hap_sign_tool_jar, &tc.java) {
-                (Some(jar), Some(_)) => jar.clone(),
-                _ => "Missing hap-sign-tool.jar or java runtime".into(),
-            },
+            label: "Built-in HAP signer (pure Rust, no Java)".into(),
+            ok: true,
+            status: "ok".into(),
+            detail: "hapsigner-rs (HAP signing block V2/V3 + fs-verity code signing)".into(),
         });
         let sig_files_present = !sig.keystore_file.is_empty()
             && !sig.app_cert_file.is_empty()
@@ -600,7 +607,7 @@ impl InstallerBackend {
             && !sig.keystore_pwd.is_empty();
         let pair_error = if sig_files_present {
             verify_p12_matches_cer(
-                tc.java.as_deref(),
+                None,
                 Path::new(&sig.keystore_file),
                 &sig.key_alias,
                 &sig.keystore_pwd,
@@ -634,7 +641,7 @@ impl InstallerBackend {
             } else if !udid_ok {
                 format!("当前设备 UDID ({device_udid}) 尚未加入调试 Profile (.p7b)")
             } else if sig.password_is_deveco_encrypted {
-                "当前密码是 DevEco 加密密文 (0000001B...)，无法用于独立签名；请点击「一键生成密钥与 CSR」再去华为 AGC 下载配套 .cer/.p7b，或输入外部 .p12 的明文密码".into()
+                "当前密码是 DevEco 加密密文 (0000001B...)，本机未找到可解密它的 DevEco 签名材料（~/.ohos/config/material）；请输入该 .p12 的明文密码，或使用华为账号自动签名".into()
             } else if sig_ready {
                 format!("{} ({})", sig.key_alias, sig.bundle_name)
             } else if !sig.keystore_file.is_empty() && (sig.app_cert_file.is_empty() || sig.profile_file.is_empty()) {
@@ -1034,6 +1041,19 @@ impl InstallerBackend {
         let upgrade_ioscache_only = opts["upgradeIoscacheOnly"].as_bool().unwrap_or(false);
 
         self.push_log("info", format!("Starting base environment setup on {target}"));
+        {
+            let sig_ready = !sig.keystore_file.is_empty()
+                && !sig.app_cert_file.is_empty()
+                && !sig.profile_file.is_empty()
+                && !sig.password_is_deveco_encrypted
+                && !sig.keystore_pwd.is_empty();
+            if !sig_ready {
+                return Err(
+                    "请先在「签名配置」步骤完成调试签名：ioscache 与运行时需要用同一证书签名后才能安装。"
+                        .into(),
+                );
+            }
+        }
         let report = self.check_environment(target);
 
         let bundled_vc = report
@@ -1186,7 +1206,14 @@ impl InstallerBackend {
         let ipsw_dmg = opts["ipswDmg"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(PathBuf::from)
+            .or_else(|| {
+                // SystemOS DMG remembered by step 3 (「iOS 镜像」)
+                fs::read_to_string(last_firmware_dmg_record())
+                    .ok()
+                    .map(|s| PathBuf::from(s.trim()))
+                    .filter(|p| p.is_file())
+            });
         let local_fw = opts["localFirmwareDir"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1239,7 +1266,24 @@ impl InstallerBackend {
             self.push_log("info", format!("Staged {uploaded} new resource files to device"));
         }
 
-        Ok(json!({ "ok": true, "target": target }))
+        // 4. Verify the dependency chain actually landed on the phone
+        self.update_job("正在校验手机上的运行环境...", 95);
+        let after = self.check_environment(target);
+        let mut missing = Vec::new();
+        if !after.ioscache_version.installed {
+            missing.push("ioscache");
+        }
+        if !after.runtime_version.installed {
+            missing.push("hmruntime");
+        }
+        if !after.launcher_version.installed {
+            missing.push("harmonios");
+        }
+        if !missing.is_empty() {
+            return Err(format!("安装后校验失败：手机上仍缺少 {}", missing.join(" / ")));
+        }
+
+        Ok(json!({ "ok": true, "target": target, "verified": after.ready_for_ipa_install }))
     }
 
     pub fn start_install_package(
@@ -1356,16 +1400,8 @@ impl InstallerBackend {
             ),
         );
 
-        // 2. Sign with hap-sign-tool.jar
-        self.update_job("Signing guest HAP via hap-sign-tool", 60);
-        let java = tc
-            .java
-            .as_deref()
-            .ok_or("Java runtime not found for hap-sign-tool.jar")?;
-        let jar = tc
-            .hap_sign_tool_jar
-            .as_deref()
-            .ok_or("hap-sign-tool.jar not found")?;
+        // 2. Sign with the built-in pure-Rust signer (no Java)
+        self.update_job("正在签名应用（内置签名器，无需 Java）", 60);
         if sig.keystore_file.is_empty()
             || sig.app_cert_file.is_empty()
             || sig.profile_file.is_empty()
@@ -1379,7 +1415,7 @@ impl InstallerBackend {
             );
         }
         verify_p12_matches_cer(
-            Some(java),
+            None,
             Path::new(&sig.keystore_file),
             &sig.key_alias,
             &sig.keystore_pwd,
@@ -1395,14 +1431,8 @@ impl InstallerBackend {
             sign_alg: sig.sign_alg.clone(),
             compatible_version: sig.compatible_version,
         };
-        let sign_out = sign_hap_or_hsp(
-            Path::new(java),
-            Path::new(jar),
-            &material,
-            &unsigned_hap,
-            &signed_hap,
-        )?;
-        self.push_log("info", format!("Signed guest HAP: {}", sign_out.lines().last().unwrap_or("ok")));
+        sign_hap_native(&material, &unsigned_hap, &signed_hap)?;
+        self.push_log("info", format!("Signed guest HAP: {}", signed_hap.display()));
 
         // 3. Uninstall any stale module for the same Bundle ID so no duplicates accumulate
         self.update_job("Deploying guest HAP to device via HDC", 80);
@@ -1567,7 +1597,7 @@ impl InstallerBackend {
         unsigned_template: Option<&Path>,
         signed_name: &str,
         version_code: u32,
-        tc: &ToolchainPaths,
+        _tc: &ToolchainPaths,
         sig: &SavedSigningConfig,
     ) -> std::result::Result<PathBuf, String> {
         if let Some(p) = presigned {
@@ -1582,11 +1612,6 @@ impl InstallerBackend {
                 tmpl.display()
             ));
         }
-        let java = tc.java.as_deref().ok_or("Missing java for signing")?;
-        let jar = tc
-            .hap_sign_tool_jar
-            .as_deref()
-            .ok_or("Missing hap-sign-tool.jar")?;
         let repacked = installer_work_dir()
             .join("repacked")
             .join(format!("base-{signed_name}"));
@@ -1602,7 +1627,7 @@ impl InstallerBackend {
             sign_alg: sig.sign_alg.clone(),
             compatible_version: sig.compatible_version,
         };
-        sign_hap_or_hsp(Path::new(java), Path::new(jar), &material, &repacked, &out)?;
+        sign_hap_native(&material, &repacked, &out)?;
         Ok(out)
     }
 
@@ -1718,11 +1743,6 @@ impl InstallerBackend {
                 version_code,
                 &unsigned,
             )?;
-            let java = tc.java.as_deref().ok_or("Missing java for signing")?;
-            let jar = tc
-                .hap_sign_tool_jar
-                .as_deref()
-                .ok_or("Missing hap-sign-tool.jar")?;
             let out = installer_work_dir().join("signed/ioscache-signed.hsp");
             let material = SigningMaterial {
                 keystore_file: sig.keystore_file.clone(),
@@ -1734,7 +1754,7 @@ impl InstallerBackend {
                 sign_alg: sig.sign_alg.clone(),
                 compatible_version: sig.compatible_version,
             };
-            sign_hap_or_hsp(Path::new(java), Path::new(jar), &material, &unsigned, &out)?;
+            sign_hap_native(&material, &unsigned, &out)?;
             return Ok(Some(out));
         }
         Ok(None)
@@ -1941,16 +1961,6 @@ impl InstallerBackend {
         &self,
         common_name: &str,
     ) -> std::result::Result<(PathBuf, PathBuf, String, String), String> {
-        let tc = self.toolchain();
-        let java = tc
-            .java
-            .as_deref()
-            .ok_or("未检测到 Java 运行环境，请先安装 JDK/JRE 17+ 后重试。")?;
-        let jar = tc
-            .hap_sign_tool_jar
-            .as_deref()
-            .ok_or("未找到内置 hap-sign-tool.jar。")?;
-
         let dir = installer_work_dir().join("signing");
         fs::create_dir_all(&dir).map_err(|e| format!("创建签名目录失败: {e}"))?;
         let p12_path = dir.join("harmonios-debug.p12");
@@ -1971,62 +1981,7 @@ impl InstallerBackend {
         };
         let subject = format!("C=CN,O=Harmonios,OU=Harmonios,CN={cn}");
 
-        let kp = Command::new(java)
-            .args([
-                "-jar",
-                jar,
-                "generate-keypair",
-                "-keyAlias",
-                &alias,
-                "-keyPwd",
-                &auto_pwd,
-                "-keyAlg",
-                "ECC",
-                "-keySize",
-                "NIST-P-256",
-                "-keystoreFile",
-            ])
-            .arg(&p12_path)
-            .args(["-keystorePwd", &auto_pwd])
-            .output()
-            .map_err(|e| format!("无法运行 hap-sign-tool: {e}"))?;
-        if !kp.status.success() {
-            let err = format!(
-                "{} {}",
-                String::from_utf8_lossy(&kp.stdout),
-                String::from_utf8_lossy(&kp.stderr)
-            );
-            return Err(format!("生成密钥库失败: {}", err.trim()));
-        }
-
-        let csr = Command::new(java)
-            .args([
-                "-jar",
-                jar,
-                "generate-csr",
-                "-keyAlias",
-                &alias,
-                "-keyPwd",
-                &auto_pwd,
-                "-subject",
-                &subject,
-                "-signAlg",
-                "SHA256withECDSA",
-                "-keystoreFile",
-            ])
-            .arg(&p12_path)
-            .args(["-keystorePwd", &auto_pwd, "-outFile"])
-            .arg(&csr_path)
-            .output()
-            .map_err(|e| format!("无法生成 CSR: {e}"))?;
-        if !csr.status.success() {
-            let err = format!(
-                "{} {}",
-                String::from_utf8_lossy(&csr.stdout),
-                String::from_utf8_lossy(&csr.stderr)
-            );
-            return Err(format!("生成 CSR 失败: {}", err.trim()));
-        }
+        crate::native_sign::generate_keystore_and_csr(&p12_path, &csr_path, &alias, &auto_pwd, &subject)?;
 
         Ok((p12_path, csr_path, auto_pwd, alias))
     }
@@ -2089,13 +2044,6 @@ impl InstallerBackend {
     pub fn start_huawei_auto_sign(&self, target: &str, force_relogin: bool) -> (bool, String) {
         if target.trim().is_empty() {
             return (false, "请先连接鸿蒙设备后再进行自动签名".into());
-        }
-        let tc = self.toolchain();
-        if tc.java.is_none() {
-            return (false, "未检测到 Java (JDK/JRE 17+)，请先安装 Java".into());
-        }
-        if tc.hap_sign_tool_jar.is_none() {
-            return (false, "未找到内置 hap-sign-tool.jar".into());
         }
         if let Err(e) = self.try_begin_job("huawei-auto-sign", "准备华为账号自动签名...") {
             return (false, e);
@@ -2183,16 +2131,7 @@ impl InstallerBackend {
             .ok_or("内部错误：未生成本地密钥库")?;
 
         // Verify downloaded .cer matches our freshly generated .p12 and .p7b authorizes this UDID
-        let tc = self.toolchain();
-        if let Some(java) = tc.java.as_deref() {
-            verify_p12_matches_cer(
-                Some(java),
-                &p12_path,
-                &alias,
-                &pwd,
-                &auto_res.cer_path,
-            )?;
-        }
+        verify_p12_matches_cer(None, &p12_path, &alias, &pwd, &auto_res.cer_path)?;
         let profile = inspect_p7b_profile(&auto_res.p7b_path, Some(&udid))?;
         let final_bundle = if !profile.bundle_name.is_empty() {
             profile.bundle_name.clone()
@@ -2463,6 +2402,7 @@ impl InstallerBackend {
             "filename": ios27_filename,
             "localCacheReady": local_cache.is_some(),
             "localDataPackReady": local_pack.is_some(),
+            "ioscacheReady": self.find_local_ioscache_so_path().is_some(),
             "downloadedPath": downloaded_path,
             "description": "当前 Harmonios 已验证的 iOS 27 官方系统镜像（Apple CDN 直连）"
         })];
@@ -2486,10 +2426,10 @@ impl InstallerBackend {
         std::thread::spawn(move || {
             let b = InstallerBackend::global();
             match b.run_install_firmware_job(&target, &opts) {
-                Ok(res) => b.finish_job(true, "iOS 镜像已安装并校验通过", None, Some(res)),
+                Ok(res) => b.finish_job(true, "iOS 镜像已处理，ioscache 已生成", None, Some(res)),
                 Err(e) => {
-                    b.push_log("error", format!("镜像安装失败: {e}"));
-                    b.finish_job(false, "镜像安装失败", Some(e), None);
+                    b.push_log("error", format!("镜像处理失败: {e}"));
+                    b.finish_job(false, "镜像处理失败", Some(e), None);
                 }
             }
         });
@@ -2509,22 +2449,6 @@ impl InstallerBackend {
             .to_string();
         let local_path_raw = opts["localPath"].as_str().unwrap_or("").trim().to_string();
         let use_local_cache = opts["useLocalCache"].as_bool().unwrap_or(false);
-        let prefer_sim = opts["preferSimulator"].as_bool().unwrap_or(true);
-
-        {
-            let sig = self.signing.lock().unwrap().clone();
-            let sig_ready = !sig.keystore_file.is_empty()
-                && !sig.app_cert_file.is_empty()
-                && !sig.profile_file.is_empty()
-                && !sig.password_is_deveco_encrypted
-                && !sig.keystore_pwd.is_empty();
-            if !sig_ready {
-                return Err(
-                    "请先在「签名配置」步骤完成调试签名：ioscache 与运行时需要用同一证书签名后才能安装。"
-                        .into(),
-                );
-            }
-        }
 
         let mut source_path: Option<PathBuf> = if !local_path_raw.is_empty() {
             let norm = normalize_dropped_path(&local_path_raw);
@@ -2627,66 +2551,37 @@ impl InstallerBackend {
             }
         }
 
-        // Step A: iOS image -> ioscache (must exist before harmonios/hmruntime can install)
+        // Step 3 (「iOS 镜像」) only prepares files on this computer:
+        // iOS image -> dyld_shared_cache -> ioscache + cache-data.pack.
+        // Installing ioscache and then the runtime happens in step 4 (「安装环境」).
         let primary_cache = self.find_ios_cache_path().ok_or(
             "未能从 iOS 镜像中提取 dyld_shared_cache_arm64e，无法生成 ioscache；请确认选择的是 iOS 27 官方 IPSW 或已解密的 SystemOS .dmg",
         )?;
-        self.update_job("正在由 iOS 镜像生成 ioscache（系统框架缓存，约 2.5 GB，首次需数分钟）...", 66);
+        self.update_job("正在由 iOS 镜像生成 ioscache（系统框架缓存，约 2.5 GB，首次需数分钟）...", 70);
         let cache_so = self.ensure_local_ioscache_from_cache(Path::new(&primary_cache))?;
-        self.update_job("正在生成系统数据包 cache-data.pack...", 72);
-        if let Err(e) = self.ensure_local_data_pack(Path::new(&primary_cache)) {
-            self.push_log("warn", format!("生成 cache-data.pack 失败（将跳过推送）: {e}"));
+        self.update_job("正在生成系统数据包 cache-data.pack...", 90);
+        let data_pack = match self.ensure_local_data_pack(Path::new(&primary_cache)) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.push_log("warn", format!("生成 cache-data.pack 失败（安装环境时将跳过推送）: {e}"));
+                None
+            }
+        };
+        // Remember the SystemOS DMG so step 4 can stage fonts / SFSymbols from it.
+        if let Some(ref dmg) = dmg_for_setup {
+            let _ = fs::write(last_firmware_dmg_record(), dmg);
         }
-
-        // Step B: install ioscache FIRST together with hmruntime + harmonios in one batch,
-        // then stage cache-data.pack and system resources. The freshly generated
-        // ioscache-build/libhm_ioscache.so is picked up automatically; it is only
-        // re-installed when the device lacks it or its payload fingerprint differs.
-        self.update_job("正在安装 ioscache 与基础运行时到手机...", 76);
-        self.push_log("info", format!("ioscache 源文件: {}", cache_so.display()));
-        let mut setup_opts = json!({
-            "force": opts["force"].as_bool().unwrap_or(false),
-            "reinstallClean": opts["reinstallClean"].as_bool().unwrap_or(false),
-            "preferSimulator": prefer_sim,
-        });
-        if let Some(dmg) = dmg_for_setup {
-            setup_opts["ipswDmg"] = json!(dmg);
-        }
-        let _ = self.run_setup_environment_job(target, &setup_opts)?;
-
-        self.update_job("正在校验手机上的 iOS 环境...", 95);
-        let report = self.check_environment(target);
+        let _ = target;
         self.push_log(
             "info",
-            format!(
-                "环境校验完成: ioscache={}, hmruntime={}, harmonios={}, readyForIpaInstall={}, installedApps={}",
-                report.ioscache_version.installed,
-                report.runtime_version.installed,
-                report.launcher_version.installed,
-                report.ready_for_ipa_install,
-                report.installed_apps.len()
-            ),
+            format!("iOS 镜像已处理完成：ioscache = {}；下一步在「安装环境」中先安装 ioscache，再安装运行时", cache_so.display()),
         );
-        let mut missing = Vec::new();
-        if !report.ioscache_version.installed {
-            missing.push("ioscache");
-        }
-        if !report.runtime_version.installed {
-            missing.push("hmruntime");
-        }
-        if !report.launcher_version.installed {
-            missing.push("harmonios");
-        }
-        if !missing.is_empty() {
-            return Err(format!(
-                "安装后校验失败：手机上仍缺少 {}",
-                missing.join(" / ")
-            ));
-        }
         Ok(json!({
             "ok": true,
-            "verified": report.ready_for_ipa_install,
-            "report": report,
+            "prepared": true,
+            "cacheSo": cache_so,
+            "dataPack": data_pack,
+            "ipswDmg": dmg_for_setup,
         }))
     }
 
@@ -3331,20 +3226,6 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn resolve_keytool(java_bin: Option<&str>) -> PathBuf {
-    java_bin
-        .and_then(|j| Path::new(j).parent())
-        .map(|bin_dir| {
-            bin_dir.join(if cfg!(windows) {
-                "keytool.exe"
-            } else {
-                "keytool"
-            })
-        })
-        .filter(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "keytool.exe" } else { "keytool" }))
-}
-
 fn decode_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
     let mut ders = Vec::new();
     for chunk in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
@@ -3383,26 +3264,10 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn extract_ec_uncompressed_pubkey(der: &[u8]) -> Option<&[u8]> {
-    // EC P-256 (65-byte uncompressed point): ASN.1 BIT STRING 03 42 00 04 <64 bytes>
-    if let Some(pos) = der.windows(4).position(|w| w == [0x03, 0x42, 0x00, 0x04]) {
-        if pos + 3 + 65 <= der.len() {
-            return Some(&der[pos + 3..pos + 3 + 65]);
-        }
-    }
-    // EC P-384 (97-byte uncompressed point): ASN.1 BIT STRING 03 62 00 04 <96 bytes>
-    if let Some(pos) = der.windows(4).position(|w| w == [0x03, 0x62, 0x00, 0x04]) {
-        if pos + 3 + 97 <= der.len() {
-            return Some(&der[pos + 3..pos + 3 + 97]);
-        }
-    }
-    None
-}
-
 /// Verify that the `.p12` keystore password/alias works and its public key matches a certificate
 /// inside the Huawei AGC `.cer` file. Catches stale `.cer`/`.p12` mismatches immediately.
 fn verify_p12_matches_cer(
-    java_bin: Option<&str>,
+    _java_bin: Option<&str>,
     keystore: &Path,
     alias: &str,
     password: &str,
@@ -3414,82 +3279,24 @@ fn verify_p12_matches_cer(
     if !cer_path.is_file() {
         return Err(format!("找不到调试证书文件: {}", cer_path.display()));
     }
-    let keytool = resolve_keytool(java_bin);
-    let mut cmd = Command::new(&keytool);
-    cmd.args(["-exportcert", "-rfc", "-keystore"])
-        .arg(keystore)
-        .args(["-storepass", password]);
-    if !alias.trim().is_empty() {
-        cmd.args(["-alias", alias.trim()]);
-    }
-    let Ok(out) = cmd.output() else {
-        // If keytool itself is unavailable on host, defer validation to hap-sign-tool.
-        return Ok(());
+    let alias = if alias.trim().is_empty() {
+        detect_p12_alias(None, keystore, password).ok_or("密钥库 (.p12) 密码错误，请重新输入。")?
+    } else {
+        alias.trim().to_string()
     };
-    if !out.status.success() {
-        let detail = format!(
-            "{} {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if detail.contains("password was incorrect") || detail.contains("keystore password") {
-            return Err("密钥库 (.p12) 密码错误，请重新输入。".into());
-        }
-        return Err(format!(
-            "无法从密钥库读取别名 '{}'：请检查 .p12 密码或 keyAlias 是否正确。",
-            alias
-        ));
-    }
-    let p12_pem = String::from_utf8_lossy(&out.stdout);
-    let p12_ders = decode_pem_certificates(&p12_pem);
-    let Some(p12_der) = p12_ders.first() else {
-        return Ok(());
-    };
-    let Some(p12_pub) = extract_ec_uncompressed_pubkey(p12_der) else {
-        return Ok(());
-    };
-    let Ok(cer_pem) = fs::read_to_string(cer_path) else {
-        return Ok(());
-    };
-    let cer_ders = decode_pem_certificates(&cer_pem);
-    if cer_ders.is_empty() {
-        return Ok(());
-    }
-    let matched = cer_ders
-        .iter()
-        .any(|d| extract_ec_uncompressed_pubkey(d) == Some(p12_pub));
-    if !matched {
-        return Err(
-            "密钥库 (.p12) 与当前调试证书 (.cer) 不匹配！请把该 .p12 对应的 .csr 上传到华为 AGC 下载配套的新 .cer 和 .p7b，或导入原 .cer 对应的 .p12。"
-                .into(),
-        );
-    }
-    Ok(())
+    crate::native_sign::verify_keystore_matches_cert(keystore, &alias, password, "", cer_path)
 }
 
-fn detect_p12_alias(java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
-    let keytool = resolve_keytool(java_bin);
-    let out = Command::new(keytool)
-        .args(["-list", "-keystore"])
-        .arg(keystore)
-        .args(["-storepass", password])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn detect_p12_alias(_java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
+    let bytes = fs::read(keystore).ok()?;
+    match hapsigner::SigningKey::from_keystore(&bytes, password, "\u{0}__harmonios_probe__", password) {
+        Err(hapsigner::SignError::KeyAliasNotFound { available, .. }) => available.into_iter().next(),
+        _ => None,
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("PrivateKeyEntry") || line.contains("secretKeyEntry") {
-            if let Some((alias, _)) = line.split_once(',') {
-                let a = alias.trim();
-                if !a.is_empty() {
-                    return Some(a.to_string());
-                }
-            }
-        }
-    }
-    None
+}
+
+fn last_firmware_dmg_record() -> PathBuf {
+    installer_work_dir().join("firmware-extracted/last-systemos-dmg.txt")
 }
 
 fn installer_work_dir() -> PathBuf {
@@ -3646,6 +3453,21 @@ fn is_deveco_encrypted_password(pwd: &str) -> bool {
     pwd.trim().starts_with("0000001B")
 }
 
+/// Decrypt a DevEco `0000001B...` password with the machine-local signing material
+/// (next to the keystore, or `~/.ohos/config`), exactly as Hvigor does before signing.
+fn decrypt_deveco_for_keystore(keystore_file: &str, cipher: &str) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = Path::new(keystore_file).parent() {
+        dirs.push(parent.to_path_buf());
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(PathBuf::from(home).join(".ohos/config"));
+    }
+    dirs.into_iter()
+        .filter(|d| d.join("material").is_dir())
+        .find_map(|d| crate::native_sign::decrypt_deveco_password(&d, cipher).ok())
+}
+
 fn load_deveco_signing_config(root: &Path) -> Option<SavedSigningConfig> {
     let text = fs::read_to_string(root.join("build-profile.json5")).ok()?;
     let pick = |key: &str| -> Option<String> {
@@ -3675,13 +3497,21 @@ fn load_deveco_signing_config(root: &Path) -> Option<SavedSigningConfig> {
         cfg.sign_alg = v;
     }
     if let Some(v) = pick("storePassword") {
-        cfg.password_is_deveco_encrypted = is_deveco_encrypted_password(&v);
-        if !cfg.password_is_deveco_encrypted {
+        if is_deveco_encrypted_password(&v) {
+            match decrypt_deveco_for_keystore(&cfg.keystore_file, &v) {
+                Some(plain) => cfg.keystore_pwd = plain,
+                None => cfg.password_is_deveco_encrypted = true,
+            }
+        } else {
             cfg.keystore_pwd = v;
         }
     }
     if let Some(v) = pick("keyPassword") {
-        if !is_deveco_encrypted_password(&v) {
+        if is_deveco_encrypted_password(&v) {
+            if let Some(plain) = decrypt_deveco_for_keystore(&cfg.keystore_file, &v) {
+                cfg.key_pwd = plain;
+            }
+        } else {
             cfg.key_pwd = v;
         }
     }
@@ -3695,6 +3525,18 @@ fn load_initial_signing_config(ws: Option<&Path>) -> SavedSigningConfig {
     if let Some(path) = signing_config_file_path() {
         if let Ok(bytes) = fs::read(&path) {
             if let Ok(cfg) = serde_json::from_slice::<SavedSigningConfig>(&bytes) {
+                if cfg.password_is_deveco_encrypted || cfg.keystore_pwd.is_empty() {
+                    if let Some(dev) = ws.and_then(load_deveco_signing_config) {
+                        if dev.keystore_file == cfg.keystore_file && !dev.keystore_pwd.is_empty() {
+                            return SavedSigningConfig {
+                                keystore_pwd: dev.keystore_pwd,
+                                key_pwd: dev.key_pwd,
+                                password_is_deveco_encrypted: false,
+                                ..cfg
+                            };
+                        }
+                    }
+                }
                 return cfg;
             }
         }
@@ -3717,6 +3559,44 @@ fn now_hhmmss() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real-material check (needs DevEco's ~/.ohos/config material + workspace build-profile.json5):
+    /// `HM_SIGN_IN=<unsigned.hap> HM_SIGN_OUT=<signed.hap> cargo test -- --ignored native_signs_with`
+    #[test]
+    #[ignore]
+    fn native_signs_with_decrypted_deveco_material() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..").canonicalize().unwrap();
+        let cfg = load_deveco_signing_config(&ws).expect("workspace build-profile.json5");
+        assert!(!cfg.password_is_deveco_encrypted, "DevEco password could not be decrypted");
+        assert!(!cfg.keystore_pwd.is_empty());
+        verify_p12_matches_cer(
+            None,
+            Path::new(&cfg.keystore_file),
+            &cfg.key_alias,
+            &cfg.keystore_pwd,
+            Path::new(&cfg.app_cert_file),
+        )
+        .unwrap();
+        let input = std::env::var("HM_SIGN_IN").map(PathBuf::from).unwrap_or_else(|_| {
+            ws.join("tools/installer/resources/runtime/hmruntime-unsigned.hsp")
+        });
+        let output = std::env::var("HM_SIGN_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("hm-native-signed.hsp"));
+        let material = SigningMaterial {
+            keystore_file: cfg.keystore_file.clone(),
+            keystore_pwd: cfg.keystore_pwd.clone(),
+            key_alias: cfg.key_alias.clone(),
+            key_pwd: cfg.key_pwd.clone(),
+            app_cert_file: cfg.app_cert_file.clone(),
+            profile_file: cfg.profile_file.clone(),
+            sign_alg: cfg.sign_alg.clone(),
+            compatible_version: cfg.compatible_version,
+        };
+        sign_hap_native(&material, &input, &output).unwrap();
+        let certs = crate::native_sign::verify_signed_package(&output).unwrap();
+        println!("signed {} -> {} ({} certs)", input.display(), output.display(), certs);
+    }
 
     #[test]
     fn plans_ioscache_before_runtime_on_fresh_and_resigned_devices() {

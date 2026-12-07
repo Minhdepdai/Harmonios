@@ -6,6 +6,7 @@ import { StepDevice } from "./src/components/StepDevice";
 import { StepEnvironment } from "./src/components/StepEnvironment";
 import { StepFirmware } from "./src/components/StepFirmware";
 import { StepInstallMain } from "./src/components/StepInstallMain";
+import { StepRuntime } from "./src/components/StepRuntime";
 import { Icon } from "./src/icons";
 import {
   createDemoEnvironment,
@@ -38,8 +39,9 @@ import {
 const STEPS: { id: InstallerStep; num: string; label: string }[] = [
   { id: "device", num: "1", label: "连接设备" },
   { id: "environment", num: "2", label: "签名配置" },
-  { id: "firmware", num: "3", label: "iOS 镜像与环境" },
-  { id: "install", num: "4", label: "安装应用" },
+  { id: "firmware", num: "3", label: "iOS 镜像" },
+  { id: "runtime", num: "4", label: "安装环境" },
+  { id: "install", num: "5", label: "安装应用" },
 ];
 
 function safeJson<T>(raw: string, fallback: T): T {
@@ -553,8 +555,11 @@ export function App() {
 
   const installBaseRuntime = () => {
     if (demoMode()) {
-      pushToast({ title: "基础运行时已就绪 (演示)", tone: "success" });
-      step.set("firmware");
+      env.set({
+        ...env(),
+        deviceChecks: env().deviceChecks.map((c) => ({ ...c, ok: true, status: "ok" })),
+      });
+      pushToast({ title: "已按顺序安装 ioscache → 运行时 → 系统资源 (演示)", tone: "success" });
       return;
     }
     const ioscacheOnPhone = env().ioscacheVersion?.installed && !env().signatureMismatch;
@@ -562,8 +567,8 @@ export function App() {
       refreshFirmwareCatalog();
       step.set("firmware");
       pushToast({
-        title: "需要先安装 ioscache",
-        description: "ioscache 由 iOS 镜像转换生成，是基础运行时的前置依赖。请选择 iOS 镜像，安装器会先生成并安装 ioscache，再安装运行时。",
+        title: "需要先生成 ioscache",
+        description: "ioscache 由 iOS 镜像转换生成，是基础运行时的前置依赖。请先在第 3 步选择 iOS 镜像，完成后回到「安装环境」按顺序安装。",
         tone: "info",
       });
       return;
@@ -657,13 +662,14 @@ export function App() {
       refreshFirmwareCatalog();
       step.set("firmware");
       pushToast({
-        title: "请先选择 iOS 镜像",
-        description: "重装会卸载手机上的 ioscache；安装器将先由镜像重新生成 ioscache，再卸载并用当前证书重装。",
+        title: "请先在第 3 步生成 ioscache",
+        description: "重装会卸载手机上的 ioscache。请先选择 iOS 镜像在本机生成 ioscache，完成后会回到「安装环境」继续卸载重装。",
         tone: "info",
       });
       return;
     }
-    step.set("environment");
+    step.set("runtime");
+    pendingReinstallClean.set(false);
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.setupEnvironment(
         selectedTarget(),
@@ -679,23 +685,19 @@ export function App() {
   const installCatalogFirmware = (fw: FirmwareCatalogItem) => {
     if (demoMode()) {
       pushToast({
-        title: `${fw.title} (${fw.build}) 安装并校验通过 (演示)`,
+        title: `${fw.title} (${fw.build}) 已生成 ioscache (演示)`,
         tone: "success",
       });
-      step.set("install");
+      env.set({ ...env(), localIoscacheReady: true });
+      step.set("runtime");
       return;
     }
-    const reinstallFlags = {
-      reinstallClean: pendingReinstallClean() || env().signatureMismatch,
-      force: pendingReinstallClean() || env().signatureMismatch,
-    };
     const payload = fw.localCacheReady
-      ? { useLocalCache: true, preferSimulator: true, ...reinstallFlags }
+      ? { useLocalCache: true, preferSimulator: true }
       : {
           ipswUrl: fw.ipswUrl,
           filename: fw.filename,
           preferSimulator: true,
-          ...reinstallFlags,
         };
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installFirmware(selectedTarget(), JSON.stringify(payload)),
@@ -718,8 +720,9 @@ export function App() {
         ramdiskMember: null,
         fileSize: 10_500_000_000,
       });
-      pushToast({ title: "本地镜像安装并校验通过 (演示)", tone: "success" });
-      step.set("install");
+      pushToast({ title: "本地镜像已生成 ioscache (演示)", tone: "success" });
+      env.set({ ...env(), localIoscacheReady: true });
+      step.set("runtime");
       return;
     }
     if (rawPath.toLowerCase().endsWith(".ipsw")) {
@@ -734,12 +737,7 @@ export function App() {
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installFirmware(
         selectedTarget(),
-        JSON.stringify({
-          localPath: rawPath,
-          preferSimulator: true,
-          reinstallClean: pendingReinstallClean() || env().signatureMismatch,
-          force: pendingReinstallClean() || env().signatureMismatch,
-        }),
+        JSON.stringify({ localPath: rawPath, preferSimulator: true }),
       ),
       { ok: false, message: "启动本地镜像转换失败" },
     );
@@ -932,7 +930,9 @@ export function App() {
         if (st.succeeded) {
           pushToast({ title: st.stage || "操作完成", tone: "success" });
           if (lastJobKind === "install-firmware") {
-            pendingReinstallClean.set(false);
+            // Step 3 only prepared ioscache locally -> continue with step 4
+            step.set("runtime");
+          } else if (lastJobKind === "setup") {
             step.set("install");
           } else if (lastJobKind === "install-app") {
             queued.set([]);
@@ -976,18 +976,6 @@ export function App() {
   const canJumpTo = (targetStep: InstallerStep) => {
     if (targetStep === "device") return true;
     return Boolean(selectedTarget());
-  };
-
-  const firmwareReady = () => {
-    const checks = env().deviceChecks;
-    const has = (id: string) => checks.find((c) => c.id === id)?.ok ?? false;
-    return (
-      has("dev-ioscache") &&
-      has("dev-runtime") &&
-      has("dev-launcher") &&
-      has("dev-datapack") &&
-      has("dev-resources")
-    );
   };
 
   const titleBarContent = () => (
@@ -1123,10 +1111,6 @@ export function App() {
             onPickSigningFiles={pickSigningFiles}
             onImportSigningPaths={importSigningPaths}
             onSaveSigningPassword={saveSigningPassword}
-            onInstallBaseRuntime={installBaseRuntime}
-            onUpgradeRuntime={upgradeRuntime}
-            onUpgradeIoscache={upgradeIoscache}
-            onReinstallCleanEnvironment={reinstallCleanEnvironment}
             onGoFirmware={() => {
               refreshFirmwareCatalog();
               step.set("firmware");
@@ -1143,8 +1127,30 @@ export function App() {
             onSelectCatalogItem={installCatalogFirmware}
             onPickLocalFirmware={pickLocalFirmware}
             onDropLocalFirmware={handleLocalFirmwarePath}
-            onSkipToInstall={() => step.set("install")}
-            canSkip={firmwareReady}
+            onSkipToInstall={() => step.set("runtime")}
+            canSkip={() => Boolean(env().localIoscacheReady)}
+          />
+        </If>
+
+        <If when={step() === "runtime"}>
+          <StepRuntime
+            env={env}
+            job={job}
+            pendingReinstallClean={pendingReinstallClean}
+            onRefresh={() => refreshEnvironment()}
+            onInstallEnvironment={installBaseRuntime}
+            onUpgradeRuntime={upgradeRuntime}
+            onUpgradeIoscache={upgradeIoscache}
+            onReinstallCleanEnvironment={reinstallCleanEnvironment}
+            onGoSigning={() => {
+              forceExpandSigning.set(true);
+              step.set("environment");
+            }}
+            onGoFirmware={() => {
+              refreshFirmwareCatalog();
+              step.set("firmware");
+            }}
+            onGoInstall={() => step.set("install")}
           />
         </If>
 

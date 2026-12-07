@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 
-test("Harmonios Installer 4-step guided flow: device + wifi, environment + signing guide, iOS 27 firmware + Others, dashed IPA dropzone", async () => {
+test("Harmonios Installer 5-step guided flow: device, signing, iOS image -> ioscache, ioscache -> runtime install, IPA dropzone", async () => {
   const app = await open("./App.tsx", { width: 820, height: 640, platform: "macos" });
 
   // Step 1: Minimal device screen without studio hero or fake icon
@@ -8,16 +8,12 @@ test("Harmonios Installer 4-step guided flow: device + wifi, environment + signi
   await app.press("id:btn-toggle-wifi");
   expect(app.texts()).toContain("连接");
 
-  // Enter demo mode -> Step 2: Environment Check (with runtime update available badge & 1-click upgrade)
+  // Enter demo mode -> Step 2: Signing only (no ioscache / runtime install here)
   await app.press("id:btn-demo-mode");
-  expect(app.texts()).toContain("签名与环境检查");
+  expect(app.texts()).toContain("签名配置");
   expect(app.texts()).toContain("鸿蒙调试签名");
-  // Dependency order is visible: ioscache (from the iOS image) first, then base runtime
-  expect(app.texts()).toContain("① iOS 系统框架缓存 ioscache（由 iOS 镜像生成，需最先安装）");
-  expect(app.texts()).toContain("② 手机基础运行时（容器 HAP + 内核 HSP，依赖 ioscache）");
-  expect(app.texts()).toContain("升级运行时");
-  await app.press("id:btn-upgrade-runtime");
   expect(app.texts()).not.toContain("升级运行时");
+  expect(app.texts().some((t) => t.includes("ioscache · iOS 系统框架缓存"))).toBe(false);
 
   // Open signing radio form: Auto Signing mode ONLY shows Huawei auto-sign (no manual clutter)
   await app.press("id:btn-toggle-signing-guide");
@@ -53,13 +49,23 @@ test("Harmonios Installer 4-step guided flow: device + wifi, environment + signi
 
   // Advance to Step 3: iOS Firmware list (iOS 27) + Others local file picker
   await app.press("id:btn-next-firmware");
-  expect(app.texts()).toContain("选择 iOS 镜像并安装运行环境");
-  expect(app.texts().some((t) => t.includes("先安装 ioscache"))).toBe(true);
+  expect(app.texts()).toContain("下载或选择 iOS 镜像");
+  expect(app.texts().some((t) => t.includes("在本机生成 ioscache"))).toBe(true);
   expect(app.texts()).toContain("iOS 27.0");
   expect(app.texts()).toContain("Others（选择本地镜像文件…）");
 
-  // Click iOS 27 item -> verifies & transitions to Step 4 dashed dropbox main screen
+  // Step 3 only generates ioscache locally, then moves to Step 4「安装环境」
   await app.press("id:btn-download-ios-27.0-24A437");
+  expect(app.texts()).toContain("安装运行环境");
+  expect(app.texts()).toContain("① ioscache · iOS 系统框架缓存（由第 3 步的 iOS 镜像生成）");
+  expect(app.texts()).toContain("② 基础运行时 · 内核 HSP + 容器 HAP（依赖 ioscache）");
+  expect(app.texts()).toContain("③ 系统资源 · 数据包、字体与界面资源");
+  expect(app.texts()).toContain("升级运行时");
+  await app.press("id:btn-upgrade-runtime");
+  expect(app.texts()).not.toContain("升级运行时");
+
+  // Step 4 complete -> Step 5 dashed dropbox main screen
+  await app.press("id:btn-runtime-go-install");
   expect(app.texts()).toContain("点击选择文件，或拖拽 IPA / TIPA / APP 到此处安装");
 
   // Clicking dashed dropzone in demo mode queues an app ready to install

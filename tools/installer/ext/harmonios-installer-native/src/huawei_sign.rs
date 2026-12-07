@@ -1984,12 +1984,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_auto_sign_with_real_hap_sign_tool_csr_and_p7b_inspection() {
-        let tc = harmonios_converter::toolkit::hap_repack::discover_toolchain(None);
-        let (Some(java), Some(jar)) = (tc.java, tc.hap_sign_tool_jar) else {
-            // Skip gracefully on CI environments without Java/hap-sign-tool installed
-            return;
-        };
+    fn end_to_end_auto_sign_with_native_csr_and_p7b_inspection() {
 
         let state = MockHuaweiState::new();
         let (base_url, stop) = spawn_mock_huawei_server(state.clone());
@@ -2034,47 +2029,13 @@ mod tests {
             move || {
                 let p12 = dir_for_csr.join("real.p12");
                 let csr = dir_for_csr.join("real.csr");
-                let kp = std::process::Command::new(&java)
-                    .args([
-                        "-jar",
-                        &jar,
-                        "generate-keypair",
-                        "-keyAlias",
-                        "harmonios_debug_key",
-                        "-keyPwd",
-                        "TestPwd123!",
-                        "-keyAlg",
-                        "ECC",
-                        "-keySize",
-                        "NIST-P-256",
-                        "-keystoreFile",
-                    ])
-                    .arg(&p12)
-                    .args(["-keystorePwd", "TestPwd123!"])
-                    .output()
-                    .unwrap();
-                assert!(kp.status.success(), "generate-keypair failed: {:?}", kp);
-                let csr_out = std::process::Command::new(&java)
-                    .args([
-                        "-jar",
-                        &jar,
-                        "generate-csr",
-                        "-keyAlias",
-                        "harmonios_debug_key",
-                        "-keyPwd",
-                        "TestPwd123!",
-                        "-subject",
-                        "C=CN,O=Harmonios,OU=Harmonios,CN=Harmonios IT",
-                        "-signAlg",
-                        "SHA256withECDSA",
-                        "-keystoreFile",
-                    ])
-                    .arg(&p12)
-                    .args(["-keystorePwd", "TestPwd123!", "-outFile"])
-                    .arg(&csr)
-                    .output()
-                    .unwrap();
-                assert!(csr_out.status.success(), "generate-csr failed: {:?}", csr_out);
+                crate::native_sign::generate_keystore_and_csr(
+                    &p12,
+                    &csr,
+                    "harmonios_debug_key",
+                    "TestPwd123!",
+                    "C=CN,O=Harmonios,OU=Harmonios,CN=Harmonios IT",
+                )?;
                 fs::read_to_string(&csr).map_err(|e| e.to_string())
             },
             |_, _| {},

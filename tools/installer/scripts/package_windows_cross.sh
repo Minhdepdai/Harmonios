@@ -38,11 +38,10 @@ if [ -z "$TOOLCHAIN_DIR" ]; then
     unzip -q -j "$EXISTING_ZIP" \
       "Harmonios Installer/toolchains/hdc.exe" \
       "Harmonios Installer/toolchains/libusb_shared.dll" \
-      "Harmonios Installer/toolchains/hap-sign-tool.jar" \
       -d "$TMP_TC"
     TOOLCHAIN_DIR="$TMP_TC"
   else
-    echo "ERROR: pass --toolchain-dir containing hdc.exe, libusb_shared.dll, hap-sign-tool.jar" >&2
+    echo "ERROR: pass --toolchain-dir containing hdc.exe, libusb_shared.dll" >&2
     exit 1
   fi
 fi
@@ -112,7 +111,7 @@ test -f "$FINAL_DIR/runtime/hmruntime-unsigned.hsp"
 test -f "$FINAL_DIR/templates/guest-shell-unsigned.hap"
 test -f "$FINAL_DIR/toolchains/hdc.exe"
 test -f "$FINAL_DIR/toolchains/libusb_shared.dll"
-test -f "$FINAL_DIR/toolchains/hap-sign-tool.jar"
+test ! -e "$FINAL_DIR/toolchains/hap-sign-tool.jar"  # signing is built in, no Java
 
 echo "==> [4/4] Creating verified portable Windows ZIP..."
 ZIP_PATH="$OUT_DIR/Harmonios-Installer-${APP_VERSION}-windows-x64.zip"

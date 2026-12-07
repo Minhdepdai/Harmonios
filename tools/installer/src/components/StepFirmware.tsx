@@ -39,19 +39,19 @@ export function StepFirmware(props: StepFirmwareProps) {
       >
         <GAppear index={0}>
           <View class="gap-1">
-            <Text class="text-2xl font-bold text-foreground">选择 iOS 镜像并安装运行环境</Text>
+            <Text class="text-2xl font-bold text-foreground">下载或选择 iOS 镜像</Text>
             <Text class="text-sm text-muted-foreground">
-              首次配置一次即可。安装器会按依赖顺序自动完成以下步骤：
+              在本机处理镜像，不会改动手机。完成后进入「安装环境」，按顺序先装 ioscache、再装运行时。
             </Text>
             <View class="gap-0.5 pt-1">
               <Text class="text-xs text-muted-foreground">
-                ① 从镜像提取 dyld_shared_cache，并在本机生成 ioscache（iOS 系统框架缓存）
+                ① 下载 / 读取镜像，提取 dyld_shared_cache
               </Text>
               <Text class="text-xs text-muted-foreground">
-                ② 先安装 ioscache，再同批安装依赖它的内核 HSP 与容器 HAP
+                ② 在本机生成 ioscache（iOS 系统框架缓存，约 2.5 GB）
               </Text>
               <Text class="text-xs text-muted-foreground">
-                ③ 推送系统数据包、字体与界面资源并校验
+                ③ 生成系统数据包 cache-data.pack 并准备字体与界面资源
               </Text>
             </View>
           </View>
@@ -62,11 +62,11 @@ export function StepFirmware(props: StepFirmwareProps) {
             <Each of={props.catalog()}>
               {(entry) => {
                 const fw = entry();
-                const actionLabel = fw.localCacheReady
-                  ? "生成并安装环境"
-                  : fw.downloadedPath
-                    ? "转换并安装环境"
-                    : "下载并安装环境";
+                const actionLabel = fw.ioscacheReady
+                  ? "重新生成 ioscache"
+                  : fw.localCacheReady || fw.downloadedPath
+                    ? "生成 ioscache"
+                    : "下载并生成 ioscache";
                 return (
                   <View
                     testID={`firmware-item-${fw.id}`}
@@ -85,8 +85,8 @@ export function StepFirmware(props: StepFirmwareProps) {
                         <If when={fw.recommended}>
                           <GBadge label="推荐" tone="info" />
                         </If>
-                        <If when={fw.localCacheReady}>
-                          <GBadge label="本地已就绪" tone="up" />
+                        <If when={fw.ioscacheReady}>
+                          <GBadge label="ioscache 已生成" tone="up" />
                         </If>
                       </View>
                       <Text class="text-xs text-muted-foreground">
@@ -188,8 +188,9 @@ export function StepFirmware(props: StepFirmwareProps) {
         <If when={props.canSkip() && !isWorking()}>
           <View class="items-end pt-2">
             <GButton
-              label="手机环境已就绪，直接去安装应用 →"
-              variant="ghost"
+              testID="btn-firmware-next-runtime"
+              label="ioscache 已生成，下一步：安装环境 →"
+              variant="primary"
               size="sm"
               onPress={props.onSkipToInstall}
             />

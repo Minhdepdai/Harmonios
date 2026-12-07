@@ -24,11 +24,11 @@ on:
         required: false
         default: ''
       ohos_toolchains_macos_url:
-        description: 'URL to macOS OpenHarmony toolchains archive containing hdc, libusb_shared.dylib, hap-sign-tool.jar'
+        description: 'URL to macOS OpenHarmony toolchains archive containing hdc, libusb_shared.dylib (signing is built in, no Java)'
         required: false
         default: ''
       ohos_toolchains_windows_url:
-        description: 'URL to Windows OpenHarmony toolchains archive containing hdc.exe, libusb_shared.dll, hap-sign-tool.jar'
+        description: 'URL to Windows OpenHarmony toolchains archive containing hdc.exe, libusb_shared.dll (signing is built in, no Java)'
         required: false
         default: ''
 

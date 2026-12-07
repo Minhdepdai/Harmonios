@@ -15,7 +15,7 @@ Strict distribution cleanliness guarantees (verified on every build):
   * templates/ -> kept on PC for zero-DevEco repacking in Step 3/4 (never installed raw):
       - guest-shell-unsigned.hap    (100% neutralized empty guest shell, latest AppRunner)
       - ioscache-shell-unsigned.hsp (metadata-only HSP shell, ~160 KB, zero libhm_ioscache.so)
-  * toolchains/ -> hdc (+ libusb_shared), hap-sign-tool.jar
+  * toolchains/ -> hdc (+ libusb_shared). Signing is built in (pure Rust hapsigner-rs), no Java / hap-sign-tool.jar
 """
 
 from __future__ import annotations
@@ -560,7 +560,8 @@ def main() -> int:
                 entry["neutralModule"] = neutral_guest_module
             manifest["templates"][p.name] = entry
 
-    # 3. Standalone toolchains (hdc + libusb + hap-sign-tool.jar + optional ipsw)
+    # 3. Standalone toolchains (hdc + libusb + optional ipsw). No hap-sign-tool.jar:
+    #    signing is built into the installer (pure Rust), so users never need Java.
     tc_roots: list[Path] = []
     if args.toolchain_dir:
         tc_roots.append(args.toolchain_dir)
@@ -585,22 +586,17 @@ def main() -> int:
 
     hdc_src = first_existing([r / hdc_name for r in tc_roots])
     libusb_src = first_existing([r / libusb_name for r in tc_roots])
-    sign_jar_src = first_existing(
-        [r / "lib/hap-sign-tool.jar" for r in tc_roots]
-        + [r / "hap-sign-tool.jar" for r in tc_roots]
-    )
     ipsw_src = first_existing([r / ipsw_name for r in tc_roots])
 
-    if not args.allow_missing_toolchains and (not hdc_src or not sign_jar_src):
+    if not args.allow_missing_toolchains and not hdc_src:
         raise RuntimeError(
             f"Missing standalone toolchains (set --toolchain-dir or OHOS_TOOLCHAINS_DIR):\n"
-            f"  {hdc_name}: {hdc_src}\n  hap-sign-tool.jar: {sign_jar_src}"
+            f"  {hdc_name}: {hdc_src}"
         )
 
     for src, dst_name, make_exec in [
         (hdc_src, hdc_name, True),
         (libusb_src, libusb_name, False),
-        (sign_jar_src, "hap-sign-tool.jar", False),
         (ipsw_src, ipsw_name, True),
     ]:
         if src and src.is_file():
