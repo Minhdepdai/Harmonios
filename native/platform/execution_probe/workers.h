@@ -32,6 +32,7 @@ struct GuestWorkers {
     std::atomic<bool> stopping {false};
     std::atomic<bool> timedOut {false};
     std::mutex timerMutex;
+    std::mutex anonymousEventMutex;
     std::condition_variable timerCondition;
     bool timerDone = false;
     std::thread timer;

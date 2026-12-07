@@ -1,3 +1,17 @@
+### 2026-12-07 Level 3 攻克进展：Pocket8 真机完整通过（PASS）与其余 5 应用阻塞精确定位
+
+在 MRT-AL10（`10.0.0.140:37269`）上推进 Level 3 开源 IPA 攻克：
+1. **Pocket8（`com.jevon.pocket8`，Capacitor/Cordova）由 PARTIAL 升级为 PASS**：
+   - **修复（`templates/apphost/src/main/ets/pages/AppRunner.ets`）**：实现通用 `WKURLSchemeHandler` → ArkWeb `onInterceptRequest` 本地 bundle 拦截服务，将自定义 scheme（如 `capacitor://localhost/...`）重写为 `https://<scheme>.harmonios.local/...`（保留 Secure Context、ES Module 与 `localStorage` 能力），按 `public/` → `www/` → bundle 根目录解析本地静态资源并返回精确 MIME 与 CORS 头，同时向 HTML 注入 `window.webkit.messageHandlers` 与 `userScripts`。
+   - **真机验证**：`harmonios install artifacts/ipa-suite/level3/Pocket8.ipa --device 10.0.0.140:37269` 后冷启动完整渲染 PICO-8 像素字体 `LIBRARY` 主界面，点击设置成功进入 `SETTINGS` 页并展示全部开关与菜单（`validFrameCount=36, running=true, crashed=false`）。
+2. **`libdispatch` 匿名 manager/timer 串行化（`native/platform/execution_probe/{workers.h,workers.cpp}`）**：
+   - 新增 `GuestWorkers::anonymousEventMutex` 串行化 `timerEvent || managerEvent` 的 `WQ_FLAG_THREAD_KEVENT` 投递，防止多个 workqueue 线程并发进入单线程 `_dispatch_mgr_invoke`。
+3. **其余 5 个 Level 3 应用精确诊断结论**：
+   - **Spotube 5 / Mirarr（Flutter）**：`air_v1_to_v2` 已打通 Flutter Impeller `metallib` 解析（`Spotube 5` 在真机已编译 **59 条 Metal 管线**并渲染完整启动页），后续在 `Flutter.framework` 内触发 `FML_LOG(FATAL)` → `abort()`（下一步需镜像 `stderr` 致命日志定位原因）；
+   - **Spotube 6（KMP/Compose）**：后台 worker 65543 在 `kevent_id (syscall=375)` 后触发 `cache+0x2eb13830` `SIGTRAP`；
+   - **Delta**：后台 worker 65541 命中 `libhm_ioscache.so` 缺失可执行代码页 `cache+0x3c8b4000`（`SIGSEGV`），随后拖死 dispatch manager 锁；
+   - **Yattee**：主线程命中 `libhm_ioscache.so` 缺失可执行代码页 `cache+0xc258ba3c`（`SIGSEGV`）。
+
 ### 2026-12-07 崩溃/异常退出重启按钮、计算器设置崩溃根因修复与 iOS 26 原版渲染对齐
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成以下 3 项需求与真机验证：

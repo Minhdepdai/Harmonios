@@ -167,10 +167,53 @@ function injectShimIntoHtml(html: string, handlers: string[], userScripts: strin
   return scripts + html;
 }
 
+function guessMimeType(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'text/html';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs')) return 'application/javascript';
+  if (lower.endsWith('.css')) return 'text/css';
+  if (lower.endsWith('.json') || lower.endsWith('.webmanifest')) return 'application/json';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.wasm')) return 'application/wasm';
+  if (lower.endsWith('.otf')) return 'font/otf';
+  if (lower.endsWith('.ttf')) return 'font/ttf';
+  if (lower.endsWith('.woff')) return 'font/woff';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.xml')) return 'application/xml';
+  if (lower.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function rewriteCustomSchemeUrl(rawUrl: string, schemes: string[]): string {
+  if (!rawUrl || rawUrl.length === 0) return rawUrl;
+  const idx = rawUrl.indexOf('://');
+  if (idx <= 0) return rawUrl;
+  const scheme = rawUrl.slice(0, idx).toLowerCase();
+  if (scheme === 'http' || scheme === 'https' || scheme === 'file' || scheme === 'data' || scheme === 'about') {
+    return rawUrl;
+  }
+  if (schemes.indexOf(scheme) < 0 && scheme !== 'capacitor' && scheme !== 'ionic') {
+    return rawUrl;
+  }
+  const rest = rawUrl.slice(idx + 3);
+  const slashIdx = rest.indexOf('/');
+  const pathPart = slashIdx >= 0 ? rest.slice(slashIdx) : '/';
+  return `https://${scheme}.harmonios.local${pathPart}`;
+}
+
 @Component
 struct HostWebViewItem {
   @ObjectLink item: HostWebViewOverlay;
   @Prop hostVisible: boolean = true;
+  @Prop appBundleDir: string = '';
   onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => void =
     () => {};
   onExecuteCommand: (item: HostWebViewOverlay, cmd: WebViewCommand) => void = () => {};
@@ -200,6 +243,94 @@ struct HostWebViewItem {
     return flags;
   }
 
+  private interceptBundleSchemeRequest(requestUrl: string): WebResourceResponse | null {
+    if (!this.appBundleDir || !requestUrl) return null;
+    const prefix = 'https://';
+    if (!requestUrl.startsWith(prefix)) return null;
+    const hostEnd = requestUrl.indexOf('/', prefix.length);
+    const host = (hostEnd >= 0 ? requestUrl.slice(prefix.length, hostEnd) : requestUrl.slice(prefix.length)).toLowerCase();
+    const suffix = '.harmonios.local';
+    if (!host.endsWith(suffix)) return null;
+    const rawPath = hostEnd >= 0 ? requestUrl.slice(hostEnd + 1) : '';
+    const qIdx = rawPath.indexOf('?');
+    const hIdx = rawPath.indexOf('#');
+    let cleanPath = rawPath;
+    if (qIdx >= 0) cleanPath = cleanPath.slice(0, qIdx);
+    if (hIdx >= 0 && (qIdx < 0 || hIdx < qIdx)) cleanPath = cleanPath.slice(0, hIdx);
+    try { cleanPath = decodeURIComponent(cleanPath); } catch (_) {}
+    while (cleanPath.startsWith('/')) cleanPath = cleanPath.slice(1);
+    if (cleanPath.indexOf('..') >= 0) return null;
+    const rel = cleanPath.length > 0 ? cleanPath : 'index.html';
+    const candidates: string[] = [
+      `${this.appBundleDir}/public/${rel}`,
+      `${this.appBundleDir}/www/${rel}`,
+      `${this.appBundleDir}/${rel}`,
+    ];
+    if (rel.indexOf('.') < 0) {
+      candidates.push(`${this.appBundleDir}/public/${rel}/index.html`);
+      candidates.push(`${this.appBundleDir}/public/index.html`);
+      candidates.push(`${this.appBundleDir}/www/index.html`);
+    }
+    let resolved = '';
+    for (const candidate of candidates) {
+      try {
+        if (fs.accessSync(candidate) && fs.statSync(candidate).isFile()) {
+          resolved = candidate;
+          break;
+        }
+      } catch (_) {}
+    }
+    if (!resolved) {
+      hilog.warn(0x484d, 'HarmoniosWebKit', 'Scheme intercept 404 url=%{public}s rel=%{public}s', requestUrl, rel);
+      const notFound = new WebResourceResponse();
+      notFound.setResponseData('');
+      notFound.setResponseMimeType('text/plain');
+      notFound.setResponseEncoding('utf-8');
+      notFound.setResponseCode(404);
+      notFound.setReasonMessage('Not Found');
+      notFound.setResponseIsReady(true);
+      return notFound;
+    }
+    try {
+      const stat = fs.statSync(resolved);
+      const buf = new ArrayBuffer(stat.size);
+      if (stat.size > 0) {
+        const file = fs.openSync(resolved, fs.OpenMode.READ_ONLY);
+        try {
+          fs.readSync(file.fd, buf, { length: stat.size });
+        } finally {
+          fs.closeSync(file);
+        }
+      }
+      const mime = guessMimeType(resolved);
+      const resp = new WebResourceResponse();
+      if (mime === 'text/html') {
+        const rawHtml = util.TextDecoder.create('utf-8').decodeToString(new Uint8Array(buf));
+        resp.setResponseData(injectShimIntoHtml(rawHtml, this.item.handlers, this.item.userScripts));
+        resp.setResponseEncoding('utf-8');
+      } else {
+        resp.setResponseData(buf);
+        if (mime.startsWith('text/') || mime === 'application/javascript' || mime === 'application/json' || mime === 'image/svg+xml') {
+          resp.setResponseEncoding('utf-8');
+        }
+      }
+      resp.setResponseMimeType(mime);
+      resp.setResponseCode(200);
+      resp.setReasonMessage('OK');
+      resp.setResponseHeader([
+        { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+        { headerKey: 'Cache-Control', headerValue: 'no-cache' }
+      ]);
+      resp.setResponseIsReady(true);
+      hilog.info(0x484d, 'HarmoniosWebKit', 'Scheme intercept 200 url=%{public}s -> %{public}s (%{public}s, %{public}d B)',
+        requestUrl, rel, mime, stat.size);
+      return resp;
+    } catch (err) {
+      hilog.error(0x484d, 'HarmoniosWebKit', 'Scheme intercept read failed %{public}s: %{public}s', resolved, String(err));
+      return null;
+    }
+  }
+
   build() {
     Web({ src: '', controller: this.item.controller })
       .position({ x: this.item.x, y: this.item.y })
@@ -212,6 +343,14 @@ struct HostWebViewItem {
       .fileAccess(true)
       .metaViewport(true)
       .mixedMode(MixedMode.All)
+      .onInterceptRequest((event: OnInterceptRequestEvent): WebResourceResponse | null => {
+        try {
+          const url = event?.request?.getRequestUrl() || '';
+          return this.interceptBundleSchemeRequest(url);
+        } catch (_) {
+          return null;
+        }
+      })
       .javaScriptProxy({
         object: this.proxy,
         name: '__hmBridge',
@@ -276,6 +415,7 @@ struct AppRunner {
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
   @State webViews: HostWebViewOverlay[] = [];
+  @State appBundleDir: string = '';
 
   @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
@@ -554,7 +694,12 @@ struct AppRunner {
         item.controller.loadData(html, 'text/html', 'UTF-8', baseUrl, baseUrl);
       } else if (cmd.op === 'loadUrl') {
         item.hasLoaded = true;
-        item.controller.loadUrl(cmd.arg1 || 'about:blank');
+        const targetUrl = rewriteCustomSchemeUrl(cmd.arg1 || 'about:blank', item.schemes);
+        if (targetUrl !== cmd.arg1) {
+          hilog.info(0x484d, 'HarmoniosWebKit', 'Rewrote custom scheme URL %{public}s -> %{public}s',
+            cmd.arg1 || '', targetUrl);
+        }
+        item.controller.loadUrl(targetUrl);
       } else if (cmd.op === 'evalJs') {
         const evalId = cmd.evalId;
         const id = item.id;
@@ -874,6 +1019,7 @@ struct AppRunner {
       this.bundleId = manifest.bundleId;
 
       const appDirectory = `${context.filesDir}/apps/${manifest.bundleDirectory}`;
+      this.appBundleDir = appDirectory;
       if (!fs.accessSync(appDirectory)) {
         fs.mkdirSync(appDirectory, true);
       }
@@ -1178,6 +1324,7 @@ struct AppRunner {
         HostWebViewItem({
           item: item,
           hostVisible: this.guestActive && this.frameVisible,
+          appBundleDir: this.appBundleDir,
           onPostEvent: (type: string, webViewId: number, evalId: number, arg1: string, arg2: string, arg3: string, flags: number) => {
             this.postWebViewEvent(type, webViewId, evalId, arg1, arg2, arg3, flags);
           },

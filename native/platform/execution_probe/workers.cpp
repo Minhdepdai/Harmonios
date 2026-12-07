@@ -214,6 +214,12 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 ((priority & 0x08000000U) ? 0x01000000 : 0);
             ++worker.calls;
             if (!eventUpcall) ++worker.rootCalls;
+            // libdispatch's anonymous kevent/timer/manager path (_dispatch_mgr_invoke,
+            // WQ_FLAG_THREAD_KEVENT) is single-threaded and asserts exclusive ownership
+            // of the manager lock (brk #1 at cache+0x2eb033cc if two workers enter
+            // concurrently). Serialize anonymousEvent deliveries across the worker pool.
+            std::unique_lock<std::mutex> anonymousLock;
+            if (anonymousEvent) anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
                 // Registered ARM64e C function pointers use IA/zero. Failed
@@ -234,7 +240,9 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
                 if (managerEvent) hm_process_finish_manager(process);
                 if (timerEvent) hm_process_finish_timer(process);
-            } else {
+            }
+            if (anonymousLock.owns_lock()) anonymousLock.unlock();
+            if (!workerParked) {
                 worker.pc = faultPc; worker.lr = faultLr; worker.address = faultAddress;
                 worker.signal = caughtSignal; worker.syscall = lastSyscall;
                 const bool startupFault =
