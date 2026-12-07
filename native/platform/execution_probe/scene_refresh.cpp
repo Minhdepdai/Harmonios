@@ -1198,9 +1198,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
                 setR(layer, calls.selector("setCornerRadius:"), b.size.height * 0.5);
             if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
-                setBW(layer, calls.selector("setBorderWidth:"), 0.5);
+                setBW(layer, calls.selector("setBorderWidth:"), (isSwitchThumb || isSegmentedLens) ? 0.5 : 0.0);
             const float bdR = (!isSwitchThumb && darkMode) ? 1.0f : 0.0f;
-            const float bdA = (!isSwitchThumb && darkMode) ? 0.18f : 0.10f;
+            const float bdA = (!isSwitchThumb && darkMode) ? 0.14f : 0.10f;
             if (void *bc = CreateSRGBColor(bdR, bdR, bdR, bdA)) {
                 calls.callObjects(layer, "setBorderColor:", bc);
                 if (rel) rel(bc);
@@ -1258,11 +1258,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 const auto lf = getF ? getF(lensLayer, calls.selector("frame")) : hm::graphics::CGRect{};
                 const double lensCenterX = lf.origin.x + lf.size.width * 0.5;
                 if (selectedLayer) {
-                    if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(selectedLayer, "setZPosition:"))) {
-                        setZ(selectedLayer, calls.selector("setZPosition:"), 2.0);
+                    using SetFloat = void (*)(void *, void *, float);
+                    if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(lensLayer, "setZPosition:"))) {
+                        setZ(lensLayer, calls.selector("setZPosition:"), 0.0);
                     }
-                    if (calls.lookup(layer, "insertSublayer:above:")) {
-                        calls.callObjects(layer, "insertSublayer:above:", selectedLayer, lensLayer);
+                    if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(selectedLayer, "setZPosition:"))) {
+                        setZ(selectedLayer, calls.selector("setZPosition:"), 100.0);
+                    }
+                    if (const auto setOp = reinterpret_cast<SetFloat>(calls.lookup(selectedLayer, "setOpacity:"))) {
+                        setOp(selectedLayer, calls.selector("setOpacity:"), 1.0f);
+                    }
+                    if (calls.lookup(layer, "insertSublayer:below:")) {
+                        calls.callObjects(layer, "insertSublayer:below:", lensLayer, selectedLayer);
                     }
                     // Resolve the enclosing UITabBar's active tintColor (or window.tintColor)
                     // so the selected tab icon and label render in the app's real active color.
@@ -1286,12 +1293,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     void *activeCGColor = activeTint ? calls.callObject(activeTint, "CGColor") : nullptr;
                     const auto applyActiveTint = [&](auto &self, void *node, int depth) -> void {
                         if (!node || depth > 5) return;
+                        if (const auto setNOp = reinterpret_cast<SetFloat>(calls.lookup(node, "setOpacity:"))) {
+                            setNOp(node, calls.selector("setOpacity:"), 1.0f);
+                        }
                         if (void *nd = calls.callObject(node, "delegate")) {
                             const char *ndCls = calls.getClassName(calls.getObjectClass(nd));
                             if (ndCls && std::strcmp(ndCls, "UILabel") == 0 && activeTint && calls.lookup(nd, "setTextColor:")) {
                                 if (calls.callObject(nd, "textColor") != activeTint) {
                                     calls.callObjects(nd, "setTextColor:", activeTint);
                                     calls.callObject(node, "setNeedsDisplay");
+                                }
+                                if (activeCGColor && calls.lookup(node, "setContentsMultiplyColor:")) {
+                                    calls.callObjects(node, "setContentsMultiplyColor:", activeCGColor);
                                 }
                             } else if (ndCls && std::strcmp(ndCls, "UIImageView") == 0 && activeTint && calls.lookup(nd, "setTintColor:")) {
                                 calls.callObjects(nd, "setTintColor:", activeTint);
