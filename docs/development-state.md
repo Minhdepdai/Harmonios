@@ -1,3 +1,29 @@
+### 2026-12-07 ToDoList 深度 QA 与 iOS 26 液态玻璃对齐、Level 3 多线程回收与 Metal MSL 异步修复
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成以下修复与真机验证：
+1. **ToDoList（`ro.randusoft.RSToDoList`，Level 1）全功能 QA、崩溃修复与原版 iOS 26 视觉对齐（`346ac62`、`5a5e699`、`bb74bb0`、`9248ed9`、`2ce5d2d`）**：
+   - **崩溃修复**：`ScopedCellMaskGuard` 同步 retain/release `cellLayer`，修复打开 `Reminders` sheet 时 `-[CALayer setMask:]` 访问悬空 `cellLayer` 的 `SIGSEGV(11) at cache+0x40c754`。
+   - **菜单与导航交互修复**：清理冻结的 iOS 26 `AnimationKit` `CAPresentationModifier` 并中和瞬态 `MagicMorphView` / `InProcessAnimatablePortalLayer`（保留 `TabBarItemPlatter`），修复不可见的 `Sort` / `Start Page` / `Automatic Reminders` 上下文菜单与 `NavigationStack` 跳转；扩展独立手势识别扫描上限 `8 → 32`。
+   - **原版 iOS 26 视觉对齐**：
+     - 通过 `convertRect:toLayer:` 修复 `CASDFElementLayer` 坐标换算，消除导航栏标题上的错位红圆；
+     - 为 `_UIContextMenuListView` 配置 `26pt` 重度毛玻璃（`kind=0, alpha=0.78`）；
+     - 为 `UIKit._UITabBarItemPlatterView` 应用真 GPU 液态玻璃（外胶囊 `RGB=(31,31,33)`，对齐原版 `(31,31,31)`），取消隐藏 `_UILiquidLensView` 并以 `#090909` 深色凹陷胶囊绘制（实测 `RGB=(9,9,9)`，与原版完全一致），将 `SelectedContentView` 置于 `zPosition=100` 且以 `UITabBar.tintColor`（回退 `window.tintColor`）着色选中图标与文字（`Settings` 图标 `RGB=(221,48,52)`、文字 `RGB=(192,44,56)`）。
+   - **真机验证**：截图 `todo_ios17_settings.jpeg` 像素级对比原版 iOS 26 截图通过，`tools/run_renderer_checks.py` 3/3 通过。
+2. **Level 3 多线程 `bsdthread_terminate` 资源泄漏修复与 `MTLDevice newLibraryWithSource` 异步防死锁（`913b9ce`）**：
+   - **根因**：`__bsdthread_terminate(stackaddr, freesize, kport, sem)`（syscall 361）此前直接 `siglongjmp` 退出，未释放 `kport`、未唤醒 `sem`、未回收 `thread_objects` 槽位且未解映射 1 MB 客态线程栈，导致 Flutter `DartWorker` 池在 35s 耗尽 32 槽位报 `EAGAIN (35)`、扩槽后在 100s 耗尽客态 VM 报 `Out of memory`。
+   - **修复**：新增 `hm_process_finish_bsdthread` 在退出后于宿主机栈回收 `sem`/`kport`/槽位并调用 `vm_deallocate` 解映射退出线程栈，同时将 `DynamicSlots` 由 `32` 扩至 `96`；真机验证 **Spotube 5** 已稳定复用 `slot=9` 与相同栈地址段（`0x3085b000..0x31253000`），彻底消除 35s/100s 崩溃。
+   - **Metal MSL 异步防死锁**：在 `ca_renderer_probe.cpp` 补齐 `MTLDevice newLibraryWithSource:options:error:` 与 `newLibraryWithSource:options:completionHandler:`，避免 **Spotube 6**（Skiko/Compose）在到达 `CMPMetalLayer nextDrawable` 后永久死锁在 `dispatch_semaphore_wait`。
+3. **Level 1–3 当前诚实状态与剩余阻塞**：
+   - **Level 1（4/4 PASS）**：Calculator、SwiftUI-2048、2048、ToDoList。
+   - **Level 2（6/6 PASS）**：LBox、Aidoku、iTorrent、AppDB、Feather、SideStore。
+   - **Level 3（1/6 PASS，5 个 PARTIAL 根因已精确锁定）**：
+     - **Pocket8**：**PASS**。
+     - **Mirarr / Spotube 5（Flutter 3.29+）**：均已零崩溃编译 59–62 条 Impeller Metal 管线且 `Spotube 5` 线程/栈回收稳定，但 Dart `main()` 尚未触发 `[FlutterMetalLayer nextDrawable]` 绘制首帧（需进一步排查 Flutter 平台消息通道/初始化等待）。
+     - **Spotube 6（KMP/Compose/Skiko）**：已可到达 `CMPMetalLayer nextDrawable`，但存在两项剩余阻塞：（a）`libdispatch` worker 偶发在 `kevent_id` 后于 `libdispatch.dylib+0x25830` trap 导致 `stringResource` `runBlocking` 卡住；（b）Skia 运行时通过 `newLibraryWithSource:options:completionHandler:` 动态编译 MSL 源码，超出当前预编译 `.metallib` AIR→SPIR-V 翻译范围，需运行时 MSL→SPIR-V 编译器。
+     - **Delta**：缺失 `cache+0x3c8b4000`（`AudioToolbox.framework/AudioCodecs + 0x2000`，`dyld_shared_cache_arm64e.15`），本地 `ipsw-cache` 该页为零填充，需完整未清零 IPSW 共享缓存。
+     - **Yattee**：缺失 `cache+0xc258ba3c`（`VCPHEVC.videocodec + 0x1a3c`，`dyld_shared_cache_arm64e.44`；本地 `ipsw-cache` 含非零代码，后续可通过 cache overlay 补齐）。
+   - **全量回归测试**：`runtime`（386 passed, 0 failed）、`tools/converter --lib`（71 passed, 0 failed）、`tools/run_renderer_checks.py`（3/3 passed）。
+
 ### 2026-12-07 Level 3 攻克进展：Pocket8 真机完整通过（PASS）与其余 5 应用阻塞精确定位
 
 在 MRT-AL10（`10.0.0.140:37269`）上推进 Level 3 开源 IPA 攻克：
