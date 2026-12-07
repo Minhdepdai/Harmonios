@@ -410,15 +410,26 @@ void *GetGlassSentinelImage(uint8_t glassId)
     return img;
 }
 
-bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics::CGRect &outRectPx, double &outScale)
+bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics::CGRect &outRectPx, double &outScale,
+    bool *outInsideSheet = nullptr)
 {
     if (!layer) return false;
+    bool inSheet = false;
     void *root = layer;
     for (int depth = 0; depth < 64; ++depth) {
+        if (!inSheet) {
+            if (void *del = calls.callObject(root, "delegate")) {
+                const char *dCls = calls.getClassName(calls.getObjectClass(del));
+                if (dCls && std::strcmp(dCls, "_UIDropShadowClippingView") == 0) {
+                    inSheet = true;
+                }
+            }
+        }
         void *sup = calls.callObject(root, "superlayer");
         if (!sup || sup == root) break;
         root = sup;
     }
+    if (outInsideSheet) *outInsideSheet = inSheet;
     using GetRect = hm::graphics::CGRect (*)(void *, void *);
     using ConvertRect = hm::graphics::CGRect (*)(void *, void *, hm::graphics::CGRect, void *);
     const auto getBounds = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
@@ -444,7 +455,9 @@ bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusP
 {
     hm::graphics::CGRect rectPx {};
     double scale = 1.0;
-    if (!ComputeLayerWindowRectPx(calls, layer, rectPx, scale)) return false;
+    bool insideSheet = false;
+    if (!ComputeLayerWindowRectPx(calls, layer, rectPx, scale, &insideSheet)) return false;
+    if (insideSheet) flags |= 16u;
 
     uint8_t existingId = 0;
     if (void *hd = GetAssociatedObj(layer, &kGlassIdKey)) {
@@ -1067,9 +1080,31 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             }
         }
         const bool darkMode = IsLayerDarkMode(calls, layer);
+        struct CachedBackdropFilterInfo {
+            GuestColorMatrix mat;
+            uint8_t hasMat;
+            uint8_t hasGlassBg;
+            uint8_t hasVib;
+            uint8_t pad;
+        };
+        static char kBackdropFilterCacheKey = 0;
         GuestColorMatrix mat {};
-        bool hasGlassBg = false, hasVib = false;
-        const bool hasMat = ExtractColorMatrixFromFilters(calls, calls.callObject(layer, "filters"), mat, hasGlassBg, hasVib);
+        bool hasGlassBg = false, hasVib = false, hasMat = false;
+        void *liveFilters = calls.callObject(layer, "filters");
+        if (liveFilters) {
+            hasMat = ExtractColorMatrixFromFilters(calls, liveFilters, mat, hasGlassBg, hasVib);
+            CachedBackdropFilterInfo info {mat, uint8_t(hasMat), uint8_t(hasGlassBg), uint8_t(hasVib), 0};
+            if (void *hd = MakeNSDataCopy(calls, &info, sizeof(info)))
+                SetAssociatedObj(layer, &kBackdropFilterCacheKey, hd, 1);
+        } else if (void *hd = GetAssociatedObj(layer, &kBackdropFilterCacheKey)) {
+            CachedBackdropFilterInfo info {};
+            if (ReadNSDataBytes(calls, hd, &info, sizeof(info))) {
+                mat = info.mat;
+                hasMat = info.hasMat != 0;
+                hasGlassBg = info.hasGlassBg != 0;
+                hasVib = info.hasVib != 0;
+            }
+        }
         if (calls.lookup(layer, "setEnabled:"))
             calls.callObjects(layer, "setEnabled:", nullptr);
         if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
@@ -1158,6 +1193,15 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             r < 0.28f && g < 0.28f && b < 0.28f;
         const uint32_t bdFlags = (isFlatDarkIcon ? 1u : 0u) | (isSheetTopBackdrop ? 4u : 0u);
         if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
+            const bool needDisable = calls.lookup(layer, "setEnabled:") && calls.callCount(layer, "isEnabled");
+            const bool needClearFilters = calls.callObject(layer, "filters") != nullptr;
+            const bool needClearBgFilters = calls.callObject(layer, "backgroundFilters") != nullptr;
+            if (needDisable || needClearFilters || needClearBgFilters) {
+                WithoutLayerActions actions(calls);
+                if (needDisable) calls.callObjects(layer, "setEnabled:", nullptr);
+                if (needClearFilters) calls.callObjects(layer, "setFilters:", nullptr);
+                if (needClearBgFilters) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+            }
             return;
         }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
@@ -3551,6 +3595,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     double animMediaTime = 0.0;
     bool anyActiveFiniteAnimation = false;
     std::vector<ExpiredLayerAnimation> expiredAnimations;
+    float sheetOccluderTopY = 0.0f;
+    const double displayScale = hm_process_display_scale(session.g_activeProcess);
+    void *cachedContinuousCurve = nullptr;
     std::vector<std::pair<void *, void *>> hiddenCellMasks;
     bool hasModernSwitch = false;
     bool anyPresentationModifiers = false;
@@ -3823,6 +3870,21 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             }
             self(self, maskLayer, wx, wy, px, py, inSwitch, inNavBar);
         }
+        // Tone down _UIRoundedRectShadowView (modal sheet drop shadow) so it
+        // matches native iOS subtlety instead of rendering a heavy dark band.
+        if (delegateClass && std::strcmp(delegateClass, "_UIRoundedRectShadowView") == 0) {
+            using GetFloat = float (*)(void *, void *);
+            using SetFloat = void (*)(void *, void *, float);
+            const auto getOp = reinterpret_cast<GetFloat>(lookup(current, "opacity"));
+            const auto setOp = reinterpret_cast<SetFloat>(lookup(current, "setOpacity:"));
+            const float curOp = getOp ? getOp(current, selector("opacity")) : 1.0f;
+            const bool darkMode = IsLayerDarkMode(*this, current);
+            const float maxOp = darkMode ? 0.28f : 0.14f;
+            if (setOp && curOp > maxOp + 0.01f) {
+                WithoutLayerActions actions(*this);
+                setOp(current, selector("setOpacity:"), maxOp);
+            }
+        }
         // iOS 26 concentric corner resolution (UICornerConfiguration) sets
         // masksToBounds=YES and maskedCorners (0x3/0xc/0xf) on insetGrouped
         // UICollectionViewListCells and sheet _UIDropShadowClippingViews, but
@@ -3833,6 +3895,18 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // maskedCorners onto matching full-size background child layers.
         if (delegateClass && (std::strstr(delegateClass, "CollectionViewCell") != nullptr ||
                               std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0)) {
+            const bool isSheet = std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0;
+            if (isSheet && pw > 240.0 && ph > 240.0 && !callCount(current, "isHidden")) {
+                using GetFloat = float (*)(void *, void *);
+                const auto getOp = reinterpret_cast<GetFloat>(lookup(current, "opacity"));
+                const float curOp = getOp ? getOp(current, selector("opacity")) : 1.0f;
+                if (curOp > 0.90f && displayScale > 0.0) {
+                    const float topPx = static_cast<float>(py * displayScale);
+                    if (sheetOccluderTopY <= 0.0f || topPx < sheetOccluderTopY) {
+                        sheetOccluderTopY = topPx;
+                    }
+                }
+            }
             const auto mtb = callCount(current, "masksToBounds");
             const auto mc = callCount(current, "maskedCorners");
             if (mtb && mc != 0 && ph > 8.0) {
@@ -3841,18 +3915,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 using SetUInt = void (*)(void *, void *, unsigned long);
                 const auto getCR = reinterpret_cast<GetDouble>(lookup(current, "cornerRadius"));
                 const double cr = getCR ? getCR(current, selector("cornerRadius")) : 0.0;
-                const bool isSheet = std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0;
                 const double targetRadius = cr >= 0.5 ? cr : (isSheet ? 38.0 : std::min(26.0, ph * 0.5));
                 const unsigned long targetMask = isSheet ? 0x3UL : mc;
-                void *curve = lookup(current, "setCornerCurve:")
-                    ? callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("continuous"))
-                    : nullptr;
-                const auto applyCorner = [&](void *targetLayer, double rad, unsigned long maskBits) {
+                if (!cachedContinuousCurve && lookup(current, "setCornerCurve:")) {
+                    cachedContinuousCurve = callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("continuous"));
+                }
+                void *curve = cachedContinuousCurve;
+                const auto applyCorner = [&](void *targetLayer, double rad, unsigned long maskBits, bool forceClip = false) {
                     if (!targetLayer) return;
                     const auto getR = reinterpret_cast<GetDouble>(lookup(targetLayer, "cornerRadius"));
                     const double curR = getR ? getR(targetLayer, selector("cornerRadius")) : 0.0;
                     const auto curM = callCount(targetLayer, "maskedCorners");
-                    if (std::fabs(curR - rad) < 0.25 && curM == maskBits) return;
+                    const auto curClip = callCount(targetLayer, "masksToBounds");
+                    if (std::fabs(curR - rad) < 0.25 && curM == maskBits && (!forceClip || curClip)) return;
                     WithoutLayerActions actions(*this);
                     if (const auto setCR = reinterpret_cast<SetDouble>(lookup(targetLayer, "setCornerRadius:")))
                         setCR(targetLayer, selector("setCornerRadius:"), rad);
@@ -3860,12 +3935,23 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                         setMC(targetLayer, selector("setMaskedCorners:"), maskBits);
                     if (curve && lookup(targetLayer, "setCornerCurve:"))
                         callObjects(targetLayer, "setCornerCurve:", curve);
+                    if (forceClip && !curClip)
+                        callObjects(targetLayer, "setMasksToBounds:", reinterpret_cast<void *>(1));
                 };
-                applyCorner(current, targetRadius, targetMask);
+                applyCorner(current, targetRadius, targetMask, isSheet);
+                if (isSheet) {
+                    // Also round parent UIDropShadowView if it has a background fill.
+                    if (void *sup = callObject(current, "superlayer")) {
+                        if (callObject(sup, "backgroundColor") != nullptr) {
+                            applyCorner(sup, targetRadius, targetMask, false);
+                        }
+                    }
+                }
                 // Propagate to full-size background sublayers (depth 1..2 for cells,
-                // depth 1..14 for modal sheets) so leaf solid fills render rounded in
-                // CARenderer without offscreen group masks.
-                const int maxDepth = isSheet ? 14 : 2;
+                // depth 1..16 for modal sheets) AND top-aligned wide bar backgrounds
+                // (e.g. SwiftUI.UIKitNavigationBar / _UIBarBackground) so no outer
+                // rectangular fill wraps the sheet's rounded top corners.
+                const int maxDepth = isSheet ? 16 : 2;
                 const auto propagate = [&](auto &selfProp, void *parentLayer, int depth) -> void {
                     if (!parentLayer || depth > maxDepth) return;
                     void *subs = callObjectFast(parentLayer, getObjectClass(parentLayer), selSublayers);
@@ -3874,17 +3960,35 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     for (unsigned long i = 0; i < n; ++i) {
                         void *ch = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                         if (!ch) continue;
-                        const auto getB = reinterpret_cast<GetRectFn>(lookup(ch, "bounds"));
-                        const auto cb = getB ? getB(ch, selector("bounds")) : hm::graphics::CGRect{};
-                        if (cb.size.width >= pw * 0.90 && cb.size.height >= ph * 0.85) {
+                        const auto getF = reinterpret_cast<GetRectFn>(lookup(ch, "frame"));
+                        const auto cf = getF ? getF(ch, selector("frame")) : hm::graphics::CGRect{};
+                        const bool fullSize = cf.size.width >= pw * 0.90 && cf.size.height >= ph * 0.85;
+                        const bool topBar = isSheet && cf.size.width >= pw * 0.90 && cf.origin.y <= 6.0 && cf.size.height >= 20.0;
+                        if (fullSize || topBar) {
                             if (callObject(ch, "backgroundColor") != nullptr || isSheet) {
-                                applyCorner(ch, targetRadius, targetMask);
+                                applyCorner(ch, targetRadius, targetMask, topBar);
                             }
                             selfProp(selfProp, ch, depth + 1);
                         }
                     }
                 };
-                propagate(propagate, current, 1);
+                bool needPropagate = true;
+                if (isSheet) {
+                    static std::unordered_map<void *, uint64_t> sheetPropSig;
+                    const uint64_t sig = (static_cast<uint64_t>(std::lround(pw)) << 32) ^
+                                         (static_cast<uint64_t>(std::lround(ph)) << 16) ^
+                                         static_cast<uint64_t>(count);
+                    auto sit = sheetPropSig.find(current);
+                    if (sit != sheetPropSig.end() && sit->second == sig && (thisGeneration & 31u) != 0) {
+                        needPropagate = false;
+                    } else {
+                        if (sheetPropSig.size() > 16) sheetPropSig.clear();
+                        sheetPropSig[current] = sig;
+                    }
+                }
+                if (needPropagate) {
+                    propagate(propagate, current, 1);
+                }
             }
         }
         if (count) {
@@ -3900,6 +4004,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
     };
     displayTree(displayTree, layer, 0, 0, 0, 0, false, false);
+    hm_ca_glass_set_occluder_top_y(sheetOccluderTopY);
     if (!backingReady) return false;
     const bool completedAnimations = CompleteExpiredAnimations(*this, expiredAnimations, animMediaTime, thisGeneration);
     if (completedAnimations) {

@@ -12,6 +12,7 @@ void ConfigureGuestBreakpointScope(int scope) noexcept;
 // unconditional; the value is kept for diagnostics.
 int GuestBreakpointScope() noexcept;
 bool TryFastGuestTlsBreakpoint(const siginfo_t *info, void *context) noexcept;
+bool TryFastGuestCacheDataFault(const siginfo_t *info) noexcept;
 // Install once for the lifetime of this loaded runtime, before any guest runs.
 // The calling module must remain loaded. A different/replaced handler is an
 // error; never overwrite a handler owned by another component on a later call.

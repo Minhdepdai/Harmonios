@@ -358,6 +358,7 @@ struct GlassEncoderState {
     bool hasBlendColor = false;
     std::vector<HmGlassDescriptor> pendingGlass {};
     uint64_t pendingGlassEpoch = 0;
+    uint64_t renderedGlassMask[4] {};
 };
 
 std::mutex gGlassMutex;
@@ -365,6 +366,7 @@ HmGlassDescriptor gGlassTable[256] {};
 uint8_t gGlassNextId = 1;
 std::unordered_map<void *, GlassEncoderState> gGlassEncoders;
 std::atomic<uint64_t> gGlassFrameEpoch {1};
+std::atomic<float> gGlassOccluderTopY {0.0f};
 
 static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, uint64_t h, uint64_t bytesPerRow)
 {
@@ -4246,7 +4248,7 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
     } else {
         static std::atomic<unsigned> okLogs {0};
         const unsigned n = okLogs.fetch_add(1, std::memory_order_relaxed);
-        if (n < 4 || n == 60 || n == 120) {
+        if (n < 4 || (n % 200) == 0) {
 #if HM_CA_HAS_HILOG
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
                 "GPU glass batch OK n=%{public}u count=%{public}zu kind=%{public}u first=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f)",
@@ -4325,8 +4327,24 @@ static bool TryRunInlineGlassDraw(void *encoderFacade)
         std::lock_guard<std::mutex> glock(gGlassMutex);
         auto it = gGlassEncoders.find(encoderFacade);
         if (it == gGlassEncoders.end()) return false;
-        if (it->second.boundGlassId != 0) {
-            const HmGlassDescriptor desc = gGlassTable[it->second.boundGlassId];
+        const uint8_t gid = it->second.boundGlassId;
+        if (gid != 0) {
+            // CoreAnimation may split a large CABackdropLayer (e.g. sheet nav bar) into
+            // dozens of tiled/clipped draw calls using the same glass sentinel texture.
+            // Deduplicate by glassId within each frame/encoder so each glass pill renders once.
+            const unsigned word = gid >> 6;
+            const uint64_t bit = 1ULL << (gid & 63u);
+            if ((it->second.renderedGlassMask[word] & bit) != 0) {
+                return true;
+            }
+            it->second.renderedGlassMask[word] |= bit;
+            const HmGlassDescriptor desc = gGlassTable[gid];
+            // Skip glass pills behind an opaque full-width modal sheet (flag 16 marks
+            // glass layers inside the modal sheet itself).
+            const float occTopY = gGlassOccluderTopY.load(std::memory_order_relaxed);
+            if (occTopY > 0.0f && (desc.flags & 16u) == 0 && (desc.y + 4.0f) >= occTopY) {
+                return true;
+            }
             if (desc.width > 1.0f && desc.height > 1.0f) {
                 if (it->second.pendingGlass.empty()) {
                     // Reuse one full-screen Dual-Kawase backdrop blur per frame across
@@ -4532,10 +4550,23 @@ void PresentMetalDrawable(void *drawable)
     if (oldLayer) CallVoid(oldLayer, "release");
     const uint64_t count = Renderer().metalLayerPresentCount.fetch_add(1, std::memory_order_relaxed) + 1;
 #if HM_CA_HAS_HILOG
-    if (count <= 16 || (count & 31) == 0) {
+    if (count <= 8 || (count & 31) == 0) {
+        size_t nonZero = 0;
+        const size_t totalPx = static_cast<size_t>(w) * h;
+        const uint8_t *pxData = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+            auto it = Renderer().pendingMetalFrames.find(layer);
+            if (it != Renderer().pendingMetalFrames.end()) pxData = it->second.pixels.data();
+        }
+        if (pxData) {
+            for (size_t i = 0; i < totalPx; i += 17) {
+                if (pxData[i * 4] || pxData[i * 4 + 1] || pxData[i * 4 + 2] || pxData[i * 4 + 3]) ++nonZero;
+            }
+        }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
-            "CAMetalDrawable presented count=%{public}llu layer=%{public}p size=%{public}ux%{public}u",
-            (unsigned long long)count, layer, w, h);
+            "CAMetalDrawable presented count=%{public}llu layer=%{public}p size=%{public}ux%{public}u nonZeroSample=%{public}zu",
+            (unsigned long long)count, layer, w, h, nonZero);
     }
 #endif
 }
@@ -4580,6 +4611,13 @@ void *DrawableAssociatedSkiaSurface(void *self, void *)
 
 void DrawableSetAssociatedSkiaSurface(void *self, void *, void *surface)
 {
+    static std::atomic<unsigned> logs {0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+#if HM_CA_HAS_HILOG
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "CMPDrawable setAssociatedSkiaSurface=%{public}p self=%{public}p", surface, self);
+#endif
+    }
     std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
     auto it = Renderer().metalDrawables.find(self);
     if (it != Renderer().metalDrawables.end()) {
@@ -6738,4 +6776,9 @@ extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlass
     }
     gGlassTable[id] = *desc;
     return id;
+}
+
+extern "C" void hm_ca_glass_set_occluder_top_y(float topY)
+{
+    gGlassOccluderTopY.store(topY, std::memory_order_relaxed);
 }

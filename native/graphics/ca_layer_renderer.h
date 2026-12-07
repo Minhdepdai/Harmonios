@@ -24,3 +24,4 @@ struct HmGlassDescriptor {
     float tint_r, tint_g, tint_b, tint_a;
 };
 extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlassDescriptor *desc);
+extern "C" void hm_ca_glass_set_occluder_top_y(float topY);

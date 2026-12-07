@@ -392,6 +392,24 @@ int GuestBreakpointScope() noexcept
     return guestBreakpointScope.load(std::memory_order_relaxed);
 }
 
+bool TryFastGuestCacheDataFault(const siginfo_t *info) noexcept
+{
+#if defined(__OHOS__) && defined(__aarch64__)
+    if (!info || info->si_code != SEGV_ACCERR || !activeProbe || !activeGuest) return false;
+    const auto savedErrno = errno;
+    const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
+    errno = savedErrno;
+    if (!loaded) return false;
+    auto &faultSession = CurrentSession();
+    faultSession.dataFaultRequests.fetch_add(1, std::memory_order_relaxed);
+    faultSession.dataFaultLoaded.fetch_add(1, std::memory_order_relaxed);
+    return true;
+#else
+    (void)info;
+    return false;
+#endif
+}
+
 bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexcept
 {
 #if defined(__OHOS__) && defined(__aarch64__)
@@ -410,7 +428,9 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
     // reach it directly instead of through the platform fault handler.
     constexpr uint32_t dispatchBreakpoint = 0xd42909a0U;
     const bool tls = (instruction & ~registerMask) == tlsBreakpoint;
-    if (!tls && instruction != dispatchBreakpoint) return false;
+    const bool ctFontSkip = instruction == 0xd43fffc0U &&
+        (pc == guestBegin + 0x1a251610ULL || pc == guestBegin + 0x1a24c6ccULL);
+    if (!tls && instruction != dispatchBreakpoint && !ctFontSkip) return false;
     // Every guest TLS read has to reach the runtime's emulator. The
     // platform handler that would otherwise see the breakpoint logs the
     // signal and unwinds the guest stack before it chains here, and that
@@ -435,6 +455,12 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         // TLS emulation. All other signals retain the complete dispatch path.
         const auto pc = static_cast<ucontext_t *>(context)->uc_mcontext.pc;
         const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
+        if (instruction == 0xd43fffc0U &&
+            (pc == guestBegin + 0x1a251610ULL || pc == guestBegin + 0x1a24c6ccULL)) {
+            static_cast<ucontext_t *>(context)->uc_mcontext.pc += 4;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if ((instruction & 0xfffffc1fU) == 0xd4294000U) {
             if (DispatchGuestTlsBreakpoint(context, instruction)) return;
         } else if (DispatchDarwinTrap(number, context)) return;
@@ -588,6 +614,25 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 "libobjc NULL-class helper recovered pcOff=0x41a7d8 lrOff=0x%{public}llx",
                 (unsigned long long)(state.regs[30] >= gBase ? state.regs[30] - gBase : state.regs[30]));
             state.pc = gBase + 0x41a818ULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && state.pc == gBase + 0x419aa8ULL && state.regs[27] == 0) {
+            // Caller of 0x41a7c8 superclass walk loop (ldr x16, [x27, #8]!) when x27 == NULL:
+            // exit the walk loop cleanly at 0x419aec so libobjc releases runtimeLock instead
+            // of crashing a worker thread while holding it.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "libobjc NULL-superclass walk recovered pcOff=0x419aa8");
+            state.pc = gBase + 0x419aecULL;
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (gBase && state.pc == gBase + 0x419b74ULL && state.regs[28] == 0) {
+            // Second superclass walk loop in the same libobjc helper (ldr x16, [x28, #8]!)
+            // when x28 == NULL: exit the walk loop cleanly at 0x419bbc so runtimeLock is released.
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                "libobjc NULL-superclass walk recovered pcOff=0x419b74");
+            state.pc = gBase + 0x419bbcULL;
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }

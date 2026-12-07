@@ -51,6 +51,36 @@ BreakpointRoute breakpointRoute {};
 std::atomic<const BreakpointRoute *> publishedBreakpointRoute {nullptr};
 static_assert(decltype(publishedBreakpointRoute)::is_always_lock_free);
 
+struct SegvRoute {
+    GuestSignalHandler systemHandler = nullptr;
+};
+SegvRoute segvRoute {};
+std::atomic<const SegvRoute *> publishedSegvRoute {nullptr};
+static_assert(decltype(publishedSegvRoute)::is_always_lock_free);
+
+void RouteSegv(int number, siginfo_t *info, void *context)
+{
+    if (TryFastGuestCacheDataFault(info)) return;
+    const auto &route = *publishedSegvRoute.load(std::memory_order_acquire);
+    route.systemHandler(number, info, context);
+}
+
+void InstallSegvDataFaultRoute(GuestSignalHandler handler)
+{
+    KernelSignalAction action {};
+    if (syscall(SYS_rt_sigaction, SIGSEGV, nullptr, &action, sizeof(action.mask)) != 0 ||
+            !(action.flags & SA_SIGINFO) || (action.flags & SA_RESETHAND) ||
+            reinterpret_cast<uintptr_t>(action.handler) <= 1 || action.handler == handler) {
+        return;
+    }
+    segvRoute = {action.handler};
+    publishedSegvRoute.store(&segvRoute, std::memory_order_release);
+    action.handler = RouteSegv;
+    const auto result = syscall(SYS_rt_sigaction, SIGSEGV, &action, nullptr, sizeof(action.mask));
+    OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
+        "Guest SIGSEGV cache-fault route installed=%{public}d", int(result == 0));
+}
+
 void RouteBreakpoint(int number, siginfo_t *info, void *context)
 {
     if (TryFastGuestTlsBreakpoint(info, context)) return;
@@ -149,6 +179,7 @@ int EnsureGuestSignalRouter(GuestSignalHandler handler, GuestBreakpointFilter fi
         installedFilter=filter;
 #if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
         InstallBreakpointRoute(handler, filter);
+        InstallSegvDataFaultRoute(handler);
 #endif
     });
     if (initializationError) return initializationError;
