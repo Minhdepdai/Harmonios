@@ -1184,12 +1184,12 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 bgA = darkMode ? 0.56f : 0.92f;
             } else {
                 // UITabBar / floating platter selection lens: in native iOS 26
-                // Dark Mode, the active tab pill is a subtle dark glass recess
-                // inside the brighter floating tab bar capsule.
-                bgR = darkMode ? 0.05f : 0.0f;
-                bgG = darkMode ? 0.05f : 0.0f;
-                bgB = darkMode ? 0.06f : 0.0f;
-                bgA = darkMode ? 0.52f : 0.08f;
+                // Dark Mode, the active tab pill is a crisp dark recess (~#090909)
+                // inside the lighter charcoal floating tab bar capsule (~#1F1F1F).
+                bgR = darkMode ? 0.025f : 0.0f;
+                bgG = darkMode ? 0.025f : 0.0f;
+                bgB = darkMode ? 0.028f : 0.0f;
+                bgA = darkMode ? 0.90f : 0.08f;
             }
             if (void *bg = CreateSRGBColor(bgR, bgG, bgB, bgA)) {
                 calls.callObjects(layer, "setBackgroundColor:", bg);
@@ -1226,8 +1226,8 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
                 setR(layer, calls.selector("setCornerRadius:"), rad);
             InstallGpuGlassSentinel(calls, layer, rad, 1 /* Liquid Glass */,
-                darkMode ? 0.14f : 0.96f, darkMode ? 0.14f : 0.96f, darkMode ? 0.16f : 0.98f,
-                darkMode ? 0.68f : 0.76f, darkMode, 0u);
+                darkMode ? 0.155f : 0.96f, darkMode ? 0.155f : 0.96f, darkMode ? 0.165f : 0.98f,
+                darkMode ? 0.76f : 0.76f, darkMode, 0u);
 
             // Sync selected tab tint: find SelectedContentView, _UILiquidLensView,
             // and ContentView among sublayers. Hide only the matching unselected
@@ -1259,8 +1259,14 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 const double lensCenterX = lf.origin.x + lf.size.width * 0.5;
                 if (selectedLayer) {
                     using SetFloat = void (*)(void *, void *, float);
+                    if (calls.callCount(lensLayer, "isHidden") != 0) {
+                        calls.callObjects(lensLayer, "setHidden:", reinterpret_cast<void *>(0));
+                    }
+                    if (const auto setOp = reinterpret_cast<SetFloat>(calls.lookup(lensLayer, "setOpacity:"))) {
+                        setOp(lensLayer, calls.selector("setOpacity:"), 1.0f);
+                    }
                     if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(lensLayer, "setZPosition:"))) {
-                        setZ(lensLayer, calls.selector("setZPosition:"), 0.0);
+                        setZ(lensLayer, calls.selector("setZPosition:"), 1.0);
                     }
                     if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(selectedLayer, "setZPosition:"))) {
                         setZ(selectedLayer, calls.selector("setZPosition:"), 100.0);
@@ -1270,6 +1276,23 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     }
                     if (calls.lookup(layer, "insertSublayer:below:")) {
                         calls.callObjects(layer, "insertSublayer:below:", lensLayer, selectedLayer);
+                    }
+                    // Ensure the dark recessed pill actually renders even if UIKit
+                    // leaves _UILiquidLensView's own layer transparent or hidden.
+                    {
+                        const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+                        const float lR = darkMode ? 0.025f : 0.0f;
+                        const float lG = darkMode ? 0.025f : 0.0f;
+                        const float lB = darkMode ? 0.028f : 0.0f;
+                        const float lA = darkMode ? 0.90f : 0.08f;
+                        if (void *bg = CreateSRGBColor(lR, lG, lB, lA)) {
+                            calls.callObjects(lensLayer, "setBackgroundColor:", bg);
+                            if (rel) rel(bg);
+                        }
+                        if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(lensLayer, "setCornerRadius:")))
+                            setR(lensLayer, calls.selector("setCornerRadius:"), lf.size.height * 0.5);
+                        if (calls.lookup(lensLayer, "setMasksToBounds:"))
+                            calls.callObjects(lensLayer, "setMasksToBounds:", reinterpret_cast<void *>(1));
                     }
                     // Resolve the enclosing UITabBar's active tintColor (or window.tintColor)
                     // so the selected tab icon and label render in the app's real active color.
@@ -1292,23 +1315,28 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     }
                     void *activeCGColor = activeTint ? calls.callObject(activeTint, "CGColor") : nullptr;
                     const auto applyActiveTint = [&](auto &self, void *node, int depth) -> void {
-                        if (!node || depth > 5) return;
+                        if (!node || depth > 8) return;
                         if (const auto setNOp = reinterpret_cast<SetFloat>(calls.lookup(node, "setOpacity:"))) {
                             setNOp(node, calls.selector("setOpacity:"), 1.0f);
                         }
+                        bool isImageView = false;
                         if (void *nd = calls.callObject(node, "delegate")) {
                             const char *ndCls = calls.getClassName(calls.getObjectClass(nd));
-                            if (ndCls && std::strcmp(ndCls, "UILabel") == 0 && activeTint && calls.lookup(nd, "setTextColor:")) {
-                                if (calls.callObject(nd, "textColor") != activeTint) {
-                                    calls.callObjects(nd, "setTextColor:", activeTint);
-                                    calls.callObject(node, "setNeedsDisplay");
+                            if (ndCls && std::strstr(ndCls, "ImageView") != nullptr) {
+                                isImageView = true;
+                                if (activeTint && calls.lookup(nd, "setTintColor:")) {
+                                    calls.callObjects(nd, "setTintColor:", activeTint);
                                 }
+                            } else if (activeTint && calls.lookup(nd, "setTextColor:") && calls.lookup(nd, "textColor")) {
                                 if (activeCGColor && calls.lookup(node, "setContentsMultiplyColor:")) {
                                     calls.callObjects(node, "setContentsMultiplyColor:", activeCGColor);
                                 }
-                            } else if (ndCls && std::strcmp(ndCls, "UIImageView") == 0 && activeTint && calls.lookup(nd, "setTintColor:")) {
-                                calls.callObjects(nd, "setTintColor:", activeTint);
                             }
+                        }
+                        if (activeCGColor && !isImageView && depth > 0 &&
+                                calls.lookup(node, "setContentsMultiplyColor:") &&
+                                calls.callObject(node, "contents") != nullptr) {
+                            calls.callObjects(node, "setContentsMultiplyColor:", activeCGColor);
                         }
                         if (activeCGColor && calls.lookup(node, "contentsMultiplyColor") &&
                                 calls.callObject(node, "contentsMultiplyColor") &&
