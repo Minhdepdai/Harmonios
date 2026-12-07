@@ -12,6 +12,7 @@
 #include "kits/location/location_kit.h"
 #include "kits/logging/logging_kit.h"
 #include "kits/motion/motion_kit.h"
+#include "kits/network/dns_kit.h"
 #include "kits/notifications/notifications_kit.h"
 #include "kits/opengles/opengles_kit.h"
 #include "kits/photos/photos_kit.h"
@@ -52,6 +53,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         kits::ResetLoggingKit();
         kits::ResetDocumentPickerKit();
         kits::ResetShareKit();
+        kits::ResetDnsKit();
     }
 
     kits::EnsureAvCodecKitLoaded();
@@ -72,6 +74,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
     installedNow += kits::InstallShareKit(calls) ? 1 : 0;
+    installedNow += kits::InstallDnsKit(calls) ? 1 : 0;
 
     if (installedNow > 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",

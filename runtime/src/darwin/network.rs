@@ -436,14 +436,62 @@ fn shutdown(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     }
 }
 
+fn setsockopt(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    let _host = host_socket(process, frame.arguments[0])?;
+    // Accept common socket configuration options (SO_NOSIGPIPE, TCP_NODELAY,
+    // SO_KEEPALIVE, buffer sizes, etc.). Host sends already use MSG_NOSIGNAL.
+    Ok(0)
+}
+
+fn sock_endpoint_name(process: &Process, frame: &TrapFrame, peer: bool) -> Result<u64, u32> {
+    extern "C" {
+        fn getsockname(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+        fn getpeername(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+    }
+    let host = host_socket(process, frame.arguments[0])?;
+    let addr_ptr = frame.arguments[1];
+    let len_ptr = frame.arguments[2];
+    if addr_ptr == 0 || len_ptr == 0 {
+        return Err(EFAULT);
+    }
+    let mut len_bytes = [0u8; 4];
+    copy_in(process, len_ptr, &mut len_bytes)?;
+    let guest_cap = u32::from_le_bytes(len_bytes) as usize;
+
+    let mut host_addr = [0u8; 128];
+    let mut host_len: u32 = host_addr.len() as u32;
+    let rc = unsafe {
+        if peer {
+            getpeername(host.host(), host_addr.as_mut_ptr(), &mut host_len)
+        } else {
+            getsockname(host.host(), host_addr.as_mut_ptr(), &mut host_len)
+        }
+    };
+    if rc != 0 {
+        return Err(57); // ENOTCONN
+    }
+    // Convert host sockaddr_in to Darwin 16-byte sockaddr_in ([len=16, family=2, port, ip, 0..0]).
+    let mut darwin_sa = [0u8; 16];
+    darwin_sa[0] = 16;
+    darwin_sa[1] = 2; // AF_INET
+    darwin_sa[2..8].copy_from_slice(&host_addr[2..8]);
+    let write_len = guest_cap.min(darwin_sa.len());
+    copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
+    copy_out(process, len_ptr, &(darwin_sa.len() as u32).to_le_bytes())?;
+    Ok(0)
+}
+
 pub(super) fn dispatch(
     process: &Process,
     frame: &TrapFrame,
     number: i32,
 ) -> Option<Result<u64, u32>> {
     match number {
+        31 => Some(sock_endpoint_name(process, frame, true)),
+        32 => Some(sock_endpoint_name(process, frame, false)),
         97 => Some(create(process, frame)),
         98 => Some(connect(process, frame)),
+        105 => Some(setsockopt(process, frame)),
         133 => Some(send(process, frame, true)),
         29 => Some(receive(process, frame, true)),
         134 => Some(shutdown(process, frame)),

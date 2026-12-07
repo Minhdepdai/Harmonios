@@ -1697,9 +1697,12 @@ impl Process {
 
             // Networking.
             Syscall::Recvfrom
+            | Syscall::Getpeername
+            | Syscall::Getsockname
             | Syscall::Select
             | Syscall::Socket
             | Syscall::Connect
+            | Syscall::Setsockopt
             | Syscall::Getsockopt
             | Syscall::Sendto
             | Syscall::Shutdown

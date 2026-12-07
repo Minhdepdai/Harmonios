@@ -849,9 +849,10 @@ int64_t HookApplicationState(void *self, void *selector)
 {
     GuestX18Guard x18Guard;
     auto &session = CurrentSession();
-    if (session.surface && session.surface->visible &&
-        session.sceneActivatedReady.load(std::memory_order_acquire)) {
-        return 0; // UIApplicationStateActive
+    if (session.surface && session.surface->visible) {
+        return session.sceneActivatedReady.load(std::memory_order_acquire)
+            ? 0  // UIApplicationStateActive
+            : 1; // UIApplicationStateInactive (foreground launch, never Background)
     }
     if (session.appStateOriginal) {
         return reinterpret_cast<StateIntFn>(session.appStateOriginal)(self, selector);
@@ -863,9 +864,10 @@ int64_t HookSceneActivationState(void *self, void *selector)
 {
     GuestX18Guard x18Guard;
     auto &session = CurrentSession();
-    if (session.surface && session.surface->visible &&
-        session.sceneActivatedReady.load(std::memory_order_acquire)) {
-        return 0; // UISceneActivationStateForegroundActive
+    if (session.surface && session.surface->visible) {
+        return session.sceneActivatedReady.load(std::memory_order_acquire)
+            ? 0  // UISceneActivationStateForegroundActive
+            : 1; // UISceneActivationStateForegroundInactive
     }
     if (session.sceneActivationStateOriginal) {
         return reinterpret_cast<StateIntFn>(session.sceneActivationStateOriginal)(self, selector);
@@ -1264,21 +1266,32 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                                         if (auto f = reinterpret_cast<GetSizeFn>(calls.lookup(fLayer, "drawableSize")))
                                             ds = f(fLayer, calls.selector("drawableSize"));
                                     }
-                                    if (calls.lookup(rootVC, "updateViewportMetricsIfNeeded")) {
-                                        calls.callObject(rootVC, "updateViewportMetricsIfNeeded");
-                                    }
                                 }
                             }
+                            if (calls.lookup(rootVC, "updateViewportMetricsIfNeeded")) {
+                                calls.callObject(rootVC, "updateViewportMetricsIfNeeded");
+                            }
+                            void *engine = calls.lookup(rootVC, "engine")
+                                ? calls.callObject(rootVC, "engine") : nullptr;
+                            void *engineVC = (engine && calls.lookup(engine, "viewController"))
+                                ? calls.callObject(engine, "viewController") : nullptr;
+                            const bool gpuDisabled = (engine && calls.lookup(engine, "isGpuDisabled"))
+                                ? (calls.callCount(engine, "isGpuDisabled") != 0) : false;
+                            void *fWin = fView && calls.lookup(fView, "window")
+                                ? calls.callObject(fView, "window") : nullptr;
+                            void *fScreen = fWin && calls.lookup(fWin, "screen")
+                                ? calls.callObject(fWin, "screen") : nullptr;
                             void *splash = calls.lookup(rootVC, "splashScreenView")
                                 ? calls.callObject(rootVC, "splashScreenView") : nullptr;
                             const bool dispUI = calls.lookup(rootVC, "isDisplayingFlutterUI")
                                 ? (calls.callCount(rootVC, "isDisplayingFlutterUI") != 0) : false;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d",
+                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d engine=%{public}p engineVC=%{public}p rootVC=%{public}p gpuDisabled=%{public}d fWin=%{public}p fScr=%{public}p",
                                 vb.size.width, vb.size.height,
                                 fLayerCls ? fLayerCls : "nil",
                                 lb.size.width, lb.size.height,
-                                ds.width, ds.height, lScale, lDev, splash, int(dispUI));
+                                ds.width, ds.height, lScale, lDev, splash, int(dispUI),
+                                engine, engineVC, rootVC, int(gpuDisabled), fWin, fScreen);
                         }
                     } else {
                         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
