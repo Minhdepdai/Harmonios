@@ -1,3 +1,42 @@
+### 2026-12-08 计算器动画/弹窗 60 FPS 深度打磨与 Level 1–3 总体验收（15/16 PASS，Spotube 6 剩余 MSL 源码编译器阻塞）
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成计算器全部用户反馈打磨及 Level 1–3 验证：
+1. **计算器弹窗圆角/阴影、60 FPS 滚动与运算符切换动画修复（`bd14789`、`7f88575`、`cb42650`）**：
+   - **弹窗外层矩形与过厚阴影修复（`scene_refresh.cpp`）**：将 `38pt` 连续顶部圆角（`maskedCorners=0x3`）与 `masksToBounds` 传播至父级 `UIDropShadowView` 及顶部宽子层（`SwiftUI.UIKitNavigationBar` / `_UIBarBackground`），并将 `_UIRoundedRectShadowView` 阴影不透明度收拢至 `0.14`（浅色）/ `0.28`（暗色）；同时 `ComputeLayerWindowRectPx` 对 `layer` 与 `root` 统一读取 `presentationLayer`，使导航栏毛玻璃与 `Done` 液态玻璃胶囊在弹窗滑入/滑出全程 1:1 跟随弹窗（16 帧拼图对齐原版 iOS 录屏），并将胶囊按钮按下高光纳入圆角修正。
+   - **弹窗滚动帧率提至 55–63 FPS（`glass_renderer.rs`、`ca_renderer_probe.cpp`、`scene_refresh.cpp`）**：
+     - 新增每编码器 256-bit `renderedGlassMask[4]` 去重（消除大面积分块 `CABackdropLayer` 43 倍重绘）与 `hm_ca_glass_set_occluder_top_y` 遮挡剔除（跳过不透明弹窗下方 25 个不可见计算器玻璃按键）；
+     - Dual-Kawase 模糊由 `1/4` 分辨率 3-pass 降为 `1/6` 分辨率 2-pass（`1/3` 锐利抓拍，减少 3.4× 填充率），仅在 `animationKeys` 非空时读取 `presentationLayer.filters` 并缓存高频 ObjC selector；
+     - 信号快速路径（`signal_router.{h,cpp}`、`signal.cpp`）绕过鸿蒙 `DFX_SignalHandler` 对 `CTFont` `SIGTRAP` 与 dyld cache `SEGV_ACCERR` 的 235+ 次栈回溯，二次打开 Settings 延迟由 `1.88s` 降至 `0.84s`；MRT-AL10 实测 Settings 上下滚动 `walk=1.9–2.7ms, flush=0.8–0.9ms, carender=6.9–7.7ms`，帧率稳定 **55–63 FPS**。
+   - **运算符 `+`/`−`/`×`/`÷` 切换渐变动画卡死根因修复（`frame_schedule.rs`、`scene_refresh.cpp`）**：
+     - 定位到两处根因：（a）`hm_frame_schedule_arm_settle` 使用 `.store(3)` 将触摸倒计时 `60` 帧直接覆盖缩减为 `3` 帧，改为 `.fetch_max(SETTLE_REPAINTS)`；（b）`Post-tap layout` 原按固定 `8` 帧计数，在 90 Hz 下仅持续 ~88 ms 即停止触发 `_UIHostingView.layoutSubviews()`，导致 350 ms SwiftUI 色彩动画停在半途，改为 `600 ms` 墙钟窗口（`postInputLayoutUntil`）。
+     - 真机验证：以 120 ms 间隔连续快速点击 `÷ → × → − → + → × → −` 后静置 1 秒（无额外点击），截屏 `calc_op_fixed3.jpeg` 确认仅最后选中的 `−` 收敛为纯白底+橙色符号，其余运算符全部收敛为 100% 纯橙底+白色符号。
+2. **Spotube 6（KMP/Compose/Skiko）`KEVENT_FLAG_PARKING` 修复与诚实阻塞结论**：
+   - 在 `runtime/src/darwin/kevent.rs` 补齐 `KEVENT_FLAG_PARKING`（`0x20000`）支持后，Spotube 6 在 MRT-AL10 上已无崩溃启动（`crashed=false, running=true, scenePaints=19`），`io.ktor.server.Application` 正常监听 `http://127.0.0.1:14769`，`CMPMetalLayer nextDrawable` 与 `CMPDrawable setAssociatedSkiaSurface` 正常执行并提交 `MTLCommandBuffer`（`blitEncoder` 正常）。
+   - **剩余阻塞（超出当前运行时能力范围）**：`Spotube6.ipa` 内无预编译 `.metallib`，其 UI 100% 由 Skia Ganesh Metal（`GrMtlGpu` / `GrCompileMtlShaderLibrary`）在运行时动态生成 MSL 源码并调用 `MTLDevice newLibraryWithSource:options:error:`；当前 `metal2vulkan` 仅支持预编译 `.metallib` / AIR→SPIR-V，将 `newLibraryWithSource:` 明确列为 out of scope（无开源 MSL→SPIR-V 前端编译器），且 Compose Multiplatform iOS 无 CPU 软渲染回退路径，因此 Spotube 6 画面仍为全黑（`nonZeroSample=0`）。
+3. **Level 1–3 总览（15/16 PASS）与全量回归**：
+   - **Level 1（4/4 PASS）**：Calculator、SwiftUI-2048、2048、ToDoList；
+   - **Level 2（6/6 PASS）**：LBox、Aidoku、iTorrent、AppDB、Feather、SideStore；
+   - **Level 3（5/6 PASS，1 PARTIAL）**：Pocket8、Yattee、Delta、Mirarr、Spotube 5 均 PASS；Spotube 6 零崩溃运行但受限于运行时 MSL 源码编译能力（PARTIAL）；
+   - **全量回归**：`runtime`（370 passed, 0 failed）、`tools/converter --lib`（72 passed, 0 failed）、`tools/run_renderer_checks.py`（3/3 passed）。
+
+### 2026-12-07 iOS 原生启动页（Splash / LaunchScreen）提取与启动期渲染
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成 iOS 原生启动页提取与渲染替换，应用存在 Splash 时启动期直接展示原版启动页，无 Splash 时回退至原有「正在启动 XXX」：
+1. **纯 Rust 启动页解析与资源提取（`tools/converter/src/splash.rs`、`Cargo.toml` 新增 `lzfse_rust = "0.2"`）**：
+   - 支持 `Info.plist` 三种标准机制：`UILaunchStoryboardName`（编译态 `*.storyboardc` 的 `NIBArchive` 二进制解析）、`UILaunchScreen` 字典（`UIColorName` / `UIImageName`）及旧版 `UILaunchImages` / `UILaunchImageFile`；
+   - 实现纯 Rust `Assets.car`（BOM B-Tree + `FACETKEYS` / `KEYFORMAT` / `APPEARANCEKEYS` / `RENDITIONS`）解析器，支持 `RLOC` 命名动态色（含亮/暗双模）与 `MLEC` 位图解码（含 Deepmap2 `dmp2` 单块与 `KCBC` 分块、多段 LZFSE `bvx2`、`ARGB`/`GA8` 与调色板 `0x04` 索引图），并支持 `UITintColor` 单色图标亮/暗双模着色与超大位图自动降采样；
+   - 自动过滤空启动页（空 `UILaunchScreen: {}`、纯 `systemBackgroundColor` 空白页、Flutter 1×1 透明占位图 `LaunchImage`），避免无意义白屏；
+   - 已接入全部 3 条打包路径：`hap_repack.rs`（桌面安装器重打包）、`native_install.rs`（`harmonios install`）、`aot.rs`（主包暂存），生成 `resources/rawfile/target/splash.json` 与 `target/splash_*.png`。
+2. **ArkUI 启动页渲染（`templates/apphost/src/main/ets/pages/AppRunner.ets`、`harmonios/src/main/ets/pages/AppRunner.ets`）**：
+   - `aboutToAppear()` 同步读取 `target/splash.json` 与对应 `PixelMap`（`@kit.ImageKit`），在 `!frameVisible && !launchFailure` 期间按 `guestInterfaceStyle`（亮/暗模式）全屏沉浸展示背景色、图片（`fill`/`contain`/`cover`/`center`）、色块与标签；
+   - 未包含 `target/splash.json` 时自动回退至原有 `LoadingProgress` + `正在启动 ${appName}`；启动失败时仍优先展示错误与重启按钮。
+3. **验证证据**：
+   - 单元测试：`cargo test --offline --manifest-path tools/converter/Cargo.toml --lib` 全量通过（新增 `splash::tests::extracts_real_ipa_splashes_when_suite_present` 覆盖 9 个真实 IPA：`Delta` 调色板 Logo、`Pocket8` `KCBC` 全屏图、`Feather` `GA8` 亮/暗着色图标、`Spotube5` 多图层、`CodeApp` 布局色块、`SideStore` 动态背景色；`Calculator`、`Aidoku`、`Mirarr` 正确判定为无 Splash）；
+   - 真机验证（MRT-AL10）：
+     - **Delta**：`Loaded iOS splash: bg=#323232/#323232 elements=1 images=1`，启动期展示 `#323232` 居中紫色 Delta Logo，随后无缝切入 `Games` 主界面；
+     - **Feather**：`Loaded iOS splash: bg=#FFFFFF/#000000 elements=1 images=2`，暗色模式下自动切换纯黑背景 + 纯白居中羽毛图标；
+     - **Calculator**（无 Splash）：正常回退显示「正在启动 Calculator」。
+
 ### 2026-12-07 鸿蒙文件选择器与双向分享 Kit 桥接、UIMenu 触摸修复、Flutter DNS/Socket 打通
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成以下修复与真机验证：
@@ -94,6 +133,22 @@
 4. **本地测试与空间**：
    - 修正 `runtime/src/darwin/kevent.rs` 容量扩容后的单测边界（`MACHPORT_CAPACITY + 1`）；
    - `runtime`（`--features metal-renderer`）**365 passed / 0 failed**（含 `glass_renderer::tests::spirv_shaders_are_structurally_valid`）；`tools/converter` 全量通过；`run_renderer_checks.py` 3/3 零像素误差通过；临时 `runtime-*` 目录已清理。
+
+### 2026-12-07 Harmonios Installer 内置纯 Rust AEA + RFC 9180 HPKE 解密（Windows/macOS 均免 `ipsw` 工具）
+
+**用户反馈（Windows / SLY-AL00）**：第 3 步处理已下载的 `iPhone14,8_27.0_24A437_Restore.ipsw` 时报 `该 IPSW 的 SystemOS 为 Apple AEA 加密格式；请安装 ipsw 工具 (brew install blacktop/tap/ipsw)`；用户手动选择 IPSW 内其他未加密 `.dmg`（0.24 GB RamDisk）后报 `no dyld shared cache or usr/lib/dyld found in APFS image`。
+1. **根因与方案**：
+   - iOS 27.0 (`24A437`) IPSW 中 `043-68557-706.dmg.aea`（2.35 GB，`Cryptex1,SystemOS`）为 Apple Encrypted Archive (AEA1 Profile 1)，头内 `com.apple.wkms.fcs-key-url` 指向 Apple 公开 EC P-256 私钥端点，`com.apple.wkms.fcs-response` 使用 RFC 9180 HPKE（`DHKEM(P-256, HKDF-SHA256)` + `HKDF-SHA256` + `AES-256-GCM`）包裹 32 字节对称密钥；此前代码依赖外部 `ipsw fw aea` CLI，Windows 用户没有该工具；
+   - Vendored 纯 Rust 库 [GavBog/aea-tools](https://github.com/GavBog/aea-tools)（MIT OR Apache-2.0，`tools/installer/ext/aea-tools/`），新建 `tools/installer/ext/harmonios-installer-native/src/aea_decrypt.rs` 实现 AEA1 `auth_data` TLV 解析、`ureq` 平台 TLS 拉取并本地缓存 FCS 公开私钥（`~/.harmonios-installer/fcs-keys/`）、纯 Rust RFC 9180 HPKE Base Mode Open 解包对称密钥及流式 `.dmg.aea -> .dmg` 解密（带实时 MB 进度回调）；
+   - `backend.rs` 的 `run_install_firmware_job` 直接调用 `aea_decrypt::decrypt_aea_file`（支持 `.ipsw` 内 `.dmg.aea` 与用户直接拖入 `.aea`），并对误选 RamDisk `.dmg` 给出清晰中文引导；同步修复 `prepare_bundle_resources.py` 中性空壳 `guest-shell-unsigned.hap` 剥离源应用自定义 URL Scheme `skills`。
+2. **验证证据**：
+   - `unwraps_real_ios27_fcs_key_with_rfc9180_hpke`：通过真实 iOS 27.0 `fcs-response` + Apple 公开私钥 AES-256-GCM 认证解包 32 字节对称密钥；
+   - `decrypts_real_ios27_aea_first_segment_via_cdn_range`（实网 Apple CDN Range 仅拉取前 4 MB）：实测拉取 `wkms-public.apple.com` 密钥并解密 `043-68557-706.dmg.aea` 首簇，确认原始解压长度 `6,012,534,784` 字节且偏移 `0x20` 为原生 APFS 容器魔数 `NXSB`（可直接被纯 Rust `ApfsReader` 读取）；
+   - `cargo test`（native）：**12 passed / 0 failed**；`cargo xwin check --target x86_64-pc-windows-msvc`：0 errors；`nsh check`：0 errors；`nsh test tools/installer`：**13 passed / 0 failed / 2 skipped**；
+   - **2304 MB 卡死修复（2026-12-08）**：多名 Windows 用户反馈解密停在 `正在解密 SystemOS AEA 镜像 (2304 MB / 5734 MB)... 56%`。根因系上游 `aea-tools/src/reader.rs` `cluster_count()` 误用压缩后大小 `container_size`（2.35 GB）而非解压后大小 `raw_size`（5.73 GB）计算簇数，导致仅算出 `ceil(2.35 GB / 256 MiB) = 9` 簇（`9 × 256 MB = 2304 MB`），读到第 2304 MB 时 `AeaStream` 切片越界 panic，且后台任务线程无 panic 捕获导致界面永远停留在 `running=true`。已修复 `cluster_count()` 改用 `raw_size`（实网验证 iOS 27.0 产出 `clusters = 23`）、补齐 LZFSE 全部块头（`bvx2`/`bvx1`/`bvxn`/`bvx-`）、`aea_decrypt.rs` 改为低内存逐簇顺序流式解密并校验总字节数、`AeaStream` 越界改返错误，并为 `backend.rs` 全部后台任务线程增加 `spawn_guarded_job`（`catch_unwind`）兜底；
+   - **最新双平台免 Java + 免 `ipsw` 产物**：
+     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `c225069bc8713b2d346c963e9a1925111562dc213630d459d27c7f50f39439e2`，`codesign --verify --deep --strict` 与 `hdiutil verify` `VALID`）；
+     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `192b61e9830437cdafa9370596d72427eff919569246766f56078eea212455cd`，`unzip -t` 通过；交叉编译产物，待 Windows 真机完整解密 2.35 GB `.dmg.aea` -> 提取 `dyld_shared_cache` -> 生成 `ioscache` 实测）。
 
 ### 2026-12-07 Harmonios Installer 去 Java：内置纯 Rust 签名（hapsigner-rs）+ DevEco 密文本机解密
 

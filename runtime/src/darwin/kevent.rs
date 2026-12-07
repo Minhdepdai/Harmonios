@@ -25,6 +25,7 @@ const KEVENT_FLAG_DYNAMIC_KQUEUE: u32 = 0x0100;
 const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x0200;
 const KEVENT_FLAG_WORKLOOP: u32 = 0x0400;
 const KEVENT_FLAG_WORKLOOP_NO_WQ_THREAD: u32 = 0x0800;
+const KEVENT_FLAG_PARKING: u32 = 0x0002_0000;
 const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
     | KEVENT_FLAG_ERROR_EVENTS
     | KEVENT_FLAG_STACK_EVENTS
@@ -33,7 +34,8 @@ const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
 const KEVENT_FLAG_WORKLOOP_ALLOWED: u32 = KEVENT_FLAG_WORKLOOP
     | KEVENT_FLAG_DYNAMIC_KQUEUE
     | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
-    | KEVENT_FLAG_WORKLOOP_NO_WQ_THREAD;
+    | KEVENT_FLAG_WORKLOOP_NO_WQ_THREAD
+    | KEVENT_FLAG_PARKING;
 
 const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
@@ -804,6 +806,26 @@ pub(super) fn id(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32
     dispatch_changes(process, frame, true)
 }
 
+fn log_rejected_header(process: &Process, frame: &TrapFrame, workloop: bool, reason: u32) {
+    let Some(console) = process.console else {
+        return;
+    };
+    let msg = format!(
+        "KVH{} r={} id=0x{:x} nc={} ne={} a5=0x{:x} a6=0x{:x} fl=0x{:x}\n",
+        if workloop { 'W' } else { 'Q' },
+        reason,
+        frame.arguments[0],
+        frame.arguments[2] as i32,
+        frame.arguments[4] as i32,
+        frame.arguments[5],
+        frame.arguments[6],
+        frame.arguments[7] as u32
+    );
+    unsafe {
+        console(process.host_context, 2, msg.as_ptr(), msg.len());
+    }
+}
+
 fn dispatch_changes(
     process: &Process,
     frame: &TrapFrame,
@@ -819,26 +841,34 @@ fn dispatch_changes(
         KEVENT_FLAG_WORKQ
     };
     if flags & required == 0 || flags & !(KEVENT_FLAG_USER | KEVENT_FLAG_WORKLOOP_ALLOWED) != 0 {
+        log_rejected_header(process, frame, workloop, 1);
         return None;
     }
     if workloop && flags & KEVENT_FLAG_WORKQ != 0 {
+        log_rejected_header(process, frame, workloop, 2);
         return Some(Err(EINVAL));
     }
     if !workloop && flags & KEVENT_FLAG_WORKLOOP != 0 {
+        log_rejected_header(process, frame, workloop, 3);
         return Some(Err(EINVAL));
     }
 
     let nchanges = frame.arguments[2] as u32 as i32;
     let nevents = frame.arguments[4] as u32 as i32;
     if !(0..=MAX_CHANGES).contains(&nchanges) || !(0..=MAX_EVENTS).contains(&nevents) {
+        log_rejected_header(process, frame, workloop, 4);
         return Some(Err(EINVAL));
     }
+    let workloop_drain = workloop && flags & KEVENT_FLAG_PARKING != 0;
     if (frame.arguments[5] != 0 || frame.arguments[6] != 0)
         && flags & KEVENT_FLAG_ERROR_EVENTS == 0
+        && !workloop_drain
     {
+        log_rejected_header(process, frame, workloop, 5);
         return Some(Err(ENOTSUP));
     }
-    if nevents > 0 && flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
+    if nevents > 0 && flags & KEVENT_FLAG_ERROR_EVENTS == 0 && !workloop_drain {
+        log_rejected_header(process, frame, workloop, 6);
         // XNU rejects event requests against the process workqueue unless the
         // caller only asked for registration receipts.
         return Some(Err(EINVAL));
