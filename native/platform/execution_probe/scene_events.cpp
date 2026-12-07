@@ -1260,16 +1260,21 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                                         if (auto f = reinterpret_cast<GetSizeFn>(calls.lookup(fLayer, "drawableSize")))
                                             ds = f(fLayer, calls.selector("drawableSize"));
                                     }
+                                    if (calls.lookup(rootVC, "updateViewportMetricsIfNeeded")) {
+                                        calls.callObject(rootVC, "updateViewportMetricsIfNeeded");
+                                    }
                                 }
                             }
                             void *splash = calls.lookup(rootVC, "splashScreenView")
                                 ? calls.callObject(rootVC, "splashScreenView") : nullptr;
+                            const bool dispUI = calls.lookup(rootVC, "isDisplayingFlutterUI")
+                                ? (calls.callCount(rootVC, "isDisplayingFlutterUI") != 0) : false;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p",
+                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d",
                                 vb.size.width, vb.size.height,
                                 fLayerCls ? fLayerCls : "nil",
                                 lb.size.width, lb.size.height,
-                                ds.width, ds.height, lScale, lDev, splash);
+                                ds.width, ds.height, lScale, lDev, splash, int(dispUI));
                         }
                     } else {
                         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",

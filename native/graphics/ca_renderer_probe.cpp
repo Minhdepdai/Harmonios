@@ -4525,6 +4525,10 @@ void DrawableDealloc(void *self, void *)
     }
 }
 
+void DrawableFlutterPrepareForPresent(void *, void *, void *)
+{
+}
+
 bool RegisterDefaultDevice(std::string &error);
 bool EnsureScene1EntryPoints();
 
@@ -4625,6 +4629,7 @@ void EnsureMetalLayerBridge()
             {"present", reinterpret_cast<void *>(&DrawablePresent), "v16@0:8"},
             {"presentAtTime:", reinterpret_cast<void *>(&DrawablePresentAtTime), "v24@0:8d16"},
             {"presentAfterMinimumDuration:", reinterpret_cast<void *>(&DrawablePresentAfterMinDuration), "v24@0:8d16"},
+            {"flutterPrepareForPresent:", reinterpret_cast<void *>(&DrawableFlutterPrepareForPresent), "v24@0:8@16"},
             {"dealloc", reinterpret_cast<void *>(&DrawableDealloc), "v16@0:8"},
         };
         if (!AddMethods(drawableCls, drawableMethods, std::size(drawableMethods))) return;
