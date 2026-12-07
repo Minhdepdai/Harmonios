@@ -556,17 +556,32 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
     using GetRect = hm::graphics::CGRect (*)(void *, void *);
     using GetDouble = double (*)(void *, void *);
 
-    // Collect visible CASDFElementLayer geometry inside a CASDFLayer subtree.
+    // Collect visible CASDFElementLayer geometry in sdfHost's coordinate space.
+    using ConvertRect = hm::graphics::CGRect (*)(void *, void *, hm::graphics::CGRect, void *);
+    const auto getHostBounds = reinterpret_cast<GetRect>(calls.lookup(sdfHost, "bounds"));
+    const hm::graphics::CGRect hostBounds = getHostBounds ? getHostBounds(sdfHost, calls.selector("bounds")) : hm::graphics::CGRect{};
     const auto collectElements = [&](auto &self, void *node, std::vector<std::pair<hm::graphics::CGRect, double>> &out) -> void {
         if (!node) return;
         const char *cls = calls.getClassName(calls.getObjectClass(node));
         if (cls && std::strcmp(cls, "CASDFElementLayer") == 0) {
             if (!calls.callCount(node, "isHidden")) {
+                const auto getB = reinterpret_cast<GetRect>(calls.lookup(node, "bounds"));
+                const auto conv = reinterpret_cast<ConvertRect>(calls.lookup(node, "convertRect:toLayer:"));
                 const auto getF = reinterpret_cast<GetRect>(calls.lookup(node, "frame"));
                 const auto getR = reinterpret_cast<GetDouble>(calls.lookup(node, "cornerRadius"));
-                const auto f = getF ? getF(node, calls.selector("frame")) : hm::graphics::CGRect{};
+                hm::graphics::CGRect f {};
+                if (getB && conv) {
+                    f = conv(node, calls.selector("convertRect:toLayer:"), getB(node, calls.selector("bounds")), sdfHost);
+                    f.origin.x -= hostBounds.origin.x;
+                    f.origin.y -= hostBounds.origin.y;
+                } else if (getF) {
+                    f = getF(node, calls.selector("frame"));
+                }
                 const double rad = getR ? getR(node, calls.selector("cornerRadius")) : 0.0;
-                if (f.size.width > 1.0 && f.size.height > 1.0) out.emplace_back(f, rad);
+                if (std::isfinite(f.origin.x) && std::isfinite(f.origin.y) &&
+                    f.size.width > 1.0 && f.size.height > 1.0) {
+                    out.emplace_back(f, rad);
+                }
             }
             return;
         }
@@ -881,29 +896,95 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     }
 
     // 2. Standalone CASDFLayer outside SwiftUI.SDFLayer (e.g. UIKit glass chrome):
-    //    neutralize SDF effect so CARenderer never aborts on missing SDF shaders.
+    //    neutralize SDF effect so CARenderer never aborts on missing SDF shaders,
+    //    and hide only CASDFElementLayer leaves (keep container CASDFLayers
+    //    visible when they host real UIKit sublayers such as context menus or
+    //    tab bar items!).
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) {
         if (calls.lookup(layer, "effect") && calls.callObject(layer, "effect") && calls.lookup(layer, "setEffect:"))
             calls.callObjects(layer, "setEffect:", nullptr);
         if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
         if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
         if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
-        if (!calls.callCount(layer, "isHidden")) calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+        bool hasNonSdfChild = false;
+        void *subs = calls.callObject(layer, "sublayers");
+        const unsigned long n = subs ? calls.callCount(subs, "count") : 0;
+        for (unsigned long i = 0; i < n; ++i) {
+            void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+            if (!sub) continue;
+            const char *scls = calls.getClassName(calls.getObjectClass(sub));
+            if (scls && std::strcmp(scls, "CASDFElementLayer") == 0) {
+                if (!calls.callCount(sub, "isHidden"))
+                    calls.callObjects(sub, "setHidden:", reinterpret_cast<void *>(1));
+            } else {
+                hasNonSdfChild = true;
+            }
+        }
+        if (!hasNonSdfChild && !calls.callCount(layer, "isHidden")) {
+            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+        }
         return;
     }
-
-    // 2b. SwiftUI SDFPortalLayer (CAPortalLayer) created during interactive glass
-    //     presses sets hidesSourceLayer=YES on the foreground label container.
-    //     Clear hidesSourceLayer/sourceLayer and hide the portal so foreground
-    //     labels stay visible in CARenderer!
-    if (layerClass && (std::strstr(layerClass, "PortalLayer") != nullptr || calls.lookup(layer, "setHidesSourceLayer:"))) {
-        if (calls.lookup(layer, "setHidesSourceLayer:"))
-            calls.callObjects(layer, "setHidesSourceLayer:", nullptr);
-        if (calls.lookup(layer, "setSourceLayer:"))
-            calls.callObjects(layer, "setSourceLayer:", nullptr);
+    if (layerClass && std::strcmp(layerClass, "CASDFElementLayer") == 0) {
         if (!calls.callCount(layer, "isHidden"))
             calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
         return;
+    }
+
+    // 2b. SwiftUI SDFPortalLayer and AnimationKit/MagicMorphView portal layers
+    //     set hidesSourceLayer=YES on their targets (e.g. _UIContextMenuListView,
+    //     button labels) while morphing into a 0x0 InProcessAnimatableLayer.
+    //     Since AnimationKit's _UIUpdateScheduler does not tick here, clear
+    //     hidesSourceLayer/sourceLayer and hide those transient morph portals so
+    //     context menus and labels stay visible at their model layer!
+    if (layerClass && (std::strstr(layerClass, "SDFPortalLayer") != nullptr ||
+            std::strstr(layerClass, "InProcessAnimatablePortalLayer") != nullptr ||
+            std::strcmp(layerClass, "CAPortalLayer") == 0)) {
+        bool isMorphOrSdfPortal = std::strstr(layerClass, "SDFPortalLayer") != nullptr ||
+            std::strstr(layerClass, "InProcessAnimatablePortalLayer") != nullptr;
+        if (!isMorphOrSdfPortal) {
+            void *p = calls.callObject(layer, "superlayer");
+            for (int d = 0; p && d < 8; ++d) {
+                const char *pcls = calls.getClassName(calls.getObjectClass(p));
+                if (pcls && (std::strstr(pcls, "AnimationKit") != nullptr ||
+                        std::strstr(pcls, "MagicMorph") != nullptr)) {
+                    isMorphOrSdfPortal = true;
+                    break;
+                }
+                if (void *pd = calls.callObject(p, "delegate")) {
+                    const char *pdCls = calls.getClassName(calls.getObjectClass(pd));
+                    if (pdCls && (std::strstr(pdCls, "MagicMorph") != nullptr ||
+                            std::strstr(pdCls, "MorphAnimation") != nullptr ||
+                            std::strstr(pdCls, "InProcessLayerAnimation") != nullptr)) {
+                        isMorphOrSdfPortal = true;
+                        break;
+                    }
+                }
+                p = calls.callObject(p, "superlayer");
+            }
+        }
+        if (isMorphOrSdfPortal) {
+            bool sourceIsTabBar = false;
+            if (calls.lookup(layer, "sourceLayer")) {
+                if (void *src = calls.callObject(layer, "sourceLayer")) {
+                    if (void *sd = calls.callObject(src, "delegate")) {
+                        const char *sdCls = calls.getClassName(calls.getObjectClass(sd));
+                        if (sdCls && std::strstr(sdCls, "TabBarItemPlatter") != nullptr) {
+                            sourceIsTabBar = true;
+                        }
+                    }
+                }
+            }
+            if (!sourceIsTabBar) {
+                if (calls.lookup(layer, "setHidesSourceLayer:"))
+                    calls.callObjects(layer, "setHidesSourceLayer:", nullptr);
+                if (calls.lookup(layer, "setSourceLayer:"))
+                    calls.callObjects(layer, "setSourceLayer:", nullptr);
+                if (!calls.callCount(layer, "isHidden"))
+                    calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+            }
+            return;
+        }
     }
 
     // 3. Standalone CABackdropLayer (e.g. SwiftUI .ultraThinMaterial/.regularMaterial
@@ -911,6 +992,25 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    with a clean frosted fill + specular border at 60 FPS.
     if (layerClass && std::strcmp(layerClass, "CABackdropLayer") == 0) {
         if (calls.callCount(layer, "isHidden")) return;
+        // UIKit's UISDFBackdropView (inside UIKit._GlassGroupView) spans the
+        // entire screen (363x817) or full tab bar (363x90) and expects its
+        // child CASDFLayer to clip it. Since CASDFLayer SDF effects are
+        // neutralized, installing a backdrop sentinel here blurs the whole
+        // screen or draws a full-width gray bar behind floating tab pills.
+        if (delegateClass && std::strcmp(delegateClass, "UIKit.UISDFBackdropView") == 0) {
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+            const auto lb = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+            if (lb.size.width > 300.0 && lb.size.height > 70.0) {
+                if (calls.lookup(layer, "setEnabled:"))
+                    calls.callObjects(layer, "setEnabled:", nullptr);
+                if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
+                if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
+                if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
+                calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+                return;
+            }
+        }
         const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
@@ -1060,13 +1160,20 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
         if (b.size.width > 4.0 && b.size.height > 4.0 && b.size.width <= 160.0 && b.size.height <= 64.0) {
             bool isSwitchThumb = false;
+            bool isSegmentedLens = false;
             void *sup = calls.callObject(layer, "superlayer");
-            for (int d = 0; sup && d < 6; ++d) {
+            for (int d = 0; sup && d < 8; ++d) {
                 if (void *sd = calls.callObject(sup, "delegate")) {
                     const char *scls = calls.getClassName(calls.getObjectClass(sd));
-                    if (scls && std::strstr(scls, "Switch") != nullptr) {
-                        isSwitchThumb = true;
-                        break;
+                    if (scls) {
+                        if (std::strstr(scls, "Switch") != nullptr) {
+                            isSwitchThumb = true;
+                            break;
+                        }
+                        if (std::strstr(scls, "Segment") != nullptr) {
+                            isSegmentedLens = true;
+                            break;
+                        }
                     }
                 }
                 sup = calls.callObject(sup, "superlayer");
@@ -1074,10 +1181,23 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             WithoutLayerActions actions(calls);
             const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
             const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
-            const float bgR = (isSwitchThumb || !darkMode) ? 1.0f : 0.46f;
-            const float bgG = (isSwitchThumb || !darkMode) ? 1.0f : 0.46f;
-            const float bgB = (isSwitchThumb || !darkMode) ? 1.0f : 0.50f;
-            const float bgA = isSwitchThumb ? 0.98f : (darkMode ? 0.56f : 0.92f);
+            float bgR = 1.0f, bgG = 1.0f, bgB = 1.0f, bgA = 0.98f;
+            if (isSwitchThumb) {
+                bgR = 1.0f; bgG = 1.0f; bgB = 1.0f; bgA = 0.98f;
+            } else if (isSegmentedLens) {
+                bgR = darkMode ? 0.46f : 1.0f;
+                bgG = darkMode ? 0.46f : 1.0f;
+                bgB = darkMode ? 0.50f : 1.0f;
+                bgA = darkMode ? 0.56f : 0.92f;
+            } else {
+                // UITabBar / floating platter selection lens sits IN FRONT of
+                // the selected tab icon and label: keep it crystal-clear tinted
+                // glass so the underlying icon and text stay crisp and legible.
+                bgR = darkMode ? 1.0f : 0.0f;
+                bgG = darkMode ? 1.0f : 0.0f;
+                bgB = darkMode ? 1.0f : 0.0f;
+                bgA = darkMode ? 0.14f : 0.08f;
+            }
             if (void *bg = CreateSRGBColor(bgR, bgG, bgB, bgA)) {
                 calls.callObjects(layer, "setBackgroundColor:", bg);
                 if (rel) rel(bg);
@@ -1087,10 +1207,68 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
                 setBW(layer, calls.selector("setBorderWidth:"), 0.5);
             const float bdR = (!isSwitchThumb && darkMode) ? 1.0f : 0.0f;
-            const float bdA = (!isSwitchThumb && darkMode) ? 0.14f : 0.10f;
+            const float bdA = (!isSwitchThumb && darkMode) ? 0.18f : 0.10f;
             if (void *bc = CreateSRGBColor(bdR, bdR, bdR, bdA)) {
                 calls.callObjects(layer, "setBorderColor:", bc);
                 if (rel) rel(bc);
+            }
+        }
+    }
+
+    // Style _UIContextMenuListView with a clean rounded dark/light platter
+    // background when its iOS 26 _GlassGroupView backdrop is hidden/neutralized.
+    if (delegateClass && std::strcmp(delegateClass, "_UIContextMenuListView") == 0 &&
+            layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
+        WithoutLayerActions actions(calls);
+        const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+        const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+        if (void *bg = CreateSRGBColor(darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f,
+                darkMode ? 0.18f : 0.98f, darkMode ? 0.95f : 0.97f)) {
+            calls.callObjects(layer, "setBackgroundColor:", bg);
+            if (rel) rel(bg);
+        }
+        using SetDouble = void (*)(void *, void *, double);
+        if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+            setR(layer, calls.selector("setCornerRadius:"), 16.0);
+        if (calls.lookup(layer, "setMasksToBounds:"))
+            calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+            setBW(layer, calls.selector("setBorderWidth:"), 0.5);
+        if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
+                darkMode ? 1.0f : 0.0f, darkMode ? 0.16f : 0.10f)) {
+            calls.callObjects(layer, "setBorderColor:", bc);
+            if (rel) rel(bc);
+        }
+    }
+
+    // In iOS 26, UIKit's UIViewInProcessLayerAnimationCoordinator (AnimationKit)
+    // drives fluid spring transitions (UITabBar lens, UIContextMenuListView
+    // opacity, UINavigationController) via additive CAPresentationModifiers
+    // updated by _UIUpdateScheduler. Without a backboardd DisplayLink ticking
+    // _UIUpdateScheduler, those additive modifiers stay frozen at their initial
+    // -delta forever (e.g. holding _UIContextMenuListView at opacity=0.00 even
+    // though model opacity=1.00, and holding _UILiquidLensView at the old tab).
+    // Clear stuck presentationModifiers so every layer renders its model state.
+    if (calls.lookup(layer, "presentationModifiers")) {
+        if (void *mods = calls.callObject(layer, "presentationModifiers")) {
+            const unsigned long mc = calls.callCount(mods, "count");
+            if (mc > 0) {
+                static std::atomic<unsigned> pmLogs {0};
+                if (pmLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
+                        "Cleared %{public}lu stuck presentationModifiers on %{public}s[%{public}s]",
+                        mc, layerClass ? layerClass : "?", delegateClass ? delegateClass : "-");
+                }
+                WithoutLayerActions actions(calls);
+                if (calls.lookup(layer, "setPresentationModifiers:")) {
+                    calls.callObjects(layer, "setPresentationModifiers:", nullptr);
+                } else if (calls.lookup(layer, "removePresentationModifier:")) {
+                    for (unsigned long mi = mc; mi-- > 0;) {
+                        if (void *m = calls.callObjects(mods, "objectAtIndexedSubscript:", reinterpret_cast<void *>(mi))) {
+                            calls.callObjects(layer, "removePresentationModifier:", m);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3133,7 +3311,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // (flatAppearance == false), that compositingFilter causes our local
         // CARenderer/Vulkan path to drop the back button group to blank whenever
         // _UINavigationBarContentView settles with masksToBounds=YES.
-        if (delegateClass && std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0) {
+        if (delegateClass && (std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0 ||
+                std::strstr(delegateClass, "DestOutView") != nullptr)) {
             if (callObject(current, "compositingFilter"))
                 callObjects(current, "setCompositingFilter:", nullptr);
             if (!callCount(current, "isHidden"))
@@ -3588,7 +3767,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             releaseFn = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
             WithoutLayerActions actions(calls);
             for (const auto &[cellLayer, maskLayer] : masks) {
-                if (retainFn) retainFn(maskLayer);
+                if (!cellLayer || !maskLayer) continue;
+                if (retainFn) {
+                    retainFn(cellLayer);
+                    retainFn(maskLayer);
+                }
                 calls.callObjects(cellLayer, "setMask:", nullptr);
             }
             active = true;
@@ -3597,8 +3780,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             if (!active) return;
             WithoutLayerActions actions(calls);
             for (const auto &[cellLayer, maskLayer] : masks) {
+                if (!cellLayer || !maskLayer) continue;
                 calls.callObjects(cellLayer, "setMask:", maskLayer);
-                if (releaseFn) releaseFn(maskLayer);
+                if (releaseFn) {
+                    releaseFn(maskLayer);
+                    releaseFn(cellLayer);
+                }
             }
         }
     } scopedCellMaskGuard(*this, hiddenCellMasks);

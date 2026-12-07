@@ -683,7 +683,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     using DoubleGetter = double (*)(void *, void *);
                     auto *recognizers = callObject(touch, "gestureRecognizers");
                     const auto count = callCount(recognizers, "count");
-                    for (unsigned long i = 0; i < count && i < 8; ++i) {
+                    for (unsigned long i = 0; i < count && i < 32; ++i) {
                         auto *recognizer = callObjects(recognizers, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                         if (!recognizer) continue;
                         const auto isKind = reinterpret_cast<IsKindOfClass>(lookup(recognizer, "isKindOfClass:"));
