@@ -16,12 +16,13 @@
 3. **Level 1–3 当前诚实状态与剩余阻塞**：
    - **Level 1（4/4 PASS）**：Calculator、SwiftUI-2048、2048、ToDoList。
    - **Level 2（6/6 PASS）**：LBox、Aidoku、iTorrent、AppDB、Feather、SideStore。
-   - **Level 3（2/6 PASS，4 个 PARTIAL 根因已精确锁定）**：
+   - **Level 3（3/6 PASS，3 个 PARTIAL 根因已精确锁定）**：
      - **Pocket8**：**PASS**。
-     - **Yattee（`stream.yattee.app`）**：**PASS**（`246b521`：`signal.cpp` 补齐 `info->si_code == SEGV_ACCERR` 覆盖非 `pacibsp` 剥离 subcache 入口，并通过 `kit_bridges.cpp` 接入鸿蒙 **AVCodec Kit** `libnative_media_codecbase.so` + `libnative_media_vdec.so`，MRT-AL10 实测 `avcodec=1 (hw avc=1 hevc=1 vp9=0 av1=0)`；真机完整渲染 `Home` / `Sources` / 排序毛玻璃菜单与蓝色液态玻璃底栏，`validFrameCount=46, running=true, crashed=false`）。
+     - **Yattee（`stream.yattee.app`）**：**PASS**（`246b521`：`signal.cpp` 补齐 `info->si_code == SEGV_ACCERR` 覆盖非 `pacibsp` 剥离 subcache 入口，并接入鸿蒙 **AVCodec Kit** `libnative_media_codecbase.so` + `libnative_media_vdec.so` + `libnative_media_adec.so`，MRT-AL10 实测 `vdec=1 adec=1 hw(avc=1 hevc=1) audio(aac=1 mp3=1 flac=1 opus=1)`；真机完整渲染 `Home` / `Sources` / 排序毛玻璃菜单与蓝色液态玻璃底栏，`validFrameCount=46, running=true, crashed=false`）。
+     - **Delta（`com.rileytestut.Delta`）**：**PASS**（`signal.cpp` 补齐 `AudioCodecs` 剥离页栈帧回溯与 `libobjc+0x7e18`（`cache+0x40be18`）无效类指针恢复，`scene_refresh.cpp` 补齐 `displayTree` 瞬态已释放图层空类指针防护，`scene_render.cpp` 保持 `ObserveSceneException` 持久安装，`kits/audio/` 将 `AVAudioEngine` / `AVAudioNode` / `AVAudioUnit` / `AVAudioPlayerNode` / `AVAudioSourceNode` / `AVAudioUnitTimePitch` / `AVAudioUnitEQ` 桥接至鸿蒙 **OHAudio** `OH_AudioStreamBuilder_*` / `OH_AudioRenderer_*`，彻底消除 `com.apple.coreaudio.avfaudio: comp != nullptr` 异常；MRT-AL10 真机完整进入 `Games` 主界面并点击设置齿轮打开 `Settings` 弹窗展示 `CONTROLLERS` 与 `CONTROLLER SKINS`，`validFrameCount=119, scenePaints=118, running=true, crashed=false`）。
+     - **Kit 桥接模块化重构**：按 Kit 拆分原 `kit_bridges.cpp`（2800 行）为 `native/platform/execution_probe/kits/{common,avcodec,audio,haptics,notifications,location,motion,cloudkit,photos,localauth,storekit,bluetooth,foundation,opengles}/` 独立子目录，`kit_bridges.cpp` 精简为统一协调入口。
      - **Mirarr / Spotube 5（Flutter 3.29+）**：均已零崩溃编译 59–62 条 Impeller Metal 管线，`Spotube 5` 线程/栈回收稳定，`FlutterMetalLayer.drawableSize` 已在 `layoutIfNeeded` 后正确初始化为 `727x1634`，但 Dart `main()` 尚未触发 `[FlutterMetalLayer nextDrawable]` 绘制首帧（需进一步排查 Flutter 平台消息通道/初始化等待）。
      - **Spotube 6（KMP/Compose/Skiko）**：已可到达 `CMPMetalLayer nextDrawable`，但存在两项剩余阻塞：（a）`libdispatch` worker 偶发在 `kevent_id` 后于 `libdispatch.dylib+0x25830` trap 导致 `stringResource` `runBlocking` 卡住；（b）Skia 运行时通过 `newLibraryWithSource:options:completionHandler:` 动态编译 MSL 源码，超出当前预编译 `.metallib` AIR→SPIR-V 翻译范围，需运行时 MSL→SPIR-V 编译器。
-     - **Delta**：缺失 `cache+0x3c8b4000`（`AudioToolbox.framework/AudioCodecs + 0x2000`，同函数跨 16KB 页落入剥离页，且本地 `ipsw-cache` 该页为零填充，需完整未清零 IPSW 共享缓存或将其音频编解码桥接至鸿蒙 AVCodec Kit `libnative_media_adec.so`）。
    - **全量回归测试**：`runtime`（386 passed, 0 failed）、`tools/converter --lib`（71 passed, 0 failed）、`tools/run_renderer_checks.py`（3/3 passed）。
 
 ### 2026-12-07 Level 3 攻克进展：Pocket8 真机完整通过（PASS）与其余 5 应用阻塞精确定位

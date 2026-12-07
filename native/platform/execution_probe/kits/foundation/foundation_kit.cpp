@@ -1,0 +1,684 @@
+#include "foundation_kit.h"
+
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <mutex>
+#include <sys/stat.h>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+namespace hm::probe::kits {
+namespace {
+
+bool gUserDefaultsInstalled = false;
+bool gFileCoordInstalled = false;
+bool gProvisioningInstalled = false;
+
+void *gOrigUserDefaultsObjectForKey = nullptr;
+void *gOrigUserDefaultsSetObjectForKey = nullptr;
+void *gOrigUserDefaultsRemoveObjectForKey = nullptr;
+void *gOrigUserDefaultsBoolForKey = nullptr;
+void *gOrigUserDefaultsIntegerForKey = nullptr;
+void *gOrigUserDefaultsDoubleForKey = nullptr;
+void *gOrigUserDefaultsFloatForKey = nullptr;
+void *gOrigUserDefaultsStringForKey = nullptr;
+void *gOrigUserDefaultsArrayForKey = nullptr;
+void *gOrigUserDefaultsDictionaryForKey = nullptr;
+void *gOrigUserDefaultsDataForKey = nullptr;
+void *gOrigUserDefaultsStringArrayForKey = nullptr;
+
+
+struct UserDefaultsSuiteStore {
+    void *dict = nullptr; // retained guest NSMutableDictionary*
+    std::unordered_set<std::string> removedKeys;
+    std::string guestPlistPath;
+};
+
+std::recursive_mutex gUserDefaultsMutex;
+std::unordered_map<std::string, UserDefaultsSuiteStore> gUserDefaultsSuites;
+thread_local int gUserDefaultsBridgeDepth = 0;
+
+struct UserDefaultsDepthGuard {
+    UserDefaultsDepthGuard() { ++gUserDefaultsBridgeDepth; }
+    ~UserDefaultsDepthGuard() { --gUserDefaultsBridgeDepth; }
+};
+
+template <typename Fn>
+void WithSigSafeUserDefaultsLock(Fn &&fn)
+{
+    gUserDefaultsMutex.lock();
+    const int savedDepth = gUserDefaultsBridgeDepth;
+    sigjmp_buf guardJump {};
+    auto *savedProbe = activeProbe;
+    activeProbe = &guardJump;
+    if (sigsetjmp(guardJump, 1) == 0) {
+        fn();
+        activeProbe = savedProbe;
+        gUserDefaultsBridgeDepth = savedDepth;
+        gUserDefaultsMutex.unlock();
+    } else {
+        activeProbe = savedProbe;
+        gUserDefaultsBridgeDepth = savedDepth;
+        gUserDefaultsMutex.unlock();
+        if (savedProbe) siglongjmp(*savedProbe, 1);
+    }
+}
+
+// CFPreferences XPC daemon (cfprefsd) is disabled in the guest container, so
+// standard NSUserDefaults writes are dropped on read-back. Mirror writes into
+// a per-suite guest NSMutableDictionary persisted as a plist under
+// /var/mobile/Library/Preferences/<suite>.plist while still forwarding to
+// original NSUserDefaults methods for KVO (@AppStorage) and registerDefaults:.
+
+std::string ResolveUserDefaultsSuiteKey(const GuestSceneCalls &calls, void *self)
+{
+    std::string raw = "standard";
+    if (self && calls.lookup(self, "_identifier")) {
+        if (void *ident = calls.callObject(self, "_identifier")) {
+            std::string s = GuestStringToUtf8(calls, ident);
+            if (!s.empty()) raw = s;
+        }
+    }
+    std::string safe;
+    safe.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            safe.push_back(static_cast<char>(c));
+        } else {
+            safe.push_back('_');
+        }
+    }
+    return safe.empty() ? std::string("standard") : safe;
+}
+
+UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &calls, void *self)
+{
+    UserDefaultsDepthGuard depth;
+    const std::string key = ResolveUserDefaultsSuiteKey(calls, self);
+    auto it = gUserDefaultsSuites.find(key);
+    if (it != gUserDefaultsSuites.end()) return it->second;
+
+    UserDefaultsSuiteStore store;
+    if (const auto *guest = CurrentSession().g_activeGuest; guest && !guest->dataRoot.empty()) {
+        std::string libDir = guest->dataRoot + "/Library";
+        std::string prefDir = libDir + "/Preferences";
+        mkdir(libDir.c_str(), 0700);
+        mkdir(prefDir.c_str(), 0700);
+        store.guestPlistPath = "/var/mobile/Library/Preferences/hm_defaults_" + key + ".plist";
+    }
+
+    if (!store.guestPlistPath.empty()) {
+        if (void *nsDictCls = calls.getClass("NSDictionary")) {
+            if (void *pathStr = Utf8ToGuestString(calls, store.guestPlistPath.c_str())) {
+                if (void *loaded = calls.callObjects(nsDictCls, "dictionaryWithContentsOfFile:", pathStr)) {
+                    store.dict = calls.callObject(loaded, "mutableCopy");
+                }
+            }
+        }
+    }
+    if (!store.dict) {
+        if (void *mutCls = calls.getClass("NSMutableDictionary")) {
+            if (void *allocObj = calls.callObject(mutCls, "alloc")) {
+                store.dict = calls.callObject(allocObj, "init");
+            }
+        }
+    }
+    auto [inserted, _] = gUserDefaultsSuites.emplace(key, std::move(store));
+    return inserted->second;
+}
+
+void PersistUserDefaultsSuiteLocked(const GuestSceneCalls &calls, const UserDefaultsSuiteStore &store)
+{
+    if (!store.dict || store.guestPlistPath.empty()) return;
+    UserDefaultsDepthGuard depth;
+    void *pathStr = Utf8ToGuestString(calls, store.guestPlistPath.c_str());
+    if (!pathStr) return;
+    void *imp = calls.lookup(store.dict, "writeToFile:atomically:");
+    if (!imp) return;
+    using WriteFn = bool (*)(void *, void *, void *, bool);
+    reinterpret_cast<WriteFn>(imp)(store.dict, calls.selector("writeToFile:atomically:"), pathStr, true);
+}
+
+bool LookupUserDefaultsLocal(const GuestSceneCalls &calls, void *self, void *key, void **valueOut, bool *removedOut)
+{
+    *valueOut = nullptr;
+    *removedOut = false;
+    bool found = false;
+    WithSigSafeUserDefaultsLock([&]() {
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        if (suite.dict) {
+            UserDefaultsDepthGuard depth;
+            if (void *val = calls.callObjects(suite.dict, "objectForKey:", key)) {
+                calls.callObject(val, "retain");
+                calls.callObject(val, "autorelease");
+                *valueOut = val;
+                found = true;
+                return;
+            }
+        }
+        if (calls.lookup(key, "UTF8String")) {
+            const std::string keyUtf8 = GuestStringToUtf8(calls, key);
+            if (!keyUtf8.empty() && suite.removedKeys.count(keyUtf8)) {
+                *removedOut = true;
+                found = true;
+                return;
+            }
+        }
+    });
+    return found;
+}
+
+void *HookUserDefaultsObjectForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsObjectForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : nullptr;
+    }
+
+    GuestSceneCalls calls;
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+        if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
+            return calls.callObjects(calls.getClass("NSNumber"), "numberWithBool:", reinterpret_cast<void *>(1));
+        }
+    }
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        return removed ? nullptr : val;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return nullptr;
+}
+
+bool HookUserDefaultsBoolForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = bool (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsBoolForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : false;
+    }
+    GuestSceneCalls calls;
+    if (hm_liquidGlassEnabled.load(std::memory_order_relaxed) && calls.lookup(key, "UTF8String")) {
+        if (GuestStringToUtf8(calls, key) == "com.apple.SwiftUI.IgnoreSolariumHardwareCheck") {
+            return true;
+        }
+    }
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return false;
+        UserDefaultsDepthGuard depth;
+        if (calls.lookup(val, "boolValue")) {
+            return (calls.callCount(val, "boolValue") & 0xff) != 0;
+        }
+        return false;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return false;
+}
+
+int64_t HookUserDefaultsIntegerForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = int64_t (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsIntegerForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : 0;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return 0;
+        UserDefaultsDepthGuard depth;
+        if (calls.lookup(val, "integerValue")) {
+            return static_cast<int64_t>(calls.callCount(val, "integerValue"));
+        }
+        return 0;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return 0;
+}
+
+double HookUserDefaultsDoubleForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = double (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsDoubleForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : 0.0;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return 0.0;
+        UserDefaultsDepthGuard depth;
+        if (void *imp = calls.lookup(val, "doubleValue")) {
+            using Fn = double (*)(void *, void *);
+            return reinterpret_cast<Fn>(imp)(val, calls.selector("doubleValue"));
+        }
+        return 0.0;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return 0.0;
+}
+
+float HookUserDefaultsFloatForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = float (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsFloatForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : 0.0f;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return 0.0f;
+        UserDefaultsDepthGuard depth;
+        if (void *imp = calls.lookup(val, "floatValue")) {
+            using Fn = float (*)(void *, void *);
+            return reinterpret_cast<Fn>(imp)(val, calls.selector("floatValue"));
+        }
+        return 0.0f;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return 0.0f;
+}
+
+void *HookUserDefaultsStringForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsStringForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : nullptr;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return nullptr;
+        UserDefaultsDepthGuard depth;
+        if (void *strCls = calls.getClass("NSString");
+            strCls && calls.callObjects(val, "isKindOfClass:", strCls) != nullptr) {
+            return val;
+        }
+        if (void *numCls = calls.getClass("NSNumber");
+            numCls && calls.callObjects(val, "isKindOfClass:", numCls) != nullptr &&
+            calls.lookup(val, "stringValue")) {
+            return calls.callObject(val, "stringValue");
+        }
+        return nullptr;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return nullptr;
+}
+
+void *HookUserDefaultsKindChecked(void *self, void *cmd, void *key, void *origImp, const char *className)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(origImp);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        SyncCurrentGuestX18();
+        return orig ? orig(self, cmd, key) : nullptr;
+    }
+    GuestSceneCalls calls;
+    void *val = nullptr;
+    bool removed = false;
+    if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
+        if (removed || !val) return nullptr;
+        UserDefaultsDepthGuard depth;
+        if (void *cls = calls.getClass(className);
+            cls && calls.callObjects(val, "isKindOfClass:", cls) != nullptr) {
+            return val;
+        }
+        return nullptr;
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        return orig(self, cmd, key);
+    }
+    return nullptr;
+}
+
+void *HookUserDefaultsArrayForKey(void *self, void *cmd, void *key)
+{
+    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsArrayForKey, "NSArray");
+}
+
+void *HookUserDefaultsDictionaryForKey(void *self, void *cmd, void *key)
+{
+    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsDictionaryForKey, "NSDictionary");
+}
+
+void *HookUserDefaultsDataForKey(void *self, void *cmd, void *key)
+{
+    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsDataForKey, "NSData");
+}
+
+void *HookUserDefaultsStringArrayForKey(void *self, void *cmd, void *key)
+{
+    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsStringArrayForKey, "NSArray");
+}
+
+void HookUserDefaultsSetObjectForKey(void *self, void *cmd, void *value, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void (*)(void *, void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsSetObjectForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        if (orig) {
+            SyncCurrentGuestX18();
+            orig(self, cmd, value, key);
+        }
+        return;
+    }
+
+    GuestSceneCalls calls;
+    WithSigSafeUserDefaultsLock([&]() {
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        std::string keyUtf8;
+        if (calls.lookup(key, "UTF8String")) keyUtf8 = GuestStringToUtf8(calls, key);
+        if (suite.dict) {
+            UserDefaultsDepthGuard depth;
+            if (value) {
+                if (!keyUtf8.empty()) suite.removedKeys.erase(keyUtf8);
+                calls.callObjects(suite.dict, "setObject:forKey:", value, key);
+            } else {
+                if (!keyUtf8.empty()) suite.removedKeys.insert(keyUtf8);
+                calls.callObjects(suite.dict, "removeObjectForKey:", key);
+            }
+            PersistUserDefaultsSuiteLocked(calls, suite);
+        }
+        static std::atomic<int> setLogs {0};
+        if (setLogs.fetch_add(1, std::memory_order_relaxed) < 20) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+                "NSUserDefaults setObject:%{public}p forKey:%{public}s",
+                value, keyUtf8.c_str());
+        }
+    });
+    if (orig) {
+        SyncCurrentGuestX18();
+        orig(self, cmd, value, key);
+    }
+}
+
+void HookUserDefaultsRemoveObjectForKey(void *self, void *cmd, void *key)
+{
+    GuestX18Guard guard;
+    using OrigFn = void (*)(void *, void *, void *);
+    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsRemoveObjectForKey);
+    if (!key || gUserDefaultsBridgeDepth > 0) {
+        if (orig) {
+            SyncCurrentGuestX18();
+            orig(self, cmd, key);
+        }
+        return;
+    }
+
+    GuestSceneCalls calls;
+    WithSigSafeUserDefaultsLock([&]() {
+        auto &suite = GetOrLoadUserDefaultsSuiteLocked(calls, self);
+        if (calls.lookup(key, "UTF8String")) {
+            const std::string keyUtf8 = GuestStringToUtf8(calls, key);
+            if (!keyUtf8.empty()) suite.removedKeys.insert(keyUtf8);
+        }
+        if (suite.dict) {
+            UserDefaultsDepthGuard depth;
+            calls.callObjects(suite.dict, "removeObjectForKey:", key);
+            PersistUserDefaultsSuiteLocked(calls, suite);
+        }
+    });
+    if (orig) {
+        SyncCurrentGuestX18();
+        orig(self, cmd, key);
+    }
+}
+
+// ============================================================================
+// 13. NSFileCoordinator Local In-Process Bridge
+// ============================================================================
+// Without com.apple.FileCoordination daemon, NSFileCoordinator blocks forever
+// on an XPC semaphore waiting for filecoordinationd. Execute accessor blocks
+// locally without holding a host mutex across guest code (a worker fault/siglongjmp
+// inside the accessor would otherwise leak the host lock and deadlock the app).
+
+void HookFileCoordSingleURL(void *, void *, void *url, uint64_t, void **errorOut, void *accessor)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    if (!accessor) return;
+    InvokeBlockVoidPtr(accessor, url);
+}
+
+void HookFileCoordTwoURLs(void *, void *, void *url1, uint64_t, void *url2, uint64_t, void **errorOut, void *accessor)
+{
+    GuestX18Guard guard;
+    if (errorOut) *errorOut = nullptr;
+    if (!accessor) return;
+    InvokeBlockTwoPtrs(accessor, url1, url2);
+}
+
+void HookFileCoordIntents(void *, void *, void *, void *, void *accessor)
+{
+    GuestX18Guard guard;
+    if (!accessor) return;
+    InvokeBlockVoidPtr(accessor, nullptr);
+}
+
+// ============================================================================
+// 14. Synthetic embedded.mobileprovision for Unsigned IPAs
+// ============================================================================
+// Unsigned GitHub-release IPAs (e.g. SideStore) omit embedded.mobileprovision,
+// which real iOS sideloaders inject at install time. When absent, synthesize a
+// standards-compliant XML provisioning profile plist in the staged .app bundle
+// (and any PlugIns/*.appex bundles) so bundle validators read valid metadata.
+
+void WriteSyntheticMobileprovision(const std::string &filePath, const std::string &bundleId,
+    const std::string &appName, const std::string &groupId, const std::string &uuid)
+{
+    if (FILE *existing = std::fopen(filePath.c_str(), "rb")) {
+        char head[6] {};
+        const size_t n = std::fread(head, 1, 5, existing);
+        std::fclose(existing);
+        // Keep real CMS-wrapped provisioning profiles; overwrite our older
+        // unprefixed XML-at-offset-0 placeholder so NSScanner.scanUpTo("<?xml") succeeds.
+        if (!(n == 5 && std::memcmp(head, "<?xml", 5) == 0)) return;
+    }
+    FILE *fp = std::fopen(filePath.c_str(), "wb");
+    if (!fp) return;
+    // Non-empty ASCII prefix before <?xml so NSScanner.scanUpToString("<?xml")
+    // returns a non-nil prefix string (matching CMS-wrapped .mobileprovision).
+    std::fprintf(fp,
+        "HARMONIOS-CMS-WRAPPER\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n"
+        "<dict>\n"
+        "\t<key>AppIDName</key>\n\t<string>%s</string>\n"
+        "\t<key>ApplicationIdentifierPrefix</key>\n\t<array>\n\t\t<string>HARMONIOS1</string>\n\t</array>\n"
+        "\t<key>CreationDate</key>\n\t<date>2026-12-01T00:00:00Z</date>\n"
+        "\t<key>DeveloperCertificates</key>\n\t<array/>\n"
+        "\t<key>Entitlements</key>\n\t<dict>\n"
+        "\t\t<key>application-identifier</key>\n\t\t<string>HARMONIOS1.%s</string>\n"
+        "\t\t<key>com.apple.developer.team-identifier</key>\n\t\t<string>HARMONIOS1</string>\n"
+        "\t\t<key>get-task-allow</key>\n\t\t<true/>\n"
+        "\t\t<key>keychain-access-groups</key>\n\t\t<array>\n\t\t\t<string>HARMONIOS1.*</string>\n\t\t</array>\n"
+        "\t\t<key>com.apple.security.application-groups</key>\n\t\t<array>\n\t\t\t<string>%s</string>\n\t\t</array>\n"
+        "\t</dict>\n"
+        "\t<key>ExpirationDate</key>\n\t<date>2027-12-01T00:00:00Z</date>\n"
+        "\t<key>Name</key>\n\t<string>%s Profile</string>\n"
+        "\t<key>ProvisionedDevices</key>\n\t<array>\n\t\t<string>00000000-0000-0000-0000-000000000000</string>\n\t</array>\n"
+        "\t<key>TeamIdentifier</key>\n\t<array>\n\t\t<string>HARMONIOS1</string>\n\t</array>\n"
+        "\t<key>TeamName</key>\n\t<string>Harmonios</string>\n"
+        "\t<key>TimeToLive</key>\n\t<integer>365</integer>\n"
+        "\t<key>UUID</key>\n\t<string>%s</string>\n"
+        "\t<key>Version</key>\n\t<integer>1</integer>\n"
+        "</dict>\n"
+        "</plist>\n",
+        appName.c_str(), bundleId.c_str(), groupId.c_str(), appName.c_str(), uuid.c_str());
+    std::fclose(fp);
+}
+
+void EnsureSyntheticProvisioningProfiles(const GuestSceneCalls &calls)
+{
+    const auto *guest = CurrentSession().g_activeGuest;
+    if (!guest || !guest->executable || !*guest->executable) return;
+    std::string exePath(guest->executable);
+    const auto slash = exePath.rfind('/');
+    if (slash == std::string::npos) return;
+    const std::string appDir = exePath.substr(0, slash);
+    std::string bundleId;
+    std::string appName;
+    if (void *bundleCls = calls.getClass("NSBundle")) {
+        if (void *mainBundle = calls.callObject(bundleCls, "mainBundle")) {
+            if (void *bid = calls.callObject(mainBundle, "bundleIdentifier")) {
+                bundleId = GuestStringToUtf8(calls, bid);
+            }
+            if (void *info = calls.callObject(mainBundle, "infoDictionary")) {
+                if (void *nameKey = Utf8ToGuestString(calls, "CFBundleName")) {
+                    if (void *n = calls.callObjects(info, "objectForKey:", nameKey)) {
+                        if (calls.lookup(n, "UTF8String")) appName = GuestStringToUtf8(calls, n);
+                    }
+                }
+            }
+        }
+    }
+    if (bundleId.empty()) return;
+    if (appName.empty()) appName = bundleId;
+    const std::string groupId = "group." + bundleId;
+    WriteSyntheticMobileprovision(appDir + "/embedded.mobileprovision", bundleId, appName, groupId,
+        "11111111-2222-4333-8444-555555555555");
+
+    const std::string pluginsDir = appDir + "/PlugIns";
+    if (DIR *dir = opendir(pluginsDir.c_str())) {
+        unsigned extIdx = 1;
+        while (struct dirent *ent = readdir(dir)) {
+            std::string name(ent->d_name);
+            if (name.size() <= 6 || name.substr(name.size() - 6) != ".appex") continue;
+            const std::string extPath = pluginsDir + "/" + name;
+            std::string extBundleId = bundleId + "." + name.substr(0, name.size() - 6);
+            if (void *bundleCls = calls.getClass("NSBundle")) {
+                if (void *nsExtPath = Utf8ToGuestString(calls, extPath.c_str())) {
+                    if (void *extBundle = calls.callObjects(bundleCls, "bundleWithPath:", nsExtPath)) {
+                        if (void *ebid = calls.callObject(extBundle, "bundleIdentifier")) {
+                            std::string s = GuestStringToUtf8(calls, ebid);
+                            if (!s.empty()) extBundleId = s;
+                        }
+                    }
+                }
+            }
+            char uuidBuf[64];
+            std::snprintf(uuidBuf, sizeof(uuidBuf), "11111111-2222-4333-8444-55555555%04u", extIdx++);
+            WriteSyntheticMobileprovision(extPath + "/embedded.mobileprovision", extBundleId,
+                name.substr(0, name.size() - 6), groupId, uuidBuf);
+        }
+        closedir(dir);
+    }
+}
+
+
+
+} // namespace
+
+void ResetFoundationKit()
+{
+    gUserDefaultsInstalled = false;
+    gFileCoordInstalled = false;
+    gProvisioningInstalled = false;
+    std::lock_guard<std::recursive_mutex> lock(gUserDefaultsMutex);
+    gUserDefaultsSuites.clear();
+}
+
+int InstallFoundationKit(GuestSceneCalls &calls)
+{
+    int installed = 0;
+    if (!gUserDefaultsInstalled) {
+        if (void *cls = calls.getClass("NSUserDefaults")) {
+            gOrigUserDefaultsObjectForKey = SwizzleInstanceMethod(
+                calls, cls, "objectForKey:", reinterpret_cast<void *>(HookUserDefaultsObjectForKey));
+            gOrigUserDefaultsSetObjectForKey = SwizzleInstanceMethod(
+                calls, cls, "setObject:forKey:", reinterpret_cast<void *>(HookUserDefaultsSetObjectForKey));
+            gOrigUserDefaultsRemoveObjectForKey = SwizzleInstanceMethod(
+                calls, cls, "removeObjectForKey:", reinterpret_cast<void *>(HookUserDefaultsRemoveObjectForKey));
+            gOrigUserDefaultsBoolForKey = SwizzleInstanceMethod(
+                calls, cls, "boolForKey:", reinterpret_cast<void *>(HookUserDefaultsBoolForKey));
+            gOrigUserDefaultsIntegerForKey = SwizzleInstanceMethod(
+                calls, cls, "integerForKey:", reinterpret_cast<void *>(HookUserDefaultsIntegerForKey));
+            gOrigUserDefaultsDoubleForKey = SwizzleInstanceMethod(
+                calls, cls, "doubleForKey:", reinterpret_cast<void *>(HookUserDefaultsDoubleForKey));
+            gOrigUserDefaultsFloatForKey = SwizzleInstanceMethod(
+                calls, cls, "floatForKey:", reinterpret_cast<void *>(HookUserDefaultsFloatForKey));
+            gOrigUserDefaultsStringForKey = SwizzleInstanceMethod(
+                calls, cls, "stringForKey:", reinterpret_cast<void *>(HookUserDefaultsStringForKey));
+            gOrigUserDefaultsArrayForKey = SwizzleInstanceMethod(
+                calls, cls, "arrayForKey:", reinterpret_cast<void *>(HookUserDefaultsArrayForKey));
+            gOrigUserDefaultsDictionaryForKey = SwizzleInstanceMethod(
+                calls, cls, "dictionaryForKey:", reinterpret_cast<void *>(HookUserDefaultsDictionaryForKey));
+            gOrigUserDefaultsDataForKey = SwizzleInstanceMethod(
+                calls, cls, "dataForKey:", reinterpret_cast<void *>(HookUserDefaultsDataForKey));
+            gOrigUserDefaultsStringArrayForKey = SwizzleInstanceMethod(
+                calls, cls, "stringArrayForKey:", reinterpret_cast<void *>(HookUserDefaultsStringArrayForKey));
+            gUserDefaultsInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gFileCoordInstalled) {
+        if (void *cls = calls.getClass("NSFileCoordinator")) {
+            SwizzleInstanceMethod(calls, cls, "coordinateReadingItemAtURL:options:error:byAccessor:",
+                reinterpret_cast<void *>(HookFileCoordSingleURL));
+            SwizzleInstanceMethod(calls, cls, "coordinateWritingItemAtURL:options:error:byAccessor:",
+                reinterpret_cast<void *>(HookFileCoordSingleURL));
+            SwizzleInstanceMethod(calls, cls, "coordinateReadingItemAtURL:options:writingItemAtURL:options:error:byAccessor:",
+                reinterpret_cast<void *>(HookFileCoordTwoURLs));
+            SwizzleInstanceMethod(calls, cls, "coordinateWritingItemAtURL:options:writingItemAtURL:options:error:byAccessor:",
+                reinterpret_cast<void *>(HookFileCoordTwoURLs));
+            SwizzleInstanceMethod(calls, cls, "coordinateAccessWithIntents:queue:byAccessor:",
+                reinterpret_cast<void *>(HookFileCoordIntents));
+            gFileCoordInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gProvisioningInstalled) {
+        EnsureSyntheticProvisioningProfiles(calls);
+        gProvisioningInstalled = true;
+    }
+    return installed;
+}
+
+} // namespace hm::probe::kits
+#endif

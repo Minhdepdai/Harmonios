@@ -3467,7 +3467,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch, bool inNavBar) -> void {
         if (!current || !backingReady) return;
         void *const layerCls = getObjectClass(current);
-        const char *layerClass = getClassName(layerCls);
+        const char *layerClass = layerCls ? getClassName(layerCls) : nullptr;
+        if (!layerCls || !layerClass) return;
         auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
         inSwitch |= IsModernSwitch(delegateClass);

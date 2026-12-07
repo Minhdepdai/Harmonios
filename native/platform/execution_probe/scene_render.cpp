@@ -2050,7 +2050,8 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
                         InstallExceptionObserver();
                         const int realResult = hm_ca_renderer_render_layer(layer, sceneContext, width, height,
                             windowBounds.w, windowBounds.h, pixels.data(), pixels.size(), renderError, sizeof(renderError));
-                        RestoreExceptionObserver();
+                        // Keep ObserveSceneException installed after CARenderer so app/background
+                        // thread NSExceptions are still captured in HarmoniosException logs.
                         inspectMark("renderEnd", inspectContentStartedNs);
                         const size_t centerIdx = (static_cast<size_t>(240) * width + 160) * 4;
                         if (centerIdx + 3 < pixels.size()) {

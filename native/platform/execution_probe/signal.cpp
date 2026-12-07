@@ -591,7 +591,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             trapCount.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL)) {
+        if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL || state.pc == gBase + 0x40be18ULL)) {
             // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx x0=0x%{public}llx x16=0x%{public}llx x17=0x%{public}llx address=0x%{public}llx",
@@ -639,6 +639,32 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                         int(unmappedSubcache), insn);
                     state.regs[0] = 0;
                     state.pc = retLr;
+                    trapCount.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        if (gBase && state.pc == gBase + 0x3c8b4000ULL && info &&
+            reinterpret_cast<uintptr_t>(info->si_addr) == state.pc) {
+            // AudioToolbox.framework/AudioCodecs + 0x2000 falls through across a
+            // stripped 16KB page boundary inside AudioCodecs registration; unwind
+            // the current frame cleanly back to AudioToolboxCore (fp -> {prevFp, lr}).
+            uint64_t framePair[2] {};
+            const uint64_t fp = state.regs[29];
+            if (fp >= state.sp && (fp - state.sp) <= 0x4000 &&
+                hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(framePair), sizeof(framePair)) == 0) {
+                const uint64_t prevFp = framePair[0];
+                const uint64_t retPc = hm_pac_strip_instruction(framePair[1]);
+                if (retPc >= gBase && retPc < guestEnd && (retPc & 3) == 0 && retPc != state.pc) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                        "AudioCodecs stripped page fallthrough unwound pcOff=0x3c8b4000 fpDelta=0x%{public}llx retOff=0x%{public}llx",
+                        (unsigned long long)(fp - state.sp),
+                        (unsigned long long)(retPc - gBase));
+                    state.regs[29] = prevFp;
+                    state.regs[30] = retPc;
+                    state.sp = fp + 16;
+                    state.regs[0] = 0;
+                    state.pc = retPc;
                     trapCount.fetch_add(1, std::memory_order_relaxed);
                     return;
                 }
