@@ -1,3 +1,19 @@
+### 2026-12-07 鸿蒙文件选择器与双向分享 Kit 桥接、UIMenu 触摸修复、Flutter DNS/Socket 打通
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成以下修复与真机验证：
+1. **鸿蒙原生文件选择器桥接 + iOS 26/27 `UIMenu` 触摸命中修复（`f2d88f8`）**：
+   - **`kits/document_picker/`**：拦截 `UIDocumentPickerViewController` 与 `UIDocumentBrowserViewController`，经 NAPI（`pollGuestSessionDocumentPicker` / `postGuestSessionDocumentPickerResult`）拉起鸿蒙原生 `@kit.CoreFileKit` `picker.DocumentViewPicker`，将选中文件拷贝至 `/HarmoniosData/tmp/hm_picked/` 并回调 `documentPicker:didPickDocumentsAtURLs:` / `documentPickerWasCancelled:`。
+   - **iOS 26/27 Liquid Glass `UIMenu` 点击无反应根因修复（`scene_render.cpp`）**：定位到 `UIKit._UIReparentingView` 覆盖在 `_UIContextMenuContainerView` 内的 `_UIContextMenuPlatterTransitionView` 与 `_UIContextMenuView` 之上，将 `hitTest:` 重定向至 `UIKit.MagicMorphView`（其祖先链绕过了菜单手势容器与 `UICollectionView`）。修复为穿透两层 `_UIReparentingView` 直接对 `_UIContextMenuListView` / `UICollectionView` 做 `convertPoint:fromView:` + `hitTest:withEvent:`，并补充全窗口逆 z-order 命中与 `scene.h` `getClassName(nil)` 安全防护。
+   - **真机验证**：Delta 点击 `+` → `Import From...` → `Files` 成功弹出鸿蒙原生文件选择器（`安全访问文件 / 最近 / 浏览 / 我的手机 / 微信`），点击关闭后 `Delivering documentPickerWasCancelled id=1` 平滑返回 Delta，全程 `running=true, crashed=false`。
+2. **容器应用双向分享能力（`6676d7b`）**：
+   - **向外分享（`kits/share/` + `@kit.ShareKit`）**：swizzle `UIActivityViewController` `initWithActivityItems:applicationActivities:` 与 `presentViewController:animated:completion:`，提取文本、URL、文件与 `UIImage`（PNG 落地）经 NAPI 调起鸿蒙 `systemShare.ShareController.show()`，并在 `dismiss` 后回调 `completionWithItemsHandler`。
+   - **接收分享与外部打开（`tools/converter` + `AppRunner.ets` + `kits/share/`）**：`hap_repack.rs` 与 `native_install.rs` 解析客态 `Info.plist` 的 `CFBundleURLTypes` 与 `CFBundleDocumentTypes`，自动写入鸿蒙 Ability `skills`（含 `ohos.want.action.viewData` / `ohos.want.action.sendData`、`general.object` 与自定义 scheme）；`AppRunner.ets` 监听冷启动与 `onNewWant` 传入 URI，将 `file://`/`datashare://` 拷贝至 `/HarmoniosData/Documents/Inbox/` 并经 `postGuestSessionOpenUrl` 在客态主 RunLoop 派发 `application:openURL:options:` 与 `scene:openURLContexts:`。
+   - **真机验证**：重装 Delta 后 `apps/guest_delta_36b984f7/src/main/module.json5` 正确生成 `delta` scheme 与 `sendData`/`viewData` `skills`；执行 `aa start -b fun.oboard.hamintosh -a Guest_7be64ffbAbility -U 'delta://warm-test'` 13ms 内命中 `DeliverOpenUrlToGuest url=delta://warm-test delivered=1`（无崩溃）。注：向外分享面板弹出待在带分享按钮的客态 App 中真机触发复验。
+3. **Flutter（Mirarr / Spotube 5）日志捕获、`.env` 保留与 DNS/Socket 全链路打通（`f2d88f8`、`81073f5`）**：
+   - **`kits/logging/`**：补丁 app 与 `Flutter.framework` GOT 捕获 `_os_log_error_impl` / `syslog` / `NSLog` 至 HiLog `HarmoniosOsLog`，据此逐一修复 `open(".")`（`getcwd`）、`__hm_dot__` 编码防 `restool` 剔除 `.env`、以及前台启动 `applicationState` 返回 `Inactive(1) -> Active(0)`（使 `FlutterEngine.isGpuDisabled=0`）。
+   - **`kits/network/dns_kit` + BSD socket 系统调用**：补丁 `_getaddrinfo` / `_freeaddrinfo` 直连鸿蒙原生 musl `getaddrinfo`（完成 Darwin/Linux `addrinfo` 与 `sockaddr` 转换，彻底消除 `DartWorker` 在 `notify_register_coalesced_registration` 的 `assert(name)` 崩溃），并在 `runtime/src/darwin/network.rs` 补齐 `setsockopt`（105）、`getpeername`（31）、`getsockname`（32）。
+   - **真机验证**：`Mirarr` 已零崩溃、零 `SocketException` 完成 `main()`、`.env` 加载、`tmdb.maybeparsa.top` 与 `api.github.com` DNS 解析与真实连接（`netSockets=18, gpuDisabled=0, engineVC==rootVC`），`runtime` 369/369、`converter --lib` 71/71、`run_renderer_checks.py` 3/3 全通过；剩余阻塞：`Mirarr` 尚未触发 `[FlutterMetalLayer nextDrawable]` 首帧绘制，`Spotube 5` 越过 `getaddrinfo` 后出现匿名页执行故障 `SIGSEGV(11) at 0x600f3014d8 (pcModule=anonymous+0x814d8)`。
+
 ### 2026-12-07 ToDoList 深度 QA 与 iOS 26 液态玻璃对齐、Level 3 多线程回收与 Metal MSL 异步修复
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成以下修复与真机验证：
