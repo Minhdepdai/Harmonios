@@ -1518,7 +1518,9 @@ mod tests {
         let font = sim.join(COMMON_SYSTEM_RESOURCE_FILES[0]);
         std::fs::create_dir_all(font.parent().unwrap()).unwrap();
         std::fs::write(&font, b"FONT").unwrap();
-        let sfs = sim.join(BUILD_LOCKED_RESOURCE_FILES[0]);
+        let sfs_rel = "System/Library/PrivateFrameworks/SFSymbols.framework/Info.plist";
+        assert!(BUILD_LOCKED_RESOURCE_FILES.contains(&sfs_rel));
+        let sfs = sim.join(sfs_rel);
         std::fs::create_dir_all(sfs.parent().unwrap()).unwrap();
         std::fs::write(&sfs, b"SFS_24A434").unwrap();
 
@@ -1526,14 +1528,16 @@ mod tests {
         let rep = extract_sysroot_resources("24A437", None, None, Some(&sim), true, &out).unwrap();
         assert_eq!(rep.from_simulator, 1);
         assert!(out.join(COMMON_SYSTEM_RESOURCE_FILES[0]).is_file());
-        assert!(!out.join(BUILD_LOCKED_RESOURCE_FILES[0]).is_file());
-        assert!(rep.missing.contains(&BUILD_LOCKED_RESOURCE_FILES[0].to_string()));
+        assert!(!out.join(sfs_rel).is_file());
+        assert!(rep.missing.contains(&sfs_rel.to_string()));
 
-        // Target build matches 24A434 -> both allowed
+        // Target build matches 24A434 -> font, SFSymbols and the build-locked
+        // SystemVersion.plist are all taken from the Simulator
         let out2 = dir.join("out2");
         let rep2 = extract_sysroot_resources("24A434", None, None, Some(&sim), true, &out2).unwrap();
-        assert_eq!(rep2.from_simulator, 2);
-        assert!(out2.join(BUILD_LOCKED_RESOURCE_FILES[0]).is_file());
+        assert_eq!(rep2.from_simulator, 3);
+        assert!(out2.join(sfs_rel).is_file());
+        assert!(out2.join("System/Library/CoreServices/SystemVersion.plist").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

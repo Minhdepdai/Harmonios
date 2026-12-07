@@ -122,6 +122,8 @@ export interface EnvironmentReport {
   ioscacheVersion: ModuleVersionStatus;
   runtimeUpdateAvailable: boolean;
   ioscacheUpdateAvailable: boolean;
+  /** libhm_ioscache.so generated from the iOS image exists on this computer */
+  localIoscacheReady: boolean;
   readyForBaseInstall: boolean;
   readyForIpaInstall: boolean;
   hostChecks: CheckItem[];
@@ -273,6 +275,7 @@ export function createDemoEnvironment(): EnvironmentReport {
     },
     runtimeUpdateAvailable: true,
     ioscacheUpdateAvailable: false,
+    localIoscacheReady: true,
     readyForBaseInstall: true,
     readyForIpaInstall: true,
     hostChecks: [

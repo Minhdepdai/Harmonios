@@ -172,15 +172,23 @@ export function StepEnvironment(props: StepEnvironmentProps) {
     if (!templatesOk()) {
       return "未检测到内置 HAP/HSP 运行时模板";
     }
-    return "尚未安装到手机，点击下方按钮将自动签名并安装内置 HAP/HSP 运行时";
+    if (!ioscacheAvailable()) {
+      return "等待 ioscache：选择 iOS 镜像后会先生成并安装 ioscache，再自动安装本运行时";
+    }
+    return "ioscache 已就绪，可安装容器 HAP 与内核 HSP";
   };
 
   const ioscacheInstalled = () =>
     props.env().ioscacheVersion?.installed || hasDevCheck("dev-ioscache");
+  /** ioscache can satisfy hmruntime/harmonios: already on phone (same signature) or generated locally */
+  const ioscacheAvailable = () =>
+    (ioscacheInstalled() && !props.env().signatureMismatch) || Boolean(props.env().localIoscacheReady);
   const ioscacheDetail = () => {
     const cv = props.env().ioscacheVersion;
     if (!ioscacheInstalled()) {
-      return "尚未安装到手机，将在下一步选择 iOS 镜像后自动生成并安装";
+      return props.env().localIoscacheReady
+        ? "已由 iOS 镜像生成，将先于运行时安装到手机"
+        : "尚未生成：它由 iOS 镜像转换而来，是基础运行时的前置依赖，请在下一步选择 iOS 镜像";
     }
     if (props.env().ioscacheUpdateAvailable) {
       return `发现新版 iOS 系统缓存 · ${cv?.reason || "可升级"}`;
@@ -199,9 +207,9 @@ export function StepEnvironment(props: StepEnvironmentProps) {
         <GAppear index={0}>
           <View class="flex-row items-end justify-between gap-3">
             <View class="gap-1">
-              <Text class="text-2xl font-bold text-foreground">检查运行环境</Text>
+              <Text class="text-2xl font-bold text-foreground">签名与环境检查</Text>
               <Text class="text-sm text-muted-foreground">
-                确认签名证书与基础运行时就绪后，即可配置 iOS 系统镜像
+                先配置调试签名；下一步选择 iOS 镜像，安装器会生成 ioscache 并先于运行时安装
               </Text>
             </View>
             <GButton
@@ -738,10 +746,34 @@ export function StepEnvironment(props: StepEnvironmentProps) {
               </View>
             </If>
 
+            {/* Dependency order: ioscache (from the iOS image) must be on the phone before hmruntime / harmonios */}
+            <StatusRow
+              ok={ioscacheInstalled() && !props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}
+              warn={
+                ioscacheInstalled()
+                  ? props.env().ioscacheUpdateAvailable || props.env().signatureMismatch
+                  : Boolean(props.env().localIoscacheReady)
+              }
+              title="① iOS 系统框架缓存 ioscache（由 iOS 镜像生成，需最先安装）"
+              detail={ioscacheDetail()}
+              right={
+                <If when={ioscacheInstalled() && props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}>
+                  <GButton
+                    testID="btn-upgrade-ioscache"
+                    label="升级 ioscache"
+                    variant="secondary"
+                    size="sm"
+                    disabled={props.job().running || !signingOk()}
+                    onPress={props.onUpgradeIoscache}
+                  />
+                </If>
+              }
+            />
+
             <StatusRow
               ok={baseRuntimeOk() && !props.env().signatureMismatch && !props.env().runtimeUpdateAvailable}
               warn={baseRuntimeOk() && (props.env().signatureMismatch || props.env().runtimeUpdateAvailable)}
-              title="手机基础运行时（容器 HAP + 内核 HSP）"
+              title="② 手机基础运行时（容器 HAP + 内核 HSP，依赖 ioscache）"
               detail={
                 baseRuntimeOk() && props.env().signatureMismatch
                   ? "手机上已安装旧签名版本；请上方切换回匹配证书，或点击右侧重新安装基础环境"
@@ -758,7 +790,7 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                         icon="spark"
                         variant="primary"
                         size="sm"
-                        disabled={props.job().running || !signingOk()}
+                        disabled={props.job().running || !signingOk() || !ioscacheAvailable()}
                         onPress={props.onUpgradeRuntime}
                       />
                     </If>
@@ -776,26 +808,6 @@ export function StepEnvironment(props: StepEnvironmentProps) {
               }
             />
 
-            <If when={ioscacheInstalled()}>
-              <StatusRow
-                ok={!props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}
-                warn={props.env().ioscacheUpdateAvailable || props.env().signatureMismatch}
-                title="iOS 系统框架缓存（ioscache HSP）"
-                detail={ioscacheDetail()}
-                right={
-                  <If when={props.env().ioscacheUpdateAvailable && !props.env().signatureMismatch}>
-                    <GButton
-                      testID="btn-upgrade-ioscache"
-                      label="升级 ioscache"
-                      variant="secondary"
-                      size="sm"
-                      disabled={props.job().running || !signingOk()}
-                      onPress={props.onUpgradeIoscache}
-                    />
-                  </If>
-                }
-              />
-            </If>
           </View>
         </GAppear>
 
@@ -812,7 +824,7 @@ export function StepEnvironment(props: StepEnvironmentProps) {
         <GAppear index={2}>
           <View class="flex-row items-center justify-between gap-3 pt-2">
             <If
-              when={baseRuntimeOk() && !props.env().signatureMismatch}
+              when={baseRuntimeOk() && ioscacheInstalled() && !props.env().signatureMismatch}
               else={
                 <View class="flex-row items-center justify-between gap-3 w-full">
                   <Text class="text-xs text-muted-foreground flex-1">
@@ -821,29 +833,47 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                       : !templatesOk()
                         ? "缺少内置 HAP/HSP 运行时模板"
                         : !signingOk()
-                          ? `无法安装：${signingSummary()}`
+                          ? `请先完成签名配置：${signingSummary()}`
                           : props.env().signatureMismatch
-                            ? "当前证书与手机已有环境签名不同，请切换回匹配证书或卸载重装基础环境"
-                            : "签名与模板已就绪，点击右侧按钮安装基础运行时"}
+                            ? props.env().localIoscacheReady
+                              ? "当前证书与手机已有环境签名不同：可切换回匹配证书，或用本地 ioscache 卸载重装"
+                              : "当前证书与手机已有环境签名不同：可切换回匹配证书，或重新选择 iOS 镜像生成 ioscache 后重装"
+                            : ioscacheAvailable()
+                              ? "ioscache 已就绪，可安装基础运行时"
+                              : "下一步：选择 iOS 镜像 → 生成 ioscache → 先装 ioscache，再装基础运行时"}
                   </Text>
-                  <GButton
-                    testID="btn-install-base-runtime"
-                    label={
-                      props.job().running
-                        ? "正在安装..."
-                        : props.env().signatureMismatch
-                          ? "卸载并重装基础环境"
-                          : "安装基础运行时"
+                  <If
+                    when={signingOk() && (props.env().signatureMismatch || ioscacheAvailable())}
+                    else={
+                      <GButton
+                        testID="btn-next-firmware"
+                        label="下一步：选择 iOS 镜像"
+                        icon="chevron"
+                        variant="primary"
+                        disabled={props.job().running || !signingOk() || !javaOk()}
+                        onPress={props.onGoFirmware}
+                      />
                     }
-                    icon="play"
-                    variant="primary"
-                    disabled={props.job().running || !signingOk() || !templatesOk() || !javaOk()}
-                    onPress={
-                      props.env().signatureMismatch
-                        ? props.onReinstallCleanEnvironment
-                        : props.onInstallBaseRuntime
-                    }
-                  />
+                  >
+                    <GButton
+                      testID="btn-install-base-runtime"
+                      label={
+                        props.job().running
+                          ? "正在安装..."
+                          : props.env().signatureMismatch
+                            ? "卸载并重装基础环境"
+                            : "安装基础运行时"
+                      }
+                      icon="play"
+                      variant="primary"
+                      disabled={props.job().running || !signingOk() || !templatesOk() || !javaOk()}
+                      onPress={
+                        props.env().signatureMismatch
+                          ? props.onReinstallCleanEnvironment
+                          : props.onInstallBaseRuntime
+                      }
+                    />
+                  </If>
                 </View>
               }
             >

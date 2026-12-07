@@ -10,8 +10,11 @@ test("Harmonios Installer 4-step guided flow: device + wifi, environment + signi
 
   // Enter demo mode -> Step 2: Environment Check (with runtime update available badge & 1-click upgrade)
   await app.press("id:btn-demo-mode");
-  expect(app.texts()).toContain("检查运行环境");
+  expect(app.texts()).toContain("签名与环境检查");
   expect(app.texts()).toContain("鸿蒙调试签名");
+  // Dependency order is visible: ioscache (from the iOS image) first, then base runtime
+  expect(app.texts()).toContain("① iOS 系统框架缓存 ioscache（由 iOS 镜像生成，需最先安装）");
+  expect(app.texts()).toContain("② 手机基础运行时（容器 HAP + 内核 HSP，依赖 ioscache）");
   expect(app.texts()).toContain("升级运行时");
   await app.press("id:btn-upgrade-runtime");
   expect(app.texts()).not.toContain("升级运行时");
@@ -50,7 +53,8 @@ test("Harmonios Installer 4-step guided flow: device + wifi, environment + signi
 
   // Advance to Step 3: iOS Firmware list (iOS 27) + Others local file picker
   await app.press("id:btn-next-firmware");
-  expect(app.texts()).toContain("下载或选择 iOS 镜像");
+  expect(app.texts()).toContain("选择 iOS 镜像并安装运行环境");
+  expect(app.texts().some((t) => t.includes("先安装 ioscache"))).toBe(true);
   expect(app.texts()).toContain("iOS 27.0");
   expect(app.texts()).toContain("Others（选择本地镜像文件…）");
 

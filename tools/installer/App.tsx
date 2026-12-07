@@ -37,8 +37,8 @@ import {
 
 const STEPS: { id: InstallerStep; num: string; label: string }[] = [
   { id: "device", num: "1", label: "连接设备" },
-  { id: "environment", num: "2", label: "检查环境" },
-  { id: "firmware", num: "3", label: "iOS 镜像" },
+  { id: "environment", num: "2", label: "签名配置" },
+  { id: "firmware", num: "3", label: "iOS 镜像与环境" },
   { id: "install", num: "4", label: "安装应用" },
 ];
 
@@ -64,6 +64,8 @@ export function App() {
   const signingProfiles = signal<SigningProfileItem[]>([]);
   const profile = signal<ProfileInspection | null>(null);
   const forceExpandSigning = signal(false);
+  /** Clean reinstall requested but ioscache must first be regenerated from the iOS image */
+  const pendingReinstallClean = signal(false);
   const signMismatchModal = signal<{
     open: boolean;
     deviceFp: string;
@@ -555,6 +557,17 @@ export function App() {
       step.set("firmware");
       return;
     }
+    const ioscacheOnPhone = env().ioscacheVersion?.installed && !env().signatureMismatch;
+    if (!ioscacheOnPhone && !env().localIoscacheReady) {
+      refreshFirmwareCatalog();
+      step.set("firmware");
+      pushToast({
+        title: "需要先安装 ioscache",
+        description: "ioscache 由 iOS 镜像转换生成，是基础运行时的前置依赖。请选择 iOS 镜像，安装器会先生成并安装 ioscache，再安装运行时。",
+        tone: "info",
+      });
+      return;
+    }
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.setupEnvironment(
         selectedTarget(),
@@ -637,6 +650,19 @@ export function App() {
       pushToast({ title: "已使用新签名重装基础环境 (演示)", tone: "success" });
       return;
     }
+    if (!env().localIoscacheReady) {
+      // Uninstalling removes ioscache too; it has to be regenerated from the iOS image
+      // and installed before hmruntime / harmonios.
+      pendingReinstallClean.set(true);
+      refreshFirmwareCatalog();
+      step.set("firmware");
+      pushToast({
+        title: "请先选择 iOS 镜像",
+        description: "重装会卸载手机上的 ioscache；安装器将先由镜像重新生成 ioscache，再卸载并用当前证书重装。",
+        tone: "info",
+      });
+      return;
+    }
     step.set("environment");
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.setupEnvironment(
@@ -659,12 +685,17 @@ export function App() {
       step.set("install");
       return;
     }
+    const reinstallFlags = {
+      reinstallClean: pendingReinstallClean() || env().signatureMismatch,
+      force: pendingReinstallClean() || env().signatureMismatch,
+    };
     const payload = fw.localCacheReady
-      ? { useLocalCache: true, preferSimulator: true }
+      ? { useLocalCache: true, preferSimulator: true, ...reinstallFlags }
       : {
           ipswUrl: fw.ipswUrl,
           filename: fw.filename,
           preferSimulator: true,
+          ...reinstallFlags,
         };
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installFirmware(selectedTarget(), JSON.stringify(payload)),
@@ -703,7 +734,12 @@ export function App() {
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installFirmware(
         selectedTarget(),
-        JSON.stringify({ localPath: rawPath, preferSimulator: true }),
+        JSON.stringify({
+          localPath: rawPath,
+          preferSimulator: true,
+          reinstallClean: pendingReinstallClean() || env().signatureMismatch,
+          force: pendingReinstallClean() || env().signatureMismatch,
+        }),
       ),
       { ok: false, message: "启动本地镜像转换失败" },
     );
@@ -896,6 +932,7 @@ export function App() {
         if (st.succeeded) {
           pushToast({ title: st.stage || "操作完成", tone: "success" });
           if (lastJobKind === "install-firmware") {
+            pendingReinstallClean.set(false);
             step.set("install");
           } else if (lastJobKind === "install-app") {
             queued.set([]);
@@ -944,7 +981,13 @@ export function App() {
   const firmwareReady = () => {
     const checks = env().deviceChecks;
     const has = (id: string) => checks.find((c) => c.id === id)?.ok ?? false;
-    return has("dev-ioscache") && has("dev-datapack") && has("dev-resources");
+    return (
+      has("dev-ioscache") &&
+      has("dev-runtime") &&
+      has("dev-launcher") &&
+      has("dev-datapack") &&
+      has("dev-resources")
+    );
   };
 
   const titleBarContent = () => (

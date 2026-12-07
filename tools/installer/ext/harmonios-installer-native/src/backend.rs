@@ -8,6 +8,7 @@ use crate::huawei_sign::{
     auth_status_from_cache, clear_token_cache, execute_huawei_auto_sign, HuaweiEndpoints,
 };
 use harmonios_converter::toolkit::download;
+use harmonios_converter::toolkit::{cache_pack, data_pack};
 use harmonios_converter::toolkit::hap_repack::{
     discover_toolchain, fast_file_fingerprint, inspect_ipa_or_app, inspect_p7b_profile,
     read_package_build_info, repack_base_hap_or_hsp, repack_guest_hap, repack_ioscache_hsp,
@@ -33,6 +34,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DEFAULT_BUNDLE: &str = "fun.oboard.hamintosh";
 const DEFAULT_VERSION_CODE: u32 = 1000041;
 const MAX_LOGS: usize = 600;
+/// Feature switches + build-specific instruction patches used to generate ioscache.
+const CACHE_DEMAND_OVERRIDES: &str = include_str!("../../../../cache-demand-overrides.json");
+/// Cache UUID the build-specific overrides (pages/ranges/instructionPatches) were made for
+/// (iOS 27.0 24A437 `dyld_shared_cache_arm64e`). Other images only use the feature switches.
+const CACHE_DEMAND_OVERRIDES_UUID: &str = "55c72a0a0bfa3cd1b18ca83ff3411ac3";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -105,6 +111,8 @@ pub struct EnvironmentReport {
     pub ioscache_version: ModuleVersionStatus,
     pub runtime_update_available: bool,
     pub ioscache_update_available: bool,
+    /// A `libhm_ioscache.so` generated from the user's iOS image exists on this computer.
+    pub local_ioscache_ready: bool,
     pub ready_for_base_install: bool,
     pub ready_for_ipa_install: bool,
     pub host_checks: Vec<CheckItem>,
@@ -858,7 +866,13 @@ impl InstallerBackend {
             });
         }
 
-        let ready_for_base_install = !target.is_empty() && tc.hdc.is_some() && templates_ok;
+        let local_ioscache_ready = self.find_local_ioscache_so_path().is_some();
+        // Base runtime can only be installed once ioscache is on the device or can be
+        // installed in the same batch (generated from the iOS image).
+        let ready_for_base_install = !target.is_empty()
+            && tc.hdc.is_some()
+            && templates_ok
+            && ((has_ioscache && !signature_mismatch) || local_ioscache_ready);
         let ready_for_ipa_install = !target.is_empty()
             && has_launcher
             && has_runtime
@@ -882,6 +896,7 @@ impl InstallerBackend {
             ioscache_version,
             runtime_update_available,
             ioscache_update_available,
+            local_ioscache_ready,
             ready_for_base_install,
             ready_for_ipa_install,
             host_checks,
@@ -1032,6 +1047,32 @@ impl InstallerBackend {
             report.version_code.unwrap_or(bundled_vc).max(bundled_vc)
         };
 
+        // Dependency order: harmonios (HAP) and hmruntime (HSP) both declare `ioscache`
+        // as a dependent shared module, and ioscache is generated from the user's iOS
+        // image. The device rejects harmonios/hmruntime with code:9568305 unless
+        // ioscache is already installed OR is installed in the same `hdc install` batch.
+        let local_ioscache_available = opts["cacheSo"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| Path::new(s).is_file())
+            .unwrap_or(false)
+            || self.find_local_ioscache_so_path().is_some();
+        let plan = plan_base_install(&BaseInstallInputs {
+            force_reinstall,
+            reinstall_clean,
+            upgrade_ioscache_only,
+            explicit_cache_so: opts["cacheSo"].as_str().is_some_and(|s| !s.is_empty()),
+            signature_mismatch: report.signature_mismatch,
+            runtime_update_available: report.runtime_update_available,
+            ioscache_update_available: report.ioscache_update_available,
+            launcher_installed: report.launcher_version.installed,
+            runtime_installed: report.runtime_version.installed,
+            ioscache_installed: report.ioscache_version.installed,
+            local_ioscache_available,
+        })?;
+        let need_runtime_pkgs = plan.install_runtime;
+        let need_ioscache_pkg = plan.install_ioscache;
+
         if reinstall_clean {
             self.update_job("正在卸载手机上的旧签名环境...", 10);
             self.push_log("info", format!("Uninstalling previous {bundle} before clean reinstall"));
@@ -1042,24 +1083,20 @@ impl InstallerBackend {
             }
         }
 
-        // 1. Install or upgrade launcher + hmruntime (+ ioscache if missing or newer)
-        let need_runtime_pkgs = !upgrade_ioscache_only
-            && (force_reinstall
-                || reinstall_clean
-                || report.signature_mismatch
-                || report.runtime_update_available
-                || !report.launcher_version.installed
-                || !report.runtime_version.installed);
-        let need_ioscache_pkg = upgrade_ioscache_only
-            || reinstall_clean
-            || report.ioscache_update_available
-            || !report.ioscache_version.installed
-            || opts["cacheSo"].as_str().is_some_and(|s| !s.is_empty());
-
         if need_runtime_pkgs || need_ioscache_pkg {
-            self.update_job("正在使用当前证书签名运行时包...", 20);
+            self.update_job("正在使用当前证书签名 ioscache 与运行时包...", 20);
+            // ioscache first: dependency of hmruntime and harmonios.
             let mut to_install: Vec<PathBuf> = Vec::new();
             let ws = self.workspace_root.as_deref();
+
+            if need_ioscache_pkg {
+                self.update_job("正在打包并签名 ioscache（iOS 系统框架缓存）...", 22);
+                if let Some(cache_pkg) =
+                    self.resolve_ioscache_hsp(&tc, &sig, target_version_code, opts)?
+                {
+                    to_install.push(cache_pkg);
+                }
+            }
 
             if need_runtime_pkgs {
                 let launcher = self.resolve_signed_or_sign_package(
@@ -1091,21 +1128,8 @@ impl InstallerBackend {
                 to_install.push(runtime);
             }
 
-            if need_ioscache_pkg {
-                if let Some(cache_pkg) =
-                    self.resolve_ioscache_hsp(&tc, &sig, target_version_code, opts)?
-                {
-                    to_install.push(cache_pkg);
-                } else if upgrade_ioscache_only {
-                    return Err(
-                        "未找到本地已构建的 libhm_ioscache.so；请先在第 3 步选择 iOS 镜像生成系统缓存。"
-                            .into(),
-                    );
-                }
-            }
-
             if !to_install.is_empty() {
-                self.update_job("正在通过 HDC 安装/升级运行时包...", 45);
+                self.update_job("正在通过 HDC 安装 ioscache 与运行时包（同一批次）...", 45);
                 let mut args: Vec<String> = vec!["install".into(), "-r".into()];
                 for p in &to_install {
                     self.push_log("info", format!("Installing {}", p.display()));
@@ -1583,6 +1607,10 @@ impl InstallerBackend {
     }
 
     fn find_local_ioscache_so_path(&self) -> Option<String> {
+        let built_so = installer_work_dir().join("ioscache-build/libhm_ioscache.so");
+        if built_so.is_file() {
+            return Some(built_so.to_string_lossy().into_owned());
+        }
         let work_so = installer_work_dir().join("libhm_ioscache.so");
         if work_so.is_file() {
             return Some(work_so.to_string_lossy().into_owned());
@@ -1594,6 +1622,73 @@ impl InstallerBackend {
             }
         }
         None
+    }
+
+    /// Generate the device-wide `libhm_ioscache.so` from the iOS image's
+    /// `dyld_shared_cache_arm64e` (pure Rust, no clang). Reuses a previous
+    /// build when it was produced from the same cache UUID.
+    fn ensure_local_ioscache_from_cache(
+        &self,
+        primary: &Path,
+    ) -> std::result::Result<PathBuf, String> {
+        let out_dir = installer_work_dir().join("ioscache-build");
+        let library = out_dir.join("libhm_ioscache.so");
+        let uuid = cache_pack::cache_primary_uuid(primary)?;
+        let previous_uuid = fs::read_to_string(out_dir.join("package.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["primaryUUID"].as_str().map(str::to_string));
+        if library.is_file()
+            && previous_uuid
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+        {
+            self.push_log(
+                "info",
+                format!("复用已生成的 ioscache（镜像 UUID {uuid}）: {}", library.display()),
+            );
+            return Ok(library);
+        }
+        let _ = fs::remove_dir_all(&out_dir);
+        let mut overrides: Value =
+            serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| json!({}));
+        overrides["primaryUUID"] = json!(CACHE_DEMAND_OVERRIDES_UUID);
+        self.push_log(
+            "info",
+            format!("正在由 iOS 镜像生成 ioscache（镜像 UUID {uuid}）→ {}", out_dir.display()),
+        );
+        let manifest = cache_pack::build_standard_ioscache(primary, &out_dir, Some(&overrides))?;
+        if !library.is_file() {
+            return Err("ioscache 生成完成但未找到 libhm_ioscache.so".into());
+        }
+        self.push_log(
+            "info",
+            format!(
+                "ioscache 已生成：{} 字节（框架 {} 个）",
+                manifest["selectedBytes"],
+                manifest["demandImages"].as_array().map(|a| a.len()).unwrap_or(0)
+            ),
+        );
+        Ok(library)
+    }
+
+    /// Generate `cache-data.pack` (non-executable cache data) from the same cache.
+    fn ensure_local_data_pack(&self, primary: &Path) -> std::result::Result<PathBuf, String> {
+        let out = installer_work_dir().join("cache-data.pack");
+        let uuid = cache_pack::cache_primary_uuid(primary)?;
+        let previous_uuid = fs::read_to_string(installer_work_dir().join("cache-data.pack.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["primaryUUID"].as_str().map(str::to_string));
+        if out.is_file()
+            && previous_uuid
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
+        {
+            return Ok(out);
+        }
+        data_pack::pack(primary, &out)?;
+        Ok(out)
     }
 
     fn resolve_ioscache_hsp(
@@ -2416,6 +2511,21 @@ impl InstallerBackend {
         let use_local_cache = opts["useLocalCache"].as_bool().unwrap_or(false);
         let prefer_sim = opts["preferSimulator"].as_bool().unwrap_or(true);
 
+        {
+            let sig = self.signing.lock().unwrap().clone();
+            let sig_ready = !sig.keystore_file.is_empty()
+                && !sig.app_cert_file.is_empty()
+                && !sig.profile_file.is_empty()
+                && !sig.password_is_deveco_encrypted
+                && !sig.keystore_pwd.is_empty();
+            if !sig_ready {
+                return Err(
+                    "请先在「签名配置」步骤完成调试签名：ioscache 与运行时需要用同一证书签名后才能安装。"
+                        .into(),
+                );
+            }
+        }
+
         let mut source_path: Option<PathBuf> = if !local_path_raw.is_empty() {
             let norm = normalize_dropped_path(&local_path_raw);
             let p = PathBuf::from(&norm);
@@ -2517,9 +2627,26 @@ impl InstallerBackend {
             }
         }
 
-        self.update_job("转换并安装 iOS 运行时资源到手机...", 75);
+        // Step A: iOS image -> ioscache (must exist before harmonios/hmruntime can install)
+        let primary_cache = self.find_ios_cache_path().ok_or(
+            "未能从 iOS 镜像中提取 dyld_shared_cache_arm64e，无法生成 ioscache；请确认选择的是 iOS 27 官方 IPSW 或已解密的 SystemOS .dmg",
+        )?;
+        self.update_job("正在由 iOS 镜像生成 ioscache（系统框架缓存，约 2.5 GB，首次需数分钟）...", 66);
+        let cache_so = self.ensure_local_ioscache_from_cache(Path::new(&primary_cache))?;
+        self.update_job("正在生成系统数据包 cache-data.pack...", 72);
+        if let Err(e) = self.ensure_local_data_pack(Path::new(&primary_cache)) {
+            self.push_log("warn", format!("生成 cache-data.pack 失败（将跳过推送）: {e}"));
+        }
+
+        // Step B: install ioscache FIRST together with hmruntime + harmonios in one batch,
+        // then stage cache-data.pack and system resources. The freshly generated
+        // ioscache-build/libhm_ioscache.so is picked up automatically; it is only
+        // re-installed when the device lacks it or its payload fingerprint differs.
+        self.update_job("正在安装 ioscache 与基础运行时到手机...", 76);
+        self.push_log("info", format!("ioscache 源文件: {}", cache_so.display()));
         let mut setup_opts = json!({
-            "force": false,
+            "force": opts["force"].as_bool().unwrap_or(false),
+            "reinstallClean": opts["reinstallClean"].as_bool().unwrap_or(false),
             "preferSimulator": prefer_sim,
         });
         if let Some(dmg) = dmg_for_setup {
@@ -2532,11 +2659,30 @@ impl InstallerBackend {
         self.push_log(
             "info",
             format!(
-                "环境校验完成: readyForIpaInstall={}, installedApps={}",
+                "环境校验完成: ioscache={}, hmruntime={}, harmonios={}, readyForIpaInstall={}, installedApps={}",
+                report.ioscache_version.installed,
+                report.runtime_version.installed,
+                report.launcher_version.installed,
                 report.ready_for_ipa_install,
                 report.installed_apps.len()
             ),
         );
+        let mut missing = Vec::new();
+        if !report.ioscache_version.installed {
+            missing.push("ioscache");
+        }
+        if !report.runtime_version.installed {
+            missing.push("hmruntime");
+        }
+        if !report.launcher_version.installed {
+            missing.push("harmonios");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "安装后校验失败：手机上仍缺少 {}",
+                missing.join(" / ")
+            ));
+        }
         Ok(json!({
             "ok": true,
             "verified": report.ready_for_ipa_install,
@@ -2569,6 +2715,59 @@ impl InstallerBackend {
         fs::rename(&partial, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
         Ok(())
     }
+}
+
+/// Inputs for deciding which base packages one `hdc install` batch must contain.
+#[derive(Clone, Copy, Debug, Default)]
+struct BaseInstallInputs {
+    force_reinstall: bool,
+    reinstall_clean: bool,
+    upgrade_ioscache_only: bool,
+    explicit_cache_so: bool,
+    signature_mismatch: bool,
+    runtime_update_available: bool,
+    ioscache_update_available: bool,
+    launcher_installed: bool,
+    runtime_installed: bool,
+    ioscache_installed: bool,
+    local_ioscache_available: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BaseInstallPlan {
+    install_ioscache: bool,
+    install_runtime: bool,
+}
+
+const IOSCACHE_FIRST_ERROR: &str = "需要先安装 ioscache：它由 iOS 镜像转换生成，是基础运行时（harmonios / hmruntime）的前置依赖。请在「iOS 镜像」步骤选择或下载镜像，安装器会先生成 ioscache，再与运行时一起安装到手机。";
+
+/// `harmonios` (HAP) and `hmruntime` (HSP) both depend on the `ioscache` shared
+/// module, which is generated from the user's iOS image. The device rejects them
+/// with code:9568305 unless ioscache is already installed (same signature) or is
+/// part of the same install batch. This fails fast — before any uninstall — when
+/// ioscache would be required but has not been generated locally yet.
+fn plan_base_install(i: &BaseInstallInputs) -> std::result::Result<BaseInstallPlan, String> {
+    let install_runtime = !i.upgrade_ioscache_only
+        && (i.force_reinstall
+            || i.reinstall_clean
+            || i.signature_mismatch
+            || i.runtime_update_available
+            || !i.launcher_installed
+            || !i.runtime_installed);
+    // After a clean uninstall or with a different signature, the device copy of
+    // ioscache can no longer satisfy the dependency.
+    let device_ioscache_usable =
+        i.ioscache_installed && !i.reinstall_clean && !i.signature_mismatch;
+    let ioscache_required = i.upgrade_ioscache_only || !device_ioscache_usable;
+    if ioscache_required && !i.local_ioscache_available {
+        return Err(IOSCACHE_FIRST_ERROR.into());
+    }
+    let install_ioscache = i.local_ioscache_available
+        && (ioscache_required || i.ioscache_update_available || i.explicit_cache_so);
+    Ok(BaseInstallPlan {
+        install_ioscache,
+        install_runtime,
+    })
 }
 
 struct ParsedBmDump {
@@ -3518,6 +3717,78 @@ fn now_hhmmss() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_ioscache_before_runtime_on_fresh_and_resigned_devices() {
+        // Fresh phone (Windows report: code:9568305 "dependent module ioscache does not exist")
+        // without an iOS image converted yet -> must stop and ask for the image first.
+        let fresh = BaseInstallInputs::default();
+        assert_eq!(plan_base_install(&fresh).unwrap_err(), IOSCACHE_FIRST_ERROR);
+
+        // Fresh phone after the iOS image produced libhm_ioscache.so -> one batch with both.
+        let fresh_with_cache = BaseInstallInputs {
+            local_ioscache_available: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_base_install(&fresh_with_cache).unwrap(),
+            BaseInstallPlan { install_ioscache: true, install_runtime: true }
+        );
+
+        // ioscache already on phone (same signature), runtime upgrade only -> no image needed.
+        let runtime_upgrade = BaseInstallInputs {
+            launcher_installed: true,
+            runtime_installed: true,
+            ioscache_installed: true,
+            runtime_update_available: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_base_install(&runtime_upgrade).unwrap(),
+            BaseInstallPlan { install_ioscache: false, install_runtime: true }
+        );
+
+        // Clean reinstall wipes ioscache too: refuse BEFORE uninstalling when it cannot be rebuilt.
+        let clean_without_cache = BaseInstallInputs {
+            reinstall_clean: true,
+            launcher_installed: true,
+            runtime_installed: true,
+            ioscache_installed: true,
+            ..Default::default()
+        };
+        assert!(plan_base_install(&clean_without_cache).is_err());
+        let clean_with_cache = BaseInstallInputs {
+            local_ioscache_available: true,
+            ..clean_without_cache
+        };
+        assert_eq!(
+            plan_base_install(&clean_with_cache).unwrap(),
+            BaseInstallPlan { install_ioscache: true, install_runtime: true }
+        );
+
+        // Signature changed: the device ioscache no longer satisfies the dependency.
+        let mismatch = BaseInstallInputs {
+            signature_mismatch: true,
+            launcher_installed: true,
+            runtime_installed: true,
+            ioscache_installed: true,
+            ..Default::default()
+        };
+        assert!(plan_base_install(&mismatch).is_err());
+
+        // Everything up to date -> nothing to install.
+        let up_to_date = BaseInstallInputs {
+            launcher_installed: true,
+            runtime_installed: true,
+            ioscache_installed: true,
+            local_ioscache_available: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_base_install(&up_to_date).unwrap(),
+            BaseInstallPlan { install_ioscache: false, install_runtime: false }
+        );
+    }
 
     #[test]
     fn decodes_file_uris_with_spaces_and_utf8() {

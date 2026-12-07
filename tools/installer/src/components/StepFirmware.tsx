@@ -39,10 +39,21 @@ export function StepFirmware(props: StepFirmwareProps) {
       >
         <GAppear index={0}>
           <View class="gap-1">
-            <Text class="text-2xl font-bold text-foreground">下载或选择 iOS 镜像</Text>
+            <Text class="text-2xl font-bold text-foreground">选择 iOS 镜像并安装运行环境</Text>
             <Text class="text-sm text-muted-foreground">
-              用于提取 iOS 系统动态库、字体与界面资源并自动安装校验，首次配置一次即可
+              首次配置一次即可。安装器会按依赖顺序自动完成以下步骤：
             </Text>
+            <View class="gap-0.5 pt-1">
+              <Text class="text-xs text-muted-foreground">
+                ① 从镜像提取 dyld_shared_cache，并在本机生成 ioscache（iOS 系统框架缓存）
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                ② 先安装 ioscache，再同批安装依赖它的内核 HSP 与容器 HAP
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                ③ 推送系统数据包、字体与界面资源并校验
+              </Text>
+            </View>
           </View>
         </GAppear>
 
@@ -52,10 +63,10 @@ export function StepFirmware(props: StepFirmwareProps) {
               {(entry) => {
                 const fw = entry();
                 const actionLabel = fw.localCacheReady
-                  ? "使用本地缓存安装"
+                  ? "生成并安装环境"
                   : fw.downloadedPath
-                    ? "转换并安装"
-                    : "下载并安装";
+                    ? "转换并安装环境"
+                    : "下载并安装环境";
                 return (
                   <View
                     testID={`firmware-item-${fw.id}`}
@@ -177,7 +188,7 @@ export function StepFirmware(props: StepFirmwareProps) {
         <If when={props.canSkip() && !isWorking()}>
           <View class="items-end pt-2">
             <GButton
-              label="手机已有镜像，直接去安装应用 →"
+              label="手机环境已就绪，直接去安装应用 →"
               variant="ghost"
               size="sm"
               onPress={props.onSkipToInstall}

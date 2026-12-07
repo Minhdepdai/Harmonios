@@ -734,11 +734,18 @@ pub fn pack(
     }
     let mut ranges = merge(&c, &spans, lazy)?;
     let limit = demand["maxProgramHeaderBytes"].as_u64();
+    // The streaming pure-Rust ELF writer emits up to 7 non-range program headers
+    // (metadata, dynamic, data, GNU stack, GNU relro, note, reserve) vs. 4 for the
+    // clang/ld.lld linker script; reserve accordingly so the table fits the limit.
+    let pure_rust_writer = clang.as_os_str().is_empty()
+        || clang == Path::new("pure-rust")
+        || !clang.is_file();
+    let fixed_headers: u64 = if pure_rust_writer { 7 } else { 4 };
     if let Some(n) = limit {
         if !(4096..=65536).contains(&n) {
             return Err("invalid ELF program-header limit".into());
         }
-        ranges = coalesce(&c, ranges, ((n - 64) / 56 - 4) as usize)?;
+        ranges = coalesce(&c, ranges, ((n - 64) / 56 - fixed_headers) as usize)?;
     }
     let mut ordered = c.images.iter().collect::<Vec<_>>();
     ordered.sort_by_key(|i| i.address);
@@ -916,7 +923,9 @@ pub fn pack(
                     let mut handled = false;
                     if let Some((expected, replace, reason)) = custom.get(&at) {
                         if w != *expected {
-                            return Err(format!("instruction mismatch at {at:#x}"));
+                            return Err(format!(
+                                "instruction mismatch at {at:#x}: expected {expected:#010x}, found {w:#010x}"
+                            ));
                         }
                         w = *replace;
                         b[p..p + 4].copy_from_slice(&w.to_le_bytes());
@@ -1182,6 +1191,77 @@ pub fn derive_demand(
         }
     }
     let base = overrides.map(json).transpose()?.unwrap_or_else(|| j!({}));
+    Ok(build_demand(&c, images, missing, &base))
+}
+
+/// Framework closure shared by typical SwiftUI / UIKit apps. Used by the
+/// desktop installer to build one device-wide `libhm_ioscache.so` straight
+/// from the user's iOS image, before any specific App is known.
+pub const STANDARD_APP_IMAGES: [&str; 21] = [
+    "/usr/lib/libSystem.B.dylib",
+    "/System/Library/Frameworks/Foundation.framework/Foundation",
+    "/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+    "/System/Library/Frameworks/UIKit.framework/UIKit",
+    "/usr/lib/swift/libswiftCore.dylib",
+    "/usr/lib/swift/libswiftCoreAudio.dylib",
+    "/usr/lib/swift/libswiftCoreFoundation.dylib",
+    "/usr/lib/swift/libswiftCoreImage.dylib",
+    "/usr/lib/swift/libswiftCoreLocation.dylib",
+    "/usr/lib/swift/libswiftDispatch.dylib",
+    "/usr/lib/swift/libswiftMetal.dylib",
+    "/usr/lib/swift/libswiftOSLog.dylib",
+    "/usr/lib/swift/libswiftObjectiveC.dylib",
+    "/usr/lib/swift/libswiftQuartzCore.dylib",
+    "/usr/lib/swift/libswiftSpatial.dylib",
+    "/usr/lib/swift/libswiftUniformTypeIdentifiers.dylib",
+    "/usr/lib/swift/libswiftXPC.dylib",
+    "/usr/lib/swift/libswift_Builtin_float.dylib",
+    "/usr/lib/swift/libswift_DarwinFoundation2.dylib",
+    "/usr/lib/swift/libswiftos.dylib",
+    "/usr/lib/swift/libswiftsimd.dylib",
+];
+
+/// Build an App-independent cache demand from [`STANDARD_APP_IMAGES`] plus
+/// the runtime services UIKit opens lazily. `overrides` carries the same
+/// feature switches and optional build-specific extras as [`derive_demand`];
+/// build-specific `pages` / `ranges` / `instructionPatches` / `breakpoints`
+/// are only applied when `overrides.primaryUUID` is absent or matches.
+pub fn derive_standard_demand(primary: &Path, overrides: Option<&Value>) -> Result<Value> {
+    let c = cache::load(primary)?;
+    if c.platform != 2 || c.os_version < 27 << 16 {
+        return Err("expected iOS 27+ device cache".into());
+    }
+    let mut images: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for path in STANDARD_APP_IMAGES.iter().chain(RUNTIME_SERVICE_IMAGES.iter()) {
+        if c.images.iter().any(|i| i.path == *path) {
+            if !images.iter().any(|p| p == path) {
+                images.push((*path).to_string());
+            }
+        } else {
+            missing.push((*path).to_string());
+        }
+    }
+    if images.is_empty() {
+        return Err("selected cache carries none of the standard frameworks".into());
+    }
+    let mut base = overrides.cloned().unwrap_or_else(|| j!({}));
+    let uuid_matches = base["primaryUUID"]
+        .as_str()
+        .is_none_or(|u| u.eq_ignore_ascii_case(&c.files[0].uuid));
+    if !uuid_matches {
+        if let Some(obj) = base.as_object_mut() {
+            for key in ["pages", "ranges", "instructionPatches", "breakpoints"] {
+                obj.remove(key);
+            }
+        }
+    }
+    let mut demand = build_demand(&c, images, missing, &base);
+    demand["buildSpecificExtras"] = Value::Bool(uuid_matches);
+    Ok(demand)
+}
+
+fn build_demand(c: &CacheSet, images: Vec<String>, missing: Vec<String>, base: &Value) -> Value {
     let mut demand = j!({
         "primaryUUID": &c.files[0].uuid,
         "dependencies": true,
@@ -1200,11 +1280,99 @@ pub fn derive_demand(
             demand[key] = value.clone();
         }
     }
-    Ok(demand)
+    demand
+}
+
+/// Pure-Rust, clang-free build of the device-wide `libhm_ioscache.so` from an
+/// iOS 27 `dyld_shared_cache_arm64e` extracted out of the user's IPSW.
+/// Writes `<out>/demand.json`, `<out>/libhm_ioscache.so` and `<out>/package.json`.
+pub fn build_standard_ioscache(primary: &Path, out: &Path, overrides: Option<&Value>) -> Result<Value> {
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let demand = derive_standard_demand(primary, overrides)?;
+    let demand_path = out.join("demand.json");
+    write_json(&demand_path, &demand)?;
+    pack(
+        primary,
+        out,
+        Path::new("pure-rust"),
+        Some(&demand_path),
+        false,
+        pacstrip::PacMode::Strip,
+        "libhm_ioscache.so",
+    )
+}
+
+/// Read the primary cache UUID without building anything (used to decide
+/// whether a previously generated ioscache still matches the selected image).
+pub fn cache_primary_uuid(primary: &Path) -> Result<String> {
+    Ok(cache::load(primary)?.files[0].uuid.clone())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn derives_app_independent_standard_demand_from_real_ios27_cache() {
+        let primary = super::super::root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e");
+        if !primary.is_file() {
+            return; // CI without an extracted iOS 27 image
+        }
+        let uuid = super::cache_primary_uuid(&primary).unwrap();
+        let overrides = serde_json::json!({
+            "primaryUUID": "00000000000000000000000000000000",
+            "lazyData": true,
+            "instructionPatches": [{"offset": "0x4", "expected": "0x0", "replacement": "0x0"}],
+        });
+        let demand = super::derive_standard_demand(&primary, Some(&overrides)).unwrap();
+        assert_eq!(demand["primaryUUID"], uuid);
+        assert_eq!(demand["dependencies"], true);
+        // Build-specific extras are dropped for a different cache UUID
+        assert_eq!(demand["buildSpecificExtras"], false);
+        assert!(demand.get("instructionPatches").is_none());
+        let images: Vec<&str> = demand["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for required in [
+            "/System/Library/Frameworks/UIKit.framework/UIKit",
+            "/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+            "/usr/lib/swift/libswiftCore.dylib",
+        ] {
+            assert!(images.contains(&required), "missing {required}");
+        }
+    }
+
+    /// Heavy end-to-end check (~5 GB scratch, minutes): run with
+    /// `cargo test --lib -- --ignored builds_standard_ioscache_pure_rust`.
+    #[test]
+    #[ignore]
+    fn builds_standard_ioscache_pure_rust_from_real_ios27_cache() {
+        let primary = super::super::root().join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e");
+        if !primary.is_file() {
+            return;
+        }
+        let out = std::env::temp_dir().join(format!("hm-ioscache-it-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let mut overrides: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(super::super::root().join("tools/cache-demand-overrides.json")).unwrap(),
+        )
+        .unwrap();
+        // The workspace copy of the cache has zeroed code pages (see development-state.md),
+        // so build-specific instruction patches cannot be verified against it; set
+        // HM_IOSCACHE_KEEP_PATCHES=1 when testing against a pristine IPSW extraction.
+        if std::env::var_os("HM_IOSCACHE_KEEP_PATCHES").is_none() {
+            overrides["primaryUUID"] = serde_json::json!("ffffffffffffffffffffffffffffffff");
+        }
+        let manifest = super::build_standard_ioscache(&primary, &out, Some(&overrides)).unwrap();
+        let lib = out.join("libhm_ioscache.so");
+        let size = std::fs::metadata(&lib).unwrap().len();
+        println!("libhm_ioscache.so = {size} bytes, selectedBytes = {}", manifest["selectedBytes"]);
+        assert!(size > 100 * 1024 * 1024);
+        assert_eq!(&std::fs::read(&lib).unwrap()[..4], b"\x7fELF");
+        let _ = std::fs::remove_dir_all(&out);
+    }
+
     #[test]
     fn cache_soname_is_a_safe_library_basename() {
         assert!(super::valid_cache_soname("libhm_ioscache.so"));

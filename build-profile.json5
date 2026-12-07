@@ -46,6 +46,8 @@
     { "name": "hmruntime", "srcPath": "./hmruntime",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     // BEGIN GENERATED GUEST MODULES
+    { "name": "guest_2048_7e3634a4", "srcPath": "./apps/guest_2048_7e3634a4",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_2048_e53e0e93", "srcPath": "./apps/guest_2048_e53e0e93",
       "targets": [{ "name": "default", "applyToProducts": ["default"] }] },
     { "name": "guest_aidoku_6e1efd33", "srcPath": "./apps/guest_aidoku_6e1efd33",
