@@ -153,7 +153,7 @@ void HookNSLog(void *nsFmt, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
 }
 
 int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
-                    uint64_t targetOsLogErr, uint64_t targetSyslog, uint64_t targetNSLog)
+                    uint64_t targetOsLogErr, uint64_t targetOsLogImpl, uint64_t targetSyslog, uint64_t targetNSLog)
 {
     if (!hdr || hdr->magic != 0xfeedfacfU) return 0;
     int patched = 0;
@@ -179,6 +179,8 @@ int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
                         const uint64_t stripped = hm_pac_strip_instruction(slots[k]);
                         void *replacement = nullptr;
                         if (targetOsLogErr && stripped == targetOsLogErr) {
+                            replacement = reinterpret_cast<void *>(&HookOsLogErrorImpl);
+                        } else if (targetOsLogImpl && stripped == targetOsLogImpl) {
                             replacement = reinterpret_cast<void *>(&HookOsLogErrorImpl);
                         } else if (targetSyslog && stripped == targetSyslog) {
                             replacement = reinterpret_cast<void *>(&HookSyslog);
@@ -231,6 +233,8 @@ bool InstallLoggingKit(GuestSceneCalls &)
 
     const uint64_t targetOsLogErr = hm_pac_strip_instruction(
         reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_os_log_error_impl")));
+    const uint64_t targetOsLogImpl = hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_os_log_impl")));
     const uint64_t targetSyslog = hm_pac_strip_instruction(
         reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "syslog")));
     const uint64_t targetNSLog = hm_pac_strip_instruction(
@@ -242,11 +246,12 @@ bool InstallLoggingKit(GuestSceneCalls &)
         const char *name = imgNameFn(i);
         if (!name) continue;
         // Patch app executable and embedded Frameworks (e.g. Flutter.framework) without touching dyld shared cache.
-        if (std::strstr(name, "/Frameworks/Flutter.framework/") == nullptr &&
-            std::strstr(name, ".app/") == nullptr) {
+        const bool isFlutter = std::strstr(name, "/Frameworks/Flutter.framework/") != nullptr;
+        if (!isFlutter && std::strstr(name, ".app/") == nullptr) {
             continue;
         }
-        const int n = PatchGotInImage(imgHdrFn(i), imgSlideFn(i), targetOsLogErr, targetSyslog, targetNSLog);
+        const int n = PatchGotInImage(imgHdrFn(i), imgSlideFn(i),
+            targetOsLogErr, isFlutter ? targetOsLogImpl : 0, targetSyslog, targetNSLog);
         if (n > 0) {
             totalPatched += n;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",

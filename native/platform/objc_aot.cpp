@@ -395,8 +395,37 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
     } else {
         if (!*address || (*address & 0xfffULL) != 0) return 4;
     }
+    bool isExecSource = false;
+    if (state) {
+        for (size_t i = 0; i < state->embedded.size(); ++i) {
+            if (!state->embedded[i].reserved) continue;
+            const auto eBase = reinterpret_cast<uintptr_t>(state->embedded[i].view.image);
+            if (source >= eBase && source < eBase + state->embedded[i].view.span) {
+                isExecSource = true;
+                break;
+            }
+        }
+    }
     bool sharedOk = false;
     if (*address != source) {
+        if (isExecSource) {
+            // Remapping an executable template page (e.g. Dart FFI
+            // FfiCallbackTrampolinePage from Flutter.framework): copy code into
+            // dst without touching the read-only source image, then switch dst to RX.
+            mprotect(reinterpret_cast<void *>(*address), static_cast<size_t>(size), PROT_READ | PROT_WRITE);
+            std::memcpy(reinterpret_cast<void *>(*address),
+                reinterpret_cast<const void *>(source), static_cast<size_t>(size));
+            __builtin___clear_cache(
+                reinterpret_cast<char *>(*address),
+                reinterpret_cast<char *>(*address + size));
+            const int rxRc = mprotect(reinterpret_cast<void *>(*address), static_cast<size_t>(size), PROT_READ | PROT_EXEC);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRemap",
+                "mach_vm_remap EXEC src=0x%{public}llx dst=0x%{public}llx size=0x%{public}llx rxRc=%{public}d",
+                (unsigned long long)source, (unsigned long long)*address, (unsigned long long)size, rxRc);
+            *current = 5; // VM_PROT_READ | VM_PROT_EXEC
+            *maximum = 5;
+            return 0;
+        }
         if (copy == 0) {
             // Darwin mach_vm_remap(..., copy = FALSE) aliases the SAME physical pages
             // at both source and *address so live pointers into the old region

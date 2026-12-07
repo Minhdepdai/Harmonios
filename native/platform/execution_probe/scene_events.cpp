@@ -1285,13 +1285,33 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                                 ? calls.callObject(rootVC, "splashScreenView") : nullptr;
                             const bool dispUI = calls.lookup(rootVC, "isDisplayingFlutterUI")
                                 ? (calls.callCount(rootVC, "isDisplayingFlutterUI") != 0) : false;
+                            double vpDpr = -1.0, vpW = -1.0, vpH = -1.0;
+                            if (void *vcCls = calls.getObjectClass(rootVC)) {
+                                unsigned int ivCount = 0;
+                                if (void **ivars = calls.copyIvarList ? calls.copyIvarList(vcCls, &ivCount) : nullptr) {
+                                    for (unsigned int ii = 0; ii < ivCount; ++ii) {
+                                        const char *ivName = calls.ivarGetName ? calls.ivarGetName(ivars[ii]) : nullptr;
+                                        if (ivName && std::strcmp(ivName, "_viewportMetrics") == 0) {
+                                            const ptrdiff_t off = calls.ivarGetOffset(ivars[ii]);
+                                            const auto *vals = reinterpret_cast<const double *>(
+                                                reinterpret_cast<const uint8_t *>(rootVC) + off);
+                                            vpDpr = vals[0];
+                                            vpW = vals[1];
+                                            vpH = vals[2];
+                                            break;
+                                        }
+                                    }
+                                    std::free(ivars);
+                                }
+                            }
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d engine=%{public}p engineVC=%{public}p rootVC=%{public}p gpuDisabled=%{public}d fWin=%{public}p fScr=%{public}p",
+                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d engine=%{public}p engineVC=%{public}p rootVC=%{public}p gpuDisabled=%{public}d fWin=%{public}p fScr=%{public}p vp=(dpr=%{public}.2f,%{public}.1fx%{public}.1f)",
                                 vb.size.width, vb.size.height,
                                 fLayerCls ? fLayerCls : "nil",
                                 lb.size.width, lb.size.height,
                                 ds.width, ds.height, lScale, lDev, splash, int(dispUI),
-                                engine, engineVC, rootVC, int(gpuDisabled), fWin, fScreen);
+                                engine, engineVC, rootVC, int(gpuDisabled), fWin, fScreen,
+                                vpDpr, vpW, vpH);
                         }
                     } else {
                         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
