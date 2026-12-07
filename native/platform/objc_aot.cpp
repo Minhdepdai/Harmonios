@@ -2,11 +2,13 @@
 #include "cache_image.h"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <hilog/log.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #ifdef HM_HAS_OBJC_AOT
 #include "objc_trampolines.h"
@@ -393,11 +395,46 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
     } else {
         if (!*address || (*address & 0xfffULL) != 0) return 4;
     }
+    bool sharedOk = false;
     if (*address != source) {
-        std::memcpy(reinterpret_cast<void *>(*address),
-            reinterpret_cast<const void *>(source), static_cast<size_t>(size));
+        if (copy == 0) {
+            // Darwin mach_vm_remap(..., copy = FALSE) aliases the SAME physical pages
+            // at both source and *address so live pointers into the old region
+            // (e.g. AttributeGraph AG::Data::table::grow_region) observe mutations
+            // made through the new region and vice versa.
+            int fd = -1;
+#ifdef __NR_memfd_create
+            fd = static_cast<int>(syscall(__NR_memfd_create, "hm_vm_remap", 1U /* MFD_CLOEXEC */));
+#endif
+            if (fd >= 0) {
+                if (ftruncate(fd, static_cast<off_t>(size)) == 0) {
+                    void *staging = mmap(nullptr, static_cast<size_t>(size), PROT_READ | PROT_WRITE,
+                        MAP_SHARED, fd, 0);
+                    if (staging != MAP_FAILED) {
+                        std::memcpy(staging, reinterpret_cast<const void *>(source), static_cast<size_t>(size));
+                        munmap(staging, static_cast<size_t>(size));
+                        void *mSrc = mmap(reinterpret_cast<void *>(source), static_cast<size_t>(size),
+                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+                        void *mDst = mmap(reinterpret_cast<void *>(*address), static_cast<size_t>(size),
+                            PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+                        sharedOk = (mSrc == reinterpret_cast<void *>(source) &&
+                                    mDst == reinterpret_cast<void *>(*address));
+                    }
+                }
+                close(fd);
+            }
+        }
+        if (!sharedOk) {
+            mprotect(reinterpret_cast<void *>(*address), static_cast<size_t>(size), PROT_READ | PROT_WRITE);
+            std::memcpy(reinterpret_cast<void *>(*address),
+                reinterpret_cast<const void *>(source), static_cast<size_t>(size));
+        }
     }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRemap",
+        "mach_vm_remap src=0x%{public}llx dst=0x%{public}llx size=0x%{public}llx flags=0x%{public}x copy=%{public}u shared=%{public}d",
+        (unsigned long long)source, (unsigned long long)*address, (unsigned long long)size,
+        flags, copy, sharedOk ? 1 : 0);
     *current = 3; // VM_PROT_READ | VM_PROT_WRITE
-    *maximum = 3;
+    *maximum = 7; // VM_PROT_ALL
     return 0;
 }

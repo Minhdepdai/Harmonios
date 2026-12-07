@@ -440,7 +440,7 @@ bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics:
 }
 
 bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusPts, uint32_t kind,
-    float r, float g, float b, float a, bool darkMode)
+    float r, float g, float b, float a, bool darkMode, uint32_t flags = 0)
 {
     hm::graphics::CGRect rectPx {};
     double scale = 1.0;
@@ -458,7 +458,7 @@ bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusP
     desc.corner_radius = static_cast<float>(std::max(0.0, radiusPts) * scale);
     desc.kind = kind;
     desc.dark_mode = darkMode ? 1u : 0u;
-    desc.flags = 0;
+    desc.flags = flags;
     desc.tint_r = r;
     desc.tint_g = g;
     desc.tint_b = b;
@@ -505,7 +505,13 @@ void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphic
     }
     // Use real GPU Vulkan Liquid Glass SDF shader (blur + rim refraction + specular highlight)
     // when the pill is attached to the window; fall back to flat tint only if unattached.
-    if (InstallGpuGlassSentinel(calls, pill, radius, 1 /* Liquid Glass */, r, g, b, a, darkMode)) {
+    // Compact dark circular icon pills (e.g. Calculator top-bar buttons) have no specular
+    // rim lighting on native iOS 26 (flags=1); other SDF buttons use a subtle rim (flags=2).
+    const bool isFlatDarkIcon = darkMode && frame.size.width <= 58.0 && frame.size.height <= 58.0 &&
+        std::fabs(frame.size.width - frame.size.height) <= 4.0 &&
+        r < 0.28f && g < 0.28f && b < 0.28f;
+    const uint32_t glassFlags = isFlatDarkIcon ? 1u : 2u;
+    if (InstallGpuGlassSentinel(calls, pill, radius, 1 /* Liquid Glass */, r, g, b, a, darkMode, glassFlags)) {
         return;
     }
     const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
@@ -797,7 +803,11 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                     void *pillLayer = calls.callObjects(curSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                     if (!pillLayer) continue;
                     const auto &p = pills[i];
-                    InstallGpuGlassSentinel(calls, pillLayer, p.radius, 1 /* Liquid Glass */, p.r, p.g, p.b, p.a, darkMode);
+                    const bool isFlatDarkIcon = darkMode && p.frame.size.width <= 58.0 && p.frame.size.height <= 58.0 &&
+                        std::fabs(p.frame.size.width - p.frame.size.height) <= 4.0 &&
+                        p.r < 0.28f && p.g < 0.28f && p.b < 0.28f;
+                    const uint32_t glassFlags = isFlatDarkIcon ? 1u : 2u;
+                    InstallGpuGlassSentinel(calls, pillLayer, p.radius, 1 /* Liquid Glass */, p.r, p.g, p.b, p.a, darkMode, glassFlags);
                 }
             }
             return;
@@ -973,7 +983,11 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
             a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
         }
-        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode)) {
+        const bool isFlatDarkIcon = darkMode && lb.size.width <= 58.0 && lb.size.height <= 58.0 &&
+            std::fabs(lb.size.width - lb.size.height) <= 4.0 &&
+            r < 0.28f && g < 0.28f && b < 0.28f;
+        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode,
+                isFlatDarkIcon ? 1u : 0u)) {
             return;
         }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
@@ -1019,18 +1033,37 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     if (calls.callObject(layer, "compositingFilter"))
         calls.callObjects(layer, "setCompositingFilter:", nullptr);
 
-    // In iOS 26/27 Liquid Glass, UISwitch uses _UILiquidLensView as its pill thumb.
-    // Instead of hiding it (which makes UISwitch thumb invisible), render it as a
-    // clean white frosted pill matching the iOS 26 elongated switch knob.
+    // In iOS 26/27 Liquid Glass, UISwitch, UISegmentedControl, and UITabBar
+    // use _UILiquidLensView as their pill thumb/selection lens. Keep UISwitch
+    // knobs crisp opaque white, while styling non-switch lenses (e.g.
+    // UISegmentedControl active pill) with native dark/light translucent gray
+    // so white segment labels remain readable in Dark Mode.
     if (delegateClass && std::strcmp(delegateClass, "_UILiquidLensView") == 0) {
         using GetRect = hm::graphics::CGRect (*)(void *, void *);
         using SetDouble = void (*)(void *, void *, double);
         const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
         const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
-        if (b.size.width > 4.0 && b.size.height > 4.0 && b.size.width <= 96.0 && b.size.height <= 64.0) {
+        if (b.size.width > 4.0 && b.size.height > 4.0 && b.size.width <= 160.0 && b.size.height <= 64.0) {
+            bool isSwitchThumb = false;
+            void *sup = calls.callObject(layer, "superlayer");
+            for (int d = 0; sup && d < 6; ++d) {
+                if (void *sd = calls.callObject(sup, "delegate")) {
+                    const char *scls = calls.getClassName(calls.getObjectClass(sd));
+                    if (scls && std::strstr(scls, "Switch") != nullptr) {
+                        isSwitchThumb = true;
+                        break;
+                    }
+                }
+                sup = calls.callObject(sup, "superlayer");
+            }
             WithoutLayerActions actions(calls);
             const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
-            if (void *bg = CreateSRGBColor(1.0f, 1.0f, 1.0f, 0.98f)) {
+            const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+            const float bgR = (isSwitchThumb || !darkMode) ? 1.0f : 0.46f;
+            const float bgG = (isSwitchThumb || !darkMode) ? 1.0f : 0.46f;
+            const float bgB = (isSwitchThumb || !darkMode) ? 1.0f : 0.50f;
+            const float bgA = isSwitchThumb ? 0.98f : (darkMode ? 0.56f : 0.92f);
+            if (void *bg = CreateSRGBColor(bgR, bgG, bgB, bgA)) {
                 calls.callObjects(layer, "setBackgroundColor:", bg);
                 if (rel) rel(bg);
             }
@@ -1038,7 +1071,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 setR(layer, calls.selector("setCornerRadius:"), b.size.height * 0.5);
             if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
                 setBW(layer, calls.selector("setBorderWidth:"), 0.5);
-            if (void *bc = CreateSRGBColor(0.0f, 0.0f, 0.0f, 0.12f)) {
+            const float bdR = (!isSwitchThumb && darkMode) ? 1.0f : 0.0f;
+            const float bdA = (!isSwitchThumb && darkMode) ? 0.14f : 0.10f;
+            if (void *bc = CreateSRGBColor(bdR, bdR, bdR, bdA)) {
                 calls.callObjects(layer, "setBorderColor:", bc);
                 if (rel) rel(bc);
             }
@@ -3322,6 +3357,68 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 hiddenCellMasks.emplace_back(current, maskLayer);
             }
             self(self, maskLayer, wx, wy, px, py, inSwitch, inNavBar);
+        }
+        // iOS 26 concentric corner resolution (UICornerConfiguration) sets
+        // masksToBounds=YES and maskedCorners (0x3/0xc/0xf) on insetGrouped
+        // UICollectionViewListCells and sheet _UIDropShadowClippingViews, but
+        // resolves cornerRadius to 0.0 when the virtual display reports
+        // displayCornerRadius=0. Also, CARenderer's Vulkan bridge renders
+        // cornerRadius+maskedCorners directly on leaf background layers rather
+        // than via offscreen group masks, so propagate the corner radius &
+        // maskedCorners onto matching full-size background child layers.
+        if (delegateClass && (std::strstr(delegateClass, "CollectionViewCell") != nullptr ||
+                              std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0)) {
+            const auto mtb = callCount(current, "masksToBounds");
+            const auto mc = callCount(current, "maskedCorners");
+            if (mtb && mc != 0 && ph > 8.0) {
+                using GetDouble = double (*)(void *, void *);
+                using SetDouble = void (*)(void *, void *, double);
+                using SetUInt = void (*)(void *, void *, unsigned long);
+                const auto getCR = reinterpret_cast<GetDouble>(lookup(current, "cornerRadius"));
+                const double cr = getCR ? getCR(current, selector("cornerRadius")) : 0.0;
+                const bool isSheet = std::strcmp(delegateClass, "_UIDropShadowClippingView") == 0;
+                const double targetRadius = cr >= 0.5 ? cr : (isSheet ? 38.0 : std::min(26.0, ph * 0.5));
+                const unsigned long targetMask = isSheet ? 0x3UL : mc;
+                void *curve = lookup(current, "setCornerCurve:")
+                    ? callObjects(getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("continuous"))
+                    : nullptr;
+                const auto applyCorner = [&](void *targetLayer, double rad, unsigned long maskBits) {
+                    if (!targetLayer) return;
+                    const auto getR = reinterpret_cast<GetDouble>(lookup(targetLayer, "cornerRadius"));
+                    const double curR = getR ? getR(targetLayer, selector("cornerRadius")) : 0.0;
+                    const auto curM = callCount(targetLayer, "maskedCorners");
+                    if (std::fabs(curR - rad) < 0.25 && curM == maskBits) return;
+                    WithoutLayerActions actions(*this);
+                    if (const auto setCR = reinterpret_cast<SetDouble>(lookup(targetLayer, "setCornerRadius:")))
+                        setCR(targetLayer, selector("setCornerRadius:"), rad);
+                    if (const auto setMC = reinterpret_cast<SetUInt>(lookup(targetLayer, "setMaskedCorners:")))
+                        setMC(targetLayer, selector("setMaskedCorners:"), maskBits);
+                    if (curve && lookup(targetLayer, "setCornerCurve:"))
+                        callObjects(targetLayer, "setCornerCurve:", curve);
+                };
+                applyCorner(current, targetRadius, targetMask);
+                // Propagate to full-size background sublayers (depth 1..2) so leaf
+                // solid fills render rounded in CARenderer without offscreen masks.
+                const auto propagate = [&](auto &selfProp, void *parentLayer, int depth) -> void {
+                    if (!parentLayer || depth > 2) return;
+                    void *subs = callObjectFast(parentLayer, getObjectClass(parentLayer), selSublayers);
+                    const unsigned long n = subs ? callCountFast(subs, getObjectClass(subs), selCount) : 0;
+                    using GetRectFn = hm::graphics::CGRect (*)(void *, void *);
+                    for (unsigned long i = 0; i < n; ++i) {
+                        void *ch = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                        if (!ch) continue;
+                        const auto getB = reinterpret_cast<GetRectFn>(lookup(ch, "bounds"));
+                        const auto cb = getB ? getB(ch, selector("bounds")) : hm::graphics::CGRect{};
+                        if (cb.size.width >= pw * 0.90 && cb.size.height >= ph * 0.85) {
+                            if (callObject(ch, "backgroundColor") != nullptr || isSheet) {
+                                applyCorner(ch, targetRadius, targetMask);
+                            }
+                            selfProp(selfProp, ch, depth + 1);
+                        }
+                    }
+                };
+                propagate(propagate, current, 1);
+            }
         }
         if (count) {
             const float childOx = wx - modelBx, childOy = wy - modelBy;

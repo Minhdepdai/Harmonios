@@ -1,3 +1,19 @@
+### 2026-12-07 崩溃/异常退出重启按钮、计算器设置崩溃根因修复与 iOS 26 原版渲染对齐
+
+在 MRT-AL10（`10.0.0.140:37269`）上完成以下 3 项需求与真机验证：
+1. **异常退出与运行崩溃「重启应用」按钮（`templates/apphost/src/main/ets/pages/AppRunner.ets`）**：
+   - 新增 `restartApp()`（优先调用 `context.getApplicationContext().restartApp(want)`，回退 `context.restartApp(want)` 与 `startAbility(want) + terminateSelf()`）；
+   - 在崩溃页（`showCrashScreen`）与上次异常退出/启动失败页（`launchFailure`，如 `guest-session-closed`「上次运行已异常退出」）均提供主操作按钮 **「重启应用」**；已通过 `harmonios install artifacts/ipa-suite/Calculator.tipa --device 10.0.0.140:37269` 编译打包安装验证通过（注：真机弹窗按钮点击交互待实际崩溃场景触发复验）。
+2. **计算器点击设置崩溃根因修复（`native/platform/objc_aot.cpp`）**：
+   - **根因**：计算 `7 + 8 =` 后点击设置触发 SwiftUI `AttributeGraph` 的 `AG::Data::table::grow_region` 调用 `mach_vm_remap(..., copy=0, flags=VM_FLAGS_OVERWRITE)`；此前 `hm_objc_aot_remap` 仅做 `std::memcpy`，导致旧区域存活指针与新区域内存视图分裂，触发 `AG::precondition_failure` → `abort()`（`SIGTRAP(5) at cache+0x7f78a08`）。
+   - **修复**：当 `copy == 0` 时通过 `memfd_create` + `ftruncate` + 双端 `mmap(..., MAP_SHARED | MAP_FIXED)` 将源地址与目标地址映射到同一物理页（完整实现 Darwin `mach_vm_remap(..., copy=FALSE)` 共享别名语义），并设置 `max_protection = VM_PROT_ALL (7)`。
+   - **验证**：MRT-AL10 真机执行 `7 + 8 =` → Settings → Light/Dark → Done → `7 + 8 =` → Settings 多轮压测，日志确认 `HarmoniosRemap: mach_vm_remap ... copy=0 shared=1`，全程 `crashed=false` 零崩溃。
+3. **对齐原版 iOS 26 渲染效果（`runtime/src/glass_renderer.rs`、`native/platform/execution_probe/scene_refresh.cpp`）**：
+   - **按键色彩与高光**：区分高着色液态玻璃按键（`ta > 0.5` 时着色系数 `0.88`）与透明玻璃（`0.28`），恢复计算器橙色运算符与暖灰/深灰按键原版饱和度；新增 `desc.flags` → `params.w`（`rim_scale`），对暗色紧凑圆形图标按钮（计算器顶部 4 个按钮）设置 `flags=1`（`rim_scale=0.0`，无多余高光光照），对一般 SDF 按键设置 `flags=2`（`rim_scale=0.35`，收敛边缘高光与 `bezel_w=2.2`）。
+   - **分段控件选中胶囊**：`_UILiquidLensView` 仅在祖先为 `UISwitch` 时绘制不透明白胶囊；`UISegmentedControl` 等非开关胶囊在暗色模式下改为原生半透明深灰（`rgba(118,118,128,0.56)`），解决 `System / Light / Dark` 选中态纯白不可读问题。
+   - **分组卡片与弹窗连续圆角**：定位到 iOS 26 `SwiftUI.ListCollectionViewCell` 与 `_UIDropShadowClippingView` 已带 `masksToBounds=1` 与 `maskedCorners`（`0x3`/`0xc`/`0xf`），但虚拟屏 `displayCornerRadius=0` 使同心圆角解析为 `0.0`，且 `CARenderer` 需在叶子背景层直接带 `cornerRadius` + `maskedCorners`；在 `scene_refresh.cpp` 恢复原生连续圆角半径（列表卡片 `min(26, h/2)`、弹窗 `38pt`）并向下传播至全尺寸背景子层。
+   - **验证**：真机截图（`calc_v4_main.jpeg`、`calc_v5_settings.jpeg`）逐项对比原版 iOS 26：计算器主屏橙/灰按键色彩与顶部无光照圆形按钮、设置页 `Accent Colour` / `App Icon` 分组卡片连续圆角、暗色 `Dark` 选中胶囊、`Custom Colour` 彩虹环均已对齐；`runtime`（365 passed）、`tools/converter`、`run_renderer_checks.py` 全量通过。
+
 ### 2026-12-07 真 GPU Vulkan 毛玻璃与液态玻璃渲染、Packing List 滚锁与帧率修复、2048/Filza 真机验证
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成基础应用体验攻坚与真 GPU 玻璃渲染引擎实现：

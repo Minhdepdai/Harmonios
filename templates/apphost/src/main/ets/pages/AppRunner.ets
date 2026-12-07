@@ -423,6 +423,32 @@ struct AppRunner {
     } catch (_) {}
   }
 
+  private restartApp(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: context.abilityInfo.bundleName,
+        abilityName: context.abilityInfo.name,
+        moduleName: context.abilityInfo.moduleName,
+        parameters: this.currentWant?.parameters
+      };
+      try {
+        context.getApplicationContext().restartApp(want);
+        return;
+      } catch (err) {
+        hilog.warn(0x484d, 'AppRunner', 'ApplicationContext.restartApp failed, trying UIAbilityContext: %{public}s', String(err));
+      }
+      context.restartApp(want).catch((err: Object) => {
+        hilog.warn(0x484d, 'AppRunner', 'UIAbilityContext.restartApp failed, falling back to startAbility: %{public}s', String(err));
+        context.startAbility(want).then(() => {
+          context.terminateSelf().catch(() => {});
+        }).catch(() => {});
+      });
+    } catch (e) {
+      hilog.error(0x484d, 'AppRunner', 'restartApp failed: %{public}s', String(e));
+    }
+  }
+
   private handleGuestCrash(rawState: string, snapshot: ManagedGuestStateSnapshot): void {
     if (this.crashHandled) return;
     this.crashHandled = true;
@@ -1050,9 +1076,9 @@ struct AppRunner {
       const err = e as Error;
       const reason = err.message || String(e);
       this.launchFailure = reason === 'guest-session-capacity'
-        ? '当前宿主已占用两个 iOS 应用会话。重新启动果易通后再打开此应用。'
+        ? '当前宿主已占用两个 iOS 应用会话，请点击下方按钮重启应用。'
         : (reason === 'guest-session-closed'
-          ? `${this.appName} 上次运行已异常退出，请关闭果易通后台后重新打开。`
+          ? `${this.appName} 上次运行已异常退出，点击下方按钮重启应用。`
           : reason);
       this.benchmark?.mark('launch-failed');
       this.reportGuestStartup('failed', reason);
@@ -1201,15 +1227,22 @@ struct AppRunner {
           .backgroundColor($r('sys.color.ohos_id_color_card_bg'))
           .scrollBar(BarState.Auto)
 
-          Row({ space: 12 }) {
+          Row({ space: 10 }) {
+            Button('重启应用')
+              .type(ButtonType.Capsule)
+              .layoutWeight(1)
+              .height(44)
+              .onClick(() => this.restartApp())
             Button('复制日志')
               .type(ButtonType.Capsule)
               .layoutWeight(1)
               .height(44)
+              .backgroundColor($r('sys.color.ohos_id_color_button_normal'))
+              .fontColor($r('sys.color.ohos_id_color_text_primary'))
               .onClick(() => this.copyCrashLog())
-            Button('退出应用')
+            Button('退出')
               .type(ButtonType.Capsule)
-              .layoutWeight(1)
+              .width(84)
               .height(44)
               .backgroundColor($r('sys.color.ohos_id_color_button_normal'))
               .fontColor($r('sys.color.ohos_id_color_text_primary'))
@@ -1241,6 +1274,25 @@ struct AppRunner {
           Text(this.launchFailure || this.rendererStatus)
             .fontSize(13)
             .fontColor($r('sys.color.ohos_id_color_text_secondary'))
+            .textAlign(TextAlign.Center)
+            .padding({ left: 24, right: 24 })
+          if (this.launchFailure) {
+            Row({ space: 12 }) {
+              Button('重启应用')
+                .type(ButtonType.Capsule)
+                .width(140)
+                .height(42)
+                .onClick(() => this.restartApp())
+              Button('退出应用')
+                .type(ButtonType.Capsule)
+                .width(120)
+                .height(42)
+                .backgroundColor($r('sys.color.ohos_id_color_button_normal'))
+                .fontColor($r('sys.color.ohos_id_color_text_primary'))
+                .onClick(() => this.exitAfterCrash())
+            }
+            .margin({ top: 10 })
+          }
         }
         .width('100%')
         .height('100%')

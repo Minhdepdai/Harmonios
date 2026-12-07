@@ -530,22 +530,23 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let c_disp_b = b.const_f32(t_f32, 1.09);
     let c_blur_min = b.const_f32(t_f32, 0.68);
     let c_blur_span = b.const_f32(t_f32, 0.28);
-    let c_lg_tint = b.const_f32(t_f32, 0.26);
-    let c_bezel_w = b.const_f32(t_f32, 3.2);
+    let c_lg_tint_clear = b.const_f32(t_f32, 0.28);
+    let c_lg_tint_solid = b.const_f32(t_f32, 0.88);
+    let c_bezel_w = b.const_f32(t_f32, 2.2);
     let c_diag = b.const_f32(t_f32, 0.70710678);
     let c_ndiag = b.const_f32(t_f32, -0.70710678);
     let c_light_tl = b.const_composite(t_v2, &[c_ndiag, c_ndiag]);
     let c_light_br = b.const_composite(t_v2, &[c_diag, c_diag]);
-    let c_spec_l1_lt = b.const_f32(t_f32, 0.52);
-    let c_spec_l1_dk = b.const_f32(t_f32, 0.38);
-    let c_spec_l2_lt = b.const_f32(t_f32, 0.24);
-    let c_spec_l2_dk = b.const_f32(t_f32, 0.16);
-    let c_spec_amb_lt = b.const_f32(t_f32, 0.14);
-    let c_spec_amb_dk = b.const_f32(t_f32, 0.09);
-    let c_sheen_k = b.const_f32(t_f32, 0.055);
+    let c_spec_l1_lt = b.const_f32(t_f32, 0.46);
+    let c_spec_l1_dk = b.const_f32(t_f32, 0.26);
+    let c_spec_l2_lt = b.const_f32(t_f32, 0.20);
+    let c_spec_l2_dk = b.const_f32(t_f32, 0.11);
+    let c_spec_amb_lt = b.const_f32(t_f32, 0.11);
+    let c_spec_amb_dk = b.const_f32(t_f32, 0.05);
+    let c_sheen_k = b.const_f32(t_f32, 0.035);
     let c_frost_edge_k = b.const_f32(t_f32, 0.65);
-    let c_frost_rim_lt = b.const_f32(t_f32, 0.14);
-    let c_frost_rim_dk = b.const_f32(t_f32, 0.10);
+    let c_frost_rim_lt = b.const_f32(t_f32, 0.10);
+    let c_frost_rim_dk = b.const_f32(t_f32, 0.05);
 
     let main = b.begin_main(t_void, t_fn);
 
@@ -576,6 +577,7 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let corner_in = b.extract(t_f32, params, 0);
     let kind_f = b.extract(t_f32, params, 1);
     let dark_f = b.extract(t_f32, params, 2);
+    let rim_scale = b.extract(t_f32, params, 3);
 
     let inv_w = b.extract(t_f32, screen, 0);
     let inv_h = b.extract(t_f32, screen, 1);
@@ -706,7 +708,12 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let lg_luma_v3 = b.construct(t_v3, &[lg_luma, lg_luma, lg_luma]);
     let lg_vib_raw = b.glsl(t_v3, glsl, 46, &[lg_luma_v3, lg_base, f_sat_v3]);
     let lg_vib = b.glsl(t_v3, glsl, 43, &[lg_vib_raw, c_0v3, c_1v3]);
-    let lg_ta = b.fmul(t_f32, ta, c_lg_tint);
+    // Preserve vivid color for tinted Liquid Glass controls (ta > 0.5, e.g.
+    // Calculator orange/gray buttons) while keeping clear glass (ta <= 0.5)
+    // transparent over the live refracted backdrop.
+    let is_tinted = b.fgt(t_bool, ta, c_half);
+    let lg_tint_k = b.select(t_f32, is_tinted, c_lg_tint_solid, c_lg_tint_clear);
+    let lg_ta = b.fmul(t_f32, ta, lg_tint_k);
     let lg_ta_v3 = b.construct(t_v3, &[lg_ta, lg_ta, lg_ta]);
     let lg_tinted = b.glsl(t_v3, glsl, 46, &[lg_vib, tint_rgb, lg_ta_v3]);
 
@@ -737,7 +744,8 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let sheen_raw = b.fsub(t_f32, c_half, py_norm);
     let sheen_t = b.glsl(t_f32, glsl, 43, &[sheen_raw, c_0, c_1]);
     let sheen = b.fmul(t_f32, sheen_t, c_sheen_k);
-    let hi = b.fadd(t_f32, spec, sheen);
+    let hi_raw = b.fadd(t_f32, spec, sheen);
+    let hi = b.fmul(t_f32, hi_raw, rim_scale);
     let hi_v3 = b.construct(t_v3, &[hi, hi, hi]);
     let liquid_rgb = b.fadd(t_v3, lg_tinted, hi_v3);
 
@@ -1703,13 +1711,20 @@ impl GlassVkState {
                 } else {
                     1.35
                 };
+                let rim_scale = if (desc.flags & 1) != 0 {
+                    0.0
+                } else if (desc.flags & 2) != 0 {
+                    0.35
+                } else {
+                    0.85
+                };
                 let pc = GlassPush {
                     rect: [desc.x, desc.y, desc.width, desc.height],
                     params: [
                         desc.corner_radius,
                         desc.kind as f32,
                         desc.dark_mode as f32,
-                        1.0,
+                        rim_scale,
                     ],
                     tint: [desc.tint_r, desc.tint_g, desc.tint_b, desc.tint_a],
                     screen: [1.0 / w as f32, 1.0 / h as f32, rim_width, sat],
