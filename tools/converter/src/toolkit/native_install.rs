@@ -423,6 +423,22 @@ fn create_guest(target: &Path) -> Result<Value> {
         };
         replace(&destination.join(relative), placeholder, value)?;
     }
+    let module_json_path = destination.join("src/main/module.json5");
+    if let Ok(module_text) = fs::read_to_string(&module_json_path) {
+        if let Ok(mut mj) = serde_json::from_str::<Value>(&module_text) {
+            let info_plist = destination.join("src/main/resources/rawfile/target/bundle/Info.plist");
+            let skills = super::hap_repack::build_guest_skills_from_info_plist(&info_plist);
+            if let Some(ab) = mj["module"]["abilities"]
+                .as_array_mut()
+                .and_then(|a| a.first_mut())
+            {
+                ab["skills"] = Value::Array(skills);
+                if let Ok(pretty) = serde_json::to_string_pretty(&mj) {
+                    let _ = fs::write(&module_json_path, pretty);
+                }
+            }
+        }
+    }
     update_modules(&module)?;
     Ok(
         j!({"moduleName":module,"abilityName":ability,"hap":destination.join(format!("build/default/outputs/default/{module}-default-signed.hap"))}),

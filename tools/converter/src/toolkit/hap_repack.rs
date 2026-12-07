@@ -565,6 +565,76 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
     })
 }
 
+/// Build HarmonyOS `abilities[0].skills` from an iOS `Info.plist` so installed
+/// guest apps can receive incoming shares (`ohos.want.action.sendData` /
+/// `viewData`) and custom URL schemes (`CFBundleURLTypes`).
+pub fn build_guest_skills_from_info_plist(info_plist: &Path) -> Vec<Value> {
+    let mut skills = vec![json!({
+        "entities": ["entity.system.home"],
+        "actions": ["ohos.want.action.home"]
+    })];
+    let Ok(val) = plist::Value::from_file(info_plist) else {
+        return skills;
+    };
+    let Some(dict) = val.as_dictionary() else {
+        return skills;
+    };
+
+    // 1. CFBundleURLTypes -> custom URL scheme deep links
+    let mut schemes: Vec<String> = Vec::new();
+    if let Some(url_types) = dict.get("CFBundleURLTypes").and_then(plist::Value::as_array) {
+        for entry in url_types {
+            if let Some(entry_dict) = entry.as_dictionary() {
+                if let Some(arr) = entry_dict.get("CFBundleURLSchemes").and_then(plist::Value::as_array) {
+                    for s in arr {
+                        if let Some(raw) = s.as_string() {
+                            let scheme = raw.trim().to_ascii_lowercase();
+                            if !scheme.is_empty()
+                                && scheme != "http"
+                                && scheme != "https"
+                                && scheme != "file"
+                                && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+                                && !schemes.contains(&scheme)
+                            {
+                                schemes.push(scheme);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !schemes.is_empty() {
+        let uris: Vec<Value> = schemes.into_iter().map(|s| json!({ "scheme": s })).collect();
+        skills.push(json!({
+            "entities": ["entity.system.browsable"],
+            "actions": ["ohos.want.action.viewData"],
+            "uris": uris
+        }));
+    }
+
+    // 2. CFBundleDocumentTypes -> HarmonyOS incoming Share / Open-With
+    let has_doc_types = dict
+        .get("CFBundleDocumentTypes")
+        .and_then(plist::Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if has_doc_types {
+        skills.push(json!({
+            "actions": ["ohos.want.action.viewData", "ohos.want.action.sendData"],
+            "uris": [
+                {
+                    "scheme": "file",
+                    "utd": "general.object",
+                    "maxFileSupported": 10
+                }
+            ]
+        }));
+    }
+
+    skills
+}
+
 // ============================================================================
 // 3. Zero-`hvigorw` Template Guest HAP & `ioscache` HSP Repackers
 // ============================================================================
@@ -780,6 +850,8 @@ pub fn repack_guest_hap(
             if let Some(abilities) = mj["module"]["abilities"].as_array_mut() {
                 if let Some(ab) = abilities.first_mut() {
                     ab["name"] = json!(new_ability);
+                    let skills = build_guest_skills_from_info_plist(&app_stage.join("Info.plist"));
+                    ab["skills"] = json!(skills);
                 }
             }
             let mut meta_obj = json!({

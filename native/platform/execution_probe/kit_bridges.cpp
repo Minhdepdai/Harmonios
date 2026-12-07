@@ -15,6 +15,7 @@
 #include "kits/notifications/notifications_kit.h"
 #include "kits/opengles/opengles_kit.h"
 #include "kits/photos/photos_kit.h"
+#include "kits/share/share_kit.h"
 #include "kits/storekit/storekit_kit.h"
 
 #include <mutex>
@@ -50,6 +51,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         kits::ResetOpenGLESKit();
         kits::ResetLoggingKit();
         kits::ResetDocumentPickerKit();
+        kits::ResetShareKit();
     }
 
     kits::EnsureAvCodecKitLoaded();
@@ -69,6 +71,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
     installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
+    installedNow += kits::InstallShareKit(calls) ? 1 : 0;
 
     if (installedNow > 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",

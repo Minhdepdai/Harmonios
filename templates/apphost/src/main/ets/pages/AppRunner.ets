@@ -1,6 +1,8 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { uniformTypeDescriptor as utd } from '@kit.ArkData';
+import { systemShare } from '@kit.ShareKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
@@ -27,6 +29,19 @@ interface DocPickerReq {
   id: number;
   multiple: boolean;
   dataRoot: string;
+}
+
+interface ShareItemPayload {
+  type: string;
+  value: string;
+  mime: string;
+  title: string;
+}
+
+interface ShareReq {
+  id: number;
+  dataRoot: string;
+  items: ShareItemPayload[];
 }
 
 interface TargetManifest {
@@ -733,6 +748,167 @@ struct AppRunner {
   }
 
   private docPickerActive: boolean = false;
+  private shareActive: boolean = false;
+  private guestDataRoot: string = '';
+  private lastDeliveredWantKey: string = '';
+
+  private deliverIncomingWant(want: Want | undefined): void {
+    if (!want || this.managedHandle <= 0 || !this.runtime) return;
+    const uris: Array<string> = [];
+    if (want.uri && want.uri.length > 0) {
+      uris.push(want.uri);
+    }
+    const params = want.parameters;
+    if (params) {
+      const streamA = params['ability.params.stream'];
+      if (Array.isArray(streamA)) {
+        for (let i = 0; i < streamA.length; i++) {
+          const v = String(streamA[i]);
+          if (v.length > 0 && uris.indexOf(v) < 0) uris.push(v);
+        }
+      } else if (typeof streamA === 'string' && streamA.length > 0 && uris.indexOf(streamA) < 0) {
+        uris.push(streamA);
+      }
+      const streamB = params['ohos.aafwk.param.stream'];
+      if (Array.isArray(streamB)) {
+        for (let i = 0; i < streamB.length; i++) {
+          const v = String(streamB[i]);
+          if (v.length > 0 && uris.indexOf(v) < 0) uris.push(v);
+        }
+      }
+    }
+    if (uris.length === 0) return;
+    const wantKey = `${this.managedHandle}:${uris.join('|')}`;
+    if (wantKey === this.lastDeliveredWantKey) return;
+    this.lastDeliveredWantKey = wantKey;
+
+    const inboxDir = this.guestDataRoot.length > 0 ? `${this.guestDataRoot}/Documents/Inbox` : '';
+    if (inboxDir.length > 0) {
+      try {
+        if (!fs.accessSync(inboxDir)) fs.mkdirSync(inboxDir, true);
+      } catch (_) {}
+    }
+    for (let i = 0; i < uris.length; i++) {
+      const rawUri = uris[i];
+      if ((rawUri.startsWith('file://') || rawUri.startsWith('datashare://') || rawUri.startsWith('/')) && inboxDir.length > 0) {
+        try {
+          const tail = rawUri.substring(rawUri.lastIndexOf('/') + 1);
+          let fileName = tail;
+          try { fileName = decodeURIComponent(tail); } catch (_) {}
+          if (!fileName || fileName === '.' || fileName === '..') fileName = `shared_${Date.now()}_${i}`;
+          fileName = fileName.replace(/[\/\\]/g, '_');
+          const dstPath = `${inboxDir}/${fileName}`;
+          const srcFile = fs.openSync(rawUri, fs.OpenMode.READ_ONLY);
+          try {
+            fs.copyFileSync(srcFile.fd, dstPath);
+          } finally {
+            fs.closeSync(srcFile);
+          }
+          const guestUrl = `file:///HarmoniosData/Documents/Inbox/${fileName}`;
+          this.runtime.postGuestSessionOpenUrl(this.managedHandle, guestUrl);
+          hilog.info(0x484d, 'HarmoniosShare', 'Delivered incoming file to Inbox: %{public}s', guestUrl);
+        } catch (err) {
+          hilog.error(0x484d, 'HarmoniosShare', 'Copy incoming shared uri failed: %{public}s', String(err));
+        }
+      } else {
+        this.runtime.postGuestSessionOpenUrl(this.managedHandle, rawUri);
+        hilog.info(0x484d, 'HarmoniosShare', 'Delivered incoming URL: %{public}s', rawUri);
+      }
+    }
+  }
+
+  private pollShare(): void {
+    if (this.managedHandle <= 0 || !this.runtime || this.shareActive) return;
+    let raw = '';
+    try {
+      raw = this.runtime.pollGuestSessionShare(this.managedHandle);
+    } catch (_) {
+      return;
+    }
+    if (!raw || raw.length === 0) return;
+    let req: ShareReq;
+    try {
+      req = JSON.parse(raw) as ShareReq;
+    } catch (_) {
+      return;
+    }
+    if (!req.items || req.items.length === 0) {
+      this.runtime.postGuestSessionShareResult(this.managedHandle, req.id, false);
+      return;
+    }
+    this.shareActive = true;
+    const handle = this.managedHandle;
+    const ctx = getContext(this) as common.UIAbilityContext;
+    try {
+      let sharedData: systemShare.SharedData | undefined = undefined;
+      for (let i = 0; i < req.items.length; i++) {
+        const item = req.items[i];
+        let record: systemShare.SharedRecord | undefined = undefined;
+        if (item.type === 'text') {
+          record = {
+            utd: utd.UniformDataType.PLAIN_TEXT,
+            content: item.value,
+            title: item.title && item.title.length > 0 ? item.title : undefined
+          };
+        } else if (item.type === 'url') {
+          record = {
+            utd: utd.UniformDataType.HYPERLINK,
+            content: item.value,
+            title: item.title && item.title.length > 0 ? item.title : undefined
+          };
+        } else if (item.type === 'file') {
+          const dotIdx = item.value.lastIndexOf('.');
+          const ext = dotIdx >= 0 ? item.value.substring(dotIdx) : '';
+          let utdId: string = utd.UniformDataType.FILE;
+          try {
+            if (ext.length > 1) {
+              const resolved = utd.getUniformDataTypeByFilenameExtension(ext);
+              if (resolved && resolved.length > 0) utdId = resolved;
+            }
+          } catch (_) {}
+          const uri = fileUri.getUriFromPath(item.value);
+          record = {
+            utd: utdId,
+            uri: uri,
+            title: item.title && item.title.length > 0 ? item.title : undefined
+          };
+        }
+        if (record) {
+          if (!sharedData) {
+            sharedData = new systemShare.SharedData(record);
+          } else {
+            sharedData.addRecord(record);
+          }
+        }
+      }
+      if (!sharedData) {
+        this.runtime.postGuestSessionShareResult(handle, req.id, false);
+        this.shareActive = false;
+        return;
+      }
+      const controller = new systemShare.ShareController(sharedData);
+      controller.on('dismiss', () => {
+        if (this.shareActive) {
+          this.shareActive = false;
+          this.runtime?.postGuestSessionShareResult(handle, req.id, true);
+        }
+      });
+      controller.show(ctx, {
+        previewMode: systemShare.SharePreviewMode.DEFAULT,
+        selectionMode: systemShare.SelectionMode.SINGLE
+      }).catch((err: Error) => {
+        hilog.error(0x484d, 'HarmoniosShare', 'ShareController.show failed: %{public}s', String(err));
+        if (this.shareActive) {
+          this.shareActive = false;
+          this.runtime?.postGuestSessionShareResult(handle, req.id, false);
+        }
+      });
+    } catch (err) {
+      hilog.error(0x484d, 'HarmoniosShare', 'ShareKit bridge error: %{public}s', String(err));
+      this.shareActive = false;
+      this.runtime?.postGuestSessionShareResult(handle, req.id, false);
+    }
+  }
 
   private pollDocumentPicker(): void {
     if (this.managedHandle <= 0 || !this.runtime || this.docPickerActive) return;
@@ -797,6 +973,7 @@ struct AppRunner {
 
   private pollWebViews(): void {
     this.pollDocumentPicker();
+    this.pollShare();
     if (this.managedHandle <= 0 || !this.runtime) return;
     let raw = '';
     try {
@@ -921,6 +1098,7 @@ struct AppRunner {
         hilog.info(0x484d, 'ManagedGuestState', 'guest=%{public}s module=__HM_MODULE_NAME__ state=%{public}s', this.bundleId,
           this.ensureRuntime().getGuestSessionState(this.managedHandle, true));
       }
+      this.deliverIncomingWant(this.currentWant);
       return;
     }
     this.appName = nextName;
@@ -1238,7 +1416,8 @@ struct AppRunner {
           throw new Error('Invalid bundle identifier for guest storage');
         }
         const dataRoot = `${context.getApplicationContext().filesDir}/guest-data/${manifest.bundleId}`;
-        for (const directory of ['Documents', 'Library/Preferences', 'Library/Caches', 'tmp']) {
+        this.guestDataRoot = dataRoot;
+        for (const directory of ['Documents', 'Documents/Inbox', 'Library/Preferences', 'Library/Caches', 'tmp']) {
           const path = `${dataRoot}/${directory}`;
           if (!fs.accessSync(path)) fs.mkdirSync(path, true);
         }
@@ -1260,6 +1439,7 @@ struct AppRunner {
         }, 400);
         this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
         this.webViewTimer = setInterval(() => { this.pollWebViews(); }, 33);
+        this.deliverIncomingWant(this.currentWant);
         return;
       }
       const privateGuest = this.currentWant?.parameters?.privateGuest === true;
