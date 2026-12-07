@@ -125,27 +125,43 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
             (size >= 8 && !std::memcmp(text, " -> err=", 8)) ||
             (size >= 9 && !std::memcmp(text, "xpc send:", 9)) ||
             (size >= 10 && !std::memcmp(text, "local XPC:", 10)) ||
+            (size >= 17 && !std::memcmp(text, "bootstrap lookup ", 17)) ||
+            (size >= 26 && !std::memcmp(text, "SceneReceive undeliverable", 26)) ||
             (size == 1 && text[0] == '\n') ||
             (size > 0 && text[0] == '/'));
-        if (!isNoise) {
+        const bool isHighPriority = (fd == 2) && !isNoise && (
+            memmem(bytes, size, "FATAL", 5) != nullptr ||
+            memmem(bytes, size, "Check failed", 12) != nullptr ||
+            memmem(bytes, size, "Impeller", 8) != nullptr ||
+            memmem(bytes, size, "Assertion", 9) != nullptr ||
+            memmem(bytes, size, "Terminating", 11) != nullptr ||
+            memmem(bytes, size, "KV", 2) != nullptr);
+        if (!isNoise || isHighPriority) {
             static std::atomic<uint64_t> postStdoutMirrors {0};
             static std::atomic<uint64_t> postStderrMirrors {0};
+            static std::atomic<uint64_t> postHighMirrors {0};
             static std::atomic<uint64_t> postAppCache {0};
             const uint64_t cacheBase = CurrentSession().g_guestBegin;
             if (postAppCache.exchange(cacheBase, std::memory_order_relaxed) != cacheBase) {
                 postStdoutMirrors.store(0, std::memory_order_relaxed);
                 postStderrMirrors.store(0, std::memory_order_relaxed);
+                postHighMirrors.store(0, std::memory_order_relaxed);
             }
-            auto &counter = (fd == 1) ? postStdoutMirrors : postStderrMirrors;
-            const auto postCount = counter.fetch_add(1, std::memory_order_relaxed);
-            if (postCount < 256) {
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
-                    "app %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
-                    static_cast<int>(size), text);
-            } else if (postCount == 256) {
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
-                    "App %{public}s mirror limit reached; recent bytes remain in the final report",
-                    fd == 2 ? "stderr" : "stdout");
+            if (isHighPriority && postHighMirrors.fetch_add(1, std::memory_order_relaxed) < 64) {
+                OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGuest",
+                    "app stderr[fatal]: %{public}.*s", static_cast<int>(size), text);
+            } else {
+                auto &counter = (fd == 1) ? postStdoutMirrors : postStderrMirrors;
+                const auto postCount = counter.fetch_add(1, std::memory_order_relaxed);
+                if (postCount < 256) {
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
+                        "app %{public}s: %{public}.*s", fd == 2 ? "stderr" : "stdout",
+                        static_cast<int>(size), text);
+                } else if (postCount == 256) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+                        "App %{public}s mirror limit reached; recent bytes remain in the final report",
+                        fd == 2 ? "stderr" : "stdout");
+                }
             }
         }
     }

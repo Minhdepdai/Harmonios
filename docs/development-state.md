@@ -6,9 +6,12 @@
    - **真机验证**：`harmonios install artifacts/ipa-suite/level3/Pocket8.ipa --device 10.0.0.140:37269` 后冷启动完整渲染 PICO-8 像素字体 `LIBRARY` 主界面，点击设置成功进入 `SETTINGS` 页并展示全部开关与菜单（`validFrameCount=36, running=true, crashed=false`）。
 2. **`libdispatch` 匿名 manager/timer 串行化（`native/platform/execution_probe/{workers.h,workers.cpp}`）**：
    - 新增 `GuestWorkers::anonymousEventMutex` 串行化 `timerEvent || managerEvent` 的 `WQ_FLAG_THREAD_KEVENT` 投递，防止多个 workqueue 线程并发进入单线程 `_dispatch_mgr_invoke`。
-3. **其余 5 个 Level 3 应用精确诊断结论**：
-   - **Spotube 5 / Mirarr（Flutter）**：`air_v1_to_v2` 已打通 Flutter Impeller `metallib` 解析（`Spotube 5` 在真机已编译 **59 条 Metal 管线**并渲染完整启动页），后续在 `Flutter.framework` 内触发 `FML_LOG(FATAL)` → `abort()`（下一步需镜像 `stderr` 致命日志定位原因）；
-   - **Spotube 6（KMP/Compose）**：后台 worker 65543 在 `kevent_id (syscall=375)` 后触发 `cache+0x2eb13830` `SIGTRAP`；
+3. **`kevent_id` 兼容增强与 `stderr` 日志降噪（`runtime/src/darwin/kevent.rs`、`native/platform/execution_probe/audit.cpp`）**：
+   - `kevent.rs`：放开 reply port 的 `EVFILT_MACHPORT` 注册、放宽 `KEVENT_FLAG_ERROR_EVENTS` 回执模式下对 `data_out/data_available` 的 `ENOTSUP` 拒绝，并支持 XNU 标准 workloop 标志位（`KEVENT_FLAG_STACK_EVENTS | DYNAMIC_KQUEUE | DYNAMIC_KQ_MUST_EXIST | WORKLOOP_NO_WQ_THREAD`）；
+   - `audit.cpp`：将 `bootstrap lookup` 与 `SceneReceive undeliverable` 纳入 `stderr` 噪音过滤，并为 `FATAL` / `Check failed` / `Impeller` / `KV` 增加独立高优先级镜像通道。
+4. **其余 5 个 Level 3 应用精确诊断结论**：
+   - **Spotube 5 / Mirarr（Flutter）**：`air_v1_to_v2` 已打通 Flutter Impeller `metallib` 解析（真机上 **Mirarr** 编译 **62 条 Metal 管线**、`validFrameCount=20` 且 `VSyncClient` `CADisplayLink` 已成功触发首帧；**Spotube 5** 编译 **59 条 Metal 管线**并渲染完整启动页），后续仍需排查 Flutter 侧首帧绘制与 `Spotube 5` 约 30 秒后 `Flutter.framework` `abort()` 原因；
+   - **Spotube 6（KMP/Compose）**：已消除旧版 `0x2eb033cc` 并发锁崩并成功初始化 `CMPMetalLayer` 与 `io.ktor.server.Application`（`layerRenderFrames=1`），主线程采样停驻在 Kotlin/Native 代码 `app+0x2d21318`，且后台仍有 1 处 `kevent_id (syscall=375)` 触发 `cache+0x2eb13830`；
    - **Delta**：后台 worker 65541 命中 `libhm_ioscache.so` 缺失可执行代码页 `cache+0x3c8b4000`（`SIGSEGV`），随后拖死 dispatch manager 锁；
    - **Yattee**：主线程命中 `libhm_ioscache.so` 缺失可执行代码页 `cache+0xc258ba3c`（`SIGSEGV`）。
 
@@ -48,6 +51,17 @@
 4. **本地测试与空间**：
    - 修正 `runtime/src/darwin/kevent.rs` 容量扩容后的单测边界（`MACHPORT_CAPACITY + 1`）；
    - `runtime`（`--features metal-renderer`）**365 passed / 0 failed**（含 `glass_renderer::tests::spirv_shaders_are_structurally_valid`）；`tools/converter` 全量通过；`run_renderer_checks.py` 3/3 零像素误差通过；临时 `runtime-*` 目录已清理。
+
+### 2026-12-07 Harmonios Installer 改为 5 步：签名 → 镜像生成 ioscache → 安装环境（先 ioscache 后运行时）→ 安装应用
+
+**用户反馈**：上一版虽然修正了安装顺序，但 ioscache / 运行时的状态与安装按钮仍放在「签名配置」页，而镜像处理又在第 3 步一口气装到手机，步骤语义混乱。期望：第 3 步下载镜像，第 4 步才安装 ioscache，再安装运行时。
+1. **新流程**：
+   - 1 连接设备 → 2 **签名配置**（只有设备、本地工具与调试签名；主按钮「下一步：选择 iOS 镜像」）→ 3 **iOS 镜像**（只在本机处理：下载/读取 → 提取 dyld_shared_cache → 生成 ioscache → 生成 cache-data.pack，**不改动手机**，完成后自动跳到第 4 步）→ 4 **安装环境**（新页面 `StepRuntime.tsx`，按「① ioscache → ② 内核 HSP + 容器 HAP → ③ 系统资源」顺序展示与安装，含升级、签名不一致卸载重装）→ 5 安装应用。
+2. **实现**：
+   - `backend.rs`：`run_install_firmware_job` 去掉签名预检与设备安装，只返回 `{prepared, cacheSo, dataPack, ipswDmg}`，并把 SystemOS DMG 路径写入 `firmware-extracted/last-systemos-dmg.txt` 供第 4 步推送字体/SFSymbols；`run_setup_environment_job` 开头新增签名预检，结尾校验 ioscache/hmruntime/harmonios 三者均已安装；固件目录增加 `ioscacheReady`；
+   - `App.tsx`：`STEPS` 改为 5 项并新增 `runtime` 步骤；镜像作业成功 → 跳第 4 步，安装环境作业成功 → 跳第 5 步；需要卸载重装但本机无 ioscache 时先去第 3 步，生成后回第 4 步继续；
+   - `StepEnvironment.tsx` 删除 ioscache/运行时行与安装按钮；`StepFirmware.tsx` 文案与按钮改为「下载并生成 ioscache / 生成 ioscache / 重新生成 ioscache」及「ioscache 已生成，下一步：安装环境 →」。
+3. **验证**：`cargo xwin check --target x86_64-pc-windows-msvc` 0 errors；`nsh check` 0 errors；`nsh test tools/installer` **10 passed / 0 failed**（UI 用例覆盖：签名页不再出现运行时内容 → 第 3 步生成 ioscache 后自动进入第 4 步 → ①②③ 顺序行 → 升级运行时 → 进入第 5 步）。真机边界同下一节（安装器生成的 ioscache 尚未真机跑 guest 应用）。
 
 ### 2026-12-07 Harmonios Installer 安装顺序重排：先由 iOS 镜像生成并安装 ioscache，再装运行时
 

@@ -18,11 +18,22 @@ const ENOTSUP: u32 = 45;
 
 const KEVENT_FLAG_IMMEDIATE: u32 = 0x0001;
 const KEVENT_FLAG_ERROR_EVENTS: u32 = 0x0002;
+const KEVENT_FLAG_STACK_EVENTS: u32 = 0x0004;
 const KEVENT_FLAG_STACK_DATA: u32 = 0x0008;
 const KEVENT_FLAG_WORKQ: u32 = 0x0020;
+const KEVENT_FLAG_DYNAMIC_KQUEUE: u32 = 0x0100;
+const KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST: u32 = 0x0200;
 const KEVENT_FLAG_WORKLOOP: u32 = 0x0400;
-const KEVENT_FLAG_USER: u32 =
-    KEVENT_FLAG_IMMEDIATE | KEVENT_FLAG_ERROR_EVENTS | KEVENT_FLAG_STACK_DATA | KEVENT_FLAG_WORKQ;
+const KEVENT_FLAG_WORKLOOP_NO_WQ_THREAD: u32 = 0x0800;
+const KEVENT_FLAG_USER: u32 = KEVENT_FLAG_IMMEDIATE
+    | KEVENT_FLAG_ERROR_EVENTS
+    | KEVENT_FLAG_STACK_EVENTS
+    | KEVENT_FLAG_STACK_DATA
+    | KEVENT_FLAG_WORKQ;
+const KEVENT_FLAG_WORKLOOP_ALLOWED: u32 = KEVENT_FLAG_WORKLOOP
+    | KEVENT_FLAG_DYNAMIC_KQUEUE
+    | KEVENT_FLAG_DYNAMIC_KQ_MUST_EXIST
+    | KEVENT_FLAG_WORKLOOP_NO_WQ_THREAD;
 
 const EV_ADD: u16 = 0x0001;
 const EV_DELETE: u16 = 0x0002;
@@ -442,9 +453,6 @@ impl State {
             return Err(EINVAL);
         }
         let port = note.ident as u32;
-        if process.ports.is_reply(port) {
-            return Err(ENOTSUP);
-        }
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
             return Err(ENOENT);
         }
@@ -806,7 +814,7 @@ fn dispatch_changes(
     } else {
         KEVENT_FLAG_WORKQ
     };
-    if flags & required == 0 || flags & !(KEVENT_FLAG_USER | KEVENT_FLAG_WORKLOOP) != 0 {
+    if flags & required == 0 || flags & !(KEVENT_FLAG_USER | KEVENT_FLAG_WORKLOOP_ALLOWED) != 0 {
         return None;
     }
     if workloop && flags & KEVENT_FLAG_WORKQ != 0 {
@@ -821,7 +829,9 @@ fn dispatch_changes(
     if !(0..=MAX_CHANGES).contains(&nchanges) || !(0..=MAX_EVENTS).contains(&nevents) {
         return Some(Err(EINVAL));
     }
-    if frame.arguments[5] != 0 || frame.arguments[6] != 0 {
+    if (frame.arguments[5] != 0 || frame.arguments[6] != 0)
+        && flags & KEVENT_FLAG_ERROR_EVENTS == 0
+    {
         return Some(Err(ENOTSUP));
     }
     if nevents > 0 && flags & KEVENT_FLAG_ERROR_EVENTS == 0 {
