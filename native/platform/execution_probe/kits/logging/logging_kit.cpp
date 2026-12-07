@@ -152,8 +152,15 @@ void HookNSLog(void *nsFmt, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, ui
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog", "NSLog: %{public}s", text.c_str());
 }
 
+bool HookOsLogTypeEnabled(void *, uint8_t type)
+{
+    // OS_LOG_TYPE_DEFAULT=0, INFO=1, DEBUG=2, ERROR=16, FAULT=17.
+    return type == 0 || type == 16 || type == 17;
+}
+
 int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
-                    uint64_t targetOsLogErr, uint64_t targetOsLogImpl, uint64_t targetSyslog, uint64_t targetNSLog)
+                    uint64_t targetOsLogErr, uint64_t targetOsLogImpl, uint64_t targetOsLogEnabled,
+                    uint64_t targetSyslog, uint64_t targetNSLog)
 {
     if (!hdr || hdr->magic != 0xfeedfacfU) return 0;
     int patched = 0;
@@ -182,6 +189,8 @@ int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
                             replacement = reinterpret_cast<void *>(&HookOsLogErrorImpl);
                         } else if (targetOsLogImpl && stripped == targetOsLogImpl) {
                             replacement = reinterpret_cast<void *>(&HookOsLogErrorImpl);
+                        } else if (targetOsLogEnabled && stripped == targetOsLogEnabled) {
+                            replacement = reinterpret_cast<void *>(&HookOsLogTypeEnabled);
                         } else if (targetSyslog && stripped == targetSyslog) {
                             replacement = reinterpret_cast<void *>(&HookSyslog);
                         } else if (targetNSLog && stripped == targetNSLog) {
@@ -235,6 +244,8 @@ bool InstallLoggingKit(GuestSceneCalls &)
         reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_os_log_error_impl")));
     const uint64_t targetOsLogImpl = hm_pac_strip_instruction(
         reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_os_log_impl")));
+    const uint64_t targetOsLogEnabled = hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "os_log_type_enabled")));
     const uint64_t targetSyslog = hm_pac_strip_instruction(
         reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "syslog")));
     const uint64_t targetNSLog = hm_pac_strip_instruction(
@@ -251,7 +262,8 @@ bool InstallLoggingKit(GuestSceneCalls &)
             continue;
         }
         const int n = PatchGotInImage(imgHdrFn(i), imgSlideFn(i),
-            targetOsLogErr, isFlutter ? targetOsLogImpl : 0, targetSyslog, targetNSLog);
+            targetOsLogErr, isFlutter ? targetOsLogImpl : 0, isFlutter ? targetOsLogEnabled : 0,
+            targetSyslog, targetNSLog);
         if (n > 0) {
             totalPatched += n;
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosOsLog",

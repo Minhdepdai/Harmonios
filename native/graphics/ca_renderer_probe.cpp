@@ -4706,6 +4706,20 @@ extern "C" bool hm_ca_renderer_flush_metal_layers()
     void *colorSpace = Renderer().entries.colorSpaceCreateDeviceRGB();
     for (auto &f : frames) {
         if (f.layer && f.width && f.height && !f.pixels.empty() && colorSpace) {
+            const size_t rowBytes = static_cast<size_t>(f.width) * 4;
+            if (f.pixels.size() >= rowBytes * f.height && f.height > 1) {
+                // Vulkan NDC (+Y down) renders Metal (+Y up) framebuffers vertically
+                // inverted relative to top-left CGImage row order; flip rows before
+                // handing the image to CALayer.contents.
+                std::vector<uint8_t> rowBuf(rowBytes);
+                for (uint32_t y = 0; y < f.height / 2; ++y) {
+                    uint8_t *top = f.pixels.data() + static_cast<size_t>(y) * rowBytes;
+                    uint8_t *bot = f.pixels.data() + static_cast<size_t>(f.height - 1 - y) * rowBytes;
+                    std::memcpy(rowBuf.data(), top, rowBytes);
+                    std::memcpy(top, bot, rowBytes);
+                    std::memcpy(bot, rowBuf.data(), rowBytes);
+                }
+            }
             void *cfData = Renderer().cfDataCreate(nullptr, f.pixels.data(),
                 static_cast<int64_t>(f.pixels.size()));
             void *provider = cfData ? Renderer().cgDataProviderCreateWithCFData(cfData) : nullptr;

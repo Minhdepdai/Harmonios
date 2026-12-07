@@ -1230,10 +1230,40 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                             calls.callObject(rootVC, "viewDidLayoutSubviews");
                             void *fView = calls.callObject(rootVC, "view");
                             if (fView) {
+                                void *tmpLayer = calls.callObject(fView, "layer");
+                                double sc = 0.0;
+                                if (tmpLayer) {
+                                    if (auto f = reinterpret_cast<GetDoubleFn>(calls.lookup(tmpLayer, "contentsScale")))
+                                        sc = f(tmpLayer, calls.selector("contentsScale"));
+                                }
+                                if (sc > 0.0) {
+                                    if (auto f = reinterpret_cast<GetRectFn>(calls.lookup(fView, "bounds"))) {
+                                        hm::graphics::CGRect cur = f(fView, calls.selector("bounds"));
+                                        const double pw = cur.size.width * sc;
+                                        const double ph = cur.size.height * sc;
+                                        if (std::abs(pw - std::round(pw)) > 1e-3 || std::abs(ph - std::round(ph)) > 1e-3) {
+                                            // Ensure physical_width / physical_height are exact integers so
+                                            // Flutter's Shell::ShouldDiscardLayerTree never rejects frames due to
+                                            // float truncation vs rounding mismatch (e.g. 726.857 -> 726 vs 727).
+                                            using SetRectFn = void (*)(void *, void *, hm::graphics::CGRect);
+                                            const double snappedW = std::floor(pw) / sc;
+                                            const double snappedH = std::floor(ph) / sc;
+                                            hm::graphics::CGRect snappedFrame {{0.0, 0.0}, {snappedW, snappedH}};
+                                            if (auto setFr = reinterpret_cast<SetRectFn>(calls.lookup(fView, "setFrame:"))) {
+                                                setFr(fView, calls.selector("setFrame:"), snappedFrame);
+                                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                                    "Snapped FlutterView frame from %{public}.3fx%{public}.3f (phys %{public}.3fx%{public}.3f) to %{public}.3fx%{public}.3f (phys %{public}.1fx%{public}.1f) scale=%{public}.2f",
+                                                    cur.size.width, cur.size.height, pw, ph,
+                                                    snappedW, snappedH, snappedW * sc, snappedH * sc, sc);
+                                            }
+                                        }
+                                    }
+                                }
                                 if (calls.lookup(fView, "setNeedsLayout"))
                                     calls.callObject(fView, "setNeedsLayout");
                                 if (calls.lookup(fView, "layoutIfNeeded"))
                                     calls.callObject(fView, "layoutIfNeeded");
+                                calls.callObject(rootVC, "viewDidLayoutSubviews");
                             }
                             void *fLayer = fView ? calls.callObject(fView, "layer") : nullptr;
                             const char *fLayerCls = fLayer ? calls.getClassName(calls.getObjectClass(fLayer)) : nullptr;
@@ -1285,33 +1315,21 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                                 ? calls.callObject(rootVC, "splashScreenView") : nullptr;
                             const bool dispUI = calls.lookup(rootVC, "isDisplayingFlutterUI")
                                 ? (calls.callCount(rootVC, "isDisplayingFlutterUI") != 0) : false;
-                            double vpDpr = -1.0, vpW = -1.0, vpH = -1.0;
-                            if (void *vcCls = calls.getObjectClass(rootVC)) {
-                                unsigned int ivCount = 0;
-                                if (void **ivars = calls.copyIvarList ? calls.copyIvarList(vcCls, &ivCount) : nullptr) {
-                                    for (unsigned int ii = 0; ii < ivCount; ++ii) {
-                                        const char *ivName = calls.ivarGetName ? calls.ivarGetName(ivars[ii]) : nullptr;
-                                        if (ivName && std::strcmp(ivName, "_viewportMetrics") == 0) {
-                                            const ptrdiff_t off = calls.ivarGetOffset(ivars[ii]);
-                                            const auto *vals = reinterpret_cast<const double *>(
-                                                reinterpret_cast<const uint8_t *>(rootVC) + off);
-                                            vpDpr = vals[0];
-                                            vpW = vals[1];
-                                            vpH = vals[2];
-                                            break;
-                                        }
-                                    }
-                                    std::free(ivars);
-                                }
+                            const bool fvcActive = calls.lookup(rootVC, "stateIsActive")
+                                ? (calls.callCount(rootVC, "stateIsActive") != 0) : false;
+                            const bool fvcBg = calls.lookup(rootVC, "stateIsBackground")
+                                ? (calls.callCount(rootVC, "stateIsBackground") != 0) : false;
+                            if (!fvcActive && calls.lookup(rootVC, "appOrSceneBecameActive")) {
+                                calls.callObject(rootVC, "appOrSceneBecameActive");
                             }
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d engine=%{public}p engineVC=%{public}p rootVC=%{public}p gpuDisabled=%{public}d fWin=%{public}p fScr=%{public}p vp=(dpr=%{public}.2f,%{public}.1fx%{public}.1f)",
+                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p dispUI=%{public}d active=%{public}d bg=%{public}d engine=%{public}p engineVC=%{public}p rootVC=%{public}p gpuDisabled=%{public}d fWin=%{public}p fScr=%{public}p",
                                 vb.size.width, vb.size.height,
                                 fLayerCls ? fLayerCls : "nil",
                                 lb.size.width, lb.size.height,
                                 ds.width, ds.height, lScale, lDev, splash, int(dispUI),
-                                engine, engineVC, rootVC, int(gpuDisabled), fWin, fScreen,
-                                vpDpr, vpW, vpH);
+                                int(fvcActive), int(fvcBg),
+                                engine, engineVC, rootVC, int(gpuDisabled), fWin, fScreen);
                         }
                     } else {
                         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
