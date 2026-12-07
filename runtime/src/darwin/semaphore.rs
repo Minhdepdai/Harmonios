@@ -98,7 +98,7 @@ impl State {
             6
         }
     }
-    fn signal(&self, name: u32) -> u32 {
+    pub(super) fn signal(&self, name: u32) -> u32 {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pool.signals += 1;
         pool.last_signal = name;

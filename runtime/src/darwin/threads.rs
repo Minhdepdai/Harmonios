@@ -31,8 +31,8 @@ struct StartSlot(UnsafeCell<DynamicThreadStart>);
 unsafe impl Sync for StartSlot {}
 
 pub(crate) struct Objects {
-    ports: [AtomicU32; 32],
-    records: [StartSlot; 32],
+    ports: [AtomicU32; 96],
+    records: [StartSlot; 96],
 }
 
 impl Default for Objects {
@@ -99,14 +99,19 @@ impl Objects {
             return None;
         }
         for (index, slot) in self.ports.iter().enumerate() {
-            if slot
-                .compare_exchange(
-                    0,
-                    port | Self::INITIALIZING | Self::SELF_REF,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
+            let current = slot.load(Ordering::Acquire);
+            let reclaim = current == 0
+                || (current & Self::TERMINATED != 0
+                    && !process.ports.has_send(Self::name(current)));
+            if reclaim
+                && slot
+                    .compare_exchange(
+                        current,
+                        port | Self::INITIALIZING | Self::SELF_REF,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
             {
                 let mut state = state;
                 let id = process.thread_id + index as u64 + 1;
@@ -402,6 +407,32 @@ pub unsafe extern "C" fn hm_process_finish_dynamic_thread(process: *const Proces
         return;
     };
     process.thread_objects.finish(process, slot as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_finish_bsdthread(
+    process: *const Process,
+    slot: u32,
+    stack_addr: u64,
+    free_size: u64,
+    kport: u32,
+    sem: u32,
+) {
+    let Some(process) = process.as_ref() else {
+        return;
+    };
+    if sem != 0 {
+        process.semaphores.signal(sem);
+    }
+    if kport != 0 {
+        process.ports.deallocate(kport);
+    }
+    process.thread_objects.finish(process, slot as usize);
+    if stack_addr != 0 && free_size != 0 {
+        if let Some(deallocate) = process.vm_deallocate {
+            let _ = deallocate(process.host_context, stack_addr, free_size);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

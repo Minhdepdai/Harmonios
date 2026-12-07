@@ -402,6 +402,10 @@ void GuestWorkers::RunDynamic() {
 
             workerParked = false; caughtSignal = 0; trapCount = 0; cancelledByScheduler = false;
             dynamicNormalExit = false;
+            dynamicExitStackAddr = 0;
+            dynamicExitFreeSize = 0;
+            dynamicExitKport = 0;
+            dynamicExitSem = 0;
             dynamicSyscallLogCount = 0;
             faultPc = faultAddress = faultLr = 0; lastSyscall = 0; unsupportedDarwinCall = false;
             faultFrameCount=0;std::fill(std::begin(faultArguments),std::end(faultArguments),0);
@@ -429,7 +433,15 @@ void GuestWorkers::RunDynamic() {
             GuestWaitEnter();
             activeProbe = nullptr;
             const bool normalExit = dynamicNormalExit;
+            const uint64_t exitStackAddr = dynamicExitStackAddr;
+            const uint64_t exitFreeSize = dynamicExitFreeSize;
+            const uint32_t exitKport = dynamicExitKport;
+            const uint32_t exitSem = dynamicExitSem;
             dynamicNormalExit = false;
+            dynamicExitStackAddr = 0;
+            dynamicExitFreeSize = 0;
+            dynamicExitKport = 0;
+            dynamicExitSem = 0;
             if (!normalExit && !stopping.load(std::memory_order_acquire)) {
                 const bool startupFault =
                     !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
@@ -482,7 +494,12 @@ void GuestWorkers::RunDynamic() {
                         "Retired startup dynamic worker slot=%{public}u; root remains live", slot);
                 }
             }
-            hm_process_finish_dynamic_thread(process, slot);
+            if (normalExit) {
+                hm_process_finish_bsdthread(process, slot, exitStackAddr,
+                    exitFreeSize, exitKport, exitSem);
+            } else {
+                hm_process_finish_dynamic_thread(process, slot);
+            }
             GuestWaitLeave();
         }
         activeProbe = nullptr;

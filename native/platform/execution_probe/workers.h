@@ -16,8 +16,8 @@ struct GuestWorkers {
         std::string diagnostics;
         std::thread host;
     } workers[8];
-    static constexpr uint32_t DynamicSlots = 32;
-    static constexpr size_t DynamicHostCount = 32;
+    static constexpr uint32_t DynamicSlots = 96;
+    static constexpr size_t DynamicHostCount = 96;
     std::thread dynamicHosts[DynamicHostCount];
     std::mutex dynamicMutex;
     uint64_t dynamicCalls = 0;

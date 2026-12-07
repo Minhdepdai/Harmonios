@@ -625,9 +625,14 @@ bool DispatchDarwinTrap(int number, void *context)
         }
     }
     if (dynamicGuest && frame.number == 361) {
-        // __bsdthread_terminate never returns on success. Leave through the
-        // dynamic runner's guarded exit and let finish/detach reclaim it.
+        // __bsdthread_terminate(stackaddr, freesize, kport, sem) never returns
+        // on success. Record cleanup args and leave through the guarded exit
+        // onto the host stack so kport, sem, thread slot, and stack VM are freed.
         dynamicNormalExit = true;
+        dynamicExitStackAddr = frame.arguments[0];
+        dynamicExitFreeSize = frame.arguments[1];
+        dynamicExitKport = static_cast<uint32_t>(frame.arguments[2]);
+        dynamicExitSem = static_cast<uint32_t>(frame.arguments[3]);
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Dynamic normal bsdthread exit");
         if (activeProbe) siglongjmp(*activeProbe, 1);
         return false;

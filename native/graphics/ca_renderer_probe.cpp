@@ -1176,6 +1176,8 @@ bool DeviceSupportsFeatureSet(void *, void *, uint64_t featureSet)
 void *DeviceNewDepthStencil(void *self, void *, void *descriptor);
 void *DeviceNewLibraryURL(void *self, void *, void *url, void **error);
 void *DeviceNewLibraryData(void *self, void *, void *data, void **error);
+void *DeviceNewLibrarySource(void *self, void *, void *source, void *options, void **error);
+void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options, void *completionHandler);
 void *DeviceNewDefaultLibrary(void *self, void *);
 void *DeviceNewRenderPipeline(void *self, void *, void *descriptor, void **error);
 void DeviceNewRenderPipelineAsync(void *self, void *, void *descriptor, void *completionHandler);
@@ -1392,6 +1394,9 @@ bool EnsureFacades()
         {"newLibraryWithURL:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
         {"newLibraryWithFile:error:", reinterpret_cast<void *>(&DeviceNewLibraryURL), "@32@0:8@16^@24"},
         {"newLibraryWithData:error:", reinterpret_cast<void *>(&DeviceNewLibraryData), "@32@0:8@16^@24"},
+        {"newLibraryWithSource:options:error:", reinterpret_cast<void *>(&DeviceNewLibrarySource), "@40@0:8@16@24^@32"},
+        {"newLibraryWithSource:options:completionHandler:",
+            reinterpret_cast<void *>(&DeviceNewLibrarySourceAsync), "v40@0:8@16@24@?32"},
         {"newDefaultLibrary", reinterpret_cast<void *>(&DeviceNewDefaultLibrary), "@16@0:8"},
         {"newDefaultLibraryWithBundle:error:", reinterpret_cast<void *>(&DeviceNewDefaultLibrary), "@32@0:8@16^@24"},
         {"newBufferWithLength:options:", reinterpret_cast<void *>(&DeviceNewBufferLength), "@32@0:8Q16Q24"},
@@ -2592,6 +2597,33 @@ void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
     if (!pso && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 1);
     InvokeMetalBlock3(completionHandler, pso, nullptr, err);
     if (pso) CallVoid(pso, "release");
+}
+
+void *DeviceNewLibrarySource(void *, void *, void *source, void *, void **error)
+{
+    static std::atomic<unsigned> srcLogs {0};
+    if (srcLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        const char *utf8 = source ? reinterpret_cast<const char *>(CallObject(source, "UTF8String")) : nullptr;
+        const size_t len = utf8 ? std::strlen(utf8) : 0;
+#if HM_CA_HAS_HILOG
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+            "MTLDevice newLibraryWithSource unsupported (MSL runtime compiler not present) len=%{public}zu preview=%.120{public}s",
+            len, utf8 ? utf8 : "(nil)");
+#else
+        (void)len;
+#endif
+    }
+    if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    return nullptr;
+}
+
+void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options, void *completionHandler)
+{
+    void *err = nullptr;
+    void *lib = DeviceNewLibrarySource(self, nullptr, source, options, &err);
+    if (!lib && !err) err = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+    InvokeMetalBlock2(completionHandler, lib, err);
+    if (lib) CallVoid(lib, "release");
 }
 
 void DeviceNewComputePipelineOptionsAsync(void *, void *, void *, uint64_t, void *completionHandler)
