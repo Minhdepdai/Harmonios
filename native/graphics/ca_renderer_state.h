@@ -175,6 +175,9 @@ struct MetalDrawableEntry {
     uint64_t pixelFormat = 80;
     uint64_t drawableId = 0;
     bool presented = false;
+    void *associatedSkiaSurface = nullptr;
+    bool waitingForCompletion = false;
+    double presentedTime = 0.0;
 };
 
 struct PendingMetalLayerFrame {

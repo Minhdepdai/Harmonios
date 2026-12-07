@@ -486,7 +486,7 @@ bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusP
 }
 
 void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphics::CGRect &frame,
-    double radius, float r, float g, float b, float a, bool darkMode, float tintStrength)
+    double radius, float r, float g, float b, float a, bool darkMode, float tintStrength, bool isPressed = false)
 {
     using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
     using SetDouble = void (*)(void *, void *, double);
@@ -506,11 +506,12 @@ void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphic
     // Use real GPU Vulkan Liquid Glass SDF shader (blur + rim refraction + specular highlight)
     // when the pill is attached to the window; fall back to flat tint only if unattached.
     // Compact dark circular icon pills (e.g. Calculator top-bar buttons) have no specular
-    // rim lighting on native iOS 26 (flags=1); other SDF buttons use a subtle rim (flags=2).
+    // rim lighting on native iOS 26 (flags=1); other SDF buttons use a luminous rim (flags=2),
+    // boosted to flags=8 when pressed/interactive.
     const bool isFlatDarkIcon = darkMode && frame.size.width <= 58.0 && frame.size.height <= 58.0 &&
         std::fabs(frame.size.width - frame.size.height) <= 4.0 &&
         r < 0.28f && g < 0.28f && b < 0.28f;
-    const uint32_t glassFlags = isFlatDarkIcon ? 1u : 2u;
+    const uint32_t glassFlags = isFlatDarkIcon ? 1u : (isPressed ? 8u : 2u);
     if (InstallGpuGlassSentinel(calls, pill, radius, 1 /* Liquid Glass */, r, g, b, a, darkMode, glassFlags)) {
         return;
     }
@@ -531,6 +532,26 @@ void StyleLayerAsGlassPill(GuestSceneCalls &calls, void *pill, const hm::graphic
     }
 }
 
+static bool IsLayerDarkMode(GuestSceneCalls &calls, void *layer)
+{
+    void *cur = layer;
+    for (int d = 0; cur && d < 16; ++d) {
+        if (void *del = calls.callObject(cur, "delegate")) {
+            if (calls.lookup(del, "traitCollection")) {
+                if (void *tc = calls.callObject(del, "traitCollection")) {
+                    if (calls.lookup(tc, "userInterfaceStyle")) {
+                        const long style = static_cast<long>(calls.callCount(tc, "userInterfaceStyle"));
+                        if (style == 1) return false;
+                        if (style == 2) return true;
+                    }
+                }
+            }
+        }
+        cur = calls.callObject(cur, "superlayer");
+    }
+    return CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+}
+
 void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
 {
     struct GlassPill {
@@ -538,13 +559,14 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         double radius = 0.0;
         float r = 0, g = 0, b = 0, a = 1.0f;
         float maxTintA = 0.0f;
+        bool isPressed = false;
     };
     struct TintGroup {
         GlassRGBA tint {};
         std::vector<hm::graphics::CGRect> rects;
     };
 
-    const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+    const bool darkMode = IsLayerDarkMode(calls, sdfHost);
     const float baseR = darkMode ? 0.165f : 0.955f;
     const float baseG = darkMode ? 0.165f : 0.955f;
     const float baseB = darkMode ? 0.175f : 0.970f;
@@ -560,7 +582,13 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
     using ConvertRect = hm::graphics::CGRect (*)(void *, void *, hm::graphics::CGRect, void *);
     const auto getHostBounds = reinterpret_cast<GetRect>(calls.lookup(sdfHost, "bounds"));
     const hm::graphics::CGRect hostBounds = getHostBounds ? getHostBounds(sdfHost, calls.selector("bounds")) : hm::graphics::CGRect{};
-    const auto collectElements = [&](auto &self, void *node, std::vector<std::pair<hm::graphics::CGRect, double>> &out) -> void {
+    static const char kSdfRestSizeKey = 0;
+    struct CollectedElem {
+        hm::graphics::CGRect frame {};
+        double radius = 0.0;
+        bool isPressed = false;
+    };
+    const auto collectElements = [&](auto &self, void *node, std::vector<CollectedElem> &out) -> void {
         if (!node) return;
         const char *cls = calls.getClassName(calls.getObjectClass(node));
         if (cls && std::strcmp(cls, "CASDFElementLayer") == 0) {
@@ -577,10 +605,43 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                 } else if (getF) {
                     f = getF(node, calls.selector("frame"));
                 }
-                const double rad = getR ? getR(node, calls.selector("cornerRadius")) : 0.0;
+                double rad = getR ? getR(node, calls.selector("cornerRadius")) : 0.0;
                 if (std::isfinite(f.origin.x) && std::isfinite(f.origin.y) &&
                     f.size.width > 1.0 && f.size.height > 1.0) {
-                    out.emplace_back(f, rad);
+                    // Track rest size per CASDFElementLayer and clamp interactive drag
+                    // expansion to a subtle Apple-like 1.06x lift instead of ballooning
+                    // into neighboring buttons.
+                    struct RestSize { double w; double h; };
+                    RestSize rest {f.size.width, f.size.height};
+                    bool isPressed = false;
+                    if (void *rd = GetAssociatedObj(node, &kSdfRestSizeKey)) {
+                        if (ReadNSDataBytes(calls, rd, &rest, sizeof(rest)) && rest.w > 1.0 && rest.h > 1.0) {
+                            const double sw = f.size.width / rest.w;
+                            const double sh = f.size.height / rest.h;
+                            if (sw > 1.015 || sh > 1.015) {
+                                isPressed = true;
+                                const double maxScale = 1.06;
+                                const double cx = f.origin.x + f.size.width * 0.5;
+                                const double cy = f.origin.y + f.size.height * 0.5;
+                                if (sw > maxScale) f.size.width = rest.w * maxScale;
+                                if (sh > maxScale) f.size.height = rest.h * maxScale;
+                                f.origin.x = cx - f.size.width * 0.5;
+                                f.origin.y = cy - f.size.height * 0.5;
+                            } else if (sw < 0.99 || sh < 0.99) {
+                                rest = {f.size.width, f.size.height};
+                                if (void *nd = MakeNSDataCopy(calls, &rest, sizeof(rest)))
+                                    SetAssociatedObj(node, &kSdfRestSizeKey, nd, 1);
+                            }
+                        }
+                    } else {
+                        if (void *nd = MakeNSDataCopy(calls, &rest, sizeof(rest)))
+                            SetAssociatedObj(node, &kSdfRestSizeKey, nd, 1);
+                    }
+                    // Keep circular pills perfectly circular even when scaled.
+                    if (rad > 0.0 && std::fabs(rest.w - rest.h) <= 2.0 && rad >= rest.w * 0.45) {
+                        rad = std::min(f.size.width, f.size.height) * 0.5;
+                    }
+                    out.push_back(CollectedElem{f, rad, isPressed});
                 }
             }
             return;
@@ -670,18 +731,18 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             }
 
             if (kind == 1) {
-                std::vector<std::pair<hm::graphics::CGRect, double>> elems;
+                std::vector<CollectedElem> elems;
                 collectElements(collectElements, node, elems);
-                for (const auto &[f, rad] : elems) {
-                    pills.push_back(GlassPill{f, rad, baseR, baseG, baseB, baseA, 0.0f});
+                for (const auto &el : elems) {
+                    pills.push_back(GlassPill{el.frame, el.radius, baseR, baseG, baseB, baseA, 0.0f, el.isPressed});
                 }
             } else if (kind == 2 && hasSavedTint && savedTint.a > 0.005f) {
-                std::vector<std::pair<hm::graphics::CGRect, double>> elems;
+                std::vector<CollectedElem> elems;
                 collectElements(collectElements, node, elems);
                 if (!elems.empty()) {
                     TintGroup tg;
                     tg.tint = savedTint;
-                    for (const auto &[f, rad] : elems) tg.rects.push_back(f);
+                    for (const auto &el : elems) tg.rects.push_back(el.frame);
                     tintGroups.push_back(std::move(tg));
                 }
             }
@@ -754,7 +815,8 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         mix(static_cast<uint64_t>(std::lround(p.r * 255.0f)) |
             (static_cast<uint64_t>(std::lround(p.g * 255.0f)) << 8) |
             (static_cast<uint64_t>(std::lround(p.b * 255.0f)) << 16) |
-            (static_cast<uint64_t>(std::lround(p.a * 255.0f)) << 24));
+            (static_cast<uint64_t>(std::lround(p.a * 255.0f)) << 24) |
+            (p.isPressed ? (1ULL << 32) : 0ULL));
     }
 
     void *sdfParent = calls.callObject(sdfHost, "superlayer");
@@ -821,7 +883,7 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                     const bool isFlatDarkIcon = darkMode && p.frame.size.width <= 58.0 && p.frame.size.height <= 58.0 &&
                         std::fabs(p.frame.size.width - p.frame.size.height) <= 4.0 &&
                         p.r < 0.28f && p.g < 0.28f && p.b < 0.28f;
-                    const uint32_t glassFlags = isFlatDarkIcon ? 1u : 2u;
+                    const uint32_t glassFlags = isFlatDarkIcon ? 1u : (p.isPressed ? 8u : 2u);
                     InstallGpuGlassSentinel(calls, pillLayer, p.radius, 1 /* Liquid Glass */, p.r, p.g, p.b, p.a, darkMode, glassFlags);
                 }
             }
@@ -876,7 +938,7 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         void *pillLayer = calls.callObjects(curSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
         if (!pillLayer) continue;
         const auto &p = pills[i];
-        StyleLayerAsGlassPill(calls, pillLayer, p.frame, p.radius, p.r, p.g, p.b, p.a, darkMode, p.maxTintA);
+        StyleLayerAsGlassPill(calls, pillLayer, p.frame, p.radius, p.r, p.g, p.b, p.a, darkMode, p.maxTintA, p.isPressed);
     }
     if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
         SetAssociatedObj(sdfHost, &kGlassProxyHashKey, hd, 1);
@@ -1004,7 +1066,7 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 return;
             }
         }
-        const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+        const bool darkMode = IsLayerDarkMode(calls, layer);
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
         const bool hasMat = ExtractColorMatrixFromFilters(calls, calls.callObject(layer, "filters"), mat, hasGlassBg, hasVib);
@@ -1141,6 +1203,46 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     if (calls.callObject(layer, "compositingFilter"))
         calls.callObjects(layer, "setCompositingFilter:", nullptr);
 
+    // Fix SwiftUI interactive glass button press highlight (unmasked opaque white UIView
+    // CALayer with cornerRadius=0, contents=nil, sublayers=0 that normally relies on a
+    // neutralized CASDFLayer destIn mask): clip to a circle and soften to a translucent
+    // Liquid Glass press glow so circular buttons never turn into opaque white squares.
+    if (!calls.callCount(layer, "isHidden") &&
+        layerClass && std::strcmp(layerClass, "CALayer") == 0 &&
+        delegateClass && std::strcmp(delegateClass, "UIView") == 0 &&
+        !calls.callObject(layer, "contents") && !calls.callObject(layer, "mask")) {
+        void *subs = calls.callObject(layer, "sublayers");
+        if (!subs || calls.callCount(subs, "count") == 0) {
+            void *bg = calls.callObject(layer, "backgroundColor");
+            float br = 0, bgc = 0, bb = 0, ba = 0;
+            if (bg && ReadCGColorRGBA(bg, br, bgc, bb, ba) &&
+                br > 0.90f && bgc > 0.90f && bb > 0.90f && ba > 0.50f) {
+                using GetRect = hm::graphics::CGRect (*)(void *, void *);
+                using GetDouble = double (*)(void *, void *);
+                using SetDouble = void (*)(void *, void *, double);
+                const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+                const auto getR = reinterpret_cast<GetDouble>(calls.lookup(layer, "cornerRadius"));
+                const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+                const double rad = getR ? getR(layer, calls.selector("cornerRadius")) : 0.0;
+                if (rad < 2.0 && b.size.width >= 40.0 && b.size.width <= 130.0 &&
+                    b.size.height >= 40.0 && b.size.height <= 130.0 &&
+                    std::fabs(b.size.width - b.size.height) <= 12.0) {
+                    WithoutLayerActions actions(calls);
+                    if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                        setR(layer, calls.selector("setCornerRadius:"), std::min(b.size.width, b.size.height) * 0.5);
+                    if (calls.lookup(layer, "setMasksToBounds:"))
+                        calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+                    const bool dark = IsLayerDarkMode(calls, layer);
+                    if (void *softWhite = CreateSRGBColor(1.0f, 1.0f, 1.0f, dark ? 0.22f : 0.28f)) {
+                        calls.callObjects(layer, "setBackgroundColor:", softWhite);
+                        if (const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease")))
+                            rel(softWhite);
+                    }
+                }
+            }
+        }
+    }
+
     // In iOS 26/27 Liquid Glass, UISwitch, UISegmentedControl, and UITabBar
     // use _UILiquidLensView as their pill thumb/selection lens. Keep UISwitch
     // knobs crisp opaque white, while styling non-switch lenses (e.g.
@@ -1173,7 +1275,7 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             }
             WithoutLayerActions actions(calls);
             const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
-            const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+            const bool darkMode = IsLayerDarkMode(calls, layer);
             float bgR = 1.0f, bgG = 1.0f, bgB = 1.0f, bgA = 0.98f;
             if (isSwitchThumb) {
                 bgR = 1.0f; bgG = 1.0f; bgB = 1.0f; bgA = 0.98f;
@@ -1220,7 +1322,7 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
         const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
         if (b.size.width > 40.0 && b.size.height > 40.0 && b.size.height <= 80.0) {
-            const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+            const bool darkMode = IsLayerDarkMode(calls, layer);
             const double rad = std::min(b.size.width, b.size.height) * 0.5;
             WithoutLayerActions actions(calls);
             if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
@@ -1391,7 +1493,7 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     if (delegateClass && std::strcmp(delegateClass, "_UIContextMenuListView") == 0 &&
             layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
         WithoutLayerActions actions(calls);
-        const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+        const bool darkMode = IsLayerDarkMode(calls, layer);
         using SetDouble = void (*)(void *, void *, double);
         if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
             setR(layer, calls.selector("setCornerRadius:"), 26.0);

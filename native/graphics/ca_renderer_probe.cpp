@@ -311,6 +311,8 @@ int32_t hm_metal_objc_blit_generate_mipmaps(uint64_t encoder, uint64_t texture);
 bool hm_metal_objc_device_supports_family(uint64_t device, int64_t family);
 int32_t hm_metal_objc_glass_render(uint64_t device, uint64_t queue, uint64_t target_texture,
     uint64_t prev_cmd, uint64_t next_cmd, const HmGlassDescriptor *desc, uint64_t blur_epoch);
+int32_t hm_metal_objc_glass_render_batch(uint64_t device, uint64_t queue, uint64_t target_texture,
+    uint64_t prev_cmd, uint64_t next_cmd, const HmGlassDescriptor *descs, size_t count, uint64_t blur_epoch);
 }
 
 namespace {
@@ -354,6 +356,8 @@ struct GlassEncoderState {
     bool hasFrontFace = false;
     float blendColor[4] {};
     bool hasBlendColor = false;
+    std::vector<HmGlassDescriptor> pendingGlass {};
+    uint64_t pendingGlassEpoch = 0;
 };
 
 std::mutex gGlassMutex;
@@ -388,6 +392,7 @@ static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, u
     return 0;
 }
 
+static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder);
 static bool TryRunInlineGlassDraw(void *encoderFacade);
 
 
@@ -4033,6 +4038,7 @@ void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t st
 
 void EncoderEnd(void *self, void *)
 {
+    const bool flushedAtEnd = FlushPendingGlassBatch(self, /*reopenEncoder=*/false);
     {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         gGlassEncoders.erase(self);
@@ -4041,6 +4047,10 @@ void EncoderEnd(void *self, void *)
     // encoder on both success and failure, so dealloc must not release it again.
     uint64_t snapshot = 0;
     const uint64_t encoder = TakeHandle(self, FacadeKind::RenderEncoder, &snapshot);
+    if (flushedAtEnd) {
+        if (snapshot) hm_metal_objc_texture_release(snapshot);
+        return;
+    }
     if (!encoder) {
         t_facadeError = "endEncoding called on an ended or invalid render encoder";
         Log("ERROR", t_facadeError);
@@ -4179,25 +4189,19 @@ void EncoderDrawIndexedBaseVertex(void *self, void *, uint64_t primitive, uint64
     }
 }
 
-static bool TryRunInlineGlassDraw(void *encoderFacade)
+static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
 {
     GlassEncoderState stCopy {};
-    HmGlassDescriptor desc {};
+    std::vector<HmGlassDescriptor> batch;
     uint64_t blurEpoch = 0;
     {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         auto it = gGlassEncoders.find(encoderFacade);
-        if (it == gGlassEncoders.end()) return false;
-        if (it->second.boundGlassId == 0) {
-            it->second.nonGlassDraws++;
-            return false;
-        }
-        desc = gGlassTable[it->second.boundGlassId];
-        blurEpoch = (gGlassFrameEpoch.load(std::memory_order_relaxed) << 24) |
-            (it->second.nonGlassDraws & 0xFFFFFFULL);
+        if (it == gGlassEncoders.end() || it->second.pendingGlass.empty()) return false;
+        batch.swap(it->second.pendingGlass);
+        blurEpoch = it->second.pendingGlassEpoch;
         stCopy = it->second;
     }
-    if (desc.width <= 1.0f || desc.height <= 1.0f) return true;
 
     // Resolve old encoder, command buffer, queue, and device handles.
     uint64_t oldEncHandle = 0, oldCmdHandle = 0, queueHandle = 0, deviceHandle = 0;
@@ -4226,16 +4230,17 @@ static bool TryRunInlineGlassDraw(void *encoderFacade)
     const uint64_t newCmdHandle = hm_metal_objc_queue_command_buffer(queueHandle);
     if (!newCmdHandle) return false;
 
-    // 2. Run inline GPU Vulkan Dual-Kawase blur + Frosted/Liquid Glass SDF pass.
-    const int32_t rc = hm_metal_objc_glass_render(deviceHandle, queueHandle,
-        stCopy.targetTexture, oldCmdHandle, newCmdHandle, &desc, blurEpoch);
+    // 2. Run inline GPU Vulkan Dual-Kawase blur + batched Frosted/Liquid Glass SDF pass.
+    const int32_t rc = hm_metal_objc_glass_render_batch(deviceHandle, queueHandle,
+        stCopy.targetTexture, oldCmdHandle, newCmdHandle, batch.data(), batch.size(), blurEpoch);
     if (rc != 0) {
         static std::atomic<unsigned> errLogs {0};
         const unsigned n = errLogs.fetch_add(1, std::memory_order_relaxed);
         if (n < 4 || (n % 60) == 0) {
 #if HM_CA_HAS_HILOG
             OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosGlass",
-                "GPU glass FAILED n=%{public}u err=%{public}s", n, BridgeError().c_str());
+                "GPU glass batch FAILED n=%{public}u count=%{public}zu err=%{public}s",
+                n, batch.size(), BridgeError().c_str());
 #endif
         }
     } else {
@@ -4244,12 +4249,21 @@ static bool TryRunInlineGlassDraw(void *encoderFacade)
         if (n < 4 || n == 60 || n == 120) {
 #if HM_CA_HAS_HILOG
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGlass",
-                "GPU glass OK n=%{public}u kind=%{public}u rect=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f) r=%{public}.1f dark=%{public}u",
-                n, desc.kind, desc.x, desc.y, desc.width, desc.height, desc.corner_radius, desc.dark_mode);
+                "GPU glass batch OK n=%{public}u count=%{public}zu kind=%{public}u first=(%{public}.0f,%{public}.0f %{public}.0fx%{public}.0f)",
+                n, batch.size(), batch[0].kind, batch[0].x, batch[0].y, batch[0].width, batch[0].height);
 #endif
         }
     }
     hm_metal_objc_command_buffer_release(oldCmdHandle);
+
+    if (!reopenEncoder) {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (auto cf = Renderer().handles.find(cmdFacade); cf != Renderer().handles.end())
+            cf->second.handle = newCmdHandle;
+        if (auto ef = Renderer().handles.find(encoderFacade); ef != Renderer().handles.end())
+            ef->second.handle = 0;
+        return true;
+    }
 
     // 3. Open continuation Metal render encoder with MTLLoadActionLoad and swap handles.
     const uint64_t newEncHandle = hm_metal_objc_command_buffer_render_encoder_ex(
@@ -4302,6 +4316,34 @@ static bool TryRunInlineGlassDraw(void *encoderFacade)
             stCopy.blendColor[0], stCopy.blendColor[1], stCopy.blendColor[2], stCopy.blendColor[3]);
     }
     return true;
+}
+
+static bool TryRunInlineGlassDraw(void *encoderFacade)
+{
+    bool needFlushBeforeNonGlass = false;
+    {
+        std::lock_guard<std::mutex> glock(gGlassMutex);
+        auto it = gGlassEncoders.find(encoderFacade);
+        if (it == gGlassEncoders.end()) return false;
+        if (it->second.boundGlassId != 0) {
+            const HmGlassDescriptor desc = gGlassTable[it->second.boundGlassId];
+            if (desc.width > 1.0f && desc.height > 1.0f) {
+                if (it->second.pendingGlass.empty()) {
+                    // Reuse one full-screen Dual-Kawase backdrop blur per frame across
+                    // all glass batches to keep 60-120 FPS even with interleaved glass pills.
+                    it->second.pendingGlassEpoch = gGlassFrameEpoch.load(std::memory_order_relaxed);
+                }
+                it->second.pendingGlass.push_back(desc);
+            }
+            return true;
+        }
+        needFlushBeforeNonGlass = !it->second.pendingGlass.empty();
+        it->second.nonGlassDraws++;
+    }
+    if (needFlushBeforeNonGlass) {
+        FlushPendingGlassBatch(encoderFacade, /*reopenEncoder=*/true);
+    }
+    return false;
 }
 
 void BlitSetLabel(void *self, void *, void *label)
@@ -4529,6 +4571,69 @@ void DrawableFlutterPrepareForPresent(void *, void *, void *)
 {
 }
 
+void *DrawableAssociatedSkiaSurface(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    return it != Renderer().metalDrawables.end() ? it->second.associatedSkiaSurface : nullptr;
+}
+
+void DrawableSetAssociatedSkiaSurface(void *self, void *, void *surface)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    if (it != Renderer().metalDrawables.end()) {
+        it->second.associatedSkiaSurface = surface;
+    }
+}
+
+CGSize DrawableTextureSize(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    if (it == Renderer().metalDrawables.end()) return CGSize {0.0, 0.0};
+    return CGSize {static_cast<double>(it->second.width), static_cast<double>(it->second.height)};
+}
+
+void *DrawableSurface(void *, void *)
+{
+    return nullptr;
+}
+
+bool DrawableIsWaitingForCompletion(void *self, void *)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    return it != Renderer().metalDrawables.end() ? it->second.waitingForCompletion : false;
+}
+
+void DrawableSetIsWaitingForCompletion(void *self, void *, bool waiting)
+{
+    bool becameReady = false;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        auto it = Renderer().metalDrawables.find(self);
+        if (it != Renderer().metalDrawables.end()) {
+            becameReady = it->second.waitingForCompletion && !waiting;
+            it->second.waitingForCompletion = waiting;
+        }
+    }
+    if (becameReady) PresentMetalDrawable(self);
+}
+
+void DrawableSetPresentedTime(void *self, void *, double t)
+{
+    std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+    auto it = Renderer().metalDrawables.find(self);
+    if (it != Renderer().metalDrawables.end()) {
+        it->second.presentedTime = t;
+    }
+}
+
+void DrawableDispose(void *, void *)
+{
+}
+
 bool RegisterDefaultDevice(std::string &error);
 bool EnsureScene1EntryPoints();
 
@@ -4630,6 +4735,15 @@ void EnsureMetalLayerBridge()
             {"presentAtTime:", reinterpret_cast<void *>(&DrawablePresentAtTime), "v24@0:8d16"},
             {"presentAfterMinimumDuration:", reinterpret_cast<void *>(&DrawablePresentAfterMinDuration), "v24@0:8d16"},
             {"flutterPrepareForPresent:", reinterpret_cast<void *>(&DrawableFlutterPrepareForPresent), "v24@0:8@16"},
+            {"associatedSkiaSurface", reinterpret_cast<void *>(&DrawableAssociatedSkiaSurface), "@16@0:8"},
+            {"setAssociatedSkiaSurface:", reinterpret_cast<void *>(&DrawableSetAssociatedSkiaSurface), "v24@0:8@16"},
+            {"drawableTexture", reinterpret_cast<void *>(&DrawableTexture), "@16@0:8"},
+            {"textureSize", reinterpret_cast<void *>(&DrawableTextureSize), "{CGSize=dd}16@0:8"},
+            {"surface", reinterpret_cast<void *>(&DrawableSurface), "^v16@0:8"},
+            {"isWaitingForCommandBufferCompletion", reinterpret_cast<void *>(&DrawableIsWaitingForCompletion), "B16@0:8"},
+            {"setIsWaitingForCommandBufferCompletion:", reinterpret_cast<void *>(&DrawableSetIsWaitingForCompletion), "v20@0:8B16"},
+            {"setPresentedTime:", reinterpret_cast<void *>(&DrawableSetPresentedTime), "v24@0:8d16"},
+            {"dispose", reinterpret_cast<void *>(&DrawableDispose), "v16@0:8"},
             {"dealloc", reinterpret_cast<void *>(&DrawableDealloc), "v16@0:8"},
         };
         if (!AddMethods(drawableCls, drawableMethods, std::size(drawableMethods))) return;

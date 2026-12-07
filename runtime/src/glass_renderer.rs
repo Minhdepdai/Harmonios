@@ -533,19 +533,19 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let c_blur_min = b.const_f32(t_f32, 0.68);
     let c_blur_span = b.const_f32(t_f32, 0.28);
     let c_lg_tint_clear = b.const_f32(t_f32, 0.28);
-    let c_lg_tint_solid = b.const_f32(t_f32, 0.88);
-    let c_bezel_w = b.const_f32(t_f32, 2.2);
+    let c_lg_tint_solid = b.const_f32(t_f32, 0.80);
+    let c_bezel_w = b.const_f32(t_f32, 3.6);
     let c_diag = b.const_f32(t_f32, 0.70710678);
     let c_ndiag = b.const_f32(t_f32, -0.70710678);
     let c_light_tl = b.const_composite(t_v2, &[c_ndiag, c_ndiag]);
     let c_light_br = b.const_composite(t_v2, &[c_diag, c_diag]);
-    let c_spec_l1_lt = b.const_f32(t_f32, 0.46);
-    let c_spec_l1_dk = b.const_f32(t_f32, 0.26);
-    let c_spec_l2_lt = b.const_f32(t_f32, 0.20);
-    let c_spec_l2_dk = b.const_f32(t_f32, 0.11);
-    let c_spec_amb_lt = b.const_f32(t_f32, 0.11);
-    let c_spec_amb_dk = b.const_f32(t_f32, 0.05);
-    let c_sheen_k = b.const_f32(t_f32, 0.035);
+    let c_spec_l1_lt = b.const_f32(t_f32, 0.54);
+    let c_spec_l1_dk = b.const_f32(t_f32, 0.44);
+    let c_spec_l2_lt = b.const_f32(t_f32, 0.26);
+    let c_spec_l2_dk = b.const_f32(t_f32, 0.22);
+    let c_spec_amb_lt = b.const_f32(t_f32, 0.14);
+    let c_spec_amb_dk = b.const_f32(t_f32, 0.09);
+    let c_sheen_k = b.const_f32(t_f32, 0.065);
     let c_frost_edge_k = b.const_f32(t_f32, 0.65);
     let c_frost_rim_lt = b.const_f32(t_f32, 0.10);
     let c_frost_rim_dk = b.const_f32(t_f32, 0.05);
@@ -830,7 +830,7 @@ struct RingSlot {
     in_use: bool,
 }
 
-const RING_SIZE: usize = 24;
+const RING_SIZE: usize = 32;
 
 #[allow(dead_code)]
 struct GlassVkState {
@@ -1420,15 +1420,18 @@ impl GlassVkState {
         Ok(())
     }
 
-    fn render(
+    fn render_batch(
         &mut self,
         queue: &CommandQueue,
         target: &Texture,
         prev_cmd: &CommandBuffer,
         next_cmd: &CommandBuffer,
-        desc: &HmGlassDescriptor,
+        descs: &[HmGlassDescriptor],
         blur_epoch: u64,
     ) -> Result<(), String> {
+        if descs.is_empty() {
+            return Ok(());
+        }
         let src_image = unsafe { target.vk_image() }
             .ok_or_else(|| "glass target texture has no VkImage".to_owned())?;
         let w = u32::try_from(target.width()).map_err(|_| "width overflow")?;
@@ -1694,25 +1697,38 @@ impl GlassVkState {
                 );
             }
 
-            // Glass Composite Pass directly onto src_image (scissor-clipped to glass rect!)
-            let x0 = (desc.x.floor() as i32 - 2).clamp(0, w as i32);
-            let y0 = (desc.y.floor() as i32 - 2).clamp(0, h as i32);
-            let x1 = ((desc.x + desc.width).ceil() as i32 + 2).clamp(x0, w as i32);
-            let y1 = ((desc.y + desc.height).ceil() as i32 + 2).clamp(y0, h as i32);
-            let sw = (x1 - x0) as u32;
-            let sh = (y1 - y0) as u32;
+            // Batched Glass Composite Pass directly onto src_image: compute union
+            // render_area across all descriptors and draw every pill in ONE render pass!
+            let mut ux0 = w as i32;
+            let mut uy0 = h as i32;
+            let mut ux1 = 0i32;
+            let mut uy1 = 0i32;
+            for desc in descs {
+                let x0 = (desc.x.floor() as i32 - 2).clamp(0, w as i32);
+                let y0 = (desc.y.floor() as i32 - 2).clamp(0, h as i32);
+                let x1 = ((desc.x + desc.width).ceil() as i32 + 2).clamp(x0, w as i32);
+                let y1 = ((desc.y + desc.height).ceil() as i32 + 2).clamp(y0, h as i32);
+                if x1 > x0 && y1 > y0 {
+                    ux0 = ux0.min(x0);
+                    uy0 = uy0.min(y0);
+                    ux1 = ux1.max(x1);
+                    uy1 = uy1.max(y1);
+                }
+            }
+            let usw = (ux1 - ux0).max(0) as u32;
+            let ush = (uy1 - uy0).max(0) as u32;
 
-            if sw > 0 && sh > 0 {
-                let area = vk::Rect2D {
-                    offset: vk::Offset2D { x: x0, y: y0 },
-                    extent: vk::Extent2D { width: sw, height: sh },
+            if usw > 0 && ush > 0 {
+                let union_area = vk::Rect2D {
+                    offset: vk::Offset2D { x: ux0, y: uy0 },
+                    extent: vk::Extent2D { width: usw, height: ush },
                 };
                 self.vk_device.cmd_begin_render_pass(
                     cmd,
                     &vk::RenderPassBeginInfo::default()
                         .render_pass(self.glass_rp_bgra)
                         .framebuffer(self.target_fb)
-                        .render_area(area),
+                        .render_area(union_area),
                     vk::SubpassContents::INLINE,
                 );
                 self.vk_device
@@ -1729,7 +1745,6 @@ impl GlassVkState {
                         max_depth: 1.0,
                     }],
                 );
-                self.vk_device.cmd_set_scissor(cmd, 0, &[area]);
                 self.vk_device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1738,51 +1753,69 @@ impl GlassVkState {
                     &[self.ds_glass],
                     &[],
                 );
-                let min_dim = desc.width.min(desc.height).max(1.0);
-                let rim_width = (min_dim * 0.24).clamp(10.0, 34.0);
-                let sat = if desc.kind == 0 {
-                    if desc.dark_mode != 0 { 1.65 } else { 1.50 }
-                } else if desc.dark_mode != 0 {
-                    1.45
-                } else {
-                    1.35
-                };
-                let base_rim: f32 = if (desc.flags & 1) != 0 {
-                    0.0
-                } else if (desc.flags & 2) != 0 {
-                    0.35
-                } else {
-                    0.85
-                };
-                // Negative rim_scale encodes top-corners-only SDF rounding (e.g. sheet nav bar).
-                let rim_scale = if (desc.flags & 4) != 0 {
-                    -(base_rim.max(0.001))
-                } else {
-                    base_rim
-                };
-                let pc = GlassPush {
-                    rect: [desc.x, desc.y, desc.width, desc.height],
-                    params: [
-                        desc.corner_radius,
-                        desc.kind as f32,
-                        desc.dark_mode as f32,
-                        rim_scale,
-                    ],
-                    tint: [desc.tint_r, desc.tint_g, desc.tint_b, desc.tint_a],
-                    screen: [1.0 / w as f32, 1.0 / h as f32, rim_width, sat],
-                };
-                let pc_bytes = std::slice::from_raw_parts(
-                    &pc as *const GlassPush as *const u8,
-                    std::mem::size_of::<GlassPush>(),
-                );
-                self.vk_device.cmd_push_constants(
-                    cmd,
-                    self.glass_pl,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    pc_bytes,
-                );
-                self.vk_device.cmd_draw(cmd, 3, 1, 0, 0);
+                for desc in descs {
+                    let x0 = (desc.x.floor() as i32 - 2).clamp(0, w as i32);
+                    let y0 = (desc.y.floor() as i32 - 2).clamp(0, h as i32);
+                    let x1 = ((desc.x + desc.width).ceil() as i32 + 2).clamp(x0, w as i32);
+                    let y1 = ((desc.y + desc.height).ceil() as i32 + 2).clamp(y0, h as i32);
+                    let sw = (x1 - x0) as u32;
+                    let sh = (y1 - y0) as u32;
+                    if sw == 0 || sh == 0 {
+                        continue;
+                    }
+                    let area = vk::Rect2D {
+                        offset: vk::Offset2D { x: x0, y: y0 },
+                        extent: vk::Extent2D { width: sw, height: sh },
+                    };
+                    self.vk_device.cmd_set_scissor(cmd, 0, &[area]);
+                    let min_dim = desc.width.min(desc.height).max(1.0);
+                    let rim_width = (min_dim * 0.24).clamp(10.0, 34.0);
+                    let sat = if desc.kind == 0 {
+                        if desc.dark_mode != 0 { 1.65 } else { 1.50 }
+                    } else if desc.dark_mode != 0 {
+                        1.45
+                    } else {
+                        1.35
+                    };
+                    let base_rim: f32 = if (desc.flags & 1) != 0 {
+                        0.0
+                    } else if (desc.flags & 8) != 0 {
+                        1.45
+                    } else if (desc.flags & 2) != 0 {
+                        0.75
+                    } else {
+                        0.90
+                    };
+                    // Negative rim_scale encodes top-corners-only SDF rounding (e.g. sheet nav bar).
+                    let rim_scale = if (desc.flags & 4) != 0 {
+                        -(base_rim.max(0.001))
+                    } else {
+                        base_rim
+                    };
+                    let pc = GlassPush {
+                        rect: [desc.x, desc.y, desc.width, desc.height],
+                        params: [
+                            desc.corner_radius,
+                            desc.kind as f32,
+                            desc.dark_mode as f32,
+                            rim_scale,
+                        ],
+                        tint: [desc.tint_r, desc.tint_g, desc.tint_b, desc.tint_a],
+                        screen: [1.0 / w as f32, 1.0 / h as f32, rim_width, sat],
+                    };
+                    let pc_bytes = std::slice::from_raw_parts(
+                        &pc as *const GlassPush as *const u8,
+                        std::mem::size_of::<GlassPush>(),
+                    );
+                    self.vk_device.cmd_push_constants(
+                        cmd,
+                        self.glass_pl,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        pc_bytes,
+                    );
+                    self.vk_device.cmd_draw(cmd, 3, 1, 0, 0);
+                }
                 self.vk_device.cmd_end_render_pass(cmd);
             } else {
                 // Transition back to GENERAL if rect was offscreen
@@ -1832,6 +1865,27 @@ impl GlassVkState {
     }
 }
 
+/// Entry point called from `metal_objc.rs` FFI for a batch of consecutive glass pills.
+pub unsafe fn render_glass_batch(
+    device_key: u64,
+    device: &Device,
+    queue: &CommandQueue,
+    target: &Texture,
+    prev_cmd: &CommandBuffer,
+    next_cmd: &CommandBuffer,
+    descs: &[HmGlassDescriptor],
+    blur_epoch: u64,
+) -> Result<(), String> {
+    let mut guard = GLASS_STATES.lock().map_err(|_| "glass state mutex poisoned")?;
+    let map = guard.get_or_insert_with(HashMap::new);
+    if !map.contains_key(&device_key) {
+        let state = GlassVkState::new(device, queue)?;
+        map.insert(device_key, state);
+    }
+    let state = map.get_mut(&device_key).unwrap();
+    state.render_batch(queue, target, prev_cmd, next_cmd, descs, blur_epoch)
+}
+
 /// Entry point called from `metal_objc.rs` FFI.
 pub unsafe fn render_glass_pass(
     device_key: u64,
@@ -1843,14 +1897,16 @@ pub unsafe fn render_glass_pass(
     desc: &HmGlassDescriptor,
     blur_epoch: u64,
 ) -> Result<(), String> {
-    let mut guard = GLASS_STATES.lock().map_err(|_| "glass state mutex poisoned")?;
-    let map = guard.get_or_insert_with(HashMap::new);
-    if !map.contains_key(&device_key) {
-        let state = GlassVkState::new(device, queue)?;
-        map.insert(device_key, state);
-    }
-    let state = map.get_mut(&device_key).unwrap();
-    state.render(queue, target, prev_cmd, next_cmd, desc, blur_epoch)
+    render_glass_batch(
+        device_key,
+        device,
+        queue,
+        target,
+        prev_cmd,
+        next_cmd,
+        std::slice::from_ref(desc),
+        blur_epoch,
+    )
 }
 
 #[cfg(test)]

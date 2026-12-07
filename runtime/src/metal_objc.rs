@@ -2835,6 +2835,39 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
 /// chained asynchronously between `prev_cmd` (committed here) and `next_cmd` via Vulkan
 /// binary semaphores so foreground layers draw sharply on top with zero CPU stalls.
 #[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_glass_render_batch(
+    device: u64,
+    queue: u64,
+    target_texture: u64,
+    prev_cmd: u64,
+    next_cmd: u64,
+    descs: *const crate::glass_renderer::HmGlassDescriptor,
+    count: usize,
+    blur_epoch: u64,
+) -> i32 {
+    protect(1, || {
+        if count == 0 {
+            return Ok(0);
+        }
+        if descs.is_null() {
+            return Err("glass descriptors pointer is null".into());
+        }
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let q = unsafe { handle_ref::<CommandQueue>(queue, "command queue")? };
+        let tex = unsafe { handle_ref::<Texture>(target_texture, "target texture")? };
+        let prev = unsafe { handle_ref::<CommandBuffer>(prev_cmd, "prev command buffer")? };
+        let next = unsafe { handle_ref::<CommandBuffer>(next_cmd, "next command buffer")? };
+        let slice = unsafe { std::slice::from_raw_parts(descs, count) };
+        unsafe {
+            crate::glass_renderer::render_glass_batch(
+                device, dev, q, tex, prev, next, slice, blur_epoch,
+            )
+        }?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn hm_metal_objc_glass_render(
     device: u64,
     queue: u64,
