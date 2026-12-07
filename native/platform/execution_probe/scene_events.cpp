@@ -904,6 +904,9 @@ void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls)
     }
     if (active.empty()) return;
     if (tickNs != 0) session.lastDisplayLinkTickNs = tickNs;
+    if (session.frameSchedule) {
+        hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
     for (const auto &item : active) {
         calls.callObject(item.link, "retain");
     }

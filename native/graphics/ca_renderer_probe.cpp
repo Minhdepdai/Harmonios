@@ -367,6 +367,7 @@ uint8_t gGlassNextId = 1;
 std::unordered_map<void *, GlassEncoderState> gGlassEncoders;
 std::atomic<uint64_t> gGlassFrameEpoch {1};
 std::atomic<float> gGlassOccluderTopY {0.0f};
+std::atomic<bool> gGlassDirtyThisWalk {false};
 
 static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, uint64_t h, uint64_t bytesPerRow)
 {
@@ -6770,15 +6771,33 @@ extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlass
     if (!desc) return 0;
     std::lock_guard<std::mutex> glock(gGlassMutex);
     uint8_t id = existingId;
+    bool changed = false;
     if (id == 0 || id > 254) {
         id = gGlassNextId++;
         if (gGlassNextId == 0 || gGlassNextId > 254) gGlassNextId = 1;
+        changed = true;
+    } else {
+        const auto &prev = gGlassTable[id];
+        auto diff = [](float a, float b, float eps) { return std::fabs(a - b) > eps; };
+        changed = prev.kind != desc->kind || prev.dark_mode != desc->dark_mode ||
+                  prev.flags != desc->flags ||
+                  diff(prev.x, desc->x, 0.5f) || diff(prev.y, desc->y, 0.5f) ||
+                  diff(prev.width, desc->width, 0.5f) || diff(prev.height, desc->height, 0.5f) ||
+                  diff(prev.corner_radius, desc->corner_radius, 0.5f) ||
+                  diff(prev.tint_r, desc->tint_r, 0.004f) || diff(prev.tint_g, desc->tint_g, 0.004f) ||
+                  diff(prev.tint_b, desc->tint_b, 0.004f) || diff(prev.tint_a, desc->tint_a, 0.004f);
     }
     gGlassTable[id] = *desc;
+    if (changed) gGlassDirtyThisWalk.store(true, std::memory_order_relaxed);
     return id;
 }
 
 extern "C" void hm_ca_glass_set_occluder_top_y(float topY)
 {
     gGlassOccluderTopY.store(topY, std::memory_order_relaxed);
+}
+
+extern "C" bool hm_ca_glass_take_dirty()
+{
+    return gGlassDirtyThisWalk.exchange(false, std::memory_order_relaxed);
 }

@@ -432,13 +432,19 @@ bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics:
     if (outInsideSheet) *outInsideSheet = inSheet;
     using GetRect = hm::graphics::CGRect (*)(void *, void *);
     using ConvertRect = hm::graphics::CGRect (*)(void *, void *, hm::graphics::CGRect, void *);
-    const auto getBounds = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
-    const auto convRect = reinterpret_cast<ConvertRect>(calls.lookup(layer, "convertRect:toLayer:"));
+    // Use presentationLayer when available so glass pills & frosted backdrops
+    // move in lockstep with CoreAnimation slide/scale transitions (e.g. modal sheets).
+    void *presLayer = calls.callObject(layer, "presentationLayer");
+    void *srcLayer = presLayer ? presLayer : layer;
+    void *presRoot = calls.callObject(root, "presentationLayer");
+    void *dstRoot = (presLayer && presRoot) ? presRoot : root;
+    const auto getBounds = reinterpret_cast<GetRect>(calls.lookup(srcLayer, "bounds"));
+    const auto convRect = reinterpret_cast<ConvertRect>(calls.lookup(srcLayer, "convertRect:toLayer:"));
     if (!getBounds || !convRect) return false;
-    const auto b = getBounds(layer, calls.selector("bounds"));
+    const auto b = getBounds(srcLayer, calls.selector("bounds"));
     if (!std::isfinite(b.size.width) || !std::isfinite(b.size.height) || b.size.width <= 0.5 || b.size.height <= 0.5)
         return false;
-    const auto winRect = convRect(layer, calls.selector("convertRect:toLayer:"), b, root);
+    const auto winRect = convRect(srcLayer, calls.selector("convertRect:toLayer:"), b, dstRoot);
     const double scale = hm_process_display_scale(CurrentSession().g_activeProcess);
     if (!std::isfinite(scale) || scale <= 0.0) return false;
     outScale = scale;
@@ -640,7 +646,9 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                                 if (sh > maxScale) f.size.height = rest.h * maxScale;
                                 f.origin.x = cx - f.size.width * 0.5;
                                 f.origin.y = cy - f.size.height * 0.5;
-                            } else if (sw < 0.99 || sh < 0.99) {
+                            } else if (sw < 0.70 || sh < 0.70) {
+                                // Only update rest size on genuine layout/orientation changes,
+                                // never on transient 0.85-0.98x button press-shrink animations.
                                 rest = {f.size.width, f.size.height};
                                 if (void *nd = MakeNSDataCopy(calls, &rest, sizeof(rest)))
                                     SetAssociatedObj(node, &kSdfRestSizeKey, nd, 1);
@@ -716,7 +724,10 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             }
             GuestColorMatrix mat {};
             bool isGlassBg = false, isVib = false;
-            const bool hasMat = ExtractColorMatrixFromFilters(calls, calls.callObject(node, "filters"), mat, isGlassBg, isVib);
+            void *pNode = calls.callObject(node, "presentationLayer");
+            void *nodeFlts = pNode ? calls.callObject(pNode, "filters") : nullptr;
+            if (!nodeFlts) nodeFlts = calls.callObject(node, "filters");
+            const bool hasMat = ExtractColorMatrixFromFilters(calls, nodeFlts, mat, isGlassBg, isVib);
 
             if (kind == 0) {
                 if (isDestIn) {
@@ -731,16 +742,23 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                 if (void *kd = MakeNSDataCopy(calls, &kind, sizeof(kind)))
                     SetAssociatedObj(node, &kSavedSdfKindKey, kd, 1);
             }
-            if (kind == 2 && hasMat) {
-                const float *m = mat.m;
-                const float bg = darkMode ? 0.08f : 0.96f;
-                savedTint.r = std::clamp(m[0] * bg + m[1] * bg + m[2] * bg + m[3] + m[4], 0.0f, 1.0f);
-                savedTint.g = std::clamp(m[5] * bg + m[6] * bg + m[7] * bg + m[8] + m[9], 0.0f, 1.0f);
-                savedTint.b = std::clamp(m[10] * bg + m[11] * bg + m[12] * bg + m[13] + m[14], 0.0f, 1.0f);
-                savedTint.a = std::clamp(m[18] + m[19], 0.0f, 1.0f);
-                hasSavedTint = true;
-                if (void *td = MakeNSDataCopy(calls, &savedTint, sizeof(savedTint)))
-                    SetAssociatedObj(node, &kSavedSdfTintKey, td, 1);
+            if (kind == 2) {
+                if (hasMat) {
+                    const float *m = mat.m;
+                    const float bg = darkMode ? 0.08f : 0.96f;
+                    savedTint.r = std::clamp(m[0] * bg + m[1] * bg + m[2] * bg + m[3] + m[4], 0.0f, 1.0f);
+                    savedTint.g = std::clamp(m[5] * bg + m[6] * bg + m[7] * bg + m[8] + m[9], 0.0f, 1.0f);
+                    savedTint.b = std::clamp(m[10] * bg + m[11] * bg + m[12] * bg + m[13] + m[14], 0.0f, 1.0f);
+                    savedTint.a = std::clamp(m[18] + m[19], 0.0f, 1.0f);
+                    hasSavedTint = true;
+                    if (void *td = MakeNSDataCopy(calls, &savedTint, sizeof(savedTint)))
+                        SetAssociatedObj(node, &kSavedSdfTintKey, td, 1);
+                } else {
+                    // Since we no longer strip filters on CASDFLayer, missing filters means
+                    // SwiftUI removed the tint (e.g. selected operator button -> pure white).
+                    hasSavedTint = false;
+                    SetAssociatedObj(node, &kSavedSdfTintKey, nullptr, 1);
+                }
             }
 
             if (kind == 1) {
@@ -760,10 +778,11 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                 }
             }
 
-            // Neutralize CASDFLayer so CARenderer never invokes unsupported SDF shaders.
+            // Neutralize CASDFLayer by hiding it so CARenderer never invokes unsupported
+            // SDF shaders, while preserving `filters` so SwiftUI's in-place colorMatrix
+            // animations (e.g. operator button orange<->white transitions) run to completion.
             if (eff && calls.lookup(node, "setEffect:"))
                 calls.callObjects(node, "setEffect:", nullptr);
-            if (calls.callObject(node, "filters")) calls.callObjects(node, "setFilters:", nullptr);
             if (calls.callObject(node, "backgroundFilters")) calls.callObjects(node, "setBackgroundFilters:", nullptr);
             if (comp) calls.callObjects(node, "setCompositingFilter:", nullptr);
             if (!calls.callCount(node, "isHidden")) calls.callObjects(node, "setHidden:", reinterpret_cast<void *>(1));
@@ -976,6 +995,11 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    sublayers (context menus, tab bar items). Never hide CASDFElementLayer
     //    globally because SwiftUI.SDFLayer reads its geometry in SyncGlassProxy.
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) {
+        // Hidden CASDFLayers inside SwiftUI.SDFLayer are already neutralized by
+        // SyncGlassProxy; keep their live `filters` intact for colorMatrix animations.
+        if (calls.callCount(layer, "isHidden") && GetAssociatedObj(layer, &kSavedSdfKindKey)) {
+            return;
+        }
         if (calls.lookup(layer, "effect") && calls.callObject(layer, "effect") && calls.lookup(layer, "setEffect:"))
             calls.callObjects(layer, "setEffect:", nullptr);
         if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
@@ -1234,6 +1258,8 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
 
     // 4. Preserve vibrantColorMatrix / colorMatrix on foreground glyph & shape layers
     //    before stripping CAFilters (prevents invisible black-on-dark / white-on-light text).
+    //    Skip hidden CASDFLayer nodes whose live filters drive SwiftUI's animated tint.
+    if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) return;
     if (void *filters = calls.callObject(layer, "filters")) {
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
@@ -1268,9 +1294,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 const auto getR = reinterpret_cast<GetDouble>(calls.lookup(layer, "cornerRadius"));
                 const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
                 const double rad = getR ? getR(layer, calls.selector("cornerRadius")) : 0.0;
-                if (rad < 2.0 && b.size.width >= 40.0 && b.size.width <= 130.0 &&
-                    b.size.height >= 40.0 && b.size.height <= 130.0 &&
-                    std::fabs(b.size.width - b.size.height) <= 12.0) {
+                if (rad < 2.0 && b.size.width >= 36.0 && b.size.width <= 160.0 &&
+                    b.size.height >= 32.0 && b.size.height <= 130.0 &&
+                    (std::fabs(b.size.width - b.size.height) <= 12.0 || b.size.width <= b.size.height * 2.6)) {
                     WithoutLayerActions actions(calls);
                     if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
                         setR(layer, calls.selector("setCornerRadius:"), std::min(b.size.width, b.size.height) * 0.5);
@@ -3558,6 +3584,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         uint64_t generation;
         bool moving;
         void *preparedContents;
+        void *backgroundColor;
     };
     static thread_local std::unordered_map<void *, FrameRecord> lastWindowFrames;
     static thread_local uint64_t frameGeneration = 0;
@@ -3814,6 +3841,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             havePresentation = false;
         }
         bool moved = false, appeared = false;
+        void *curBgColor = callObject(current, "backgroundColor");
         std::array<float, 4> previous {px, py, pw, ph};
         const bool trackable = haveFrame || havePresentation;
         if (trackable) {
@@ -3825,12 +3853,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     std::abs(prevIt->second.rect[2] - pw) > 0.5f ||
                     std::abs(prevIt->second.rect[3] - ph) > 0.5f ||
                     std::abs(prevIt->second.boundsOrigin[0] - presBx) > 0.5f ||
-                    std::abs(prevIt->second.boundsOrigin[1] - presBy) > 0.5f;
+                    std::abs(prevIt->second.boundsOrigin[1] - presBy) > 0.5f ||
+                    prevIt->second.backgroundColor != curBgColor;
                 previous = prevIt->second.rect;
-                prevIt->second = {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents};
+                prevIt->second = {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents, curBgColor};
             } else {
                 if (lastWindowFrames.size() > 512) lastWindowFrames.clear();
-                lastWindowFrames.emplace(current, FrameRecord {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents});
+                lastWindowFrames.emplace(current, FrameRecord {key, boundsKey, thisGeneration, frameDiffersFromModel, finalPreparedContents, curBgColor});
                 appeared = true;
             }
         }
@@ -4003,8 +4032,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             }
         }
     };
+    hm_ca_glass_take_dirty(); // clear any stale flag before walk
     displayTree(displayTree, layer, 0, 0, 0, 0, false, false);
     hm_ca_glass_set_occluder_top_y(sheetOccluderTopY);
+    if (hm_ca_glass_take_dirty()) {
+        anyDirty = true;
+        hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
     if (!backingReady) return false;
     const bool completedAnimations = CompleteExpiredAnimations(*this, expiredAnimations, animMediaTime, thisGeneration);
     if (completedAnimations) {
