@@ -5,10 +5,12 @@
 #include "kits/avcodec/avcodec_kit.h"
 #include "kits/bluetooth/bluetooth_kit.h"
 #include "kits/cloudkit/cloudkit_kit.h"
+#include "kits/document_picker/document_picker_kit.h"
 #include "kits/foundation/foundation_kit.h"
 #include "kits/haptics/haptics_kit.h"
 #include "kits/localauth/localauth_kit.h"
 #include "kits/location/location_kit.h"
+#include "kits/logging/logging_kit.h"
 #include "kits/motion/motion_kit.h"
 #include "kits/notifications/notifications_kit.h"
 #include "kits/opengles/opengles_kit.h"
@@ -46,6 +48,8 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         kits::ResetBluetoothKit();
         kits::ResetFoundationKit();
         kits::ResetOpenGLESKit();
+        kits::ResetLoggingKit();
+        kits::ResetDocumentPickerKit();
     }
 
     kits::EnsureAvCodecKitLoaded();
@@ -63,6 +67,8 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallBluetoothKit(calls) ? 1 : 0;
     installedNow += kits::InstallFoundationKit(calls);
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
+    installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
+    installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
 
     if (installedNow > 0) {
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",

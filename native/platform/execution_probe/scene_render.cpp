@@ -288,13 +288,6 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             continue;
         }
 
-        callObjects(touch, "setWindow:", window);
-
-        void *setLocImp = lookup(touch, "_setLocationInWindow:resetPrevious:");
-        if (setLocImp) {
-            reinterpret_cast<SetLocFn>(setLocImp)(touch, selector("_setLocationInWindow:resetPrevious:"), touchX, touchY, (phase == 0));
-        }
-
         void *event = callObject(application, "_touchesEvent");
         if (!event) event = callObjects(application, "_touchesEventForWindow:", window);
         if (!event) {
@@ -306,20 +299,64 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
             }
         }
 
-        void *hitTestImp = lookup(window, "hitTest:withEvent:");
-        // UIKit binds a touch to its initial hit view for the entire sequence.
-        // A pressed switch can change its hit-test geometry; retargeting Up
-        // loses the recognizers that received Down.
+        // UIKit binds a touch to its initial window & hit view for the entire sequence.
+        // Walk all visible windows in reverse z-order (topmost / highest windowLevel first)
+        // on phase == 0 so overlays like UIMenu / UIAlertController / context menu windows
+        // receive touches ahead of the main app window.
+        void *activeWindow = (phase == 0) ? nullptr : callObject(touch, "window");
         void *targetView = phase == 0 ? nullptr : callObject(touch, "view");
         void *boundResponder = phase == 0 ? nullptr : callObject(touch, "_responder");
+        if (phase == 0) {
+            void *scene = lookup(window, "windowScene") ? callObject(window, "windowScene") : nullptr;
+            void *winList = scene && lookup(scene, "windows") ? callObject(scene, "windows") : nullptr;
+            if (!winList && lookup(application, "windows")) {
+                winList = callObject(application, "windows");
+            }
+            const unsigned long winCount = winList ? callCount(winList, "count") : 0;
+            using FloatFn = double (*)(void *, void *);
+            for (unsigned long idx = winCount; idx > 0; --idx) {
+                void *w = callObjects(winList, "objectAtIndexedSubscript:", reinterpret_cast<void *>(idx - 1));
+                if (!w) continue;
+                if (lookup(w, "isHidden") && callCount(w, "isHidden")) continue;
+                if (lookup(w, "isUserInteractionEnabled") && !callCount(w, "isUserInteractionEnabled")) continue;
+                if (lookup(w, "alpha")) {
+                    const double a = reinterpret_cast<FloatFn>(lookup(w, "alpha"))(w, selector("alpha"));
+                    if (a < 0.01) continue;
+                }
+                void *wHitImp = lookup(w, "hitTest:withEvent:");
+                if (!wHitImp) continue;
+                void *hit = reinterpret_cast<HitTestFn>(wHitImp)(w, selector("hitTest:withEvent:"), touchX, touchY, event);
+                if (hit) {
+                    activeWindow = w;
+                    targetView = hit;
+                    if (w != window) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                            "Topmost window hit: win=%{public}p class=%{public}s hit=%{public}p hitClass=%{public}s (winCount=%{public}lu)",
+                            w, getClassName(getObjectClass(w)), hit, getClassName(getObjectClass(hit)), winCount);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!activeWindow) activeWindow = window;
+        callObjects(touch, "setWindow:", activeWindow);
+
+        void *setLocImp = lookup(touch, "_setLocationInWindow:resetPrevious:");
+        if (setLocImp) {
+            reinterpret_cast<SetLocFn>(setLocImp)(touch, selector("_setLocationInWindow:resetPrevious:"), touchX, touchY, (phase == 0));
+        }
+
         if (!targetView && !boundResponder) {
+            void *hitTestImp = lookup(activeWindow, "hitTest:withEvent:");
             if (hitTestImp) {
-                targetView = reinterpret_cast<HitTestFn>(hitTestImp)(window, selector("hitTest:withEvent:"), touchX, touchY, event);
+                targetView = reinterpret_cast<HitTestFn>(hitTestImp)(activeWindow, selector("hitTest:withEvent:"), touchX, touchY, event);
             }
             if (!targetView) {
-                void *rvc = callObject(window, "rootViewController");
-                targetView = rvc ? callObject(rvc, "view") : window;
+                void *rvc = callObject(activeWindow, "rootViewController");
+                targetView = rvc ? callObject(rvc, "view") : activeWindow;
             }
+        }
+        if (phase == 0 && targetView) {
             callObjects(touch, "setView:", targetView);
         }
 
@@ -403,6 +440,65 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                                     !callCount(content, "isUserInteractionEnabled") ||
                                     callCount(content, "isHidden")) continue;
                             container = content;
+                            break;
+                        }
+                    }
+                    // iOS 26/27 Liquid Glass places UIKit._UIReparentingView above
+                    // _UIContextMenuPlatterTransitionView inside _UIContextMenuContainerView,
+                    // redirecting hitTest: to UIKit.MagicMorphView (under
+                    // _UIMorphAnimationContainerView) and shadowing _UIContextMenuView +
+                    // UICollectionView. Retarget through _UIContextMenuPlatterTransitionView
+                    // so the real menu list & collection view receive touches and gestures.
+                    if (className && (std::strstr(className, "MagicMorph") ||
+                            std::strstr(className, "_UIMorphAnimation"))) {
+                        void *wsubs = callObject(activeWindow, "subviews");
+                        const auto wsc = wsubs ? callCount(wsubs, "count") : 0;
+                        struct CGPoint2D { double x, y; };
+                        using ConvertPtFn = CGPoint2D (*)(void *, void *, double, double, void *);
+                        for (unsigned long wi = wsc; wi > 0; --wi) {
+                            void *sv = callObjects(wsubs, "objectAtIndexedSubscript:",
+                                reinterpret_cast<void *>(wi - 1));
+                            if (!sv || callCount(sv, "isHidden")) continue;
+                            const char *svCls = getClassName(getObjectClass(sv));
+                            if (!svCls || !std::strstr(svCls, "_UIContextMenuContainerView")) continue;
+                            auto findListView = [&](auto &self, void *v, int depth) -> void * {
+                                if (!v || depth > 5 || callCount(v, "isHidden")) return nullptr;
+                                const char *vc = getClassName(getObjectClass(v));
+                                if (vc && (std::strstr(vc, "_UIContextMenuListView") || std::strstr(vc, "UICollectionView"))) {
+                                    return v;
+                                }
+                                void *ss = callObject(v, "subviews");
+                                const auto sc = ss ? callCount(ss, "count") : 0;
+                                for (unsigned long k = sc; k > 0; --k) {
+                                    void *sub = callObjects(ss, "objectAtIndexedSubscript:", reinterpret_cast<void *>(k - 1));
+                                    if (!sub) continue;
+                                    const char *scCls = getClassName(getObjectClass(sub));
+                                    if (scCls && std::strstr(scCls, "_UIReparentingView")) continue;
+                                    if (void *found = self(self, sub, depth + 1)) return found;
+                                }
+                                return nullptr;
+                            };
+                            void *listView = findListView(findListView, sv, 0);
+                            void *realHit = nullptr;
+                            if (listView) {
+                                void *convImp = lookup(listView, "convertPoint:fromView:");
+                                void *hitImp = lookup(listView, "hitTest:withEvent:");
+                                if (convImp && hitImp) {
+                                    auto localPt = reinterpret_cast<ConvertPtFn>(convImp)(
+                                        listView, selector("convertPoint:fromView:"), touchX, touchY, activeWindow);
+                                    realHit = reinterpret_cast<HitTestFn>(hitImp)(
+                                        listView, selector("hitTest:withEvent:"), localPt.x, localPt.y, event);
+                                }
+                                if (!realHit) realHit = listView;
+                            }
+                            if (realHit) {
+                                targetView = realHit;
+                                container = realHit;
+                                callObjects(touch, "setView:", realHit);
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
+                                    "Retargeted MagicMorphView touch to %{public}s (%{public}p)",
+                                    getClassName(getObjectClass(realHit)), realHit);
+                            }
                             break;
                         }
                     }

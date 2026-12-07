@@ -223,16 +223,32 @@ fn stage_bundle(
         let Some(rel) = m.name.strip_prefix(&prefix) else {
             continue;
         };
-        // HarmonyOS restool/hvigor strips hidden dotfiles from rawfile/ trees;
-        // exclude them from staging and manifest.json so runtime never fails on
-        // missing .DS_Store or dot-prefixed entries.
-        if rel.split('/').any(|component| component.starts_with('.')) {
+        // Skip macOS metadata junk (.DS_Store, AppleDouble ._*) while preserving
+        // real dot-prefixed app assets such as Flutter's .env config files.
+        if rel
+            .split('/')
+            .any(|component| component == ".DS_Store" || component.starts_with("._"))
+        {
             continue;
         }
         let rel = rel.to_owned();
         let b = read_member(m)?;
         write(&imported.join(&rel), &b)?;
-        write(&staged.join(&rel), &b)?;
+        // HarmonyOS restool/hvigor strips dot-prefixed entries from rawfile/;
+        // encode leading dots as "__hm_dot__" in the staged rawfile tree so
+        // AppRunner.ets restores the exact original filename (e.g. ".env").
+        let staged_rel = rel
+            .split('/')
+            .map(|c| {
+                if let Some(rest) = c.strip_prefix('.') {
+                    format!("__hm_dot__{rest}")
+                } else {
+                    c.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        write(&staged.join(&staged_rel), &b)?;
         files.push(rel)
     }
     files.sort();

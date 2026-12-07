@@ -1217,6 +1217,23 @@ impl Process {
             }
         }
         let mut parent = -1;
+        if let Some(count) = length {
+            let cwd_relative = !is_at || (frame.arguments[0] as u32 as i32) == AT_FDCWD;
+            if cwd_relative && ((count == 1 && path[0] == b'.') || (count >= 2 && &path[..2] == b"./")) {
+                let home = crate::bootstrap::GUEST_DATA_HOME.as_bytes();
+                let tail: &[u8] = if count == 1 { b"" } else { &path[1..count] };
+                let tail_trimmed: &[u8] = if tail == b"/" { b"" } else { tail };
+                let new_len = home.len() + tail_trimmed.len();
+                if new_len >= path.len() {
+                    return Some(self.complete_bsd_errno(frame, Errno::Enametoolong));
+                }
+                let mut combined = [0u8; 1024];
+                combined[..home.len()].copy_from_slice(home);
+                combined[home.len()..new_len].copy_from_slice(tail_trimmed);
+                path = combined;
+                length = Some(new_len);
+            }
+        }
         if is_at && length.is_some() && path[0] != b'/' {
             let dir = frame.arguments[0] as u32 as i32;
             let mut combined = [0u8; 1024];

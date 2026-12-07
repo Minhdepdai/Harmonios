@@ -295,7 +295,8 @@ struct AppRunner {
         if (!fs.accessSync(parent)) {
           fs.mkdirSync(parent, true);
         }
-        const bytes = await readRawFile(`target/bundle/${relative}`);
+        const encodedRaw = relative.split('/').map((part) => part.startsWith('.') ? `__hm_dot__${part.substring(1)}` : part).join('/');
+        const bytes = await readRawFile(`target/bundle/${encodedRaw}`);
         const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {
           fs.writeSync(file.fd, bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));

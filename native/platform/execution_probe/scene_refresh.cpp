@@ -3468,7 +3468,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (!current || !backingReady) return;
         void *const layerCls = getObjectClass(current);
         const char *layerClass = layerCls ? getClassName(layerCls) : nullptr;
-        if (!layerCls || !layerClass) return;
+        if (!layerCls || !layerClass || !layerClass[0]) return;
         auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
         const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
         inSwitch |= IsModernSwitch(delegateClass);

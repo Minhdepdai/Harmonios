@@ -1095,7 +1095,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                             void *delegateClass = callObject(reinterpret_cast<void *>(uiSnapshot.sceneConfiguration), "delegateClass");
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "delegateClass: %{public}p (%{public}s)", delegateClass,
-                                (delegateClass && getClassName) ? getClassName(delegateClass) : "null");
+                                delegateClass ? getClassName(delegateClass) : "null");
                             if (delegateClass) {
                                 void *delegateAlloc = callObject(delegateClass, "alloc");
                                 sceneDelegate = delegateAlloc ? callObject(delegateAlloc, "init") : nullptr;
@@ -1374,7 +1374,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
     void *delegateWindow = delegate ? callObject(delegate, "window") : nullptr;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Delegate check: class=%{public}s window=%{public}p",
-        (delegate && getClassName) ? getClassName(getObjectClass(delegate)) : "null",
+        delegate ? getClassName(getObjectClass(delegate)) : "null",
         delegateWindow);
     if (delegate && copyIvarList && ivarGetName && ivarGetOffset) {
         unsigned int ivarCount = 0;
@@ -1399,7 +1399,7 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
         void *sceneDel = callObject(sceneObj, "delegate");
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
             "uiScene %{public}p delegate=%{public}p (class=%{public}s)",
-            sceneObj, sceneDel, (sceneDel && getClassName) ? getClassName(getObjectClass(sceneDel)) : "null");
+            sceneObj, sceneDel, sceneDel ? getClassName(getObjectClass(sceneDel)) : "null");
         if (sceneDel && copyIvarList && ivarGetName && ivarGetOffset) {
             unsigned int delIvarCount = 0;
             void **delIvars = copyIvarList(getObjectClass(sceneDel), &delIvarCount);

@@ -1,6 +1,7 @@
 #include "scene.h"
 #include "text_editing.h"
 #include "webkit_bridge.h"
+#include "kits/document_picker/document_picker_kit.h"
 #include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
@@ -432,6 +433,7 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         {
             GuestSceneCalls calls;
             DispatchWebViewEvents(session, calls);
+            kits::DispatchDocumentPickerEvents(calls);
             TickGuestDisplayLinks(session, calls);
         }
         if (HasPendingGuestTouch()) {

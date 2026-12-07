@@ -6,6 +6,10 @@
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
 #include "network_probe.h"
+extern "C" {
+size_t hm_docpicker_poll_request(uint64_t handle, char *outJson, size_t capacity);
+bool hm_docpicker_post_result(uint64_t handle, uint64_t requestId, bool cancelled, const char *pathsJson);
+}
 #include <hilog/log.h>
 #include <memory>
 #include <string>
@@ -963,6 +967,31 @@ napi_value GuestWebViewEvent(napi_env env, napi_callback_info info) {
     napi_get_boolean(env, hm_guest_registry_webview_event(handle, type, webViewId, evalId, arg1, arg2, arg3, flags), &result);
     return result;
 }
+napi_value GuestDocPickerPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    char buf[2048] {};
+    hm_docpicker_poll_request(handle, buf, sizeof(buf));
+    return Text(env, buf);
+}
+napi_value GuestDocPickerResult(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value args[4], result; uint64_t handle = 0;
+    int64_t reqId = 0; bool cancelled = true; std::string pathsJson;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 4 || !ReadGuestHandle(env, args[0], handle) ||
+        napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
+        napi_get_value_bool(env, args[2], &cancelled) != napi_ok ||
+        !ReadString(env, args[3], pathsJson)) {
+        napi_throw_type_error(env, nullptr, "Expected handle, requestId, cancelled, pathsJson");
+        return nullptr;
+    }
+    napi_get_boolean(env, hm_docpicker_post_result(handle, static_cast<uint64_t>(reqId), cancelled, pathsJson.c_str()), &result);
+    return result;
+}
 
 // Liquid Glass switch (host Settings tab). Default OFF; applies to the
 // guest render path on the next frame without restarting the guest.
@@ -999,6 +1028,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"dispatchGuestSessionText",nullptr,GuestTextInput,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"pollGuestSessionWebViews",nullptr,GuestWebViewPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionWebViewEvent",nullptr,GuestWebViewEvent,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionDocumentPicker",nullptr,GuestDocPickerPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionDocumentPickerResult",nullptr,GuestDocPickerResult,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},

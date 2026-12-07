@@ -83,6 +83,8 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/kits/bluetooth/bluetooth_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/foundation/foundation_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/opengles/opengles_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/logging/logging_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/document_picker/document_picker_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/workers.cpp"
 )
 

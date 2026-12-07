@@ -1,6 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
@@ -21,6 +21,12 @@ class GuestSurfaceController extends XComponentController {
   onSurfaceChanged(_surfaceId: string, _rect: SurfaceRect): void {
     this.resized();
   }
+}
+
+interface DocPickerReq {
+  id: number;
+  multiple: boolean;
+  dataRoot: string;
 }
 
 interface TargetManifest {
@@ -726,7 +732,71 @@ struct AppRunner {
     }
   }
 
+  private docPickerActive: boolean = false;
+
+  private pollDocumentPicker(): void {
+    if (this.managedHandle <= 0 || !this.runtime || this.docPickerActive) return;
+    let raw = '';
+    try {
+      raw = this.runtime.pollGuestSessionDocumentPicker(this.managedHandle);
+    } catch (_) {
+      return;
+    }
+    if (!raw || raw.length === 0) return;
+    let req: DocPickerReq;
+    try {
+      req = JSON.parse(raw) as DocPickerReq;
+    } catch (_) {
+      return;
+    }
+    this.docPickerActive = true;
+    const handle = this.managedHandle;
+    const ctx = getContext(this) as common.UIAbilityContext;
+    const docPicker = new picker.DocumentViewPicker(ctx);
+    const opts = new picker.DocumentSelectOptions();
+    opts.maxSelectNumber = req.multiple ? 20 : 1;
+    docPicker.select(opts).then((uris: Array<string>) => {
+      if (!uris || uris.length === 0) {
+        this.runtime?.postGuestSessionDocumentPickerResult(handle, req.id, true, '[]');
+        return;
+      }
+      const pickedDir = `${req.dataRoot}/tmp/hm_picked`;
+      try {
+        if (!fs.accessSync(pickedDir)) fs.mkdirSync(pickedDir, true);
+      } catch (_) {}
+      const guestPaths: Array<string> = [];
+      for (let i = 0; i < uris.length; i++) {
+        const uri = uris[i];
+        try {
+          const tail = uri.substring(uri.lastIndexOf('/') + 1);
+          let fileName = tail;
+          try { fileName = decodeURIComponent(tail); } catch (_) {}
+          if (!fileName || fileName === '.' || fileName === '..') fileName = `picked_${Date.now()}_${i}`;
+          fileName = fileName.replace(/[\/\\]/g, '_');
+          const dstPath = `${pickedDir}/${fileName}`;
+          const srcFile = fs.openSync(uri, fs.OpenMode.READ_ONLY);
+          try {
+            fs.copyFileSync(srcFile.fd, dstPath);
+          } finally {
+            fs.closeSync(srcFile);
+          }
+          guestPaths.push(`/HarmoniosData/tmp/hm_picked/${fileName}`);
+        } catch (err) {
+          hilog.error(0x484d, 'HarmoniosDocPicker', 'Copy picked uri failed: %{public}s', String(err));
+        }
+      }
+      this.runtime?.postGuestSessionDocumentPickerResult(
+        handle, req.id, guestPaths.length === 0, JSON.stringify(guestPaths));
+    }).catch((err: Error) => {
+      hilog.error(0x484d, 'HarmoniosDocPicker', 'DocumentViewPicker failed: %{public}s', String(err));
+      this.runtime?.postGuestSessionDocumentPickerResult(handle, req.id, true, '[]');
+    }).finally(() => {
+      this.docPickerActive = false;
+    });
+  }
+
   private pollWebViews(): void {
+    this.pollDocumentPicker();
     if (this.managedHandle <= 0 || !this.runtime) return;
     let raw = '';
     try {
@@ -1028,7 +1098,8 @@ struct AppRunner {
       if (fs.accessSync(bundleMarkerPath) && fs.accessSync(`${appDirectory}/${manifest.executable}`)) {
         try {
           const marker = JSON.parse(readTextFile(bundleMarkerPath)) as BundleStagingMarker;
-          bundleCurrent = marker.sha256 === manifest.sha256 && marker.count === manifest.bundleFiles.length;
+          bundleCurrent = marker.sha256 === manifest.sha256 && marker.count === manifest.bundleFiles.length &&
+            manifest.bundleFiles.every((rel) => !rel.split('/').some((p) => p.startsWith('.')) || fs.accessSync(`${appDirectory}/${rel}`));
         } catch (_) {}
       }
       if (!bundleCurrent) {
@@ -1043,14 +1114,20 @@ struct AppRunner {
             fs.mkdirSync(parent, true);
           }
           let bytes: Uint8Array;
+          const encodedRaw = relative.split('/').map((part) => part.startsWith('.') ? `__hm_dot__${part.substring(1)}` : part).join('/');
           try {
-            bytes = await readRawFile(`target/bundle/${relative}`);
+            bytes = await readRawFile(`target/bundle/${encodedRaw}`);
           } catch (rawErr) {
-            if (relative !== manifest.executable && relative.split('/').some((part) => part.startsWith('.'))) {
-              hilog.warn(0x484d, 'AppRunner', 'Skipping stripped dotfile rawfile %{public}s', relative);
-              continue;
+            if (encodedRaw !== relative) {
+              try {
+                bytes = await readRawFile(`target/bundle/${relative}`);
+              } catch (rawErr2) {
+                hilog.warn(0x484d, 'AppRunner', 'Skipping stripped dotfile rawfile %{public}s: %{public}s', relative, String(rawErr2));
+                continue;
+              }
+            } else {
+              throw rawErr as Error;
             }
-            throw rawErr as Error;
           }
           const file = fs.openSync(path, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
           try {

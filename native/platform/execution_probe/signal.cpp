@@ -592,7 +592,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
             return;
         }
         if (gBase && (state.pc == gBase + 0x405974ULL || state.pc == gBase + 0x4058dcULL || state.pc == gBase + 0x40527cULL || state.pc == gBase + 0x800083cULL || state.pc == gBase + 0x40f4a0ULL || state.pc == gBase + 0x40be18ULL)) {
-            // libobjc tagged isa / msgSend invalid pointer recovery -> return NULL to caller
+            // libobjc tagged isa / msgSend / object_getClass invalid pointer recovery.
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
                 "objc retain/release/msgSend/getClass invalid pointer recovered pc=0x%{public}llx lr=0x%{public}llx x0=0x%{public}llx x16=0x%{public}llx x17=0x%{public}llx address=0x%{public}llx",
                 (unsigned long long)state.pc, (unsigned long long)state.regs[30],

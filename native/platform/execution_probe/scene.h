@@ -76,7 +76,13 @@ struct GuestSceneCalls {
         return rawGetObjectClass(object);
     }
     using GetClassName = const char *(*)(void *);
-    GetClassName getClassName = reinterpret_cast<GetClassName>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getName"), 0, 0));
+    GetClassName rawGetClassName = reinterpret_cast<GetClassName>(hm_pac_sign_pointer(GuestObjcRuntimeSymbol("_class_getName"), 0, 0));
+    const char *getClassName(void *cls) const {
+        if (!cls || !rawGetClassName) return "";
+        SyncCurrentGuestX18();
+        const char *name = rawGetClassName(cls);
+        return name ? name : "";
+    }
     using CopyIvarList = void **(*)(void *, unsigned int *);
     using IvarGetName = const char *(*)(void *);
     using IvarGetOffset = ptrdiff_t (*)(void *);
