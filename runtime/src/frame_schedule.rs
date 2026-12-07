@@ -132,7 +132,7 @@ pub unsafe extern "C" fn hm_frame_schedule_arm_touch(schedule: *const FrameSched
 #[no_mangle]
 pub unsafe extern "C" fn hm_frame_schedule_arm_settle(schedule: *const FrameSchedule) {
     let schedule = unsafe { &*schedule };
-    schedule.remaining.store(SETTLE_REPAINTS, Relaxed);
+    schedule.remaining.fetch_max(SETTLE_REPAINTS, Relaxed);
     schedule.idle_dirty_streak.store(0, Relaxed);
     schedule.last_walk_had_dirty.store(true, Relaxed);
     schedule.frame_requested.store(true, Relaxed);
@@ -323,5 +323,14 @@ mod tests {
         }
         assert!(schedule.after_walk(false, false, 0, 8, true));
         assert_eq!(schedule.remaining.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn arm_settle_never_shrinks_active_touch_countdown() {
+        let schedule = FrameSchedule::default();
+        unsafe { hm_frame_schedule_arm_touch(&schedule) };
+        assert_eq!(schedule.remaining.load(Relaxed), TOUCH_REPAINTS);
+        unsafe { hm_frame_schedule_arm_settle(&schedule) };
+        assert_eq!(schedule.remaining.load(Relaxed), TOUCH_REPAINTS);
     }
 }

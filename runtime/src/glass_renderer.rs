@@ -1312,10 +1312,10 @@ impl GlassVkState {
                     self.vk_device.free_memory(old.memory, None);
                 }
             }
-            let hw = (w / 2).max(16);
-            let hh = (h / 2).max(16);
-            let qw = (w / 4).max(16);
-            let qh = (h / 4).max(16);
+            let hw = (w / 3).max(16);
+            let hh = (h / 3).max(16);
+            let qw = (w / 6).max(16);
+            let qh = (h / 6).max(16);
 
             let half = create_offscreen_tex(
                 &self.vk_device, &self.instance, self.physical, self.kawase_rp, hw, hh,
@@ -1358,7 +1358,7 @@ impl GlassVkState {
                     .dst_set(self.ds_glass)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&info_q2), // final blurred result lives in q2 after 3 passes
+                    .image_info(&info_q1), // final blurred result lives in q1 after 2 passes
                 vk::WriteDescriptorSet::default()
                     .dst_set(self.ds_glass)
                     .dst_binding(1)
@@ -1627,10 +1627,11 @@ impl GlassVkState {
                 }];
                 let inv_qw = 1.0 / q1.width as f32;
                 let inv_qh = 1.0 / q1.height as f32;
+                // 2-pass Dual-Kawase blur at 1/6 res: q1->q2 (1.8), q2->q1 (3.2)
+                // Cuts blur fillrate by 3.4x on mobile GPUs while keeping smooth frosted blur.
                 let passes = [
-                    (self.ds_q1, q2.fb, 1.5f32),
-                    (self.ds_q2, q1.fb, 2.5f32),
-                    (self.ds_q1, q2.fb, 3.5f32),
+                    (self.ds_q1, q2.fb, 1.8f32),
+                    (self.ds_q2, q1.fb, 3.2f32),
                 ];
                 for (ds, fb, radius) in passes {
                     self.vk_device.cmd_begin_render_pass(

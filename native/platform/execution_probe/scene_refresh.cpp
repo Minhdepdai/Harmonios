@@ -724,7 +724,16 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             }
             GuestColorMatrix mat {};
             bool isGlassBg = false, isVib = false;
-            void *pNode = calls.callObject(node, "presentationLayer");
+            // Only query presentationLayer.filters while an animation is actively
+            // attached; once animationKeys empties, always read the model layer's
+            // filters so hidden CASDFLayers never stay stuck on a stale mid-animation
+            // presentationLayer color (e.g. Calculator operator orange<->white toggle).
+            void *nodeAnimKeys = calls.callObject(node, "animationKeys");
+            const bool nodeAnimating = nodeAnimKeys && calls.callCount(nodeAnimKeys, "count") > 0;
+            if (nodeAnimating && CurrentSession().frameSchedule) {
+                hm_frame_schedule_arm_settle(CurrentSession().frameSchedule);
+            }
+            void *pNode = nodeAnimating ? calls.callObject(node, "presentationLayer") : nullptr;
             void *nodeFlts = pNode ? calls.callObject(pNode, "filters") : nullptr;
             if (!nodeFlts) nodeFlts = calls.callObject(node, "filters");
             const bool hasMat = ExtractColorMatrixFromFilters(calls, nodeFlts, mat, isGlassBg, isVib);
@@ -1260,7 +1269,11 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    before stripping CAFilters (prevents invisible black-on-dark / white-on-light text).
     //    Skip hidden CASDFLayer nodes whose live filters drive SwiftUI's animated tint.
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) return;
-    if (void *filters = calls.callObject(layer, "filters")) {
+    void *const layerObjCls = calls.getObjectClass(layer);
+    void *const selFlts = calls.selector("filters");
+    void *const selBgFlts = calls.selector("backgroundFilters");
+    void *const selCompFlt = calls.selector("compositingFilter");
+    if (void *filters = calls.callObjectFast(layer, layerObjCls, selFlts)) {
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
         if (ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib)) {
@@ -1268,9 +1281,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
         calls.callObjects(layer, "setFilters:", nullptr);
     }
-    if (calls.callObject(layer, "backgroundFilters"))
+    if (calls.callObjectFast(layer, layerObjCls, selBgFlts))
         calls.callObjects(layer, "setBackgroundFilters:", nullptr);
-    if (calls.callObject(layer, "compositingFilter"))
+    if (calls.callObjectFast(layer, layerObjCls, selCompFlt))
         calls.callObjects(layer, "setCompositingFilter:", nullptr);
 
     // Fix SwiftUI interactive glass button press highlight (unmasked opaque white UIView
@@ -1620,9 +1633,10 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     // 100+ extra draw/pipeline calls per frame, e.g. SwiftUI .shadow() in 2048).
     using GetFloat = float (*)(void *, void *);
     using SetFloat = void (*)(void *, void *, float);
-    const auto getShadowOp = reinterpret_cast<GetFloat>(calls.lookup(layer, "shadowOpacity"));
-    if (getShadowOp && getShadowOp(layer, calls.selector("shadowOpacity")) > 0.0f) {
-        if (const auto setShadowOp = reinterpret_cast<SetFloat>(calls.lookup(layer, "setShadowOpacity:"))) {
+    void *const selShOp = calls.selector("shadowOpacity");
+    const auto getShadowOp = reinterpret_cast<GetFloat>(calls.lookupClassSelector(layerObjCls, selShOp));
+    if (getShadowOp && getShadowOp(layer, selShOp) > 0.0f) {
+        if (const auto setShadowOp = reinterpret_cast<SetFloat>(calls.lookupClassSelector(layerObjCls, calls.selector("setShadowOpacity:")))) {
             WithoutLayerActions actions(calls);
             setShadowOp(layer, calls.selector("setShadowOpacity:"), 0.0f);
         }
@@ -3411,13 +3425,19 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // Drag the changed host view and its SwiftUI children through layout once,
     // otherwise the layer snapshot replays the pre-tap display list.
     const bool postInput = session.guestTapCompleted.exchange(false, std::memory_order_acq_rel);
-    static thread_local unsigned navigationLayoutFrames = 0;
+    static thread_local std::chrono::steady_clock::time_point postInputLayoutUntil {};
     static thread_local bool postCompletionLayoutPending = false;
-    if (postInput) navigationLayoutFrames = 8;
-    const bool ranPostCompletionLayout = postCompletionLayoutPending && navigationLayoutFrames > 0 && controller != nullptr;
-    if (navigationLayoutFrames && controller) {
-        --navigationLayoutFrames;
-        if (navigationLayoutFrames == 0) postCompletionLayoutPending = false;
+    const auto layoutNow = std::chrono::steady_clock::now();
+    if (postInput) {
+        // SwiftUI _UIHostingView drives in-process color/property animations
+        // through layoutSubviews. A frame-count window (e.g. 8 frames) shrinks
+        // to ~88ms at 90Hz and freezes 350ms animations halfway; use a wall-clock
+        // window (600ms) so animations always run smoothly to completion at any FPS.
+        postInputLayoutUntil = layoutNow + std::chrono::milliseconds(600);
+    }
+    const bool layoutWindowActive = layoutNow < postInputLayoutUntil;
+    const bool ranPostCompletionLayout = postCompletionLayoutPending && layoutWindowActive && controller != nullptr;
+    if (layoutWindowActive && controller) {
         if (postInput) {
             PrepareNavigationObservation(*this, window);
         }
@@ -3447,9 +3467,14 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         layoutNavigation(layoutNavigation, controller, 0);
         updateLayer(window, true);
         updateLayer(view, true);
-        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-            "Post-tap layout guest=%{public}llu",
-            (unsigned long long)session.logicalPid);
+        static std::atomic<unsigned> postTapLogs {0};
+        if (postInput || postTapLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Post-tap layout guest=%{public}llu",
+                (unsigned long long)session.logicalPid);
+        }
+    } else if (postCompletionLayoutPending) {
+        postCompletionLayoutPending = false;
     }
     const bool rootBackgroundChanged = RefreshOpaqueRootBackground(*this, viewLayer ? viewLayer : layer);
     prep.finish();
@@ -4047,7 +4072,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // Re-arm navigation bar & child view controller layout for the next
         // frames so post-transition updates (e.g. restored back button after
         // pop) lay out and repaint immediately without waiting for a touch.
-        if (navigationLayoutFrames < 3) navigationLayoutFrames = 3;
+        const auto extendUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        if (postInputLayoutUntil < extendUntil) postInputLayoutUntil = extendUntil;
         postCompletionLayoutPending = true;
     }
     if (!anyActiveFiniteAnimation) {
