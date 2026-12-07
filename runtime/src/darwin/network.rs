@@ -436,8 +436,152 @@ fn shutdown(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     }
 }
 
+fn host_errno_to_darwin(errno: i32) -> u32 {
+    if cfg!(target_os = "macos") {
+        return errno.max(1) as u32;
+    }
+    match errno {
+        11 => 35,  // EAGAIN / EWOULDBLOCK
+        13 => 13,  // EACCES
+        22 => 22,  // EINVAL
+        24 => 24,  // EMFILE
+        88 => 38,  // ENOTSOCK
+        95 => 45,  // EOPNOTSUPP
+        97 => 47,  // EAFNOSUPPORT
+        98 => 48,  // EADDRINUSE
+        99 => 49,  // EADDRNOTAVAIL
+        103 => 53, // ECONNABORTED
+        104 => 54, // ECONNRESET
+        106 => 56, // EISCONN
+        107 => 57, // ENOTCONN
+        111 => 61, // ECONNREFUSED
+        115 => 36, // EINPROGRESS
+        other if other > 0 => other as u32,
+        _ => EIO,
+    }
+}
+
+fn host_sockaddr_in(address: &HmNetAddress) -> [u8; 16] {
+    let mut sa = [0u8; 16];
+    if cfg!(target_os = "macos") {
+        sa[0] = 16;
+        sa[1] = 2; // AF_INET
+    } else {
+        // Linux / HarmonyOS: u16 sin_family = AF_INET (2) in little-endian.
+        sa[0] = 2;
+        sa[1] = 0;
+    }
+    sa[2..4].copy_from_slice(&address.port.to_be_bytes());
+    sa[4..8].copy_from_slice(&address.address[..4]);
+    sa
+}
+
+fn bind_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    extern "C" {
+        fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    }
+    let host = host_socket(process, frame.arguments[0])?;
+    let address = read_address(process, frame.arguments[1], frame.arguments[2])?;
+    let sa = host_sockaddr_in(&address);
+    let _gate = HostGate::new(process);
+    let rc = unsafe { bind(host.host(), sa.as_ptr(), sa.len() as u32) };
+    if rc == 0 {
+        Ok(0)
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+        Err(host_errno_to_darwin(err))
+    }
+}
+
+fn listen_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    extern "C" {
+        fn listen(fd: i32, backlog: i32) -> i32;
+    }
+    let host = host_socket(process, frame.arguments[0])?;
+    let backlog = frame.arguments[1] as i32;
+    let _gate = HostGate::new(process);
+    let rc = unsafe { listen(host.host(), backlog) };
+    if rc == 0 {
+        Ok(0)
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+        Err(host_errno_to_darwin(err))
+    }
+}
+
+fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
+    extern "C" {
+        fn accept(fd: i32, addr: *mut u8, len: *mut u32) -> i32;
+    }
+    let host = host_socket(process, frame.arguments[0])?;
+    let close = process.close.ok_or(ENOSYS)?;
+    let addr_ptr = frame.arguments[1];
+    let len_ptr = frame.arguments[2];
+    let mut guest_cap = 0usize;
+    if addr_ptr != 0 && len_ptr != 0 {
+        let mut len_bytes = [0u8; 4];
+        copy_in(process, len_ptr, &mut len_bytes)?;
+        guest_cap = u32::from_le_bytes(len_bytes) as usize;
+    }
+    let mut host_addr = [0u8; 128];
+    let mut host_len: u32 = host_addr.len() as u32;
+    let _gate = HostGate::new(process);
+    let accepted = unsafe {
+        if addr_ptr != 0 && len_ptr != 0 {
+            accept(host.host(), host_addr.as_mut_ptr(), &mut host_len)
+        } else {
+            accept(host.host(), std::ptr::null_mut(), std::ptr::null_mut())
+        }
+    };
+    drop(_gate);
+    if accepted < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(5);
+        return Err(host_errno_to_darwin(err));
+    }
+    let Some(guest) = process.files.insert_socket(accepted) else {
+        unsafe { close(process.host_context, accepted) };
+        return Err(EMFILE);
+    };
+    if addr_ptr != 0 && len_ptr != 0 {
+        let mut darwin_sa = [0u8; 16];
+        darwin_sa[0] = 16;
+        darwin_sa[1] = 2; // AF_INET
+        darwin_sa[2..8].copy_from_slice(&host_addr[2..8]);
+        let write_len = guest_cap.min(darwin_sa.len());
+        copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
+        copy_out(process, len_ptr, &(darwin_sa.len() as u32).to_le_bytes())?;
+    }
+    Ok(u64::from(guest))
+}
+
 fn setsockopt(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
-    let _host = host_socket(process, frame.arguments[0])?;
+    let host = host_socket(process, frame.arguments[0])?;
+    let level = frame.arguments[1] as u32;
+    let optname = frame.arguments[2] as u32;
+    // Forward SO_REUSEADDR (Darwin SOL_SOCKET=0xffff, SO_REUSEADDR=0x0004) so
+    // local servers can rebind immediately across guest restarts.
+    if level == 0xffff && optname == 0x0004 && frame.arguments[3] != 0 && frame.arguments[4] >= 4 {
+        let mut val = [0u8; 4];
+        if copy_in(process, frame.arguments[3], &mut val).is_ok() {
+            extern "C" {
+                fn setsockopt(
+                    fd: i32,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: u32,
+                ) -> i32;
+            }
+            let (host_level, host_opt) = if cfg!(target_os = "macos") {
+                (0xffff_i32, 0x0004_i32)
+            } else {
+                (1_i32, 2_i32) // Linux SOL_SOCKET=1, SO_REUSEADDR=2
+            };
+            unsafe {
+                setsockopt(host.host(), host_level, host_opt, val.as_ptr(), 4);
+            }
+        }
+    }
     // Accept common socket configuration options (SO_NOSIGPIPE, TCP_NODELAY,
     // SO_KEEPALIVE, buffer sizes, etc.). Host sends already use MSG_NOSIGNAL.
     Ok(0)
@@ -487,11 +631,14 @@ pub(super) fn dispatch(
     number: i32,
 ) -> Option<Result<u64, u32>> {
     match number {
+        30 => Some(accept_socket(process, frame)),
         31 => Some(sock_endpoint_name(process, frame, true)),
         32 => Some(sock_endpoint_name(process, frame, false)),
         97 => Some(create(process, frame)),
         98 => Some(connect(process, frame)),
+        104 => Some(bind_socket(process, frame)),
         105 => Some(setsockopt(process, frame)),
+        106 => Some(listen_socket(process, frame)),
         133 => Some(send(process, frame, true)),
         29 => Some(receive(process, frame, true)),
         134 => Some(shutdown(process, frame)),

@@ -1697,12 +1697,15 @@ impl Process {
 
             // Networking.
             Syscall::Recvfrom
+            | Syscall::Accept
             | Syscall::Getpeername
             | Syscall::Getsockname
             | Syscall::Select
             | Syscall::Socket
             | Syscall::Connect
+            | Syscall::Bind
             | Syscall::Setsockopt
+            | Syscall::Listen
             | Syscall::Getsockopt
             | Syscall::Sendto
             | Syscall::Shutdown
@@ -2176,6 +2179,7 @@ impl Process {
             | Syscall::OpenNocancel
             | Syscall::CloseNocancel
             | Syscall::RecvfromNocancel
+            | Syscall::AcceptNocancel
             | Syscall::FcntlNocancel
             | Syscall::SelectNocancel
             | Syscall::Fdatasync
