@@ -85,6 +85,23 @@ struct HarmonyKitBackend {
     HasDefaultNetFn hasDefaultNet = nullptr;
     IsDefaultNetMeteredFn isDefaultNetMetered = nullptr;
 
+    // AVCodec Kit (libnative_media_codecbase.so + libnative_media_vdec.so)
+    // Hardware video decode capability & decoder lifecycle for VideoToolbox bridge.
+    using AvGetCapByCatFn = void *(*)(const char *mime, bool isEncoder, int32_t category);
+    using AvCapIsHwFn = bool (*)(void *cap);
+    using AvCapGetNameFn = const char *(*)(void *cap);
+    using AvVdecCreateByMimeFn = void *(*)(const char *mime);
+    using AvVdecDestroyFn = int32_t (*)(void *codec);
+    AvGetCapByCatFn avGetCapByCategory = nullptr;
+    AvCapIsHwFn avCapIsHardware = nullptr;
+    AvCapGetNameFn avCapGetName = nullptr;
+    AvVdecCreateByMimeFn avVdecCreateByMime = nullptr;
+    AvVdecDestroyFn avVdecDestroy = nullptr;
+    bool hwAvcDecode = false;
+    bool hwHevcDecode = false;
+    bool hwVp9Decode = false;
+    bool hwAv1Decode = false;
+
     void EnsureLoaded()
     {
         std::call_once(initOnce, [this]() {
@@ -116,13 +133,37 @@ struct HarmonyKitBackend {
                 isDefaultNetMetered = reinterpret_cast<IsDefaultNetMeteredFn>(
                     dlsym(h, "OH_NetConn_IsDefaultNetMetered"));
             }
+            if (void *h = dlopen("libnative_media_codecbase.so", RTLD_LAZY | RTLD_LOCAL)) {
+                avGetCapByCategory = reinterpret_cast<AvGetCapByCatFn>(
+                    dlsym(h, "OH_AVCodec_GetCapabilityByCategory"));
+                avCapIsHardware = reinterpret_cast<AvCapIsHwFn>(dlsym(h, "OH_AVCapability_IsHardware"));
+                avCapGetName = reinterpret_cast<AvCapGetNameFn>(dlsym(h, "OH_AVCapability_GetName"));
+            }
+            if (void *h = dlopen("libnative_media_vdec.so", RTLD_LAZY | RTLD_LOCAL)) {
+                avVdecCreateByMime = reinterpret_cast<AvVdecCreateByMimeFn>(
+                    dlsym(h, "OH_VideoDecoder_CreateByMime"));
+                avVdecDestroy = reinterpret_cast<AvVdecDestroyFn>(dlsym(h, "OH_VideoDecoder_Destroy"));
+            }
+            if (avGetCapByCategory) {
+                auto probeHw = [&](const char *mime) -> bool {
+                    void *cap = avGetCapByCategory(mime, false, 0 /* HARDWARE */);
+                    if (!cap) return false;
+                    return avCapIsHardware ? avCapIsHardware(cap) : true;
+                };
+                hwAvcDecode = probeHw("video/avc");
+                hwHevcDecode = probeHw("video/hevc");
+                hwVp9Decode = probeHw("video/x-vnd.on2.vp9");
+                hwAv1Decode = probeHw("video/av01");
+            }
             int32_t netOnline = 0;
             if (hasDefaultNet) hasDefaultNet(&netOnline);
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
-                "NDK backends: vibrator=%{public}d audio=%{public}d notif=%{public}d loc=%{public}d sensor=%{public}d net=%{public}d (online=%{public}d)",
+                "NDK backends: vibrator=%{public}d audio=%{public}d notif=%{public}d loc=%{public}d sensor=%{public}d net=%{public}d (online=%{public}d) avcodec=%{public}d (hw avc=%{public}d hevc=%{public}d vp9=%{public}d av1=%{public}d)",
                 vibratorPlay != nullptr, activateAudioSession != nullptr,
                 isNotificationEnabled != nullptr, isLocatingEnabled != nullptr,
-                sensorGetInfos != nullptr, hasDefaultNet != nullptr, netOnline);
+                sensorGetInfos != nullptr, hasDefaultNet != nullptr, netOnline,
+                (avGetCapByCategory != nullptr && avVdecCreateByMime != nullptr),
+                hwAvcDecode, hwHevcDecode, hwVp9Decode, hwAv1Decode);
         });
     }
 

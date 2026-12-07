@@ -1212,11 +1212,64 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                             windowScene ? calls.callCount(windowScene, "activationState") : 99UL);
                         void *rootVC = calls.callObject(window, "rootViewController");
                         if (rootVC && calls.lookup(rootVC, "surfaceUpdated:")) {
+                            using SetBoolFn = void (*)(void *, void *, bool);
+                            using GetRectFn = hm::graphics::CGRect (*)(void *, void *);
+                            using GetSizeFn = hm::graphics::CGSize (*)(void *, void *);
+                            using GetDoubleFn = double (*)(void *, void *);
+                            if (void *suImp = calls.lookup(rootVC, "surfaceUpdated:")) {
+                                reinterpret_cast<SetBoolFn>(suImp)(rootVC, calls.selector("surfaceUpdated:"), true);
+                            }
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
                                 "Triggering FlutterViewController viewDidLayoutSubviews after foreground activation");
                             calls.callObject(rootVC, "viewDidLayoutSubviews");
+                            void *fView = calls.callObject(rootVC, "view");
+                            if (fView) {
+                                if (calls.lookup(fView, "setNeedsLayout"))
+                                    calls.callObject(fView, "setNeedsLayout");
+                                if (calls.lookup(fView, "layoutIfNeeded"))
+                                    calls.callObject(fView, "layoutIfNeeded");
+                            }
+                            void *fLayer = fView ? calls.callObject(fView, "layer") : nullptr;
+                            const char *fLayerCls = fLayer ? calls.getClassName(calls.getObjectClass(fLayer)) : nullptr;
+                            hm::graphics::CGRect vb {}, lb {};
+                            hm::graphics::CGSize ds {};
+                            double lScale = 0.0;
+                            void *lDev = nullptr;
+                            if (fView) {
+                                if (auto f = reinterpret_cast<GetRectFn>(calls.lookup(fView, "bounds")))
+                                    vb = f(fView, calls.selector("bounds"));
+                            }
+                            if (fLayer) {
+                                if (auto f = reinterpret_cast<GetRectFn>(calls.lookup(fLayer, "bounds")))
+                                    lb = f(fLayer, calls.selector("bounds"));
+                                if (auto f = reinterpret_cast<GetSizeFn>(calls.lookup(fLayer, "drawableSize")))
+                                    ds = f(fLayer, calls.selector("drawableSize"));
+                                if (auto f = reinterpret_cast<GetDoubleFn>(calls.lookup(fLayer, "contentsScale")))
+                                    lScale = f(fLayer, calls.selector("contentsScale"));
+                                if (calls.lookup(fLayer, "device"))
+                                    lDev = calls.callObject(fLayer, "device");
+                                if ((ds.width < 1.0 || ds.height < 1.0) && lb.size.width > 1.0 && lb.size.height > 1.0) {
+                                    using SetSizeFn = void (*)(void *, void *, hm::graphics::CGSize);
+                                    const double sc = lScale > 0.0 ? lScale : 2.0;
+                                    const hm::graphics::CGSize targetDs {
+                                        std::round(lb.size.width * sc),
+                                        std::round(lb.size.height * sc),
+                                    };
+                                    if (auto setDs = reinterpret_cast<SetSizeFn>(calls.lookup(fLayer, "setDrawableSize:"))) {
+                                        setDs(fLayer, calls.selector("setDrawableSize:"), targetDs);
+                                        if (auto f = reinterpret_cast<GetSizeFn>(calls.lookup(fLayer, "drawableSize")))
+                                            ds = f(fLayer, calls.selector("drawableSize"));
+                                    }
+                                }
+                            }
+                            void *splash = calls.lookup(rootVC, "splashScreenView")
+                                ? calls.callObject(rootVC, "splashScreenView") : nullptr;
                             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                "FlutterViewController viewDidLayoutSubviews completed");
+                                "FlutterViewController state: view=%{public}.1fx%{public}.1f layer=%{public}s(%{public}.1fx%{public}.1f) drawable=%{public}.1fx%{public}.1f scale=%{public}.2f dev=%{public}p splash=%{public}p",
+                                vb.size.width, vb.size.height,
+                                fLayerCls ? fLayerCls : "nil",
+                                lb.size.width, lb.size.height,
+                                ds.width, ds.height, lScale, lDev, splash);
                         }
                     } else {
                         OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",

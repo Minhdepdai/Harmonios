@@ -628,7 +628,7 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 uint32_t insn = 0;
                 const bool unmappedSubcache =
                     hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn)) != 0;
-                if (callerIsCall && (unmappedSubcache || insn == 0xd503237fU)) {
+                if (callerIsCall && (unmappedSubcache || info->si_code == SEGV_ACCERR || insn == 0xd503237fU)) {
                     // Stripped unmapped or non-executable dyld subcache function (e.g.
                     // VideoToolbox hardware codec plugin registration, CoreMedia/AVFAudio
                     // optional subcache entrypoints): return 0 cleanly so frameworks fall back.
