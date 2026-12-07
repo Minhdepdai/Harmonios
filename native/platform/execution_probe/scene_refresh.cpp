@@ -897,9 +897,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
 
     // 2. Standalone CASDFLayer outside SwiftUI.SDFLayer (e.g. UIKit glass chrome):
     //    neutralize SDF effect so CARenderer never aborts on missing SDF shaders,
-    //    and hide only CASDFElementLayer leaves (keep container CASDFLayers
-    //    visible when they host real UIKit sublayers such as context menus or
-    //    tab bar items!).
+    //    and keep container CASDFLayers visible when they host real UIKit
+    //    sublayers (context menus, tab bar items). Never hide CASDFElementLayer
+    //    globally because SwiftUI.SDFLayer reads its geometry in SyncGlassProxy.
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) {
         if (calls.lookup(layer, "effect") && calls.callObject(layer, "effect") && calls.lookup(layer, "setEffect:"))
             calls.callObjects(layer, "setEffect:", nullptr);
@@ -913,21 +913,13 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
             if (!sub) continue;
             const char *scls = calls.getClassName(calls.getObjectClass(sub));
-            if (scls && std::strcmp(scls, "CASDFElementLayer") == 0) {
-                if (!calls.callCount(sub, "isHidden"))
-                    calls.callObjects(sub, "setHidden:", reinterpret_cast<void *>(1));
-            } else {
+            if (!(scls && std::strcmp(scls, "CASDFElementLayer") == 0)) {
                 hasNonSdfChild = true;
             }
         }
         if (!hasNonSdfChild && !calls.callCount(layer, "isHidden")) {
             calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
         }
-        return;
-    }
-    if (layerClass && std::strcmp(layerClass, "CASDFElementLayer") == 0) {
-        if (!calls.callCount(layer, "isHidden"))
-            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
         return;
     }
 
@@ -955,7 +947,8 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     const char *pdCls = calls.getClassName(calls.getObjectClass(pd));
                     if (pdCls && (std::strstr(pdCls, "MagicMorph") != nullptr ||
                             std::strstr(pdCls, "MorphAnimation") != nullptr ||
-                            std::strstr(pdCls, "InProcessLayerAnimation") != nullptr)) {
+                            std::strstr(pdCls, "InProcessLayerAnimation") != nullptr ||
+                            std::strcmp(pdCls, "_UILiquidLensView") == 0)) {
                         isMorphOrSdfPortal = true;
                         break;
                     }
@@ -1190,13 +1183,13 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 bgB = darkMode ? 0.50f : 1.0f;
                 bgA = darkMode ? 0.56f : 0.92f;
             } else {
-                // UITabBar / floating platter selection lens sits IN FRONT of
-                // the selected tab icon and label: keep it crystal-clear tinted
-                // glass so the underlying icon and text stay crisp and legible.
-                bgR = darkMode ? 1.0f : 0.0f;
-                bgG = darkMode ? 1.0f : 0.0f;
-                bgB = darkMode ? 1.0f : 0.0f;
-                bgA = darkMode ? 0.14f : 0.08f;
+                // UITabBar / floating platter selection lens: in native iOS 26
+                // Dark Mode, the active tab pill is a subtle dark glass recess
+                // inside the brighter floating tab bar capsule.
+                bgR = darkMode ? 0.05f : 0.0f;
+                bgG = darkMode ? 0.05f : 0.0f;
+                bgB = darkMode ? 0.06f : 0.0f;
+                bgA = darkMode ? 0.52f : 0.08f;
             }
             if (void *bg = CreateSRGBColor(bgR, bgG, bgB, bgA)) {
                 calls.callObjects(layer, "setBackgroundColor:", bg);
@@ -1215,29 +1208,112 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
     }
 
-    // Style _UIContextMenuListView with a clean rounded dark/light platter
-    // background when its iOS 26 _GlassGroupView backdrop is hidden/neutralized.
+    // Style iOS 26 floating UITabBar capsules (UIKit._UITabBarItemPlatterView:
+    // both the main tab bar pill and the floating circular Search button) with
+    // real GPU Liquid Glass, and reveal the red/accent-tinted SelectedContentView
+    // button underneath _UILiquidLensView by hiding only the matching unselected
+    // _UITabButton in ContentView (replacing the stripped DestOutView punchout).
+    if (delegateClass && std::strcmp(delegateClass, "UIKit._UITabBarItemPlatterView") == 0 &&
+            layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        using SetDouble = void (*)(void *, void *, double);
+        const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+        const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+        if (b.size.width > 40.0 && b.size.height > 40.0 && b.size.height <= 80.0) {
+            const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
+            const double rad = std::min(b.size.width, b.size.height) * 0.5;
+            WithoutLayerActions actions(calls);
+            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                setR(layer, calls.selector("setCornerRadius:"), rad);
+            InstallGpuGlassSentinel(calls, layer, rad, 1 /* Liquid Glass */,
+                darkMode ? 0.14f : 0.96f, darkMode ? 0.14f : 0.96f, darkMode ? 0.16f : 0.98f,
+                darkMode ? 0.68f : 0.76f, darkMode, 0u);
+
+            // Sync selected tab tint: find SelectedContentView, _UILiquidLensView,
+            // and ContentView among sublayers. Hide only the matching unselected
+            // button in ContentView and keep SelectedContentView above the lens
+            // (with only the active button visible) so the accent-colored icon &
+            // label render crisp on top of the active pill, matching iOS 26.
+            void *subs = calls.callObject(layer, "sublayers");
+            const unsigned long sc = subs ? calls.callCount(subs, "count") : 0;
+            void *selectedLayer = nullptr;
+            void *lensLayer = nullptr;
+            void *contentLayer = nullptr;
+            for (unsigned long i = 0; i < sc; ++i) {
+                void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                if (!sub) continue;
+                void *sd = calls.callObject(sub, "delegate");
+                const char *sdCls = sd ? calls.getClassName(calls.getObjectClass(sd)) : nullptr;
+                if (!sdCls) continue;
+                if (std::strcmp(sdCls, "_UILiquidLensView") == 0) {
+                    lensLayer = sub;
+                } else if (std::strstr(sdCls, "SelectedContentView") != nullptr) {
+                    selectedLayer = sub;
+                } else if (std::strstr(sdCls, "ContentView") != nullptr) {
+                    contentLayer = sub;
+                }
+            }
+            if (lensLayer && contentLayer) {
+                const auto getF = reinterpret_cast<GetRect>(calls.lookup(lensLayer, "frame"));
+                const auto lf = getF ? getF(lensLayer, calls.selector("frame")) : hm::graphics::CGRect{};
+                const double lensCenterX = lf.origin.x + lf.size.width * 0.5;
+                if (selectedLayer) {
+                    if (calls.lookup(layer, "insertSublayer:above:")) {
+                        calls.callObjects(layer, "insertSublayer:above:", selectedLayer, lensLayer);
+                    }
+                    void *sbtns = calls.callObject(selectedLayer, "sublayers");
+                    const unsigned long sbc = sbtns ? calls.callCount(sbtns, "count") : 0;
+                    for (unsigned long bi = 0; bi < sbc; ++bi) {
+                        void *btn = calls.callObjects(sbtns, "objectAtIndexedSubscript:", reinterpret_cast<void *>(bi));
+                        if (!btn) continue;
+                        const auto getBF = reinterpret_cast<GetRect>(calls.lookup(btn, "frame"));
+                        const auto bf = getBF ? getBF(btn, calls.selector("frame")) : hm::graphics::CGRect{};
+                        const double btnCenterX = bf.origin.x + bf.size.width * 0.5;
+                        const bool isSelected = std::fabs(btnCenterX - lensCenterX) < (bf.size.width * 0.45);
+                        const bool curHidden = calls.callCount(btn, "isHidden") != 0;
+                        if (curHidden == isSelected) {
+                            calls.callObjects(btn, "setHidden:", reinterpret_cast<void *>(isSelected ? 0 : 1));
+                        }
+                    }
+                }
+                void *btns = calls.callObject(contentLayer, "sublayers");
+                const unsigned long bc = btns ? calls.callCount(btns, "count") : 0;
+                for (unsigned long bi = 0; bi < bc; ++bi) {
+                    void *btn = calls.callObjects(btns, "objectAtIndexedSubscript:", reinterpret_cast<void *>(bi));
+                    if (!btn) continue;
+                    const auto getBF = reinterpret_cast<GetRect>(calls.lookup(btn, "frame"));
+                    const auto bf = getBF ? getBF(btn, calls.selector("frame")) : hm::graphics::CGRect{};
+                    const double btnCenterX = bf.origin.x + bf.size.width * 0.5;
+                    const bool isSelected = selectedLayer && std::fabs(btnCenterX - lensCenterX) < (bf.size.width * 0.45);
+                    const bool curHidden = calls.callCount(btn, "isHidden") != 0;
+                    if (curHidden != isSelected) {
+                        calls.callObjects(btn, "setHidden:", reinterpret_cast<void *>(isSelected ? 1 : 0));
+                    }
+                }
+            }
+        }
+    }
+
+    // Style _UIContextMenuListView with real GPU Liquid Glass (frosted backdrop
+    // blur + specular rim + 26pt continuous corners) matching native iOS 26.
     if (delegateClass && std::strcmp(delegateClass, "_UIContextMenuListView") == 0 &&
             layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
         WithoutLayerActions actions(calls);
-        const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
         const bool darkMode = CurrentSession().interfaceStyle.load(std::memory_order_relaxed) == 2;
-        if (void *bg = CreateSRGBColor(darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f,
-                darkMode ? 0.18f : 0.98f, darkMode ? 0.95f : 0.97f)) {
-            calls.callObjects(layer, "setBackgroundColor:", bg);
-            if (rel) rel(bg);
-        }
         using SetDouble = void (*)(void *, void *, double);
         if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
-            setR(layer, calls.selector("setCornerRadius:"), 16.0);
+            setR(layer, calls.selector("setCornerRadius:"), 26.0);
         if (calls.lookup(layer, "setMasksToBounds:"))
             calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
-        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
-            setBW(layer, calls.selector("setBorderWidth:"), 0.5);
-        if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
-                darkMode ? 1.0f : 0.0f, darkMode ? 0.16f : 0.10f)) {
-            calls.callObjects(layer, "setBorderColor:", bc);
-            if (rel) rel(bc);
+        if (!InstallGpuGlassSentinel(calls, layer, 26.0, 0 /* Frosted Blur */,
+                darkMode ? 0.14f : 0.96f, darkMode ? 0.14f : 0.96f, darkMode ? 0.16f : 0.98f,
+                darkMode ? 0.78f : 0.84f, darkMode, 0u)) {
+            const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+            if (void *bg = CreateSRGBColor(darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f,
+                    darkMode ? 0.18f : 0.98f, darkMode ? 0.94f : 0.96f)) {
+                calls.callObjects(layer, "setBackgroundColor:", bg);
+                if (rel) rel(bg);
+            }
         }
     }
 
