@@ -1258,9 +1258,57 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 const auto lf = getF ? getF(lensLayer, calls.selector("frame")) : hm::graphics::CGRect{};
                 const double lensCenterX = lf.origin.x + lf.size.width * 0.5;
                 if (selectedLayer) {
+                    if (const auto setZ = reinterpret_cast<SetDouble>(calls.lookup(selectedLayer, "setZPosition:"))) {
+                        setZ(selectedLayer, calls.selector("setZPosition:"), 2.0);
+                    }
                     if (calls.lookup(layer, "insertSublayer:above:")) {
                         calls.callObjects(layer, "insertSublayer:above:", selectedLayer, lensLayer);
                     }
+                    // Resolve the enclosing UITabBar's active tintColor (or window.tintColor)
+                    // so the selected tab icon and label render in the app's real active color.
+                    void *activeTint = nullptr;
+                    void *tabSup = calls.callObject(layer, "superlayer");
+                    for (int td = 0; tabSup && td < 8 && !activeTint; ++td) {
+                        if (void *tdel = calls.callObject(tabSup, "delegate")) {
+                            const char *tdCls = calls.getClassName(calls.getObjectClass(tdel));
+                            if (tdCls && std::strcmp(tdCls, "UITabBar") == 0) {
+                                activeTint = calls.callObject(tdel, "tintColor");
+                                break;
+                            }
+                        }
+                        tabSup = calls.callObject(tabSup, "superlayer");
+                    }
+                    if (!activeTint) {
+                        if (void *win = reinterpret_cast<void *>(CurrentSession().g_establishedWindow.load(std::memory_order_acquire))) {
+                            activeTint = calls.callObject(win, "tintColor");
+                        }
+                    }
+                    void *activeCGColor = activeTint ? calls.callObject(activeTint, "CGColor") : nullptr;
+                    const auto applyActiveTint = [&](auto &self, void *node, int depth) -> void {
+                        if (!node || depth > 5) return;
+                        if (void *nd = calls.callObject(node, "delegate")) {
+                            const char *ndCls = calls.getClassName(calls.getObjectClass(nd));
+                            if (ndCls && std::strcmp(ndCls, "UILabel") == 0 && activeTint && calls.lookup(nd, "setTextColor:")) {
+                                if (calls.callObject(nd, "textColor") != activeTint) {
+                                    calls.callObjects(nd, "setTextColor:", activeTint);
+                                    calls.callObject(node, "setNeedsDisplay");
+                                }
+                            } else if (ndCls && std::strcmp(ndCls, "UIImageView") == 0 && activeTint && calls.lookup(nd, "setTintColor:")) {
+                                calls.callObjects(nd, "setTintColor:", activeTint);
+                            }
+                        }
+                        if (activeCGColor && calls.lookup(node, "contentsMultiplyColor") &&
+                                calls.callObject(node, "contentsMultiplyColor") &&
+                                calls.lookup(node, "setContentsMultiplyColor:")) {
+                            calls.callObjects(node, "setContentsMultiplyColor:", activeCGColor);
+                        }
+                        if (void *nsubs = calls.callObject(node, "sublayers")) {
+                            const unsigned long nsc = calls.callCount(nsubs, "count");
+                            for (unsigned long ni = 0; ni < nsc; ++ni) {
+                                self(self, calls.callObjects(nsubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(ni)), depth + 1);
+                            }
+                        }
+                    };
                     void *sbtns = calls.callObject(selectedLayer, "sublayers");
                     const unsigned long sbc = sbtns ? calls.callCount(sbtns, "count") : 0;
                     for (unsigned long bi = 0; bi < sbc; ++bi) {
@@ -1273,6 +1321,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                         const bool curHidden = calls.callCount(btn, "isHidden") != 0;
                         if (curHidden == isSelected) {
                             calls.callObjects(btn, "setHidden:", reinterpret_cast<void *>(isSelected ? 0 : 1));
+                        }
+                        if (isSelected && activeTint) {
+                            applyActiveTint(applyActiveTint, btn, 0);
                         }
                     }
                 }
