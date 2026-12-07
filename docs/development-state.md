@@ -10,9 +10,9 @@
    - **验证**：MRT-AL10 真机执行 `7 + 8 =` → Settings → Light/Dark → Done → `7 + 8 =` → Settings 多轮压测，日志确认 `HarmoniosRemap: mach_vm_remap ... copy=0 shared=1`，全程 `crashed=false` 零崩溃。
 3. **对齐原版 iOS 26 渲染效果（`runtime/src/glass_renderer.rs`、`native/platform/execution_probe/scene_refresh.cpp`）**：
    - **按键色彩与高光**：区分高着色液态玻璃按键（`ta > 0.5` 时着色系数 `0.88`）与透明玻璃（`0.28`），恢复计算器橙色运算符与暖灰/深灰按键原版饱和度；新增 `desc.flags` → `params.w`（`rim_scale`），对暗色紧凑圆形图标按钮（计算器顶部 4 个按钮）设置 `flags=1`（`rim_scale=0.0`，无多余高光光照），对一般 SDF 按键设置 `flags=2`（`rim_scale=0.35`，收敛边缘高光与 `bezel_w=2.2`）。
-   - **分段控件选中胶囊**：`_UILiquidLensView` 仅在祖先为 `UISwitch` 时绘制不透明白胶囊；`UISegmentedControl` 等非开关胶囊在暗色模式下改为原生半透明深灰（`rgba(118,118,128,0.56)`），解决 `System / Light / Dark` 选中态纯白不可读问题。
-   - **分组卡片与弹窗连续圆角**：定位到 iOS 26 `SwiftUI.ListCollectionViewCell` 与 `_UIDropShadowClippingView` 已带 `masksToBounds=1` 与 `maskedCorners`（`0x3`/`0xc`/`0xf`），但虚拟屏 `displayCornerRadius=0` 使同心圆角解析为 `0.0`，且 `CARenderer` 需在叶子背景层直接带 `cornerRadius` + `maskedCorners`；在 `scene_refresh.cpp` 恢复原生连续圆角半径（列表卡片 `min(26, h/2)`、弹窗 `38pt`）并向下传播至全尺寸背景子层。
-   - **验证**：真机截图（`calc_v4_main.jpeg`、`calc_v5_settings.jpeg`）逐项对比原版 iOS 26：计算器主屏橙/灰按键色彩与顶部无光照圆形按钮、设置页 `Accent Colour` / `App Icon` 分组卡片连续圆角、暗色 `Dark` 选中胶囊、`Custom Colour` 彩虹环均已对齐；`runtime`（365 passed）、`tools/converter`、`run_renderer_checks.py` 全量通过。
+   - **分段控件选中胶囊**：`_UILiquidLensView` 仅在祖先为 `UISwitch` 时绘制不透明白胶囊；`UISegmentedControl` 等非开关胶囊在暗色模式使用原生半透明深灰（`rgba(118,118,128,0.56)`），同时隐藏 `_UILiquidLensView` 内部切换时激活的子 `CABackdropLayer`，彻底修复切换 `System / Light / Dark` 后选中胶囊下半部发黑的问题。
+   - **分组卡片与弹窗连续圆角**：定位到 iOS 26 `SwiftUI.ListCollectionViewCell` 与 `_UIDropShadowClippingView` 已带 `masksToBounds=1` 与 `maskedCorners`（`0x3`/`0xc`/`0xf`），但虚拟屏 `displayCornerRadius=0` 使同心圆角解析为 `0.0`，且 `CARenderer` 需在叶子背景层直接带 `cornerRadius` + `maskedCorners`；在 `scene_refresh.cpp` 恢复原生连续圆角半径（列表卡片 `min(26, h/2)`、弹窗 `38pt`）并向下传播至全尺寸背景子层（弹窗深至 8 层），同时在 `glass_renderer.rs` 新增“仅顶部圆角（`flags & 4`）”SDF 裁切，为弹窗顶部导航栏毛玻璃同步裁出 `38pt` 顶部圆角。
+   - **验证**：真机截图（`calc_v4_main.jpeg`、`calc_v6_init.jpeg`、`calc_v6_light.jpeg`）逐项对比原版 iOS 26：计算器主屏橙/灰按键色彩与顶部无光照圆形按钮、设置页弹窗 `38pt` 顶部圆角、`Accent Colour` / `App Icon` 分组卡片连续圆角、切换 `Light`/`Dark` 后均匀暗灰选中胶囊、`Custom Colour` 彩虹环均已对齐；`runtime`（365 passed）、`tools/converter`、`run_renderer_checks.py` 全量通过。
 
 ### 2026-12-07 真 GPU Vulkan 毛玻璃与液态玻璃渲染、Packing List 滚锁与帧率修复、2048/Filza 真机验证
 

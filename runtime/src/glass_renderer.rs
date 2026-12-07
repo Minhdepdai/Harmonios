@@ -307,6 +307,7 @@ impl SpvBuilder {
     fn vscale(&mut self, ty: u32, v: u32, s: u32) -> u32 { self.op(142, ty, &[v, s]) }
     fn dot(&mut self, f_ty: u32, a: u32, b: u32) -> u32 { self.op(148, f_ty, &[a, b]) }
     fn fgt(&mut self, b_ty: u32, a: u32, b: u32) -> u32 { self.op(186, b_ty, &[a, b]) }
+    fn logical_and(&mut self, b_ty: u32, a: u32, b: u32) -> u32 { self.op(167, b_ty, &[a, b]) }
     fn select(&mut self, ty: u32, cond: u32, t: u32, f: u32) -> u32 { self.op(169, ty, &[cond, t, f]) }
 
     fn finish(self) -> Vec<u32> {
@@ -586,12 +587,19 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let inv_scr = b.construct(t_v2, &[inv_w, inv_h]);
     let uv = b.fmul(t_v2, frag_xy, inv_scr);
 
-    // Clamp corner radius to min(half_size.x, half_size.y)
+    // Clamp corner radius to min(half_size.x, half_size.y).
+    // When rim_scale < 0 (top-corners-only flag), round only the top half (p.y < 0).
     let hx = b.extract(t_f32, half_size, 0);
     let hy = b.extract(t_f32, half_size, 1);
     let min_h = b.glsl(t_f32, glsl, 37, &[hx, hy]); // FMin
-    let rad = b.glsl(t_f32, glsl, 37, &[corner_in, min_h]);
+    let rad_full = b.glsl(t_f32, glsl, 37, &[corner_in, min_h]);
+    let py_sdf = b.extract(t_f32, p, 1);
+    let top_only = b.fgt(t_bool, c_0, rim_scale);
+    let is_bottom = b.fgt(t_bool, py_sdf, c_0);
+    let zero_bot = b.logical_and(t_bool, top_only, is_bottom);
+    let rad = b.select(t_f32, zero_bot, c_0, rad_full);
     let rad_v2 = b.construct(t_v2, &[rad, rad]);
+    let rim_scale_abs = b.glsl(t_f32, glsl, 4, &[rim_scale]); // FAbs
 
     // sdRoundedBox: q = abs(p) - (half_size - rad)
     let abs_p = b.glsl(t_v2, glsl, 4, &[p]); // FAbs
@@ -745,7 +753,7 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let sheen_t = b.glsl(t_f32, glsl, 43, &[sheen_raw, c_0, c_1]);
     let sheen = b.fmul(t_f32, sheen_t, c_sheen_k);
     let hi_raw = b.fadd(t_f32, spec, sheen);
-    let hi = b.fmul(t_f32, hi_raw, rim_scale);
+    let hi = b.fmul(t_f32, hi_raw, rim_scale_abs);
     let hi_v3 = b.construct(t_v3, &[hi, hi, hi]);
     let liquid_rgb = b.fadd(t_v3, lg_tinted, hi_v3);
 
@@ -1711,12 +1719,18 @@ impl GlassVkState {
                 } else {
                     1.35
                 };
-                let rim_scale = if (desc.flags & 1) != 0 {
+                let base_rim: f32 = if (desc.flags & 1) != 0 {
                     0.0
                 } else if (desc.flags & 2) != 0 {
                     0.35
                 } else {
                     0.85
+                };
+                // Negative rim_scale encodes top-corners-only SDF rounding (e.g. sheet nav bar).
+                let rim_scale = if (desc.flags & 4) != 0 {
+                    -(base_rim.max(0.001))
+                } else {
+                    base_rim
                 };
                 let pc = GlassPush {
                     rect: [desc.x, desc.y, desc.width, desc.height],

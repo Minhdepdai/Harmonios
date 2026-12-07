@@ -921,25 +921,33 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         if (calls.callObject(layer, "backgroundFilters")) calls.callObjects(layer, "setBackgroundFilters:", nullptr);
         if (calls.callObject(layer, "compositingFilter")) calls.callObjects(layer, "setCompositingFilter:", nullptr);
 
-        if (hasGlassBg) {
-            // Only hide CABackdropLayer(glassBackground) when a parent SwiftUI.SDFLayer
-            // already synthesizes Liquid Glass proxy pills for it; standalone UIKit
-            // glass backdrops (e.g. iOS 26 UITabBar / UINavigationBar floating pills)
-            // should render via our GPU Vulkan Liquid Glass shader!
-            bool insideSdfHost = false;
-            void *p = calls.callObject(layer, "superlayer");
-            for (int d = 0; p && d < 6; ++d) {
-                const char *pcls = calls.getClassName(calls.getObjectClass(p));
-                if (pcls && std::strcmp(pcls, "SwiftUI.SDFLayer") == 0) {
-                    insideSdfHost = true;
-                    break;
+        // Hide CABackdropLayer when a parent SwiftUI.SDFLayer already synthesizes
+        // Liquid Glass proxy pills for it, OR when it is inside a _UILiquidLensView
+        // (e.g. UISegmentedControl active pill after switching segments — otherwise
+        // the child glass backdrop darkens the bottom half of the selected pill).
+        bool insideSdfHost = false;
+        bool insideLiquidLens = false;
+        bool insideSheet = false;
+        void *p = calls.callObject(layer, "superlayer");
+        for (int d = 0; p && d < 12; ++d) {
+            const char *pcls = calls.getClassName(calls.getObjectClass(p));
+            if (pcls && std::strcmp(pcls, "SwiftUI.SDFLayer") == 0) {
+                insideSdfHost = true;
+            }
+            if (void *pd = calls.callObject(p, "delegate")) {
+                const char *pdCls = calls.getClassName(calls.getObjectClass(pd));
+                if (pdCls && std::strcmp(pdCls, "_UILiquidLensView") == 0) {
+                    insideLiquidLens = true;
                 }
-                p = calls.callObject(p, "superlayer");
+                if (pdCls && std::strcmp(pdCls, "_UIDropShadowClippingView") == 0) {
+                    insideSheet = true;
+                }
             }
-            if (insideSdfHost) {
-                calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
-                return;
-            }
+            p = calls.callObject(p, "superlayer");
+        }
+        if ((hasGlassBg && insideSdfHost) || insideLiquidLens) {
+            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+            return;
         }
         using GetDouble = double (*)(void *, void *);
         using GetRect = hm::graphics::CGRect (*)(void *, void *);
@@ -983,11 +991,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
             a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
         }
+        // Sheet top navigation bar backdrop sits flush against the sheet's top
+        // rounded corners: round its top-left and top-right corners (38pt, flag=4)
+        // so the frosted header matches the native iOS 26 rounded modal sheet.
+        const bool isSheetTopBackdrop = insideSheet && !useLiquidGlass && lb.size.width > 240.0;
+        if (isSheetTopBackdrop && rad < 1.0) {
+            rad = 38.0;
+        }
         const bool isFlatDarkIcon = darkMode && lb.size.width <= 58.0 && lb.size.height <= 58.0 &&
             std::fabs(lb.size.width - lb.size.height) <= 4.0 &&
             r < 0.28f && g < 0.28f && b < 0.28f;
-        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode,
-                isFlatDarkIcon ? 1u : 0u)) {
+        const uint32_t bdFlags = (isFlatDarkIcon ? 1u : 0u) | (isSheetTopBackdrop ? 4u : 0u);
+        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
             return;
         }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
@@ -3397,10 +3412,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                         callObjects(targetLayer, "setCornerCurve:", curve);
                 };
                 applyCorner(current, targetRadius, targetMask);
-                // Propagate to full-size background sublayers (depth 1..2) so leaf
-                // solid fills render rounded in CARenderer without offscreen masks.
+                // Propagate to full-size background sublayers (depth 1..2 for cells,
+                // depth 1..8 for modal sheets) so leaf solid fills render rounded in
+                // CARenderer without offscreen group masks.
+                const int maxDepth = isSheet ? 8 : 2;
                 const auto propagate = [&](auto &selfProp, void *parentLayer, int depth) -> void {
-                    if (!parentLayer || depth > 2) return;
+                    if (!parentLayer || depth > maxDepth) return;
                     void *subs = callObjectFast(parentLayer, getObjectClass(parentLayer), selSublayers);
                     const unsigned long n = subs ? callCountFast(subs, getObjectClass(subs), selCount) : 0;
                     using GetRectFn = hm::graphics::CGRect (*)(void *, void *);
