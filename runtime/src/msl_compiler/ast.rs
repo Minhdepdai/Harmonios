@@ -1,0 +1,198 @@
+//! AST types for Metal Shading Language (MSL).
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AddrSpace {
+    Thread,
+    Constant,
+    Device,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScalarTy {
+    Void,
+    Bool,
+    Char,
+    UChar,
+    Short,
+    UShort,
+    Int,
+    UInt,
+    Half,
+    Float,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MslType {
+    Scalar(ScalarTy),
+    Vec(ScalarTy, u8),       // 2, 3, 4
+    Mat(ScalarTy, u8, u8),   // (elem, cols, rows), e.g. float3x3
+    Texture2D(ScalarTy),     // texture2d<T, access::sample>
+    Sampler,
+    Struct(String),
+    Array(Box<MslType>, usize),
+    Ptr(AddrSpace, Box<MslType>),
+    Ref(AddrSpace, Box<MslType>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MslAttr {
+    Attribute(u32),
+    StageIn,
+    Position,
+    User(String),
+    Color(u32),
+    Buffer(u32),
+    Texture(u32),
+    Sampler(u32),
+    VertexId,
+    InstanceId,
+    FrontFacing,
+    PointSize,
+    PointCoord,
+    Flat,
+    NoPerspective,
+    Centroid,
+    Sample,
+    Other(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct StructField {
+    pub name: String,
+    pub ty: MslType,
+    pub attrs: Vec<MslAttr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDecl {
+    pub name: String,
+    pub fields: Vec<StructField>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FnStage {
+    Helper,
+    Vertex,
+    Fragment,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnParam {
+    pub name: String,
+    pub ty: MslType,
+    pub attrs: Vec<MslAttr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FnDecl {
+    pub stage: FnStage,
+    pub name: String,
+    pub ret_ty: MslType,
+    pub ret_attrs: Vec<MslAttr>,
+    pub params: Vec<FnParam>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalConst {
+    pub name: String,
+    pub ty: MslType,
+    pub init: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranslationUnit {
+    pub structs: Vec<StructDecl>,
+    pub globals: Vec<GlobalConst>,
+    pub functions: Vec<FnDecl>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Block(Vec<Stmt>),
+    VarDecl {
+        ty: MslType,
+        name: String,
+        init: Option<Expr>,
+    },
+    Expr(Expr),
+    If {
+        cond: Expr,
+        then_br: Box<Stmt>,
+        else_br: Option<Box<Stmt>>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        cond: Option<Expr>,
+        step: Option<Expr>,
+        body: Box<Stmt>,
+    },
+    While {
+        cond: Expr,
+        body: Box<Stmt>,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
+    Break,
+    Continue,
+    Return(Option<Expr>),
+    Discard,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    BitNot,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    BitAnd,
+    BitXor,
+    BitOr,
+    LogAnd,
+    LogOr,
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+}
+
+#[derive(Clone, Debug)]
+pub enum Expr {
+    IntLit(i64, bool),
+    FloatLit(f64, bool),
+    BoolLit(bool),
+    Ident(String),
+    Unary(UnaryOp, Box<Expr>),
+    Binary(BinaryOp, Box<Expr>, Box<Expr>),
+    Ternary(Box<Expr>, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+    MethodCall(Box<Expr>, String, Vec<Expr>),
+    Member(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Cast(MslType, Box<Expr>),
+    InitList(Vec<Expr>),
+}

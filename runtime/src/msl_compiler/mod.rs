@@ -1,0 +1,287 @@
+//! Runtime Metal Shading Language (MSL) → LLVM AIR v2 Bitcode compiler.
+//!
+//! Compiles MSL source strings passed to `MTLDevice.newLibraryWithSource:options:error:`
+//! into valid LLVM AIR v2 bitcode that `metal2vulkan::library::Library::from_air`
+//! translates directly to SPIR-V 1.5 and Vulkan pipelines.
+
+pub mod air_writer;
+pub mod ast;
+pub mod codegen;
+pub mod lexer;
+pub mod parser;
+
+/// Compile Metal Shading Language (MSL) source code into LLVM AIR v2 bitcode bytes.
+pub fn compile_msl_to_air(source: &str) -> Result<Vec<u8>, String> {
+    let tokens = lexer::tokenize(source)?;
+    let tu = parser::parse(&tokens)?;
+    codegen::generate_air(&tu)
+}
+
+#[cfg(all(test, feature = "metal-renderer"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiles_skia_style_vertex_and_textured_fragment_msl_to_valid_air() {
+        let msl = r#"
+#include <metal_stdlib>
+#include <simd/simd.h>
+using namespace metal;
+
+struct Inputs {
+    float2 inPosition [[attribute(0)]];
+    half4 inColor [[attribute(1)]];
+    float2 inTexCoord [[attribute(2)]];
+};
+
+struct Outputs {
+    float4 sk_Position [[position]];
+    half4 vcolor_Stage0 [[user(locn0)]];
+    float2 vtex_Stage0 [[user(locn1)]];
+};
+
+struct Uniforms {
+    float4 sk_RTAdjust;
+    float3x3 uMatrix;
+};
+
+vertex Outputs vertexMain(Inputs _in [[stage_in]], constant Uniforms& _uniforms [[buffer(0)]]) {
+    Outputs _out;
+    float3 pos = _uniforms.uMatrix * float3(_in.inPosition, 1.0);
+    _out.sk_Position = float4(pos.xy * _uniforms.sk_RTAdjust.xz + pos.zz * _uniforms.sk_RTAdjust.yw, 0.0, pos.z);
+    _out.vcolor_Stage0 = _in.inColor;
+    _out.vtex_Stage0 = _in.inTexCoord;
+    return _out;
+}
+
+struct FragmentOutputs {
+    half4 sk_FragColor [[color(0)]];
+};
+
+fragment FragmentOutputs fragmentMain(
+    Outputs _in [[stage_in]],
+    texture2d<half, access::sample> _tex [[texture(0)]],
+    sampler _smp [[sampler(0)]]
+) {
+    FragmentOutputs _out;
+    half4 texel = _tex.sample(_smp, _in.vtex_Stage0);
+    half4 color = texel * _in.vcolor_Stage0;
+    if (color.a <= 0.0h) {
+        discard_fragment();
+    }
+    _out.sk_FragColor = clamp(color, 0.0h, 1.0h);
+    return _out;
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("MSL compile must succeed");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept compiled AIR v2");
+        let names: Vec<&str> = lib.functions().map(|f| f.name).collect();
+        assert_eq!(names, vec!["vertexMain", "fragmentMain"]);
+
+        // Full AIR -> SPIR-V 1.5 render pipeline compilation via metal2vulkan!
+        let mut dev_desc =
+            metal2vulkan::device::DeviceDescription::new(metal2vulkan::vk::ApiVersion::V1_2);
+        dev_desc.limits.max_color_attachments = 8;
+        dev_desc.limits.max_fragment_output_attachments = 8;
+        dev_desc.limits.max_vertex_input_attributes = 16;
+        dev_desc.limits.max_vertex_input_bindings = 16;
+        dev_desc.limits.max_vertex_input_attribute_offset = 2048;
+        dev_desc.limits.max_vertex_input_binding_stride = 2048;
+        dev_desc.limits.max_vertex_output_components = 64;
+        dev_desc.limits.max_fragment_input_components = 64;
+        dev_desc.limits.max_bound_descriptor_sets = 4;
+        dev_desc.limits.max_per_stage_descriptor_uniform_buffers = 16;
+        dev_desc.limits.max_per_stage_descriptor_storage_buffers = 16;
+        dev_desc.limits.max_per_stage_descriptor_sampled_images = 16;
+        dev_desc.limits.max_per_stage_descriptor_samplers = 16;
+        dev_desc.limits.max_descriptor_set_uniform_buffers = 32;
+        dev_desc.limits.max_descriptor_set_storage_buffers = 32;
+        dev_desc.limits.max_descriptor_set_sampled_images = 32;
+        dev_desc.limits.max_descriptor_set_samplers = 32;
+        dev_desc.limits.max_per_stage_resources = 64;
+        dev_desc.limits.max_uniform_buffer_range = 65536;
+        dev_desc.limits.max_storage_buffer_range = 1 << 27;
+        dev_desc.limits.max_push_constants_size = 128;
+        for fmt in [
+            metal2vulkan::vk::Format::B8G8R8A8_UNORM,
+            metal2vulkan::vk::Format::R8G8B8A8_UNORM,
+            metal2vulkan::vk::Format::R32G32_SFLOAT,
+            metal2vulkan::vk::Format::R16G16B16A16_SFLOAT,
+        ] {
+            let mut props = metal2vulkan::device::FormatProperties::default();
+            props.optimal_tiling = metal2vulkan::vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+                | metal2vulkan::vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND
+                | metal2vulkan::vk::FormatFeatureFlags2::SAMPLED_IMAGE
+                | metal2vulkan::vk::FormatFeatureFlags2::SAMPLED_IMAGE_FILTER_LINEAR;
+            props.buffer = metal2vulkan::vk::FormatFeatureFlags2::VERTEX_BUFFER;
+            dev_desc.formats.formats.insert(fmt, props);
+        }
+        dev_desc.limits.max_push_constants_size = 128;
+        let device = metal2vulkan::device::Device::new(
+            dev_desc,
+            metal2vulkan::device::DevicePolicy::default(),
+        )
+        .expect("baseline metal2vulkan device");
+        let vfn = lib.function("vertexMain").expect("vertexMain");
+        let ffn = lib.function("fragmentMain").expect("fragmentMain");
+        let mut desc = metal2vulkan::pipeline::RenderPipelineDescriptor::new(
+            metal2vulkan::pipeline::StageSource::Function(
+                metal2vulkan::pipeline::FunctionDescriptor::new(vfn),
+            ),
+        );
+        desc.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
+            metal2vulkan::pipeline::FunctionDescriptor::new(ffn),
+        ));
+        desc.color_attachments[0] = Some(metal2vulkan::pipeline::ColorAttachmentDescriptor::new(
+            metal2vulkan::metal::PixelFormat::BGRA8Unorm,
+        ));
+        let mut vdesc = metal2vulkan::pipeline::VertexDescriptor::new();
+        vdesc.layouts.insert(
+            0,
+            metal2vulkan::pipeline::VertexBufferLayoutDescriptor::new(Some(24)),
+        );
+        vdesc.attributes.insert(
+            0,
+            metal2vulkan::pipeline::VertexAttributeDescriptor::new(
+                metal2vulkan::metal::VertexFormat::Float2,
+                0,
+                0,
+            ),
+        );
+        vdesc.attributes.insert(
+            1,
+            metal2vulkan::pipeline::VertexAttributeDescriptor::new(
+                metal2vulkan::metal::VertexFormat::Half4,
+                8,
+                0,
+            ),
+        );
+        vdesc.attributes.insert(
+            2,
+            metal2vulkan::pipeline::VertexAttributeDescriptor::new(
+                metal2vulkan::metal::VertexFormat::Float2,
+                16,
+                0,
+            ),
+        );
+        desc.vertex_descriptor = Some(vdesc);
+        let pipeline = device
+            .compile_render_pipeline(&desc, &metal2vulkan::Budget::standard())
+            .expect("metal2vulkan must compile Skia-style MSL vertex+fragment all the way to SPIR-V 1.5");
+        assert_eq!(pipeline.stages.len(), 2);
+        assert!(pipeline.stages[0].spirv.len() > 20);
+        assert!(pipeline.stages[1].spirv.len() > 20);
+        assert_eq!(pipeline.stages[0].spirv[0], 0x0723_0203); // SPIR-V magic
+        assert_eq!(pipeline.stages[1].spirv[0], 0x0723_0203); // SPIR-V magic
+    }
+
+    #[test]
+    fn compiles_loop_swizzle_and_math_builtins() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct FragIn {
+    float4 pos [[position]];
+    float2 uv [[user(locn0)]];
+};
+
+fragment float4 fragLoop(FragIn _in [[stage_in]]) {
+    float2 p = _in.uv;
+    float acc = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        acc += length(p) * 0.25;
+        p.xy = p.yx * 0.5;
+    }
+    float t = smoothstep(0.0, 1.0, acc);
+    return float4(mix(float3(0.0), float3(1.0, 0.5, 0.2), t), 1.0);
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("loop MSL compile must succeed");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept loop AIR v2");
+        let names: Vec<&str> = lib.functions().map(|f| f.name).collect();
+        assert_eq!(names, vec!["fragLoop"]);
+    }
+
+    #[test]
+    fn compiles_device_buffer_indexed_vertex_id_probe_to_spirv() {
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float4 color [[user(locn0)]];
+};
+
+vertex VertexOut colored_vertex(
+    uint vid [[vertex_id]],
+    const device float2* positions [[buffer(0)]],
+    const device float4* colors [[buffer(1)]]
+) {
+    VertexOut out;
+    float2 p = positions[vid];
+    out.position = float4(p.x, p.y, 0.0, 1.0);
+    out.color = colors[vid];
+    return out;
+}
+
+fragment float4 colored_fragment(VertexOut in [[stage_in]]) {
+    return in.color;
+}
+"#;
+        let air = compile_msl_to_air(msl).expect("probe MSL compile must succeed");
+        let lib = metal2vulkan::library::Library::from_air(&air)
+            .expect("metal2vulkan must accept probe AIR");
+        let mut dev_desc =
+            metal2vulkan::device::DeviceDescription::new(metal2vulkan::vk::ApiVersion::V1_2);
+        dev_desc.limits.max_color_attachments = 8;
+        dev_desc.limits.max_fragment_output_attachments = 8;
+        dev_desc.limits.max_vertex_output_components = 64;
+        dev_desc.limits.max_fragment_input_components = 64;
+        dev_desc.limits.max_bound_descriptor_sets = 4;
+        dev_desc.limits.max_per_stage_descriptor_uniform_buffers = 16;
+        dev_desc.limits.max_per_stage_descriptor_storage_buffers = 16;
+        dev_desc.limits.max_descriptor_set_uniform_buffers = 32;
+        dev_desc.limits.max_descriptor_set_storage_buffers = 32;
+        dev_desc.limits.max_per_stage_resources = 64;
+        dev_desc.limits.max_uniform_buffer_range = 65536;
+        dev_desc.limits.max_storage_buffer_range = 1 << 27;
+        dev_desc.limits.max_push_constants_size = 128;
+        let mut props = metal2vulkan::device::FormatProperties::default();
+        props.optimal_tiling = metal2vulkan::vk::FormatFeatureFlags2::COLOR_ATTACHMENT
+            | metal2vulkan::vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND;
+        dev_desc
+            .formats
+            .formats
+            .insert(metal2vulkan::vk::Format::R8G8B8A8_UNORM, props);
+        let device = metal2vulkan::device::Device::new(
+            dev_desc,
+            metal2vulkan::device::DevicePolicy::default(),
+        )
+        .expect("baseline device");
+        let mut desc = metal2vulkan::pipeline::RenderPipelineDescriptor::new(
+            metal2vulkan::pipeline::StageSource::Function(
+                metal2vulkan::pipeline::FunctionDescriptor::new(
+                    lib.function("colored_vertex").unwrap(),
+                ),
+            ),
+        );
+        desc.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
+            metal2vulkan::pipeline::FunctionDescriptor::new(
+                lib.function("colored_fragment").unwrap(),
+            ),
+        ));
+        desc.color_attachments[0] = Some(metal2vulkan::pipeline::ColorAttachmentDescriptor::new(
+            metal2vulkan::metal::PixelFormat::RGBA8Unorm,
+        ));
+        let pipeline = device
+            .compile_render_pipeline(&desc, &metal2vulkan::Budget::standard())
+            .expect("probe MSL must compile all the way to SPIR-V 1.5");
+        assert_eq!(pipeline.stages.len(), 2);
+        assert_eq!(pipeline.stages[0].spirv[0], 0x0723_0203);
+        assert_eq!(pipeline.stages[1].spirv[0], 0x0723_0203);
+    }
+}

@@ -9,6 +9,7 @@ pub mod mach;
 pub mod macho;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 mod air_v1_to_v2;
+pub mod msl_compiler;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 pub mod glass_renderer;
 #[cfg(all(feature = "metal-renderer", not(windows)))]

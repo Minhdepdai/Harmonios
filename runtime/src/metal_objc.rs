@@ -1323,6 +1323,63 @@ pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_data(
     })
 }
 
+/// Compile Metal Shading Language (MSL) source code in-process to LLVM AIR v2
+/// and create a real `metal2vulkan_runtime::Library` (with source-hash AIR caching).
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_new_library_with_source(
+    device: u64,
+    source: *const u8,
+    source_len: usize,
+) -> u64 {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static AIR_CACHE: OnceLock<Mutex<HashMap<u64, (String, Vec<u8>)>>> = OnceLock::new();
+
+    protect(0, || {
+        if source.is_null() || source_len == 0 {
+            return Err("MSL source is empty".into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(source, source_len) };
+        let src = std::str::from_utf8(bytes)
+            .map_err(|e| format!("MSL source is not valid UTF-8: {e}"))?;
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+
+        // Fast FNV-1a 64-bit hash for in-memory AIR cache lookup
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+
+        let cache = AIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cached_air = cache.lock().ok().and_then(|map| {
+            map.get(&h)
+                .filter(|(cached_src, _)| cached_src == src)
+                .map(|(_, air)| air.clone())
+        });
+
+        let air = match cached_air {
+            Some(air) => air,
+            None => {
+                let compiled_air = crate::msl_compiler::compile_msl_to_air(src)?;
+                if let Ok(mut map) = cache.lock() {
+                    if map.len() >= 512 {
+                        map.clear();
+                    }
+                    map.insert(h, (src.to_owned(), compiled_air.clone()));
+                }
+                compiled_air
+            }
+        };
+
+        let compiled =
+            metal2vulkan::library::Library::from_air(&air).map_err(|e| e.to_string())?;
+        let library = dev.new_library_with_compile_library(compiled);
+        Ok(owned_handle(library))
+    })
+}
+
 /// Diagnostic importer for already-specialized AIR. Unlike Metal's
 /// `newLibraryWithData:`, this uses the translator's explicit raw-AIR API.
 ///

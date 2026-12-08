@@ -86,7 +86,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     let (parent, path, flags, output) = match number {
         // Confined native lookup rejects symlinks; regular bundle metadata
         // has identical stat64/lstat64 layout without following host links.
-        338 | 340 => {
+        188 | 190 | 338 | 340 => {
             let mut path = [0u8; MAX_PATH];
             let size = match read_path(process, frame.arguments[0], &mut path) {
                 Ok(size) => size,
@@ -94,7 +94,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             };
             (-1, Some((path, size)), 0, frame.arguments[1])
         }
-        339 => {
+        189 | 339 => {
             let guest = match u32::try_from(frame.arguments[0]) {
                 Ok(guest) => guest,
                 Err(_) => return Some(EBADF),
@@ -105,7 +105,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             };
             (parent, None, 0, frame.arguments[1])
         }
-        470 => {
+        469 | 470 => {
             let flags = frame.arguments[3];
             // The data backend already opens every path component with
             // O_NOFOLLOW. Both Darwin no-follow variants are satisfied for

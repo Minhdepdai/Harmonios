@@ -19,6 +19,31 @@ const DRAWN: [f32; 4] = [1.0, 0.2, 0.0, 1.0];
 const DRAWN_TEXEL: [u8; 4] = [255, 51, 0, 255];
 const CLEARED_TEXEL: [u8; 4] = [0, 0, 255, 255];
 const FIXTURE_AIR: &[u8] = include_bytes!("../assets/runtime_examples.air");
+const PROBE_MSL_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float4 color [[user(locn0)]];
+};
+
+vertex VertexOut colored_vertex(
+    uint vid [[vertex_id]],
+    const device float2* positions [[buffer(0)]],
+    const device float4* colors [[buffer(1)]]
+) {
+    VertexOut out;
+    float2 p = positions[vid];
+    out.position = float4(p.x, p.y, 0.0, 1.0);
+    out.color = colors[vid];
+    return out;
+}
+
+fragment float4 colored_fragment(VertexOut in [[stage_in]]) {
+    return in.color;
+}
+"#;
 
 #[derive(Serialize)]
 struct ProbeReport {
@@ -28,6 +53,9 @@ struct ProbeReport {
     correct: bool,
     non_zero_pixels: usize,
     readback_fnv1a64: String,
+    msl_correct: bool,
+    msl_readback_fnv1a64: String,
+    msl_error: Option<String>,
 }
 
 fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
@@ -143,6 +171,84 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
             hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
         }
     }
+    // Also verify the runtime MSL -> AIR v2 -> SPIR-V 1.5 compiler end-to-end on the real GPU.
+    let (msl_correct, msl_readback_fnv1a64, msl_error) = match (|| -> Result<(bool, String), Box<dyn Error>> {
+        let msl_air = crate::msl_compiler::compile_msl_to_air(PROBE_MSL_SOURCE)?;
+        let msl_lib = metal2vulkan::library::Library::from_air(&msl_air)?;
+        let msl_lib = device.new_library_with_compile_library(msl_lib);
+        let msl_v = msl_lib.new_function_with_name("colored_vertex")?;
+        let msl_f = msl_lib.new_function_with_name("colored_fragment")?;
+        let mut msl_desc =
+            RenderPipelineDescriptor::new(StageSource::Function(msl_v.function_descriptor()));
+        msl_desc.fragment = Some(StageSource::Function(msl_f.function_descriptor()));
+        msl_desc.color_attachments[0] =
+            Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        let msl_state = device.new_render_pipeline_state(&msl_desc, &PipelineOptions::default())?;
+
+        let msl_target = device.new_texture(&texture)?;
+        let mut msl_pass = RenderPassDescriptor::new();
+        let msl_color = &mut msl_pass.color_attachments[0];
+        msl_color.texture = Some(msl_target.clone());
+        msl_color.load_action = LoadAction::Clear;
+        msl_color.store_action = StoreAction::Store;
+        msl_color.clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
+
+        let msl_readback = device.new_buffer(row * SIDE, ResourceOptions::shared())?;
+        let msl_cb = queue.command_buffer()?;
+        let mut msl_enc = msl_cb.render_command_encoder(&msl_pass)?;
+        msl_enc.set_render_pipeline_state(&msl_state)?;
+        msl_enc.set_vertex_buffer(Some(&positions), 0, 0)?;
+        msl_enc.set_vertex_buffer(Some(&colors), 0, 1)?;
+        msl_enc.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)?;
+        msl_enc.end_encoding()?;
+        let mut msl_blit = msl_cb.blit_command_encoder()?;
+        msl_blit.copy_from_texture_to_buffer(
+            &msl_target,
+            0,
+            0,
+            Origin::new(0, 0, 0),
+            Size::new(SIDE, SIDE, 1),
+            &msl_readback,
+            0,
+            row,
+            row * SIDE,
+            BlitOption::None,
+        )?;
+        msl_blit.end_encoding()?;
+        msl_cb.commit()?;
+        msl_cb
+            .wait_until_completed_for(Duration::from_secs(60))
+            .map_err(|_| "MSL probe command buffer timed out")?;
+        if msl_cb.status() != CommandBufferStatus::Completed {
+            return Err(format!("MSL probe ended {:?}: {:?}", msl_cb.status(), msl_cb.error()).into());
+        }
+        let msl_contents = msl_readback
+            .contents()
+            .ok_or("MSL readback buffer has no contents")?;
+        let msl_texels = unsafe {
+            std::slice::from_raw_parts(msl_contents.as_ptr(), msl_readback.length() as usize)
+        };
+        let mut ok = true;
+        let mut msl_hash = 0xcbf29ce484222325u64;
+        for (index, texel) in msl_texels.chunks_exact(4).enumerate() {
+            let x = index % SIDE as usize;
+            let y = index / SIDE as usize;
+            let expected = if x < SIDE as usize / 2 && y < SIDE as usize / 2 {
+                DRAWN_TEXEL
+            } else {
+                CLEARED_TEXEL
+            };
+            ok &= texel == expected;
+            for byte in texel {
+                msl_hash = (msl_hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+            }
+        }
+        Ok((ok, format!("{msl_hash:016x}")))
+    })() {
+        Ok((ok, h)) => (ok, h, None),
+        Err(e) => (false, String::new(), Some(e.to_string())),
+    };
+
     Ok(ProbeReport {
         device: name.to_string(),
         width: SIDE,
@@ -150,6 +256,9 @@ fn render_probe() -> Result<ProbeReport, Box<dyn Error>> {
         correct,
         non_zero_pixels,
         readback_fnv1a64: format!("{hash:016x}"),
+        msl_correct,
+        msl_readback_fnv1a64,
+        msl_error,
     })
 }
 

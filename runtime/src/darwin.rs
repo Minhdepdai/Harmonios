@@ -1688,7 +1688,14 @@ impl Process {
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
 
-            Syscall::Stat64 | Syscall::Fstat64 | Syscall::Lstat64 | Syscall::Fstatat64 => {
+            Syscall::Stat
+            | Syscall::Fstat
+            | Syscall::Lstat
+            | Syscall::Fstatat
+            | Syscall::Stat64
+            | Syscall::Fstat64
+            | Syscall::Lstat64
+            | Syscall::Fstatat64 => {
                 match files::stat(self, frame, syscall.raw()) {
                     Some(error) => self.complete_bsd_status(frame, error),
                     None => self.complete_unsupported(frame, syscall.raw()),

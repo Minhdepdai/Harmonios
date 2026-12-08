@@ -140,6 +140,7 @@ int32_t hm_metal_objc_texture_replace_region(uint64_t texture, const void *bytes
     size_t bytes_len, uint64_t bytes_per_row, uint64_t bytes_per_image,
     const HmMetalRegion *region, uint64_t level, uint64_t slice);
 uint64_t hm_metal_objc_device_new_library_with_data(uint64_t device, const uint8_t *data, size_t data_len);
+uint64_t hm_metal_objc_device_new_library_with_source(uint64_t device, const uint8_t *source, size_t source_len);
 uint64_t hm_metal_objc_library_new_function(uint64_t library, const char *name);
 struct HmMetalColorAttachmentInfo {
     uint64_t pixel_format;
@@ -2607,22 +2608,41 @@ void DeviceNewRenderPipelineOptionsAsync(void *self, void *, void *descriptor,
     if (pso) CallVoid(pso, "release");
 }
 
-void *DeviceNewLibrarySource(void *, void *, void *source, void *, void **error)
+void *DeviceNewLibrarySource(void *self, void *, void *source, void *, void **error)
 {
-    static std::atomic<unsigned> srcLogs {0};
-    if (srcLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
-        const char *utf8 = source ? reinterpret_cast<const char *>(CallObject(source, "UTF8String")) : nullptr;
-        const size_t len = utf8 ? std::strlen(utf8) : 0;
+    if (error) *error = nullptr;
+    const char *utf8 = source ? reinterpret_cast<const char *>(CallObject(source, "UTF8String")) : nullptr;
+    const size_t len = utf8 ? std::strlen(utf8) : 0;
+    if (!utf8 || len == 0) {
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+        return nullptr;
+    }
+    uint64_t library = hm_metal_objc_device_new_library_with_source(
+        Handle(self), reinterpret_cast<const uint8_t *>(utf8), len);
+    if (!library) {
+        const std::string errStr = BridgeError();
+        static std::atomic<unsigned> failLogs {0};
+        if (failLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
 #if HM_CA_HAS_HILOG
-        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
-            "MTLDevice newLibraryWithSource unsupported (MSL runtime compiler not present) len=%{public}zu preview=%.120{public}s",
-            len, utf8 ? utf8 : "(nil)");
-#else
-        (void)len;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosMetalLayer",
+                "MTLDevice newLibraryWithSource compile failed len=%{public}zu err=%{public}s preview=%.240{public}s",
+                len, errStr.c_str(), utf8);
+#endif
+        }
+        Log("ERROR", std::string("newLibraryWithSource failed: ") + errStr);
+        if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
+        return nullptr;
+    }
+    static std::atomic<unsigned> okLogs {0};
+    if (okLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
+#if HM_CA_HAS_HILOG
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLDevice newLibraryWithSource compiled len=%{public}zu handle=%{public}llu",
+            len, static_cast<unsigned long long>(library));
 #endif
     }
-    if (error) *error = MakeMetalNSError("MTLLibraryErrorDomain", 3);
-    return nullptr;
+    Log("INFO", "MSL source library compiled len=" + std::to_string(len));
+    return MakeFacade(FacadeKind::Library, library);
 }
 
 void DeviceNewLibrarySourceAsync(void *self, void *, void *source, void *options, void *completionHandler)
@@ -3396,6 +3416,14 @@ void *CommandBufferBlitEncoder(void *self, void *)
         Log("ERROR", "blitCommandEncoder: " + t_facadeError);
         return nullptr;
     }
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> blitLogs {0};
+    if (blitLogs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLCommandBuffer blitCommandEncoder ok cb=%{public}llu enc=%{public}llu",
+            static_cast<unsigned long long>(Handle(self)), static_cast<unsigned long long>(encoder));
+    }
+#endif
     return Autorelease(MakeFacade(FacadeKind::BlitEncoder, encoder, self));
 }
 
@@ -3406,6 +3434,14 @@ void *CommandBufferBlitEncoderDescriptor(void *self, void *, void *)
 
 void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
 {
+#if HM_CA_HAS_HILOG
+    static std::atomic<unsigned> renderEncLogs {0};
+    if (renderEncLogs.fetch_add(1, std::memory_order_relaxed) < 6) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+            "MTLCommandBuffer renderCommandEncoderWithDescriptor cb=%{public}llu desc=%{public}p",
+            static_cast<unsigned long long>(Handle(self)), descriptor);
+    }
+#endif
     if (!descriptor) {
         t_facadeError = "renderCommandEncoderWithDescriptor received nil";
         Log("ERROR", t_facadeError);
