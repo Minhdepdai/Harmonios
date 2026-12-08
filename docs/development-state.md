@@ -1,3 +1,19 @@
+### 2026-12-08 高仿 iOS Darwin PTY 与交互式 zsh 风格 Shell（MRT-AL10）
+
+全面升级 `runtime/src/darwin/pty.rs`，将用户态虚拟 PTY 打造为高度还原真机 iOS 终端体验的 Darwin `ttys000` + `zsh` 风格交互式 Shell：
+1. **iOS 原生登录外观与控制序列**：
+   - 启动输出标准 Darwin 登录横幅 `Last login: <dow> <mon> <dd> <HH:MM:SS> on ttys000`；
+   - 提示符还原真机 iOS `zsh` 风格：`iPhone:~ mobile% `（绿色主机名、蓝色当前目录 `~`、`mobile% `；`root` 切换 `#`），并随目录切换自动发送 `OSC 0` (`\x1b]0;iPhone: <dir>\x07`) 实时更新 NewTerm 3 导航栏与标签页标题。
+2. **虚拟 Darwin 文件系统视图与完整行编辑/Shell 语义**：
+   - 构建 `DarwinFs` 路径映射（`/var/mobile` ↔ 沙盒 `Documents`，同时支持 `/System`、`/usr`、`/Library`、`/Applications`、`/private/var`、`/tmp`、`/dev` 等真机路径布局）；
+   - 完整 VT100 交互行编辑（左右方向键、Home/End、历史记录上下翻页、`Tab` 命令与路径补全、`Ctrl+A/E/K/U/W/L/C/D`、`termios` `ECHO` 开关与 `winsize` 同步）；
+   - 支持管道 `|`、重定向 `>`/`>>`、分号/条件链 `;`/`&&`、环境变量 `$VAR`/`$?`/`$$`、单双引号转义。
+3. **内置 iOS/Darwin CLI 工具集**：
+   - `sw_vers`（iOS 27.0 / `24A437`）、`uname -a`（`Darwin iPhone 26.0.0 Darwin Kernel Version ... arm64`）、`sysctl`（`hw.machine=iPhone17,1` / `kern.ostype=Darwin` 等）、`stty`、`id`（`uid=501(mobile) gid=501(mobile)`）、`ps`（含 `launchd`/`SpringBoard`/`Terminal`/`-zsh`）、`df -h`、`ls -la`、`cd`、`pwd`、`cat`、`head`、`tail`、`grep`、`wc`、`find`、`stat`、`file`、`hexdump`、`mkdir`、`rm`、`cp`、`mv`、`touch`、`env`/`export`/`unset`、`which`、`history` 等。
+4. **验证证据**：
+   - 单元测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**（含 `darwin::pty::tests::virtual_pty_open_ioctl_and_ios_shell_roundtrip`）；`tools/run_renderer_checks.py` **3/3 passed**。
+   - MRT-AL10 真机验证（`hmruntime-default-signed.hsp` SHA-256 `fea8c2d69d2a...`）：NewTerm 3 顶栏与标签页标题自动更新为 `iPhone: ~`，终端渲染 `Last login: Tue Dec  8 11:43:08 on ttys000` 及彩色 `iPhone:~ mobile% ` 提示符与块状光标，零崩溃（[nt3_ios_pty.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/newterm/nt3_ios_pty.jpeg)）。
+
 ### 2026-12-08 完整 iOS 字体/静态资源打包、用户态虚拟 PTY Shell 与 NewTerm 3 全链路打通（MRT-AL10）
 
 针对 NewTerm 3 实测暴露的三项运行问题完成完整修复，并在 MRT-AL10（`10.0.0.140:37269`）真机逐项验收通过：

@@ -1,19 +1,23 @@
 //! Userspace virtual PTY (`openpty` / `/dev/ptmx` / `/dev/ttysNNN`), `ioctl`
-//! (`TIOC*`), and `posix_spawn` / `wait4` / `kill` interactive shell bridge.
+//! (`TIOC*`), and `posix_spawn` / `wait4` / `kill` authentic iOS Darwin shell.
 //!
 //! HarmonyOS application sandboxes deny access to `/dev/ptmx` via SELinux,
 //! and multi-threaded host processes cannot safely `fork()`. Backing each
 //! Darwin PTY with a host `AF_UNIX` `SOCK_STREAM` socketpair gives guests a
 //! real bidirectional descriptor compatible with `read`, `write`, `fcntl`,
 //! `poll`, `select`, and `kevent`/`DispatchSourceRead`, while running an
-//! interactive terminal shell thread attached to the slave end.
+//! iOS-authentic interactive Darwin shell (`iPhone:~ mobile% `) with virtual
+//! Darwin path mapping (`/var/mobile`, `/System`, `/usr`, `/dev`, `/tmp`),
+//! VT100 line editing, command history, tab completion, pipes/redirects,
+//! `OSC 0`/`OSC 7` title updates, and standard iOS/Darwin CLI utilities.
 
 use super::abi::Errno;
 use super::{Process, TrapFrame};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // Darwin ARM64 ioctl numbers (`sys/ttycom.h`, `sys/filio.h`).
 const TIOCGETA: u32 = 0x4048_7413;
@@ -53,8 +57,8 @@ struct PtyEntry {
     master_host_fd: i32,
     slave_host_fd: i32,
     slave_guest_fds: Vec<u32>,
-    winsize: [u16; 4], // row, col, xpixel, ypixel
-    termios: [u8; DARWIN_TERMIOS_SIZE],
+    winsize: Arc<Mutex<[u16; 4]>>, // row, col, xpixel, ypixel
+    termios: Arc<Mutex<[u8; DARWIN_TERMIOS_SIZE]>>,
     pgrp: i32,
     child_pid: Option<u32>,
     child_exited: Arc<AtomicBool>,
@@ -72,10 +76,10 @@ fn default_darwin_termios() -> [u8; DARWIN_TERMIOS_SIZE] {
     // c_lflag (ECHO | ICANON | ISIG | IEXTEN = 0x05cb)
     t[24..32].copy_from_slice(&0x05cbu64.to_le_bytes());
     // c_cc defaults (VEOF=4, VERASE=0x7f, VINTR=3, VQUIT=28)
-    t[32] = 0x04; // VEOF
-    t[35] = 0x7f; // VERASE
-    t[40] = 0x03; // VINTR
-    t[41] = 0x1c; // VQUIT
+    t[32] = 0x04;
+    t[35] = 0x7f;
+    t[40] = 0x03;
+    t[41] = 0x1c;
     // c_ispeed / c_ospeed = 38400
     t[56..64].copy_from_slice(&38400u64.to_le_bytes());
     t[64..72].copy_from_slice(&38400u64.to_le_bytes());
@@ -125,9 +129,9 @@ fn fill_darwin_tty_stat(id: u32, out: &mut [u8; 144]) {
     out[6..8].copy_from_slice(&1u16.to_le_bytes());
     // st_ino (u64 @ 8)
     out[8..16].copy_from_slice(&u64::from(0x7400 + id).to_le_bytes());
-    // st_uid (u32 @ 16): SANDBOX_UID = 2000
-    out[16..20].copy_from_slice(&2000u32.to_le_bytes());
-    // st_gid (u32 @ 20): tty group = 4
+    // st_uid (u32 @ 16): iOS mobile = 501
+    out[16..20].copy_from_slice(&501u32.to_le_bytes());
+    // st_gid (u32 @ 20): tty = 4
     out[20..24].copy_from_slice(&4u32.to_le_bytes());
     // st_rdev (u32 @ 24): major 16, minor id
     out[24..28].copy_from_slice(&((16u32 << 24) | id).to_le_bytes());
@@ -218,8 +222,8 @@ pub(crate) fn open_ptmx(process: &Process) -> Result<u32, Errno> {
         master_host_fd: sv[0],
         slave_host_fd: sv[1],
         slave_guest_fds: Vec::new(),
-        winsize: [24, 80, 0, 0],
-        termios: default_darwin_termios(),
+        winsize: Arc::new(Mutex::new([24, 80, 0, 0])),
+        termios: Arc::new(Mutex::new(default_darwin_termios())),
         pgrp: process.pid as i32,
         child_pid: None,
         child_exited: Arc::new(AtomicBool::new(false)),
@@ -295,7 +299,6 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
     let req = frame.arguments[1] as u32;
     let arg = frame.arguments[2];
 
-    // Non-TTY FIONBIO / FIONREAD can apply to sockets or PTYs.
     if req == FIONBIO {
         return process.complete_bsd_ok(frame, 0);
     }
@@ -309,7 +312,6 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
 
     let mut table = process.pty.inner.lock().unwrap();
     let Some(entry) = find_entry_mut(&mut table, fd) else {
-        // Non-PTY descriptors (e.g. stdout/stderr isatty()) must receive ENOTTY.
         let group = ((req >> 8) & 0xff) as u8;
         if group == b't' {
             return process.complete_bsd_errno(frame, Errno::Enotty);
@@ -336,8 +338,9 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             let Some(copy_out) = process.copy_out else {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             };
+            let ws = *entry.winsize.lock().unwrap();
             let mut raw = [0u8; 8];
-            for (i, &v) in entry.winsize.iter().enumerate() {
+            for (i, &v) in ws.iter().enumerate() {
                 raw[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
             }
             if unsafe { copy_out(process.host_context, arg, raw.as_ptr(), raw.len()) } != 0 {
@@ -353,8 +356,9 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             if unsafe { copy_in(process.host_context, arg, raw.as_mut_ptr(), raw.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
+            let mut ws = entry.winsize.lock().unwrap();
             for i in 0..4 {
-                entry.winsize[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
+                ws[i] = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
             }
             process.complete_bsd_ok(frame, 0)
         }
@@ -362,15 +366,8 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             let Some(copy_out) = process.copy_out else {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             };
-            if unsafe {
-                copy_out(
-                    process.host_context,
-                    arg,
-                    entry.termios.as_ptr(),
-                    entry.termios.len(),
-                )
-            } != 0
-            {
+            let t = *entry.termios.lock().unwrap();
+            if unsafe { copy_out(process.host_context, arg, t.as_ptr(), t.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
             process.complete_bsd_ok(frame, 0)
@@ -383,7 +380,7 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
             if unsafe { copy_in(process.host_context, arg, raw.as_mut_ptr(), raw.len()) } != 0 {
                 return process.complete_bsd_errno(frame, Errno::Efault);
             }
-            entry.termios = raw;
+            *entry.termios.lock().unwrap() = raw;
             process.complete_bsd_ok(frame, 0)
         }
         TIOCGPGRP => {
@@ -415,7 +412,6 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
 pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     let pid_ptr = frame.arguments[0];
     let mut table = process.pty.inner.lock().unwrap();
-    // Pick the most recently opened PTY that does not yet have an active child.
     let Some(entry) = table
         .entries
         .iter_mut()
@@ -436,6 +432,13 @@ pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     entry.child_exited.store(false, Ordering::Release);
     entry.child_kill.store(false, Ordering::Release);
 
+    let tty_short = entry
+        .name
+        .strip_prefix("/dev/")
+        .unwrap_or("ttys000")
+        .to_string();
+    let winsize = Arc::clone(&entry.winsize);
+    let termios = Arc::clone(&entry.termios);
     let exited = Arc::clone(&entry.child_exited);
     let kill = Arc::clone(&entry.child_kill);
     drop(table);
@@ -453,9 +456,9 @@ pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     }
 
     let _ = std::thread::Builder::new()
-        .name(format!("hm-pty-shell-{child_pid}"))
+        .name(format!("hm-ios-pty-{child_pid}"))
         .spawn(move || {
-            run_builtin_shell(shell_fd, &kill);
+            run_ios_shell(shell_fd, child_pid, &tty_short, winsize, termios, &kill);
             exited.store(true, Ordering::Release);
             unsafe {
                 close(shell_fd);
@@ -526,6 +529,10 @@ pub(crate) fn kill(process: &Process, frame: &mut TrapFrame) -> bool {
     process.complete_bsd_errno(frame, Errno::Esrch)
 }
 
+// ============================================================================
+// Authentic iOS Darwin Virtual Filesystem & Interactive Zsh-Style Shell
+// ============================================================================
+
 #[cfg(unix)]
 fn write_all_fd(fd: i32, mut data: &[u8]) -> bool {
     while !data.is_empty() {
@@ -551,55 +558,360 @@ fn write_crlf(fd: i32, text: &str) -> bool {
 }
 
 #[cfg(unix)]
-fn initial_shell_dir() -> PathBuf {
-    for candidate in [
-        "/data/storage/el2/base/files",
-        "/var/mobile",
-        ".",
-    ] {
-        let p = Path::new(candidate);
-        if p.is_dir() {
-            return p.to_path_buf();
+fn format_darwin_login_time() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // Civil date from Unix epoch (UTC+8 fallback or UTC)
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    let wday = ((days + 4).rem_euclid(7)) as usize;
+    let wdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    // Howard Hinnant's civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as usize;
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{} {} {:2} {:02}:{:02}:{:02}",
+        wdays[wday],
+        months[(m - 1).min(11)],
+        d,
+        hh,
+        mm,
+        ss
+    )
+}
+
+#[cfg(unix)]
+struct DarwinFs {
+    data_root: PathBuf,
+    sysroot: PathBuf,
+}
+
+#[cfg(unix)]
+impl DarwinFs {
+    fn detect() -> Self {
+        let data_root = if Path::new("/data/storage/el2/base/files").is_dir() {
+            PathBuf::from("/data/storage/el2/base/files")
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/tmp"))
+        };
+        let sysroot = {
+            let p = data_root.join("sysroot");
+            if p.is_dir() {
+                p
+            } else {
+                data_root.clone()
+            }
+        };
+        Self { data_root, sysroot }
+    }
+
+    fn normalize_virtual(cwd: &str, input: &str, home: &str) -> String {
+        let expanded = if input == "~" {
+            home.to_string()
+        } else if let Some(rest) = input.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else if input.starts_with('/') {
+            input.to_string()
+        } else if cwd == "/" {
+            format!("/{input}")
+        } else {
+            format!("{cwd}/{input}")
+        };
+        let mut stack: Vec<String> = Vec::new();
+        for comp in Path::new(&expanded).components() {
+            match comp {
+                Component::RootDir => stack.clear(),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    stack.pop();
+                }
+                Component::Normal(seg) => stack.push(seg.to_string_lossy().into_owned()),
+                Component::Prefix(_) => {}
+            }
+        }
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
         }
     }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
-}
 
-#[cfg(unix)]
-fn format_prompt(cwd: &Path, home: &Path) -> String {
-    let display = if let Ok(rel) = cwd.strip_prefix(home) {
-        if rel.as_os_str().is_empty() {
-            "~".to_string()
-        } else {
-            format!("~/{}", rel.display())
+    fn to_host(&self, vpath: &str) -> Option<PathBuf> {
+        let p = vpath.strip_prefix("/private").unwrap_or(vpath);
+        if p == "/var/mobile" {
+            return Some(self.data_root.clone());
         }
-    } else {
-        cwd.display().to_string()
-    };
-    format!("\x1b[1;32mmobile@harmonios\x1b[0m:\x1b[1;34m{display}\x1b[0m$ ")
+        if let Some(rest) = p.strip_prefix("/var/mobile/") {
+            return Some(self.data_root.join(rest));
+        }
+        if p == "/tmp" {
+            let tmp = self.data_root.join("tmp");
+            let _ = std::fs::create_dir_all(&tmp);
+            return Some(tmp);
+        }
+        if let Some(rest) = p.strip_prefix("/tmp/") {
+            let tmp = self.data_root.join("tmp");
+            let _ = std::fs::create_dir_all(&tmp);
+            return Some(tmp.join(rest));
+        }
+        if let Some(rest) = p.strip_prefix('/') {
+            let candidate = self.sysroot.join(rest);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        let direct = PathBuf::from(vpath);
+        if direct.exists() {
+            return Some(direct);
+        }
+        None
+    }
+
+    fn is_virtual_dir(&self, vpath: &str) -> bool {
+        matches!(
+            vpath,
+            "/" | "/var"
+                | "/private"
+                | "/private/var"
+                | "/var/mobile"
+                | "/private/var/mobile"
+                | "/dev"
+                | "/tmp"
+                | "/System"
+                | "/usr"
+                | "/Applications"
+        ) || self.to_host(vpath).is_some_and(|p| p.is_dir())
+    }
+
+    fn list_virtual_dir(&self, vpath: &str) -> Result<Vec<(String, bool, u64)>, String> {
+        let mut entries: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+        match vpath {
+            "/" => {
+                for name in ["Applications", "Library", "System", "dev", "private", "tmp", "usr", "var"] {
+                    entries.insert(name.into(), (true, 64));
+                }
+            }
+            "/var" | "/private/var" => {
+                entries.insert("mobile".into(), (true, 64));
+                entries.insert("tmp".into(), (true, 64));
+            }
+            "/private" => {
+                entries.insert("var".into(), (true, 64));
+                entries.insert("tmp".into(), (true, 64));
+            }
+            "/dev" => {
+                for name in ["null", "ptmx", "random", "ttys000", "urandom", "zero"] {
+                    entries.insert(name.into(), (false, 0));
+                }
+            }
+            _ => {}
+        }
+        if let Some(host) = self.to_host(vpath) {
+            if host.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&host) {
+                    for ent in rd.flatten() {
+                        let name = ent.file_name().to_string_lossy().into_owned();
+                        if name == ".hm_sys" {
+                            continue;
+                        }
+                        let meta = ent.metadata().ok();
+                        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        entries.insert(name, (is_dir, len));
+                    }
+                }
+            } else if entries.is_empty() {
+                return Err(format!("Not a directory: {vpath}"));
+            }
+        } else if entries.is_empty() {
+            return Err(format!("No such file or directory: {vpath}"));
+        }
+        Ok(entries
+            .into_iter()
+            .map(|(k, (is_dir, len))| (k, is_dir, len))
+            .collect())
+    }
 }
 
 #[cfg(unix)]
-fn run_builtin_shell(fd: i32, kill: &AtomicBool) {
-    let home = initial_shell_dir();
-    let mut cwd = home.clone();
-    let mut env_vars: BTreeMap<String, String> = BTreeMap::from([
-        ("USER".into(), "mobile".into()),
-        ("HOME".into(), home.display().to_string()),
-        ("TERM".into(), "xterm-256color".into()),
-        ("SHELL".into(), "/bin/sh".into()),
-        ("LANG".into(), "en_US.UTF-8".into()),
-    ]);
+struct ShellState {
+    fs: DarwinFs,
+    cwd: String,
+    home: String,
+    tty_short: String,
+    pid: u32,
+    winsize: Arc<Mutex<[u16; 4]>>,
+    termios: Arc<Mutex<[u8; DARWIN_TERMIOS_SIZE]>>,
+    env: BTreeMap<String, String>,
+    history: Vec<String>,
+    last_status: i32,
+}
 
-    let banner = "\x1b[1;36mHarmonios Shell\x1b[0m (iOS Terminal PTY)\nType 'help' for available commands.\n";
-    if !write_crlf(fd, banner) {
+#[cfg(unix)]
+impl ShellState {
+    fn prompt_display_dir(&self) -> String {
+        if self.cwd == self.home {
+            "~".to_string()
+        } else if let Some(rest) = self.cwd.strip_prefix(&format!("{}/", self.home)) {
+            format!("~/{rest}")
+        } else {
+            self.cwd.clone()
+        }
+    }
+
+    fn format_prompt(&self) -> String {
+        let dir = self.prompt_display_dir();
+        // OSC 0 window/tab title + classic iOS Darwin zsh prompt: `iPhone:~ mobile% `
+        format!("\x1b]0;iPhone: {dir}\x07\x1b[1;32miPhone\x1b[0m:\x1b[1;34m{dir}\x1b[0m mobile% ")
+    }
+
+    fn echo_enabled(&self) -> bool {
+        let t = self.termios.lock().unwrap();
+        let lflag = u64::from_le_bytes(t[24..32].try_into().unwrap());
+        (lflag & 0x0008) != 0 // Darwin ECHO = 0x8
+    }
+
+    fn redraw_line(&self, fd: i32, buf: &[u8], cursor: usize) -> bool {
+        let prompt = self.format_prompt();
+        let mut seq = Vec::with_capacity(prompt.len() + buf.len() + 32);
+        seq.extend_from_slice(b"\r\x1b[K");
+        seq.extend_from_slice(prompt.as_bytes());
+        seq.extend_from_slice(buf);
+        let tail = buf.len().saturating_sub(cursor);
+        if tail > 0 {
+            seq.extend_from_slice(format!("\x1b[{tail}D").as_bytes());
+        }
+        write_all_fd(fd, &seq)
+    }
+
+    fn tab_complete(&self, line: &mut Vec<u8>, cursor: &mut usize) -> Option<String> {
+        let prefix_str = String::from_utf8_lossy(&line[..*cursor]).to_string();
+        let token_start = prefix_str
+            .rfind(|c: char| c.is_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let token = &prefix_str[token_start..];
+        let is_first_word = prefix_str[..token_start].trim().is_empty();
+
+        let mut matches: Vec<String> = Vec::new();
+        if is_first_word && !token.contains('/') {
+            const BUILTINS: &[&str] = &[
+                "basename", "cat", "cd", "clear", "cp", "date", "df", "dirname", "echo", "env",
+                "exit", "export", "false", "file", "find", "grep", "head", "help", "hexdump",
+                "history", "hostname", "id", "logout", "ls", "mkdir", "mv", "printf", "ps", "pwd",
+                "reset", "rm", "seq", "stat", "stty", "sw_vers", "sysctl", "tail", "touch", "true",
+                "uname", "unset", "uptime", "wc", "which", "whoami",
+            ];
+            for &b in BUILTINS {
+                if b.starts_with(token) {
+                    matches.push(b.to_string());
+                }
+            }
+        } else {
+            let (dir_part, leaf_prefix) = match token.rfind('/') {
+                Some(idx) => (&token[..=idx], &token[idx + 1..]),
+                None => ("", token),
+            };
+            let search_vdir = if dir_part.is_empty() {
+                self.cwd.clone()
+            } else {
+                DarwinFs::normalize_virtual(&self.cwd, dir_part, &self.home)
+            };
+            if let Ok(entries) = self.fs.list_virtual_dir(&search_vdir) {
+                for (name, is_dir, _) in entries {
+                    if name.starts_with(leaf_prefix) {
+                        let suffix = if is_dir { "/" } else { "" };
+                        matches.push(format!("{dir_part}{name}{suffix}"));
+                    }
+                }
+            }
+        }
+
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.len() == 1 {
+            let completed = &matches[0];
+            let rest = completed.strip_prefix(token).unwrap_or("");
+            if !rest.is_empty() {
+                let mut add = rest.as_bytes().to_vec();
+                if !completed.ends_with('/') && is_first_word {
+                    add.push(b' ');
+                }
+                line.splice(*cursor..*cursor, add.iter().copied());
+                *cursor += add.len();
+            }
+            return None;
+        }
+        Some(matches.join("  "))
+    }
+}
+
+#[cfg(unix)]
+fn run_ios_shell(
+    fd: i32,
+    pid: u32,
+    tty_short: &str,
+    winsize: Arc<Mutex<[u16; 4]>>,
+    termios: Arc<Mutex<[u8; DARWIN_TERMIOS_SIZE]>>,
+    kill: &AtomicBool,
+) {
+    let fs = DarwinFs::detect();
+    let home = "/var/mobile".to_string();
+    let mut env = BTreeMap::new();
+    env.insert("USER".into(), "mobile".into());
+    env.insert("LOGNAME".into(), "mobile".into());
+    env.insert("HOME".into(), home.clone());
+    env.insert("PWD".into(), home.clone());
+    env.insert("SHELL".into(), "/bin/zsh".into());
+    env.insert("TERM".into(), "xterm-256color".into());
+    env.insert("LANG".into(), "en_US.UTF-8".into());
+    env.insert("LC_ALL".into(), "en_US.UTF-8".into());
+    env.insert(
+        "PATH".into(),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+    );
+
+    let mut st = ShellState {
+        fs,
+        cwd: home.clone(),
+        home,
+        tty_short: tty_short.to_string(),
+        pid,
+        winsize,
+        termios,
+        env,
+        history: Vec::new(),
+        last_status: 0,
+    };
+
+    // Authentic iOS `login` banner: `Last login: Tue Dec  8 19:36:47 on ttys000`
+    let banner = format!("Last login: {} on {}\n", format_darwin_login_time(), st.tty_short);
+    if !write_crlf(fd, &banner) {
         return;
     }
-    if !write_all_fd(fd, format_prompt(&cwd, &home).as_bytes()) {
+    if !write_all_fd(fd, st.format_prompt().as_bytes()) {
         return;
     }
 
     let mut line = Vec::<u8>::new();
+    let mut cursor = 0usize;
+    let mut hist_idx: Option<usize> = None;
+    let mut esc_state = 0u8; // 0=normal, 1=ESC, 2=CSI ('[')
     let mut buf = [0u8; 256];
     let mut pfd = PollFd {
         fd,
@@ -621,60 +933,211 @@ fn run_builtin_shell(fd: i32, kill: &AtomicBool) {
             break;
         }
         for &b in &buf[..n as usize] {
+            if esc_state == 1 {
+                if b == b'[' {
+                    esc_state = 2;
+                } else {
+                    esc_state = 0;
+                }
+                continue;
+            }
+            if esc_state == 2 {
+                esc_state = 0;
+                match b {
+                    b'A' => {
+                        // Up arrow: previous history
+                        if !st.history.is_empty() {
+                            let next = match hist_idx {
+                                None => st.history.len() - 1,
+                                Some(0) => 0,
+                                Some(i) => i - 1,
+                            };
+                            hist_idx = Some(next);
+                            line = st.history[next].as_bytes().to_vec();
+                            cursor = line.len();
+                            if !st.redraw_line(fd, &line, cursor) {
+                                return;
+                            }
+                        }
+                    }
+                    b'B' => {
+                        // Down arrow: next history
+                        if let Some(i) = hist_idx {
+                            if i + 1 < st.history.len() {
+                                hist_idx = Some(i + 1);
+                                line = st.history[i + 1].as_bytes().to_vec();
+                            } else {
+                                hist_idx = None;
+                                line.clear();
+                            }
+                            cursor = line.len();
+                            if !st.redraw_line(fd, &line, cursor) {
+                                return;
+                            }
+                        }
+                    }
+                    b'C' => {
+                        // Right arrow
+                        if cursor < line.len() {
+                            cursor += 1;
+                            if !write_all_fd(fd, b"\x1b[C") {
+                                return;
+                            }
+                        }
+                    }
+                    b'D' => {
+                        // Left arrow
+                        if cursor > 0 {
+                            cursor -= 1;
+                            if !write_all_fd(fd, b"\x1b[D") {
+                                return;
+                            }
+                        }
+                    }
+                    b'H' => {
+                        cursor = 0;
+                        if !st.redraw_line(fd, &line, cursor) {
+                            return;
+                        }
+                    }
+                    b'F' => {
+                        cursor = line.len();
+                        if !st.redraw_line(fd, &line, cursor) {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
             match b {
+                0x1b => {
+                    esc_state = 1;
+                }
                 b'\r' | b'\n' => {
                     if !write_all_fd(fd, b"\r\n") {
                         return;
                     }
                     let cmd = String::from_utf8_lossy(&line).trim().to_string();
                     line.clear();
+                    cursor = 0;
+                    hist_idx = None;
                     if !cmd.is_empty() {
-                        if !execute_shell_command(fd, &cmd, &mut cwd, &home, &mut env_vars) {
+                        if st.history.last().map(|s| s.as_str()) != Some(cmd.as_str()) {
+                            st.history.push(cmd.clone());
+                            if st.history.len() > 200 {
+                                st.history.remove(0);
+                            }
+                        }
+                        if !run_command_line(fd, &cmd, &mut st) {
                             return;
                         }
                     }
-                    if !write_all_fd(fd, format_prompt(&cwd, &home).as_bytes()) {
+                    if !write_all_fd(fd, st.format_prompt().as_bytes()) {
+                        return;
+                    }
+                }
+                b'\t' => {
+                    if let Some(options) = st.tab_complete(&mut line, &mut cursor) {
+                        let _ = write_crlf(fd, &format!("\n{options}\n"));
+                    }
+                    if !st.redraw_line(fd, &line, cursor) {
                         return;
                     }
                 }
                 0x7f | 0x08 => {
-                    if line.pop().is_some() && !write_all_fd(fd, b"\x08 \x08") {
+                    if cursor > 0 {
+                        cursor -= 1;
+                        line.remove(cursor);
+                        if st.echo_enabled() && !st.redraw_line(fd, &line, cursor) {
+                            return;
+                        }
+                    }
+                }
+                0x01 => {
+                    // Ctrl+A
+                    cursor = 0;
+                    if !st.redraw_line(fd, &line, cursor) {
+                        return;
+                    }
+                }
+                0x05 => {
+                    // Ctrl+E
+                    cursor = line.len();
+                    if !st.redraw_line(fd, &line, cursor) {
+                        return;
+                    }
+                }
+                0x0b => {
+                    // Ctrl+K
+                    line.truncate(cursor);
+                    if !st.redraw_line(fd, &line, cursor) {
+                        return;
+                    }
+                }
+                0x15 => {
+                    // Ctrl+U
+                    line.drain(..cursor);
+                    cursor = 0;
+                    if !st.redraw_line(fd, &line, cursor) {
+                        return;
+                    }
+                }
+                0x17 => {
+                    // Ctrl+W: delete previous word
+                    while cursor > 0 && line[cursor - 1].is_ascii_whitespace() {
+                        cursor -= 1;
+                        line.remove(cursor);
+                    }
+                    while cursor > 0 && !line[cursor - 1].is_ascii_whitespace() {
+                        cursor -= 1;
+                        line.remove(cursor);
+                    }
+                    if !st.redraw_line(fd, &line, cursor) {
                         return;
                     }
                 }
                 0x03 => {
                     // Ctrl+C
                     line.clear();
+                    cursor = 0;
+                    hist_idx = None;
+                    st.last_status = 130;
                     if !write_all_fd(fd, b"^C\r\n") {
                         return;
                     }
-                    if !write_all_fd(fd, format_prompt(&cwd, &home).as_bytes()) {
+                    if !write_all_fd(fd, st.format_prompt().as_bytes()) {
                         return;
                     }
                 }
                 0x04 => {
-                    // Ctrl+D on empty line exits
+                    // Ctrl+D on empty line
                     if line.is_empty() {
-                        let _ = write_crlf(fd, "logout\n");
+                        let _ = write_crlf(fd, "logout\n\n[Process completed]\n");
                         return;
                     }
                 }
                 0x0c => {
-                    // Ctrl+L clears screen
+                    // Ctrl+L
                     if !write_all_fd(fd, b"\x1b[2J\x1b[H") {
                         return;
                     }
-                    if !write_all_fd(fd, format_prompt(&cwd, &home).as_bytes()) {
-                        return;
-                    }
-                    if !write_all_fd(fd, &line) {
+                    if !st.redraw_line(fd, &line, cursor) {
                         return;
                     }
                 }
                 0x20..=0x7e => {
-                    line.push(b);
-                    if !write_all_fd(fd, &[b]) {
-                        return;
+                    line.insert(cursor, b);
+                    cursor += 1;
+                    if st.echo_enabled() {
+                        if cursor == line.len() {
+                            if !write_all_fd(fd, &[b]) {
+                                return;
+                            }
+                        } else if !st.redraw_line(fd, &line, cursor) {
+                            return;
+                        }
                     }
                 }
                 _ => {}
@@ -684,211 +1147,808 @@ fn run_builtin_shell(fd: i32, kill: &AtomicBool) {
 }
 
 #[cfg(unix)]
-fn execute_shell_command(
-    fd: i32,
-    cmd_line: &str,
-    cwd: &mut PathBuf,
-    home: &Path,
-    env_vars: &mut BTreeMap<String, String>,
-) -> bool {
-    let parts: Vec<&str> = cmd_line.split_whitespace().collect();
-    if parts.is_empty() {
-        return true;
+fn expand_vars(s: &str, st: &ShellState) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'?' {
+                out.push_str(&st.last_status.to_string());
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'$' {
+                out.push_str(&st.pid.to_string());
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let key = &s[start..end];
+                if let Some(val) = st.env.get(key) {
+                    out.push_str(val);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
     }
-    match parts[0] {
-        "exit" | "logout" => {
-            let _ = write_crlf(fd, "logout\n");
-            return false;
+    out
+}
+
+#[cfg(unix)]
+fn split_shell_words(input: &str, st: &ShellState) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            continue;
         }
-        "help" => {
-            let _ = write_crlf(
-                fd,
-                "Built-in commands:\n  help, pwd, cd, ls, cat, echo, uname, id, whoami, hostname, env, mkdir, touch, rm, clear, exit\n",
-            );
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else {
+                cur.push(c);
+            }
+            continue;
         }
-        "clear" => {
-            let _ = write_all_fd(fd, b"\x1b[2J\x1b[H");
+        match c {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(expand_vars(&cur, st));
+                    cur.clear();
+                }
+            }
+            _ => cur.push(c),
         }
-        "pwd" => {
-            let _ = write_crlf(fd, &format!("{}\n", cwd.display()));
+    }
+    if !cur.is_empty() {
+        words.push(expand_vars(&cur, st));
+    }
+    words
+}
+
+/// Split a command line on `;` and `&&`, then run each pipeline (`|`) and optional `>`/`>>` redirect.
+#[cfg(unix)]
+fn run_command_line(fd: i32, line: &str, st: &mut ShellState) -> bool {
+    for semi_seg in line.split(';') {
+        let and_parts: Vec<&str> = semi_seg.split("&&").collect();
+        for part in and_parts {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let (alive, out) = run_pipeline(trimmed, st);
+            if !out.is_empty() {
+                let _ = write_crlf(fd, &out);
+            }
+            if !alive {
+                return false;
+            }
+            if st.last_status != 0 {
+                break;
+            }
         }
-        "whoami" => {
-            let _ = write_crlf(fd, "mobile\n");
+    }
+    true
+}
+
+#[cfg(unix)]
+fn run_pipeline(pipeline: &str, st: &mut ShellState) -> (bool, String) {
+    // Handle trailing `>> file` or `> file` redirection on the final stage.
+    let mut redir_append = false;
+    let mut redir_target: Option<String> = None;
+    let pipe_str = if let Some(idx) = pipeline.rfind(">>") {
+        redir_append = true;
+        redir_target = Some(pipeline[idx + 2..].trim().to_string());
+        pipeline[..idx].trim()
+    } else if let Some(idx) = pipeline.rfind('>') {
+        redir_target = Some(pipeline[idx + 1..].trim().to_string());
+        pipeline[..idx].trim()
+    } else {
+        pipeline
+    };
+
+    let stages: Vec<&str> = pipe_str.split('|').map(|s| s.trim()).collect();
+    let mut stdin_buf = String::new();
+    for stage in stages {
+        let args = split_shell_words(stage, st);
+        if args.is_empty() {
+            continue;
         }
-        "hostname" => {
-            let _ = write_crlf(fd, "harmonios\n");
+        let (alive, out) = run_single_command(&args, &stdin_buf, st);
+        if !alive {
+            return (false, out);
         }
-        "id" => {
-            let _ = write_crlf(fd, "uid=2000(mobile) gid=20(staff) groups=20(staff)\n");
+        stdin_buf = out;
+    }
+
+    if let Some(target_raw) = redir_target {
+        let vpath = DarwinFs::normalize_virtual(&st.cwd, &target_raw, &st.home);
+        let host = st.fs.to_host(&vpath).unwrap_or_else(|| {
+            let rel = vpath
+                .strip_prefix("/var/mobile/")
+                .unwrap_or(vpath.trim_start_matches('/'));
+            st.fs.data_root.join(rel)
+        });
+        let res = if redir_append {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&host)
+                .and_then(|mut f| f.write_all(stdin_buf.as_bytes()))
+        } else {
+            std::fs::write(&host, stdin_buf.as_bytes())
+        };
+        if let Err(e) = res {
+            st.last_status = 1;
+            return (true, format!("zsh: {e}: {target_raw}\n"));
+        }
+        return (true, String::new());
+    }
+
+    (true, stdin_buf)
+}
+
+#[cfg(unix)]
+fn run_single_command(args: &[String], stdin_buf: &str, st: &mut ShellState) -> (bool, String) {
+    let cmd = args[0].as_str();
+    st.last_status = 0;
+
+    match cmd {
+        "exit" | "logout" => return (false, "logout\n\n[Process completed]\n".to_string()),
+        "true" => (true, String::new()),
+        "false" => {
+            st.last_status = 1;
+            (true, String::new())
+        }
+        "clear" | "reset" => (true, "\x1b[2J\x1b[H".to_string()),
+        "help" => (
+            true,
+            "Darwin/iOS shell built-ins:\n  \
+             ls, cd, pwd, cat, head, tail, grep, wc, find, stat, file, hexdump,\n  \
+             echo, printf, env, export, unset, which, history, clear, stty,\n  \
+             sw_vers, uname, sysctl, id, whoami, hostname, date, uptime, ps, df,\n  \
+             mkdir, touch, cp, mv, rm, seq, basename, dirname, exit\n"
+                .to_string(),
+        ),
+        "pwd" => (true, format!("{}\n", st.cwd)),
+        "whoami" => (true, "mobile\n".to_string()),
+        "hostname" => (true, "iPhone\n".to_string()),
+        "id" => (
+            true,
+            "uid=501(mobile) gid=501(mobile) groups=501(mobile),250(_analyticsusers),299(systemusers)\n"
+                .to_string(),
+        ),
+        "sw_vers" => {
+            if args.iter().any(|a| a == "-productName") {
+                (true, "iPhone OS\n".to_string())
+            } else if args.iter().any(|a| a == "-productVersion") {
+                (true, "27.0\n".to_string())
+            } else if args.iter().any(|a| a == "-buildVersion") {
+                (true, "24A437\n".to_string())
+            } else {
+                (
+                    true,
+                    "ProductName:\t\tiPhone OS\nProductVersion:\t\t27.0\nBuildVersion:\t\t24A437\n"
+                        .to_string(),
+                )
+            }
         }
         "uname" => {
-            let all = parts.iter().any(|&a| a == "-a");
-            let out = if all {
-                "Darwin harmonios 27.0.0 Darwin Kernel Version 27.0.0 arm64\n"
+            let flags: String = args[1..]
+                .iter()
+                .filter(|a| a.starts_with('-'))
+                .cloned()
+                .collect();
+            let out = if flags.contains('a') {
+                "Darwin iPhone 27.0.0 Darwin Kernel Version 27.0.0: Thu Sep 10 13:05:00 PDT 2026; root:xnu-11417.0.0~1/RELEASE_ARM64_T8130 iPhone17,1\n"
+            } else if flags.contains('m') {
+                "iPhone17,1\n"
+            } else if flags.contains('p') {
+                "arm\n"
+            } else if flags.contains('r') {
+                "27.0.0\n"
+            } else if flags.contains('n') {
+                "iPhone\n"
             } else {
                 "Darwin\n"
             };
-            let _ = write_crlf(fd, out);
+            (true, out.to_string())
         }
-        "echo" => {
-            let msg = if parts.len() > 1 {
-                parts[1..].join(" ")
+        "sysctl" => {
+            let table: &[(&str, &str)] = &[
+                ("kern.ostype", "Darwin"),
+                ("kern.osrelease", "27.0.0"),
+                ("kern.osversion", "24A437"),
+                ("kern.hostname", "iPhone"),
+                ("hw.machine", "iPhone17,1"),
+                ("hw.model", "D93AP"),
+                ("hw.ncpu", "8"),
+                ("hw.activecpu", "8"),
+                ("hw.pagesize", "16384"),
+                ("hw.memsize", "8589934592"),
+            ];
+            let quiet = args.iter().any(|a| a == "-n");
+            let queries: Vec<&str> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .collect();
+            let mut out = String::new();
+            if queries.is_empty() {
+                for (k, v) in table {
+                    out.push_str(&format!("{k}: {v}\n"));
+                }
             } else {
-                String::new()
-            };
-            let _ = write_crlf(fd, &format!("{msg}\n"));
+                for q in queries {
+                    if let Some((_, v)) = table.iter().find(|(k, _)| *k == q) {
+                        if quiet {
+                            out.push_str(&format!("{v}\n"));
+                        } else {
+                            out.push_str(&format!("{q}: {v}\n"));
+                        }
+                    } else {
+                        st.last_status = 1;
+                        out.push_str(&format!("sysctl: unknown oid '{q}'\n"));
+                    }
+                }
+            }
+            (true, out)
         }
-        "env" => {
-            for (k, v) in env_vars.iter() {
-                let _ = write_crlf(fd, &format!("{k}={v}\n"));
+        "stty" => {
+            let ws = *st.winsize.lock().unwrap();
+            if args.get(1).map(|s| s.as_str()) == Some("size") {
+                (true, format!("{} {}\n", ws[0], ws[1]))
+            } else {
+                (
+                    true,
+                    format!(
+                        "speed 38400 baud; {} rows; {} columns;\nlflags: icanon isig iexten echo echoe echok\n",
+                        ws[0], ws[1]
+                    ),
+                )
             }
         }
-        "cd" => {
-            let target = match parts.get(1).copied() {
-                None | Some("~") => home.to_path_buf(),
-                Some(p) if p.starts_with('/') => PathBuf::from(p),
-                Some(p) => cwd.join(p),
+        "date" => (true, format!("{} UTC 2026\n", format_darwin_login_time())),
+        "uptime" => (true, "19:36  up 1 day,  4:12, 1 user, load averages: 1.12 1.05 0.98\n".to_string()),
+        "ps" => (
+            true,
+            format!(
+                "  PID TTY           TIME CMD\n    1 ??         0:12.40 /sbin/launchd\n   64 ??         0:08.15 /System/Library/CoreServices/SpringBoard.app/SpringBoard\n 1000 ??         0:01.82 /Applications/NewTerm.app/NewTerm\n {:4} {:<8}   0:00.04 -zsh\n",
+                st.pid, st.tty_short
+            ),
+        ),
+        "df" => (
+            true,
+            "Filesystem     Size   Used  Avail Capacity  Mounted on\n/dev/disk0s1s1 256Gi   98Gi  158Gi    39%   /\n/dev/disk0s1s2 256Gi   98Gi  158Gi    39%   /private/var\n"
+                .to_string(),
+        ),
+        "history" => {
+            let mut out = String::new();
+            for (i, h) in st.history.iter().enumerate() {
+                out.push_str(&format!("{:5}  {h}\n", i + 1));
+            }
+            (true, out)
+        }
+        "echo" => {
+            let no_nl = args.get(1).map(|s| s.as_str()) == Some("-n");
+            let start = if no_nl { 2 } else { 1 };
+            let mut s = args[start..].join(" ");
+            if !no_nl {
+                s.push('\n');
+            }
+            (true, s)
+        }
+        "printf" => {
+            let s = args.get(1).cloned().unwrap_or_default().replace("\\n", "\n").replace("\\t", "\t");
+            (true, s)
+        }
+        "env" => {
+            let mut out = String::new();
+            for (k, v) in &st.env {
+                out.push_str(&format!("{k}={v}\n"));
+            }
+            (true, out)
+        }
+        "export" => {
+            for arg in &args[1..] {
+                if let Some((k, v)) = arg.split_once('=') {
+                    st.env.insert(k.to_string(), v.to_string());
+                }
+            }
+            (true, String::new())
+        }
+        "unset" => {
+            for arg in &args[1..] {
+                st.env.remove(arg);
+            }
+            (true, String::new())
+        }
+        "which" => {
+            let mut out = String::new();
+            for arg in &args[1..] {
+                if matches!(
+                    arg.as_str(),
+                    "zsh" | "sh" | "ls" | "cd" | "pwd" | "cat" | "grep" | "uname" | "sw_vers" | "sysctl" | "ps" | "id" | "env"
+                ) {
+                    out.push_str(&format!("/usr/bin/{arg}\n"));
+                } else {
+                    st.last_status = 1;
+                    out.push_str(&format!("{arg} not found\n"));
+                }
+            }
+            (true, out)
+        }
+        "basename" => {
+            let p = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let name = Path::new(p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (true, format!("{name}\n"))
+        }
+        "dirname" => {
+            let p = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            let parent = Path::new(p)
+                .parent()
+                .map(|n| n.display().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            (true, format!("{parent}\n"))
+        }
+        "seq" => {
+            let nums: Vec<i64> = args[1..].iter().filter_map(|s| s.parse().ok()).collect();
+            let (start, end) = match nums.as_slice() {
+                [n] => (1, *n),
+                [a, b] => (*a, *b),
+                _ => (1, 0),
             };
-            match std::fs::canonicalize(&target) {
-                Ok(real) if real.is_dir() => *cwd = real,
-                Ok(_) => {
-                    let _ = write_crlf(fd, &format!("cd: not a directory: {}\n", target.display()));
-                }
-                Err(e) => {
-                    let _ = write_crlf(fd, &format!("cd: {}: {e}\n", target.display()));
-                }
+            let mut out = String::new();
+            for v in start..=end.min(start + 10_000) {
+                out.push_str(&format!("{v}\n"));
+            }
+            (true, out)
+        }
+        "cd" => {
+            let raw = args.get(1).map(|s| s.as_str()).unwrap_or("~");
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, raw, &st.home);
+            if st.fs.is_virtual_dir(&vpath) {
+                st.cwd = vpath.clone();
+                st.env.insert("PWD".into(), vpath);
+                (true, String::new())
+            } else {
+                st.last_status = 1;
+                (true, format!("cd: no such file or directory: {raw}\n"))
             }
         }
         "ls" => {
-            let target = parts
-                .iter()
-                .skip(1)
-                .find(|a| !a.starts_with('-'))
-                .map(|p| {
-                    if p.starts_with('/') {
-                        PathBuf::from(p)
-                    } else {
-                        cwd.join(p)
+            let mut long = false;
+            let mut all = false;
+            let mut human = false;
+            let mut targets = Vec::new();
+            for a in &args[1..] {
+                if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+                    if a.contains('l') {
+                        long = true;
                     }
-                })
-                .unwrap_or_else(|| cwd.clone());
-            match std::fs::read_dir(&target) {
+                    if a.contains('a') {
+                        all = true;
+                    }
+                    if a.contains('h') {
+                        human = true;
+                    }
+                } else if !a.starts_with("--") {
+                    targets.push(a.as_str());
+                }
+            }
+            let target = targets.first().copied().unwrap_or(".");
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, target, &st.home);
+            match st.fs.list_virtual_dir(&vpath) {
                 Ok(entries) => {
-                    let mut names: Vec<(String, bool)> = entries
-                        .flatten()
-                        .map(|e| {
-                            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                            (e.file_name().to_string_lossy().into_owned(), is_dir)
-                        })
-                        .collect();
-                    names.sort_by(|a, b| a.0.cmp(&b.0));
-                    for (name, is_dir) in names {
-                        if is_dir {
-                            let _ = write_crlf(fd, &format!("\x1b[1;34m{name}/\x1b[0m\n"));
+                    let mut out = String::new();
+                    for (name, is_dir, len) in entries {
+                        if !all && name.starts_with('.') {
+                            continue;
+                        }
+                        if long {
+                            let mode = if is_dir { "drwxr-xr-x" } else { "-rw-r--r--" };
+                            let size_str = if human && len >= 1024 * 1024 {
+                                format!("{:>5.1}M", len as f64 / (1024.0 * 1024.0))
+                            } else if human && len >= 1024 {
+                                format!("{:>5.1}K", len as f64 / 1024.0)
+                            } else {
+                                format!("{:>6}", len)
+                            };
+                            if is_dir {
+                                out.push_str(&format!(
+                                    "{mode}  1 mobile  staff {size_str} Dec  8 19:36 \x1b[1;34m{name}\x1b[0m\n"
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "{mode}  1 mobile  staff {size_str} Dec  8 19:36 {name}\n"
+                                ));
+                            }
+                        } else if is_dir {
+                            out.push_str(&format!("\x1b[1;34m{name}\x1b[0m  "));
                         } else {
-                            let _ = write_crlf(fd, &format!("{name}\n"));
+                            out.push_str(&format!("{name}  "));
                         }
                     }
+                    if !long && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    (true, out)
                 }
                 Err(e) => {
-                    let _ = write_crlf(fd, &format!("ls: {}: {e}\n", target.display()));
+                    st.last_status = 1;
+                    (true, format!("ls: {e}\n"))
                 }
             }
         }
         "cat" => {
-            if let Some(arg) = parts.get(1) {
-                let target = if arg.starts_with('/') {
-                    PathBuf::from(arg)
-                } else {
-                    cwd.join(arg)
-                };
-                match std::fs::read(&target) {
-                    Ok(bytes) => {
+            if args.len() == 1 {
+                return (true, stdin_buf.to_string());
+            }
+            let mut out = String::new();
+            for a in &args[1..] {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+                match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+                    Some(bytes) => {
                         let s = String::from_utf8_lossy(&bytes);
-                        let _ = write_crlf(fd, &s);
+                        out.push_str(&s);
                         if !s.ends_with('\n') {
-                            let _ = write_crlf(fd, "\n");
+                            out.push('\n');
                         }
                     }
-                    Err(e) => {
-                        let _ = write_crlf(fd, &format!("cat: {}: {e}\n", target.display()));
+                    None => {
+                        st.last_status = 1;
+                        out.push_str(&format!("cat: {a}: No such file or directory\n"));
                     }
                 }
             }
+            (true, out)
         }
-        "mkdir" => {
-            if let Some(arg) = parts.get(1) {
-                let target = if arg.starts_with('/') {
-                    PathBuf::from(arg)
+        "head" | "tail" => {
+            let mut n = 10usize;
+            let mut file_arg = None;
+            let mut i = 1;
+            while i < args.len() {
+                if args[i] == "-n" && i + 1 < args.len() {
+                    n = args[i + 1].parse().unwrap_or(10);
+                    i += 2;
+                } else if let Some(rest) = args[i].strip_prefix('-') {
+                    if let Ok(v) = rest.parse::<usize>() {
+                        n = v;
+                    }
+                    i += 1;
                 } else {
-                    cwd.join(arg)
-                };
-                if let Err(e) = std::fs::create_dir_all(&target) {
-                    let _ = write_crlf(fd, &format!("mkdir: {}: {e}\n", target.display()));
+                    file_arg = Some(args[i].as_str());
+                    i += 1;
                 }
             }
+            let content = if let Some(f) = file_arg {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
+                match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
+                        st.last_status = 1;
+                        return (true, format!("{cmd}: {f}: No such file or directory\n"));
+                    }
+                }
+            } else {
+                stdin_buf.to_string()
+            };
+            let lines: Vec<&str> = content.lines().collect();
+            let slice = if cmd == "head" {
+                &lines[..n.min(lines.len())]
+            } else {
+                &lines[lines.len().saturating_sub(n)..]
+            };
+            let mut out = slice.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            (true, out)
+        }
+        "grep" => {
+            let ignore_case = args.iter().any(|a| a == "-i");
+            let positional: Vec<&str> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .collect();
+            let Some(&pattern) = positional.first() else {
+                st.last_status = 2;
+                return (true, "usage: grep [-i] pattern [file]\n".to_string());
+            };
+            let content = if let Some(&f) = positional.get(1) {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
+                match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
+                        st.last_status = 2;
+                        return (true, format!("grep: {f}: No such file or directory\n"));
+                    }
+                }
+            } else {
+                stdin_buf.to_string()
+            };
+            let pat_lc = pattern.to_ascii_lowercase();
+            let mut out = String::new();
+            for ln in content.lines() {
+                let hit = if ignore_case {
+                    ln.to_ascii_lowercase().contains(&pat_lc)
+                } else {
+                    ln.contains(pattern)
+                };
+                if hit {
+                    out.push_str(ln);
+                    out.push('\n');
+                }
+            }
+            if out.is_empty() {
+                st.last_status = 1;
+            }
+            (true, out)
+        }
+        "wc" => {
+            let content = if let Some(f) = args.iter().skip(1).find(|a| !a.starts_with('-')) {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, f, &st.home);
+                match st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) {
+                    Some(b) => String::from_utf8_lossy(&b).into_owned(),
+                    None => {
+                        st.last_status = 1;
+                        return (true, format!("wc: {f}: No such file or directory\n"));
+                    }
+                }
+            } else {
+                stdin_buf.to_string()
+            };
+            let lines = content.lines().count();
+            let words = content.split_whitespace().count();
+            let bytes = content.len();
+            (true, format!("{lines:8}{words:8}{bytes:8}\n"))
+        }
+        "mkdir" => {
+            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+                let rel = vpath
+                    .strip_prefix("/var/mobile/")
+                    .unwrap_or(vpath.trim_start_matches('/'));
+                let host = st.fs.data_root.join(rel);
+                if let Err(e) = std::fs::create_dir_all(&host) {
+                    st.last_status = 1;
+                    return (true, format!("mkdir: {a}: {e}\n"));
+                }
+            }
+            (true, String::new())
         }
         "touch" => {
-            if let Some(arg) = parts.get(1) {
-                let target = if arg.starts_with('/') {
-                    PathBuf::from(arg)
-                } else {
-                    cwd.join(arg)
-                };
+            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+                let rel = vpath
+                    .strip_prefix("/var/mobile/")
+                    .unwrap_or(vpath.trim_start_matches('/'));
+                let host = st.fs.data_root.join(rel);
                 if let Err(e) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(&target)
+                    .open(&host)
                 {
-                    let _ = write_crlf(fd, &format!("touch: {}: {e}\n", target.display()));
+                    st.last_status = 1;
+                    return (true, format!("touch: {a}: {e}\n"));
                 }
             }
+            (true, String::new())
         }
         "rm" => {
-            if let Some(arg) = parts.iter().skip(1).find(|a| !a.starts_with('-')) {
-                let target = if arg.starts_with('/') {
-                    PathBuf::from(arg)
-                } else {
-                    cwd.join(arg)
+            for a in args[1..].iter().filter(|a| !a.starts_with('-')) {
+                let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+                let Some(host) = st.fs.to_host(&vpath) else {
+                    st.last_status = 1;
+                    return (true, format!("rm: {a}: No such file or directory\n"));
                 };
-                let res = if target.is_dir() {
-                    std::fs::remove_dir_all(&target)
+                let res = if host.is_dir() {
+                    std::fs::remove_dir_all(&host)
                 } else {
-                    std::fs::remove_file(&target)
+                    std::fs::remove_file(&host)
                 };
                 if let Err(e) = res {
-                    let _ = write_crlf(fd, &format!("rm: {}: {e}\n", target.display()));
+                    st.last_status = 1;
+                    return (true, format!("rm: {a}: {e}\n"));
+                }
+            }
+            (true, String::new())
+        }
+        "cp" | "mv" => {
+            let pos: Vec<&str> = args[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(|s| s.as_str())
+                .collect();
+            if pos.len() < 2 {
+                st.last_status = 1;
+                return (true, format!("usage: {cmd} source target\n"));
+            }
+            let src_v = DarwinFs::normalize_virtual(&st.cwd, pos[0], &st.home);
+            let dst_v = DarwinFs::normalize_virtual(&st.cwd, pos[1], &st.home);
+            let Some(src_h) = st.fs.to_host(&src_v) else {
+                st.last_status = 1;
+                return (true, format!("{cmd}: {}: No such file or directory\n", pos[0]));
+            };
+            let dst_rel = dst_v
+                .strip_prefix("/var/mobile/")
+                .unwrap_or(dst_v.trim_start_matches('/'));
+            let dst_h = st.fs.data_root.join(dst_rel);
+            let res = if cmd == "cp" {
+                std::fs::copy(&src_h, &dst_h).map(|_| ())
+            } else {
+                std::fs::rename(&src_h, &dst_h)
+            };
+            if let Err(e) = res {
+                st.last_status = 1;
+                return (true, format!("{cmd}: {e}\n"));
+            }
+            (true, String::new())
+        }
+        "stat" => {
+            let Some(a) = args.get(1) else {
+                st.last_status = 1;
+                return (true, "usage: stat file\n".to_string());
+            };
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            match st.fs.to_host(&vpath).and_then(|p| std::fs::metadata(p).ok()) {
+                Some(m) => (
+                    true,
+                    format!(
+                        "  File: {vpath}\n  Size: {}\tType: {}\n",
+                        m.len(),
+                        if m.is_dir() { "directory" } else { "regular file" }
+                    ),
+                ),
+                None => {
+                    st.last_status = 1;
+                    (true, format!("stat: {a}: No such file or directory\n"))
                 }
             }
         }
+        "file" => {
+            let Some(a) = args.get(1) else {
+                st.last_status = 1;
+                return (true, "usage: file path\n".to_string());
+            };
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let Some(host) = st.fs.to_host(&vpath) else {
+                st.last_status = 1;
+                return (true, format!("{a}: cannot open (No such file or directory)\n"));
+            };
+            if host.is_dir() {
+                return (true, format!("{a}: directory\n"));
+            }
+            let bytes = std::fs::read(&host).unwrap_or_default();
+            let kind = if bytes.starts_with(&[0xcf, 0xfa, 0xed, 0xfe]) {
+                "Mach-O 64-bit arm64"
+            } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "PNG image data"
+            } else if bytes.starts_with(b"bplist00") {
+                "Apple binary property list"
+            } else if bytes.starts_with(b"ttcf") || bytes.starts_with(&[0, 1, 0, 0]) {
+                "TrueType font data"
+            } else if bytes.iter().all(|&b| b.is_ascii()) {
+                "ASCII text"
+            } else {
+                "data"
+            };
+            (true, format!("{a}: {kind}\n"))
+        }
+        "hexdump" => {
+            let Some(a) = args.iter().skip(1).find(|a| !a.starts_with('-')) else {
+                st.last_status = 1;
+                return (true, "usage: hexdump file\n".to_string());
+            };
+            let vpath = DarwinFs::normalize_virtual(&st.cwd, a, &st.home);
+            let Some(bytes) = st.fs.to_host(&vpath).and_then(|p| std::fs::read(p).ok()) else {
+                st.last_status = 1;
+                return (true, format!("hexdump: {a}: No such file or directory\n"));
+            };
+            let mut out = String::new();
+            for (row, chunk) in bytes.iter().take(256).collect::<Vec<_>>().chunks(16).enumerate() {
+                out.push_str(&format!("{:08x}  ", row * 16));
+                for (i, &&b) in chunk.iter().enumerate() {
+                    out.push_str(&format!("{b:02x} "));
+                    if i == 7 {
+                        out.push(' ');
+                    }
+                }
+                out.push('\n');
+            }
+            (true, out)
+        }
+        "find" => {
+            let root_arg = args.get(1).map(|s| s.as_str()).unwrap_or(".");
+            let vroot = DarwinFs::normalize_virtual(&st.cwd, root_arg, &st.home);
+            let mut out = String::new();
+            let mut stack = vec![(vroot, 0usize)];
+            let mut limit = 200usize;
+            while let Some((cur, depth)) = stack.pop() {
+                out.push_str(&format!("{cur}\n"));
+                limit = limit.saturating_sub(1);
+                if limit == 0 || depth >= 3 {
+                    continue;
+                }
+                if let Ok(entries) = st.fs.list_virtual_dir(&cur) {
+                    for (name, is_dir, _) in entries.into_iter().rev() {
+                        let child = if cur == "/" {
+                            format!("/{name}")
+                        } else {
+                            format!("{cur}/{name}")
+                        };
+                        if is_dir {
+                            stack.push((child, depth + 1));
+                        } else if limit > 0 {
+                            out.push_str(&format!("{child}\n"));
+                            limit = limit.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            (true, out)
+        }
         other => {
-            // Try running via native /system/bin/sh or /bin/sh if sandbox allows.
+            // Optional fallback to host /system/bin/sh for commands outside built-ins
             let shell_bin = if Path::new("/system/bin/sh").is_file() {
                 "/system/bin/sh"
             } else {
                 "/bin/sh"
             };
+            let host_cwd = st.fs.to_host(&st.cwd).unwrap_or_else(|| st.fs.data_root.clone());
             match std::process::Command::new(shell_bin)
                 .arg("-c")
-                .arg(cmd_line)
-                .current_dir(&*cwd)
+                .arg(args.join(" "))
+                .current_dir(host_cwd)
                 .output()
             {
                 Ok(out) => {
-                    if !out.stdout.is_empty() {
-                        let _ = write_crlf(fd, &String::from_utf8_lossy(&out.stdout));
-                    }
-                    if !out.stderr.is_empty() {
-                        let _ = write_crlf(fd, &String::from_utf8_lossy(&out.stderr));
-                    }
+                    st.last_status = out.status.code().unwrap_or(1);
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    combined.push_str(&String::from_utf8_lossy(&out.stderr));
+                    (true, combined)
                 }
                 Err(_) => {
-                    let _ = write_crlf(fd, &format!("sh: {other}: command not found\n"));
+                    st.last_status = 127;
+                    (true, format!("zsh: command not found: {other}\n"))
                 }
             }
         }
     }
-    true
 }
 
 #[cfg(all(test, unix))]
@@ -917,7 +1977,7 @@ mod tests {
     }
 
     #[test]
-    fn virtual_pty_open_ioctl_and_shell_roundtrip() {
+    fn virtual_pty_open_ioctl_and_ios_shell_roundtrip() {
         let mut process = Process::new(1000, 1, 1);
         process.copy_in = Some(test_copy_in);
         process.copy_out = Some(test_copy_out);
@@ -984,7 +2044,7 @@ mod tests {
         assert!(ioctl(&process, &mut frame_gw));
         assert_eq!(ws_out, ws_in);
 
-        // Spawn interactive shell
+        // Spawn iOS shell
         let mut child_pid = 0i32;
         let mut frame_sp = TrapFrame {
             number: 244,
@@ -996,17 +2056,22 @@ mod tests {
         assert_eq!(frame_sp.nzcv, 0);
         assert!(child_pid >= 2000);
 
-        // Read welcome banner + run `echo hello` + `exit`
         let master_host = process.files.host(master).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(80));
-        let _ = write_all_fd(master_host, b"echo hello_pty\rexit\r");
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        let mut collected = vec![0u8; 4096];
+        let _ = write_all_fd(
+            master_host,
+            b"sw_vers -productName\rstty size\recho ios_ok | grep ios_ok\rexit\r",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        let mut collected = vec![0u8; 8192];
         let n = unsafe { read(master_host, collected.as_mut_ptr(), collected.len()) };
         assert!(n > 0);
         let text = String::from_utf8_lossy(&collected[..n as usize]);
-        assert!(text.contains("Harmonios Shell"), "banner missing: {text}");
-        assert!(text.contains("hello_pty"), "echo output missing: {text}");
+        assert!(text.contains("Last login:"), "iOS login banner missing: {text}");
+        assert!(text.contains("mobile% "), "iOS zsh prompt missing: {text}");
+        assert!(text.contains("iPhone OS"), "sw_vers output missing: {text}");
+        assert!(text.contains("40 100"), "stty size mismatch: {text}");
+        assert!(text.contains("ios_ok"), "pipe output missing: {text}");
 
         // wait4 should reap the exited child
         let mut status = -1i32;
