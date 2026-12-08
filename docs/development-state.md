@@ -1,3 +1,17 @@
+### 2026-12-09 修复交互式下滑关闭 Sheet 锁死导航/模态状态（`scene_refresh.cpp`，MRT-AL10）
+
+定位并修复 Filza 等 UIKit 应用在**下滑关闭 Sheet**（交互式 dismiss）后导航与后续 Sheet 弹出全部锁死（点收藏/历史/设置/文件夹均无响应，而点 `Done` 正常）的根因：
+1. **根因定位（`native/platform/execution_probe/scene_refresh.cpp`）**：
+   - 交互式下滑关闭 Sheet 时，`UIViewPropertyAnimator` 在 `UITransitionView` 上挂载 `UIPacingAnimationForAnimatorsKey` 与 `backgroundColor`（`removedOnCompletion=NO`），并在手势拖动/松手 `continueAnimation` 时通过 `addAnimation:forKey:` 替换同 key 旧动画。
+   - 原 `GuardLayerAddAnimation` 未感知旧动画被替换/移除，仍将其留在 `trackedRemovedAnims` 中，导致 `CompleteExpiredAnimations` 的 `SilentlyExpired` 扫描在手势拖动中途对已替换旧动画误发 `animationDidStop:finished:YES`，破坏 `UIViewAnimationState` 状态机计数；结果新动画自然结束后 `UIViewPropertyAnimator` 永不触发 `completeTransition:YES`，`UITransitionView`、`presentedViewController` 与 `transitionCoordinator` 永久残留并锁死所有后续 `presentViewController:` 与导航路由。
+2. **修复方案**：
+   - 在 `GuardLayerAddAnimation` 替换同 key 旧动画与新增 `GuardLayerRemoveAnimationForKey`（hook `CALayer removeAnimationForKey:`，通过 `gInternalRemovingAnim` 排除自然到期移除）中捕获被取消/替换的旧动画，立即置 `didStopCalled = true` 阻止 `SilentlyExpired` 误发 `finished:YES`，并入队 `gAnimHook.cancelledAnims`。
+   - 在 `CompleteExpiredAnimations` 开头按 CoreAnimation 标准语义安全派发 `animationDidStop:finished:NO`（通过 `gDeliveringCancelStop` 禁止 `GuardAnimationDidStop` 将其改写为 `YES`）。
+3. **验证证据**：
+   - MRT-AL10 真机验证（`hmruntime-default-signed.hsp` SHA-256 `22e9f126d6a6...`）：Filza 连续执行「Favorites 下滑关闭 → Recents 下滑关闭 → Settings 下滑关闭 → 点击进入 `Inbox` 文件夹」，每次下滑后 `presentedViewController=nil`、`transitionCoordinator=nil`、`winSubs=1`，后续打开任意 Sheet 与进入文件夹均正常（[filza_final_swipe_verify.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/filza_final_swipe_verify.jpeg)）。
+   - `tools/run_renderer_checks.py` **3/3 passed**。
+   - 注：另测得在 Filza `Favorites` 内点击 `[Root]` 时 Filza 自身触发 `NSInvalidArgumentException: -[NSTaggedPointerString rangeOfString:options:range:locale:]: nil argument`（App 偏移 `0x13fc2c`），留作后续排查项。
+
 ### 2026-12-08 高仿 iOS Darwin PTY 与交互式 zsh 风格 Shell（MRT-AL10）
 
 全面升级 `runtime/src/darwin/pty.rs`，将用户态虚拟 PTY 打造为高度还原真机 iOS 终端体验的 Darwin `ttys000` + `zsh` 风格交互式 Shell：

@@ -2915,6 +2915,7 @@ struct AnimDidStopHookState {
     std::unordered_map<void *, void *> origImpsByMethod;
     std::unordered_map<void *, double> naturallyCompletedAnims;
     std::unordered_map<void *, TrackedRemovedAnim> trackedRemovedAnims;
+    std::vector<std::pair<void *, void *>> cancelledAnims;
     std::unordered_set<void *> startedAnims;
     std::unordered_set<void *> completedNonRemovedAnims;
     std::unordered_map<void *, double> firstSeenStartTimes;
@@ -2922,10 +2923,33 @@ struct AnimDidStopHookState {
 };
 
 thread_local AnimDidStopHookState gAnimHook;
+thread_local bool gInternalRemovingAnim = false;
+thread_local bool gDeliveringCancelStop = false;
 // Process-wide: the CALayer method swizzle applies to every guest thread.
 std::atomic<void *> gOrigLayerAddAnimationImp {nullptr};
+std::atomic<void *> gOrigLayerRemoveAnimationImp {nullptr};
 
 void EnsureAnimationDidStopHook(GuestSceneCalls &calls, void *delegate);
+
+void QueueCancelledAnimation(GuestSceneCalls &calls, void *prevAnim)
+{
+    if (!prevAnim) return;
+    gAnimHook.naturallyCompletedAnims.erase(prevAnim);
+    auto trackedIt = gAnimHook.trackedRemovedAnims.find(prevAnim);
+    if (trackedIt != gAnimHook.trackedRemovedAnims.end()) {
+        if (trackedIt->second.didStopCalled) return;
+        trackedIt->second.didStopCalled = true;
+    }
+    if (gAnimHook.completedNonRemovedAnims.count(prevAnim) != 0) return;
+    void *delegate = calls.callObject(prevAnim, "delegate");
+    if (!delegate) return;
+    const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
+    if (!retain) return;
+    EnsureAnimationDidStopHook(calls, delegate);
+    retain(prevAnim);
+    retain(delegate);
+    gAnimHook.cancelledAnims.emplace_back(prevAnim, delegate);
+}
 
 // Track every delegate-bearing CAAnimation at the moment it is attached, not
 // only when the render walk happens to visit its layer. A deleted
@@ -2935,15 +2959,33 @@ void EnsureAnimationDidStopHook(GuestSceneCalls &calls, void *delegate);
 void GuardLayerAddAnimation(void *self, void *selector, void *anim, void *key)
 {
     GuestX18Guard x18Guard;
+    const bool onMain = !guestWorker && self && key &&
+        CurrentSession().rootTid.load(std::memory_order_acquire) == uint64_t(syscall(SYS_gettid));
+    void *prevAnim = nullptr;
+    const auto retain = onMain ? reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain")) : nullptr;
+    const auto release = onMain ? reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease")) : nullptr;
+    if (onMain && retain) {
+        GuestSceneCalls preCalls;
+        prevAnim = preCalls.callObjects(self, "animationForKey:", key);
+        if (prevAnim) retain(prevAnim);
+    }
     using AddAnimFn = void (*)(void *, void *, void *, void *);
     if (void *orig = gOrigLayerAddAnimationImp.load(std::memory_order_acquire)) {
         reinterpret_cast<AddAnimFn>(orig)(self, selector, anim, key);
     }
     // Bookkeeping lives on the guest main (render) thread only.
-    if (guestWorker || !self || !anim || !key ||
-            CurrentSession().rootTid.load(std::memory_order_acquire) != uint64_t(syscall(SYS_gettid))) return;
+    if (!onMain || !anim) {
+        if (prevAnim && release) release(prevAnim);
+        return;
+    }
     GuestSceneCalls calls;
     void *stored = calls.callObjects(self, "animationForKey:", key);
+    if (prevAnim) {
+        if (prevAnim != stored) {
+            QueueCancelledAnimation(calls, prevAnim);
+        }
+        if (release) release(prevAnim);
+    }
     if (!stored) return;
     void *delegate = calls.callObject(stored, "delegate");
     if (!delegate) return;
@@ -2991,6 +3033,30 @@ void GuardLayerAddAnimation(void *self, void *selector, void *anim, void *key)
     }
 }
 
+void GuardLayerRemoveAnimationForKey(void *self, void *selector, void *key)
+{
+    GuestX18Guard x18Guard;
+    const bool onMain = !gInternalRemovingAnim && !guestWorker && self && key &&
+        CurrentSession().rootTid.load(std::memory_order_acquire) == uint64_t(syscall(SYS_gettid));
+    void *prevAnim = nullptr;
+    const auto retain = onMain ? reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain")) : nullptr;
+    const auto release = onMain ? reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease")) : nullptr;
+    if (onMain && retain) {
+        GuestSceneCalls preCalls;
+        prevAnim = preCalls.callObjects(self, "animationForKey:", key);
+        if (prevAnim) retain(prevAnim);
+    }
+    using RemoveAnimFn = void (*)(void *, void *, void *);
+    if (void *orig = gOrigLayerRemoveAnimationImp.load(std::memory_order_acquire)) {
+        reinterpret_cast<RemoveAnimFn>(orig)(self, selector, key);
+    }
+    if (prevAnim) {
+        GuestSceneCalls calls;
+        QueueCancelledAnimation(calls, prevAnim);
+        if (release) release(prevAnim);
+    }
+}
+
 void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
 {
     if (gOrigLayerAddAnimationImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
@@ -3009,8 +3075,18 @@ void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
     if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardLayerAddAnimation)) return;
     gOrigLayerAddAnimationImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
     setImp(method, reinterpret_cast<void *>(&GuardLayerAddAnimation));
+    void *remMethod = getMethod(cls, calls.selector("removeAnimationForKey:"));
+    if (remMethod) {
+        const uint64_t remOrig = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(remMethod)));
+        if (remOrig && remOrig != reinterpret_cast<uint64_t>(&GuardLayerRemoveAnimationForKey)) {
+            gOrigLayerRemoveAnimationImp.store(reinterpret_cast<void *>(remOrig), std::memory_order_release);
+            setImp(remMethod, reinterpret_cast<void *>(&GuardLayerRemoveAnimationForKey));
+        }
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
-        "Hooked CALayer addAnimation:forKey: orig=0x%{public}llx", (unsigned long long)origAddr);
+        "Hooked CALayer addAnimation:forKey: orig=0x%{public}llx remove=0x%{public}llx",
+        (unsigned long long)origAddr,
+        (unsigned long long)reinterpret_cast<uintptr_t>(gOrigLayerRemoveAnimationImp.load(std::memory_order_acquire)));
 }
 
 static std::atomic<void *> gOrigWindowMakeKeyAndVisibleImp {nullptr};
@@ -3075,6 +3151,8 @@ void ResetAnimHookIfSessionChanged(uint64_t cacheBase)
     if (gAnimHook.cacheBase == cacheBase) return;
     gAnimHook = {};
     gAnimHook.cacheBase = cacheBase;
+    gOrigLayerAddAnimationImp.store(nullptr, std::memory_order_release);
+    gOrigLayerRemoveAnimationImp.store(nullptr, std::memory_order_release);
     gOrigWindowMakeKeyAndVisibleImp.store(nullptr, std::memory_order_release);
 }
 
@@ -3093,7 +3171,7 @@ void GuardAnimationDidStop(void *self, void *selector, void *anim, bool finished
         const auto it = gAnimHook.origImpsByMethod.find(method);
         if (it != gAnimHook.origImpsByMethod.end()) orig = it->second;
     }
-    if (anim) {
+    if (anim && !gDeliveringCancelStop) {
         auto trackedIt = gAnimHook.trackedRemovedAnims.find(anim);
         if (trackedIt != gAnimHook.trackedRemovedAnims.end()) {
             trackedIt->second.didStopCalled = true;
@@ -3289,6 +3367,25 @@ bool CompleteExpiredAnimations(GuestSceneCalls &calls,
     }
     const auto retain = reinterpret_cast<void *(*)(void *)>(SceneGraphicsSymbol("CFRetain"));
     const auto release = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+    if (!gAnimHook.cancelledAnims.empty()) {
+        std::vector<std::pair<void *, void *>> cancelled;
+        cancelled.swap(gAnimHook.cancelledAnims);
+        for (const auto &[anim, delegate] : cancelled) {
+            completedAny = true;
+            using DidStopFn = void (*)(void *, void *, void *, bool);
+            if (void *imp = calls.lookup(delegate, "animationDidStop:finished:")) {
+                const bool prevCancel = gDeliveringCancelStop;
+                gDeliveringCancelStop = true;
+                reinterpret_cast<DidStopFn>(imp)(delegate, calls.selector("animationDidStop:finished:"),
+                    anim, false);
+                gDeliveringCancelStop = prevCancel;
+            }
+            if (release) {
+                release(delegate);
+                release(anim);
+            }
+        }
+    }
     for (const auto &item : expired) {
         if (!item.layer || !item.key || !item.animation) continue;
         if (retain) {
@@ -3304,7 +3401,10 @@ bool CompleteExpiredAnimations(GuestSceneCalls &calls,
                 EnsureAnimationDidStopHook(calls, delegate);
                 gAnimHook.naturallyCompletedAnims[item.animation] = mediaTime;
             }
+            const bool prevInternal = gInternalRemovingAnim;
+            gInternalRemovingAnim = true;
             calls.callObjects(item.layer, "removeAnimationForKey:", item.key);
+            gInternalRemovingAnim = prevInternal;
             // If CARenderer/CALayer removed it without invoking delegate, deliver finished:YES directly.
             auto trackedIt = gAnimHook.trackedRemovedAnims.find(item.animation);
             if (delegate && (trackedIt == gAnimHook.trackedRemovedAnims.end() || !trackedIt->second.didStopCalled)) {
@@ -4387,8 +4487,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     if (!anyActiveFiniteAnimation) {
         // Offscreen/detached tracked animations still need frames until their
         // end time so the sweep can complete them.
-        for (const auto &kv : gAnimHook.trackedRemovedAnims) {
-            if (!kv.second.didStopCalled) { anyActiveFiniteAnimation = true; break; }
+        if (!gAnimHook.cancelledAnims.empty()) {
+            anyActiveFiniteAnimation = true;
+        } else {
+            for (const auto &kv : gAnimHook.trackedRemovedAnims) {
+                if (!kv.second.didStopCalled) { anyActiveFiniteAnimation = true; break; }
+            }
         }
     }
     if (anyActiveFiniteAnimation || completedAnimations) {
