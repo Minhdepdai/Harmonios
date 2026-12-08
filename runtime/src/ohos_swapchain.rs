@@ -6,9 +6,15 @@
 
 use crate::metal_objc::{copy_c_string_out, handle_mut, handle_ref, owned_handle, protect, take_handle};
 use ash::vk;
-use metal2vulkan_runtime::{CommandQueue, Device, Texture};
+use metal2vulkan::metal::{PixelFormat, TextureUsage};
+use metal2vulkan_runtime::{
+    CommandBuffer, CommandQueue, Device, Origin, ResourceOptions, Size, Texture, TextureDescriptor,
+};
+use std::collections::VecDeque;
 use std::ffi::{c_char, c_void};
 use std::ptr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1000685000;
 const MAX_IN_FLIGHT: usize = 4;
@@ -130,7 +136,23 @@ fn choose_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
     }
 }
 
-pub struct OhosSwapchain {
+struct PresentJob {
+    slot: usize,
+    sync_cmd: CommandBuffer,
+    src_image: vk::Image,
+    src_width: u32,
+    src_height: u32,
+    _staging_keepalive: Texture,
+}
+
+struct WorkerShared {
+    jobs: VecDeque<PresentJob>,
+    slot_busy: [bool; MAX_IN_FLIGHT],
+    last_status: Result<i32, String>,
+    shutdown: bool,
+}
+
+struct PresentCore {
     device: Device,
     queue: CommandQueue,
     surface_loader: ash::khr::surface::Instance,
@@ -147,6 +169,42 @@ pub struct OhosSwapchain {
     in_flight_fences: [vk::Fence; MAX_IN_FLIGHT],
     present_semaphores: Vec<vk::Semaphore>,
     images_in_flight: Vec<Option<vk::Fence>>,
+    destroyed: bool,
+}
+
+// SAFETY: `PresentCore` is moved once at construction onto its dedicated
+// `hm-vk-present` worker thread and never shared across threads concurrently.
+unsafe impl Send for PresentCore {}
+
+#[cfg(target_os = "linux")]
+fn boost_present_thread_qos() {
+    unsafe {
+        extern "C" {
+            fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        }
+        const RTLD_NOW: i32 = 2;
+        let lib = dlopen(c"libqos.so".as_ptr(), RTLD_NOW);
+        if !lib.is_null() {
+            let sym = dlsym(lib, c"OH_QoS_SetThreadQoS".as_ptr());
+            if !sym.is_null() {
+                let set_qos: extern "C" fn(i32) -> i32 = std::mem::transmute(sym);
+                let _ = set_qos(5); // QOS_USER_INTERACTIVE
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boost_present_thread_qos() {}
+
+pub struct OhosSwapchain {
+    device: Device,
+    staging_textures: [Option<Texture>; MAX_IN_FLIGHT],
+    staging_extent: (u32, u32),
+    src_ready_semaphores: [vk::Semaphore; MAX_IN_FLIGHT],
+    shared: Arc<(Mutex<WorkerShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
     frame_slot: usize,
     destroyed: bool,
 }
@@ -432,24 +490,74 @@ impl OhosSwapchain {
             modes,
         );
         let images_in_flight = vec![None; images.len()];
+        let mut core = PresentCore {
+            device: device.clone(),
+            queue: queue.clone(),
+            surface_loader,
+            swapchain_loader,
+            surface,
+            swapchain,
+            images,
+            extent,
+            needs_blit: chosen.needs_blit,
+            command_pool,
+            command_buffers,
+            acquire_semaphores,
+            src_ready_semaphores,
+            in_flight_fences,
+            present_semaphores,
+            images_in_flight,
+            destroyed: false,
+        };
+        let shared = Arc::new((
+            Mutex::new(WorkerShared {
+                jobs: VecDeque::with_capacity(MAX_IN_FLIGHT),
+                slot_busy: [false; MAX_IN_FLIGHT],
+                last_status: Ok(0),
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("hm-vk-present".to_owned())
+            .spawn(move || {
+                boost_present_thread_qos();
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.jobs.is_empty() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        match guard.jobs.pop_front() {
+                            Some(j) => j,
+                            None => break,
+                        }
+                    };
+                    let slot = job.slot;
+                    let res = unsafe { core.execute_present(job) };
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.slot_busy[slot] = false;
+                    // Preserve terminal OUT_OF_DATE / Err until the caller observes it.
+                    let keep_prev = matches!(&guard.last_status, Err(_) | Ok(2));
+                    if !keep_prev {
+                        guard.last_status = res;
+                    }
+                    cvar.notify_all();
+                }
+                core.destroy_inner();
+            })
+            .map_err(|e| format!("failed to spawn hm-vk-present worker: {e}"))?;
+
         Ok((
             Self {
                 device: device.clone(),
-                queue: queue.clone(),
-                surface_loader,
-                swapchain_loader,
-                surface,
-                swapchain,
-                images,
-                extent,
-                needs_blit: chosen.needs_blit,
-                command_pool,
-                command_buffers,
-                acquire_semaphores,
+                staging_textures: std::array::from_fn(|_| None),
+                staging_extent: (0, 0),
                 src_ready_semaphores,
-                in_flight_fences,
-                present_semaphores,
-                images_in_flight,
+                shared,
+                worker: Some(worker),
                 frame_slot: 0,
                 destroyed: false,
             },
@@ -457,19 +565,150 @@ impl OhosSwapchain {
         ))
     }
 
+    /// Enqueue a GPU copy of `texture` into a per-slot staging texture on `queue`,
+    /// signal `src_ready_sem`, and hand `wait_until_scheduled + acquire + blit + present`
+    /// to the dedicated `hm-vk-present` worker thread so the main thread returns immediately.
     /// Returns 0 on success, 1 on SUBOPTIMAL_KHR (presented), 2 on OUT_OF_DATE_KHR.
     unsafe fn present(&mut self, queue: &CommandQueue, texture: &Texture) -> Result<i32, String> {
-        let src_image = unsafe { texture.vk_image() }
-            .ok_or_else(|| "render target texture has no raw VkImage".to_owned())?;
         let src_width = u32::try_from(texture.width()).map_err(|_| "texture width overflow")?;
         let src_height = u32::try_from(texture.height()).map_err(|_| "texture height overflow")?;
         if src_width == 0 || src_height == 0 {
             return Err("render target texture has zero extent".to_owned());
         }
 
+        let slot = self.frame_slot;
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = &guard.last_status {
+                return Err(err.clone());
+            }
+            if let Ok(2) = guard.last_status {
+                return Ok(2);
+            }
+            // Wait only if this slot from MAX_IN_FLIGHT (4) frames ago is still
+            // being presented by the worker thread.
+            while guard.slot_busy[slot] {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            if let Err(err) = &guard.last_status {
+                return Err(err.clone());
+            }
+            if let Ok(2) = guard.last_status {
+                return Ok(2);
+            }
+        }
+
+        if self.staging_extent != (src_width, src_height) {
+            // Drain any in-flight presents before replacing staging textures.
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while guard.slot_busy.iter().any(|&b| b) {
+                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+            for tex in &mut self.staging_textures {
+                *tex = None;
+            }
+            self.staging_extent = (src_width, src_height);
+        }
+
+        if self.staging_textures[slot].is_none() {
+            let mut desc = TextureDescriptor::texture_2d(
+                PixelFormat::BGRA8Unorm,
+                u64::from(src_width),
+                u64::from(src_height),
+                false,
+            );
+            desc.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            desc.resource_options = ResourceOptions::private();
+            let tex = self.device.new_texture(&desc).map_err(|e| e.to_string())?;
+            self.staging_textures[slot] = Some(tex);
+        }
+        let staging = self.staging_textures[slot]
+            .as_ref()
+            .expect("staging texture initialized")
+            .clone();
+        let src_image = unsafe { staging.vk_image() }
+            .ok_or_else(|| "staging texture has no raw VkImage".to_owned())?;
+
+        // Encode GPU-side copy(target -> staging[slot]) + binary semaphore signal on
+        // the same FIFO queue right after CARenderer's render command buffer.
+        // Because `staging[slot]` is exclusive to `slot` for 4 frames, the main thread
+        // never needs to wait_until_scheduled or wait for swapchain acquire/blit/present.
+        let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut blit = sync_cmd.blit_command_encoder().map_err(|e| e.to_string())?;
+            blit.copy_from_texture_to_texture(
+                texture,
+                0,
+                0,
+                Origin::new(0, 0, 0),
+                Size::new(u64::from(src_width), u64::from(src_height), 1),
+                &staging,
+                0,
+                0,
+                Origin::new(0, 0, 0),
+            )
+            .map_err(|e| e.to_string())?;
+            blit.end_encoding().map_err(|e| e.to_string())?;
+        }
+        unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
+            .map_err(|e| e.to_string())?;
+        sync_cmd.commit().map_err(|e| e.to_string())?;
+
+        let status = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.slot_busy[slot] = true;
+            guard.jobs.push_back(PresentJob {
+                slot,
+                sync_cmd,
+                src_image,
+                src_width,
+                src_height,
+                _staging_keepalive: staging,
+            });
+            cvar.notify_one();
+            match &guard.last_status {
+                Ok(code) => *code,
+                Err(_) => 0,
+            }
+        };
+        self.frame_slot = (slot + 1) % MAX_IN_FLIGHT;
+        Ok(status)
+    }
+
+    fn destroy_inner(&mut self) {
+        if self.destroyed {
+            return;
+        }
+        self.destroyed = true;
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        for tex in &mut self.staging_textures {
+            *tex = None;
+        }
+    }
+}
+
+impl PresentCore {
+    unsafe fn execute_present(&mut self, job: PresentJob) -> Result<i32, String> {
+        let PresentJob {
+            slot,
+            sync_cmd,
+            src_image,
+            src_width,
+            src_height,
+            _staging_keepalive,
+        } = job;
+
         let handles = unsafe { self.device.raw() };
         let vk_device = handles.device;
-        let slot = self.frame_slot;
         let fence = self.in_flight_fences[slot];
 
         let t0 = std::time::Instant::now();
@@ -507,14 +746,9 @@ impl OhosSwapchain {
             }
         }
 
-        // Flush CARenderer's pending Metal command buffers on `queue` and
-        // signal `src_ready_sem` on the GPU once rendering into `src_image`
-        // completes and `src_image` rests in VK_IMAGE_LAYOUT_GENERAL.
+        // Wait until `sync_cmd` (which copies target -> staging[slot] and
+        // signals `src_ready_sem`) has been submitted to the Vulkan queue.
         let src_ready_sem = self.src_ready_semaphores[slot];
-        let sync_cmd = queue.command_buffer().map_err(|e| e.to_string())?;
-        unsafe { sync_cmd.encode_signal_vk_semaphore(src_ready_sem) }
-            .map_err(|e| e.to_string())?;
-        sync_cmd.commit().map_err(|e| e.to_string())?;
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
         let t_sched = t0.elapsed();
 
@@ -689,7 +923,7 @@ impl OhosSwapchain {
             .image_indices(&image_indices);
 
         let present_res = unsafe {
-            queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
+            self.queue.with_vk_queue(|vk_queue, _| -> Result<bool, vk::Result> {
                 vk_device.queue_submit(vk_queue, &[submit_info], fence)?;
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
             })
@@ -705,8 +939,6 @@ impl OhosSwapchain {
                 (t_total - t_sched).as_secs_f64() * 1e3,
             );
         }
-
-        self.frame_slot = (self.frame_slot + 1) % MAX_IN_FLIGHT;
 
         match present_res {
             Ok(false) => Ok(if acquire_suboptimal { 1 } else { 0 }),
