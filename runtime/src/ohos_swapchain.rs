@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 
 const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1000685000;
-const MAX_IN_FLIGHT: usize = 3;
+const MAX_IN_FLIGHT: usize = 4;
 const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
 
@@ -352,7 +352,8 @@ impl OhosSwapchain {
                 return Err(format!("vkAllocateCommandBuffers failed: {e:?}"));
             }
         };
-        let command_buffers = [allocated_cmds[0], allocated_cmds[1], allocated_cmds[2]];
+        let command_buffers: [vk::CommandBuffer; MAX_IN_FLIGHT] =
+            std::array::from_fn(|i| allocated_cmds[i]);
 
         let sem_info = vk::SemaphoreCreateInfo::default();
         let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
@@ -471,10 +472,12 @@ impl OhosSwapchain {
         let slot = self.frame_slot;
         let fence = self.in_flight_fences[slot];
 
-        // Wait for the previous use of this slot (3 frames ago) so its
+        let t0 = std::time::Instant::now();
+        // Wait for the previous use of this slot (4 frames ago) so its
         // acquire semaphore, src_ready semaphore, and command buffer are idle.
         unsafe { vk_device.wait_for_fences(&[fence], true, FENCE_TIMEOUT_NS) }
             .map_err(|e| format!("vkWaitForFences(slot) failed: {e:?}"))?;
+        let t_fence = t0.elapsed();
 
         let acquire_sem = self.acquire_semaphores[slot];
         let (image_index, acquire_suboptimal) = match unsafe {
@@ -489,6 +492,7 @@ impl OhosSwapchain {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(2),
             Err(e) => return Err(format!("vkAcquireNextImageKHR failed: {e:?}")),
         };
+        let t_acq = t0.elapsed();
         let idx = image_index as usize;
         if idx >= self.images.len() {
             return Err(format!("swapchain image index {idx} out of range"));
@@ -512,6 +516,7 @@ impl OhosSwapchain {
             .map_err(|e| e.to_string())?;
         sync_cmd.commit().map_err(|e| e.to_string())?;
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
+        let t_sched = t0.elapsed();
 
         // Record the GPU copy/blit command buffer.
         let cmd = self.command_buffers[slot];
@@ -689,6 +694,17 @@ impl OhosSwapchain {
                 self.swapchain_loader.queue_present(vk_queue, &present_info)
             })
         };
+        let t_total = t0.elapsed();
+        if t_total.as_micros() >= 3500 {
+            eprintln!(
+                "[swapchain-slow] total={:.2}ms fence={:.2}ms acq={:.2}ms sched={:.2}ms submit={:.2}ms",
+                t_total.as_secs_f64() * 1e3,
+                t_fence.as_secs_f64() * 1e3,
+                (t_acq - t_fence).as_secs_f64() * 1e3,
+                (t_sched - t_acq).as_secs_f64() * 1e3,
+                (t_total - t_sched).as_secs_f64() * 1e3,
+            );
+        }
 
         self.frame_slot = (self.frame_slot + 1) % MAX_IN_FLIGHT;
 

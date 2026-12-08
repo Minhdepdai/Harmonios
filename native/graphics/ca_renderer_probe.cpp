@@ -21,6 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <cxxabi.h>
+#include <condition_variable>
+#include <deque>
+#include <dlfcn.h>
 #include <exception>
 #include <fstream>
 #include <limits>
@@ -369,6 +372,7 @@ std::unordered_map<void *, GlassEncoderState> gGlassEncoders;
 std::atomic<uint64_t> gGlassFrameEpoch {1};
 std::atomic<float> gGlassOccluderTopY {0.0f};
 std::atomic<bool> gGlassDirtyThisWalk {false};
+std::atomic<bool> gGlassAnyRegistered {false};
 
 static uint8_t DetectGlassSentinelId(const uint8_t *b, size_t len, uint64_t w, uint64_t h, uint64_t bytesPerRow)
 {
@@ -498,15 +502,23 @@ struct FacadeProfile {
     }
 };
 static FacadeProfile g_facadeProfile;
+static std::atomic<bool> g_profileFrameActive {true};
 
 class FacadeSlotTimer {
 public:
-    explicit FacadeSlotTimer(int slot) : slot_(slot), start_(std::chrono::steady_clock::now()) {}
-    ~FacadeSlotTimer() { g_facadeProfile.add(slot_,
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - start_).count()); }
+    explicit FacadeSlotTimer(int slot)
+        : slot_(slot), active_(g_profileFrameActive.load(std::memory_order_relaxed)) {
+        if (active_) start_ = std::chrono::steady_clock::now();
+    }
+    ~FacadeSlotTimer() {
+        if (!active_) return;
+        g_facadeProfile.add(slot_,
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start_).count());
+    }
 private:
     int slot_;
+    bool active_;
     std::chrono::steady_clock::time_point start_;
 };
 
@@ -525,8 +537,12 @@ thread_local BridgePhaseProfile BridgePhaseProfile::instance;
 // and cannot answer where carender is really going.
 class BridgePhaseTimer {
 public:
-    explicit BridgePhaseTimer(int phase) : phase_(phase), start_(std::chrono::steady_clock::now()) {}
+    explicit BridgePhaseTimer(int phase)
+        : phase_(phase), active_(g_profileFrameActive.load(std::memory_order_relaxed)) {
+        if (active_) start_ = std::chrono::steady_clock::now();
+    }
     ~BridgePhaseTimer() {
+        if (!active_) return;
         auto &p = BridgePhaseProfile::instance;
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - start_).count();
@@ -540,6 +556,7 @@ public:
     }
 private:
     int phase_;
+    bool active_;
     std::chrono::steady_clock::time_point start_;
 };
 
@@ -991,18 +1008,82 @@ const std::array<const char *, kFacadeCount> g_facadeNames {{
 
 
 
-uint64_t Handle(void *object)
+std::atomic<uint64_t> g_handleCacheGen {1};
+std::atomic_flag g_fastCacheLock = ATOMIC_FLAG_INIT;
+struct HandleCacheEntry {
+    void *obj = nullptr;
+    uint64_t handle = 0;
+    FacadeKind kind = FacadeKind::Count;
+    uint64_t gen = 0;
+};
+std::array<HandleCacheEntry, 64> g_handleCache {};
+
+struct ActiveEncoderCache {
+    void *encoder = nullptr;
+    uint64_t lastPipeline = 0;
+    uint64_t lastFragTex[4] = {};
+    bool fragTexBound[4] = {};
+    void reset(void *enc = nullptr) {
+        encoder = enc;
+        lastPipeline = 0;
+        for (int i = 0; i < 4; ++i) { lastFragTex[i] = 0; fragTexBound[i] = false; }
+    }
+};
+ActiveEncoderCache g_encCache {};
+
+struct FastSpinGuard {
+    FastSpinGuard() { while (g_fastCacheLock.test_and_set(std::memory_order_acquire)) {} }
+    ~FastSpinGuard() { g_fastCacheLock.clear(std::memory_order_release); }
+};
+
+inline bool LookupHandleFast(void *object, uint64_t &outHandle, FacadeKind &outKind)
 {
+    if (!object) {
+        outHandle = 0;
+        outKind = FacadeKind::Count;
+        return false;
+    }
+    const uint64_t gen = g_handleCacheGen.load(std::memory_order_relaxed);
+    const size_t slot = (reinterpret_cast<uintptr_t>(object) >> 4) & 63u;
+    {
+        FastSpinGuard guard;
+        const auto &cached = g_handleCache[slot];
+        if (cached.obj == object && cached.gen == gen) {
+            outHandle = cached.handle;
+            outKind = cached.kind;
+            return outKind != FacadeKind::Count;
+        }
+    }
     std::lock_guard<std::mutex> lock(Renderer().handleMutex);
     auto found = Renderer().handles.find(object);
-    return found == Renderer().handles.end() ? 0 : found->second.handle;
+    if (found == Renderer().handles.end()) {
+        outHandle = 0;
+        outKind = FacadeKind::Count;
+        return false;
+    }
+    outHandle = found->second.handle;
+    outKind = found->second.kind;
+    {
+        FastSpinGuard guard;
+        g_handleCache[slot] = {object, outHandle, outKind, gen};
+    }
+    return true;
+}
+
+uint64_t Handle(void *object)
+{
+    uint64_t h = 0;
+    FacadeKind k = FacadeKind::Count;
+    LookupHandleFast(object, h, k);
+    return h;
 }
 
 FacadeKind Kind(void *object)
 {
-    std::lock_guard<std::mutex> lock(Renderer().handleMutex);
-    auto found = Renderer().handles.find(object);
-    return found == Renderer().handles.end() ? FacadeKind::Count : found->second.kind;
+    uint64_t h = 0;
+    FacadeKind k = FacadeKind::Count;
+    LookupHandleFast(object, h, k);
+    return k;
 }
 
 uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = nullptr)
@@ -1014,6 +1095,7 @@ uint64_t TakeHandle(void *object, FacadeKind expected, uint64_t *snapshot = null
         if (found == Renderer().handles.end() || found->second.kind != expected) return 0;
         entry = found->second;
         Renderer().handles.erase(found);
+        g_handleCacheGen.fetch_add(1, std::memory_order_relaxed);
     }
     if (entry.label) CallVoid(entry.label, "release");
     if (entry.parent) CallVoid(entry.parent, "release");
@@ -1072,7 +1154,10 @@ void Dealloc(void *self, void *)
         auto found = Renderer().handles.find(self);
         if (found != Renderer().handles.end()) {
             entry = found->second;
-            if (entry.kind != FacadeKind::CommandBuffer) Renderer().handles.erase(found);
+            if (entry.kind != FacadeKind::CommandBuffer) {
+                Renderer().handles.erase(found);
+                g_handleCacheGen.fetch_add(1, std::memory_order_release);
+            }
         }
     }
     if (entry.kind == FacadeKind::CommandBuffer) {
@@ -1092,8 +1177,10 @@ void Dealloc(void *self, void *)
         // self may now be freed. Only use its pointer value as an external key.
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         auto found = Renderer().handles.find(self);
-        if (found != Renderer().handles.end() && found->second.handle == entry.handle)
+        if (found != Renderer().handles.end() && found->second.handle == entry.handle) {
             Renderer().handles.erase(found);
+            g_handleCacheGen.fetch_add(1, std::memory_order_release);
+        }
     }
     ReleaseRustHandle(entry.kind, entry.handle);
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
@@ -3577,7 +3664,11 @@ void *CommandBufferRenderEncoder(void *self, void *, void *descriptor)
         entry.auditTargetHeight = textureInfo.height;
 #endif
     }
-    if (facade && firstTexture && info.colors[0].base.texture) {
+    {
+        FastSpinGuard guard;
+        g_encCache.reset(facade);
+    }
+    if (gGlassAnyRegistered.load(std::memory_order_relaxed) && facade && firstTexture && info.colors[0].base.texture) {
         HmMetalTextureInfo tinfo {};
         if (GetTextureInfo(firstTexture, tinfo) && tinfo.pixel_format == 80 && tinfo.sample_count == 1) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
@@ -3655,7 +3746,7 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
             viewport.width, viewport.height, viewport.znear, viewport.zfar) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setViewport: " + t_facadeError);
-    } else {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             it->second.hasViewport = true;
@@ -3690,7 +3781,7 @@ void EncoderSetScissor(void *self, void *, MTLScissorRect rect)
     if (hm_metal_objc_encoder_set_scissor(Handle(self), rect.x, rect.y, rect.width, rect.height) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setScissorRect: " + t_facadeError);
-    } else {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             it->second.hasScissor = true;
@@ -3708,7 +3799,7 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
         t_facadeError = BridgeError();
         Log("ERROR", "set buffer offset: " + t_facadeError);
     } else {
-        if (index < 8) {
+        if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
             if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
                 auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
@@ -3869,9 +3960,18 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
 {
     FacadeSlotTimer profileTimer(2);
     if (FacadeVerbose()) Log("INFO", "encoder setRenderPipelineState");
-    const int result = Kind(pipeline) != FacadeKind::Pipeline ? 1 : [&] {
+    uint64_t pipeHandle = 0;
+    FacadeKind pipeKind = FacadeKind::Count;
+    LookupHandleFast(pipeline, pipeHandle, pipeKind);
+    if (pipeKind == FacadeKind::Pipeline) {
+        FastSpinGuard guard;
+        if (g_encCache.encoder == self && g_encCache.lastPipeline == pipeHandle) {
+            return;
+        }
+    }
+    const int result = pipeKind != FacadeKind::Pipeline ? 1 : [&] {
         BridgePhaseTimer backendTimer(2);
-        return hm_metal_objc_encoder_set_pipeline(Handle(self), Handle(pipeline));
+        return hm_metal_objc_encoder_set_pipeline(Handle(self), pipeHandle);
     }();
     if (FacadeVerbose()) Log("INFO", "encoder setRenderPipelineState returned " + std::to_string(result));
     if (result != 0) {
@@ -3879,9 +3979,13 @@ void EncoderSetPipeline(void *self, void *, void *pipeline)
         Log("ERROR", "setRenderPipelineState: " + t_facadeError);
     } else {
         {
+            FastSpinGuard guard;
+            if (g_encCache.encoder == self) g_encCache.lastPipeline = pipeHandle;
+        }
+        if (gGlassAnyRegistered.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
             if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
-                it->second.pipeline = Handle(pipeline);
+                it->second.pipeline = pipeHandle;
             }
         }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
@@ -3918,7 +4022,7 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
         t_facadeError = BridgeError();
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
     } else {
-        if (index < 8) {
+        if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
             if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
                 auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
@@ -3952,14 +4056,26 @@ void EncoderSetFragmentBuffer(void *self, void *, void *buffer, uint64_t offset,
 void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index)
 {
     FacadeSlotTimer profileTimer(3);
-    if (texture && Kind(texture) != FacadeKind::Texture) {
-        t_facadeError = "fragment texture binding received a non-texture object";
-        Log("ERROR", t_facadeError);
-        return;
+    uint64_t textureHandle = 0;
+    FacadeKind texKind = FacadeKind::Count;
+    if (texture) {
+        LookupHandleFast(texture, textureHandle, texKind);
+        if (texKind != FacadeKind::Texture) {
+            t_facadeError = "fragment texture binding received a non-texture object";
+            Log("ERROR", t_facadeError);
+            return;
+        }
     }
-    const auto textureHandle = Handle(texture);
+    const bool glassActive = gGlassAnyRegistered.load(std::memory_order_relaxed);
+    if (!glassActive && index < 4) {
+        FastSpinGuard guard;
+        if (g_encCache.encoder == self &&
+            g_encCache.fragTexBound[index] && g_encCache.lastFragTex[index] == textureHandle) {
+            return;
+        }
+    }
     uint8_t texGlassId = 0;
-    if (texture && index < 8) {
+    if (glassActive && texture && index < 8) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         if (auto found = Renderer().handles.find(texture); found != Renderer().handles.end())
             texGlassId = found->second.glassId;
@@ -3972,7 +4088,14 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         Log("ERROR", "setFragmentTexture: " + t_facadeError);
         return;
     }
-    {
+    if (index < 4) {
+        FastSpinGuard guard;
+        if (g_encCache.encoder == self) {
+            g_encCache.lastFragTex[index] = textureHandle;
+            g_encCache.fragTexBound[index] = true;
+        }
+    }
+    if (glassActive) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             if (index < 8) {
@@ -4028,7 +4151,7 @@ void EncoderSetFragmentSampler(void *self, void *, void *sampler, uint64_t index
         Log("ERROR", "setFragmentSamplerState: " + t_facadeError);
         return;
     }
-    if (index < 8) {
+    if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             it->second.fSamp[index] = sampHandle;
@@ -4077,8 +4200,13 @@ void EncoderDrawBaseInstance(void *self, void *, uint64_t primitive, uint64_t st
 
 void EncoderEnd(void *self, void *)
 {
-    const bool flushedAtEnd = FlushPendingGlassBatch(self, /*reopenEncoder=*/false);
     {
+        FastSpinGuard guard;
+        if (g_encCache.encoder == self) g_encCache.reset();
+    }
+    const bool glassActive = gGlassAnyRegistered.load(std::memory_order_relaxed);
+    const bool flushedAtEnd = glassActive ? FlushPendingGlassBatch(self, /*reopenEncoder=*/false) : false;
+    if (glassActive) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         gGlassEncoders.erase(self);
     }
@@ -4112,7 +4240,7 @@ void EncoderSetVertexBytes(void *self, void *, const void *bytes, uint64_t lengt
     if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 0) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setVertexBytes: " + t_facadeError);
-    } else if (index < 8 && bytes && length <= 4096) {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 8 && bytes && length <= 4096) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             auto &slot = it->second.vBuf[index];
@@ -4129,7 +4257,7 @@ void EncoderSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len
     if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 1) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentBytes: " + t_facadeError);
-    } else if (index < 8 && bytes && length <= 4096) {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 8 && bytes && length <= 4096) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             auto &slot = it->second.fBuf[index];
@@ -4301,6 +4429,8 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
             cf->second.handle = newCmdHandle;
         if (auto ef = Renderer().handles.find(encoderFacade); ef != Renderer().handles.end())
             ef->second.handle = 0;
+        g_handleCacheGen.fetch_add(1, std::memory_order_relaxed);
+        { FastSpinGuard guard; g_encCache.reset(); }
         return true;
     }
 
@@ -4313,7 +4443,9 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
             cf->second.handle = newCmdHandle;
         if (auto ef = Renderer().handles.find(encoderFacade); ef != Renderer().handles.end())
             ef->second.handle = newEncHandle;
+        g_handleCacheGen.fetch_add(1, std::memory_order_relaxed);
     }
+    { FastSpinGuard guard; g_encCache.reset(encoderFacade); }
     if (!newEncHandle) return true;
 
     // 4. Replay bound Metal encoder state onto the resumed encoder.
@@ -4359,6 +4491,7 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
 
 static bool TryRunInlineGlassDraw(void *encoderFacade)
 {
+    if (!gGlassAnyRegistered.load(std::memory_order_relaxed)) return false;
     bool needFlushBeforeNonGlass = false;
     {
         std::lock_guard<std::mutex> glock(gGlassMutex);
@@ -6103,6 +6236,80 @@ using VkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
     uint64_t texture, uint32_t width, uint32_t height);
 static thread_local VkSwapchainPresentFn t_swapchainPresentFn = nullptr;
 
+// Dedicated async Vulkan swapchain present worker: allows the guest main
+// thread to render frame N+1 into the alternate ping-pong render target while
+// the worker runs wait_until_scheduled + vkAcquireNextImageKHR + blit + present
+// for frame N off the main thread.
+struct AsyncVkPresenter {
+    struct Job {
+        VkSwapchainPresentFn fn = nullptr;
+        uint64_t device = 0, queue = 0, texture = 0;
+        uint32_t width = 0, height = 0, slot = 0;
+    };
+    std::mutex mu;
+    std::condition_variable cvJob;
+    std::condition_variable cvSlot;
+    std::deque<Job> queue;
+    bool slotBusy[2] = {false, false};
+    bool started = false;
+    bool lastOk = true;
+
+    void ensureStartedLocked() {
+        if (started) return;
+        started = true;
+        pthread_t th {};
+        if (pthread_create(&th, nullptr, [](void *raw) -> void * {
+                auto *self = static_cast<AsyncVkPresenter *>(raw);
+                if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+                    using SetQosFn = int (*)(int);
+                    if (auto fn = reinterpret_cast<SetQosFn>(dlsym(qLib, "OH_QoS_SetThreadQoS"))) {
+                        fn(5); // QOS_USER_INTERACTIVE
+                    }
+                }
+                for (;;) {
+                    Job job {};
+                    {
+                        std::unique_lock<std::mutex> lock(self->mu);
+                        self->cvJob.wait(lock, [&] { return !self->queue.empty(); });
+                        job = self->queue.front();
+                        self->queue.pop_front();
+                    }
+                    const bool ok = job.fn(job.device, job.queue, job.texture, job.width, job.height);
+                    {
+                        std::lock_guard<std::mutex> lock(self->mu);
+                        self->lastOk = ok;
+                        self->slotBusy[job.slot & 1u] = false;
+                    }
+                    self->cvSlot.notify_all();
+                }
+                return nullptr;
+            }, this) == 0) {
+            pthread_detach(th);
+        }
+    }
+
+    void waitSlot(uint32_t slot) {
+        std::unique_lock<std::mutex> lock(mu);
+        cvSlot.wait(lock, [&] { return !slotBusy[slot & 1u]; });
+    }
+
+    void drainAll() {
+        std::unique_lock<std::mutex> lock(mu);
+        cvSlot.wait(lock, [&] { return !slotBusy[0] && !slotBusy[1] && queue.empty(); });
+    }
+
+    bool submit(uint32_t slot, VkSwapchainPresentFn fn, uint64_t dev, uint64_t q,
+        uint64_t tex, uint32_t w, uint32_t h) {
+        std::lock_guard<std::mutex> lock(mu);
+        ensureStartedLocked();
+        slotBusy[slot & 1u] = true;
+        queue.push_back({fn, dev, q, tex, w, h, slot & 1u});
+        cvJob.notify_one();
+        return lastOk;
+    }
+};
+static AsyncVkPresenter g_asyncVkPresenter;
+
 // The deferred present hands the rendered frame to the presenter worker
 // without a GPU round trip on the guest main thread. The frame of the
 // previous tick is copied at the start of the next one, after the fence of
@@ -6169,6 +6376,12 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     } pool {CallObject(CallObject(GetClass("NSAutoreleasePool"), "alloc"), "init")};
     if (!pool.object) return fail("could not create the layer autorelease pool");
     if (!target.queue) {
+        if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+            using SetQosFn = int (*)(int);
+            if (auto setQos = reinterpret_cast<SetQosFn>(dlsym(qLib, "OH_QoS_SetThreadQoS"))) {
+                setQos(5); // QOS_USER_INTERACTIVE before creating MTLCommandQueue worker
+            }
+        }
         target.queue = CallObject(Renderer().defaultDevice, "newCommandQueue");
         if (!target.queue || Kind(target.queue) != FacadeKind::Queue)
             return fail("could not create the real command queue");
@@ -6190,8 +6403,6 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             Renderer().handles.at(texture).geometry = {
                 width / logicalWidth, height / logicalHeight, width, height};
         }
-        // setDestination: is a public CARenderer API. The previous frame's
-        // fence has completed before a destination can be replaced here.
         if (target.renderer && !CallVoidObjects(target.renderer, "setDestination:", texture)) {
             CallVoid(texture, "release");
             return fail("could not resize the CARenderer destination");
@@ -6376,6 +6587,10 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     reinterpret_cast<BeginFrame>(begin)(renderer, Selector("beginFrameAtTime:timeStamp:"), frameTime, nullptr);
     const auto beginFrameDone = std::chrono::steady_clock::now();
     const auto carenderStart = std::chrono::steady_clock::now();
+    {
+        const auto curFrames = target.frames.load(std::memory_order_relaxed);
+        g_profileFrameActive.store(curFrames < 12 || (curFrames & 0xF) == 2, std::memory_order_relaxed);
+    }
 #if HM_CA_HAS_HILOG
     hm::graphics::RenderPerformancePhase performance("carender");
 #endif
@@ -6824,8 +7039,14 @@ extern "C" uint8_t hm_ca_glass_alloc_or_update(uint8_t existingId, const HmGlass
                   diff(prev.tint_b, desc->tint_b, 0.004f) || diff(prev.tint_a, desc->tint_a, 0.004f);
     }
     gGlassTable[id] = *desc;
+    gGlassAnyRegistered.store(true, std::memory_order_relaxed);
     if (changed) gGlassDirtyThisWalk.store(true, std::memory_order_relaxed);
     return id;
+}
+
+extern "C" bool hm_ca_glass_has_any(void)
+{
+    return gGlassAnyRegistered.load(std::memory_order_relaxed);
 }
 
 extern "C" void hm_ca_glass_set_occluder_top_y(float topY)

@@ -128,9 +128,9 @@ struct EntryPoints {
 // Used only on the guest render thread; atomics below expose read-only counters
 // to host diagnostics. No host destructor may message these guest objects.
 struct LayerRenderTarget {
-    void *renderer = nullptr, *texture = nullptr, *queue = nullptr;
+    void *renderer = nullptr, *texture = nullptr, *textureAlt = nullptr, *queue = nullptr;
     void *root = nullptr, *context = nullptr;
-    uint32_t width = 0, height = 0;
+    uint32_t width = 0, height = 0, pingPong = 0;
     double logicalWidth = 0, logicalHeight = 0;
     std::atomic<bool> busy {false}, poisoned {false};
     std::atomic<uint64_t> rendererCreates {0}, textureCreates {0}, frames {0};

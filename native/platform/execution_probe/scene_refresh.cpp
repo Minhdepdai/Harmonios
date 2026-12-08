@@ -1270,9 +1270,14 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    Skip hidden CASDFLayer nodes whose live filters drive SwiftUI's animated tint.
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) return;
     void *const layerObjCls = calls.getObjectClass(layer);
-    void *const selFlts = calls.selector("filters");
-    void *const selBgFlts = calls.selector("backgroundFilters");
-    void *const selCompFlt = calls.selector("compositingFilter");
+    static void *selFlts = nullptr;
+    static void *selBgFlts = nullptr;
+    static void *selCompFlt = nullptr;
+    if (!selFlts) {
+        selFlts = calls.selector("filters");
+        selBgFlts = calls.selector("backgroundFilters");
+        selCompFlt = calls.selector("compositingFilter");
+    }
     if (void *filters = calls.callObjectFast(layer, layerObjCls, selFlts)) {
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
@@ -1290,9 +1295,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     // CALayer with cornerRadius=0, contents=nil, sublayers=0 that normally relies on a
     // neutralized CASDFLayer destIn mask): clip to a circle and soften to a translucent
     // Liquid Glass press glow so circular buttons never turn into opaque white squares.
-    if (!calls.callCount(layer, "isHidden") &&
-        layerClass && std::strcmp(layerClass, "CALayer") == 0 &&
+    if (layerClass && std::strcmp(layerClass, "CALayer") == 0 &&
         delegateClass && std::strcmp(delegateClass, "UIView") == 0 &&
+        !calls.callCount(layer, "isHidden") &&
         !calls.callObject(layer, "contents") && !calls.callObject(layer, "mask")) {
         void *subs = calls.callObject(layer, "sublayers");
         if (!subs || calls.callCount(subs, "count") == 0) {
@@ -3665,28 +3670,31 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     }();
     const bool trackPerfLayout = performance.frame.id != 0;
     const bool skipLayerLayout = performance.frame.mode == RenderPerformanceMode::skipLayerLayout;
+    const bool glassPresentGlobally = hm_ca_glass_has_any();
+    bool anyLayerDirtyOrNew = false;
     const auto displayTree = [&](auto &self, void *current, float ox, float oy, float pox, float poy, bool inSwitch, bool inNavBar) -> void {
         if (!current || !backingReady) return;
         void *const layerCls = getObjectClass(current);
         const char *layerClass = layerCls ? getClassName(layerCls) : nullptr;
         if (!layerCls || !layerClass || !layerClass[0]) return;
-        auto *layerDelegate = callObjectFast(current, layerCls, selDelegate);
-        const char *delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
-        inSwitch |= IsModernSwitch(delegateClass);
-        inNavBar |= delegateClass && std::strstr(delegateClass, "NavigationBar") != nullptr;
-        hasModernSwitch |= inSwitch;
-        PrepareCompatibleLayer(*this, current, layerClass, delegateClass);
-        // UIKit's _UIBackButtonMaskView attaches a destinationOut compositingFilter
-        // inside _UIButtonBarButton. When UIDesignRequiresCompatibility is active
-        // (flatAppearance == false), that compositingFilter causes our local
-        // CARenderer/Vulkan path to drop the back button group to blank whenever
-        // _UINavigationBarContentView settles with masksToBounds=YES.
-        if (delegateClass && (std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0 ||
-                std::strstr(delegateClass, "DestOutView") != nullptr)) {
-            if (callObject(current, "compositingFilter"))
-                callObjects(current, "setCompositingFilter:", nullptr);
-            if (!callCount(current, "isHidden"))
-                callObjects(current, "setHidden:", reinterpret_cast<void *>(1));
+        const auto prevEarlyIt = lastWindowFrames.find(current);
+        const bool seenBefore = prevEarlyIt != lastWindowFrames.end();
+        void *layerDelegate = nullptr;
+        const char *delegateClass = nullptr;
+        if (!seenBefore || glassPresentGlobally || hasModernSwitch) {
+            layerDelegate = callObjectFast(current, layerCls, selDelegate);
+            delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
+            inSwitch |= IsModernSwitch(delegateClass);
+            inNavBar |= delegateClass && std::strstr(delegateClass, "NavigationBar") != nullptr;
+            hasModernSwitch |= inSwitch;
+            PrepareCompatibleLayer(*this, current, layerClass, delegateClass);
+            if (delegateClass && (std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0 ||
+                    std::strstr(delegateClass, "DestOutView") != nullptr)) {
+                if (callObject(current, "compositingFilter"))
+                    callObjects(current, "setCompositingFilter:", nullptr);
+                if (!callCount(current, "isHidden"))
+                    callObjects(current, "setHidden:", reinterpret_cast<void *>(1));
+            }
         }
         // Text retrieval is only used by the rate-limited backing store audit.
         const bool auditThisLayer = session.sceneLayerAudits.load(std::memory_order_relaxed) < 16;
@@ -3721,6 +3729,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 getOpacity ? getOpacity(current, selector("opacity")) : -1.0f);
         }
         const bool dirtyNow = dirty || (needs && needs(current, selNeedsDisplay));
+        if (!seenBefore || dirtyNow) anyLayerDirtyOrNew = true;
         if ((dirtyNow || !skipDisplayDeferred) &&
                 performance.frame.mode != RenderPerformanceMode::skipLayerDisplay)
             updateLayer(current, false);
@@ -3756,11 +3765,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             void *leafContents = callObjectFast(current, layerCls, selContents);
             prefetchedContents = leafContents;
             hasPrefetchedContents = true;
-            GuestColorMatrix pendingMatCheck {};
-            uint64_t pendingHashCheck = 0;
-            bool unappliedMatCheck = false;
-            const bool needsMatApply = ReadPendingColorMatrix(*this, current, pendingMatCheck, pendingHashCheck, unappliedMatCheck) && unappliedMatCheck;
-            const bool isShapeNeedingRaster = lookup(current, "path") && callObject(current, "path") &&
+            bool needsMatApply = false;
+            if (glassPresentGlobally || !seenBefore || dirtyNow) {
+                GuestColorMatrix pendingMatCheck {};
+                uint64_t pendingHashCheck = 0;
+                bool unappliedMatCheck = false;
+                needsMatApply = ReadPendingColorMatrix(*this, current, pendingMatCheck, pendingHashCheck, unappliedMatCheck) && unappliedMatCheck;
+            }
+            const bool isShapeLayer = layerClass && std::strstr(layerClass, "Shape") != nullptr;
+            const bool isShapeNeedingRaster = isShapeLayer && lookup(current, "path") && callObject(current, "path") &&
                 ((lookup(current, "fillColor") && callObject(current, "fillColor")) ||
                  (lookup(current, "strokeColor") && callObject(current, "strokeColor")) ||
                  GetAssociatedObj(current, &kShapeRasterPathKey) != callObject(current, "path"));
@@ -3768,6 +3781,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 // Already verified/rasterized immutable CGImage from a prior pass.
                 finalPreparedContents = leafContents;
             } else {
+                if (!layerDelegate) {
+                    layerDelegate = callObjectFast(current, layerCls, selDelegate);
+                }
                 if (!PrepareGuestImageLayer(*this, current, layerDelegate, layerClass, prefetchedContents, hasPrefetchedContents)) {
                     backingReady = false; return;
                 }
@@ -4238,8 +4254,11 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         // down until the next frame rasterizes them. Catch any newly updated
         // backing stores immediately before rendering and flush once more.
         bool postFlushUpdated = false;
-        const bool skipGlassChecks = session.designCompatActive.load(std::memory_order_relaxed);
-        const auto finalizePostFlush = [&](auto &self, void *cur) -> void {
+        const bool skipGlassChecks = session.designCompatActive.load(std::memory_order_relaxed) ||
+            !glassPresentGlobally;
+        if (anyLayerDirtyOrNew || needsCommit || glassPresentGlobally) {
+            void *const selFiltersFast = selector("filters");
+            const auto finalizePostFlush = [&](auto &self, void *cur) -> void {
             if (!cur) return;
             void *const cls = getObjectClass(cur);
             const char *lcls = nullptr;
@@ -4248,7 +4267,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 const bool isGlassLayer = lcls && (std::strcmp(lcls, "SwiftUI.SDFLayer") == 0 ||
                     std::strcmp(lcls, "CASDFLayer") == 0 || std::strcmp(lcls, "CABackdropLayer") == 0 ||
                     std::strstr(lcls, "PortalLayer") != nullptr);
-                if (isGlassLayer || callObject(cur, "filters")) {
+                if (isGlassLayer || callObjectFast(cur, cls, selFiltersFast)) {
                     void *del = callObjectFast(cur, cls, selDelegate);
                     const char *delCls = del ? getClassName(getObjectClass(del)) : nullptr;
                     void *subsBefore = isGlassLayer ? callObjectFast(cur, cls, selSublayers) : nullptr;
@@ -4314,7 +4333,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
             }
         };
-        finalizePostFlush(finalizePostFlush, layer);
+            finalizePostFlush(finalizePostFlush, layer);
+        }
         if (postFlushUpdated) {
             callObject(getClass("CATransaction"), "flush");
         }

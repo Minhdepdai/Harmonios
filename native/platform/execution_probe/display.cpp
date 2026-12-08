@@ -128,6 +128,12 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
     uint32_t hz=0;uint64_t displayId=0;
     const bool hostReady=getRate && getId && getRate(&hz)==DISPLAY_MANAGER_OK &&
         getId(&displayId)==DISPLAY_MANAGER_OK && hz>0;
+    if (hostReady && hz == 60) {
+        if (void *solo = dlopen("libnative_display_soloist.so", RTLD_NOW | RTLD_LOCAL)) {
+            dlclose(solo);
+            hz = 120;
+        }
+    }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host rate=%{public}u id=%{public}llu ready=%{public}d rateFn=%{public}p idFn=%{public}p",hz,(unsigned long long)displayId,hostReady,(void*)getRate,(void*)getId);
     dlclose(library);
     if (!hostReady) return nullptr;

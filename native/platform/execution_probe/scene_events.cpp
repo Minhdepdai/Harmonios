@@ -687,7 +687,7 @@ void *GuardDisplayLinkCreate(void *self, void *selector, void *display, void *ta
         {
             std::lock_guard<std::mutex> lock(session.displayLinksMutex);
             session.displayLinks[link] = GuestSessionState::DisplayLinkEntry {
-                link, target, targetSel, false, false, false, now, now + (1.0 / 60.0), 1.0 / 60.0
+                link, target, targetSel, false, false, false, now, now + (1.0 / 120.0), 1.0 / 120.0
             };
         }
         static std::atomic<unsigned> createLogs {0};
@@ -822,7 +822,7 @@ double HookDisplayLinkTargetTimestamp(void *self, void *selector)
         const double v = reinterpret_cast<DisplayLinkDoubleFn>(session.displayLinkTargetTimestampOriginal)(self, selector);
         if (v > 0.0) return v;
     }
-    return CurrentGuestMediaTime(session) + (1.0 / 60.0);
+    return CurrentGuestMediaTime(session) + (1.0 / 120.0);
 }
 
 double HookDisplayLinkDuration(void *self, void *selector)
@@ -840,7 +840,7 @@ double HookDisplayLinkDuration(void *self, void *selector)
         const double v = reinterpret_cast<DisplayLinkDoubleFn>(session.displayLinkDurationOriginal)(self, selector);
         if (v > 0.0) return v;
     }
-    return 1.0 / 60.0;
+    return 1.0 / 120.0;
 }
 
 using StateIntFn = int64_t (*)(void *, void *);
@@ -884,7 +884,7 @@ void TickGuestDisplayLinks(GuestSessionState &session, GuestSceneCalls &calls)
         // Both the UIUpdateLink phase 0 and the scene event callback tick links;
         // never fire twice within one 120Hz frame.
         if (session.lastDisplayLinkTickNs != 0 && tickNs > session.lastDisplayLinkTickNs &&
-            (tickNs - session.lastDisplayLinkTickNs) < 6000000ULL) {
+            (tickNs - session.lastDisplayLinkTickNs) < 4000000ULL) {
             return;
         }
     }
@@ -1493,6 +1493,18 @@ void InstallGuestSceneEventSource()
         if (HasPendingGuestTouch() || session.sceneVisibilityTarget)
             hm_process_post_scene_event(session.g_activeProcess);
     }
+    // Elevate the guest main UI/render thread to QOS_USER_INTERACTIVE (5) on
+    // HarmonyOS so EAS keeps it on the big performance cores during 120Hz scroll.
+    {
+        if (void *qLib = dlopen("libqos.so", RTLD_NOW | RTLD_LOCAL)) {
+            using SetQosFn = int (*)(int);
+            if (auto setQos = reinterpret_cast<SetQosFn>(::dlsym(qLib, "OH_QoS_SetThreadQoS"))) {
+                const int rc = setQos(5);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Guest main thread QoS set to USER_INTERACTIVE rc=%{public}d", rc);
+            }
+        }
+    }
     // Display refresh driver: nothing else wakes the guest runloop once its
     // timers are armed, so NSTimer callbacks (whose wait runs inside guest
     // AOT code) and CADisplayLink callbacks (which need a host-driven
@@ -1500,46 +1512,208 @@ void InstallGuestSceneEventSource()
     // frame. Post one coalesced scene event at the panel cadence while a
     // window is visible and no touch is pending; the event callback paints.
     {
+        struct VSyncRange {
+            int32_t min;
+            int32_t max;
+            int32_t expected;
+        };
+        using VSyncCallback = void (*)(long long timestamp, void *data);
+        using VSyncCreateFn = void *(*)(const char *name, unsigned int length);
+        using VSyncDestroyFn = void (*)(void *vsync);
+        using VSyncRequestFn = int (*)(void *vsync, VSyncCallback cb, void *data);
+        using VSyncSetRangeFn = int (*)(void *vsync, VSyncRange *range);
+        using VSyncGetPeriodFn = int (*)(void *vsync, long long *period);
+        using VSyncDVSyncFn = int (*)(void *vsync, bool enable);
+        using SoloistCallback = void (*)(long long timestamp, long long targetTimestamp, void *data);
+        using SoloistCreateFn = void *(*)(bool useExclusiveThread);
+        using SoloistStartFn = int32_t (*)(void *soloist, SoloistCallback cb, void *data);
+        using SoloistStopFn = int32_t (*)(void *soloist);
+        using SoloistSetRangeFn = int32_t (*)(void *soloist, VSyncRange *range);
+
         struct DriverContext {
-            GuestSessionState *session;
+            GuestSessionState *session = nullptr;
+            void *vsync = nullptr;
+            void *soloist = nullptr;
+            VSyncRequestFn requestFrame = nullptr;
+            VSyncSetRangeFn setRange = nullptr;
+            VSyncGetPeriodFn getPeriod = nullptr;
+            VSyncDVSyncFn dvSync = nullptr;
+            VSyncDestroyFn destroy = nullptr;
+            SoloistSetRangeFn soloSetRange = nullptr;
+            SoloistStopFn soloStop = nullptr;
+            std::atomic<bool> highRate {false};
+            std::atomic<unsigned> periodLogs {0};
         };
         static DriverContext driverContext {};
         driverContext.session = &session;
+        driverContext.highRate.store(false, std::memory_order_relaxed);
+        driverContext.periodLogs.store(0, std::memory_order_relaxed);
+
         pthread_t driver {};
         if (pthread_create(&driver, nullptr, [](void *raw) -> void * {
-                auto *context = static_cast<DriverContext *>(raw);
-                auto &session = *context->session;
+                auto *ctx = static_cast<DriverContext *>(raw);
+                auto &s = *ctx->session;
+
+                // Try OH_DisplaySoloist first on this clean host pthread:
+                // HarmonyOS HGM honors OH_DisplaySoloist_SetExpectedFrameRateRange
+                // for 120Hz LTPO frame-rate voting.
+                if (void *soloLib = dlopen("libnative_display_soloist.so", RTLD_NOW | RTLD_LOCAL)) {
+                    auto createFn = reinterpret_cast<SoloistCreateFn>(::dlsym(soloLib, "OH_DisplaySoloist_Create"));
+                    auto startFn = reinterpret_cast<SoloistStartFn>(::dlsym(soloLib, "OH_DisplaySoloist_Start"));
+                    auto stopFn = reinterpret_cast<SoloistStopFn>(::dlsym(soloLib, "OH_DisplaySoloist_Stop"));
+                    auto setRangeFn = reinterpret_cast<SoloistSetRangeFn>(
+                        ::dlsym(soloLib, "OH_DisplaySoloist_SetExpectedFrameRateRange"));
+                    if (createFn && startFn && setRangeFn) {
+                        if (void *soloist = createFn(true)) {
+                            ctx->soloist = soloist;
+                            ctx->soloSetRange = setRangeFn;
+                            ctx->soloStop = stopFn;
+                            VSyncRange initR {120, 120, 120};
+                            const int rRc = setRangeFn(soloist, &initR);
+                            ctx->highRate.store(true, std::memory_order_relaxed);
+                            static SoloistCallback onSolo = [](long long ts, long long targetTs, void *ud) {
+                                auto *c = static_cast<DriverContext *>(ud);
+                                auto &sess = *c->session;
+                                if (sess.stopRequested.load(std::memory_order_acquire)) {
+                                    if (c->soloStop && c->soloist) c->soloStop(c->soloist);
+                                    return;
+                                }
+                                if (c->periodLogs.fetch_add(1, std::memory_order_relaxed) < 8 && targetTs > ts) {
+                                    const double ms = double(targetTs - ts) / 1e6;
+                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                        "OH_DisplaySoloist tick period=%{public}.2fms (%{public}.1fHz)",
+                                        ms, ms > 0.1 ? 1000.0 / ms : 0.0);
+                                }
+                                const bool activeAnim = (sess.frameSchedule &&
+                                    hm_frame_schedule_remaining(sess.frameSchedule) > 0) ||
+                                    HasPendingGuestTouch();
+                                const bool prevHigh = c->highRate.load(std::memory_order_relaxed);
+                                if (activeAnim != prevHigh && c->soloSetRange && c->soloist) {
+                                    VSyncRange range = activeAnim
+                                        ? VSyncRange{120, 120, 120}
+                                        : VSyncRange{30, 60, 60};
+                                    c->soloSetRange(c->soloist, &range);
+                                    c->highRate.store(activeAnim, std::memory_order_relaxed);
+                                }
+                                auto *process = sess.g_activeProcess;
+                                const bool ready = sess.sceneEventSourceReady.load(std::memory_order_acquire);
+                                const bool visible = sess.surface && sess.surface->visible;
+                                if (process && ready && visible) {
+                                    if (hm_process_post_scene_event(process)) {
+                                        sess.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                }
+                            };
+                            const int sRc = startFn(soloist, onSolo, ctx);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "OH_DisplaySoloist 120Hz driver init guest=%{public}llu rangeRc=%{public}d startRc=%{public}d",
+                                (unsigned long long)s.logicalPid, rRc, sRc);
+                            if (sRc == 0) return nullptr;
+                        }
+                    }
+                }
+
+                // Second: OH_NativeVSync with DVSync + ExpectedFrameRateRange.
+                if (void *vsLib = dlopen("libnative_vsync.so", RTLD_NOW | RTLD_LOCAL)) {
+                    auto createFn = reinterpret_cast<VSyncCreateFn>(::dlsym(vsLib, "OH_NativeVSync_Create"));
+                    auto reqFn = reinterpret_cast<VSyncRequestFn>(::dlsym(vsLib, "OH_NativeVSync_RequestFrame"));
+                    auto destroyFn = reinterpret_cast<VSyncDestroyFn>(::dlsym(vsLib, "OH_NativeVSync_Destroy"));
+                    auto setRangeFn = reinterpret_cast<VSyncSetRangeFn>(
+                        ::dlsym(vsLib, "OH_NativeVSync_SetExpectedFrameRateRange"));
+                    auto getPeriodFn = reinterpret_cast<VSyncGetPeriodFn>(
+                        ::dlsym(vsLib, "OH_NativeVSync_GetPeriod"));
+                    auto dvSyncFn = reinterpret_cast<VSyncDVSyncFn>(
+                        ::dlsym(vsLib, "OH_NativeVSync_DVSyncSwitch"));
+                    if (createFn && reqFn) {
+                        if (void *vsync = createFn("HarmoniosVSync", 14)) {
+                            ctx->vsync = vsync;
+                            ctx->requestFrame = reqFn;
+                            ctx->setRange = setRangeFn;
+                            ctx->getPeriod = getPeriodFn;
+                            ctx->dvSync = dvSyncFn;
+                            ctx->destroy = destroyFn;
+                            int rangeRc = -1;
+                            if (setRangeFn) {
+                                VSyncRange r {60, 120, 120};
+                                rangeRc = setRangeFn(vsync, &r);
+                                ctx->highRate.store(true, std::memory_order_relaxed);
+                            }
+                            if (dvSyncFn) dvSyncFn(vsync, true);
+                            static VSyncCallback onVsync = [](long long /*ts*/, void *ud) {
+                                auto *c = static_cast<DriverContext *>(ud);
+                                auto &sess = *c->session;
+                                if (sess.stopRequested.load(std::memory_order_acquire)) {
+                                    return;
+                                }
+                                if (c->getPeriod && c->periodLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                                    long long periodNs = 0;
+                                    if (c->getPeriod(c->vsync, &periodNs) == 0 && periodNs > 0) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "OH_NativeVSync tick period=%{public}.2fms (%{public}.1fHz)",
+                                            double(periodNs) / 1e6, 1e9 / double(periodNs));
+                                    }
+                                }
+                                const bool activeAnim = (sess.frameSchedule &&
+                                    hm_frame_schedule_remaining(sess.frameSchedule) > 0) ||
+                                    HasPendingGuestTouch();
+                                const bool prevHigh = c->highRate.load(std::memory_order_relaxed);
+                                if (activeAnim != prevHigh && c->setRange && c->vsync) {
+                                    VSyncRange range = activeAnim
+                                        ? VSyncRange{60, 120, 120}
+                                        : VSyncRange{30, 60, 60};
+                                    c->setRange(c->vsync, &range);
+                                    c->highRate.store(activeAnim, std::memory_order_relaxed);
+                                }
+                                auto *process = sess.g_activeProcess;
+                                const bool ready = sess.sceneEventSourceReady.load(std::memory_order_acquire);
+                                const bool visible = sess.surface && sess.surface->visible;
+                                if (process && ready && visible) {
+                                    if (hm_process_post_scene_event(process)) {
+                                        sess.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed);
+                                    }
+                                }
+                                // Immediately arm the next hardware VSync callback.
+                                c->requestFrame(c->vsync, onVsync, c);
+                            };
+                            const int reqRc = reqFn(vsync, onVsync, ctx);
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "OH_NativeVSync 120Hz driver started guest=%{public}llu rangeRc=%{public}d reqRc=%{public}d setRange=%{public}p",
+                                (unsigned long long)s.logicalPid, rangeRc, reqRc, (void *)setRangeFn);
+                            if (reqRc == 0) {
+                                // Keep thread exiting cleanly; callbacks run on OH_NativeVSync's own thread.
+                                return nullptr;
+                            }
+                            if (destroyFn) destroyFn(vsync);
+                            ctx->vsync = nullptr;
+                        }
+                    }
+                }
+
+                // Fallback: nanosleep pacing if OH_NativeVSync is unavailable.
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                    "Display refresh driver (fallback) started guest=%{public}llu",
+                    (unsigned long long)s.logicalPid);
                 uint64_t lastPost = 0;
-                bool armed = false;
-                while (!session.stopRequested.load(std::memory_order_acquire)) {
+                while (!s.stopRequested.load(std::memory_order_acquire)) {
                     struct timespec pause {};
                     pause.tv_sec = 0;
-                    // Run up to ~120Hz while a touch/animation countdown is active,
-                    // and relax to ~60Hz while idle to preserve battery.
-                    const bool activeAnimation = session.frameSchedule &&
-                        hm_frame_schedule_remaining(session.frameSchedule) > 0;
-                    pause.tv_nsec = activeAnimation ? 8'000'000 : 16'000'000;
+                    const bool activeAnimation = s.frameSchedule &&
+                        hm_frame_schedule_remaining(s.frameSchedule) > 0;
+                    pause.tv_nsec = activeAnimation ? 7'500'000 : 16'000'000;
                     nanosleep(&pause, nullptr);
-                    auto *process = session.g_activeProcess;
-                    const bool ready = session.sceneEventSourceReady.load(std::memory_order_acquire);
-                    const bool visible = session.surface && session.surface->visible;
+                    auto *process = s.g_activeProcess;
+                    const bool ready = s.sceneEventSourceReady.load(std::memory_order_acquire);
+                    const bool visible = s.surface && s.surface->visible;
                     if (!process || !ready || !visible) continue;
                     if (HasPendingGuestTouch()) continue;
-                    // One post per refresh: never queue a burst behind a paint.
-                    if (session.sceneDisplayDriverPosts.load(std::memory_order_relaxed) - lastPost > 2) continue;
+                    if (s.sceneDisplayDriverPosts.load(std::memory_order_relaxed) - lastPost > 2) continue;
                     if (hm_process_post_scene_event(process)) {
-                        lastPost = session.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (!armed) {
-                            armed = true;
-                        }
+                        lastPost = s.sceneDisplayDriverPosts.fetch_add(1, std::memory_order_relaxed) + 1;
                     }
                 }
                 return nullptr;
             }, &driverContext) == 0) {
             pthread_detach(driver);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                "Display refresh driver started guest=%{public}llu",
-                (unsigned long long)session.logicalPid);
         }
     }
     using ObserverCallback = void (*)(void *, uint64_t, void *);

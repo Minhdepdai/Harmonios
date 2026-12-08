@@ -41,6 +41,16 @@ void ConfigureHostDisplay(HmProcess *process)
         dlsym(library, "OH_NativeDisplayManager_GetDefaultDisplayRefreshRate"));
     uint32_t refreshRate = 0;
     if (getRate && getRate(&refreshRate) == DISPLAY_MANAGER_OK) {
+        // LTPO panels often report 60Hz while idle at launch even though the
+        // panel supports 120Hz when driven via OH_DisplaySoloist. Promote to
+        // 120Hz when libnative_display_soloist.so is present so iOS CADisplay,
+        // UIUpdateLink, and UIScrollView physics run at full 120Hz.
+        if (refreshRate == 60) {
+            if (void *solo = dlopen("libnative_display_soloist.so", RTLD_NOW | RTLD_LOCAL)) {
+                dlclose(solo);
+                refreshRate = 120;
+            }
+        }
         hm_process_set_display_refresh_rate(process, refreshRate);
     }
     int32_t width = 0, height = 0;

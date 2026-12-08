@@ -265,7 +265,7 @@ struct GuestSessionState {
         bool invalidated = false;
         double timestamp = 0.0;
         double targetTimestamp = 0.0;
-        double duration = 1.0 / 60.0;
+        double duration = 1.0 / 120.0;
     };
     std::mutex displayLinksMutex;
     std::unordered_map<void *, DisplayLinkEntry> displayLinks;
