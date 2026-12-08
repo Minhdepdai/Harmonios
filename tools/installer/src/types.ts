@@ -129,6 +129,7 @@ export interface EnvironmentReport {
   deviceUdid: string;
   deviceModel: string;
   deviceOs: string;
+  deviceFreeBytes?: number | null;
   versionCode: number | null;
   deviceFingerprint: string;
   localCertFingerprint: string;
@@ -302,7 +303,7 @@ export function createDemoEnvironment(): EnvironmentReport {
       { id: "hdc", label: "HDC Bridge", ok: true, status: "ok", detail: "resources/toolchains/hdc" },
       {
         id: "signer",
-        label: "Built-in HAP signer (pure Rust, no Java)",
+        label: "Built-in HAP signer",
         ok: true,
         status: "ok",
         detail: "hapsigner-rs (HAP signing block V2/V3 + fs-verity code signing)",

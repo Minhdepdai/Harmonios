@@ -103,6 +103,7 @@ pub struct EnvironmentReport {
     pub device_udid: String,
     pub device_model: String,
     pub device_os: String,
+    pub device_free_bytes: Option<u64>,
     pub version_code: Option<u32>,
     pub device_fingerprint: String,
     pub local_cert_fingerprint: String,
@@ -639,7 +640,7 @@ impl InstallerBackend {
         });
         host_checks.push(CheckItem {
             id: "signer".into(),
-            label: "Built-in HAP signer (pure Rust, no Java)".into(),
+            label: "Built-in HAP signer".into(),
             ok: true,
             status: "ok".into(),
             detail: "hapsigner-rs (HAP signing block V2/V3 + fs-verity code signing)".into(),
@@ -932,12 +933,19 @@ impl InstallerBackend {
             && ios_cache_path.is_some()
             && tc.guest_template_hap.is_some();
 
+        let device_free_bytes = if !target.is_empty() && tc.hdc.is_some() {
+            self.query_device_free_bytes(target)
+        } else {
+            None
+        };
+
         EnvironmentReport {
             target: target.into(),
             bundle_name: bundle,
             device_udid,
             device_model,
             device_os,
+            device_free_bytes,
             version_code,
             device_fingerprint,
             local_cert_fingerprint,
@@ -1136,6 +1144,37 @@ impl InstallerBackend {
         let need_runtime_pkgs = plan.install_runtime;
         let need_ioscache_pkg = plan.install_ioscache;
 
+        // Pre-flight device free storage check BEFORE spending minutes signing/pushing 2.5 GB
+        if need_ioscache_pkg || need_runtime_pkgs {
+            let remote_pack = "data/storage/el2/base/files/sysroot/cache-data.pack";
+            let need_pack = !self.remote_file_exists(target, &bundle, remote_pack);
+            let required_bytes: u64 = if need_ioscache_pkg {
+                let base = 3_500_000_000u64;
+                if need_pack { base + 2_400_000_000u64 } else { base }
+            } else if need_pack {
+                2_600_000_000u64
+            } else {
+                300_000_000u64
+            };
+            if let Some(free_bytes) = self.query_device_free_bytes(target) {
+                self.push_log(
+                    "info",
+                    format!(
+                        "设备剩余空间: {:.2} GB（本次安装预计需要 {:.1} GB）",
+                        free_bytes as f64 / 1_073_741_824.0,
+                        required_bytes as f64 / 1_073_741_824.0
+                    ),
+                );
+                if free_bytes < required_bytes {
+                    return Err(format!(
+                        "设备存储空间不足：当前仅剩 {:.2} GB，本次安装至少需要 {:.1} GB。请先清理设备存储空间，或如使用模拟器请在 DevEco Device Manager 中调大磁盘容量后重试。",
+                        free_bytes as f64 / 1_073_741_824.0,
+                        required_bytes as f64 / 1_073_741_824.0
+                    ));
+                }
+            }
+        }
+
         if reinstall_clean {
             self.update_job("正在卸载手机上的旧签名环境...", 10);
             self.push_log("info", format!("Uninstalling previous {bundle} before clean reinstall"));
@@ -1162,20 +1201,6 @@ impl InstallerBackend {
             }
 
             if need_runtime_pkgs {
-                let launcher = self.resolve_signed_or_sign_package(
-                    if reinstall_clean || force_reinstall || report.runtime_update_available {
-                        None
-                    } else {
-                        ws.map(|r| r.join("harmonios/build/default/outputs/default/harmonios-default-signed.hap"))
-                    },
-                    tc.launcher_template_hap.as_deref().map(Path::new),
-                    "harmonios-signed.hap",
-                    target_version_code,
-                    &tc,
-                    &sig,
-                )?;
-                to_install.push(launcher);
-
                 let runtime = self.resolve_signed_or_sign_package(
                     if reinstall_clean || force_reinstall || report.runtime_update_available {
                         None
@@ -1189,20 +1214,53 @@ impl InstallerBackend {
                     &sig,
                 )?;
                 to_install.push(runtime);
+
+                let launcher = self.resolve_signed_or_sign_package(
+                    if reinstall_clean || force_reinstall || report.runtime_update_available {
+                        None
+                    } else {
+                        ws.map(|r| r.join("harmonios/build/default/outputs/default/harmonios-default-signed.hap"))
+                    },
+                    tc.launcher_template_hap.as_deref().map(Path::new),
+                    "harmonios-signed.hap",
+                    target_version_code,
+                    &tc,
+                    &sig,
+                )?;
+                to_install.push(launcher);
             }
 
             if !to_install.is_empty() {
-                self.update_job("正在通过 HDC 安装 ioscache 与运行时包（同一批次）...", 45);
-                let mut args: Vec<String> = vec!["install".into(), "-r".into()];
-                for p in &to_install {
-                    self.push_log("info", format!("Installing {}", p.display()));
-                    args.push(p.to_string_lossy().into_owned());
-                }
-                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                let out = self.run_hdc(Some(target), &arg_refs)?;
-                self.push_log("info", format!("hdc install: {}", out.trim()));
-                if out.contains("error:") || out.contains("failed") {
-                    return Err(format!("设备拒绝安装基础运行时: {}", out.trim()));
+                // Install strictly one-by-one in dependency order:
+                //   1. ioscache-signed.hsp
+                //   2. hmruntime-signed.hsp (depends on ioscache)
+                //   3. harmonios-signed.hap (depends on ioscache + hmruntime)
+                // Windows hdc.exe executes multi-file `hdc install -r a b c` out-of-order
+                // (installing hmruntime/harmonios before ioscache and failing with code:9568305).
+                let total_pkgs = to_install.len();
+                for (idx, pkg_path) in to_install.iter().enumerate() {
+                    let pkg_name = pkg_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("package");
+                    let pct = 35u8 + (((idx + 1) * 20) / total_pkgs.max(1)) as u8;
+                    self.update_job(
+                        format!(
+                            "正在按顺序安装 ({}/{total_pkgs}): {pkg_name}...",
+                            idx + 1
+                        ),
+                        pct.min(58),
+                    );
+                    self.push_log("info", format!("Installing ({}/{total_pkgs}) {}", idx + 1, pkg_path.display()));
+                    let pkg_str = pkg_path.to_string_lossy().into_owned();
+                    let out = self.run_hdc(Some(target), &["install", "-r", &pkg_str])?;
+                    self.push_log("info", format!("hdc install ({pkg_name}): {}", out.trim()));
+                    if out.contains("error:") || out.contains("failed") {
+                        return Err(format_hdc_install_error(
+                            &format!("设备拒绝安装 {pkg_name}"),
+                            &out,
+                        ));
+                    }
                 }
             }
         } else {
@@ -1421,7 +1479,7 @@ impl InstallerBackend {
         let version_code = env.version_code.unwrap_or(DEFAULT_VERSION_CODE);
 
         // 1. Pure-Rust ELF64 generation + zero-hvigor HAP template repacking
-        self.update_job("Compiling Mach-O to ELF64 & repacking guest HAP (Pure Rust)", 35);
+        self.update_job("Compiling Mach-O to ELF64 & repacking guest HAP", 35);
         let out_dir = installer_work_dir().join("repacked");
         let unsigned_hap = out_dir.join(format!("{}-unsigned.hap", inspected.bundle_id));
         let signed_hap = out_dir.join(format!("{}-signed.hap", inspected.bundle_id));
@@ -1494,7 +1552,7 @@ impl InstallerBackend {
         )?;
         self.push_log("info", format!("hdc install: {}", install_out.trim()));
         if install_out.contains("error:") || install_out.contains("failed") {
-            return Err(format!("Device rejected guest HAP: {}", install_out.trim()));
+            return Err(format_hdc_install_error("设备拒绝安装应用", &install_out));
         }
 
         // 4. Optional launch
@@ -1701,11 +1759,18 @@ impl InstallerBackend {
         let out_dir = installer_work_dir().join("ioscache-build");
         let library = out_dir.join("libhm_ioscache.so");
         let uuid = cache_pack::cache_primary_uuid(primary)?;
-        let previous_uuid = fs::read_to_string(out_dir.join("package.json"))
+        let previous_meta = fs::read_to_string(out_dir.join("package.json"))
             .ok()
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        let previous_uuid = previous_meta
+            .as_ref()
             .and_then(|v| v["primaryUUID"].as_str().map(str::to_string));
+        let previous_pac_export = previous_meta
+            .as_ref()
+            .and_then(|v| v["elfPacModeExport"].as_bool())
+            .unwrap_or(false);
         if library.is_file()
+            && previous_pac_export
             && previous_uuid
                 .as_deref()
                 .is_some_and(|u| u.eq_ignore_ascii_case(&uuid))
@@ -1800,6 +1865,11 @@ impl InstallerBackend {
             return Ok(Some(out));
         }
         Ok(None)
+    }
+
+    fn query_device_free_bytes(&self, target: &str) -> Option<u64> {
+        let out = self.run_hdc(Some(target), &["shell", "df -k /data"]).ok()?;
+        parse_df_k_available_bytes(&out)
     }
 
     fn remote_file_exists(&self, target: &str, bundle: &str, remote: &str) -> bool {
@@ -2901,6 +2971,37 @@ where
     });
 }
 
+fn parse_df_k_available_bytes(out: &str) -> Option<u64> {
+    // Handles both single-line (`Filesystem 1K-blocks Used Available Use% Mounted`)
+    // and wrapped two-line `df -k` output.
+    for line in out.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 {
+            if let Ok(kb) = cols[3].parse::<u64>() {
+                return Some(kb.saturating_mul(1024));
+            }
+            if let Ok(kb) = cols[2].parse::<u64>() {
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+    }
+    None
+}
+
+fn format_hdc_install_error(prefix: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("9568288")
+        || lower.contains("insufficient disk memory")
+        || lower.contains("no space left")
+    {
+        return format!(
+            "设备存储空间不足（code:9568288）：无法完成安装。请先清理设备存储空间，或如使用模拟器请在 DevEco Device Manager 中调大磁盘容量后重试。\n原始信息：{trimmed}"
+        );
+    }
+    format!("{prefix}: {trimmed}")
+}
+
 /// Inputs for deciding which base packages one `hdc install` batch must contain.
 #[derive(Clone, Copy, Debug, Default)]
 struct BaseInstallInputs {
@@ -3487,7 +3588,13 @@ pub fn normalize_dropped_path(raw: &str) -> String {
         .strip_prefix("file://localhost")
         .or_else(|| trimmed.strip_prefix("file://"))
         .unwrap_or(trimmed);
-    let decoded = percent_decode(stripped);
+    let mut decoded = percent_decode(stripped);
+    // Windows file URIs (`file:///D:/Backup/App.ipa`) decode with a leading `/`;
+    // strip it before a drive letter (`X:`) so Windows APIs can open the path.
+    let b = decoded.as_bytes();
+    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+        decoded.remove(0);
+    }
     if decoded.len() > 1 {
         decoded.trim_end_matches('/').to_string()
     } else {
@@ -3969,6 +4076,14 @@ mod tests {
             normalize_dropped_path("  '/tmp/Hello.app'  "),
             "/tmp/Hello.app"
         );
+        assert_eq!(
+            normalize_dropped_path("file:///D:/Backup/Downloads/Calculator.tipa"),
+            "D:/Backup/Downloads/Calculator.tipa"
+        );
+        assert_eq!(
+            normalize_dropped_path("/C:/Users/Admin/My%20App.ipa"),
+            "C:/Users/Admin/My App.ipa"
+        );
     }
 
     #[test]
@@ -4178,5 +4293,67 @@ mod tests {
             rep.from_ipsw, rep.total_files, rep.missing
         );
         let _ = fs::remove_dir_all(&sysroot_out);
+    }
+
+    #[test]
+    #[ignore = "requires connected MRT-AL10 device and local signing config"]
+    fn real_device_setup_and_verify() {
+        let backend = InstallerBackend::new();
+        let target = "10.0.0.140:37269";
+        let res = backend
+            .run_setup_environment_job(
+                target,
+                &json!({
+                    "force": true,
+                    "reinstallClean": false,
+                    "preferSimulator": true
+                }),
+            )
+            .expect("setup_environment on real device must succeed");
+        eprintln!("DEVICE SETUP RESULT: {res}");
+    }
+
+    #[test]
+    fn parses_harmonyos_df_k_and_formats_insufficient_disk_error() {
+        let df_out = "Filesystem                  1K-blocks     Used Available Use% Mounted on\n/dev/block/by-name/userdata 474085376 90030164 383924140  19% /data\n";
+        assert_eq!(parse_df_k_available_bytes(df_out), Some(383924140u64 * 1024));
+
+        let err = format_hdc_install_error(
+            "设备拒绝安装基础运行时",
+            "msg:error: failed to install bundle. code:9568288 error: install failed due to insufficient disk memory.",
+        );
+        assert!(err.contains("设备存储空间不足（code:9568288）"));
+        assert!(err.contains("DevEco Device Manager"));
+    }
+
+    #[test]
+    #[ignore = "requires local Calculator_UI.ipa and extracted iOS 27 cache"]
+    fn repacks_real_arm64e_calculator_ui_ipa() {
+        let ipa = PathBuf::from("/Users/oboard/Development/Harmonios/tools/installer/dist/Calculator_UI.ipa");
+        assert!(ipa.is_file(), "missing {}", ipa.display());
+        let backend = InstallerBackend::new();
+        let tc = backend.toolchain();
+        let cache = backend.find_ios_cache_path().expect("local ios27 cache");
+        let tmpl = tc.guest_template_hap.expect("guest shell template");
+        let out_dir = std::env::temp_dir().join("hm-calc-ui-arm64e-test");
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        let out_hap = out_dir.join("calc_ui-unsigned.hap");
+        let repacked = repack_guest_hap(
+            Path::new(&tmpl),
+            &ipa,
+            Path::new(&cache),
+            "fun.oboard.hamintosh",
+            1000041,
+            &out_hap,
+        )
+        .expect("repack_ipa_to_guest_hap on arm64e Calculator_UI.ipa must succeed");
+        eprintln!(
+            "REPACKED arm64e Calculator_UI: module={} ability={} size={}",
+            repacked.module_name,
+            repacked.ability_name,
+            fs::metadata(&out_hap).unwrap().len()
+        );
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

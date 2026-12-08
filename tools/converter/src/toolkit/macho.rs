@@ -287,6 +287,9 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                                     let slot = p + ((st[1] >> 10) & 0xfff) as u64 * 8 - base;
                                     if let Some((bf, i)) = binding(f, slot) {
                                         if i.name == "_swift_getOpaqueTypeConformance2" {
+                                            if bf.authentication.is_some() {
+                                                continue;
+                                            }
                                             if checked_library(m, bf, i)?
                                                 != "/usr/lib/swift/libswiftCore.dylib"
                                             {
@@ -349,6 +352,9 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                 {
                     continue;
                 }
+                if bf.authentication.is_some() || bd.authentication.is_some() {
+                    continue;
+                }
                 if checked_library(m, bf, fi)? != "/usr/lib/swift/libswiftCore.dylib"
                     || !data(m, base, ds, 8, true)
                 {
@@ -381,6 +387,10 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
             continue;
         };
         if i.name.starts_with("_$s") {
+            if bf.authentication.is_some() {
+                // arm64e binaries already carry PAC-authenticated chained fixups on Swift metadata.
+                continue;
+            }
             // Weak Swift bindings (e.g. iOS 26 GlassEffectContainer or optional
             // Playgrounds descriptors) resolve to a null slot when absent; record
             // them in weak_protocols so pack_macho signs them when present in the
@@ -421,7 +431,10 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
 fn rebase(f: &Plan, o: u64) -> Result<Option<u64>> {
     if let Some(b) = f.fixups.iter().find(|b| b.vm_offset == o) {
         if let Target::Rebase { offset, high8 } = b.target {
-            if high8 != 0 || b.authentication.is_some() {
+            if b.authentication.is_some() {
+                return Ok(None);
+            }
+            if high8 != 0 {
                 return Err("expected unsigned ObjC rebase".into());
             }
             return Ok(Some(offset));
@@ -469,7 +482,8 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
         for (field, div) in [(0, 0x6ae1), (8, 0xb5ab)] {
             if let Some(b) = f.fixups.iter().find(|b| b.vm_offset == o + field) {
                 if b.authentication.is_some() {
-                    return Err("expected unsigned class relation".into());
+                    // arm64e binaries already have authenticated ObjC isa/superclass fixups.
+                    continue;
                 }
                 match b.target {
                     Target::Rebase { offset, high8: 0 } if classes.contains(&offset) => {
@@ -1491,18 +1505,33 @@ pub fn build_target_elf_file(
     out_so: &Path,
 ) -> Result<serde_json::Value> {
     let path = input.canonicalize().map_err(|e| e.to_string())?;
-    let b = read(&path)?;
-    let m = macho::parse(&b)?;
-    let f = macho::fixups::parse(&b, &m)?;
-    let s = audit(&b, &m, &f)?;
-
+    let mut b = read(&path)?;
+    let mut m = macho::parse(&b)?;
+    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
     if m.architecture != "arm64"
         || m.encrypted
         || m.file_type != 2
-        || m.cpu_subtype & 0xffffff != 0
+        || (!is_arm64e && (m.cpu_subtype & 0x00ff_ffff) != 0)
     {
-        return Err("AOT target ELF requires unencrypted ARM64 Mach-O executable".into());
+        return Err("AOT target ELF requires unencrypted ARM64/ARM64e Mach-O executable".into());
     }
+    if is_arm64e {
+        // Strip PAC instructions for keys-off runtime execution and normalize subtype to arm64.
+        let pac = super::pacstrip::strip_macho_code(&mut b)?;
+        if !pac.left.is_empty() {
+            return Err(format!(
+                "unrewritable PAC instructions remain in arm64e target ({} sites)",
+                pac.left.len()
+            ));
+        }
+        let subtype_off = m.slice_offset + 8;
+        if subtype_off + 4 <= b.len() {
+            b[subtype_off..subtype_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        m = macho::parse(&b)?;
+    }
+    let f = macho::fixups::parse(&b, &m)?;
+    let s = audit(&b, &m, &f)?;
     let mut segs = m
         .segments
         .iter()

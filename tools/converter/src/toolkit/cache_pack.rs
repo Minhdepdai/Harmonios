@@ -1092,6 +1092,7 @@ pub fn pack(
             &descriptor,
             &data_blob,
             c.region_size,
+            u64::from(pac_mode == pacstrip::PacMode::Strip),
             &exec_pieces,
         )?;
         elf_verify(
@@ -1138,6 +1139,7 @@ pub fn pack(
     let manifest = j!({"scope":if full{"full-cache"}else{"dyld-demand-pages"},"runtimeComplete":false,"primaryUUID":c.files[0].uuid,"regionSize":c.region_size,"ranges":ranges,"selectedBytes":ranges.iter().map(|r|r.size).sum::<u64>(),"demandImages":images,"demandPages":demand["pages"],"demandRanges":demand["ranges"],"dataBlobBytes":data_size,"descriptorVersion":version,"dataPaging":lazy,"cacheTextStubs":yes("stubs"),"cacheImageHeaders":yes("headers"),"cacheThreadVariables":yes("tlv"),"cacheObjCSelectors":yes("objcSelectors"),"instructionAuditImages":audited,"relocations":summary,"syscallPatches":patches,"pacMode":match pac_mode { pacstrip::PacMode::Strip => "strip", pacstrip::PacMode::None => "none" },"pacRewritten":pac_report.rewritten,"pacLeftUnrewritten":pac_report.left,"library":library});
     let mut manifest = manifest;
     manifest["pacTransformVersion"] = j!(pacstrip::TRANSFORM_VERSION);
+    manifest["elfPacModeExport"] = j!(true);
     write_json(&out.join("package.json"), &manifest)?;
     Ok(manifest)
 }

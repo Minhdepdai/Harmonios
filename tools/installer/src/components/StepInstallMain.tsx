@@ -10,6 +10,7 @@ export interface StepInstallMainProps {
   job: () => JobStatus;
   envReady: () => boolean;
   onGoRuntime: () => void;
+  onOpenLogs: () => void;
   onPickAppFiles: () => void;
   onAddPaths: (paths: string[]) => void;
   onRemoveQueued: (sourcePath: string) => void;
@@ -114,6 +115,25 @@ export function StepInstallMain(props: StepInstallMainProps) {
               <Text class="text-xs text-muted-foreground font-mono">{props.job().progress}%</Text>
             </View>
             <GProgress value={props.job().progress / 100} height={8} />
+          </View>
+        </If>
+
+        <If when={!props.job().running && props.job().kind === "install-app" && props.job().error !== null}>
+          <View
+            testID="install-app-error"
+            class="flex-row items-start justify-between gap-3 p-3.5 rounded-lg"
+            style={{ backgroundColor: tints.danger, borderWidth: 1, borderColor: colors.danger }}
+          >
+            <View class="gap-1 flex-1">
+              <Text class="text-xs font-semibold text-destructive">安装应用失败</Text>
+              <Text class="text-xs text-foreground">{props.job().error}</Text>
+            </View>
+            <GButton
+              label="查看日志"
+              variant="ghost"
+              size="sm"
+              onPress={props.onOpenLogs}
+            />
           </View>
         </If>
 

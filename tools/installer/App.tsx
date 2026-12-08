@@ -1,5 +1,20 @@
-import { Scroll, Text, View, cleanup, effect, mount, signal } from "nsh";
-import { Button, TitleBar as WindowTitleBar } from "nsh/base";
+import {
+  Scroll,
+  type ScrollRef,
+  Text,
+  View,
+  type ViewRef,
+  cleanup,
+  effect,
+  mount,
+  signal,
+} from "nsh";
+import {
+  Button,
+  ResizablePanel,
+  ResizablePanelGroup,
+  TitleBar as WindowTitleBar,
+} from "nsh/base";
 import { Window, isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { InstallerNative } from "harmonios-installer-native";
 import { StepDevice } from "./src/components/StepDevice";
@@ -34,6 +49,8 @@ import {
   colors,
   isDark,
   pushToast,
+  resizableHandleLook,
+  tints,
   toggleAppearance,
 } from "./src/ui";
 
@@ -58,6 +75,20 @@ export function App() {
   const step = signal<InstallerStep>("device");
   const demoMode = signal(false);
   const showLogsDrawer = signal(false);
+  const logsHeight = signal(200);
+  let bodySplitRef: ViewRef | null = null;
+  let logScrollRef: ScrollRef | null = null;
+
+  const setLogsDrawerOpen = (open: boolean) => {
+    if (showLogsDrawer() === open) return;
+    bodySplitRef?.animateLayout({ type: "easeOut", duration: 220 });
+    showLogsDrawer.set(open);
+  };
+
+  const scrollLogsToBottom = (animated = false) => {
+    logScrollRef?.scrollToEnd({ animated });
+    logScrollRef?.scrollTo({ y: 1_000_000, animated });
+  };
 
   const devices = signal<DeviceInfo[]>([]);
   const scanning = signal(false);
@@ -1098,6 +1129,16 @@ export function App() {
     scanDevices();
   });
 
+  // Auto-scroll logs drawer to bottom whenever opened or new log lines arrive
+  effect(() => {
+    const open = showLogsDrawer();
+    const count = job().logs.length;
+    if (open && count > 0) {
+      const t = setTimeout(() => scrollLogsToBottom(false), 30);
+      cleanup(() => clearTimeout(t));
+    }
+  });
+
   // Poll background job progress & auto-advance after Step 3 verification succeeds
   let wasRunning = false;
   let lastJobKind = "";
@@ -1252,7 +1293,7 @@ export function App() {
           icon="terminal"
           label="运行日志"
           on={showLogsDrawer()}
-          onPress={() => showLogsDrawer.set(!showLogsDrawer())}
+          onPress={() => setLogsDrawerOpen(!showLogsDrawer())}
         />
         <GIconButton
           testID="btn-toggle-theme"
@@ -1279,8 +1320,16 @@ export function App() {
         </WindowTitleBar>
       </If>
 
-      <View class="flex-1">
-        <If when={step() === "device"}>
+      <View
+        ref={(el) => {
+          bodySplitRef = el;
+        }}
+        class="flex-1"
+      >
+        <ResizablePanelGroup axis="vertical" class="flex-1" {...resizableHandleLook("vertical")}>
+          <ResizablePanel minSize={200} class="flex-1">
+            <View class="flex-1">
+              <If when={step() === "device"}>
           <StepDevice
             devices={devices}
             scanning={scanning}
@@ -1383,6 +1432,7 @@ export function App() {
               step.set(hasImage ? "firmware" : "download");
             }}
             onGoInstall={() => step.set("install")}
+            onOpenLogs={() => setLogsDrawerOpen(true)}
           />
         </If>
 
@@ -1404,6 +1454,7 @@ export function App() {
               );
             }}
             onGoRuntime={() => step.set("runtime")}
+            onOpenLogs={() => setLogsDrawerOpen(true)}
             onPickAppFiles={pickAppFiles}
             onAddPaths={addPackagePaths}
             onRemoveQueued={(src) => queued.set(queued().filter((p) => p.sourcePath !== src))}
@@ -1412,68 +1463,157 @@ export function App() {
             onUninstallInstalled={uninstallInstalled}
           />
         </If>
-      </View>
+            </View>
+          </ResizablePanel>
 
-      {/* Optional lightweight logs footer drawer (hidden by default) */}
-      <If when={showLogsDrawer()}>
-        <View
-          class="border-t border-line bg-inset px-4 py-3 gap-2"
-          style={{ height: 170 }}
-        >
-          <View class="flex-row items-center justify-between">
-            <View class="flex-row items-center gap-2">
-              <Icon name="terminal" size={13} tint={colors.muted} />
-              <Text class="text-xs font-semibold text-foreground">
-                运行日志（{job().logs.length}）
-              </Text>
-            </View>
-            <View class="flex-row items-center gap-1">
-              <GButton
-                label="清空"
-                variant="ghost"
-                size="sm"
-                onPress={() => {
-                  if (!demoMode()) InstallerNative.clearLogs();
-                  job.set({ ...job(), logs: [] });
-                }}
-              />
-              <GIconButton
-                icon="close"
-                label="关闭日志"
-                onPress={() => showLogsDrawer.set(false)}
-              />
-            </View>
-          </View>
-          <Scroll class="flex-1" contentClass="gap-1">
-            <If
-              when={job().logs.length > 0}
-              else={
-                <Text class="text-[11px] text-muted-foreground font-mono">
-                  暂无日志输出
-                </Text>
-              }
-            >
-              <Each of={job().logs}>
-                {(line) => (
-                  <Text
-                    class="text-[11px] font-mono"
-                    style={{
-                      color:
-                        line().level === "error"
-                          ? colors.danger
-                          : line().level === "warn"
-                            ? colors.warn
-                            : colors.muted,
-                    }}
-                  >
-                    [{line().ts}] {line().message}
+          {/* Resizable animated logs drawer with timestamps, level badges, highlighting & auto-scroll */}
+          <ResizablePanel
+            visible={showLogsDrawer()}
+            fixed
+            size={logsHeight()}
+            minSize={110}
+            maxSize={420}
+            onResize={(e) => logsHeight.set(e.size)}
+            class="bg-inset"
+          >
+            <View class="flex-1 px-4 pt-2.5 pb-2 gap-2">
+              <View class="flex-row items-center justify-between">
+                <View class="flex-row items-center gap-2">
+                  <Icon name="terminal" size={13} tint={colors.accent} />
+                  <Text class="text-xs font-semibold text-foreground">
+                    运行日志（{job().logs.length}）
                   </Text>
-                )}
-              </Each>
-            </If>
-          </Scroll>
-        </View>
-      </If>
+                  <Text class="text-[10px] text-muted-foreground">拖拽顶部边框可调节高度</Text>
+                </View>
+                <View class="flex-row items-center gap-1">
+                  <GButton
+                    testID="btn-logs-bottom"
+                    label="回到底部"
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => scrollLogsToBottom(true)}
+                  />
+                  <GButton
+                    label="清空"
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => {
+                      if (!demoMode()) InstallerNative.clearLogs();
+                      job.set({ ...job(), logs: [] });
+                    }}
+                  />
+                  <GIconButton
+                    icon="close"
+                    label="关闭日志"
+                    onPress={() => setLogsDrawerOpen(false)}
+                  />
+                </View>
+              </View>
+              <Scroll
+                ref={(el) => {
+                  logScrollRef = el;
+                }}
+                class="flex-1"
+                contentClass="gap-1 pb-8"
+              >
+                <If
+                  when={job().logs.length > 0}
+                  else={
+                    <Text class="text-[11px] text-muted-foreground font-mono">
+                      暂无日志输出
+                    </Text>
+                  }
+                >
+                  <Each of={job().logs}>
+                    {(line) => {
+                      const l = line();
+                      const isErr =
+                        l.level === "error" ||
+                        l.message.includes("失败") ||
+                        l.message.includes("error:") ||
+                        l.message.includes("Error:");
+                      const isWarn = !isErr && l.level === "warn";
+                      const isSuccess =
+                        !isErr &&
+                        !isWarn &&
+                        (l.message.includes("完成") ||
+                          l.message.includes("成功") ||
+                          l.message.includes("已就绪") ||
+                          l.message.includes("verified"));
+                      const badgeBg = isErr
+                        ? tints.danger
+                        : isWarn
+                          ? tints.warn
+                          : isSuccess
+                            ? tints.up
+                            : colors.raised;
+                      const badgeFg = isErr
+                        ? colors.danger
+                        : isWarn
+                          ? colors.warn
+                          : isSuccess
+                            ? colors.up
+                            : colors.muted;
+                      const badgeText = isErr ? "ERR" : isWarn ? "WARN" : isSuccess ? "OK" : "INFO";
+                      const msgColor = isErr
+                        ? colors.danger
+                        : isWarn
+                          ? colors.warn
+                          : isSuccess
+                            ? colors.up
+                            : colors.text;
+                      return (
+                        <View
+                          class="flex-row items-start gap-2 px-2 py-1 rounded"
+                          style={{
+                            backgroundColor: isErr
+                              ? tints.danger
+                              : isWarn
+                                ? tints.warn
+                                : "transparent",
+                          }}
+                        >
+                          <Text
+                            class="text-[11px] font-mono"
+                            style={{ color: colors.faint, fontVariant: ["tabular-nums"] }}
+                          >
+                            {l.ts}
+                          </Text>
+                          <View
+                            style={{
+                              paddingHorizontal: 5,
+                              paddingVertical: 1,
+                              borderRadius: 4,
+                              backgroundColor: badgeBg,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 9,
+                                fontWeight: "700",
+                                color: badgeFg,
+                                fontVariant: ["tabular-nums"],
+                              }}
+                            >
+                              {badgeText}
+                            </Text>
+                          </View>
+                          <Text
+                            class="text-[11px] font-mono flex-1"
+                            style={{ color: msgColor }}
+                          >
+                            {l.message}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </If>
+              </Scroll>
+            </View>
+          </ResizablePanel>
+        </ResizablePanelGroup>
+      </View>
 
       {/* Signature mismatch recovery modal dialog */}
       <If when={signMismatchModal().open}>

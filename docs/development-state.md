@@ -80,12 +80,18 @@
      - **IPA 崩溃根因（`elf_builder.rs`、`cache_pack.rs`、`backend.rs`）**：纯 Rust ELF 生成器 `write_cache_elf` 漏导出动态符号 `hm_ios_cache_pac_mode = 1`（`PacMode::Strip`），导致 `hmruntime` 的 `dlsym("hm_ios_cache_pac_mode")` 返回空而误走 `PAC=hardware`，客态指针带高位 PAC 标签（`0x6e00...`）而指令已 strip 为 `NOP`，进入 `dyld` 即在 `cache+0x49b1b0` 处 `SIGSEGV`。现已导出 `hm_ios_cache_pac_mode = 1` 并在 `package.json` 记录 `elfPacModeExport: true` 自动失效旧缓存。
      - **桌面图标消失根因（`prepare_bundle_resources.py`、`hap_repack.rs`）**：重打包 `harmonios-unsigned.hap` 与 `repack_base_hap_or_hsp` / `repack_ioscache_hsp` 将 `resources.index`、`module.json`、`resources/base/media/layered_image.json` 压成了 `ZIP_DEFLATED (8)`，导致鸿蒙 `ResourceManager` mmap 读取失败。现已全部保留 `ZIP_STORED (0)`。
      - **设备存储空间前置检查与页面可见错误卡片（`backend.rs`、`StepRuntime.tsx`、`StepInstallMain.tsx`）**：新增 `df -k /data` 剩余空间探测（`EnvironmentReport.deviceFreeBytes`），安装 `ioscache`/运行时前秒级拦截空间不足并明确提示当前剩余 GB 与所需 GB（含模拟器调大磁盘指引）；将 `hdc install` 的 `code:9568288` / `insufficient disk memory` 翻译为中文空间不足提示；在第 5 步「安装环境」与第 6 步「安装应用」页面直接渲染醒目红色错误卡片与「查看日志」按钮，消除失败后进度条消失无反馈的问题。
+     - **跨平台用户实测 4 项根因修复与日志抽屉升级（`macho.rs`、`toolkit/mod.rs`、`backend.rs`、`App.tsx`）**：
+       - `arm64e` IPA/APP 转换（`macho.rs`）：修复 `Calculator_UI.ipa` 报 `unsupported unsigned Swift binding: _$sytWV ... auth=Some(...)`，`build_target_elf_file` 自动对 `arm64e` 可执行文件执行 `pacstrip::strip_macho_code` 并规范 `cpu_subtype`，`swift()`/`objc()` 跳过已有 PAC 认证的 chained fixup；实测 `repacks_real_arm64e_calculator_ui_ipa` 4.21s 通过；
+       - Windows `hdc.exe` 顺序安装（`backend.rs`）：改为严格分步顺序调用 `hdc install -r`（`① ioscache-signed.hsp` → `② hmruntime-signed.hsp` → `③ harmonios-signed.hap`），根治 Windows 多文件 `hdc install` 乱序导致 `code:9568305: ioscache does not exist`；
+       - Windows 拖拽路径与非开发机 `root()` panic 修复（`backend.rs`、`toolkit/mod.rs`）：`normalize_dropped_path` 剥离 Windows 盘符前导 `/`（`file:///D:/...` → `D:/...`）；`toolkit::root()` 将 `canonicalize().unwrap()` 改为 `canonicalize().unwrap_or(p)`，根治非本机源码路径下安装 IPA 直接 panic `Os { code: 3, NotFound }`；
+       - 底部运行日志抽屉（`App.tsx`）：改用 `ResizablePanelGroup (vertical)` 支持拖拽调节高度（110–420px）、开关布局动画（`animateLayout("easeOut", 220ms)`）、自动贴底与「回到底部」按钮、时间戳 + `ERR`/`WARN`/`OK`/`INFO` 级别徽章及语义高亮。
 4. **验证证据与交付产物**：
    - **真实 iOS 27.0 (`24A437`) IPSW 全链路端到端实测**（`real_ipsw_end_to_end_extract_and_build_ioscache --release`）：零报错产出 `libhm_ioscache.so`（2.31 GB，实测 `.dynsym` 导出 `hm_ios_cache_pac_mode = 1`）与 `cache-data.pack`（2.17 GB）；
    - **MRT-AL10（`10.0.0.140:37269`）真机安装与客态冷启动实测**（`real_device_setup_and_verify --release`）：通过安装器后端完成 `ioscache.hsp` + `hmruntime.hsp` + `harmonios.hap` 签名安装（`verified: true`），`harmonios-signed.hap` 内 `module.json`/`resources.index`/`layered_image.json` 均为 `comp=0`；冷启动 `guest_calculator_00f4e2fd`（`Guest_8c84833eAbility`）实测 `appExecuted=true, crashed=false, running=true, validFrameCount=4, scenePaints=4, scenePaintFailures=0, retainedFrameBytes=14551680`；
-   - Rust 单元测试：`harmonios-installer-native`（含新增 `parses_harmonyos_df_k_and_formats_insufficient_disk_error`）全通过；前端 `nsh check` 通过、`nsh test` **14 passed, 0 failed**；
-   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `4eba863ef9690d935a37cfa86a732e435021c23624af05298d5d34f4994d9f92`）；
-   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 16 文件通过，SHA-256 `7db17bb4f435312b71d9f9a3800a3dee1b47a1547a27a20c6dd0ddeeb4b9b1e2`）。
+   - **真实 `arm64e` IPA 转换实测**（`repacks_real_arm64e_calculator_ui_ipa --release`）：`Calculator_UI.ipa` 成功重打包为 `guest_calc_f8e2e425`（35.1 MB）；
+   - Rust 单元测试：`tools/converter --lib` 与 `harmonios-installer-native`（含 Windows 盘符 URI、`df -k` 空间解析测试）全通过；前端 `nsh check` 通过、`nsh test` 全通过；
+   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `e56bc16f8cf39b45f52539a1062bdac37353b51e1124ffa6c704a5d08fb40229`）；
+   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 16 文件通过，SHA-256 `88f0c05563296d2ae7cb7a3f6576cabd8e52c9aa96574f5fc842ae2e046d27b4`）。
 
 ### 2026-12-08 Packing List 列表滚动高帧率迭代优化（41–61 FPS → 84–116 FPS，120Hz LTPO VSync 全链路打通）
 

@@ -21,6 +21,7 @@ export interface StepRuntimeProps {
   onGoSigning: () => void;
   onGoFirmware: () => void;
   onGoInstall: () => void;
+  onOpenLogs: () => void;
 }
 
 type RowState = "ok" | "warn" | "todo" | "blocked";
@@ -96,6 +97,26 @@ export function StepRuntime(props: StepRuntimeProps) {
 
   const isWorking = () =>
     props.job().running && (props.job().kind === "setup" || props.job().kind === "setup-env");
+
+  const setupError = () =>
+    !props.job().running &&
+    (props.job().kind === "setup" || props.job().kind === "setup-env") &&
+    props.job().error
+      ? props.job().error
+      : null;
+
+  const lowDeviceSpace = () => {
+    const free = props.env().deviceFreeBytes;
+    if (free == null || free <= 0) return null;
+    const minRequired = ioscacheOnPhone() ? 500_000_000 : 3_500_000_000;
+    if (free < minRequired) {
+      return {
+        freeGb: (free / 1_073_741_824).toFixed(2),
+        needGb: (minRequired / 1_073_741_824).toFixed(1),
+      };
+    }
+    return null;
+  };
 
   const ioscacheState = (): RowState => {
     if (ioscacheOnPhone() && !mismatch()) return props.env().ioscacheUpdateAvailable ? "warn" : "ok";
@@ -252,6 +273,44 @@ export function StepRuntime(props: StepRuntimeProps) {
             />
           </View>
         </GAppear>
+
+        <If when={lowDeviceSpace() !== null}>
+          <View
+            testID="runtime-low-space-warning"
+            class="gap-1.5 p-3 rounded-lg"
+            style={{ backgroundColor: tints.warn, borderWidth: 1, borderColor: colors.warn }}
+          >
+            <Text class="text-xs font-semibold text-foreground">
+              设备存储空间不足（当前剩余 {lowDeviceSpace()?.freeGb} GB，至少需要{" "}
+              {lowDeviceSpace()?.needGb} GB）
+            </Text>
+            <Text class="text-[11px] text-muted-foreground">
+              请先清理手机存储空间；如使用模拟器，请在 DevEco Device Manager 中调大磁盘容量后再点击安装。
+            </Text>
+          </View>
+        </If>
+
+        <If when={setupError() !== null}>
+          <View
+            testID="runtime-setup-error"
+            class="gap-2 p-3.5 rounded-lg"
+            style={{ backgroundColor: tints.danger, borderWidth: 1, borderColor: colors.danger }}
+          >
+            <View class="flex-row items-start justify-between gap-3">
+              <View class="gap-1 flex-1">
+                <Text class="text-xs font-semibold text-destructive">安装环境失败</Text>
+                <Text class="text-xs text-foreground">{setupError()}</Text>
+              </View>
+              <GButton
+                testID="btn-runtime-open-logs"
+                label="查看日志"
+                variant="ghost"
+                size="sm"
+                onPress={props.onOpenLogs}
+              />
+            </View>
+          </View>
+        </If>
 
         <If when={isWorking()}>
           <View class="gap-2 py-2">

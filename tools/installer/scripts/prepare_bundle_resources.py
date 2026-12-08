@@ -15,7 +15,7 @@ Strict distribution cleanliness guarantees (verified on every build):
   * templates/ -> kept on PC for zero-DevEco repacking in Step 3/4 (never installed raw):
       - guest-shell-unsigned.hap    (100% neutralized empty guest shell, latest AppRunner)
       - ioscache-shell-unsigned.hsp (metadata-only HSP shell, ~160 KB, zero libhm_ioscache.so)
-  * toolchains/ -> hdc (+ libusb_shared). Signing is built in (pure Rust hapsigner-rs), no Java / hap-sign-tool.jar
+  * toolchains/ -> hdc (+ libusb_shared). Signing is built in hapsigner-rs, no Java / hap-sign-tool.jar
 """
 
 from __future__ import annotations
@@ -217,11 +217,7 @@ def copy_zip_filtered(
                     )
                     mj_out["module"]["metadata"] = existing_meta
                     data = json.dumps(mj_out, separators=(",", ":")).encode("utf-8")
-                compress = (
-                    zipfile.ZIP_STORED
-                    if name.endswith((".so", ".abc", ".png"))
-                    else zipfile.ZIP_DEFLATED
-                )
+                compress = info.compress_type
                 zout.writestr(name, data, compress_type=compress)
     return meta_info
 
@@ -305,7 +301,7 @@ def build_neutral_guest_shell(
                     zout.writestr(
                         name,
                         json.dumps(mj_out, separators=(",", ":")).encode("utf-8"),
-                        compress_type=zipfile.ZIP_DEFLATED,
+                        compress_type=info.compress_type,
                     )
                 elif name == "pack.info":
                     pi = json.loads(raw)
@@ -336,12 +332,7 @@ def build_neutral_guest_shell(
                 elif name in neutral_media:
                     zout.writestr(name, neutral_media[name], compress_type=zipfile.ZIP_STORED)
                 else:
-                    compress = (
-                        zipfile.ZIP_STORED
-                        if name.endswith((".so", ".abc", ".png"))
-                        else zipfile.ZIP_DEFLATED
-                    )
-                    zout.writestr(name, raw, compress_type=compress)
+                    zout.writestr(name, raw, compress_type=info.compress_type)
 
     return old_module, neutral_module
 
@@ -474,6 +465,7 @@ def main() -> int:
         + [
             root / "ioscache/build/default/outputs/default/ioscache-default-unsigned.hsp",
             root / "ioscache/build/default/outputs/default/ioscache-default-signed.hsp",
+            root / "tools/installer/.cache/templates/ioscache-shell-unsigned.hsp",
         ]
     )
     guest_src = (
@@ -484,10 +476,10 @@ def main() -> int:
         or find_newest_guest_source(root)
     )
 
-    if not launcher_src or not runtime_src or not guest_src:
+    if not launcher_src or not runtime_src or not guest_src or not ioscache_src:
         raise RuntimeError(
             f"Missing required HarmonyOS runtime HAP/HSP build outputs:\n"
-            f"  launcher: {launcher_src}\n  hmruntime: {runtime_src}\n  guest shell source: {guest_src}"
+            f"  launcher: {launcher_src}\n  hmruntime: {runtime_src}\n  guest shell source: {guest_src}\n  ioscache shell source: {ioscache_src}"
         )
 
     launcher_dst = rt_out / "harmonios-unsigned.hap"
@@ -568,7 +560,7 @@ def main() -> int:
             manifest["templates"][p.name] = entry
 
     # 3. Standalone toolchains (hdc + libusb + optional ipsw). No hap-sign-tool.jar:
-    #    signing is built into the installer (pure Rust), so users never need Java.
+    #    signing is built into the installer, so users never need Java.
     tc_roots: list[Path] = []
     if args.toolchain_dir:
         tc_roots.append(args.toolchain_dir)

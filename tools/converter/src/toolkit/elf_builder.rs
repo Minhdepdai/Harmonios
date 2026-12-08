@@ -1200,6 +1200,7 @@ pub fn write_cache_elf(
     descriptor: &[u8],
     data_blob: &[u8],
     region_size: u64,
+    pac_mode: u64,
     pieces: &[CacheElfPiece],
 ) -> Result<CacheElfSummary> {
     if pieces.is_empty() || pieces[0].cache_offset != 0 {
@@ -1256,6 +1257,7 @@ pub fn write_cache_elf(
     let mut exported = vec![
         ("hm_ios_cache_descriptor", SHIDX_DESC, descriptor.len() as u64),
         ("hm_ios_cache_descriptor_end", SHIDX_DESC, 0u64),
+        ("hm_ios_cache_pac_mode", SHIDX_DESC, 8u64),
         ("hm_ios_cache_data", SHIDX_DATA, data_blob.len() as u64),
         ("hm_ios_cache_data_end", SHIDX_DATA, 0u64),
         ("hm_ios_cache_base", SHIDX_BASE, 0u64),
@@ -1306,6 +1308,9 @@ pub fn write_cache_elf(
     let off_desc = cur;
     cur += descriptor.len() as u64;
     let off_desc_end = cur;
+    cur = align_up(cur, 8);
+    let off_pac_mode = cur;
+    cur += 8;
     cur = align_up(cur, PAGE_16K);
     let off_data = cur;
     cur += data_blob.len() as u64;
@@ -1335,6 +1340,7 @@ pub fn write_cache_elf(
         sym.value = match sym.name.as_str() {
             "hm_ios_cache_descriptor" => off_desc,
             "hm_ios_cache_descriptor_end" => off_desc_end,
+            "hm_ios_cache_pac_mode" => off_pac_mode,
             "hm_ios_cache_data" => off_data,
             "hm_ios_cache_data_end" => off_data_end,
             "hm_ios_cache_base" => cache_start,
@@ -1668,6 +1674,8 @@ pub fn write_cache_elf(
 
     write_slice(&mut w, &mut written, &prefix)?;
     write_slice(&mut w, &mut written, descriptor)?;
+    write_zeros(&mut w, &mut written, off_pac_mode)?;
+    write_slice(&mut w, &mut written, &pac_mode.to_le_bytes())?;
     write_zeros(&mut w, &mut written, off_data)?;
     write_slice(&mut w, &mut written, data_blob)?;
     write_zeros(&mut w, &mut written, off_dynamic)?;
@@ -1824,6 +1832,7 @@ mod tests {
             b"HMCACHE3descriptor",
             b"DATA",
             0x20000,
+            1,
             &[
                 CacheElfPiece {
                     cache_offset: 0,
