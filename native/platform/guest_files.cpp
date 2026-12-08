@@ -16,6 +16,9 @@
 #else
 extern "C" ssize_t __getdirentries64(int, char *, size_t, off_t *);
 #endif
+#if defined(__OHOS__)
+#include <hilog/log.h>
+#endif
 
 extern "C" void hm_guest_console(const void *, uint32_t, const uint8_t *, size_t);
 
@@ -271,6 +274,13 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
         constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
         const std::string_view gv(guest);
+        if (gv == "/var" || gv == "/var/" || gv == "/private" || gv == "/private/" ||
+                gv == "/private/var" || gv == "/private/var/") {
+            EnsureSyntheticSystemResources(image);
+            const std::string stub = image->dataRoot + "/.hm_sys/var_stub";
+            (void)mkdir(stub.c_str(), 0755);
+            return OpenBelow(image->dataRoot.c_str(), ".hm_sys/var_stub", flags, descriptor);
+        }
         if (gv == kFfPrefix || (gv.size() > kFfPrefix.size() && gv.substr(0, kFfPrefix.size()) == kFfPrefix && gv[kFfPrefix.size()] == '/')) {
             EnsureSyntheticSystemResources(image);
             const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kFfPrefix.size()));
@@ -352,7 +362,13 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
     if (const char *relative = DataRelative(image, path)) {
         constexpr uint32_t commonFlags = 0x29528134U;
         constexpr uint32_t mutationFlags = 0x00000e0bU;
-        if ((flags & ~(commonFlags | mutationFlags)) || (flags & 3) == 3) return 45;
+        if ((flags & ~(commonFlags | mutationFlags)) || (flags & 3) == 3) {
+#if defined(__OHOS__)
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                "[data-open-reject] %{public}s flags=0x%{public}x", path, flags);
+#endif
+            return 45;
+        }
         if (relative[strspn(relative, "/")] == '\0' && (flags & mutationFlags)) return 21;
         int native = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
         native |= (flags & 3) == 1 ? O_WRONLY : (flags & 3) == 2 ? O_RDWR : O_RDONLY;
@@ -361,7 +377,15 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (flags & 0x0400) native |= O_TRUNC;
         if (flags & 0x0800) native |= O_EXCL;
         if (flags & 0x00100000) native |= O_DIRECTORY;
-        return OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
+        const uint32_t openErr = OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
+        if (openErr && (flags & mutationFlags)) {
+#if defined(__OHOS__)
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                "[data-open-err] %{public}s flags=0x%{public}x mode=0%{public}o -> err=%{public}u",
+                path, flags, mode, openErr);
+#endif
+        }
+        return openErr;
     }
     // O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
     // O_EVTONLY, O_NOCTTY, O_DSYNC and advisory lock flags are compatible with
@@ -531,6 +555,13 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
         }
     }
     close(sourceParent);
+    if (result) {
+#if defined(__OHOS__)
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+            "[data-mutate-err] op=%{public}u from=%{public}s arg=0x%{public}x -> err=%{public}u",
+            operation, source.c_str(), argument, result);
+#endif
+    }
     return result;
 }
 

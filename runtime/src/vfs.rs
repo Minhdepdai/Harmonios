@@ -21,6 +21,7 @@ struct Entry {
     descriptor: AtomicI32,
     operations: AtomicU32,
     kind: AtomicU8,
+    synthetic_dir_emitted: AtomicU8,
     path: [AtomicU8; 1024],
 }
 
@@ -79,6 +80,7 @@ impl Default for Files {
                     descriptor: AtomicI32::new(FREE),
                     operations: AtomicU32::new(0),
                     kind: AtomicU8::new(DescriptorKind::File as u8),
+                    synthetic_dir_emitted: AtomicU8::new(0),
                     path: std::array::from_fn(|_| AtomicU8::new(0)),
                 })
                 .collect::<Vec<_>>()
@@ -114,6 +116,7 @@ impl Files {
                 }
                 entry.path[path.len()].store(0, Ordering::Relaxed);
                 entry.kind.store(kind as u8, Ordering::Relaxed);
+                entry.synthetic_dir_emitted.store(0, Ordering::Relaxed);
                 entry.descriptor.store(host, Ordering::Release);
                 Some(index as u32)
             })
@@ -122,6 +125,12 @@ impl Files {
         self.entries.get(guest as usize).and_then(|slot| {
             let host = slot.descriptor.load(Ordering::Acquire);
             (host >= 0).then_some(host)
+        })
+    }
+    pub fn mark_synthetic_dir_emitted(&self, guest: u32) -> bool {
+        self.entries.get(guest as usize).is_some_and(|slot| {
+            slot.descriptor.load(Ordering::Acquire) >= 0
+                && slot.synthetic_dir_emitted.swap(1, Ordering::AcqRel) == 0
         })
     }
     pub fn kind(&self, guest: u32) -> Option<DescriptorKind> {

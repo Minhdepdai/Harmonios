@@ -423,6 +423,54 @@ pub(super) fn directory(process: &Process, frame: &TrapFrame) -> Option<Result<u
     if count > size {
         return Some(Err(5));
     }
+    // Inject synthetic mount-point directory entries so file managers browsing
+    // `/` or `/var` can navigate into `/var` and `/var/mobile`.
+    let mut vpath_buf = [0u8; 1024];
+    if let Some(vlen) = process.files.path(guest, &mut vpath_buf) {
+        let mut vpath = &vpath_buf[..vlen];
+        while vpath.last() == Some(&0) {
+            vpath = &vpath[..vpath.len() - 1];
+        }
+        while vpath.len() > 1 && vpath.ends_with(b"/") {
+            vpath = &vpath[..vpath.len() - 1];
+        }
+        let synthetic: Option<(&[u8], u64)> = match vpath {
+            b"/" | b"/." => Some((b"var", 0x7661_7200)),
+            b"/var" | b"/private/var" => Some((b"mobile", 0x6d6f_6200)),
+            _ => None,
+        };
+        if let Some((name, ino)) = synthetic {
+            let mut present = false;
+            let mut at = 0usize;
+            while at + 21 <= count {
+                let reclen = u16::from_le_bytes([bytes[at + 16], bytes[at + 17]]) as usize;
+                let namlen = u16::from_le_bytes([bytes[at + 18], bytes[at + 19]]) as usize;
+                if reclen < 21 || at + reclen > count {
+                    break;
+                }
+                if at + 21 + namlen <= count && &bytes[at + 21..at + 21 + namlen] == name {
+                    present = true;
+                    break;
+                }
+                at += reclen;
+            }
+            let rec_len = (25 + name.len() + 7) & !7;
+            if !present
+                && count + rec_len <= size
+                && process.files.mark_synthetic_dir_emitted(guest)
+            {
+                let entry = &mut bytes[count..count + rec_len];
+                entry.fill(0);
+                entry[0..8].copy_from_slice(&ino.to_le_bytes());
+                entry[8..16].copy_from_slice(&0x7fff_fff0i64.to_le_bytes());
+                entry[16..18].copy_from_slice(&(rec_len as u16).to_le_bytes());
+                entry[18..20].copy_from_slice(&(name.len() as u16).to_le_bytes());
+                entry[20] = 4; // DT_DIR
+                entry[21..21 + name.len()].copy_from_slice(name);
+                count += rec_len;
+            }
+        }
+    }
     if count != 0
         && unsafe {
             copy_out(
