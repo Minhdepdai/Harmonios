@@ -3,6 +3,7 @@ import { Button, TitleBar as WindowTitleBar } from "nsh/base";
 import { Window, isAvailable as hasWindow, titleBar } from "nsh/desktop";
 import { InstallerNative } from "harmonios-installer-native";
 import { StepDevice } from "./src/components/StepDevice";
+import { StepDownload } from "./src/components/StepDownload";
 import { StepEnvironment } from "./src/components/StepEnvironment";
 import { StepFirmware } from "./src/components/StepFirmware";
 import { StepInstallMain } from "./src/components/StepInstallMain";
@@ -39,9 +40,10 @@ import {
 const STEPS: { id: InstallerStep; num: string; label: string }[] = [
   { id: "device", num: "1", label: "连接设备" },
   { id: "environment", num: "2", label: "签名配置" },
-  { id: "firmware", num: "3", label: "iOS 镜像" },
-  { id: "runtime", num: "4", label: "安装环境" },
-  { id: "install", num: "5", label: "安装应用" },
+  { id: "download", num: "3", label: "下载镜像" },
+  { id: "firmware", num: "4", label: "生成缓存" },
+  { id: "runtime", num: "5", label: "安装环境" },
+  { id: "install", num: "6", label: "安装应用" },
 ];
 
 function safeJson<T>(raw: string, fallback: T): T {
@@ -565,10 +567,15 @@ export function App() {
     const ioscacheOnPhone = env().ioscacheVersion?.installed && !env().signatureMismatch;
     if (!ioscacheOnPhone && !env().localIoscacheReady) {
       refreshFirmwareCatalog();
-      step.set("firmware");
+      const hasImage =
+        selectedLocalIpsw() !== null ||
+        firmwareCatalog().some((fw) => Boolean(fw.downloadedPath || fw.localCacheReady));
+      step.set(hasImage ? "firmware" : "download");
       pushToast({
         title: "需要先生成 ioscache",
-        description: "ioscache 由 iOS 镜像转换生成，是基础运行时的前置依赖。请先在第 3 步选择 iOS 镜像，完成后回到「安装环境」按顺序安装。",
+        description: hasImage
+          ? "镜像已就绪，请先在第 4 步生成 ioscache，完成后回到「安装环境」按顺序安装。"
+          : "请先在第 3 步下载或选择 iOS 镜像，再在第 4 步生成 ioscache。",
         tone: "info",
       });
       return;
@@ -660,10 +667,13 @@ export function App() {
       // and installed before hmruntime / harmonios.
       pendingReinstallClean.set(true);
       refreshFirmwareCatalog();
-      step.set("firmware");
+      const hasImage =
+        selectedLocalIpsw() !== null ||
+        firmwareCatalog().some((fw) => Boolean(fw.downloadedPath || fw.localCacheReady));
+      step.set(hasImage ? "firmware" : "download");
       pushToast({
-        title: "请先在第 3 步生成 ioscache",
-        description: "重装会卸载手机上的 ioscache。请先选择 iOS 镜像在本机生成 ioscache，完成后会回到「安装环境」继续卸载重装。",
+        title: hasImage ? "请先在第 4 步生成 ioscache" : "请先下载镜像并生成 ioscache",
+        description: "重装会卸载手机上的 ioscache。请先在本机生成 ioscache，完成后会回到「安装环境」继续卸载重装。",
         tone: "info",
       });
       return;
@@ -682,30 +692,200 @@ export function App() {
     }
   };
 
+  const startDownloadFirmware = (fw: FirmwareCatalogItem) => {
+    if (demoMode()) {
+      const partial = fw.partialBytes ?? 0;
+      if (partial > 0) {
+        // Resuming from cancelled partial download completes in demo mode
+        firmwareCatalog.set(
+          firmwareCatalog().map((item) =>
+            item.id === fw.id
+              ? {
+                  ...item,
+                  downloadedPath: item.targetPath ?? "~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw",
+                  downloadedBytes: 11_274_289_152,
+                  partialBytes: 0,
+                }
+              : item,
+          ),
+        );
+        job.set({
+          ...job(),
+          running: false,
+          kind: "download-ipsw",
+          stage: "iOS 镜像下载完成",
+          progress: 100,
+          succeeded: true,
+          error: null,
+          downloadedBytes: 11_274_289_152,
+          totalBytes: 11_274_289_152,
+          speedBytesPerSec: 0,
+          downloadPath: fw.targetPath ?? "~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw",
+        });
+        pushToast({ title: "镜像下载完成 (演示)", tone: "success" });
+        return;
+      }
+      // First press starts simulated active download so progress, speed, volume & cancel can be inspected
+      job.set({
+        ...job(),
+        running: true,
+        kind: "download-ipsw",
+        stage: `正在下载 ${fw.filename}...`,
+        progress: 28,
+        succeeded: null,
+        error: null,
+        downloadedBytes: 3_156_800_000,
+        totalBytes: 11_274_289_152,
+        speedBytesPerSec: 48_500_000,
+        downloadPath: fw.targetPath ?? "~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw",
+      });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.downloadFirmware(
+        JSON.stringify({
+          ipswUrl: fw.ipswUrl,
+          filename: fw.filename,
+        }),
+      ),
+      { ok: false, message: "启动镜像下载失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "无法开始下载镜像", description: res.message, tone: "error" });
+    }
+  };
+
+  const copyDownloadUrl = (fw: FirmwareCatalogItem) => {
+    if (!fw.ipswUrl) return;
+    if (demoMode()) {
+      pushToast({
+        title: "已复制镜像下载链接 (演示)",
+        description: "可用浏览器或下载工具下载完成后，在下方选择本地镜像导入",
+        tone: "success",
+      });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.copyToClipboard(fw.ipswUrl),
+      { ok: false },
+    );
+    pushToast({
+      title: res.ok ? "已复制镜像下载链接" : "复制失败",
+      description: res.ok
+        ? "可用浏览器或下载工具自行下载，完成后在下方选择本地 .ipsw 导入"
+        : res.message,
+      tone: res.ok ? "success" : "error",
+    });
+  };
+
+  const cancelDownloadFirmware = () => {
+    if (demoMode()) {
+      const partial = job().downloadedBytes ?? 3_156_800_000;
+      firmwareCatalog.set(
+        firmwareCatalog().map((item) => ({
+          ...item,
+          partialBytes: partial,
+        })),
+      );
+      job.set({
+        ...job(),
+        running: false,
+        kind: "download-ipsw",
+        stage: "已取消下载",
+        succeeded: false,
+        error: "已取消下载（已保留断点文件，可随时继续下载）",
+        speedBytesPerSec: 0,
+      });
+      pushToast({ title: "已取消下载，断点已保留 (演示)", tone: "info" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.cancelDownload(),
+      { ok: false, message: "取消下载失败" },
+    );
+    if (res.ok) {
+      pushToast({ title: "正在取消下载…", tone: "info" });
+    }
+  };
+
   const installCatalogFirmware = (fw: FirmwareCatalogItem) => {
     if (demoMode()) {
       pushToast({
         title: `${fw.title} (${fw.build}) 已生成 ioscache (演示)`,
         tone: "success",
       });
+      firmwareCatalog.set(
+        firmwareCatalog().map((item) =>
+          item.id === fw.id ? { ...item, ioscacheReady: true } : item,
+        ),
+      );
       env.set({ ...env(), localIoscacheReady: true });
       step.set("runtime");
       return;
     }
     const payload = fw.localCacheReady
       ? { useLocalCache: true, preferSimulator: true }
-      : {
-          ipswUrl: fw.ipswUrl,
-          filename: fw.filename,
-          preferSimulator: true,
-        };
+      : fw.downloadedPath
+        ? { localPath: fw.downloadedPath, preferSimulator: true }
+        : {
+            ipswUrl: fw.ipswUrl,
+            filename: fw.filename,
+            preferSimulator: true,
+          };
     const res = safeJson<{ ok?: boolean; message?: string }>(
       InstallerNative.installFirmware(selectedTarget(), JSON.stringify(payload)),
-      { ok: false, message: "启动镜像安装失败" },
+      { ok: false, message: "启动生成 ioscache 失败" },
     );
     if (!res.ok) {
-      pushToast({ title: "无法开始处理镜像", description: res.message, tone: "error" });
+      pushToast({ title: "无法开始生成 ioscache", description: res.message, tone: "error" });
     }
+  };
+
+  const selectLocalFirmwareForDownloadStep = (rawPath: string) => {
+    if (!rawPath) return;
+    if (demoMode()) {
+      selectedLocalIpsw.set({
+        path: rawPath,
+        productVersion: "27.0",
+        buildVersion: "24A437",
+        systemOsMember: "090-12345.dmg",
+        rootfsMember: null,
+        ramdiskMember: null,
+        fileSize: 10_500_000_000,
+      });
+      pushToast({ title: "已选择本地镜像，可进入下一步生成 ioscache (演示)", tone: "success" });
+      return;
+    }
+    if (rawPath.toLowerCase().endsWith(".ipsw")) {
+      const inspected = safeJson<{ ok?: boolean; ipsw?: IpswSummary; error?: string }>(
+        InstallerNative.inspectPackage(rawPath),
+        { ok: false },
+      );
+      if (inspected.ok && inspected.ipsw) {
+        selectedLocalIpsw.set(inspected.ipsw);
+      } else {
+        selectedLocalIpsw.set({
+          path: rawPath,
+          productVersion: "未知版本",
+          buildVersion: "本地镜像",
+          systemOsMember: null,
+          rootfsMember: null,
+          ramdiskMember: null,
+          fileSize: 0,
+        });
+      }
+    } else {
+      selectedLocalIpsw.set({
+        path: rawPath,
+        productVersion: "本地镜像",
+        buildVersion: rawPath.split(/[\\/]/).pop() || "image",
+        systemOsMember: null,
+        rootfsMember: null,
+        ramdiskMember: null,
+        fileSize: 0,
+      });
+    }
+    pushToast({ title: "已选择本地镜像", description: "点击下一步即可生成 ioscache", tone: "success" });
   };
 
   const handleLocalFirmwarePath = (rawPath: string) => {
@@ -748,7 +928,7 @@ export function App() {
 
   const pickLocalFirmware = () => {
     if (demoMode()) {
-      handleLocalFirmwarePath("/Users/demo/Downloads/iPhone14,8_27.0_24A437_Restore.ipsw");
+      selectLocalFirmwareForDownloadStep("/Users/demo/Downloads/iPhone14,8_27.0_24A437_Restore.ipsw");
       return;
     }
     const res = safeJson<{ ok?: boolean; cancelled?: boolean; paths?: string[]; error?: string }>(
@@ -756,7 +936,7 @@ export function App() {
       { ok: false, cancelled: true },
     );
     if (res.ok && res.paths && res.paths.length > 0) {
-      handleLocalFirmwarePath(res.paths[0]);
+      selectLocalFirmwareForDownloadStep(res.paths[0]);
     } else if (!res.cancelled && res.error) {
       pushToast({ title: "无法打开文件浏览器", description: res.error, tone: "error" });
     }
@@ -929,8 +1109,10 @@ export function App() {
         refreshEnvironment();
         if (st.succeeded) {
           pushToast({ title: st.stage || "操作完成", tone: "success" });
-          if (lastJobKind === "install-firmware") {
-            // Step 3 only prepared ioscache locally -> continue with step 4
+          if (lastJobKind === "download-ipsw") {
+            refreshFirmwareCatalog();
+          } else if (lastJobKind === "install-firmware") {
+            // Step 4 only prepared ioscache locally -> continue with step 5
             step.set("runtime");
           } else if (lastJobKind === "setup") {
             step.set("install");
@@ -945,25 +1127,35 @@ export function App() {
             });
           }
         } else if (st.error) {
-          const resObj = (st.result ?? null) as {
-            signMismatch?: boolean;
-            deviceFingerprint?: string;
-            localCertFingerprint?: string;
-          } | null;
-          const isMismatch =
-            Boolean(resObj?.signMismatch) ||
-            st.error.includes("9568332") ||
-            st.error.toLowerCase().includes("sign info inconsistent");
-          if (isMismatch) {
-            signMismatchModal.set({
-              open: true,
-              deviceFp: resObj?.deviceFingerprint || env().deviceFingerprint,
-              localFp: resObj?.localCertFingerprint || env().localCertFingerprint,
-              reason:
-                "设备拒绝安装（code:9568332），因为当前证书与手机已有 Harmonios 环境签名不一致。",
+          if (lastJobKind === "download-ipsw") {
+            refreshFirmwareCatalog();
+            const isCancelled = st.error.includes("已取消");
+            pushToast({
+              title: isCancelled ? "已取消下载" : st.stage || "下载失败",
+              description: st.error,
+              tone: isCancelled ? "info" : "error",
             });
           } else {
-            pushToast({ title: st.stage || "执行失败", description: st.error, tone: "error" });
+            const resObj = (st.result ?? null) as {
+              signMismatch?: boolean;
+              deviceFingerprint?: string;
+              localCertFingerprint?: string;
+            } | null;
+            const isMismatch =
+              Boolean(resObj?.signMismatch) ||
+              st.error.includes("9568332") ||
+              st.error.toLowerCase().includes("sign info inconsistent");
+            if (isMismatch) {
+              signMismatchModal.set({
+                open: true,
+                deviceFp: resObj?.deviceFingerprint || env().deviceFingerprint,
+                localFp: resObj?.localCertFingerprint || env().localCertFingerprint,
+                reason:
+                  "设备拒绝安装（code:9568332），因为当前证书与手机已有 Harmonios 环境签名不一致。",
+              });
+            } else {
+              pushToast({ title: st.stage || "执行失败", description: st.error, tone: "error" });
+            }
           }
         }
       }
@@ -999,7 +1191,7 @@ export function App() {
                     if (canJumpTo(s.id)) step.set(s.id);
                   }}
                   style={{
-                    paddingHorizontal: 8,
+                    paddingHorizontal: 6,
                     paddingVertical: 4,
                     borderRadius: 6,
                     backgroundColor: step() === s.id ? colors.inset : "transparent",
@@ -1113,9 +1305,33 @@ export function App() {
             onSaveSigningPassword={saveSigningPassword}
             onGoFirmware={() => {
               refreshFirmwareCatalog();
-              step.set("firmware");
+              step.set("download");
             }}
             onGoInstall={() => step.set("install")}
+          />
+        </If>
+
+        <If when={step() === "download"}>
+          <StepDownload
+            catalog={firmwareCatalog}
+            selectedLocalIpsw={selectedLocalIpsw}
+            job={job}
+            onStartDownload={startDownloadFirmware}
+            onCancelDownload={cancelDownloadFirmware}
+            onCopyDownloadUrl={copyDownloadUrl}
+            onOpenDownloadDir={openExternal}
+            onPickLocalFirmware={pickLocalFirmware}
+            onDropLocalFirmware={selectLocalFirmwareForDownloadStep}
+            onNextToBuildCache={() => {
+              refreshFirmwareCatalog();
+              step.set("firmware");
+            }}
+            canProceed={() =>
+              selectedLocalIpsw() !== null ||
+              firmwareCatalog().some((fw) =>
+                Boolean(fw.downloadedPath || fw.localCacheReady || fw.ioscacheReady),
+              )
+            }
           />
         </If>
 
@@ -1124,10 +1340,13 @@ export function App() {
             catalog={firmwareCatalog}
             selectedLocalIpsw={selectedLocalIpsw}
             job={job}
-            onSelectCatalogItem={installCatalogFirmware}
-            onPickLocalFirmware={pickLocalFirmware}
-            onDropLocalFirmware={handleLocalFirmwarePath}
-            onSkipToInstall={() => step.set("runtime")}
+            onGenerateFromCatalog={installCatalogFirmware}
+            onGenerateFromLocal={handleLocalFirmwarePath}
+            onBackToDownload={() => {
+              refreshFirmwareCatalog();
+              step.set("download");
+            }}
+            onSkipToRuntime={() => step.set("runtime")}
             canSkip={() => Boolean(env().localIoscacheReady)}
           />
         </If>

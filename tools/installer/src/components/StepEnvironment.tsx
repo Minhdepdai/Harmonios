@@ -172,7 +172,7 @@ export function StepEnvironment(props: StepEnvironmentProps) {
             <View class="gap-1">
               <Text class="text-2xl font-bold text-foreground">签名配置</Text>
               <Text class="text-sm text-muted-foreground">
-                配置鸿蒙调试签名。ioscache 与运行时会在第 3、4 步按顺序处理
+                配置鸿蒙调试签名。镜像下载、生成缓存与安装环境将在后续步骤依次进行
               </Text>
             </View>
             <GButton
@@ -721,14 +721,14 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                   ? `请先完成签名配置：${signingSummary()}`
                   : props.env().signatureMismatch
                     ? "当前证书与手机已有环境签名不同：可在上方切换回匹配证书；继续下一步则会在「安装环境」中卸载重装"
-                    : "签名已就绪。下一步：选择 iOS 镜像（在本机生成 ioscache），再到「安装环境」按顺序安装"}
+                    : "签名已就绪。下一步：下载或选择 iOS 镜像，再生成 ioscache 并安装环境"}
             </Text>
             <If
               when={signingOk() && environmentReadyOnPhone()}
               else={
                 <GButton
                   testID="btn-next-firmware"
-                  label="下一步：选择 iOS 镜像"
+                  label="下一步：下载 iOS 镜像"
                   icon="chevron"
                   variant="primary"
                   disabled={props.job().running || !signingOk() || !javaOk()}

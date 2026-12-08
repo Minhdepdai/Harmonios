@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
-test("Harmonios Installer 5-step guided flow: device, signing, iOS image -> ioscache, ioscache -> runtime install, IPA dropzone", async () => {
-  const app = await open("./App.tsx", { width: 820, height: 640, platform: "macos" });
+test("Harmonios Installer 6-step guided flow: device, signing, download (progress/speed/size/path/cancel), ioscache, runtime install, IPA dropzone", async () => {
+  const app = await open("./App.tsx", { width: 840, height: 640, platform: "macos" });
 
   // Step 1: Minimal device screen without studio hero or fake icon
   expect(app.texts()).toContain("Harmonios Installer");
@@ -47,24 +47,47 @@ test("Harmonios Installer 5-step guided flow: device, signing, iOS image -> iosc
   expect(app.texts()).toContain("卸载并重装环境");
   await app.press("id:btn-modal-reinstall-env");
 
-  // Advance to Step 3: iOS Firmware list (iOS 27) + Others local file picker
+  // Advance to Step 3: Dedicated Download step (progress, volume, speed, save path, cancel & resume)
   await app.press("id:btn-next-firmware");
   expect(app.texts()).toContain("下载或选择 iOS 镜像");
-  expect(app.texts().some((t) => t.includes("在本机生成 ioscache"))).toBe(true);
-  expect(app.texts()).toContain("iOS 27.0");
-  expect(app.texts()).toContain("Others（选择本地镜像文件…）");
+  expect(app.texts()).toContain("下载位置");
+  expect(app.texts()).toContain("复制链接");
+  expect(app.texts()).toContain("开始下载");
+  expect(app.texts()).toContain("选择本地已有镜像文件…");
+  await app.press("id:btn-copy-download-url-ios-27.0-24A437");
 
-  // Step 3 only generates ioscache locally, then moves to Step 4「安装环境」
-  await app.press("id:btn-download-ios-27.0-24A437");
+  // Start download -> verify progress %, size, speed, save path, and cancel button
+  await app.press("id:btn-start-download-ios-27.0-24A437");
+  expect(app.texts()).toContain("28%");
+  expect(app.texts().some((t) => t.startsWith("体积："))).toBe(true);
+  expect(app.texts().some((t) => t.startsWith("速度："))).toBe(true);
+  expect(app.texts().some((t) => t.startsWith("保存至："))).toBe(true);
+  expect(app.texts()).toContain("取消下载");
+
+  // Cancel download -> preserves partial breakpoint and switches action to 继续下载
+  await app.press("id:btn-cancel-download");
+  expect(app.texts()).toContain("继续下载");
+
+  // Resume download -> completes in demo mode and shows next step button
+  await app.press("id:btn-start-download-ios-27.0-24A437");
+  expect(app.texts()).toContain("已下载");
+  await app.press("id:btn-download-next-firmware");
+
+  // Step 4: Dedicated ioscache generation step
+  expect(app.texts()).toContain("生成 ioscache 系统缓存");
+  expect(app.texts()).toContain("← 返回下载");
+  await app.press("id:btn-build-ioscache-ios-27.0-24A437");
+
+  // Step 5: Install environment in dependency order (ioscache -> runtime -> resources)
   expect(app.texts()).toContain("安装运行环境");
-  expect(app.texts()).toContain("① ioscache · iOS 系统框架缓存（由第 3 步的 iOS 镜像生成）");
+  expect(app.texts()).toContain("① ioscache · iOS 系统框架缓存（由第 4 步的 iOS 镜像生成）");
   expect(app.texts()).toContain("② 基础运行时 · 内核 HSP + 容器 HAP（依赖 ioscache）");
   expect(app.texts()).toContain("③ 系统资源 · 数据包、字体与界面资源");
   expect(app.texts()).toContain("升级运行时");
   await app.press("id:btn-upgrade-runtime");
   expect(app.texts()).not.toContain("升级运行时");
 
-  // Step 4 complete -> Step 5 dashed dropbox main screen
+  // Step 5 complete -> Step 6 dashed dropbox main screen
   await app.press("id:btn-runtime-go-install");
   expect(app.texts()).toContain("点击选择文件，或拖拽 IPA / TIPA / APP 到此处安装");
 

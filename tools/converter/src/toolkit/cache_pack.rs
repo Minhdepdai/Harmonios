@@ -922,7 +922,20 @@ pub fn pack(
                     let mut w = cache::u32le(&b, p)?;
                     let mut handled = false;
                     if let Some((expected, replace, reason)) = custom.get(&at) {
-                        if w != *expected {
+                        // Pristine arm64e caches carry `PACIBSP` (0xd503237f) at function
+                        // entries where `cache-demand-overrides.json` expects post-PAC-strip
+                        // `NOP` (0xd503201f), and undo-patches (e.g. restoring 0xd503201f)
+                        // are already satisfied on a pristine cache once PAC-stripped.
+                        let stripped_w = if pac_mode == pacstrip::PacMode::Strip {
+                            pacstrip::rewrite_word(w).0.unwrap_or(w)
+                        } else {
+                            w
+                        };
+                        if w != *expected
+                            && stripped_w != *expected
+                            && w != *replace
+                            && stripped_w != *replace
+                        {
                             return Err(format!(
                                 "instruction mismatch at {at:#x}: expected {expected:#010x}, found {w:#010x}"
                             ));

@@ -159,7 +159,19 @@ impl InstallerNative {
         InstallerBackend::global().get_firmware_catalog()
     }
 
-    /// Unified Step-3 job: download or import an iOS IPSW/DMG, convert/extract, install onto `target`, and verify environment.
+    /// Dedicated Step-3 download job with live progress, size, speed, path, and cancellation.
+    pub fn download_firmware(options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().start_download_firmware(&options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Cancel an in-progress firmware download (preserves `.partial` for resume).
+    pub fn cancel_download() -> String {
+        let (ok, message) = InstallerBackend::global().cancel_download();
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
+    /// Unified Step-4 job: extract dyld_shared_cache from IPSW/DMG and generate local ioscache + cache-data.pack.
     pub fn install_firmware(target: String, options_json: String) -> String {
         let (ok, message) = InstallerBackend::global().start_install_firmware(&target, &options_json);
         serde_json::json!({ "ok": ok, "message": message }).to_string()

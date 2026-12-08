@@ -494,6 +494,16 @@ GfHWA3fUFCdzU7jeyy4JVemw0YPlN5sPc/yphx/aFvcKyC5Ri/0zf5pX\n\
             &main_cache[..16]
         );
         assert_eq!(dyld_entries.len(), 80);
+        // Also check the exact instruction at offset 0x2d8d68 in dyld_shared_cache_arm64e.01
+        // (vm 0x1806d8d68 = preferred_base 0x180000000 + 0x6d8d68)
+        let mut sub01 = vol
+            .open_file("/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e.01")
+            .unwrap();
+        sub01.seek(SeekFrom::Start(0x2d8d68)).unwrap();
+        let mut word = [0u8; 4];
+        sub01.read_exact(&mut word).unwrap();
+        let w = u32::from_le_bytes(word);
+        println!("pristine CDN .01[0x2d8d68] = {w:#010x} (expected 0xd503201f)");
         let _ = fs::remove_dir_all(&tmp_cache);
     }
 }

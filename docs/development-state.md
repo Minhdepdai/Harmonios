@@ -1,3 +1,40 @@
+### 2026-12-08 桌面安装器自研纯 Rust APFS 库（iOS 27 Sealed Volume）、70% 指令校验修复与独立下载步骤
+
+完成桌面安装器三项关键修复与体验升级，并重新打包验证 macOS arm64 `.dmg` 与 Windows x64 `.zip`：
+1. **自维护纯 Rust APFS 库支持 iOS 27 Sealed Volume（`tools/converter/ext/apfs/`、`tools/converter/src/toolkit/ipsw_fs.rs`）**：
+   - 修复 Windows / macOS 62% 报错 `no dyld shared cache or usr/lib/dyld found in APFS image`：基于 MIT 开源 `Dil4rd/dpp` (`apfs 0.5.0`) 内部化维护并补齐 Apple Sealed Volume 三条规则：（a）`BTNODE_NOHEADER | BTNODE_HASHED` 节点跳过 Fletcher-64 校验；（b）根节点相对子节点 OID（`child_oid + apfs_root_tree_oid`）；（c）物理 `fext_tree_oid`（APSB 偏移 1032）文件 extent 查表。
+   - 用 `apfs::ApfsVolume` + `ContainerSlice` 流式提取（`read_file_to`）替换 445 行手写 APFS 解析逻辑，恒定内存即可读取 1.22 GB `dyld_shared_cache_arm64e.symbols`。
+   - 经 Apple CDN 真实 iOS 27.0 (`24A437`) 线上 HTTP Range 集成测试（`inspects_real_ios27_apfs_layout_via_cdn_range`）验证：完整枚举全部 80 个 `dyld_shared_cache_arm64e*` 文件并读取合法头 `dyld_v1  arm64e\0`。
+2. **修复 70% `instruction mismatch at 0x1806d8d68`（`tools/converter/src/toolkit/cache_pack.rs`、`tools/installer/ext/harmonios-installer-native/src/backend.rs`）**：
+   - `cache_pack.rs`：`PacMode::Strip` 下补丁校验兼容 PAC-strip 后等价指令（`0xd503237f` `PACIBSP` ↔ `0xd503201f` `NOP`）及已满足状态的撤回补丁；
+   - `backend.rs`：`find_ios_cache_path()` 新增 `is_sparse_zeroed_cache()` 检查，跳过本机开发目录内代码页全零的裁剪缓存，避免误用损坏缓存。
+3. **独立第 3 步「下载镜像」（`StepDownload.tsx`、`StepFirmware.tsx`、`App.tsx`、`backend.rs`、`lib.rs`）**：
+   - 引导流拆分为 6 步：`1. 连接设备` → `2. 签名配置` → `3. 下载镜像` → `4. 生成缓存` → `5. 安装环境` → `6. 安装应用`（先下载再生成 `ioscache`）。
+   - 后端新增纯 Rust `ureq` 流式下载（`download_firmware` / `cancel_download`），支持 HTTP `Range` 断点续传（`.ipsw.partial`）、每 64 KB 块响应取消并保留断点、实时上报已下载体积/总体积/速度/保存位置。
+   - 第 3 步提供进度条、体积、速度、下载位置与「打开目录」、「复制链接」（方便用户自选下载器下载后导入）、「取消下载（保留断点）」及本地 `.ipsw`/`.dmg`/`.aea` 导入跳过下载。
+4. **验证证据与交付产物**：
+   - Rust 单元测试：`cargo test --offline --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml` **12 passed, 0 failed**；
+   - 前端类型检查与 UI 集成测试：`nsh check tools/installer` 通过，`nsh test tools/installer` **13 passed, 0 failed**（覆盖完整 6 步流程、复制链接、下载进度/体积/速度/路径、取消与断点续传、生成 `ioscache`、安装环境与应用拖拽）；
+   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `284c250f3bc9b2a0f94ec321fc0c6cdac2ec4e0e2d392e6c12679d2903d1f841`）；
+   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 15 文件通过，内含 `hdc.exe`/`libusb_shared.dll` 与最新 `hmruntime-unsigned.hsp`，SHA-256 `be661325c30e32ed09768d46dc3b5043114c304e4621d2b6eb5cd51cd0f4caf2`）。
+
+### 2026-12-08 运行时纯 Rust MSL → LLVM AIR v2 → SPIR-V 1.5 编译器与真机 Maleoon 920C GPU 实测通过
+
+完成高性能进程内运行时 MSL 源码编译器（纯 Rust `MSL → LLVM AIR v2 Bitcode → metal2vulkan → SPIR-V 1.5`，零外置子进程、零改动 `external_refs/metal2vulkan` 子模块），并在 MRT-AL10（`10.0.0.140:37269`）Maleoon 920C 真机 Vulkan GPU 上完成逐像素回读验证：
+1. **纯 Rust 编译器管线（`runtime/src/msl_compiler/`）**：
+   - `lexer.rs` / `ast.rs` / `parser.rs`：支持 `#include`/`#pragma` 剥离、对象宏 `#define` 展开、`using namespace metal;`、结构体、全局常量、辅助函数、`vertex`/`fragment` 入口点、Metal 属性（`[[stage_in]]`、`[[attribute(n)]]`、`[[position]]`、`[[user(...)]]`、`[[color(n)]]`、`[[buffer(n)]]`、`[[texture(n)]]`、`[[sampler(n)]]`、`[[flat]]`、`[[vertex_id]]`、`[[instance_id]]`、`[[front_facing]]`）、`texture2d<T>`、`sampler`、控制流（`if`/`else`/`for`/`while`/`do`/`break`/`continue`/`return`/`discard_fragment()`）、向量 swizzle 读写、矩阵/向量构造与指针下标访问。
+   - `air_writer.rs`：纯 Rust LLVM Bitcode v2（AIR v28, opaque pointers）二进制编码器，生成合法 `MODULE_BLOCK`、`TYPE_BLOCK_ID_NEW`、`CONSTANTS_BLOCK`、`METADATA_BLOCK`（含 `!air.version`、`!air.language_version`、`!air.vertex`、`!air.fragment` 与 `METADATA_STRINGS` blob）及 `STRTAB_BLOCK`。
+   - `codegen.rs`：完成入口 ABI 展平、聚合类型（矩阵/结构体/数组）逐元素 `GEP + Load/Store + InsertValue/ExtractValue` 拆解（匹配 `metal2vulkan` 标量/2-4 通道向量访存要求）、矩阵×向量/矩阵×矩阵运算、纹理采样（`air.sample_texture_2d.*` / `air.read_texture_2d.*`）、`air.discard_fragment` 及常用数学内建函数，以及基本块乱序 SSA 值重映射。
+2. **Metal ObjC 运行时 FFI 与源码级缓存（`runtime/src/metal_objc.rs`、`native/graphics/ca_renderer_probe.cpp`）**：
+   - 新增 `hm_metal_objc_device_new_library_with_source`，内置 64-bit FNV-1a 源码级 AIR 缓存（上限 512 条），编译后直接经 `metal2vulkan::library::Library::from_air` 与 `dev.new_library_with_compile_library` 构造真实 `MTLLibrary` 句柄。
+   - 接入 `DeviceNewLibrarySource`（以及同步委托的 `DeviceNewLibrarySourceAsync`），编译失败时向 `HarmoniosMetalLayer` 输出错误信息与源码预览，便于持续扩展真实 App 的 MSL 语法覆盖。
+3. **Darwin `stat`/`fstat`/`lstat`/`fstatat` 补齐（`runtime/src/darwin/{abi,files}.rs`、`runtime/src/darwin.rs`）**：
+   - 补齐 ARM64 Darwin 旧号 `188/189/190/469`（ARM64 下与 `stat64` 144B 布局完全一致），彻底消除 Spotube 6 启动期 `okio.PosixFileSystem#metadataOrNull` 抛出的 `okio.IOException: Function not implemented` 未捕获 Kotlin 异常。
+4. **验证证据**：
+   - **真机 Maleoon 920C GPU 像素级回读（`runtime/src/metal_probe.rs`）**：启动探针实测输出 `{"device":"Maleoon 920C","width":8,"height":8,"correct":true,"non_zero_pixels":64,"readback_fnv1a64":"3acad6fd3214bd85","msl_correct":true,"msl_readback_fnv1a64":"3acad6fd3214bd85","msl_error":null}`——从原始 MSL 源码编译并经 Vulkan 渲染回读 64 像素与官方预编译 AIR 基准**逐字节完全一致**。
+   - **单元测试与回归**：`cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` 全量 **370 passed, 0 failed**（含 4 项 `msl_compiler` 测试，覆盖 Skia 风格顶点+纹理采样+`discard_fragment()` 完整编译至 SPIR-V 1.5 与 `vertex_id` 缓冲下标探针）+ 21 项集成测试全通过；`tools/run_renderer_checks.py` **3/3 passed**。
+   - **诚实说明**：Spotube 6 在 MRT-AL10 上消除了 `okio` 异常并继续无崩溃运行（`crashed=false`），但当前其 `CMPMetalLayer` 仅提交 `blitCommandEncoder` 尚未进入 `renderCommandEncoderWithDescriptor:` / `newLibraryWithSource:`，真实 Skia 动态生成 MSL 的语法覆盖需待 Compose 触发首帧绘制后继续联调。
+
 ### 2026-12-08 磁盘清理（无 sudo 扫描 + 可重建产物清除，释放 90 GiB）
 
 工作区 `df` 复盘：`/System/Volumes/Data` 清理前 862Gi used / 12Gi avail（99%），清理后 779Gi used / 95Gi avail（90%）。**净释放约 90 GiB**，全部为可重建产物与缓存，无用户数据、无源码、无实验证据删除。
@@ -165,9 +202,10 @@
    - `cargo test`（native）：**12 passed / 0 failed**；`cargo xwin check --target x86_64-pc-windows-msvc`：0 errors；`nsh check`：0 errors；`nsh test tools/installer`：**13 passed / 0 failed / 2 skipped**；
    - **2304 MB 卡死修复（2026-12-08）**：多名 Windows 用户反馈解密停在 `正在解密 SystemOS AEA 镜像 (2304 MB / 5734 MB)... 56%`。根因系上游 `aea-tools/src/reader.rs` `cluster_count()` 误用压缩后大小 `container_size`（2.35 GB）而非解压后大小 `raw_size`（5.73 GB）计算簇数，导致仅算出 `ceil(2.35 GB / 256 MiB) = 9` 簇（`9 × 256 MB = 2304 MB`），读到第 2304 MB 时 `AeaStream` 切片越界 panic，且后台任务线程无 panic 捕获导致界面永远停留在 `running=true`。已修复 `cluster_count()` 改用 `raw_size`（实网验证 iOS 27.0 产出 `clusters = 23`）、补齐 LZFSE 全部块头（`bvx2`/`bvx1`/`bvxn`/`bvx-`）、`aea_decrypt.rs` 改为低内存逐簇顺序流式解密并校验总字节数、`AeaStream` 越界改返错误，并为 `backend.rs` 全部后台任务线程增加 `spawn_guarded_job`（`catch_unwind`）兜底；
    - **62% `no dyld shared cache or usr/lib/dyld found in APFS image` 修复（2026-12-08）**：Windows 解密完 5.73 GB `043-68557-706.dmg` 后，提取阶段在真实 iOS 27.0 (`24A437`) **Sealed Volume**（`Rave24A437.D28SystemCryptex`，`APFS_INCOMPAT_SEALED_VOLUME = 0x20`）上失败。实网 Apple CDN HTTP Range 实测确认三项 Sealed APFS 规则：（a）目录 B-tree 节点为 `BTNODE_NOHEADER | BTNODE_HASHED`（`flags = 0x19/0x18/0x1a`），32 字节 `obj_phys_t` 头清零、改由父节点 SHA-256 链校验（跳过 Fletcher-64）；（b）内部节点 40 字节 `btn_index_node_val_t` 的 `child_oid` 为相对 `apfs_root_tree_oid` 的偏移（需 `child_oid + root_tree_oid` 后再查卷 OMAP）；（c）文件区段位于独立物理 `fext_tree_oid`（`APSB` 偏移 `1032`，16B key `{private_id, logical_addr}` → 16B val `{flags_and_length, phys_block}`）。已引入并自维护纯 Rust APFS 库（基于 MIT `Dil4rd/dpp` `apfs 0.5.0` vendored 至 `tools/converter/ext/apfs/`），补齐上述三项 Sealed Volume 支持并替换 `tools/converter/src/toolkit/ipsw_fs.rs` 中 445 行手写解析器，同时将 `extract_cache_from_dmg_no_hdiutil` 改为流式落盘（避免 1.22 GB `dyld_shared_cache_arm64e.symbols` 整块读入内存）。实网验证（`inspects_real_ios27_apfs_layout_via_cdn_range`）：成功打开 `Rave24A437.D28SystemCryptex`、列出全部 **80** 个 `dyld_shared_cache_arm64e*` 文件并读出 `dyld_shared_cache_arm64e`（`786,432` 字节，魔数 `"dyld_v1  arm64e\0"`）；本地回归 `tools/converter --lib` **72 passed / 0 failed**、`nsh test tools/installer` **13 passed / 0 failed**；同步修复 `package_windows_cross.sh` 自动探测 Homebrew `lld-link` 并持久化缓存 `.cache/win-toolchains/`；
-   - **最新双平台免 Java + 免 `ipsw` 产物**：
-     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `5496ef31b82aecd0243c2b8ea82342e8d81f018a7cb6bcdedc569c66225a2da7`，`codesign --verify --deep --strict` 通过）；
-     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `b3fcee7e7e04e1b0400c157c4db401bd940411290ebedd3c2f1d564e52174645`，`unzip -t` 通过；交叉编译产物，待 Windows 真机完整跑通 62% 提取 `dyld_shared_cache` → 生成 `ioscache` 实测）。
+   - **70% `instruction mismatch at 0x1806d8d68` 修复（2026-12-08）**：本机 Mac 复测第 3 步「重新生成 ioscache」在 70% 报 `expected 0xd503201f, found 0x00000000`。排查出两项独立问题：（a）实测 Apple CDN 原版 iOS 27.0 (`24A437`) `.01` 在 `0x2d8d68` 处为 `0xd503237f`（`PACIBSP`），而 `cache-demand-overrides.json` 期望的是 PAC strip 后的 `0xd503201f`（`NOP`），且 `0x43ff1e0` 是针对旧增量缓存的撤销补丁；已在 `cache_pack.rs` 改为在 `PacMode::Strip` 下同时接受 PAC-strip 等效指令与已达目标态指令，避免所有 Windows/macOS 用户在原版镜像 70% 失败；（b）本机 `artifacts/ios27-system/cache/dyld_shared_cache_arm64e.01` 为代码页已清零的裁剪版（`0x2d8d68 = 0x00000000`），在 `backend.rs` `find_ios_cache_path` 中新增 `is_sparse_zeroed_cache` 自动跳过代码页清零的裁剪缓存；
+   - **最新双平台免 Java + 免 `ipsw` 产物（含最新 `hmruntime` `payloadSha256=2b4827761dcf6a90` + 新版 `AppRunner.ets` + 70% 修复）**：
+     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `9ea8522c7e4574b01166bad73a36973bba9f9fbb030daa39f25234387f7162bc`，`codesign --verify --deep --strict` 通过）；
+     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `3e8680a0034f109748b635d1886f27c10197614dace378791c7cd969b26fa7b2`，`unzip -t` 通过）。
 
 ### 2026-12-07 Harmonios Installer 去 Java：内置纯 Rust 签名（hapsigner-rs）+ DevEco 密文本机解密
 

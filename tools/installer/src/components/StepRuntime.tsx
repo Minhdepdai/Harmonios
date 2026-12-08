@@ -5,8 +5,8 @@ import type { EnvironmentReport, JobStatus } from "../types";
 import { GAppear, GButton, colors, tints } from "../ui";
 
 /**
- * Step 4「安装环境」: installs the phone-side environment in dependency order
- *   ① ioscache (generated from the iOS image in step 3)
+ * Step 5「安装环境」: installs the phone-side environment in dependency order
+ *   ① ioscache (generated from the iOS image in step 4)
  *   ② hmruntime (kernel HSP) + harmonios (container HAP) — both depend on ioscache
  *   ③ cache-data.pack + fonts / SFSymbols / UI resources
  */
@@ -107,7 +107,7 @@ export function StepRuntime(props: StepRuntimeProps) {
     if (ioscacheOnPhone() && mismatch()) {
       return localIoscache()
         ? "手机上的 ioscache 是旧证书签名的，将用本机生成的 ioscache 卸载重装"
-        : "手机上的 ioscache 是旧证书签名的，且本机尚未生成 ioscache，请先在第 3 步处理 iOS 镜像";
+        : "手机上的 ioscache 是旧证书签名的，且本机尚未生成 ioscache，请先在第 4 步生成缓存";
     }
     if (ioscacheOnPhone()) {
       return props.env().ioscacheUpdateAvailable
@@ -115,8 +115,8 @@ export function StepRuntime(props: StepRuntimeProps) {
         : `已安装${v?.reason ? `（${v.reason}）` : ""}`;
     }
     return localIoscache()
-      ? "已在第 3 步由 iOS 镜像生成，点击下方按钮将最先安装"
-      : "尚未生成：请先在第 3 步选择 iOS 镜像，安装器会在本机生成 ioscache";
+      ? "已在第 4 步由 iOS 镜像生成，点击下方按钮将最先安装"
+      : "尚未生成：请先下载 iOS 镜像并在第 4 步生成 ioscache";
   };
 
   const runtimeState = (): RowState => {
@@ -198,7 +198,7 @@ export function StepRuntime(props: StepRuntimeProps) {
             <OrderedRow
               index="1"
               state={ioscacheState()}
-              title="① ioscache · iOS 系统框架缓存（由第 3 步的 iOS 镜像生成）"
+              title="① ioscache · iOS 系统框架缓存（由第 4 步的 iOS 镜像生成）"
               detail={ioscacheDetail()}
               right={
                 <If
@@ -273,9 +273,9 @@ export function StepRuntime(props: StepRuntimeProps) {
                   {!signingOk()
                     ? "请先回到「签名配置」完成调试签名"
                     : !ioscacheAvailable() && !mismatch()
-                      ? "缺少 ioscache：请先在第 3 步选择 iOS 镜像生成"
+                      ? "缺少 ioscache：请先在第 4 步生成 ioscache"
                       : mismatch() && !localIoscache()
-                        ? "重装需要本机 ioscache：请先在第 3 步处理 iOS 镜像，或切换回匹配的旧证书"
+                        ? "重装需要本机 ioscache：请先在第 4 步生成缓存，或切换回匹配的旧证书"
                         : "签名与 ioscache 已就绪，可按顺序安装"}
                 </Text>
                 <If
@@ -294,7 +294,7 @@ export function StepRuntime(props: StepRuntimeProps) {
                     >
                       <GButton
                         testID="btn-runtime-back-firmware"
-                        label="返回第 3 步：选择 iOS 镜像"
+                        label="返回第 4 步：生成 ioscache"
                         variant="primary"
                         onPress={props.onGoFirmware}
                       />

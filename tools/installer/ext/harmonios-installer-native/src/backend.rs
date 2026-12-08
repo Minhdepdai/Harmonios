@@ -198,6 +198,10 @@ pub struct JobStatus {
     pub succeeded: Option<bool>,
     pub error: Option<String>,
     pub result: Option<Value>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: u64,
+    pub download_path: Option<String>,
     pub logs: Vec<JobLogLine>,
 }
 
@@ -209,6 +213,10 @@ struct JobState {
     succeeded: Option<bool>,
     error: Option<String>,
     result: Option<Value>,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    speed_bytes_per_sec: u64,
+    download_path: Option<String>,
     next_seq: u64,
     logs: VecDeque<JobLogLine>,
 }
@@ -223,6 +231,10 @@ impl Default for JobState {
             succeeded: None,
             error: None,
             result: None,
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+            download_path: None,
             next_seq: 1,
             logs: VecDeque::with_capacity(MAX_LOGS),
         }
@@ -234,6 +246,7 @@ pub struct InstallerBackend {
     job: Mutex<JobState>,
     signing: Mutex<SavedSigningConfig>,
     huawei_cancel: Arc<AtomicBool>,
+    download_cancel: Arc<AtomicBool>,
 }
 
 impl InstallerBackend {
@@ -250,6 +263,7 @@ impl InstallerBackend {
             job: Mutex::new(JobState::default()),
             signing: Mutex::new(signing),
             huawei_cancel: Arc::new(AtomicBool::new(false)),
+            download_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -324,11 +338,33 @@ impl InstallerBackend {
         st.progress = progress.min(100);
     }
 
+    fn update_download_progress(
+        &self,
+        stage: impl Into<String>,
+        downloaded: u64,
+        total: u64,
+        speed: u64,
+        path: &Path,
+    ) {
+        let mut st = self.job.lock().unwrap();
+        st.stage = stage.into();
+        st.downloaded_bytes = downloaded;
+        st.total_bytes = total;
+        st.speed_bytes_per_sec = speed;
+        st.download_path = Some(path.to_string_lossy().into_owned());
+        st.progress = if total > 0 {
+            ((downloaded.saturating_mul(100)) / total).min(100) as u8
+        } else {
+            0
+        };
+    }
+
     fn finish_job(&self, ok: bool, stage: impl Into<String>, err: Option<String>, res: Option<Value>) {
         let mut st = self.job.lock().unwrap();
         st.running = false;
         st.stage = stage.into();
         st.progress = if ok { 100 } else { st.progress };
+        st.speed_bytes_per_sec = 0;
         st.succeeded = Some(ok);
         st.error = err;
         st.result = res;
@@ -342,10 +378,14 @@ impl InstallerBackend {
         st.running = true;
         st.kind = kind.into();
         st.stage = initial_stage.into();
-        st.progress = 2;
+        st.progress = 0;
         st.succeeded = None;
         st.error = None;
         st.result = None;
+        st.downloaded_bytes = 0;
+        st.total_bytes = 0;
+        st.speed_bytes_per_sec = 0;
+        st.download_path = None;
         Ok(())
     }
 
@@ -359,6 +399,10 @@ impl InstallerBackend {
             succeeded: st.succeeded,
             error: st.error.clone(),
             result: st.result.clone(),
+            downloaded_bytes: st.downloaded_bytes,
+            total_bytes: st.total_bytes,
+            speed_bytes_per_sec: st.speed_bytes_per_sec,
+            download_path: st.download_path.clone(),
             logs: st.logs.iter().cloned().collect(),
         };
         serde_json::to_string(&status).unwrap_or_else(|_| "{}".into())
@@ -1822,9 +1866,31 @@ impl InstallerBackend {
         }
         cands
             .into_iter()
-            .find(|p| p.is_file())
+            .find(|p| p.is_file() && !is_sparse_zeroed_cache(p))
             .map(|p| p.to_string_lossy().into_owned())
     }
+}
+
+/// Detect stripped/sparse developer workspace caches whose `.01` code subcache has
+/// zeroed executable pages (e.g. `0x2d8000..0x2d9000` all zero). A pristine Apple
+/// iOS 27 `dyld_shared_cache_arm64e.01` always has live ARM64e code at `0x2d8d68`.
+fn is_sparse_zeroed_cache(primary: &Path) -> bool {
+    use std::io::{Read, Seek};
+    let sub01 = primary.with_file_name(format!(
+        "{}.01",
+        primary.file_name().and_then(|n| n.to_str()).unwrap_or("")
+    ));
+    let Ok(mut f) = fs::File::open(&sub01) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    if f.seek(std::io::SeekFrom::Start(0x2d8000)).is_err() || f.read_exact(&mut buf).is_err() {
+        return false;
+    }
+    buf.iter().all(|&b| b == 0)
+}
+
+impl InstallerBackend {
 
     fn find_cache_data_pack_path(&self) -> Option<String> {
         let mut cands = vec![installer_work_dir().join("cache-data.pack")];
@@ -2381,6 +2447,9 @@ impl InstallerBackend {
         let dl_dir = installer_work_dir().join("downloads");
         let ios27_filename = "iPhone14,8_27.0_24A437_Restore.ipsw";
         let ios27_downloaded = dl_dir.join(ios27_filename);
+        let ios27_partial = ios27_downloaded.with_extension("ipsw.partial");
+        let partial_bytes = fs::metadata(&ios27_partial).map(|m| m.len()).unwrap_or(0);
+        let downloaded_bytes = fs::metadata(&ios27_downloaded).map(|m| m.len()).unwrap_or(0);
         let downloaded_path = if ios27_downloaded.is_file() {
             Some(ios27_downloaded.to_string_lossy().into_owned())
         } else {
@@ -2397,6 +2466,10 @@ impl InstallerBackend {
             "recommended": true,
             "ipswUrl": "https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw",
             "filename": ios27_filename,
+            "downloadDir": dl_dir.to_string_lossy(),
+            "targetPath": ios27_downloaded.to_string_lossy(),
+            "downloadedBytes": downloaded_bytes,
+            "partialBytes": partial_bytes,
             "localCacheReady": local_cache.is_some(),
             "localDataPackReady": local_pack.is_some(),
             "ioscacheReady": self.find_local_ioscache_so_path().is_some(),
@@ -2629,30 +2702,180 @@ impl InstallerBackend {
         }))
     }
 
-    fn download_file_with_curl(&self, url: &str, dest: &Path) -> std::result::Result<(), String> {
+    /// Dedicated Step-3 download job with live progress, size, speed, path and cancellation.
+    pub fn start_download_firmware(&self, options_json: &str) -> (bool, String) {
+        if let Err(e) = self.try_begin_job("download-ipsw", "正在连接 Apple CDN...") {
+            return (false, e);
+        }
+        self.download_cancel.store(false, Ordering::SeqCst);
+        let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
+        let url = opts["ipswUrl"].as_str().unwrap_or("").trim().to_string();
+        let filename = opts["filename"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("iOS_Restore.ipsw")
+            .to_string();
+        let custom_dir = opts["downloadDir"].as_str().unwrap_or("").trim().to_string();
+        if url.is_empty() {
+            self.finish_job(false, "下载参数缺失", Some("未提供镜像下载地址".into()), None);
+            return (false, "未提供镜像下载地址".into());
+        }
+        spawn_guarded_job(move |me| {
+            let dl_dir = if !custom_dir.is_empty() {
+                PathBuf::from(&custom_dir)
+            } else {
+                installer_work_dir().join("downloads")
+            };
+            if let Err(e) = fs::create_dir_all(&dl_dir) {
+                me.finish_job(false, "创建下载目录失败", Some(e.to_string()), None);
+                return;
+            }
+            let dest = dl_dir.join(&filename);
+            if dest.is_file() {
+                let sz = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                me.update_download_progress(format!("已下载 {filename}"), sz, sz, 0, &dest);
+                me.push_log("info", format!("复用已下载镜像: {}", dest.display()));
+                me.finish_job(
+                    true,
+                    "镜像已就绪",
+                    None,
+                    Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": sz })),
+                );
+                return;
+            }
+            me.push_log("info", format!("开始下载 {url} -> {}", dest.display()));
+            match me.download_file_streaming(&url, &dest) {
+                Ok(total) => {
+                    me.push_log("info", format!("下载完成: {} ({total} bytes)", dest.display()));
+                    me.finish_job(
+                        true,
+                        "下载完成",
+                        None,
+                        Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": total })),
+                    );
+                }
+                Err(e) if e == "CANCELLED" => {
+                    me.push_log("warn", "已取消下载（断点已保留，下次可继续下载）");
+                    me.finish_job(false, "已取消下载", Some("已取消下载".into()), None);
+                }
+                Err(e) => {
+                    me.push_log("error", format!("下载失败: {e}"));
+                    me.finish_job(false, "下载失败", Some(e), None);
+                }
+            }
+        });
+        (true, "已开始下载 iOS 镜像".into())
+    }
+
+    pub fn cancel_download(&self) -> (bool, String) {
+        self.download_cancel.store(true, Ordering::SeqCst);
+        (true, "正在取消下载...".into())
+    }
+
+    fn download_file_streaming(&self, url: &str, dest: &Path) -> std::result::Result<u64, String> {
+        use std::io::{Read as _, Write as _};
         let partial = dest.with_extension("ipsw.partial");
-        let output = Command::new("curl")
-            .args([
-                "--location",
-                "--fail",
-                "--continue-at",
-                "-",
-                "--silent",
-                "--show-error",
-                "-o",
-            ])
-            .arg(&partial)
-            .arg(url)
-            .output()
-            .map_err(|e| format!("无法启动 curl 下载: {e}"))?;
-        if !output.status.success() {
+        let existing = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder().tls_config(tls).build().into();
+
+        let mut req = agent.get(url);
+        if existing > 0 {
+            req = req.header("Range", &format!("bytes={existing}-"));
+        }
+        let resp = req.call().map_err(|e| format!("连接下载服务器失败: {e}"))?;
+        let status = resp.status().as_u16();
+        let (mut downloaded, total, append) = if status == 206 {
+            let total = resp
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.rsplit('/').next())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            (existing, total, true)
+        } else {
+            let total = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            (0u64, total, false)
+        };
+
+        let mut file = if append {
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&partial)
+                .map_err(|e| format!("打开续传文件失败: {e}"))?
+        } else {
+            fs::File::create(&partial).map_err(|e| format!("创建下载文件失败: {e}"))?
+        };
+
+        let fname = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("iOS 镜像");
+        let stage_label = format!("正在下载 {fname}...");
+        self.update_download_progress(&stage_label, downloaded, total, 0, dest);
+
+        let mut reader = resp.into_body().into_reader();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_tick = std::time::Instant::now();
+        let mut bytes_since_tick = 0u64;
+        let mut smoothed_speed = 0u64;
+
+        loop {
+            if self.download_cancel.load(Ordering::Relaxed) {
+                let _ = file.flush();
+                return Err("CANCELLED".into());
+            }
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("网络读取中断（断点已保留，可重试续传）: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("写入本地磁盘失败: {e}"))?;
+            downloaded += n as u64;
+            bytes_since_tick += n as u64;
+
+            let dt = last_tick.elapsed().as_secs_f64();
+            if dt >= 0.25 {
+                let inst_speed = (bytes_since_tick as f64 / dt) as u64;
+                smoothed_speed = if smoothed_speed == 0 {
+                    inst_speed
+                } else {
+                    (smoothed_speed * 3 + inst_speed) / 4
+                };
+                self.update_download_progress(&stage_label, downloaded, total, smoothed_speed, dest);
+                last_tick = std::time::Instant::now();
+                bytes_since_tick = 0;
+            }
+        }
+
+        file.flush().map_err(|e| format!("刷盘失败: {e}"))?;
+        drop(file);
+        if total > 0 && downloaded < total {
             return Err(format!(
-                "下载失败: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                "下载未完成（已接收 {downloaded} / {total} 字节），请点击继续下载"
             ));
         }
         fs::rename(&partial, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
-        Ok(())
+        let final_total = total.max(downloaded);
+        self.update_download_progress("下载完成", final_total, final_total, 0, dest);
+        Ok(final_total)
+    }
+
+    fn download_file_with_curl(&self, url: &str, dest: &Path) -> std::result::Result<(), String> {
+        self.download_file_streaming(url, dest).map(|_| ())
     }
 }
 

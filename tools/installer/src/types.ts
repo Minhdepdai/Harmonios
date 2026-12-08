@@ -1,4 +1,10 @@
-export type InstallerStep = "device" | "environment" | "firmware" | "runtime" | "install";
+export type InstallerStep =
+  | "device"
+  | "environment"
+  | "download"
+  | "firmware"
+  | "runtime"
+  | "install";
 export type InstallerTabId = "setup" | "apps" | "firmware" | "signing";
 
 export interface FirmwareCatalogItem {
@@ -11,6 +17,10 @@ export interface FirmwareCatalogItem {
   recommended: boolean;
   ipswUrl: string;
   filename: string;
+  downloadDir?: string;
+  targetPath?: string;
+  downloadedBytes?: number;
+  partialBytes?: number;
   localCacheReady: boolean;
   localDataPackReady: boolean;
   /** libhm_ioscache.so already generated from an iOS image on this computer */
@@ -32,6 +42,10 @@ export function createDemoFirmwareCatalog(): FirmwareCatalogItem[] {
       ipswUrl:
         "https://updates.cdn-apple.com/2026FallFCS/5a9846a4-a676-4a3a-baa3-e8aa88bbe6bc/iPhone14,8_27.0_24A437_Restore.ipsw",
       filename: "iPhone14,8_27.0_24A437_Restore.ipsw",
+      downloadDir: "~/.harmonios-installer/downloads",
+      targetPath: "~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw",
+      downloadedBytes: 0,
+      partialBytes: 0,
       localCacheReady: true,
       localDataPackReady: true,
       downloadedPath: null,
@@ -225,6 +239,10 @@ export interface JobStatus {
   succeeded: boolean | null;
   error: string | null;
   result: unknown;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  speedBytesPerSec?: number;
+  downloadPath?: string | null;
   logs: JobLogLine[];
 }
 

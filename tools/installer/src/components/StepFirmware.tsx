@@ -1,6 +1,5 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { Button, Progress } from "nsh/base";
-import { Icon } from "../icons";
+import { Progress } from "nsh/base";
 import type { FirmwareCatalogItem, IpswSummary, JobStatus } from "../types";
 import { GAppear, GBadge, GButton, colors } from "../ui";
 
@@ -8,65 +7,101 @@ export interface StepFirmwareProps {
   catalog: () => FirmwareCatalogItem[];
   selectedLocalIpsw: () => IpswSummary | null;
   job: () => JobStatus;
-  onSelectCatalogItem: (item: FirmwareCatalogItem) => void;
-  onPickLocalFirmware: () => void;
-  onDropLocalFirmware: (path: string) => void;
-  onSkipToInstall: () => void;
+  onGenerateFromCatalog: (item: FirmwareCatalogItem) => void;
+  onGenerateFromLocal: (path: string) => void;
+  onBackToDownload: () => void;
+  onSkipToRuntime: () => void;
   canSkip: () => boolean;
 }
 
 export function StepFirmware(props: StepFirmwareProps) {
-  const dragging = signal(false);
   const showLogs = signal(false);
 
   const isWorking = () =>
     props.job().running &&
-    (props.job().kind === "install-firmware" ||
-      props.job().kind === "download-ipsw" ||
-      props.job().kind === "extract-firmware");
+    (props.job().kind === "install-firmware" || props.job().kind === "extract-firmware");
+
+  const hasReadyImage = (fw: FirmwareCatalogItem) =>
+    Boolean(fw.downloadedPath || fw.localCacheReady);
 
   return (
     <Scroll class="flex-1 bg-background" contentClass="items-center px-6 py-8">
-      <View
-        class="w-full max-w-[600px] gap-6"
-        onFileDragEnter={() => dragging.set(true)}
-        onFileDragLeave={() => dragging.set(false)}
-        onFileDrop={(e) => {
-          dragging.set(false);
-          const first = e.uris?.[0];
-          if (first) props.onDropLocalFirmware(first);
-        }}
-      >
+      <View class="w-full max-w-[600px] gap-6">
         <GAppear index={0}>
-          <View class="gap-1">
-            <Text class="text-2xl font-bold text-foreground">下载或选择 iOS 镜像</Text>
-            <Text class="text-sm text-muted-foreground">
-              在本机处理镜像，不会改动手机。完成后进入「安装环境」，按顺序先装 ioscache、再装运行时。
-            </Text>
-            <View class="gap-0.5 pt-1">
-              <Text class="text-xs text-muted-foreground">
-                ① 下载 / 读取镜像，提取 dyld_shared_cache
+          <View class="flex-row items-start justify-between gap-3">
+            <View class="gap-1 flex-1">
+              <Text class="text-2xl font-bold text-foreground">生成 ioscache 系统缓存</Text>
+              <Text class="text-sm text-muted-foreground">
+                在本机解密并提取镜像中的 dyld_shared_cache，不会改动手机。完成后进入「安装环境」按顺序安装。
               </Text>
-              <Text class="text-xs text-muted-foreground">
-                ② 在本机生成 ioscache（iOS 系统框架缓存，约 2.5 GB）
-              </Text>
-              <Text class="text-xs text-muted-foreground">
-                ③ 生成系统数据包 cache-data.pack 并准备字体与界面资源
-              </Text>
+              <View class="gap-0.5 pt-1">
+                <Text class="text-xs text-muted-foreground">
+                  ① 解密并读取已下载 / 选定的 iOS 镜像，提取 dyld_shared_cache
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  ② 在本机生成 ioscache（iOS 系统框架缓存，约 2.5 GB）
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  ③ 生成系统数据包 cache-data.pack 并准备字体与界面资源
+                </Text>
+              </View>
             </View>
+            <GButton
+              testID="btn-back-to-download"
+              label="← 返回下载"
+              variant="ghost"
+              size="sm"
+              disabled={isWorking()}
+              onPress={props.onBackToDownload}
+            />
           </View>
         </GAppear>
 
+        {/* Selected local image from Step 3 */}
+        <If when={props.selectedLocalIpsw() !== null}>
+          <GAppear index={1}>
+            <View class="p-4 rounded-xl bg-inset border border-line gap-3">
+              <View class="flex-row items-center justify-between gap-3">
+                <View class="gap-1 flex-1">
+                  <View class="flex-row items-center gap-2">
+                    <Text class="text-sm font-semibold text-foreground">
+                      本地镜像：iOS {props.selectedLocalIpsw()?.productVersion} (
+                      {props.selectedLocalIpsw()?.buildVersion})
+                    </Text>
+                    <GBadge label="已就绪" tone="up" />
+                  </View>
+                  <Text class="text-[11px] text-muted-foreground font-mono">
+                    {props.selectedLocalIpsw()?.path}
+                  </Text>
+                </View>
+                <GButton
+                  testID="btn-build-local-ioscache"
+                  label={isWorking() ? "生成中..." : "生成 ioscache"}
+                  variant="primary"
+                  size="sm"
+                  disabled={isWorking()}
+                  onPress={() => {
+                    const p = props.selectedLocalIpsw()?.path;
+                    if (p) props.onGenerateFromLocal(p);
+                  }}
+                />
+              </View>
+            </View>
+          </GAppear>
+        </If>
+
+        {/* Catalog firmware ready for cache generation */}
         <GAppear index={1}>
           <View class="border-t border-line">
             <Each of={props.catalog()}>
               {(entry) => {
                 const fw = entry();
+                const ready = hasReadyImage(fw);
                 const actionLabel = fw.ioscacheReady
                   ? "重新生成 ioscache"
-                  : fw.localCacheReady || fw.downloadedPath
+                  : ready
                     ? "生成 ioscache"
-                    : "下载并生成 ioscache";
+                    : "去第 3 步下载";
                 return (
                   <View
                     testID={`firmware-item-${fw.id}`}
@@ -76,32 +111,47 @@ export function StepFirmware(props: StepFirmwareProps) {
                       paddingHorizontal: 4,
                       paddingVertical: 16,
                     }}
-                    class="flex-row items-center justify-between gap-4"
+                    class="gap-2"
                   >
-                    <View class="gap-1 flex-1">
-                      <View class="flex-row items-center gap-2">
-                        <Text class="text-base font-semibold text-foreground">{fw.title}</Text>
-                        <GBadge label={`Build ${fw.build}`} tone="neutral" />
-                        <If when={fw.recommended}>
-                          <GBadge label="推荐" tone="info" />
-                        </If>
-                        <If when={fw.ioscacheReady}>
-                          <GBadge label="ioscache 已生成" tone="up" />
-                        </If>
+                    <View class="flex-row items-center justify-between gap-4">
+                      <View class="gap-1 flex-1">
+                        <View class="flex-row items-center gap-2">
+                          <Text class="text-base font-semibold text-foreground">{fw.title}</Text>
+                          <GBadge label={`Build ${fw.build}`} tone="neutral" />
+                          <If when={fw.ioscacheReady}>
+                            <GBadge label="ioscache 已生成" tone="up" />
+                          </If>
+                          <If when={!fw.ioscacheReady && ready}>
+                            <GBadge label="镜像已就绪" tone="info" />
+                          </If>
+                          <If when={!fw.ioscacheReady && !ready}>
+                            <GBadge label="未下载镜像" tone="warn" />
+                          </If>
+                        </View>
+                        <Text class="text-xs text-muted-foreground">
+                          {fw.downloadedPath
+                            ? `镜像路径：${fw.downloadedPath}`
+                            : fw.localCacheReady
+                              ? "已检测到本机提取缓存，可直接生成 ioscache"
+                              : "尚未下载此镜像，请先在第 3 步「下载镜像」完成下载或选择本地文件"}
+                        </Text>
                       </View>
-                      <Text class="text-xs text-muted-foreground">
-                        {fw.device} · {fw.sizeLabel} · {fw.description}
-                      </Text>
-                    </View>
 
-                    <GButton
-                      testID={`btn-download-${fw.id}`}
-                      label={isWorking() ? "处理中..." : actionLabel}
-                      variant="primary"
-                      size="sm"
-                      disabled={isWorking()}
-                      onPress={() => props.onSelectCatalogItem(fw)}
-                    />
+                      <GButton
+                        testID={`btn-build-ioscache-${fw.id}`}
+                        label={isWorking() ? "生成中..." : actionLabel}
+                        variant={ready ? "primary" : "secondary"}
+                        size="sm"
+                        disabled={isWorking()}
+                        onPress={() => {
+                          if (ready) {
+                            props.onGenerateFromCatalog(fw);
+                          } else {
+                            props.onBackToDownload();
+                          }
+                        }}
+                      />
+                    </View>
                   </View>
                 );
               }}
@@ -109,50 +159,7 @@ export function StepFirmware(props: StepFirmwareProps) {
           </View>
         </GAppear>
 
-        {/* Others button -> opens native OS file browser */}
-        <GAppear index={2}>
-          <Button
-            testID="btn-firmware-others"
-            disabled={isWorking()}
-            onPress={props.onPickLocalFirmware}
-            style={{
-              paddingVertical: 14,
-              paddingHorizontal: 6,
-              backgroundColor: dragging() ? colors.inset : "transparent",
-              borderBottomWidth: 1,
-              borderBottomColor: dragging() ? colors.accent : colors.line,
-            }}
-            hoverStyle={{
-              backgroundColor: colors.inset,
-            }}
-          >
-            <View class="flex-row items-center justify-between w-full gap-3">
-              <View class="gap-0.5">
-                <Text class="text-sm font-medium text-foreground">
-                  Others（选择本地镜像文件…）
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  打开文件浏览器选择自己的 .ipsw 或 .dmg 镜像，或直接拖拽到窗口中
-                </Text>
-              </View>
-              <Icon name="chevron" size={16} tint={colors.muted} />
-            </View>
-          </Button>
-        </GAppear>
-
-        <If when={props.selectedLocalIpsw() !== null}>
-          <View class="px-3.5 py-2.5 rounded-lg bg-inset gap-0.5">
-            <Text class="text-xs font-medium text-foreground">
-              已选镜像：iOS {props.selectedLocalIpsw()?.productVersion} (
-              {props.selectedLocalIpsw()?.buildVersion})
-            </Text>
-            <Text class="text-[11px] text-muted-foreground font-mono">
-              {props.selectedLocalIpsw()?.path}
-            </Text>
-          </View>
-        </If>
-
-        {/* Progress feedback during download / convert / install / verify */}
+        {/* Progress feedback during decrypt / extract / ioscache generation */}
         <If when={isWorking() || (props.job().kind === "install-firmware" && props.job().error !== null)}>
           <View class="gap-2.5 pt-2 border-t border-line">
             <View class="flex-row items-center justify-between">
@@ -192,7 +199,7 @@ export function StepFirmware(props: StepFirmwareProps) {
               label="ioscache 已生成，下一步：安装环境 →"
               variant="primary"
               size="sm"
-              onPress={props.onSkipToInstall}
+              onPress={props.onSkipToRuntime}
             />
           </View>
         </If>
