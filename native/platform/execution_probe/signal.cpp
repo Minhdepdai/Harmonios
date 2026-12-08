@@ -392,10 +392,14 @@ int GuestBreakpointScope() noexcept
     return guestBreakpointScope.load(std::memory_order_relaxed);
 }
 
-bool TryFastGuestCacheDataFault(const siginfo_t *info) noexcept
+bool TryFastGuestCacheDataFault(const siginfo_t *info, const void *context) noexcept
 {
 #if defined(__OHOS__) && defined(__aarch64__)
     if (!info || info->si_code != SEGV_ACCERR || !activeProbe || !activeGuest) return false;
+    if (context && reinterpret_cast<uintptr_t>(info->si_addr) ==
+            static_cast<const ucontext_t *>(context)->uc_mcontext.pc) {
+        return false;
+    }
     const auto savedErrno = errno;
     const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
     errno = savedErrno;
@@ -517,7 +521,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         }
     }
 #endif
-    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info) {
+    bool isInstrFetchFault = false;
+#if defined(__aarch64__)
+    if (context && info && reinterpret_cast<uintptr_t>(info->si_addr) ==
+            static_cast<const ucontext_t *>(context)->uc_mcontext.pc) {
+        isInstrFetchFault = true;
+    }
+#endif
+    if ((number == SIGBUS || number == SIGSEGV) && activeProbe && activeGuest && info && !isInstrFetchFault) {
         const auto savedErrno = errno;
         const bool loaded = hm_cache_data_fault(activeGuest, reinterpret_cast<uintptr_t>(info->si_addr));
         errno = savedErrno;
@@ -854,9 +865,13 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                 uint32_t insn = 0;
                 if (activeGuest) hm_guest_copy_in(activeGuest, state.pc, reinterpret_cast<uint8_t *>(&insn), sizeof(insn));
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
-                    "ProbeSignal: signo=%{public}d, pc=0x%{public}llx, lr=0x%{public}llx, insn=0x%{public}08x",
+                    "ProbeSignal: signo=%{public}d, pc=0x%{public}llx, lr=0x%{public}llx, insn=0x%{public}08x, x16=%{public}lld a1=0x%{public}llx a2=0x%{public}llx a3=0x%{public}llx a4=0x%{public}llx a5=0x%{public}llx a6=0x%{public}llx a7=0x%{public}llx",
                     number, (unsigned long long)state.pc, (unsigned long long)state.regs[30],
-                    insn);
+                    insn, (long long)state.regs[16],
+                    (unsigned long long)state.regs[1], (unsigned long long)state.regs[2],
+                    (unsigned long long)state.regs[3], (unsigned long long)state.regs[4],
+                    (unsigned long long)state.regs[5], (unsigned long long)state.regs[6],
+                    (unsigned long long)state.regs[7]);
                 uiSnapshot.faultPc = state.pc;
                 uiSnapshot.faultLr = state.regs[30];
                 std::copy(std::begin(state.regs), std::end(state.regs), uiSnapshot.faultRegisters);

@@ -1576,6 +1576,55 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
     }
 
+    // Style UIAlertController's _UIDimmingKnockoutBackdropView with a crisp
+    // frosted rounded card (matching iOS alert sheet) because the native
+    // knockout backdrop renders completely transparent without backboardd.
+    if (delegateClass && std::strcmp(delegateClass, "_UIDimmingKnockoutBackdropView") == 0 &&
+            layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        using SetDouble = void (*)(void *, void *, double);
+        const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
+        const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
+        if (b.size.width > 40.0 && b.size.height > 20.0) {
+            const bool darkMode = IsLayerDarkMode(calls, layer);
+            WithoutLayerActions actions(calls);
+            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                setR(layer, calls.selector("setCornerRadius:"), 14.0);
+            if (calls.lookup(layer, "setCornerCurve:")) {
+                if (void *curve = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+                        const_cast<char *>("continuous"))) {
+                    calls.callObjects(layer, "setCornerCurve:", curve);
+                }
+            }
+            if (calls.lookup(layer, "setMasksToBounds:"))
+                calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+            if (!InstallGpuGlassSentinel(calls, layer, 14.0, 0 /* Frosted Blur */,
+                    darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f, darkMode ? 0.18f : 0.98f,
+                    darkMode ? 0.88f : 0.92f, darkMode, 0u)) {
+                const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+                if (void *bg = CreateSRGBColor(darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f,
+                        darkMode ? 0.18f : 0.98f, darkMode ? 0.94f : 0.96f)) {
+                    calls.callObjects(layer, "setBackgroundColor:", bg);
+                    if (rel) rel(bg);
+                }
+            }
+        }
+    }
+    if (delegateClass && std::strcmp(delegateClass, "_UIAlertControllerInterfaceActionGroupView") == 0 &&
+            layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
+        using GetDouble = double (*)(void *, void *);
+        using SetDouble = void (*)(void *, void *, double);
+        const auto getR = reinterpret_cast<GetDouble>(calls.lookup(layer, "cornerRadius"));
+        const double curR = getR ? getR(layer, calls.selector("cornerRadius")) : 0.0;
+        if (curR < 1.0) {
+            WithoutLayerActions actions(calls);
+            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                setR(layer, calls.selector("setCornerRadius:"), 14.0);
+            if (calls.lookup(layer, "setMasksToBounds:"))
+                calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+        }
+    }
+
     // Style _UIContextMenuListView with real GPU Liquid Glass (frosted backdrop
     // blur + specular rim + 26pt continuous corners) matching native iOS 26.
     if (delegateClass && std::strcmp(delegateClass, "_UIContextMenuListView") == 0 &&
@@ -2964,11 +3013,69 @@ void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
         "Hooked CALayer addAnimation:forKey: orig=0x%{public}llx", (unsigned long long)origAddr);
 }
 
+static std::atomic<void *> gOrigWindowMakeKeyAndVisibleImp {nullptr};
+
+void GuardWindowMakeKeyAndVisible(void *self, void *cmd)
+{
+    GuestX18Guard x18Guard;
+    void *orig = gOrigWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire);
+    if (self) {
+        GuestSceneCalls calls;
+        const char *wCls = calls.getClassName(calls.getObjectClass(self));
+        const bool isSystemWin = wCls && (std::strstr(wCls, "Keyboard") != nullptr ||
+            std::strstr(wCls, "TextEffects") != nullptr ||
+            std::strstr(wCls, "Snapshot") != nullptr ||
+            std::strstr(wCls, "StatusBar") != nullptr);
+        if (!isSystemWin) {
+            void *curScene = calls.lookup(self, "windowScene") ? calls.callObject(self, "windowScene") : nullptr;
+            auto *mainWin = reinterpret_cast<void *>(CurrentSession().g_establishedWindow.load(std::memory_order_acquire));
+            void *scene = (mainWin && calls.lookup(mainWin, "windowScene"))
+                ? calls.callObject(mainWin, "windowScene") : nullptr;
+            if (!curScene && scene && calls.lookup(self, "setWindowScene:")) {
+                calls.callObjects(self, "setWindowScene:", scene);
+                curScene = scene;
+            }
+            void *wLayer = calls.callObject(self, "layer");
+            void *supLayer = wLayer ? calls.callObject(wLayer, "superlayer") : nullptr;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "makeKeyAndVisible win=%{public}p class=%{public}s scene=%{public}p supLayer=%{public}p",
+                self, wCls ? wCls : "?", curScene, supLayer);
+        }
+    }
+    if (orig) {
+        SyncCurrentGuestX18();
+        reinterpret_cast<void (*)(void *, void *)>(orig)(self, cmd);
+    }
+}
+
+void EnsureWindowMakeKeyAndVisibleHook(GuestSceneCalls &calls)
+{
+    if (gOrigWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
+    void *cls = calls.getClass("UIWindow");
+    if (!cls) return;
+    using GetMethodFn = void *(*)(void *, void *);
+    using GetImpFn = void *(*)(void *);
+    using SetImpFn = void *(*)(void *, void *);
+    const auto getMethod = reinterpret_cast<GetMethodFn>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
+    const auto getImp = reinterpret_cast<GetImpFn>(GuestObjcRuntimeSymbol("_method_getImplementation"));
+    const auto setImp = reinterpret_cast<SetImpFn>(GuestObjcRuntimeSymbol("_method_setImplementation"));
+    if (!getMethod || !getImp || !setImp) return;
+    void *method = getMethod(cls, calls.selector("makeKeyAndVisible"));
+    if (!method) return;
+    const uint64_t origAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
+    if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardWindowMakeKeyAndVisible)) return;
+    gOrigWindowMakeKeyAndVisibleImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
+    setImp(method, reinterpret_cast<void *>(&GuardWindowMakeKeyAndVisible));
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+        "Hooked UIWindow makeKeyAndVisible orig=0x%{public}llx", (unsigned long long)origAddr);
+}
+
 void ResetAnimHookIfSessionChanged(uint64_t cacheBase)
 {
     if (gAnimHook.cacheBase == cacheBase) return;
     gAnimHook = {};
     gAnimHook.cacheBase = cacheBase;
+    gOrigWindowMakeKeyAndVisibleImp.store(nullptr, std::memory_order_release);
 }
 
 void GuardAnimationDidStop(void *self, void *selector, void *anim, bool finished)
@@ -3399,6 +3506,182 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // ___windowForView resolves window != nil for dynamically inserted subviews.
     void *layer = windowLayer ? windowLayer : viewLayer;
     if (!layer) return false;
+    // Temporarily composite visible overlay UIWindows (e.g. DLAVAlertView's
+    // _alertWindow, SWActionSheetWindow, or alert-level windows) and active
+    // inputAccessoryView (e.g. Filza's NewFolder bar docked above the keyboard)
+    // on top of the main window layer during walk + flush + CARenderer render,
+    // then restore immediately afterward.
+    struct ScopedOverlayWindows {
+        GuestSceneCalls &calls;
+        std::vector<void *> attachedLayers;
+        void *accLayer = nullptr;
+        void *accOrigSuper = nullptr;
+        hm::graphics::CGPoint accOrigPos {};
+        bool accRestoredPos = false;
+        ScopedOverlayWindows(GuestSceneCalls &c, void *mainWin, void *mainLayer) : calls(c) {
+            void *appCls = calls.getClass("UIApplication");
+            void *app = appCls ? calls.callObject(appCls, "sharedApplication") : nullptr;
+            void *scene = calls.lookup(mainWin, "windowScene") ? calls.callObject(mainWin, "windowScene") : nullptr;
+            std::vector<void *> candidates;
+            auto collect = [&](void *list) {
+                const unsigned long cnt = list ? calls.callCount(list, "count") : 0;
+                for (unsigned long i = 0; i < cnt; ++i) {
+                    void *w = calls.callObjects(list, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (!w || w == mainWin) continue;
+                    bool dup = false;
+                    for (void *existing : candidates) if (existing == w) { dup = true; break; }
+                    if (!dup) candidates.push_back(w);
+                }
+            };
+            if (scene && calls.lookup(scene, "windows")) collect(calls.callObject(scene, "windows"));
+            if (app && calls.lookup(app, "windows")) collect(calls.callObject(app, "windows"));
+            if (app && calls.lookup(app, "keyWindow")) {
+                if (void *kw = calls.callObject(app, "keyWindow")) {
+                    if (kw != mainWin) {
+                        bool dup = false;
+                        for (void *existing : candidates) if (existing == kw) { dup = true; break; }
+                        if (!dup) candidates.push_back(kw);
+                    }
+                }
+            }
+            using FloatFn = double (*)(void *, void *);
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            using GetPoint = hm::graphics::CGPoint (*)(void *, void *);
+            using SetPoint = void (*)(void *, void *, hm::graphics::CGPoint);
+
+            // Check for an active inputAccessoryView (e.g. Filza's NewFolder bar
+            // attached to a 0x0 UITextField) when UITextEffectsWindow is active.
+            void *textEffectsWin = nullptr;
+            for (void *cw : candidates) {
+                const char *cwCls = calls.getClassName(calls.getObjectClass(cw));
+                if (cwCls && std::strstr(cwCls, "TextEffects") != nullptr &&
+                        (!calls.lookup(cw, "isHidden") || !calls.callCount(cw, "isHidden"))) {
+                    textEffectsWin = cw;
+                    break;
+                }
+            }
+            if (textEffectsWin) {
+                void *firstResp = calls.lookup(mainWin, "firstResponder")
+                    ? calls.callObject(mainWin, "firstResponder") : nullptr;
+                if (!firstResp && calls.lookup(textEffectsWin, "firstResponder")) {
+                    firstResp = calls.callObject(textEffectsWin, "firstResponder");
+                }
+                void *accView = (firstResp && calls.lookup(firstResp, "inputAccessoryView"))
+                    ? calls.callObject(firstResp, "inputAccessoryView") : nullptr;
+                if (!accView && firstResp && calls.lookup(firstResp, "superview")) {
+                    void *cur = firstResp;
+                    for (int d = 0; cur && d < 12; ++d) {
+                        void *sv = calls.callObject(cur, "superview");
+                        if (!sv) break;
+                        const char *svCls = calls.getClassName(calls.getObjectClass(sv));
+                        if (svCls && std::strstr(svCls, "UIInputSetHostView") != nullptr) {
+                            accView = cur;
+                            break;
+                        }
+                        cur = sv;
+                    }
+                }
+                if (accView && (!calls.lookup(accView, "isHidden") || !calls.callCount(accView, "isHidden"))) {
+                    if (calls.lookup(accView, "layoutIfNeeded")) calls.callObject(accView, "layoutIfNeeded");
+                    void *al = calls.callObject(accView, "layer");
+                    const auto getB = al ? reinterpret_cast<GetRect>(calls.lookup(al, "bounds")) : nullptr;
+                    const auto ab = getB ? getB(al, calls.selector("bounds")) : hm::graphics::CGRect{};
+                    const auto getMB = reinterpret_cast<GetRect>(calls.lookup(mainLayer, "bounds"));
+                    const auto mb = getMB ? getMB(mainLayer, calls.selector("bounds")) : hm::graphics::CGRect{};
+                    if (al && ab.size.width > 10.0 && ab.size.height > 10.0 && mb.size.height > 100.0) {
+                        accLayer = al;
+                        accOrigSuper = calls.callObject(al, "superlayer");
+                        const auto getPos = reinterpret_cast<GetPoint>(calls.lookup(al, "position"));
+                        if (getPos) {
+                            accOrigPos = getPos(al, calls.selector("position"));
+                            accRestoredPos = true;
+                        }
+                        WithoutLayerActions actions(calls);
+                        if (accOrigSuper) calls.callObject(al, "removeFromSuperlayer");
+                        calls.callObjects(mainLayer, "addSublayer:", al);
+                        // Dock inputAccessoryView right above the HarmonyOS keyboard (~315pt).
+                        const double kbHeightPt = 315.0;
+                        const double targetY = std::max(100.0 + ab.size.height * 0.5,
+                            mb.size.height - kbHeightPt - ab.size.height * 0.5);
+                        if (const auto setPos = reinterpret_cast<SetPoint>(calls.lookup(al, "setPosition:"))) {
+                            setPos(al, calls.selector("setPosition:"), {mb.size.width * 0.5, targetY});
+                        }
+                        static std::atomic<unsigned> accLogs {0};
+                        if (accLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                            const char *aCls = calls.getClassName(calls.getObjectClass(accView));
+                            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                "Compositing inputAccessoryView=%{public}p cls=%{public}s size=%.0fx%.0f y=%.0f",
+                                accView, aCls ? aCls : "?", ab.size.width, ab.size.height, targetY);
+                        }
+                    }
+                }
+            }
+            if (candidates.empty()) return;
+            std::vector<std::pair<double, void *>> visibleOverlays;
+            for (void *w : candidates) {
+                if (calls.lookup(w, "isHidden") && calls.callCount(w, "isHidden")) continue;
+                const char *wCls = calls.getClassName(calls.getObjectClass(w));
+                if (wCls && (std::strstr(wCls, "Keyboard") != nullptr ||
+                        std::strstr(wCls, "TextEffects") != nullptr ||
+                        std::strstr(wCls, "Snapshot") != nullptr ||
+                        std::strstr(wCls, "StatusBar") != nullptr)) {
+                    continue;
+                }
+                if (calls.lookup(w, "alpha")) {
+                    const double a = reinterpret_cast<FloatFn>(calls.lookup(w, "alpha"))(w, calls.selector("alpha"));
+                    if (a < 0.01) continue;
+                }
+                void *wLayer = calls.callObject(w, "layer");
+                if (!wLayer || wLayer == mainLayer) continue;
+                if (calls.callObject(wLayer, "superlayer") != nullptr) continue;
+                const auto getB = reinterpret_cast<GetRect>(calls.lookup(wLayer, "bounds"));
+                const auto wb = getB ? getB(wLayer, calls.selector("bounds")) : hm::graphics::CGRect{};
+                if (wb.size.width < 1.0 || wb.size.height < 1.0) continue;
+                double lvl = 0.0;
+                if (calls.lookup(w, "windowLevel")) {
+                    lvl = reinterpret_cast<FloatFn>(calls.lookup(w, "windowLevel"))(w, calls.selector("windowLevel"));
+                }
+                visibleOverlays.push_back({lvl, w});
+            }
+            if (visibleOverlays.empty()) return;
+            std::stable_sort(visibleOverlays.begin(), visibleOverlays.end(),
+                [](const auto &a, const auto &b) { return a.first < b.first; });
+            WithoutLayerActions actions(calls);
+            for (const auto &[lvl, w] : visibleOverlays) {
+                if (calls.lookup(w, "layoutIfNeeded")) calls.callObject(w, "layoutIfNeeded");
+                void *wLayer = calls.callObject(w, "layer");
+                if (!wLayer || calls.callObject(wLayer, "superlayer") != nullptr) continue;
+                calls.callObjects(mainLayer, "addSublayer:", wLayer);
+                attachedLayers.push_back(wLayer);
+                static std::atomic<unsigned> ovLogs {0};
+                if (ovLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    const char *wCls = calls.getClassName(calls.getObjectClass(w));
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                        "Compositing overlay window=%{public}p class=%{public}s level=%.1f",
+                        w, wCls ? wCls : "?", lvl);
+                }
+            }
+        }
+        ~ScopedOverlayWindows() {
+            if (attachedLayers.empty() && !accLayer) return;
+            WithoutLayerActions actions(calls);
+            for (void *wLayer : attachedLayers) {
+                calls.callObject(wLayer, "removeFromSuperlayer");
+            }
+            if (accLayer) {
+                calls.callObject(accLayer, "removeFromSuperlayer");
+                if (accRestoredPos) {
+                    using SetPoint = void (*)(void *, void *, hm::graphics::CGPoint);
+                    if (const auto setPos = reinterpret_cast<SetPoint>(calls.lookup(accLayer, "setPosition:"))) {
+                        setPos(accLayer, calls.selector("setPosition:"), accOrigPos);
+                    }
+                }
+                if (accOrigSuper) {
+                    calls.callObjects(accOrigSuper, "addSublayer:", accLayer);
+                }
+            }
+        }
+    } overlayWindows(*this, window, layer);
     const bool geometryChanged = session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel);
     const bool forcePresent = geometryChanged ||
         session.guestSurfaceNeedsPresent.load(std::memory_order_acquire);
@@ -3649,6 +3932,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     void *const selMask = selector("mask");
     ResetAnimHookIfSessionChanged(session.g_guestBegin);
     EnsureLayerAddAnimationHook(*this);
+    EnsureWindowMakeKeyAndVisibleHook(*this);
     double animMediaTime = 0.0;
     bool anyActiveFiniteAnimation = false;
     std::vector<ExpiredLayerAnimation> expiredAnimations;
@@ -3681,7 +3965,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const bool seenBefore = prevEarlyIt != lastWindowFrames.end();
         void *layerDelegate = nullptr;
         const char *delegateClass = nullptr;
-        if (!seenBefore || glassPresentGlobally || hasModernSwitch) {
+        if (!seenBefore || glassPresentGlobally || hasModernSwitch ||
+                std::strcmp(layerClass, "CABackdropLayer") == 0 ||
+                std::strcmp(layerClass, "CASDFLayer") == 0) {
             layerDelegate = callObjectFast(current, layerCls, selDelegate);
             delegateClass = layerDelegate ? getClassName(getObjectClass(layerDelegate)) : nullptr;
             inSwitch |= IsModernSwitch(delegateClass);

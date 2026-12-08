@@ -308,15 +308,73 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         void *boundResponder = phase == 0 ? nullptr : callObject(touch, "_responder");
         if (phase == 0) {
             void *scene = lookup(window, "windowScene") ? callObject(window, "windowScene") : nullptr;
-            void *winList = scene && lookup(scene, "windows") ? callObject(scene, "windows") : nullptr;
-            if (!winList && lookup(application, "windows")) {
-                winList = callObject(application, "windows");
-            }
-            const unsigned long winCount = winList ? callCount(winList, "count") : 0;
+            std::vector<void *> allWins;
+            auto appendWins = [&](void *list) {
+                const unsigned long cnt = list ? callCount(list, "count") : 0;
+                for (unsigned long i = 0; i < cnt; ++i) {
+                    void *w = callObjects(list, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (!w) continue;
+                    bool dup = false;
+                    for (void *e : allWins) if (e == w) { dup = true; break; }
+                    if (!dup) allWins.push_back(w);
+                }
+            };
+            if (scene && lookup(scene, "windows")) appendWins(callObject(scene, "windows"));
+            if (lookup(application, "windows")) appendWins(callObject(application, "windows"));
             using FloatFn = double (*)(void *, void *);
-            for (unsigned long idx = winCount; idx > 0; --idx) {
-                void *w = callObjects(winList, "objectAtIndexedSubscript:", reinterpret_cast<void *>(idx - 1));
+            std::stable_sort(allWins.begin(), allWins.end(), [&](void *a, void *b) {
+                const double la = lookup(a, "windowLevel")
+                    ? reinterpret_cast<FloatFn>(lookup(a, "windowLevel"))(a, selector("windowLevel")) : 0.0;
+                const double lb = lookup(b, "windowLevel")
+                    ? reinterpret_cast<FloatFn>(lookup(b, "windowLevel"))(b, selector("windowLevel")) : 0.0;
+                return la < lb;
+            });
+            const unsigned long winCount = allWins.size();
+            // Hit-test active inputAccessoryView docked above the HarmonyOS keyboard (~315pt)
+            // before falling through to the main window.
+            for (void *w : allWins) {
+                const char *wCls = w ? getClassName(getObjectClass(w)) : nullptr;
+                if (!wCls || std::strstr(wCls, "TextEffects") == nullptr) continue;
+                if (lookup(w, "isHidden") && callCount(w, "isHidden")) continue;
+                void *fr = lookup(window, "firstResponder") ? callObject(window, "firstResponder") : nullptr;
+                if (!fr && lookup(w, "firstResponder")) fr = callObject(w, "firstResponder");
+                void *acc = (fr && lookup(fr, "inputAccessoryView")) ? callObject(fr, "inputAccessoryView") : nullptr;
+                if (acc && (!lookup(acc, "isHidden") || !callCount(acc, "isHidden"))) {
+                    struct AccRect { double x, y, w, h; };
+                    using GetRect = AccRect (*)(void *, void *);
+                    const auto getB = reinterpret_cast<GetRect>(lookup(acc, "bounds"));
+                    const auto getWB = reinterpret_cast<GetRect>(lookup(window, "bounds"));
+                    const auto ab = getB ? getB(acc, selector("bounds")) : AccRect{};
+                    const auto wb = getWB ? getWB(window, selector("bounds")) : AccRect{};
+                    if (ab.w > 10.0 && ab.h > 10.0 && wb.h > 100.0) {
+                        const double accTop = std::max(100.0, wb.h - 315.0 - ab.h);
+                        const double accLeft = (wb.w - ab.w) * 0.5;
+                        if (touchX >= accLeft && touchX <= accLeft + ab.w &&
+                                touchY >= accTop && touchY <= accTop + ab.h) {
+                            void *accHitImp = lookup(acc, "hitTest:withEvent:");
+                            if (accHitImp) {
+                                void *hit = reinterpret_cast<HitTestFn>(accHitImp)(
+                                    acc, selector("hitTest:withEvent:"), touchX - accLeft, touchY - accTop, event);
+                                if (hit) {
+                                    activeWindow = lookup(acc, "window") && callObject(acc, "window")
+                                        ? callObject(acc, "window") : w;
+                                    targetView = hit;
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            for (unsigned long idx = winCount; !targetView && idx > 0; --idx) {
+                void *w = allWins[idx - 1];
                 if (!w) continue;
+                const char *wCls = getClassName(getObjectClass(w));
+                if (wCls && (std::strstr(wCls, "Keyboard") != nullptr ||
+                        std::strstr(wCls, "TextEffects") != nullptr ||
+                        std::strstr(wCls, "Snapshot") != nullptr)) {
+                    continue;
+                }
                 if (lookup(w, "isHidden") && callCount(w, "isHidden")) continue;
                 if (lookup(w, "isUserInteractionEnabled") && !callCount(w, "isUserInteractionEnabled")) continue;
                 if (lookup(w, "alpha")) {
@@ -332,7 +390,7 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
                     if (w != window) {
                         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosTouch",
                             "Topmost window hit: win=%{public}p class=%{public}s hit=%{public}p hitClass=%{public}s (winCount=%{public}lu)",
-                            w, getClassName(getObjectClass(w)), hit, getClassName(getObjectClass(hit)), winCount);
+                            w, wCls ? wCls : "?", hit, getClassName(getObjectClass(hit)), winCount);
                     }
                     break;
                 }

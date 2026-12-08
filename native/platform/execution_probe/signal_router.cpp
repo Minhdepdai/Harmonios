@@ -60,7 +60,7 @@ static_assert(decltype(publishedSegvRoute)::is_always_lock_free);
 
 void RouteSegv(int number, siginfo_t *info, void *context)
 {
-    if (TryFastGuestCacheDataFault(info)) return;
+    if (TryFastGuestCacheDataFault(info, context)) return;
     const auto &route = *publishedSegvRoute.load(std::memory_order_acquire);
     route.systemHandler(number, info, context);
 }

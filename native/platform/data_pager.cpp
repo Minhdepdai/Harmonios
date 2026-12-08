@@ -316,7 +316,6 @@ bool HmDataPager::Fault(uint64_t address) {
             lastConcurrentRetryPage = pageAddr;
             return true;
         }
-        lastConcurrentRetryPage = 0;
         return false;
     }
     lastConcurrentRetryPage = 0;

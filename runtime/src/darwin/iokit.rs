@@ -238,7 +238,7 @@ fn empty_reply(id: u32, local: u32) -> [u8; 44] {
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let id = (a[4] >> 32) as u32;
-    if !matches!(id, 2862 | 2865 | 2880 | 2881 | 2884 | 2816 | 2802 | 2806) {
+    if !matches!(id, 2862 | 2865 | 2866 | 2880 | 2881 | 2884 | 2816 | 2802 | 2806) {
         return None;
     }
     let remote = a[3] as u32;
@@ -258,7 +258,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (id == 2862 && a[5] as u32 > 2)
         || a[6] >> 32 != 0
         || a[7] != 0
-        || !(24..=if id == 2865 { 4096 } else { 512 }).contains(&size)
+        || !(24..=if matches!(id, 2865 | 2866) { 4096 } else { 512 }).contains(&size)
     {
         return None;
     }
@@ -270,7 +270,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(INVALID_DEST);
         }
     }
-    if matches!(id, 2862 | 2865) && !process.ports.has_send(remote) {
+    if matches!(id, 2862 | 2865 | 2866) && !process.ports.has_send(remote) {
         if !process.ports.acquire_send(remote) {
             return Some(INVALID_DEST);
         }
@@ -443,6 +443,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     return Some(0x10004008);
                 }
                 process.iokit_open_count.store(0x200, Ordering::Relaxed);
+                return Some(0);
+            }
+            if id == 2866 {
+                if size < 36 || word(request, 0)? & 0x7fff_ffff != 0x1513 {
+                    return None;
+                }
+                let bytes = status_reply(id, local, 0xe000_02c7);
+                if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
+                    return Some(0x10004008);
+                }
                 return Some(0);
             }
             if id == 2862 {
@@ -1097,6 +1107,41 @@ mod tests {
         memory[..60].copy_from_slice(&request);
         process.io_main_port.store(0, Ordering::Release);
         assert_eq!(message2(&process, &frame), None);
+    }
+
+    #[test]
+    fn io_connect_async_method_returns_iokit_unsupported() {
+        let mut memory = [0u8; 1024];
+        let (process, main, local, _) = setup(&mut memory);
+        memory.fill(0);
+        for (offset, value) in [
+            (0usize, 0x8000_1513u32),
+            (4, 152),
+            (8, main),
+            (12, local),
+            (16, 0),
+            (20, 2866),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (152u64 << 32) | 0x8000_1513,
+                ((local as u64) << 32) | main as u64,
+                2866u64 << 32,
+                ((local as u64) << 32) | 1,
+                4096,
+                0,
+            ],
+            result: [0; 2],
+            nzcv: 0,
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 20), Some(2966));
+        assert_eq!(word(&memory, 32), Some(0xe000_02c7));
     }
 
     #[test]
