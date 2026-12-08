@@ -998,8 +998,7 @@ impl InstallerBackend {
         }
         let target = target.to_string();
         let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
-        std::thread::spawn(move || {
-            let b = InstallerBackend::global();
+        spawn_guarded_job(move |b| {
             match b.run_setup_environment_job(&target, &opts) {
                 Ok(res) => b.finish_job(true, "基础环境安装完成", None, Some(res)),
                 Err(e) => {
@@ -1304,8 +1303,7 @@ impl InstallerBackend {
         }
         let target = target.to_string();
         let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
-        std::thread::spawn(move || {
-            let b = InstallerBackend::global();
+        spawn_guarded_job(move |b| {
             match b.run_install_package_job(&target, Path::new(&path_str), &opts) {
                 Ok(res) => b.finish_job(true, "应用安装完成", None, Some(res)),
                 Err(e) => {
@@ -2050,8 +2048,7 @@ impl InstallerBackend {
         }
         self.huawei_cancel.store(false, Ordering::Relaxed);
         let target = target.to_string();
-        std::thread::spawn(move || {
-            let b = InstallerBackend::global();
+        spawn_guarded_job(move |b| {
             match b.run_huawei_auto_sign_job(&target, force_relogin) {
                 Ok(res) => b.finish_job(true, "华为账号自动签名已就绪", None, Some(res)),
                 Err(e) => {
@@ -2423,8 +2420,7 @@ impl InstallerBackend {
         }
         let target = target.to_string();
         let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
-        std::thread::spawn(move || {
-            let b = InstallerBackend::global();
+        spawn_guarded_job(move |b| {
             match b.run_install_firmware_job(&target, &opts) {
                 Ok(res) => b.finish_job(true, "iOS 镜像已处理，ioscache 已生成", None, Some(res)),
                 Err(e) => {
@@ -2508,27 +2504,36 @@ impl InstallerBackend {
                     if is_aea {
                         let dec_dmg = out_dir.join(sys_member.trim_end_matches(".aea"));
                         if !dec_dmg.is_file() {
-                            if let Some(ipsw_cli) = self.toolchain().ipsw_cli {
-                                self.update_job("解密 SystemOS AEA 镜像...", 55);
-                                let o = Command::new(&ipsw_cli)
-                                    .args(["fw", "aea"])
-                                    .arg(&extracted_member)
-                                    .args(["-o"])
-                                    .arg(&out_dir)
-                                    .output()
-                                    .map_err(|e| format!("运行 ipsw 解密失败: {e}"))?;
-                                if !o.status.success() {
-                                    return Err(format!(
-                                        "AEA 解密失败: {}",
-                                        String::from_utf8_lossy(&o.stderr).trim()
-                                    ));
-                                }
-                            } else if self.find_ios_cache_path().is_none() {
-                                return Err(
-                                    "该 IPSW 的 SystemOS 为 Apple AEA 加密格式；请安装 `ipsw` 工具（brew install blacktop/tap/ipsw）或直接选择已解密的 .dmg 文件。"
-                                        .into(),
-                                );
-                            }
+                            self.update_job("正在内置解密 SystemOS AEA 镜像（纯 Rust，无需外部工具）...", 52);
+                            self.push_log(
+                                "info",
+                                format!("正在解密 AEA 镜像: {} -> {}", extracted_member.display(), dec_dmg.display()),
+                            );
+                            let fcs_cache = installer_work_dir().join("fcs-keys");
+                            let bytes = crate::aea_decrypt::decrypt_aea_file(
+                                &extracted_member,
+                                &dec_dmg,
+                                &fcs_cache,
+                                |written, total| {
+                                    let pct = if total > 0 {
+                                        52 + ((written.saturating_mul(10)) / total).min(10) as u8
+                                    } else {
+                                        56
+                                    };
+                                    self.update_job(
+                                        format!(
+                                            "正在解密 SystemOS AEA 镜像 ({:.0} MB / {:.0} MB)...",
+                                            written as f64 / 1_048_576.0,
+                                            total as f64 / 1_048_576.0
+                                        ),
+                                        pct,
+                                    );
+                                },
+                            )?;
+                            self.push_log(
+                                "info",
+                                format!("AEA 解密完成：{:.1} MB -> {}", bytes as f64 / 1_048_576.0, dec_dmg.display()),
+                            );
                         }
                         if dec_dmg.is_file() {
                             self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 62);
@@ -2541,11 +2546,50 @@ impl InstallerBackend {
                         dmg_for_setup = Some(extracted_member.to_string_lossy().into_owned());
                     }
                 }
+            } else if ext == "aea" {
+                let out_dir = installer_work_dir().join("firmware-extracted");
+                fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+                let stem = src
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("SystemOS.dmg.aea")
+                    .trim_end_matches(".aea");
+                let dec_dmg = out_dir.join(stem);
+                if !dec_dmg.is_file() {
+                    self.update_job("正在内置解密 AEA 镜像（纯 Rust）...", 52);
+                    let fcs_cache = installer_work_dir().join("fcs-keys");
+                    let bytes = crate::aea_decrypt::decrypt_aea_file(src, &dec_dmg, &fcs_cache, |written, total| {
+                        let pct = if total > 0 {
+                            52 + ((written.saturating_mul(10)) / total).min(10) as u8
+                        } else {
+                            56
+                        };
+                        self.update_job(
+                            format!(
+                                "正在解密 AEA 镜像 ({:.0} MB / {:.0} MB)...",
+                                written as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0
+                            ),
+                            pct,
+                        );
+                    })?;
+                    self.push_log("info", format!("AEA 解密完成：{:.1} MB", bytes as f64 / 1_048_576.0));
+                }
+                self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 62);
+                let extracted = extract_cache_from_dmg_no_hdiutil(&dec_dmg, &out_dir)?;
+                self.push_log("info", format!("从解密后的 DMG 提取了 {} 个缓存文件", extracted.len()));
+                dmg_for_setup = Some(dec_dmg.to_string_lossy().into_owned());
             } else if ext == "dmg" {
                 let out_dir = installer_work_dir().join("firmware-extracted");
                 fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
                 self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 55);
-                let extracted = extract_cache_from_dmg_no_hdiutil(src, &out_dir)?;
+                let extracted = extract_cache_from_dmg_no_hdiutil(src, &out_dir).map_err(|e| {
+                    if e.contains("no dyld shared cache") {
+                        "该 .dmg 不包含 dyld_shared_cache（可能是 RamDisk 镜像）。请直接选择完整的 .ipsw 文件，或已解密的 SystemOS .dmg。".to_string()
+                    } else {
+                        e
+                    }
+                })?;
                 self.push_log("info", format!("从 DMG 提取了 {} 个缓存文件", extracted.len()));
                 dmg_for_setup = Some(src.to_string_lossy().into_owned());
             }
@@ -2610,6 +2654,28 @@ impl InstallerBackend {
         fs::rename(&partial, dest).map_err(|e| format!("保存下载文件失败: {e}"))?;
         Ok(())
     }
+}
+
+/// Run a background job thread with a panic catch-all so an unexpected panic
+/// never leaves `job.running == true` frozen forever in the UI.
+fn spawn_guarded_job<F>(f: F)
+where
+    F: FnOnce(&'static InstallerBackend) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let b = InstallerBackend::global();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(b))) {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "未知内部错误 (thread panicked)".to_string()
+            };
+            b.push_log("error", format!("后台任务异常终止: {msg}"));
+            b.finish_job(false, "后台任务异常中断", Some(msg), None);
+        }
+    });
 }
 
 /// Inputs for deciding which base packages one `hdc install` batch must contain.

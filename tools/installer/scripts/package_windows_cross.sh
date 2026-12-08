@@ -30,15 +30,30 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+# Auto-locate lld-link on macOS Homebrew if not already on PATH
+if ! command -v lld-link >/dev/null 2>&1; then
+  for cand in /opt/homebrew/opt/lld@20/bin /opt/homebrew/opt/lld/bin /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+    if [ -x "$cand/lld-link" ]; then
+      export PATH="$cand:$PATH"
+      break
+    fi
+  done
+fi
+
 TMP_TC=""
+CACHE_TC="$INSTALLER_DIR/.cache/win-toolchains"
 if [ -z "$TOOLCHAIN_DIR" ]; then
   EXISTING_ZIP="$OUT_DIR/Harmonios-Installer-${APP_VERSION}-windows-x64.zip"
-  if [ -f "$EXISTING_ZIP" ]; then
+  if [ -f "$CACHE_TC/hdc.exe" ] && [ -f "$CACHE_TC/libusb_shared.dll" ]; then
+    TOOLCHAIN_DIR="$CACHE_TC"
+  elif [ -f "$EXISTING_ZIP" ]; then
     TMP_TC="$(mktemp -d /tmp/hm-win-tc.XXXXXX)"
     unzip -q -j "$EXISTING_ZIP" \
       "Harmonios Installer/toolchains/hdc.exe" \
       "Harmonios Installer/toolchains/libusb_shared.dll" \
       -d "$TMP_TC"
+    mkdir -p "$CACHE_TC"
+    cp "$TMP_TC/hdc.exe" "$TMP_TC/libusb_shared.dll" "$CACHE_TC/"
     TOOLCHAIN_DIR="$TMP_TC"
   else
     echo "ERROR: pass --toolchain-dir containing hdc.exe, libusb_shared.dll" >&2
@@ -66,8 +81,8 @@ fi
 python3 "$SCRIPT_DIR/prepare_bundle_resources.py" "${PREP_ARGS[@]}"
 
 echo "==> [2/4] Cross-compiling Windows x64 bundle via nsh package (--target windows)..."
-rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+rm -rf "$OUT_DIR/nsh-out"
 ICON_PATH="$REPO_ROOT/docs/branding/guoyitong-icon.png"
 NSH_ARGS=(
   package

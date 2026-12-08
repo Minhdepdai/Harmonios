@@ -11,6 +11,7 @@
 //!   encryption & platform checks) and zero-`hvigorw`/zero-`clang` install
 //!   (pure-Rust ELF64 generator + template HAP repacker + `hap-sign-tool`)
 
+mod aea_decrypt;
 mod backend;
 mod huawei_sign;
 mod native_sign;

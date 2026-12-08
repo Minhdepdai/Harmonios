@@ -44,6 +44,14 @@ pub fn generate_aot_artifacts<P: AsRef<Path>>(
         }
     }
 
+    // 2b. Extract iOS launch splash screen (if defined by Info.plist / LaunchScreen.storyboardc)
+    let bundle_dir = out.join("bundle");
+    if bundle_dir.is_dir() {
+        if let Some(splash) = crate::splash::extract_splash_from_app_dir(&bundle_dir) {
+            let _ = crate::splash::write_splash_to_target_dir(out, &splash);
+        }
+    }
+
     // 3. Write manifest.json matching Harmonios Index.ets
     let manifest = TargetManifest {
         name: app.bundle_name.clone(),

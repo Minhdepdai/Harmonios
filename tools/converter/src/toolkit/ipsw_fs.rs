@@ -7,6 +7,7 @@
 
 use super::Result;
 use flate2::read::ZlibDecoder;
+pub use apfs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -63,10 +64,6 @@ pub const CACHE_SEARCH_DIRS: &[&str] = &[
     "System/Library/dyld",
 ];
 
-fn u16le(b: &[u8], off: usize) -> Result<u16> {
-    let s = b.get(off..off + 2).ok_or("truncated u16le")?;
-    Ok(u16::from_le_bytes(s.try_into().unwrap()))
-}
 fn u32le(b: &[u8], off: usize) -> Result<u32> {
     let s = b.get(off..off + 4).ok_or("truncated u32le")?;
     Ok(u32::from_le_bytes(s.try_into().unwrap()))
@@ -335,6 +332,8 @@ fn parse_udif_blkx(xml_bytes: &[u8]) -> Result<Vec<BlkxPartition>> {
 
 // ============================================================================
 // 2. Pure-Rust Read-Only APFS Container & Volume Reader (Zero `hdiutil`/`mount`)
+//    Backed by our vendored `apfs` crate with Sealed Volume (BTNODE_NOHEADER +
+//    root-relative child OID + physical FEXT tree) and `decmpfs` support.
 // ============================================================================
 
 /// Apple APFS GPT partition type GUID in mixed-endian GPT layout:
@@ -343,23 +342,66 @@ const APFS_GPT_GUID: [u8; 16] = [
     0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11, 0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
 ];
 
-const BTNODE_ROOT: u16 = 0x0001;
-const BTNODE_LEAF: u16 = 0x0002;
-const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
+/// `Read + Seek` adapter exposing an APFS container slice inside a `DiskImage`
+/// (raw partition, GPT disk image, or UDIF compressed `.dmg`) at `base_offset`.
+struct ContainerSlice {
+    image: DiskImage,
+    base_offset: u64,
+    len: u64,
+    pos: u64,
+}
 
-const APFS_OBJ_ID_MASK: u64 = 0x0fff_ffff_ffff_ffff;
-const APFS_OBJ_TYPE_SHIFT: u32 = 60;
-const APFS_TYPE_INODE: u8 = 3;
-const APFS_TYPE_FILE_EXTENT: u8 = 8;
-const APFS_TYPE_DIR_REC: u8 = 9;
-const APFS_ROOT_DIR_INO: u64 = 2;
+impl ContainerSlice {
+    fn new(image: DiskImage, base_offset: u64) -> Self {
+        let len = image.logical_size().saturating_sub(base_offset);
+        Self {
+            image,
+            base_offset,
+            len,
+            pos: 0,
+        }
+    }
+}
+
+impl Read for ContainerSlice {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (self.len - self.pos).min(buf.len() as u64) as usize;
+        let bytes = self
+            .image
+            .read_at(self.base_offset + self.pos, avail)
+            .map_err(std::io::Error::other)?;
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for ContainerSlice {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::Current(o) => self.pos as i128 + o as i128,
+            SeekFrom::End(o) => self.len as i128 + o as i128,
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of APFS container",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ApfsVolumeInfo {
     pub index: usize,
     pub name: String,
-    pub omap_paddr: u64,
-    pub root_tree_oid: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -371,293 +413,162 @@ pub struct ApfsDirEntry {
 }
 
 pub struct ApfsReader {
-    image: DiskImage,
-    container_offset: u64,
-    block_size: u64,
-    nx_omap_tree_paddr: u64,
-    volumes: Vec<ApfsVolumeInfo>,
+    volumes: Vec<apfs::ApfsVolume<ContainerSlice>>,
+    volume_infos: Vec<ApfsVolumeInfo>,
+}
+
+fn to_abs_apfs_path(rel_path: &str) -> String {
+    let trimmed = rel_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}")
+    }
 }
 
 impl ApfsReader {
     /// Open an APFS container inside a raw partition, GPT disk image, or UDIF `.dmg`.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut image = DiskImage::open(path)?;
-        let container_offset = find_apfs_container_offset(&mut image)?;
-        let nx_block = image.read_at(container_offset, 4096)?;
-        if nx_block.get(32..36) != Some(b"NXSB") {
-            return Err("APFS NXSB container superblock magic mismatch".into());
-        }
-        let block_size = u32le(&nx_block, 36)? as u64;
-        if !(4096..=65536).contains(&block_size) || !block_size.is_power_of_two() {
-            return Err(format!("unsupported APFS block size: {block_size}"));
-        }
-        let nx_omap_oid = u64le(&nx_block, 160)?;
-        let nx_omap_blk = read_apfs_block(&mut image, container_offset, block_size, nx_omap_oid)?;
-        let nx_omap_tree_paddr = u64le(&nx_omap_blk, 48)?;
+        let mut probe = DiskImage::open(path)?;
+        let container_offset = find_apfs_container_offset(&mut probe)?;
 
-        // Read volume OIDs at nx_fs_oid[100] (offset 184 in nx_superblock_t)
         let mut volumes = Vec::new();
-        for i in 0..100usize {
-            let vol_oid = u64le(&nx_block, 184 + i * 8)?;
-            if vol_oid == 0 {
-                break;
+        let mut volume_infos = Vec::new();
+        for vol_idx in 0..100usize {
+            let img = DiskImage::open(path)?;
+            let slice = ContainerSlice::new(img, container_offset);
+            match apfs::ApfsVolume::open_volume(slice, vol_idx) {
+                Ok(vol) => {
+                    volume_infos.push(ApfsVolumeInfo {
+                        index: vol_idx,
+                        name: vol.volume_info().name.clone(),
+                    });
+                    volumes.push(vol);
+                }
+                Err(apfs::ApfsError::NoVolume) => break,
+                Err(e) if vol_idx == 0 => {
+                    return Err(format!("open APFS volume 0 in {}: {e}", path.display()));
+                }
+                Err(_) => break,
             }
-            let Some(vol_paddr) = omap_lookup(
-                &mut image,
-                container_offset,
-                block_size,
-                nx_omap_tree_paddr,
-                vol_oid,
-            )?
-            else {
-                continue;
-            };
-            let vol_blk = read_apfs_block(&mut image, container_offset, block_size, vol_paddr)?;
-            if vol_blk.get(32..36) != Some(b"APSB") {
-                continue;
-            }
-            let vol_omap_oid = u64le(&vol_blk, 128)?;
-            let root_tree_oid = u64le(&vol_blk, 136)?;
-            let vol_omap_blk =
-                read_apfs_block(&mut image, container_offset, block_size, vol_omap_oid)?;
-            let vol_omap_tree_paddr = u64le(&vol_omap_blk, 48)?;
-
-            // Volume name at offset 704 (256 bytes, NUL-terminated UTF-8)
-            let name = vol_blk
-                .get(704..960)
-                .map(|s| {
-                    let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
-                    String::from_utf8_lossy(&s[..end]).into_owned()
-                })
-                .unwrap_or_default();
-
-            volumes.push(ApfsVolumeInfo {
-                index: i,
-                name,
-                omap_paddr: vol_omap_tree_paddr,
-                root_tree_oid,
-            });
         }
 
         if volumes.is_empty() {
             return Err("APFS container has no readable volumes".into());
         }
         Ok(Self {
-            image,
-            container_offset,
-            block_size,
-            nx_omap_tree_paddr,
             volumes,
+            volume_infos,
         })
     }
 
     pub fn volumes(&self) -> &[ApfsVolumeInfo] {
-        &self.volumes
+        &self.volume_infos
     }
 
-    /// List entries inside a directory inode of `vol_idx`.
-    pub fn list_dir_inode(&mut self, vol_idx: usize, parent_ino: u64) -> Result<Vec<ApfsDirEntry>> {
+    /// List directory entries at `rel_path` in `vol_idx`. Returns `Ok(None)` if not found.
+    pub fn list_dir(&mut self, vol_idx: usize, rel_path: &str) -> Result<Option<Vec<ApfsDirEntry>>> {
         let vol = self
             .volumes
-            .get(vol_idx)
-            .ok_or("APFS volume index out of range")?
-            .clone();
-        let records = collect_fs_records_for_oid(
-            &mut self.image,
-            self.container_offset,
-            self.block_size,
-            vol.omap_paddr,
-            vol.root_tree_oid,
-            parent_ino,
-            APFS_TYPE_DIR_REC,
-        )?;
-
-        let mut entries = Vec::new();
-        for (key, val) in records {
-            // j_drec_hashed_key_t: hdr(8) + name_len_and_hash(4) + name bytes
-            // j_drec_key_t (unhashed): hdr(8) + name_len(2) + name bytes
-            if key.len() < 12 || val.len() < 18 {
-                continue;
+            .get_mut(vol_idx)
+            .ok_or("APFS volume index out of range")?;
+        let abs = to_abs_apfs_path(rel_path);
+        match vol.list_directory(&abs) {
+            Ok(entries) => Ok(Some(
+                entries
+                    .into_iter()
+                    .map(|e| ApfsDirEntry {
+                        name: e.name,
+                        inode: e.oid,
+                        is_dir: e.kind == apfs::EntryKind::Directory,
+                        is_symlink: e.kind == apfs::EntryKind::Symlink,
+                    })
+                    .collect(),
+            )),
+            Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
+                Ok(None)
             }
-            let name_len = (u32le(&key, 8)? & 0x3ff) as usize;
-            let raw_name = if 12 + name_len <= key.len() {
-                &key[12..12 + name_len]
-            } else {
-                &key[12..]
-            };
-            let end = raw_name
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(raw_name.len());
-            let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
-            let file_id = u64le(&val, 0)?;
-            let flags = u16le(&val, 16)?;
-            let dtype = flags & 0x000f;
-            entries.push(ApfsDirEntry {
-                name,
-                inode: file_id,
-                is_dir: dtype == 4,     // DT_DIR
-                is_symlink: dtype == 10, // DT_LNK
-            });
+            Err(e) => Err(format!("APFS list_dir '{rel_path}': {e}")),
         }
-        Ok(entries)
-    }
-
-    /// Resolve a relative POSIX path (e.g. `System/Library/CoreServices/SystemVersion.plist`)
-    /// inside `vol_idx` and return its `(inode, is_dir)`.
-    pub fn resolve_path(&mut self, vol_idx: usize, rel_path: &str) -> Result<Option<(u64, bool)>> {
-        let mut cur_ino = APFS_ROOT_DIR_INO;
-        let mut is_dir = true;
-        for part in rel_path.split('/').filter(|p| !p.is_empty()) {
-            if !is_dir {
-                return Ok(None);
-            }
-            let entries = self.list_dir_inode(vol_idx, cur_ino)?;
-            let Some(hit) = entries.into_iter().find(|e| e.name == part) else {
-                return Ok(None);
-            };
-            cur_ino = hit.inode;
-            is_dir = hit.is_dir;
-        }
-        Ok(Some((cur_ino, is_dir)))
     }
 
     /// Read the full contents of a regular file at `rel_path` in `vol_idx`.
     pub fn read_file(&mut self, vol_idx: usize, rel_path: &str) -> Result<Option<Vec<u8>>> {
-        let Some((ino, is_dir)) = self.resolve_path(vol_idx, rel_path)? else {
-            return Ok(None);
-        };
-        if is_dir {
-            return Err(format!("APFS path is a directory: {rel_path}"));
-        }
-        let vol = self.volumes[vol_idx].clone();
-
-        // Read inode to get private_id (extent key OID) and logical file size
-        let inodes = collect_fs_records_for_oid(
-            &mut self.image,
-            self.container_offset,
-            self.block_size,
-            vol.omap_paddr,
-            vol.root_tree_oid,
-            ino,
-            APFS_TYPE_INODE,
-        )?;
-        let (_, ino_val) = inodes
-            .first()
-            .ok_or_else(|| format!("APFS inode {ino} missing for {rel_path}"))?;
-        if ino_val.len() < 92 {
-            return Err("truncated APFS inode value".into());
-        }
-        let private_id = u64le(ino_val, 8)?;
-        let logical_size = parse_inode_uncompressed_size(ino_val);
-
-        // Read extents keyed by private_id (or ino)
-        let mut extents = collect_fs_records_for_oid(
-            &mut self.image,
-            self.container_offset,
-            self.block_size,
-            vol.omap_paddr,
-            vol.root_tree_oid,
-            private_id,
-            APFS_TYPE_FILE_EXTENT,
-        )?;
-        if extents.is_empty() && private_id != ino {
-            extents = collect_fs_records_for_oid(
-                &mut self.image,
-                self.container_offset,
-                self.block_size,
-                vol.omap_paddr,
-                vol.root_tree_oid,
-                ino,
-                APFS_TYPE_FILE_EXTENT,
-            )?;
-        }
-
-        let mut max_end = 0u64;
-        let mut parsed = Vec::new();
-        for (k, v) in extents {
-            if k.len() < 16 || v.len() < 16 {
-                continue;
+        let vol = self
+            .volumes
+            .get_mut(vol_idx)
+            .ok_or("APFS volume index out of range")?;
+        let abs = to_abs_apfs_path(rel_path);
+        match vol.read_file(&abs) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
+                Ok(None)
             }
-            let logical_addr = u64le(&k, 8)?;
-            let len_and_flags = u64le(&v, 0)?;
-            let ext_len = len_and_flags & 0x00ff_ffff_ffff_ffff;
-            let phys_block = u64le(&v, 8)?;
-            max_end = max_end.max(logical_addr + ext_len);
-            parsed.push((logical_addr, ext_len, phys_block));
+            Err(e) => Err(format!("APFS read_file '{rel_path}': {e}")),
         }
+    }
 
-        let out_size = logical_size.unwrap_or(max_end) as usize;
-        let mut out = vec![0u8; out_size];
-        for (logical_addr, ext_len, phys_block) in parsed {
-            if phys_block == 0 || logical_addr as usize >= out.len() {
-                continue;
-            }
-            let copy_len = (ext_len as usize).min(out.len() - logical_addr as usize);
-            let phys_off = self.container_offset + phys_block * self.block_size;
-            let bytes = self.image.read_at(phys_off, copy_len)?;
-            out[logical_addr as usize..logical_addr as usize + copy_len].copy_from_slice(&bytes);
+    /// Stream a regular file at `rel_path` in `vol_idx` directly to `dest` on disk
+    /// (constant memory even for 1+ GB `dyld_shared_cache` subcaches).
+    pub fn extract_file_to_path(
+        &mut self,
+        vol_idx: usize,
+        rel_path: &str,
+        dest: &Path,
+    ) -> Result<bool> {
+        let vol = self
+            .volumes
+            .get_mut(vol_idx)
+            .ok_or("APFS volume index out of range")?;
+        let abs = to_abs_apfs_path(rel_path);
+        if !vol.exists(&abs).map_err(|e| format!("APFS exists '{rel_path}': {e}"))? {
+            return Ok(false);
         }
-        Ok(Some(out))
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::io::BufWriter::new(
+            File::create(dest).map_err(|e| format!("create {}: {e}", dest.display()))?,
+        );
+        match vol.read_file_to(&abs, &mut out) {
+            Ok(_) => Ok(true),
+            Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
+                let _ = std::fs::remove_file(dest);
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(dest);
+                Err(format!("APFS extract '{rel_path}': {e}"))
+            }
+        }
     }
 
     /// Recursively extract a directory tree from APFS into `dest_dir`.
     pub fn extract_tree(&mut self, vol_idx: usize, rel_root: &str, dest_dir: &Path) -> Result<usize> {
-        let Some((root_ino, is_dir)) = self.resolve_path(vol_idx, rel_root)? else {
+        let Some(root_entries) = self.list_dir(vol_idx, rel_root)? else {
             return Ok(0);
         };
-        if !is_dir {
-            return Err(format!("expected APFS directory: {rel_root}"));
-        }
         let mut count = 0usize;
-        let mut stack = vec![(root_ino, rel_root.to_string(), dest_dir.to_path_buf())];
-        while let Some((dir_ino, cur_rel, cur_dest)) = stack.pop() {
+        let mut stack = vec![(rel_root.to_string(), dest_dir.to_path_buf(), root_entries)];
+        while let Some((cur_rel, cur_dest, entries)) = stack.pop() {
             std::fs::create_dir_all(&cur_dest).map_err(|e| e.to_string())?;
-            for entry in self.list_dir_inode(vol_idx, dir_ino)? {
+            for entry in entries {
                 if entry.name == "." || entry.name == ".." || entry.is_symlink {
                     continue;
                 }
                 let child_rel = format!("{cur_rel}/{}", entry.name);
                 let child_dest = cur_dest.join(&entry.name);
                 if entry.is_dir {
-                    stack.push((entry.inode, child_rel, child_dest));
-                } else if let Some(bytes) = self.read_file(vol_idx, &child_rel)? {
-                    std::fs::write(&child_dest, bytes).map_err(|e| e.to_string())?;
+                    if let Some(sub) = self.list_dir(vol_idx, &child_rel)? {
+                        stack.push((child_rel, child_dest, sub));
+                    }
+                } else if self.extract_file_to_path(vol_idx, &child_rel, &child_dest)? {
                     count += 1;
                 }
             }
         }
         Ok(count)
     }
-
-    #[allow(dead_code)]
-    pub fn container_omap_tree(&self) -> u64 {
-        self.nx_omap_tree_paddr
-    }
-}
-
-fn parse_inode_uncompressed_size(ino_val: &[u8]) -> Option<u64> {
-    // Extended fields follow the 92-byte fixed j_inode_val_t header:
-    // xf_blob_t { u16 xf_num_exts; u16 xf_used_data; x_field_t[num_exts] }
-    if ino_val.len() < 96 {
-        return None;
-    }
-    let num_exts = u16le(ino_val, 92).ok()? as usize;
-    let table_end = 96 + num_exts * 4;
-    if table_end > ino_val.len() {
-        return None;
-    }
-    let mut data_off = table_end;
-    for i in 0..num_exts {
-        let x_type = ino_val[96 + i * 4];
-        let x_size = u16le(ino_val, 96 + i * 4 + 2).ok()? as usize;
-        if x_type == 8 && x_size >= 8 && data_off + 8 <= ino_val.len() {
-            // INO_EXT_TYPE_DSTREAM (8): j_dstream_t starts with u64 size
-            return u64le(ino_val, data_off).ok();
-        }
-        data_off += (x_size + 7) & !7;
-    }
-    None
 }
 
 fn find_apfs_container_offset(image: &mut DiskImage) -> Result<u64> {
@@ -688,176 +599,6 @@ fn find_apfs_container_offset(image: &mut DiskImage) -> Result<u64> {
         }
     }
     Err("no APFS container (NXSB or APFS GPT partition) found in image".into())
-}
-
-fn read_apfs_block(
-    image: &mut DiskImage,
-    container_offset: u64,
-    block_size: u64,
-    paddr: u64,
-) -> Result<Vec<u8>> {
-    image.read_at(container_offset + paddr * block_size, block_size as usize)
-}
-
-fn btree_entries(block: &[u8]) -> Result<(u16, Vec<(&[u8], &[u8])>)> {
-    if block.len() < 56 {
-        return Err("truncated APFS btree node".into());
-    }
-    let flags = u16le(block, 32)?;
-    let nkeys = u32le(block, 36)? as usize;
-    let toc_off = u16le(block, 40)? as usize;
-    let toc_len = u16le(block, 42)? as usize;
-    let is_root = flags & BTNODE_ROOT != 0;
-    let fixed_kv = flags & BTNODE_FIXED_KV_SIZE != 0;
-
-    let key_area_base = 56 + toc_off + toc_len;
-    let val_area_end = if is_root {
-        block.len().checked_sub(40).ok_or("truncated btree root info")?
-    } else {
-        block.len()
-    };
-
-    let mut out = Vec::with_capacity(nkeys);
-    let toc_base = 56 + toc_off;
-    for i in 0..nkeys {
-        let (k_off, k_len, v_off, v_len) = if fixed_kv {
-            let p = toc_base + i * 4;
-            let ko = u16le(block, p)? as usize;
-            let vo = u16le(block, p + 2)? as usize;
-            // Fixed sizes for omap nodes: key=16 bytes (oid+xid), val=16 (leaf) or 8 (internal)
-            let is_leaf = flags & BTNODE_LEAF != 0;
-            (ko, 16usize, vo, if is_leaf { 16usize } else { 8usize })
-        } else {
-            let p = toc_base + i * 8;
-            let ko = u16le(block, p)? as usize;
-            let kl = u16le(block, p + 2)? as usize;
-            let vo = u16le(block, p + 4)? as usize;
-            let vl = u16le(block, p + 6)? as usize;
-            (ko, kl, vo, vl)
-        };
-        let ks = key_area_base + k_off;
-        let ke = ks + k_len;
-        let vs = val_area_end.checked_sub(v_off).ok_or("btree val underflow")?;
-        let ve = vs + v_len;
-        if ke <= block.len() && ve <= block.len() {
-            out.push((&block[ks..ke], &block[vs..ve]));
-        }
-    }
-    Ok((flags, out))
-}
-
-fn omap_lookup(
-    image: &mut DiskImage,
-    container_offset: u64,
-    block_size: u64,
-    tree_paddr: u64,
-    target_oid: u64,
-) -> Result<Option<u64>> {
-    let mut cur_paddr = tree_paddr;
-    for _depth in 0..16 {
-        let blk = read_apfs_block(image, container_offset, block_size, cur_paddr)?;
-        let (flags, entries) = btree_entries(&blk)?;
-        let is_leaf = flags & BTNODE_LEAF != 0;
-        if is_leaf {
-            // Find highest xid matching target_oid
-            let mut best: Option<(u64, u64)> = None;
-            for (k, v) in entries {
-                if k.len() < 16 || v.len() < 16 {
-                    continue;
-                }
-                let oid = u64le(k, 0)?;
-                let xid = u64le(k, 8)?;
-                if oid == target_oid {
-                    let paddr = u64le(v, 8)?;
-                    if best.is_none_or(|(bx, _)| xid >= bx) {
-                        best = Some((xid, paddr));
-                    }
-                }
-            }
-            return Ok(best.map(|(_, p)| p));
-        } else {
-            // Internal node: pick last child whose key.oid <= target_oid
-            let mut chosen = None;
-            for (k, v) in entries {
-                if k.len() < 8 || v.len() < 8 {
-                    continue;
-                }
-                let oid = u64le(k, 0)?;
-                if oid <= target_oid {
-                    chosen = Some(u64le(v, 0)?);
-                } else {
-                    break;
-                }
-            }
-            match chosen {
-                Some(next) => cur_paddr = next,
-                None => return Ok(None),
-            }
-        }
-    }
-    Err("APFS omap B-tree exceeded max depth".into())
-}
-
-fn collect_fs_records_for_oid(
-    image: &mut DiskImage,
-    container_offset: u64,
-    block_size: u64,
-    vol_omap_paddr: u64,
-    node_oid: u64,
-    target_oid: u64,
-    target_type: u8,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut out = Vec::new();
-    let mut stack = vec![node_oid];
-    let mut visited = 0usize;
-
-    while let Some(oid) = stack.pop() {
-        visited += 1;
-        if visited > 4096 {
-            return Err("APFS catalog traversal limit exceeded".into());
-        }
-        let Some(paddr) = omap_lookup(image, container_offset, block_size, vol_omap_paddr, oid)?
-        else {
-            continue;
-        };
-        let blk = read_apfs_block(image, container_offset, block_size, paddr)?;
-        let (flags, entries) = btree_entries(&blk)?;
-        let is_leaf = flags & BTNODE_LEAF != 0;
-
-        if is_leaf {
-            for (k, v) in entries {
-                if k.len() < 8 {
-                    continue;
-                }
-                let hdr = u64le(k, 0)?;
-                let rec_oid = hdr & APFS_OBJ_ID_MASK;
-                let rec_type = (hdr >> APFS_OBJ_TYPE_SHIFT) as u8;
-                if rec_oid == target_oid && rec_type == target_type {
-                    out.push((k.to_vec(), v.to_vec()));
-                }
-            }
-        } else {
-            // Internal catalog node: descend into any child whose key range can contain target_oid
-            let mut keys_meta = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                if k.len() < 8 || v.len() < 8 {
-                    continue;
-                }
-                let hdr = u64le(k, 0)?;
-                let rec_oid = hdr & APFS_OBJ_ID_MASK;
-                let child_oid = u64le(v, 0)?;
-                keys_meta.push((rec_oid, child_oid));
-            }
-            for i in 0..keys_meta.len() {
-                let low = keys_meta[i].0;
-                let high = keys_meta.get(i + 1).map(|x| x.0).unwrap_or(u64::MAX);
-                if target_oid >= low && target_oid <= high {
-                    stack.push(keys_meta[i].1);
-                }
-            }
-        }
-    }
-    Ok(out)
 }
 
 // ============================================================================
@@ -1258,16 +999,12 @@ pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<B
 
     for vol_idx in 0..reader.volumes().len() {
         for &cache_dir in CACHE_SEARCH_DIRS {
-            if let Some((dir_ino, true)) = reader.resolve_path(vol_idx, cache_dir)? {
-                let entries = reader.list_dir_inode(vol_idx, dir_ino)?;
+            if let Some(entries) = reader.list_dir(vol_idx, cache_dir)? {
                 for entry in entries {
                     if !entry.is_dir && entry.name.starts_with("dyld_shared_cache_arm64e") {
                         let rel = format!("{cache_dir}/{}", entry.name);
-                        if let Some(bytes) = reader.read_file(vol_idx, &rel)? {
-                            let dest = out_dir.join("cache").join(&entry.name);
-                            std::fs::create_dir_all(dest.parent().unwrap())
-                                .map_err(|e| e.to_string())?;
-                            std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+                        let dest = out_dir.join("cache").join(&entry.name);
+                        if reader.extract_file_to_path(vol_idx, &rel, &dest)? {
                             extracted.insert(rel, dest);
                         }
                     }
@@ -1278,10 +1015,8 @@ pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<B
             if extracted.contains_key(rel) {
                 continue;
             }
-            if let Some(bytes) = reader.read_file(vol_idx, rel)? {
-                let dest = out_dir.join(rel);
-                std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-                std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+            let dest = out_dir.join(rel);
+            if reader.extract_file_to_path(vol_idx, rel, &dest)? {
                 extracted.insert(rel.into(), dest);
             }
         }
@@ -1317,8 +1052,22 @@ mod tests {
     /// one volume with `/usr/lib/dyld` = `b"SYNTHETIC_DYLD"` to verify our pure-Rust
     /// APFS B-tree + extent reader end-to-end without `hdiutil`.
     fn build_synthetic_apfs_image() -> Vec<u8> {
+        const BTNODE_ROOT: u16 = 0x0001;
+        const BTNODE_LEAF: u16 = 0x0002;
+        const BTNODE_FIXED_KV_SIZE: u16 = 0x0004;
+        const APFS_OBJ_TYPE_SHIFT: u32 = 60;
+        const APFS_TYPE_INODE: u8 = 3;
+        const APFS_TYPE_FILE_EXTENT: u8 = 8;
+        const APFS_TYPE_DIR_REC: u8 = 9;
+        const APFS_ROOT_DIR_INO: u64 = 2;
+
         let bs = 4096usize;
         let mut img = vec![0u8; bs * 8];
+        let stamp_cksum = |img: &mut [u8], paddr: usize| {
+            let b = &mut img[paddr * bs..(paddr + 1) * bs];
+            let cksum = apfs::fletcher::fletcher64(&b[8..]);
+            b[0..8].copy_from_slice(&cksum.to_le_bytes());
+        };
 
         // Helper to write a root leaf fixed-KV omap node at `paddr`
         let write_omap_leaf = |img: &mut [u8], paddr: usize, entries: &[(u64, u64)]| {
@@ -1330,6 +1079,10 @@ mod tests {
             b[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
             let key_base = 56 + toc_len;
             let val_end = bs - 40;
+            // btree_info_t at val_end: bt_node_size = 4096, bt_key_size = 16, bt_val_size = 16
+            b[val_end + 4..val_end + 8].copy_from_slice(&4096u32.to_le_bytes());
+            b[val_end + 8..val_end + 12].copy_from_slice(&16u32.to_le_bytes());
+            b[val_end + 12..val_end + 16].copy_from_slice(&16u32.to_le_bytes());
             for (i, &(oid, phys)) in entries.iter().enumerate() {
                 let k_off = i * 16;
                 let v_off = (i + 1) * 16;
@@ -1345,27 +1098,41 @@ mod tests {
         };
 
         // Block 0: NXSB superblock
+        img[24..28].copy_from_slice(&1u32.to_le_bytes()); // OBJECT_TYPE_NX_SUPERBLOCK
         img[32..36].copy_from_slice(b"NXSB");
         img[36..40].copy_from_slice(&4096u32.to_le_bytes());
+        img[40..48].copy_from_slice(&8u64.to_le_bytes()); // nx_block_count = 8
         img[160..168].copy_from_slice(&1u64.to_le_bytes()); // nx_omap_oid = block 1
+        img[180..184].copy_from_slice(&1u32.to_le_bytes()); // nx_max_file_systems = 1
         img[184..192].copy_from_slice(&100u64.to_le_bytes()); // nx_fs_oid[0] = 100
+        stamp_cksum(&mut img, 0);
 
         // Block 1: Container omap_phys_t -> tree at block 2
+        img[bs + 24..bs + 28].copy_from_slice(&0x0bu32.to_le_bytes()); // OBJECT_TYPE_OMAP
         img[bs + 48..bs + 56].copy_from_slice(&2u64.to_le_bytes());
+        stamp_cksum(&mut img, 1);
         // Block 2: Container omap B-tree: oid 100 -> block 3 (APSB)
+        img[2 * bs + 24..2 * bs + 28].copy_from_slice(&0x02u32.to_le_bytes()); // OBJECT_TYPE_BTREE
         write_omap_leaf(&mut img, 2, &[(100, 3)]);
+        stamp_cksum(&mut img, 2);
 
         // Block 3: APSB volume superblock
         let voff = 3 * bs;
+        img[voff + 24..voff + 28].copy_from_slice(&0x0du32.to_le_bytes()); // OBJECT_TYPE_FS
         img[voff + 32..voff + 36].copy_from_slice(b"APSB");
         img[voff + 128..voff + 136].copy_from_slice(&4u64.to_le_bytes()); // vol omap = block 4
         img[voff + 136..voff + 144].copy_from_slice(&200u64.to_le_bytes()); // root tree oid = 200
         img[voff + 704..voff + 712].copy_from_slice(b"SystemOS");
+        stamp_cksum(&mut img, 3);
 
         // Block 4: Volume omap_phys_t -> tree at block 5
+        img[4 * bs + 24..4 * bs + 28].copy_from_slice(&0x0bu32.to_le_bytes()); // OBJECT_TYPE_OMAP
         img[4 * bs + 48..4 * bs + 56].copy_from_slice(&5u64.to_le_bytes());
+        stamp_cksum(&mut img, 4);
         // Block 5: Volume omap B-tree: oid 200 -> block 6 (FS catalog leaf)
+        img[5 * bs + 24..5 * bs + 28].copy_from_slice(&0x02u32.to_le_bytes()); // OBJECT_TYPE_BTREE
         write_omap_leaf(&mut img, 5, &[(200, 6)]);
+        stamp_cksum(&mut img, 5);
 
         // Block 7: File payload for `/hello.txt`
         let payload = b"SYNTHETIC_APFS_OK";
@@ -1395,13 +1162,18 @@ mod tests {
             k.extend_from_slice(&hdr.to_le_bytes());
             let mut v = vec![0u8; 92];
             v[8..16].copy_from_slice(&10u64.to_le_bytes()); // private_id
-            // xf_blob_t: 1 ext, type=8 (DSTREAM), size=8, value=payload.len()
+            // mode = S_IFREG (0x8000) | 0o644 at offset 80
+            v[80..82].copy_from_slice(&(0x81a4u16).to_le_bytes());
+            // xf_blob_t: 1 ext, type=8 (DSTREAM), size=40, value=j_dstream_t{size=payload.len(), ...}
             v.extend_from_slice(&1u16.to_le_bytes());
-            v.extend_from_slice(&8u16.to_le_bytes());
+            v.extend_from_slice(&40u16.to_le_bytes());
             v.push(8); // INO_EXT_TYPE_DSTREAM
             v.push(0);
-            v.extend_from_slice(&8u16.to_le_bytes());
-            v.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            v.extend_from_slice(&40u16.to_le_bytes());
+            let mut dstream = [0u8; 40];
+            dstream[0..8].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            dstream[8..16].copy_from_slice(&4096u64.to_le_bytes());
+            v.extend_from_slice(&dstream);
             recs.push((k, v));
         }
         {
@@ -1423,6 +1195,7 @@ mod tests {
         b[42..44].copy_from_slice(&(toc_len as u16).to_le_bytes());
         let key_base = 56 + toc_len;
         let val_end = bs - 40;
+        b[val_end + 4..val_end + 8].copy_from_slice(&4096u32.to_le_bytes());
         let mut k_cur = 0usize;
         let mut v_cur = 0usize;
         for (i, (k, v)) in recs.iter().enumerate() {
@@ -1435,6 +1208,7 @@ mod tests {
             b[val_end - v_cur..val_end - v_cur + v.len()].copy_from_slice(v);
             k_cur += k.len();
         }
+        stamp_cksum(&mut img, 6);
         img
     }
 

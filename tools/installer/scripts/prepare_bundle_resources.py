@@ -282,6 +282,13 @@ def build_neutral_guest_shell(
                     abilities = mj_out["module"].get("abilities") or []
                     if abilities:
                         abilities[0]["name"] = neutral_ability
+                        # Strip source-app custom URL schemes / file-association skills
+                        abilities[0]["skills"] = [
+                            {
+                                "entities": ["entity.system.home"],
+                                "actions": ["ohos.want.action.home"],
+                            }
+                        ]
                     meta_val = json.dumps(
                         {
                             "abilityName": neutral_ability,

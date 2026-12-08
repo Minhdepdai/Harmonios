@@ -347,6 +347,9 @@ fn create_guest(target: &Path) -> Result<Value> {
     } else {
         None
     };
+    if let Some(splash) = crate::splash::extract_splash_from_app_dir(&target_raw.join("bundle")) {
+        crate::splash::write_splash_to_target_dir(&target_raw, &splash)?;
+    }
     for resource in ["sysroot", "probes"] {
         let source = root().join(format!("harmonios/src/main/resources/rawfile/{resource}"));
         if source.is_dir() {

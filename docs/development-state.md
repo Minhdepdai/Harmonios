@@ -1,3 +1,21 @@
+### 2026-12-08 磁盘清理（无 sudo 扫描 + 可重建产物清除，释放 90 GiB）
+
+工作区 `df` 复盘：`/System/Volumes/Data` 清理前 862Gi used / 12Gi avail（99%），清理后 779Gi used / 95Gi avail（90%）。**净释放约 90 GiB**，全部为可重建产物与缓存，无用户数据、无源码、无实验证据删除。
+
+1. **Cargo 构建产物（`cargo clean` / 手工删除 `target/`，合计约 45 GiB）**：
+   - `~/Development/crochet-projects/yarnlab/target`（**32.3 GiB**）、`~/Development/Harmonios/tools/installer/ext/harmonios-installer-native/target`（2.4 GiB）、`ticking-next/target`（3.7 GiB）、`Harmonios/runtime/target`（720 MiB）、`Harmonios/tools/converter/target`（630 MiB）；
+   - `Harmonios/tools/{installer,inspector}/target/{debug,runner}`（Deno 编译缓存与 native debug 产物，合计 17.5 GiB）、`Harmonios/tools/installer/target/x86_64-pc-windows-msvc`（Windows 交叉编译产物，2.3 GiB）、`Harmonios/artifacts/host-tools-target/debug`（3.0 GiB）。
+2. **hvigor / Flutter 构建产物**：`Harmonios{,stable}/ioscache/build`（6.9 GiB + 4.6 GiB）、`Harmonios{,stable}/hmruntime/build`、`Harmonios{,stable}/harmonios/build`、`ticking-projects/ticking/{build,.dart_tool}`、`ticking-server-java/build`。
+3. **工具链缓存**：`go clean -cache`、`npm cache clean --force`、`pnpm store prune`、`pip3 cache purge`、`rm -rf ~/Library/Caches/{vscode-cpptools,cargo-xwin,pnpm,pip,ms-playwright,Homebrew,Dia,Arc,@deepseek-aidsh-desktop-updater}`、`~/.cache/codex-runtimes/codex-runtime-install-*`、`~/.dartServer`、`~/Library/Caches/com.tencent.xinWeChat/org.sparkle-project.Sparkle`（1.9 GiB，旧版 .app + .dmg）、`~/.bun/install/cache`、`~/.vscode-server/cli/servers/` 中除最新外的两个旧 Stable 版本。
+4. **Xcode**：`~/Library/Developer/Xcode/DerivedData/*`。
+5. **重复产物**：`Harmonios/artifacts/springboard-firmware/cache-shards-project/ioscache_shards_experiment/libs`（4.2 GiB）——已逐文件比对确认与 `deliverables/ioscache_shards_experiment-default-signed.hsp` 内 `libs/arm64-v8a/` 三个分片**字节数完全一致**（1,575,977,864 / 1,573,569,416 / 1,309,000,584 B），故仅删工作副本、保留已签名交付件。
+
+**恢复方式**：上述路径全部由 `cargo build` / `hvigorw` / `flutter pub get` / `npm install` 自动重建，无需人工恢复。已验证 `go1.26.3`、`node v26.14.0`、`npm 11.21.3`、`pnpm 12.4.2`、`cargo/rustc 1.98.1`、`flutter 3.47.7 (Dart 3.13.5)` 全部仍可用（Flutter 缓存已自动重建）。
+
+**未清理（需用户确认，均非可重建产物）**：`~/Parallels/Windows 11.pvm`（83 GiB，suspended；`prlctl` 27.0.0 无 compact 子命令，需在 Parallels GUI 内压缩）、`~/Parallels/Fedora Linux.pvm`（16 GiB）、`~/Desktop/SD_backup`（10 GiB，Switch 刷机备份）、`~/Downloads/Seedance2.0学习资料包`（7.2 GiB）、`~/Library/Application Support/mardize/DrawThingsModels`（6.5 GiB，AI 模型）、Steam（5.0 GiB）、LarkShell（4.6 GiB）、Android NDK `26.1.10909125`/`27.0.12077973`（各 2.4–3.0 GiB；`26.3.11579264` 经 `ticking` 项目 `.cxx` CMake 缓存确认在用，保留）、Xcode `iOS DeviceSupport/iPhone17,1 27.2.1`（6.8 GiB，对应当前已配对连接的 iPhone 16 Pro）、iOS DeviceSupport 之外无重复构建。
+
+**受 SIP 阻挡、无法回收**：`/Library/Developer/CoreSimulator/Volumes/watchOS_22T572`（10 GiB 孤儿挂载，注册的 runtime 仅有 iOS 27.0 `24A434` 与 watchOS 27.0 `24R362`；`hdiutil detach` 后空间不释放，删除需关闭 SIP）。
+
 ### 2026-12-08 计算器动画/弹窗 60 FPS 深度打磨与 Level 1–3 总体验收（15/16 PASS，Spotube 6 剩余 MSL 源码编译器阻塞）
 
 在 MRT-AL10（`10.0.0.140:37269`）上完成计算器全部用户反馈打磨及 Level 1–3 验证：
@@ -146,9 +164,10 @@
    - `decrypts_real_ios27_aea_first_segment_via_cdn_range`（实网 Apple CDN Range 仅拉取前 4 MB）：实测拉取 `wkms-public.apple.com` 密钥并解密 `043-68557-706.dmg.aea` 首簇，确认原始解压长度 `6,012,534,784` 字节且偏移 `0x20` 为原生 APFS 容器魔数 `NXSB`（可直接被纯 Rust `ApfsReader` 读取）；
    - `cargo test`（native）：**12 passed / 0 failed**；`cargo xwin check --target x86_64-pc-windows-msvc`：0 errors；`nsh check`：0 errors；`nsh test tools/installer`：**13 passed / 0 failed / 2 skipped**；
    - **2304 MB 卡死修复（2026-12-08）**：多名 Windows 用户反馈解密停在 `正在解密 SystemOS AEA 镜像 (2304 MB / 5734 MB)... 56%`。根因系上游 `aea-tools/src/reader.rs` `cluster_count()` 误用压缩后大小 `container_size`（2.35 GB）而非解压后大小 `raw_size`（5.73 GB）计算簇数，导致仅算出 `ceil(2.35 GB / 256 MiB) = 9` 簇（`9 × 256 MB = 2304 MB`），读到第 2304 MB 时 `AeaStream` 切片越界 panic，且后台任务线程无 panic 捕获导致界面永远停留在 `running=true`。已修复 `cluster_count()` 改用 `raw_size`（实网验证 iOS 27.0 产出 `clusters = 23`）、补齐 LZFSE 全部块头（`bvx2`/`bvx1`/`bvxn`/`bvx-`）、`aea_decrypt.rs` 改为低内存逐簇顺序流式解密并校验总字节数、`AeaStream` 越界改返错误，并为 `backend.rs` 全部后台任务线程增加 `spawn_guarded_job`（`catch_unwind`）兜底；
+   - **62% `no dyld shared cache or usr/lib/dyld found in APFS image` 修复（2026-12-08）**：Windows 解密完 5.73 GB `043-68557-706.dmg` 后，提取阶段在真实 iOS 27.0 (`24A437`) **Sealed Volume**（`Rave24A437.D28SystemCryptex`，`APFS_INCOMPAT_SEALED_VOLUME = 0x20`）上失败。实网 Apple CDN HTTP Range 实测确认三项 Sealed APFS 规则：（a）目录 B-tree 节点为 `BTNODE_NOHEADER | BTNODE_HASHED`（`flags = 0x19/0x18/0x1a`），32 字节 `obj_phys_t` 头清零、改由父节点 SHA-256 链校验（跳过 Fletcher-64）；（b）内部节点 40 字节 `btn_index_node_val_t` 的 `child_oid` 为相对 `apfs_root_tree_oid` 的偏移（需 `child_oid + root_tree_oid` 后再查卷 OMAP）；（c）文件区段位于独立物理 `fext_tree_oid`（`APSB` 偏移 `1032`，16B key `{private_id, logical_addr}` → 16B val `{flags_and_length, phys_block}`）。已引入并自维护纯 Rust APFS 库（基于 MIT `Dil4rd/dpp` `apfs 0.5.0` vendored 至 `tools/converter/ext/apfs/`），补齐上述三项 Sealed Volume 支持并替换 `tools/converter/src/toolkit/ipsw_fs.rs` 中 445 行手写解析器，同时将 `extract_cache_from_dmg_no_hdiutil` 改为流式落盘（避免 1.22 GB `dyld_shared_cache_arm64e.symbols` 整块读入内存）。实网验证（`inspects_real_ios27_apfs_layout_via_cdn_range`）：成功打开 `Rave24A437.D28SystemCryptex`、列出全部 **80** 个 `dyld_shared_cache_arm64e*` 文件并读出 `dyld_shared_cache_arm64e`（`786,432` 字节，魔数 `"dyld_v1  arm64e\0"`）；本地回归 `tools/converter --lib` **72 passed / 0 failed**、`nsh test tools/installer` **13 passed / 0 failed**；同步修复 `package_windows_cross.sh` 自动探测 Homebrew `lld-link` 并持久化缓存 `.cache/win-toolchains/`；
    - **最新双平台免 Java + 免 `ipsw` 产物**：
-     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `c225069bc8713b2d346c963e9a1925111562dc213630d459d27c7f50f39439e2`，`codesign --verify --deep --strict` 与 `hdiutil verify` `VALID`）；
-     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `192b61e9830437cdafa9370596d72427eff919569246766f56078eea212455cd`，`unzip -t` 通过；交叉编译产物，待 Windows 真机完整解密 2.35 GB `.dmg.aea` -> 提取 `dyld_shared_cache` -> 生成 `ioscache` 实测）。
+     - **macOS arm64**：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（`36 MB`，SHA-256 `5496ef31b82aecd0243c2b8ea82342e8d81f018a7cb6bcdedc569c66225a2da7`，`codesign --verify --deep --strict` 通过）；
+     - **Windows x64**：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（`33 MB`，SHA-256 `b3fcee7e7e04e1b0400c157c4db401bd940411290ebedd3c2f1d564e52174645`，`unzip -t` 通过；交叉编译产物，待 Windows 真机完整跑通 62% 提取 `dyld_shared_cache` → 生成 `ioscache` 实测）。
 
 ### 2026-12-07 Harmonios Installer 去 Java：内置纯 Rust 签名（hapsigner-rs）+ DevEco 密文本机解密
 

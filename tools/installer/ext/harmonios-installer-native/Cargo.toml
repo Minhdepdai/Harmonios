@@ -20,3 +20,7 @@ der = "0.7"
 x509-cert = "0.2"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 aes-gcm = "0.10"
+# Pure-Rust Apple Encrypted Archive (.dmg.aea) decryption (MIT OR Apache-2.0)
+aea-tools = { path = "../aea-tools" }
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "pkcs8", "pem"] }

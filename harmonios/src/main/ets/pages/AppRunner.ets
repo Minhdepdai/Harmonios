@@ -1,5 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
+import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial } from '@kit.ArkUI';
@@ -27,6 +28,30 @@ interface TargetManifest {
   executable: string;
   bundleDirectory: string;
   bundleFiles: string[];
+}
+
+interface SplashElementSpec {
+  kind: string;
+  file?: string;
+  fileDark?: string;
+  contentMode?: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  pointWidth?: number;
+  pointHeight?: number;
+  fullScreen?: boolean;
+  color?: string;
+  colorDark?: string;
+  text?: string;
+  fontSize?: number;
+}
+
+interface SplashSpec {
+  backgroundColor: string;
+  backgroundColorDark: string;
+  elements: SplashElementSpec[];
 }
 
 interface SysrootManifest {
@@ -66,6 +91,8 @@ struct AppRunner {
   @State rendererStatus: string = 'Connecting';
   @State isRunning: boolean = true;
   @State frameVisible: boolean = false;
+  @State splashSpec: SplashSpec | null = null;
+  private splashImages: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
 
   @LocalStorageLink('guestInterfaceStyle') @Watch('guestInterfaceStyleChanged') guestInterfaceStyle: number = 0;
   @LocalStorageLink('safeTop') @Watch('safeAreaChanged') safeTop: number = 0;
@@ -85,6 +112,75 @@ struct AppRunner {
   aboutToDisappear(): void {
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
+    this.releaseSplashImages();
+  }
+
+  private loadSplash(): void {
+    try {
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!hostContext) return;
+      const raw = hostContext.resourceManager.getRawFileContentSync('target/splash.json');
+      const text = util.TextDecoder.create('utf-8').decodeToString(raw);
+      const spec = JSON.parse(text) as SplashSpec;
+      if (!spec || !spec.backgroundColor) return;
+      const imgs = new Map<string, image.PixelMap>();
+      const loadImg = (path?: string): void => {
+        if (!path || imgs.has(path)) return;
+        try {
+          const bytes = hostContext.resourceManager.getRawFileContentSync(path);
+          const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          const src = image.createImageSource(buf);
+          const pm = src.createPixelMapSync();
+          src.release().catch(() => {});
+          imgs.set(path, pm);
+        } catch (err) {
+          hilog.warn(0x484d, 'AppRunner', 'Splash image load failed %{public}s: %{public}s', path, String(err));
+        }
+      };
+      if (spec.elements) {
+        for (const el of spec.elements) {
+          if (el.kind === 'image') {
+            loadImg(el.file);
+            loadImg(el.fileDark);
+          }
+        }
+      }
+      this.releaseSplashImages();
+      this.splashImages = imgs;
+      this.splashSpec = spec;
+    } catch (_) {
+      // No target/splash.json — fall back to default launch overlay.
+    }
+  }
+
+  private releaseSplashImages(): void {
+    this.splashImages.forEach((pm: image.PixelMap) => {
+      try {
+        pm.release().catch(() => {});
+      } catch (_) {}
+    });
+    this.splashImages.clear();
+  }
+
+  private isSplashDark(): boolean {
+    return this.guestInterfaceStyle === 2;
+  }
+
+  private splashObjectFit(mode?: string): ImageFit {
+    if (mode === 'fill') return ImageFit.Fill;
+    if (mode === 'cover') return ImageFit.Cover;
+    return ImageFit.Contain;
+  }
+
+  private getSplashPixelMap(el: SplashElementSpec): image.PixelMap | undefined {
+    if (this.isSplashDark() && el.fileDark) {
+      const darkPm = this.splashImages.get(el.fileDark);
+      if (darkPm) return darkPm;
+    }
+    if (el.file) {
+      return this.splashImages.get(el.file);
+    }
+    return undefined;
   }
   private safeAreaChanged(): void {
     if (this.managedHandle > 0) this.runtime?.setGuestSessionSafeArea(this.managedHandle, this.safeTop, this.safeLeft, this.safeBottom, this.safeRight);
@@ -192,6 +288,7 @@ struct AppRunner {
   }
 
   aboutToAppear(): void {
+    this.loadSplash();
     if (this.currentWant?.parameters?.appName) {
       this.appName = String(this.currentWant.parameters.appName);
     }
@@ -526,7 +623,55 @@ struct AppRunner {
             }
           }
         })
-      if (!this.frameVisible) {
+      if (!this.frameVisible && this.splashSpec !== null) {
+        Stack({ alignContent: Alignment.TopStart }) {
+          ForEach(this.splashSpec.elements, (el: SplashElementSpec) => {
+            if (el.kind === 'image') {
+              if (el.fullScreen) {
+                Image(this.getSplashPixelMap(el))
+                  .width('100%')
+                  .height('100%')
+                  .objectFit(this.splashObjectFit(el.contentMode))
+              } else if (el.contentMode === 'center' && el.pointWidth && el.pointHeight) {
+                Column() {
+                  Image(this.getSplashPixelMap(el))
+                    .width(el.pointWidth)
+                    .height(el.pointHeight)
+                    .objectFit(ImageFit.Contain)
+                }
+                .width('100%')
+                .height('100%')
+                .justifyContent(FlexAlign.Center)
+                .alignItems(HorizontalAlign.Center)
+              } else {
+                Image(this.getSplashPixelMap(el))
+                  .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
+                  .width(`${(el.width * 100).toFixed(2)}%`)
+                  .height(`${(el.height * 100).toFixed(2)}%`)
+                  .objectFit(this.splashObjectFit(el.contentMode))
+              }
+            } else if (el.kind === 'rect') {
+              Column()
+                .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
+                .width(`${(el.width * 100).toFixed(2)}%`)
+                .height(`${(el.height * 100).toFixed(2)}%`)
+                .backgroundColor(this.isSplashDark() ? (el.colorDark || el.color || '#000000') : (el.color || '#FFFFFF'))
+            } else if (el.kind === 'label' && el.text) {
+              Text(el.text)
+                .position({ x: `${(el.x * 100).toFixed(2)}%`, y: `${(el.y * 100).toFixed(2)}%` })
+                .width(`${(el.width * 100).toFixed(2)}%`)
+                .height(`${(el.height * 100).toFixed(2)}%`)
+                .fontSize(el.fontSize || 20)
+                .fontColor(this.isSplashDark() ? (el.colorDark || el.color || '#FFFFFF') : (el.color || '#000000'))
+                .textAlign(TextAlign.Center)
+            }
+          }, (_el: SplashElementSpec, idx: number) => `splash_${idx}`)
+        }
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.isSplashDark() ? this.splashSpec.backgroundColorDark : this.splashSpec.backgroundColor)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+      } else if (!this.frameVisible) {
         Column({ space: 14 }) {
           LoadingProgress()
             .width(38)

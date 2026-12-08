@@ -967,6 +967,27 @@ pub fn repack_guest_hap(
         out_zip.write_all(icon_bytes).map_err(|e| e.to_string())?;
     }
 
+    if let Some(splash) = crate::splash::extract_splash_from_app_dir(&app_stage) {
+        for (rel, bytes) in &splash.assets {
+            out_zip
+                .start_file(
+                    format!("resources/rawfile/{rel}"),
+                    FileOptions::default().compression_method(CompressionMethod::Stored),
+                )
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+        let splash_json =
+            serde_json::to_vec_pretty(&splash.spec).map_err(|e| e.to_string())?;
+        out_zip
+            .start_file(
+                "resources/rawfile/target/splash.json",
+                FileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .map_err(|e| e.to_string())?;
+        out_zip.write_all(&splash_json).map_err(|e| e.to_string())?;
+    }
+
     let mut target_manifest = json!({
         "name": inspected.name,
         "bundleId": inspected.bundle_id,

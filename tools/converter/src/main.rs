@@ -4,6 +4,7 @@ mod device;
 mod ir;
 mod manifest;
 mod sha256;
+mod splash;
 mod toolkit;
 mod unpacker;
 
