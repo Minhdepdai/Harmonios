@@ -822,16 +822,78 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
                     (unsigned long long)rotation, static_cast<unsigned>(object[72]));
             }
         }
-        if (gBase && state.pc == gBase + 0x7f78a08ULL &&
-                hm_pac_strip_instruction(state.regs[30]) != state.pc) {
-            // A self-return cannot recover: leave the fault to normal reporting.
-            // Preserve the legacy return only when it actually leaves abort.
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
-                "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
-                (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
-            state.pc = state.regs[30];
-            trapCount.fetch_add(1, std::memory_order_relaxed);
-            return;
+        if (gBase && state.pc == gBase + 0x7f78a08ULL) {
+            // Check for CA::Transaction::finish_frame() assert(s->_frame_depth)
+            // triggered when an app spins a nested -[NSRunLoop runUntilDate:]
+            // inside a touch handler (e.g. Filza Create ZIP / Paste).
+            // Unwind cleanly through finish_frame's own epilogue so all
+            // callee-saved registers are restored and the nested runloop continues.
+            uint64_t fp = state.regs[29];
+            uint64_t finishFp = 0;
+            uint64_t finishCallSite = 0;
+            for (int depth = 0; depth < 6 && fp >= state.sp && (fp - state.sp) <= 0x10000 && !(fp & 7); ++depth) {
+                uint64_t pair[2] {};
+                if (hm_guest_copy_in(activeGuest, fp, reinterpret_cast<uint8_t *>(pair), sizeof(pair)) != 0) break;
+                const uint64_t retPc = hm_pac_strip_instruction(pair[1]);
+                if (retPc == gBase + 0x440d064ULL) {
+                    finishFp = pair[0];
+                    finishCallSite = retPc;
+                    break;
+                }
+                if (pair[0] <= fp) break;
+                fp = pair[0];
+            }
+            if (finishFp && finishCallSite) {
+                // Scan backwards from the cold __assert_rtn call for the normal
+                // ret/retab and preceding ldp epilogue inside finish_frame.
+                uint64_t retPcInsn = 0;
+                for (uint64_t scan = finishCallSite - 4; scan + 128 >= finishCallSite; scan -= 4) {
+                    uint32_t w = 0;
+                    if (hm_guest_copy_in(activeGuest, scan, reinterpret_cast<uint8_t *>(&w), 4) != 0) break;
+                    if (w == 0xd65f03c0U || w == 0xd65f0fffU) {
+                        retPcInsn = scan;
+                        break;
+                    }
+                }
+                if (retPcInsn) {
+                    uint64_t epiStart = retPcInsn;
+                    int64_t fpOffset = -1;
+                    for (uint64_t scan = retPcInsn - 4; scan + 48 >= retPcInsn; scan -= 4) {
+                        uint32_t w = 0;
+                        if (hm_guest_copy_in(activeGuest, scan, reinterpret_cast<uint8_t *>(&w), 4) != 0) break;
+                        const bool isLdpSpSigned = (w & 0xffc003e0U) == 0xa94003e0U; // ldp Xt1, Xt2, [sp, #imm]
+                        const bool isLdpSpPost = (w & 0xffc003e0U) == 0xa8c003e0U;   // ldp Xt1, Xt2, [sp], #imm
+                        const bool isAddSp = (w & 0xffc003ffU) == 0x910003ffU;       // add sp, sp, #imm
+                        if (!isLdpSpSigned && !isLdpSpPost && !isAddSp) break;
+                        epiStart = scan;
+                        if ((isLdpSpSigned || isLdpSpPost) && (w & 0x1fU) == 29 && ((w >> 10) & 0x1fU) == 30) {
+                            const int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7fU);
+                            const int32_t signedImm7 = (imm7 & 0x40) ? (imm7 | ~0x7f) : imm7;
+                            fpOffset = isLdpSpSigned ? static_cast<int64_t>(signedImm7) * 8 : 0;
+                        }
+                    }
+                    if (fpOffset >= 0) {
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                            "CA::Transaction::finish_frame assert unwound epiOff=0x%{public}llx fpOff=%{public}lld",
+                            (unsigned long long)(epiStart - gBase), (long long)fpOffset);
+                        state.regs[29] = finishFp;
+                        state.sp = finishFp - static_cast<uint64_t>(fpOffset);
+                        state.pc = epiStart;
+                        trapCount.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                }
+            }
+            if (hm_pac_strip_instruction(state.regs[30]) != state.pc) {
+                // A self-return cannot recover: leave the fault to normal reporting.
+                // Preserve the legacy return only when it actually leaves abort.
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosSignal",
+                    "abort() bypassed pc=0x%{public}llx lr=0x%{public}llx",
+                    (unsigned long long)state.pc, (unsigned long long)state.regs[30]);
+                state.pc = state.regs[30];
+                trapCount.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
         }
         if (gBase && (state.pc == gBase + 0x1a251610ULL || state.pc == gBase + 0x1a24c6ccULL)) {
             // Restore bypassed NOP at CTFontDescriptorCreateForUIType or CTFontCreateWithFontDescriptor
