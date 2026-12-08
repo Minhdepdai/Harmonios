@@ -12,11 +12,32 @@
    - 引导流拆分为 6 步：`1. 连接设备` → `2. 签名配置` → `3. 下载镜像` → `4. 生成缓存` → `5. 安装环境` → `6. 安装应用`（先下载再生成 `ioscache`）。
    - 后端新增纯 Rust `ureq` 流式下载（`download_firmware` / `cancel_download`），支持 HTTP `Range` 断点续传（`.ipsw.partial`）、每 64 KB 块响应取消并保留断点、实时上报已下载体积/总体积/速度/保存位置。
    - 第 3 步提供进度条、体积、速度、下载位置与「打开目录」、「复制链接」（方便用户自选下载器下载后导入）、「取消下载（保留断点）」及本地 `.ipsw`/`.dmg`/`.aea` 导入跳过下载。
+   - 进度条修复：全应用 5 个步骤页面统一改用带完整轨道/填充样式的 `GProgress`（`tools/installer/src/ui.tsx`，修正 `nsh/base` `Progress` 无样式且 `value` 为 `0–100` 导致进度条不可见的问题）；并理顺全部 6 步主/次按钮流转（第 2 步主按钮恒为「下一步：下载 iOS 镜像」，第 5 步消除双 primary 冲突与智能回跳第 3/4 步，第 6 步增加环境未就绪横幅提示）。
 4. **验证证据与交付产物**：
    - Rust 单元测试：`cargo test --offline --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml` **12 passed, 0 failed**；
    - 前端类型检查与 UI 集成测试：`nsh check tools/installer` 通过，`nsh test tools/installer` **13 passed, 0 failed**（覆盖完整 6 步流程、复制链接、下载进度/体积/速度/路径、取消与断点续传、生成 `ioscache`、安装环境与应用拖拽）；
-   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `284c250f3bc9b2a0f94ec321fc0c6cdac2ec4e0e2d392e6c12679d2903d1f841`）；
-   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 15 文件通过，内含 `hdc.exe`/`libusb_shared.dll` 与最新 `hmruntime-unsigned.hsp`，SHA-256 `be661325c30e32ed09768d46dc3b5043114c304e4621d2b6eb5cd51cd0f4caf2`）。
+   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `1ad412539356b731467182866f1353c23dbde9772087c3dab31ee131406162a5`）；
+   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 15 文件通过，内含 `hdc.exe`/`libusb_shared.dll` 与最新 `hmruntime-unsigned.hsp`，SHA-256 `f5e9d3615985eab789cdc44774996bb6c6853e7fcefcfec099cb36371f952e46`）。
+
+### 2026-12-08 Packing List 列表滚动高帧率迭代优化（41–61 FPS → 84–116 FPS，120Hz LTPO VSync 全链路打通）
+
+在 MRT-AL10（`10.0.0.140:37269`）上以 `Guest_f5628232Ability`（Packing List，`uinput -T -m 636 2200 636 600 900` + 反向 `900ms` 往返滑动）为固定基准，完成 6 轮量化迭代优化：
+1. **120Hz 硬件 LTPO VSync 与客态显示链路打通（`scene_events.cpp`、`display.cpp`、`execution_probe.cpp`、`session_state.h`）**：
+   - 在干净的宿主机 pthread 中优先启用 `OH_DisplaySoloist`（`libnative_display_soloist.so`）驱动硬件 VSync，滚动/动画期向鸿蒙 HGM 投票 `{120, 120, 120}`、静止回落 `{30, 60, 60}`（回退支持 `OH_NativeVSync + DVSync`）；真机日志实证 `render_service/hgm: PACKAGES 120` 与 `OH_DisplaySoloist tick period=8.33ms (120.0Hz)`。
+   - 当 LTPO 冷启动空闲上报 60Hz 且系统存在 `libnative_display_soloist.so` 时，将 `DisplayInfo` / `FBSDisplayConfiguration` / `CADisplayLink` 提升至 `120Hz`（`duration = 1/120`，去重窗口由 6ms 缩至 4ms），解除 iOS 侧 60Hz 物理上限。
+2. **鸿蒙大核调度与 4 槽位 Swapchain 并发（`scene_events.cpp`、`ca_renderer_probe.cpp`、`ohos_swapchain.rs`）**：
+   - 对客态主 UI/渲染线程与 `MTLCommandQueue` 创建路径调用 `OH_QoS_SetThreadQoS(QOS_USER_INTERACTIVE = 5)`（实测 `rc=0`），避免 EAS 调度至小核导致 `carender` 2–3× 抖动。
+   - 将 `ohos_swapchain.rs` `MAX_IN_FLIGHT` 由 `3` 升至 `4`（匹配真机 4 张 `MAILBOX` 图像），消除 `copy=5.8–14.0ms` 偶发阻塞。
+3. **Metal 桥接热路径与 `walk`/`flush` 剪枝（`ca_renderer_probe.cpp`、`ca_layer_renderer.h`、`scene_refresh.cpp`）**：
+   - 新增 `gGlassAnyRegistered` / `hm_ca_glass_has_any()` 快速旁路：无玻璃层应用跳过全部 `gGlassMutex` 锁、`gGlassEncoders` 哈希查找及 `setVertexBytes`/`setFragmentBytes` 堆拷贝。
+   - 新增 64 槽位 `g_handleCache`（由 `TakeHandle`/`Dealloc`/`FlushPendingGlassBatch` 原子代际递增失效）与同编码器管线/纹理冗余绑定去重，并对 `FacadeSlotTimer`/`BridgePhaseTimer` 按 1/16 采样帧开启（消除其余 15/16 帧每帧 ~500 次 `steady_clock::now()`）。
+   - `walk` 对已扫描过的非玻璃/非开关图层跳过重复 `PrepareCompatibleLayer`/`delegate`/`ReadPendingColorMatrix` 查询，无新增或脏层时跳过 `finalizePostFlush` 二次全树遍历。
+   - **回退记录**：曾尝试用 `CARenderer setDestination:` 乒乓双渲染目标做异步呈现，但 Apple `CARenderer` 每帧切 `setDestination:` 触发第 2 帧异常，已回退保留单目标稳定路径。
+4. **真机实测对比（MRT-AL10，相同 `900ms` 上下滚动手势）**：
+   - **基线**：`walk=1.3–1.9ms`、`flush=0.4–0.6ms`、`carender=6.0–8.4ms`、`copy=1.2–5.9ms`，16 帧窗口 **41–61 FPS**（均 ~53 FPS）。
+   - **迭代 6 后**：`walk=0.3–0.6ms`（**-72%**）、`flush=0.2–0.3ms`（**-55%**）、`carender=3.9–5.7ms`（最低 2.3ms，**-38%**）、`copy=0.8–1.5ms`（零多毫秒尖刺）；实测 16 帧窗口 **84–91 FPS**，12 帧连续滑动段 **103.0 FPS**，7 帧连续段 **109.2 FPS**，5 帧峰值段 **115.6 FPS**，最快单帧 **6.90ms（145 FPS）**。
+   - **诚实说明与剩余瓶颈**：在 `120Hz` 硬件 VSync 下已达成 **84–116 FPS**（峰值突破 120 FPS），但尚不能全程锁满 120 FPS；剩余固定开销主要来自每帧 ~2.0–2.5ms 的客态 UIKit/SwiftUI 滚动更新、Apple `CARenderer` 客态 CPU（~2.5–3.5ms）与 `metal2vulkan-runtime` 53 次 draw call（~1.5–2.0ms），总计约 9–11ms/帧。
+   - **回归验证**：`ohos_swapchain` 4/4 通过、`tools/run_renderer_checks.py` 3/3 通过、滚动后真机截屏确认画面零异常。
 
 ### 2026-12-08 运行时纯 Rust MSL → LLVM AIR v2 → SPIR-V 1.5 编译器与真机 Maleoon 920C GPU 实测通过
 

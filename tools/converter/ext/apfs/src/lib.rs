@@ -5,9 +5,11 @@ pub mod catalog;
 pub mod error;
 pub mod extents;
 pub mod fletcher;
+pub mod lzbitmap_decmpfs;
 pub mod object;
 pub mod omap;
 pub mod superblock;
+pub mod zbm;
 
 pub use error::{ApfsError, Result};
 
@@ -541,6 +543,30 @@ impl<R: Read + Seek> ApfsVolume<R> {
         attr: &[u8],
         header: &CompressionHeader,
     ) -> Result<Vec<u8>> {
+        if header.compression_type == lzbitmap_decmpfs::LZBITMAP_ATTR {
+            let mut out = Vec::with_capacity(header.uncompressed_size as usize);
+            lzbitmap_decmpfs::decode_attr(attr, &mut out)
+                .map_err(|e| ApfsError::CorruptedData(format!("decmpfs type 13: {e}")))?;
+            return Ok(out);
+        }
+        if header.compression_type == lzbitmap_decmpfs::LZBITMAP_RSRC {
+            let resource_fork = self
+                .read_xattr(oid, cmpfs::RESOURCE_FORK_XATTR_NAME)?
+                .ok_or_else(|| {
+                    ApfsError::CorruptedData(format!(
+                        "inode {oid} is LZBITMAP-compressed (type 14) into its resource fork, but has none"
+                    ))
+                })?;
+            let hdr = lzbitmap_decmpfs::Header {
+                algo: header.compression_type,
+                size: header.uncompressed_size,
+            };
+            let mut out = Vec::with_capacity(header.uncompressed_size as usize);
+            lzbitmap_decmpfs::decode_rsrc(hdr, std::io::Cursor::new(resource_fork), &mut out)
+                .map_err(|e| ApfsError::CorruptedData(format!("decmpfs type 14: {e}")))?;
+            return Ok(out);
+        }
+
         let resource_fork = match header.storage() {
             CompressionStorage::ResourceFork => Some(
                 self.read_xattr(oid, cmpfs::RESOURCE_FORK_XATTR_NAME)?

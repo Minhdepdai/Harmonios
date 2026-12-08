@@ -1001,9 +1001,16 @@ pub fn extract_cache_from_dmg_no_hdiutil(dmg: &Path, out_dir: &Path) -> Result<B
         for &cache_dir in CACHE_SEARCH_DIRS {
             if let Some(entries) = reader.list_dir(vol_idx, cache_dir)? {
                 for entry in entries {
-                    if !entry.is_dir && entry.name.starts_with("dyld_shared_cache_arm64e") {
+                    if !entry.is_dir
+                        && entry.name.starts_with("dyld_shared_cache_arm64e")
+                        && !entry.name.ends_with(".symbols")
+                    {
                         let rel = format!("{cache_dir}/{}", entry.name);
                         let dest = out_dir.join("cache").join(&entry.name);
+                        if dest.is_file() && dest.metadata().map(|m| m.len()).unwrap_or(0) > 0 {
+                            extracted.insert(rel, dest);
+                            continue;
+                        }
                         if reader.extract_file_to_path(vol_idx, &rel, &dest)? {
                             extracted.insert(rel, dest);
                         }

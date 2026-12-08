@@ -4139,4 +4139,44 @@ mod tests {
         );
         assert!(cache_cmp.update_available);
     }
+
+    #[test]
+    #[ignore = "requires real downloaded iOS 27 IPSW in ~/.harmonios-installer/downloads"]
+    fn real_ipsw_end_to_end_extract_and_build_ioscache() {
+        let ipsw = installer_work_dir()
+            .join("downloads")
+            .join("iPhone14,8_27.0_24A437_Restore.ipsw");
+        assert!(ipsw.is_file(), "missing {}", ipsw.display());
+        let backend = InstallerBackend::new();
+        let res = backend
+            .run_install_firmware_job(
+                "local-e2e-test",
+                &json!({
+                    "localPath": ipsw.to_string_lossy(),
+                    "preferSimulator": false
+                }),
+            )
+            .expect("real IPSW -> APFS -> ioscache -> cache-data.pack must succeed");
+        eprintln!("E2E RESULT: {res}");
+        let cache_so = PathBuf::from(res["cacheSo"].as_str().expect("cacheSo"));
+        assert!(cache_so.is_file(), "cacheSo missing: {}", cache_so.display());
+        let cache_so_len = fs::metadata(&cache_so).unwrap().len();
+        eprintln!("libhm_ioscache.so size = {} bytes", cache_so_len);
+        assert!(cache_so_len > 500_000_000, "unexpectedly small libhm_ioscache.so");
+        let data_pack = PathBuf::from(res["dataPack"].as_str().expect("dataPack"));
+        assert!(data_pack.is_file(), "dataPack missing: {}", data_pack.display());
+        eprintln!("cache-data.pack size = {} bytes", fs::metadata(&data_pack).unwrap().len());
+
+        // Also verify sysroot resource extraction (fonts, SFSymbols, UIKit Artwork) from the decrypted DMG!
+        let dmg = PathBuf::from(res["ipswDmg"].as_str().expect("ipswDmg"));
+        let sysroot_out = std::env::temp_dir().join("hm-e2e-sysroot-check");
+        let _ = fs::remove_dir_all(&sysroot_out);
+        let rep = extract_sysroot_resources("24A437", Some(&dmg), None, None, false, &sysroot_out)
+            .expect("extract_sysroot_resources from real DMG must succeed");
+        eprintln!(
+            "SYSROOT E2E: from_ipsw={}, total={}, missing={:?}",
+            rep.from_ipsw, rep.total_files, rep.missing
+        );
+        let _ = fs::remove_dir_all(&sysroot_out);
+    }
 }
