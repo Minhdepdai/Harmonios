@@ -486,10 +486,10 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
             } else {
                 None
             };
-            let archive_kind = if ext_lower.as_deref() == Some("tipa") {
-                "tipa"
-            } else {
-                "ipa"
+            let archive_kind = match ext_lower.as_deref() {
+                Some("tipa") => "tipa",
+                Some("deb") => "deb",
+                _ => "ipa",
             };
             (
                 archive_kind.to_string(),
@@ -1192,6 +1192,7 @@ pub fn repack_base_hap_or_hsp(
         {
             continue;
         }
+        let orig_compression = entry.compression();
         let mut raw = Vec::new();
         entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         if name == "module.json" {
@@ -1208,7 +1209,7 @@ pub fn repack_base_hap_or_hsp(
             out_zip
                 .start_file(
                     &name,
-                    FileOptions::default().compression_method(CompressionMethod::Deflated),
+                    FileOptions::default().compression_method(CompressionMethod::Stored),
                 )
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -1220,19 +1221,21 @@ pub fn repack_base_hap_or_hsp(
             out_zip
                 .start_file(
                     &name,
-                    FileOptions::default().compression_method(CompressionMethod::Deflated),
+                    FileOptions::default().compression_method(orig_compression),
                 )
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
         } else {
-            let method = if name.ends_with(".so")
+            let method = if name == "resources.index"
+                || name.starts_with("resources/base/media/")
+                || name.ends_with(".so")
                 || name.ends_with(".abc")
                 || name.ends_with(".png")
                 || name.starts_with("resources/rawfile/sysroot/")
             {
                 CompressionMethod::Stored
             } else {
-                CompressionMethod::Deflated
+                orig_compression
             };
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(method))
@@ -1269,6 +1272,7 @@ pub fn repack_ioscache_hsp(
         if entry.is_dir() || name == "libs/arm64-v8a/libhm_ioscache.so" {
             continue;
         }
+        let orig_compression = entry.compression();
         let mut raw = Vec::new();
         entry.read_to_end(&mut raw).map_err(|e| e.to_string())?;
         if name == "module.json" {
@@ -1290,7 +1294,7 @@ pub fn repack_ioscache_hsp(
             );
             let bytes = serde_json::to_vec(&mj).map_err(|e| e.to_string())?;
             out_zip
-                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Deflated))
+                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Stored))
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
         } else if name == "pack.info" {
@@ -1299,14 +1303,18 @@ pub fn repack_ioscache_hsp(
             pi["summary"]["app"]["version"]["code"] = json!(version_code);
             let bytes = serde_json::to_vec(&pi).map_err(|e| e.to_string())?;
             out_zip
-                .start_file(&name, FileOptions::default().compression_method(CompressionMethod::Deflated))
+                .start_file(&name, FileOptions::default().compression_method(orig_compression))
                 .map_err(|e| e.to_string())?;
             out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
         } else {
-            let method = if name.ends_with(".abc") || name.ends_with(".png") {
+            let method = if name == "resources.index"
+                || name.starts_with("resources/base/media/")
+                || name.ends_with(".abc")
+                || name.ends_with(".png")
+            {
                 CompressionMethod::Stored
             } else {
-                CompressionMethod::Deflated
+                orig_compression
             };
             out_zip
                 .start_file(&name, FileOptions::default().compression_method(method))

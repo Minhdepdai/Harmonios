@@ -39,10 +39,16 @@ struct UserDefaultsSuiteStore {
 std::recursive_mutex gUserDefaultsMutex;
 std::unordered_map<std::string, UserDefaultsSuiteStore> gUserDefaultsSuites;
 thread_local int gUserDefaultsBridgeDepth = 0;
+thread_local int gUserDefaultsMutateOrigDepth = 0;
 
 struct UserDefaultsDepthGuard {
     UserDefaultsDepthGuard() { ++gUserDefaultsBridgeDepth; }
     ~UserDefaultsDepthGuard() { --gUserDefaultsBridgeDepth; }
+};
+
+struct UserDefaultsMutateOrigGuard {
+    UserDefaultsMutateOrigGuard() { ++gUserDefaultsMutateOrigDepth; }
+    ~UserDefaultsMutateOrigGuard() { --gUserDefaultsMutateOrigDepth; }
 };
 
 template <typename Fn>
@@ -192,6 +198,9 @@ void *HookUserDefaultsObjectForKey(void *self, void *cmd, void *key)
     if (LookupUserDefaultsLocal(calls, self, key, &val, &removed)) {
         return removed ? nullptr : val;
     }
+    if (gUserDefaultsMutateOrigDepth > 0) {
+        return nullptr;
+    }
     if (orig) {
         SyncCurrentGuestX18();
         return orig(self, cmd, key);
@@ -224,6 +233,9 @@ bool HookUserDefaultsBoolForKey(void *self, void *cmd, void *key)
         }
         return false;
     }
+    if (gUserDefaultsMutateOrigDepth > 0) {
+        return false;
+    }
     if (orig) {
         SyncCurrentGuestX18();
         return orig(self, cmd, key);
@@ -249,6 +261,9 @@ int64_t HookUserDefaultsIntegerForKey(void *self, void *cmd, void *key)
         if (calls.lookup(val, "integerValue")) {
             return static_cast<int64_t>(calls.callCount(val, "integerValue"));
         }
+        return 0;
+    }
+    if (gUserDefaultsMutateOrigDepth > 0) {
         return 0;
     }
     if (orig) {
@@ -279,6 +294,9 @@ double HookUserDefaultsDoubleForKey(void *self, void *cmd, void *key)
         }
         return 0.0;
     }
+    if (gUserDefaultsMutateOrigDepth > 0) {
+        return 0.0;
+    }
     if (orig) {
         SyncCurrentGuestX18();
         return orig(self, cmd, key);
@@ -305,6 +323,9 @@ float HookUserDefaultsFloatForKey(void *self, void *cmd, void *key)
             using Fn = float (*)(void *, void *);
             return reinterpret_cast<Fn>(imp)(val, calls.selector("floatValue"));
         }
+        return 0.0f;
+    }
+    if (gUserDefaultsMutateOrigDepth > 0) {
         return 0.0f;
     }
     if (orig) {
@@ -340,6 +361,9 @@ void *HookUserDefaultsStringForKey(void *self, void *cmd, void *key)
         }
         return nullptr;
     }
+    if (gUserDefaultsMutateOrigDepth > 0) {
+        return nullptr;
+    }
     if (orig) {
         SyncCurrentGuestX18();
         return orig(self, cmd, key);
@@ -366,6 +390,9 @@ void *HookUserDefaultsKindChecked(void *self, void *cmd, void *key, void *origIm
             cls && calls.callObjects(val, "isKindOfClass:", cls) != nullptr) {
             return val;
         }
+        return nullptr;
+    }
+    if (gUserDefaultsMutateOrigDepth > 0) {
         return nullptr;
     }
     if (orig) {
@@ -432,6 +459,7 @@ void HookUserDefaultsSetObjectForKey(void *self, void *cmd, void *value, void *k
         }
     });
     if (orig) {
+        UserDefaultsMutateOrigGuard mutateGuard;
         SyncCurrentGuestX18();
         orig(self, cmd, value, key);
     }
@@ -464,6 +492,7 @@ void HookUserDefaultsRemoveObjectForKey(void *self, void *cmd, void *key)
         }
     });
     if (orig) {
+        UserDefaultsMutateOrigGuard mutateGuard;
         SyncCurrentGuestX18();
         orig(self, cmd, key);
     }

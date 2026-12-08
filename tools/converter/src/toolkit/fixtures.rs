@@ -287,10 +287,25 @@ fn stage_app_at(app: &Path, dest_root: &Path) -> Result<()> {
             .map_err(|e| e.to_string())
     })
 }
+fn stage_deb_at(deb: &Path, dest_root: &Path) -> Result<()> {
+    let extracted = crate::deb::extract_deb_app(deb)?;
+    let (members, info) = collect_app_members(&extracted.app_dir)?;
+    stage_bundle(&members, &info, deb, dest_root, |m| {
+        std::fs::read(m.file.as_ref().ok_or("member missing file source")?)
+            .map_err(|e| e.to_string())
+    })
+}
 pub fn prepare_ipa(ipa: Option<&Path>) -> Result<()> {
     write_probe_fixtures()?;
     let Some(ipa) = ipa else { return Ok(()) };
+    if crate::deb::is_deb_path(ipa) {
+        return stage_deb_at(ipa, &root());
+    }
     stage_ipa_at(ipa, &root())
+}
+pub fn prepare_deb(deb: &Path) -> Result<()> {
+    write_probe_fixtures()?;
+    stage_deb_at(deb, &root())
 }
 pub fn prepare_app(app: &Path) -> Result<()> {
     if std::env::var_os("HM_PREPARE_DEBUG").is_some() {

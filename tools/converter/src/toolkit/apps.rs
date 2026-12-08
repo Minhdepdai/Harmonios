@@ -785,17 +785,23 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
-        let is_app = match (ext.as_deref(), source.is_dir(), source.is_file()) {
-            (Some("app"), true, _) => true,
-            (Some("ipa" | "tipa"), _, true) => false,
-            _ => return Err("install requires an .ipa/.tipa file or .app directory".into()),
+        enum InstallSourceKind {
+            App,
+            Ipa,
+            Deb,
+        }
+        let source_kind = match (ext.as_deref(), source.is_dir(), source.is_file()) {
+            (Some("app"), true, _) => InstallSourceKind::App,
+            (Some("ipa" | "tipa"), _, true) => InstallSourceKind::Ipa,
+            (Some("deb"), _, true) => InstallSourceKind::Deb,
+            _ => return Err("install requires an .ipa/.tipa/.deb file or .app directory".into()),
         };
         let device = crate::device::DeviceManager::new()?.resolve_deployment_device(o.device.as_deref())?;
         println!("==> preparing {} for {device}", source.display());
-        let prepared = if is_app {
-            fixtures::prepare_app(&source)
-        } else {
-            fixtures::prepare_ipa(Some(&source))
+        let prepared = match source_kind {
+            InstallSourceKind::App => fixtures::prepare_app(&source),
+            InstallSourceKind::Ipa => fixtures::prepare_ipa(Some(&source)),
+            InstallSourceKind::Deb => fixtures::prepare_deb(&source),
         };
         prepared.map_err(|error| format!("could not prepare {}: {error}", source.display()))?;
         let staged_manifest = manifest();

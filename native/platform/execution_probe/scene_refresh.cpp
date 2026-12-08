@@ -3590,7 +3590,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                     const auto mb = getMB ? getMB(mainLayer, calls.selector("bounds")) : hm::graphics::CGRect{};
                     if (al && ab.size.width > 10.0 && ab.size.height > 10.0 && mb.size.height > 100.0) {
                         accLayer = al;
+                        calls.callObject(accLayer, "retain");
                         accOrigSuper = calls.callObject(al, "superlayer");
+                        if (accOrigSuper) calls.callObject(accOrigSuper, "retain");
                         const auto getPos = reinterpret_cast<GetPoint>(calls.lookup(al, "position"));
                         if (getPos) {
                             accOrigPos = getPos(al, calls.selector("position"));
@@ -3651,6 +3653,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 if (calls.lookup(w, "layoutIfNeeded")) calls.callObject(w, "layoutIfNeeded");
                 void *wLayer = calls.callObject(w, "layer");
                 if (!wLayer || calls.callObject(wLayer, "superlayer") != nullptr) continue;
+                calls.callObject(wLayer, "retain");
                 calls.callObjects(mainLayer, "addSublayer:", wLayer);
                 attachedLayers.push_back(wLayer);
                 static std::atomic<unsigned> ovLogs {0};
@@ -3667,6 +3670,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             WithoutLayerActions actions(calls);
             for (void *wLayer : attachedLayers) {
                 calls.callObject(wLayer, "removeFromSuperlayer");
+                calls.callObject(wLayer, "release");
             }
             if (accLayer) {
                 calls.callObject(accLayer, "removeFromSuperlayer");
@@ -3678,7 +3682,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
                 if (accOrigSuper) {
                     calls.callObjects(accOrigSuper, "addSublayer:", accLayer);
+                    calls.callObject(accOrigSuper, "release");
                 }
+                calls.callObject(accLayer, "release");
             }
         }
     } overlayWindows(*this, window, layer);

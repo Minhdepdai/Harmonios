@@ -1,3 +1,33 @@
+### 2026-12-08 越狱 `.deb` 安装支持与 NewTerm 2 / NewTerm 3 真机实测（MRT-AL10）
+
+新增原生越狱 `.deb` 安装包解析与安装链路，并在 MRT-AL10（`10.0.0.140:37269`）上实测官方 `hbang/NewTerm` Releases 的 NewTerm 2（2.5）与 NewTerm 3（3.0b1）：
+1. **`.deb` 越狱安装包支持（`tools/converter/src/deb.rs`、`unpacker.rs`、`toolkit/{fixtures,apps,hap_repack}.rs`、`main.rs`、`lib.rs`）**：
+   - 纯 Rust 解析标准 Unix `ar` 归档（`!<arch>\n`，支持 BSD `#1/<len>` 与 GNU `/` / `//` 长文件名），提取 `data.tar.{gz,xz,lzma,bz2,zst}`（兼容 NewTerm 官方 `.deb` 使用的 `data.tar.lzma`）并自动定位 rootful（`Applications/*.app`）与 rootless（`var/jb/Applications/*.app`）目录结构，同时物化包内安全符号链接并合并同包 `Library/Frameworks/*.framework`。
+   - 接入 `harmonios install`、`inspect`、`convert`、`prepare-ipa` 及 `hap_repack`（桌面安装器后端自动继承支持）；新增 3 项单元测试（rootful、rootless、无 `.app` 的纯 tweak `.deb` 拒绝提示）全部通过。
+2. **NewTerm 2（`ws.hbang.newterm2_2.5_iphoneos-arm.deb`）实测结果**：
+   - `harmonios install` 成功打包安装并进入 Apple `dyld`，随后触发预期缺库中止：`dyld[1000]: Library not loaded: /Library/Frameworks/Cephei.framework/Cephei`（`control` 声明依赖外部越狱包 `ws.hbang.common >= 1.16`）。
+3. **NewTerm 3（`ws.hbang.newterm3_3.0.beta1_iphoneos-arm.deb` / `iphoneos-arm64.deb`）实测与两项运行时修复**：
+   - **修复 1 — `NSUserDefaults` 写后重入导致 `SwiftUI.UpdateGroup.main` `dispatch_once` 死锁（`native/platform/execution_probe/kits/foundation/foundation_kit.cpp`）**：NewTerm 3（UIKit + SwiftUI 混合应用）启动期调用 `NSUserDefaults setObject:forKey:@"lastVersion"` 触发同步通知，在 `SwiftUI.UpdateGroup.main` 首次 `dispatch_once` 内再次读 `NSUserDefaults` 经 `CFPreferences`/`cfprefsd` 同步重入导致 `libdispatch` `BUG IN CLIENT OF LIBDISPATCH: trying to lock recursively`（`cache+0x2eb27220`）。新增线程局部 `gUserDefaultsMutateOrigDepth`，在 `setObject:forKey:` / `removeObjectForKey:` 调用 `orig` 期间若读钩子未命中本地字典则直接返回默认值，避免递归进入 `CFPreferences`。
+   - **修复 2 — `ScopedOverlayWindows` 中 `inputAccessoryView` 图层生命周期释放过早（`native/platform/execution_probe/scene_refresh.cpp`）**：NewTerm 3 渲染 3 帧后在 `~ScopedOverlayWindows()` 对 `NewTerm.KeyboardToolbarInputView` 的 `accLayer` 先 `removeFromSuperlayer` 再调用 `setPosition:` 触发野指针 `SIGSEGV`（`cache+0x40c754`）。现对 `accLayer`、`accOrigSuper` 与 `attachedLayers` 成对 `retain`/`release`。
+   - **真机验证证据（`hmruntime-default-signed.hsp` SHA-256 `879e31834925...`）**：NewTerm 3 在 MRT-AL10 成功渲染主界面（导航栏 `Terminal` / 钥匙 / 设置 / `+`、标签栏 `[x] Terminal`、SMPTE 彩条终端视图与深色毛玻璃告警弹窗），点击 `OK` 关闭弹窗后持续无崩溃渲染（`validFrameCount=2061`, `scenePaintFailures=0`, `crashed=false`）。
+   - **剩余边界（诚实记录）**：（a）告警提示 *"Couldn't start the terminal because the shell process quit unexpectedly."*，因本地无越狱 Darwin shell（`/bin/zsh` / `NewTermLoginHelper` `forkpty`+`execve` 子进程环境）；（b）终端等宽字体缺字显示 `[?]`（系统最小 sysroot 未含 `SFMono`/对应等宽字体）；（c）点击右上角设置图标触发 Swift `_assertionFailure`（`cache+0x1edaf54`）。
+4. **回归验证**：`tools/converter` 单元测试 **75 passed, 0 failed** + 集成测试 **10 passed, 0 failed**；`tools/run_renderer_checks.py` **3/3 passed**。
+
+### 2026-12-08 Filza 4.0.2 全功能真机巡检与四项高优修复（`8610049`，MRT-AL10）
+
+在 MRT-AL10（`10.0.0.140:37269`）上对 `guest_filza_d39e15cf`（`Guest_0442ebd2Ability`）执行全功能实测，并完成四项高优渲染/崩溃问题修复与真机二次验收：
+- **已完成并真机验证的四项高优修复（`8610049`）**：
+  1. **A1 — `UIAlertController` 弹窗卡片背景缺失（`scene_refresh.cpp`）**：定位为 `_UIAlertControllerInterfaceActionGroupView` 下的 `_UIDimmingKnockoutBackdropView` 无 `CABackdropLayer` 且 `bg=0/ct=0`；为其注入 14pt 连续圆角 GPU 毛玻璃卡片背景（含不透明回退）并补齐 `ActionGroupView` 14pt 圆角裁剪，同时保证 `CABackdropLayer`/`CASDFLayer` 每帧重入 `PrepareCompatibleLayer`。真机截图确认 `Not activated` 弹窗与原版 iOS 一致（圆角毛玻璃卡片 + 柔和背景模糊）。
+  2. **A2 — `Edit` → `+` 新建文件夹白屏弹窗（`scene_refresh.cpp`、`scene_render.cpp`）**：定位为 Filza `NewFolder` 将输入栏放在 `0x0` 隐藏 `UITextField` 的 `inputAccessoryView` 中（宿主为 `UITextEffectsWindow`）；在 `ScopedOverlayWindows` 与触摸命中路径补齐可见覆盖 `UIWindow` 及 `firstResponder.inputAccessoryView` 的临时合成渲染与触摸路由（自动停靠于鸿蒙系统键盘上方，且不绘制 iOS 虚拟键盘），并新增 `-[UIWindow makeKeyAndVisible]` 自动绑定 `windowScene` 钩子。真机截图确认蓝色文件夹图标与 `untitled folder` 输入栏清晰停靠在键盘上方。
+  3. **B3 — `(i)` 属性页 `PACIBSP` SIGSEGV 死循环冻结（`data_pager.cpp`、`signal.cpp`、`signal_router.{h,cpp}`）**：定位为 `RouteSegv` 与 `ProbeSignal` 对同一非执行页二次调用 `HmDataPager::Fault`，导致 `lastConcurrentRetryPage` 在 `0 ↔ pageAddr` 乒乓翻转永远返回 `true`；移除失败时的重置并在 `si_addr == pc`（取指缺页）时跳过数据页加载，使其一次进入 stripped subcache 恢复路径。真机验证 `(i)` 属性页 → `Owner` 权限子页（`Mask 0777`）→ `Done` 关闭全程顺畅零卡死。
+  4. **B1 — 搜索预设 `size >= 5MB` 崩溃（`runtime/src/darwin/iokit.rs`）**：定位为未处理的 IOKit `io_connect_async_method`（`msgh_id = 2866`，`0xb32`）触发 `unsupportedDarwinCall`；补齐 `2866` 返回标准 `kIOReturnUnsupported (0xe00002c7)` 并新增单测 `io_connect_async_method_returns_iokit_unsupported`。真机验证 `/` 下执行 `size >= 5MB` 搜索零崩溃，实时列出 `PingFangUI.ttc (61.5 MB)`、`Assets.car (108.3 MB / 18.3 MB)`。
+- **回归验证**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` 全量 **392 passed, 0 failed**；`tools/run_renderer_checks.py` **3/3 passed**。
+- **续接进展（C5 `/var` 合成目录项 `5e5c976`、`finish_frame` 断言修复与 `FilzaHelper` 边界确认）**：
+  - 在 `native/platform/guest_files.cpp`（`OpenConfined` 映射 `/var` 与 `/private/var` 至 `.hm_sys/var_stub`）与 `runtime/src/darwin/files.rs` + `runtime/src/vfs.rs`（`getdirentries64` 注入合成目录项）中补齐 `/var` 列举，MRT-AL10 真机验证 `/var` 已正常显示 **`mobile`（`1 item(s)`）**。
+  - 在 `native/platform/execution_probe/signal.cpp` 识别内嵌 `-[NSRunLoop runUntilDate:]` 触发的 `CA::Transaction::finish_frame()`（`CATransactionInternal.mm:2080` `assert(s->_frame_depth)` → `abort()`）调用栈并经其自身 ARM64 尾声无损返回，MRT-AL10 真机验证 `Create ZIP` 与 `Paste` 均不再崩溃且 `Error` 弹窗圆角毛玻璃卡片渲染正常（全量回归 392/392 + `run_renderer_checks.py` 3/3 通过）。
+  - **架构边界确认**：反查 `Filza` 二进制确认 `Filza_NoURLScheme_4.0.2.ipa`（TrollStore/越狱版）的 `Create ZIP`、`Paste`、`WebDAV server` 均通过 `TGOperationHelper` 派发至外部 root 守护进程 `%s/usr/libexec/filza/FilzaHelper`（Unix socket `/var/run/FilzaHelper_%d.sock` / XPC `com.tigisoftware.filza.helper.xpc`），在非越狱沙盒内无该外部 root 子进程，属于应用特权依赖边界。
+- **其余可改进项**：`/` 列出 `var`、二进制查看器内容区空白、关闭 JSON 编辑器后切视图点 `(i)` 偶发 `cache+0x7c1ad4`、`Favorites` 中 `Root` 两侧 `[?]` 缺字框。
+
 ### 2026-12-08 桌面安装器自研纯 Rust APFS 库（iOS 27 Sealed Volume）、70% 指令校验修复与独立下载步骤
 
 完成桌面安装器三项关键修复与体验升级，并重新打包验证 macOS arm64 `.dmg` 与 Windows x64 `.zip`：
@@ -13,11 +43,17 @@
    - 后端新增纯 Rust `ureq` 流式下载（`download_firmware` / `cancel_download`），支持 HTTP `Range` 断点续传（`.ipsw.partial`）、每 64 KB 块响应取消并保留断点、实时上报已下载体积/总体积/速度/保存位置。
    - 第 3 步提供进度条、体积、速度、下载位置与「打开目录」、「复制链接」（方便用户自选下载器下载后导入）、「取消下载（保留断点）」及本地 `.ipsw`/`.dmg`/`.aea` 导入跳过下载。
    - 进度条修复：全应用 5 个步骤页面统一改用带完整轨道/填充样式的 `GProgress`（`tools/installer/src/ui.tsx`，修正 `nsh/base` `Progress` 无样式且 `value` 为 `0–100` 导致进度条不可见的问题）；并理顺全部 6 步主/次按钮流转（第 2 步主按钮恒为「下一步：下载 iOS 镜像」，第 5 步消除双 primary 冲突与智能回跳第 3/4 步，第 6 步增加环境未就绪横幅提示）。
+   - **纯 Rust LZBITMAP (`decmpfs` type 13/14) 与 `ioscache-shell-unsigned.hsp` 强制打包**：在 `tools/converter/ext/apfs/src/{zbm,lzbitmap_decmpfs}.rs` 集成零依赖 MIT 纯 Rust LZBITMAP 解码器并跳过无用 1.22 GB `.symbols` 文件；重新编译并缓存 `ioscache-shell-unsigned.hsp`（163,294 B）至 `tools/installer/.cache/templates/`，并在 `prepare_bundle_resources.py` 将其改为缺失即硬失败，避免第 5 步报 `Missing ioscache shell template HSP`。
+   - **真机安装后图标消失与 IPA 启动即崩溃两项根因修复**：
+     - **IPA 崩溃根因（`elf_builder.rs`、`cache_pack.rs`、`backend.rs`）**：纯 Rust ELF 生成器 `write_cache_elf` 漏导出动态符号 `hm_ios_cache_pac_mode = 1`（`PacMode::Strip`），导致 `hmruntime` 的 `dlsym("hm_ios_cache_pac_mode")` 返回空而误走 `PAC=hardware`，客态指针带高位 PAC 标签（`0x6e00...`）而指令已 strip 为 `NOP`，进入 `dyld` 即在 `cache+0x49b1b0` 处 `SIGSEGV`。现已导出 `hm_ios_cache_pac_mode = 1` 并在 `package.json` 记录 `elfPacModeExport: true` 自动失效旧缓存。
+     - **桌面图标消失根因（`prepare_bundle_resources.py`、`hap_repack.rs`）**：重打包 `harmonios-unsigned.hap` 与 `repack_base_hap_or_hsp` / `repack_ioscache_hsp` 将 `resources.index`、`module.json`、`resources/base/media/layered_image.json` 压成了 `ZIP_DEFLATED (8)`，导致鸿蒙 `ResourceManager` mmap 读取失败。现已全部保留 `ZIP_STORED (0)`。
+     - **设备存储空间前置检查与页面可见错误卡片（`backend.rs`、`StepRuntime.tsx`、`StepInstallMain.tsx`）**：新增 `df -k /data` 剩余空间探测（`EnvironmentReport.deviceFreeBytes`），安装 `ioscache`/运行时前秒级拦截空间不足并明确提示当前剩余 GB 与所需 GB（含模拟器调大磁盘指引）；将 `hdc install` 的 `code:9568288` / `insufficient disk memory` 翻译为中文空间不足提示；在第 5 步「安装环境」与第 6 步「安装应用」页面直接渲染醒目红色错误卡片与「查看日志」按钮，消除失败后进度条消失无反馈的问题。
 4. **验证证据与交付产物**：
-   - Rust 单元测试：`cargo test --offline --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml` **12 passed, 0 failed**；
-   - 前端类型检查与 UI 集成测试：`nsh check tools/installer` 通过，`nsh test tools/installer` **13 passed, 0 failed**（覆盖完整 6 步流程、复制链接、下载进度/体积/速度/路径、取消与断点续传、生成 `ioscache`、安装环境与应用拖拽）；
-   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `1ad412539356b731467182866f1353c23dbde9772087c3dab31ee131406162a5`）；
-   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 15 文件通过，内含 `hdc.exe`/`libusb_shared.dll` 与最新 `hmruntime-unsigned.hsp`，SHA-256 `f5e9d3615985eab789cdc44774996bb6c6853e7fcefcfec099cb36371f952e46`）。
+   - **真实 iOS 27.0 (`24A437`) IPSW 全链路端到端实测**（`real_ipsw_end_to_end_extract_and_build_ioscache --release`）：零报错产出 `libhm_ioscache.so`（2.31 GB，实测 `.dynsym` 导出 `hm_ios_cache_pac_mode = 1`）与 `cache-data.pack`（2.17 GB）；
+   - **MRT-AL10（`10.0.0.140:37269`）真机安装与客态冷启动实测**（`real_device_setup_and_verify --release`）：通过安装器后端完成 `ioscache.hsp` + `hmruntime.hsp` + `harmonios.hap` 签名安装（`verified: true`），`harmonios-signed.hap` 内 `module.json`/`resources.index`/`layered_image.json` 均为 `comp=0`；冷启动 `guest_calculator_00f4e2fd`（`Guest_8c84833eAbility`）实测 `appExecuted=true, crashed=false, running=true, validFrameCount=4, scenePaints=4, scenePaintFailures=0, retainedFrameBytes=14551680`；
+   - Rust 单元测试：`harmonios-installer-native`（含新增 `parses_harmonyos_df_k_and_formats_insufficient_disk_error`）全通过；前端 `nsh check` 通过、`nsh test` **14 passed, 0 failed**；
+   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `4eba863ef9690d935a37cfa86a732e435021c23624af05298d5d34f4994d9f92`）；
+   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 16 文件通过，SHA-256 `7db17bb4f435312b71d9f9a3800a3dee1b47a1547a27a20c6dd0ddeeb4b9b1e2`）。
 
 ### 2026-12-08 Packing List 列表滚动高帧率迭代优化（41–61 FPS → 84–116 FPS，120Hz LTPO VSync 全链路打通）
 
@@ -36,8 +72,9 @@
 4. **真机实测对比（MRT-AL10，相同 `900ms` 上下滚动手势）**：
    - **基线**：`walk=1.3–1.9ms`、`flush=0.4–0.6ms`、`carender=6.0–8.4ms`、`copy=1.2–5.9ms`，16 帧窗口 **41–61 FPS**（均 ~53 FPS）。
    - **迭代 6 后**：`walk=0.3–0.6ms`（**-72%**）、`flush=0.2–0.3ms`（**-55%**）、`carender=3.9–5.7ms`（最低 2.3ms，**-38%**）、`copy=0.8–1.5ms`（零多毫秒尖刺）；实测 16 帧窗口 **84–91 FPS**，12 帧连续滑动段 **103.0 FPS**，7 帧连续段 **109.2 FPS**，5 帧峰值段 **115.6 FPS**，最快单帧 **6.90ms（145 FPS）**。
-   - **诚实说明与剩余瓶颈**：在 `120Hz` 硬件 VSync 下已达成 **84–116 FPS**（峰值突破 120 FPS），但尚不能全程锁满 120 FPS；剩余固定开销主要来自每帧 ~2.0–2.5ms 的客态 UIKit/SwiftUI 滚动更新、Apple `CARenderer` 客态 CPU（~2.5–3.5ms）与 `metal2vulkan-runtime` 53 次 draw call（~1.5–2.0ms），总计约 9–11ms/帧。
-   - **回归验证**：`ohos_swapchain` 4/4 通过、`tools/run_renderer_checks.py` 3/3 通过、滚动后真机截屏确认画面零异常。
+   - **迭代 7（`ohos_swapchain` 异步呈现线程，`6b58c2c`，`runtime/src/ohos_swapchain.rs`）**：将 `wait_until_scheduled` + `vkWaitForFences` + `vkAcquireNextImageKHR` + `vkCmdBlitImage`/`vkCmdCopyImage` + `vkQueueSubmit` + `vkQueuePresentKHR` 全部移出主线程至独立 `QOS_USER_INTERACTIVE` 工作线程 `hm-vk-present`；主线程仅在同队列 FIFO 编码 `BlitCommandEncoder::copy_from_texture_to_texture`（`target.texture → staging_textures[slot]`，零 `CARenderer setDestination:` 切换）与 `encode_signal_vk_semaphore` 并立即 `commit()` 返回。MRT-AL10 实测主线程 `copy` 耗时从 `0.8–1.5ms` 降至 **平均 `0.22ms`（`0.1–0.5ms`，降幅 4–7×）**，零 `swapchain-slow`、零崩溃、`scenePaintFailures=0`；热滚动 16 帧窗口突破 **120.2 FPS**（`frames 286..302: 133.1ms`），32 帧连续窗口 **114.7 FPS**（`279.1ms`），12 帧窗口 **122.9 FPS**，205 帧活跃平均 **92.6 FPS**（`avg=10.80ms`、`p50=10.84ms`、`min=6.64ms`）。
+   - **诚实说明与剩余瓶颈**：在 `120Hz` 硬件 VSync 下已达成单段 16 帧 **120.2 FPS**、连续 32 帧 **114.7 FPS**、全段平均 **92.6 FPS**；剩余非锁满 120 FPS 的固定开销来自客态 UIKit/SwiftUI 滚动更新、Apple `CARenderer` CPU 与 `metal2vulkan-runtime` 53 次 draw call（合计 `render avg=5.77ms`，加客态主线程开销约 `10.8ms/帧`）。
+   - **回归验证**：`cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` 全量 391 项（370 unit + 21 integration）0 失败、`tools/run_renderer_checks.py` 3/3 像素级通过、滚动后真机截屏确认画面零撕裂/花屏。
 
 ### 2026-12-08 运行时纯 Rust MSL → LLVM AIR v2 → SPIR-V 1.5 编译器与真机 Maleoon 920C GPU 实测通过
 

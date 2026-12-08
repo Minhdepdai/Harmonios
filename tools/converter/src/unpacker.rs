@@ -22,7 +22,12 @@ pub struct ExtractedApp {
 }
 
 pub fn unpack_ipa<P: AsRef<Path>>(ipa_path: P) -> Result<ExtractedApp, String> {
-    let file = File::open(ipa_path.as_ref()).map_err(|e| format!("Failed to open IPA: {e}"))?;
+    let path = ipa_path.as_ref();
+    if crate::deb::is_deb_path(path) {
+        let extracted = crate::deb::extract_deb_app(path)?;
+        return unpack_app_dir(&extracted.app_dir, &extracted.app_dir_name);
+    }
+    let file = File::open(path).map_err(|e| format!("Failed to open IPA: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
     // Find Info.plist
@@ -138,6 +143,91 @@ pub fn unpack_ipa<P: AsRef<Path>>(ipa_path: P) -> Result<ExtractedApp, String> {
         executable_sha256,
         icon_filename,
         app_dir_name,
+    })
+}
+
+fn unpack_app_dir(app_dir: &Path, app_dir_name: &str) -> Result<ExtractedApp, String> {
+    let info_path = app_dir.join("Info.plist");
+    let info_bytes = std::fs::read(&info_path)
+        .map_err(|e| format!("Failed to read {}: {e}", info_path.display()))?;
+    let plist_val: plist::Value = plist::Value::from_reader(std::io::Cursor::new(&info_bytes))
+        .map_err(|e| format!("Failed to parse Info.plist: {e}"))?;
+    let dict = plist_val
+        .as_dictionary()
+        .ok_or_else(|| "Info.plist root is not a dictionary".to_string())?;
+
+    let bundle_id = dict
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_string())
+        .unwrap_or("unknown.bundle")
+        .to_string();
+    let bundle_name = dict
+        .get("CFBundleDisplayName")
+        .or_else(|| dict.get("CFBundleName"))
+        .and_then(|v| v.as_string())
+        .unwrap_or(&bundle_id)
+        .to_string();
+    let executable_name = dict
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| "Missing CFBundleExecutable in Info.plist".to_string())?
+        .to_string();
+    let minimum_os = dict
+        .get("MinimumOSVersion")
+        .and_then(|v| v.as_string())
+        .unwrap_or("15.0")
+        .to_string();
+    let version = dict
+        .get("CFBundleShortVersionString")
+        .or_else(|| dict.get("CFBundleVersion"))
+        .and_then(|v| v.as_string())
+        .unwrap_or("1.0")
+        .to_string();
+    let sdk = dict
+        .get("DTSDKName")
+        .and_then(|v| v.as_string())
+        .unwrap_or("iphoneos")
+        .to_string();
+
+    let (primary_files, primary_names) = collect_primary_icon_prefixes(dict);
+    let mut icon_candidates: Vec<(String, u64)> = Vec::new();
+    fn collect_pngs(base: &Path, dir: &Path, out: &mut Vec<(String, u64)>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_pngs(base, &p, out);
+                } else if p.is_file() {
+                    if let Ok(rel) = p.strip_prefix(base) {
+                        let s = rel.to_string_lossy().replace('\\', "/");
+                        if s.to_ascii_lowercase().ends_with(".png") {
+                            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            out.push((s, sz));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    collect_pngs(app_dir, app_dir, &mut icon_candidates);
+    let icon_filename = pick_best_icon_name(&icon_candidates, &primary_files, &primary_names, None);
+
+    let exec_path = app_dir.join(&executable_name);
+    let executable_bytes = std::fs::read(&exec_path)
+        .map_err(|e| format!("Could not find executable '{}': {e}", exec_path.display()))?;
+    let executable_sha256 = sha256_hex(&executable_bytes);
+
+    Ok(ExtractedApp {
+        bundle_id,
+        bundle_name,
+        executable_name,
+        minimum_os,
+        version,
+        sdk,
+        executable_bytes,
+        executable_sha256,
+        icon_filename,
+        app_dir_name: app_dir_name.to_string(),
     })
 }
 
@@ -651,10 +741,15 @@ pub fn extract_bundle_to_dir<P: AsRef<Path>, Q: AsRef<Path>>(
     ipa_path: P,
     out_dir: Q,
 ) -> Result<BundleExtractionResult, String> {
-    let file = File::open(ipa_path.as_ref()).map_err(|e| format!("Failed to open IPA: {e}"))?;
+    let path = ipa_path.as_ref();
+    let out = out_dir.as_ref();
+    if crate::deb::is_deb_path(path) {
+        let extracted = crate::deb::extract_deb_app(path)?;
+        return copy_app_bundle_to_dir(&extracted.app_dir, out);
+    }
+    let file = File::open(path).map_err(|e| format!("Failed to open IPA: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
 
-    let out = out_dir.as_ref();
     std::fs::create_dir_all(out).map_err(|e| format!("Failed to create output directory: {e}"))?;
 
     let mut total_size_bytes = 0u64;
@@ -706,6 +801,57 @@ pub fn extract_bundle_to_dir<P: AsRef<Path>, Q: AsRef<Path>>(
         format!("{:.1} MB", total_size_bytes as f64 / (1024.0 * 1024.0))
     };
 
+    Ok(BundleExtractionResult {
+        total_size_bytes,
+        formatted_size,
+        bundle_files,
+    })
+}
+
+fn copy_app_bundle_to_dir(src_app: &Path, out: &Path) -> Result<BundleExtractionResult, String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("Failed to create output directory: {e}"))?;
+    let mut total_size_bytes = 0u64;
+    let mut bundle_files = Vec::new();
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &Path,
+        total: &mut u64,
+        files: &mut Vec<String>,
+    ) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| format!("Failed to read dir: {e}"))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let rel = path.strip_prefix(base).map_err(|e| e.to_string())?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if path.is_dir() {
+                std::fs::create_dir_all(out.join(rel))
+                    .map_err(|e| format!("Failed to create directory: {e}"))?;
+                walk(base, &path, out, total, files)?;
+            } else if path.is_file() {
+                let target_path = out.join(rel);
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create parent directory: {e}"))?;
+                }
+                let written = std::fs::copy(&path, &target_path)
+                    .map_err(|e| format!("Failed to copy {:?}: {e}", path))?;
+                *total += written;
+                files.push(rel_str);
+                if target_path.extension().is_some_and(|ext| ext == "png") {
+                    normalize_png_if_cgbi(&target_path);
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(src_app, src_app, out, &mut total_size_bytes, &mut bundle_files)?;
+    bundle_files.sort();
+    let formatted_size = if total_size_bytes < 1024 * 1024 {
+        format!("{} KB", total_size_bytes / 1024)
+    } else {
+        format!("{:.1} MB", total_size_bytes as f64 / (1024.0 * 1024.0))
+    };
     Ok(BundleExtractionResult {
         total_size_bytes,
         formatted_size,
