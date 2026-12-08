@@ -1,8 +1,8 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { Button, Progress } from "nsh/base";
+import { Button } from "nsh/base";
 import { Icon } from "../icons";
 import type { FirmwareCatalogItem, IpswSummary, JobStatus } from "../types";
-import { GAppear, GBadge, GButton, colors } from "../ui";
+import { GAppear, GBadge, GButton, GProgress, colors } from "../ui";
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
@@ -32,7 +32,9 @@ export interface StepDownloadProps {
   onPickLocalFirmware: () => void;
   onDropLocalFirmware: (path: string) => void;
   onNextToBuildCache: () => void;
-  canProceed: () => boolean;
+  onSkipToRuntime: () => void;
+  canProceedToBuild: () => boolean;
+  canSkipToRuntime: () => boolean;
 }
 
 export function StepDownload(props: StepDownloadProps) {
@@ -181,7 +183,11 @@ export function StepDownload(props: StepDownloadProps) {
               <Text class="text-xs font-mono text-foreground">{props.job().progress}%</Text>
             </View>
 
-            <Progress value={props.job().progress / 100} />
+            <GProgress
+              value={props.job().progress / 100}
+              indeterminate={isDownloading() && (props.job().totalBytes ?? 0) === 0}
+              height={8}
+            />
 
             <View class="flex-row items-center justify-between gap-3">
               <Text class="text-xs text-muted-foreground font-mono">
@@ -264,15 +270,26 @@ export function StepDownload(props: StepDownloadProps) {
           </View>
         </If>
 
-        <If when={props.canProceed() && !isDownloading()}>
-          <View class="items-end pt-2">
-            <GButton
-              testID="btn-download-next-firmware"
-              label="镜像已就绪，下一步：生成 ioscache →"
-              variant="primary"
-              size="sm"
-              onPress={props.onNextToBuildCache}
-            />
+        <If when={(props.canProceedToBuild() || props.canSkipToRuntime()) && !isDownloading()}>
+          <View class="flex-row items-center justify-end gap-2 pt-2">
+            <If when={props.canSkipToRuntime()}>
+              <GButton
+                testID="btn-download-skip-runtime"
+                label="已有 ioscache，跳过直接安装环境"
+                variant="ghost"
+                size="sm"
+                onPress={props.onSkipToRuntime}
+              />
+            </If>
+            <If when={props.canProceedToBuild()}>
+              <GButton
+                testID="btn-download-next-firmware"
+                label="镜像已就绪，下一步：生成 ioscache →"
+                variant="primary"
+                size="sm"
+                onPress={props.onNextToBuildCache}
+              />
+            </If>
           </View>
         </If>
       </View>

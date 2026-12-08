@@ -1,5 +1,5 @@
 import { type JSX, Scroll, Text, View, effect, signal } from "nsh";
-import { Button, Progress } from "nsh/base";
+import { Button } from "nsh/base";
 import { Icon } from "../icons";
 import type {
   EnvironmentReport,
@@ -9,7 +9,7 @@ import type {
   SavedSigningConfig,
   SigningProfileItem,
 } from "../types";
-import { GAppear, GBadge, GButton, GInput, colors, tints } from "../ui";
+import { GAppear, GBadge, GButton, GInput, GProgress, colors, tints } from "../ui";
 
 const AGC_CERT_URL = "https://developer.huawei.com/consumer/cn/service/josp/agc/index.html";
 
@@ -409,7 +409,7 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                             {props.job().progress}%
                           </Text>
                         </View>
-                        <Progress value={props.job().progress / 100} />
+                        <GProgress value={props.job().progress / 100} height={6} />
                         <View class="flex-row items-center justify-end gap-2 pt-1 flex-wrap">
                           <If when={Boolean(activeAuthUrl())}>
                             <GButton
@@ -723,36 +723,33 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                     ? "当前证书与手机已有环境签名不同：可在上方切换回匹配证书；继续下一步则会在「安装环境」中卸载重装"
                     : "签名已就绪。下一步：下载或选择 iOS 镜像，再生成 ioscache 并安装环境"}
             </Text>
-            <If
-              when={signingOk() && environmentReadyOnPhone()}
-              else={
-                <GButton
-                  testID="btn-next-firmware"
-                  label="下一步：下载 iOS 镜像"
-                  icon="chevron"
-                  variant="primary"
-                  disabled={props.job().running || !signingOk() || !javaOk()}
-                  onPress={props.onGoFirmware}
-                />
-              }
-            >
-              <View class="flex-row items-center gap-2">
-                <GButton
-                  testID="btn-next-firmware"
-                  label="重新配置 iOS 镜像"
-                  variant="ghost"
-                  size="sm"
-                  onPress={props.onGoFirmware}
-                />
+            <View class="flex-row items-center gap-2">
+              <If
+                when={
+                  signingOk() &&
+                  environmentReadyOnPhone() &&
+                  !props.env().runtimeUpdateAvailable &&
+                  !props.env().ioscacheUpdateAvailable
+                }
+              >
                 <GButton
                   testID="btn-skip-to-install"
-                  label="环境已就绪，开始安装应用"
-                  icon="chevron"
-                  variant="primary"
+                  label="跳过，直接安装应用"
+                  variant="ghost"
+                  size="sm"
+                  disabled={props.job().running}
                   onPress={props.onGoInstall}
                 />
-              </View>
-            </If>
+              </If>
+              <GButton
+                testID="btn-next-firmware"
+                label="下一步：下载 iOS 镜像"
+                icon="chevron"
+                variant="primary"
+                disabled={props.job().running || !signingOk() || !javaOk()}
+                onPress={props.onGoFirmware}
+              />
+            </View>
           </View>
         </GAppear>
       </View>

@@ -986,8 +986,13 @@ export function App() {
       }
       if (res.kind === "ipsw" && res.ipsw) {
         selectedLocalIpsw.set(res.ipsw);
+        refreshFirmwareCatalog();
         step.set("firmware");
-        handleLocalFirmwarePath(raw);
+        pushToast({
+          title: "已识别 iOS 镜像",
+          description: "已切换到第 4 步「生成缓存」，点击「生成 ioscache」开始处理",
+          tone: "info",
+        });
       } else if (res.package) {
         const pkg = res.package;
         queued.set([pkg, ...queued().filter((p) => p.sourcePath !== pkg.sourcePath)]);
@@ -1188,7 +1193,12 @@ export function App() {
                   testID={`step-nav-${s.id}`}
                   disabled={!canJumpTo(s.id)}
                   onPress={() => {
-                    if (canJumpTo(s.id)) step.set(s.id);
+                    if (canJumpTo(s.id)) {
+                      if (s.id === "download" || s.id === "firmware") {
+                        refreshFirmwareCatalog();
+                      }
+                      step.set(s.id);
+                    }
                   }}
                   style={{
                     paddingHorizontal: 6,
@@ -1326,12 +1336,12 @@ export function App() {
               refreshFirmwareCatalog();
               step.set("firmware");
             }}
-            canProceed={() =>
+            onSkipToRuntime={() => step.set("runtime")}
+            canProceedToBuild={() =>
               selectedLocalIpsw() !== null ||
-              firmwareCatalog().some((fw) =>
-                Boolean(fw.downloadedPath || fw.localCacheReady || fw.ioscacheReady),
-              )
+              firmwareCatalog().some((fw) => Boolean(fw.downloadedPath || fw.localCacheReady))
             }
+            canSkipToRuntime={() => Boolean(env().localIoscacheReady)}
           />
         </If>
 
@@ -1367,7 +1377,10 @@ export function App() {
             }}
             onGoFirmware={() => {
               refreshFirmwareCatalog();
-              step.set("firmware");
+              const hasImage =
+                selectedLocalIpsw() !== null ||
+                firmwareCatalog().some((fw) => Boolean(fw.downloadedPath || fw.localCacheReady));
+              step.set(hasImage ? "firmware" : "download");
             }}
             onGoInstall={() => step.set("install")}
           />
@@ -1378,6 +1391,19 @@ export function App() {
             queued={queued}
             installed={() => env().installedApps}
             job={job}
+            envReady={() => {
+              const e = env();
+              const hasDev = (id: string) => e.deviceChecks.find((c) => c.id === id)?.ok ?? false;
+              const signingOk = e.hostChecks.find((c) => c.id === "signing-material")?.ok ?? false;
+              return (
+                signingOk &&
+                !e.signatureMismatch &&
+                (e.ioscacheVersion?.installed || hasDev("dev-ioscache")) &&
+                hasDev("dev-launcher") &&
+                hasDev("dev-runtime")
+              );
+            }}
+            onGoRuntime={() => step.set("runtime")}
             onPickAppFiles={pickAppFiles}
             onAddPaths={addPackagePaths}
             onRemoveQueued={(src) => queued.set(queued().filter((p) => p.sourcePath !== src))}

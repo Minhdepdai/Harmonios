@@ -2577,7 +2577,7 @@ impl InstallerBackend {
                     if is_aea {
                         let dec_dmg = out_dir.join(sys_member.trim_end_matches(".aea"));
                         if !dec_dmg.is_file() {
-                            self.update_job("正在内置解密 SystemOS AEA 镜像（纯 Rust，无需外部工具）...", 52);
+                            self.update_job("正在内置解密 SystemOS AEA 镜像...", 52);
                             self.push_log(
                                 "info",
                                 format!("正在解密 AEA 镜像: {} -> {}", extracted_member.display(), dec_dmg.display()),
@@ -2609,12 +2609,12 @@ impl InstallerBackend {
                             );
                         }
                         if dec_dmg.is_file() {
-                            self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 62);
+                            self.update_job("提取 dyld_shared_cache...", 62);
                             let _ = extract_cache_from_dmg_no_hdiutil(&dec_dmg, &out_dir)?;
                             dmg_for_setup = Some(dec_dmg.to_string_lossy().into_owned());
                         }
                     } else {
-                        self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 60);
+                        self.update_job("提取 dyld_shared_cache...", 60);
                         let _ = extract_cache_from_dmg_no_hdiutil(&extracted_member, &out_dir)?;
                         dmg_for_setup = Some(extracted_member.to_string_lossy().into_owned());
                     }
@@ -2629,7 +2629,7 @@ impl InstallerBackend {
                     .trim_end_matches(".aea");
                 let dec_dmg = out_dir.join(stem);
                 if !dec_dmg.is_file() {
-                    self.update_job("正在内置解密 AEA 镜像（纯 Rust）...", 52);
+                    self.update_job("正在内置解密 AEA 镜像...", 52);
                     let fcs_cache = installer_work_dir().join("fcs-keys");
                     let bytes = crate::aea_decrypt::decrypt_aea_file(src, &dec_dmg, &fcs_cache, |written, total| {
                         let pct = if total > 0 {
@@ -2648,14 +2648,14 @@ impl InstallerBackend {
                     })?;
                     self.push_log("info", format!("AEA 解密完成：{:.1} MB", bytes as f64 / 1_048_576.0));
                 }
-                self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 62);
+                self.update_job("提取 dyld_shared_cache...", 62);
                 let extracted = extract_cache_from_dmg_no_hdiutil(&dec_dmg, &out_dir)?;
                 self.push_log("info", format!("从解密后的 DMG 提取了 {} 个缓存文件", extracted.len()));
                 dmg_for_setup = Some(dec_dmg.to_string_lossy().into_owned());
             } else if ext == "dmg" {
                 let out_dir = installer_work_dir().join("firmware-extracted");
                 fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-                self.update_job("提取 dyld_shared_cache（纯 Rust APFS）...", 55);
+                self.update_job("提取 dyld_shared_cache...", 55);
                 let extracted = extract_cache_from_dmg_no_hdiutil(src, &out_dir).map_err(|e| {
                     if e.contains("no dyld shared cache") {
                         "该 .dmg 不包含 dyld_shared_cache（可能是 RamDisk 镜像）。请直接选择完整的 .ipsw 文件，或已解密的 SystemOS .dmg。".to_string()

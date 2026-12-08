@@ -1,7 +1,6 @@
 import { Scroll, Text, View, signal } from "nsh";
-import { Progress } from "nsh/base";
 import type { FirmwareCatalogItem, IpswSummary, JobStatus } from "../types";
-import { GAppear, GBadge, GButton, colors } from "../ui";
+import { GAppear, GBadge, GButton, GProgress, colors } from "../ui";
 
 export interface StepFirmwareProps {
   catalog: () => FirmwareCatalogItem[];
@@ -97,11 +96,11 @@ export function StepFirmware(props: StepFirmwareProps) {
               {(entry) => {
                 const fw = entry();
                 const ready = hasReadyImage(fw);
-                const actionLabel = fw.ioscacheReady
-                  ? "重新生成 ioscache"
-                  : ready
-                    ? "生成 ioscache"
-                    : "去第 3 步下载";
+                const actionLabel = !ready
+                  ? "去第 3 步下载镜像"
+                  : fw.ioscacheReady
+                    ? "重新生成 ioscache"
+                    : "生成 ioscache";
                 return (
                   <View
                     testID={`firmware-item-${fw.id}`}
@@ -166,7 +165,7 @@ export function StepFirmware(props: StepFirmwareProps) {
               <Text class="text-sm font-medium text-foreground">{props.job().stage}</Text>
               <Text class="text-xs text-muted-foreground font-mono">{props.job().progress}%</Text>
             </View>
-            <Progress value={props.job().progress / 100} />
+            <GProgress value={props.job().progress / 100} height={8} />
             <If when={props.job().error !== null}>
               <Text class="text-xs text-destructive">{props.job().error}</Text>
             </If>

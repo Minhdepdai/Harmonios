@@ -1,8 +1,7 @@
 import { type JSX, Scroll, Text, View } from "nsh";
-import { Progress } from "nsh/base";
 import { Icon } from "../icons";
 import type { EnvironmentReport, JobStatus } from "../types";
-import { GAppear, GButton, colors, tints } from "../ui";
+import { GAppear, GButton, GProgress, colors, tints } from "../ui";
 
 /**
  * Step 5「安装环境」: installs the phone-side environment in dependency order
@@ -218,7 +217,7 @@ export function StepRuntime(props: StepRuntimeProps) {
                 >
                   <GButton
                     testID="btn-runtime-go-firmware"
-                    label="去选择镜像"
+                    label="去准备 ioscache"
                     variant="secondary"
                     size="sm"
                     onPress={props.onGoFirmware}
@@ -237,7 +236,7 @@ export function StepRuntime(props: StepRuntimeProps) {
                     testID="btn-upgrade-runtime"
                     label="升级运行时"
                     icon="spark"
-                    variant="primary"
+                    variant="secondary"
                     size="sm"
                     disabled={props.job().running || !signingOk() || !ioscacheAvailable()}
                     onPress={props.onUpgradeRuntime}
@@ -260,7 +259,7 @@ export function StepRuntime(props: StepRuntimeProps) {
               <Text class="text-xs font-medium text-foreground">{props.job().stage}</Text>
               <Text class="text-xs text-muted-foreground font-mono">{props.job().progress}%</Text>
             </View>
-            <Progress value={props.job().progress / 100} />
+            <GProgress value={props.job().progress / 100} height={8} />
           </View>
         </If>
 
@@ -301,18 +300,38 @@ export function StepRuntime(props: StepRuntimeProps) {
                     </If>
                   }
                 >
-                  <GButton
-                    testID="btn-install-runtime-env"
-                    label={primaryLabel()}
-                    icon="play"
-                    variant="primary"
-                    disabled={props.job().running}
-                    onPress={
-                      mismatch() || props.pendingReinstallClean()
-                        ? props.onReinstallCleanEnvironment
-                        : props.onInstallEnvironment
-                    }
-                  />
+                    <View class="flex-row items-center gap-2">
+                      <If
+                        when={
+                          ioscacheOnPhone() &&
+                          runtimeOnPhone() &&
+                          resourcesOnPhone() &&
+                          !mismatch() &&
+                          !props.pendingReinstallClean()
+                        }
+                      >
+                        <GButton
+                          testID="btn-runtime-skip-upgrade"
+                          label="暂不升级，去安装应用"
+                          variant="ghost"
+                          size="sm"
+                          disabled={props.job().running}
+                          onPress={props.onGoInstall}
+                        />
+                      </If>
+                      <GButton
+                        testID="btn-install-runtime-env"
+                        label={primaryLabel()}
+                        icon="play"
+                        variant="primary"
+                        disabled={props.job().running}
+                        onPress={
+                          mismatch() || props.pendingReinstallClean()
+                            ? props.onReinstallCleanEnvironment
+                            : props.onInstallEnvironment
+                        }
+                      />
+                    </View>
                 </If>
               </View>
             }

@@ -48,6 +48,7 @@ test("Harmonios Installer 6-step guided flow: device, signing, download (progres
   await app.press("id:btn-modal-reinstall-env");
 
   // Advance to Step 3: Dedicated Download step (progress, volume, speed, save path, cancel & resume)
+  expect(app.texts()).toContain("下一步：下载 iOS 镜像");
   await app.press("id:btn-next-firmware");
   expect(app.texts()).toContain("下载或选择 iOS 镜像");
   expect(app.texts()).toContain("下载位置");

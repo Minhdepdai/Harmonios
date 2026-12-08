@@ -1,13 +1,15 @@
 import { Image, Scroll, Text, View, signal } from "nsh";
-import { Button, Progress } from "nsh/base";
+import { Button } from "nsh/base";
 import { Icon } from "../icons";
 import type { InspectedAppPackage, InstalledGuestApp, JobStatus } from "../types";
-import { GAppear, GBadge, GButton, GIconButton, colors } from "../ui";
+import { GAppear, GBadge, GButton, GIconButton, GProgress, colors, tints } from "../ui";
 
 export interface StepInstallMainProps {
   queued: () => InspectedAppPackage[];
   installed: () => InstalledGuestApp[];
   job: () => JobStatus;
+  envReady: () => boolean;
+  onGoRuntime: () => void;
   onPickAppFiles: () => void;
   onAddPaths: (paths: string[]) => void;
   onRemoveQueued: (sourcePath: string) => void;
@@ -22,6 +24,30 @@ export function StepInstallMain(props: StepInstallMainProps) {
   return (
     <Scroll class="flex-1 bg-background" contentClass="items-center px-6 py-8">
       <View class="w-full max-w-[600px] gap-7">
+        <If when={!props.envReady()}>
+          <View
+            testID="install-env-warning"
+            class="flex-row items-center justify-between gap-3 px-4 py-3 rounded-xl"
+            style={{ backgroundColor: tints.warn, borderWidth: 1, borderColor: colors.warn }}
+          >
+            <View class="gap-0.5 flex-1">
+              <Text class="text-xs font-semibold text-foreground">
+                手机尚未完成 Harmonios 运行环境安装
+              </Text>
+              <Text class="text-[11px] text-muted-foreground">
+                安装 iOS 应用前，请先完成签名配置并在「安装环境」中安装 ioscache 与基础运行时。
+              </Text>
+            </View>
+            <GButton
+              testID="btn-install-go-runtime"
+              label="前往安装环境"
+              variant="secondary"
+              size="sm"
+              onPress={props.onGoRuntime}
+            />
+          </View>
+        </If>
+
         {/* Main centerpiece: Clean large dashed drop & click zone */}
         <GAppear index={0}>
           <Button
@@ -87,7 +113,7 @@ export function StepInstallMain(props: StepInstallMainProps) {
               <Text class="text-xs font-medium text-foreground">{props.job().stage}</Text>
               <Text class="text-xs text-muted-foreground font-mono">{props.job().progress}%</Text>
             </View>
-            <Progress value={props.job().progress / 100} />
+            <GProgress value={props.job().progress / 100} height={8} />
           </View>
         </If>
 

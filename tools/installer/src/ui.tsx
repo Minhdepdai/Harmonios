@@ -1091,7 +1091,12 @@ export function GProgress(props: {
       case "down":
         return { height, borderRadius: height / 2, backgroundColor: colors.danger };
       default:
-        return { height, borderRadius: height / 2, backgroundImage: finish.fill.backgroundImage };
+        return {
+          height,
+          borderRadius: height / 2,
+          backgroundColor: colors.accent,
+          backgroundImage: finish.fill.backgroundImage,
+        };
     }
   };
 
@@ -1099,7 +1104,7 @@ export function GProgress(props: {
 
   return (
     <Progress
-      value={Math.max(0, Math.min(1, props.value))}
+      value={pct()}
       indeterminate={props.indeterminate}
       accessibilityLabel={props.label ?? "Progress"}
       onLayout={({ bounds }) => travel.set((bounds.size.width * 2) / 3)}
@@ -1115,12 +1120,12 @@ export function GProgress(props: {
       indicatorClass={
         props.indeterminate
           ? "w-1/3"
-          : "w-full transition duration-180 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none"
+          : "transition-all duration-180 ease-[cubic-bezier(0.2,0,0,1)] motion-reduce:transition-none"
       }
       indicatorStyle={
         props.indeterminate
           ? { ...fillStyle(), transform: [{ translateX: sweep.mul(travel) }] }
-          : { ...fillStyle(), translate: `${pct() - 100}% 0` }
+          : fillStyle()
       }
     />
   );
