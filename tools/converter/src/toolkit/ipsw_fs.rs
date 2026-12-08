@@ -730,7 +730,12 @@ pub fn extract_ipsw_member(ipsw_path: &Path, member: &str, out_path: &Path) -> R
     }
     let tmp = out_path.with_extension("extracting");
     let mut out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    std::io::copy(&mut entry, &mut out).map_err(|e| format!("extract {member}: {e}"))?;
+    if let Err(e) = std::io::copy(&mut entry, &mut out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "解压 IPSW 内 {member} 失败（文件可能下载不完整或已损坏，请重新下载 IPSW）: {e}"
+        ));
+    }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
     std::fs::rename(&tmp, out_path).map_err(|e| e.to_string())?;

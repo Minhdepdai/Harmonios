@@ -65,7 +65,23 @@ fi
 if [ -n "$SIGN_ID" ]; then
   NSH_ARGS+=(--sign "$SIGN_ID")
 fi
-RUSTC_WRAPPER="" nsh "${NSH_ARGS[@]}" "$INSTALLER_DIR"
+if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="$(command -v sccache)"
+fi
+if [ -n "${RUSTC_WRAPPER:-}" ]; then
+  export CARGO_INCREMENTAL=0
+else
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+fi
+if [ "${FAST_RELEASE:-0}" = "1" ]; then
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-2}"
+else
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+fi
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+
+nsh "${NSH_ARGS[@]}" "$INSTALLER_DIR"
 
 APP_BUNDLE="$(find "$OUT_DIR/nsh-out" -maxdepth 2 -name "*.app" -type d | head -n 1)"
 if [ -z "$APP_BUNDLE" ] || [ ! -d "$APP_BUNDLE" ]; then

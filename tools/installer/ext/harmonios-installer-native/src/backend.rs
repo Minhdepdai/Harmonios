@@ -756,30 +756,48 @@ impl InstallerBackend {
                 installed_apps = parsed.guests;
             }
             if has_launcher {
-                has_remote_data_pack = self.remote_file_exists(
-                    target,
-                    &bundle,
-                    "data/storage/el2/base/files/sysroot/cache-data.pack",
+                let p_pack = "data/storage/el2/base/files/sysroot/cache-data.pack";
+                let p_cache = "data/storage/el2/base/files/sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+                let p_sysver = "data/storage/el2/base/files/sysroot/System/Library/CoreServices/SystemVersion.plist";
+                let p_pingfang = format!(
+                    "data/storage/el2/base/files/sysroot/{}",
+                    COMMON_SYSTEM_RESOURCE_FILES[0]
                 );
-                let has_cache_backing = self.remote_file_exists(
-                    target,
-                    &bundle,
-                    "data/storage/el2/base/files/sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
-                );
-                let has_system_version = self.remote_file_exists(
-                    target,
-                    &bundle,
-                    "data/storage/el2/base/files/sysroot/System/Library/CoreServices/SystemVersion.plist",
-                );
-                let has_fonts = self.remote_file_exists(
-                    target,
-                    &bundle,
-                    &format!(
-                        "data/storage/el2/base/files/sysroot/{}",
-                        COMMON_SYSTEM_RESOURCE_FILES[0]
-                    ),
-                );
-                has_remote_resources = has_cache_backing && has_system_version && has_fonts;
+                let p_font_asset = "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/FontServices.framework/FontAssetInfo.plist";
+                let p_sfsymbols = "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist";
+                let p_emoji = "data/storage/el2/base/files/sysroot/System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc";
+                let p_coreui = "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/CoreUI.framework/Info.plist";
+                let ls_out = self
+                    .run_hdc(
+                        Some(target),
+                        &[
+                            "shell",
+                            "-b",
+                            &bundle,
+                            "ls",
+                            p_pack,
+                            p_cache,
+                            p_sysver,
+                            &p_pingfang,
+                            p_font_asset,
+                            p_sfsymbols,
+                            p_emoji,
+                            p_coreui,
+                        ],
+                    )
+                    .unwrap_or_default();
+                has_remote_data_pack = parse_remote_ls_exists(&ls_out, p_pack);
+                has_remote_resources = [
+                    p_cache,
+                    p_sysver,
+                    p_pingfang.as_str(),
+                    p_font_asset,
+                    p_sfsymbols,
+                    p_emoji,
+                    p_coreui,
+                ]
+                .iter()
+                .all(|p| parse_remote_ls_exists(&ls_out, p));
             }
         }
 
@@ -1317,9 +1335,33 @@ impl InstallerBackend {
             self.push_log("info", "cache-data.pack already staged on device.");
         }
 
-        // 3. Stage system resources (IPSW + optional Simulator fast-path)
-        self.update_job("Staging iOS fonts, CoreEmoji & SFSymbols", 80);
-        let prefer_sim = opts["preferSimulator"].as_bool().unwrap_or(true);
+        // 3. Stage system resources (IPSW RootFS + optional Simulator fast-path)
+        self.update_job("正在准备 iOS 字体、CoreEmoji、UIKit 与 SFSymbols 系统资源...", 76);
+        let target_build = self.detect_guest_build().unwrap_or_else(|| "24A437".into());
+        let rootfs_stage = rootfs_sysroot_dir();
+        let mut rootfs_err: Option<String> = None;
+        let explicit_local_fw = opts["localFirmwareDir"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if explicit_local_fw.is_none() && !is_rootfs_sysroot_complete(&rootfs_stage) {
+            if let Some(ipsw_path) = self.find_local_ipsw_path() {
+                self.push_log(
+                    "info",
+                    format!("本机缺少完整 RootFS 系统资源（字体/SFSymbols/UIKit），正在从 {} 自动提取...", ipsw_path.display()),
+                );
+                if let Err(e) = self.ensure_rootfs_sysroot_from_ipsw(&ipsw_path, &target_build) {
+                    self.push_log("warn", format!("从 IPSW RootFS 提取系统资源失败: {e}"));
+                    rootfs_err = Some(e);
+                }
+            }
+        }
+        let has_complete_rootfs = explicit_local_fw.is_some() || is_rootfs_sysroot_complete(&rootfs_stage);
+        let prefer_sim = if has_complete_rootfs {
+            false
+        } else {
+            opts["preferSimulator"].as_bool().unwrap_or(true)
+        };
         let staged_dir = installer_work_dir().join("sysroot-stage");
         let sim_root = if prefer_sim {
             discover_xcode_simulators()
@@ -1343,12 +1385,13 @@ impl InstallerBackend {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
+            .or_else(|| has_complete_rootfs.then_some(rootfs_stage.clone()))
             .or_else(|| {
                 let extracted = installer_work_dir().join("firmware-extracted");
                 extracted.is_dir().then_some(extracted)
             });
 
-        let target_build = self.detect_guest_build().unwrap_or_else(|| "24A437".into());
+        self.update_job("正在推送 iOS 字体、CoreEmoji 与 SFSymbols 到手机...", 82);
         if ipsw_dmg.is_some() || local_fw.is_some() || sim_root.is_some() {
             let ext_rep = extract_sysroot_resources(
                 &target_build,
@@ -1424,8 +1467,28 @@ impl InstallerBackend {
         if !self.remote_file_exists(target, &bundle, remote_cache_backing) {
             missing.push("dyld_shared_cache_arm64e");
         }
+        if !self.remote_file_exists(
+            target,
+            &bundle,
+            "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
+        ) {
+            missing.push("SFSymbols");
+        }
+        if !self.remote_file_exists(
+            target,
+            &bundle,
+            "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/FontServices.framework/FontAssetInfo.plist",
+        ) {
+            missing.push("FontServices/字体资源");
+        }
         if !missing.is_empty() {
-            return Err(format!("安装后校验失败：手机上仍缺少 {}", missing.join(" / ")));
+            let suffix = rootfs_err
+                .map(|e| format!("（RootFS 提取失败：{e}）"))
+                .unwrap_or_default();
+            return Err(format!(
+                "安装后校验失败：手机上仍缺少 {}{suffix}",
+                missing.join(" / ")
+            ));
         }
 
         Ok(json!({ "ok": true, "target": target, "verified": after.ready_for_ipa_install }))
@@ -1544,8 +1607,8 @@ impl InstallerBackend {
             ),
         );
 
-        // 2. Sign with the built-in pure-Rust signer (no Java)
-        self.update_job("正在签名应用（内置签名器，无需 Java）", 60);
+        // 2. Sign with the built-in pure-Rust signer
+        self.update_job("正在签名应用", 60);
         if sig.keystore_file.is_empty()
             || sig.app_cert_file.is_empty()
             || sig.profile_file.is_empty()
@@ -2034,6 +2097,130 @@ impl InstallerBackend {
             }
         }
         Ok(count)
+    }
+
+    fn find_local_ipsw_path(&self) -> Option<PathBuf> {
+        if let Ok(saved) = fs::read_to_string(last_ipsw_path_record()) {
+            let p = PathBuf::from(saved.trim());
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let dl_dir = installer_work_dir().join("downloads");
+        if let Ok(rd) = fs::read_dir(&dl_dir) {
+            let mut ipsws: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.eq_ignore_ascii_case("ipsw"))
+                            .unwrap_or(false)
+                })
+                .collect();
+            ipsws.sort();
+            if let Some(p) = ipsws.pop() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    /// Extract the full iOS RootFS (`OS`, e.g. `043-69946-658.dmg.aea`) from an IPSW,
+    /// decrypt it with our built-in AEA decryptor, extract all fonts / FontServices /
+    /// CoreText / CoreEmoji / SFSymbols / UIKitCore / CoreUI into `rootfs-sysroot/`,
+    /// and immediately delete the temporary RootFS `.dmg.aea` and `.dmg` to save disk space.
+    pub fn ensure_rootfs_sysroot_from_ipsw(
+        &self,
+        ipsw_path: &Path,
+        target_build: &str,
+    ) -> std::result::Result<PathBuf, String> {
+        let out_sysroot = rootfs_sysroot_dir();
+        if is_rootfs_sysroot_complete(&out_sysroot) {
+            return Ok(out_sysroot);
+        }
+        let summary = inspect_ipsw(ipsw_path)?;
+        let Some(member_name) = summary.rootfs_member else {
+            return Err("IPSW BuildManifest.plist 未包含 RootFS (OS) 镜像条目".into());
+        };
+        let work = installer_work_dir().join("firmware-extracted");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let leaf = Path::new(&member_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("RootFS.dmg.aea");
+        let extracted_member = work.join(leaf);
+        let is_aea = leaf.ends_with(".aea");
+        let dec_dmg = if is_aea {
+            work.join(leaf.trim_end_matches(".aea"))
+        } else {
+            extracted_member.clone()
+        };
+
+        if !dec_dmg.is_file() {
+            if !extracted_member.is_file() {
+                self.push_log(
+                    "info",
+                    format!("正在从 IPSW 提取 RootFS ({member_name}) 以获取完整字体与 SFSymbols..."),
+                );
+                extract_ipsw_member(ipsw_path, &member_name, &extracted_member)?;
+            }
+            if is_aea {
+                let fcs_cache = installer_work_dir().join("fcs-keys");
+                self.push_log(
+                    "info",
+                    format!("正在内置解密 RootFS AEA 镜像: {}...", extracted_member.display()),
+                );
+                let bytes = crate::aea_decrypt::decrypt_aea_file(
+                    &extracted_member,
+                    &dec_dmg,
+                    &fcs_cache,
+                    |written, total| {
+                        let pct = if total > 0 {
+                            76 + ((written.saturating_mul(6)) / total).min(6) as u8
+                        } else {
+                            79
+                        };
+                        self.update_job(
+                            format!(
+                                "正在解密 iOS RootFS 系统资源 ({:.0} MB / {:.0} MB)...",
+                                written as f64 / 1_048_576.0,
+                                total as f64 / 1_048_576.0
+                            ),
+                            pct,
+                        );
+                    },
+                )?;
+                self.push_log(
+                    "info",
+                    format!("RootFS AEA 解密完成：{:.1} MB", bytes as f64 / 1_048_576.0),
+                );
+                // Immediately reclaim ~7.9 GB compressed AEA temporary file
+                let _ = fs::remove_file(&extracted_member);
+            }
+        }
+
+        self.push_log("info", "正在从 RootFS APFS 提取字体、CoreEmoji、UIKit 与 SFSymbols...");
+        let rep = extract_sysroot_resources(
+            target_build,
+            Some(&dec_dmg),
+            None,
+            None,
+            false,
+            &out_sysroot,
+        )?;
+        self.push_log(
+            "info",
+            format!(
+                "RootFS 系统资源提取完成：共 {} 项（缺失 {} 项）",
+                rep.from_ipsw,
+                rep.missing.len()
+            ),
+        );
+        // Immediately reclaim ~10-12 GB decrypted RootFS DMG temporary file
+        let _ = fs::remove_file(&dec_dmg);
+        Ok(out_sysroot)
     }
 
     fn find_ios_cache_path(&self) -> Option<String> {
@@ -2861,9 +3048,26 @@ impl InstallerBackend {
                 None
             }
         };
-        // Remember the SystemOS DMG so step 4 can stage fonts / SFSymbols from it.
+        // Remember the SystemOS DMG & IPSW path, and extract RootFS sysroot resources (fonts/SFSymbols/UIKit).
         if let Some(ref dmg) = dmg_for_setup {
             let _ = fs::write(last_firmware_dmg_record(), dmg);
+        }
+        if let Some(src_path) = source_path.as_deref().map(Path::new) {
+            if src_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("ipsw"))
+                .unwrap_or(false)
+            {
+                let _ = fs::write(last_ipsw_path_record(), src_path.to_string_lossy().as_ref());
+                let target_build = self.detect_guest_build().unwrap_or_else(|| "24A437".into());
+                if !is_rootfs_sysroot_complete(&rootfs_sysroot_dir()) {
+                    self.update_job("正在从 IPSW RootFS 提取字体、SFSymbols 与界面资源...", 93);
+                    if let Err(e) = self.ensure_rootfs_sysroot_from_ipsw(src_path, &target_build) {
+                        self.push_log("warn", format!("提取 IPSW RootFS 系统资源失败: {e}"));
+                    }
+                }
+            }
         }
         let _ = target;
         self.push_log(
@@ -3731,7 +3935,6 @@ fn percent_decode(input: &str) -> String {
 
 fn parse_remote_ls_exists(out: &str, remote: &str) -> bool {
     if out.contains("[Fail]")
-        || out.contains("No such file or directory")
         || out.contains("Permission denied")
         || out.contains("Invalid bundle")
     {
@@ -3745,6 +3948,7 @@ fn parse_remote_ls_exists(out: &str, remote: &str) -> bool {
         let trimmed = line.trim();
         !trimmed.is_empty()
             && !trimmed.starts_with("ls:")
+            && !trimmed.contains("No such file or directory")
             && trimmed.trim_start_matches('/') == expected
     })
 }
@@ -3820,6 +4024,26 @@ fn detect_p12_alias(_java_bin: Option<&str>, keystore: &Path, password: &str) ->
 
 fn last_firmware_dmg_record() -> PathBuf {
     installer_work_dir().join("firmware-extracted/last-systemos-dmg.txt")
+}
+
+fn last_ipsw_path_record() -> PathBuf {
+    installer_work_dir().join("firmware-extracted/last-ipsw-path.txt")
+}
+
+fn rootfs_sysroot_dir() -> PathBuf {
+    installer_work_dir().join("rootfs-sysroot")
+}
+
+fn is_rootfs_sysroot_complete(dir: &Path) -> bool {
+    [
+        "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
+        "System/Library/PrivateFrameworks/FontServices.framework/FontAssetInfo.plist",
+        "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
+        "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
+        "System/Library/PrivateFrameworks/CoreUI.framework/Info.plist",
+    ]
+    .iter()
+    .all(|rel| dir.join(rel).is_file())
 }
 
 fn installer_work_dir() -> PathBuf {
@@ -4229,6 +4453,17 @@ mod tests {
             path
         ));
         assert!(!parse_remote_ls_exists("", path));
+
+        let multi = "ls: data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist: No such file or directory\r\ndata/storage/el2/base/files/sysroot/System/Library/CoreServices/SystemVersion.plist\r\ndata/storage/el2/base/files/sysroot/cache-data.pack\r\n";
+        assert!(parse_remote_ls_exists(multi, path));
+        assert!(parse_remote_ls_exists(
+            multi,
+            "data/storage/el2/base/files/sysroot/System/Library/CoreServices/SystemVersion.plist"
+        ));
+        assert!(!parse_remote_ls_exists(
+            multi,
+            "data/storage/el2/base/files/sysroot/System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist"
+        ));
     }
 
     #[test]
@@ -4445,17 +4680,42 @@ mod tests {
     fn real_device_setup_and_verify() {
         let backend = InstallerBackend::new();
         let target = "10.0.0.140:37269";
-        let res = backend
-            .run_setup_environment_job(
-                target,
-                &json!({
-                    "force": true,
-                    "reinstallClean": false,
-                    "preferSimulator": true
-                }),
-            )
-            .expect("setup_environment on real device must succeed");
+        let before = backend.check_environment(target);
+        eprintln!(
+            "BEFORE SETUP: dev_checks={:?}",
+            before
+                .device_checks
+                .iter()
+                .map(|c| (&c.id, c.ok, &c.detail))
+                .collect::<Vec<_>>()
+        );
+        let res = backend.run_setup_environment_job(
+            target,
+            &json!({
+                "force": false,
+                "reinstallClean": false,
+                "preferSimulator": false,
+                "localFirmwareDir": "/Volumes/Rave24A437.D28OS"
+            }),
+        );
+        for line in backend.job.lock().unwrap().logs.iter() {
+            eprintln!("[LOG {}] {}", line.level, line.message);
+        }
+        let res = res.expect("setup_environment on real device must succeed");
         eprintln!("DEVICE SETUP RESULT: {res}");
+        let after = backend.check_environment(target);
+        eprintln!(
+            "AFTER SETUP: dev_checks={:?}",
+            after
+                .device_checks
+                .iter()
+                .map(|c| (&c.id, c.ok, &c.detail))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            after.device_checks.iter().find(|c| c.id == "dev-resources").map(|c| c.ok).unwrap_or(false),
+            "dev-resources must be true after RootFS sysroot push"
+        );
     }
 
     #[test]

@@ -95,7 +95,23 @@ NSH_ARGS=(
 if [ -f "$ICON_PATH" ]; then
   NSH_ARGS+=(--icon "$ICON_PATH")
 fi
-RUSTC_WRAPPER="" nsh "${NSH_ARGS[@]}" "$INSTALLER_DIR"
+if [ -z "${RUSTC_WRAPPER:-}" ] && command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="$(command -v sccache)"
+fi
+if [ -n "${RUSTC_WRAPPER:-}" ]; then
+  export CARGO_INCREMENTAL=0
+else
+  export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
+fi
+if [ "${FAST_RELEASE:-0}" = "1" ]; then
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL="${CARGO_PROFILE_RELEASE_OPT_LEVEL:-2}"
+else
+  export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-thin}"
+fi
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+
+nsh "${NSH_ARGS[@]}" "$INSTALLER_DIR"
 
 EXE_PATH="$(find "$OUT_DIR/nsh-out" -maxdepth 3 -name '*.exe' -type f | head -n 1)"
 if [ -z "$EXE_PATH" ] || [ ! -f "$EXE_PATH" ]; then
@@ -130,7 +146,7 @@ test ! -e "$FINAL_DIR/toolchains/hap-sign-tool.jar"  # signing is built in, no J
 
 echo "==> [4/4] Creating verified portable Windows ZIP..."
 ZIP_PATH="$OUT_DIR/Harmonios-Installer-${APP_VERSION}-windows-x64.zip"
-(cd "$OUT_DIR" && zip -q -r -9 "$(basename "$ZIP_PATH")" "Harmonios Installer")
+(cd "$OUT_DIR" && zip -q -r -6 "$(basename "$ZIP_PATH")" "Harmonios Installer")
 rm -rf "$OUT_DIR/nsh-out"
 
 shasum -a 256 "$ZIP_PATH"
