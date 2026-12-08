@@ -742,6 +742,35 @@ pub fn extract_ipsw_member(ipsw_path: &Path, member: &str, out_path: &Path) -> R
     Ok(())
 }
 
+/// Verify the ZIP CRC32 integrity of critical IPSW members (`BuildManifest.plist`,
+/// `Cryptex1,SystemOS`, and `OS` RootFS) by streaming them through `zip`'s CRC32 checker.
+pub fn verify_ipsw_integrity(ipsw_path: &Path) -> Result<()> {
+    let summary = inspect_ipsw(ipsw_path)?;
+    let file = File::open(ipsw_path)
+        .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
+
+    let mut members: Vec<String> = vec!["BuildManifest.plist".into()];
+    if let Some(sys) = summary.system_os_member {
+        members.push(sys);
+    }
+    if let Some(rootfs) = summary.rootfs_member {
+        if !members.contains(&rootfs) {
+            members.push(rootfs);
+        }
+    }
+
+    for member in members {
+        let mut entry = zip
+            .by_name(&member)
+            .map_err(|e| format!("IPSW 缺少关键成员 {member}: {e}"))?;
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| {
+            format!("IPSW 完整性校验失败（{member} 损坏或下载不完整）: {e}")
+        })?;
+    }
+    Ok(())
+}
+
 /// Inspect a local `.ipsw` ZIP file without extracting it to disk.
 pub fn inspect_ipsw(path: &Path) -> Result<IpswSummary> {
     let file = File::open(path).map_err(|e| format!("open IPSW {}: {e}", path.display()))?;
@@ -1454,6 +1483,59 @@ mod tests {
         assert!(out2.join(sfs_rel).is_file());
         assert!(out2.join("System/Library/CoreServices/SystemVersion.plist").is_file());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_ipsw_integrity_and_detects_corrupted_rootfs() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("hm_ipsw_crc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ipsw = dir.join("test.ipsw");
+
+        let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>ProductVersion</key><string>27.0</string>
+  <key>ProductBuildVersion</key><string>24A437</string>
+  <key>BuildIdentities</key><array><dict>
+    <key>Manifest</key><dict>
+      <key>Cryptex1,SystemOS</key><dict><key>Info</key><dict><key>Path</key><string>sys.dmg.aea</string></dict></dict>
+      <key>OS</key><dict><key>Info</key><dict><key>Path</key><string>rootfs.dmg.aea</string></dict></dict>
+    </dict>
+  </dict></array>
+</dict></plist>"#;
+
+        {
+            let f = File::create(&ipsw).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("BuildManifest.plist", opts).unwrap();
+            zw.write_all(manifest_xml.as_bytes()).unwrap();
+            zw.start_file("sys.dmg.aea", opts).unwrap();
+            zw.write_all(b"SYSTEM_OS_PAYLOAD_OK").unwrap();
+            zw.start_file("rootfs.dmg.aea", opts).unwrap();
+            zw.write_all(b"ROOTFS_PAYLOAD_MARKER_1234567890").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // Valid IPSW passes CRC32 verification
+        verify_ipsw_integrity(&ipsw).expect("valid IPSW should pass integrity check");
+
+        // Flip one byte inside rootfs.dmg.aea payload -> must fail CRC32 check
+        let mut raw = std::fs::read(&ipsw).unwrap();
+        let needle = b"ROOTFS_PAYLOAD_MARKER";
+        let pos = raw.windows(needle.len()).position(|w| w == needle).unwrap();
+        raw[pos] ^= 0xFF;
+        std::fs::write(&ipsw, &raw).unwrap();
+
+        let err = verify_ipsw_integrity(&ipsw).unwrap_err();
+        assert!(
+            err.contains("rootfs.dmg.aea") && err.contains("完整性校验失败"),
+            "unexpected error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -171,6 +171,12 @@ impl InstallerNative {
         serde_json::json!({ "ok": ok, "message": message }).to_string()
     }
 
+    /// Delete a local downloaded IPSW and/or its `.ipsw.partial` resume file.
+    pub fn delete_downloaded_firmware(options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().delete_downloaded_firmware(&options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
+
     /// Unified Step-4 job: extract dyld_shared_cache from IPSW/DMG and generate local ioscache + cache-data.pack.
     pub fn install_firmware(target: String, options_json: String) -> String {
         let (ok, message) = InstallerBackend::global().start_install_firmware(&target, &options_json);

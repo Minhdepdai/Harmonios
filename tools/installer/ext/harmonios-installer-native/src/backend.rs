@@ -18,7 +18,7 @@ use harmonios_converter::toolkit::hap_repack::{
 };
 use harmonios_converter::toolkit::ipsw_fs::{
     discover_xcode_simulators, extract_cache_from_dmg_no_hdiutil, extract_ipsw_member,
-    extract_sysroot_resources, inspect_ipsw, SimulatorRuntimeInfo,
+    extract_sysroot_resources, inspect_ipsw, verify_ipsw_integrity, SimulatorRuntimeInfo,
     COMMON_SYSTEM_RESOURCE_FILES,
 };
 use serde::{Deserialize, Serialize};
@@ -3097,6 +3097,7 @@ impl InstallerBackend {
             .unwrap_or("iOS_Restore.ipsw")
             .to_string();
         let custom_dir = opts["downloadDir"].as_str().unwrap_or("").trim().to_string();
+        let force_redownload = opts["forceRedownload"].as_bool().unwrap_or(false);
         if url.is_empty() {
             self.finish_job(false, "下载参数缺失", Some("未提供镜像下载地址".into()), None);
             return (false, "未提供镜像下载地址".into());
@@ -3112,28 +3113,61 @@ impl InstallerBackend {
                 return;
             }
             let dest = dl_dir.join(&filename);
+            let partial = dest.with_extension("ipsw.partial");
+            if force_redownload {
+                if dest.is_file() {
+                    let _ = fs::remove_file(&dest);
+                }
+                if partial.is_file() {
+                    let _ = fs::remove_file(&partial);
+                }
+                me.push_log("info", format!("已清理旧镜像，准备重新下载: {}", dest.display()));
+            }
             if dest.is_file() {
                 let sz = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-                me.update_download_progress(format!("已下载 {filename}"), sz, sz, 0, &dest);
-                me.push_log("info", format!("复用已下载镜像: {}", dest.display()));
-                me.finish_job(
-                    true,
-                    "镜像已就绪",
-                    None,
-                    Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": sz })),
-                );
-                return;
+                me.update_download_progress("正在校验本地镜像完整性 (CRC32)...", sz, sz, 0, &dest);
+                me.push_log("info", format!("正在校验本地已下载镜像完整性: {}", dest.display()));
+                match verify_ipsw_integrity(&dest) {
+                    Ok(()) => {
+                        me.update_download_progress(format!("已下载 {filename}（校验通过）"), sz, sz, 0, &dest);
+                        me.push_log("info", format!("复用已下载镜像（CRC32 完整性校验通过）: {}", dest.display()));
+                        me.finish_job(
+                            true,
+                            "镜像已就绪（校验通过）",
+                            None,
+                            Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": sz, "verified": true })),
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        me.push_log("warn", format!("本地镜像完整性校验失败，将自动删除并重新下载: {e}"));
+                        let _ = fs::remove_file(&dest);
+                        let _ = fs::remove_file(&partial);
+                    }
+                }
             }
             me.push_log("info", format!("开始下载 {url} -> {}", dest.display()));
             match me.download_file_streaming(&url, &dest) {
                 Ok(total) => {
-                    me.push_log("info", format!("下载完成: {} ({total} bytes)", dest.display()));
-                    me.finish_job(
-                        true,
-                        "下载完成",
-                        None,
-                        Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": total })),
-                    );
+                    me.update_download_progress("下载完成，正在校验镜像完整性 (CRC32)...", total, total, 0, &dest);
+                    me.push_log("info", format!("下载完成 ({total} bytes)，正在校验 IPSW 完整性 (CRC32)..."));
+                    match verify_ipsw_integrity(&dest) {
+                        Ok(()) => {
+                            me.push_log("info", format!("IPSW 完整性校验通过: {}", dest.display()));
+                            me.finish_job(
+                                true,
+                                "下载并校验完成",
+                                None,
+                                Some(json!({ "ok": true, "downloadedPath": dest, "totalBytes": total, "verified": true })),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&dest);
+                            let msg = format!("{e}；已自动删除损坏文件，请点击「重新下载」。");
+                            me.push_log("error", &msg);
+                            me.finish_job(false, "完整性校验失败", Some(msg), None);
+                        }
+                    }
                 }
                 Err(e) if e == "CANCELLED" => {
                     me.push_log("warn", "已取消下载（断点已保留，下次可继续下载）");
@@ -3146,6 +3180,57 @@ impl InstallerBackend {
             }
         });
         (true, "已开始下载 iOS 镜像".into())
+    }
+
+    pub fn delete_downloaded_firmware(&self, options_json: &str) -> (bool, String) {
+        {
+            let st = self.job.lock().unwrap();
+            if st.running && st.kind == "download-ipsw" {
+                return (false, "当前正在下载镜像，请先取消下载后再删除".into());
+            }
+        }
+        let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
+        let explicit_path = opts["path"].as_str().unwrap_or("").trim();
+        let dest = if !explicit_path.is_empty() {
+            PathBuf::from(explicit_path)
+        } else {
+            let filename = opts["filename"].as_str().unwrap_or("").trim();
+            if filename.is_empty() {
+                return (false, "未指定要删除的镜像文件名".into());
+            }
+            let custom_dir = opts["downloadDir"].as_str().unwrap_or("").trim();
+            let dl_dir = if !custom_dir.is_empty() {
+                PathBuf::from(custom_dir)
+            } else {
+                installer_work_dir().join("downloads")
+            };
+            dl_dir.join(filename)
+        };
+        let partial = dest.with_extension("ipsw.partial");
+        let mut removed_any = false;
+        if dest.is_file() {
+            if let Err(e) = fs::remove_file(&dest) {
+                return (false, format!("删除本地镜像失败: {e}"));
+            }
+            removed_any = true;
+        }
+        if partial.is_file() {
+            if let Err(e) = fs::remove_file(&partial) {
+                return (false, format!("删除断点文件失败: {e}"));
+            }
+            removed_any = true;
+        }
+        if let Ok(saved) = fs::read_to_string(last_ipsw_path_record()) {
+            if Path::new(saved.trim()) == dest {
+                let _ = fs::remove_file(last_ipsw_path_record());
+            }
+        }
+        if removed_any {
+            self.push_log("info", format!("已删除本地镜像及断点文件: {}", dest.display()));
+            (true, "已删除本地镜像".into())
+        } else {
+            (true, "本地镜像已清理".into())
+        }
     }
 
     pub fn cancel_download(&self) -> (bool, String) {

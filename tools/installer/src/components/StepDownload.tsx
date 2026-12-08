@@ -26,6 +26,8 @@ export interface StepDownloadProps {
   selectedLocalIpsw: () => IpswSummary | null;
   job: () => JobStatus;
   onStartDownload: (item: FirmwareCatalogItem) => void;
+  onRedownload: (item: FirmwareCatalogItem) => void;
+  onDeleteLocalDownload: (item: FirmwareCatalogItem) => void;
   onCancelDownload: () => void;
   onCopyDownloadUrl: (item: FirmwareCatalogItem) => void;
   onOpenDownloadDir: (dir: string) => void;
@@ -119,13 +121,30 @@ export function StepDownload(props: StepDownloadProps) {
                           size="sm"
                           onPress={() => props.onCopyDownloadUrl(fw)}
                         />
-                        <If when={!isDownloading()}>
+                        <If when={!isDownloading() && (isDone || partial > 0)}>
+                          <GButton
+                            testID={`btn-delete-download-${fw.id}`}
+                            label={isDone ? "删除本地镜像" : "删除断点"}
+                            variant="ghost"
+                            size="sm"
+                            onPress={() => props.onDeleteLocalDownload(fw)}
+                          />
+                        </If>
+                        <If when={!isDownloading() && isDone}>
+                          <GButton
+                            testID={`btn-redownload-${fw.id}`}
+                            label="重新下载"
+                            variant="secondary"
+                            size="sm"
+                            onPress={() => props.onRedownload(fw)}
+                          />
+                        </If>
+                        <If when={!isDownloading() && !isDone}>
                           <GButton
                             testID={`btn-start-download-${fw.id}`}
                             label={actionLabel}
-                            variant={isDone ? "secondary" : "primary"}
+                            variant="primary"
                             size="sm"
-                            disabled={isDone}
                             onPress={() => props.onStartDownload(fw)}
                           />
                         </If>

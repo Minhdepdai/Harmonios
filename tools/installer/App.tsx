@@ -723,9 +723,18 @@ export function App() {
     }
   };
 
-  const startDownloadFirmware = (fw: FirmwareCatalogItem) => {
+  const startDownloadFirmware = (fw: FirmwareCatalogItem, forceRedownload = false) => {
     if (demoMode()) {
-      const partial = fw.partialBytes ?? 0;
+      const partial = forceRedownload ? 0 : (fw.partialBytes ?? 0);
+      if (forceRedownload) {
+        firmwareCatalog.set(
+          firmwareCatalog().map((item) =>
+            item.id === fw.id
+              ? { ...item, downloadedPath: null, downloadedBytes: 0, partialBytes: 0 }
+              : item,
+          ),
+        );
+      }
       if (partial > 0) {
         // Resuming from cancelled partial download completes in demo mode
         firmwareCatalog.set(
@@ -744,7 +753,7 @@ export function App() {
           ...job(),
           running: false,
           kind: "download-ipsw",
-          stage: "iOS 镜像下载完成",
+          stage: "iOS 镜像下载并校验完成",
           progress: 100,
           succeeded: true,
           error: null,
@@ -753,7 +762,7 @@ export function App() {
           speedBytesPerSec: 0,
           downloadPath: fw.targetPath ?? "~/.harmonios-installer/downloads/iPhone14,8_27.0_24A437_Restore.ipsw",
         });
-        pushToast({ title: "镜像下载完成 (演示)", tone: "success" });
+        pushToast({ title: "镜像下载并校验完成 (演示)", tone: "success" });
         return;
       }
       // First press starts simulated active download so progress, speed, volume & cancel can be inspected
@@ -777,12 +786,52 @@ export function App() {
         JSON.stringify({
           ipswUrl: fw.ipswUrl,
           filename: fw.filename,
+          downloadDir: fw.downloadDir ?? "",
+          forceRedownload,
         }),
       ),
       { ok: false, message: "启动镜像下载失败" },
     );
     if (!res.ok) {
       pushToast({ title: "无法开始下载镜像", description: res.message, tone: "error" });
+    } else if (forceRedownload) {
+      refreshFirmwareCatalog();
+    }
+  };
+
+  const deleteDownloadedFirmware = (fw: FirmwareCatalogItem) => {
+    if (demoMode()) {
+      firmwareCatalog.set(
+        firmwareCatalog().map((item) =>
+          item.id === fw.id
+            ? { ...item, downloadedPath: null, downloadedBytes: 0, partialBytes: 0 }
+            : item,
+        ),
+      );
+      if (selectedLocalIpsw()?.path === fw.downloadedPath) {
+        selectedLocalIpsw.set(null);
+      }
+      pushToast({ title: "已删除本地镜像 (演示)", tone: "info" });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.deleteDownloadedFirmware(
+        JSON.stringify({
+          path: fw.downloadedPath ?? "",
+          filename: fw.filename,
+          downloadDir: fw.downloadDir ?? "",
+        }),
+      ),
+      { ok: false, message: "删除本地镜像失败" },
+    );
+    if (res.ok) {
+      if (selectedLocalIpsw()?.path && selectedLocalIpsw()?.path === fw.downloadedPath) {
+        selectedLocalIpsw.set(null);
+      }
+      refreshFirmwareCatalog();
+      pushToast({ title: res.message ?? "已删除本地镜像", tone: "info" });
+    } else {
+      pushToast({ title: "删除失败", description: res.message, tone: "error" });
     }
   };
 
@@ -1375,7 +1424,9 @@ export function App() {
             catalog={firmwareCatalog}
             selectedLocalIpsw={selectedLocalIpsw}
             job={job}
-            onStartDownload={startDownloadFirmware}
+            onStartDownload={(fw) => startDownloadFirmware(fw, false)}
+            onRedownload={(fw) => startDownloadFirmware(fw, true)}
+            onDeleteLocalDownload={deleteDownloadedFirmware}
             onCancelDownload={cancelDownloadFirmware}
             onCopyDownloadUrl={copyDownloadUrl}
             onOpenDownloadDir={openExternal}
