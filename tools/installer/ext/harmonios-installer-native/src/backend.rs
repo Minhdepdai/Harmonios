@@ -755,19 +755,32 @@ impl InstallerBackend {
                 has_ioscache = parsed.modules.iter().any(|m| m == "ioscache");
                 installed_apps = parsed.guests;
             }
-            has_remote_data_pack = self.remote_file_exists(
-                target,
-                &bundle,
-                "data/storage/el2/base/files/sysroot/cache-data.pack",
-            );
-            has_remote_resources = self.remote_file_exists(
-                target,
-                &bundle,
-                &format!(
-                    "data/storage/el2/base/files/sysroot/{}",
-                    COMMON_SYSTEM_RESOURCE_FILES[0]
-                ),
-            );
+            if has_launcher {
+                has_remote_data_pack = self.remote_file_exists(
+                    target,
+                    &bundle,
+                    "data/storage/el2/base/files/sysroot/cache-data.pack",
+                );
+                let has_cache_backing = self.remote_file_exists(
+                    target,
+                    &bundle,
+                    "data/storage/el2/base/files/sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e",
+                );
+                let has_system_version = self.remote_file_exists(
+                    target,
+                    &bundle,
+                    "data/storage/el2/base/files/sysroot/System/Library/CoreServices/SystemVersion.plist",
+                );
+                let has_fonts = self.remote_file_exists(
+                    target,
+                    &bundle,
+                    &format!(
+                        "data/storage/el2/base/files/sysroot/{}",
+                        COMMON_SYSTEM_RESOURCE_FILES[0]
+                    ),
+                );
+                has_remote_resources = has_cache_backing && has_system_version && has_fonts;
+            }
         }
 
         device_checks.push(CheckItem {
@@ -1267,11 +1280,22 @@ impl InstallerBackend {
             self.push_log("info", "Launcher, hmruntime, and ioscache are already up to date; reusing.");
         }
 
+        // 1.5 Ensure the installed Harmonios sandbox is initialized before `hdc shell -b` / `hdc file send -b`
+        self.update_job("正在初始化应用沙箱目录...", 58);
+        self.ensure_host_sandbox_ready(target, &bundle)?;
+
         // 2. Stage cache-data.pack if missing on device
         self.update_job("Checking device cache-data.pack", 60);
         let remote_pack = "data/storage/el2/base/files/sysroot/cache-data.pack";
         if !self.remote_file_exists(target, &bundle, remote_pack) {
-            if let Some(local_pack) = self.find_cache_data_pack_path() {
+            let local_pack = match self.find_cache_data_pack_path() {
+                Some(p) => Some(p),
+                None => self
+                    .find_ios_cache_path()
+                    .and_then(|c| self.ensure_local_data_pack(Path::new(&c)).ok())
+                    .map(|p| p.to_string_lossy().into_owned()),
+            };
+            if let Some(local_pack) = local_pack {
                 self.push_log("info", format!("Uploading {local_pack} to device..."));
                 self.stage_file_to_device(target, &bundle, Path::new(&local_pack), remote_pack)?;
                 let manifest = format!("{local_pack}.json");
@@ -1284,9 +1308,9 @@ impl InstallerBackend {
                     )?;
                 }
             } else {
-                self.push_log(
-                    "warn",
-                    "Local cache-data.pack not found; extract an IPSW in the Firmware tab first.",
+                return Err(
+                    "本机缺少 cache-data.pack，无法推送系统数据包；请先回到第 4 步「生成缓存」重新处理 iOS 镜像。"
+                        .into(),
                 );
             }
         } else {
@@ -1367,6 +1391,20 @@ impl InstallerBackend {
             self.push_log("info", format!("Staged {uploaded} new resource files to device"));
         }
 
+        // Always guarantee the primary dyld_shared_cache backing file exists in sysroot
+        // (required by hm_prepare_cache_dynamic_data; missing it causes `cache-backing-file-missing`).
+        let remote_cache_backing =
+            "data/storage/el2/base/files/sysroot/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+        if !self.remote_file_exists(target, &bundle, remote_cache_backing) {
+            if let Some(local_cache) = self.find_ios_cache_path() {
+                self.push_log(
+                    "info",
+                    format!("Uploading cache backing file {local_cache} -> {remote_cache_backing}..."),
+                );
+                self.stage_file_to_device(target, &bundle, Path::new(&local_cache), remote_cache_backing)?;
+            }
+        }
+
         // 4. Verify the dependency chain actually landed on the phone
         self.update_job("正在校验手机上的运行环境...", 95);
         let after = self.check_environment(target);
@@ -1379,6 +1417,12 @@ impl InstallerBackend {
         }
         if !after.launcher_version.installed {
             missing.push("harmonios");
+        }
+        if !self.remote_file_exists(target, &bundle, remote_pack) {
+            missing.push("cache-data.pack");
+        }
+        if !self.remote_file_exists(target, &bundle, remote_cache_backing) {
+            missing.push("dyld_shared_cache_arm64e");
         }
         if !missing.is_empty() {
             return Err(format!("安装后校验失败：手机上仍缺少 {}", missing.join(" / ")));
@@ -1872,9 +1916,61 @@ impl InstallerBackend {
         parse_df_k_available_bytes(&out)
     }
 
+    fn is_host_sandbox_ready(&self, target: &str, bundle: &str) -> bool {
+        match self.run_hdc(Some(target), &["shell", "-b", bundle, "pwd"]) {
+            Ok(out) => {
+                let t = out.trim();
+                !t.is_empty()
+                    && !t.contains("[Fail]")
+                    && !t.contains("Invalid bundle")
+                    && !t.to_ascii_lowercase().contains("error:")
+                    && t.contains('/')
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn ensure_host_sandbox_ready(
+        &self,
+        target: &str,
+        bundle: &str,
+    ) -> std::result::Result<(), String> {
+        if self.is_host_sandbox_ready(target, bundle) {
+            return Ok(());
+        }
+        self.push_log(
+            "info",
+            format!("应用沙箱尚未就绪，正在启动 {bundle} 初始化沙箱目录..."),
+        );
+        let _ = self.run_hdc(
+            Some(target),
+            &[
+                "shell",
+                "aa",
+                "start",
+                "-b",
+                bundle,
+                "-m",
+                "harmonios",
+                "-a",
+                "HarmoniosAbility",
+            ],
+        );
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if self.is_host_sandbox_ready(target, bundle) {
+                self.push_log("info", format!("应用沙箱 {bundle} 已就绪。"));
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "应用沙箱 {bundle} 初始化超时（hdc shell -b 仍不可访问）。请先在手机桌面手动打开一次 Harmonios，然后重试「安装环境」。"
+        ))
+    }
+
     fn remote_file_exists(&self, target: &str, bundle: &str, remote: &str) -> bool {
         match self.run_hdc(Some(target), &["shell", "-b", bundle, "ls", remote]) {
-            Ok(out) => !out.contains("No such file or directory") && !out.starts_with("ls:"),
+            Ok(out) => parse_remote_ls_exists(&out, remote),
             Err(_) => false,
         }
     }
@@ -1887,9 +1983,12 @@ impl InstallerBackend {
         remote: &str,
     ) -> std::result::Result<(), String> {
         if let Some((parent, _)) = remote.rsplit_once('/') {
-            let _ = self.run_hdc(Some(target), &["shell", "-b", bundle, "mkdir", "-p", parent]);
+            let mk = self.run_hdc(Some(target), &["shell", "-b", bundle, "mkdir", "-p", parent])?;
+            if mk.contains("[Fail]") {
+                return Err(format!("在手机创建目录 {parent} 失败: {}", mk.trim()));
+            }
         }
-        self.run_hdc(
+        let out = self.run_hdc(
             Some(target),
             &[
                 "file",
@@ -1901,6 +2000,14 @@ impl InstallerBackend {
                 remote,
             ],
         )?;
+        if out.contains("[Fail]") || out.to_ascii_lowercase().contains("error:") {
+            return Err(format!(
+                "推送文件到手机失败 ({} -> {}): {}",
+                local.display(),
+                remote,
+                out.trim()
+            ));
+        }
         Ok(())
     }
 
@@ -3622,6 +3729,26 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn parse_remote_ls_exists(out: &str, remote: &str) -> bool {
+    if out.contains("[Fail]")
+        || out.contains("No such file or directory")
+        || out.contains("Permission denied")
+        || out.contains("Invalid bundle")
+    {
+        return false;
+    }
+    let expected = remote.trim().trim_start_matches('/');
+    if expected.is_empty() {
+        return false;
+    }
+    out.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with("ls:")
+            && trimmed.trim_start_matches('/') == expected
+    })
+}
+
 fn decode_pem_certificates(pem: &str) -> Vec<Vec<u8>> {
     let mut ders = Vec::new();
     for chunk in pem.split("-----BEGIN CERTIFICATE-----").skip(1) {
@@ -4084,6 +4211,24 @@ mod tests {
             normalize_dropped_path("/C:/Users/Admin/My%20App.ipa"),
             "C:/Users/Admin/My App.ipa"
         );
+    }
+
+    #[test]
+    fn parses_remote_ls_exists_without_false_positives() {
+        let path = "data/storage/el2/base/files/sysroot/cache-data.pack";
+        assert!(parse_remote_ls_exists(
+            "data/storage/el2/base/files/sysroot/cache-data.pack\r\n",
+            path
+        ));
+        assert!(!parse_remote_ls_exists(
+            "ls: data/storage/el2/base/files/sysroot/cache-data.pack: No such file or directory\r\n",
+            path
+        ));
+        assert!(!parse_remote_ls_exists(
+            "[Fail][E003001] Invalid bundle name: dev.oboard.harmonios\r\n",
+            path
+        ));
+        assert!(!parse_remote_ls_exists("", path));
     }
 
     #[test]

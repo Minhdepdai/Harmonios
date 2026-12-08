@@ -960,22 +960,29 @@ pub fn extract_sysroot_resources(
         }
     }
 
-    // 2. Build-locked files (SFSymbols metadata, langid.inv)
+    // 2. Build-locked files (SFSymbols metadata, langid.inv, cache backing file)
     for &rel in BUILD_LOCKED_RESOURCE_FILES {
         let dest = output_dir.join(rel);
         let mut resolved = None;
         if try_apfs_file(&mut apfs, rel, &dest)? {
             resolved = Some("ipsw-apfs");
             from_ipsw += 1;
-        } else if try_dir_file(local_firmware_dir, rel, &dest)? {
+        } else if let Some(stripped) = rel.strip_prefix("System/Cryptexes/OS/") {
+            if try_apfs_file(&mut apfs, stripped, &dest)? {
+                resolved = Some("ipsw-apfs");
+                from_ipsw += 1;
+            }
+        }
+        if resolved.is_none() && try_dir_file(local_firmware_dir, rel, &dest)? {
             resolved = Some("local-firmware");
             from_ipsw += 1;
-        } else if rel.ends_with("/dyld_shared_cache_arm64e")
+        } else if resolved.is_none()
+            && rel.ends_with("/dyld_shared_cache_arm64e")
             && try_dir_file(local_firmware_dir, "cache/dyld_shared_cache_arm64e", &dest)?
         {
             resolved = Some("local-firmware");
             from_ipsw += 1;
-        } else if sim_matches_build && try_dir_file(simulator_root, rel, &dest)? {
+        } else if resolved.is_none() && sim_matches_build && try_dir_file(simulator_root, rel, &dest)? {
             resolved = Some("xcode-simulator");
             from_simulator += 1;
         }
