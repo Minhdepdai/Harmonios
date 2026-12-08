@@ -1,3 +1,16 @@
+### 2026-12-09 补齐 iOS ICU 数据包与宿主机 V8 JSVM 线程隔离，Filza 收藏/文本编辑器全链路修通（MRT-AL10）
+
+针对 Filza 深度巡检暴露的三处崩溃根因完成彻底修复并在 MRT-AL10 逐项真机验收：
+1. **补齐 `/usr/share/icu`（`icudt78l.dat` + `icutzformat.txt`）一并消除两处收藏崩溃（`tools/converter/src/toolkit/ipsw_fs.rs`）**：
+   - 根因：Filza 收藏页点 `+` 触发 `CoreNLP` → `libicucore.A.dylib + 0x683b4` 空指针 `SIGSEGV(11)`，点 `[Root]` 触发 `+[TGHelper timeToString:]` 因 `[NSDateFormatter AMSymbol]` 为 `nil` 抛 `NSInvalidArgumentException`，两者均源于 sysroot 缺失 `/usr/share/icu/icudt78l.dat`（34 MB）。
+   - 修复：将 `"usr/share/icu"` 加入 `COMMON_SYSTEM_RESOURCE_TREES`（同步覆盖 `ioscache` 打包与真机推送），并向 MRT-AL10 sysroot 补推 `icudt78l.dat` 与 `icutzformat.txt`。
+   - 真机验证：点 `+` 正常弹出 `Add to Favorites`（含蓝色选中手柄与系统键盘）、`Done` 保存 `Inbox` 至收藏列表顶部；点 `[Root]` 零崩溃跳转 `/` 且文件修改时间正常按 ICU 格式显示（`Dec 08, 2026 05:26 PM`，[filza_fav_saved.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/filza_fav_saved.jpeg)、[filza_root_ok.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/filza_root_ok.jpeg)）。
+2. **宿主机专用 V8 JSVM 线程隔离，修复文本/代码编辑器打开即 `SIGTRAP`（`native/platform/execution_probe/jsvm_bridge.cpp`）**：
+   - 根因：Filza `TGTextEditorController` 加载 `highlight.js`（682 KB）经 `JSContext` 调用鸿蒙 `libjsvm.so`（V8 `libv8_shared.so`）时，客态主线程运行在切换后的 1 MB 客态栈（`sp=0x600db85c00`）与客态 `x18` 上，触发 V8 `StackGuard` / 栈边界检查失败 `SIGTRAP(5)`。
+   - 修复：新增宿主机常驻线程 `JsvmHostWorker`（`RunOnJsvmHostThread`），将所有 `OH_JSVM_*` 调用（含 `Init`/`CreateVM`/`CreateEnv`/`CompileScript`/`RunScript`/`CallFunction`/`DeleteReference` 等）隔离在真正的鸿蒙 pthread 栈与宿主机 `x18` 上执行，客态线程仅做 `HostVal`/`HMValueRecord` 纯数据编解码。
+   - 真机验证（`hmruntime-default-signed.hsp` SHA-256 `1e0f06872537...`）：打开 `/cache-data.pack.json` 时 `Evaluated script len=682553 via HarmonyOS V8 JSVM ok`（耗时 44ms），带行号完整渲染 JSON 内容（[filza_json_open.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/filza_json_open.jpeg)）；同时验证列表/网格切换、`Recents` 跳转、Search 与 Tabs 多标签新建 `+` 均零崩溃通过（[filza_newtab_ok.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/filza_newtab_ok.jpeg)）。
+3. **回归验证**：`tools/converter` 单元测试 **76 passed, 0 failed**；`tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 修复交互式下滑关闭 Sheet 锁死导航/模态状态（`scene_refresh.cpp`，MRT-AL10）
 
 定位并修复 Filza 等 UIKit 应用在**下滑关闭 Sheet**（交互式 dismiss）后导航与后续 Sheet 弹出全部锁死（点收藏/历史/设置/文件夹均无响应，而点 `Done` 正常）的根因：

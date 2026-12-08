@@ -98,6 +98,7 @@ pub const COMMON_SYSTEM_RESOURCE_FILES: &[&str] = &[
 pub const COMMON_SYSTEM_RESOURCE_TREES: &[&str] = &[
     "System/Library/Fonts/UnicodeSupport",
     "usr/share/zoneinfo.default",
+    "usr/share/icu",
 ];
 
 /// Build-locked firmware resources that MUST match the exact `ProductBuildVersion`
