@@ -563,20 +563,54 @@ fn stage_cache(device: &str, output: &Path) -> Result<bool> {
 fn stage_system_resources(device: &str, output: &Path) -> Result<usize> {
     ensure_host_storage(device, output)?;
     let simulator = Path::new(IOS_ROOT);
+    let firmware = firmware_root()?;
     let mut staged = 0;
     for relative in SIMULATOR_RESOURCE_FILES {
         let remote = format!("data/storage/el2/base/files/sysroot/{relative}");
         if remote_file_exists(device, &remote, output, "font-check.log") {
             continue;
         }
-        stage_file(device, &simulator.join(relative), &remote, output, "font")?;
+        let sim_src = simulator.join(relative);
+        let fw_src = firmware.join(relative);
+        let source = if fw_src.is_file() {
+            fw_src
+        } else if sim_src.is_file() {
+            sim_src
+        } else {
+            continue;
+        };
+        stage_file(device, &source, &remote, output, "font")?;
         staged += 1;
+    }
+    for relative in super::ipsw_fs::COMMON_SYSTEM_RESOURCE_TREES {
+        let fw_root = firmware.join(relative);
+        let sim_root = simulator.join(relative);
+        let source_root = if fw_root.is_dir() {
+            fw_root
+        } else if sim_root.is_dir() {
+            sim_root
+        } else {
+            continue;
+        };
+        let remote_root = format!("data/storage/el2/base/files/sysroot/{relative}");
+        for source in resource_files(&source_root)? {
+            let leaf = source
+                .strip_prefix(&source_root)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
+            let remote = format!("{remote_root}/{leaf}");
+            if remote_file_exists(device, &remote, output, "font-check.log") {
+                continue;
+            }
+            stage_file(device, &source, &remote, output, "resource")?;
+            staged += 1;
+        }
     }
     // SFSymbols reads its glyph catalog with code from the guest's dyld cache.
     // Staging the simulator's catalog (24A434) under 24A437 code was measured
     // on device to stall scene creation until the guest exited without a
     // frame, so these files must come from the matching firmware build.
-    let firmware = firmware_root()?;
     for relative in FIRMWARE_RESOURCE_FILES {
         let source = firmware.join(relative);
         if !source.is_file() {
@@ -710,28 +744,9 @@ fn mounted_firmware_root(build: &str, witness: &str) -> Result<Option<PathBuf>> 
     Ok(None)
 }
 const FIRMWARE_IMAGE: &str = "artifacts/springboard-firmware/043-69946-658.dmg";
-/// Standalone files that UIKit, SwiftUI and QuartzCore look up by exact path.
-const SIMULATOR_RESOURCE_FILES: &[&str] = &[
-        "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
-        "System/Library/Fonts/Core/SFUI.ttf",
-        "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
-        // CoreEmoji.framework: UIKit/SwiftUI emoji resolution asserts when the
-        // framework bundle is absent from the sysroot (CEMUtilityFunctions.cpp
-        // "CoreEmoji framework bundle could not be found"), stalling launch.
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/Info.plist",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/Emoticons.dat",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/LocaleData-en.dat",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/emoji.bitmap",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/emoji.dat",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/emojimeta.dat",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/equivalences.plist",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbol.dat",
-        "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbolmeta.dat",
-        // QuartzCore's Metal context asserts (ogl-metal.mm: "metallib_url != nil")
-        // when the framework's default.metallib is absent, so the very first
-        // CARenderer layer render aborts and no guest frame is ever produced.
-        "System/Library/Frameworks/QuartzCore.framework/default.metallib",
-];
+/// Standalone files that UIKit, SwiftUI, CoreText and QuartzCore look up by exact path.
+/// Reuses `ipsw_fs::COMMON_SYSTEM_RESOURCE_FILES` as the single source of truth.
+const SIMULATOR_RESOURCE_FILES: &[&str] = super::ipsw_fs::COMMON_SYSTEM_RESOURCE_FILES;
 const FIRMWARE_RESOURCE_FILES: &[&str] = &[
     "System/Library/PrivateFrameworks/SFSymbols.framework/Info.plist",
     // UIKit's language identification asserts during text editing when this

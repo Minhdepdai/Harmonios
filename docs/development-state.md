@@ -1,3 +1,19 @@
+### 2026-12-08 完整 iOS 字体/静态资源打包、用户态虚拟 PTY Shell 与 NewTerm 3 全链路打通（MRT-AL10）
+
+针对 NewTerm 3 实测暴露的三项运行问题完成完整修复，并在 MRT-AL10（`10.0.0.140:37269`）真机逐项验收通过：
+1. **iOS 静态资源与字体集合补全（`tools/converter/src/toolkit/ipsw_fs.rs`、`native_install.rs`）**：
+   - 扩充 `COMMON_SYSTEM_RESOURCE_FILES` 并让 `native_install.rs` 直接复用同一单一事实源：补全 `SFUIMono.ttf` / `SFUIMonoItalic.ttf`、`SFUIItalic.ttf`、`SFCompact*`、`NewYork*`、`SFUIRounded`、`Menlo.ttc`、`Courier.ttc`、`CourierNew*`、`Helvetica*`、`Avenir*`、`Futura`、`TimesNewRoman*`、`AmericanTypewriter`、`Baskerville`、`TrebuchetMS*`、`AppleSymbols.ttf`、`CJKSymbolsFallback.ttc`、`Symbol.ttf`、`ZapfDingbats.ttf`、`STIXGeneral*`、`LastResort.otf`、`Fallback.ttf`、`SFArabic`/`SFHebrew`/`GeezaPro`/`Thonburi`、`CoreText`/`FontServices` 元数据及 `usr/share/locale/UTF-8/LC_CTYPE`；同时新增 `COMMON_SYSTEM_RESOURCE_TREES`（`System/Library/Fonts/UnicodeSupport`、`usr/share/zoneinfo.default`）。
+   - 真机推送 57 项新增静态资源后，NewTerm 3 终端 `SF Mono` 等宽字形清晰渲染，原先的 `[?]` 缺字方框彻底消除。
+2. **用户态虚拟 PTY（`openpty`/`ioctl`/`posix_spawn`/`wait4`/`kill`）与可交互终端 Shell（`runtime/src/darwin/pty.rs`、`abi.rs`、`darwin.rs`、`files.rs`、`kevent.rs`）**：
+   - 因鸿蒙沙盒 SELinux 拒绝 `/dev/ptmx` 且多线程宿主不可直接 `fork`，基于 `AF_UNIX` `SOCK_STREAM` socketpair 实现用户态虚拟 PTY：拦截 `/dev/ptmx` 与 `/dev/ttysNNN` 的 `open`/`stat`/`fstat`/`access`，补齐 `ioctl`（`TIOCPTYGRANT`/`TIOCPTYUNLK`/`TIOCPTYGNAME`/`TIOCGWINSZ`/`TIOCSWINSZ`/`TIOCGETA`/`TIOCSETA*`/`TIOCSCTTY`/`TIOCGPGRP`/`TIOCSPGRP`/`FIONBIO`/`FIONREAD`，非 TTY 返回标准 `ENOTTY`），并在 `posix_spawn` 启动后台交互式终端 Shell 线程（ANSI 彩色提示符、VT100 行编辑与内置 POSIX 命令 + `/system/bin/sh` 扩展）。
+   - 在 `kevent.rs` 将 `DispatchSource.makeReadSource` 的 `EVFILT_READ` 按注册 `workloop` 路由至 `next_machport_workloop`/`pop_machport`（或在 `workloop==0` 时走 manager 通道），投递时清除 `EV_ENABLE | EV_VANISHED (0x0200)` 避免 `libdispatch` 误判 fd 消失而取消源。
+   - 真机截屏验证（`hmruntime-default-signed.hsp` SHA-256 `b7209b45c77f...`）：NewTerm 3 无任何错误弹窗，直接渲染青色 `Harmonios Shell (iOS Terminal PTY)` 欢迎语与绿色 `mobile@harmonios:~$ ` 提示符和块状光标（[nt3_final_shell.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/newterm/nt3_final_shell.jpeg)）。
+3. **修复 NewTerm 3 设置页崩溃（`native/platform/guest_files.cpp`、`native/platform/execution_probe/kits/foundation/foundation_kit.cpp`）**：
+   - `guest_files.cpp` 映射 `/usr/share/locale`（剥离尾部 `/`）至 `.hm_sys/locale_stub`（含 `C`/`POSIX`/`UTF-8`/`en_US.UTF-8`/`zh_CN.UTF-8`）。
+   - `foundation_kit.cpp` 为 `-[NSFileManager contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:]` 增加通用回退：当 `CFURLEnumerator` 因底层 `fgetattrlist`/`getattrlistbulk` 返回 `nil` 时，自动回退 `contentsOfDirectoryAtPath:error:` 构造子文件 URL 数组。
+   - 真机验证点击右上角设置齿轮完整打开深色 `Settings` 面板（`Font: SF Mono, 12`、`Theme: Basic (Dark)`、`Arrow Keys`、`Trackpad Sensitivity`、`BELL`、`Advanced`、`About`），`crashed=false`、`validFrameCount=388`（[nt3_final_settings.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/newterm/nt3_final_settings.jpeg)）。
+4. **全量回归**：`runtime` **397 passed, 0 failed**（含 `darwin::pty::tests::virtual_pty_open_ioctl_and_shell_roundtrip`）；`tools/converter` **85 passed, 0 failed**；`tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-08 越狱 `.deb` 安装支持与 NewTerm 2 / NewTerm 3 真机实测（MRT-AL10）
 
 新增原生越狱 `.deb` 安装包解析与安装链路，并在 MRT-AL10（`10.0.0.140:37269`）上实测官方 `hbang/NewTerm` Releases 的 NewTerm 2（2.5）与 NewTerm 3（3.0b1）：

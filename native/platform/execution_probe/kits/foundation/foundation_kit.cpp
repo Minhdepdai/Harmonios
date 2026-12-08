@@ -15,6 +15,8 @@ namespace {
 bool gUserDefaultsInstalled = false;
 bool gFileCoordInstalled = false;
 bool gProvisioningInstalled = false;
+bool gFileManagerDirUrlInstalled = false;
+void *gOrigContentsOfDirAtUrl = nullptr;
 
 void *gOrigUserDefaultsObjectForKey = nullptr;
 void *gOrigUserDefaultsSetObjectForKey = nullptr;
@@ -642,6 +644,63 @@ void EnsureSyntheticProvisioningProfiles(const GuestSceneCalls &calls)
 
 
 
+void *HookContentsOfDirectoryAtURL(
+    void *self, void *cmd, void *url, void *keys, uint64_t mask, void **errorOut)
+{
+    GuestX18Guard guard;
+    using OrigFn = void *(*)(void *, void *, void *, void *, uint64_t, void **);
+    auto orig = reinterpret_cast<OrigFn>(gOrigContentsOfDirAtUrl);
+    void *origErr = nullptr;
+    void *result = nullptr;
+    if (orig) {
+        SyncCurrentGuestX18();
+        result = orig(self, cmd, url, keys, mask, &origErr);
+    }
+    if (result) {
+        if (errorOut) *errorOut = nullptr;
+        return result;
+    }
+    // Fallback when CFURLEnumerator's getattrlistbulk/fgetattrlist returns ENOTSUP
+    // on a real readable directory: enumerate via contentsOfDirectoryAtPath:error:
+    // and wrap each child name into a file URL.
+    if (url) {
+        GuestSceneCalls calls;
+        void *path = calls.lookup(url, "path") ? calls.callObject(url, "path") : nullptr;
+        void *dirPathImp = path ? calls.lookup(self, "contentsOfDirectoryAtPath:error:") : nullptr;
+        if (path && dirPathImp) {
+            using DirPathFn = void *(*)(void *, void *, void *, void **);
+            void *pathErr = nullptr;
+            SyncCurrentGuestX18();
+            void *names = reinterpret_cast<DirPathFn>(dirPathImp)(
+                self, calls.selector("contentsOfDirectoryAtPath:error:"), path, &pathErr);
+            if (names) {
+                const uint64_t count = calls.callCount(names, "count");
+                void *arrCls = calls.getClass("NSMutableArray");
+                void *outArr = arrCls ? calls.callObject(calls.callObject(arrCls, "alloc"), "init") : nullptr;
+                if (outArr) {
+                    const bool skipHidden = (mask & 4) != 0; // NSDirectoryEnumerationSkipsHiddenFiles
+                    for (uint64_t i = 0; i < count; ++i) {
+                        void *name = calls.callObjects(names, "objectAtIndex:", reinterpret_cast<void *>(i));
+                        if (!name) continue;
+                        if (skipHidden) {
+                            const std::string utf8 = GuestStringToUtf8(calls, name);
+                            if (!utf8.empty() && utf8[0] == '.') continue;
+                        }
+                        if (void *childUrl = calls.callObjects(url, "URLByAppendingPathComponent:", name)) {
+                            calls.callObjects(outArr, "addObject:", childUrl);
+                        }
+                    }
+                    calls.callObject(outArr, "autorelease");
+                    if (errorOut) *errorOut = nullptr;
+                    return outArr;
+                }
+            }
+        }
+    }
+    if (errorOut) *errorOut = origErr;
+    return nullptr;
+}
+
 } // namespace
 
 void ResetFoundationKit()
@@ -649,6 +708,8 @@ void ResetFoundationKit()
     gUserDefaultsInstalled = false;
     gFileCoordInstalled = false;
     gProvisioningInstalled = false;
+    gFileManagerDirUrlInstalled = false;
+    gOrigContentsOfDirAtUrl = nullptr;
     std::lock_guard<std::recursive_mutex> lock(gUserDefaultsMutex);
     gUserDefaultsSuites.clear();
 }
@@ -683,6 +744,15 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             gOrigUserDefaultsStringArrayForKey = SwizzleInstanceMethod(
                 calls, cls, "stringArrayForKey:", reinterpret_cast<void *>(HookUserDefaultsStringArrayForKey));
             gUserDefaultsInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gFileManagerDirUrlInstalled) {
+        if (void *fmCls = calls.getClass("NSFileManager")) {
+            gOrigContentsOfDirAtUrl = SwizzleInstanceMethod(
+                calls, fmCls, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:",
+                reinterpret_cast<void *>(HookContentsOfDirectoryAtURL));
+            gFileManagerDirUrlInstalled = true;
             ++installed;
         }
     }

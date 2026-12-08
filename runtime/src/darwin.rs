@@ -20,6 +20,7 @@ mod ordinary_kqueue;
 mod ports;
 mod proc_info;
 mod psynch;
+mod pty;
 mod restartable;
 mod sandbox;
 pub(crate) mod semaphore;
@@ -249,6 +250,7 @@ pub struct Process {
     pub(crate) clock_port: AtomicU32,
     pub(crate) semaphores: semaphore::State,
     psynch: psynch::State,
+    pub(crate) pty: pty::State,
     pub(crate) xpc: xpc::State,
     pub(crate) restartable: restartable::Ranges,
     pub(crate) mig: crate::mig::MigRegistry,
@@ -432,6 +434,7 @@ impl Process {
             clock_port: AtomicU32::new(0),
             semaphores: semaphore::State::default(),
             psynch: psynch::State::default(),
+            pty: pty::State::default(),
             xpc: xpc::State::default(),
             restartable: restartable::Ranges::default(),
             mig: crate::mig::default_registry(),
@@ -1266,6 +1269,21 @@ impl Process {
             path = combined;
             length = Some(prefix + count);
         }
+        if let Some(count) = length {
+            let p = &path[..count];
+            if pty::is_ptmx_path(p) {
+                return Some(match pty::open_ptmx(self) {
+                    Ok(fd) => self.complete_bsd_ok(frame, u64::from(fd)),
+                    Err(e) => self.complete_bsd_errno(frame, e),
+                });
+            }
+            if pty::is_slave_tty_path(p) {
+                return Some(match pty::open_slave(self, p) {
+                    Ok(fd) => self.complete_bsd_ok(frame, u64::from(fd)),
+                    Err(e) => self.complete_bsd_errno(frame, e),
+                });
+            }
+        }
         let mut host = -1;
         let mut error = if let Some(length) = length {
             let (flags_idx, mode_idx) = match syscall {
@@ -1567,16 +1585,23 @@ impl Process {
                     return self.complete_bsd_ok(frame, 0);
                 }
                 if let (Some(_open), Some(close)) = (self.open, self.close) {
-                    self.ordinary_kqueue.close_fd(frame.arguments[0] as u32);
+                    let close_fd = frame.arguments[0] as u32;
+                    pty::on_close(self, close_fd);
+                    self.ordinary_kqueue.close_fd(close_fd);
                     let error = self
                         .files
-                        .close(frame.arguments[0] as u32, self.host_context, close)
+                        .close(close_fd, self.host_context, close)
                         .unwrap_or(Errno::Ebadf.code());
                     self.complete_bsd_status(frame, error)
                 } else {
                     self.complete_unsupported(frame, syscall.raw())
                 }
             }
+
+            Syscall::Ioctl => pty::ioctl(self, frame),
+            Syscall::PosixSpawn => pty::posix_spawn(self, frame),
+            Syscall::Wait4 => pty::wait4(self, frame),
+            Syscall::Kill => pty::kill(self, frame),
 
             Syscall::Unlink
             | Syscall::Rename
@@ -2195,7 +2220,8 @@ impl Process {
             | Syscall::SendtoNocancel
             | Syscall::PwriteNocancel
             | Syscall::PollNocancel
-            | Syscall::OpenatNocancel => unreachable!("normalized in Syscall::normalize"),
+            | Syscall::OpenatNocancel
+            | Syscall::Wait4Nocancel => unreachable!("normalized in Syscall::normalize"),
         }
     }
 }

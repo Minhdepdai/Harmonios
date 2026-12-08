@@ -281,6 +281,20 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
             (void)mkdir(stub.c_str(), 0755);
             return OpenBelow(image->dataRoot.c_str(), ".hm_sys/var_stub", flags, descriptor);
         }
+        if (gv == "/usr/share/locale" || gv == "/usr/share/locale/" ||
+                gv.rfind("/usr/share/locale/", 0) == 0) {
+            EnsureSyntheticSystemResources(image);
+            const std::string locDir = image->dataRoot + "/.hm_sys/locale_stub";
+            (void)mkdir(locDir.c_str(), 0755);
+            for (const char *loc : {"C", "POSIX", "UTF-8", "en_US.UTF-8", "zh_CN.UTF-8"}) {
+                const std::string sub = locDir + "/" + loc;
+                (void)mkdir(sub.c_str(), 0755);
+            }
+            std::string_view suffix = (gv.size() > 17) ? gv.substr(17) : std::string_view();
+            while (!suffix.empty() && suffix.back() == '/') suffix.remove_suffix(1);
+            const std::string rel = ".hm_sys/locale_stub" + std::string(suffix);
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
         if (gv == kFfPrefix || (gv.size() > kFfPrefix.size() && gv.substr(0, kFfPrefix.size()) == kFfPrefix && gv[kFfPrefix.size()] == '/')) {
             EnsureSyntheticSystemResources(image);
             const std::string rel = ".hm_sys/FeatureFlags" + std::string(gv.substr(kFfPrefix.size()));

@@ -17,9 +17,69 @@ use std::path::{Path, PathBuf};
 /// System resources that can come from either an IPSW firmware image or an
 /// installed Xcode Simulator RuntimeRoot of the matching iOS major version.
 pub const COMMON_SYSTEM_RESOURCE_FILES: &[&str] = &[
+    // Core CJK, UI, Monospace & Emoji fonts
     "System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc",
     "System/Library/Fonts/Core/SFUI.ttf",
+    "System/Library/Fonts/Core/SFUIItalic.ttf",
+    "System/Library/Fonts/Core/SFUIMono.ttf",
+    "System/Library/Fonts/Core/SFUIMonoItalic.ttf",
+    "System/Library/Fonts/Core/SFUISymbols-Regular.otf",
+    "System/Library/Fonts/Core/SFCompact.ttf",
+    "System/Library/Fonts/Core/SFCompactItalic.ttf",
+    "System/Library/Fonts/Core/SFCompactRounded.ttf",
+    "System/Library/Fonts/Core/NewYork.ttf",
+    "System/Library/Fonts/Core/NewYorkItalic.ttf",
+    "System/Library/Fonts/CoreUI/SFUIRounded.ttf",
+    "System/Library/Fonts/CoreUI/SFUISoft.ttc",
+    "System/Library/Fonts/CoreUI/Menlo.ttc",
+    "System/Library/Fonts/Core/Courier.ttc",
+    "System/Library/Fonts/Core/CourierNew.ttf",
+    "System/Library/Fonts/Core/CourierNewBold.ttf",
+    "System/Library/Fonts/Core/CourierNewItalic.ttf",
+    "System/Library/Fonts/Core/CourierNewBoldItalic.ttf",
+    "System/Library/Fonts/Core/Helvetica.ttc",
+    "System/Library/Fonts/Core/HelveticaNeue.ttc",
+    "System/Library/Fonts/Core/HelveticaNeueExtras.ttc",
+    "System/Library/Fonts/Core/HelveticaNeueInterface.ttc",
+    "System/Library/Fonts/Core/Avenir.ttc",
+    "System/Library/Fonts/Core/AvenirNext.ttc",
+    "System/Library/Fonts/Core/Futura.ttc",
+    "System/Library/Fonts/Core/TimesNewRoman.ttf",
+    "System/Library/Fonts/Core/TimesNewRomanBold.ttf",
+    "System/Library/Fonts/Core/TimesNewRomanItalic.ttf",
+    "System/Library/Fonts/Core/TimesNewRomanBoldItalic.ttf",
+    "System/Library/Fonts/CoreUI/AmericanTypewriter.ttc",
+    "System/Library/Fonts/CoreUI/Baskerville.ttc",
+    "System/Library/Fonts/CoreUI/TrebuchetMS.ttf",
+    "System/Library/Fonts/CoreUI/TrebuchetMSBold.ttf",
+    "System/Library/Fonts/CoreUI/TrebuchetMSItalic.ttf",
+    "System/Library/Fonts/CoreUI/TrebuchetMSBoldItalic.ttf",
+    "System/Library/Fonts/Core/DINAlternate-bold.ttf",
+    "System/Library/Fonts/Core/DINCondensed-bold.ttf",
+    // Symbols, Math, Box-Drawing & Fallbacks
+    "System/Library/Fonts/Core/AppleSymbols.ttf",
+    "System/Library/Fonts/Core/CJKSymbolsFallback.ttc",
+    "System/Library/Fonts/Core/Symbol.ttf",
+    "System/Library/Fonts/Core/ZapfDingbats.ttf",
+    "System/Library/Fonts/Core/Fallback.ttf",
+    "System/Library/Fonts/Core/LastResort.otf",
     "System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc",
+    "System/Library/Fonts/CoreAddition/STIXGeneral.otf",
+    "System/Library/Fonts/CoreAddition/STIXGeneralBol.otf",
+    "System/Library/Fonts/CoreAddition/STIXGeneralBolIta.otf",
+    "System/Library/Fonts/CoreAddition/STIXGeneralItalic.otf",
+    "System/Library/Fonts/Core/SFArabic.ttf",
+    "System/Library/Fonts/Core/SFHebrew.ttf",
+    "System/Library/Fonts/Core/GeezaPro.ttc",
+    "System/Library/Fonts/Core/Thonburi.ttc",
+    "System/Library/Fonts/Core/ThonburiUI.ttc",
+    // CoreText / FontServices metadata
+    "System/Library/PrivateFrameworks/FontServices.framework/Info.plist",
+    "System/Library/PrivateFrameworks/FontServices.framework/FontAssetInfo.plist",
+    "System/Library/Frameworks/CoreText.framework/Info.plist",
+    "System/Library/Frameworks/CoreText.framework/FontNames.loctable",
+    "System/Library/Frameworks/CoreText.framework/Localizable.loctable",
+    // CoreEmoji & QuartzCore Metal shaders
     "System/Library/PrivateFrameworks/CoreEmoji.framework/Info.plist",
     "System/Library/PrivateFrameworks/CoreEmoji.framework/Emoticons.dat",
     "System/Library/PrivateFrameworks/CoreEmoji.framework/LocaleData-en.dat",
@@ -30,6 +90,14 @@ pub const COMMON_SYSTEM_RESOURCE_FILES: &[&str] = &[
     "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbol.dat",
     "System/Library/PrivateFrameworks/CoreEmoji.framework/monochrome_symbolmeta.dat",
     "System/Library/Frameworks/QuartzCore.framework/default.metallib",
+    // POSIX locale table
+    "usr/share/locale/UTF-8/LC_CTYPE",
+];
+
+/// Optional/extended static resource trees staged when available in IPSW/firmware.
+pub const COMMON_SYSTEM_RESOURCE_TREES: &[&str] = &[
+    "System/Library/Fonts/UnicodeSupport",
+    "usr/share/zoneinfo.default",
 ];
 
 /// Build-locked firmware resources that MUST match the exact `ProductBuildVersion`
@@ -975,6 +1043,60 @@ pub fn extract_sysroot_resources(
                     staged_path: None,
                 });
             }
+        }
+    }
+
+    // 4. Common directory trees (UnicodeSupport fonts, zoneinfo)
+    for &rel in COMMON_SYSTEM_RESOURCE_TREES {
+        let dest = output_dir.join(rel);
+        let mut extracted_from: Option<&str> = None;
+        if prefer_simulator_for_common {
+            if let Some(sim) = simulator_root {
+                let src = sim.join(rel);
+                if src.is_dir() {
+                    copy_tree_recursive(&src, &dest)?;
+                    extracted_from = Some("xcode-simulator");
+                    from_simulator += 1;
+                }
+            }
+        }
+        if extracted_from.is_none() {
+            if let Some(reader) = apfs.as_mut() {
+                for vol_idx in 0..reader.volumes().len() {
+                    if reader.extract_tree(vol_idx, rel, &dest)? > 0 {
+                        extracted_from = Some("ipsw-apfs");
+                        from_ipsw += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if extracted_from.is_none() {
+            if let Some(fw) = local_firmware_dir {
+                let src = fw.join(rel);
+                if src.is_dir() {
+                    copy_tree_recursive(&src, &dest)?;
+                    extracted_from = Some("local-firmware");
+                    from_ipsw += 1;
+                }
+            }
+        }
+        if extracted_from.is_none() && !prefer_simulator_for_common {
+            if let Some(sim) = simulator_root {
+                let src = sim.join(rel);
+                if src.is_dir() {
+                    copy_tree_recursive(&src, &dest)?;
+                    extracted_from = Some("xcode-simulator");
+                    from_simulator += 1;
+                }
+            }
+        }
+        if let Some(kind) = extracted_from {
+            items.push(ResourceResolution {
+                relative_path: rel.into(),
+                source_kind: kind.into(),
+                staged_path: Some(dest.to_string_lossy().into_owned()),
+            });
         }
     }
 

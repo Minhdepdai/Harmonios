@@ -131,6 +131,21 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
         _ => return None,
     };
     let mut bytes = [0u8; STAT64_SIZE];
+    if let Some((ref p, size)) = path {
+        if super::pty::stat_tty_path(process, &p[..size], &mut bytes) {
+            let error =
+                unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
+            return Some(if error == 0 { 0 } else { EFAULT });
+        }
+    } else if matches!(number, 189 | 339) {
+        if let Ok(guest) = u32::try_from(frame.arguments[0]) {
+            if super::pty::stat_tty_fd(process, guest, &mut bytes) {
+                let error =
+                    unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
+                return Some(if error == 0 { 0 } else { EFAULT });
+            }
+        }
+    }
     let (path_pointer, path_length) = path
         .as_ref()
         .map_or((std::ptr::null(), 0), |(path, size)| (path.as_ptr(), *size));
@@ -182,6 +197,9 @@ pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     } else {
         (path, size)
     };
+    if super::pty::is_ptmx_path(&path[..size]) || super::pty::is_slave_tty_path(&path[..size]) {
+        return Some(0);
+    }
     let mut metadata = [0u8; STAT64_SIZE];
     let error = unsafe {
         callback(

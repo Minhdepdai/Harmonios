@@ -140,6 +140,13 @@ impl Drop for WorkloopGuard<'_> {
     }
 }
 
+struct PtyReadReg {
+    workloop: u64,
+    ident: u64,
+    raw_event: [u8; KEVENT_QOS_SIZE],
+    enabled: bool,
+}
+
 pub struct State {
     sync: workloop_sync::State,
     workloop_lock: AtomicBool,
@@ -148,6 +155,7 @@ pub struct State {
     machports: [MachportRegistration; MACHPORT_CAPACITY],
     machport_leases: [AtomicU64; MACHPORT_CAPACITY],
     timers: [WorkTimer; TIMER_CAPACITY],
+    pty_reads: std::sync::Mutex<Vec<PtyReadReg>>,
     manager_event: [AtomicU64; 9],
     manager_leased: AtomicBool,
     manager_epoch: AtomicU64,
@@ -172,6 +180,7 @@ impl Default for State {
             machports: std::array::from_fn(|_| MachportRegistration::default()),
             machport_leases: std::array::from_fn(|_| AtomicU64::new(0)),
             timers: std::array::from_fn(|_| WorkTimer::default()),
+            pty_reads: std::sync::Mutex::new(Vec::new()),
             manager_event: std::array::from_fn(|_| AtomicU64::new(0)),
             manager_leased: AtomicBool::new(false),
             manager_epoch: AtomicU64::new(0),
@@ -518,7 +527,7 @@ impl State {
             .any(|slot| slot.load(Ordering::Acquire) == workloop)
     }
 
-    fn next_machport_workloop(&self) -> u64 {
+    fn next_machport_workloop(&self, process: &Process) -> u64 {
         for registration in &self.machports {
             let workloop = registration.workloop.load(Ordering::Acquire);
             if workloop != 0
@@ -527,6 +536,18 @@ impl State {
                 && !self.machport_leased(workloop)
             {
                 return workloop;
+            }
+        }
+        if let Ok(regs) = self.pty_reads.try_lock() {
+            for reg in regs.iter() {
+                if reg.workloop != 0
+                    && reg.enabled
+                    && !self.machport_leased(reg.workloop)
+                    && super::pty::is_pty_fd(process, reg.ident as u32)
+                    && super::pty::poll_readable(process, reg.ident as u32).is_some()
+                {
+                    return reg.workloop;
+                }
             }
         }
         0
@@ -570,6 +591,31 @@ impl State {
             self.machport_leases[lease].store(workloop, Ordering::Release);
             return true;
         }
+        if let Ok(mut regs) = self.pty_reads.try_lock() {
+            for reg in regs.iter_mut() {
+                if reg.workloop != workloop
+                    || !reg.enabled
+                    || !super::pty::is_pty_fd(process, reg.ident as u32)
+                {
+                    continue;
+                }
+                let Some(avail) = super::pty::poll_readable(process, reg.ident as u32) else {
+                    continue;
+                };
+                self.machport_leases[lease].store(workloop, Ordering::Release);
+                let mut bytes = reg.raw_event;
+                bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
+                let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                    & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+                bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+                write_u64(&mut bytes, 32, avail);
+                if flags & (0x0080 | EV_ONESHOT) != 0 {
+                    reg.enabled = false;
+                }
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+                return true;
+            }
+        }
         self.machport_leases[lease].store(0, Ordering::Release);
         false
     }
@@ -580,10 +626,15 @@ impl State {
 
     #[cfg(test)]
     fn apply(&self, note: UserNote) -> Result<(), u32> {
-        self.apply_event(note, &[0; KEVENT_QOS_SIZE])
+        self.apply_event(0, note, &[0; KEVENT_QOS_SIZE])
     }
 
-    fn apply_event(&self, note: UserNote, event: &[u8; KEVENT_QOS_SIZE]) -> Result<(), u32> {
+    fn apply_event(
+        &self,
+        workloop: u64,
+        note: UserNote,
+        event: &[u8; KEVENT_QOS_SIZE],
+    ) -> Result<(), u32> {
         if note.filter == EVFILT_WORKLOOP {
             if note.fflags & 0xf == 2 {
                 // NOTE_WL_END_OWNERSHIP: acknowledge workloop ownership release.
@@ -664,6 +715,29 @@ impl State {
             };
             if note.flags & !CONTROL_FLAGS != 0 || note.flags & required == 0 {
                 return Err(EINVAL);
+            }
+            if note.filter == EVFILT_READ {
+                let mut regs = self.pty_reads.lock().unwrap();
+                if note.flags & EV_DELETE != 0 {
+                    regs.retain(|r| !(r.workloop == workloop && r.ident == note.ident));
+                } else if let Some(existing) = regs
+                    .iter_mut()
+                    .find(|r| r.workloop == workloop && r.ident == note.ident)
+                {
+                    existing.raw_event = *event;
+                    if note.flags & EV_DISABLE != 0 {
+                        existing.enabled = false;
+                    } else if note.flags & (EV_ADD | EV_ENABLE) != 0 {
+                        existing.enabled = true;
+                    }
+                } else if note.flags & EV_ADD != 0 {
+                    regs.push(PtyReadReg {
+                        workloop,
+                        ident: note.ident,
+                        raw_event: *event,
+                        enabled: (note.flags & EV_DISABLE) == 0,
+                    });
+                }
             }
             // Control knotes for dispatch sources (read/write/vnode/proc/signal/
             // memory-pressure/timer). Accept registration and soft-delete receipts
@@ -907,7 +981,8 @@ fn dispatch_changes(
             }
             let command = note.fflags & 0xf;
             if note.filter != EVFILT_WORKLOOP || !matches!(command, 4 | 8) {
-                return process.workqueue.apply_event(note, &event);
+                let wl_id = if workloop { frame.arguments[0] } else { 0 };
+                return process.workqueue.apply_event(wl_id, note, &event);
             }
             // XNU only permits a blocking registration as the last change,
             // with a free error-event output slot on a dynamic workloop.
@@ -1066,7 +1141,58 @@ pub unsafe extern "C" fn hm_process_next_machport_workloop(process: *const Proce
     let Some(process) = process.as_ref() else {
         return 0;
     };
-    process.workqueue.next_machport_workloop()
+    process.workqueue.next_machport_workloop(process)
+}
+
+impl State {
+    fn has_ready_pty_read(&self, process: &Process) -> bool {
+        if self.manager_leased.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(regs) = self.pty_reads.try_lock() else {
+            return false;
+        };
+        regs.iter().any(|r| {
+            r.workloop == 0
+                && r.enabled
+                && super::pty::is_pty_fd(process, r.ident as u32)
+                && super::pty::poll_readable(process, r.ident as u32).is_some()
+        })
+    }
+
+    fn pop_ready_pty_read(&self, process: &Process, output: *mut u8) -> bool {
+        if self.manager_leased.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let Ok(mut regs) = self.pty_reads.try_lock() else {
+            self.manager_leased.store(false, Ordering::Release);
+            return false;
+        };
+        for reg in regs.iter_mut() {
+            if reg.workloop != 0
+                || !reg.enabled
+                || !super::pty::is_pty_fd(process, reg.ident as u32)
+            {
+                continue;
+            }
+            let Some(avail) = super::pty::poll_readable(process, reg.ident as u32) else {
+                continue;
+            };
+            let mut bytes = reg.raw_event;
+            bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
+            let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
+                & !(EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT | 0x0200);
+            bytes[10..12].copy_from_slice(&flags.to_le_bytes());
+            write_u64(&mut bytes, 32, avail);
+            if flags & (0x0080 | EV_ONESHOT) != 0 {
+                reg.enabled = false;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+            return true;
+        }
+        self.manager_leased.store(false, Ordering::Release);
+        false
+    }
 }
 
 /// Return whether the process dispatch manager has a deliverable pending event.
@@ -1079,7 +1205,7 @@ pub unsafe extern "C" fn hm_process_next_manager_event(process: *const Process) 
     let Some(process) = process.as_ref() else {
         return false;
     };
-    process.workqueue.next_manager()
+    process.workqueue.next_manager() || process.workqueue.has_ready_pty_read(process)
 }
 
 /// Pop the actual dispatch-manager EVFILT_USER event. No EVFILT_WORKLOOP or
@@ -1098,7 +1224,7 @@ pub unsafe extern "C" fn hm_process_pop_manager_event(
     if output.is_null() {
         return false;
     }
-    process.workqueue.pop_manager(output)
+    process.workqueue.pop_manager(output) || process.workqueue.pop_ready_pty_read(process, output)
 }
 
 /// Release the single dispatch-manager upcall lease after it parks.
