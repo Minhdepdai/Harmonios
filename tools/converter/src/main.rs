@@ -256,6 +256,7 @@ fn main() {
         | "audit-libsystem-shim"
         | "prepare-ipa"
         | "pack-macho"
+        | "build-target-elf"
         | "pack-probe"
         | "pack-darwin-probe"
         | "make-bootstrap-fixture"

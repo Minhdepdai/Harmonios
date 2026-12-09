@@ -303,6 +303,16 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             Path::new(arg(&a, 2)?),
             option(&a, "--role").unwrap_or("target"),
         ),
+        "build-target-elf" => {
+            let meta = macho::build_target_elf_file(
+                Path::new(arg(&a, 1)?),
+                Path::new(arg(&a, 2)?),
+                arg(&a, 3)?,
+                Path::new(arg(&a, 4)?),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&meta).unwrap_or_default());
+            Ok(())
+        }
         "prepare-ipa" => fixtures::prepare_ipa(a.get(1).map(Path::new)),
         "pack-probe" => fixtures::pack_probe(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),
         "pack-cache-overlay" => fixtures::pack_cache_overlay(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?)),

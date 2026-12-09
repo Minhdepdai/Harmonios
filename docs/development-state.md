@@ -1,3 +1,16 @@
+### 2026-12-09 Android Material You 主界面、安装向导与端侧免电脑 IPA AOT 转换链路（Xiaomi 12S）
+
+完成 Android 端 Material You（Material 3 Dynamic Color）主界面、三步用户安装向导以及端侧纯 Rust IPA→AOT ELF 转换 + 匿名 W^X 内存加载链路：
+1. **Material You（Material 3 Dynamic Color）主界面与安装向导（`android/app/src/main/java/org/harmonios/android/{MainActivity.kt,SetupWizard.kt,GuestRunnerActivity.kt,AppCatalog.kt,IpaInstaller.kt}`）**：
+   - 接入 Android 12+ 动态壁纸取色（`dynamicLightColorScheme` / `dynamicDarkColorScheme`，默认跟随系统深浅色并提供 `System / Light / Dark` 分段切换），全部使用 `material-icons-extended` 矢量图标（零 emoji）。
+   - 采用标准 M3 组件体系：`LargeTopAppBar`、`AssistChip`、`surfaceContainerLow` 24dp 卡片、`ExtendedFloatingActionButton`（`+ Import IPA`）、`FilledTonalButton`、`SnackbarHost` 与双态 `NavigationBar`；新增三步安装向导（设备/GPU 预检 → iOS 系统缓存/数据包导入 → IPA 引导）。
+   - `GuestRunnerActivity` 运行在独立进程 `android:process=":guest"`，每次启动客态应用独享干净地址空间。
+   - 真机截图：`artifacts/android_material_you_home.png`、`artifacts/android_material_you_wizard.png`。
+2. **端侧免电脑 IPA 转换器 + 匿名 W^X 内存加载器（`tools/converter/src/toolkit/{mod.rs,cache.rs}`、`android/app/src/main/cpp/android_wx_loader.cpp`、`native/platform/{android_wx_loader.h,guest_session_owner.cpp}`）**：
+   - 为 `tools/converter` 新增 `build-target-elf <Mach-O> <cache_path> <soname> <out_so>` 子命令及 `HM_CACHE_INFO` / `HM_CACHE_DATA_PACK` 环境变量支持，交叉编译为 `aarch64-linux-android` 3.3 MB 独立可执行文件 `libhm_converter_cli.so` 打入 APK。
+   - 新增 `android_wx_loader.cpp`：按严格 W^X（`mmap(RW)` → 拷贝 `PT_LOAD` + 应用 `R_AARCH64_RELATIVE` → `__builtin___clear_cache` + `mprotect(RX)`）直接加载端侧生成的 `aot_target.so`，无需重签名或系统安装弹窗。
+   - Xiaomi 12S 真机实测：`2048.app` 在手机端 **0.407s** 完成纯 Rust AOT 转换生成 `aot_target.so`（289 KB），并通过 W^X 加载器成功进入 `2048` 渲染管线（`render stages frame=0`）；随后 `hm-vk-present` 线程在 `libvulkan_turnip.so` 内触发一次空指针解引用（`0x1a0`），待下一步排查修复。
+
 ### 2026-12-09 Android 移植阶段 2：内置 Mesa Turnip Vulkan 1.4 驱动，在 Xiaomi 12S 真机点亮首个 iOS SwiftUI 应用（`Calculator.app`）
 
 在 Xiaomi 12S（`2206123SC`，Snapdragon 8+ Gen 1 / Adreno 730，Android 15 / SDK 35，`1080×2400`）真机打通完整 iOS AOT 运行时与硬件 Vulkan 零拷贝渲染链路，成功启动并清晰渲染 `Calculator.app`（截图 `artifacts/android_phase2_turnip_calc.png`）：

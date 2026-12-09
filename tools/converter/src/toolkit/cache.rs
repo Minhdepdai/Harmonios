@@ -188,7 +188,10 @@ fn data_pack_mappings(path: &Path, preferred_base: u64) -> Result<Vec<Mapping>> 
 }
 
 fn load_hsp(path: &Path) -> Result<CacheSet> {
-    let info = super::json(&super::root().join("artifacts/cache-info-current.json"))?;
+    let info_path = std::env::var_os("HM_CACHE_INFO")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| super::root().join("artifacts/cache-info-current.json"));
+    let info = super::json(&info_path)?;
     let preferred_base = info["preferredBase"]
         .as_u64()
         .ok_or("cache-info preferredBase")?;
@@ -218,7 +221,9 @@ fn load_hsp(path: &Path) -> Result<CacheSet> {
         size: file_size,
         mappings: hsp_mappings(&bytes, preferred_base, file_size, cache_base)?,
     }];
-    let data_pack = super::root().join("artifacts/ios27-data/cache-data.pack");
+    let data_pack = std::env::var_os("HM_CACHE_DATA_PACK")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| super::root().join("artifacts/ios27-data/cache-data.pack"));
     if data_pack.is_file() {
         files.push(CacheFile {
             path: data_pack.clone(),

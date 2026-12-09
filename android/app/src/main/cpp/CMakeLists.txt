@@ -104,6 +104,7 @@ set(HM_EXECUTION_PROBE_SOURCES
 
 set(HM_NATIVE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/jni_init.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/android_wx_loader.cpp"
     ${HM_EXECUTION_PROBE_SOURCES}
     "${HM_ROOT}/native/platform/cache_image.cpp"
     "${HM_ROOT}/native/platform/code_signature.cpp"

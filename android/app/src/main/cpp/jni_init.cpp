@@ -6,6 +6,7 @@
 #include "execution_probe.h"
 #include "guest_registry.h"
 #include "target_descriptor.h"
+#include "android_wx_loader.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
 #include "kits/opengles/opengles_kit.h"
@@ -149,11 +150,13 @@ Java_org_harmonios_android_NativeBridge_configureVulkanDriver(
 JNIEXPORT jlong JNICALL
 Java_org_harmonios_android_NativeBridge_startGuest(
     JNIEnv *env, jobject, jstring executable, jstring sysroot, jstring dataRoot,
-    jobject surface, jint width, jint height, jdouble pixelRatio, jint interfaceStyle)
+    jstring targetElfPath, jobject surface, jint width, jint height,
+    jdouble pixelRatio, jint interfaceStyle)
 {
     std::string execPath = FromJString(env, executable);
     std::string sysrootPath = FromJString(env, sysroot);
     std::string dataRootPath = FromJString(env, dataRoot);
+    std::string elfPath = FromJString(env, targetElfPath);
     std::string error;
 
     if (!sysrootPath.empty()) {
@@ -210,8 +213,14 @@ Java_org_harmonios_android_NativeBridge_startGuest(
     }
 
     const HmTargetDescriptor *targetDescriptor = nullptr;
-    void *targetLib = dlopen("libhm_target.so", RTLD_NOW | RTLD_LOCAL);
-    if (targetLib) {
+    if (!elfPath.empty()) {
+        std::string wxErr;
+        targetDescriptor = hm_android_load_wx_target_elf(elfPath.c_str(), wxErr);
+        if (!targetDescriptor) {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosAndroid",
+                "hm_android_load_wx_target_elf(%s) failed: %s", elfPath.c_str(), wxErr.c_str());
+        }
+    } else if (void *targetLib = dlopen("libhm_target.so", RTLD_NOW | RTLD_LOCAL)) {
         using DescriptorFn = const HmTargetDescriptor *(*)();
         auto fn = reinterpret_cast<DescriptorFn>(dlsym(targetLib, "hm_target_descriptor_v1"));
         if (fn) {

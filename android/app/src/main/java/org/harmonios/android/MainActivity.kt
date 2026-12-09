@@ -1,273 +1,672 @@
 package org.harmonios.android
 
-import android.content.res.AssetManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.util.Log
-import android.view.MotionEvent
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
-import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
-    @Volatile
-    private var guestHandle: Long = 0L
-    @Volatile
-    private var guestLaunching: Boolean = false
-    private var statusText by mutableStateOf("Harmonios Android\nStaging guest bundle...")
-    private var showOverlay by mutableStateOf(true)
-    private val worker = Executors.newSingleThreadExecutor()
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        NativeBridge.configureVulkanDriver(applicationInfo.nativeLibraryDir)
+        val forceWizard = intent?.getBooleanExtra("open_wizard", false) == true
+        val autoLaunchId = intent?.getStringExtra("launch_app_id")
         enableEdgeToEdge()
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                HostScreen(
-                    statusText = statusText,
-                    showOverlay = showOverlay,
-                    onSurfaceChanged = { holder, width, height ->
-                        val density = resources.displayMetrics.density.toDouble()
-                        Log.i(TAG, "surfaceChanged ${width}x${height} density=$density")
-                        val existing = guestHandle
-                        if (existing != 0L) {
-                            NativeBridge.attachGuestSurface(
-                                existing, holder.surface, width, height, density
-                            )
-                        } else if (!guestLaunching) {
-                            guestLaunching = true
-                            worker.execute {
-                                launchBundledGuest(holder, width, height, density)
-                            }
+            // 0 = Follow System, 1 = Light, 2 = Dark
+            var themeMode by remember { mutableIntStateOf(0) }
+            val isDark = when (themeMode) {
+                1 -> false
+                2 -> true
+                else -> isSystemInDarkTheme()
+            }
+            val colorScheme = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (isDark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this)
+            } else {
+                if (isDark) darkColorScheme() else lightColorScheme()
+            }
+
+            MaterialTheme(colorScheme = colorScheme) {
+                HarmoniosLauncherApp(
+                    initialShowWizard = forceWizard,
+                    autoLaunchAppId = autoLaunchId,
+                    themeMode = themeMode,
+                    isDarkResolved = isDark,
+                    onThemeModeChange = { themeMode = it },
+                    onLaunchGuest = { app, useTurnip, liquidGlass, dark ->
+                        val intent = Intent(this, GuestRunnerActivity::class.java).apply {
+                            putExtra(GuestRunnerActivity.EXTRA_APP_NAME, app.name)
+                            putExtra(GuestRunnerActivity.EXTRA_EXEC_PATH, app.executablePath)
+                            putExtra(GuestRunnerActivity.EXTRA_SYSROOT_PATH, app.sysrootPath)
+                            putExtra(GuestRunnerActivity.EXTRA_DATA_ROOT, app.dataRootPath)
+                            putExtra(GuestRunnerActivity.EXTRA_TARGET_ELF_PATH, app.targetElfPath)
+                            putExtra(GuestRunnerActivity.EXTRA_USE_TURNIP, useTurnip)
+                            putExtra(GuestRunnerActivity.EXTRA_LIQUID_GLASS, liquidGlass)
+                            putExtra(GuestRunnerActivity.EXTRA_INTERFACE_STYLE, if (dark) 2 else 1)
                         }
-                    },
-                    onSurfaceDestroyed = {
-                        Log.i(TAG, "surfaceDestroyed")
-                        NativeBridge.detachRenderSurface()
-                    },
-                    onTouchEvent = { event, density ->
-                        val handle = guestHandle
-                        if (handle != 0L) {
-                            val phase = when (event.actionMasked) {
-                                MotionEvent.ACTION_DOWN -> 0
-                                MotionEvent.ACTION_MOVE -> 1
-                                MotionEvent.ACTION_UP -> 2
-                                MotionEvent.ACTION_CANCEL -> 3
-                                else -> -1
-                            }
-                            if (phase >= 0) {
-                                NativeBridge.dispatchTouch(
-                                    handle,
-                                    phase,
-                                    event.x.toDouble() / density,
-                                    event.y.toDouble() / density
-                                )
-                            }
-                        }
+                        startActivity(intent)
                     }
                 )
             }
         }
     }
+}
 
-    private fun launchBundledGuest(
-        holder: SurfaceHolder,
-        width: Int,
-        height: Int,
-        density: Double
-    ) {
-        try {
-            val guestRoot = File(filesDir, "guest")
-            val targetDir = File(guestRoot, "target")
-            val sysrootDir = File(guestRoot, "sysroot")
-            val dataRootDir = File(guestRoot, "data")
-            dataRootDir.mkdirs()
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HarmoniosLauncherApp(
+    initialShowWizard: Boolean,
+    autoLaunchAppId: String?,
+    themeMode: Int,
+    isDarkResolved: Boolean,
+    onThemeModeChange: (Int) -> Unit,
+    onLaunchGuest: (GuestAppEntry, Boolean, Boolean, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val prefs = remember { context.getSharedPreferences("harmonios_prefs", Context.MODE_PRIVATE) }
 
-            val marker = File(guestRoot, ".staged_v2")
-            if (!marker.exists()) {
-                statusText = "Harmonios Android\nExtracting iOS bundle & sysroot..."
-                copyAssetTree(assets, "target/manifest.json", File(targetDir, "manifest.json"))
-                val manifestPreview = JSONObject(File(targetDir, "manifest.json").readText())
-                val bundleDirName = manifestPreview.getString("bundleDirectory")
-                copyAssetTree(assets, "target/bundle", File(targetDir, bundleDirName))
-                copyAssetTree(assets, "sysroot", sysrootDir)
-                marker.writeText("ok")
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var apps by remember { mutableStateOf<List<GuestAppEntry>>(emptyList()) }
+    var useTurnip by remember { mutableStateOf(true) }
+    var liquidGlass by remember { mutableStateOf(false) }
+    var wizardStatus by remember { mutableStateOf<String?>(null) }
+    var refreshTick by remember { mutableIntStateOf(0) }
+
+    val readiness = remember(refreshTick) {
+        val dataPack = File(context.filesDir, "guest/sysroot/cache-data.pack")
+        RuntimeReadiness(
+            turnipPresent = File(context.applicationInfo.nativeLibraryDir, "libvulkan_turnip.so").exists(),
+            iosCachePresent = File(context.applicationInfo.nativeLibraryDir, "libhm_ioscache.so").exists(),
+            dataPackBytes = if (dataPack.exists()) dataPack.length() else 0L,
+            metallibPresent = File(
+                context.filesDir,
+                "guest/sysroot/System/Library/Frameworks/QuartzCore.framework/default.metallib"
+            ).exists(),
+            fontsPresent = File(context.filesDir, "guest/sysroot/System/Library/Fonts").exists()
+        )
+    }
+
+    var showWizard by remember {
+        mutableStateOf(
+            initialShowWizard || (autoLaunchAppId == null && !prefs.getBoolean("wizard_completed", false))
+        )
+    }
+    var autoLaunched by remember { mutableStateOf(false) }
+
+    suspend fun reloadApps() {
+        val list = withContext(Dispatchers.IO) {
+            val bundled = listOfNotNull(AppCatalog.ensureBundledGuestStaged(context))
+            val installed = IpaInstaller.listInstalledApps(context)
+            bundled + installed
+        }
+        apps = list
+        if (!autoLaunched && autoLaunchAppId != null) {
+            list.firstOrNull { it.id == autoLaunchAppId }?.let { target ->
+                autoLaunched = true
+                onLaunchGuest(target, useTurnip, liquidGlass, isDarkResolved)
             }
-
-            val manifestFile = File(targetDir, "manifest.json")
-            val manifest = JSONObject(manifestFile.readText())
-            val bundleDir = manifest.getString("bundleDirectory")
-            val execName = manifest.getString("executable")
-            val execFile = File(File(targetDir, bundleDir), execName)
-            execFile.setExecutable(true)
-
-            statusText = "Harmonios Android\nLaunching ${manifest.optString("name", execName)}..."
-            Log.i(TAG, "Starting guest exec=${execFile.absolutePath} sysroot=${sysrootDir.absolutePath}")
-            val handle = NativeBridge.startGuest(
-                execFile.absolutePath,
-                sysrootDir.absolutePath,
-                dataRootDir.absolutePath,
-                holder.surface,
-                width,
-                height,
-                density,
-                1 // light mode
-            )
-            guestHandle = handle
-            if (handle == 0L) {
-                statusText = "Harmonios Android\nstartGuest failed (see logcat)"
-                guestLaunching = false
-                return
-            }
-
-            // Apply top/bottom safe area in iOS points.
-            val topInsetPx = window.decorView.rootWindowInsets?.getInsets(
-                android.view.WindowInsets.Type.statusBars()
-            )?.top ?: 0
-            val bottomInsetPx = window.decorView.rootWindowInsets?.getInsets(
-                android.view.WindowInsets.Type.navigationBars()
-            )?.bottom ?: 0
-            NativeBridge.setSafeArea(
-                handle,
-                topInsetPx / density,
-                0.0,
-                bottomInsetPx / density,
-                0.0
-            )
-
-            // Poll until first frame presents, then hide the debug banner.
-            for (i in 0 until 60) {
-                Thread.sleep(500)
-                if (guestHandle == 0L) break
-                val stateJson = NativeBridge.getGuestState(handle, false)
-                Log.i(TAG, "guestState[$i]: $stateJson")
-                val obj = runCatching { JSONObject(stateJson) }.getOrNull()
-                val paints = obj?.optInt("scenePaints", 0) ?: 0
-                val validFrames = obj?.optInt("validFrameCount", 0) ?: 0
-                if (paints > 0 || validFrames > 0) {
-                    showOverlay = false
-                    break
-                } else {
-                    statusText = "Harmonios Android\nRunning (${i * 500}ms)..."
-                }
-            }
-        } catch (t: Throwable) {
-            Log.e(TAG, "launchBundledGuest failed", t)
-            statusText = "Harmonios Android\nError: ${t.message}"
-            guestLaunching = false
         }
     }
 
-    private fun copyAssetTree(am: AssetManager, assetPath: String, outDir: File) {
-        val entries = am.list(assetPath) ?: return
-        if (entries.isEmpty()) {
-            outDir.parentFile?.mkdirs()
-            am.open(assetPath).use { input ->
-                outDir.outputStream().use { output ->
-                    input.copyTo(output)
+    LaunchedEffect(refreshTick) {
+        reloadApps()
+    }
+
+    val ipaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val fileName = resolveDisplayName(context, uri) ?: "app.ipa"
+            scope.launch {
+                snackbarHostState.showSnackbar("Converting $fileName on-device...")
+                val res = withContext(Dispatchers.IO) {
+                    runCatching { IpaInstaller.importFromUri(context, uri, fileName) }
+                }
+                res.onSuccess { entry ->
+                    reloadApps()
+                    val msg = "Installed ${entry.name} (${entry.statusNote})"
+                    wizardStatus = msg
+                    snackbarHostState.showSnackbar(msg)
+                }.onFailure { err ->
+                    val msg = "Import failed: ${err.message}"
+                    wizardStatus = msg
+                    snackbarHostState.showSnackbar(msg)
                 }
             }
+        }
+    }
+
+    val dataPackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val fileName = resolveDisplayName(context, uri) ?: "cache-data.pack"
+            wizardStatus = "Copying $fileName..."
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val out = File(context.filesDir, "guest/sysroot/cache-data.pack")
+                        out.parentFile?.mkdirs()
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            out.outputStream().use { output -> input.copyTo(output) }
+                        } ?: error("Cannot open $fileName")
+                        out.length()
+                    }
+                }
+                res.onSuccess { bytes ->
+                    refreshTick += 1
+                    wizardStatus = "Staged cache-data.pack (${formatByteSize(bytes)})"
+                }.onFailure { err ->
+                    wizardStatus = "Failed: ${err.message}"
+                }
+            }
+        }
+    }
+
+    if (showWizard) {
+        SetupWizardScreen(
+            readiness = readiness,
+            importStatusMessage = wizardStatus,
+            onPickDataPack = { dataPackPicker.launch(arrayOf("*/*")) },
+            onPickIpa = { ipaPicker.launch(arrayOf("*/*")) },
+            onFinish = {
+                prefs.edit().putBoolean("wizard_completed", true).apply()
+                showWizard = false
+            }
+        )
+        return
+    }
+
+    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+
+    Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.surface,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            LargeTopAppBar(
+                title = {
+                    Text(
+                        text = if (selectedTab == 0) "Harmonios" else "Runtime",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                colors = TopAppBarDefaults.largeTopAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                scrollBehavior = scrollBehavior
+            )
+        },
+        floatingActionButton = {
+            if (selectedTab == 0) {
+                ExtendedFloatingActionButton(
+                    onClick = { ipaPicker.launch(arrayOf("*/*")) },
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                    text = { Text("Import IPA") }
+                )
+            }
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = {
+                        Icon(
+                            if (selectedTab == 0) Icons.Filled.Apps else Icons.Outlined.Apps,
+                            contentDescription = "Apps"
+                        )
+                    },
+                    label = { Text("Apps") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = {
+                        Icon(
+                            if (selectedTab == 1) Icons.Filled.Tune else Icons.Outlined.Tune,
+                            contentDescription = "Runtime"
+                        )
+                    },
+                    label = { Text("Runtime") }
+                )
+            }
+        }
+    ) { innerPadding ->
+        if (selectedTab == 0) {
+            AppsHomeTab(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                apps = apps,
+                turnipActive = readiness.turnipPresent && useTurnip,
+                onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
+                onDelete = { app ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { IpaInstaller.deleteInstalledApp(context, app.id) }
+                        reloadApps()
+                    }
+                }
+            )
         } else {
-            outDir.mkdirs()
-            for (entry in entries) {
-                copyAssetTree(am, "$assetPath/$entry", File(outDir, entry))
-            }
+            RuntimeSettingsTab(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                readiness = readiness,
+                useTurnip = useTurnip,
+                onUseTurnipChange = { useTurnip = it },
+                liquidGlass = liquidGlass,
+                onLiquidGlassChange = { liquidGlass = it },
+                themeMode = themeMode,
+                onThemeModeChange = onThemeModeChange,
+                onOpenWizard = { showWizard = true }
+            )
         }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        val h = guestHandle
-        guestHandle = 0L
-        if (h != 0L) {
-            NativeBridge.stopGuest(h)
-        }
-        worker.shutdownNow()
-    }
-
-    companion object {
-        private const val TAG = "HarmoniosAndroid"
     }
 }
 
 @Composable
-private fun HostScreen(
-    statusText: String,
-    showOverlay: Boolean,
-    onSurfaceChanged: (SurfaceHolder, Int, Int) -> Unit,
-    onSurfaceDestroyed: () -> Unit,
-    onTouchEvent: (MotionEvent, Double) -> Unit
+private fun AppsHomeTab(
+    modifier: Modifier,
+    apps: List<GuestAppEntry>,
+    turnipActive: Boolean,
+    onLaunch: (GuestAppEntry) -> Unit,
+    onDelete: (GuestAppEntry) -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                val density = ctx.resources.displayMetrics.density.toDouble()
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {}
-                        override fun surfaceChanged(
-                            holder: SurfaceHolder,
-                            format: Int,
-                            width: Int,
-                            height: Int
-                        ) {
-                            onSurfaceChanged(holder, width, height)
-                        }
+        item {
+            AssistChip(
+                onClick = {},
+                label = {
+                    Text(
+                        text = if (turnipActive) {
+                            "Turnip v26.0.0 R8 · Vulkan 1.4 · ${Build.MODEL}"
+                        } else {
+                            "System Vulkan · ${Build.MODEL}"
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Memory,
+                        contentDescription = null,
+                        modifier = Modifier.size(AssistChipDefaults.IconSize)
+                    )
+                },
+                colors = AssistChipDefaults.assistChipColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    leadingIconContentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                ),
+                border = null
+            )
+        }
 
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
-                            onSurfaceDestroyed()
+        item {
+            Text(
+                text = "Installed apps",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+            )
+        }
+
+        items(apps, key = { it.id }) { app ->
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onLaunch(app) }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (app.icon != null) {
+                        Image(
+                            bitmap = app.icon.asImageBitmap(),
+                            contentDescription = app.name,
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = app.name.take(1).uppercase(),
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
                         }
-                    })
-                    setOnTouchListener { _, event ->
-                        onTouchEvent(event, density)
-                        true
+                    }
+
+                    Spacer(Modifier.width(16.dp))
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = app.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${app.bundleId} · v${app.version}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (app.statusNote.isNotEmpty()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = app.statusNote,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (!app.isBundled) {
+                        IconButton(onClick = { onDelete(app) }) {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Delete",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = { onLaunch(app) },
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Open")
                     }
                 }
             }
-        )
+        }
+    }
+}
 
-        if (showOverlay) {
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RuntimeSettingsTab(
+    modifier: Modifier,
+    readiness: RuntimeReadiness,
+    useTurnip: Boolean,
+    onUseTurnipChange: (Boolean) -> Unit,
+    liquidGlass: Boolean,
+    onLiquidGlassChange: (Boolean) -> Unit,
+    themeMode: Int,
+    onThemeModeChange: (Int) -> Unit,
+    onOpenWizard: () -> Unit
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Environment",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    StatusRow("iOS Shared Cache", if (readiness.iosCachePresent) "Installed" else "Missing", readiness.iosCachePresent)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StatusRow("Cache Data Pack", if (readiness.dataPackBytes > 0) formatByteSize(readiness.dataPackBytes) else "Missing", readiness.dataPackBytes > 0)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StatusRow("QuartzCore default.metallib", if (readiness.metallibPresent) "Ready" else "Missing", readiness.metallibPresent)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StatusRow("iOS System Fonts", if (readiness.fontsPresent) "Ready" else "Missing", readiness.fontsPresent)
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    StatusRow("Mesa Turnip Driver", if (readiness.turnipPresent) "v26.0.0 R8" else "Not bundled", readiness.turnipPresent)
+                }
+            }
+        }
+
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "Graphics & Appearance",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    ToggleRow(
+                        title = "Mesa Turnip Vulkan 1.4",
+                        subtitle = "Use bundled Adreno driver via libadrenotools",
+                        checked = useTurnip,
+                        enabled = readiness.turnipPresent,
+                        onCheckedChange = onUseTurnipChange
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    ToggleRow(
+                        title = "Liquid Glass",
+                        subtitle = "Enable iOS 26 glass backdrop effects",
+                        checked = liquidGlass,
+                        enabled = true,
+                        onCheckedChange = onLiquidGlassChange
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Text(
+                        text = "Theme",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    val labels = listOf("System", "Light", "Dark")
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        labels.forEachIndexed { idx, label ->
+                            SegmentedButton(
+                                selected = themeMode == idx,
+                                onClick = { onThemeModeChange(idx) },
+                                shape = SegmentedButtonDefaults.itemShape(idx, labels.size)
+                            ) {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            FilledTonalButton(
+                onClick = onOpenWizard,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Run Setup Wizard")
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusRow(label: String, value: String, ok: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(6.dp))
             Text(
-                text = statusText,
-                color = Color.White,
-                fontSize = 12.sp,
-                lineHeight = 16.sp,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .fillMaxWidth()
-                    .background(Color(0x99000000))
-                    .statusBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                text = value,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (ok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
             )
         }
     }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+    }
+}
+
+private fun resolveDisplayName(context: Context, uri: Uri): String? {
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) return cursor.getString(idx)
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')
 }

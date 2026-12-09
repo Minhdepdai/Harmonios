@@ -77,6 +77,9 @@ int hm_request_guest_root_sample(hm::probe::GuestSessionState &session) {
 extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 
 #include "hm_log.h"
+#if defined(__ANDROID__)
+#include "android_wx_loader.h"
+#endif
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
 #include "packed_dyld.h"
 #ifdef HM_HAS_OBJC_AOT
@@ -94,15 +97,22 @@ std::string HmGuestSessionOwner::Pin(const void *anchor) {
 std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const uint8_t *expected,size_t expectedSize) {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
     if(!hm_target_descriptor_valid(target)||!expected||!expectedSize||expectedSize>(512ULL<<20))return "private-target-input";
+    bool wxTargetLoaded = false;
+#if defined(__ANDROID__)
+    wxTargetLoaded = hm_android_lookup_wx_target(target->image, targetView);
+#endif
     for(auto *anchor:{hm_ios_cache_base,hm_dyld_image,target->image}) {
+        if (wxTargetLoaded && anchor == target->image) continue;
         auto error=Pin(anchor);if(!error.empty())return error;
     }
     auto error=hm_map_signed_guest_view(hm_ios_cache_base,cacheView,0,{8ULL<<30,1024});
     if(!error.empty())return "private-cache-"+error;
     error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;
-    error=hm_map_signed_guest_view(target->image,targetView,0,{1024ULL<<20,1024});
-    if(!error.empty())return "private-target-"+error;
+    if (!wxTargetLoaded) {
+        error=hm_map_signed_guest_view(target->image,targetView,0,{1024ULL<<20,1024});
+        if(!error.empty())return "private-target-"+error;
+    }
     descriptor={};
     std::memcpy(&descriptor,target,std::min<size_t>(target->structSize,sizeof(descriptor)));
     descriptor.image=static_cast<uint8_t *>(targetView.entry);

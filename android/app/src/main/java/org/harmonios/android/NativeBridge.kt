@@ -20,6 +20,7 @@ object NativeBridge {
         executable: String,
         sysroot: String,
         dataRoot: String,
+        targetElfPath: String,
         surface: Surface?,
         width: Int,
         height: Int,
