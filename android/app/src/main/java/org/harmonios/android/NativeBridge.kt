@@ -40,4 +40,10 @@ object NativeBridge {
     external fun setSafeArea(handle: Long, top: Double, left: Double, bottom: Double, right: Double)
     external fun setInterfaceStyle(handle: Long, style: Int): Boolean
     external fun setLiquidGlassEnabled(enabled: Boolean)
+    external fun runConverterImportIpsw(
+        cliPath: String,
+        ipswFd: Int,
+        sysrootDir: String,
+        logPath: String
+    ): Int
 }

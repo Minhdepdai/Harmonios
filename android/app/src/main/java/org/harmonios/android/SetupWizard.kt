@@ -23,6 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
@@ -37,6 +39,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -69,7 +72,10 @@ data class RuntimeReadiness(
 fun SetupWizardScreen(
     readiness: RuntimeReadiness,
     importStatusMessage: String?,
-    onPickDataPack: () -> Unit,
+    ipswProgress: IpswImportProgress?,
+    onDownloadIpsw: () -> Unit,
+    onCopyIpswUrl: () -> Unit,
+    onPickIpsw: () -> Unit,
     onPickIpa: () -> Unit,
     onFinish: () -> Unit
 ) {
@@ -191,9 +197,82 @@ fun SetupWizardScreen(
                         item {
                             WizardHero(
                                 icon = Icons.Rounded.Storage,
-                                title = "iOS System Cache",
-                                subtitle = "Shared cache, QuartzCore shaders, and system fonts power native iOS rendering."
+                                title = "Import iOS Firmware (.ipsw)",
+                                subtitle = "Download an official Apple iOS 27 IPSW, then import it here to automatically build ioscache, cache-data.pack, fonts, and Metal shaders on-device."
                             )
+                        }
+                        item {
+                            Card(
+                                shape = RoundedCornerShape(24.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+                                )
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Text(
+                                        text = IpswImporter.RECOMMENDED_IPSW_TITLE,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "${IpswImporter.RECOMMENDED_IPSW_FILENAME} (~7.8 GB)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = onDownloadIpsw,
+                                            enabled = ipswProgress == null,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Download")
+                                        }
+                                        OutlinedButton(
+                                            onClick = onCopyIpswUrl,
+                                            enabled = ipswProgress == null,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Copy link")
+                                        }
+                                    }
+                                    Button(
+                                        onClick = onPickIpsw,
+                                        enabled = ipswProgress == null,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(if (ipswProgress != null) "Importing IPSW..." else "Import .ipsw from storage")
+                                    }
+                                    if (ipswProgress != null) {
+                                        Spacer(Modifier.height(4.dp))
+                                        LinearProgressIndicator(
+                                            progress = { (ipswProgress.percent / 100f).coerceIn(0f, 1f) },
+                                            strokeCap = StrokeCap.Round,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                        )
+                                        Text(
+                                            text = "${ipswProgress.percent}% · ${ipswProgress.message}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
                         }
                         item {
                             Card(
@@ -205,7 +284,7 @@ fun SetupWizardScreen(
                                 Column(modifier = Modifier.padding(20.dp)) {
                                     WizardCheckRow(
                                         title = "iOS Shared Cache",
-                                        detail = if (readiness.iosCachePresent) "Installed in nativeLibraryDir" else "Missing split APK",
+                                        detail = if (readiness.iosCachePresent) "Ready" else "Generated automatically from .ipsw",
                                         ok = readiness.iosCachePresent
                                     )
                                     HorizontalDivider(
@@ -214,7 +293,7 @@ fun SetupWizardScreen(
                                     )
                                     WizardCheckRow(
                                         title = "Cache Data Pack",
-                                        detail = if (readiness.dataPackBytes > 0) formatByteSize(readiness.dataPackBytes) else "Import cache-data.pack",
+                                        detail = if (readiness.dataPackBytes > 0) formatByteSize(readiness.dataPackBytes) else "Generated automatically from .ipsw",
                                         ok = readiness.dataPackBytes > 0
                                     )
                                     HorizontalDivider(
@@ -223,7 +302,7 @@ fun SetupWizardScreen(
                                     )
                                     WizardCheckRow(
                                         title = "QuartzCore default.metallib",
-                                        detail = if (readiness.metallibPresent) "Ready for Metal2Vulkan" else "Missing",
+                                        detail = if (readiness.metallibPresent) "Ready" else "Extracted from .ipsw",
                                         ok = readiness.metallibPresent
                                     )
                                     HorizontalDivider(
@@ -232,23 +311,13 @@ fun SetupWizardScreen(
                                     )
                                     WizardCheckRow(
                                         title = "iOS Fonts & SF Symbols",
-                                        detail = if (readiness.fontsPresent) "Ready" else "Missing",
+                                        detail = if (readiness.fontsPresent) "Ready" else "Extracted from .ipsw",
                                         ok = readiness.fontsPresent
                                     )
                                 }
                             }
                         }
-                        item {
-                            FilledTonalButton(
-                                onClick = onPickDataPack,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(8.dp))
-                                Text("Import cache-data.pack from storage")
-                            }
-                        }
-                        if (importStatusMessage != null) {
+                        if (importStatusMessage != null && ipswProgress == null) {
                             item {
                                 Text(
                                     text = importStatusMessage,

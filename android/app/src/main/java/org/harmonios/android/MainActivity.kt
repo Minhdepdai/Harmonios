@@ -1,5 +1,7 @@
 package org.harmonios.android
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -186,13 +188,16 @@ private fun HarmoniosLauncherApp(
     var useTurnip by remember { mutableStateOf(true) }
     var liquidGlass by remember { mutableStateOf(false) }
     var wizardStatus by remember { mutableStateOf<String?>(null) }
+    var ipswProgress by remember { mutableStateOf<IpswImportProgress?>(null) }
     var refreshTick by remember { mutableIntStateOf(0) }
 
     val readiness = remember(refreshTick) {
         val dataPack = File(context.filesDir, "guest/sysroot/cache-data.pack")
+        val iosCacheSplit = File(context.applicationInfo.nativeLibraryDir, "libhm_ioscache.so").exists()
+        val iosCacheLocal = File(context.filesDir, "guest/sysroot/libhm_ioscache.so").exists()
         RuntimeReadiness(
             turnipPresent = File(context.applicationInfo.nativeLibraryDir, "libvulkan_turnip.so").exists(),
-            iosCachePresent = File(context.applicationInfo.nativeLibraryDir, "libhm_ioscache.so").exists(),
+            iosCachePresent = iosCacheSplit || iosCacheLocal,
             dataPackBytes = if (dataPack.exists()) dataPack.length() else 0L,
             metallibPresent = File(
                 context.filesDir,
@@ -253,28 +258,24 @@ private fun HarmoniosLauncherApp(
         }
     }
 
-    val dataPackPicker = rememberLauncherForActivityResult(
+    val ipswPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val fileName = resolveDisplayName(context, uri) ?: "cache-data.pack"
-            wizardStatus = "Copying $fileName..."
             scope.launch {
-                val res = withContext(Dispatchers.IO) {
-                    runCatching {
-                        val out = File(context.filesDir, "guest/sysroot/cache-data.pack")
-                        out.parentFile?.mkdirs()
-                        context.contentResolver.openInputStream(uri)?.use { input ->
-                            out.outputStream().use { output -> input.copyTo(output) }
-                        } ?: error("Cannot open $fileName")
-                        out.length()
-                    }
+                ipswProgress = IpswImportProgress(1, "Preparing IPSW import...")
+                val res = IpswImporter.importFromUri(context, uri) { prog ->
+                    ipswProgress = prog
                 }
-                res.onSuccess { bytes ->
+                ipswProgress = null
+                res.onSuccess { msg ->
                     refreshTick += 1
-                    wizardStatus = "Staged cache-data.pack (${formatByteSize(bytes)})"
+                    wizardStatus = msg
+                    snackbarHostState.showSnackbar(msg)
                 }.onFailure { err ->
-                    wizardStatus = "Failed: ${err.message}"
+                    val msg = err.message ?: "IPSW import failed"
+                    wizardStatus = msg
+                    snackbarHostState.showSnackbar(msg)
                 }
             }
         }
@@ -284,7 +285,18 @@ private fun HarmoniosLauncherApp(
         SetupWizardScreen(
             readiness = readiness,
             importStatusMessage = wizardStatus,
-            onPickDataPack = { dataPackPicker.launch(arrayOf("*/*")) },
+            ipswProgress = ipswProgress,
+            onDownloadIpsw = {
+                val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(IpswImporter.RECOMMENDED_IPSW_URL))
+                runCatching { context.startActivity(browserIntent) }
+                    .onFailure { wizardStatus = "No browser app found to open download link" }
+            },
+            onCopyIpswUrl = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("iOS IPSW URL", IpswImporter.RECOMMENDED_IPSW_URL))
+                wizardStatus = "Copied IPSW download URL to clipboard"
+            },
+            onPickIpsw = { ipswPicker.launch(arrayOf("*/*")) },
             onPickIpa = { ipaPicker.launch(arrayOf("*/*")) },
             onFinish = {
                 prefs.edit().putBoolean("wizard_completed", true).apply()

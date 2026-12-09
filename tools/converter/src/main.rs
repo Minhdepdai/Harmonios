@@ -257,6 +257,7 @@ fn main() {
         | "prepare-ipa"
         | "pack-macho"
         | "build-target-elf"
+        | "import-ipsw"
         | "pack-probe"
         | "pack-darwin-probe"
         | "make-bootstrap-fixture"

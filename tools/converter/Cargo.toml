@@ -18,6 +18,12 @@ sha2 = "0.10"
 crc32fast = "1"
 lzfse_rust = "0.2"
 apfs = { path = "ext/apfs" }
+aea-tools = { path = "../installer/ext/aea-tools" }
+aes-gcm = "0.10"
+base64 = "0.22"
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "pkcs8", "pem"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.dev]
 opt-level = 1

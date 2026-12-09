@@ -85,7 +85,9 @@ extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 #ifdef HM_HAS_OBJC_AOT
 #include "objc_trampolines.h"
 #endif
+#if !defined(__ANDROID__)
 extern "C" const uint8_t hm_ios_cache_base[];
+#endif
 #endif
 std::string HmGuestSessionOwner::Pin(const void *anchor) {
     Dl_info info {};
@@ -98,15 +100,32 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
     if(!hm_target_descriptor_valid(target)||!expected||!expectedSize||expectedSize>(512ULL<<20))return "private-target-input";
     bool wxTargetLoaded = false;
+    bool wxCacheLoaded = false;
+    const uint8_t *cacheAnchor = nullptr;
 #if defined(__ANDROID__)
     wxTargetLoaded = hm_android_lookup_wx_target(target->image, targetView);
+    HmAndroidIosCacheSymbols cacheSyms {};
+    std::string cacheErr;
+    if (!hm_android_resolve_ios_cache(cacheSyms, cacheErr)) {
+        return "private-cache-" + (cacheErr.empty() ? std::string("missing") : cacheErr);
+    }
+    cacheAnchor = cacheSyms.base;
+    if (cacheSyms.isWxLazy) {
+        wxCacheLoaded = hm_android_populate_wx_cache_view(cacheView);
+    }
+#else
+    cacheAnchor = hm_ios_cache_base;
 #endif
-    for(auto *anchor:{hm_ios_cache_base,hm_dyld_image,target->image}) {
+    for(auto *anchor:{cacheAnchor,hm_dyld_image,target->image}) {
         if (wxTargetLoaded && anchor == target->image) continue;
+        if (wxCacheLoaded && anchor == cacheAnchor) continue;
         auto error=Pin(anchor);if(!error.empty())return error;
     }
-    auto error=hm_map_signed_guest_view(hm_ios_cache_base,cacheView,0,{8ULL<<30,1024});
-    if(!error.empty())return "private-cache-"+error;
+    std::string error;
+    if (!wxCacheLoaded) {
+        error=hm_map_signed_guest_view(cacheAnchor,cacheView,0,{8ULL<<30,1024});
+        if(!error.empty())return "private-cache-"+error;
+    }
     error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;
     if (!wxTargetLoaded) {
@@ -186,7 +205,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     }
     OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
         "Private guest prepared graphicsAbi=elf-raw-v1 cache=%{public}p originalCache=%{public}p bootstrap=%{public}p originalBootstrap=%{public}p target=%{public}p originalTarget=%{public}p",
-        cache.base,hm_ios_cache_base,cache.bootstrapBase,hm_dyld_image,cache.targetBase,target->image);
+        cache.base,cacheAnchor,cache.bootstrapBase,hm_dyld_image,cache.targetBase,target->image);
     return {};
 #else
     return "private-guest-not-packaged";

@@ -2,8 +2,11 @@
 #include "hm_log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <elf.h>
 #include <fcntl.h>
 #include <mutex>
@@ -251,6 +254,311 @@ bool hm_android_lookup_wx_target(const void *imageAnchor, HmSignedGuestView &vie
             viewOut.originalBase = entry.base;
             viewOut.ranges = entry.ranges;
             return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+struct WxCacheSegment {
+    uint64_t vaddr = 0;
+    uint64_t memsz = 0;
+    uint64_t fileOff = 0;
+    uint64_t filesz = 0;
+    uint32_t flags = 0;
+};
+
+constexpr size_t kMaxWxCacheSegments = 512;
+std::atomic<bool> gWxCacheReady {false};
+int gWxCacheFd = -1;
+uint8_t *gWxCacheMapBase = nullptr;
+uint64_t gWxCacheMapSpan = 0;
+uint64_t gWxCacheAnchorVaddr = 0;
+size_t gWxCacheSegmentCount = 0;
+WxCacheSegment gWxCacheSegments[kMaxWxCacheSegments] {};
+
+std::mutex gIosCacheResolveMutex;
+bool gIosCacheResolved = false;
+HmAndroidIosCacheSymbols gIosCacheSymbols {};
+std::vector<HmSignedGuestView::Range> gWxCacheViewRanges;
+
+bool PreadExact(int fd, void *buf, size_t len, uint64_t off)
+{
+    auto *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, dst + done, len - done, static_cast<off_t>(off + done));
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool FaultWxCacheChunk(uint64_t mapBaseAddr, const WxCacheSegment &seg, uint64_t faultAddr)
+{
+    const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    constexpr uint64_t kChunkSize = 64 * 1024;
+    const uint64_t segStart = seg.vaddr & ~(page - 1);
+    const uint64_t segEnd = (seg.vaddr + seg.memsz + page - 1) & ~(page - 1);
+    const uint64_t rel = faultAddr - mapBaseAddr;
+    if (rel < segStart || rel >= segEnd) return false;
+
+    uint64_t chunkStart = rel & ~(kChunkSize - 1);
+    if (chunkStart < segStart) chunkStart = segStart;
+    uint64_t chunkEnd = chunkStart + kChunkSize;
+    if (chunkEnd > segEnd) chunkEnd = segEnd;
+    const uint64_t chunkLen = chunkEnd - chunkStart;
+
+    void *target = reinterpret_cast<void *>(mapBaseAddr + chunkStart);
+    if (mmap(target, chunkLen, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        return false;
+    }
+
+    // Copy file-backed intersection into the newly mapped RW chunk.
+    const uint64_t fileVaddrStart = seg.vaddr;
+    const uint64_t fileVaddrEnd = seg.vaddr + seg.filesz;
+    const uint64_t copyStart = std::max(chunkStart, fileVaddrStart);
+    const uint64_t copyEnd = std::min(chunkEnd, fileVaddrEnd);
+    if (copyEnd > copyStart) {
+        const uint64_t fileOff = seg.fileOff + (copyStart - seg.vaddr);
+        uint8_t *dst = reinterpret_cast<uint8_t *>(mapBaseAddr + copyStart);
+        if (!PreadExact(gWxCacheFd, dst, static_cast<size_t>(copyEnd - copyStart), fileOff)) {
+            return false;
+        }
+    }
+
+    const int prot = ((seg.flags & PF_R) ? PROT_READ : 0) |
+                     ((seg.flags & PF_W) ? PROT_WRITE : 0) |
+                     ((seg.flags & PF_X) ? PROT_EXEC : 0);
+    if (seg.flags & PF_X) {
+        __builtin___clear_cache(
+            reinterpret_cast<char *>(target),
+            reinterpret_cast<char *>(mapBaseAddr + chunkEnd));
+    }
+    return mprotect(target, chunkLen, prot) == 0;
+}
+} // namespace
+
+bool hm_android_resolve_ios_cache(HmAndroidIosCacheSymbols &out, std::string &errorOut)
+{
+    std::lock_guard<std::mutex> lock(gIosCacheResolveMutex);
+    if (gIosCacheResolved) {
+        out = gIosCacheSymbols;
+        return true;
+    }
+
+    // Path 1: Prefer system/split-APK libhm_ioscache.so if present in nativeLibraryDir.
+    void *dl = dlopen("libhm_ioscache.so", RTLD_NOW | RTLD_GLOBAL);
+    if (dl) {
+        auto *base = static_cast<const uint8_t *>(dlsym(dl, "hm_ios_cache_base"));
+        auto *desc = static_cast<const uint8_t *>(dlsym(dl, "hm_ios_cache_descriptor"));
+        auto *descEnd = static_cast<const uint8_t *>(dlsym(dl, "hm_ios_cache_descriptor_end"));
+        auto *data = static_cast<const uint8_t *>(dlsym(dl, "hm_ios_cache_data"));
+        auto *dataEnd = static_cast<const uint8_t *>(dlsym(dl, "hm_ios_cache_data_end"));
+        auto *pacModePtr = static_cast<const uint64_t *>(dlsym(dl, "hm_ios_cache_pac_mode"));
+        if (base && desc && descEnd && data && dataEnd) {
+            gIosCacheSymbols = {
+                base, desc, descEnd, data, dataEnd,
+                pacModePtr ? *pacModePtr : 0ULL,
+                false
+            };
+            gIosCacheResolved = true;
+            out = gIosCacheSymbols;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAndroid",
+                "Resolved libhm_ioscache.so via dlopen base=%p", base);
+            return true;
+        }
+    }
+
+    // Path 2: Lazy W^X loader from $HM_SYSROOT/libhm_ioscache.so (on-device IPSW import).
+    const char *sysroot = std::getenv("HM_SYSROOT");
+    if (!sysroot || !sysroot[0]) {
+        errorOut = "ioscache-not-found-no-sysroot";
+        return false;
+    }
+    const std::string cachePath = std::string(sysroot) + "/libhm_ioscache.so";
+    const int fd = open(cachePath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        errorOut = std::string("ioscache-not-installed: ") + cachePath;
+        return false;
+    }
+
+    struct stat st {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < static_cast<off_t>(sizeof(Elf64_Ehdr))) {
+        close(fd);
+        errorOut = "ioscache-stat-failed";
+        return false;
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    Elf64_Ehdr eh {};
+    if (!PreadExact(fd, &eh, sizeof(eh), 0) ||
+            std::memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+            eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+            eh.e_machine != EM_AARCH64 ||
+            eh.e_phnum == 0 || eh.e_phnum > kMaxWxCacheSegments) {
+        close(fd);
+        errorOut = "ioscache-invalid-elf-header";
+        return false;
+    }
+
+    std::vector<Elf64_Phdr> phdrs(eh.e_phnum);
+    if (!PreadExact(fd, phdrs.data(), phdrs.size() * sizeof(Elf64_Phdr), eh.e_phoff)) {
+        close(fd);
+        errorOut = "ioscache-read-phdrs-failed";
+        return false;
+    }
+
+    const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    const auto up = [page](uint64_t n) { return (n + page - 1) & ~(page - 1); };
+    uint64_t span = 0;
+    uint64_t alignment = std::max<uint64_t>(page, 0x4000);
+    size_t segCount = 0;
+    for (const auto &ph : phdrs) {
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+        if (segCount >= kMaxWxCacheSegments) {
+            close(fd);
+            errorOut = "ioscache-too-many-segments";
+            return false;
+        }
+        if (ph.p_align > 1 && (ph.p_align & (ph.p_align - 1)) == 0 && ph.p_align <= (1ULL << 21)) {
+            alignment = std::max<uint64_t>(alignment, ph.p_align);
+        }
+        span = std::max<uint64_t>(span, up(ph.p_vaddr + ph.p_memsz));
+        gWxCacheSegments[segCount++] = {ph.p_vaddr, ph.p_memsz, ph.p_offset, ph.p_filesz, ph.p_flags};
+    }
+
+    // Resolve exported symbols from SHT_DYNSYM / SHT_SYMTAB via streaming pread.
+    uint64_t vBase = 0, vDesc = 0, vDescEnd = 0, vData = 0, vDataEnd = 0, vPacMode = 0;
+    bool hasBase = false, hasDesc = false, hasDescEnd = false, hasData = false, hasDataEnd = false, hasPacMode = false;
+    if (eh.e_shoff && eh.e_shnum && eh.e_shentsize == sizeof(Elf64_Shdr)) {
+        std::vector<Elf64_Shdr> shdrs(eh.e_shnum);
+        if (PreadExact(fd, shdrs.data(), shdrs.size() * sizeof(Elf64_Shdr), eh.e_shoff)) {
+            for (const auto &sh : shdrs) {
+                if ((sh.sh_type != SHT_DYNSYM && sh.sh_type != SHT_SYMTAB) || sh.sh_link >= shdrs.size()) continue;
+                const auto &strSh = shdrs[sh.sh_link];
+                if (sh.sh_size > (64ULL << 20) || strSh.sh_size > (64ULL << 20)) continue;
+                std::vector<char> strtab(strSh.sh_size);
+                std::vector<Elf64_Sym> syms(sh.sh_size / sizeof(Elf64_Sym));
+                if (!PreadExact(fd, strtab.data(), strtab.size(), strSh.sh_offset) ||
+                        !PreadExact(fd, syms.data(), syms.size() * sizeof(Elf64_Sym), sh.sh_offset)) {
+                    continue;
+                }
+                for (const auto &sym : syms) {
+                    if (sym.st_name >= strtab.size()) continue;
+                    const char *name = strtab.data() + sym.st_name;
+                    if (std::strcmp(name, "hm_ios_cache_base") == 0) { vBase = sym.st_value; hasBase = true; }
+                    else if (std::strcmp(name, "hm_ios_cache_descriptor") == 0) { vDesc = sym.st_value; hasDesc = true; }
+                    else if (std::strcmp(name, "hm_ios_cache_descriptor_end") == 0) { vDescEnd = sym.st_value; hasDescEnd = true; }
+                    else if (std::strcmp(name, "hm_ios_cache_data") == 0) { vData = sym.st_value; hasData = true; }
+                    else if (std::strcmp(name, "hm_ios_cache_data_end") == 0) { vDataEnd = sym.st_value; hasDataEnd = true; }
+                    else if (std::strcmp(name, "hm_ios_cache_pac_mode") == 0) { vPacMode = sym.st_value; hasPacMode = true; }
+                }
+                if (hasBase && hasDesc && hasDescEnd && hasData && hasDataEnd) break;
+            }
+        }
+    }
+    if (!hasBase || !hasDesc || !hasDescEnd || !hasData || !hasDataEnd || span == 0) {
+        close(fd);
+        errorOut = "ioscache-missing-required-symbols";
+        return false;
+    }
+
+    // Reserve aligned PROT_NONE virtual span (zero physical RAM until faulted).
+    void *reserve = mmap(nullptr, span + alignment, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (reserve == MAP_FAILED) {
+        close(fd);
+        errorOut = "ioscache-reserve-span-failed";
+        return false;
+    }
+    const uintptr_t reserveAddr = reinterpret_cast<uintptr_t>(reserve);
+    const uintptr_t alignedAddr = (reserveAddr + alignment - 1) & ~(alignment - 1);
+    if (alignedAddr > reserveAddr) munmap(reserve, alignedAddr - reserveAddr);
+    const size_t tail = (reserveAddr + span + alignment) - (alignedAddr + span);
+    if (tail > 0) munmap(reinterpret_cast<void *>(alignedAddr + span), tail);
+
+    gWxCacheFd = fd;
+    gWxCacheMapBase = reinterpret_cast<uint8_t *>(alignedAddr);
+    gWxCacheMapSpan = span;
+    gWxCacheAnchorVaddr = vBase;
+    gWxCacheSegmentCount = segCount;
+
+    // Eagerly map non-executable metadata segments (descriptor, data, pac_mode) + dyld header chunk.
+    gWxCacheViewRanges.clear();
+    for (size_t i = 0; i < segCount; ++i) {
+        const auto &seg = gWxCacheSegments[i];
+        gWxCacheViewRanges.push_back({alignedAddr + seg.vaddr, alignedAddr + seg.vaddr + seg.memsz, seg.flags});
+        const bool isMetadataSeg = !(seg.flags & PF_X) && seg.memsz <= (256ULL << 20);
+        if (isMetadataSeg) {
+            const uint64_t segStart = seg.vaddr & ~(page - 1);
+            const uint64_t segEnd = up(seg.vaddr + seg.memsz);
+            if (mmap(gWxCacheMapBase + segStart, segEnd - segStart, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
+                if (seg.filesz > 0 && seg.fileOff + seg.filesz <= fileSize) {
+                    PreadExact(fd, gWxCacheMapBase + seg.vaddr, static_cast<size_t>(seg.filesz), seg.fileOff);
+                }
+                const int prot = ((seg.flags & PF_R) ? PROT_READ : 0) | ((seg.flags & PF_W) ? PROT_WRITE : 0);
+                mprotect(gWxCacheMapBase + segStart, segEnd - segStart, prot);
+            }
+        }
+    }
+    // Fault in the first 64 KiB at hm_ios_cache_base so the dyld cache header is readable immediately.
+    for (size_t i = 0; i < segCount; ++i) {
+        const auto &seg = gWxCacheSegments[i];
+        if (vBase >= seg.vaddr && vBase < seg.vaddr + seg.memsz) {
+            FaultWxCacheChunk(alignedAddr, seg, alignedAddr + vBase);
+            break;
+        }
+    }
+
+    uint64_t pacMode = 0;
+    if (hasPacMode && vPacMode + 8 <= span) {
+        std::memcpy(&pacMode, gWxCacheMapBase + vPacMode, sizeof(pacMode));
+    }
+
+    gWxCacheReady.store(true, std::memory_order_release);
+    gIosCacheSymbols = {
+        gWxCacheMapBase + vBase,
+        gWxCacheMapBase + vDesc,
+        gWxCacheMapBase + vDescEnd,
+        gWxCacheMapBase + vData,
+        gWxCacheMapBase + vDataEnd,
+        pacMode,
+        true
+    };
+    gIosCacheResolved = true;
+    out = gIosCacheSymbols;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAndroid",
+        "Loaded lazy W^X libhm_ioscache.so from %s base=%p span=%llu segs=%zu",
+        cachePath.c_str(), gIosCacheSymbols.base,
+        static_cast<unsigned long long>(span), segCount);
+    return true;
+}
+
+bool hm_android_populate_wx_cache_view(HmSignedGuestView &viewOut)
+{
+    if (!gWxCacheReady.load(std::memory_order_acquire)) return false;
+    viewOut.Clear();
+    viewOut.base = MAP_FAILED;
+    viewOut.size = static_cast<size_t>(gWxCacheMapSpan);
+    viewOut.entry = gWxCacheMapBase + gWxCacheAnchorVaddr;
+    viewOut.originalEntry = viewOut.entry;
+    viewOut.originalBase = gWxCacheMapBase;
+    viewOut.ranges = gWxCacheViewRanges;
+    return true;
+}
+
+bool hm_android_fault_wx_cache(uint64_t address)
+{
+    if (!gWxCacheReady.load(std::memory_order_acquire) || gWxCacheFd < 0) return false;
+    const uint64_t baseAddr = reinterpret_cast<uint64_t>(gWxCacheMapBase);
+    if (address < baseAddr || address >= baseAddr + gWxCacheMapSpan) return false;
+    const uint64_t rel = address - baseAddr;
+    for (size_t i = 0; i < gWxCacheSegmentCount; ++i) {
+        const auto &seg = gWxCacheSegments[i];
+        if (rel >= seg.vaddr && rel < seg.vaddr + seg.memsz) {
+            return FaultWxCacheChunk(baseAddr, seg, address);
         }
     }
     return false;

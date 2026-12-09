@@ -13,7 +13,10 @@
 
 #include <cstdlib>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -324,6 +327,49 @@ Java_org_harmonios_android_NativeBridge_setLiquidGlassEnabled(
     JNIEnv *, jobject, jboolean enabled)
 {
     hm_liquidGlassEnabled.store(enabled == JNI_TRUE, std::memory_order_release);
+}
+
+JNIEXPORT jint JNICALL
+Java_org_harmonios_android_NativeBridge_runConverterImportIpsw(
+    JNIEnv *env, jobject, jstring jCliPath, jint ipswFd, jstring jSysrootDir, jstring jLogPath)
+{
+    const std::string cliPath = FromJString(env, jCliPath);
+    const std::string sysrootDir = FromJString(env, jSysrootDir);
+    const std::string logPath = FromJString(env, jLogPath);
+    if (cliPath.empty() || ipswFd < 0 || sysrootDir.empty() || logPath.empty()) {
+        return -1;
+    }
+
+    const int logFd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (logFd < 0) {
+        return -2;
+    }
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(logFd);
+        return -3;
+    }
+    if (pid == 0) {
+        // Child process: expose the SAF ParcelFileDescriptor at FD 3 without FD_CLOEXEC
+        // so libhm_converter_cli.so can seek directly inside /proc/self/fd/3 with zero 8 GB copy.
+        if (ipswFd != 3) {
+            dup2(ipswFd, 3);
+        }
+        fcntl(3, F_SETFD, 0);
+        dup2(logFd, STDOUT_FILENO);
+        dup2(logFd, STDERR_FILENO);
+        close(logFd);
+        execl(cliPath.c_str(), cliPath.c_str(), "import-ipsw", "/proc/self/fd/3", sysrootDir.c_str(), nullptr);
+        _exit(127);
+    }
+
+    close(logFd);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -4;
 }
 
 } // extern "C"

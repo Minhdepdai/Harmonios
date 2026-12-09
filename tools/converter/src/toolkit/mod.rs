@@ -1,3 +1,4 @@
+pub mod aea_decrypt;
 pub mod apps;
 pub mod cache;
 mod cache_debug;
@@ -419,6 +420,11 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             );
             Ok(())
         }
+        "import-ipsw" => {
+            let ipsw_path = Path::new(arg(&a, 1)?);
+            let sysroot_dir = Path::new(arg(&a, 2)?);
+            import_ipsw_to_sysroot(ipsw_path, sysroot_dir)
+        }
         "cache-info" => {
             let c = harmonios_runtime::cache::read(Path::new(arg(&a, 1)?))?;
             println!(
@@ -441,4 +447,151 @@ pub(crate) fn pack_target(input: &Path, out: &Path) -> Result<()> {
 
 pub(crate) fn app_command(args: &[String]) -> Result<()> {
     apps::execute(args)
+}
+
+fn emit_progress(pct: u32, message: &str) {
+    use std::io::Write;
+    println!("PROGRESS {pct} {message}");
+    let _ = std::io::stdout().flush();
+}
+
+/// Pure-Rust end-to-end IPSW import for on-device Android (and desktop) setup:
+/// extracts SystemOS + RootFS, decrypts `.dmg.aea` via Apple public FCS keys,
+/// extracts `dyld_shared_cache_arm64e*`, builds `libhm_ioscache.so`, packs
+/// `cache-data.pack` + `cache-info.json`, and extracts Fonts + Metal shaders.
+pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(sysroot_dir).map_err(|e| e.to_string())?;
+    let work_dir = sysroot_dir.join(".ipsw_work");
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let fcs_cache = sysroot_dir.join(".fcs_keys");
+
+    emit_progress(3, "Inspecting IPSW firmware...");
+    let summary = ipsw_fs::inspect_ipsw(ipsw_path)?;
+    let ver_label = if !summary.product_version.is_empty() {
+        format!("iOS {} ({})", summary.product_version, summary.build_version)
+    } else {
+        "iOS Firmware".to_string()
+    };
+    let sys_member = summary
+        .system_os_member
+        .clone()
+        .or_else(|| summary.rootfs_member.clone())
+        .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
+
+    // 1. Extract & decrypt SystemOS DMG
+    emit_progress(8, &format!("Extracting SystemOS from {ver_label}..."));
+    let sys_leaf = Path::new(&sys_member)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SystemOS.dmg");
+    let sys_raw = work_dir.join(sys_leaf);
+    ipsw_fs::extract_ipsw_member(ipsw_path, &sys_member, &sys_raw)?;
+
+    let sys_dmg = if sys_leaf.ends_with(".aea") {
+        let dec = work_dir.join(sys_leaf.trim_end_matches(".aea"));
+        emit_progress(15, "Decrypting SystemOS (AEA)...");
+        aea_decrypt::decrypt_aea_file(&sys_raw, &dec, &fcs_cache, |written, total| {
+            if total > 0 {
+                let pct = 15 + ((written.saturating_mul(20)) / total).min(20) as u32;
+                emit_progress(
+                    pct,
+                    &format!(
+                        "Decrypting SystemOS ({:.1} / {:.1} GB)...",
+                        written as f64 / 1e9,
+                        total as f64 / 1e9
+                    ),
+                );
+            }
+        })?;
+        let _ = std::fs::remove_file(&sys_raw);
+        dec
+    } else {
+        sys_raw
+    };
+
+    // 2. Extract dyld_shared_cache_arm64e* + SystemOS resources from APFS
+    emit_progress(38, "Extracting dyld_shared_cache from APFS...");
+    let cache_dir = work_dir.join("cache");
+    let extracted_cache = ipsw_fs::extract_cache_from_dmg_no_hdiutil(&sys_dmg, &cache_dir)?;
+    let primary = extracted_cache
+        .get("dyld_shared_cache_arm64e")
+        .cloned()
+        .or_else(|| extracted_cache.values().next().cloned())
+        .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+    // Also pull any build-locked SystemOS resources before deleting sys_dmg
+    let _ = ipsw_fs::extract_sysroot_resources(
+        &summary.build_version,
+        Some(&sys_dmg),
+        None,
+        None,
+        false,
+        sysroot_dir,
+    );
+    let _ = std::fs::remove_file(&sys_dmg);
+
+    // 3. Build libhm_ioscache.so (pure Rust, no clang)
+    emit_progress(50, "Building libhm_ioscache.so (AOT)...");
+    let _manifest = cache_pack::build_standard_ioscache(&primary, sysroot_dir, None)?;
+
+    // 4. Pack cache-data.pack + cache-info.json
+    emit_progress(70, "Packing cache-data.pack...");
+    let data_pack_path = sysroot_dir.join("cache-data.pack");
+    let _pack_rep = data_pack::pack(&primary, &data_pack_path)?;
+
+    emit_progress(76, "Writing cache-info.json...");
+    let info = harmonios_runtime::cache::read(&primary)?;
+    write_json(&sysroot_dir.join("cache-info.json"), &info)?;
+
+    // Reclaim ~4 GB raw dyld_shared_cache immediately
+    let _ = std::fs::remove_dir_all(&cache_dir);
+
+    // 5. Extract RootFS for Fonts, CoreEmoji, QuartzCore default.metallib
+    if let Some(rootfs_member) = summary.rootfs_member.as_deref() {
+        if rootfs_member != sys_member {
+            emit_progress(80, "Extracting RootFS for Fonts & Metal shaders...");
+            let rf_leaf = Path::new(rootfs_member)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("RootFS.dmg");
+            let rf_raw = work_dir.join(rf_leaf);
+            ipsw_fs::extract_ipsw_member(ipsw_path, rootfs_member, &rf_raw)?;
+            let rf_dmg = if rf_leaf.ends_with(".aea") {
+                let dec = work_dir.join(rf_leaf.trim_end_matches(".aea"));
+                emit_progress(84, "Decrypting RootFS (AEA)...");
+                aea_decrypt::decrypt_aea_file(&rf_raw, &dec, &fcs_cache, |written, total| {
+                    if total > 0 {
+                        let pct = 84 + ((written.saturating_mul(10)) / total).min(10) as u32;
+                        emit_progress(
+                            pct,
+                            &format!(
+                                "Decrypting RootFS ({:.1} / {:.1} GB)...",
+                                written as f64 / 1e9,
+                                total as f64 / 1e9
+                            ),
+                        );
+                    }
+                })?;
+                let _ = std::fs::remove_file(&rf_raw);
+                dec
+            } else {
+                rf_raw
+            };
+            emit_progress(95, "Extracting Fonts, CoreEmoji & QuartzCore shaders...");
+            let _ = ipsw_fs::extract_sysroot_resources(
+                &summary.build_version,
+                Some(&rf_dmg),
+                None,
+                None,
+                false,
+                sysroot_dir,
+            );
+            let _ = std::fs::remove_file(&rf_dmg);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+    emit_progress(100, &format!("Ready ({ver_label})"));
+    Ok(())
 }

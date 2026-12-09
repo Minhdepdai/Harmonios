@@ -17,6 +17,9 @@
 #include <atomic>
 #include <mutex>
 #include <sys/stat.h>
+#if defined(__ANDROID__)
+#include "android_wx_loader.h"
+#endif
 #if defined(__aarch64__)
 #include <dlfcn.h>
 #if defined(HM_HAS_SWIFTDATA_OVERLAY)
@@ -26,18 +29,21 @@ extern "C" const uint8_t hm_swiftdata_overlay_begin[];
 extern "C" const uint8_t hm_swiftdata_overlay_end[];
 #endif
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
+#if !defined(__ANDROID__)
 extern "C" const uint64_t hm_ios_cache_pac_mode __attribute__((weak));
+#endif
 #endif
 bool hm_guest_pac_is_stripped()
 {
 #if defined(__aarch64__)
-    // The cache ELF is preloaded RTLD_GLOBAL by load_probe before this
-    // library loads, so the weak reference normally binds. On devices whose
-    // linker leaves the weak data address null anyway, fall back to an
-    // explicit lookup in the already-loaded cache image, and latch the value.
     static std::atomic<int8_t> latched {-1};
     auto value = latched.load(std::memory_order_acquire);
     if (value < 0) {
+#if defined(__ANDROID__)
+        HmAndroidIosCacheSymbols syms {};
+        std::string err;
+        value = (hm_android_resolve_ios_cache(syms, err) && syms.pacMode == 1) ? 1 : 0;
+#else
         const uint64_t *mode = &hm_ios_cache_pac_mode ? &hm_ios_cache_pac_mode : nullptr;
         if (!mode) {
             if (void *cache = dlopen("libhm_ioscache.so", RTLD_NOW | RTLD_NOLOAD)) {
@@ -45,6 +51,7 @@ bool hm_guest_pac_is_stripped()
             }
         }
         value = mode && *mode == 1 ? 1 : 0;
+#endif
         latched.store(value, std::memory_order_release);
     }
     return value == 1;
@@ -61,11 +68,13 @@ uint64_t hm_guest_sign_pointer(uint64_t value, uint64_t modifier, uint32_t key)
 #endif
 }
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
+#if !defined(__ANDROID__)
 extern "C" const uint8_t hm_ios_cache_base[];
 extern "C" const uint8_t hm_ios_cache_descriptor[];
 extern "C" const uint8_t hm_ios_cache_descriptor_end[];
 extern "C" const uint8_t hm_ios_cache_data[];
 extern "C" const uint8_t hm_ios_cache_data_end[];
+#endif
 extern "C" uint64_t hm_pac_sign_pointer(uint64_t, uint64_t, uint32_t);
 namespace {
 uint64_t Quad(const uint8_t *p) { uint64_t n; std::memcpy(&n, p, 8); return n; }
@@ -90,8 +99,23 @@ std::shared_ptr<const CacheTemplate> ReadCacheTemplate(std::string &error)
     static std::shared_ptr<const CacheTemplate> cached;
     static std::string failure;
     std::call_once(once, [] {
+#if defined(__ANDROID__)
+        HmAndroidIosCacheSymbols syms {};
+        std::string resolveErr;
+        if (!hm_android_resolve_ios_cache(syms, resolveErr)) {
+            failure = resolveErr.empty() ? "ios-cache-not-found" : resolveErr;
+            return;
+        }
+        const auto *meta = syms.descriptor;
+        const size_t bytes = uintptr_t(syms.descriptorEnd) - uintptr_t(meta);
+        const auto *cacheData = syms.data;
+        const auto dataSize = uintptr_t(syms.dataEnd) - uintptr_t(cacheData);
+#else
         const auto *meta = hm_ios_cache_descriptor;
         const size_t bytes = uintptr_t(hm_ios_cache_descriptor_end) - uintptr_t(meta);
+        const auto *cacheData = hm_ios_cache_data;
+        const auto dataSize = uintptr_t(hm_ios_cache_data_end) - uintptr_t(cacheData);
+#endif
         if (bytes < 64 || std::memcmp(meta, "HMCACHE1", 8) ||
                 (Quad(meta + 8) != 2 && Quad(meta + 8) != 3)) {
             failure = "invalid-cache-descriptor"; return;
@@ -110,7 +134,6 @@ std::shared_ptr<const CacheTemplate> ReadCacheTemplate(std::string &error)
                 parsed->header >= parsed->span || parsed->entry >= parsed->span) {
             failure = "invalid-cache-layout"; return;
         }
-        const auto dataSize = uintptr_t(hm_ios_cache_data_end) - uintptr_t(hm_ios_cache_data);
         for (size_t i = 0; i < count; ++i) {
             const auto *p = meta + 64 + i * 32;
             Range range {Quad(p), Quad(p + 8), Quad(p + 16)};
@@ -127,7 +150,7 @@ std::shared_ptr<const CacheTemplate> ReadCacheTemplate(std::string &error)
                 if (source > dataSize || range.size > dataSize - source) {
                     failure = "invalid-cache-data-blob"; return;
                 }
-                range.original = hm_ios_cache_data + source;
+                range.original = cacheData + source;
             }
             parsed->ranges.push_back(range);
         }
@@ -311,9 +334,21 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
             }
             std::memcpy(base + r.start, r.original, r.size);
         }
+#if defined(__ANDROID__)
+        // In lazy W^X mode (on-device IPSW import), keep unloaded executable code ranges
+        // PROT_NONE so hm_android_fault_wx_cache faults in 64 KiB chunks on demand.
+        HmAndroidIosCacheSymbols cacheSyms {};
+        std::string ignoredErr;
+        const bool skipLazyExecProtect = !r.original &&
+            hm_android_resolve_ios_cache(cacheSyms, ignoredErr) && cacheSyms.isWxLazy;
+        if (!skipLazyExecProtect && mprotect(base + r.start, r.size, r.protection)) {
+            image.error = "cache-data-final-protection-failed"; return image;
+        }
+#else
         if (mprotect(base + r.start, r.size, r.protection)) {
             image.error = "cache-data-final-protection-failed"; return image;
         }
+#endif
         std::fill(r.pageProtection.begin(), r.pageProtection.end(), r.protection);
     }
 #ifdef HM_HAS_SWIFTDATA_OVERLAY
@@ -421,7 +456,15 @@ HmCacheImage hm_prepare_cache_image()
 #ifdef HM_HAS_AOT_TARGET
     target=hm_target_descriptor();
 #endif
+#if defined(__ANDROID__)
+    HmAndroidIosCacheSymbols syms {};
+    std::string resolveErr;
+    uint8_t *cacheBase = hm_android_resolve_ios_cache(syms, resolveErr)
+        ? const_cast<uint8_t *>(syms.base) : nullptr;
+    auto image = PrepareCacheView(cacheBase, bootstrap, target, nullptr, true);
+#else
     auto image = PrepareCacheView(const_cast<uint8_t *>(hm_ios_cache_base), bootstrap, target, nullptr, true);
+#endif
     legacyMemory = image.memory;
     return image;
 #else
@@ -457,7 +500,15 @@ std::string hm_prepare_cache_data(HmCacheImage &image)
 bool hm_cache_data_fault(const HmCacheImage *image, uint64_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE)
-    return image && image->memory && image->memory->dataPager.Fault(address);
+    if (image && image->memory && image->memory->dataPager.Fault(address)) {
+        return true;
+    }
+#if defined(__ANDROID__)
+    if (hm_android_fault_wx_cache(address)) {
+        return true;
+    }
+#endif
+    return false;
 #else
     return false;
 #endif

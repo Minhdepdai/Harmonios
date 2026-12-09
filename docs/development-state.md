@@ -1,3 +1,19 @@
+### 2026-12-09 Android 端侧 IPSW 下载引导、纯 Rust 自动生成 `ioscache`/`cache-data.pack` 与单 APK 独立运行
+
+完成 Android 端从 `.ipsw` 固件一键端侧生成 `libhm_ioscache.so`、`cache-data.pack`、`cache-info.json` 与系统字体/Metal shader 的完整链路，并将 `app-release.apk`（64 MB）解耦为无 `libhm_ioscache.so` 硬依赖的单 APK：
+1. **端侧纯 Rust `import-ipsw` 流水线（`tools/converter/src/toolkit/{aea_decrypt.rs,mod.rs}`、`tools/converter/{Cargo.toml,src/main.rs}`）**：
+   - 将纯 Rust Apple AEA 解密器（`aea-tools` + `p256` HPKE + `aes-gcm` + `ureq`/`rustls` WebPki）合入 `tools/converter`，新增 `import-ipsw <ipsw_path> <sysroot_dir>` 子命令：依次完成 `BuildManifest.plist` 解析 → `Cryptex1,SystemOS` 提取与 AEA 解密 → APFS 提取 `dyld_shared_cache_arm64e*` → 纯 Rust `build_standard_ioscache` 生成 `libhm_ioscache.so` → `data_pack::pack` 生成 `cache-data.pack` 与 `cache-info.json` → RootFS 提取字体、CoreEmoji 与 `QuartzCore.framework/default.metallib`，并逐段即时清理临时 DMG 释放存储，stdout 实时输出 `PROGRESS <pct> <message>`。
+   - 交叉编译为 `aarch64-linux-android` 8.0 MB `libhm_converter_cli.so` 打入 APK。
+2. **单 APK 解耦与按需 W^X `libhm_ioscache.so` 加载器（`android/app/src/main/cpp/{CMakeLists.txt,android_wx_loader.cpp}`、`native/platform/{android_wx_loader.h,cache_image.cpp,guest_session_owner.cpp}`）**：
+   - 移除 `libharmonios.so` 对 `libhm_ioscache.so` 的 `DT_NEEDED` 硬链接依赖，单 APK 可在任意 arm64 安卓机直接安装启动。
+   - 运行时通过 `hm_android_resolve_ios_cache` 优先 `dlopen("libhm_ioscache.so")`（兼容已装 Split APK），缺失时自动打开 `$HM_SYSROOT/libhm_ioscache.so` 并通过 64 KiB 按需 W^X `SIGSEGV` 代码缺页器（`hm_android_fault_wx_cache`）挂载执行。
+3. **零拷贝 SAF FD 透传与 IPSW 安装向导（`jni_init.cpp`、`NativeBridge.kt`、`IpswImporter.kt`、`SetupWizard.kt`、`MainActivity.kt`）**：
+   - 新增 JNI `runConverterImportIpsw`（`fork + dup2(fd, 3) + execl`），直接将 SAF `ParcelFileDescriptor` 暴露为 `/proc/self/fd/3` 供 `libhm_converter_cli.so` 随机寻址读取，无需复制 8 GB `.ipsw` 文件。
+   - 升级安装向导 Step 2 为 IPSW 引导流：提供官方 `iPhone14,8_27.0_24A437_Restore.ipsw` 一键浏览器下载、复制链接、`Import .ipsw from storage` 及实时进度条；`RuntimeReadiness.iosCachePresent` 同时检测 Split APK 与 `files/guest/sysroot/libhm_ioscache.so`。
+4. **真机与构建验证（Xiaomi 12S）**：
+   - `llvm-readelf -d libharmonios.so` 确认仅依赖 6 个系统库（零 `libhm_ioscache.so` 硬依赖）；`app-release.apk`（64 MB）热装成功。
+   - 真机执行 `libhm_converter_cli.so --version` 返回 `harmonios 0.1.0`；`Calculator`（`:guest0`）通过新动态解析链路 `Resolved libhm_ioscache.so via dlopen` 正常启动，零崩溃。（注：端侧完整导入 7.8 GB 真实 `.ipsw` 及无 Split APK 下按需 W^X `libhm_ioscache.so` 缺页路径待手机本地放入 `.ipsw` 后做端到端实测。）
+
 ### 2026-12-09 修复 Android Turnip 呈现崩溃、触摸相位错位、多应用 Document 并行运行与 Release APK（Xiaomi 12S）
 
 修复 Android 端 4 项核心运行时与交互问题并产出已签名 Release APK（`android/app/build/outputs/apk/release/app-release.apk`，62 MB）：
