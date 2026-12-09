@@ -124,9 +124,15 @@ object IpaInstaller {
     ): String? {
         val nativeDir = File(context.applicationInfo.nativeLibraryDir)
         val converterBin = File(nativeDir, "libhm_converter_cli.so")
-        val iosCache = File(nativeDir, "libhm_ioscache.so")
+        val localIosCache = File(context.filesDir, "guest/sysroot/libhm_ioscache.so")
+        val splitIosCache = File(nativeDir, "libhm_ioscache.so")
+        val iosCache = when {
+            localIosCache.exists() -> localIosCache
+            splitIosCache.exists() -> splitIosCache
+            else -> null
+        }
         if (!converterBin.exists()) return "libhm_converter_cli.so missing"
-        if (!iosCache.exists()) return "libhm_ioscache.so missing (install ioscache split)"
+        if (iosCache == null) return "libhm_ioscache.so missing (import an .ipsw in Setup Wizard first)"
         val cacheInfoFile = File(context.filesDir, "guest/sysroot/cache-info.json")
         if (!cacheInfoFile.exists()) {
             runCatching {

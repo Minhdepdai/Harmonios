@@ -1,4 +1,7 @@
 #include "internal.h"
+#if defined(__ANDROID__)
+#include "android_wx_loader.h"
+#endif
 
 #include <chrono>
 #include <dlfcn.h>
@@ -477,6 +480,14 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         session.lastSignalAddress.store(info?reinterpret_cast<uintptr_t>(info->si_addr):0,std::memory_order_relaxed);
         session.lastSignalNumber.store(number,std::memory_order_relaxed);
         session.signalCount.fetch_add(1,std::memory_order_relaxed);
+    }
+#endif
+#if defined(__ANDROID__)
+    if (number == SIGSEGV && info) {
+        const auto savedErrno = errno;
+        const bool wxLoaded = hm_android_fault_wx_cache(reinterpret_cast<uintptr_t>(info->si_addr));
+        errno = savedErrno;
+        if (wxLoaded) return;
     }
 #endif
 #if defined(__aarch64__)

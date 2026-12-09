@@ -269,7 +269,11 @@ struct WxCacheSegment {
 };
 
 constexpr size_t kMaxWxCacheSegments = 512;
+constexpr uint64_t kWxFaultGranule = 0x4000; // 16 KiB Darwin page granule
+constexpr size_t kWxBitmapWords = (8ULL << 30) / kWxFaultGranule / 64; // 8192 words = 64 KB
 std::atomic<bool> gWxCacheReady {false};
+std::atomic_flag gWxFaultLock = ATOMIC_FLAG_INIT;
+std::atomic<uint64_t> gWxFaultedBitmap[kWxBitmapWords] {};
 int gWxCacheFd = -1;
 uint8_t *gWxCacheMapBase = nullptr;
 uint64_t gWxCacheMapSpan = 0;
@@ -297,15 +301,35 @@ bool PreadExact(int fd, void *buf, size_t len, uint64_t off)
 bool FaultWxCacheChunk(uint64_t mapBaseAddr, const WxCacheSegment &seg, uint64_t faultAddr)
 {
     const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
-    constexpr uint64_t kChunkSize = 64 * 1024;
     const uint64_t segStart = seg.vaddr & ~(page - 1);
     const uint64_t segEnd = (seg.vaddr + seg.memsz + page - 1) & ~(page - 1);
     const uint64_t rel = faultAddr - mapBaseAddr;
     if (rel < segStart || rel >= segEnd) return false;
 
-    uint64_t chunkStart = rel & ~(kChunkSize - 1);
+    const uint64_t granuleIdx = rel / kWxFaultGranule;
+    const size_t wordIdx = static_cast<size_t>(granuleIdx / 64);
+    const uint64_t bitMask = 1ULL << (granuleIdx % 64);
+    if (wordIdx >= kWxBitmapWords) return false;
+
+    // Fast path: if this 16 KiB code page was already faulted in, do NOT re-map it;
+    // return false so real write/data faults pass through to ProbeSignal.
+    if (gWxFaultedBitmap[wordIdx].load(std::memory_order_acquire) & bitMask) {
+        return false;
+    }
+
+    while (gWxFaultLock.test_and_set(std::memory_order_acquire)) {}
+    struct UnlockGuard {
+        ~UnlockGuard() { gWxFaultLock.clear(std::memory_order_release); }
+    } unlock;
+
+    // Re-check under spinlock in case another thread just faulted this exact page.
+    if (gWxFaultedBitmap[wordIdx].load(std::memory_order_acquire) & bitMask) {
+        return true;
+    }
+
+    uint64_t chunkStart = granuleIdx * kWxFaultGranule;
     if (chunkStart < segStart) chunkStart = segStart;
-    uint64_t chunkEnd = chunkStart + kChunkSize;
+    uint64_t chunkEnd = (granuleIdx + 1) * kWxFaultGranule;
     if (chunkEnd > segEnd) chunkEnd = segEnd;
     const uint64_t chunkLen = chunkEnd - chunkStart;
 
@@ -315,7 +339,6 @@ bool FaultWxCacheChunk(uint64_t mapBaseAddr, const WxCacheSegment &seg, uint64_t
         return false;
     }
 
-    // Copy file-backed intersection into the newly mapped RW chunk.
     const uint64_t fileVaddrStart = seg.vaddr;
     const uint64_t fileVaddrEnd = seg.vaddr + seg.filesz;
     const uint64_t copyStart = std::max(chunkStart, fileVaddrStart);
@@ -336,7 +359,11 @@ bool FaultWxCacheChunk(uint64_t mapBaseAddr, const WxCacheSegment &seg, uint64_t
             reinterpret_cast<char *>(target),
             reinterpret_cast<char *>(mapBaseAddr + chunkEnd));
     }
-    return mprotect(target, chunkLen, prot) == 0;
+    if (mprotect(target, chunkLen, prot) != 0) {
+        return false;
+    }
+    gWxFaultedBitmap[wordIdx].fetch_or(bitMask, std::memory_order_release);
+    return true;
 }
 } // namespace
 
@@ -557,7 +584,7 @@ bool hm_android_fault_wx_cache(uint64_t address)
     const uint64_t rel = address - baseAddr;
     for (size_t i = 0; i < gWxCacheSegmentCount; ++i) {
         const auto &seg = gWxCacheSegments[i];
-        if (rel >= seg.vaddr && rel < seg.vaddr + seg.memsz) {
+        if ((seg.flags & PF_X) && rel >= seg.vaddr && rel < seg.vaddr + seg.memsz) {
             return FaultWxCacheChunk(baseAddr, seg, address);
         }
     }

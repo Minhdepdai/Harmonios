@@ -455,6 +455,10 @@ fn emit_progress(pct: u32, message: &str) {
     let _ = std::io::stdout().flush();
 }
 
+/// Feature switches + build-specific instruction patches for iOS 27.0 (24A437).
+const CACHE_DEMAND_OVERRIDES: &str = include_str!("../../../cache-demand-overrides.json");
+const CACHE_DEMAND_OVERRIDES_UUID: &str = "55c72a0a0bfa3cd1b18ca83ff3411ac3";
+
 /// Pure-Rust end-to-end IPSW import for on-device Android (and desktop) setup:
 /// extracts SystemOS + RootFS, decrypts `.dmg.aea` via Apple public FCS keys,
 /// extracts `dyld_shared_cache_arm64e*`, builds `libhm_ioscache.so`, packs
@@ -479,73 +483,86 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         .or_else(|| summary.rootfs_member.clone())
         .ok_or("IPSW BuildManifest.plist missing Cryptex1,SystemOS and OS entries")?;
 
-    // 1. Extract & decrypt SystemOS DMG
-    emit_progress(8, &format!("Extracting SystemOS from {ver_label}..."));
-    let sys_leaf = Path::new(&sys_member)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("SystemOS.dmg");
-    let sys_raw = work_dir.join(sys_leaf);
-    ipsw_fs::extract_ipsw_member(ipsw_path, &sys_member, &sys_raw)?;
+    let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
+        && sysroot_dir.join("cache-data.pack").is_file()
+        && sysroot_dir.join("cache-info.json").is_file()
+        && sysroot_dir.join(".ioscache_overrides_v1").is_file();
 
-    let sys_dmg = if sys_leaf.ends_with(".aea") {
-        let dec = work_dir.join(sys_leaf.trim_end_matches(".aea"));
-        emit_progress(15, "Decrypting SystemOS (AEA)...");
-        aea_decrypt::decrypt_aea_file(&sys_raw, &dec, &fcs_cache, |written, total| {
-            if total > 0 {
-                let pct = 15 + ((written.saturating_mul(20)) / total).min(20) as u32;
-                emit_progress(
-                    pct,
-                    &format!(
-                        "Decrypting SystemOS ({:.1} / {:.1} GB)...",
-                        written as f64 / 1e9,
-                        total as f64 / 1e9
-                    ),
-                );
-            }
-        })?;
-        let _ = std::fs::remove_file(&sys_raw);
-        dec
+    if !cache_ready {
+        // 1. Extract & decrypt SystemOS DMG
+        emit_progress(8, &format!("Extracting SystemOS from {ver_label}..."));
+        let sys_leaf = Path::new(&sys_member)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("SystemOS.dmg");
+        let sys_raw = work_dir.join(sys_leaf);
+        ipsw_fs::extract_ipsw_member(ipsw_path, &sys_member, &sys_raw)?;
+
+        let sys_dmg = if sys_leaf.ends_with(".aea") {
+            let dec = work_dir.join(sys_leaf.trim_end_matches(".aea"));
+            emit_progress(15, "Decrypting SystemOS (AEA)...");
+            aea_decrypt::decrypt_aea_file(&sys_raw, &dec, &fcs_cache, |written, total| {
+                if total > 0 {
+                    let pct = 15 + ((written.saturating_mul(20)) / total).min(20) as u32;
+                    emit_progress(
+                        pct,
+                        &format!(
+                            "Decrypting SystemOS ({:.1} / {:.1} GB)...",
+                            written as f64 / 1e9,
+                            total as f64 / 1e9
+                        ),
+                    );
+                }
+            })?;
+            let _ = std::fs::remove_file(&sys_raw);
+            dec
+        } else {
+            sys_raw
+        };
+
+        // 2. Extract dyld_shared_cache_arm64e* + SystemOS resources from APFS
+        emit_progress(38, "Extracting dyld_shared_cache from APFS...");
+        let cache_dir = work_dir.join("cache");
+        let extracted_cache = ipsw_fs::extract_cache_from_dmg_no_hdiutil(&sys_dmg, &cache_dir)?;
+        let primary = extracted_cache
+            .get("dyld_shared_cache_arm64e")
+            .cloned()
+            .or_else(|| extracted_cache.values().next().cloned())
+            .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
+
+        // Also pull any build-locked SystemOS resources before deleting sys_dmg
+        let _ = ipsw_fs::extract_sysroot_resources(
+            &summary.build_version,
+            Some(&sys_dmg),
+            None,
+            None,
+            false,
+            sysroot_dir,
+        );
+        let _ = std::fs::remove_file(&sys_dmg);
+
+        // 3. Build libhm_ioscache.so (pure Rust, no clang) with iOS 27 instruction patches & overrides
+        emit_progress(50, "Building libhm_ioscache.so (AOT)...");
+        let mut overrides: Value =
+            serde_json::from_str(CACHE_DEMAND_OVERRIDES).unwrap_or_else(|_| serde_json::json!({}));
+        overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
+        let _manifest = cache_pack::build_standard_ioscache(&primary, sysroot_dir, Some(&overrides))?;
+
+        // 4. Pack cache-data.pack + cache-info.json
+        emit_progress(70, "Packing cache-data.pack...");
+        let data_pack_path = sysroot_dir.join("cache-data.pack");
+        let _pack_rep = data_pack::pack(&primary, &data_pack_path)?;
+
+        emit_progress(76, "Writing cache-info.json...");
+        let info = harmonios_runtime::cache::read(&primary)?;
+        write_json(&sysroot_dir.join("cache-info.json"), &info)?;
+        let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v1"), b"1");
+
+        // Reclaim ~4 GB raw dyld_shared_cache immediately
+        let _ = std::fs::remove_dir_all(&cache_dir);
     } else {
-        sys_raw
-    };
-
-    // 2. Extract dyld_shared_cache_arm64e* + SystemOS resources from APFS
-    emit_progress(38, "Extracting dyld_shared_cache from APFS...");
-    let cache_dir = work_dir.join("cache");
-    let extracted_cache = ipsw_fs::extract_cache_from_dmg_no_hdiutil(&sys_dmg, &cache_dir)?;
-    let primary = extracted_cache
-        .get("dyld_shared_cache_arm64e")
-        .cloned()
-        .or_else(|| extracted_cache.values().next().cloned())
-        .ok_or("dyld_shared_cache_arm64e not found in SystemOS DMG")?;
-
-    // Also pull any build-locked SystemOS resources before deleting sys_dmg
-    let _ = ipsw_fs::extract_sysroot_resources(
-        &summary.build_version,
-        Some(&sys_dmg),
-        None,
-        None,
-        false,
-        sysroot_dir,
-    );
-    let _ = std::fs::remove_file(&sys_dmg);
-
-    // 3. Build libhm_ioscache.so (pure Rust, no clang)
-    emit_progress(50, "Building libhm_ioscache.so (AOT)...");
-    let _manifest = cache_pack::build_standard_ioscache(&primary, sysroot_dir, None)?;
-
-    // 4. Pack cache-data.pack + cache-info.json
-    emit_progress(70, "Packing cache-data.pack...");
-    let data_pack_path = sysroot_dir.join("cache-data.pack");
-    let _pack_rep = data_pack::pack(&primary, &data_pack_path)?;
-
-    emit_progress(76, "Writing cache-info.json...");
-    let info = harmonios_runtime::cache::read(&primary)?;
-    write_json(&sysroot_dir.join("cache-info.json"), &info)?;
-
-    // Reclaim ~4 GB raw dyld_shared_cache immediately
-    let _ = std::fs::remove_dir_all(&cache_dir);
+        emit_progress(78, "Reusing existing ioscache & cache-data.pack...");
+    }
 
     // 5. Extract RootFS for Fonts, CoreEmoji, QuartzCore default.metallib
     if let Some(rootfs_member) = summary.rootfs_member.as_deref() {

@@ -723,19 +723,48 @@ pub fn extract_ipsw_member(ipsw_path: &Path, member: &str, out_path: &Path) -> R
     let file = File::open(ipsw_path)
         .map_err(|e| format!("open IPSW {}: {e}", ipsw_path.display()))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("invalid IPSW zip: {e}"))?;
-    let mut entry = zip
-        .by_name(member)
-        .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+    let stored_span = {
+        let entry = zip
+            .by_name(member)
+            .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+        if entry.compression() == zip::CompressionMethod::Stored {
+            Some((entry.data_start(), entry.size()))
+        } else {
+            None
+        }
+    };
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = out_path.with_extension("extracting");
     let mut out = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
-    if let Err(e) = std::io::copy(&mut entry, &mut out) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "解压 IPSW 内 {member} 失败（文件可能下载不完整或已损坏，请重新下载 IPSW）: {e}"
-        ));
+    if let Some((data_start, total_size)) = stored_span {
+        drop(zip);
+        let mut raw = File::open(ipsw_path)
+            .map_err(|e| format!("reopen IPSW {}: {e}", ipsw_path.display()))?;
+        raw.seek(SeekFrom::Start(data_start))
+            .map_err(|e| format!("seek IPSW {member} @{data_start}: {e}"))?;
+        let mut limited = raw.take(total_size);
+        let copied = std::io::copy(&mut limited, &mut out).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("extract stored IPSW member {member} failed: {e}")
+        })?;
+        if copied != total_size {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "truncated IPSW member {member}: expected {total_size} bytes, got {copied}"
+            ));
+        }
+    } else {
+        let mut entry = zip
+            .by_name(member)
+            .map_err(|e| format!("member '{member}' missing in IPSW: {e}"))?;
+        if let Err(e) = std::io::copy(&mut entry, &mut out) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "解压 IPSW 内 {member} 失败（文件可能下载不完整或已损坏，请重新下载 IPSW）: {e}"
+            ));
+        }
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);

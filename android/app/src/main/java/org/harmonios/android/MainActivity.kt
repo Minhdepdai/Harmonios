@@ -34,9 +34,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Apps
+import androidx.compose.material.icons.outlined.PhoneIphone
 import androidx.compose.material.icons.outlined.Tune
+import org.harmonios.android.simulator.FullIosTab
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -99,12 +102,14 @@ class MainActivity : ComponentActivity() {
 
     private var pendingAutoLaunchId by mutableStateOf<String?>(null)
     private var pendingImportExternalIpa by mutableStateOf<String?>(null)
+    private var pendingImportExternalIpsw by mutableStateOf<String?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.getStringExtra("launch_app_id")?.let { pendingAutoLaunchId = it }
         intent.getStringExtra("import_external_ipa")?.let { pendingImportExternalIpa = it }
+        intent.getStringExtra("import_external_ipsw")?.let { pendingImportExternalIpsw = it }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -112,6 +117,7 @@ class MainActivity : ComponentActivity() {
         val forceWizard = intent?.getBooleanExtra("open_wizard", false) == true
         pendingAutoLaunchId = intent?.getStringExtra("launch_app_id")
         pendingImportExternalIpa = intent?.getStringExtra("import_external_ipa")
+        pendingImportExternalIpsw = intent?.getStringExtra("import_external_ipsw")
         enableEdgeToEdge()
         setContent {
             // 0 = Follow System, 1 = Light, 2 = Dark
@@ -134,6 +140,8 @@ class MainActivity : ComponentActivity() {
                     onConsumeAutoLaunch = { pendingAutoLaunchId = null },
                     importExternalIpaName = pendingImportExternalIpa,
                     onConsumeImportExternalIpa = { pendingImportExternalIpa = null },
+                    importExternalIpswName = pendingImportExternalIpsw,
+                    onConsumeImportExternalIpsw = { pendingImportExternalIpsw = null },
                     themeMode = themeMode,
                     isDarkResolved = isDark,
                     onThemeModeChange = { themeMode = it },
@@ -180,6 +188,8 @@ private fun HarmoniosLauncherApp(
     onConsumeAutoLaunch: () -> Unit,
     importExternalIpaName: String?,
     onConsumeImportExternalIpa: () -> Unit,
+    importExternalIpswName: String?,
+    onConsumeImportExternalIpsw: () -> Unit,
     themeMode: Int,
     isDarkResolved: Boolean,
     onThemeModeChange: (Int) -> Unit,
@@ -232,6 +242,35 @@ private fun HarmoniosLauncherApp(
         reloadApps()
     }
 
+    LaunchedEffect(importExternalIpswName) {
+        val name = importExternalIpswName ?: return@LaunchedEffect
+        scope.launch {
+            onConsumeImportExternalIpsw()
+            val extDir = context.getExternalFilesDir(null) ?: return@launch
+            val file = File(extDir, name)
+            if (!file.exists()) {
+                android.util.Log.e("HarmoniosLauncher", "import_external_ipsw not found: ${file.absolutePath}")
+                return@launch
+            }
+            showWizard = true
+            ipswProgress = IpswImportProgress(1, "Preparing IPSW import...")
+            val res = IpswImporter.importFromUri(context, Uri.fromFile(file)) { prog ->
+                ipswProgress = prog
+                android.util.Log.i("HarmoniosIpsw", "PROGRESS ${prog.percent}% ${prog.message}")
+            }
+            ipswProgress = null
+            res.onSuccess { msg ->
+                refreshTick += 1
+                wizardStatus = msg
+                android.util.Log.i("HarmoniosIpsw", "SUCCESS: $msg")
+            }.onFailure { err ->
+                val msg = err.message ?: "IPSW import failed"
+                wizardStatus = msg
+                android.util.Log.e("HarmoniosIpsw", "FAILED: $msg", err)
+            }
+        }
+    }
+
     LaunchedEffect(importExternalIpaName) {
         val name = importExternalIpaName ?: return@LaunchedEffect
         scope.launch {
@@ -259,17 +298,24 @@ private fun HarmoniosLauncherApp(
         withContext(Dispatchers.IO) {
             val extDir = context.getExternalFilesDir(null) ?: return@withContext
             val overlay = File(extDir, "sysroot_overlay")
+            val dstRoot = File(context.filesDir, "guest/sysroot")
+            var copied = 0
             if (overlay.isDirectory) {
-                val dstRoot = File(context.filesDir, "guest/sysroot")
                 overlay.walkTopDown().filter { it.isFile }.forEach { src ->
                     val rel = src.relativeTo(overlay).path
                     val dst = File(dstRoot, rel)
                     if (!dst.exists() || dst.length() != src.length()) {
                         dst.parentFile?.mkdirs()
                         src.copyTo(dst, overwrite = true)
+                        copied++
                     }
                 }
             }
+            val sfsOk = File(dstRoot, "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphs.bundle/Assets.car").exists()
+            val emojiOk = File(dstRoot, "System/Library/PrivateFrameworks/CoreEmoji.framework/Info.plist").exists()
+            val metalOk = File(dstRoot, "System/Library/Frameworks/QuartzCore.framework/default.metallib").exists()
+            android.util.Log.i("HarmoniosLauncher", "sysroot_overlay sync: dir=${overlay.isDirectory} copied=$copied sfs=$sfsOk emoji=$emojiOk metal=$metalOk")
+            refreshTick += 1
         }
     }
 
@@ -364,7 +410,11 @@ private fun HarmoniosLauncherApp(
             LargeTopAppBar(
                 title = {
                     Text(
-                        text = if (selectedTab == 0) "Harmonios" else "Runtime",
+                        text = when (selectedTab) {
+                            0 -> "Harmonios"
+                            1 -> "Full iOS"
+                            else -> "Runtime"
+                        },
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -403,7 +453,18 @@ private fun HarmoniosLauncherApp(
                     onClick = { selectedTab = 1 },
                     icon = {
                         Icon(
-                            if (selectedTab == 1) Icons.Filled.Tune else Icons.Outlined.Tune,
+                            if (selectedTab == 1) Icons.Filled.PhoneIphone else Icons.Outlined.PhoneIphone,
+                            contentDescription = "Full iOS"
+                        )
+                    },
+                    label = { Text("Full iOS") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = {
+                        Icon(
+                            if (selectedTab == 2) Icons.Filled.Tune else Icons.Outlined.Tune,
                             contentDescription = "Runtime"
                         )
                     },
@@ -412,35 +473,48 @@ private fun HarmoniosLauncherApp(
             }
         }
     ) { innerPadding ->
-        if (selectedTab == 0) {
-            AppsHomeTab(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                apps = apps,
-                turnipActive = readiness.turnipPresent && useTurnip,
-                onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
-                onDelete = { app ->
-                    scope.launch {
-                        withContext(Dispatchers.IO) { IpaInstaller.deleteInstalledApp(context, app.id) }
-                        reloadApps()
+        when (selectedTab) {
+            0 -> {
+                AppsHomeTab(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    apps = apps,
+                    turnipActive = readiness.turnipPresent && useTurnip,
+                    onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
+                    onDelete = { app ->
+                        scope.launch {
+                            withContext(Dispatchers.IO) { IpaInstaller.deleteInstalledApp(context, app.id) }
+                            reloadApps()
+                        }
                     }
-                }
-            )
-        } else {
-            RuntimeSettingsTab(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding),
-                readiness = readiness,
-                useTurnip = useTurnip,
-                onUseTurnipChange = { useTurnip = it },
-                liquidGlass = liquidGlass,
-                onLiquidGlassChange = { liquidGlass = it },
-                themeMode = themeMode,
-                onThemeModeChange = onThemeModeChange,
-                onOpenWizard = { showWizard = true }
-            )
+                )
+            }
+            1 -> {
+                FullIosTab(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    onShowMessage = { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    }
+                )
+            }
+            else -> {
+                RuntimeSettingsTab(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding),
+                    readiness = readiness,
+                    useTurnip = useTurnip,
+                    onUseTurnipChange = { useTurnip = it },
+                    liquidGlass = liquidGlass,
+                    onLiquidGlassChange = { liquidGlass = it },
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange,
+                    onOpenWizard = { showWizard = true }
+                )
+            }
         }
     }
 }

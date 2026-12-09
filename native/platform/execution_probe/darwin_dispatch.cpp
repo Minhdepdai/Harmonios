@@ -155,13 +155,12 @@ bool SceneIdleStackMatches(const State &state)
             if (offset >= range.begin && offset < range.end) return true;
         }
         // Fallback CoreFoundation __CFRunLoopRun / __CFRunLoopServiceMachPort
-        // idle ranges when a target binary was packed against a raw cache whose
-        // symbol table only emitted the 3 minimal ranges.
-        if (HM_TARGET_SCENE_IDLE_RANGE_COUNT < 10) {
-            if ((offset >= 6508144ULL && offset < 6515028ULL) ||
-                (offset >= 6571040ULL && offset < 6571920ULL)) {
-                return true;
-            }
+        // idle ranges (covers both raw caches and on-device IPSW-generated caches).
+        if ((offset >= 6508144ULL && offset < 6515028ULL) ||
+            (offset >= 6571040ULL && offset < 6571920ULL) ||
+            (offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
+            (offset >= 0x2eaf0000ULL && offset <= 0x2eb20000ULL)) {
+            return true;
         }
         // For retries: match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
         if (uiSnapshot.retryCount > 0) {

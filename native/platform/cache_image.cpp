@@ -323,6 +323,9 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
     if (gap < span && mprotect(base + gap, span - gap, PROT_NONE)) {
         image.error = "cache-gap-protection-failed"; return image;
     }
+#if defined(__ANDROID__)
+    hm_android_fault_wx_cache(reinterpret_cast<uint64_t>(base + header));
+#endif
     if (!Contains(ranges, header, 32, 1) || !Contains(ranges, entry, 4, 4) || Quad(base + header) != 0x0100000cfeedfacfULL) {
         image.error = "invalid-cache-dyld-header"; return image;
     }

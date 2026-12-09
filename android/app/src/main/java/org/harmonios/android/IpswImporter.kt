@@ -84,10 +84,9 @@ object IpswImporter {
             }
 
             if (exitCode != 0) {
-                val tail = runCatching {
-                    logFile.readLines().takeLast(8).joinToString("\n")
-                }.getOrDefault("")
-                error("IPSW import failed (exit=$exitCode)\n$tail")
+                val tailLines = runCatching { logFile.readLines().takeLast(10) }.getOrDefault(emptyList())
+                tailLines.forEach { android.util.Log.e("HarmoniosIpsw", "LOG: $it") }
+                error("IPSW import failed (exit=$exitCode)\n${tailLines.joinToString("\n")}")
             }
 
             val cacheReady = File(sysrootDir, "libhm_ioscache.so").exists()

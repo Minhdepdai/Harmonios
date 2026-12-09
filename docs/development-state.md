@@ -1,3 +1,19 @@
+### 2026-12-09 Android 从零完整真机闭环验收：单 APK + 端侧 IPSW 导入 + 16 KiB 按需 W^X `ioscache` + 端侧 IPA 转换点亮（Xiaomi 12S）
+
+在 Xiaomi 12S（`10.0.0.189:38033`，Android 15 / API 35）彻底卸载 `org.harmonios.android`（移除旧 2.31 GiB Split APK 与全部缓存），仅安装单个 68 MB `app-release.apk`（`pm path` 确认为唯一 `base.apk`，零 Split APK），完成从零端侧 IPSW 导入、端侧 IPA 转换与首帧点亮闭环：
+1. **端侧 `import-ipsw` 流水线修复（`tools/converter/src/toolkit/{ipsw_fs.rs,mod.rs}`、`tools/installer/ext/aea-tools/src/reader.rs`、`IpaInstaller.kt`、`IpswImporter.kt`、`MainActivity.kt`）**：
+   - 修复 `ipsw_fs.rs` 提取大于 4 GiB 的 `Stored` IPSW 成员时因 `zip` crate 流式解压异常中断的问题（改为 `data_start()` 直接 `seek + take(total_size)` 顺序拷贝）。
+   - 修复 `aea-tools/src/reader.rs` 处理稀疏 `compressed_size == 0` 段时的边界逻辑。
+   - 在 `tools/converter/src/toolkit/mod.rs` 内嵌 `tools/cache-demand-overrides.json`（UUID `55c72a0a0bfa3cd1b18ca83ff3411ac3`）并传入 `cache_pack::build_standard_ioscache`，补齐 iOS 27 early runtime hooks 覆写。
+   - 修复 `IpaInstaller.kt` 优先使用 `files/guest/sysroot/libhm_ioscache.so`（回退 Split APK `nativeLibraryDir/libhm_ioscache.so`），支持纯单 APK 环境下端侧转换 IPA。
+   - 真机实测（Xiaomi 12S，`iPhone14,8_27.0_24A437_Restore.ipsw` 11.2 GB 经 `/proc/self/fd/3` 零拷贝打开）：0% → 80% 全程 **2m41s** 在手机端直接完成：`Cryptex1,SystemOS` 提取（4s）→ Apple FCS 密钥拉取与 6.0 GB AEA 解密（68s）→ APFS 提取 `dyld_shared_cache`（20s）→ 纯 Rust 生成 `libhm_ioscache.so`（53s）→ 打包 `cache-data.pack`（16s）→ 写入 `cache-info.json`（<1s）。注：本地测试用 `.ipsw` 的 RootFS 成员 `043-69946-658.dmg.aea` 经 host Python `zipfile` 实测存在真实 ZIP CRC-32 损坏（纯 Rust AEA HMAC-SHA256 准确拦截于 segment `(5, 35)`），本次测试通过 `sysroot_overlay`（需 `chmod -R a+rX` 规避 Android 15 FUSE `shell:ext_data_rw` 目录权限隔离）补齐系统字体/CoreEmoji/SFSymbols/default.metallib。
+2. **16 KiB 按需 W^X `libhm_ioscache.so` 缺页器与 `ProbeSignal` 修复（`android/app/src/main/cpp/android_wx_loader.cpp`、`native/platform/{cache_image.cpp,execution_probe/signal.cpp,execution_probe/darwin_dispatch.cpp}`）**：
+   - 将 `hm_android_fault_wx_cache` 升级为 16 KiB Darwin 页粒度 + 64 KB 原子位图 `gWxFaultedBitmap` + 信号安全自旋锁 `gWxFaultLock` + 仅响应 `PF_X` 代码段，消除 171% CPU 重复缺页死循环并避免覆盖 `HmDataPager` 数据页。
+   - 在 `cache_image.cpp` 读取 `Quad(base + header)` 前预缺页 `base + header`，在 `signal.cpp` 将 `hm_android_fault_wx_cache` 前置至 `ProbeSignal` 入口顶部（先于 `hm_guest_copy_in(state.pc)`），并在 `darwin_dispatch.cpp` 保持 `SceneIdleStackMatches` 回退范围有效。
+3. **真机零 Split APK 渲染验收（Xiaomi 12S）**：
+   - 仅使用手机端生成的 `files/guest/sysroot/libhm_ioscache.so`（`Loaded lazy W^X libhm_ioscache.so ... span=6395478016 segs=287`）与手机端转换的 `LBox.ipa`（`app_d6c69be4`，`aot_target.so` 1.23 MB）：**2.07s** 完成首帧呈现（`scene.present elapsedMs=1376.738`、`Vulkan swapchain active: fmt=R8G8B8A8_UNORM mode=MAILBOX imgs=5 extent=1080x2400`），Store 主界面、搜索栏、SF Symbols 与底部 Tab 像素级清晰渲染（`artifacts/android_zero_lbox_rendered.png`），零崩溃。
+   - 内置 `Calculator` 亦通过同一按需 W^X 路径于 **1.31s** 完成 `scene.present`（`sinceBeginMs=1313.730`），随后在 `libdispatch.dylib + 0x3c974`（`cache+0x2eb2a974`）触发一次 `SIGTRAP(5)`，待后续单独排查。
+
 ### 2026-12-09 UTM SE 原生 UI 渲染、虚拟机创建持久化与 QEMU 框架/文件兼容修复（MRT-AL10）
 
 在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`，客态模块 `guest_utm_se_163369e2`）真机上完成 UTM SE v5.0.9 启动、iOS 26 液态玻璃与弹窗渲染、新建/保存虚拟机与全量 56 个 QEMU 框架加载：
