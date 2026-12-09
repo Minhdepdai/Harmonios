@@ -16,7 +16,21 @@ use std::ptr;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS: i32 = 1000685000;
+#[cfg(target_os = "android")]
+const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_PLATFORM: i32 = 1000008000;
+#[cfg(not(target_os = "android"))]
+const VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_PLATFORM: i32 = 1000685000;
+
+#[cfg(target_os = "android")]
+const CREATE_SURFACE_PROC_NAME: &std::ffi::CStr = c"vkCreateAndroidSurfaceKHR";
+#[cfg(not(target_os = "android"))]
+const CREATE_SURFACE_PROC_NAME: &std::ffi::CStr = c"vkCreateSurfaceOHOS";
+
+#[cfg(target_os = "android")]
+const PLATFORM_SURFACE_EXT: &str = "VK_KHR_android_surface";
+#[cfg(not(target_os = "android"))]
+const PLATFORM_SURFACE_EXT: &str = "VK_OHOS_surface";
+
 const MAX_IN_FLIGHT: usize = 4;
 const ACQUIRE_TIMEOUT_NS: u64 = 100_000_000; // 100ms
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000; // 2s
@@ -232,15 +246,18 @@ impl OhosSwapchain {
         let create_surface_fn = unsafe {
             handles
                 .entry
-                .get_instance_proc_addr(vk_instance, c"vkCreateSurfaceOHOS".as_ptr())
+                .get_instance_proc_addr(vk_instance, CREATE_SURFACE_PROC_NAME.as_ptr())
         };
         let Some(raw_fn) = create_surface_fn else {
-            return Err("vkCreateSurfaceOHOS entry point not available".to_owned());
+            return Err(format!(
+                "{} entry point not available",
+                CREATE_SURFACE_PROC_NAME.to_string_lossy()
+            ));
         };
         let create_surface_ohos: PfnVkCreateSurfaceOhos = unsafe { std::mem::transmute(raw_fn) };
 
         let surface_info = SurfaceCreateInfoOhos {
-            s_type: vk::StructureType::from_raw(VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_OHOS),
+            s_type: vk::StructureType::from_raw(VK_STRUCTURE_TYPE_SURFACE_CREATE_INFO_PLATFORM),
             p_next: ptr::null(),
             flags: 0,
             window: native_window,
@@ -249,7 +266,10 @@ impl OhosSwapchain {
         let surface_res =
             unsafe { create_surface_ohos(vk_instance, &surface_info, ptr::null(), &mut surface) };
         if surface_res != vk::Result::SUCCESS || surface == vk::SurfaceKHR::null() {
-            return Err(format!("vkCreateSurfaceOHOS failed: {surface_res:?}"));
+            return Err(format!(
+                "{} failed: {surface_res:?}",
+                CREATE_SURFACE_PROC_NAME.to_string_lossy()
+            ));
         }
 
         let surface_loader = ash::khr::surface::Instance::new(handles.entry, handles.instance);
@@ -267,7 +287,7 @@ impl OhosSwapchain {
             Ok(true) => {}
             Ok(false) => {
                 return cleanup_surface(format!(
-                    "queue family {queue_family} does not support presenting to VK_OHOS_surface"
+                    "queue family {queue_family} does not support presenting to {PLATFORM_SURFACE_EXT}"
                 ));
             }
             Err(err) => return cleanup_surface(err),

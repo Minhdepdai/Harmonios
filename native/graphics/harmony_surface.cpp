@@ -4,7 +4,8 @@
 #include "harmony_surface_state.h"
 #include "../platform/execution_probe/session_state.h"
 
-#include <hilog/log.h>
+#include "hm_log.h"
+#if defined(__OHOS__)
 #include <native_window/buffer_handle.h>
 #include <native_buffer/buffer_common.h>
 #include <native_buffer/native_buffer.h>
@@ -20,6 +21,11 @@
 #include <native_drawing/drawing_text_blob.h>
 #include <native_drawing/drawing_typeface.h>
 #include <native_drawing/drawing_types.h>
+#elif defined(__ANDROID__)
+#include <android/native_window.h>
+#endif
+
+#include <algorithm>
 
 #include <atomic>
 #include <cmath>
@@ -41,8 +47,30 @@ const char *hm_metal_objc_last_error();
 
 namespace {
 hm::graphics::GuestSurfaceState &Surface() {return *hm::probe::CurrentSession().surface;}
+#if defined(__OHOS__)
 OHNativeWindow *Window() {return static_cast<OHNativeWindow *>(Surface().window.get());}
+constexpr int32_t kHostPixelFormatBgra = NATIVEBUFFER_PIXEL_FMT_BGRA_8888;
+inline bool RetainHostWindow(void *win) { return win && OH_NativeWindow_NativeObjectReference(win) == 0; }
+inline void CleanHostWindowCache(void *win) {
+    if (win) (void)OH_NativeWindow_CleanCache(static_cast<OHNativeWindow *>(win));
+}
+#elif defined(__ANDROID__)
+ANativeWindow *Window() {return static_cast<ANativeWindow *>(Surface().window.get());}
+constexpr int32_t kHostPixelFormatBgra = WINDOW_FORMAT_RGBA_8888;
+inline bool RetainHostWindow(void *win) {
+    if (!win) return false;
+    ANativeWindow_acquire(static_cast<ANativeWindow *>(win));
+    return true;
+}
+inline void CleanHostWindowCache(void *) {}
+#else
+void *Window() {return Surface().window.get();}
+constexpr int32_t kHostPixelFormatBgra = 0;
+inline bool RetainHostWindow(void *) { return false; }
+inline void CleanHostWindowCache(void *) {}
+#endif
 
+#if defined(__OHOS__)
 void UnmapNativeBuffer(void *addr, size_t size)
 {
     if (addr && size) munmap(addr, size);
@@ -150,6 +178,66 @@ HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
 
     return {true, "frame-presented"};
 }
+#elif defined(__ANDROID__)
+HmRenderSurfaceResult SubmitLocked(const uint8_t *pixels, size_t size,
+    uint32_t width, uint32_t height, uint32_t stride, HmFrameSource source, bool replayed = false)
+{
+    if (!pixels || !width || !height || stride < width * 4)
+        return {false, "invalid-frame"};
+    auto &surface = Surface();
+    ANativeWindow *win = Window();
+    if (!win) return {false, "surface-not-attached"};
+    if (width != surface.width || height != surface.height) return {false, "frame-geometry-mismatch"};
+    // On Android, ANativeWindow_lock connects the Surface to NATIVE_WINDOW_API_CPU,
+    // which causes subsequent vkCreateAndroidSurfaceKHR calls to fail with
+    // VK_ERROR_NATIVE_WINDOW_IN_USE_KHR. Skip CPU lock while Vulkan swapchain is active/pending.
+    if (source != HM_FRAME_SOURCE_TEST_PIXELS && !surface.swapchainFailed &&
+            std::getenv("HM_VULKAN_LOADER")) {
+        return {true, "deferred-for-vk-swapchain"};
+    }
+
+    ANativeWindow_Buffer buf {};
+    if (ANativeWindow_lock(win, &buf, nullptr) != 0 || !buf.bits) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosRender",
+            "PresentInternal: ANativeWindow_lock failed");
+        return {false, "native-window-request-failed"};
+    }
+    const uint32_t copyW = std::min<uint32_t>(width, static_cast<uint32_t>(buf.width));
+    const uint32_t copyH = std::min<uint32_t>(height, static_cast<uint32_t>(buf.height));
+    auto *dstBase = static_cast<uint8_t *>(buf.bits);
+    const size_t dstStride = static_cast<size_t>(buf.stride) * 4;
+    for (uint32_t y = 0; y < copyH; ++y) {
+        const size_t srcOff = static_cast<size_t>(y) * stride;
+        if (srcOff + static_cast<size_t>(copyW) * 4 > size) break;
+        const uint8_t *srcRow = pixels + srcOff;
+        uint8_t *dstRow = dstBase + static_cast<size_t>(y) * dstStride;
+        for (uint32_t x = 0; x < copyW; ++x) {
+            // Convert BGRA8888 -> RGBA8888 for Android ANativeWindow.
+            dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
+            dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
+            dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
+            dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+        }
+    }
+    if (ANativeWindow_unlockAndPost(win) != 0) {
+        return {false, "native-window-flush-failed"};
+    }
+    auto &presented = hm::probe::CurrentSession().appleFramePresented;
+    if ((source == HM_FRAME_SOURCE_APPLE_TRANSACTION ||
+            source == HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT) &&
+            !presented.load(std::memory_order_relaxed)) {
+        presented.store(true, std::memory_order_release);
+    }
+    hm_frame_diagnostics_record_visibility(source, width, height, stride,
+        static_cast<uint32_t>(dstStride), kHostPixelFormatBgra, pixels, size, true, replayed);
+    return {true, "frame-presented"};
+}
+#else
+HmRenderSurfaceResult SubmitLocked(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, HmFrameSource, bool = false)
+{
+    return {false, "unsupported-platform"};
+}
+#endif
 HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t width,uint32_t height,
     uint32_t stride,HmFrameSource source)
 {
@@ -178,7 +266,7 @@ HmRenderSurfaceResult PresentInternal(const uint8_t *pixels,size_t size,uint32_t
         }
         if(backgrounded) {
             hm_frame_diagnostics_record_visibility(source,width,height,stride,width*4,
-                NATIVEBUFFER_PIXEL_FMT_BGRA_8888,pixels,size,false,false);
+                kHostPixelFormatBgra,pixels,size,false,false);
             return {true,"background-frame-retained"};
         }
     }
@@ -237,7 +325,7 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
         if (!surface.visible || !Window() || width != surface.width || height != surface.height) {
             return false;
         }
-        if (OH_NativeWindow_NativeObjectReference(Window()) != 0) return false;
+        if (!RetainHostWindow(Window())) return false;
         retainedWindow = Window();
     }
     struct WindowReleaser {
@@ -283,7 +371,7 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
             return false;
         }
         // Clear any prior CPU-queued buffers before Vulkan WSI attaches.
-        (void)OH_NativeWindow_CleanCache(static_cast<OHNativeWindow *>(retainedWindow));
+        CleanHostWindowCache(retainedWindow);
         char info[256] {};
         const uint64_t sc = hm_metal_objc_swapchain_create(
             device, queue, retainedWindow, width, height, info, sizeof(info));
@@ -318,7 +406,7 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
         // VK_ERROR_OUT_OF_DATE_KHR: recreate once and retry.
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosRender",
             "Vulkan swapchain out-of-date; recreating");
-        if (!guard.window && OH_NativeWindow_NativeObjectReference(retainedWindow) == 0) {
+        if (!guard.window && RetainHostWindow(retainedWindow)) {
             guard.window = retainedWindow;
         }
         if (guard.window) {
@@ -342,7 +430,7 @@ bool hm_harmony_surface_present_vk_texture(uint64_t device, uint64_t queue,
         presented.store(true, std::memory_order_release);
     }
     hm_frame_diagnostics_record_gpu_present(HM_FRAME_SOURCE_GUEST_LAYER_SNAPSHOT,
-        width, height, width * 4, NATIVEBUFFER_PIXEL_FMT_BGRA_8888);
+        width, height, width * 4, kHostPixelFormatBgra);
     return true;
 }
 
@@ -358,6 +446,7 @@ bool hm_harmony_surface_get_geometry(uint32_t *width, uint32_t *height)
 HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     uint32_t width, uint32_t height)
 {
+#if defined(__OHOS__)
     if (!surface_id || !*surface_id || !width || !height || width > 8192 || height > 8192)
         return {false, "invalid-surface-geometry"};
     uint64_t parsed = 0;
@@ -418,6 +507,56 @@ HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
         if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
     }
     return {true, "surface-attached"};
+#else
+    (void)surface_id; (void)width; (void)height;
+    return {false, "unsupported-platform"};
+#endif
+}
+
+HmRenderSurfaceResult hm_harmony_surface_attach_native_window(void *native_window,
+    uint32_t width, uint32_t height)
+{
+#if defined(__ANDROID__)
+    if (!native_window || !width || !height || width > 8192 || height > 8192)
+        return {false, "invalid-surface-geometry"};
+    auto *window = static_cast<ANativeWindow *>(native_window);
+    const uint64_t id = reinterpret_cast<uintptr_t>(window);
+    {
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        if (Surface().id == id && Surface().window &&
+                Surface().width == width && Surface().height == height) {
+            return {true, "surface-reused"};
+        }
+    }
+    ANativeWindow_acquire(window);
+    (void)ANativeWindow_setBuffersGeometry(window, static_cast<int32_t>(width),
+        static_cast<int32_t>(height), WINDOW_FORMAT_RGBA_8888);
+
+    hm_harmony_surface_destroy_swapchain();
+    std::shared_ptr<void> previous;
+    {
+        std::lock_guard<std::mutex> lock(Surface().mutex);
+        Surface().clearMappedBuffers();
+        Surface().swapchainFailed = false;
+        previous = std::move(Surface().window);
+        Surface().window = std::shared_ptr<void>(window, [](void *raw) {
+            if (raw) ANativeWindow_release(static_cast<ANativeWindow *>(raw));
+        });
+        Surface().id = id;
+        Surface().width = width;
+        Surface().height = height;
+    }
+    {
+        auto &session = hm::probe::CurrentSession();
+        session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+        session.sceneNeedsFrame.store(true, std::memory_order_release);
+        if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
+    return {true, "surface-attached"};
+#else
+    (void)native_window; (void)width; (void)height;
+    return {false, "unsupported-platform"};
+#endif
 }
 
 void hm_harmony_surface_detach()
@@ -453,13 +592,19 @@ HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible)
 void *hm_harmony_surface_retain_native_window()
 {
     std::lock_guard<std::mutex> lock(Surface().mutex);
-    if (!Window() || OH_NativeWindow_NativeObjectReference(Window()) != 0) return nullptr;
+    if (!Window() || !RetainHostWindow(Window())) return nullptr;
     return Window();
 }
 
 void hm_harmony_surface_release_native_window(void *window)
 {
+#if defined(__OHOS__)
     if (window) (void)OH_NativeWindow_NativeObjectUnreference(window);
+#elif defined(__ANDROID__)
+    if (window) ANativeWindow_release(static_cast<ANativeWindow *>(window));
+#else
+    (void)window;
+#endif
 }
 
 HmRenderSurfaceResult hm_harmony_surface_present_bgra(const uint8_t *pixels,
@@ -476,6 +621,7 @@ HmRenderSurfaceResult hm_harmony_surface_present_layer_snapshot(const uint8_t *p
 
 HmRenderSurfaceResult hm_harmony_surface_present_swiftui_scene()
 {
+#if defined(__OHOS__)
     uint32_t width = 0;
     uint32_t height = 0;
     {
@@ -583,6 +729,9 @@ HmRenderSurfaceResult hm_harmony_surface_present_swiftui_scene()
     OH_Drawing_BitmapDestroy(bitmap);
 
     return result;
+#else
+    return hm_harmony_surface_present_test_pattern(1);
+#endif
 }
 
 HmRenderSurfaceResult hm_harmony_surface_present_test_pattern(uint32_t pattern_id)

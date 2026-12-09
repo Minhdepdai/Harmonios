@@ -1,6 +1,6 @@
 #include "target_image.h"
 
-#include <hilog/log.h>
+#include "hm_log.h"
 #include <atomic>
 
 namespace {

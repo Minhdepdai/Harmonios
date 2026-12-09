@@ -76,7 +76,7 @@ int hm_request_guest_root_sample(hm::probe::GuestSessionState &session) {
 }
 extern "C" uint64_t hm_pac_strip_instruction(uint64_t);
 
-#include <hilog/log.h>
+#include "hm_log.h"
 #if defined(__aarch64__) && defined(HM_HAS_IOS_CACHE) && defined(HM_HAS_BOOT_DYLD) && defined(HM_HAS_AOT_TARGET)
 #include "packed_dyld.h"
 #ifdef HM_HAS_OBJC_AOT

@@ -18,6 +18,8 @@ struct HmRenderSurfaceResult {
 // returned by XComponentController.getXComponentSurfaceId().
 HmRenderSurfaceResult hm_harmony_surface_attach(const char *surface_id,
     uint32_t width, uint32_t height);
+HmRenderSurfaceResult hm_harmony_surface_attach_native_window(void *native_window,
+    uint32_t width, uint32_t height);
 void hm_harmony_surface_detach();
 HmRenderSurfaceResult hm_harmony_surface_set_visible(bool visible);
 

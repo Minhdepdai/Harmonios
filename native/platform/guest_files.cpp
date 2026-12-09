@@ -18,7 +18,7 @@
 extern "C" ssize_t __getdirentries64(int, char *, size_t, off_t *);
 #endif
 #if defined(__OHOS__)
-#include <hilog/log.h>
+#include "hm_log.h"
 #endif
 
 extern "C" void hm_guest_console(const void *, uint32_t, const uint8_t *, size_t);
@@ -589,8 +589,47 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
             std::string destinationLeaf;
             result = OpenDataParent(*image, destinationRelative, destinationParent, destinationLeaf);
             if (!result) {
-                result = renameat(sourceParent, sourceLeaf.c_str(), destinationParent,
-                    destinationLeaf.c_str()) ? DarwinError(errno) : 0;
+                if (argument & 0x2U) {
+                    // Darwin RENAME_SWAP: atomically exchange source and destination.
+                    // Try Linux renameat2(RENAME_EXCHANGE=2) first, fallback to 3-step swap.
+#ifdef SYS_renameat2
+                    if (syscall(SYS_renameat2, sourceParent, sourceLeaf.c_str(),
+                            destinationParent, destinationLeaf.c_str(), 2U) == 0) {
+                        result = 0;
+                    } else
+#endif
+                    {
+                        static std::atomic<uint64_t> swapSeq {0};
+                        const std::string tmpLeaf = ".hm_swap_" +
+                            std::to_string(swapSeq.fetch_add(1, std::memory_order_relaxed));
+                        if (renameat(destinationParent, destinationLeaf.c_str(),
+                                destinationParent, tmpLeaf.c_str()) != 0) {
+                            result = DarwinError(errno);
+                        } else if (renameat(sourceParent, sourceLeaf.c_str(),
+                                destinationParent, destinationLeaf.c_str()) != 0) {
+                            result = DarwinError(errno);
+                            (void)renameat(destinationParent, tmpLeaf.c_str(),
+                                destinationParent, destinationLeaf.c_str());
+                        } else if (renameat(destinationParent, tmpLeaf.c_str(),
+                                sourceParent, sourceLeaf.c_str()) != 0) {
+                            result = DarwinError(errno);
+                        } else {
+                            result = 0;
+                        }
+                    }
+                } else if (argument & 0x4U) {
+                    // Darwin RENAME_EXCL: fail with EEXIST if destination already exists.
+                    struct stat dstSt {};
+                    if (fstatat(destinationParent, destinationLeaf.c_str(), &dstSt, AT_SYMLINK_NOFOLLOW) == 0) {
+                        result = 17; // EEXIST
+                    } else {
+                        result = renameat(sourceParent, sourceLeaf.c_str(), destinationParent,
+                            destinationLeaf.c_str()) ? DarwinError(errno) : 0;
+                    }
+                } else {
+                    result = renameat(sourceParent, sourceLeaf.c_str(), destinationParent,
+                        destinationLeaf.c_str()) ? DarwinError(errno) : 0;
+                }
                 close(destinationParent);
             }
         } else {

@@ -8,7 +8,9 @@ oh_modules/
 .hvigor/
 .preview/
 .cxx/
+.gradle/
 **/build/
+android/app/src/main/jniLibs/
 .test/
 .appanalyzer/
 local.properties

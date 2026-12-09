@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#if defined(__OHOS__)
 #include <window_manager/oh_display_manager.h>
+#endif
 
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
@@ -118,6 +120,8 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
     if (!hm_harmony_surface_get_geometry(&width,&height) || !width || !height ||
             !std::isfinite(scale) || scale<=0) return nullptr;
 
+    uint32_t hz=0;uint64_t displayId=0;
+#if defined(__OHOS__)
     void *library=dlopen("libnative_display_manager.so",RTLD_NOW|RTLD_LOCAL);
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host geometry %{public}ux%{public}u scale=%{public}.3f library=%{public}p",width,height,scale,library);
     if (!library) return nullptr;
@@ -125,7 +129,6 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
     using GetId=NativeDisplayManager_ErrorCode (*)(uint64_t *);
     auto getRate=reinterpret_cast<GetRate>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayRefreshRate"));
     auto getId=reinterpret_cast<GetId>(dlsym(library,"OH_NativeDisplayManager_GetDefaultDisplayId"));
-    uint32_t hz=0;uint64_t displayId=0;
     const bool hostReady=getRate && getId && getRate(&hz)==DISPLAY_MANAGER_OK &&
         getId(&displayId)==DISPLAY_MANAGER_OK && hz>0;
     if (hostReady && hz == 60) {
@@ -137,6 +140,11 @@ void *CreateGuestDisplayConfiguration(GuestSceneCalls &calls, bool *validOut)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host rate=%{public}u id=%{public}llu ready=%{public}d rateFn=%{public}p idFn=%{public}p",hz,(unsigned long long)displayId,hostReady,(void*)getRate,(void*)getId);
     dlclose(library);
     if (!hostReady) return nullptr;
+#else
+    hz = 60;
+    displayId = 0;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay", "Host geometry %{public}ux%{public}u scale=%{public}.3f rate=%{public}u",width,height,scale,hz);
+#endif
 
     const std::string identifier="org.harmonios.host-display."+std::to_string(displayId);
     void *name=calls.callObjects(calls.getClass("NSString"),"stringWithUTF8String:",

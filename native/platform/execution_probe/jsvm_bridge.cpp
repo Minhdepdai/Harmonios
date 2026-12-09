@@ -2,7 +2,9 @@
 #include "scene.h"
 #include "session_state.h"
 #include "internal.h"
+#if defined(__OHOS__)
 #include <ark_runtime/jsvm.h>
+#endif
 #include <dlfcn.h>
 #include <cmath>
 #include <cstdint>
@@ -15,7 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe {
 namespace {
 

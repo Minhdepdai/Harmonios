@@ -353,13 +353,24 @@ unsafe fn copy_c_string(text: &str, output: *mut c_char, output_len: usize) -> R
 
 fn device_options(enable_ohos_swapchain: bool) -> DeviceOptions {
     let mut options = DeviceOptions::default();
-    let harmony_loader = Path::new("/system/lib64/libvulkan.so");
-    if harmony_loader.exists() {
-        options.loader = Some(harmony_loader.to_path_buf());
+    let custom_loader = std::env::var_os("HM_VULKAN_LOADER").map(std::path::PathBuf::from);
+    let loader_path = custom_loader
+        .filter(|p| p.exists())
+        .or_else(|| {
+            let sys = Path::new("/system/lib64/libvulkan.so");
+            sys.exists().then(|| sys.to_path_buf())
+        });
+    if let Some(loader) = loader_path {
+        options.loader = Some(loader);
         if enable_ohos_swapchain {
             options
                 .instance_extensions
                 .push(CString::new("VK_KHR_surface").unwrap());
+            #[cfg(target_os = "android")]
+            options
+                .instance_extensions
+                .push(CString::new("VK_KHR_android_surface").unwrap());
+            #[cfg(not(target_os = "android"))]
             options
                 .instance_extensions
                 .push(CString::new("VK_OHOS_surface").unwrap());

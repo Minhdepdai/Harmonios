@@ -5,7 +5,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <hilog/log.h>
+#include "hm_log.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -396,6 +396,7 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
         if (!*address || (*address & 0xfffULL) != 0) return 4;
     }
     bool isExecSource = false;
+#if defined(HM_HAS_OBJC_AOT) && defined(__aarch64__)
     if (state) {
         for (size_t i = 0; i < state->embedded.size(); ++i) {
             if (!state->embedded[i].reserved) continue;
@@ -406,6 +407,7 @@ extern "C" uint32_t hm_objc_aot_remap(const void *context, uint64_t *address,
             }
         }
     }
+#endif
     bool sharedOk = false;
     if (*address != source) {
         if (isExecSource) {

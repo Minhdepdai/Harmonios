@@ -70,7 +70,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
             ((segment.p_flags & (PF_W | PF_X)) == (PF_W | PF_X)))
             return error("unsupported-segment");
         if (segment.p_align>1 && ((segment.p_align&(segment.p_align-1)) || segment.p_align>(1ULL<<21))) return error("segment-alignment");
-        alignment=std::max(alignment,segment.p_align);
+        alignment=std::max<uint64_t>(alignment,segment.p_align);
         span = std::max(span, up(segment.p_vaddr + segment.p_memsz));
         zeroBase |= down(segment.p_vaddr) == 0;
     }
@@ -109,7 +109,7 @@ std::string hm_map_signed_guest_view(const void *anchor,HmSignedGuestView &alias
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
             return error("map-private-bss");
         if (segment.p_memsz > segment.p_filesz && (segment.p_flags & PF_W)) {
-            const auto end = std::min(fileEnd, segment.p_vaddr + segment.p_memsz);
+            const auto end = std::min<uint64_t>(fileEnd, segment.p_vaddr + segment.p_memsz);
             std::memset(static_cast<char *>(alias.base) + segment.p_vaddr + segment.p_filesz, 0,
                 end - segment.p_vaddr - segment.p_filesz);
         }

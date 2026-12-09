@@ -13,7 +13,9 @@
 #include "guest_network.h"
 #include "harmony_surface.h"
 #include "objc_aot.h"
+#if defined(__OHOS__)
 #include <window_manager/oh_display_manager.h>
+#endif
 
 using namespace hm::probe;
 
@@ -25,6 +27,7 @@ void ConfigureHostDisplay(HmProcess *process)
         const float scale = static_cast<float>(CurrentSession().hostSurfacePixelRatio.load(std::memory_order_acquire));
         hm_process_set_display(process, surfaceWidth, surfaceHeight, scale, scale);
     }
+#if defined(__OHOS__)
     // This API is present in the SDK but not in every device system image.
     // Keep it optional so a missing display service cannot prevent the native
     // compatibility module itself from loading.
@@ -62,6 +65,7 @@ void ConfigureHostDisplay(HmProcess *process)
             static_cast<uint32_t>(height), scale, scale);
     }
     dlclose(library);
+#endif
 }
 } // namespace hm::probe
 

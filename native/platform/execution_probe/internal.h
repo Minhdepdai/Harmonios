@@ -5,7 +5,7 @@
 #include "harmonios.h"
 #include "cache_image.h"
 #include "session_state.h"
-#include <hilog/log.h>
+#include "hm_log.h"
 #include <dlfcn.h>
 #include <sstream>
 #include <cstdio>
@@ -300,6 +300,7 @@ extern std::atomic<bool> gSamplerFirstFramePresented;
 extern std::atomic<int64_t> gRootActiveDarwinSyscall;
 extern std::atomic<uint64_t> gRootActiveDarwinPc;
 extern std::atomic<uint64_t> gRootActiveDarwinLr;
+extern std::atomic<uint64_t> gRootActiveDarwinFp;
 extern std::atomic<uint64_t> gRootActiveDarwinArg0;
 extern std::atomic<uint64_t> gRootActiveDarwinArg1;
 extern std::atomic<uint64_t> gRootActiveDarwinArg2;

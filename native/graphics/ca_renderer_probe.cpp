@@ -51,8 +51,8 @@
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
 
-#if __has_include(<hilog/log.h>)
-#include <hilog/log.h>
+#if __has_include(<hilog/log.h>) || defined(__ANDROID__)
+#include "hm_log.h"
 #define HM_CA_HAS_HILOG 1
 #else
 #define HM_CA_HAS_HILOG 0
@@ -1943,16 +1943,25 @@ std::vector<uint8_t> ReadFileBytes(const char *path)
     // The legacy launcher-module staging stays as a fallback for hosts that
     // have not restaged since the move to the application files directory.
     if (actual.rfind("/System/Library", 0) == 0) {
-        static const char *const roots[] = {
-            "/data/storage/el2/base/files/sysroot",
-            "/data/storage/el2/base/haps/harmonios/files/sysroot",
-        };
-        for (const char *root : roots) {
-            const std::string candidate = std::string(root) + actual;
+        if (const char *envRoot = std::getenv("HM_SYSROOT"); envRoot && envRoot[0]) {
+            const std::string candidate = std::string(envRoot) + actual;
             std::ifstream probe(candidate, std::ios::binary);
             if (probe) {
                 actual = candidate;
-                break;
+            }
+        }
+        if (actual.rfind("/System/Library", 0) == 0) {
+            static const char *const roots[] = {
+                "/data/storage/el2/base/files/sysroot",
+                "/data/storage/el2/base/haps/harmonios/files/sysroot",
+            };
+            for (const char *root : roots) {
+                const std::string candidate = std::string(root) + actual;
+                std::ifstream probe(candidate, std::ios::binary);
+                if (probe) {
+                    actual = candidate;
+                    break;
+                }
             }
         }
     }

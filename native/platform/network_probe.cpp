@@ -13,7 +13,7 @@
 #include <unistd.h>
 
 #if defined(__OHOS__)
-#include <hilog/log.h>
+#include "hm_log.h"
 #else
 #include <cstdio>
 #endif

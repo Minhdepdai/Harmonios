@@ -1,3 +1,36 @@
+### 2026-12-09 Android 移植阶段 2：内置 Mesa Turnip Vulkan 1.4 驱动，在 Xiaomi 12S 真机点亮首个 iOS SwiftUI 应用（`Calculator.app`）
+
+在 Xiaomi 12S（`2206123SC`，Snapdragon 8+ Gen 1 / Adreno 730，Android 15 / SDK 35，`1080×2400`）真机打通完整 iOS AOT 运行时与硬件 Vulkan 零拷贝渲染链路，成功启动并清晰渲染 `Calculator.app`（截图 `artifacts/android_phase2_turnip_calc.png`）：
+1. **AOT 运行时 + Split APK 缓存分发（`android/app/src/main/cpp/CMakeLists.txt`、`android/scripts/build_ioscache_split.py`、`target_data_anchor.cpp`）**：
+   - 在 Android CMake 接入 `packed_dyld`（`prepare-bootstrap`）、`objc_trampolines`（`pack-objc-trampolines`）、`HM_HAS_IOS_CACHE=1`（`-lhm_ioscache`）与 `libhm_target.so`（`Calculator.app`），并通过 `target_data_anchor.cpp` 确保 NDK `-fdata-sections` 下存在 `.data` 段供 `packed_target.ld` 的 `INSERT BEFORE .data` 锚定。
+   - 新增 `android/scripts/build_ioscache_split.py`，以 ZIP32（`ZIP64_LIMIT = 0xFFFFFFFE`，绕过 Android `apksigner` 不支持 ZIP64 LFH 哨兵的问题）+ 16KB 页对齐（`zipalign -P 16 4`）+ v2/v3 签名构建独立 `artifacts/android-ioscache-split.apk`（2.31 GiB）；通过 `adb install-multiple -r -p org.harmonios.android app-debug.apk` 实现后续 base APK 秒级热装。
+2. **免 Root 内置 Mesa Turnip v26.0.0 R8（Vulkan 1.4）驱动（`external_refs/libadrenotools`、`android/app/src/main/cpp/vk_turnip_shim.cpp`、`runtime/src/metal_objc.rs`、`jni_init.cpp`）**：
+   - 根因：Xiaomi 12S 系统 Adreno 730 驱动（`V@0615.90`）物理设备仅上报 `Vulkan 1.1.128`，低于 `metal2vulkan` 的 Vulkan 1.2 下限。
+   - 修复：集成 `bylaws/libadrenotools` 与 `Turnip_v26.0.0_R8`（`libvulkan_turnip.so`），通过 40 行垫片 `libhm_vk_turnip.so`（注意传入 `adrenotools_open_libvulkan` 的目录必须带尾部 `/`）并经 `HM_VULKAN_LOADER` 注入 `runtime/src/metal_objc.rs`，免 Root 启用 Vulkan 1.4 + `VK_KHR_android_surface` + `VK_KHR_swapchain`。
+3. **修复 Android 首帧渲染阻塞（`native/graphics/ca_renderer_probe.cpp`、`native/graphics/harmony_surface.cpp`）**：
+   - `ca_renderer_probe.cpp` 的 `ReadFileBytes` 优先解析 `HM_SYSROOT` 环境变量，使 `QuartzCore.framework/default.metallib` 在 Android 私有目录正确加载。
+   - `harmony_surface.cpp` 在 Android Vulkan Swapchain 模式下跳过第 0 帧 CPU `ANativeWindow_lock()`，避免将 `Surface` 提前绑定至 `NATIVE_WINDOW_API_CPU` 导致 `vkCreateAndroidSurfaceKHR` 返回 `VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`。
+4. **真机实测结果**：
+   - Xiaomi 12S 真机实测：`libhm_ioscache.so`、`packed_dyld`、`libhm_target.so` 均映射成功（`Target/cache UUID match: 1`），Turnip Vulkan 1.4 + `VK_KHR_android_surface` 零拷贝上屏成功（`Paint stages guest=1000 paint=4 walk=20.4ms flush=7.6ms render=13.8ms present=vk_swapchain success=1`），`Calculator.app` SwiftUI 界面、SF Symbols、圆角数字按键与安全区排版全部像素级正常呈现（见 `artifacts/android_phase2_turnip_calc.png`）；零崩溃。
+
+### 2026-12-09 Android 移植阶段 1：完成 `android/` 工程骨架、`native/`/`runtime/` 平台抽象与 `app-debug.apk` 首次全量编过
+
+采用同仓新增 `android/` 目录的 Monorepo 方案，复用 `runtime/`、`native/` 与 `tools/converter`，完成阶段 1 全量交叉编译（真机安装与运行待 `adb` 连通后在阶段 2 实测）：
+1. **`native/` 跨平台抽象**：
+   - 新增 `native/include/hm_log.h`，在 `__OHOS__` 下透传 `<hilog/log.h>`，在 `__ANDROID__` 下映射到 `<android/log.h>` 并自动剥离 `%{public}`/`%{private}` 修饰符；替换 11 处直接 `#include <hilog/log.h>` 并更新 `ca_renderer_probe.cpp` / `render_performance.h` 条件宏。
+   - `native/graphics/harmony_surface.{h,cpp}` 与 `native/platform/guest_registry.{h,cpp}` 新增 Android `ANativeWindow` 路径（`hm_harmony_surface_attach_native_window`、`ANativeWindow_lock` BGRA→RGBA 拷贝、`ANativeWindow_acquire/release`）；`native/platform/execution_probe/kits/opengles/opengles_kit.{h,cpp}` 新增 `hm_gles_attach_native_window`。
+   - 对 `display.cpp`、`execution_probe.cpp`（`<window_manager/oh_display_manager.h>`）、`jsvm_bridge.cpp`（`<ark_runtime/jsvm.h>`）、`entry_prologue.h`（Bionic `__u64` 寄存器引用模板）、`signed_guest_view.cpp`（`std::min/max<uint64_t>`）与 `objc_aot.cpp`（`HM_HAS_OBJC_AOT` 宏保护）完成 Android NDK 28 编译适配。
+2. **`runtime/` Android Vulkan Swapchain 适配**：
+   - `runtime/src/metal_objc.rs` 与 `runtime/src/ohos_swapchain.rs` 按 `#[cfg(target_os = "android")]` 切换为 `VK_KHR_android_surface` / `vkCreateAndroidSurfaceKHR` / `VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR`。
+   - `RUSTC_WRAPPER="" cargo build --manifest-path runtime/Cargo.toml --target aarch64-linux-android --release --lib --locked` 编译通过。
+3. **`android/` 宿主工程（Gradle 9.6.0 + AGP 9.5.3 + Kotlin Compose 2.5.0 + 阿里云镜像）**：
+   - 配置 `android/settings.gradle.kts` 使用阿里云 Maven 镜像（`gradle-plugin`/`google`/`public`），`compileSdk 37.1`、`minSdk 31`、`ndkVersion 28.2.13676358`、`compose-bom:2026.12.00`、`activity-compose:1.13.0`。
+   - 搭建 `android/app/src/main/cpp/{CMakeLists.txt,jni_init.cpp}` 与 Jetpack Compose `MainActivity.kt` / `NativeBridge.kt`；`./gradlew :app:assembleDebug` 成功生成 `android/app/build/outputs/apk/debug/app-debug.apk`（44 MB，内含 `arm64-v8a/libharmonios.so`）。
+4. **真机与回归验证**：
+   - Xiaomi 12S（`2206123SC`，Android 15 / SDK 35，`arm64-v8a`，`1080×2400`，4KB 页）真机实测：`adb install -r app-debug.apk` 安装并启动 `org.harmonios.android/.MainActivity` 成功，零崩溃；`libharmonios.so` 加载、`ANativeWindow` 挂载（`surface-attached`）、BGRA→RGBA 渐变测试帧上屏（`frame-presented`）与 `/system/lib64/libvulkan.so` 预检（`available: true`）全部通过（截图 `artifacts/android_phase1.png`）。
+   - 回归验证：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**。
+   - 下一阶段（阶段 2）：在 Android 真机打通 `libhm_ioscache.so` 加载、AOT guest 进程启动、Vulkan `VK_KHR_android_surface` 零拷贝 swapchain 与首个 iOS 应用首屏渲染及触摸交互。
+
 ### 2026-12-09 OpenGL ES 零拷贝硬件直出 `EGLWindowSurface`，Candy Crush 帧率从 21 FPS 提升至 120 FPS（MRT-AL10）
 
 针对 OpenGL ES 离屏 FBO 回读路径在 `1272×2860` 下受限于 ~19–21 FPS（52ms/帧）的性能瓶颈，改为独立 `XComponent` + 硬件 `EGLWindowSurface` 零拷贝直出（`hmruntime-default-signed.hsp` SHA-256 `96caccadc177...`）：

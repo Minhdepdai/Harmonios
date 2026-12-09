@@ -28,7 +28,7 @@ std::atomic<bool> hm_liquidGlassEnabled{true};
 #include <iterator>
 #include <cstring>
 #include <dlfcn.h>
-#include <hilog/log.h>
+#include "hm_log.h"
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -221,7 +221,9 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
         hm_set_guest_safe_area(surface->top,surface->left,surface->bottom,surface->right);
         owner.session.interfaceStyle.store(surface->interfaceStyle, std::memory_order_relaxed);
-        auto attached=hm_harmony_surface_attach(surface->id.c_str(),surface->width,surface->height);
+        auto attached = surface->nativeWindow
+            ? hm_harmony_surface_attach_native_window(surface->nativeWindow, surface->width, surface->height)
+            : hm_harmony_surface_attach(surface->id.c_str(), surface->width, surface->height);
         if(!attached.success) {error=attached.status;return 0;}
         hm_harmony_surface_set_visible(surface->visible);
     } else {
@@ -654,7 +656,9 @@ HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t id,const HmGuest
     auto record=Find(id);if(!record)return {false,"guest-not-found"};
     auto &session=record->owner->session;
     hm::probe::GuestSessionScope scope(session);
-    auto result=hm_harmony_surface_attach(surface.id.c_str(),surface.width,surface.height);
+    auto result = surface.nativeWindow
+        ? hm_harmony_surface_attach_native_window(surface.nativeWindow, surface.width, surface.height)
+        : hm_harmony_surface_attach(surface.id.c_str(), surface.width, surface.height);
     if(result.success) {
         session.guestSurfaceNeedsPresent.store(true,std::memory_order_release);
         hm_guest_surface_geometry_changed(surface.pixelRatio);

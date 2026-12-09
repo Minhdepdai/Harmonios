@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <ctime>
 
-#if __has_include(<hilog/log.h>)
-#include <hilog/log.h>
+#if __has_include(<hilog/log.h>) || defined(__ANDROID__)
+#include "hm_log.h"
 #include <sys/syscall.h>
 #include <unistd.h>
 

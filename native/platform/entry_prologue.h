@@ -31,8 +31,9 @@ constexpr bool HmEntryPrologueSupported(uint32_t instruction)
     return HmEntryReplayKindForInstruction(instruction) != HM_ENTRY_REPLAY_NONE;
 }
 
-inline bool HmReplayEntryPrologue(uint32_t kind, uint64_t &stackPointer,
-    uint64_t *registers, size_t registerCount, uint32_t originalInstruction = 0)
+template <typename RegT>
+inline bool HmReplayEntryPrologue(uint32_t kind, RegT &stackPointer,
+    RegT *registers, size_t registerCount, uint32_t originalInstruction = 0)
 {
     if (!registers || registerCount < 30) return false;
     if (kind == HM_ENTRY_REPLAY_BRANCH_NEXT)
@@ -48,15 +49,15 @@ inline bool HmReplayEntryPrologue(uint32_t kind, uint64_t &stackPointer,
     uint64_t saved[2];
     if (kind == HM_ENTRY_REPLAY_STP_X29_X30_16) {
         stackPointer -= 16;
-        saved[0] = registers[29];
-        saved[1] = registers[30];
+        saved[0] = static_cast<uint64_t>(registers[29]);
+        saved[1] = static_cast<uint64_t>(registers[30]);
     } else if (kind == HM_ENTRY_REPLAY_STP_X20_X19_32) {
         stackPointer -= 32;
-        saved[0] = registers[20];
-        saved[1] = registers[19];
+        saved[0] = static_cast<uint64_t>(registers[20]);
+        saved[1] = static_cast<uint64_t>(registers[19]);
     } else {
         return false;
     }
-    std::memcpy(reinterpret_cast<void *>(stackPointer), saved, sizeof(saved));
+    std::memcpy(reinterpret_cast<void *>(static_cast<uintptr_t>(stackPointer)), saved, sizeof(saved));
     return true;
 }

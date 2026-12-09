@@ -11,7 +11,7 @@
 #if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
 #include <cstdint>
 #include <fcntl.h>
-#include <hilog/log.h>
+#include "hm_log.h"
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif

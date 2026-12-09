@@ -9,7 +9,11 @@
 #include <ctime>
 #include <dlfcn.h>
 #include <mutex>
+#if defined(__OHOS__)
 #include <native_window/external_window.h>
+#elif defined(__ANDROID__)
+#include <android/native_window.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -18,6 +22,25 @@
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
 namespace hm::probe::kits {
 namespace {
+
+#if defined(__OHOS__)
+using HostNativeWindow = OHNativeWindow;
+inline void HostDestroyNativeWindow(HostNativeWindow *win, bool cleanCache)
+{
+    if (!win) return;
+    if (cleanCache) OH_NativeWindow_CleanCache(win);
+    OH_NativeWindow_DestroyNativeWindow(win);
+}
+#elif defined(__ANDROID__)
+using HostNativeWindow = ANativeWindow;
+inline void HostDestroyNativeWindow(HostNativeWindow *win, bool /*cleanCache*/)
+{
+    if (win) ANativeWindow_release(win);
+}
+#else
+using HostNativeWindow = void;
+inline void HostDestroyNativeWindow(HostNativeWindow *, bool) {}
+#endif
 
 // Minimal EGL / GLES2/3 types & constants (avoids NDK header include path issues).
 using EGLDisplay = void *;
@@ -96,7 +119,7 @@ struct EGLApi {
     EGLSurface windowSurface = nullptr;
     EGLSurface currentSurface = nullptr;
     EGLContext currentContext = nullptr;
-    OHNativeWindow *boundWindow = nullptr;
+    HostNativeWindow *boundWindow = nullptr;
     int32_t winWidth = 0;
     int32_t winHeight = 0;
     bool swapIntervalApplied = false;
@@ -104,7 +127,7 @@ struct EGLApi {
 };
 
 std::mutex gSurfaceMutex;
-OHNativeWindow *gPendingGlesWindow = nullptr;
+HostNativeWindow *gPendingGlesWindow = nullptr;
 uint64_t gPendingSurfaceId = 0;
 int32_t gPendingWinW = 0;
 int32_t gPendingWinH = 0;
@@ -797,7 +820,7 @@ void EnsureGlkViewFbo(GlkViewState &st, int32_t wantW, int32_t wantH)
 void SyncDirectEglSurfaceIfNeeded()
 {
     if (!gEgl.ready || !gEgl.createWindowSurface) return;
-    OHNativeWindow *newWin = nullptr;
+    HostNativeWindow *newWin = nullptr;
     int32_t newW = 0, newH = 0;
     {
         std::lock_guard<std::mutex> lock(gSurfaceMutex);
@@ -817,8 +840,7 @@ void SyncDirectEglSurfaceIfNeeded()
         gEgl.swapIntervalApplied = false;
     }
     if (gEgl.boundWindow) {
-        OH_NativeWindow_CleanCache(gEgl.boundWindow);
-        OH_NativeWindow_DestroyNativeWindow(gEgl.boundWindow);
+        HostDestroyNativeWindow(gEgl.boundWindow, true);
         gEgl.boundWindow = nullptr;
     }
     gEgl.winWidth = 0;
@@ -838,7 +860,7 @@ void SyncDirectEglSurfaceIfNeeded()
         } else {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGLES",
                 "eglCreateWindowSurface failed err=0x%{public}x", gEgl.getError ? gEgl.getError() : 0);
-            OH_NativeWindow_DestroyNativeWindow(newWin);
+            HostDestroyNativeWindow(newWin, false);
             gGlesDirectPresenting.store(false, std::memory_order_release);
     gLegacyGlkFbo = 0;
         }
@@ -1351,7 +1373,7 @@ void ResetOpenGLESKit()
     {
         std::lock_guard<std::mutex> lock(gSurfaceMutex);
         if (gPendingGlesWindow) {
-            OH_NativeWindow_DestroyNativeWindow(gPendingGlesWindow);
+            HostDestroyNativeWindow(gPendingGlesWindow, false);
             gPendingGlesWindow = nullptr;
         }
         gPendingSurfaceId = 0;
@@ -1415,6 +1437,7 @@ bool InstallOpenGLESKit(GuestSceneCalls &calls)
 
 extern "C" bool hm_gles_attach_surface(uint64_t, const char *surfaceId, uint32_t width, uint32_t height)
 {
+#if defined(__OHOS__)
     if (!surfaceId || !surfaceId[0] || width == 0 || height == 0) return false;
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(surfaceId, &end, 10);
@@ -1439,7 +1462,7 @@ extern "C" bool hm_gles_attach_surface(uint64_t, const char *surfaceId, uint32_t
     {
         std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
         if (hm::probe::kits::gPendingGlesWindow) {
-            OH_NativeWindow_DestroyNativeWindow(hm::probe::kits::gPendingGlesWindow);
+            hm::probe::kits::HostDestroyNativeWindow(hm::probe::kits::gPendingGlesWindow, false);
         }
         hm::probe::kits::gPendingGlesWindow = win;
         hm::probe::kits::gPendingSurfaceId = static_cast<uint64_t>(parsed);
@@ -1450,13 +1473,45 @@ extern "C" bool hm_gles_attach_surface(uint64_t, const char *surfaceId, uint32_t
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
         "Queued GLES NativeWindow id=%{public}s size=%{public}ux%{public}u", surfaceId, width, height);
     return true;
+#else
+    (void)surfaceId; (void)width; (void)height;
+    return false;
+#endif
+}
+
+extern "C" bool hm_gles_attach_native_window(uint64_t, void *nativeWindow, uint32_t width, uint32_t height)
+{
+#if defined(__ANDROID__)
+    if (!nativeWindow || width == 0 || height == 0) return false;
+    auto *win = static_cast<ANativeWindow *>(nativeWindow);
+    ANativeWindow_acquire(win);
+    (void)ANativeWindow_setBuffersGeometry(win, static_cast<int32_t>(width),
+        static_cast<int32_t>(height), WINDOW_FORMAT_RGBA_8888);
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
+        if (hm::probe::kits::gPendingGlesWindow) {
+            hm::probe::kits::HostDestroyNativeWindow(hm::probe::kits::gPendingGlesWindow, false);
+        }
+        hm::probe::kits::gPendingGlesWindow = win;
+        hm::probe::kits::gPendingSurfaceId = reinterpret_cast<uintptr_t>(win);
+        hm::probe::kits::gPendingWinW = static_cast<int32_t>(width);
+        hm::probe::kits::gPendingWinH = static_cast<int32_t>(height);
+        hm::probe::kits::gSurfaceDirty = true;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+        "Queued Android GLES ANativeWindow=%{public}p size=%{public}ux%{public}u", win, width, height);
+    return true;
+#else
+    (void)nativeWindow; (void)width; (void)height;
+    return false;
+#endif
 }
 
 extern "C" void hm_gles_detach_surface(uint64_t)
 {
     std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
     if (hm::probe::kits::gPendingGlesWindow) {
-        OH_NativeWindow_DestroyNativeWindow(hm::probe::kits::gPendingGlesWindow);
+        hm::probe::kits::HostDestroyNativeWindow(hm::probe::kits::gPendingGlesWindow, false);
         hm::probe::kits::gPendingGlesWindow = nullptr;
     }
     hm::probe::kits::gPendingSurfaceId = 0;
@@ -1473,5 +1528,6 @@ bool IsOpenGLESActive() { return false; }
 bool IsOpenGLESDirectPresenting() { return false; }
 }
 extern "C" bool hm_gles_attach_surface(uint64_t, const char *, uint32_t, uint32_t) { return false; }
+extern "C" bool hm_gles_attach_native_window(uint64_t, void *, uint32_t, uint32_t) { return false; }
 extern "C" void hm_gles_detach_surface(uint64_t) {}
 #endif

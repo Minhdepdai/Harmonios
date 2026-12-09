@@ -1082,6 +1082,56 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
 {
     if (!layer) return;
 
+    // Temporary diagnostic: dump layer subtree of NavigationBarContent (top-right bar button)
+    // and Alert view (alert dialog backdrop) to diagnose blank button + missing dialog blur.
+    if (delegateClass && (std::strstr(delegateClass, "AlertController") != nullptr ||
+            std::strstr(delegateClass, "NavigationBarContent") != nullptr ||
+            std::strcmp(delegateClass, "UIKit.UISDFBackdropView") == 0)) {
+        static int gUiDiagDumps = 0;
+        static void *gDumpedPtrs[24] = {};
+        bool already = false;
+        for (int i = 0; i < 24; ++i) {
+            if (gDumpedPtrs[i] == layer) { already = true; break; }
+        }
+        if (!already && gUiDiagDumps < 24) {
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            using GetFlt = float (*)(void *, void *);
+            const auto getFrame = reinterpret_cast<GetRect>(calls.lookup(layer, "frame"));
+            const auto lf = getFrame ? getFrame(layer, calls.selector("frame")) : hm::graphics::CGRect{};
+            if (lf.size.width > 10.0 && lf.size.height > 10.0) {
+                gDumpedPtrs[gUiDiagDumps++] = layer;
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUIDiag",
+                    "=== DUMP %{public}s layer=%{public}p frame=(%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f) ===",
+                    delegateClass, layer, lf.origin.x, lf.origin.y, lf.size.width, lf.size.height);
+                auto dumpTree = [&](auto &self, void *n, int depth) -> void {
+                    if (!n || depth > 8) return;
+                    const char *lc = calls.getClassName(calls.getObjectClass(n));
+                    void *d = calls.callObject(n, "delegate");
+                    const char *dc = d ? calls.getClassName(calls.getObjectClass(d)) : "-";
+                    const auto gf = reinterpret_cast<GetRect>(calls.lookup(n, "frame"));
+                    const auto f = gf ? gf(n, calls.selector("frame")) : hm::graphics::CGRect{};
+                    const auto go = reinterpret_cast<GetFlt>(calls.lookup(n, "opacity"));
+                    const float op = go ? go(n, calls.selector("opacity")) : -1.0f;
+                    const unsigned long hid = calls.callCount(n, "isHidden");
+                    void *contents = calls.callObject(n, "contents");
+                    void *bg = calls.callObject(n, "backgroundColor");
+                    void *flts = calls.callObject(n, "filters");
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUIDiag",
+                        "d=%{public}d %{public}s [%{public}s] f=(%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f) op=%{public}.2f hid=%{public}lu c=%{public}d bg=%{public}d flt=%{public}d",
+                        depth, lc ? lc : "?", dc ? dc : "-",
+                        f.origin.x, f.origin.y, f.size.width, f.size.height,
+                        op, hid, contents ? 1 : 0, bg ? 1 : 0, flts ? 1 : 0);
+                    void *subs = calls.callObject(n, "sublayers");
+                    const unsigned long cnt = subs ? calls.callCount(subs, "count") : 0;
+                    for (unsigned long i = 0; i < cnt && i < 16; ++i) {
+                        self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), depth + 1);
+                    }
+                };
+                dumpTree(dumpTree, layer, 0);
+            }
+        }
+    }
+
     // 1. SwiftUI.SDFLayer (iOS 26/27 Liquid Glass container): synthesize fast
     //    hardware CALayer glass pills with exact geometry, cornerRadius, and tint,
     //    then neutralize nested CASDFLayer/CABackdropLayer so CARenderer runs at 60 FPS.
@@ -1198,6 +1248,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 }
             }
             if (!sourceIsTabBar) {
+                if (calls.lookup(layer, "sourceLayer")) {
+                    if (void *src = calls.callObject(layer, "sourceLayer")) {
+                        using GetFlt = float (*)(void *, void *);
+                        using SetFlt = void (*)(void *, void *, float);
+                        const auto getOp = reinterpret_cast<GetFlt>(calls.lookup(src, "opacity"));
+                        const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(src, "setOpacity:"));
+                        if (getOp && setOp && getOp(src, calls.selector("opacity")) < 0.05f) {
+                            WithoutLayerActions opAct(calls);
+                            setOp(src, calls.selector("setOpacity:"), 1.0f);
+                        }
+                    }
+                }
                 if (calls.lookup(layer, "setHidesSourceLayer:"))
                     calls.callObjects(layer, "setHidesSourceLayer:", nullptr);
                 if (calls.lookup(layer, "setSourceLayer:"))
@@ -1335,10 +1397,14 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
             a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
         }
-        // Sheet top navigation bar backdrop sits flush against the sheet's top
-        // rounded corners: round its top-left and top-right corners (38pt, flag=4)
-        // so the frosted header matches the native iOS 26 rounded modal sheet.
+        // Sheet / navigation bar wide backdrop sits behind large-title headings
+        // ("Start", "Operating System", "Settings"): running the post-pass GPU
+        // blur sentinel over it samples the foreground heading glyphs and smears
+        // a blurry dark halo around the title text. Render wide non-glass bar
+        // backdrops as a clean translucent CALayer fill instead, while keeping
+        // full GPU Liquid Glass on all compact/glass pills (useLiquidGlass).
         const bool isSheetTopBackdrop = insideSheet && !useLiquidGlass && lb.size.width > 240.0;
+        const bool isWideBarBackdrop = !useLiquidGlass && lb.size.width > 240.0;
         if (isSheetTopBackdrop && rad < 1.0) {
             rad = 38.0;
         }
@@ -1346,7 +1412,8 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             std::fabs(lb.size.width - lb.size.height) <= 4.0 &&
             r < 0.28f && g < 0.28f && b < 0.28f;
         const uint32_t bdFlags = (isFlatDarkIcon ? 1u : 0u) | (isSheetTopBackdrop ? 4u : 0u);
-        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
+        if (!isWideBarBackdrop &&
+            InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
             const bool needDisable = calls.lookup(layer, "setEnabled:") && calls.callCount(layer, "isEnabled");
             const bool needClearFilters = calls.callObject(layer, "filters") != nullptr;
             const bool needClearBgFilters = calls.callObject(layer, "backgroundFilters") != nullptr;
@@ -1358,11 +1425,18 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             }
             return;
         }
+        if (isWideBarBackdrop) {
+            r = darkMode ? 0.11f : 0.96f;
+            g = darkMode ? 0.11f : 0.96f;
+            b = darkMode ? 0.12f : 0.97f;
+            a = isSheetTopBackdrop ? 0.92f : 0.88f;
+        }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
             (static_cast<uint64_t>(std::lround(r * 255.0f)) << 8) |
             (static_cast<uint64_t>(std::lround(g * 255.0f)) << 16) |
             (static_cast<uint64_t>(std::lround(b * 255.0f)) << 24) |
-            (static_cast<uint64_t>(std::lround(a * 255.0f)) << 32);
+            (static_cast<uint64_t>(std::lround(a * 255.0f)) << 32) |
+            (isSheetTopBackdrop ? (1ULL << 40) : 0ULL);
         uint64_t prevFp = 0;
         if (void *hd = GetAssociatedObj(layer, &kBackdropHashKey)) {
             if (ReadNSDataBytes(calls, hd, &prevFp, sizeof(prevFp)) && prevFp == fp) return;
@@ -1374,12 +1448,21 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (rel) rel(bgCol);
         }
         using SetDouble = void (*)(void *, void *, double);
-        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
-            setBW(layer, calls.selector("setBorderWidth:"), 0.75);
-        if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
-                darkMode ? 0.14f : 0.08f)) {
-            calls.callObjects(layer, "setBorderColor:", bc);
-            if (rel) rel(bc);
+        using SetMask = void (*)(void *, void *, uint64_t);
+        if (isSheetTopBackdrop && rad > 0.0) {
+            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
+                setR(layer, calls.selector("setCornerRadius:"), rad);
+            if (const auto setMC = reinterpret_cast<SetMask>(calls.lookup(layer, "setMaskedCorners:")))
+                setMC(layer, calls.selector("setMaskedCorners:"), 3ULL /* kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner */);
+        }
+        if (!isWideBarBackdrop) {
+            if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+                setBW(layer, calls.selector("setBorderWidth:"), 0.75);
+            if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
+                    darkMode ? 0.14f : 0.08f)) {
+                calls.callObjects(layer, "setBorderColor:", bc);
+                if (rel) rel(bc);
+            }
         }
         if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
             SetAssociatedObj(layer, &kBackdropHashKey, hd, 1);
@@ -4142,7 +4225,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         const char *flag = getenv("HM_CA_CG_DIRECT");
         return flag && flag[0] == '1';
     }();
-    if (cgDirect && !postInput) {
+    if (cgDirect) {
         auto &raster = session.renderer->backingRaster;
         if (!raster.attempted) {
             raster.attempted = true;
@@ -4158,6 +4241,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 raster.scale = reinterpret_cast<decltype(raster.scale)>(symbol("CGContextScaleCTM"));
                 raster.save = reinterpret_cast<decltype(raster.save)>(symbol("CGContextSaveGState"));
                 raster.restore = reinterpret_cast<decltype(raster.restore)>(symbol("CGContextRestoreGState"));
+                raster.release = reinterpret_cast<decltype(raster.release)>(symbol("CGContextRelease"));
                 raster.ready = raster.createColorSpace && raster.createContext && raster.data &&
                     raster.scale && raster.save && raster.restore;
                 if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
@@ -4167,29 +4251,28 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         static size_t directWidth = 0, directHeight = 0;
         if (raster.ready && raster.colorSpace) {
             if (!directContext || directWidth != width || directHeight != height) {
-                if (directContext) raster.release(directContext);
+                if (directContext && raster.release) raster.release(directContext);
                 directContext = raster.createContext(nullptr, width, height, 8, width * 4,
-                    raster.colorSpace, 0x2001);
+                    raster.colorSpace, 0x4001);
                 directWidth = width; directHeight = height;
             }
             const auto cgStart = std::chrono::steady_clock::now();
             bool cgOk = false;
             if (directContext) {
+                const size_t size = static_cast<size_t>(width) * height * 4;
+                auto *data = static_cast<uint8_t *>(raster.data(directContext));
+                if (data) std::memset(data, 0, size);
                 raster.save(directContext);
                 raster.scale(directContext, width / logicalWidth, height / logicalHeight);
                 const auto layerStart = std::chrono::steady_clock::now();
-                cgOk = callObjects(layer, "renderInContext:", directContext) != nullptr;
+                callObjects(layer, "renderInContext:", directContext);
                 const auto layerDone = std::chrono::steady_clock::now();
                 raster.restore(directContext);
-                const size_t size = static_cast<size_t>(width) * height * 4;
                 session.sceneFramePixels.resize(size);
-                auto *data = static_cast<uint8_t *>(raster.data(directContext));
-                if (cgOk && data) {
+                if (data) {
                     std::memcpy(session.sceneFramePixels.data(), data, size);
                     cgOk = hm_rgba_to_bgra_bottom_up(session.sceneFramePixels.data(), size,
                         width, height, width * 4);
-                } else {
-                    cgOk = false;
                 }
                 if (cgOk) {
                     const auto presented = hm_harmony_surface_present_layer_snapshot(

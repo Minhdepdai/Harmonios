@@ -1,0 +1,320 @@
+#include <jni.h>
+#include <android/native_window_jni.h>
+
+#include "hm_log.h"
+#include "harmonios.h"
+#include "execution_probe.h"
+#include "guest_registry.h"
+#include "target_descriptor.h"
+#include "harmony_surface.h"
+#include "frame_diagnostics.h"
+#include "kits/opengles/opengles_kit.h"
+
+#include <cstdlib>
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <string>
+#include <vector>
+
+extern "C" int32_t hm_metal_probe_render_json(char *output, size_t outputLen);
+
+namespace {
+std::string FromJString(JNIEnv *env, jstring value)
+{
+    if (!value) return {};
+    const char *chars = env->GetStringUTFChars(value, nullptr);
+    if (!chars) return {};
+    std::string out(chars);
+    env->ReleaseStringUTFChars(value, chars);
+    return out;
+}
+
+std::string SurfaceResultToJson(const HmRenderSurfaceResult &res)
+{
+    std::string out = "{\"success\":";
+    out += res.success ? "true" : "false";
+    out += ",\"status\":\"";
+    out += res.status ? res.status : "";
+    out += "\"}";
+    return out;
+}
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_attachRenderSurface(
+    JNIEnv *env, jobject, jobject surface, jint width, jint height)
+{
+    if (!surface || width <= 0 || height <= 0) {
+        return env->NewStringUTF("{\"success\":false,\"status\":\"invalid-surface\"}");
+    }
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) {
+        return env->NewStringUTF("{\"success\":false,\"status\":\"native-window-null\"}");
+    }
+    auto res = hm_harmony_surface_attach_native_window(
+        win, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    ANativeWindow_release(win);
+    return env->NewStringUTF(SurfaceResultToJson(res).c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_detachRenderSurface(JNIEnv *, jobject)
+{
+    hm_harmony_surface_detach();
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_setRenderSurfaceVisible(
+    JNIEnv *env, jobject, jboolean visible)
+{
+    auto res = hm_harmony_surface_set_visible(visible == JNI_TRUE);
+    return env->NewStringUTF(SurfaceResultToJson(res).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_presentTestPattern(
+    JNIEnv *env, jobject, jint patternId)
+{
+    auto res = hm_harmony_surface_present_test_pattern(static_cast<uint32_t>(patternId));
+    return env->NewStringUTF(SurfaceResultToJson(res).c_str());
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_vulkanPreflight(JNIEnv *env, jobject)
+{
+    void *vk = dlopen("/system/lib64/libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!vk) vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+    if (!vk) {
+        std::string msg = std::string("{\"available\":false,\"error\":\"") +
+            (dlerror() ? dlerror() : "dlopen-failed") + "\"}";
+        return env->NewStringUTF(msg.c_str());
+    }
+    void *getProc = dlsym(vk, "vkGetInstanceProcAddr");
+    dlclose(vk);
+    if (!getProc) {
+        return env->NewStringUTF("{\"available\":false,\"error\":\"missing-vkGetInstanceProcAddr\"}");
+    }
+    return env->NewStringUTF("{\"available\":true,\"loader\":\"libvulkan.so\"}");
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_metalRenderProbe(JNIEnv *env, jobject)
+{
+    std::vector<char> buf(4096, '\0');
+    hm_metal_probe_render_json(buf.data(), buf.size());
+    return env->NewStringUTF(buf.data());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_attachGlesSurface(
+    JNIEnv *env, jobject, jlong handle, jobject surface, jint width, jint height)
+{
+    if (!surface || width <= 0 || height <= 0) return JNI_FALSE;
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) return JNI_FALSE;
+    bool ok = hm_gles_attach_native_window(
+        static_cast<uint64_t>(handle), win,
+        static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+    ANativeWindow_release(win);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_detachGlesSurface(
+    JNIEnv *, jobject, jlong handle)
+{
+    hm_gles_detach_surface(static_cast<uint64_t>(handle));
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_configureVulkanDriver(
+    JNIEnv *env, jobject, jstring nativeLibDir)
+{
+    std::string libDir = FromJString(env, nativeLibDir);
+    if (libDir.empty()) return;
+    std::string turnipDriver = libDir + "/libvulkan_turnip.so";
+    std::string turnipShim = libDir + "/libhm_vk_turnip.so";
+    struct stat st1 {}, st2 {};
+    if (stat(turnipDriver.c_str(), &st1) == 0 && stat(turnipShim.c_str(), &st2) == 0) {
+        setenv("HM_ADRENOTOOLS_HOOK_DIR", libDir.c_str(), 1);
+        setenv("HM_ADRENOTOOLS_DRIVER", "libvulkan_turnip.so", 1);
+        setenv("HM_VULKAN_LOADER", turnipShim.c_str(), 1);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAndroid",
+            "Configured bundled Mesa Turnip Vulkan loader: %s", turnipShim.c_str());
+    }
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_harmonios_android_NativeBridge_startGuest(
+    JNIEnv *env, jobject, jstring executable, jstring sysroot, jstring dataRoot,
+    jobject surface, jint width, jint height, jdouble pixelRatio, jint interfaceStyle)
+{
+    std::string execPath = FromJString(env, executable);
+    std::string sysrootPath = FromJString(env, sysroot);
+    std::string dataRootPath = FromJString(env, dataRoot);
+    std::string error;
+
+    if (!sysrootPath.empty()) {
+        setenv("HM_SYSROOT", sysrootPath.c_str(), 1);
+    }
+    if (!dataRootPath.empty()) {
+        std::string cacheDir = dataRootPath + "/cache";
+        mkdir(cacheDir.c_str(), 0755);
+        setenv("XDG_CACHE_HOME", cacheDir.c_str(), 1);
+    }
+
+    // Only fall back to CG-direct if no bundled Turnip loader is configured AND
+    // the system physical Vulkan driver reports < 1.2.
+    if (!getenv("HM_CA_CG_DIRECT") && !getenv("HM_VULKAN_LOADER")) {
+        bool hasVulkan12 = false;
+        if (void *vk = dlopen("/system/lib64/libvulkan.so", RTLD_NOW | RTLD_LOCAL)) {
+            using GetProc = void *(*)(void *, const char *);
+            using CreateInst = int (*)(const void *, const void *, void **);
+            using DestroyInst = void (*)(void *, const void *);
+            using EnumPhys = int (*)(void *, uint32_t *, void **);
+            using GetProps = void (*)(void *, void *);
+            auto getProc = reinterpret_cast<GetProc>(dlsym(vk, "vkGetInstanceProcAddr"));
+            auto createInst = getProc ? reinterpret_cast<CreateInst>(getProc(nullptr, "vkCreateInstance")) : nullptr;
+            if (createInst) {
+                struct { uint32_t sType; void *pNext; const char *app; uint32_t av; const char *eng; uint32_t ev; uint32_t api; } app {0, nullptr, "hm", 1, "hm", 1, (1u << 22) | (2u << 12)};
+                struct { uint32_t sType; void *pNext; uint32_t flags; void *pApp; uint32_t lc; void *ln; uint32_t ec; void *en; } ci {1, nullptr, 0, &app, 0, nullptr, 0, nullptr};
+                void *inst = nullptr;
+                if (createInst(&ci, nullptr, &inst) == 0 && inst) {
+                    auto enumPhys = reinterpret_cast<EnumPhys>(getProc(inst, "vkEnumeratePhysicalDevices"));
+                    auto getProps = reinterpret_cast<GetProps>(getProc(inst, "vkGetPhysicalDeviceProperties"));
+                    auto destroyInst = reinterpret_cast<DestroyInst>(getProc(inst, "vkDestroyInstance"));
+                    uint32_t count = 4;
+                    void *devs[4] {};
+                    if (enumPhys && getProps && enumPhys(inst, &count, devs) == 0) {
+                        for (uint32_t i = 0; i < count; ++i) {
+                            uint32_t props[256] {};
+                            getProps(devs[i], props);
+                            if (props[0] >= ((1u << 22) | (2u << 12))) {
+                                hasVulkan12 = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (destroyInst) destroyInst(inst, nullptr);
+                }
+            }
+            dlclose(vk);
+        }
+        if (!hasVulkan12) {
+            setenv("HM_CA_CG_DIRECT", "1", 1);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAndroid",
+                "Physical Vulkan < 1.2 detected; enabled HM_CA_CG_DIRECT=1");
+        }
+    }
+
+    const HmTargetDescriptor *targetDescriptor = nullptr;
+    void *targetLib = dlopen("libhm_target.so", RTLD_NOW | RTLD_LOCAL);
+    if (targetLib) {
+        using DescriptorFn = const HmTargetDescriptor *(*)();
+        auto fn = reinterpret_cast<DescriptorFn>(dlsym(targetLib, "hm_target_descriptor_v1"));
+        if (fn) {
+            targetDescriptor = fn();
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAndroid",
+                "Loaded libhm_target.so descriptor=%p span=%llu",
+                targetDescriptor,
+                targetDescriptor ? (unsigned long long)targetDescriptor->span : 0ULL);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosAndroid",
+                "libhm_target.so missing hm_target_descriptor_v1");
+        }
+    } else {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosAndroid",
+            "dlopen(libhm_target.so) failed: %s", dlerror() ? dlerror() : "unknown");
+    }
+
+    HmGuestSurfaceOptions opts;
+    ANativeWindow *win = nullptr;
+    if (surface && width > 0 && height > 0) {
+        win = ANativeWindow_fromSurface(env, surface);
+        opts.nativeWindow = win;
+        opts.dataRoot = dataRootPath;
+        opts.width = static_cast<uint32_t>(width);
+        opts.height = static_cast<uint32_t>(height);
+        opts.pixelRatio = pixelRatio > 0 ? pixelRatio : 1.0;
+        opts.interfaceStyle = interfaceStyle;
+    }
+
+    uint64_t handle = hm_guest_registry_start(
+        targetDescriptor, execPath, sysrootPath, error, win ? &opts : nullptr);
+    if (win) ANativeWindow_release(win);
+    if (!handle) {
+        OH_LOG_Print(LOG_APP, LOG_ERROR, 0x484d, "HarmoniosAndroid",
+            "startGuest failed: %s", error.c_str());
+    }
+    return static_cast<jlong>(handle);
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_attachGuestSurface(
+    JNIEnv *env, jobject, jlong handle, jobject surface, jint width, jint height, jdouble pixelRatio)
+{
+    if (!handle || !surface || width <= 0 || height <= 0) {
+        return env->NewStringUTF("{\"success\":false,\"status\":\"invalid-surface\"}");
+    }
+    ANativeWindow *win = ANativeWindow_fromSurface(env, surface);
+    if (!win) {
+        return env->NewStringUTF("{\"success\":false,\"status\":\"native-window-null\"}");
+    }
+    HmGuestSurfaceOptions opts;
+    opts.nativeWindow = win;
+    opts.width = static_cast<uint32_t>(width);
+    opts.height = static_cast<uint32_t>(height);
+    opts.pixelRatio = pixelRatio > 0 ? pixelRatio : 1.0;
+    auto res = hm_guest_registry_attach_surface(static_cast<uint64_t>(handle), opts);
+    ANativeWindow_release(win);
+    return env->NewStringUTF(SurfaceResultToJson(res).c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_stopGuest(JNIEnv *, jobject, jlong handle)
+{
+    return hm_guest_registry_stop(static_cast<uint64_t>(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_getGuestState(
+    JNIEnv *env, jobject, jlong handle, jboolean sampleRoot)
+{
+    std::string json = hm_guest_registry_state(
+        static_cast<uint64_t>(handle), sampleRoot == JNI_TRUE);
+    return env->NewStringUTF(json.c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_dispatchTouch(
+    JNIEnv *, jobject, jlong handle, jint type, jdouble x, jdouble y)
+{
+    return hm_guest_registry_touch(static_cast<uint64_t>(handle), type, x, y)
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setSafeArea(
+    JNIEnv *, jobject, jlong handle, jdouble top, jdouble left, jdouble bottom, jdouble right)
+{
+    hm_guest_registry_safe_area(static_cast<uint64_t>(handle), top, left, bottom, right);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_setInterfaceStyle(
+    JNIEnv *, jobject, jlong handle, jint style)
+{
+    return hm_guest_registry_set_interface_style(static_cast<uint64_t>(handle), style)
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_harmonios_android_NativeBridge_setLiquidGlassEnabled(
+    JNIEnv *, jobject, jboolean enabled)
+{
+    hm_liquidGlassEnabled.store(enabled == JNI_TRUE, std::memory_order_release);
+}
+
+} // extern "C"
