@@ -90,3 +90,7 @@ artifacts/
 /probes/*/artifact/
 
 /probes/DualGuestAcceptance/artifact-*/
+
+# Installer local build caches and output bundles
+tools/installer/.cache/
+tools/installer/dist/

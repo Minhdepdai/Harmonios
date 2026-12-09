@@ -68,6 +68,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [ -z "$RUNTIME_DIR" ] && [ "${SKIP_HVIGOR_BUILD:-0}" != "1" ]; then
+  HVIGORW="${HVIGORW:-$(command -v hvigorw 2>/dev/null || echo /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw)}"
+  if [ -x "$HVIGORW" ]; then
+    echo "==> [0/4] Building latest harmonios HAP & hmruntime HSP via hvigorw..."
+    (cd "$REPO_ROOT" && "$HVIGORW" assembleHap -p module=harmonios@default -p product=default --no-daemon)
+    (cd "$REPO_ROOT" && "$HVIGORW" assembleHsp -p module=hmruntime@default -p product=default --no-daemon)
+    if [ ! -f "$REPO_ROOT/ioscache/build/default/outputs/default/ioscache-default-unsigned.hsp" ] && \
+       [ ! -f "$INSTALLER_DIR/.cache/templates/ioscache-shell-unsigned.hsp" ]; then
+      (cd "$REPO_ROOT" && "$HVIGORW" assembleHsp -p module=ioscache@default -p product=default --no-daemon)
+    fi
+  fi
+fi
+
 echo "==> [1/4] Staging clean Windows runtime HAP/HSP, neutral shell templates & toolchains..."
 PREP_ARGS=(
   --root "$REPO_ROOT"

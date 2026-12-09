@@ -445,6 +445,7 @@ def main() -> int:
         if rt_dir
         else []
     )
+    cache_tmpl = root / "tools/installer/.cache/templates"
     launcher_src = first_existing(
         [d / "harmonios-unsigned.hap" for d in rt_sub_dirs]
         + [
@@ -465,7 +466,7 @@ def main() -> int:
         + [
             root / "ioscache/build/default/outputs/default/ioscache-default-unsigned.hsp",
             root / "ioscache/build/default/outputs/default/ioscache-default-signed.hsp",
-            root / "tools/installer/.cache/templates/ioscache-shell-unsigned.hsp",
+            cache_tmpl / "ioscache-shell-unsigned.hsp",
         ]
     )
     guest_src = (
@@ -474,6 +475,7 @@ def main() -> int:
             + [d / "guest-template-unsigned.hap" for d in rt_sub_dirs]
         )
         or find_newest_guest_source(root)
+        or first_existing([cache_tmpl / "guest-shell-unsigned.hap"])
     )
 
     if not launcher_src or not runtime_src or not guest_src or not ioscache_src:
@@ -532,6 +534,15 @@ def main() -> int:
             drop_exact={"libs/arm64-v8a/libhm_ioscache.so", "ets/sourceMaps.map"},
         )
         audit_package_cleanliness(ioscache_dst, allow_libharmonios=False)
+
+    # Refresh neutral template shell caches only (runtime HAP/HSP are always built fresh).
+    cache_tmpl.mkdir(parents=True, exist_ok=True)
+    for src_p, dst_p in [
+        (guest_dst, cache_tmpl / "guest-shell-unsigned.hap"),
+        (tmpl_out / "ioscache-shell-unsigned.hsp", cache_tmpl / "ioscache-shell-unsigned.hsp"),
+    ]:
+        if src_p.is_file() and src_p.resolve() != dst_p.resolve():
+            shutil.copy2(src_p, dst_p)
 
     runtime_meta_by_name = {
         "harmonios-unsigned.hap": launcher_meta,
