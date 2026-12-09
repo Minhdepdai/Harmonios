@@ -242,6 +242,7 @@ struct GuestSessionState {
     bool displayQueryProbeAttempted = false;
     uint64_t velocitySampleOriginal = 0;
     uint64_t displayLinkCreateOriginal = 0;
+    void *cachedCADisplay = nullptr;
     uint64_t displayLinkAddOriginal = 0;
     uint64_t displayLinkRemoveOriginal = 0;
     uint64_t displayLinkSetPausedOriginal = 0;
@@ -263,6 +264,7 @@ struct GuestSessionState {
         bool addedToMainRunLoop = false;
         bool paused = false;
         bool invalidated = false;
+        bool ownsTarget = false;
         double timestamp = 0.0;
         double targetTimestamp = 0.0;
         double duration = 1.0 / 120.0;

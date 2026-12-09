@@ -663,39 +663,274 @@ double CurrentGuestMediaTime(GuestSessionState &session)
     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
 }
 
+double HookDisplayLinkTimestamp(void *self, void *selector);
+double HookDisplayLinkTargetTimestamp(void *self, void *selector);
+double HookDisplayLinkDuration(void *self, void *selector);
+
+namespace {
+struct HMFrameRateRange { float min, max, pref; };
+
+void HostDLAddToRunLoop(void *self, void *, void *runLoop, void *)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!self) return;
+    GuestSceneCalls calls;
+    void *nsRunLoopCls = calls.getClass("NSRunLoop");
+    void *mainLoop = nsRunLoopCls ? calls.callObject(nsRunLoopCls, "mainRunLoop") : nullptr;
+    if (!mainLoop || !runLoop || runLoop == mainLoop) {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end()) it->second.addedToMainRunLoop = true;
+    }
+}
+
+void HostDLRemoveFromRunLoop(void *self, void *, void *, void *)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+    auto it = session.displayLinks.find(self);
+    if (it != session.displayLinks.end()) it->second.addedToMainRunLoop = false;
+}
+
+void HostDLSetPaused(void *self, void *, bool paused)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!self) return;
+    std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+    auto it = session.displayLinks.find(self);
+    if (it != session.displayLinks.end()) it->second.paused = paused;
+}
+
+bool HostDLIsPaused(void *self, void *)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!self) return true;
+    std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+    auto it = session.displayLinks.find(self);
+    return it == session.displayLinks.end() || it->second.paused;
+}
+
+void HostDLInvalidate(void *self, void *)
+{
+    GuestX18Guard x18Guard;
+    auto &session = CurrentSession();
+    if (!self) return;
+    void *targetToRelease = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(session.displayLinksMutex);
+        auto it = session.displayLinks.find(self);
+        if (it != session.displayLinks.end()) {
+            if (it->second.ownsTarget) targetToRelease = it->second.target;
+            session.displayLinks.erase(it);
+        }
+    }
+    if (targetToRelease) {
+        GuestSceneCalls calls;
+        calls.callObject(targetToRelease, "release");
+    }
+}
+
+void *HostDLInit(void *self, void *) { return self; }
+void HostDLDealloc(void *self, void *sel)
+{
+    HostDLInvalidate(self, sel);
+    using DisposeFn = void *(*)(void *);
+    if (const auto dispose = reinterpret_cast<DisposeFn>(GuestObjcRuntimeSymbol("_object_dispose"))) {
+        dispose(self);
+    }
+}
+double HostDLRate(void *, void *) { return 1.0 / 120.0; }
+long long HostDLOne(void *, void *) { return 1; }
+long long HostDL120(void *, void *) { return 120; }
+unsigned int HostDLZeroU(void *, void *) { return 0; }
+void HostDLNoopPtr(void *, void *, void *) {}
+void HostDLNoopInt(void *, void *, long long) {}
+void HostDLNoopRange(void *, void *, HMFrameRateRange) {}
+HMFrameRateRange HostDLRange(void *, void *) { return {80.0f, 120.0f, 120.0f}; }
+void *HostDLNil(void *, void *) { return nullptr; }
+unsigned int HostDLDisplayId(void *, void *) { return 1; }
+bool HostDLYes(void *, void *) { return true; }
+void *HostDLDisplayName(void *, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("LCD"));
+}
+void *HostDLDisplayUniqueId(void *, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:", const_cast<char *>("org.harmonios.host-display.0"));
+}
+void *EnsureHostCADisplay(GuestSceneCalls &calls)
+{
+    static void *gHostDisplay = nullptr;
+    if (gHostDisplay) return gHostDisplay;
+    void *cls = calls.getClass("HMHostCADisplay");
+    if (!cls) {
+        using AllocPair = void *(*)(void *, const char *, size_t);
+        using AddMethod = bool (*)(void *, void *, void *, const char *);
+        using RegPair = void (*)(void *);
+        const auto allocPair = reinterpret_cast<AllocPair>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+        const auto addMethod = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+        const auto regPair = reinterpret_cast<RegPair>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+        void *superCls = calls.getClass("CADisplay");
+        if (!superCls) superCls = calls.getClass("NSObject");
+        if (!allocPair || !addMethod || !regPair || !superCls) return nullptr;
+        cls = allocPair(superCls, "HMHostCADisplay", 0);
+        if (!cls) return nullptr;
+        auto add = [&](const char *sel, void *fn, const char *types) {
+            addMethod(cls, calls.selector(sel), fn, types);
+        };
+        add("init", reinterpret_cast<void *>(&HostDLInit), "@@:");
+        add("displayId", reinterpret_cast<void *>(&HostDLDisplayId), "I@:");
+        add("seed", reinterpret_cast<void *>(&HostDLDisplayId), "I@:");
+        add("tag", reinterpret_cast<void *>(&HostDLZeroU), "q@:");
+        add("refreshRate", reinterpret_cast<void *>(&HostDLRate), "d@:");
+        add("heartbeatRate", reinterpret_cast<void *>(&HostDLRate), "d@:");
+        add("minimumRefreshDuration", reinterpret_cast<void *>(&HostDLRate), "d@:");
+        add("latency", reinterpret_cast<void *>(&HostDLRate), "d@:");
+        add("isSupported", reinterpret_cast<void *>(&HostDLYes), "B@:");
+        add("isExternal", reinterpret_cast<void *>(&HostDLZeroU), "B@:");
+        add("name", reinterpret_cast<void *>(&HostDLDisplayName), "@@:");
+        add("deviceName", reinterpret_cast<void *>(&HostDLDisplayName), "@@:");
+        add("uniqueId", reinterpret_cast<void *>(&HostDLDisplayUniqueId), "@@:");
+        add("currentMode", reinterpret_cast<void *>(&HostDLNil), "@@:");
+        add("preferredMode", reinterpret_cast<void *>(&HostDLNil), "@@:");
+        add("availableModes", reinterpret_cast<void *>(&HostDLNil), "@@:");
+        regPair(cls);
+    }
+    using CreateInstance = void *(*)(void *, size_t);
+    const auto createInst = reinterpret_cast<CreateInstance>(GuestObjcRuntimeSymbol("_class_createInstance"));
+    void *obj = createInst ? createInst(cls, 0) : calls.callObject(cls, "alloc");
+    gHostDisplay = obj ? calls.callObject(obj, "init") : nullptr;
+    return gHostDisplay;
+}
+void *HostDLDisplay(void *, void *)
+{
+    GuestX18Guard x18Guard;
+    GuestSceneCalls calls;
+    return EnsureHostCADisplay(calls);
+}
+
+void *EnsureHostDisplayLinkClass(GuestSceneCalls &calls)
+{
+    if (void *existing = calls.getClass("HMHostDisplayLink")) return existing;
+    using AllocPair = void *(*)(void *, const char *, size_t);
+    using AddMethod = bool (*)(void *, void *, void *, const char *);
+    using RegPair = void (*)(void *);
+    const auto allocPair = reinterpret_cast<AllocPair>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto addMethod = reinterpret_cast<AddMethod>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto regPair = reinterpret_cast<RegPair>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    void *superCls = calls.getClass("CADisplayLink");
+    if (!superCls) superCls = calls.getClass("NSObject");
+    if (!allocPair || !addMethod || !regPair || !superCls) return nullptr;
+    void *cls = allocPair(superCls, "HMHostDisplayLink", 0);
+    if (!cls) return calls.getClass("HMHostDisplayLink");
+    auto add = [&](const char *sel, void *fn, const char *types) {
+        addMethod(cls, calls.selector(sel), fn, types);
+    };
+    add("init", reinterpret_cast<void *>(&HostDLInit), "@@:");
+    add("dealloc", reinterpret_cast<void *>(&HostDLDealloc), "v@:");
+    add("addToRunLoop:forMode:", reinterpret_cast<void *>(&HostDLAddToRunLoop), "v@:@@");
+    add("removeFromRunLoop:forMode:", reinterpret_cast<void *>(&HostDLRemoveFromRunLoop), "v@:@@");
+    add("setPaused:", reinterpret_cast<void *>(&HostDLSetPaused), "v@:B");
+    add("isPaused", reinterpret_cast<void *>(&HostDLIsPaused), "B@:");
+    add("invalidate", reinterpret_cast<void *>(&HostDLInvalidate), "v@:");
+    add("timestamp", reinterpret_cast<void *>(&HookDisplayLinkTimestamp), "d@:");
+    add("targetTimestamp", reinterpret_cast<void *>(&HookDisplayLinkTargetTimestamp), "d@:");
+    add("duration", reinterpret_cast<void *>(&HookDisplayLinkDuration), "d@:");
+    add("maximumRefreshRate", reinterpret_cast<void *>(&HostDLRate), "d@:");
+    add("heartbeatRate", reinterpret_cast<void *>(&HostDLRate), "d@:");
+    add("frameInterval", reinterpret_cast<void *>(&HostDLOne), "q@:");
+    add("setFrameInterval:", reinterpret_cast<void *>(&HostDLNoopInt), "v@:q");
+    add("preferredFramesPerSecond", reinterpret_cast<void *>(&HostDL120), "q@:");
+    add("setPreferredFramesPerSecond:", reinterpret_cast<void *>(&HostDLNoopInt), "v@:q");
+    add("preferredFrameRateRange", reinterpret_cast<void *>(&HostDLRange), "{CAFrameRateRange=fff}@:");
+    add("setPreferredFrameRateRange:", reinterpret_cast<void *>(&HostDLNoopRange), "v@:{CAFrameRateRange=fff}");
+    add("highFrameRateReason", reinterpret_cast<void *>(&HostDLZeroU), "I@:");
+    add("setHighFrameRateReason:", reinterpret_cast<void *>(&HostDLNoopInt), "v@:I");
+    add("priority", reinterpret_cast<void *>(&HostDLOne), "q@:");
+    add("setPriority:", reinterpret_cast<void *>(&HostDLNoopInt), "v@:q");
+    add("display", reinterpret_cast<void *>(&HostDLDisplay), "@@:");
+    add("setUserInfo:", reinterpret_cast<void *>(&HostDLNoopPtr), "v@:@");
+    add("userInfo", reinterpret_cast<void *>(&HostDLNil), "@@:");
+    regPair(cls);
+    return cls;
+}
+} // namespace
+
 void *GuardDisplayLinkCreate(void *self, void *selector, void *display, void *target, void *targetSel, bool skipsOverrides)
 {
     GuestX18Guard x18Guard;
     auto &session = CurrentSession();
     GuestSceneCalls calls;
-    if (!display) {
+    if (display) {
+        session.cachedCADisplay = display;
+    } else {
         void *caDisplayClass = calls.getClass("CADisplay");
         display = caDisplayClass ? calls.callObject(caDisplayClass, "mainDisplay") : nullptr;
+        if (!display && caDisplayClass && calls.lookup(caDisplayClass, "displays")) {
+            void *displays = calls.callObject(caDisplayClass, "displays");
+            if (displays && calls.callCount(displays, "count") > 0) {
+                display = calls.callObjects(displays, "objectAtIndexedSubscript:", nullptr);
+            }
+        }
+        if (!display) {
+            void *uiScreenCls = calls.getClass("UIScreen");
+            void *mainScreen = uiScreenCls ? calls.callObject(uiScreenCls, "mainScreen") : nullptr;
+            if (mainScreen && calls.lookup(mainScreen, "_display")) {
+                display = calls.callObject(mainScreen, "_display");
+            }
+        }
+        if (!display) {
+            display = session.cachedCADisplay;
+        }
+        if (display) {
+            session.cachedCADisplay = display;
+        }
         static std::atomic<unsigned> nilLogs {0};
         if (nilLogs.fetch_add(1, std::memory_order_relaxed) < 8) {
             const char *targetCls = target ? calls.getClassName(calls.getObjectClass(target)) : "nil";
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
-                "CADisplayLink nil display fallback -> mainDisplay=%{public}p target=%{public}s",
+                "CADisplayLink nil display fallback -> resolved=%{public}p target=%{public}s",
                 display, targetCls ? targetCls : "unknown");
         }
     }
+    const bool isHostDisplay = (display && display == EnsureHostCADisplay(calls));
     const auto original = reinterpret_cast<DisplayLinkCreateFn>(session.displayLinkCreateOriginal);
-    if (!original || !display) return nullptr;
-    void *link = original(self, selector, display, target, targetSel, skipsOverrides);
+    void *link = (original && display && !isHostDisplay)
+        ? original(self, selector, display, target, targetSel, skipsOverrides) : nullptr;
+    bool ownsTarget = false;
+    if (!link && target && targetSel) {
+        void *hostCls = EnsureHostDisplayLinkClass(calls);
+        void *allocLink = hostCls ? calls.callObject(hostCls, "alloc") : nullptr;
+        link = allocLink ? calls.callObject(allocLink, "init") : nullptr;
+        if (link) {
+            calls.callObject(link, "autorelease");
+            calls.callObject(target, "retain");
+            ownsTarget = true;
+        }
+    }
     if (link && target && targetSel) {
         const double now = CurrentGuestMediaTime(session);
         {
             std::lock_guard<std::mutex> lock(session.displayLinksMutex);
             session.displayLinks[link] = GuestSessionState::DisplayLinkEntry {
-                link, target, targetSel, false, false, false, now, now + (1.0 / 120.0), 1.0 / 120.0
+                link, target, targetSel, false, false, false, ownsTarget, now, now + (1.0 / 120.0), 1.0 / 120.0
             };
         }
         static std::atomic<unsigned> createLogs {0};
         if (createLogs.fetch_add(1, std::memory_order_relaxed) < 16) {
             const char *targetCls = calls.getClassName(calls.getObjectClass(target));
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosDisplay",
-                "CADisplayLink created link=%{public}p target=%{public}s sel=%{public}p",
-                link, targetCls ? targetCls : "unknown", targetSel);
+                "CADisplayLink created link=%{public}p hostFallback=%{public}d target=%{public}s sel=%{public}p",
+                link, int(ownsTarget), targetCls ? targetCls : "unknown", targetSel);
         }
     }
     return link;

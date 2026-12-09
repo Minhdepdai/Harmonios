@@ -264,6 +264,9 @@ void GuestSceneCalls::DispatchPendingTouches(void *window, void *application, co
         auto *prevProbe = activeProbe;
         if (sigsetjmp(touchJump, 1) != 0) {
             activeProbe = prevProbe;
+            if (phase == 3 || phase == 4) {
+                CurrentSession().persistentTouch = nullptr;
+            }
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosTouch", "Touch event dispatch caught a signal; recovering");
             continue;
         }
@@ -1466,13 +1469,23 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             uint8_t one = 1;
             hm_guest_copy_out(activeGuest, guestBegin + 0x63f262f8ULL, &one, 1);
 
-            // Connect localContext to window and window.layer:
-            void *localContext = callObject(getClass("CAContext"), "localContext");
+            // Connect localContext to window and window.layer.
+            // Retain localContext before storing directly into UIWindow's
+            // _boundContext ivar: [CAContext localContext] is autoreleased, and
+            // raw hm_guest_copy_out bypasses ARC, which previously left a
+            // dangling pointer after the autorelease pool drained and caused
+            // -[UIWindow _contextId] to crash on every subsequent sendEvent:.
+            void *existingWinCtx = lookup(window, "_boundContext") ? callObject(window, "_boundContext") : nullptr;
+            if (!existingWinCtx && lookup(window, "_context")) existingWinCtx = callObject(window, "_context");
+            void *localContext = existingWinCtx ? existingWinCtx : callObject(getClass("CAContext"), "localContext");
             void *winLayer = callObject(window, "layer");
             if (localContext && winLayer) {
                 callObjects(localContext, "setLayer:", winLayer);
-                uint64_t ctxVal = reinterpret_cast<uint64_t>(localContext);
-                hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(window) + 472, reinterpret_cast<uint8_t *>(&ctxVal), 8);
+                if (!existingWinCtx) {
+                    callObject(localContext, "retain");
+                    uint64_t ctxVal = reinterpret_cast<uint64_t>(localContext);
+                    hm_guest_copy_out(activeGuest, reinterpret_cast<uint64_t>(window) + 472, reinterpret_cast<uint8_t *>(&ctxVal), 8);
+                }
             }
         }
         OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",

@@ -131,6 +131,8 @@ const char preparedImageKey = 0;
 const char preparedImageHashKey = 0;
 const char kOrigFillColorKey = 0;
 const char kLastAppliedFillColorKey = 0;
+const char kOrigMultiplyColorKey = 0;
+const char kLastAppliedMultiplyColorKey = 0;
 const char kPendingColorMatrixKey = 0;
 const char kAppliedColorMatrixHashKey = 0;
 const char kSavedSdfKindKey = 0;
@@ -305,8 +307,9 @@ void ApplyMatrixToPixelsABGR(uint8_t *pixels, size_t width, size_t height, const
     }
 }
 
-void ApplyVibrantMatrixToLayer(GuestSceneCalls &calls, void *layer, const GuestColorMatrix &mat)
+void ApplyVibrantMatrixToLayer(GuestSceneCalls &calls, void *layer, const GuestColorMatrix &mat, int depth = 0)
 {
+    if (!layer || depth > 6) return;
     // 1. CAShapeLayer (e.g. SwiftUI.ColorShapeLayer for SF Symbol shapes):
     //    transform fillColor directly without double-applying across frames.
     if (calls.lookup(layer, "fillColor") && calls.lookup(layer, "setFillColor:")) {
@@ -336,7 +339,53 @@ void ApplyVibrantMatrixToLayer(GuestSceneCalls &calls, void *layer, const GuestC
         return;
     }
 
-    // 2. Bitmap/text drawing layer (e.g. SwiftUI.CGDrawingLayer):
+    // 2. Container layer without own contents (e.g. _UIMultiLayer on UIImageView /
+    //    _UITabButton.Label / navigation bar buttons): propagate the color matrix
+    //    to child leaf layers so stripped container vibrantColorMatrix still tints
+    //    the actual glyph/text sublayers.
+    void *subs = calls.callObject(layer, "sublayers");
+    const unsigned long sc = subs ? calls.callCount(subs, "count") : 0;
+    void *ownContents = calls.callObject(layer, "contents");
+    if (!ownContents && sc > 0) {
+        for (unsigned long i = 0; i < sc && i < 16; ++i) {
+            void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+            if (sub) ApplyVibrantMatrixToLayer(calls, sub, mat, depth + 1);
+        }
+        return;
+    }
+
+    // 3. Leaf layer with contentsMultiplyColor (e.g. template SF Symbols /
+    //    SwiftUI.ImageLayer / UIImageView tint): transform contentsMultiplyColor
+    //    directly without double-applying, which works for CGImage & IOSurface alike.
+    if (calls.lookup(layer, "contentsMultiplyColor") && calls.lookup(layer, "setContentsMultiplyColor:")) {
+        void *curMul = calls.callObject(layer, "contentsMultiplyColor");
+        if (curMul) {
+            void *lastApplied = GetAssociatedObj(layer, &kLastAppliedMultiplyColorKey);
+            void *origMul = GetAssociatedObj(layer, &kOrigMultiplyColorKey);
+            if (!origMul || curMul != lastApplied) {
+                origMul = curMul;
+                SetAssociatedObj(layer, &kOrigMultiplyColorKey, origMul, 1);
+            }
+            float r = 0, g = 0, b = 0, a = 0;
+            if (ReadCGColorRGBA(origMul, r, g, b, a)) {
+                const float *m = mat.m;
+                const float nr = std::clamp(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0f, 1.0f);
+                const float ng = std::clamp(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0f, 1.0f);
+                const float nb = std::clamp(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0f, 1.0f);
+                const float na = std::clamp(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0f, 1.0f);
+                if (void *newCol = CreateSRGBColor(nr, ng, nb, na)) {
+                    WithoutLayerActions actions(calls);
+                    calls.callObjects(layer, "setContentsMultiplyColor:", newCol);
+                    SetAssociatedObj(layer, &kLastAppliedMultiplyColorKey, newCol, 1);
+                    if (const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease")))
+                        rel(newCol);
+                    return;
+                }
+            }
+        }
+    }
+
+    // 4. Bitmap/text drawing layer (e.g. SwiftUI.CGDrawingLayer, UILabel):
     //    store matrix for RasterizeBackingStore to bake once into the cached CGImage.
     const uint64_t matHash = hm_frame_fnv1a_64(reinterpret_cast<const uint8_t *>(&mat), sizeof(mat));
     if (void *existing = GetAssociatedObj(layer, &kPendingColorMatrixKey)) {
@@ -809,6 +858,16 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         // label container. Since CASDFLayer is neutralized, leaving hidesSourceLayer
         // enabled hides all foreground labels in CARenderer!
         if (std::strstr(cls, "PortalLayer") != nullptr || calls.lookup(node, "setHidesSourceLayer:")) {
+            if (void *src = calls.lookup(node, "sourceLayer") ? calls.callObject(node, "sourceLayer") : nullptr) {
+                using GetFlt = float (*)(void *, void *);
+                using SetFlt = void (*)(void *, void *, float);
+                const auto getOp = reinterpret_cast<GetFlt>(calls.lookup(src, "opacity"));
+                const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(src, "setOpacity:"));
+                if (getOp && setOp && getOp(src, calls.selector("opacity")) < 0.05f) {
+                    WithoutLayerActions opAct(calls);
+                    setOp(src, calls.selector("setOpacity:"), 1.0f);
+                }
+            }
             if (calls.lookup(node, "setHidesSourceLayer:"))
                 calls.callObjects(node, "setHidesSourceLayer:", nullptr);
             if (calls.lookup(node, "setSourceLayer:"))
@@ -881,15 +940,41 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         if (!needReorder) {
             void *pSubs = calls.callObject(sdfParent, "sublayers");
             const unsigned long pCnt = pSubs ? calls.callCount(pSubs, "count") : 0;
-            long idxProxy = -1, idxHost = -1;
-            for (unsigned long i = 0; i < pCnt; ++i) {
-                void *it = calls.callObjects(pSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
-                if (it == existingProxy) idxProxy = static_cast<long>(i);
-                else if (it == sdfHost) idxHost = static_cast<long>(i);
-            }
-            if (idxProxy < 0 || idxHost < 0 || idxProxy > idxHost) needReorder = true;
+            void *firstSub = (pCnt > 0)
+                ? calls.callObjects(pSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0)) : nullptr;
+            if (firstSub != existingProxy) needReorder = true;
         }
-        if (!frameDiff && curHidden == wantHidden && !needReorder) return false;
+        bool needGpReorder = false;
+        void *reorderParent = nullptr;
+        void *reorderChild = nullptr;
+        {
+            void *anc = sdfParent;
+            for (int up = 0; up < 3 && anc; ++up) {
+                void *sup = calls.callObject(anc, "superlayer");
+                if (!sup) break;
+                void *supSubs = calls.callObject(sup, "sublayers");
+                const unsigned long supCnt = supSubs ? calls.callCount(supSubs, "count") : 0;
+                if (supCnt >= 2) {
+                    void *firstSupSub = calls.callObjects(supSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(0));
+                    if (firstSupSub && firstSupSub != anc) {
+                        void *fd = calls.callObject(firstSupSub, "delegate");
+                        const char *fdCls = fd ? calls.getClassName(calls.getObjectClass(fd)) : nullptr;
+                        if (fdCls && (std::strstr(fdCls, "GlassInteraction") != nullptr ||
+                                std::strstr(fdCls, "ButtonBar") != nullptr ||
+                                std::strstr(fdCls, "NavigationBarPlatter") != nullptr ||
+                                std::strstr(fdCls, "HostedViewContainer") != nullptr ||
+                                std::strstr(fdCls, "_UIInheritedView") != nullptr)) {
+                            needGpReorder = true;
+                            reorderParent = sup;
+                            reorderChild = anc;
+                            break;
+                        }
+                    }
+                }
+                anc = sup;
+            }
+        }
+        if (!frameDiff && curHidden == wantHidden && !needReorder && !needGpReorder) return false;
         WithoutLayerActions act(calls);
         if (frameDiff) {
             if (const auto setF = reinterpret_cast<SetRect>(calls.lookup(existingProxy, "setFrame:")))
@@ -899,13 +984,20 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
             calls.callObjects(existingProxy, "setHidden:", reinterpret_cast<void *>(wantHidden ? 1 : 0));
         }
         if (needReorder) {
-            if (calls.lookup(sdfParent, "insertSublayer:below:")) {
+            using InsertIdx = void (*)(void *, void *, void *, unsigned);
+            if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:"))) {
+                ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
+            } else if (calls.lookup(sdfParent, "insertSublayer:below:")) {
                 calls.callObjects(sdfParent, "insertSublayer:below:", existingProxy, sdfHost);
-            } else {
-                using InsertIdx = void (*)(void *, void *, void *, unsigned);
-                if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:")))
-                    ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
             }
+        }
+        if (needGpReorder && reorderParent && reorderChild) {
+            using InsertIdx = void (*)(void *, void *, void *, unsigned);
+            using SetDbl = void (*)(void *, void *, double);
+            if (const auto setZ = reinterpret_cast<SetDbl>(calls.lookup(reorderChild, "setZPosition:")))
+                setZ(reorderChild, calls.selector("setZPosition:"), -1.0);
+            if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(reorderParent, "insertSublayer:atIndex:")))
+                ins(reorderParent, calls.selector("insertSublayer:atIndex:"), reorderChild, 0);
         }
         return true;
     };
@@ -949,14 +1041,14 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
         using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
         if (const auto setF = reinterpret_cast<SetRect>(calls.lookup(existingProxy, "setFrame:")))
             setF(existingProxy, calls.selector("setFrame:"), hostFrame);
-        if (calls.lookup(sdfParent, "insertSublayer:below:")) {
+        using InsertIdx = void (*)(void *, void *, void *, unsigned);
+        if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:"))) {
+            ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
+        } else if (calls.lookup(sdfParent, "insertSublayer:below:")) {
             calls.callObjects(sdfParent, "insertSublayer:below:", existingProxy, sdfHost);
-        } else {
-            using InsertIdx = void (*)(void *, void *, void *, unsigned);
-            if (const auto ins = reinterpret_cast<InsertIdx>(calls.lookup(sdfParent, "insertSublayer:atIndex:")))
-                ins(sdfParent, calls.selector("insertSublayer:atIndex:"), existingProxy, 0);
         }
         SetAssociatedObj(sdfHost, &kGlassProxyContainerKey, existingProxy, 1);
+        ensureProxyBehind();
     } else if (calls.callCount(existingProxy, "isHidden") && !hostHidden) {
         calls.callObjects(existingProxy, "setHidden:", nullptr);
     }
@@ -996,6 +1088,35 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     if (layerClass && std::strcmp(layerClass, "SwiftUI.SDFLayer") == 0) {
         SyncGlassProxyForSDFLayer(calls, layer);
         return;
+    }
+
+    // iOS 26 Liquid Glass navigation bar buttons (including the secondary-page
+    // top-left back chevron) are wrapped in a SwiftUI._UIInheritedView whose
+    // opacity is zeroed while an SDFPortalLayer portals them into CASDFLayer.
+    // Because we neutralize CASDFLayer/SDFPortalLayer, restore opacity=1.0 on
+    // any visible SwiftUI._UIInheritedView hosting a UIPlatformGlassInteractionView.
+    if (delegateClass && std::strcmp(delegateClass, "SwiftUI._UIInheritedView") == 0 &&
+            !calls.callCount(layer, "isHidden")) {
+        using GetFlt = float (*)(void *, void *);
+        using SetFlt = void (*)(void *, void *, float);
+        const auto getOp = reinterpret_cast<GetFlt>(calls.lookup(layer, "opacity"));
+        if (getOp && getOp(layer, calls.selector("opacity")) < 0.05f) {
+            if (void *subs = calls.callObject(layer, "sublayers")) {
+                const unsigned long n = calls.callCount(subs, "count");
+                for (unsigned long i = 0; i < n && i < 4; ++i) {
+                    void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    void *sd = sub ? calls.callObject(sub, "delegate") : nullptr;
+                    const char *sdCls = sd ? calls.getClassName(calls.getObjectClass(sd)) : nullptr;
+                    if (sdCls && std::strstr(sdCls, "UIPlatformGlassInteractionView") != nullptr) {
+                        if (const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(layer, "setOpacity:"))) {
+                            WithoutLayerActions opAct(calls);
+                            setOp(layer, calls.selector("setOpacity:"), 1.0f);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     // 2. Standalone CASDFLayer outside SwiftUI.SDFLayer (e.g. UIKit glass chrome):
@@ -2221,7 +2342,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
             const char *contentsClass = calls.getClassName(contentsObjClass);
             tinted = contentsClass && !std::strcmp(contentsClass, "CATintedImage");
         }
-        if (!tinted) return true;
+        if (!tinted && !(hasPendingMat && pendingMatUnapplied)) return true;
     }
     using Rect = hm::graphics::CGRect;
     using GetRect = Rect (*)(void *, void *);
@@ -4082,10 +4203,16 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             PrepareCompatibleLayer(*this, current, layerClass, delegateClass);
             if (delegateClass && (std::strcmp(delegateClass, "_UIBackButtonMaskView") == 0 ||
                     std::strstr(delegateClass, "DestOutView") != nullptr)) {
+                WithoutLayerActions actions(*this);
                 if (callObject(current, "compositingFilter"))
                     callObjects(current, "setCompositingFilter:", nullptr);
                 if (!callCount(current, "isHidden"))
                     callObjects(current, "setHidden:", reinterpret_cast<void *>(1));
+                using SetFloat = void (*)(void *, void *, float);
+                if (const auto setOp = reinterpret_cast<SetFloat>(lookup(current, "setOpacity:")))
+                    setOp(current, selector("setOpacity:"), 0.0f);
+                if (callObject(current, "backgroundColor"))
+                    callObjects(current, "setBackgroundColor:", nullptr);
             }
         }
         // Text retrieval is only used by the rate-limited backing store audit.

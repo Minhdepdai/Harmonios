@@ -1,3 +1,23 @@
+### 2026-12-09 修复 Feather / TodoList 液态玻璃渲染、二级页返回箭头缺失与触摸/动画卡死（MRT-AL10）
+
+针对 iOS 26 液态玻璃应用（Feather 2.9.0 与 ToDoList 2.0.3）实测暴露的四项渲染与卡死根因完成修复，并在 MRT-AL10（`10.0.0.140:37269`）逐项真机验收（`hmruntime-default-signed.hsp` SHA-256 `17fe901aecec...`）：
+1. **液态玻璃 `_UIMultiLayer` 色彩矩阵传递与首帧黑椭圆修复（`native/platform/execution_probe/scene_refresh.cpp`）**：
+   - 根因：iOS 26 液态玻璃按钮与 TabBar 图标使用 `_UIMultiLayer` 容器（`contents == nil`、子图层持有位图或 `contentsMultiplyColor`），原 `ApplyVibrantMatrixToLayer` 仅作用在自身导致浅色背景下图标变白不可见；同时 `DestOutView` / `_UIBackButtonMaskView` 首帧隐式动画残影形成纯黑椭圆。
+   - 修复：`ApplyVibrantMatrixToLayer` 递归向子图层传播 `vibrantColorMatrix` / `colorMatrix`，原地变换 `contentsMultiplyColor`（记录原始色防重复叠乘）并在 `RasterizeBackingStore` 移除对未应用矩阵的提前跳过；在 `displayTree` 内用 `WithoutLayerActions` 彻底隐藏 `DestOutView` / `_UIBackButtonMaskView`。
+   - 真机验证：Feather 首页零黑椭圆，右上角 `+` 与底部悬浮液态玻璃 TabBar（`Sources` / `Library` / `Settings`）图标与折射背景清晰正常（[feather_v3_home.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/feather_v3_home.jpeg)、[feather_v3_sub.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/feather_v3_sub.jpeg)）。
+2. **修复全液态玻璃应用二级页面左上角 `<` 返回箭头缺失（`native/platform/execution_probe/scene_refresh.cpp`）**：
+   - 根因：iOS 26 导航栏二级页返回按钮将 `UIPlatformGlassInteractionView`（含 `<` 图标）包裹在 `SwiftUI._UIInheritedView` 中并将其 `opacity` 置为 `0.0`，改由 `SwiftUI.SDFLayer` 内的 `SDFPortalLayer`（`CAPortalLayer`）合成到 `CASDFLayer` 中；我们中和 `CASDFLayer`/`SDFPortalLayer` 后，源 `SwiftUI._UIInheritedView` 仍停留在 `opacity = 0.0`（且 `NavigationBarPlatterContainer_v2` 排在 `_UINavigationBarHostedViewContainer` 之上），导致左上角只剩空白玻璃圆胶囊。
+   - 修复：在 `SyncGlassProxyForSDFLayer` 解除 `SDFPortalLayer` 前恢复其 `sourceLayer` 的 `opacity = 1.0`，并在 `PrepareCompatibleLayer` 兜底恢复托管 `UIPlatformGlassInteractionView` 的可见 `SwiftUI._UIInheritedView` 不透明度；同时将玻璃代理容器置底至 `_UINavigationBarHostedViewContainer` 之下（`index 0` + `zPosition = -1.0`）。
+   - 真机验证：ToDoList `Settings → Theme` 二级页左上角清晰呈现纯黑 `<` 返回箭头，点击正常返回 `Settings`（[todo_theme_chevron.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/todo_theme_chevron.jpeg)、[todo_back_ok.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/todo_back_ok.jpeg)）。
+3. **修复 `UIWindow->_boundContext` 悬空指针导致触摸彻底卡死（`native/platform/execution_probe/scene_render.cpp`）**：
+   - 根因：场景初始化向 `window + 472` 裸写 `[CAContext localContext]`（autoreleased）绕过了 ARC 持有；自动释放池清空后 `CAContext` 被释放并被 `_UICustomTraitStorage` 复用，导致后续每次 `sendEvent:` → `-[UIWindow _contextId]` 抛出 `NSInvalidArgumentException: -[_UICustomTraitStorage contextId]` 并触发 `siglongjmp` 丢弃所有触摸。
+   - 修复：优先复用已有 `_boundContext` / `_context`，否则在写入前显式 `retain` `localContext`；同时在 `DispatchPendingTouches` 信号恢复路径对 `phase == 3 || phase == 4` 清理 `persistentTouch`。
+   - 真机验证：Feather 与 ToDoList 连续切换 Tab、滚动列表、进入二级页与返回全程零 `ObserveSceneException`、零 `Touch event dispatch caught a signal`。
+4. **修复 `CADisplay == nil` 时 `CADisplayLink` 返回 `nil` 导致 ToDoList 引导页与滚动/动画卡死（`native/platform/execution_probe/scene_events.cpp`、`session_state.h`）**：
+   - 根因：ToDoList 启动时 `QuartzCore registry displays=0`，`GuardDisplayLinkCreate` 在 `CADisplay` 为空时直接返回 `nil`，导致 `UIAnimatorScreenLink`、`SwiftUI.ViewGraphDisplayLink` 与 `PagingCollectionView`（`UIScrollView` 分页回弹）全部无法驱动，点击 `Continue`/`Skip` 或滑动后界面永久卡在半途。
+   - 修复：动态注册 `CADisplayLink` 子类 `HMHostDisplayLink` 与 `CADisplay` 单例 `HMHostCADisplay`（经 `_class_createInstance` 分配并绕过 QuartzCore 原生构造器），由宿主机 120Hz VSync 驱动器统一回调。
+   - 真机验证：ToDoList 流畅完成三页引导（`Continue` → `Skip` → `Get Started`），进入主界面并验证 TabBar（`Inbox` / `Today` / `Upcoming` / `Settings` / `Search`）、`+` 新建弹窗下滑关闭及 `Settings → Theme` 往返全程流畅无卡死（[todo_home_ok.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/todo_home_ok.jpeg)、[todo_settings.jpeg](file:///Users/oboard/Development/Harmonios/artifacts/todo_settings.jpeg)）。
+
 ### 2026-12-09 补齐 iOS ICU 数据包与宿主机 V8 JSVM 线程隔离，Filza 收藏/文本编辑器全链路修通（MRT-AL10）
 
 针对 Filza 深度巡检暴露的三处崩溃根因完成彻底修复并在 MRT-AL10 逐项真机验收：
