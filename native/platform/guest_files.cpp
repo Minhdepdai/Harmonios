@@ -1,6 +1,7 @@
 #include "guest_files.h"
 #include "cache_image.h"
 #include "darwin_errno.h"
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -339,12 +340,28 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
 void FillDarwinStat(const struct stat &info, uint8_t *output)
 {
     std::memset(output, 0, 144);
+    uint16_t mode = static_cast<uint16_t>(info.st_mode);
+    const uid_t hostUid = getuid();
+    const gid_t hostGid = getgid();
+    const bool ownedByHostApp = (info.st_uid == hostUid);
+    // Align HarmonyOS app-owned files (uid 2002xxxx, mode 0660) with Darwin's
+    // sandbox uid/gid (501/501) and world-readable bundle permissions (0644/0755),
+    // so guest permission checks (e.g. std::filesystem::status / st_uid == getuid())
+    // treat extracted bundle/data files as readable.
+    if (ownedByHostApp && (mode & 0400)) {
+        mode |= 0044;
+        if (S_ISDIR(info.st_mode) && (mode & 0100)) {
+            mode |= 0011;
+        }
+    }
+    const uint32_t darwinUid = ownedByHostApp ? 2000U : static_cast<uint32_t>(info.st_uid);
+    const uint32_t darwinGid = (info.st_gid == hostGid) ? 2000U : static_cast<uint32_t>(info.st_gid);
     Store<uint32_t>(output, 0, static_cast<uint32_t>(info.st_dev));
-    Store<uint16_t>(output, 4, static_cast<uint16_t>(info.st_mode));
+    Store<uint16_t>(output, 4, mode);
     Store<uint16_t>(output, 6, static_cast<uint16_t>(info.st_nlink));
     Store<uint64_t>(output, 8, static_cast<uint64_t>(info.st_ino));
-    Store<uint32_t>(output, 16, static_cast<uint32_t>(info.st_uid));
-    Store<uint32_t>(output, 20, static_cast<uint32_t>(info.st_gid));
+    Store<uint32_t>(output, 16, darwinUid);
+    Store<uint32_t>(output, 20, darwinGid);
     Store<uint32_t>(output, 24, static_cast<uint32_t>(info.st_rdev));
     // OHOS uses 64-bit seconds. Nanoseconds remain zero unless its stat ABI
     // provides a portable field across every supported host.
@@ -398,13 +415,25 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
                 "[data-open-err] %{public}s flags=0x%{public}x mode=0%{public}o -> err=%{public}u",
                 path, flags, mode, openErr);
 #endif
+        } else if (openErr && (std::strstr(path, "prop") || std::strstr(path, "res_output"))) {
+#if defined(__OHOS__)
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                "[data-open-miss] %{public}s flags=0x%{public}x -> err=%{public}u",
+                path, flags, openErr);
+#endif
         }
         return openErr;
     }
     // O_CLOEXEC, O_CLOFORK, O_NOFOLLOW_ANY, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK,
     // O_EVTONLY, O_NOCTTY, O_DSYNC and advisory lock flags are compatible with
     // this read-only, confined mount.
-    if (flags & ~0x29528134U) return 45;
+    if (flags & ~0x29528134U) {
+#if defined(__OHOS__)
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+            "[ro-open-reject] %{public}s flags=0x%{public}x", path, flags);
+#endif
+        return 45;
+    }
     int nativeFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
     if (flags & 0x00100000U) nativeFlags |= O_DIRECTORY;
     int fd = -1;
@@ -641,21 +670,64 @@ extern "C" uint32_t hm_guest_read_directory(const void *, int32_t descriptor,
     *position = base;
     return 0;
 #else
-    const off_t base = lseek(descriptor, 0, SEEK_CUR);
-    if (base < 0) return DarwinError(errno);
+    const off_t rawBase = lseek(descriptor, 0, SEEK_CUR);
+    const int64_t base = rawBase < 0 ? 0 : static_cast<int64_t>(rawBase);
     // Trap callbacks can execute on the host's small alternate signal stack.
     // Keep directory scratch storage off that stack, as in the Rust caller.
-    constexpr size_t inputSize = 4096;
+    // Cap getdents64 inputSize so Darwin dirent64 expansion (~4/3x worst case)
+    // fits within `size` without needing lseek(cookie) — F2FS directory hash
+    // cookies can have bit 63 set, causing lseek(SEEK_SET) to fail with EINVAL.
+    const size_t inputSize = std::min<size_t>(std::max<size_t>((size * 2) / 3, 256), 2048);
     std::unique_ptr<uint8_t[]> input(new (std::nothrow) uint8_t[inputSize]);
     if (!input) return 12; // Darwin ENOMEM
     const long result = syscall(SYS_getdents64, descriptor, input.get(), inputSize);
     if (result < 0) return DarwinError(errno);
     int64_t cookie = base;
-    const uint32_t error = hm_convert_linux_dirents(input.get(), static_cast<size_t>(result),
-        output, size, count, &cookie);
-    // Conversion can expand records. Rewind to the last emitted entry so the
-    // next guest read resumes without silently dropping any directory names.
-    if (lseek(descriptor, error ? base : cookie, SEEK_SET) < 0) return DarwinError(errno);
+    size_t consumed = 0;
+    uint32_t error = 0;
+    *count = 0;
+    for (size_t at = 0; at < static_cast<size_t>(result);) {
+        if (static_cast<size_t>(result) - at < 20) { error = 5; break; }
+        uint16_t length;
+        std::memcpy(&length, input.get() + at + 16, 2);
+        if (length < 20 || length > static_cast<size_t>(result) - at) { error = 5; break; }
+        const auto *name = input.get() + at + 19;
+        const auto *end = static_cast<const uint8_t *>(std::memchr(name, 0, length - 19));
+        if (!end || end - name > 1023) { error = 5; break; }
+        const size_t nameSize = end - name;
+        const size_t recordSize = (25 + nameSize + 7) & ~size_t(7);
+        if (recordSize > size - *count) {
+            if (!*count) error = 22;
+            break;
+        }
+        uint64_t inode;
+        int64_t next;
+        std::memcpy(&inode, input.get() + at, 8);
+        std::memcpy(&next, input.get() + at + 8, 8);
+        uint8_t *entry = output + *count;
+        std::memset(entry, 0, recordSize);
+        Store<uint64_t>(entry, 0, inode);
+        Store<int64_t>(entry, 8, next);
+        Store<uint16_t>(entry, 16, static_cast<uint16_t>(recordSize));
+        Store<uint16_t>(entry, 18, static_cast<uint16_t>(nameSize));
+        entry[20] = input.get()[at + 18];
+        std::memcpy(entry + 21, name, nameSize);
+        cookie = next;
+        *count += recordSize;
+        at += length;
+        consumed = at;
+    }
+    if (error || consumed < static_cast<size_t>(result)) {
+        const off_t target = static_cast<off_t>(error ? base : cookie);
+        if (lseek(descriptor, target, SEEK_SET) < 0) {
+#if defined(__OHOS__)
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
+                "[readdir-lseek-err] fd=%{public}d target=%{public}lld consumed=%{public}zu/%{public}ld errno=%{public}d",
+                descriptor, (long long)target, consumed, result, errno);
+#endif
+            if (error) return error;
+        }
+    }
     *position = base;
     return error;
 #endif

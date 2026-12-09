@@ -521,7 +521,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             )
     ) || (id == 3600 && process.thread_objects.contains(remote))
         || (id == 3458 && process.ports.has_receive(remote))
-        || (matches!(id, 3616 | 3617 | 3618)
+        || (matches!(id, 3612 | 3616 | 3617 | 3618)
             && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
         || (id == 1000 && known_clock != 0 && remote == known_clock)
         || (id == 2877 && known_io_main != 0 && remote == known_io_main)

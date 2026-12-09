@@ -1542,6 +1542,38 @@ impl Process {
             Syscall::Issetugid | Syscall::WorkqOpen => self.complete_bsd_ok(frame, 0),
             Syscall::Getpid => self.complete_bsd_ok(frame, u64::from(self.pid)),
             Syscall::Getppid => self.complete_bsd_ok(frame, u64::from(self.parent_pid)),
+            Syscall::Getrlimit => {
+                // Darwin getrlimit(resource | _RLIMIT_POSIX_FLAG, struct rlimit *rlp).
+                // libsystem_c fopen() queries RLIMIT_NOFILE (8 | 0x1000) before open().
+                let Some(copy_out) = self.copy_out else {
+                    return self.complete_unsupported(frame, syscall.raw());
+                };
+                let resource = (frame.arguments[0] as u32) & 0xFF;
+                if resource > 8 {
+                    return self.complete_bsd_errno(frame, Errno::Einval);
+                }
+                let out_ptr = frame.arguments[1];
+                if out_ptr == 0 {
+                    return self.complete_bsd_errno(frame, Errno::Efault);
+                }
+                const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
+                let (cur, max): (u64, u64) = match resource {
+                    3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
+                    4 => (0, 0),                              // RLIMIT_CORE
+                    8 => (10240, 10240),                      // RLIMIT_NOFILE
+                    _ => (RLIM_INFINITY, RLIM_INFINITY),
+                };
+                let mut buf = [0u8; 16];
+                buf[0..8].copy_from_slice(&cur.to_le_bytes());
+                buf[8..16].copy_from_slice(&max.to_le_bytes());
+                let err = unsafe { copy_out(self.host_context, out_ptr, buf.as_ptr(), buf.len()) };
+                if err != 0 {
+                    self.complete_bsd_errno(frame, Errno::Efault)
+                } else {
+                    self.complete_bsd_ok(frame, 0)
+                }
+            }
+            Syscall::Setrlimit => self.complete_bsd_ok(frame, 0),
             Syscall::ThreadSelfid => self.complete_bsd_ok(frame, threads::id(self)),
             Syscall::Gettid => self.dispatch_gettid(frame),
 

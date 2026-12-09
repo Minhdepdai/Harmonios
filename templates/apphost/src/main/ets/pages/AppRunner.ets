@@ -6,7 +6,7 @@ import { systemShare } from '@kit.ShareKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { uiMaterial } from '@kit.ArkUI';
+import { uiMaterial, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import inputMethod from '@ohos.inputMethod';
 import { BenchmarkTrace } from '../BenchmarkTrace';
@@ -117,6 +117,8 @@ interface ManagedGuestStateSnapshot {
   crashLogPath?: string;
   crashExceptionName?: string;
   crashExceptionReason?: string;
+  statusBarHidden?: number;
+  statusBarStyle?: number;
 }
 
 interface StagingMarker {
@@ -482,6 +484,8 @@ struct AppRunner {
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
   private managedStateLogTicks: number = 0;
+  private lastStatusBarHidden: number = -1;
+  private lastStatusBarStyle: number = -1;
   private crashHandled: boolean = false;
   private textFocusTimer: number = -1;
   private webViewTimer: number = -1;
@@ -699,10 +703,40 @@ struct AppRunner {
     }
     try {
       const snapshot = JSON.parse(rawState) as ManagedGuestStateSnapshot;
+      this.syncGuestStatusBar(snapshot.statusBarHidden, snapshot.statusBarStyle);
       if (snapshot.finished && !snapshot.stopRequested) {
         this.handleGuestCrash(rawState, snapshot);
       }
     } catch (_) {}
+  }
+
+  private syncGuestStatusBar(hidden?: number, style?: number): void {
+    const nextHidden = (typeof hidden === 'number' && hidden >= 0) ? hidden : this.lastStatusBarHidden;
+    const nextStyle = (typeof style === 'number' && style >= 0) ? style : this.lastStatusBarStyle;
+    const hiddenChanged = nextHidden !== this.lastStatusBarHidden && nextHidden >= 0;
+    const styleChanged = nextStyle !== this.lastStatusBarStyle && nextStyle >= 0;
+    if (!hiddenChanged && !styleChanged) return;
+    this.lastStatusBarHidden = nextHidden;
+    this.lastStatusBarStyle = nextStyle;
+    const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!hostContext) return;
+    const contentColor = nextStyle === 1 ? '#FFFFFF' :
+      (nextStyle === 3 ? '#000000' : (this.guestInterfaceStyle === 2 ? '#FFFFFF' : '#000000'));
+    window.getLastWindow(hostContext).then((win: window.Window) => {
+      if (hiddenChanged) {
+        const bars: Array<'status' | 'navigation'> = nextHidden === 1 ? ['navigation'] : ['status', 'navigation'];
+        win.setWindowSystemBarEnable(bars).catch(() => {});
+      }
+      if (styleChanged || (hiddenChanged && nextHidden === 0)) {
+        win.setWindowSystemBarProperties({
+          statusBarColor: '#00000000',
+          statusBarContentColor: contentColor
+        }).catch(() => {});
+      }
+      hilog.info(0x484d, 'AppRunner',
+        'Synced iOS status bar hidden=%{public}d style=%{public}d color=%{public}s',
+        nextHidden, nextStyle, contentColor);
+    }).catch(() => {});
   }
 
   aboutToDisappear(): void {

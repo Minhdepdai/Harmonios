@@ -1,3 +1,21 @@
+### 2026-12-09 接入 HarmonyOS 原生 OpenGL ES（EGL + GLESv3）跑通 Candy Crush Saga 并对齐 iOS 状态栏显隐与颜色（MRT-AL10）
+
+对照华为 HarmonyOS NDK 官方 OpenGL ES 文档（`libEGL.so` + `libGLESv3.so`）完成硬件 OpenGL ES 桥接，并在 MRT-AL10（`10.0.0.140:37269`）上完成 Candy Crush Saga 1.322.0 与 iOS 状态栏同步验收（`hmruntime-default-signed.hsp` SHA-256 `89e4a57864fe...`）：
+1. **HarmonyOS 硬件 OpenGL ES 桥接（`native/platform/execution_probe/kits/opengles/opengles_kit.cpp`）**：
+   - 通过 `dlopen("libEGL.so")` + `dlopen("libGLESv3.so")` 初始化宿主机 `EGL 1.4` / `HUAWEI Maleoon 920C OpenGL ES 3.2`（141/141 GLES 符号解析），对客体 Mach-O `__got`/`__la_symbol_ptr`/`__auth_got` 进行 `GuestX18Guard` 强类型 thunk 补丁（`candycrushsaga` 命中 76/76 入口）。
+   - `EAGLContext` 映射至真实 `EGLContext`；`GLKView` 按真实 `contentScaleFactor`/`UIScreen.scale`（3.5× → `1272×2860`）创建离屏 FBO（`GL_RGBA8` + `GL_DEPTH24_STENCIL8`，`status=0x8CD5`），经 `glReadPixels` 直接包装 `CGImage`（`kCGImageAlphaNoneSkipLast`）写入 `GLKView.layer.contents` 送交 CoreAnimation/Vulkan 合成呈现（避免多余行翻转与 14 MB/帧拷贝）。
+2. **修复 Candy Crush Saga 启动与运行时阻塞（`runtime/src/darwin.rs`、`abi.rs`、`ipc.rs`、`thread_act.rs`、`guest_files.cpp`、`foundation_kit.cpp`、`webkit_bridge.cpp`）**：
+   - 实现 Mach MIG `thread_info`（`id=3612`，`THREAD_BASIC_INFO` 80B `LargeBuffer` 响应），解决 `SIGTRAP(5)`；
+   - 实现 Darwin `getrlimit`（`194`，含 `RLIMIT_NOFILE | _RLIMIT_POSIX_FLAG = 0x1008`）与 `setrlimit`（`195`），修复 `libsystem_c.dylib` `fopen()` 调用 `open()` 前因 `ENOSYS` 直接返回 `NULL` 导致 `res_output` 配置与 `package.manifest`/`socialproperties_live.prop` 全部无法加载的问题；
+   - 修复 `hm_guest_read_directory` 在 F2FS 大目录上 `lseek(cookie)` 风险、`FillDarwinStat` 对齐 Darwin 沙箱 `uid/gid=2000` 与可读权限、`NSFileManager` `contentsOfDirectoryAtURL:`/`enumeratorAtURL:` 兜底、`WKWebView._userAgent` 空 `_page` 防护以及 `ATTrackingManager` 授权回调钩子。
+3. **对齐 iOS 状态栏显示/隐藏与内容颜色（`session_state.h`、`scene_refresh.cpp`、`guest_registry.cpp`、`templates/apphost/.../AppRunner.ets`、`harmonios/.../AppRunner.ets`）**：
+   - 在 `RefreshEstablishedWindow` 周期采样活动 `UIViewController` 链（`presentedViewController` → `childViewControllerForStatusBarHidden/Style` / `topViewController` / `selectedViewController`）的 `prefersStatusBarHidden` / `preferredStatusBarStyle`、`traitCollection.userInterfaceStyle`、`UIApplication` 与 `Info.plist`（`UIStatusBarHidden` / `UIStatusBarStyle` / `UIViewControllerBasedStatusBarAppearance`），经 `ManagedGuestState` 透传至 ArkTS。
+   - `AppRunner.ets` 监听变化并调用 `window.getLastWindow` → `setWindowSystemBarEnable` 与 `setWindowSystemBarProperties({ statusBarColor: '#00000000', statusBarContentColor })`。
+4. **真机与回归验证**：
+   - Candy Crush Saga：在 MRT-AL10 上全屏无状态栏（`statusBarHidden=1`，`SCBStatusBarView: Hide status bar`）以原生 `1272×2860` 正向清晰渲染 King 启动页、Loading 页、主标题页（`Play` / `Retrieve My Progress` / 角色动画）及 `Settings` 设置页（点击左下角齿轮正常打开设置、点右上角 `X` 正常关闭、点击 `Play` 有按下态反馈），连续运行超 19,000 帧无崩溃（注：点击 `Play` 进入关卡地图仍停留在主标题页，后续需继续排查游戏内网络/同意弹窗流转）。
+   - Feather 2.9.0：`StatusBar guest=1000 hidden=0 style=3 vcBased=1 plistHidden=0`，浅色界面下状态栏正常显示且为深色图标/文字。
+   - 单元测试与渲染检查：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 修复 Feather / TodoList 液态玻璃渲染、二级页返回箭头缺失与触摸/动画卡死（MRT-AL10）
 
 针对 iOS 26 液态玻璃应用（Feather 2.9.0 与 ToDoList 2.0.3）实测暴露的四项渲染与卡死根因完成修复，并在 MRT-AL10（`10.0.0.140:37269`）逐项真机验收（`hmruntime-default-signed.hsp` SHA-256 `17fe901aecec...`）：
@@ -139,10 +157,10 @@
 4. **验证证据与交付产物**：
    - **真实 iOS 27.0 (`24A437`) IPSW 全链路端到端实测**（`real_ipsw_end_to_end_extract_and_build_ioscache --release`）：零报错产出 `libhm_ioscache.so`（2.31 GB，实测 `.dynsym` 导出 `hm_ios_cache_pac_mode = 1`）与 `cache-data.pack`（2.17 GB）；
    - **MRT-AL10（`10.0.0.140:37269`）真机安装、RootFS 全量字体/SFSymbols 推送与客态冷启动实测**（`real_device_setup_and_verify --release`）：修复前准确报 `dev-resources=false`，执行后提取 89 项资源（0 missing）并推送 745 个新文件至手机沙箱，修复后 `dev-resources=true, verified=true`；冷启动 `guest_calculator_00f4e2fd`（`Guest_8c84833eAbility`）实测 `appExecuted=true, crashed=false, running=true, validFrameCount=4, scenePaints=4, scenePaintFailures=0, retainedFrameBytes=14551680`；
-   - **真实 `arm64e` IPA 转换实测**（`repacks_real_arm64e_calculator_ui_ipa --release`）：`Calculator_UI.ipa` 成功重打包为 `guest_calc_f8e2e425`（35.1 MB）；
-   - Rust 单元测试：`tools/converter --lib` 与 `harmonios-installer-native`（14 passed，含多路径 `parses_remote_ls_exists_without_false_positives`、Windows 盘符 URI、`df -k` 空间解析测试）全通过；前端 `nsh check` 通过、`nsh test` 全通过；
-   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `69a9e724f73c640f4947ba0dd82badeccf2a465ea66bce9e1cbfcd2c1c79a56d`）；
-   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 16 文件通过，SHA-256 `da49261f582b586babbf354fb8a3ff758e3648c8d67401a47bed1e7b91fe6386`）。
+   - **真实 `arm64e` 与 iOS 12 `@rpath/libswift*.dylib` IPA 转换实测**：`repacks_real_arm64e_calculator_ui_ipa --release`（`Calculator_UI.ipa` → `guest_calc_f8e2e425`，35.1 MB）与 `repacks_real_candy_crush_ipa --release`（`CandyCrush64BIT12.2.ipa` → `guest_cand_bff93d8c`，124.3 MB 纯 Rust ELF）均通过；
+   - Rust 单元测试：`tools/converter --lib`（含 `verifies_ipsw_integrity_and_detects_corrupted_rootfs`）与 `harmonios-installer-native`（14 passed，含多路径 `parses_remote_ls_exists_without_false_positives`、Windows 盘符 URI、`df -k` 空间解析测试）全通过；前端 `nsh check` 通过、`nsh test` 全通过（15 passed）；
+   - macOS arm64 安装包：`tools/installer/dist/macos/Harmonios-Installer-0.2.0-macos-arm64.dmg`（36 MB，`codesign --verify --deep --strict` 通过，SHA-256 `b77fce3b347fbf8037c28dae3203c448880804df8521797388fc13ff47c3f8bd`）；
+   - Windows x64 便携包：`tools/installer/dist/windows/Harmonios-Installer-0.2.0-windows-x64.zip`（33 MB，`unzip -t` 校验 16 文件通过，SHA-256 `9619b77b4cbfb5ae5b0c373c7a3a244bd9b6b7475902b4ef40f7fbfda8cd0503`）。
 
 ### 2026-12-08 Packing List 列表滚动高帧率迭代优化（41–61 FPS → 84–116 FPS，120Hz LTPO VSync 全链路打通）
 

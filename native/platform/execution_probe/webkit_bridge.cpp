@@ -791,6 +791,20 @@ void *HookWKWebViewGetUserAgent(void *self, void *)
     return GetAssoc(self, &kWKUserAgentKey);
 }
 
+void *HookWKWebViewPrivateUserAgent(void *self, void *)
+{
+    GuestX18Guard x18Guard;
+    if (void *custom = GetAssoc(self, &kWKUserAgentKey)) {
+        return custom;
+    }
+    GuestSceneCalls calls;
+    if (void *strCls = calls.getClass("NSString")) {
+        return calls.callObjects(strCls, "stringWithUTF8String:",
+            const_cast<char *>("Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"));
+    }
+    return nullptr;
+}
+
 void HookWKWebViewSetUserAgent(void *self, void *, void *ua)
 {
     GuestX18Guard x18Guard;
@@ -1187,6 +1201,9 @@ void EnsureWebKitBridgeInstalled(GuestSceneCalls &calls)
     ReplaceMethod(calls, wkCls, "setUIDelegate:", reinterpret_cast<void *>(&HookWKWebViewSetUIDelegate));
     ReplaceMethod(calls, wkCls, "customUserAgent", reinterpret_cast<void *>(&HookWKWebViewGetUserAgent));
     ReplaceMethod(calls, wkCls, "setCustomUserAgent:", reinterpret_cast<void *>(&HookWKWebViewSetUserAgent));
+    ReplaceMethod(calls, wkCls, "_userAgent", reinterpret_cast<void *>(&HookWKWebViewPrivateUserAgent));
+    ReplaceMethod(calls, wkCls, "_customUserAgent", reinterpret_cast<void *>(&HookWKWebViewGetUserAgent));
+    ReplaceMethod(calls, wkCls, "_setCustomUserAgent:", reinterpret_cast<void *>(&HookWKWebViewSetUserAgent));
     ReplaceMethod(calls, wkCls, "allowsBackForwardNavigationGestures", reinterpret_cast<void *>(&HookWKWebViewBoolFalse));
     ReplaceMethod(calls, wkCls, "setAllowsBackForwardNavigationGestures:", reinterpret_cast<void *>(&HookWKWebViewSetBoolNoop));
     ReplaceMethod(calls, wkCls, "allowsLinkPreview", reinterpret_cast<void *>(&HookWKWebViewBoolFalse));

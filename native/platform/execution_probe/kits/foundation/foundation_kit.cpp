@@ -16,7 +16,9 @@ bool gUserDefaultsInstalled = false;
 bool gFileCoordInstalled = false;
 bool gProvisioningInstalled = false;
 bool gFileManagerDirUrlInstalled = false;
+bool gAttInstalled = false;
 void *gOrigContentsOfDirAtUrl = nullptr;
+void *gOrigEnumeratorAtUrl = nullptr;
 
 void *gOrigUserDefaultsObjectForKey = nullptr;
 void *gOrigUserDefaultsSetObjectForKey = nullptr;
@@ -657,12 +659,15 @@ void *HookContentsOfDirectoryAtURL(
         result = orig(self, cmd, url, keys, mask, &origErr);
     }
     if (result) {
-        if (errorOut) *errorOut = nullptr;
-        return result;
+        GuestSceneCalls calls;
+        if (calls.callCount(result, "count") > 0) {
+            if (errorOut) *errorOut = nullptr;
+            return result;
+        }
     }
     // Fallback when CFURLEnumerator's getattrlistbulk/fgetattrlist returns ENOTSUP
-    // on a real readable directory: enumerate via contentsOfDirectoryAtPath:error:
-    // and wrap each child name into a file URL.
+    // (producing nil or an empty array) on a real readable directory: enumerate via
+    // contentsOfDirectoryAtPath:error: and wrap each child name into a file URL.
     if (url) {
         GuestSceneCalls calls;
         void *path = calls.lookup(url, "path") ? calls.callObject(url, "path") : nullptr;
@@ -697,8 +702,86 @@ void *HookContentsOfDirectoryAtURL(
             }
         }
     }
+    if (result) {
+        if (errorOut) *errorOut = nullptr;
+        return result;
+    }
     if (errorOut) *errorOut = origErr;
     return nullptr;
+}
+
+void *HookEnumeratorAtURL(
+    void *self, void *cmd, void *url, void *keys, uint64_t mask, void *errorHandler)
+{
+    GuestX18Guard guard;
+    if (url) {
+        GuestSceneCalls calls;
+        void *rootPath = calls.lookup(url, "path") ? calls.callObject(url, "path") : nullptr;
+        void *dirPathImp = rootPath ? calls.lookup(self, "contentsOfDirectoryAtPath:error:") : nullptr;
+        void *arrCls = calls.getClass("NSMutableArray");
+        void *outArr = (dirPathImp && arrCls)
+            ? calls.callObject(calls.callObject(arrCls, "alloc"), "init") : nullptr;
+        if (outArr) {
+            using DirPathFn = void *(*)(void *, void *, void *, void **);
+            auto dirPathFn = reinterpret_cast<DirPathFn>(dirPathImp);
+            void *dirPathSel = calls.selector("contentsOfDirectoryAtPath:error:");
+            const bool skipSubdirs = (mask & 1) != 0; // NSDirectoryEnumerationSkipsSubdirectoryDescendants
+            const bool skipHidden = (mask & 4) != 0;  // NSDirectoryEnumerationSkipsHiddenFiles
+            struct DirEntry { void *dirUrl; void *dirPath; int depth; };
+            std::vector<DirEntry> queue;
+            std::unordered_set<std::string> visited;
+            queue.push_back({url, rootPath, 0});
+            visited.insert(GuestStringToUtf8(calls, rootPath));
+            for (size_t qi = 0; qi < queue.size(); ++qi) {
+                const DirEntry cur = queue[qi];
+                void *pathErr = nullptr;
+                SyncCurrentGuestX18();
+                void *names = dirPathFn(self, dirPathSel, cur.dirPath, &pathErr);
+                if (!names) continue;
+                const uint64_t count = calls.callCount(names, "count");
+                for (uint64_t i = 0; i < count; ++i) {
+                    void *name = calls.callObjects(names, "objectAtIndex:", reinterpret_cast<void *>(i));
+                    if (!name) continue;
+                    const std::string utf8 = GuestStringToUtf8(calls, name);
+                    if (utf8.empty() || utf8 == "." || utf8 == "..") continue;
+                    if (skipHidden && utf8[0] == '.') continue;
+                    void *childUrl = calls.callObjects(cur.dirUrl, "URLByAppendingPathComponent:", name);
+                    if (!childUrl) continue;
+                    calls.callObjects(outArr, "addObject:", childUrl);
+                    if (!skipSubdirs && cur.depth < 16) {
+                        void *childPath = calls.lookup(childUrl, "path") ? calls.callObject(childUrl, "path") : nullptr;
+                        if (childPath) {
+                            const std::string childUtf8 = GuestStringToUtf8(calls, childPath);
+                            if (!childUtf8.empty() && visited.insert(childUtf8).second) {
+                                queue.push_back({childUrl, childPath, cur.depth + 1});
+                            }
+                        }
+                    }
+                }
+            }
+            void *enumerator = calls.callObject(outArr, "objectEnumerator");
+            calls.callObject(outArr, "autorelease");
+            if (enumerator) return enumerator;
+        }
+    }
+    using OrigFn = void *(*)(void *, void *, void *, void *, uint64_t, void *);
+    if (gOrigEnumeratorAtUrl) {
+        SyncCurrentGuestX18();
+        return reinterpret_cast<OrigFn>(gOrigEnumeratorAtUrl)(self, cmd, url, keys, mask, errorHandler);
+    }
+    return nullptr;
+}
+
+int64_t HookAttTrackingStatus(void *, void *)
+{
+    GuestX18Guard guard;
+    return 2; // ATTrackingManagerAuthorizationStatusDenied
+}
+
+void HookAttRequestTracking(void *, void *, void *handler)
+{
+    GuestX18Guard guard;
+    if (handler) InvokeBlockInt64(handler, 2);
 }
 
 } // namespace
@@ -709,7 +792,9 @@ void ResetFoundationKit()
     gFileCoordInstalled = false;
     gProvisioningInstalled = false;
     gFileManagerDirUrlInstalled = false;
+    gAttInstalled = false;
     gOrigContentsOfDirAtUrl = nullptr;
+    gOrigEnumeratorAtUrl = nullptr;
     std::lock_guard<std::recursive_mutex> lock(gUserDefaultsMutex);
     gUserDefaultsSuites.clear();
 }
@@ -752,6 +837,9 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             gOrigContentsOfDirAtUrl = SwizzleInstanceMethod(
                 calls, fmCls, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:",
                 reinterpret_cast<void *>(HookContentsOfDirectoryAtURL));
+            gOrigEnumeratorAtUrl = SwizzleInstanceMethod(
+                calls, fmCls, "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
+                reinterpret_cast<void *>(HookEnumeratorAtURL));
             gFileManagerDirUrlInstalled = true;
             ++installed;
         }
@@ -769,6 +857,16 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "coordinateAccessWithIntents:queue:byAccessor:",
                 reinterpret_cast<void *>(HookFileCoordIntents));
             gFileCoordInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gAttInstalled) {
+        if (void *attCls = calls.getClass("ATTrackingManager")) {
+            SwizzleClassMethod(calls, attCls, "trackingAuthorizationStatus",
+                reinterpret_cast<void *>(HookAttTrackingStatus));
+            SwizzleClassMethod(calls, attCls, "requestTrackingAuthorizationWithCompletionHandler:",
+                reinterpret_cast<void *>(HookAttRequestTracking));
+            gAttInstalled = true;
             ++installed;
         }
     }

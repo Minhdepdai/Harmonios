@@ -529,6 +529,8 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"timerNow\":"<<timerProbe[0]<<",\"timerDeadline\":"<<timerProbe[1]
        <<",\"timerArms\":"<<(session.g_activeProcess?hm_process_timer_arm_count(session.g_activeProcess):0)
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
+       <<",\"statusBarHidden\":"<<session.statusBarHidden.load(std::memory_order_relaxed)
+       <<",\"statusBarStyle\":"<<session.statusBarStyle.load(std::memory_order_relaxed)
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()

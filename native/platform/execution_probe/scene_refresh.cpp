@@ -3671,6 +3671,133 @@ void StopPresentWorker(GuestSessionState &session)
         (unsigned long long)slot.dropped.load(), (unsigned long long)slot.failures.load());
 }
 
+static void UpdateGuestStatusBar(
+    GuestSceneCalls &calls, GuestSessionState &session, void *window, void *rootController)
+{
+    void *nsStringCls = calls.getClass("NSString");
+    void *nsBundleCls = calls.getClass("NSBundle");
+    if (!nsStringCls || !nsBundleCls) return;
+
+    void *mainBundle = calls.callObject(nsBundleCls, "mainBundle");
+    void *infoDict = mainBundle ? calls.callObject(mainBundle, "infoDictionary") : nullptr;
+
+    auto infoValue = [&](const char *key) -> void * {
+        if (!infoDict) return nullptr;
+        void *nsKey = calls.callObjects(nsStringCls, "stringWithUTF8String:", const_cast<char *>(key));
+        return nsKey ? calls.callObjects(infoDict, "objectForKey:", nsKey) : nullptr;
+    };
+    auto infoBool = [&](const char *key, bool fallback) -> bool {
+        void *val = infoValue(key);
+        if (!val) return fallback;
+        if (calls.lookup(val, "boolValue")) {
+            return (calls.callCount(val, "boolValue") & 0xFF) != 0;
+        }
+        return fallback;
+    };
+
+    const bool vcBased = infoBool("UIViewControllerBasedStatusBarAppearance", true);
+    const bool plistHidden = infoBool("UIStatusBarHidden", false);
+    int32_t plistStyle = 0;
+    if (void *styleObj = infoValue("UIStatusBarStyle")) {
+        if (calls.lookup(styleObj, "UTF8String")) {
+            const char *s = reinterpret_cast<const char *>(calls.callObject(styleObj, "UTF8String"));
+            if (s) {
+                if (std::strstr(s, "LightContent") || std::strstr(s, "Black")) {
+                    plistStyle = 1;
+                } else if (std::strstr(s, "DarkContent")) {
+                    plistStyle = 3;
+                }
+            }
+        }
+    }
+
+    auto findLeafVC = [&](void *root, const char *childSel) -> void * {
+        void *vc = root;
+        for (int depth = 0; vc && depth < 8; ++depth) {
+            void *presented = calls.lookup(vc, "presentedViewController")
+                ? calls.callObject(vc, "presentedViewController") : nullptr;
+            if (!presented || presented == vc) break;
+            if (calls.lookup(presented, "isBeingDismissed") &&
+                (calls.callCount(presented, "isBeingDismissed") & 0xFF) != 0) {
+                break;
+            }
+            vc = presented;
+        }
+        for (int depth = 0; vc && depth < 8; ++depth) {
+            void *child = nullptr;
+            if (calls.lookup(vc, childSel)) {
+                child = calls.callObject(vc, childSel);
+            }
+            if (!child && calls.lookup(vc, "topViewController")) {
+                child = calls.callObject(vc, "topViewController");
+            }
+            if (!child && calls.lookup(vc, "selectedViewController")) {
+                child = calls.callObject(vc, "selectedViewController");
+            }
+            if (!child || child == vc) break;
+            vc = child;
+        }
+        return vc;
+    };
+
+    auto resolveTraitStyle = [&](void *target) -> int32_t {
+        if (!target || !calls.lookup(target, "traitCollection")) return 0;
+        void *tc = calls.callObject(target, "traitCollection");
+        if (!tc || !calls.lookup(tc, "userInterfaceStyle")) return 0;
+        const uint64_t uiStyle = calls.callCount(tc, "userInterfaceStyle");
+        if (uiStyle == 2) return 1; // Dark UI -> lightContent (#FFFFFF)
+        if (uiStyle == 1) return 3; // Light UI -> darkContent (#000000)
+        return 0;
+    };
+
+    int32_t hidden = plistHidden ? 1 : 0;
+    int32_t style = plistStyle;
+
+    if (vcBased && rootController) {
+        void *hiddenVC = findLeafVC(rootController, "childViewControllerForStatusBarHidden");
+        if (hiddenVC && calls.lookup(hiddenVC, "prefersStatusBarHidden")) {
+            hidden = (calls.callCount(hiddenVC, "prefersStatusBarHidden") & 0xFF) != 0 ? 1 : 0;
+        }
+        void *styleVC = findLeafVC(rootController, "childViewControllerForStatusBarStyle");
+        if (styleVC && calls.lookup(styleVC, "preferredStatusBarStyle")) {
+            const uint64_t s = calls.callCount(styleVC, "preferredStatusBarStyle");
+            style = (s == 1 || s == 3) ? static_cast<int32_t>(s) : 0;
+        }
+        if (style == 0) {
+            style = resolveTraitStyle(styleVC);
+            if (style == 0) style = resolveTraitStyle(window);
+        }
+    } else {
+        void *appCls = calls.getClass("UIApplication");
+        void *app = appCls ? calls.callObject(appCls, "sharedApplication") : nullptr;
+        if (app) {
+            if (calls.lookup(app, "isStatusBarHidden")) {
+                const bool appHidden = (calls.callCount(app, "isStatusBarHidden") & 0xFF) != 0;
+                hidden = (appHidden || plistHidden) ? 1 : 0;
+            }
+            if (calls.lookup(app, "statusBarStyle")) {
+                const uint64_t s = calls.callCount(app, "statusBarStyle");
+                if (s == 1 || s == 3) {
+                    style = static_cast<int32_t>(s);
+                } else if (s == 2) {
+                    style = 1; // legacy UIStatusBarStyleBlackOpaque
+                }
+            }
+        }
+        if (style == 0) {
+            style = resolveTraitStyle(window);
+        }
+    }
+
+    const int32_t prevHidden = session.statusBarHidden.exchange(hidden, std::memory_order_relaxed);
+    const int32_t prevStyle = session.statusBarStyle.exchange(style, std::memory_order_relaxed);
+    if (prevHidden != hidden || prevStyle != style) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "StatusBar guest=%{public}llu hidden=%{public}d style=%{public}d vcBased=%{public}d plistHidden=%{public}d",
+            (unsigned long long)session.logicalPid, hidden, style, vcBased ? 1 : 0, plistHidden ? 1 : 0);
+    }
+}
+
 bool GuestSceneCalls::RefreshEstablishedWindow()
 {
     auto &session = CurrentSession();
@@ -3720,6 +3847,13 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     };
     RenderPerformancePhase prep("prepare");
     void *controller = callObject(window, "rootViewController");
+    {
+        const uint64_t paintsSoFar = session.scenePaints.load(std::memory_order_relaxed);
+        if (session.statusBarHidden.load(std::memory_order_relaxed) < 0 ||
+            paintsSoFar < 4 || (paintsSoFar % 15) == 0) {
+            UpdateGuestStatusBar(*this, session, window, controller);
+        }
+    }
     void *view = controller ? callObject(controller, "view") : nullptr;
     void *windowLayer = callObject(window, "layer");
     void *viewLayer = view ? callObject(view, "layer") : nullptr;

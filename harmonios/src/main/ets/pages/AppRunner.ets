@@ -3,7 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { uiMaterial } from '@kit.ArkUI';
+import { uiMaterial, window } from '@kit.ArkUI';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe.so';
 import { cacheLibraryName } from 'ioscache';
 
@@ -109,6 +109,39 @@ struct AppRunner {
   private managedTarget?: GuestTargetDescriptor;
   private managedHandle: number = 0;
   private managedStateTimer: number = -1;
+  private lastStatusBarHidden: number = -1;
+  private lastStatusBarStyle: number = -1;
+
+  private syncGuestStatusBarFromRaw(rawState: string): void {
+    try {
+      const parsed = JSON.parse(rawState) as Record<string, Object>;
+      const hidden = typeof parsed['statusBarHidden'] === 'number' ? parsed['statusBarHidden'] as number : -1;
+      const style = typeof parsed['statusBarStyle'] === 'number' ? parsed['statusBarStyle'] as number : -1;
+      const nextHidden = hidden >= 0 ? hidden : this.lastStatusBarHidden;
+      const nextStyle = style >= 0 ? style : this.lastStatusBarStyle;
+      const hiddenChanged = nextHidden !== this.lastStatusBarHidden && nextHidden >= 0;
+      const styleChanged = nextStyle !== this.lastStatusBarStyle && nextStyle >= 0;
+      if (!hiddenChanged && !styleChanged) return;
+      this.lastStatusBarHidden = nextHidden;
+      this.lastStatusBarStyle = nextStyle;
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!hostContext) return;
+      const contentColor = nextStyle === 1 ? '#FFFFFF' :
+        (nextStyle === 3 ? '#000000' : (this.guestInterfaceStyle === 2 ? '#FFFFFF' : '#000000'));
+      window.getLastWindow(hostContext).then((win: window.Window) => {
+        if (hiddenChanged) {
+          const bars: Array<'status' | 'navigation'> = nextHidden === 1 ? ['navigation'] : ['status', 'navigation'];
+          win.setWindowSystemBarEnable(bars).catch(() => {});
+        }
+        if (styleChanged || (hiddenChanged && nextHidden === 0)) {
+          win.setWindowSystemBarProperties({
+            statusBarColor: '#00000000',
+            statusBarContentColor: contentColor
+          }).catch(() => {});
+        }
+      }).catch(() => {});
+    } catch (_) {}
+  }
   aboutToDisappear(): void {
     if (this.managedStateTimer >= 0) clearInterval(this.managedStateTimer);
     this.managedStateTimer = -1;
@@ -503,10 +536,14 @@ struct AppRunner {
         this.guestInterfaceStyleChanged();
         this.attachRenderSurface(true);
         this.ensureRuntime().setGuestSessionVisible(this.managedHandle, this.guestActive);
-        hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
+        const firstState = this.ensureRuntime().getGuestSessionState(this.managedHandle);
+        hilog.info(0x484d, 'ManagedGuestState', '%{public}s', firstState);
+        this.syncGuestStatusBarFromRaw(firstState);
         this.managedStateTimer = setInterval(() => {
-          hilog.info(0x484d, 'ManagedGuestState', '%{public}s', this.ensureRuntime().getGuestSessionState(this.managedHandle));
-        }, 2000);
+          const state = this.ensureRuntime().getGuestSessionState(this.managedHandle);
+          hilog.info(0x484d, 'ManagedGuestState', '%{public}s', state);
+          this.syncGuestStatusBarFromRaw(state);
+        }, 500);
         return;
       }
       const privateGuest = this.currentWant?.parameters?.privateGuest === true;

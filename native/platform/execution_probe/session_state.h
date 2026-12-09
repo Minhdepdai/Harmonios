@@ -62,6 +62,11 @@ struct GuestSessionState {
     std::atomic<uint64_t> appEntryNs {0};
     std::atomic<uint64_t> entryWitnessTrapCount {0};
     std::atomic<bool> appleFramePresented {false};
+    // iOS status bar state synced from UIViewController / UIApplication / Info.plist:
+    // statusBarHidden: -1 unknown, 0 visible, 1 hidden
+    // statusBarStyle:  -1 unknown, 0 default, 1 lightContent (#FFFFFF), 3 darkContent (#000000)
+    std::atomic<int32_t> statusBarHidden {-1};
+    std::atomic<int32_t> statusBarStyle {-1};
     std::atomic<uint64_t> inputBreakpointRouteUntilNs {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     // Set when the design-compatibility Info.plist patch ran: UIKit then
