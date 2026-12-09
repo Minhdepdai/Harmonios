@@ -3,7 +3,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-    <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="false" />
+    <uses-feature android:name="android.hardware.vulkan.level" android:required="false" />
 
     <application
         android:allowBackup="false"
@@ -22,11 +22,39 @@
             </intent-filter>
         </activity>
 
+        <!-- Document-centric multi-process guest slots so multiple iOS apps run simultaneously in Recents -->
         <activity
-            android:name=".GuestRunnerActivity"
+            android:name=".GuestSlot0Activity"
+            android:autoRemoveFromRecents="false"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden"
+            android:documentLaunchMode="intoExisting"
             android:exported="false"
-            android:process=":guest" />
+            android:maxRecents="8"
+            android:process=":guest0" />
+        <activity
+            android:name=".GuestSlot1Activity"
+            android:autoRemoveFromRecents="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden"
+            android:documentLaunchMode="intoExisting"
+            android:exported="false"
+            android:maxRecents="8"
+            android:process=":guest1" />
+        <activity
+            android:name=".GuestSlot2Activity"
+            android:autoRemoveFromRecents="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden"
+            android:documentLaunchMode="intoExisting"
+            android:exported="false"
+            android:maxRecents="8"
+            android:process=":guest2" />
+        <activity
+            android:name=".GuestSlot3Activity"
+            android:autoRemoveFromRecents="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden"
+            android:documentLaunchMode="intoExisting"
+            android:exported="false"
+            android:maxRecents="8"
+            android:process=":guest3" />
     </application>
 
 </manifest>

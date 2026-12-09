@@ -1,3 +1,19 @@
+### 2026-12-09 修复 Android Turnip 呈现崩溃、触摸相位错位、多应用 Document 并行运行与 Release APK（Xiaomi 12S）
+
+修复 Android 端 4 项核心运行时与交互问题并产出已签名 Release APK（`android/app/build/outputs/apk/release/app-release.apk`，62 MB）：
+1. **Turnip `hm-vk-present` 空指针崩溃修复（`runtime/src/ohos_swapchain.rs`）**：
+   - 根因：Android Turnip 驱动在 `vkQueueSubmit` 同时等待两个异构信号量（`src_ready_sem` + `acquire_sem`）时，在 `libvulkan_turnip.so+0x9474e8`（`kgsl_syncobj_merge`）触发 `queue+0x1a0` 空指针解引用（`SIGSEGV`）。
+   - 修复：在 `#[cfg(target_os = "android")]` 下跳过 `encode_signal_vk_semaphore`，改由后台 `hm-vk-present` 线程先执行 `sync_cmd.wait_until_completed()`，再仅以单个 `[acquire_sem]` 提交 Vulkan 呈现。
+   - 真机验证：`2048.app`（端侧 AOT `aot_target.so`）与 `Calculator.app` 均稳定运行，零崩溃。
+2. **修复 Android 触摸相位枚举错位（`android/app/src/main/java/org/harmonios/android/GuestRunnerActivity.kt`）**：
+   - 根因：`native/platform/execution_probe/input.cpp` 约定 `0=Down, 1=Up, 2=Move, 3=Cancel`，此前 Android 侧将 `Move=1` 与 `Up=2` 写反，导致点击按钮仅按下高亮但永不触发抬起回调（Calculator 按钮/设置无响应）、滑动首帧即被当作抬起结束（2048 滑不动）。
+   - 修复：修正 `MotionEvent` 映射为 `ACTION_DOWN→0`、`ACTION_UP→1`、`ACTION_MOVE→2`、`ACTION_CANCEL→3`。
+3. **Document-centric 多进程并行运行与首页精简（`AndroidManifest.xml`、`GuestRunnerActivity.kt`、`MainActivity.kt`、`build.gradle.kts`）**：
+   - 新增 4 个独立 Document Activity 槽位 `GuestSlot0Activity`..`GuestSlot3Activity`（`documentLaunchMode="intoExisting"`、`autoRemoveFromRecents="false"`、`maxRecents="8"`、独立进程 `:guest0`..`:guest3"`），按 `harmonios://guest/<appId>` 与 `FLAG_ACTIVITY_NEW_DOCUMENT` 分配任务槽位，并通过 `ActivityManager.TaskDescription(appName, iconBmp)`（兼容 Android 15 API 35）在系统最近任务展示各自名称与图标。
+   - 精简主界面：移除每张应用卡片上重复的 `AOT Ready` 状态文字及首页顶部冗余 `Turnip · Vulkan 1.4` 芯片；`build.gradle.kts` 为 `release` 构建类型配置签名并生成 `app-release.apk`（62 MB）。
+   - 真机验证（Xiaomi 12S）：热装 `app-release.apk` 后依次启动 `Calculator`（`:guest0`，PID 25200，Task `#179`）与 `2048`（`:guest1`，PID 25945，Task `#180`），`ps -A` 与 `dumpsys activity recents` 确认两个 iOS 应用与宿主 `MainActivity`（PID 25028，Task `#178`）同时存活并作为独立 Document 任务出现在最近任务，零崩溃。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**。
+
 ### 2026-12-09 Android Material You 主界面、安装向导与端侧免电脑 IPA AOT 转换链路（Xiaomi 12S）
 
 完成 Android 端 Material You（Material 3 Dynamic Color）主界面、三步用户安装向导以及端侧纯 Rust IPA→AOT ELF 转换 + 匿名 W^X 内存加载链路：

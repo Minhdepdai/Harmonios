@@ -91,10 +91,22 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private val guestSlotMap = mutableMapOf<String, Int>()
+    }
+
+    private var pendingAutoLaunchId by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra("launch_app_id")?.let { pendingAutoLaunchId = it }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val forceWizard = intent?.getBooleanExtra("open_wizard", false) == true
-        val autoLaunchId = intent?.getStringExtra("launch_app_id")
+        pendingAutoLaunchId = intent?.getStringExtra("launch_app_id")
         enableEdgeToEdge()
         setContent {
             // 0 = Follow System, 1 = Light, 2 = Dark
@@ -113,17 +125,34 @@ class MainActivity : ComponentActivity() {
             MaterialTheme(colorScheme = colorScheme) {
                 HarmoniosLauncherApp(
                     initialShowWizard = forceWizard,
-                    autoLaunchAppId = autoLaunchId,
+                    autoLaunchAppId = pendingAutoLaunchId,
+                    onConsumeAutoLaunch = { pendingAutoLaunchId = null },
                     themeMode = themeMode,
                     isDarkResolved = isDark,
                     onThemeModeChange = { themeMode = it },
                     onLaunchGuest = { app, useTurnip, liquidGlass, dark ->
-                        val intent = Intent(this, GuestRunnerActivity::class.java).apply {
+                        val slotClasses = arrayOf(
+                            GuestSlot0Activity::class.java,
+                            GuestSlot1Activity::class.java,
+                            GuestSlot2Activity::class.java,
+                            GuestSlot3Activity::class.java
+                        )
+                        val slotIdx = guestSlotMap.getOrPut(app.id) {
+                            (guestSlotMap.size) % slotClasses.size
+                        }
+                        val iconFile = File(File(app.executablePath).parentFile?.parentFile, "icon.png")
+                        val intent = Intent(this, slotClasses[slotIdx]).apply {
+                            action = Intent.ACTION_VIEW
+                            data = Uri.parse("harmonios://guest/${app.id}")
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT)
                             putExtra(GuestRunnerActivity.EXTRA_APP_NAME, app.name)
                             putExtra(GuestRunnerActivity.EXTRA_EXEC_PATH, app.executablePath)
                             putExtra(GuestRunnerActivity.EXTRA_SYSROOT_PATH, app.sysrootPath)
                             putExtra(GuestRunnerActivity.EXTRA_DATA_ROOT, app.dataRootPath)
                             putExtra(GuestRunnerActivity.EXTRA_TARGET_ELF_PATH, app.targetElfPath)
+                            if (iconFile.exists()) {
+                                putExtra(GuestRunnerActivity.EXTRA_ICON_PATH, iconFile.absolutePath)
+                            }
                             putExtra(GuestRunnerActivity.EXTRA_USE_TURNIP, useTurnip)
                             putExtra(GuestRunnerActivity.EXTRA_LIQUID_GLASS, liquidGlass)
                             putExtra(GuestRunnerActivity.EXTRA_INTERFACE_STYLE, if (dark) 2 else 1)
@@ -141,6 +170,7 @@ class MainActivity : ComponentActivity() {
 private fun HarmoniosLauncherApp(
     initialShowWizard: Boolean,
     autoLaunchAppId: String?,
+    onConsumeAutoLaunch: () -> Unit,
     themeMode: Int,
     isDarkResolved: Boolean,
     onThemeModeChange: (Int) -> Unit,
@@ -177,8 +207,6 @@ private fun HarmoniosLauncherApp(
             initialShowWizard || (autoLaunchAppId == null && !prefs.getBoolean("wizard_completed", false))
         )
     }
-    var autoLaunched by remember { mutableStateOf(false) }
-
     suspend fun reloadApps() {
         val list = withContext(Dispatchers.IO) {
             val bundled = listOfNotNull(AppCatalog.ensureBundledGuestStaged(context))
@@ -186,16 +214,19 @@ private fun HarmoniosLauncherApp(
             bundled + installed
         }
         apps = list
-        if (!autoLaunched && autoLaunchAppId != null) {
-            list.firstOrNull { it.id == autoLaunchAppId }?.let { target ->
-                autoLaunched = true
-                onLaunchGuest(target, useTurnip, liquidGlass, isDarkResolved)
-            }
-        }
     }
 
     LaunchedEffect(refreshTick) {
         reloadApps()
+    }
+
+    LaunchedEffect(autoLaunchAppId, apps) {
+        if (autoLaunchAppId != null && apps.isNotEmpty()) {
+            apps.firstOrNull { it.id == autoLaunchAppId }?.let { target ->
+                onConsumeAutoLaunch()
+                onLaunchGuest(target, useTurnip, liquidGlass, isDarkResolved)
+            }
+        }
     }
 
     val ipaPicker = rememberLauncherForActivityResult(
@@ -368,36 +399,6 @@ private fun AppsHomeTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            AssistChip(
-                onClick = {},
-                label = {
-                    Text(
-                        text = if (turnipActive) {
-                            "Turnip v26.0.0 R8 · Vulkan 1.4 · ${Build.MODEL}"
-                        } else {
-                            "System Vulkan · ${Build.MODEL}"
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Memory,
-                        contentDescription = null,
-                        modifier = Modifier.size(AssistChipDefaults.IconSize)
-                    )
-                },
-                colors = AssistChipDefaults.assistChipColors(
-                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                    labelColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    leadingIconContentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                ),
-                border = null
-            )
-        }
-
-        item {
             Text(
                 text = "Installed apps",
                 style = MaterialTheme.typography.titleSmall,
@@ -463,16 +464,6 @@ private fun AppsHomeTab(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        if (app.statusNote.isNotEmpty()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = app.statusNote,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
                     }
 
                     if (!app.isBundled) {

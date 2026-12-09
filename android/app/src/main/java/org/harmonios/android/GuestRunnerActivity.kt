@@ -1,10 +1,13 @@
 package org.harmonios.android
 
+import android.app.ActivityManager
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,7 +32,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
-class GuestRunnerActivity : ComponentActivity() {
+open class GuestRunnerActivity : ComponentActivity() {
     @Volatile
     private var guestHandle: Long = 0L
     @Volatile
@@ -52,7 +55,22 @@ class GuestRunnerActivity : ComponentActivity() {
         val sysrootPath = intent.getStringExtra(EXTRA_SYSROOT_PATH) ?: ""
         val dataRootPath = intent.getStringExtra(EXTRA_DATA_ROOT) ?: ""
         val targetElfPath = intent.getStringExtra(EXTRA_TARGET_ELF_PATH) ?: ""
+        val iconPath = intent.getStringExtra(EXTRA_ICON_PATH) ?: ""
         val interfaceStyle = intent.getIntExtra(EXTRA_INTERFACE_STYLE, 1)
+
+        // Set Document task label & icon in Android Recents (compatible with API 28-37).
+        val iconBmp = if (iconPath.isNotEmpty() && File(iconPath).exists()) {
+            BitmapFactory.decodeFile(iconPath)
+        } else {
+            null
+        }
+        @Suppress("DEPRECATION")
+        val taskDesc = if (iconBmp != null) {
+            ActivityManager.TaskDescription(appName, iconBmp)
+        } else {
+            ActivityManager.TaskDescription.Builder().setLabel(appName).build()
+        }
+        setTaskDescription(taskDesc)
 
         statusText = "Launching $appName..."
         enableEdgeToEdge()
@@ -82,6 +100,7 @@ class GuestRunnerActivity : ComponentActivity() {
                                             NativeBridge.attachGuestSurface(
                                                 existing, holder.surface, width, height, density
                                             )
+                                            NativeBridge.setRenderSurfaceVisible(true)
                                         } else if (!guestLaunching && execPath.isNotEmpty()) {
                                             guestLaunching = true
                                             worker.execute {
@@ -94,16 +113,19 @@ class GuestRunnerActivity : ComponentActivity() {
                                     }
 
                                     override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                        NativeBridge.setRenderSurfaceVisible(false)
                                         NativeBridge.detachRenderSurface()
                                     }
                                 })
                                 setOnTouchListener { _, event ->
                                     val handle = guestHandle
                                     if (handle != 0L) {
+                                        // Native hm_dispatch_guest_touch uses HarmonyOS TouchType:
+                                        // 0 = Down, 1 = Up, 2 = Move, 3 = Cancel.
                                         val phase = when (event.actionMasked) {
                                             MotionEvent.ACTION_DOWN -> 0
-                                            MotionEvent.ACTION_MOVE -> 1
-                                            MotionEvent.ACTION_UP -> 2
+                                            MotionEvent.ACTION_UP -> 1
+                                            MotionEvent.ACTION_MOVE -> 2
                                             MotionEvent.ACTION_CANCEL -> 3
                                             else -> -1
                                         }
@@ -228,8 +250,14 @@ class GuestRunnerActivity : ComponentActivity() {
         const val EXTRA_SYSROOT_PATH = "sysroot_path"
         const val EXTRA_DATA_ROOT = "data_root"
         const val EXTRA_TARGET_ELF_PATH = "target_elf_path"
+        const val EXTRA_ICON_PATH = "icon_path"
         const val EXTRA_INTERFACE_STYLE = "interface_style"
         const val EXTRA_USE_TURNIP = "use_turnip"
         const val EXTRA_LIQUID_GLASS = "liquid_glass"
     }
 }
+
+class GuestSlot0Activity : GuestRunnerActivity()
+class GuestSlot1Activity : GuestRunnerActivity()
+class GuestSlot2Activity : GuestRunnerActivity()
+class GuestSlot3Activity : GuestRunnerActivity()

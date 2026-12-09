@@ -671,6 +671,7 @@ impl OhosSwapchain {
             .map_err(|e| e.to_string())?;
             blit.end_encoding().map_err(|e| e.to_string())?;
         }
+        #[cfg(not(target_os = "android"))]
         unsafe { sync_cmd.encode_signal_vk_semaphore(self.src_ready_semaphores[slot]) }
             .map_err(|e| e.to_string())?;
         sync_cmd.commit().map_err(|e| e.to_string())?;
@@ -766,9 +767,17 @@ impl PresentCore {
             }
         }
 
-        // Wait until `sync_cmd` (which copies target -> staging[slot] and
-        // signals `src_ready_sem`) has been submitted to the Vulkan queue.
+        // Wait until `sync_cmd` (which copies target -> staging[slot]) is ready.
+        // On Android/Turnip KGSL, merging a KGSL timestamp semaphore with an
+        // Android sync_file acquire semaphore in a single vkQueueSubmit triggers
+        // a null queue dereference in kgsl_syncobj_merge. Waiting for completion
+        // on this background present thread keeps the main thread non-blocking
+        // and submits only the single acquire semaphore.
+        #[cfg(target_os = "android")]
+        sync_cmd.wait_until_completed().map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "android"))]
         let src_ready_sem = self.src_ready_semaphores[slot];
+        #[cfg(not(target_os = "android"))]
         sync_cmd.wait_until_scheduled().map_err(|e| e.to_string())?;
         let t_sched = t0.elapsed();
 
@@ -922,7 +931,13 @@ impl PresentCore {
         self.images_in_flight[idx] = Some(fence);
 
         let present_sem = self.present_semaphores[idx];
+        #[cfg(target_os = "android")]
+        let wait_sems = [acquire_sem];
+        #[cfg(target_os = "android")]
+        let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+        #[cfg(not(target_os = "android"))]
         let wait_sems = [src_ready_sem, acquire_sem];
+        #[cfg(not(target_os = "android"))]
         let wait_stages = [
             vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::TRANSFER,
