@@ -867,12 +867,14 @@ static void *const kSyntheticRemoteIoComponent = reinterpret_cast<void *>(static
 
 struct HmAudioUnit {
     uint32_t magic = kCaUnitMagic;
+    uint64_t guestBegin = 0;
     CaAudioStreamBasicDescription format {};
     CaRenderCallbackFn renderProc = nullptr;
     void *renderRefCon = nullptr;
     uint32_t maxFramesPerSlice = 4096;
     bool initialized = false;
     bool running = false;
+    bool paused = false;
     uint64_t sampleTime = 0;
     void *ohRenderer = nullptr;
     int32_t ohRate = 44100;
@@ -1139,6 +1141,7 @@ int32_t HookAudioComponentInstanceNew(void *inComponent, void **outInstance)
     if (inComponent == kSyntheticRemoteIoComponent) {
         if (!outInstance) return -50; // paramErr
         auto *unit = new HmAudioUnit();
+        unit->guestBegin = CurrentSession().g_guestBegin;
         {
             std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
             gAudioUnits.push_back(unit);
@@ -1546,12 +1549,14 @@ void InstallAudioUnitGotHooks()
 
 void PumpAudioUnits()
 {
-    if (gAudioOutputPaused) return;
+    const uint64_t base = CurrentSession().g_guestBegin;
     std::vector<HmAudioUnit *> active;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
         for (auto *u : gAudioUnits) {
-            if (u && u->running && u->renderProc) active.push_back(u);
+            if (u && u->guestBegin == base && u->running && !u->paused && u->renderProc) {
+                active.push_back(u);
+            }
         }
     }
     for (auto *u : active) {
@@ -1561,16 +1566,19 @@ void PumpAudioUnits()
 
 void SetAudioOutputPaused(bool paused)
 {
-    if (gAudioOutputPaused == paused) return;
-    gAudioOutputPaused = paused;
+    const uint64_t base = CurrentSession().g_guestBegin;
     auto &b = AudioBackend();
     std::vector<HmAudioUnit *> active;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
         for (auto *u : gAudioUnits) {
-            if (u && u->running && u->ohRenderer) active.push_back(u);
+            if (u && u->guestBegin == base && u->running && u->ohRenderer && u->paused != paused) {
+                u->paused = paused;
+                active.push_back(u);
+            }
         }
     }
+    if (active.empty()) return;
     for (auto *u : active) {
         if (paused) {
             if (b.audioRendererPause) b.audioRendererPause(u->ohRenderer);
@@ -1591,13 +1599,24 @@ void ResetAudioKit()
     gEngineInstalled = false;
     gAudioUnitGotPatched = false;
     gAudioOutputPaused = false;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    std::vector<HmAudioUnit *> toDelete;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
-        for (auto *u : gAudioUnits) {
-            StopOhRendererForUnit(u);
-            delete u;
+        auto it = gAudioUnits.begin();
+        while (it != gAudioUnits.end()) {
+            HmAudioUnit *u = *it;
+            if (!base || !u || u->guestBegin == base) {
+                if (u) toDelete.push_back(u);
+                it = gAudioUnits.erase(it);
+            } else {
+                ++it;
+            }
         }
-        gAudioUnits.clear();
+    }
+    for (auto *u : toDelete) {
+        StopOhRendererForUnit(u);
+        delete u;
     }
     gStubAudioSession = nullptr;
     gStubAudioRoute = nullptr;

@@ -19,17 +19,24 @@ bool gFileManagerDirUrlInstalled = false;
 bool gAttInstalled = false;
 bool gCtCarrierInstalled = false;
 bool gNumberFormatterInstalled = false;
-void *gOrigNumberFromString = nullptr;
-void *gStubCtCarrier = nullptr;
-uint64_t gStubCtCarrierCacheBase = 0;
+std::mutex gPerGuestFoundationMutex;
+std::unordered_map<uint64_t, void *> gOrigNumberFromStringByGuest;
+std::unordered_map<uint64_t, void *> gStubCtCarrierByGuest;
 
 void *HookNumberFormatterNumberFromString(void *self, void *sel, void *strObj)
 {
     GuestX18Guard guard;
-    if (gOrigNumberFromString) {
+    void *orig = nullptr;
+    {
+        const uint64_t base = CurrentSession().g_guestBegin;
+        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
+        auto it = gOrigNumberFromStringByGuest.find(base);
+        if (it != gOrigNumberFromStringByGuest.end()) orig = it->second;
+    }
+    if (orig) {
         using OrigFn = void *(*)(void *, void *, void *);
         SyncCurrentGuestX18();
-        void *res = reinterpret_cast<OrigFn>(gOrigNumberFromString)(self, sel, strObj);
+        void *res = reinterpret_cast<OrigFn>(orig)(self, sel, strObj);
         if (res) return res;
     }
     if (!strObj) return nullptr;
@@ -97,7 +104,11 @@ void *HookCtSubscriberCellularProvider(void *, void *)
     GuestX18Guard guard;
     GuestSceneCalls calls;
     const uint64_t base = CurrentSession().g_guestBegin;
-    if (gStubCtCarrierCacheBase == base && gStubCtCarrier) return gStubCtCarrier;
+    {
+        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
+        auto it = gStubCtCarrierByGuest.find(base);
+        if (it != gStubCtCarrierByGuest.end() && it->second) return it->second;
+    }
     void *obj = nullptr;
     if (void *ctCls = calls.getClass("CTCarrier")) {
         obj = calls.callObject(calls.callObject(ctCls, "alloc"), "init");
@@ -130,8 +141,8 @@ void *HookCtSubscriberCellularProvider(void *, void *)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
         "CTTelephonyNetworkInfo.subscriberCellularProvider -> %{public}p", obj);
     if (obj) {
-        gStubCtCarrier = obj;
-        gStubCtCarrierCacheBase = base;
+        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
+        gStubCtCarrierByGuest[base] = obj;
     }
     return obj;
 }
@@ -965,9 +976,14 @@ void ResetFoundationKit()
     gAttInstalled = false;
     gCtCarrierInstalled = false;
     gNumberFormatterInstalled = false;
-    gOrigNumberFromString = nullptr;
-    gStubCtCarrier = nullptr;
-    gStubCtCarrierCacheBase = 0;
+    {
+        const uint64_t base = CurrentSession().g_guestBegin;
+        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
+        if (base) {
+            gOrigNumberFromStringByGuest.erase(base);
+            gStubCtCarrierByGuest.erase(base);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(gAttMutex);
         gPendingAttHandlers.clear();
@@ -1091,8 +1107,12 @@ int InstallFoundationKit(GuestSceneCalls &calls)
     }
     if (!gNumberFormatterInstalled) {
         if (void *nfCls = calls.getClass("NSNumberFormatter")) {
-            gOrigNumberFromString = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
+            void *orig = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
                 reinterpret_cast<void *>(HookNumberFormatterNumberFromString));
+            {
+                std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
+                gOrigNumberFromStringByGuest[CurrentSession().g_guestBegin] = orig;
+            }
             gNumberFormatterInstalled = true;
             ++installed;
         }
