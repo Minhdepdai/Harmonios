@@ -10,6 +10,10 @@
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
 #include "kits/opengles/opengles_kit.h"
+#include "kits/document_picker/document_picker_kit.h"
+#include "kits/share/share_kit.h"
+#include "kits/network/urlsession_kit.h"
+#include "kits/haptics/haptics_kit.h"
 
 #include <cstdlib>
 #include <dlfcn.h>
@@ -327,6 +331,143 @@ Java_org_harmonios_android_NativeBridge_setLiquidGlassEnabled(
     JNIEnv *, jobject, jboolean enabled)
 {
     hm_liquidGlassEnabled.store(enabled == JNI_TRUE, std::memory_order_release);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_setGuestVisible(
+    JNIEnv *, jobject, jlong handle, jboolean visible)
+{
+    return hm_guest_registry_set_visible(static_cast<uint64_t>(handle), visible == JNI_TRUE).success
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_getTextFocus(JNIEnv *, jobject, jlong handle)
+{
+    return hm_guest_registry_text_focus(static_cast<uint64_t>(handle)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_dispatchText(
+    JNIEnv *env, jobject, jlong handle, jint operation, jstring jText, jint count)
+{
+    const std::string text = FromJString(env, jText);
+    return hm_guest_registry_text_input(static_cast<uint64_t>(handle), operation, text, count)
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_pollWebViews(JNIEnv *env, jobject, jlong handle)
+{
+    return env->NewStringUTF(hm_guest_registry_poll_webviews(static_cast<uint64_t>(handle)).c_str());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_postWebViewEvent(
+    JNIEnv *env, jobject, jlong handle, jstring jType, jint webViewId, jint evalId,
+    jstring jArg1, jstring jArg2, jstring jArg3, jint flags)
+{
+    const bool ok = hm_guest_registry_webview_event(
+        static_cast<uint64_t>(handle),
+        FromJString(env, jType),
+        static_cast<uint32_t>(webViewId),
+        static_cast<uint32_t>(evalId),
+        FromJString(env, jArg1),
+        FromJString(env, jArg2),
+        FromJString(env, jArg3),
+        static_cast<uint32_t>(flags));
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_pollDocumentPicker(JNIEnv *env, jobject, jlong handle)
+{
+    char buf[2048] {};
+    hm_docpicker_poll_request(static_cast<uint64_t>(handle), buf, sizeof(buf));
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_postDocumentPickerResult(
+    JNIEnv *env, jobject, jlong handle, jlong requestId, jboolean cancelled, jstring jPathsJson)
+{
+    const std::string pathsJson = FromJString(env, jPathsJson);
+    return hm_docpicker_post_result(
+        static_cast<uint64_t>(handle),
+        static_cast<uint64_t>(requestId),
+        cancelled == JNI_TRUE,
+        pathsJson.c_str()) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_pollShare(JNIEnv *env, jobject, jlong handle)
+{
+    char buf[8192] {};
+    hm_share_poll_request(static_cast<uint64_t>(handle), buf, sizeof(buf));
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_postShareResult(
+    JNIEnv *, jobject, jlong handle, jlong requestId, jboolean completed)
+{
+    return hm_share_post_result(
+        static_cast<uint64_t>(handle),
+        static_cast<uint64_t>(requestId),
+        completed == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_postOpenUrl(
+    JNIEnv *env, jobject, jlong handle, jstring jUrl)
+{
+    const std::string url = FromJString(env, jUrl);
+    return hm_share_post_open_url(static_cast<uint64_t>(handle), url.c_str())
+        ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jstring JNICALL
+Java_org_harmonios_android_NativeBridge_pollHttpRequests(JNIEnv *env, jobject, jlong handle)
+{
+    std::vector<char> buf(256 * 1024, '\0');
+    hm_urlsession_poll_requests(static_cast<uint64_t>(handle), buf.data(), buf.size());
+    return env->NewStringUTF(buf.data());
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_harmonios_android_NativeBridge_postHttpResponse(
+    JNIEnv *env, jobject, jlong handle, jlong requestId, jint statusCode,
+    jstring jHeadersJson, jbyteArray jBodyBytes, jint errorCode, jstring jErrorMsg)
+{
+    const std::string headersJson = FromJString(env, jHeadersJson);
+    const std::string errorMsg = FromJString(env, jErrorMsg);
+    jbyte *bodyPtr = nullptr;
+    jsize bodyLen = 0;
+    if (jBodyBytes) {
+        bodyLen = env->GetArrayLength(jBodyBytes);
+        if (bodyLen > 0) {
+            bodyPtr = env->GetByteArrayElements(jBodyBytes, nullptr);
+        }
+    }
+    const bool ok = hm_urlsession_post_response(
+        static_cast<uint64_t>(handle),
+        static_cast<uint64_t>(requestId),
+        statusCode,
+        headersJson.c_str(),
+        reinterpret_cast<const uint8_t *>(bodyPtr),
+        static_cast<size_t>(bodyLen > 0 ? bodyLen : 0),
+        errorCode,
+        errorMsg.c_str());
+    if (bodyPtr) {
+        env->ReleaseByteArrayElements(jBodyBytes, bodyPtr, JNI_ABORT);
+    }
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_harmonios_android_NativeBridge_pollHapticsDurationMs(JNIEnv *, jobject)
+{
+    return hm_haptics_poll_duration_ms();
 }
 
 JNIEXPORT jint JNICALL

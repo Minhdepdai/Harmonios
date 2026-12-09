@@ -1,3 +1,21 @@
+### 2026-12-09 完善 Android 宿主 Kits 桥接、动态 W^X 内嵌框架加载与 Level 1～3 真机验收（Xiaomi 12S）
+
+补齐 Android 端与 HarmonyOS 对齐的宿主 Kit 桥接，并新增 Android 动态 W^X `.framework`/`.dylib` 加载能力，在 Xiaomi 12S 真机完成 Level 1～3 代表应用实测：
+1. **Android 宿主 Kit 桥接补齐（`android/app/src/main/cpp/jni_init.cpp`、`NativeBridge.kt`、`GuestKitBridges.kt`、`GuestRunnerActivity.kt`、`haptics_kit.{h,cpp}`、`AndroidManifest.xml`）**：
+   - 打通 `NSURLSession` HTTP/HTTPS 桥接（`pollHttpRequests`/`postHttpResponse` → 6 线程 `HttpURLConnection` 池，支持 gzip 自动解压与头剥离）、`CoreHaptics`/`UIFeedbackGenerator` 振动桥接（`hm_haptics_poll_duration_ms` → `VibratorManager`/`VibrationEffect` + `VIBRATE` 权限）、`Share`/`openURL`（`ACTION_SEND`）、`DocumentPicker`（`OpenMultipleDocuments` SAF 拷贝至客态 `tmp/`）、`OpenGL ES` 叠加 `SurfaceView`（`glesActive` → `attachGlesSurface`）、`setGuestVisible` 与状态栏显隐/深浅色同步（`WindowInsetsController`）。
+   - 修复大型应用首帧超过 18s 时 `Starting ...` 悬浮遮罩未隐藏的问题：在 `startKitBridgesLoop` 持续检测 `scenePaints > 0 || validFrameCount > 0` 自动隐藏遮罩。
+2. **Android 通用动态 W^X `.framework`/`.dylib` 加载（`native/platform/objc_aot.cpp`）**：
+   - 在 `__ANDROID__` 下为 `hm_objc_aot_fcntl`（`F_ADDFILESIGS_RETURN`/`F_CHECK_LV`）与 `hm_objc_aot_map_file`（支持 `MAP_PRIVATE | MAP_FIXED` 与非固定 `MAP_PRIVATE`）补齐匿名 W^X 加载路径，无需将每个 IPA 的内嵌框架预打入 APK 即可供 `dyld` 动态加载。
+3. **Level 1～3 真机实测结果（Xiaomi 12S，全部端侧直接转换运行）**：
+   - **Level 1**：`Calculator`（SwiftUI）与 `2048` 均稳定渲染并作为独立 Document 任务并行运行（注：用户反馈 2048 连续滑动两次后偶发卡顿待结合真机交互日志进一步定位）。
+   - **Level 2**：
+     - `LBox.ipa`：端侧转换并冷启动直接通过，连续渲染 18+ 帧（`walk=3.6ms flush=0.6ms render=4.6ms present=vk_swapchain success=1`），暗色 Store 界面、搜索栏与底部 4 个 SF Symbols Tab 清晰完整（`artifacts/android_l2_lbox.png`），零崩溃。
+     - `Feather.ipa`（23 MB AOT ELF）：动态加载内嵌 `OpenSSL.framework` 并安装 21 个 Kit 桥接、建立 `UIWindow`，后因 `LanguageIdentifier.c:630` 找不到系统语种数据触发断言（待补齐完整 `System/Library/LinguisticData` 或 IPSW 导入完整 sysroot 后复测）。
+     - `Aidoku.ipa`：端侧转换成功并进入启动阶段无崩溃（启动超 10s，待继续观测首帧耗时）。
+   - **Level 3**：
+     - `Yattee.ipa`（39 MB IPA → 61.9 MB AOT ELF）：端侧转换、W^X 加载并成功点亮主界面（`Home` / `Open Link` / `Remote` / `Bookmarks` / `History` / `Customize` / 底部悬浮 TabBar，`artifacts/android_l3_yattee.png`），零崩溃（底部液态玻璃材质背景可见紫色渐变伪影，待后续对齐 Metal 材质采样）。
+     - `Mirarr.ipa`（Flutter）与 `Pocket8.ipa`（Capacitor）：均在 `dyld` 阶段报内嵌框架加载失败（`app_links.framework` / `Capacitor.framework`），待后续抓完整 `dyld` 失败原因并补齐。
+
 ### 2026-12-09 Android 端侧 IPSW 下载引导、纯 Rust 自动生成 `ioscache`/`cache-data.pack` 与单 APK 独立运行
 
 完成 Android 端从 `.ipsw` 固件一键端侧生成 `libhm_ioscache.so`、`cache-data.pack`、`cache-info.json` 与系统字体/Metal shader 的完整链路，并将 `app-release.apk`（64 MB）解耦为无 `libhm_ioscache.so` 硬依赖的单 APK：

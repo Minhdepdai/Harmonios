@@ -98,17 +98,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private var pendingAutoLaunchId by mutableStateOf<String?>(null)
+    private var pendingImportExternalIpa by mutableStateOf<String?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.getStringExtra("launch_app_id")?.let { pendingAutoLaunchId = it }
+        intent.getStringExtra("import_external_ipa")?.let { pendingImportExternalIpa = it }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val forceWizard = intent?.getBooleanExtra("open_wizard", false) == true
         pendingAutoLaunchId = intent?.getStringExtra("launch_app_id")
+        pendingImportExternalIpa = intent?.getStringExtra("import_external_ipa")
         enableEdgeToEdge()
         setContent {
             // 0 = Follow System, 1 = Light, 2 = Dark
@@ -129,6 +132,8 @@ class MainActivity : ComponentActivity() {
                     initialShowWizard = forceWizard,
                     autoLaunchAppId = pendingAutoLaunchId,
                     onConsumeAutoLaunch = { pendingAutoLaunchId = null },
+                    importExternalIpaName = pendingImportExternalIpa,
+                    onConsumeImportExternalIpa = { pendingImportExternalIpa = null },
                     themeMode = themeMode,
                     isDarkResolved = isDark,
                     onThemeModeChange = { themeMode = it },
@@ -173,6 +178,8 @@ private fun HarmoniosLauncherApp(
     initialShowWizard: Boolean,
     autoLaunchAppId: String?,
     onConsumeAutoLaunch: () -> Unit,
+    importExternalIpaName: String?,
+    onConsumeImportExternalIpa: () -> Unit,
     themeMode: Int,
     isDarkResolved: Boolean,
     onThemeModeChange: (Int) -> Unit,
@@ -223,6 +230,47 @@ private fun HarmoniosLauncherApp(
 
     LaunchedEffect(refreshTick) {
         reloadApps()
+    }
+
+    LaunchedEffect(importExternalIpaName) {
+        val name = importExternalIpaName ?: return@LaunchedEffect
+        scope.launch {
+            onConsumeImportExternalIpa()
+            val extDir = context.getExternalFilesDir(null) ?: return@launch
+            val file = File(extDir, name)
+            if (!file.exists()) {
+                android.util.Log.e("HarmoniosLauncher", "import_external_ipa not found: ${file.absolutePath}")
+                return@launch
+            }
+            val res = withContext(Dispatchers.IO) {
+                runCatching { IpaInstaller.importFromUri(context, Uri.fromFile(file), name) }
+            }
+            res.onSuccess { entry ->
+                android.util.Log.i("HarmoniosLauncher", "Imported ${entry.name} id=${entry.id} status=${entry.statusNote}")
+                reloadApps()
+                onLaunchGuest(entry, useTurnip, liquidGlass, isDarkResolved)
+            }.onFailure { err ->
+                android.util.Log.e("HarmoniosLauncher", "Failed to import $name: ${err.message}", err)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            val extDir = context.getExternalFilesDir(null) ?: return@withContext
+            val overlay = File(extDir, "sysroot_overlay")
+            if (overlay.isDirectory) {
+                val dstRoot = File(context.filesDir, "guest/sysroot")
+                overlay.walkTopDown().filter { it.isFile }.forEach { src ->
+                    val rel = src.relativeTo(overlay).path
+                    val dst = File(dstRoot, rel)
+                    if (!dst.exists() || dst.length() != src.length()) {
+                        dst.parentFile?.mkdirs()
+                        src.copyTo(dst, overwrite = true)
+                    }
+                }
+            }
+        }
     }
 
     LaunchedEffect(autoLaunchAppId, apps) {

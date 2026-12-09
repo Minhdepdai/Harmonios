@@ -1,5 +1,6 @@
 #include "haptics_kit.h"
 
+#include <atomic>
 #include <dlfcn.h>
 #include <mutex>
 #if defined(__OHOS__)
@@ -30,10 +31,26 @@ void EnsureLoaded()
     });
 }
 
+#if defined(__ANDROID__)
+namespace {
+std::atomic<int32_t> gPendingAndroidHapticMs {0};
+}
+extern "C" int32_t hm_haptics_poll_duration_ms()
+{
+    return gPendingAndroidHapticMs.exchange(0, std::memory_order_acq_rel);
+}
+#endif
+
 void Vibrate(int32_t durationMs, bool isNotification)
 {
+    if (durationMs <= 0) return;
+#if defined(__ANDROID__)
+    (void)isNotification;
+    gPendingAndroidHapticMs.store(durationMs, std::memory_order_release);
+    return;
+#endif
     EnsureLoaded();
-    if (!gVibratorPlay || durationMs <= 0) return;
+    if (!gVibratorPlay) return;
 #if defined(__OHOS__)
     Vibrator_Attribute attr {};
     attr.usage = isNotification ? VIBRATOR_USAGE_NOTIFICATION : VIBRATOR_USAGE_TOUCH;

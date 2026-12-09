@@ -2,15 +2,21 @@ package org.harmonios.android
 
 import android.app.ActivityManager
 import android.graphics.BitmapFactory
+import android.graphics.PixelFormat
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import org.json.JSONArray
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,12 +43,48 @@ open class GuestRunnerActivity : ComponentActivity() {
     private var guestHandle: Long = 0L
     @Volatile
     private var guestLaunching: Boolean = false
+    @Volatile
+    private var pendingDocPickerReqId: Long = 0L
+    @Volatile
+    private var pendingDocPickerDataRoot: String = ""
     private var statusText by mutableStateOf("Launching iOS guest...")
     private var showOverlay by mutableStateOf(true)
+    private var glesActive by mutableStateOf(false)
     private val worker = Executors.newSingleThreadExecutor()
+    private val kitsWorker = Executors.newSingleThreadExecutor()
+    private lateinit var kitBridges: GuestKitBridges
+
+    private val docPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris: List<Uri> ->
+        val handle = guestHandle
+        val reqId = pendingDocPickerReqId
+        val dataRoot = pendingDocPickerDataRoot
+        pendingDocPickerReqId = 0L
+        if (handle == 0L || reqId == 0L) return@registerForActivityResult
+        if (uris.isEmpty()) {
+            NativeBridge.postDocumentPickerResult(handle, reqId, true, "[]")
+            return@registerForActivityResult
+        }
+        worker.execute {
+            val outPaths = JSONArray()
+            val tmpDir = File(dataRoot.ifEmpty { cacheDir.absolutePath }, "tmp/picked").apply { mkdirs() }
+            uris.forEachIndexed { idx, uri ->
+                runCatching {
+                    val dest = File(tmpDir, "picked_${System.currentTimeMillis()}_$idx")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dest.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    if (dest.exists()) outPaths.put(dest.absolutePath)
+                }
+            }
+            NativeBridge.postDocumentPickerResult(handle, reqId, outPaths.length() == 0, outPaths.toString())
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        kitBridges = GuestKitBridges(applicationContext)
         val useTurnip = intent.getBooleanExtra(EXTRA_USE_TURNIP, true)
         if (useTurnip) {
             NativeBridge.configureVulkanDriver(applicationInfo.nativeLibraryDir)
@@ -101,6 +143,7 @@ open class GuestRunnerActivity : ComponentActivity() {
                                                 existing, holder.surface, width, height, density
                                             )
                                             NativeBridge.setRenderSurfaceVisible(true)
+                                            NativeBridge.setGuestVisible(existing, true)
                                         } else if (!guestLaunching && execPath.isNotEmpty()) {
                                             guestLaunching = true
                                             worker.execute {
@@ -113,6 +156,10 @@ open class GuestRunnerActivity : ComponentActivity() {
                                     }
 
                                     override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                        val existing = guestHandle
+                                        if (existing != 0L) {
+                                            NativeBridge.setGuestVisible(existing, false)
+                                        }
                                         NativeBridge.setRenderSurfaceVisible(false)
                                         NativeBridge.detachRenderSurface()
                                     }
@@ -143,6 +190,36 @@ open class GuestRunnerActivity : ComponentActivity() {
                             }
                         }
                     )
+
+                    if (glesActive) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                SurfaceView(ctx).apply {
+                                    setZOrderMediaOverlay(true)
+                                    holder.setFormat(PixelFormat.TRANSLUCENT)
+                                    holder.addCallback(object : SurfaceHolder.Callback {
+                                        override fun surfaceCreated(holder: SurfaceHolder) {}
+                                        override fun surfaceChanged(
+                                            holder: SurfaceHolder,
+                                            format: Int,
+                                            width: Int,
+                                            height: Int
+                                        ) {
+                                            val h = guestHandle
+                                            if (h != 0L && width > 0 && height > 0) {
+                                                NativeBridge.attachGlesSurface(h, holder.surface, width, height)
+                                            }
+                                        }
+                                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                            val h = guestHandle
+                                            if (h != 0L) NativeBridge.detachGlesSurface(h)
+                                        }
+                                    })
+                                }
+                            }
+                        )
+                    }
 
                     if (showOverlay) {
                         Text(
@@ -209,6 +286,8 @@ open class GuestRunnerActivity : ComponentActivity() {
                 0.0
             )
 
+            startKitBridgesLoop(handle)
+
             for (i in 0 until 60) {
                 Thread.sleep(300)
                 if (guestHandle == 0L) break
@@ -233,6 +312,71 @@ open class GuestRunnerActivity : ComponentActivity() {
         }
     }
 
+    private fun startKitBridgesLoop(handle: Long) {
+        kitsWorker.execute {
+            var tick = 0
+            var lastHidden: Boolean? = null
+            var lastLightStatusIcons: Boolean? = null
+            while (guestHandle == handle && !Thread.currentThread().isInterrupted) {
+                try {
+                    kitBridges.pollAndDispatch(handle) { reqId, _, dataRoot ->
+                        pendingDocPickerReqId = reqId
+                        pendingDocPickerDataRoot = dataRoot
+                        runOnUiThread {
+                            runCatching { docPickerLauncher.launch(arrayOf("*/*")) }
+                                .onFailure {
+                                    NativeBridge.postDocumentPickerResult(handle, reqId, true, "[]")
+                                }
+                        }
+                    }
+                    if (tick % 8 == 0) {
+                        val stateJson = NativeBridge.getGuestState(handle, false)
+                        val obj = runCatching { JSONObject(stateJson) }.getOrNull()
+                        if (obj != null) {
+                            if (showOverlay && (obj.optInt("scenePaints", 0) > 0 || obj.optInt("validFrameCount", 0) > 0)) {
+                                showOverlay = false
+                            }
+                            val activeGles = obj.optBoolean("glesActive", false)
+                            if (activeGles != glesActive) {
+                                glesActive = activeGles
+                            }
+                            val hidden = obj.optBoolean("statusBarHidden", false)
+                            val sbStyle = obj.optInt("statusBarStyle", 0)
+                            // iOS UIStatusBarStyleDarkContent = 3 -> light status bar (dark icons)
+                            val darkIcons = sbStyle == 3
+                            if (hidden != lastHidden || darkIcons != lastLightStatusIcons) {
+                                lastHidden = hidden
+                                lastLightStatusIcons = darkIcons
+                                runOnUiThread { applyStatusBarState(hidden, darkIcons) }
+                            }
+                        }
+                    }
+                    tick += 1
+                    Thread.sleep(35)
+                } catch (_: InterruptedException) {
+                    break
+                } catch (t: Throwable) {
+                    Log.w(TAG, "kitBridgesLoop error: ${t.message}")
+                }
+            }
+        }
+    }
+
+    private fun applyStatusBarState(hidden: Boolean, darkIcons: Boolean) {
+        val controller = window.insetsController ?: return
+        if (hidden) {
+            controller.hide(WindowInsets.Type.statusBars())
+            controller.systemBarsBehavior =
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            controller.show(WindowInsets.Type.statusBars())
+        }
+        controller.setSystemBarsAppearance(
+            if (darkIcons) WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS else 0,
+            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+        )
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         val h = guestHandle
@@ -240,6 +384,8 @@ open class GuestRunnerActivity : ComponentActivity() {
         if (h != 0L) {
             NativeBridge.stopGuest(h)
         }
+        kitsWorker.shutdownNow()
+        kitBridges.shutdown()
         worker.shutdownNow()
     }
 

@@ -316,7 +316,24 @@ extern "C" uint32_t hm_objc_aot_fcntl(const void *context, int32_t descriptor,
         return 0;
     }
     const int idx = MatchEmbeddedFd(state, descriptor);
-    if (idx < 0) return 45;
+    if (idx < 0) {
+#if defined(__ANDROID__)
+        // On Android, embedded .framework/.dylib files inside any imported .ipa are
+        // mapped dynamically via W^X anonymous mmap in hm_objc_aot_map_file.
+        if (command == 98) return 0;
+        uint64_t signature[3] {};
+        if (hm_guest_copy_in(context, argument, reinterpret_cast<uint8_t *>(signature), sizeof(signature))) return 14;
+        uint64_t end = signature[1];
+        if (end == 0) {
+            struct stat st {};
+            if (fstat(descriptor, &st) == 0 && st.st_size > 0) end = static_cast<uint64_t>(st.st_size);
+        }
+        if (hm_guest_copy_out(context, argument, reinterpret_cast<const uint8_t *>(&end), sizeof(end))) return 14;
+        return 0;
+#else
+        return 45;
+#endif
+    }
     if (command == 98) return 0;
     auto &e = state->embedded[idx];
     uint64_t signature[3] {};
@@ -337,7 +354,13 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
 #ifdef HM_HAS_OBJC_AOT
     auto *state=State(context); if (!state) return 45;
     if (!address) return 45;
+#if defined(__ANDROID__)
+    const bool isFixed = (flags == 0x12 || flags == 0x40012);
+    const bool isPrivateOnly = (flags == 0x02 || flags == 0x40002);
+    if (!isFixed && !isPrivateOnly) return 45;
+#else
     if (flags != 0x12 && flags != 0x40012) return 45; // PRIVATE | FIXED [| UNIX03]
+#endif
     if (state->imageReserved && MatchesFile(descriptor)) {
         const auto base = reinterpret_cast<uintptr_t>(state->image);
         if (!size || offset % Page || size % Page || offset > HM_OBJC_SPAN || size > HM_OBJC_SPAN - offset ||
@@ -346,7 +369,39 @@ extern "C" uint32_t hm_objc_aot_map_file(const void *context, uint64_t *address,
         return result < 0 ? 45 : static_cast<uint32_t>(result);
     }
     const int idx = MatchEmbeddedFd(state, descriptor);
-    if (idx < 0 || !state->embedded[idx].reserved) return 45;
+    if (idx < 0 || !state->embedded[idx].reserved) {
+#if defined(__ANDROID__)
+        // Dynamic W^X loader for embedded .framework/.dylib Mach-O segments on Android.
+        if (!size || size > (256ULL << 20)) return 22;
+        if (isFixed && (!*address || (*address & 0xfffULL) != 0)) return 22;
+        const uint64_t hostPage = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        const uint64_t rounded = (size + hostPage - 1) & ~(hostPage - 1);
+        const int mapFlags = MAP_PRIVATE | MAP_ANONYMOUS | (isFixed ? MAP_FIXED : 0);
+        void *reqAddr = isFixed ? reinterpret_cast<void *>(*address) : nullptr;
+        void *mapped = mmap(reqAddr, static_cast<size_t>(rounded),
+            PROT_READ | PROT_WRITE, mapFlags, -1, 0);
+        if (mapped == MAP_FAILED) return 12;
+        auto *dst = static_cast<uint8_t *>(mapped);
+        size_t done = 0;
+        while (done < static_cast<size_t>(size)) {
+            ssize_t n = pread(descriptor, dst + done, static_cast<size_t>(size) - done,
+                static_cast<off_t>(offset + done));
+            if (n <= 0) break;
+            done += static_cast<size_t>(n);
+        }
+        const int hostProt = ((protection & 1) ? PROT_READ : 0) |
+                             ((protection & 2) ? PROT_WRITE : 0) |
+                             ((protection & 4) ? PROT_EXEC : 0);
+        if (protection & 4) {
+            __builtin___clear_cache(reinterpret_cast<char *>(dst), reinterpret_cast<char *>(dst + rounded));
+        }
+        if (mprotect(mapped, static_cast<size_t>(rounded), hostProt) != 0) return 13;
+        *address = reinterpret_cast<uint64_t>(mapped);
+        return 0;
+#else
+        return 45;
+#endif
+    }
     auto &e = state->embedded[idx];
     const auto base = reinterpret_cast<uintptr_t>(e.view.image);
     const uint64_t rounded = (size + Page - 1) & ~(Page - 1);
