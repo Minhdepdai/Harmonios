@@ -88,6 +88,77 @@ pub struct LogEntry {
     pub msg: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkRequest {
+    pub id: String,
+    pub seq: u64,
+    pub source: String,
+    pub resource_type: String,
+    pub method: String,
+    pub url: String,
+    pub host: String,
+    pub path: String,
+    pub status: i32,
+    pub status_text: String,
+    pub state: String,
+    pub mime_type: String,
+    pub req_size: u64,
+    pub resp_size: u64,
+    pub started_at: f64,
+    pub finished_at: Option<f64>,
+    pub duration_ms: f64,
+    pub start_ts: String,
+    pub error_code: i32,
+    pub error_msg: String,
+    pub req_headers: BTreeMap<String, String>,
+    pub resp_headers: BTreeMap<String, String>,
+    pub req_body: String,
+    pub req_body_binary: bool,
+    pub resp_body: String,
+    pub resp_body_binary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum NetEvent {
+    HttpReq {
+        id: u64,
+        method: String,
+        url: String,
+        req_size: u64,
+        req_headers: BTreeMap<String, String>,
+        req_body: String,
+        req_body_binary: bool,
+    },
+    HttpResp {
+        id: u64,
+        status: i32,
+        resp_size: u64,
+        error_code: i32,
+        error_msg: String,
+        resp_headers: BTreeMap<String, String>,
+        resp_body: String,
+        resp_body_binary: bool,
+    },
+    WebViewLoad {
+        wv_id: u64,
+        url: String,
+    },
+    WebViewFinish {
+        wv_id: u64,
+        url: String,
+        title: String,
+        failed: bool,
+    },
+    DnsLookup {
+        host: String,
+        service: String,
+        ok: bool,
+        count: i32,
+        err_code: i32,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcStat {
     pub tid: u64,
@@ -282,7 +353,7 @@ pub fn parse_hidumper_mem(text: &str) -> MemSnapshot {
     out
 }
 
-pub fn parse_hilog_header(line: &str) -> Option<LogEntry> {
+pub fn parse_hilog_raw(line: &str) -> Option<(LogEntry, String)> {
     // Format: "12-05 01:55:34.662 20935 24806 I A0484D/fun.oboard.hamintosh/HarmoniosClock: msg"
     let mut parts = line.splitn(6, char::is_whitespace);
     let date = parts.next()?;
@@ -298,14 +369,250 @@ pub fn parse_hilog_header(line: &str) -> Option<LogEntry> {
     let tag = domain_tag.rsplit('/').next()?.trim();
     let msg_trimmed = msg.trim();
     let capped: String = msg_trimmed.chars().take(400).collect();
-    Some(LogEntry {
-        ts: format!("{date} {time}"),
-        pid,
-        tid,
-        level: level.to_string(),
-        tag: tag.to_string(),
-        msg: capped,
-    })
+    Some((
+        LogEntry {
+            ts: format!("{date} {time}"),
+            pid,
+            tid,
+            level: level.to_string(),
+            tag: tag.to_string(),
+            msg: capped,
+        },
+        msg_trimmed.to_string(),
+    ))
+}
+
+#[allow(dead_code)]
+pub fn parse_hilog_header(line: &str) -> Option<LogEntry> {
+    parse_hilog_raw(line).map(|(entry, _)| entry)
+}
+
+pub fn split_url_host_path(url: &str) -> (String, String) {
+    if let Some(rest) = url.strip_prefix("file://") {
+        let name = rest.rsplit('/').next().unwrap_or(rest);
+        return ("local-file".to_string(), format!("/{name}"));
+    }
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url);
+    if let Some((host, path)) = after_scheme.split_once('/') {
+        let p = format!("/{path}");
+        (host.to_string(), p)
+    } else {
+        (after_scheme.to_string(), "/".to_string())
+    }
+}
+
+pub fn infer_mime_type(url: &str, resp_headers: &BTreeMap<String, String>, resp_body: &str) -> String {
+    for (k, v) in resp_headers {
+        if k.eq_ignore_ascii_case("content-type") {
+            return v.split(';').next().unwrap_or(v).trim().to_string();
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.contains(".json") || resp_body.trim_start().starts_with('{') || resp_body.trim_start().starts_with('[') {
+        return "application/json".to_string();
+    }
+    if lower.contains(".html") || lower.contains(".htm") {
+        return "text/html".to_string();
+    }
+    if lower.contains(".js") {
+        return "application/javascript".to_string();
+    }
+    if lower.contains(".css") {
+        return "text/css".to_string();
+    }
+    if lower.contains(".png") || lower.contains(".jpg") || lower.contains(".jpeg") || lower.contains(".webp") {
+        return "image/*".to_string();
+    }
+    "application/octet-stream".to_string()
+}
+
+pub fn http_status_text(status: i32, error_code: i32) -> String {
+    if error_code != 0 {
+        return match error_code {
+            -999 => "Cancelled (-999)".to_string(),
+            -1001 => "Timeout (-1001)".to_string(),
+            -1004 => "Cannot Connect (-1004)".to_string(),
+            -1009 => "Offline / Net Err (-1009)".to_string(),
+            _ => format!("Error ({error_code})"),
+        };
+    }
+    match status {
+        0 => "Pending".to_string(),
+        200 => "200 OK".to_string(),
+        201 => "201 Created".to_string(),
+        204 => "204 No Content".to_string(),
+        301 => "301 Moved".to_string(),
+        302 => "302 Found".to_string(),
+        304 => "304 Not Modified".to_string(),
+        400 => "400 Bad Request".to_string(),
+        401 => "401 Unauthorized".to_string(),
+        403 => "403 Forbidden".to_string(),
+        404 => "404 Not Found".to_string(),
+        429 => "429 Too Many Requests".to_string(),
+        500 => "500 Internal Error".to_string(),
+        502 => "502 Bad Gateway".to_string(),
+        503 => "503 Unavailable".to_string(),
+        _ => format!("{status}"),
+    }
+}
+
+pub fn parse_net_trace_json(raw: &str) -> Option<NetEvent> {
+    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let ev = v.get("ev")?.as_str()?;
+    let id = v.get("id")?.as_u64()?;
+    if ev == "req" {
+        let mut req_headers = BTreeMap::new();
+        if let Some(obj) = v.get("reqHeaders").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                let s = val
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| val.to_string());
+                req_headers.insert(k.clone(), s);
+            }
+        }
+        return Some(NetEvent::HttpReq {
+            id,
+            method: v.get("method").and_then(|x| x.as_str()).unwrap_or("GET").to_string(),
+            url: v.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            req_size: v.get("reqSize").and_then(|x| x.as_u64()).unwrap_or(0),
+            req_headers,
+            req_body: v.get("reqBody").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            req_body_binary: v.get("reqBodyBinary").and_then(|x| x.as_bool()).unwrap_or(false),
+        });
+    }
+    if ev == "resp" {
+        let mut resp_headers = BTreeMap::new();
+        if let Some(obj) = v.get("respHeaders").and_then(|x| x.as_object()) {
+            for (k, val) in obj {
+                let s = val
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| val.to_string());
+                resp_headers.insert(k.clone(), s);
+            }
+        }
+        return Some(NetEvent::HttpResp {
+            id,
+            status: v.get("status").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            resp_size: v.get("respSize").and_then(|x| x.as_u64()).unwrap_or(0),
+            error_code: v.get("err").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            error_msg: v.get("errMsg").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            resp_headers,
+            resp_body: v.get("respBody").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            resp_body_binary: v.get("respBodyBinary").and_then(|x| x.as_bool()).unwrap_or(false),
+        });
+    }
+    None
+}
+
+pub fn parse_net_summary(msg: &str) -> Option<NetEvent> {
+    if msg.starts_with("HTTP enqueue ") {
+        // HTTP enqueue id=10 POST https://... body=160 hdrs=9
+        let toks: Vec<&str> = msg.split_whitespace().collect();
+        if toks.len() < 5 {
+            return None;
+        }
+        let id = toks[2].strip_prefix("id=")?.parse::<u64>().ok()?;
+        let method = toks[3].to_string();
+        let url = toks[4].to_string();
+        let req_size = kv_u64(msg, "body").unwrap_or(0);
+        return Some(NetEvent::HttpReq {
+            id,
+            method,
+            url,
+            req_size,
+            req_headers: BTreeMap::new(),
+            req_body: String::new(),
+            req_body_binary: false,
+        });
+    }
+    if msg.starts_with("HTTP deliver ") {
+        // HTTP deliver id=10 status=200 bytes=2407 err=0 cb=0
+        let id = kv_u64(msg, "id")?;
+        let status = kv_str(msg, "status")?.parse::<i32>().ok()?;
+        let resp_size = kv_u64(msg, "bytes").unwrap_or(0);
+        let error_code = kv_str(msg, "err").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+        return Some(NetEvent::HttpResp {
+            id,
+            status,
+            resp_size,
+            error_code,
+            error_msg: String::new(),
+            resp_headers: BTreeMap::new(),
+            resp_body: String::new(),
+            resp_body_binary: false,
+        });
+    }
+    None
+}
+
+pub fn parse_webkit_net_event(msg: &str) -> Option<NetEvent> {
+    if msg.starts_with("loadFileURL ") || msg.starts_with("loadRequest ") {
+        let wv_id = kv_u64(msg, "id")?;
+        let url = kv_str(msg, "url")?.to_string();
+        return Some(NetEvent::WebViewLoad { wv_id, url });
+    }
+    if msg.starts_with("Delivering didFinish ") {
+        let wv_id = kv_u64(msg, "id")?;
+        let url = kv_str(msg, "url").unwrap_or("").to_string();
+        let title = msg
+            .split_once("title=")
+            .map(|(_, t)| t.trim().to_string())
+            .unwrap_or_default();
+        return Some(NetEvent::WebViewFinish {
+            wv_id,
+            url,
+            title,
+            failed: false,
+        });
+    }
+    if msg.starts_with("Delivering didFail ") {
+        let wv_id = kv_u64(msg, "id")?;
+        let url = kv_str(msg, "url").unwrap_or("").to_string();
+        return Some(NetEvent::WebViewFinish {
+            wv_id,
+            url,
+            title: String::new(),
+            failed: true,
+        });
+    }
+    None
+}
+
+pub fn parse_dns_event(msg: &str) -> Option<NetEvent> {
+    // getaddrinfo(host, svc) -> ok count=2
+    // getaddrinfo(host, svc) failed linuxRc=-2
+    let rest = msg.strip_prefix("getaddrinfo(")?;
+    let (inside, after) = rest.split_once(')')?;
+    let (host, service) = inside
+        .split_once(',')
+        .map(|(h, s)| (h.trim().to_string(), s.trim().to_string()))
+        .unwrap_or_else(|| (inside.trim().to_string(), String::new()));
+    if after.contains("-> ok") {
+        let count = kv_str(after, "count").and_then(|s| s.parse::<i32>().ok()).unwrap_or(1);
+        return Some(NetEvent::DnsLookup {
+            host,
+            service,
+            ok: true,
+            count,
+            err_code: 0,
+        });
+    }
+    if after.contains("failed") {
+        let err_code = kv_str(after, "linuxRc").and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+        return Some(NetEvent::DnsLookup {
+            host,
+            service,
+            ok: false,
+            count: 0,
+            err_code,
+        });
+    }
+    None
 }
 
 fn kv_str<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -904,5 +1211,39 @@ record sample:
         assert_eq!(prof.bottom_up[0].symbol, "read_region");
         assert!((prof.bottom_up[0].self_pct - 100.0).abs() < 0.01);
         assert_eq!(prof.flame.len(), 2);
+    }
+
+    #[test]
+    fn parses_network_trace_and_summary_events() {
+        let req_json = r#"{"ev":"req","id":10,"method":"POST","url":"https://candycrush-live.ext.p.midasplayer.cloud/rpc/ClientApi","reqSize":74,"reqBodyBinary":false,"reqHeaders":{"Content-Type":"application/json"},"reqBody":"[{\"method\":\"AppTimeApi.getServerTime\"}]"}"#;
+        match parse_net_trace_json(req_json).expect("req trace") {
+            NetEvent::HttpReq { id, method, url, req_size, req_headers, req_body, .. } => {
+                assert_eq!(id, 10);
+                assert_eq!(method, "POST");
+                assert!(url.ends_with("/rpc/ClientApi"));
+                assert_eq!(req_size, 74);
+                assert_eq!(req_headers.get("Content-Type").map(|s| s.as_str()), Some("application/json"));
+                assert!(req_body.contains("getServerTime"));
+            }
+            _ => panic!("expected HttpReq"),
+        }
+
+        let resp_json = r#"{"ev":"resp","id":10,"status":200,"respSize":49,"err":0,"errMsg":"","respBodyBinary":false,"respHeaders":{"content-type":"application/json; charset=utf-8"},"respBody":"[{\"result\":1733745000}]"}"#;
+        match parse_net_trace_json(resp_json).expect("resp trace") {
+            NetEvent::HttpResp { id, status, resp_size, error_code, resp_headers, resp_body, .. } => {
+                assert_eq!(id, 10);
+                assert_eq!(status, 200);
+                assert_eq!(resp_size, 49);
+                assert_eq!(error_code, 0);
+                assert_eq!(infer_mime_type("https://a/b", &resp_headers, &resp_body), "application/json");
+            }
+            _ => panic!("expected HttpResp"),
+        }
+
+        let sum = parse_net_summary("HTTP deliver id=11 status=200 bytes=1161 err=0 cb=0").expect("summary");
+        assert!(matches!(sum, NetEvent::HttpResp { id: 11, status: 200, resp_size: 1161, error_code: 0, .. }));
+
+        let dns = parse_dns_event("getaddrinfo(candycrush-live.ext.p.midasplayer.cloud, 443) -> ok count=2").expect("dns");
+        assert!(matches!(dns, NetEvent::DnsLookup { ok: true, count: 2, .. }));
     }
 }

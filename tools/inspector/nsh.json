@@ -7,8 +7,7 @@
   "window": {
     "title": "Harmonios Inspector",
     "titleBar": {
-      "style": "hidden",
-      "height": 44
+      "style": "default"
     }
   },
   "theme": "theme.json",
@@ -28,6 +27,8 @@
   "dependencies": {
     "harmonios-inspector-native": {
       "path": "ext/harmonios-inspector-native"
-    }
+    },
+    "nsh-icon": "^0.2.4",
+    "nsh-icon-lucide": "^0.2.4"
   }
 }

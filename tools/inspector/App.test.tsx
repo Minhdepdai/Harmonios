@@ -49,8 +49,25 @@ test("lands on Device Picker, enters Demo Mode, exercises Gallery components, an
   expect(app.texts()).toContain("CPU Utilization Curve");
   expect(app.texts()).toContain("Harmonios GPU Resource Audit");
 
-  // Apps & Flags tab via Gallery Capsule Tabs (Spring Segmented, Button)
-  await app.press("id:inspector-tabs >> Apps & Flags");
+  // Network tab (F12-style request table, waterfall, detail drawer, filters & clear)
+  await app.press("id:inspector-sidebar >> Network");
+  expect(app.texts()).toContain("WATERFALL");
+  expect(app.texts()).toContain("6 / 6 requests");
+  await app.press("id:net-row-http-8");
+  expect(app.texts()).toContain("GENERAL");
+  expect(app.texts()).toContain("Copy cURL");
+  await app.press("Response");
+  expect(app.texts()).toContain("RESPONSE BODY");
+  await app.press("Timing");
+  expect(app.texts()).toContain("REQUEST TIMING");
+  await app.press("Errors");
+  expect(app.texts()).toContain("1 / 6 requests");
+  await app.press("All");
+  await app.press("id:network-clear-btn");
+  expect(app.texts()).toContain("No network requests captured yet");
+
+  // Apps & Flags tab via Sidebar (Spring Segmented, Button)
+  await app.press("id:inspector-sidebar >> Apps & Flags");
   expect(app.texts()).toContain("Installed Harmonios Guest Modules");
   expect(app.texts()).toContain("Runtime Control Flags");
 
@@ -61,11 +78,8 @@ test("lands on Device Picker, enters Demo Mode, exercises Gallery components, an
   await app.press("Clear");
   expect(app.texts()).toContain("No matching hilog entries yet.");
 
-  // Toggle docked mirror sidebar (ResizablePanel with animated handleThumb)
-  await app.press("Hide Mirror");
-  expect(app.texts()).toContain("Show Mirror");
-  await app.press("Show Mirror");
-  expect(app.texts()).toContain("Hide Mirror");
+  // Device Mirror is always visible alongside non-Mirror tabs
+  expect(app.texts()).toContain("Device Mirror");
 
   // Return to Device Picker via Switch Device
   await app.press("Switch Device");

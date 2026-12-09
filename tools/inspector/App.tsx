@@ -3,26 +3,28 @@ import {
   AlertDialog,
   ResizablePanel,
   ResizablePanelGroup,
-  TitleBar as WindowTitleBar,
   Toolbar,
   ToolbarGroup,
   ToolbarSeparator,
 } from "nsh/base";
-import { Window, isAvailable as hasWindow, titleBar } from "nsh/desktop";
+import { Window } from "nsh/desktop";
 import { InspectorNative } from "harmonios-inspector-native";
 import { AppsTab, LogsTab } from "./src/components/AppsLogsTabs";
 import { CpuProfilerTab } from "./src/components/CpuProfilerTab";
 import { DevicePicker, type DeviceCandidate } from "./src/components/DevicePicker";
 import { MemoryGpuTab } from "./src/components/MemoryGpuTab";
 import { MirrorPane, type MirrorKey, type MirrorMeta } from "./src/components/MirrorPane";
+import { NetworkTab } from "./src/components/NetworkTab";
 import { PerformanceTab } from "./src/components/PerformanceTab";
 import { Icon, type IconName } from "./src/icons";
 import {
+  createDemoNetworkRequests,
   createDemoProfile,
   createDemoState,
   type GuestApp,
   type InspectorState,
   type LogEntry,
+  type NetworkRequest,
   type ProfilerResult,
   type TabId,
 } from "./src/types";
@@ -32,14 +34,12 @@ import {
   GButton,
   GCommandPalette,
   GIconButton,
-  GLogo,
   GMenu,
   GMenuItem,
   GMenuSeparator,
   GPopover,
   GSegmented,
   GSwitch,
-  GTabs,
   GToaster,
   type InspectorCommand,
   Kbd,
@@ -61,6 +61,7 @@ const TABS: { id: TabId; label: string; group: string; icon: IconName }[] = [
   { id: "performance", label: "Performance", group: "Telemetry", icon: "activity" },
   { id: "profiler", label: "CPU Profiler", group: "Telemetry", icon: "cpu" },
   { id: "memory", label: "Memory & GPU", group: "Telemetry", icon: "memory" },
+  { id: "network", label: "Network", group: "Telemetry", icon: "globe" },
   { id: "mirror", label: "Screen Mirror", group: "Device", icon: "mobile" },
   { id: "apps", label: "Apps & Flags", group: "Device", icon: "apps" },
   { id: "logs", label: "Logs", group: "Device", icon: "terminal" },
@@ -98,9 +99,13 @@ export function App() {
   const state = signal<InspectorState>(createDemoState());
   const profile = signal<ProfilerResult | null>(null);
   const logs = signal<LogEntry[]>([]);
+  const networkRequests = signal<NetworkRequest[]>([]);
+  const networkRecording = signal(true);
+  const networkFilterType = signal("all");
+  const networkSearch = signal("");
+  const networkPreserveLog = signal(false);
   const paused = signal(false);
   const sidebarOpen = signal(true);
-  const mirrorDocked = signal(true);
   const liveMirror = signal(true);
   const mirrorIntervalMs = signal(150);
   const mirrorMeta = signal<MirrorMeta>({
@@ -161,6 +166,9 @@ export function App() {
     demoMode.set(false);
     profile.set(null);
     logs.set([]);
+    if (!networkPreserveLog()) {
+      networkRequests.set([]);
+    }
     lastFetchedProfileAt.set("");
     const res = safeJson<{ ok?: boolean; target?: string; mirrorBaseUrl?: string }>(
       InspectorNative.selectDevice(target),
@@ -195,6 +203,8 @@ export function App() {
     demoMode.set(true);
     state.set(createDemoState());
     profile.set(createDemoProfile());
+    networkRequests.set(createDemoNetworkRequests());
+    networkRecording.set(true);
     logs.set([
       {
         ts: "12-05 02:15:48.342",
@@ -269,6 +279,14 @@ export function App() {
       );
       if (Array.isArray(lg.logs)) logs.set(lg.logs);
     }
+    if (activeTab() === "network") {
+      const net = safeJson<{ recording?: boolean; requests?: NetworkRequest[] }>(
+        InspectorNative.getNetworkRequests("all", ""),
+        { recording: true, requests: [] }
+      );
+      if (typeof net.recording === "boolean") networkRecording.set(net.recording);
+      if (Array.isArray(net.requests)) networkRequests.set(net.requests);
+    }
   };
 
   // Telemetry poll loop & keyboard shortcuts
@@ -282,9 +300,6 @@ export function App() {
       keymap.bind("mod+k", () => commandOpen.update((v) => !v));
       keymap.bind("mod+b", () => {
         if (screen() === "inspector") sidebarOpen.update((v) => !v);
-      });
-      keymap.bind("mod+m", () => {
-        if (screen() === "inspector") mirrorDocked.update((v) => !v);
       });
     } catch {
       // Headless environment may omit global keymap
@@ -301,8 +316,7 @@ export function App() {
       screen() === "inspector" &&
       !demoMode() &&
       !paused() &&
-      liveMirror() &&
-      (mirrorDocked() || activeTab() === "mirror");
+      liveMirror();
     const gap = mirrorIntervalMs();
     if (!demoMode()) {
       try {
@@ -414,7 +428,7 @@ export function App() {
       onRun: () => {
         if (screen() === "picker") enterDemo();
         activeTab.set(t.id);
-        if (t.id === "logs") pollLiveState();
+        if (t.id === "logs" || t.id === "network") pollLiveState();
       },
     })),
     {
@@ -437,14 +451,6 @@ export function App() {
       icon: "sidebar",
       shortcut: "mod+b",
       onRun: () => sidebarOpen.update((v) => !v),
-    },
-    {
-      id: "action:toggle-mirror",
-      label: mirrorDocked() ? "Hide Docked Mirror" : "Show Docked Mirror",
-      group: "Workspace",
-      icon: "mobile",
-      shortcut: "mod+m",
-      onRun: () => mirrorDocked.update((v) => !v),
     },
     {
       id: "action:toggle-pause",
@@ -490,13 +496,18 @@ export function App() {
 
   const titleContent = () => (
     <View
-      style={{ height: (hasWindow ? titleBar().height : 0) || 44 }}
+      style={{ height: 42 }}
       class="flex-1 flex-row items-center justify-between px-3 gap-2"
     >
       <View class="flex-row items-center gap-2">
-        <GLogo size={22} />
-        <Text class="text-xs font-semibold text-foreground">Harmonios Inspector</Text>
         <If when={screen() === "inspector"}>
+          <GButton
+            label={sidebarOpen() ? "Hide Nav" : "Show Nav"}
+            icon="sidebar"
+            variant="ghost"
+            size="xs"
+            onPress={() => sidebarOpen.update((v) => !v)}
+          />
           <GPopover
             placement="bottom"
             align="start"
@@ -551,29 +562,7 @@ export function App() {
       <Toolbar class="flex-row items-center gap-1.5">
         <If when={screen() === "inspector"}>
           <ToolbarGroup class="flex-row items-center gap-1.5">
-            <GBadge
-              label={`${state().liveFps.toFixed(1)} FPS`}
-              tone={state().liveFps >= 55 ? "up" : "warn"}
-            />
-            <GBadge label={`CPU ${(latestMetric()?.procCpu ?? 0).toFixed(0)}%`} tone="brand" />
-            <GBadge label={`PSS ${(state().latestMem.totalPssMb ?? 0).toFixed(0)}M`} tone="info" />
-            <GBadge label={`GPU ${(state().latestMem.glMb ?? 0).toFixed(0)}M`} tone="violet" />
-            <ToolbarSeparator class="w-px h-4 bg-border mx-0.5" />
             <GSwitch checked={!paused()} label={paused() ? "Paused" : "Live"} onChange={(v) => paused.set(!v)} />
-            <GButton
-              label={sidebarOpen() ? "Hide Nav" : "Show Nav"}
-              icon="sidebar"
-              variant="ghost"
-              size="xs"
-              onPress={() => sidebarOpen.update((v) => !v)}
-            />
-            <GButton
-              label={mirrorDocked() ? "Hide Mirror" : "Show Mirror"}
-              icon="mobile"
-              variant="secondary"
-              size="xs"
-              onPress={() => mirrorDocked.update((v) => !v)}
-            />
             <GButton
               label="Switch Device"
               icon="switch-device"
@@ -653,14 +642,6 @@ export function App() {
               closeOnSelect={false}
               onSelect={() => sidebarOpen.update((v) => !v)}
             />
-            <GMenuItem
-              label="Docked Device Mirror"
-              icon="mobile"
-              shortcut="⌘M"
-              checked={mirrorDocked()}
-              closeOnSelect={false}
-              onSelect={() => mirrorDocked.update((v) => !v)}
-            />
             <GMenuSeparator />
             <GMenuItem
               label="Switch Device"
@@ -675,19 +656,10 @@ export function App() {
 
   return (
     <View class="flex-1 flex-col bg-background text-foreground">
-      {/* Gallery-style integrated macOS TitleBar (falls back cleanly in headless tests) */}
-      <If
-        when={hasWindow}
-        else={
-          <View class="bg-card border-b border-border flex-row flex-wrap items-center">
-            {titleContent()}
-          </View>
-        }
-      >
-        <WindowTitleBar class="bg-card border-b border-border">
-          {titleContent()}
-        </WindowTitleBar>
-      </If>
+      {/* Top Toolbar */}
+      <View class="bg-card border-b border-border flex-row flex-wrap items-center">
+        {titleContent()}
+      </View>
 
       <If
         when={screen() === "inspector"}
@@ -736,7 +708,7 @@ export function App() {
                         role="button"
                         onPress={() => {
                           activeTab.set(tab.id);
-                          if (tab.id === "logs") pollLiveState();
+                          if (tab.id === "logs" || tab.id === "network") pollLiveState();
                         }}
                         class={`px-2.5 py-1.5 rounded-lg flex-row items-center gap-2 transition-colors duration-150 active:opacity-75 ${
                           isSelected()
@@ -769,9 +741,9 @@ export function App() {
 
               <View class="flex-1" />
 
-              {/* Compact Device Card at Bottom of Sidebar */}
+              {/* Compact Performance & Device Card at Bottom-Left of Sidebar */}
               <View
-                class="p-2.5 gap-1.5"
+                class="p-2.5 gap-2"
                 style={{
                   backgroundColor: colors.surface,
                   borderWidth: 1,
@@ -781,12 +753,23 @@ export function App() {
                   ...finish.card,
                 }}
               >
-                <Text class="text-[11px] font-semibold text-foreground line-clamp-1 font-mono">
-                  {state().connected ? state().target : "Demo Mode"}
-                </Text>
-                <Text class="text-[10px] text-muted-foreground tabular-nums">
-                  {`Host PID: ${state().hostPid ?? "-"} · ${state().nproc} cores`}
-                </Text>
+                <View class="flex-row flex-wrap gap-1">
+                  <GBadge
+                    label={`${state().liveFps.toFixed(1)} FPS`}
+                    tone={state().liveFps >= 55 ? "up" : "warn"}
+                  />
+                  <GBadge label={`CPU ${(latestMetric()?.procCpu ?? 0).toFixed(0)}%`} tone="brand" />
+                  <GBadge label={`PSS ${(state().latestMem.totalPssMb ?? 0).toFixed(0)}M`} tone="info" />
+                  <GBadge label={`GPU ${(state().latestMem.glMb ?? 0).toFixed(0)}M`} tone="violet" />
+                </View>
+                <View class="gap-0.5 border-t border-border pt-1.5">
+                  <Text class="text-[11px] font-semibold text-foreground line-clamp-1 font-mono">
+                    {state().connected ? state().target : "Demo Mode"}
+                  </Text>
+                  <Text class="text-[10px] text-muted-foreground tabular-nums">
+                    {`Host PID: ${state().hostPid ?? "-"} · ${state().nproc} cores`}
+                  </Text>
+                </View>
                 <GButton
                   label="Force Stop Host"
                   icon="stop"
@@ -799,20 +782,9 @@ export function App() {
             </View>
           </ResizablePanel>
 
-          {/* Center Main Content Pane with Gallery Capsule Tabs (neutral spring thumb, no bottom green line) */}
+          {/* Center Main Content Pane */}
           <ResizablePanel minSize={320}>
             <View class="flex-1 flex-col bg-background overflow-hidden">
-              <View testID="inspector-tabs" class="px-3 py-2 bg-card border-b border-border">
-                <GTabs
-                  items={TABS}
-                  active={activeTab}
-                  onSelect={(id) => {
-                    activeTab.set(id);
-                    if (id === "logs") pollLiveState();
-                  }}
-                />
-              </View>
-
               <View class="flex-1 flex-col overflow-hidden">
                 <If when={activeTab() === "performance"}>
                   <PerformanceTab state={state} />
@@ -828,6 +800,29 @@ export function App() {
                 </If>
                 <If when={activeTab() === "memory"}>
                   <MemoryGpuTab state={state} />
+                </If>
+                <If when={activeTab() === "network"}>
+                  <NetworkTab
+                    requests={networkRequests}
+                    recording={networkRecording}
+                    filterType={networkFilterType}
+                    searchQuery={networkSearch}
+                    preserveLog={networkPreserveLog}
+                    onToggleRecording={() => {
+                      const next = !networkRecording();
+                      networkRecording.set(next);
+                      if (!demoMode()) {
+                        InspectorNative.setNetworkRecording(next);
+                      }
+                    }}
+                    onSelectFilterType={(t) => networkFilterType.set(t)}
+                    onSearchChange={(q) => networkSearch.set(q)}
+                    onTogglePreserveLog={(v) => networkPreserveLog.set(v)}
+                    onClear={() => {
+                      networkRequests.set([]);
+                      if (!demoMode()) InspectorNative.clearNetworkRequests();
+                    }}
+                  />
                 </If>
                 <If when={activeTab() === "mirror"}>
                   <MirrorPane
@@ -888,13 +883,13 @@ export function App() {
             </View>
           </ResizablePanel>
 
-          {/* Docked Right Device Mirror Panel */}
+          {/* Always-Visible Docked Right Device Mirror Panel */}
           <ResizablePanel
             size={310}
             minSize={260}
             maxSize={460}
             fixed={true}
-            visible={mirrorDocked() && activeTab() !== "mirror"}
+            visible={activeTab() !== "mirror"}
           >
             <View class="flex-1 border-l border-border">
               <MirrorPane
@@ -937,4 +932,4 @@ export function App() {
   );
 }
 
-mount(() => <Window id="main">{App}</Window>);
+mount(() => <Window id="main" title="Harmonios Inspector">{App}</Window>);

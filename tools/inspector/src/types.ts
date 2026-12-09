@@ -153,6 +153,35 @@ export interface LogEntry {
   msg: string;
 }
 
+export interface NetworkRequest {
+  id: string;
+  seq: number;
+  source: "NSURLSession" | "WKWebView" | "DNS" | string;
+  resourceType: "xhr" | "doc" | "img" | "dns" | "other" | string;
+  method: string;
+  url: string;
+  host: string;
+  path: string;
+  status: number;
+  statusText: string;
+  state: "pending" | "done" | "error" | string;
+  mimeType: string;
+  reqSize: number;
+  respSize: number;
+  startedAt: number;
+  finishedAt: number | null;
+  durationMs: number;
+  startTs: string;
+  errorCode: number;
+  errorMsg: string;
+  reqHeaders: Record<string, string>;
+  respHeaders: Record<string, string>;
+  reqBody: string;
+  reqBodyBinary: boolean;
+  respBody: string;
+  respBodyBinary: boolean;
+}
+
 export interface InspectorState {
   connected: boolean;
   target: string;
@@ -209,7 +238,7 @@ export interface InspectorState {
   flags: Record<string, string>;
 }
 
-export type TabId = "performance" | "profiler" | "memory" | "mirror" | "apps" | "logs";
+export type TabId = "performance" | "profiler" | "memory" | "network" | "mirror" | "apps" | "logs";
 
 export function createDemoState(): InspectorState {
   const now = Date.now() / 1000;
@@ -408,4 +437,200 @@ export function createDemoProfile(): ProfilerResult {
       { depth: 0, x0: 0.88, x1: 1.0, name: "HarmonyOS / libmusl", image: "libc.so", category: "system", samples: 329, selfSamples: 180, pct: 12.9, selfPct: 7.1 },
     ],
   };
+}
+
+export function createDemoNetworkRequests(): NetworkRequest[] {
+  const base = Date.now() / 1000 - 4.2;
+  return [
+    {
+      id: "dns-1",
+      seq: 1,
+      source: "DNS",
+      resourceType: "dns",
+      method: "DNS",
+      url: "dns://candycrush-live.ext.p.midasplayer.cloud:443",
+      host: "candycrush-live.ext.p.midasplayer.cloud",
+      path: "candycrush-live.ext.p.midasplayer.cloud:443",
+      status: 200,
+      statusText: "2 addr",
+      state: "done",
+      mimeType: "dns",
+      reqSize: 0,
+      respSize: 0,
+      startedAt: base + 0.05,
+      finishedAt: base + 0.068,
+      durationMs: 18.0,
+      startTs: "13:54:50.120",
+      errorCode: 0,
+      errorMsg: "",
+      reqHeaders: {},
+      respHeaders: {},
+      reqBody: "",
+      reqBodyBinary: false,
+      respBody: "",
+      respBodyBinary: false,
+    },
+    {
+      id: "http-1",
+      seq: 2,
+      source: "NSURLSession",
+      resourceType: "xhr",
+      method: "GET",
+      url: "https://ep2.facebook.com/v17.0/210831918949520/server_domain_infos?format=json&sdk=ios",
+      host: "ep2.facebook.com",
+      path: "/v17.0/210831918949520/server_domain_infos?format=json&sdk=ios",
+      status: 0,
+      statusText: "Offline / Net Err (-1009)",
+      state: "error",
+      mimeType: "error",
+      reqSize: 0,
+      respSize: 0,
+      startedAt: base + 0.12,
+      finishedAt: base + 0.44,
+      durationMs: 320.4,
+      startTs: "13:54:50.190",
+      errorCode: -1009,
+      errorMsg: "Connection refused / unreachable host",
+      reqHeaders: {
+        "User-Agent": "FBiOSSDK.17.0.0",
+        Accept: "application/json",
+      },
+      respHeaders: {},
+      reqBody: "",
+      reqBodyBinary: false,
+      respBody: "",
+      respBodyBinary: false,
+    },
+    {
+      id: "http-8",
+      seq: 3,
+      source: "NSURLSession",
+      resourceType: "xhr",
+      method: "POST",
+      url: "https://candycrush-live.ext.p.midasplayer.cloud/rpc/ClientApi",
+      host: "candycrush-live.ext.p.midasplayer.cloud",
+      path: "/rpc/ClientApi",
+      status: 200,
+      statusText: "200 OK",
+      state: "done",
+      mimeType: "application/json",
+      reqSize: 74,
+      respSize: 49,
+      startedAt: base + 0.35,
+      finishedAt: base + 0.94,
+      durationMs: 590.2,
+      startTs: "13:54:50.420",
+      errorCode: 0,
+      errorMsg: "",
+      reqHeaders: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      respHeaders: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-cache",
+        server: "king-edge",
+      },
+      reqBody: '[{"jsonrpc":"2.0","id":1,"method":"AppTimeApi.getServerTime","params":[]}]',
+      reqBodyBinary: false,
+      respBody: '[{"jsonrpc":"2.0","id":1,"result":1796795691}]',
+      respBodyBinary: false,
+    },
+    {
+      id: "http-10",
+      seq: 4,
+      source: "NSURLSession",
+      resourceType: "xhr",
+      method: "POST",
+      url: "https://candycrush-live.ext.p.midasplayer.cloud/rpc/ClientApi",
+      host: "candycrush-live.ext.p.midasplayer.cloud",
+      path: "/rpc/ClientApi",
+      status: 200,
+      statusText: "200 OK",
+      state: "done",
+      mimeType: "application/json",
+      reqSize: 160,
+      respSize: 2407,
+      startedAt: base + 1.15,
+      finishedAt: base + 1.56,
+      durationMs: 412.6,
+      startTs: "13:54:51.220",
+      errorCode: 0,
+      errorMsg: "",
+      reqHeaders: {
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "X-King-App": "candycrushsaga/1.322.0",
+      },
+      respHeaders: {
+        "content-type": "application/json",
+        "content-length": "2407",
+        "x-request-id": "req-9f2a10c",
+      },
+      reqBody: "[binary 160 B] 1f 8b 08 00 00 00 00 00 00 13 6d 90 3d 4e c3 30 ...",
+      reqBodyBinary: true,
+      respBody: '{"levels":[{"id":1,"url":"https://candycrush-live.midasplayer.net/s/levelapi/main_progression/1_106496383.json?s=1"},{"id":9,"url":"https://candycrush-live.midasplayer.net/s/levelapi/main_progression/9_106258943.json?s=1"}]}',
+      respBodyBinary: false,
+    },
+    {
+      id: "wv-2-5",
+      seq: 5,
+      source: "WKWebView",
+      resourceType: "doc",
+      method: "LOAD",
+      url: "file:///.../candycrushsaga.app/assets/webviews/gdpr/toupp.html",
+      host: "local-file",
+      path: "/toupp.html",
+      status: 200,
+      statusText: "200 ToU/PP",
+      state: "done",
+      mimeType: "text/html",
+      reqSize: 0,
+      respSize: 18420,
+      startedAt: base + 1.65,
+      finishedAt: base + 1.99,
+      durationMs: 340.0,
+      startTs: "13:54:51.720",
+      errorCode: 0,
+      errorMsg: "",
+      reqHeaders: {},
+      respHeaders: { "content-type": "text/html; charset=utf-8" },
+      reqBody: "",
+      reqBodyBinary: false,
+      respBody: "",
+      respBodyBinary: false,
+    },
+    {
+      id: "http-11",
+      seq: 6,
+      source: "NSURLSession",
+      resourceType: "xhr",
+      method: "GET",
+      url: "https://candycrush-live.midasplayer.net/s/levelapi/main_progression/1_106496383.json?s=1",
+      host: "candycrush-live.midasplayer.net",
+      path: "/s/levelapi/main_progression/1_106496383.json?s=1",
+      status: 200,
+      statusText: "200 OK",
+      state: "done",
+      mimeType: "application/json",
+      reqSize: 0,
+      respSize: 1161,
+      startedAt: base + 2.1,
+      finishedAt: base + 2.75,
+      durationMs: 651.4,
+      startTs: "13:54:52.170",
+      errorCode: 0,
+      errorMsg: "",
+      reqHeaders: { Accept: "*/*" },
+      respHeaders: {
+        "content-type": "application/json",
+        etag: '"106496383"',
+        "cache-control": "public, max-age=86400",
+      },
+      reqBody: "",
+      reqBodyBinary: false,
+      respBody: '{"episodeId":1,"levelId":1,"gameModeName":"Classic moves","moveLimit":6,"numberOfColours":4,"scoreTargets":[200,400,600]}',
+      respBodyBinary: false,
+    },
+  ];
 }

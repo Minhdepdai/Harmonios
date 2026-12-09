@@ -1,8 +1,10 @@
 use crate::parsers::{
-    build_hiperf_profile, parse_async_present_ms, parse_async_readback_ms, parse_continuous_frame,
-    parse_frame_timeline, parse_gpu_audit, parse_hidumper_mem, parse_hilog_header, parse_jpeg_size,
-    parse_paint_stages, parse_proc_stat_line, parse_render_stages, round1, round2, GpuAudit,
-    LogEntry, MemSnapshot, PaintStages, ProfilerResult, RenderStages,
+    build_hiperf_profile, http_status_text, infer_mime_type, parse_async_present_ms,
+    parse_async_readback_ms, parse_continuous_frame, parse_dns_event, parse_frame_timeline,
+    parse_gpu_audit, parse_hidumper_mem, parse_hilog_raw, parse_jpeg_size, parse_net_summary,
+    parse_net_trace_json, parse_paint_stages, parse_proc_stat_line, parse_render_stages,
+    parse_webkit_net_event, round1, round2, split_url_host_path, GpuAudit, LogEntry, MemSnapshot,
+    NetEvent, NetworkRequest, PaintStages, ProfilerResult, RenderStages,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -246,6 +248,9 @@ struct InnerState {
     metrics_history: VecDeque<MetricPoint>,
     frame_history: VecDeque<FramePoint>,
     logs: VecDeque<LogEntry>,
+    network_requests: VecDeque<NetworkRequest>,
+    network_seq: u64,
+    network_recording: bool,
     seen_frame_seqs: HashSet<u64>,
     last_frame_ts_ns: Option<u64>,
     last_frame_seq: u64,
@@ -293,6 +298,9 @@ impl InnerState {
             metrics_history: VecDeque::with_capacity(185),
             frame_history: VecDeque::with_capacity(145),
             logs: VecDeque::with_capacity(610),
+            network_requests: VecDeque::with_capacity(512),
+            network_seq: 0,
+            network_recording: true,
             seen_frame_seqs: HashSet::new(),
             last_frame_ts_ns: None,
             last_frame_seq: 0,
@@ -330,6 +338,9 @@ impl InnerState {
         self.metrics_history.clear();
         self.frame_history.clear();
         self.logs.clear();
+        self.network_requests.clear();
+        self.network_seq = 0;
+        self.network_recording = true;
         self.seen_frame_seqs.clear();
         self.last_frame_ts_ns = None;
         self.last_frame_seq = 0;
@@ -973,7 +984,7 @@ impl Backend {
                 .arg("-t")
                 .arg(&target)
                 .arg("shell")
-                .arg("hilog -T HarmoniosClock,HarmoniosScene,HarmoniosGpuAudit,HarmoniosRender,HarmoniosRefresh,HarmoniosPerf,HarmoniosDisplay,HarmoniosViewTree")
+                .arg("hilog -D 0x484d")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn();
@@ -1009,13 +1020,15 @@ impl Backend {
     }
 
     fn ingest_hilog_line(&self, line: &str) {
-        let Some(entry) = parse_hilog_header(line) else {
+        let Some((entry, raw_msg)) = parse_hilog_raw(line) else {
             return;
         };
         let now = now_sec();
         let mut st = self.state.lock().unwrap();
 
-        if !(entry.tag == "HarmoniosRender" && entry.msg.starts_with("PresentInternal: frame presented")) {
+        if entry.tag != "HarmoniosNetTrace"
+            && !(entry.tag == "HarmoniosRender" && entry.msg.starts_with("PresentInternal: frame presented"))
+        {
             if st.logs.len() >= 600 {
                 st.logs.pop_front();
             }
@@ -1023,6 +1036,34 @@ impl Backend {
         }
 
         match entry.tag.as_str() {
+            "HarmoniosNetTrace" => {
+                if st.network_recording {
+                    if let Some(ev) = parse_net_trace_json(&raw_msg) {
+                        Self::apply_net_event(&mut st, ev, &entry.ts, now);
+                    }
+                }
+            }
+            "HarmoniosNet" => {
+                if st.network_recording {
+                    if let Some(ev) = parse_net_summary(&raw_msg) {
+                        Self::apply_net_event(&mut st, ev, &entry.ts, now);
+                    }
+                }
+            }
+            "HarmoniosWebKit" => {
+                if st.network_recording {
+                    if let Some(ev) = parse_webkit_net_event(&raw_msg) {
+                        Self::apply_net_event(&mut st, ev, &entry.ts, now);
+                    }
+                }
+            }
+            "HarmoniosDNS" => {
+                if st.network_recording {
+                    if let Some(ev) = parse_dns_event(&raw_msg) {
+                        Self::apply_net_event(&mut st, ev, &entry.ts, now);
+                    }
+                }
+            }
             "HarmoniosClock" => {
                 if let Some(paint) = parse_paint_stages(&entry.msg, now) {
                     if paint.present_mode == "async" {
@@ -1424,6 +1465,297 @@ impl Backend {
     pub fn clear_logs(&self) -> bool {
         self.state.lock().unwrap().logs.clear();
         true
+    }
+
+    fn apply_net_event(st: &mut InnerState, ev: NetEvent, ts: &str, now: f64) {
+        let short_ts = ts.split_whitespace().nth(1).unwrap_or(ts).to_string();
+        match ev {
+            NetEvent::HttpReq {
+                id,
+                method,
+                url,
+                req_size,
+                req_headers,
+                req_body,
+                req_body_binary,
+            } => {
+                let key = format!("http-{id}");
+                if let Some(existing) = st.network_requests.iter_mut().rev().find(|r| r.id == key) {
+                    if !req_headers.is_empty() {
+                        existing.req_headers = req_headers;
+                    }
+                    if !req_body.is_empty() {
+                        existing.req_body = req_body;
+                        existing.req_body_binary = req_body_binary;
+                    }
+                    if req_size > 0 {
+                        existing.req_size = req_size;
+                    }
+                    return;
+                }
+                let (host, path) = split_url_host_path(&url);
+                st.network_seq += 1;
+                if st.network_requests.len() >= 500 {
+                    st.network_requests.pop_front();
+                }
+                st.network_requests.push_back(NetworkRequest {
+                    id: key,
+                    seq: st.network_seq,
+                    source: "NSURLSession".into(),
+                    resource_type: "xhr".into(),
+                    method,
+                    url,
+                    host,
+                    path,
+                    status: 0,
+                    status_text: "Pending".into(),
+                    state: "pending".into(),
+                    mime_type: "pending".into(),
+                    req_size,
+                    resp_size: 0,
+                    started_at: now,
+                    finished_at: None,
+                    duration_ms: 0.0,
+                    start_ts: short_ts,
+                    error_code: 0,
+                    error_msg: String::new(),
+                    req_headers,
+                    resp_headers: BTreeMap::new(),
+                    req_body,
+                    req_body_binary,
+                    resp_body: String::new(),
+                    resp_body_binary: false,
+                });
+            }
+            NetEvent::HttpResp {
+                id,
+                status,
+                resp_size,
+                error_code,
+                error_msg,
+                resp_headers,
+                resp_body,
+                resp_body_binary,
+            } => {
+                let key = format!("http-{id}");
+                if let Some(existing) = st.network_requests.iter_mut().rev().find(|r| r.id == key) {
+                    existing.status = status;
+                    existing.error_code = error_code;
+                    if !error_msg.is_empty() {
+                        existing.error_msg = error_msg;
+                    }
+                    existing.status_text = http_status_text(status, error_code);
+                    existing.state = if error_code != 0 || status >= 400 {
+                        "error".into()
+                    } else {
+                        "done".into()
+                    };
+                    existing.resp_size = resp_size;
+                    if existing.finished_at.is_none() {
+                        existing.finished_at = Some(now);
+                        existing.duration_ms = round1(((now - existing.started_at).max(0.0)) * 1000.0);
+                    }
+                    if !resp_headers.is_empty() {
+                        existing.resp_headers = resp_headers;
+                    }
+                    if !resp_body.is_empty() {
+                        existing.resp_body = resp_body;
+                        existing.resp_body_binary = resp_body_binary;
+                    }
+                    existing.mime_type = if error_code != 0 {
+                        "error".into()
+                    } else {
+                        infer_mime_type(&existing.url, &existing.resp_headers, &existing.resp_body)
+                    };
+                    if existing.mime_type.contains("image") {
+                        existing.resource_type = "img".into();
+                    } else if existing.mime_type.contains("html") {
+                        existing.resource_type = "doc".into();
+                    }
+                }
+            }
+            NetEvent::WebViewLoad { wv_id, url } => {
+                let (host, path) = split_url_host_path(&url);
+                st.network_seq += 1;
+                if st.network_requests.len() >= 500 {
+                    st.network_requests.pop_front();
+                }
+                let seq = st.network_seq;
+                st.network_requests.push_back(NetworkRequest {
+                    id: format!("wv-{wv_id}-{seq}"),
+                    seq,
+                    source: "WKWebView".into(),
+                    resource_type: "doc".into(),
+                    method: "LOAD".into(),
+                    url,
+                    host,
+                    path,
+                    status: 0,
+                    status_text: "Loading".into(),
+                    state: "pending".into(),
+                    mime_type: "text/html".into(),
+                    req_size: 0,
+                    resp_size: 0,
+                    started_at: now,
+                    finished_at: None,
+                    duration_ms: 0.0,
+                    start_ts: short_ts,
+                    error_code: 0,
+                    error_msg: String::new(),
+                    req_headers: BTreeMap::new(),
+                    resp_headers: BTreeMap::new(),
+                    req_body: String::new(),
+                    req_body_binary: false,
+                    resp_body: String::new(),
+                    resp_body_binary: false,
+                });
+            }
+            NetEvent::WebViewFinish { wv_id, url, title, failed } => {
+                let prefix = format!("wv-{wv_id}-");
+                if let Some(existing) = st
+                    .network_requests
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.id.starts_with(&prefix) && r.state == "pending")
+                {
+                    if !url.is_empty() {
+                        let (host, path) = split_url_host_path(&url);
+                        existing.url = url;
+                        existing.host = host;
+                        existing.path = path;
+                    }
+                    existing.finished_at = Some(now);
+                    existing.duration_ms = round1(((now - existing.started_at).max(0.0)) * 1000.0);
+                    if failed {
+                        existing.status = 0;
+                        existing.status_text = "Load Failed".into();
+                        existing.state = "error".into();
+                    } else {
+                        existing.status = 200;
+                        existing.status_text = if title.is_empty() {
+                            "200 Loaded".into()
+                        } else {
+                            format!("200 {title}")
+                        };
+                        existing.state = "done".into();
+                    }
+                }
+            }
+            NetEvent::DnsLookup { host, service, ok, count, err_code } => {
+                st.network_seq += 1;
+                if st.network_requests.len() >= 500 {
+                    st.network_requests.pop_front();
+                }
+                let seq = st.network_seq;
+                let url = if service.is_empty() {
+                    format!("dns://{host}")
+                } else {
+                    format!("dns://{host}:{service}")
+                };
+                st.network_requests.push_back(NetworkRequest {
+                    id: format!("dns-{seq}"),
+                    seq,
+                    source: "DNS".into(),
+                    resource_type: "dns".into(),
+                    method: "DNS".into(),
+                    url,
+                    host: host.clone(),
+                    path: if service.is_empty() { host } else { format!("{host}:{service}") },
+                    status: if ok { 200 } else { 0 },
+                    status_text: if ok {
+                        format!("{count} addr")
+                    } else {
+                        format!("DNS Err ({err_code})")
+                    },
+                    state: if ok { "done".into() } else { "error".into() },
+                    mime_type: "dns".into(),
+                    req_size: 0,
+                    resp_size: 0,
+                    started_at: now,
+                    finished_at: Some(now),
+                    duration_ms: 1.0,
+                    start_ts: short_ts,
+                    error_code: if ok { 0 } else { err_code },
+                    error_msg: if ok { String::new() } else { format!("getaddrinfo failed ({err_code})") },
+                    req_headers: BTreeMap::new(),
+                    resp_headers: BTreeMap::new(),
+                    req_body: String::new(),
+                    req_body_binary: false,
+                    resp_body: String::new(),
+                    resp_body_binary: false,
+                });
+            }
+        }
+    }
+
+    pub fn get_network_requests_json(&self, filter_type: &str, query: &str) -> String {
+        let q = query.trim().to_ascii_lowercase();
+        let st = self.state.lock().unwrap();
+        let filtered: Vec<&NetworkRequest> = st
+            .network_requests
+            .iter()
+            .filter(|r| {
+                match filter_type {
+                    "all" | "All" | "" => {}
+                    "xhr" => {
+                        if r.resource_type != "xhr" {
+                            return false;
+                        }
+                    }
+                    "doc" => {
+                        if r.resource_type != "doc" {
+                            return false;
+                        }
+                    }
+                    "dns" => {
+                        if r.resource_type != "dns" {
+                            return false;
+                        }
+                    }
+                    "err" => {
+                        if r.state != "error" {
+                            return false;
+                        }
+                    }
+                    other => {
+                        if r.resource_type != other && !r.source.eq_ignore_ascii_case(other) {
+                            return false;
+                        }
+                    }
+                }
+                if !q.is_empty() {
+                    let status_s = r.status.to_string();
+                    let hay_match = r.url.to_ascii_lowercase().contains(&q)
+                        || r.host.to_ascii_lowercase().contains(&q)
+                        || r.method.to_ascii_lowercase().contains(&q)
+                        || r.status_text.to_ascii_lowercase().contains(&q)
+                        || status_s.contains(&q)
+                        || r.mime_type.to_ascii_lowercase().contains(&q);
+                    if !hay_match {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        serde_json::json!({
+            "recording": st.network_recording,
+            "total": st.network_requests.len(),
+            "requests": filtered,
+        })
+        .to_string()
+    }
+
+    pub fn clear_network_requests(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.network_requests.clear();
+        true
+    }
+
+    pub fn set_network_recording(&self, enabled: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.network_recording = enabled;
+        enabled
     }
 
     pub fn get_state_json(&self) -> String {

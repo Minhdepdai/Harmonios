@@ -66,6 +66,21 @@ impl InspectorNative {
         Backend::global().clear_logs()
     }
 
+    /// Query captured live network requests (`NSURLSession`, `WKWebView`, `DNS`) as JSON.
+    pub fn get_network_requests(filter_type: String, query: String) -> String {
+        Backend::global().get_network_requests_json(&filter_type, &query)
+    }
+
+    /// Clear captured network request history.
+    pub fn clear_network_requests() -> bool {
+        Backend::global().clear_network_requests()
+    }
+
+    /// Pause or resume live network request recording.
+    pub fn set_network_recording(enabled: bool) -> bool {
+        Backend::global().set_network_recording(enabled)
+    }
+
     /// Start an on-device `hiperf` CPU profiling capture (`tid == 0` profiles the whole host PID).
     pub fn start_profile(duration: u32, frequency: u32, tid: u32) -> String {
         let (ok, message) = Backend::global().start_profile(duration, frequency, tid);
