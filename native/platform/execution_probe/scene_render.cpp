@@ -28,6 +28,7 @@ std::atomic<bool> gSamplerFirstFramePresented {false};
 std::atomic<int64_t> gRootActiveDarwinSyscall {0};
 std::atomic<uint64_t> gRootActiveDarwinPc {0};
 std::atomic<uint64_t> gRootActiveDarwinLr {0};
+std::atomic<uint64_t> gRootActiveDarwinFp {0};
 std::atomic<uint64_t> gRootActiveDarwinArg0 {0};
 std::atomic<uint64_t> gRootActiveDarwinArg1 {0};
 std::atomic<uint64_t> gRootActiveDarwinArg2 {0};
@@ -126,6 +127,22 @@ void SamplerWatchdog()
                 (unsigned long long)(gBase && activePc >= gBase ? activePc - gBase : activePc),
                 (unsigned long long)(gBase && activeLr >= gBase ? activeLr - gBase : activeLr),
                 (unsigned long long)activeA0, (unsigned long long)activeA1, (unsigned long long)activeA2);
+            if (uint64_t fp = gRootActiveDarwinFp.load(std::memory_order_relaxed)) {
+                uint64_t f[10] {};
+                for (int i = 0; i < 10 && fp >= 0x10000 && (fp & 7) == 0; ++i) {
+                    const auto *pair = reinterpret_cast<const uint64_t *>(fp);
+                    const uint64_t nextFp = pair[0];
+                    const uint64_t lr = hm_pac_strip_instruction(pair[1]);
+                    if (!lr) break;
+                    f[i] = (gBase && lr >= gBase) ? (lr - gBase) : lr;
+                    if (nextFp <= fp || nextFp - fp > 0x100000) break;
+                    fp = nextFp;
+                }
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "StallFrames f0=0x%{public}llx f1=0x%{public}llx f2=0x%{public}llx f3=0x%{public}llx f4=0x%{public}llx f5=0x%{public}llx f6=0x%{public}llx f7=0x%{public}llx",
+                    (unsigned long long)f[0], (unsigned long long)f[1], (unsigned long long)f[2], (unsigned long long)f[3],
+                    (unsigned long long)f[4], (unsigned long long)f[5], (unsigned long long)f[6], (unsigned long long)f[7]);
+            }
             syscall(SYS_tgkill, getpid(), tid, SIGUSR2);
             lastStallSampleNs = nowNs;
         }

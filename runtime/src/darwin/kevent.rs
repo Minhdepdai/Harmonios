@@ -52,6 +52,7 @@ const EVFILT_PROC: i16 = -5;
 const EVFILT_SIGNAL: i16 = -6;
 const EVFILT_TIMER: i16 = -7;
 const EVFILT_MACHPORT: i16 = -8;
+const EVFILT_FS: i16 = -9;
 const EVFILT_USER: i16 = -10;
 const EVFILT_MEMORYSTATUS: i16 = -14;
 const EVFILT_WORKLOOP: i16 = -17;
@@ -219,6 +220,7 @@ impl UserNote {
                 | EVFILT_SIGNAL
                 | EVFILT_TIMER
                 | EVFILT_MACHPORT
+                | EVFILT_FS
                 | EVFILT_USER
                 | EVFILT_MEMORYSTATUS
                 | EVFILT_WORKLOOP
@@ -692,6 +694,7 @@ impl State {
                 | EVFILT_VNODE
                 | EVFILT_PROC
                 | EVFILT_SIGNAL
+                | EVFILT_FS
                 | EVFILT_MEMORYSTATUS
                 | EVFILT_TIMER
         ) {
@@ -707,7 +710,12 @@ impl State {
                 | 0x0200;
             let required = if matches!(
                 note.filter,
-                EVFILT_READ | EVFILT_WRITE | EVFILT_VNODE | EVFILT_PROC | EVFILT_SIGNAL
+                EVFILT_READ
+                    | EVFILT_WRITE
+                    | EVFILT_VNODE
+                    | EVFILT_PROC
+                    | EVFILT_SIGNAL
+                    | EVFILT_FS
             ) {
                 EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE
             } else {

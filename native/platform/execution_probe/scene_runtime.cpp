@@ -625,6 +625,14 @@ bool PublishGuestSafeArea(GuestSceneCalls &calls, void *scene, double top, doubl
 
 bool PublishGuestVisibility(GuestSceneCalls &calls, void *scene, bool visible)
 {
+    if (void *cur = calls.callObject(scene, "settings")) {
+        if (calls.lookup(cur, "isForeground") && bool(calls.callCount(cur, "isForeground")) == visible) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Guest scene visibility already matches: guest=%{public}llu visible=%{public}d",
+                (unsigned long long)CurrentSession().logicalPid, visible ? 1 : 0);
+            return true;
+        }
+    }
     void *settings = UpdateGuestSceneSettings(calls, scene, visible, SetGuestVisibility);
     if (!settings) return false;
     const auto foreground = calls.callCount(settings, "isForeground");

@@ -1082,52 +1082,101 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
 {
     if (!layer) return;
 
-    // Temporary diagnostic: dump layer subtree of NavigationBarContent (top-right bar button)
-    // and Alert view (alert dialog backdrop) to diagnose blank button + missing dialog blur.
-    if (delegateClass && (std::strstr(delegateClass, "AlertController") != nullptr ||
-            std::strstr(delegateClass, "NavigationBarContent") != nullptr ||
-            std::strcmp(delegateClass, "UIKit.UISDFBackdropView") == 0)) {
-        static int gUiDiagDumps = 0;
-        static void *gDumpedPtrs[24] = {};
-        bool already = false;
-        for (int i = 0; i < 24; ++i) {
-            if (gDumpedPtrs[i] == layer) { already = true; break; }
-        }
-        if (!already && gUiDiagDumps < 24) {
-            using GetRect = hm::graphics::CGRect (*)(void *, void *);
-            using GetFlt = float (*)(void *, void *);
-            const auto getFrame = reinterpret_cast<GetRect>(calls.lookup(layer, "frame"));
-            const auto lf = getFrame ? getFrame(layer, calls.selector("frame")) : hm::graphics::CGRect{};
-            if (lf.size.width > 10.0 && lf.size.height > 10.0) {
-                gDumpedPtrs[gUiDiagDumps++] = layer;
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUIDiag",
-                    "=== DUMP %{public}s layer=%{public}p frame=(%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f) ===",
-                    delegateClass, layer, lf.origin.x, lf.origin.y, lf.size.width, lf.size.height);
-                auto dumpTree = [&](auto &self, void *n, int depth) -> void {
-                    if (!n || depth > 8) return;
-                    const char *lc = calls.getClassName(calls.getObjectClass(n));
-                    void *d = calls.callObject(n, "delegate");
-                    const char *dc = d ? calls.getClassName(calls.getObjectClass(d)) : "-";
-                    const auto gf = reinterpret_cast<GetRect>(calls.lookup(n, "frame"));
-                    const auto f = gf ? gf(n, calls.selector("frame")) : hm::graphics::CGRect{};
-                    const auto go = reinterpret_cast<GetFlt>(calls.lookup(n, "opacity"));
-                    const float op = go ? go(n, calls.selector("opacity")) : -1.0f;
-                    const unsigned long hid = calls.callCount(n, "isHidden");
-                    void *contents = calls.callObject(n, "contents");
-                    void *bg = calls.callObject(n, "backgroundColor");
-                    void *flts = calls.callObject(n, "filters");
-                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosUIDiag",
-                        "d=%{public}d %{public}s [%{public}s] f=(%{public}.1f,%{public}.1f %{public}.1fx%{public}.1f) op=%{public}.2f hid=%{public}lu c=%{public}d bg=%{public}d flt=%{public}d",
-                        depth, lc ? lc : "?", dc ? dc : "-",
-                        f.origin.x, f.origin.y, f.size.width, f.size.height,
-                        op, hid, contents ? 1 : 0, bg ? 1 : 0, flts ? 1 : 0);
-                    void *subs = calls.callObject(n, "sublayers");
-                    const unsigned long cnt = subs ? calls.callCount(subs, "count") : 0;
-                    for (unsigned long i = 0; i < cnt && i < 16; ++i) {
-                        self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), depth + 1);
+    // 1b. iOS 26 NavigationStack toolbar transitions (e.g. "Continue", "Save", "<")
+    //     wrap NavigationBarPlatterRepresentable inside a SwiftUI._UIInheritedView
+    //     that starts at opacity=0, scale=0.2, gaussianBlur and relies on AnimationKit
+    //     to drive it to opacity=1 / identity. When no sibling platter is visible and
+    //     no CAAnimation is attached, un-stick the wrapper so the button label renders.
+    if (delegateClass && std::strstr(delegateClass, "UIPlatformGlassInteractionView") != nullptr &&
+            !calls.callCount(layer, "isHidden")) {
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        using SetRect = void (*)(void *, void *, hm::graphics::CGRect);
+        using GetFlt = float (*)(void *, void *);
+        using SetFlt = void (*)(void *, void *, float);
+        struct CATransform3DLocal { double m[16]; };
+        using SetTransform3D = void (*)(void *, void *, CATransform3DLocal);
+        const auto getOp = reinterpret_cast<GetFlt>(calls.lookup(layer, "opacity"));
+        void *d1Subs = calls.callObject(layer, "sublayers");
+        const unsigned long d1Count = d1Subs ? calls.callCount(d1Subs, "count") : 0;
+        bool hasVisiblePlatter = false;
+        void *stuckWrapper = nullptr;
+        void *stuckParent = nullptr;
+        // Walk down to find whether a d=1 subtree actually has a visible CGDrawingLayer/UILabel
+        // (effective opacity >= 0.35 across all intermediate wrappers).
+        auto subtreeEffectiveOpacity = [&](auto &self, void *n, float acc, int depth) -> float {
+            if (!n || depth > 10 || calls.callCount(n, "isHidden")) return 0.0f;
+            const float op = getOp ? getOp(n, calls.selector("opacity")) : 1.0f;
+            acc *= op;
+            if (acc < 0.02f) return 0.0f;
+            const char *lc = calls.getClassName(calls.getObjectClass(n));
+            if (lc && (std::strstr(lc, "CGDrawingLayer") != nullptr ||
+                    std::strstr(lc, "UILabelLayer") != nullptr)) {
+                return calls.callObject(n, "contents") ? acc : 0.0f;
+            }
+            if (calls.callObject(n, "contents")) return acc;
+            void *subs = calls.callObject(n, "sublayers");
+            const unsigned long cnt = subs ? calls.callCount(subs, "count") : 0;
+            float best = 0.0f;
+            for (unsigned long i = 0; i < cnt && i < 8; ++i) {
+                const float r = self(self, calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i)), acc, depth + 1);
+                if (r > best) best = r;
+            }
+            return best;
+        };
+        for (unsigned long i = 0; i < d1Count; ++i) {
+            void *d1 = calls.callObjects(d1Subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+            if (!d1 || calls.callCount(d1, "isHidden")) continue;
+            if (subtreeEffectiveOpacity(subtreeEffectiveOpacity, d1, 1.0f, 0) >= 0.35f) {
+                hasVisiblePlatter = true;
+            }
+            const float d1Op = getOp ? getOp(d1, calls.selector("opacity")) : 1.0f;
+            if (d1Op < 0.05f) continue;
+            void *d2Subs = calls.callObject(d1, "sublayers");
+            const unsigned long d2Count = d2Subs ? calls.callCount(d2Subs, "count") : 0;
+            for (unsigned long j = 0; j < d2Count; ++j) {
+                void *d2 = calls.callObjects(d2Subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(j));
+                if (!d2 || calls.callCount(d2, "isHidden")) continue;
+                void *d2Del = calls.callObject(d2, "delegate");
+                const char *d2Cls = d2Del ? calls.getClassName(calls.getObjectClass(d2Del)) : nullptr;
+                const float d2Op = getOp ? getOp(d2, calls.selector("opacity")) : 1.0f;
+                if (d2Cls && std::strcmp(d2Cls, "SwiftUI._UIInheritedView") == 0 && d2Op < 0.05f) {
+                    void *ak = calls.callObject(d2, "animationKeys");
+                    const unsigned long akc = ak ? calls.callCount(ak, "count") : 0;
+                    if (akc == 0) {
+                        void *d3Subs = calls.callObject(d2, "sublayers");
+                        const unsigned long d3Count = d3Subs ? calls.callCount(d3Subs, "count") : 0;
+                        for (unsigned long k = 0; k < d3Count && k < 4; ++k) {
+                            void *d3 = calls.callObjects(d3Subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(k));
+                            void *d3Del = d3 ? calls.callObject(d3, "delegate") : nullptr;
+                            const char *d3Cls = d3Del ? calls.getClassName(calls.getObjectClass(d3Del)) : nullptr;
+                            if (d3Cls && std::strstr(d3Cls, "NavigationBarPlatterRepresentable") != nullptr) {
+                                stuckWrapper = d2;
+                                stuckParent = d1;
+                                break;
+                            }
+                        }
                     }
-                };
-                dumpTree(dumpTree, layer, 0);
+                }
+            }
+        }
+        if (!hasVisiblePlatter && stuckWrapper && stuckParent) {
+            WithoutLayerActions act(calls);
+            if (const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(stuckWrapper, "setOpacity:")))
+                setOp(stuckWrapper, calls.selector("setOpacity:"), 1.0f);
+            if (calls.callObject(stuckWrapper, "filters"))
+                calls.callObjects(stuckWrapper, "setFilters:", nullptr);
+            if (const auto setT = reinterpret_cast<SetTransform3D>(calls.lookup(stuckWrapper, "setTransform:"))) {
+                CATransform3DLocal id {};
+                id.m[0] = id.m[5] = id.m[10] = id.m[15] = 1.0;
+                setT(stuckWrapper, calls.selector("setTransform:"), id);
+            }
+            const auto getB = reinterpret_cast<GetRect>(calls.lookup(stuckParent, "bounds"));
+            const auto setF = reinterpret_cast<SetRect>(calls.lookup(stuckWrapper, "setFrame:"));
+            if (getB && setF) {
+                const auto pb = getB(stuckParent, calls.selector("bounds"));
+                if (pb.size.width > 1.0 && pb.size.height > 1.0) {
+                    setF(stuckWrapper, calls.selector("setFrame:"), pb);
+                }
             }
         }
     }
@@ -1285,7 +1334,20 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             using GetRect = hm::graphics::CGRect (*)(void *, void *);
             const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
             const auto lb = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
-            if (lb.size.width > 300.0 && lb.size.height > 70.0) {
+            bool isMaterialCard = false;
+            void *sup = calls.callObject(layer, "superlayer");
+            for (int u = 0; sup && u < 4; ++u) {
+                if (void *sd = calls.callObject(sup, "delegate")) {
+                    const char *sdCls = calls.getClassName(calls.getObjectClass(sd));
+                    if (sdCls && (std::strstr(sdCls, "_UIMaterialDefinitionView") != nullptr ||
+                            std::strstr(sdCls, "_UIAlertBackground") != nullptr)) {
+                        isMaterialCard = true;
+                        break;
+                    }
+                }
+                sup = calls.callObject(sup, "superlayer");
+            }
+            if (!isMaterialCard && lb.size.width > 300.0 && lb.size.height > 70.0) {
                 if (calls.lookup(layer, "setEnabled:"))
                     calls.callObjects(layer, "setEnabled:", nullptr);
                 if (calls.callObject(layer, "filters")) calls.callObjects(layer, "setFilters:", nullptr);
@@ -1334,6 +1396,11 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         bool insideSdfHost = false;
         bool insideLiquidLens = false;
         bool insideSheet = false;
+        bool insideNavBar = delegateClass && (
+            std::strstr(delegateClass, "ScrollEdge") != nullptr ||
+            std::strstr(delegateClass, "BarBackground") != nullptr ||
+            std::strstr(delegateClass, "NavigationBar") != nullptr);
+        bool insideAlertCard = false;
         void *p = calls.callObject(layer, "superlayer");
         for (int d = 0; p && d < 12; ++d) {
             const char *pcls = calls.getClassName(calls.getObjectClass(p));
@@ -1347,6 +1414,16 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                 }
                 if (pdCls && std::strcmp(pdCls, "_UIDropShadowClippingView") == 0) {
                     insideSheet = true;
+                }
+                if (pdCls && (std::strstr(pdCls, "_UIAlertBackground") != nullptr ||
+                        std::strstr(pdCls, "_UIMaterialDefinitionView") != nullptr)) {
+                    insideAlertCard = true;
+                }
+                if (pdCls && (std::strstr(pdCls, "NavigationBar") != nullptr ||
+                        std::strstr(pdCls, "BarBackground") != nullptr ||
+                        std::strstr(pdCls, "ScrollEdge") != nullptr ||
+                        std::strstr(pdCls, "Pocket") != nullptr)) {
+                    insideNavBar = true;
                 }
             }
             p = calls.callObject(p, "superlayer");
@@ -1380,16 +1457,19 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         // pill so the icon remains crisp inside a refractive specular capsule.
         const bool isCompactLens = lb.size.width > 20.0 && lb.size.width <= 150.0 &&
                                    lb.size.height > 18.0 && lb.size.height <= 80.0;
-        const bool useLiquidGlass = hasGlassBg || isCompactLens;
-        if (useLiquidGlass && rad <= 0.0 && lb.size.height > 0.0) {
+        const bool useLiquidGlass = hasGlassBg || isCompactLens || insideAlertCard;
+        if (insideAlertCard && rad <= 0.0) {
+            rad = 34.0;
+        } else if (useLiquidGlass && rad <= 0.0 && lb.size.height > 0.0) {
             rad = std::min(lb.size.width, lb.size.height) * 0.5;
         }
         float r = darkMode ? 0.16f : 0.96f;
         float g = darkMode ? 0.16f : 0.96f;
         float b = darkMode ? 0.18f : 0.98f;
         float a = isCompactLens ? (darkMode ? 0.16f : 0.20f)
+                                : (insideAlertCard ? (darkMode ? 0.72f : 0.80f)
                                 : (hasGlassBg ? (darkMode ? 0.34f : 0.40f)
-                                              : (darkMode ? 0.52f : 0.58f));
+                                              : (darkMode ? 0.52f : 0.58f)));
         if (hasMat && !isCompactLens) {
             const float bg = darkMode ? 0.08f : 0.96f;
             r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.12f : 0.88f, darkMode ? 0.35f : 0.99f);
@@ -1397,23 +1477,20 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
             a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
         }
-        // Sheet / navigation bar wide backdrop sits behind large-title headings
-        // ("Start", "Operating System", "Settings"): running the post-pass GPU
-        // blur sentinel over it samples the foreground heading glyphs and smears
-        // a blurry dark halo around the title text. Render wide non-glass bar
-        // backdrops as a clean translucent CALayer fill instead, while keeping
-        // full GPU Liquid Glass on all compact/glass pills (useLiquidGlass).
-        const bool isSheetTopBackdrop = insideSheet && !useLiquidGlass && lb.size.width > 240.0;
-        const bool isWideBarBackdrop = !useLiquidGlass && lb.size.width > 240.0;
-        if (isSheetTopBackdrop && rad < 1.0) {
-            rad = 38.0;
+        // Navigation bar / scroll-edge wide backdrop sits behind large-title headings
+        // ("Start", "Operating System", "Settings"): on iOS 26 at scroll top, the
+        // navigation bar backdrop is transparent so the large-title area blends
+        // seamlessly with the page/sheet background without a grey band or blurred halo.
+        const bool isWideNavBackdrop = insideNavBar && !useLiquidGlass && lb.size.width > 240.0;
+        if (isWideNavBackdrop) {
+            calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+            return;
         }
         const bool isFlatDarkIcon = darkMode && lb.size.width <= 58.0 && lb.size.height <= 58.0 &&
             std::fabs(lb.size.width - lb.size.height) <= 4.0 &&
             r < 0.28f && g < 0.28f && b < 0.28f;
-        const uint32_t bdFlags = (isFlatDarkIcon ? 1u : 0u) | (isSheetTopBackdrop ? 4u : 0u);
-        if (!isWideBarBackdrop &&
-            InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
+        const uint32_t bdFlags = isFlatDarkIcon ? 1u : 0u;
+        if (InstallGpuGlassSentinel(calls, layer, rad, useLiquidGlass ? 1u : 0u, r, g, b, a, darkMode, bdFlags)) {
             const bool needDisable = calls.lookup(layer, "setEnabled:") && calls.callCount(layer, "isEnabled");
             const bool needClearFilters = calls.callObject(layer, "filters") != nullptr;
             const bool needClearBgFilters = calls.callObject(layer, "backgroundFilters") != nullptr;
@@ -1425,18 +1502,11 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             }
             return;
         }
-        if (isWideBarBackdrop) {
-            r = darkMode ? 0.11f : 0.96f;
-            g = darkMode ? 0.11f : 0.96f;
-            b = darkMode ? 0.12f : 0.97f;
-            a = isSheetTopBackdrop ? 0.92f : 0.88f;
-        }
         const uint64_t fp = (darkMode ? 1ULL : 0ULL) |
             (static_cast<uint64_t>(std::lround(r * 255.0f)) << 8) |
             (static_cast<uint64_t>(std::lround(g * 255.0f)) << 16) |
             (static_cast<uint64_t>(std::lround(b * 255.0f)) << 24) |
-            (static_cast<uint64_t>(std::lround(a * 255.0f)) << 32) |
-            (isSheetTopBackdrop ? (1ULL << 40) : 0ULL);
+            (static_cast<uint64_t>(std::lround(a * 255.0f)) << 32);
         uint64_t prevFp = 0;
         if (void *hd = GetAssociatedObj(layer, &kBackdropHashKey)) {
             if (ReadNSDataBytes(calls, hd, &prevFp, sizeof(prevFp)) && prevFp == fp) return;
@@ -1448,21 +1518,12 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (rel) rel(bgCol);
         }
         using SetDouble = void (*)(void *, void *, double);
-        using SetMask = void (*)(void *, void *, uint64_t);
-        if (isSheetTopBackdrop && rad > 0.0) {
-            if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
-                setR(layer, calls.selector("setCornerRadius:"), rad);
-            if (const auto setMC = reinterpret_cast<SetMask>(calls.lookup(layer, "setMaskedCorners:")))
-                setMC(layer, calls.selector("setMaskedCorners:"), 3ULL /* kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner */);
-        }
-        if (!isWideBarBackdrop) {
-            if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
-                setBW(layer, calls.selector("setBorderWidth:"), 0.75);
-            if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
-                    darkMode ? 0.14f : 0.08f)) {
-                calls.callObjects(layer, "setBorderColor:", bc);
-                if (rel) rel(bc);
-            }
+        if (const auto setBW = reinterpret_cast<SetDouble>(calls.lookup(layer, "setBorderWidth:")))
+            setBW(layer, calls.selector("setBorderWidth:"), 0.75);
+        if (void *bc = CreateSRGBColor(darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f, darkMode ? 1.0f : 0.0f,
+                darkMode ? 0.14f : 0.08f)) {
+            calls.callObjects(layer, "setBorderColor:", bc);
+            if (rel) rel(bc);
         }
         if (void *hd = MakeNSDataCopy(calls, &fp, sizeof(fp)))
             SetAssociatedObj(layer, &kBackdropHashKey, hd, 1);
@@ -1780,20 +1841,23 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
     }
 
-    // Style UIAlertController's _UIDimmingKnockoutBackdropView with a crisp
-    // frosted rounded card (matching iOS alert sheet) because the native
-    // knockout backdrop renders completely transparent without backboardd.
-    if (delegateClass && std::strcmp(delegateClass, "_UIDimmingKnockoutBackdropView") == 0 &&
+    // Style UIAlertController's _UIDimmingKnockoutBackdropView (iOS <= 18) and
+    // _UIAlertBackground (iOS 26 Liquid Glass) with a crisp GPU-blurred frosted
+    // rounded card because native backboardd/SDF knockout renders transparent here.
+    if (delegateClass && (std::strcmp(delegateClass, "_UIDimmingKnockoutBackdropView") == 0 ||
+            std::strcmp(delegateClass, "_UIAlertBackground") == 0) &&
             layerClass && std::strcmp(layerClass, "_UIMultiLayer") != 0) {
         using GetRect = hm::graphics::CGRect (*)(void *, void *);
         using SetDouble = void (*)(void *, void *, double);
         const auto getB = reinterpret_cast<GetRect>(calls.lookup(layer, "bounds"));
         const auto b = getB ? getB(layer, calls.selector("bounds")) : hm::graphics::CGRect{};
         if (b.size.width > 40.0 && b.size.height > 20.0) {
+            const bool isIos26Alert = std::strcmp(delegateClass, "_UIAlertBackground") == 0;
+            const double cardRadius = isIos26Alert ? 34.0 : 14.0;
             const bool darkMode = IsLayerDarkMode(calls, layer);
             WithoutLayerActions actions(calls);
             if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
-                setR(layer, calls.selector("setCornerRadius:"), 14.0);
+                setR(layer, calls.selector("setCornerRadius:"), cardRadius);
             if (calls.lookup(layer, "setCornerCurve:")) {
                 if (void *curve = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
                         const_cast<char *>("continuous"))) {
@@ -1802,9 +1866,47 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             }
             if (calls.lookup(layer, "setMasksToBounds:"))
                 calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
-            if (!InstallGpuGlassSentinel(calls, layer, 14.0, 0 /* Frosted Blur */,
+            // Ensure the alert's dimming scrim sibling inside UITransitionView is visible
+            // when presented over a modal sheet (otherwise the sheet stays full brightness).
+            if (isIos26Alert) {
+                void *anc = calls.callObject(layer, "superlayer");
+                for (int u = 0; anc && u < 7; ++u) {
+                    if (void *ad = calls.callObject(anc, "delegate")) {
+                        const char *adCls = calls.getClassName(calls.getObjectClass(ad));
+                        if (adCls && std::strcmp(adCls, "UITransitionView") == 0) {
+                            void *tSubs = calls.callObject(anc, "sublayers");
+                            const unsigned long tCnt = tSubs ? calls.callCount(tSubs, "count") : 0;
+                            if (tCnt >= 2) {
+                                void *scrim = calls.callObjects(tSubs, "objectAtIndexedSubscript:", nullptr);
+                                if (scrim && !calls.callCount(scrim, "isHidden")) {
+                                    const auto sb = getB ? getB(scrim, calls.selector("bounds")) : hm::graphics::CGRect{};
+                                    if (sb.size.width > 300.0 && sb.size.height > 600.0) {
+                                        using SetFlt = void (*)(void *, void *, float);
+                                        if (const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(scrim, "setOpacity:")))
+                                            setOp(scrim, calls.selector("setOpacity:"), 1.0f);
+                                        if (!calls.callObject(scrim, "backgroundColor")) {
+                                            const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
+                                            if (void *dimCol = CreateSRGBColor(0.0f, 0.0f, 0.0f, 0.22f)) {
+                                                calls.callObjects(scrim, "setBackgroundColor:", dimCol);
+                                                if (rel) rel(dimCol);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    anc = calls.callObject(anc, "superlayer");
+                }
+            }
+            // Flag 16 marks the alert card as above any modal sheet occluder so
+            // TryRunInlineGlassDraw does not cull it when presented over a sheet.
+            // Use Frosted Blur (kind=0) with higher opacity so underlying sheet
+            // text never bleeds through the alert title/message.
+            if (!InstallGpuGlassSentinel(calls, layer, cardRadius, 0u /* Frosted Blur */,
                     darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f, darkMode ? 0.18f : 0.98f,
-                    darkMode ? 0.88f : 0.92f, darkMode, 0u)) {
+                    darkMode ? 0.88f : 0.94f, darkMode, 16u)) {
                 const auto rel = reinterpret_cast<void (*)(void *)>(SceneGraphicsSymbol("CFRelease"));
                 if (void *bg = CreateSRGBColor(darkMode ? 0.16f : 0.96f, darkMode ? 0.16f : 0.96f,
                         darkMode ? 0.18f : 0.98f, darkMode ? 0.94f : 0.96f)) {

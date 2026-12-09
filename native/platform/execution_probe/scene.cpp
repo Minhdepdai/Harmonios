@@ -854,6 +854,13 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                         if (sigsetjmp(mutableJump, 1) == 0) {
                                             activeProbe = &mutableJump;
                                             callObjects(checkSettings, "setDisplayConfiguration:", hostDisplay);
+                                            using SetBool = void (*)(void *, void *, bool);
+                                            if (auto fgImp = lookup(checkSettings, "setForeground:")) {
+                                                reinterpret_cast<SetBool>(fgImp)(checkSettings, selector("setForeground:"), true);
+                                            }
+                                            if (auto occImp = lookup(checkSettings, "setOccluded:")) {
+                                                reinterpret_cast<SetBool>(occImp)(checkSettings, selector("setOccluded:"), false);
+                                            }
                                             activeProbe = previousMutableProbe;
                                             void *applied = callObject(checkSettings, "displayConfiguration");
                                             OH_LOG_Print(LOG_APP, applied ? LOG_INFO : LOG_WARN, 0x484d,

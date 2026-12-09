@@ -81,13 +81,22 @@ struct OhAudioBackend {
         }
         if (!audioSessionMgr) return true;
 #if defined(__OHOS__)
+        static bool sessionActivated = false;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "SetAudioSessionActive active=%{public}d was=%{public}d", active ? 1 : 0, sessionActivated ? 1 : 0);
         if (active) {
-            OH_AudioSession_Strategy strategy {};
-            strategy.concurrencyMode = CONCURRENCY_MIX_WITH_OTHERS;
-            activateAudioSession(audioSessionMgr, &strategy);
-        } else {
+            if (!sessionActivated) {
+                OH_AudioSession_Strategy strategy {};
+                strategy.concurrencyMode = CONCURRENCY_MIX_WITH_OTHERS;
+                activateAudioSession(audioSessionMgr, &strategy);
+                sessionActivated = true;
+            }
+        } else if (sessionActivated) {
             deactivateAudioSession(audioSessionMgr);
+            sessionActivated = false;
         }
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "SetAudioSessionActive done active=%{public}d", active ? 1 : 0);
 #else
         (void)active;
 #endif

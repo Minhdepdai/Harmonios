@@ -647,6 +647,7 @@ bool DispatchDarwinTrap(int number, void *context)
         gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
         gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
         gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
+        gRootActiveDarwinFp.store(state.regs[29], std::memory_order_relaxed);
         gRootActiveDarwinArg0.store(frame.arguments[0], std::memory_order_relaxed);
         gRootActiveDarwinArg1.store(frame.arguments[1], std::memory_order_relaxed);
         gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);

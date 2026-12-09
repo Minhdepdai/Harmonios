@@ -1,3 +1,22 @@
+### 2026-12-09 UTM SE 原生 UI 渲染、虚拟机创建持久化与 QEMU 框架/文件兼容修复（MRT-AL10）
+
+在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`，客态模块 `guest_utm_se_163369e2`）真机上完成 UTM SE v5.0.9 启动、iOS 26 液态玻璃与弹窗渲染、新建/保存虚拟机与全量 56 个 QEMU 框架加载：
+1. **启动与原生 iOS 26 UI 渲染修复（`scene.cpp`、`scene_runtime.cpp`、`scene_refresh.cpp`）**：
+   - 修复 `PublishGuestVisibility` 陷阱与 `CoreEmoji` 死锁，UTM SE 稳定进入主界面。
+   - 隐藏 `_TtCC5UIKit20ScrollEdgeEffectView12BackdropView` 宽幅 `CABackdropLayer`，解决页面顶部滚动到顶时的灰色条带与大标题（如 `Start`）被模糊光晕遮挡的问题。
+   - 豁免 `_UIMaterialDefinitionView` / `_UIAlertBackground` 不被 `UISDFBackdropView` 规则隐藏，以 `kind=0, rad=34, flags=16u`（绕过模态 Sheet 遮挡裁剪）呈现 iOS 26 磨砂弹窗背景并恢复底部遮罩层。
+   - 修复 `UIPlatformGlassInteractionView` 子树在导航转场后偶发停留在 `opacity < 0.05` 的状态，恢复顶部工具栏按钮（`+`、`♥`、`⚙`、`Edit`、`Cancel`、`Continue`）与 VM 详情页底部 5 个图标按钮的清晰黑色前景。
+2. **虚拟机创建/保存 `NSCocoaErrorDomain error 512` & `256` 修复（`runtime/src/darwin/{abi.rs,files.rs,kevent.rs}`、`runtime/src/darwin.rs`、`native/platform/{guest_files.h,guest_files.cpp,execution_probe.cpp}`、`native/include/harmonios.h`、`foundation_kit.cpp`）**：
+   - 补齐 `renameatx_np`（`RENAME_SWAP`/`RENAME_EXCL`）、`renamex_np`、Darwin `copyfile()` 链路（`clonefileat`/`fclonefileat`/`copyfile`/`setattrlist*`/`fgetattrlist`/`getattrlistbulk`/`getattrlistat` 返回 `ENOTSUP` 以触发标准读写回退，`stat64_extended`/`lstat64_extended`/`fstat64_extended`、`pathconf`/`fpathconf`、`chown`/`chflags`/`fchmod`/`utimes`），消除保存新虚拟机时的 `error 512`。
+   - 补齐 `symlink` (57) / `symlinkat` (474) / `readlink` (58) / `readlinkat` (473) / `link` (9) / `linkat` (471) 及 `dataRoot` 内符号链接跟踪；为 `NSEnumerator` 补充 `NSDirectoryEnumerator` 兼容方法（修复 `[UTM] Updating QEMU resource cache...` 的 `isEnumeratingDirectoryPostOrder` 未识别选择器崩溃）；扩展 `files::getattrlist` 对 `CFURLCopyResourcePropertiesForKeys`（`flags=0x25` + `ATTR_CMN_RETURNED_ATTRS`）的支持并在 `kevent.rs` 补齐 `EVFILT_FS` (`-9`)，消除启动与资源缓存阶段的 `NSCocoaErrorDomain error 256` 与 `kevent_id` `SIGTRAP`。
+3. **全量 QEMU 内嵌框架 AOT 打包与映射上限（`tools/converter/src/toolkit/macho.rs`、`native/platform/guest_session_owner.cpp`、`audio_kit.cpp`）**：
+   - 将 `pack-macho` 内嵌 dylib 上限由 900 MB 提升至 2048 MB、将私有目标映射上限由 1 GiB 提升至 3 GiB；重编并安装 `guest_utm_se_163369e2-default-signed.hap` 后确认全部 56 个内嵌框架（含 `qemu-x86_64-softmmu`）成功预留映射。
+   - 在 `audio_kit.cpp` 跟踪 `AVAudioSession` 激活态，避免重复/未激活时误调 `DeactivateAudioSession`。
+4. **真机与回归验收**：
+   - MRT-AL10 真机实测：UTM SE 首页、Settings、`New Machine` → `Other` → `Hardware` → `Summary` → `Save`、`Virtual Machine 4/5` 详情页与磨砂 `Error` 弹窗均像素级清晰可用，零崩溃；点击播放后进入全屏 `VMDisplayViewController`（`statusBarHidden=1`、`SetAudioSessionActive active=1`、60+ FPS 持续渲染，未见 `error 256` 或 `error 512`）。
+   - 待后续跟进：点击播放进入 `VMDisplayViewController` 后尚未触发 `qemu-x86_64-softmmu` `dlopen` 与 UEFI 画面输出（且偶尔在首次打开弹窗/播放时出现 10s `XpcReceive reply timeout`），待下一轮针对 `VMDisplayViewController` 启动链路继续排查。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 完善 Android 宿主 Kits 桥接、动态 W^X 内嵌框架加载与 Level 1～3 真机验收（Xiaomi 12S）
 
 补齐 Android 端与 HarmonyOS 对齐的宿主 Kit 桥接，并新增 Android 动态 W^X `.framework`/`.dylib` 加载能力，在 Xiaomi 12S 真机完成 Level 1～3 代表应用实测：

@@ -150,6 +150,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
             hm_process_set_file_read_into(process, hm_guest_file_read_into);
             if (!cache.dataRoot.empty()) {
                 hm_process_set_file_mutation(process, hm_guest_file_write, hm_guest_file_mutate, hm_guest_file_sync);
+                hm_process_set_file_readlink(process, hm_guest_file_readlink);
                 hm_process_set_file_truncate(process, hm_guest_file_truncate);
             }
             hm_process_set_directory_reader(process, hm_guest_read_directory);

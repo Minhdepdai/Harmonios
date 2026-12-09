@@ -129,7 +129,7 @@ std::string HmGuestSessionOwner::Prepare(const HmTargetDescriptor *target,const 
     error=hm_map_signed_guest_view(hm_dyld_image,runtimeView,0,{256ULL<<20,1024});
     if(!error.empty())return "private-runtime-"+error;
     if (!wxTargetLoaded) {
-        error=hm_map_signed_guest_view(target->image,targetView,0,{1024ULL<<20,1024});
+        error=hm_map_signed_guest_view(target->image,targetView,0,{3072ULL<<20,1024});
         if(!error.empty())return "private-target-"+error;
     }
     descriptor={};

@@ -710,6 +710,11 @@ void *HookContentsOfDirectoryAtURL(
     return nullptr;
 }
 
+bool HookEnumIsPostOrder(void *, void *) { return false; }
+uint64_t HookEnumLevel(void *, void *) { return 1; }
+void HookEnumSkipDescendants(void *, void *) {}
+void *HookEnumNilAttrs(void *, void *) { return nullptr; }
+
 void *HookEnumeratorAtURL(
     void *self, void *cmd, void *url, void *keys, uint64_t mask, void *errorHandler)
 {
@@ -874,6 +879,24 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             gOrigEnumeratorAtUrl = SwizzleInstanceMethod(
                 calls, fmCls, "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
                 reinterpret_cast<void *>(HookEnumeratorAtURL));
+            if (void *enumCls = calls.getClass("NSEnumerator")) {
+                using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+                if (auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"))) {
+                    SyncCurrentGuestX18();
+                    addMethod(enumCls, calls.selector("isEnumeratingDirectoryPostOrder"),
+                        reinterpret_cast<void *>(HookEnumIsPostOrder), "B@:");
+                    addMethod(enumCls, calls.selector("level"),
+                        reinterpret_cast<void *>(HookEnumLevel), "Q@:");
+                    addMethod(enumCls, calls.selector("skipDescendants"),
+                        reinterpret_cast<void *>(HookEnumSkipDescendants), "v@:");
+                    addMethod(enumCls, calls.selector("skipDescendents"),
+                        reinterpret_cast<void *>(HookEnumSkipDescendants), "v@:");
+                    addMethod(enumCls, calls.selector("fileAttributes"),
+                        reinterpret_cast<void *>(HookEnumNilAttrs), "@@:");
+                    addMethod(enumCls, calls.selector("directoryAttributes"),
+                        reinterpret_cast<void *>(HookEnumNilAttrs), "@@:");
+                }
+            }
             gFileManagerDirUrlInstalled = true;
             ++installed;
         }

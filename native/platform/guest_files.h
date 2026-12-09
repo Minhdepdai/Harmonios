@@ -25,5 +25,7 @@ extern "C" uint32_t hm_guest_file_write(const void *, int32_t descriptor,
     const uint8_t *input, size_t size, int64_t offset, size_t *count);
 extern "C" uint32_t hm_guest_file_mutate(const void *, uint32_t operation,
     const uint8_t *from, size_t fromSize, const uint8_t *to, size_t toSize, uint32_t argument);
+extern "C" uint32_t hm_guest_file_readlink(const void *, const uint8_t *path, size_t pathSize,
+    uint8_t *output, size_t capacity, size_t *count);
 extern "C" uint32_t hm_guest_file_sync(const void *, int32_t descriptor);
 extern "C" uint32_t hm_guest_file_truncate(const void *, int32_t descriptor, uint64_t length);

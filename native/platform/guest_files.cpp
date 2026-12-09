@@ -101,6 +101,31 @@ uint32_t OpenDataParent(const HmCacheImage &image, std::string relative, int &pa
         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, &parent);
 }
 
+bool ResolveDataSymlink(const HmCacheImage *image, const char *guestPath, const char *relative, std::string &resolved)
+{
+    if (!image || !relative || !*relative) return false;
+    int parent = -1;
+    std::string leaf;
+    if (OpenDataParent(*image, relative, parent, leaf) != 0) return false;
+    char target[1024] {};
+    const ssize_t n = readlinkat(parent, leaf.c_str(), target, sizeof(target) - 1);
+    close(parent);
+    if (n <= 0) return false;
+    if (target[0] == '/') {
+        resolved.assign(target, static_cast<size_t>(n));
+    } else {
+        std::string base(guestPath);
+        const auto slash = base.rfind('/');
+        if (slash != std::string::npos) {
+            base.resize(slash + 1);
+        } else {
+            base = "/";
+        }
+        resolved = base + std::string(target, static_cast<size_t>(n));
+    }
+    return true;
+}
+
 void WriteSyntheticFileIfChanged(const std::string &path, const char *content)
 {
     const size_t len = std::strlen(content);
@@ -409,6 +434,20 @@ extern "C" uint32_t hm_guest_open(const void *context, int32_t parent, const uin
         if (flags & 0x0800) native |= O_EXCL;
         if (flags & 0x00100000) native |= O_DIRECTORY;
         const uint32_t openErr = OpenBelow(image->dataRoot.c_str(), relative, native, descriptor, mode & 0700);
+        if (openErr == 13 && (flags & 0x0100U) == 0) {
+            static thread_local int symlinkDepth = 0;
+            if (symlinkDepth < 8) {
+                std::string resolved;
+                if (ResolveDataSymlink(image, path, relative, resolved)) {
+                    ++symlinkDepth;
+                    const uint32_t targetErr = hm_guest_open(
+                        context, -1, reinterpret_cast<const uint8_t *>(resolved.data()),
+                        resolved.size(), flags, mode, descriptor);
+                    --symlinkDepth;
+                    return targetErr;
+                }
+            }
+        }
         if (openErr && (flags & mutationFlags)) {
 #if defined(__OHOS__)
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosFiles",
@@ -496,6 +535,22 @@ extern "C" uint32_t hm_guest_file_stat(const void *context, int32_t parent,
     std::memcpy(guest, bytes, length);
     int descriptor = -1;
     const uint32_t error = OpenConfined(image, guest, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, &descriptor);
+    if (error == 13) {
+        if (const char *relative = DataRelative(image, guest)) {
+            static thread_local int statSymlinkDepth = 0;
+            if (statSymlinkDepth < 8) {
+                std::string resolved;
+                if (ResolveDataSymlink(image, guest, relative, resolved)) {
+                    ++statSymlinkDepth;
+                    const uint32_t targetErr = hm_guest_file_stat(
+                        context, -1, reinterpret_cast<const uint8_t *>(resolved.data()),
+                        resolved.size(), flags, output, outputSize);
+                    --statSymlinkDepth;
+                    return targetErr;
+                }
+            }
+        }
+    }
 
     if (error) return error;
     const int result = fstat(descriptor, &info);
@@ -580,6 +635,23 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
     uint32_t result = 22;
     if (operation == 136) {
         result = mkdirat(sourceParent, sourceLeaf.c_str(), argument & 0700) ? DarwinError(errno) : 0;
+    } else if (operation == 57 && toSize) {
+        const std::string target(reinterpret_cast<const char *>(to), toSize);
+        result = symlinkat(target.c_str(), sourceParent, sourceLeaf.c_str()) ? DarwinError(errno) : 0;
+    } else if (operation == 9 && toSize) {
+        const std::string existing(reinterpret_cast<const char *>(to), toSize);
+        if (const char *existingRelative = DataRelative(image, existing.c_str())) {
+            int existingParent = -1;
+            std::string existingLeaf;
+            result = OpenDataParent(*image, existingRelative, existingParent, existingLeaf);
+            if (!result) {
+                result = linkat(existingParent, existingLeaf.c_str(), sourceParent,
+                    sourceLeaf.c_str(), 0) ? DarwinError(errno) : 0;
+                close(existingParent);
+            }
+        } else {
+            result = 18; // Darwin EXDEV
+        }
     } else if (operation == 10 && !(argument & ~0x80U)) {
         result = unlinkat(sourceParent, sourceLeaf.c_str(), argument ? AT_REMOVEDIR : 0) ? DarwinError(errno) : 0;
     } else if (operation == 128 && toSize) {
@@ -645,6 +717,27 @@ extern "C" uint32_t hm_guest_file_mutate(const void *context, uint32_t operation
 #endif
     }
     return result;
+}
+
+extern "C" uint32_t hm_guest_file_readlink(const void *context, const uint8_t *path, size_t pathSize,
+    uint8_t *output, size_t capacity, size_t *count)
+{
+    if (!path || !pathSize || pathSize >= 1024 || std::memchr(path, 0, pathSize) || !output || !count) {
+        return 22;
+    }
+    const auto *image = static_cast<const HmCacheImage *>(context);
+    const std::string guest(reinterpret_cast<const char *>(path), pathSize);
+    const char *relative = DataRelative(image, guest.c_str());
+    if (!relative) return 22; // EINVAL (not a symlink)
+    int parent = -1;
+    std::string leaf;
+    if (const auto error = OpenDataParent(*image, relative, parent, leaf)) return error;
+    const ssize_t n = readlinkat(parent, leaf.c_str(), reinterpret_cast<char *>(output), capacity);
+    const int err = errno;
+    close(parent);
+    if (n < 0) return DarwinError(err);
+    *count = static_cast<size_t>(n);
+    return 0;
 }
 
 extern "C" uint32_t hm_guest_file_seek(const void *, int32_t descriptor,

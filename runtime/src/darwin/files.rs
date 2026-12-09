@@ -86,7 +86,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
     let (parent, path, flags, output) = match number {
         // Confined native lookup rejects symlinks; regular bundle metadata
         // has identical stat64/lstat64 layout without following host links.
-        188 | 190 | 338 | 340 => {
+        188 | 190 | 279 | 280 | 338 | 340 | 341 | 342 => {
             let mut path = [0u8; MAX_PATH];
             let size = match read_path(process, frame.arguments[0], &mut path) {
                 Ok(size) => size,
@@ -94,7 +94,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
             };
             (-1, Some((path, size)), 0, frame.arguments[1])
         }
-        189 | 339 => {
+        189 | 281 | 339 | 343 => {
             let guest = match u32::try_from(frame.arguments[0]) {
                 Ok(guest) => guest,
                 Err(_) => return Some(EBADF),
@@ -137,7 +137,7 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
                 unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
             return Some(if error == 0 { 0 } else { EFAULT });
         }
-    } else if matches!(number, 189 | 339) {
+    } else if matches!(number, 189 | 281 | 339 | 343) {
         if let Ok(guest) = u32::try_from(frame.arguments[0]) {
             if super::pty::stat_tty_fd(process, guest, &mut bytes) {
                 let error =
@@ -164,7 +164,20 @@ pub(super) fn stat(process: &Process, frame: &TrapFrame, number: i32) -> Option<
         return Some(error);
     }
     let error = unsafe { copy_out(process.host_context, output, bytes.as_ptr(), bytes.len()) };
-    Some(if error == 0 { 0 } else { EFAULT })
+    if error != 0 {
+        return Some(EFAULT);
+    }
+    if matches!(number, 279 | 280 | 281 | 341 | 342 | 343) && frame.arguments[3] != 0 {
+        // Extended stat variants take (..., void *xsecurity, size_t *xsecurity_size).
+        // Report 0 bytes of ACL/security metadata so copyfile() proceeds cleanly.
+        let zero = 0u64.to_le_bytes();
+        let sec_err =
+            unsafe { copy_out(process.host_context, frame.arguments[3], zero.as_ptr(), zero.len()) };
+        if sec_err != 0 {
+            return Some(EFAULT);
+        }
+    }
+    Some(0)
 }
 
 pub(super) fn access(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
@@ -293,57 +306,141 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         return Some(error);
     }
     const RETURNED_ATTRS: u32 = 0x8000_0000;
+    const NAME: u32 = 0x0000_0001;
+    const DEVID: u32 = 0x0000_0002;
+    const FSID: u32 = 0x0000_0004;
     const OBJECT_TYPE: u32 = 0x0000_0008;
+    const OBJTAG: u32 = 0x0000_0010;
+    const OBJID: u32 = 0x0000_0020;
+    const CRTIME: u32 = 0x0000_0200;
+    const MODTIME: u32 = 0x0000_0400;
+    const CHGTIME: u32 = 0x0000_0800;
+    const ACCTIME: u32 = 0x0000_1000;
     const OWNER: u32 = 0x0000_8000;
     const GROUP: u32 = 0x0001_0000;
     const ACCESS_MASK: u32 = 0x0002_0000;
     const FILE_FLAGS: u32 = 0x0004_0000;
     const FILE_ID: u32 = 0x0200_0000;
     const FULL_PATH: u32 = 0x0800_0000;
-    const LINK_COUNT: u32 = 1;
+    const LINK_COUNT: u32 = 0x0000_0001;
+    const FILE_TOTALSIZE: u32 = 0x0000_0002;
+    const FILE_ALLOCSIZE: u32 = 0x0000_0004;
+    const FILE_DATALENGTH: u32 = 0x0000_0200;
+    const FILE_DATAALLOCSIZE: u32 = 0x0000_0400;
     const SUPPORTED: u32 = RETURNED_ATTRS
+        | NAME
+        | FSID
         | OBJECT_TYPE
+        | CRTIME
+        | MODTIME
+        | CHGTIME
+        | ACCTIME
         | OWNER
         | GROUP
         | ACCESS_MASK
         | FILE_FLAGS
         | FILE_ID
         | FULL_PATH;
+    const SUPPORTED_FILES: u32 =
+        LINK_COUNT | FILE_TOTALSIZE | FILE_ALLOCSIZE | FILE_DATALENGTH | FILE_DATAALLOCSIZE;
     let requested = u32::from_le_bytes(list[4..8].try_into().unwrap());
+    let vol_req = u32::from_le_bytes(list[8..12].try_into().unwrap());
+    let dir_req = u32::from_le_bytes(list[12..16].try_into().unwrap());
     let files = u32::from_le_bytes(list[16..20].try_into().unwrap());
+    let fork_req = u32::from_le_bytes(list[20..24].try_into().unwrap());
+    let mode = u16::from_le_bytes(metadata[4..6].try_into().unwrap()) as u32;
+    let file_type: u32 = match mode & 0o170000 {
+        0o100000 => 1,
+        0o040000 => 2,
+        0o120000 => 5,
+        _ => 0,
+    };
     let returned = requested & SUPPORTED;
-    let returned_files = files & LINK_COUNT;
-    // Foundation requests the full path, type, mode and link count with 0x2001.
-    // Resolve that request using the same confined, no-follow lookup as stat.
+    let returned_files = if file_type == 2 {
+        0
+    } else {
+        files & SUPPORTED_FILES
+    };
     let foundation_path_query = flags == 0x2001
         && requested == (FULL_PATH | ACCESS_MASK | OBJECT_TYPE)
         && files == LINK_COUNT;
+    let cfurl_resource_query = (flags & !0x827 == 0)
+        && vol_req == 0
+        && (returned & RETURNED_ATTRS != 0);
     // When returned attributes are requested, unsupported attributes can be
-    // omitted provided the caller did not ask for their packed placeholders.
-    if (flags & !0x807 != 0 && !foundation_path_query)
+    // omitted provided the caller did not ask for their packed placeholders
+    // (FSOPT_PACK_INVAL_ATTRS = 0x8). Volume queries keep ENOTSUP.
+    if ((flags & !0x807 != 0) && !foundation_path_query && !cfurl_resource_query)
+        || (vol_req != 0)
         || (returned & RETURNED_ATTRS == 0
             && (requested != returned
                 || files != returned_files
-                || list[8..16].iter().chain(&list[20..]).any(|&byte| byte != 0)))
+                || dir_req != 0
+                || fork_req != 0))
     {
+        static LOGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+            super::xpc::console_line(
+                process,
+                format_args!(
+                    "getattrlist ENOTSUP flags=0x{flags:x} cmn=0x{requested:x} vol=0x{vol_req:x} dir=0x{dir_req:x} file=0x{files:x} fork=0x{fork_req:x} path={}",
+                    String::from_utf8_lossy(&path[..size])
+                ),
+            );
+        }
         return Some(45);
     }
-    let mut bytes = [0u8; MAX_PATH + 64];
+    let mut bytes = [0u8; MAX_PATH * 2 + 256];
     let mut used = 4;
     if returned & RETURNED_ATTRS != 0 {
         bytes[used..used + 4].copy_from_slice(&returned.to_le_bytes());
         bytes[used + 12..used + 16].copy_from_slice(&returned_files.to_le_bytes());
         used += 20;
     }
-    let mode = u16::from_le_bytes(metadata[4..6].try_into().unwrap()) as u32;
-    let file_type: u32 = match mode & 0o170000 {
-        0o100000 => 1,
-        0o040000 => 2,
-        _ => 0,
-    };
+    let name_reference = used;
+    if returned & NAME != 0 {
+        used += 8;
+    }
+    if returned & DEVID != 0 {
+        bytes[used..used + 4].copy_from_slice(&metadata[0..4]);
+        used += 4;
+    }
+    if returned & FSID != 0 {
+        bytes[used..used + 4].copy_from_slice(&metadata[0..4]);
+        bytes[used + 4..used + 8].copy_from_slice(&0u32.to_le_bytes());
+        used += 8;
+    }
+    if returned & OBJECT_TYPE != 0 {
+        bytes[used..used + 4].copy_from_slice(&file_type.to_le_bytes());
+        used += 4;
+    }
+    if returned & OBJTAG != 0 {
+        bytes[used..used + 4].copy_from_slice(&26u32.to_le_bytes()); // VT_APFS
+        used += 4;
+    }
+    if returned & OBJID != 0 {
+        bytes[used..used + 4].copy_from_slice(&metadata[8..12]);
+        bytes[used + 4..used + 8].copy_from_slice(&0u32.to_le_bytes());
+        used += 8;
+    }
+    if returned & CRTIME != 0 {
+        bytes[used..used + 16].copy_from_slice(&metadata[80..96]);
+        used += 16;
+    }
+    if returned & MODTIME != 0 {
+        bytes[used..used + 16].copy_from_slice(&metadata[48..64]);
+        used += 16;
+    }
+    if returned & CHGTIME != 0 {
+        bytes[used..used + 16].copy_from_slice(&metadata[64..80]);
+        used += 16;
+    }
+    if returned & ACCTIME != 0 {
+        bytes[used..used + 16].copy_from_slice(&metadata[32..48]);
+        used += 16;
+    }
     let owner = if in_data_home { 2000 } else { 0 };
     for (attribute, value) in [
-        (OBJECT_TYPE, file_type),
         (OWNER, owner),
         (GROUP, owner),
         (ACCESS_MASK, mode & 0o7777),
@@ -366,6 +463,41 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let links = u16::from_le_bytes(metadata[6..8].try_into().unwrap()) as u32;
         bytes[used..used + 4].copy_from_slice(&links.to_le_bytes());
         used += 4;
+    }
+    let file_size = u64::from_le_bytes(metadata[96..104].try_into().unwrap());
+    let alloc_size = u64::from_le_bytes(metadata[104..112].try_into().unwrap()).saturating_mul(512);
+    if returned_files & FILE_TOTALSIZE != 0 {
+        bytes[used..used + 8].copy_from_slice(&file_size.to_le_bytes());
+        used += 8;
+    }
+    if returned_files & FILE_ALLOCSIZE != 0 {
+        bytes[used..used + 8].copy_from_slice(&alloc_size.to_le_bytes());
+        used += 8;
+    }
+    if returned_files & FILE_DATALENGTH != 0 {
+        bytes[used..used + 8].copy_from_slice(&file_size.to_le_bytes());
+        used += 8;
+    }
+    if returned_files & FILE_DATAALLOCSIZE != 0 {
+        bytes[used..used + 8].copy_from_slice(&alloc_size.to_le_bytes());
+        used += 8;
+    }
+    if returned & NAME != 0 {
+        let trimmed = &path[..size];
+        let trimmed = match trimmed.iter().rposition(|&b| b != b'/') {
+            Some(last) => &trimmed[..=last],
+            None => b"/",
+        };
+        let leaf = match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(slash) if slash + 1 < trimmed.len() => &trimmed[slash + 1..],
+            _ => trimmed,
+        };
+        bytes[name_reference..name_reference + 4]
+            .copy_from_slice(&((used - name_reference) as u32).to_le_bytes());
+        bytes[name_reference + 4..name_reference + 8]
+            .copy_from_slice(&((leaf.len() + 1) as u32).to_le_bytes());
+        bytes[used..used + leaf.len()].copy_from_slice(leaf);
+        used += (leaf.len() + 4) & !3;
     }
     if returned & FULL_PATH != 0 {
         bytes[path_reference..path_reference + 4]
@@ -682,31 +814,60 @@ pub(super) fn write(
 pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Option<u32> {
     let callback = process.file_mutate?;
     let args = frame.arguments;
-    let (operation, from_fd, from_address, to, argument) = match number {
+    let (operation, from_fd, from_address, to, raw_to, argument) = match number {
+        9 => (9, AT_FDCWD, args[1], Some((AT_FDCWD, args[0])), false, 0),
         10 | 137 => (
             10,
             AT_FDCWD,
             args[0],
             None,
+            false,
             if number == 137 { 0x80 } else { 0 },
         ),
-        128 => (128, AT_FDCWD, args[0], Some((AT_FDCWD, args[1])), 0),
-        136 => (136, AT_FDCWD, args[0], None, args[1] as u32),
+        57 => (57, AT_FDCWD, args[1], Some((AT_FDCWD, args[0])), true, 0),
+        128 => (128, AT_FDCWD, args[0], Some((AT_FDCWD, args[1])), false, 0),
+        136 => (136, AT_FDCWD, args[0], None, false, args[1] as u32),
         465 => (
             128,
             args[0] as i32,
             args[1],
             Some((args[2] as i32, args[3])),
+            false,
             0,
         ),
-        472 => (10, args[0] as i32, args[1], None, args[2] as u32),
-        475 => (136, args[0] as i32, args[1], None, args[2] as u32),
-        488 if args[4] == 0 => (
+        471 => (
+            9,
+            args[2] as i32,
+            args[3],
+            Some((args[0] as i32, args[1])),
+            false,
+            args[4] as u32,
+        ),
+        472 => (10, args[0] as i32, args[1], None, false, args[2] as u32),
+        474 => (
+            57,
+            args[1] as i32,
+            args[2],
+            Some((AT_FDCWD, args[0])),
+            true,
+            0,
+        ),
+        475 => (136, args[0] as i32, args[1], None, false, args[2] as u32),
+        487 if (args[2] & !0x7) == 0 => (
+            128,
+            AT_FDCWD,
+            args[0],
+            Some((AT_FDCWD, args[1])),
+            false,
+            args[2] as u32,
+        ),
+        488 if (args[4] & !0x7) == 0 => (
             128,
             args[0] as i32,
             args[1],
             Some((args[2] as i32, args[3])),
-            0,
+            false,
+            args[4] as u32,
         ),
         _ => return None,
     };
@@ -718,7 +879,12 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
     let result = (|| {
         let (from, from_size) = resolve(from_fd, from_address)?;
         let (to_path, to_size) = match to {
-            Some((fd, address)) => resolve(fd, address)?,
+            Some((fd, address)) if !raw_to => resolve(fd, address)?,
+            Some((_, address)) => {
+                let mut path = [0; MAX_PATH];
+                let size = read_path(process, address, &mut path)?;
+                (path, size)
+            }
             None => ([0; MAX_PATH], 0),
         };
         Ok(unsafe {
@@ -734,6 +900,46 @@ pub(super) fn mutate(process: &Process, frame: &TrapFrame, number: i32) -> Optio
         })
     })();
     Some(result.unwrap_or_else(|error| error))
+}
+
+pub(super) fn readlink(process: &Process, frame: &TrapFrame, at: bool) -> Option<Result<u64, u32>> {
+    let callback = process.file_readlink?;
+    let copy_out = process.copy_out?;
+    let args = frame.arguments;
+    let (fd, path_addr, buf_addr, buf_size) = if at {
+        (args[0] as i32, args[1], args[2], args[3] as usize)
+    } else {
+        (AT_FDCWD, args[0], args[1], args[2] as usize)
+    };
+    if buf_size == 0 {
+        return Some(Err(EINVAL));
+    }
+    Some((|| {
+        let mut raw = [0u8; MAX_PATH];
+        let raw_len = read_path(process, path_addr, &mut raw)?;
+        let (resolved, resolved_len) = fstatat_path(process, fd, &raw[..raw_len])?;
+        let mut target = [0u8; MAX_PATH];
+        let mut count = 0usize;
+        let error = unsafe {
+            callback(
+                process.host_context,
+                resolved.as_ptr(),
+                resolved_len,
+                target.as_mut_ptr(),
+                target.len().min(buf_size),
+                &mut count,
+            )
+        };
+        if error != 0 {
+            return Err(error);
+        }
+        let n = count.min(buf_size).min(target.len());
+        let copy_err = unsafe { copy_out(process.host_context, buf_addr, target.as_ptr(), n) };
+        if copy_err != 0 {
+            return Err(copy_err);
+        }
+        Ok(n as u64)
+    })())
 }
 
 pub(super) fn seek(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u32>> {

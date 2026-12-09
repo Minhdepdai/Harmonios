@@ -135,9 +135,11 @@ void hm_process_set_file_read_into(HmProcess *process, HmFileReadInto read);
 typedef uint32_t (*HmFileWrite)(const void *, int32_t, const uint8_t *, size_t, int64_t, size_t *);
 typedef uint32_t (*HmFileMutate)(const void *, uint32_t, const uint8_t *, size_t,
     const uint8_t *, size_t, uint32_t);
+typedef uint32_t (*HmFileReadlink)(const void *, const uint8_t *, size_t, uint8_t *, size_t, size_t *);
 typedef uint32_t (*HmFileSync)(const void *, int32_t);
 typedef uint32_t (*HmFileTruncate)(const void *, int32_t, uint64_t);
 void hm_process_set_file_mutation(HmProcess *process, HmFileWrite write, HmFileMutate mutate, HmFileSync sync);
+void hm_process_set_file_readlink(HmProcess *process, HmFileReadlink readlink);
 void hm_process_set_file_truncate(HmProcess *process, HmFileTruncate truncate);
 typedef uint32_t (*HmFileStat)(const void *, int32_t, const uint8_t *, size_t,
     uint32_t, uint8_t *, size_t);

@@ -917,7 +917,7 @@ fn emit_embedded_dylibs(
             .max()
             .unwrap_or(dylib_base);
         let span = (dylib_end - dylib_base + 0x3fff) & !0x3fff;
-        if span == 0 || span > 512 * 1024 * 1024 || total_bytes + span > 900 * 1024 * 1024 {
+        if span == 0 || span > 512 * 1024 * 1024 || total_bytes + span > 2048 * 1024 * 1024 {
             continue;
         }
         total_bytes += span;

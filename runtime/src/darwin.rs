@@ -78,6 +78,8 @@ pub type FileWrite =
     unsafe extern "C" fn(*const c_void, i32, *const u8, usize, i64, *mut usize) -> u32;
 pub type FileMutate =
     unsafe extern "C" fn(*const c_void, u32, *const u8, usize, *const u8, usize, u32) -> u32;
+pub type FileReadlink =
+    unsafe extern "C" fn(*const c_void, *const u8, usize, *mut u8, usize, *mut usize) -> u32;
 pub type FileSync = unsafe extern "C" fn(*const c_void, i32) -> u32;
 pub type FileTruncate = unsafe extern "C" fn(*const c_void, i32, u64) -> u32;
 pub type FileSeek = unsafe extern "C" fn(*const c_void, i32, i64, u32, *mut i64) -> u32;
@@ -289,6 +291,7 @@ pub struct Process {
     pub(crate) file_read_into: Option<FileReadInto>,
     pub(crate) file_write: Option<FileWrite>,
     pub(crate) file_mutate: Option<FileMutate>,
+    pub(crate) file_readlink: Option<FileReadlink>,
     file_sync: Option<FileSync>,
     file_truncate: Option<FileTruncate>,
     pub(crate) file_seek: Option<FileSeek>,
@@ -475,6 +478,7 @@ impl Process {
             file_read_into: None,
             file_write: None,
             file_mutate: None,
+            file_readlink: None,
             file_sync: None,
             file_truncate: None,
             file_seek: None,
@@ -588,8 +592,14 @@ impl Process {
     }
 
     fn complete_unsupported(&self, frame: &mut TrapFrame, number: i32) -> bool {
-        self.unsupported.fetch_add(1, Ordering::Relaxed);
+        let count = self.unsupported.fetch_add(1, Ordering::Relaxed);
         self.last_unsupported.store(number, Ordering::Relaxed);
+        if count < 32 {
+            xpc::console_line(
+                self,
+                format_args!("Unsupported Darwin syscall number={number} a0=0x{:x} a1=0x{:x}", frame.arguments[0], frame.arguments[1]),
+            );
+        }
         // Mach returns a kern_return_t; BSD uses a positive errno and carry.
         if number < 0 {
             frame.result = [KernReturn::NotSupported.as_u64(), 0];
@@ -1635,17 +1645,29 @@ impl Process {
             Syscall::Wait4 => pty::wait4(self, frame),
             Syscall::Kill => pty::kill(self, frame),
 
-            Syscall::Unlink
+            Syscall::Link
+            | Syscall::Unlink
+            | Syscall::Symlink
             | Syscall::Rename
             | Syscall::Mkdir
             | Syscall::Rmdir
             | Syscall::Renameat
+            | Syscall::Linkat
             | Syscall::Unlinkat
+            | Syscall::Symlinkat
             | Syscall::Mkdirat
+            | Syscall::RenamexNp
             | Syscall::RenameatxNp => match files::mutate(self, frame, syscall.raw()) {
                 Some(error) => self.complete_bsd_status(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+
+            Syscall::Readlink | Syscall::Readlinkat => {
+                match files::readlink(self, frame, matches!(syscall, Syscall::Readlinkat)) {
+                    Some(result) => self.complete_bsd_result(frame, result),
+                    None => self.complete_unsupported(frame, syscall.raw()),
+                }
+            }
 
             Syscall::Fsync => match self.file_sync {
                 Some(sync) => {
@@ -1699,7 +1721,42 @@ impl Process {
                 self.complete_bsd_status(frame, error)
             }
 
-            Syscall::Chmod | Syscall::Fchmodat => self.complete_bsd_ok(frame, 0),
+            Syscall::Chmod
+            | Syscall::Chown
+            | Syscall::Lchown
+            | Syscall::Fchmod
+            | Syscall::Fchmodat
+            | Syscall::Fchownat
+            | Syscall::Chflags
+            | Syscall::Fchflags
+            | Syscall::Utimes
+            | Syscall::Futimes
+            | Syscall::ChmodExtended
+            | Syscall::FchmodExtended => self.complete_bsd_ok(frame, 0),
+
+            // APFS/HFS-only fast-copy and attrlist syscalls: report ENOTSUP (45)
+            // rather than ENOSYS (78) so Darwin copyfile() / NSFileManager
+            // copyItemAtURL: cleanly falls back to standard read/write copy.
+            Syscall::Clonefileat
+            | Syscall::Fclonefileat
+            | Syscall::Copyfile
+            | Syscall::Setattrlist
+            | Syscall::Fgetattrlist
+            | Syscall::Fsetattrlist
+            | Syscall::Setattrlistat
+            | Syscall::Getattrlistbulk
+            | Syscall::Getattrlistat => self.complete_bsd_errno(frame, Errno::Enotsup),
+
+            Syscall::Pathconf | Syscall::Fpathconf => {
+                // Darwin _PC_* constants used by copyfile() and Foundation.
+                match frame.arguments[1] {
+                    4 => self.complete_bsd_ok(frame, 255),  // _PC_NAME_MAX
+                    5 => self.complete_bsd_ok(frame, 1024), // _PC_PATH_MAX
+                    6 => self.complete_bsd_ok(frame, 4096), // _PC_PIPE_BUF
+                    27 => self.complete_bsd_errno(frame, Errno::Enotsup), // _PC_MIN_HOLE_SIZE
+                    _ => self.complete_bsd_ok(frame, 0),
+                }
+            }
 
             Syscall::Getxattr | Syscall::Fgetxattr => {
                 self.complete_bsd_errno(frame, Errno::Enoattr)
@@ -1752,7 +1809,13 @@ impl Process {
             | Syscall::Stat64
             | Syscall::Fstat64
             | Syscall::Lstat64
-            | Syscall::Fstatat64 => {
+            | Syscall::Fstatat64
+            | Syscall::StatExtended
+            | Syscall::LstatExtended
+            | Syscall::FstatExtended
+            | Syscall::Stat64Extended
+            | Syscall::Lstat64Extended
+            | Syscall::Fstat64Extended => {
                 match files::stat(self, frame, syscall.raw()) {
                     Some(error) => self.complete_bsd_status(frame, error),
                     None => self.complete_unsupported(frame, syscall.raw()),
@@ -2794,6 +2857,18 @@ pub unsafe extern "C" fn hm_process_set_file_mutation(
         process.file_write = write;
         process.file_mutate = mutate;
         process.file_sync = sync;
+    }
+}
+
+/// # Safety
+/// Configure before guest execution. Callback must remain valid for the life of the process.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_file_readlink(
+    process: *mut Process,
+    readlink: Option<FileReadlink>,
+) {
+    if let Some(process) = process.as_mut() {
+        process.file_readlink = readlink;
     }
 }
 
