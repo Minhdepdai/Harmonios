@@ -41,6 +41,7 @@ struct OhAudioBackend {
     AudioBuilderSetIntFn audioBuilderSetChannels = nullptr;
     AudioBuilderSetIntFn audioBuilderSetFormat = nullptr;
     AudioBuilderSetIntFn audioBuilderSetRendererInfo = nullptr;
+    AudioBuilderSetIntFn audioBuilderSetLatencyMode = nullptr;
     AudioBuilderSetWriteCbFn audioBuilderSetWriteCb = nullptr;
     AudioBuilderGenRendererFn audioBuilderGenRenderer = nullptr;
     AudioRendererCtrlFn audioRendererStart = nullptr;
@@ -71,6 +72,8 @@ struct OhAudioBackend {
                     dlsym(h, "OH_AudioStreamBuilder_SetSampleFormat"));
                 audioBuilderSetRendererInfo = reinterpret_cast<AudioBuilderSetIntFn>(
                     dlsym(h, "OH_AudioStreamBuilder_SetRendererInfo"));
+                audioBuilderSetLatencyMode = reinterpret_cast<AudioBuilderSetIntFn>(
+                    dlsym(h, "OH_AudioStreamBuilder_SetLatencyMode"));
                 audioBuilderSetWriteCb = reinterpret_cast<AudioBuilderSetWriteCbFn>(
                     dlsym(h, "OH_AudioStreamBuilder_SetRendererWriteDataCallback"));
                 audioBuilderGenRenderer = reinterpret_cast<AudioBuilderGenRendererFn>(
@@ -883,6 +886,7 @@ struct HmAudioUnit {
     uint64_t pumpedChunks = 0;
     uint64_t writeCallbacks = 0;
     uint64_t underruns = 0;
+    size_t lastCallbackSamples = 0;
 
     HmAudioUnit()
     {
@@ -894,7 +898,7 @@ struct HmAudioUnit {
         format.mBitsPerChannel = 16;
         format.mBytesPerFrame = 4;
         format.mBytesPerPacket = 4;
-        ring.resize(16384 * 2, 0);
+        ring.resize(32768 * 2, 0);
     }
 };
 
@@ -942,6 +946,7 @@ int32_t OhAudioWriteDataCb(void *, void *userData, void *audioData, int32_t audi
     const size_t wantSamples = static_cast<size_t>(audioDataSize) / sizeof(int16_t);
     std::lock_guard<std::mutex> lock(unit->ringMutex);
     ++unit->writeCallbacks;
+    unit->lastCallbackSamples = wantSamples;
     const size_t cap = unit->ring.size();
     const size_t avail = std::min(wantSamples, unit->ringCount);
     for (size_t i = 0; i < avail; ++i) {
@@ -969,7 +974,17 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
     if (!unit || !unit->running || !unit->renderProc) return;
     const uint32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1U : 2U;
     const uint32_t rate = unit->format.mSampleRate >= 8000.0 ? static_cast<uint32_t>(unit->format.mSampleRate) : 44100U;
-    const size_t targetSamples = std::max<size_t>(2048U * ch, static_cast<size_t>((rate * 75ULL) / 1000ULL) * ch);
+    size_t cbSamples = 0;
+    {
+        std::lock_guard<std::mutex> lock(unit->ringMutex);
+        cbSamples = unit->lastCallbackSamples;
+    }
+    // Keep at least 2x OH_AudioRenderer callback size (or 40ms in FAST mode) buffered
+    // so OhAudioWriteDataCb never underruns while keeping latency minimal.
+    const size_t minMsSamples = static_cast<size_t>((rate * 40ULL) / 1000ULL) * ch;
+    const size_t cbTargetSamples = cbSamples > 0 ? (cbSamples * 2 + 512U * ch) : minMsSamples;
+    const size_t targetSamples = std::min<size_t>(
+        24576U * ch, std::max<size_t>(minMsSamples, cbTargetSamples));
     const uint32_t chunkFrames = 512;
     const bool isFloat = (unit->format.mFormatFlags & kCaFormatFlagIsFloat) != 0;
     const bool isNonInterleaved = (unit->format.mFormatFlags & kCaFormatFlagIsNonInterleaved) != 0;
@@ -1078,9 +1093,9 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
                     if (a > peak) peak = a;
                 }
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
-                    "AudioUnit pump chunks=%{public}llu writeCbs=%{public}llu underruns=%{public}llu peak=%{public}d",
+                    "AudioUnit pump chunks=%{public}llu writeCbs=%{public}llu underruns=%{public}llu cbSamples=%{public}zu peak=%{public}d",
                     (unsigned long long)unit->pumpedChunks, (unsigned long long)unit->writeCallbacks,
-                    (unsigned long long)unit->underruns, (int)peak);
+                    (unsigned long long)unit->underruns, unit->lastCallbackSamples, (int)peak);
             }
         }
     }
@@ -1355,12 +1370,13 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
     unit->ohChannels = ch;
     {
         std::lock_guard<std::mutex> lock(unit->ringMutex);
-        unit->ring.assign(16384U * static_cast<size_t>(ch), 0);
+        unit->ring.assign(32768U * static_cast<size_t>(ch), 0);
         unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+        unit->lastCallbackSamples = 0;
     }
     unit->running = true;
     // Pre-fill ring buffer before starting OH_AudioRenderer so first callback has valid PCM.
-    PumpOneAudioUnit(unit, 3);
+    PumpOneAudioUnit(unit, 6);
 
     int32_t genRes = -1, startRes = -1;
     if (b.audioBuilderCreate && b.audioBuilderGenRenderer && b.audioRendererStart && b.audioBuilderSetWriteCb) {
@@ -1370,6 +1386,7 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
             if (b.audioBuilderSetChannels) b.audioBuilderSetChannels(builder, ch);
             if (b.audioBuilderSetFormat) b.audioBuilderSetFormat(builder, 1 /* AUDIOSTREAM_SAMPLE_S16LE */);
             if (b.audioBuilderSetRendererInfo) b.audioBuilderSetRendererInfo(builder, 11 /* AUDIOSTREAM_USAGE_GAME */);
+            if (b.audioBuilderSetLatencyMode) b.audioBuilderSetLatencyMode(builder, 1 /* AUDIOSTREAM_LATENCY_MODE_FAST */);
             b.audioBuilderSetWriteCb(builder, OhAudioWriteDataCb, unit);
             void *renderer = nullptr;
             genRes = b.audioBuilderGenRenderer(builder, &renderer);
@@ -1536,7 +1553,7 @@ void PumpAudioUnits()
         }
     }
     for (auto *u : active) {
-        PumpOneAudioUnit(u, 6);
+        PumpOneAudioUnit(u, 16);
     }
 }
 
