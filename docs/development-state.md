@@ -1,3 +1,19 @@
+### 2026-12-10 加固同进程多 Guest（线程伪装进程）隔离：OpenGLES 归属、全量 Kit `PerGuestState<T>` 与跨 Guest 事件队列隔离（MRT-AL10）
+
+修复在共享宿主进程 `fun.oboard.harmonios` 内先打开 Candy Crush Saga 再打开 UTM SE 时，UTM SE 误呈现 Candy Crush 画面/splash 且两个 Guest 相互污染导致 `SIGSEGV(11) at cache+0x413a1c` 的多 Guest 隔离缺陷：
+1. **OpenGLES 直出与可见性按 Guest 归属隔离（`session_state.h`、`guest_registry.cpp`、`opengles_kit.cpp`）**：
+   - 将 `glesActive` 移入 `GuestSessionState`（`guest_registry.cpp` 改为按会话上报），避免 Candy Crush 激活 GLES 后令 UTM SE 误挂载 GLES `XComponent` 叠层并承接 Candy Crush 帧。
+   - 新增 `gEglOwnerGuestBegin` 与 `gEglOwnerHandle` 校验：`IsOpenGLESDirectPresenting()`、`ResetOpenGLESKit()`、`hm_gles_attach_surface(handle, ...)`、`hm_gles_detach_surface(handle)` 均仅作用于归属 Guest；`HookGlkViewDisplay` 在 `!CurrentSession().surface->visible` 时直接跳过绘制。
+2. **全量 18 个 Kit 与场景/动画 Hook 迁移至 `PerGuestState<T>` / `GuestSessionState`（`kit_common.h`、`foundation_kit.cpp`、`audio_kit.cpp`、`urlsession_kit.cpp`、`dns_kit.cpp`、`document_picker_kit.cpp`、`share_kit.cpp`、`cloudkit_kit.cpp`、`storekit/haptics/security/location/motion/bluetooth/localauth/photos/logging/notifications_kit.cpp`、`scene_refresh.cpp`、`scene_events.cpp`）**：
+   - 新增线程安全的 `PerGuestState<T>`（以 `CurrentSession().g_guestBegin` 为键），将所有 Kit 的 `gInstalled`、原始 swizzle `gOrig*` IMP、stub 对象（`CTCarrier`、`AVAudioSession`/`Route`/`AVAudioFormat`）、`NSUserDefaults` 套件字典、`__Block_copy`/`_dispatch_main_queue_callback_4CF` 符号缓存与 ATT 队列彻底按 Guest 隔离，防止后启动 Guest 的 `Reset*Kit()` 抹除或覆盖先启动 Guest 的原始 IMP。
+   - 将 `scene_refresh.cpp` 中的 `gOrigLayerAddAnimationImp` / `gOrigLayerRemoveAnimationImp` / `gOrigWindowMakeKeyAndVisibleImp` / `selFlts` / `cachedImages` / `directContext` 与 `scene_events.cpp` 中的 `originalHoldAction` / `gHostDisplay` 迁移至 `GuestSessionState` 或按 `g_guestBegin` 索引。
+   - 修复 `ObserveUpdatePhase<0>` 在切换回前台时同步调用 `SetAudioOutputPaused(!visible)`，确保切回 Candy Crush 时音频与 GLES 直出立即恢复。
+3. **跨 Guest 异步事件队列按 `logicalPid`（handle）过滤（`urlsession_kit.cpp`、`document_picker_kit.cpp`、`share_kit.cpp`）**：
+   - 修复 `DispatchUrlSessionEvents` / `DispatchDocumentPickerEvents` / `DispatchShareEvents` 原先无过滤消费全局响应队列导致后台 Candy Crush 取出 UTM SE 的 `NSURLRequest*` 指针触发 `SIGSEGV` 的问题，改为仅消费 `handle == CurrentSession().logicalPid` 的事件，`Reset*Kit()` 亦仅清理当前 handle 条目。
+4. **真机与回归验收**：
+   - MRT-AL10 真机实测（同进程 `hostPid=21647`）：先启动 Candy Crush Saga（`handle=1000`，`glesActive=true`），不停止它直接打开 UTM SE（`handle=1001`，`glesActive=false`），UTM SE 正常独立渲染自身界面（顶部液态玻璃按钮与 VM 列表清晰，无串画面/串 splash），Candy Crush 自动暂停音频（`SetAudioOutputPaused paused=1 units=1`）；随后切回 Candy Crush，音频立即恢复（`paused=0 units=1`）、`GLKView direct-EGL` 恢复绘制（`validFrameCount=1220`），全程两个 Guest 均 `running=true, crashed=false, terminalSignal=0`。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **394 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 打通 Candy Crush Saga 低延迟 CoreAudio `AudioUnit` 音频输出、修复启动崩溃与前后台切换 `SIGTRAP`（MRT-AL10）
 
 在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`，客态模块 `guest_candy_crush_sag_bff93d8c`）上补齐 CoreAudio `AudioUnit` (`RemoteIO`) 到 HarmonyOS `OH_AudioRenderer` 的低延迟音频桥接，并修复新容器冷启动 `NSDictionary` 崩溃与退后台 `SIGTRAP`：

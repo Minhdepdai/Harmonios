@@ -93,8 +93,11 @@ struct Section64 {
     uint32_t reserved3;
 };
 
-bool gInstalled = false;
-void *gOrigFreeaddrinfo = nullptr;
+struct DnsGuestState {
+    bool installed = false;
+    void *origFreeaddrinfo = nullptr;
+};
+PerGuestState<DnsGuestState> gDnsGuest;
 std::mutex gAllocMutex;
 std::unordered_set<void *> gOwnedHeads;
 std::atomic<unsigned> gDnsLogs {0};
@@ -264,9 +267,10 @@ void HookDarwinFreeaddrinfo(DarwinAddrinfo *res)
         FreeDarwinList(res);
         return;
     }
-    if (gOrigFreeaddrinfo) {
+    if (void *origFree = gDnsGuest.current().origFreeaddrinfo) {
         using OrigFreeFn = void (*)(DarwinAddrinfo *);
-        reinterpret_cast<OrigFreeFn>(gOrigFreeaddrinfo)(res);
+        SyncCurrentGuestX18();
+        reinterpret_cast<OrigFreeFn>(origFree)(res);
     }
 }
 
@@ -336,16 +340,13 @@ void PatchGotInImage(uint64_t imageBase, const char *imageName,
 
 void ResetDnsKit()
 {
-    gInstalled = false;
-    gOrigFreeaddrinfo = nullptr;
-    gDnsLogs.store(0, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(gAllocMutex);
-    gOwnedHeads.clear();
+    gDnsGuest.eraseCurrent();
 }
 
 bool InstallDnsKit(GuestSceneCalls &)
 {
-    if (gInstalled) return false;
+    auto &dg = gDnsGuest.current();
+    if (dg.installed) return false;
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const void *(*)(uint32_t);
@@ -364,7 +365,7 @@ bool InstallDnsKit(GuestSceneCalls &)
     const uint64_t targetGet = resolve("getaddrinfo");
     const uint64_t targetFree = resolve("freeaddrinfo");
     if (!targetGet) return false;
-    if (targetFree) gOrigFreeaddrinfo = reinterpret_cast<void *>(hm_pac_sign_pointer(targetFree, 0, 0));
+    if (targetFree) dg.origFreeaddrinfo = reinterpret_cast<void *>(hm_pac_sign_pointer(targetFree, 0, 0));
 
     const auto imageCount = reinterpret_cast<ImageCountFn>(
         hm_pac_sign_pointer(resolve("_dyld_image_count"), 0, 0));
@@ -386,7 +387,7 @@ bool InstallDnsKit(GuestSceneCalls &)
         if (cacheBegin && addr >= cacheBegin && addr < cacheBegin + 0x180000000ULL) continue;
         PatchGotInImage(addr, name, targetGet, targetFree);
     }
-    gInstalled = true;
+    dg.installed = true;
     return true;
 }
 

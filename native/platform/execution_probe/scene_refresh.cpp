@@ -427,8 +427,9 @@ void *GetGlassSentinelImage(uint8_t glassId)
 {
     if (glassId == 0 || glassId > 254) return nullptr;
     static std::mutex sentinelMutex;
-    static void *cachedImages[256] {};
+    static std::unordered_map<uint64_t, std::array<void *, 256>> cachedImagesByGuest;
     std::lock_guard<std::mutex> lock(sentinelMutex);
+    auto &cachedImages = cachedImagesByGuest[CurrentSession().g_guestBegin];
     if (cachedImages[glassId]) return cachedImages[glassId];
 
     using CreateCS = void *(*)();
@@ -1535,14 +1536,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     //    Skip hidden CASDFLayer nodes whose live filters drive SwiftUI's animated tint.
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) return;
     void *const layerObjCls = calls.getObjectClass(layer);
-    static void *selFlts = nullptr;
-    static void *selBgFlts = nullptr;
-    static void *selCompFlt = nullptr;
-    if (!selFlts) {
-        selFlts = calls.selector("filters");
-        selBgFlts = calls.selector("backgroundFilters");
-        selCompFlt = calls.selector("compositingFilter");
-    }
+    void *const selFlts = calls.selector("filters");
+    void *const selBgFlts = calls.selector("backgroundFilters");
+    void *const selCompFlt = calls.selector("compositingFilter");
     if (void *filters = calls.callObjectFast(layer, layerObjCls, selFlts)) {
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
@@ -3231,9 +3227,6 @@ struct AnimDidStopHookState {
 thread_local AnimDidStopHookState gAnimHook;
 thread_local bool gInternalRemovingAnim = false;
 thread_local bool gDeliveringCancelStop = false;
-// Process-wide: the CALayer method swizzle applies to every guest thread.
-std::atomic<void *> gOrigLayerAddAnimationImp {nullptr};
-std::atomic<void *> gOrigLayerRemoveAnimationImp {nullptr};
 
 void EnsureAnimationDidStopHook(GuestSceneCalls &calls, void *delegate);
 
@@ -3276,7 +3269,7 @@ void GuardLayerAddAnimation(void *self, void *selector, void *anim, void *key)
         if (prevAnim) retain(prevAnim);
     }
     using AddAnimFn = void (*)(void *, void *, void *, void *);
-    if (void *orig = gOrigLayerAddAnimationImp.load(std::memory_order_acquire)) {
+    if (void *orig = CurrentSession().origLayerAddAnimationImp.load(std::memory_order_acquire)) {
         reinterpret_cast<AddAnimFn>(orig)(self, selector, anim, key);
     }
     // Bookkeeping lives on the guest main (render) thread only.
@@ -3353,7 +3346,7 @@ void GuardLayerRemoveAnimationForKey(void *self, void *selector, void *key)
         if (prevAnim) retain(prevAnim);
     }
     using RemoveAnimFn = void (*)(void *, void *, void *);
-    if (void *orig = gOrigLayerRemoveAnimationImp.load(std::memory_order_acquire)) {
+    if (void *orig = CurrentSession().origLayerRemoveAnimationImp.load(std::memory_order_acquire)) {
         reinterpret_cast<RemoveAnimFn>(orig)(self, selector, key);
     }
     if (prevAnim) {
@@ -3365,7 +3358,8 @@ void GuardLayerRemoveAnimationForKey(void *self, void *selector, void *key)
 
 void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
 {
-    if (gOrigLayerAddAnimationImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
+    auto &session = CurrentSession();
+    if (session.origLayerAddAnimationImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
     void *cls = calls.getClass("CALayer");
     if (!cls) return;
     using GetMethodFn = void *(*)(void *, void *);
@@ -3379,28 +3373,26 @@ void EnsureLayerAddAnimationHook(GuestSceneCalls &calls)
     if (!method) return;
     const uint64_t origAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
     if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardLayerAddAnimation)) return;
-    gOrigLayerAddAnimationImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
+    session.origLayerAddAnimationImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
     setImp(method, reinterpret_cast<void *>(&GuardLayerAddAnimation));
     void *remMethod = getMethod(cls, calls.selector("removeAnimationForKey:"));
     if (remMethod) {
         const uint64_t remOrig = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(remMethod)));
         if (remOrig && remOrig != reinterpret_cast<uint64_t>(&GuardLayerRemoveAnimationForKey)) {
-            gOrigLayerRemoveAnimationImp.store(reinterpret_cast<void *>(remOrig), std::memory_order_release);
+            session.origLayerRemoveAnimationImp.store(reinterpret_cast<void *>(remOrig), std::memory_order_release);
             setImp(remMethod, reinterpret_cast<void *>(&GuardLayerRemoveAnimationForKey));
         }
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAnim",
         "Hooked CALayer addAnimation:forKey: orig=0x%{public}llx remove=0x%{public}llx",
         (unsigned long long)origAddr,
-        (unsigned long long)reinterpret_cast<uintptr_t>(gOrigLayerRemoveAnimationImp.load(std::memory_order_acquire)));
+        (unsigned long long)reinterpret_cast<uintptr_t>(session.origLayerRemoveAnimationImp.load(std::memory_order_acquire)));
 }
-
-static std::atomic<void *> gOrigWindowMakeKeyAndVisibleImp {nullptr};
 
 void GuardWindowMakeKeyAndVisible(void *self, void *cmd)
 {
     GuestX18Guard x18Guard;
-    void *orig = gOrigWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire);
+    void *orig = CurrentSession().origWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire);
     if (self) {
         GuestSceneCalls calls;
         const char *wCls = calls.getClassName(calls.getObjectClass(self));
@@ -3432,7 +3424,8 @@ void GuardWindowMakeKeyAndVisible(void *self, void *cmd)
 
 void EnsureWindowMakeKeyAndVisibleHook(GuestSceneCalls &calls)
 {
-    if (gOrigWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
+    auto &session = CurrentSession();
+    if (session.origWindowMakeKeyAndVisibleImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
     void *cls = calls.getClass("UIWindow");
     if (!cls) return;
     using GetMethodFn = void *(*)(void *, void *);
@@ -3446,7 +3439,7 @@ void EnsureWindowMakeKeyAndVisibleHook(GuestSceneCalls &calls)
     if (!method) return;
     const uint64_t origAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(getImp(method)));
     if (!origAddr || origAddr == reinterpret_cast<uint64_t>(&GuardWindowMakeKeyAndVisible)) return;
-    gOrigWindowMakeKeyAndVisibleImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
+    session.origWindowMakeKeyAndVisibleImp.store(reinterpret_cast<void *>(origAddr), std::memory_order_release);
     setImp(method, reinterpret_cast<void *>(&GuardWindowMakeKeyAndVisible));
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
         "Hooked UIWindow makeKeyAndVisible orig=0x%{public}llx", (unsigned long long)origAddr);
@@ -3457,9 +3450,10 @@ void ResetAnimHookIfSessionChanged(uint64_t cacheBase)
     if (gAnimHook.cacheBase == cacheBase) return;
     gAnimHook = {};
     gAnimHook.cacheBase = cacheBase;
-    gOrigLayerAddAnimationImp.store(nullptr, std::memory_order_release);
-    gOrigLayerRemoveAnimationImp.store(nullptr, std::memory_order_release);
-    gOrigWindowMakeKeyAndVisibleImp.store(nullptr, std::memory_order_release);
+    auto &session = CurrentSession();
+    session.origLayerAddAnimationImp.store(nullptr, std::memory_order_release);
+    session.origLayerRemoveAnimationImp.store(nullptr, std::memory_order_release);
+    session.origWindowMakeKeyAndVisibleImp.store(nullptr, std::memory_order_release);
 }
 
 void GuardAnimationDidStop(void *self, void *selector, void *anim, bool finished)
@@ -4349,8 +4343,15 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
             }
         }
-        static void *directContext = nullptr;
-        static size_t directWidth = 0, directHeight = 0;
+        static thread_local uint64_t directCacheBase = 0;
+        static thread_local void *directContext = nullptr;
+        static thread_local size_t directWidth = 0, directHeight = 0;
+        if (directCacheBase != session.g_guestBegin) {
+            directCacheBase = session.g_guestBegin;
+            directContext = nullptr;
+            directWidth = 0;
+            directHeight = 0;
+        }
         if (raster.ready && raster.colorSpace) {
             if (!directContext || directWidth != width || directHeight != height) {
                 if (directContext && raster.release) raster.release(directContext);

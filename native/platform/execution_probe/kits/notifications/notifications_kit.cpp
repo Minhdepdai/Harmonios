@@ -7,7 +7,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::once_flag gInitOnce;
 using IsNotificationEnabledFn = bool (*)();
 IsNotificationEnabledFn gIsNotificationEnabled = nullptr;
@@ -49,12 +49,12 @@ void HookUNGetEmptyList(void *, void *, void *completion)
 
 } // namespace
 
-void ResetNotificationsKit() { gInstalled = false; }
+void ResetNotificationsKit() { gInstalled.eraseCurrent(); }
 
 bool InstallNotificationsKit(GuestSceneCalls &calls)
 {
     EnsureLoaded();
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     void *cls = calls.getClass("UNUserNotificationCenter");
     if (!cls) return false;
     SwizzleInstanceMethod(calls, cls, "requestAuthorizationWithOptions:completionHandler:", reinterpret_cast<void *>(HookUNRequestAuth));
@@ -66,7 +66,7 @@ bool InstallNotificationsKit(GuestSceneCalls &calls)
     SwizzleInstanceMethod(calls, cls, "removeAllPendingNotificationRequests", reinterpret_cast<void *>(HookNoopVoid));
     SwizzleInstanceMethod(calls, cls, "removeDeliveredNotificationsWithIdentifiers:", reinterpret_cast<void *>(HookNoopArg));
     SwizzleInstanceMethod(calls, cls, "removeAllDeliveredNotifications", reinterpret_cast<void *>(HookNoopVoid));
-    gInstalled = true;
+    gInstalled.current() = true;
     return true;
 }
 

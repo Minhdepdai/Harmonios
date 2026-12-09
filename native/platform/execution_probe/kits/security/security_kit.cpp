@@ -1,4 +1,5 @@
 #include "security_kit.h"
+#include "../common/kit_common.h"
 
 #include <atomic>
 #include <cstdint>
@@ -10,7 +11,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::atomic<unsigned> gEvalLogs {0};
 
 struct MachHeader64 {
@@ -145,13 +146,13 @@ int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
 
 void ResetSecurityKit()
 {
-    gInstalled = false;
+    gInstalled.eraseCurrent();
     gEvalLogs.store(0, std::memory_order_relaxed);
 }
 
 bool InstallSecurityKit(GuestSceneCalls &)
 {
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const MachHeader64 *(*)(uint32_t);
@@ -192,7 +193,7 @@ bool InstallSecurityKit(GuestSceneCalls &)
                 "Patched %{public}d SecTrust GOT entries in %{public}s", n, name);
         }
     }
-    gInstalled = true;
+    gInstalled.current() = true;
     return totalPatched > 0;
 }
 

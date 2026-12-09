@@ -12,27 +12,52 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gUserDefaultsInstalled = false;
-bool gFileCoordInstalled = false;
-bool gProvisioningInstalled = false;
-bool gFileManagerDirUrlInstalled = false;
-bool gAttInstalled = false;
-bool gCtCarrierInstalled = false;
-bool gNumberFormatterInstalled = false;
-std::mutex gPerGuestFoundationMutex;
-std::unordered_map<uint64_t, void *> gOrigNumberFromStringByGuest;
-std::unordered_map<uint64_t, void *> gStubCtCarrierByGuest;
+struct UserDefaultsSuiteStore {
+    void *dict = nullptr; // retained guest NSMutableDictionary*
+    std::unordered_set<std::string> removedKeys;
+    std::string guestPlistPath;
+};
+
+struct FoundationGuestState {
+    bool userDefaultsInstalled = false;
+    bool fileCoordInstalled = false;
+    bool provisioningInstalled = false;
+    bool fileManagerDirUrlInstalled = false;
+    bool attInstalled = false;
+    bool ctCarrierInstalled = false;
+    bool numberFormatterInstalled = false;
+    void *origNumberFromString = nullptr;
+    void *stubCtCarrier = nullptr;
+    void *origContentsOfDirAtUrl = nullptr;
+    void *origEnumeratorAtUrl = nullptr;
+    void *origUserDefaultsObjectForKey = nullptr;
+    void *origUserDefaultsSetObjectForKey = nullptr;
+    void *origUserDefaultsRemoveObjectForKey = nullptr;
+    void *origUserDefaultsBoolForKey = nullptr;
+    void *origUserDefaultsIntegerForKey = nullptr;
+    void *origUserDefaultsDoubleForKey = nullptr;
+    void *origUserDefaultsFloatForKey = nullptr;
+    void *origUserDefaultsStringForKey = nullptr;
+    void *origUserDefaultsArrayForKey = nullptr;
+    void *origUserDefaultsDictionaryForKey = nullptr;
+    void *origUserDefaultsDataForKey = nullptr;
+    void *origUserDefaultsStringArrayForKey = nullptr;
+    std::unordered_map<std::string, UserDefaultsSuiteStore> userDefaultsSuites;
+    std::vector<void *> pendingAttHandlers;
+    void *blockCopyFn = nullptr;
+    bool blockCopyLookedUp = false;
+    void *blockReleaseFn = nullptr;
+    bool blockReleaseLookedUp = false;
+    void *mainQueueDrainFn = nullptr;
+    bool mainQueueDrainLookedUp = false;
+};
+
+PerGuestState<FoundationGuestState> gFoundationGuest;
 
 void *HookNumberFormatterNumberFromString(void *self, void *sel, void *strObj)
 {
     GuestX18Guard guard;
-    void *orig = nullptr;
-    {
-        const uint64_t base = CurrentSession().g_guestBegin;
-        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
-        auto it = gOrigNumberFromStringByGuest.find(base);
-        if (it != gOrigNumberFromStringByGuest.end()) orig = it->second;
-    }
+    void *orig = gFoundationGuest.current().origNumberFromString;
     if (orig) {
         using OrigFn = void *(*)(void *, void *, void *);
         SyncCurrentGuestX18();
@@ -103,12 +128,8 @@ void *HookCtSubscriberCellularProvider(void *, void *)
 {
     GuestX18Guard guard;
     GuestSceneCalls calls;
-    const uint64_t base = CurrentSession().g_guestBegin;
-    {
-        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
-        auto it = gStubCtCarrierByGuest.find(base);
-        if (it != gStubCtCarrierByGuest.end() && it->second) return it->second;
-    }
+    auto &fg = gFoundationGuest.current();
+    if (fg.stubCtCarrier) return fg.stubCtCarrier;
     void *obj = nullptr;
     if (void *ctCls = calls.getClass("CTCarrier")) {
         obj = calls.callObject(calls.callObject(ctCls, "alloc"), "init");
@@ -141,8 +162,7 @@ void *HookCtSubscriberCellularProvider(void *, void *)
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
         "CTTelephonyNetworkInfo.subscriberCellularProvider -> %{public}p", obj);
     if (obj) {
-        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
-        gStubCtCarrierByGuest[base] = obj;
+        fg.stubCtCarrier = obj;
     }
     return obj;
 }
@@ -163,31 +183,7 @@ void *HookCtServiceSubscriberCellularProviders(void *, void *)
     }
     return nullptr;
 }
-void *gOrigContentsOfDirAtUrl = nullptr;
-void *gOrigEnumeratorAtUrl = nullptr;
-
-void *gOrigUserDefaultsObjectForKey = nullptr;
-void *gOrigUserDefaultsSetObjectForKey = nullptr;
-void *gOrigUserDefaultsRemoveObjectForKey = nullptr;
-void *gOrigUserDefaultsBoolForKey = nullptr;
-void *gOrigUserDefaultsIntegerForKey = nullptr;
-void *gOrigUserDefaultsDoubleForKey = nullptr;
-void *gOrigUserDefaultsFloatForKey = nullptr;
-void *gOrigUserDefaultsStringForKey = nullptr;
-void *gOrigUserDefaultsArrayForKey = nullptr;
-void *gOrigUserDefaultsDictionaryForKey = nullptr;
-void *gOrigUserDefaultsDataForKey = nullptr;
-void *gOrigUserDefaultsStringArrayForKey = nullptr;
-
-
-struct UserDefaultsSuiteStore {
-    void *dict = nullptr; // retained guest NSMutableDictionary*
-    std::unordered_set<std::string> removedKeys;
-    std::string guestPlistPath;
-};
-
 std::recursive_mutex gUserDefaultsMutex;
-std::unordered_map<std::string, UserDefaultsSuiteStore> gUserDefaultsSuites;
 thread_local int gUserDefaultsBridgeDepth = 0;
 thread_local int gUserDefaultsMutateOrigDepth = 0;
 
@@ -254,8 +250,9 @@ UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &
 {
     UserDefaultsDepthGuard depth;
     const std::string key = ResolveUserDefaultsSuiteKey(calls, self);
-    auto it = gUserDefaultsSuites.find(key);
-    if (it != gUserDefaultsSuites.end()) return it->second;
+    auto &suites = gFoundationGuest.current().userDefaultsSuites;
+    auto it = suites.find(key);
+    if (it != suites.end()) return it->second;
 
     UserDefaultsSuiteStore store;
     if (const auto *guest = CurrentSession().g_activeGuest; guest && !guest->dataRoot.empty()) {
@@ -282,7 +279,7 @@ UserDefaultsSuiteStore &GetOrLoadUserDefaultsSuiteLocked(const GuestSceneCalls &
             }
         }
     }
-    auto [inserted, _] = gUserDefaultsSuites.emplace(key, std::move(store));
+    auto [inserted, _] = suites.emplace(key, std::move(store));
     return inserted->second;
 }
 
@@ -331,7 +328,7 @@ void *HookUserDefaultsObjectForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = void *(*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsObjectForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsObjectForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : nullptr;
@@ -362,7 +359,7 @@ bool HookUserDefaultsBoolForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = bool (*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsBoolForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsBoolForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : false;
@@ -397,7 +394,7 @@ int64_t HookUserDefaultsIntegerForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = int64_t (*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsIntegerForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsIntegerForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : 0;
@@ -427,7 +424,7 @@ double HookUserDefaultsDoubleForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = double (*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsDoubleForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsDoubleForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : 0.0;
@@ -458,7 +455,7 @@ float HookUserDefaultsFloatForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = float (*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsFloatForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsFloatForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : 0.0f;
@@ -489,7 +486,7 @@ void *HookUserDefaultsStringForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = void *(*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsStringForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsStringForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         SyncCurrentGuestX18();
         return orig ? orig(self, cmd, key) : nullptr;
@@ -554,29 +551,29 @@ void *HookUserDefaultsKindChecked(void *self, void *cmd, void *key, void *origIm
 
 void *HookUserDefaultsArrayForKey(void *self, void *cmd, void *key)
 {
-    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsArrayForKey, "NSArray");
+    return HookUserDefaultsKindChecked(self, cmd, key, gFoundationGuest.current().origUserDefaultsArrayForKey, "NSArray");
 }
 
 void *HookUserDefaultsDictionaryForKey(void *self, void *cmd, void *key)
 {
-    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsDictionaryForKey, "NSDictionary");
+    return HookUserDefaultsKindChecked(self, cmd, key, gFoundationGuest.current().origUserDefaultsDictionaryForKey, "NSDictionary");
 }
 
 void *HookUserDefaultsDataForKey(void *self, void *cmd, void *key)
 {
-    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsDataForKey, "NSData");
+    return HookUserDefaultsKindChecked(self, cmd, key, gFoundationGuest.current().origUserDefaultsDataForKey, "NSData");
 }
 
 void *HookUserDefaultsStringArrayForKey(void *self, void *cmd, void *key)
 {
-    return HookUserDefaultsKindChecked(self, cmd, key, gOrigUserDefaultsStringArrayForKey, "NSArray");
+    return HookUserDefaultsKindChecked(self, cmd, key, gFoundationGuest.current().origUserDefaultsStringArrayForKey, "NSArray");
 }
 
 void HookUserDefaultsSetObjectForKey(void *self, void *cmd, void *value, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = void (*)(void *, void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsSetObjectForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsSetObjectForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         if (orig) {
             SyncCurrentGuestX18();
@@ -619,7 +616,7 @@ void HookUserDefaultsRemoveObjectForKey(void *self, void *cmd, void *key)
 {
     GuestX18Guard guard;
     using OrigFn = void (*)(void *, void *, void *);
-    auto orig = reinterpret_cast<OrigFn>(gOrigUserDefaultsRemoveObjectForKey);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origUserDefaultsRemoveObjectForKey);
     if (!key || gUserDefaultsBridgeDepth > 0) {
         if (orig) {
             SyncCurrentGuestX18();
@@ -797,7 +794,7 @@ void *HookContentsOfDirectoryAtURL(
 {
     GuestX18Guard guard;
     using OrigFn = void *(*)(void *, void *, void *, void *, uint64_t, void **);
-    auto orig = reinterpret_cast<OrigFn>(gOrigContentsOfDirAtUrl);
+    auto orig = reinterpret_cast<OrigFn>(gFoundationGuest.current().origContentsOfDirAtUrl);
     void *origErr = nullptr;
     void *result = nullptr;
     if (orig) {
@@ -916,25 +913,26 @@ void *HookEnumeratorAtURL(
         }
     }
     using OrigFn = void *(*)(void *, void *, void *, void *, uint64_t, void *);
-    if (gOrigEnumeratorAtUrl) {
+    if (void *origEnum = gFoundationGuest.current().origEnumeratorAtUrl) {
         SyncCurrentGuestX18();
-        return reinterpret_cast<OrigFn>(gOrigEnumeratorAtUrl)(self, cmd, url, keys, mask, errorHandler);
+        return reinterpret_cast<OrigFn>(origEnum)(self, cmd, url, keys, mask, errorHandler);
     }
     return nullptr;
 }
 
 static std::mutex gAttMutex;
-static std::vector<void *> gPendingAttHandlers;
 
 void *CopyAttBlock(void *block)
 {
     if (!block) return nullptr;
     using CopyFn = void *(*)(const void *);
-    static CopyFn blockCopy = nullptr;
-    if (!blockCopy) {
-        blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("__Block_copy"));
-        if (!blockCopy) blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("_Block_copy"));
+    auto &fg = gFoundationGuest.current();
+    if (!fg.blockCopyLookedUp) {
+        fg.blockCopyLookedUp = true;
+        fg.blockCopyFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("__Block_copy"));
+        if (!fg.blockCopyFn) fg.blockCopyFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_Block_copy"));
     }
+    auto blockCopy = reinterpret_cast<CopyFn>(fg.blockCopyFn);
     return blockCopy ? blockCopy(block) : block;
 }
 
@@ -942,11 +940,13 @@ void ReleaseAttBlock(void *block)
 {
     if (!block) return;
     using RelFn = void (*)(const void *);
-    static RelFn blockRel = nullptr;
-    if (!blockRel) {
-        blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("__Block_release"));
-        if (!blockRel) blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("_Block_release"));
+    auto &fg = gFoundationGuest.current();
+    if (!fg.blockReleaseLookedUp) {
+        fg.blockReleaseLookedUp = true;
+        fg.blockReleaseFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("__Block_release"));
+        if (!fg.blockReleaseFn) fg.blockReleaseFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_Block_release"));
     }
+    auto blockRel = reinterpret_cast<RelFn>(fg.blockReleaseFn);
     if (blockRel) blockRel(block);
 }
 
@@ -961,7 +961,7 @@ void HookAttRequestTracking(void *, void *, void *handler)
     if (handler) {
         void *copied = CopyAttBlock(handler);
         std::lock_guard<std::mutex> lock(gAttMutex);
-        gPendingAttHandlers.push_back(copied);
+        gFoundationGuest.current().pendingAttHandlers.push_back(copied);
     }
 }
 
@@ -969,70 +969,51 @@ void HookAttRequestTracking(void *, void *, void *handler)
 
 void ResetFoundationKit()
 {
-    gUserDefaultsInstalled = false;
-    gFileCoordInstalled = false;
-    gProvisioningInstalled = false;
-    gFileManagerDirUrlInstalled = false;
-    gAttInstalled = false;
-    gCtCarrierInstalled = false;
-    gNumberFormatterInstalled = false;
-    {
-        const uint64_t base = CurrentSession().g_guestBegin;
-        std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
-        if (base) {
-            gOrigNumberFromStringByGuest.erase(base);
-            gStubCtCarrierByGuest.erase(base);
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lock(gAttMutex);
-        gPendingAttHandlers.clear();
-    }
-    gOrigContentsOfDirAtUrl = nullptr;
-    gOrigEnumeratorAtUrl = nullptr;
-    std::lock_guard<std::recursive_mutex> lock(gUserDefaultsMutex);
-    gUserDefaultsSuites.clear();
+    std::lock_guard<std::recursive_mutex> udLock(gUserDefaultsMutex);
+    std::lock_guard<std::mutex> attLock(gAttMutex);
+    gFoundationGuest.eraseCurrent();
 }
 
 int InstallFoundationKit(GuestSceneCalls &calls)
 {
+    auto &fg = gFoundationGuest.current();
     int installed = 0;
-    if (!gUserDefaultsInstalled) {
+    if (!fg.userDefaultsInstalled) {
         if (void *cls = calls.getClass("NSUserDefaults")) {
-            gOrigUserDefaultsObjectForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsObjectForKey = SwizzleInstanceMethod(
                 calls, cls, "objectForKey:", reinterpret_cast<void *>(HookUserDefaultsObjectForKey));
-            gOrigUserDefaultsSetObjectForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsSetObjectForKey = SwizzleInstanceMethod(
                 calls, cls, "setObject:forKey:", reinterpret_cast<void *>(HookUserDefaultsSetObjectForKey));
-            gOrigUserDefaultsRemoveObjectForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsRemoveObjectForKey = SwizzleInstanceMethod(
                 calls, cls, "removeObjectForKey:", reinterpret_cast<void *>(HookUserDefaultsRemoveObjectForKey));
-            gOrigUserDefaultsBoolForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsBoolForKey = SwizzleInstanceMethod(
                 calls, cls, "boolForKey:", reinterpret_cast<void *>(HookUserDefaultsBoolForKey));
-            gOrigUserDefaultsIntegerForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsIntegerForKey = SwizzleInstanceMethod(
                 calls, cls, "integerForKey:", reinterpret_cast<void *>(HookUserDefaultsIntegerForKey));
-            gOrigUserDefaultsDoubleForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsDoubleForKey = SwizzleInstanceMethod(
                 calls, cls, "doubleForKey:", reinterpret_cast<void *>(HookUserDefaultsDoubleForKey));
-            gOrigUserDefaultsFloatForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsFloatForKey = SwizzleInstanceMethod(
                 calls, cls, "floatForKey:", reinterpret_cast<void *>(HookUserDefaultsFloatForKey));
-            gOrigUserDefaultsStringForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsStringForKey = SwizzleInstanceMethod(
                 calls, cls, "stringForKey:", reinterpret_cast<void *>(HookUserDefaultsStringForKey));
-            gOrigUserDefaultsArrayForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsArrayForKey = SwizzleInstanceMethod(
                 calls, cls, "arrayForKey:", reinterpret_cast<void *>(HookUserDefaultsArrayForKey));
-            gOrigUserDefaultsDictionaryForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsDictionaryForKey = SwizzleInstanceMethod(
                 calls, cls, "dictionaryForKey:", reinterpret_cast<void *>(HookUserDefaultsDictionaryForKey));
-            gOrigUserDefaultsDataForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsDataForKey = SwizzleInstanceMethod(
                 calls, cls, "dataForKey:", reinterpret_cast<void *>(HookUserDefaultsDataForKey));
-            gOrigUserDefaultsStringArrayForKey = SwizzleInstanceMethod(
+            fg.origUserDefaultsStringArrayForKey = SwizzleInstanceMethod(
                 calls, cls, "stringArrayForKey:", reinterpret_cast<void *>(HookUserDefaultsStringArrayForKey));
-            gUserDefaultsInstalled = true;
+            fg.userDefaultsInstalled = true;
             ++installed;
         }
     }
-    if (!gFileManagerDirUrlInstalled) {
+    if (!fg.fileManagerDirUrlInstalled) {
         if (void *fmCls = calls.getClass("NSFileManager")) {
-            gOrigContentsOfDirAtUrl = SwizzleInstanceMethod(
+            fg.origContentsOfDirAtUrl = SwizzleInstanceMethod(
                 calls, fmCls, "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:",
                 reinterpret_cast<void *>(HookContentsOfDirectoryAtURL));
-            gOrigEnumeratorAtUrl = SwizzleInstanceMethod(
+            fg.origEnumeratorAtUrl = SwizzleInstanceMethod(
                 calls, fmCls, "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
                 reinterpret_cast<void *>(HookEnumeratorAtURL));
             if (void *enumCls = calls.getClass("NSEnumerator")) {
@@ -1053,11 +1034,11 @@ int InstallFoundationKit(GuestSceneCalls &calls)
                         reinterpret_cast<void *>(HookEnumNilAttrs), "@@:");
                 }
             }
-            gFileManagerDirUrlInstalled = true;
+            fg.fileManagerDirUrlInstalled = true;
             ++installed;
         }
     }
-    if (!gFileCoordInstalled) {
+    if (!fg.fileCoordInstalled) {
         if (void *cls = calls.getClass("NSFileCoordinator")) {
             SwizzleInstanceMethod(calls, cls, "coordinateReadingItemAtURL:options:error:byAccessor:",
                 reinterpret_cast<void *>(HookFileCoordSingleURL));
@@ -1069,21 +1050,21 @@ int InstallFoundationKit(GuestSceneCalls &calls)
                 reinterpret_cast<void *>(HookFileCoordTwoURLs));
             SwizzleInstanceMethod(calls, cls, "coordinateAccessWithIntents:queue:byAccessor:",
                 reinterpret_cast<void *>(HookFileCoordIntents));
-            gFileCoordInstalled = true;
+            fg.fileCoordInstalled = true;
             ++installed;
         }
     }
-    if (!gAttInstalled) {
+    if (!fg.attInstalled) {
         if (void *attCls = calls.getClass("ATTrackingManager")) {
             SwizzleClassMethod(calls, attCls, "trackingAuthorizationStatus",
                 reinterpret_cast<void *>(HookAttTrackingStatus));
             SwizzleClassMethod(calls, attCls, "requestTrackingAuthorizationWithCompletionHandler:",
                 reinterpret_cast<void *>(HookAttRequestTracking));
-            gAttInstalled = true;
+            fg.attInstalled = true;
             ++installed;
         }
     }
-    if (!gCtCarrierInstalled) {
+    if (!fg.ctCarrierInstalled) {
         if (void *ctCls = calls.getClass("CTCarrier")) {
             SwizzleInstanceMethod(calls, ctCls, "mobileCountryCode",
                 reinterpret_cast<void *>(HookCtCarrierNumericCode));
@@ -1101,37 +1082,34 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
                 "Swizzled CTCarrier + CTTelephonyNetworkInfo.subscriberCellularProvider");
-            gCtCarrierInstalled = true;
+            fg.ctCarrierInstalled = true;
             ++installed;
         }
     }
-    if (!gNumberFormatterInstalled) {
+    if (!fg.numberFormatterInstalled) {
         if (void *nfCls = calls.getClass("NSNumberFormatter")) {
-            void *orig = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
+            fg.origNumberFromString = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
                 reinterpret_cast<void *>(HookNumberFormatterNumberFromString));
-            {
-                std::lock_guard<std::mutex> lock(gPerGuestFoundationMutex);
-                gOrigNumberFromStringByGuest[CurrentSession().g_guestBegin] = orig;
-            }
-            gNumberFormatterInstalled = true;
+            fg.numberFormatterInstalled = true;
             ++installed;
         }
     }
-    if (!gProvisioningInstalled) {
+    if (!fg.provisioningInstalled) {
         EnsureSyntheticProvisioningProfiles(calls);
-        gProvisioningInstalled = true;
+        fg.provisioningInstalled = true;
     }
     return installed;
 }
 
 bool DispatchFoundationEvents(GuestSceneCalls &)
 {
+    auto &fg = gFoundationGuest.current();
     bool delivered = false;
     std::vector<void *> handlers;
     {
         std::lock_guard<std::mutex> lock(gAttMutex);
-        if (!gPendingAttHandlers.empty()) {
-            handlers.swap(gPendingAttHandlers);
+        if (!fg.pendingAttHandlers.empty()) {
+            handlers.swap(fg.pendingAttHandlers);
         }
     }
     for (void *h : handlers) {
@@ -1141,26 +1119,24 @@ bool DispatchFoundationEvents(GuestSceneCalls &)
     }
     // Drain libdispatch main queue in case CFRunLoop did not service the main-queue Mach port.
     using MainQDrainFn = void (*)(void *);
-    static MainQDrainFn drainFn = nullptr;
-    static bool drainLookedUp = false;
-    if (!drainLookedUp) {
-        drainLookedUp = true;
+    if (!fg.mainQueueDrainLookedUp) {
+        fg.mainQueueDrainLookedUp = true;
         using DlsymFn = void *(*)(void *, const char *);
         if (auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
             void *sym = dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
                 "_dispatch_main_queue_callback_4CF");
             if (sym) {
-                drainFn = reinterpret_cast<MainQDrainFn>(
+                fg.mainQueueDrainFn = reinterpret_cast<void *>(
                     hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym)));
                 OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosATT",
-                    "Resolved _dispatch_main_queue_callback_4CF=%{public}p", reinterpret_cast<void *>(drainFn));
+                    "Resolved _dispatch_main_queue_callback_4CF=%{public}p", fg.mainQueueDrainFn);
             }
         }
     }
-    if (drainFn) {
+    if (fg.mainQueueDrainFn) {
         uint64_t dummyMsg[8] {};
         SyncCurrentGuestX18();
-        drainFn(dummyMsg);
+        reinterpret_cast<MainQDrainFn>(fg.mainQueueDrainFn)(dummyMsg);
     }
     return delivered;
 }

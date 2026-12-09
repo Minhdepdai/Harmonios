@@ -75,15 +75,18 @@ GlobalDispositionBlock gDispositionBlock {
     &gDispositionBlockDesc,
 };
 
+struct UrlSessionGuestState {
+    bool installed = false;
+    void *origDataTaskReq = nullptr;
+    void *origDataTaskReqCb = nullptr;
+    void *origDataTaskUrl = nullptr;
+    void *origDataTaskUrlCb = nullptr;
+    void *origUploadTaskReqData = nullptr;
+    void *origUploadTaskReqDataCb = nullptr;
+};
+PerGuestState<UrlSessionGuestState> gUrlSessionGuest;
 std::mutex gHttpMutex;
-bool gInstalled = false;
 std::atomic<uint64_t> gNextReqId {1};
-void *gOrigDataTaskReq = nullptr;
-void *gOrigDataTaskReqCb = nullptr;
-void *gOrigDataTaskUrl = nullptr;
-void *gOrigDataTaskUrlCb = nullptr;
-void *gOrigUploadTaskReqData = nullptr;
-void *gOrigUploadTaskReqDataCb = nullptr;
 
 std::unordered_map<void *, void *> gOrigTaskResumeByCls;
 std::unordered_map<void *, void *> gOrigTaskCancelByCls;
@@ -632,9 +635,10 @@ void HookTaskCancel(void *self, void *cmd)
 void *HookDataTaskReq(void *self, void *cmd, void *req)
 {
     GuestX18Guard guard;
-    if (!gOrigDataTaskReq) return nullptr;
+    void *orig = gUrlSessionGuest.current().origDataTaskReq;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskReq)(self, cmd, req);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req);
     if (task && req) {
         GuestSceneCalls calls;
         RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
@@ -645,9 +649,10 @@ void *HookDataTaskReq(void *self, void *cmd, void *req)
 void *HookDataTaskReqCb(void *self, void *cmd, void *req, void *cb)
 {
     GuestX18Guard guard;
-    if (!gOrigDataTaskReqCb) return nullptr;
+    void *orig = gUrlSessionGuest.current().origDataTaskReqCb;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskReqCb)(self, cmd, req, cb);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, cb);
     if (task && req) {
         GuestSceneCalls calls;
         RegisterLiveTask(calls, self, task, req, nullptr, cb);
@@ -658,9 +663,10 @@ void *HookDataTaskReqCb(void *self, void *cmd, void *req, void *cb)
 void *HookDataTaskUrl(void *self, void *cmd, void *url)
 {
     GuestX18Guard guard;
-    if (!gOrigDataTaskUrl) return nullptr;
+    void *orig = gUrlSessionGuest.current().origDataTaskUrl;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskUrl)(self, cmd, url);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, url);
     if (task && url) {
         GuestSceneCalls calls;
         void *reqCls = calls.getClass("NSURLRequest");
@@ -673,9 +679,10 @@ void *HookDataTaskUrl(void *self, void *cmd, void *url)
 void *HookDataTaskUrlCb(void *self, void *cmd, void *url, void *cb)
 {
     GuestX18Guard guard;
-    if (!gOrigDataTaskUrlCb) return nullptr;
+    void *orig = gUrlSessionGuest.current().origDataTaskUrlCb;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskUrlCb)(self, cmd, url, cb);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, url, cb);
     if (task && url) {
         GuestSceneCalls calls;
         void *reqCls = calls.getClass("NSURLRequest");
@@ -688,9 +695,10 @@ void *HookDataTaskUrlCb(void *self, void *cmd, void *url, void *cb)
 void *HookUploadTaskReqData(void *self, void *cmd, void *req, void *bodyData)
 {
     GuestX18Guard guard;
-    if (!gOrigUploadTaskReqData) return nullptr;
+    void *orig = gUrlSessionGuest.current().origUploadTaskReqData;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigUploadTaskReqData)(self, cmd, req, bodyData);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, bodyData);
     if (task && req) {
         GuestSceneCalls calls;
         RegisterLiveTask(calls, self, task, req, bodyData, nullptr);
@@ -701,9 +709,10 @@ void *HookUploadTaskReqData(void *self, void *cmd, void *req, void *bodyData)
 void *HookUploadTaskReqDataCb(void *self, void *cmd, void *req, void *bodyData, void *cb)
 {
     GuestX18Guard guard;
-    if (!gOrigUploadTaskReqDataCb) return nullptr;
+    void *orig = gUrlSessionGuest.current().origUploadTaskReqDataCb;
+    if (!orig) return nullptr;
     using OrigFn = void *(*)(void *, void *, void *, void *, void *);
-    void *task = reinterpret_cast<OrigFn>(gOrigUploadTaskReqDataCb)(self, cmd, req, bodyData, cb);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, bodyData, cb);
     if (task && req) {
         GuestSceneCalls calls;
         RegisterLiveTask(calls, self, task, req, bodyData, cb);
@@ -829,47 +838,31 @@ bool GuestRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
 
 void ResetUrlSessionKit()
 {
-    std::lock_guard<std::mutex> lock(gHttpMutex);
-    gInstalled = false;
-    gOrigDataTaskReq = nullptr;
-    gOrigDataTaskReqCb = nullptr;
-    gOrigDataTaskUrl = nullptr;
-    gOrigDataTaskUrlCb = nullptr;
-    gOrigUploadTaskReqData = nullptr;
-    gOrigUploadTaskReqDataCb = nullptr;
-    gOrigTaskResumeByCls.clear();
-    gOrigTaskCancelByCls.clear();
-    gOrigTaskResponseByCls.clear();
-    gOrigTaskErrorByCls.clear();
-    gOrigTaskStateByCls.clear();
-    gTaskResponseByPtr.clear();
-    gTaskErrorByPtr.clear();
-    gTaskStateByPtr.clear();
-    gReqIdByTaskPtr.clear();
-    gLiveTasks.clear();
-    gPendingReqs.clear();
-    gPendingResps.clear();
+    gUrlSessionGuest.eraseCurrent();
+    // Do NOT clear process-wide task/class maps when another guest is active;
+    // class & task pointers are already unique per guest address space.
 }
 
 bool InstallUrlSessionKit(GuestSceneCalls &calls)
 {
-    if (gInstalled) return false;
+    auto &gs = gUrlSessionGuest.current();
+    if (gs.installed) return false;
     void *sessCls = calls.getClass("NSURLSession");
     if (!sessCls) return false;
     gDispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
-    gOrigDataTaskReq = SwizzleInstanceMethod(calls, sessCls,
+    gs.origDataTaskReq = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithRequest:", reinterpret_cast<void *>(HookDataTaskReq));
-    gOrigDataTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
+    gs.origDataTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithRequest:completionHandler:", reinterpret_cast<void *>(HookDataTaskReqCb));
-    gOrigDataTaskUrl = SwizzleInstanceMethod(calls, sessCls,
+    gs.origDataTaskUrl = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithURL:", reinterpret_cast<void *>(HookDataTaskUrl));
-    gOrigDataTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
+    gs.origDataTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithURL:completionHandler:", reinterpret_cast<void *>(HookDataTaskUrlCb));
-    gOrigUploadTaskReqData = SwizzleInstanceMethod(calls, sessCls,
+    gs.origUploadTaskReqData = SwizzleInstanceMethod(calls, sessCls,
         "uploadTaskWithRequest:fromData:", reinterpret_cast<void *>(HookUploadTaskReqData));
-    gOrigUploadTaskReqDataCb = SwizzleInstanceMethod(calls, sessCls,
+    gs.origUploadTaskReqDataCb = SwizzleInstanceMethod(calls, sessCls,
         "uploadTaskWithRequest:fromData:completionHandler:", reinterpret_cast<void *>(HookUploadTaskReqDataCb));
-    gInstalled = true;
+    gs.installed = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
         "Installed NSURLSession -> HarmonyOS NetworkKit bridge");
     return true;
@@ -877,27 +870,32 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
 
 bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
 {
-    std::deque<PendingHttpResponse> resps;
+    const uint64_t myHandle = CurrentSession().logicalPid;
+    std::vector<std::pair<LiveUrlTask, PendingHttpResponse>> ready;
     {
         std::lock_guard<std::mutex> lock(gHttpMutex);
         if (gPendingResps.empty()) return false;
-        resps.swap(gPendingResps);
+        std::deque<PendingHttpResponse> remaining;
+        while (!gPendingResps.empty()) {
+            PendingHttpResponse resp = std::move(gPendingResps.front());
+            gPendingResps.pop_front();
+            auto it = gLiveTasks.find(resp.requestId);
+            if (it == gLiveTasks.end()) continue;
+            if (myHandle != 0 && it->second.handle != 0 && it->second.handle != myHandle) {
+                remaining.push_back(std::move(resp));
+                continue;
+            }
+            LiveUrlTask live = it->second;
+            gReqIdByTaskPtr.erase(live.task);
+            gLiveTasks.erase(it);
+            ready.emplace_back(std::move(live), std::move(resp));
+        }
+        gPendingResps.swap(remaining);
     }
     bool delivered = false;
-    for (const auto &resp : resps) {
-        LiveUrlTask live;
-        bool found = false;
-        {
-            std::lock_guard<std::mutex> lock(gHttpMutex);
-            auto it = gLiveTasks.find(resp.requestId);
-            if (it != gLiveTasks.end()) {
-                live = it->second;
-                gReqIdByTaskPtr.erase(live.task);
-                gLiveTasks.erase(it);
-                found = true;
-            }
-        }
-        if (!found) continue;
+    for (const auto &entry : ready) {
+        const auto &live = entry.first;
+        const auto &resp = entry.second;
 
         void *urlObj = live.request ? calls.callObject(live.request, "URL") : nullptr;
         const bool bodyIsGzip = resp.body.size() >= 2 && resp.body[0] == 0x1f && resp.body[1] == 0x8b;

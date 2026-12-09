@@ -12,7 +12,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::atomic<unsigned> gLogCount {0};
 
 struct MachHeader64 {
@@ -214,13 +214,13 @@ int PatchGotInImage(const MachHeader64 *hdr, intptr_t slide,
 
 void ResetLoggingKit()
 {
-    gInstalled = false;
+    gInstalled.eraseCurrent();
     gLogCount.store(0, std::memory_order_relaxed);
 }
 
 bool InstallLoggingKit(GuestSceneCalls &)
 {
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const MachHeader64 *(*)(uint32_t);
@@ -270,7 +270,7 @@ bool InstallLoggingKit(GuestSceneCalls &)
                 "Patched %{public}d log GOT entries in %{public}s", n, name);
         }
     }
-    gInstalled = true;
+    gInstalled.current() = true;
     return totalPatched > 0;
 }
 

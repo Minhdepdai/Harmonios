@@ -435,6 +435,17 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         }
         if (inspectingUiSnapshot || session.sceneEventDispatching || session.scenePainting ||
             session.stopRequested.load(std::memory_order_acquire)) return;
+        if (session.surface) {
+            bool visible = true;
+            {
+                std::lock_guard<std::mutex> lock(session.surface->mutex);
+                visible = session.surface->visible;
+            }
+            if (visible != session.scenePublishedVisible) {
+                kits::SetAudioOutputPaused(!visible);
+                session.scenePublishedVisible = visible;
+            }
+        }
         {
             GuestSceneCalls calls;
             DispatchWebViewEvents(session, calls);
@@ -614,7 +625,6 @@ void ObserveVelocitySample(void *receiver, void *selector, VelocityPoint point, 
 
 #ifdef HM_CA_HOLD_EVENT_PROBE
 using HoldAction = void (*)(void *, void *, void *);
-HoldAction originalHoldAction = nullptr;
 
 void RequestHoldFrame(void *self, void *selector, void *recognizer)
 {
@@ -624,7 +634,9 @@ void RequestHoldFrame(void *self, void *selector, void *recognizer)
     const bool began = phase == 1;
     if (touch) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
         "hold action enter phase=%{public}lu", phase);
-    originalHoldAction(self, selector, recognizer);
+    if (const uint64_t origAddr = session.originalHoldActionImp.load(std::memory_order_acquire)) {
+        reinterpret_cast<HoldAction>(origAddr)(self, selector, recognizer);
+    }
     const bool pending = HasPendingGuestTouch();
     if (touch) OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosHold",
         "hold action return phase=%{public}lu sameTouch=%{public}d pending=%{public}d",
@@ -638,7 +650,8 @@ void RequestHoldFrame(void *self, void *selector, void *recognizer)
 
 void InstallHoldEventProbe()
 {
-    if (originalHoldAction || !hm_guest_pac_is_stripped()) return;
+    auto &session = CurrentSession();
+    if (session.originalHoldActionImp.load(std::memory_order_acquire) || !hm_guest_pac_is_stripped()) return;
     using MethodOperation = void *(*)(void *, void *);
     const auto find = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
     const auto replace = reinterpret_cast<MethodOperation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
@@ -647,9 +660,12 @@ void InstallHoldEventProbe()
     auto *sel = calls.selector("_handleLongPress:");
     auto *method = cls && find ? find(cls, sel) : nullptr;
     if (!method || !replace) return;
-    originalHoldAction = reinterpret_cast<HoldAction>(hm_pac_strip_instruction(
-        reinterpret_cast<uint64_t>(calls.getImplementation(cls, sel))));
-    if (originalHoldAction) replace(method, reinterpret_cast<void *>(&RequestHoldFrame));
+    const uint64_t origAddr = hm_pac_strip_instruction(
+        reinterpret_cast<uint64_t>(calls.getImplementation(cls, sel)));
+    if (origAddr) {
+        session.originalHoldActionImp.store(origAddr, std::memory_order_release);
+        replace(method, reinterpret_cast<void *>(&RequestHoldFrame));
+    }
 }
 #endif
 
@@ -784,8 +800,8 @@ void *HostDLDisplayUniqueId(void *, void *)
 }
 void *EnsureHostCADisplay(GuestSceneCalls &calls)
 {
-    static void *gHostDisplay = nullptr;
-    if (gHostDisplay) return gHostDisplay;
+    auto &session = CurrentSession();
+    if (void *existing = session.hostCADisplay.load(std::memory_order_acquire)) return existing;
     void *cls = calls.getClass("HMHostCADisplay");
     if (!cls) {
         using AllocPair = void *(*)(void *, const char *, size_t);
@@ -823,8 +839,9 @@ void *EnsureHostCADisplay(GuestSceneCalls &calls)
     using CreateInstance = void *(*)(void *, size_t);
     const auto createInst = reinterpret_cast<CreateInstance>(GuestObjcRuntimeSymbol("_class_createInstance"));
     void *obj = createInst ? createInst(cls, 0) : calls.callObject(cls, "alloc");
-    gHostDisplay = obj ? calls.callObject(obj, "init") : nullptr;
-    return gHostDisplay;
+    void *displayObj = obj ? calls.callObject(obj, "init") : nullptr;
+    session.hostCADisplay.store(displayObj, std::memory_order_release);
+    return displayObj;
 }
 void *HostDLDisplay(void *, void *)
 {

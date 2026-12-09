@@ -29,8 +29,11 @@ struct PendingPickerResult {
 };
 
 std::mutex gDocPickerMutex;
-bool gInstalled = false;
-void *gOrigPresentVC = nullptr;
+struct DocPickerGuestState {
+    bool installed = false;
+    void *origPresentVC = nullptr;
+};
+PerGuestState<DocPickerGuestState> gDocPickerGuest;
 std::atomic<uint64_t> gNextRequestId {1};
 std::deque<PendingPickerRequest> gPendingRequests;
 std::vector<PendingPickerRequest> gActiveRequests;
@@ -128,9 +131,9 @@ void HookPresentViewController(void *self, void *cmd, void *vcToPresent, bool an
             return;
         }
     }
-    if (gOrigPresentVC) {
+    if (void *orig = gDocPickerGuest.current().origPresentVC) {
         using OrigFn = void (*)(void *, void *, void *, bool, void *);
-        reinterpret_cast<OrigFn>(gOrigPresentVC)(self, cmd, vcToPresent, animated, completion);
+        reinterpret_cast<OrigFn>(orig)(self, cmd, vcToPresent, animated, completion);
     }
 }
 
@@ -138,44 +141,64 @@ void HookPresentViewController(void *self, void *cmd, void *vcToPresent, bool an
 
 void ResetDocumentPickerKit()
 {
+    gDocPickerGuest.eraseCurrent();
+    const uint64_t myHandle = CurrentSession().logicalPid;
     std::lock_guard<std::mutex> lock(gDocPickerMutex);
-    gInstalled = false;
-    gOrigPresentVC = nullptr;
-    gPendingRequests.clear();
-    gActiveRequests.clear();
-    gPendingResults.clear();
+    auto matchHandle = [myHandle](const PendingPickerRequest &r) {
+        return myHandle == 0 || r.handle == myHandle;
+    };
+    gPendingRequests.erase(
+        std::remove_if(gPendingRequests.begin(), gPendingRequests.end(), matchHandle),
+        gPendingRequests.end());
+    gActiveRequests.erase(
+        std::remove_if(gActiveRequests.begin(), gActiveRequests.end(), matchHandle),
+        gActiveRequests.end());
 }
 
 bool InstallDocumentPickerKit(GuestSceneCalls &calls)
 {
-    std::lock_guard<std::mutex> lock(gDocPickerMutex);
-    if (gInstalled) return false;
+    auto &gs = gDocPickerGuest.current();
+    if (gs.installed) return false;
     void *vcCls = calls.getClass("UIViewController");
     if (!vcCls) return false;
-    gOrigPresentVC = SwizzleInstanceMethod(
+    void *orig = SwizzleInstanceMethod(
         calls, vcCls, "presentViewController:animated:completion:",
         reinterpret_cast<void *>(&HookPresentViewController));
-    if (!gOrigPresentVC) return false;
-    gInstalled = true;
+    if (!orig) return false;
+    gs.origPresentVC = orig;
+    gs.installed = true;
     return true;
 }
 
 void DispatchDocumentPickerEvents(GuestSceneCalls &calls)
 {
+    const uint64_t myHandle = CurrentSession().logicalPid;
     std::vector<std::pair<PendingPickerRequest, PendingPickerResult>> ready;
     {
         std::lock_guard<std::mutex> lock(gDocPickerMutex);
+        std::deque<PendingPickerResult> remaining;
         while (!gPendingResults.empty()) {
             PendingPickerResult res = std::move(gPendingResults.front());
             gPendingResults.pop_front();
+            bool matched = false;
+            bool belongsToOther = false;
             for (auto it = gActiveRequests.begin(); it != gActiveRequests.end(); ++it) {
                 if (it->requestId == res.requestId) {
-                    ready.emplace_back(std::move(*it), std::move(res));
-                    gActiveRequests.erase(it);
+                    if (myHandle != 0 && it->handle != 0 && it->handle != myHandle) {
+                        belongsToOther = true;
+                    } else {
+                        ready.emplace_back(std::move(*it), std::move(res));
+                        gActiveRequests.erase(it);
+                        matched = true;
+                    }
                     break;
                 }
             }
+            if (belongsToOther && !matched) {
+                remaining.push_back(std::move(res));
+            }
         }
+        gPendingResults.swap(remaining);
     }
     if (ready.empty()) return;
 

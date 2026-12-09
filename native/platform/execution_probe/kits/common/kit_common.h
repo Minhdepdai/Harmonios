@@ -6,7 +6,9 @@
 #include "../../../guest_registry.h"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace hm::probe::kits {
 
@@ -38,5 +40,31 @@ void CallNSObjectDealloc(void *self);
 void HookNoopVoid(void *, void *);
 void HookNoopArg(void *, void *, void *);
 bool HookReturnFalse(void *, void *);
+
+// Process-safe per-guest state map keyed by CurrentSession().g_guestBegin so
+// concurrent iOS guests sharing a single HarmonyOS host process never clobber
+// each other's swizzled original IMPs, stubs, or kit installation flags.
+template <typename T>
+class PerGuestState {
+public:
+    T &current()
+    {
+        const uint64_t key = CurrentSession().g_guestBegin;
+        std::lock_guard<std::mutex> lock(mu_);
+        return map_[key];
+    }
+
+    void eraseCurrent()
+    {
+        const uint64_t key = CurrentSession().g_guestBegin;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (key) map_.erase(key);
+        else map_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<uint64_t, T> map_;
+};
 
 } // namespace hm::probe::kits

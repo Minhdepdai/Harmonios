@@ -67,6 +67,12 @@ struct GuestSessionState {
     // statusBarStyle:  -1 unknown, 0 default, 1 lightContent (#FFFFFF), 3 darkContent (#000000)
     std::atomic<int32_t> statusBarHidden {-1};
     std::atomic<int32_t> statusBarStyle {-1};
+    std::atomic<bool> glesActive {false};
+    std::atomic<void *> origLayerAddAnimationImp {nullptr};
+    std::atomic<void *> origLayerRemoveAnimationImp {nullptr};
+    std::atomic<void *> origWindowMakeKeyAndVisibleImp {nullptr};
+    std::atomic<uint64_t> originalHoldActionImp {0};
+    std::atomic<void *> hostCADisplay {nullptr};
     std::atomic<uint64_t> inputBreakpointRouteUntilNs {0};
     std::atomic<bool> guestSurfaceGeometryChanged {0};
     // Set when the design-compatibility Info.plist patch ran: UIKit then

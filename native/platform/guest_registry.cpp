@@ -534,7 +534,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
        <<",\"statusBarHidden\":"<<session.statusBarHidden.load(std::memory_order_relaxed)
        <<",\"statusBarStyle\":"<<session.statusBarStyle.load(std::memory_order_relaxed)
-       <<",\"glesActive\":"<<(hm::probe::kits::IsOpenGLESActive()?"true":"false")
+       <<",\"glesActive\":"<<(session.glesActive.load(std::memory_order_acquire)?"true":"false")
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()

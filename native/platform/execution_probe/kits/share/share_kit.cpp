@@ -41,9 +41,12 @@ struct PendingOpenUrl {
 };
 
 std::mutex gShareMutex;
-bool gInstalled = false;
-void *gOrigPresentVC = nullptr;
-void *gOrigInitActivityVC = nullptr;
+struct ShareGuestState {
+    bool installed = false;
+    void *origPresentVC = nullptr;
+    void *origInitActivityVC = nullptr;
+};
+PerGuestState<ShareGuestState> gShareGuest;
 std::atomic<uint64_t> gNextRequestId {1};
 std::unordered_map<void *, void *> gCapturedActivityItems; // UIActivityViewController* -> retained NSArray*
 std::deque<PendingShareRequest> gPendingRequests;
@@ -104,9 +107,9 @@ void *HookInitWithActivityItems(void *self, void *cmd, void *activityItems, void
 {
     GuestX18Guard guard;
     void *result = nullptr;
-    if (gOrigInitActivityVC) {
+    if (void *orig = gShareGuest.current().origInitActivityVC) {
         using OrigFn = void *(*)(void *, void *, void *, void *);
-        result = reinterpret_cast<OrigFn>(gOrigInitActivityVC)(self, cmd, activityItems, appActivities);
+        result = reinterpret_cast<OrigFn>(orig)(self, cmd, activityItems, appActivities);
     }
     if (result && activityItems) {
         GuestSceneCalls calls;
@@ -305,9 +308,9 @@ void HookPresentViewControllerForShare(void *self, void *cmd, void *vcToPresent,
             return;
         }
     }
-    if (gOrigPresentVC) {
+    if (void *orig = gShareGuest.current().origPresentVC) {
         using OrigFn = void (*)(void *, void *, void *, bool, void *);
-        reinterpret_cast<OrigFn>(gOrigPresentVC)(self, cmd, vcToPresent, animated, completion);
+        reinterpret_cast<OrigFn>(orig)(self, cmd, vcToPresent, animated, completion);
     }
 }
 
@@ -402,34 +405,38 @@ void DeliverOpenUrlToGuest(GuestSceneCalls &calls, const std::string &urlStr)
 
 void ResetShareKit()
 {
+    gShareGuest.eraseCurrent();
+    const uint64_t myHandle = CurrentSession().logicalPid;
     std::lock_guard<std::mutex> lock(gShareMutex);
-    gInstalled = false;
-    gOrigPresentVC = nullptr;
-    gOrigInitActivityVC = nullptr;
-    gCapturedActivityItems.clear();
-    gPendingRequests.clear();
-    gActiveRequests.clear();
-    gPendingResults.clear();
-    // Preserve gPendingOpenUrls: cold-start Want URIs are posted right after
-    // startGuestSession() before EnsureKitBridgesInstalled() runs.
+    auto matchHandle = [myHandle](const PendingShareRequest &r) {
+        return myHandle == 0 || r.handle == myHandle;
+    };
+    gPendingRequests.erase(
+        std::remove_if(gPendingRequests.begin(), gPendingRequests.end(), matchHandle),
+        gPendingRequests.end());
+    gActiveRequests.erase(
+        std::remove_if(gActiveRequests.begin(), gActiveRequests.end(), matchHandle),
+        gActiveRequests.end());
+    // Preserve gPendingOpenUrls and other guests' captured items / results.
 }
 
 bool InstallShareKit(GuestSceneCalls &calls)
 {
-    std::lock_guard<std::mutex> lock(gShareMutex);
-    if (gInstalled) return false;
+    auto &gs = gShareGuest.current();
+    if (gs.installed) return false;
     void *vcCls = calls.getClass("UIViewController");
     if (!vcCls) return false;
-    gOrigPresentVC = SwizzleInstanceMethod(
+    void *orig = SwizzleInstanceMethod(
         calls, vcCls, "presentViewController:animated:completion:",
         reinterpret_cast<void *>(&HookPresentViewControllerForShare));
-    if (!gOrigPresentVC) return false;
+    if (!orig) return false;
+    gs.origPresentVC = orig;
     if (void *actCls = calls.getClass("UIActivityViewController")) {
-        gOrigInitActivityVC = SwizzleInstanceMethod(
+        gs.origInitActivityVC = SwizzleInstanceMethod(
             calls, actCls, "initWithActivityItems:applicationActivities:",
             reinterpret_cast<void *>(&HookInitWithActivityItems));
     }
-    gInstalled = true;
+    gs.installed = true;
     return true;
 }
 
@@ -441,17 +448,29 @@ void DispatchShareEvents(GuestSceneCalls &calls)
     const uint64_t currentHandle = CurrentSession().logicalPid;
     {
         std::lock_guard<std::mutex> lock(gShareMutex);
+        std::deque<PendingShareResult> remaining;
         while (!gPendingResults.empty()) {
             PendingShareResult res = std::move(gPendingResults.front());
             gPendingResults.pop_front();
+            bool matched = false;
+            bool belongsToOther = false;
             for (auto it = gActiveRequests.begin(); it != gActiveRequests.end(); ++it) {
                 if (it->requestId == res.requestId) {
-                    ready.emplace_back(std::move(*it), std::move(res));
-                    gActiveRequests.erase(it);
+                    if (currentHandle != 0 && it->handle != 0 && it->handle != currentHandle) {
+                        belongsToOther = true;
+                    } else {
+                        ready.emplace_back(std::move(*it), std::move(res));
+                        gActiveRequests.erase(it);
+                        matched = true;
+                    }
                     break;
                 }
             }
+            if (belongsToOther && !matched) {
+                remaining.push_back(std::move(res));
+            }
         }
+        gPendingResults.swap(remaining);
         for (auto it = gPendingOpenUrls.begin(); it != gPendingOpenUrls.end(); ) {
             if (it->handle == 0 || currentHandle == 0 || it->handle == currentHandle) {
                 openUrls.push_back(std::move(it->url));

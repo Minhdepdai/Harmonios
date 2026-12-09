@@ -7,11 +7,14 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gCloudKitInstalled = false;
-bool gCoreDataInstalled = false;
-void *gOrigAddPersistentStore = nullptr;
-void *gOrigCloudKitLoadStores = nullptr;
-void *gOrigSetCloudKitOptions = nullptr;
+struct CloudKitGuestState {
+    bool cloudKitInstalled = false;
+    bool coreDataInstalled = false;
+    void *origAddPersistentStore = nullptr;
+    void *origCloudKitLoadStores = nullptr;
+    void *origSetCloudKitOptions = nullptr;
+};
+PerGuestState<CloudKitGuestState> gCloudKitGuest;
 
 
 void *gStubCKContainer = nullptr;
@@ -285,10 +288,10 @@ void HookSetCloudKitContainerOptions(void *self, void *cmd, void *options)
     // Strip CloudKit container options (CoreData + SwiftData ModelConfiguration)
     // so persistent stores always open locally instead of aborting on missing cloudd.
     (void)options;
-    if (gOrigSetCloudKitOptions) {
+    if (void *orig = gCloudKitGuest.current().origSetCloudKitOptions) {
         SyncCurrentGuestX18();
         using OrigFn = void (*)(void *, void *, void *);
-        reinterpret_cast<OrigFn>(gOrigSetCloudKitOptions)(self, cmd, nullptr);
+        reinterpret_cast<OrigFn>(orig)(self, cmd, nullptr);
     }
 }
 
@@ -311,10 +314,10 @@ void HookCloudKitContainerLoadStores(void *self, void *cmd, void *completion)
             }
         }
     }
-    if (gOrigCloudKitLoadStores) {
+    if (void *orig = gCloudKitGuest.current().origCloudKitLoadStores) {
         SyncCurrentGuestX18();
         using OrigFn = void (*)(void *, void *, void *);
-        reinterpret_cast<OrigFn>(gOrigCloudKitLoadStores)(self, cmd, completion);
+        reinterpret_cast<OrigFn>(orig)(self, cmd, completion);
     }
 }
 
@@ -324,10 +327,10 @@ void *HookAddPersistentStore(void *self, void *cmd, void *storeType, void *confi
     void *localErr = nullptr;
     void **errPtr = errorOut ? errorOut : &localErr;
     void *store = nullptr;
-    if (gOrigAddPersistentStore) {
+    if (void *orig = gCloudKitGuest.current().origAddPersistentStore) {
         SyncCurrentGuestX18();
         using OrigFn = void *(*)(void *, void *, void *, void *, void *, void *, void **);
-        store = reinterpret_cast<OrigFn>(gOrigAddPersistentStore)(
+        store = reinterpret_cast<OrigFn>(orig)(
             self, cmd, storeType, config, url, options, errPtr);
     }
     if (store) {
@@ -357,17 +360,14 @@ void *HookAddPersistentStore(void *self, void *cmd, void *storeType, void *confi
 
 void ResetCloudKitAndCoreData()
 {
-    gCloudKitInstalled = false;
-    gCoreDataInstalled = false;
-    gOrigAddPersistentStore = nullptr;
-    gOrigCloudKitLoadStores = nullptr;
-    gOrigSetCloudKitOptions = nullptr;
+    gCloudKitGuest.eraseCurrent();
 }
 
 int InstallCloudKitAndCoreData(GuestSceneCalls &calls)
 {
+    auto &gs = gCloudKitGuest.current();
     int installed = 0;
-    if (!gCloudKitInstalled) {
+    if (!gs.cloudKitInstalled) {
         if (void *cls = calls.getClass("CKContainer")) {
             SwizzleClassMethod(calls, cls, "defaultContainer", reinterpret_cast<void *>(HookCKDefaultContainer));
             SwizzleClassMethod(calls, cls, "containerWithIdentifier:", reinterpret_cast<void *>(HookCKContainerWithIdentifier));
@@ -377,26 +377,26 @@ int InstallCloudKitAndCoreData(GuestSceneCalls &calls)
             if (void *dbCls = calls.getClass("CKDatabase")) {
                 SwizzleInstanceMethod(calls, dbCls, "addOperation:", reinterpret_cast<void *>(HookCKAddOperation));
             }
-            gCloudKitInstalled = true;
+            gs.cloudKitInstalled = true;
             ++installed;
         }
     }
-    if (!gCoreDataInstalled) {
+    if (!gs.coreDataInstalled) {
         if (void *pscCls = calls.getClass("NSPersistentStoreCoordinator")) {
-            gOrigAddPersistentStore = SwizzleInstanceMethod(
+            gs.origAddPersistentStore = SwizzleInstanceMethod(
                 calls, pscCls, "addPersistentStoreWithType:configuration:URL:options:error:",
                 reinterpret_cast<void *>(HookAddPersistentStore));
             if (void *ckcCls = calls.getClass("NSPersistentCloudKitContainer")) {
-                gOrigCloudKitLoadStores = SwizzleInstanceMethod(
+                gs.origCloudKitLoadStores = SwizzleInstanceMethod(
                     calls, ckcCls, "loadPersistentStoresWithCompletionHandler:",
                     reinterpret_cast<void *>(HookCloudKitContainerLoadStores));
             }
             if (void *psdCls = calls.getClass("NSPersistentStoreDescription")) {
-                gOrigSetCloudKitOptions = SwizzleInstanceMethod(
+                gs.origSetCloudKitOptions = SwizzleInstanceMethod(
                     calls, psdCls, "setCloudKitContainerOptions:",
                     reinterpret_cast<void *>(HookSetCloudKitContainerOptions));
             }
-            gCoreDataInstalled = true;
+            gs.coreDataInstalled = true;
             ++installed;
         }
     }

@@ -7,7 +7,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::once_flag gInitOnce;
 using IsLocatingEnabledFn = int32_t (*)(bool *enabled);
 IsLocatingEnabledFn gIsLocatingEnabled = nullptr;
@@ -39,12 +39,12 @@ int32_t HookLocationAuthStatus(void *, void *)
 
 } // namespace
 
-void ResetLocationKit() { gInstalled = false; }
+void ResetLocationKit() { gInstalled.eraseCurrent(); }
 
 bool InstallLocationKit(GuestSceneCalls &calls)
 {
     EnsureLoaded();
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     void *cls = calls.getClass("CLLocationManager");
     if (!cls) return false;
     SwizzleClassMethod(calls, cls, "locationServicesEnabled", reinterpret_cast<void *>(HookLocationServicesEnabled));
@@ -54,7 +54,7 @@ bool InstallLocationKit(GuestSceneCalls &calls)
     SwizzleInstanceMethod(calls, cls, "requestAlwaysAuthorization", reinterpret_cast<void *>(HookNoopVoid));
     SwizzleInstanceMethod(calls, cls, "startUpdatingLocation", reinterpret_cast<void *>(HookNoopVoid));
     SwizzleInstanceMethod(calls, cls, "stopUpdatingLocation", reinterpret_cast<void *>(HookNoopVoid));
-    gInstalled = true;
+    gInstalled.current() = true;
     return true;
 }
 

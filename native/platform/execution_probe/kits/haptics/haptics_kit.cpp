@@ -11,7 +11,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::once_flag gInitOnce;
 using VibratorPlayFn = int32_t (*)(int32_t duration,
 #if defined(__OHOS__)
@@ -86,12 +86,12 @@ void HookHapticCompletionSuccess(void *, void *, void *completion)
 
 } // namespace
 
-void ResetHapticsKit() { gInstalled = false; }
+void ResetHapticsKit() { gInstalled.eraseCurrent(); }
 
 bool InstallHapticsKit(GuestSceneCalls &calls)
 {
     EnsureLoaded();
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     void *cls = calls.getClass("UIImpactFeedbackGenerator");
     if (!cls) return false;
     SwizzleInstanceMethod(calls, cls, "impactOccurred", reinterpret_cast<void *>(HookImpactOccurred));
@@ -110,7 +110,7 @@ bool InstallHapticsKit(GuestSceneCalls &calls)
         SwizzleInstanceMethod(calls, chCls, "startWithCompletionHandler:", reinterpret_cast<void *>(HookHapticCompletionSuccess));
         SwizzleInstanceMethod(calls, chCls, "stopWithCompletionHandler:", reinterpret_cast<void *>(HookHapticCompletionSuccess));
     }
-    gInstalled = true;
+    gInstalled.current() = true;
     return true;
 }
 

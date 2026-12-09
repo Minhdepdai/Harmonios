@@ -129,8 +129,42 @@ OhAudioBackend &AudioBackend()
     return b;
 }
 
-bool gSessionInstalled = false;
-bool gEngineInstalled = false;
+struct CaAudioComponentDescription;
+
+using OrigFindNextFn = void *(*)(void *, const CaAudioComponentDescription *);
+using OrigInstanceNewFn = int32_t (*)(void *, void **);
+using OrigInstanceDisposeFn = int32_t (*)(void *);
+using OrigSetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, const void *, uint32_t);
+using OrigGetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, void *, uint32_t *);
+using OrigGetPropInfoFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t *, uint8_t *);
+using OrigAddListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
+using OrigRemoveListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
+using OrigUnitCtrlFn = int32_t (*)(void *);
+using OrigUnitResetFn = int32_t (*)(void *, uint32_t, uint32_t);
+
+struct AudioGuestState {
+    bool sessionInstalled = false;
+    bool engineInstalled = false;
+    bool audioUnitGotPatched = false;
+    void *stubAudioSession = nullptr;
+    void *stubAudioRoute = nullptr;
+    void *cachedAudioFormat = nullptr;
+    OrigFindNextFn origAudioCompFindNext = nullptr;
+    OrigInstanceNewFn origAudioCompNew = nullptr;
+    OrigInstanceDisposeFn origAudioCompDispose = nullptr;
+    OrigSetPropFn origAudioUnitSetProp = nullptr;
+    OrigGetPropFn origAudioUnitGetProp = nullptr;
+    OrigGetPropInfoFn origAudioUnitGetPropInfo = nullptr;
+    OrigAddListenerFn origAudioUnitAddListener = nullptr;
+    OrigRemoveListenerFn origAudioUnitRemoveListener = nullptr;
+    OrigUnitCtrlFn origAudioUnitInit = nullptr;
+    OrigUnitCtrlFn origAudioUnitUninit = nullptr;
+    OrigUnitResetFn origAudioUnitReset = nullptr;
+    OrigUnitCtrlFn origAudioOutputStart = nullptr;
+    OrigUnitCtrlFn origAudioOutputStop = nullptr;
+};
+
+PerGuestState<AudioGuestState> gAudioGuest;
 
 
 bool HookAudioSessionSetActive(void *, void *, bool active, void **errorOut)
@@ -280,10 +314,6 @@ void HookAudioSessionRequestPerm(void *, void *, void *block)
     }
 }
 
-uint64_t gStubAudioCacheBase = 0;
-void *gStubAudioSession = nullptr;
-void *gStubAudioRoute = nullptr;
-
 bool HookAudioSessionIsKindOfClass(void *, void *, void *cls)
 {
     GuestX18Guard guard;
@@ -303,8 +333,8 @@ void *HookAudioRouteEmptyArray(void *, void *)
 
 void *EnsureStubAudioRoute(GuestSceneCalls &calls)
 {
-    const uint64_t base = CurrentSession().g_guestBegin;
-    if (gStubAudioCacheBase == base && gStubAudioRoute) return gStubAudioRoute;
+    auto &ag = gAudioGuest.current();
+    if (ag.stubAudioRoute) return ag.stubAudioRoute;
     void *cls = calls.getClass("HMStubAudioSessionRoute");
     if (!cls) {
         using AllocClsFn = void *(*)(void *, const char *, size_t);
@@ -322,7 +352,7 @@ void *EnsureStubAudioRoute(GuestSceneCalls &calls)
     }
     void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
     if (obj) calls.callObject(obj, "retain");
-    gStubAudioRoute = obj;
+    ag.stubAudioRoute = obj;
     return obj;
 }
 
@@ -337,13 +367,8 @@ void *HookAudioSessionSharedInstance(void *, void *)
 {
     GuestX18Guard guard;
     GuestSceneCalls calls;
-    const uint64_t base = CurrentSession().g_guestBegin;
-    if (gStubAudioCacheBase == base && gStubAudioSession) return gStubAudioSession;
-    if (gStubAudioCacheBase != base) {
-        gStubAudioSession = nullptr;
-        gStubAudioRoute = nullptr;
-        gStubAudioCacheBase = base;
-    }
+    auto &ag = gAudioGuest.current();
+    if (ag.stubAudioSession) return ag.stubAudioSession;
     EnsureStubAudioRoute(calls);
     void *cls = calls.getClass("HMStubAudioSession");
     if (!cls) {
@@ -400,7 +425,7 @@ void *HookAudioSessionSharedInstance(void *, void *)
     }
     void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");
     if (obj) calls.callObject(obj, "retain");
-    gStubAudioSession = obj;
+    ag.stubAudioSession = obj;
     return obj;
 }
 
@@ -428,11 +453,11 @@ struct AudioNodeBridgeState {
 std::mutex gAudioEngineMutex;
 std::unordered_map<void *, AudioEngineBridgeState> gAudioEngines;
 std::unordered_map<void *, AudioNodeBridgeState> gAudioNodes;
-void *gCachedAudioFormat = nullptr;
 
 void *EnsureDefaultAudioFormat(GuestSceneCalls &calls)
 {
-    if (gCachedAudioFormat) return gCachedAudioFormat;
+    auto &ag = gAudioGuest.current();
+    if (ag.cachedAudioFormat) return ag.cachedAudioFormat;
     void *cls = calls.getClass("AVAudioFormat");
     if (!cls) return nullptr;
     void *obj = calls.callObject(cls, "alloc");
@@ -443,9 +468,9 @@ void *EnsureDefaultAudioFormat(GuestSceneCalls &calls)
     void *fmt = reinterpret_cast<Fn>(imp)(obj, calls.selector("initStandardFormatWithSampleRate:channels:"), 44100.0, 2);
     if (fmt) {
         calls.callObject(fmt, "retain");
-        gCachedAudioFormat = fmt;
+        ag.cachedAudioFormat = fmt;
     }
-    return gCachedAudioFormat;
+    return ag.cachedAudioFormat;
 }
 
 void *HookAudioEngineInit(void *self, void *)
@@ -906,33 +931,6 @@ struct HmAudioUnit {
 
 std::mutex gAudioUnitsMutex;
 std::vector<HmAudioUnit *> gAudioUnits;
-bool gAudioUnitGotPatched = false;
-bool gAudioOutputPaused = false;
-
-using OrigFindNextFn = void *(*)(void *, const CaAudioComponentDescription *);
-using OrigInstanceNewFn = int32_t (*)(void *, void **);
-using OrigInstanceDisposeFn = int32_t (*)(void *);
-using OrigSetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, const void *, uint32_t);
-using OrigGetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, void *, uint32_t *);
-using OrigGetPropInfoFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t *, uint8_t *);
-using OrigAddListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
-using OrigRemoveListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
-using OrigUnitCtrlFn = int32_t (*)(void *);
-using OrigUnitResetFn = int32_t (*)(void *, uint32_t, uint32_t);
-
-OrigFindNextFn gOrigAudioCompFindNext = nullptr;
-OrigInstanceNewFn gOrigAudioCompNew = nullptr;
-OrigInstanceDisposeFn gOrigAudioCompDispose = nullptr;
-OrigSetPropFn gOrigAudioUnitSetProp = nullptr;
-OrigGetPropFn gOrigAudioUnitGetProp = nullptr;
-OrigGetPropInfoFn gOrigAudioUnitGetPropInfo = nullptr;
-OrigAddListenerFn gOrigAudioUnitAddListener = nullptr;
-OrigRemoveListenerFn gOrigAudioUnitRemoveListener = nullptr;
-OrigUnitCtrlFn gOrigAudioUnitInit = nullptr;
-OrigUnitCtrlFn gOrigAudioUnitUninit = nullptr;
-OrigUnitResetFn gOrigAudioUnitReset = nullptr;
-OrigUnitCtrlFn gOrigAudioOutputStart = nullptr;
-OrigUnitCtrlFn gOrigAudioOutputStop = nullptr;
 
 bool IsHmAudioUnit(void *ptr)
 {
@@ -1128,9 +1126,9 @@ void *HookAudioComponentFindNext(void *inComponent, const CaAudioComponentDescri
         return kSyntheticRemoteIoComponent;
     }
     if (inComponent == kSyntheticRemoteIoComponent) return nullptr;
-    if (gOrigAudioCompFindNext) {
+    if (auto orig = gAudioGuest.current().origAudioCompFindNext) {
         SyncCurrentGuestX18();
-        return gOrigAudioCompFindNext(inComponent, inDesc);
+        return orig(inComponent, inDesc);
     }
     return nullptr;
 }
@@ -1151,9 +1149,9 @@ int32_t HookAudioComponentInstanceNew(void *inComponent, void **outInstance)
             "AudioComponentInstanceNew created HmAudioUnit=%{public}p", unit);
         return 0;
     }
-    if (gOrigAudioCompNew) {
+    if (auto orig = gAudioGuest.current().origAudioCompNew) {
         SyncCurrentGuestX18();
-        return gOrigAudioCompNew(inComponent, outInstance);
+        return orig(inComponent, outInstance);
     }
     return -3000;
 }
@@ -1171,9 +1169,9 @@ int32_t HookAudioComponentInstanceDispose(void *inInstance)
         delete unit;
         return 0;
     }
-    if (gOrigAudioCompDispose) {
+    if (auto orig = gAudioGuest.current().origAudioCompDispose) {
         SyncCurrentGuestX18();
-        return gOrigAudioCompDispose(inInstance);
+        return orig(inInstance);
     }
     return 0;
 }
@@ -1183,9 +1181,9 @@ int32_t HookAudioUnitSetProperty(void *inUnit, uint32_t inID, uint32_t inScope,
 {
     GuestX18Guard guard;
     if (!IsHmAudioUnit(inUnit)) {
-        if (gOrigAudioUnitSetProp) {
+        if (auto orig = gAudioGuest.current().origAudioUnitSetProp) {
             SyncCurrentGuestX18();
-            return gOrigAudioUnitSetProp(inUnit, inID, inScope, inElement, inData, inDataSize);
+            return orig(inUnit, inID, inScope, inElement, inData, inDataSize);
         }
         return 0;
     }
@@ -1228,9 +1226,9 @@ int32_t HookAudioUnitGetProperty(void *inUnit, uint32_t inID, uint32_t inScope,
 {
     GuestX18Guard guard;
     if (!IsHmAudioUnit(inUnit)) {
-        if (gOrigAudioUnitGetProp) {
+        if (auto orig = gAudioGuest.current().origAudioUnitGetProp) {
             SyncCurrentGuestX18();
-            return gOrigAudioUnitGetProp(inUnit, inID, inScope, inElement, outData, ioDataSize);
+            return orig(inUnit, inID, inScope, inElement, outData, ioDataSize);
         }
         return 0;
     }
@@ -1269,9 +1267,9 @@ int32_t HookAudioUnitGetPropertyInfo(void *inUnit, uint32_t inID, uint32_t inSco
 {
     GuestX18Guard guard;
     if (!IsHmAudioUnit(inUnit)) {
-        if (gOrigAudioUnitGetPropInfo) {
+        if (auto orig = gAudioGuest.current().origAudioUnitGetPropInfo) {
             SyncCurrentGuestX18();
-            return gOrigAudioUnitGetPropInfo(inUnit, inID, inScope, inElement, outDataSize, outWritable);
+            return orig(inUnit, inID, inScope, inElement, outDataSize, outWritable);
         }
         return 0;
     }
@@ -1289,9 +1287,9 @@ int32_t HookAudioUnitAddPropertyListener(void *inUnit, uint32_t inID, void *inPr
 {
     GuestX18Guard guard;
     if (IsHmAudioUnit(inUnit)) return 0;
-    if (gOrigAudioUnitAddListener) {
+    if (auto orig = gAudioGuest.current().origAudioUnitAddListener) {
         SyncCurrentGuestX18();
-        return gOrigAudioUnitAddListener(inUnit, inID, inProc, inUserData);
+        return orig(inUnit, inID, inProc, inUserData);
     }
     return 0;
 }
@@ -1300,9 +1298,9 @@ int32_t HookAudioUnitRemovePropertyListener(void *inUnit, uint32_t inID, void *i
 {
     GuestX18Guard guard;
     if (IsHmAudioUnit(inUnit)) return 0;
-    if (gOrigAudioUnitRemoveListener) {
+    if (auto orig = gAudioGuest.current().origAudioUnitRemoveListener) {
         SyncCurrentGuestX18();
-        return gOrigAudioUnitRemoveListener(inUnit, inID, inProc, inUserData);
+        return orig(inUnit, inID, inProc, inUserData);
     }
     return 0;
 }
@@ -1314,9 +1312,9 @@ int32_t HookAudioUnitInitialize(void *inUnit)
         static_cast<HmAudioUnit *>(inUnit)->initialized = true;
         return 0;
     }
-    if (gOrigAudioUnitInit) {
+    if (auto orig = gAudioGuest.current().origAudioUnitInit) {
         SyncCurrentGuestX18();
-        return gOrigAudioUnitInit(inUnit);
+        return orig(inUnit);
     }
     return 0;
 }
@@ -1330,9 +1328,9 @@ int32_t HookAudioUnitUninitialize(void *inUnit)
         unit->initialized = false;
         return 0;
     }
-    if (gOrigAudioUnitUninit) {
+    if (auto orig = gAudioGuest.current().origAudioUnitUninit) {
         SyncCurrentGuestX18();
-        return gOrigAudioUnitUninit(inUnit);
+        return orig(inUnit);
     }
     return 0;
 }
@@ -1346,9 +1344,9 @@ int32_t HookAudioUnitReset(void *inUnit, uint32_t inScope, uint32_t inElement)
         unit->ringRead = unit->ringWrite = unit->ringCount = 0;
         return 0;
     }
-    if (gOrigAudioUnitReset) {
+    if (auto orig = gAudioGuest.current().origAudioUnitReset) {
         SyncCurrentGuestX18();
-        return gOrigAudioUnitReset(inUnit, inScope, inElement);
+        return orig(inUnit, inScope, inElement);
     }
     return 0;
 }
@@ -1357,9 +1355,9 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
 {
     GuestX18Guard guard;
     if (!IsHmAudioUnit(inUnit)) {
-        if (gOrigAudioOutputStart) {
+        if (auto orig = gAudioGuest.current().origAudioOutputStart) {
             SyncCurrentGuestX18();
-            return gOrigAudioOutputStart(inUnit);
+            return orig(inUnit);
         }
         return 0;
     }
@@ -1411,9 +1409,9 @@ int32_t HookAudioOutputUnitStop(void *inUnit)
 {
     GuestX18Guard guard;
     if (!IsHmAudioUnit(inUnit)) {
-        if (gOrigAudioOutputStop) {
+        if (auto orig = gAudioGuest.current().origAudioOutputStop) {
             SyncCurrentGuestX18();
-            return gOrigAudioOutputStop(inUnit);
+            return orig(inUnit);
         }
         return 0;
     }
@@ -1487,7 +1485,8 @@ int PatchAudioGotInImage(const AudioMachHeader64 *hdr, intptr_t slide,
 
 void InstallAudioUnitGotHooks()
 {
-    if (gAudioUnitGotPatched) return;
+    auto &ag = gAudioGuest.current();
+    if (ag.audioUnitGotPatched) return;
     using DlsymFn = void *(*)(void *, const char *);
     using ImageCountFn = uint32_t (*)();
     using ImageHeaderFn = const AudioMachHeader64 *(*)(uint32_t);
@@ -1517,19 +1516,19 @@ void InstallAudioUnitGotHooks()
             }
         }
     };
-    reg("AudioComponentFindNext", reinterpret_cast<void *>(&HookAudioComponentFindNext), gOrigAudioCompFindNext);
-    reg("AudioComponentInstanceNew", reinterpret_cast<void *>(&HookAudioComponentInstanceNew), gOrigAudioCompNew);
-    reg("AudioComponentInstanceDispose", reinterpret_cast<void *>(&HookAudioComponentInstanceDispose), gOrigAudioCompDispose);
-    reg("AudioUnitSetProperty", reinterpret_cast<void *>(&HookAudioUnitSetProperty), gOrigAudioUnitSetProp);
-    reg("AudioUnitGetProperty", reinterpret_cast<void *>(&HookAudioUnitGetProperty), gOrigAudioUnitGetProp);
-    reg("AudioUnitGetPropertyInfo", reinterpret_cast<void *>(&HookAudioUnitGetPropertyInfo), gOrigAudioUnitGetPropInfo);
-    reg("AudioUnitAddPropertyListener", reinterpret_cast<void *>(&HookAudioUnitAddPropertyListener), gOrigAudioUnitAddListener);
-    reg("AudioUnitRemovePropertyListenerWithUserData", reinterpret_cast<void *>(&HookAudioUnitRemovePropertyListener), gOrigAudioUnitRemoveListener);
-    reg("AudioUnitInitialize", reinterpret_cast<void *>(&HookAudioUnitInitialize), gOrigAudioUnitInit);
-    reg("AudioUnitUninitialize", reinterpret_cast<void *>(&HookAudioUnitUninitialize), gOrigAudioUnitUninit);
-    reg("AudioUnitReset", reinterpret_cast<void *>(&HookAudioUnitReset), gOrigAudioUnitReset);
-    reg("AudioOutputUnitStart", reinterpret_cast<void *>(&HookAudioOutputUnitStart), gOrigAudioOutputStart);
-    reg("AudioOutputUnitStop", reinterpret_cast<void *>(&HookAudioOutputUnitStop), gOrigAudioOutputStop);
+    reg("AudioComponentFindNext", reinterpret_cast<void *>(&HookAudioComponentFindNext), ag.origAudioCompFindNext);
+    reg("AudioComponentInstanceNew", reinterpret_cast<void *>(&HookAudioComponentInstanceNew), ag.origAudioCompNew);
+    reg("AudioComponentInstanceDispose", reinterpret_cast<void *>(&HookAudioComponentInstanceDispose), ag.origAudioCompDispose);
+    reg("AudioUnitSetProperty", reinterpret_cast<void *>(&HookAudioUnitSetProperty), ag.origAudioUnitSetProp);
+    reg("AudioUnitGetProperty", reinterpret_cast<void *>(&HookAudioUnitGetProperty), ag.origAudioUnitGetProp);
+    reg("AudioUnitGetPropertyInfo", reinterpret_cast<void *>(&HookAudioUnitGetPropertyInfo), ag.origAudioUnitGetPropInfo);
+    reg("AudioUnitAddPropertyListener", reinterpret_cast<void *>(&HookAudioUnitAddPropertyListener), ag.origAudioUnitAddListener);
+    reg("AudioUnitRemovePropertyListenerWithUserData", reinterpret_cast<void *>(&HookAudioUnitRemovePropertyListener), ag.origAudioUnitRemoveListener);
+    reg("AudioUnitInitialize", reinterpret_cast<void *>(&HookAudioUnitInitialize), ag.origAudioUnitInit);
+    reg("AudioUnitUninitialize", reinterpret_cast<void *>(&HookAudioUnitUninitialize), ag.origAudioUnitUninit);
+    reg("AudioUnitReset", reinterpret_cast<void *>(&HookAudioUnitReset), ag.origAudioUnitReset);
+    reg("AudioOutputUnitStart", reinterpret_cast<void *>(&HookAudioOutputUnitStart), ag.origAudioOutputStart);
+    reg("AudioOutputUnitStop", reinterpret_cast<void *>(&HookAudioOutputUnitStop), ag.origAudioOutputStop);
 
     if (patchMap.empty()) return;
     const uint32_t count = imgCountFn();
@@ -1542,7 +1541,7 @@ void InstallAudioUnitGotHooks()
                 "Patched %{public}d AudioUnit GOT entries in %{public}s", n, name);
         }
     }
-    gAudioUnitGotPatched = true;
+    ag.audioUnitGotPatched = true;
 }
 
 } // namespace
@@ -1595,10 +1594,7 @@ void SetAudioOutputPaused(bool paused)
 
 void ResetAudioKit()
 {
-    gSessionInstalled = false;
-    gEngineInstalled = false;
-    gAudioUnitGotPatched = false;
-    gAudioOutputPaused = false;
+    gAudioGuest.eraseCurrent();
     const uint64_t base = CurrentSession().g_guestBegin;
     std::vector<HmAudioUnit *> toDelete;
     {
@@ -1618,20 +1614,17 @@ void ResetAudioKit()
         StopOhRendererForUnit(u);
         delete u;
     }
-    gStubAudioSession = nullptr;
-    gStubAudioRoute = nullptr;
-    gStubAudioCacheBase = 0;
-    std::lock_guard<std::mutex> lock(gAudioEngineMutex);
-    gAudioEngines.clear();
-    gAudioNodes.clear();
-    gCachedAudioFormat = nullptr;
+    // Note: gAudioEngines and gAudioNodes are keyed by guest ObjC object pointers
+    // which are unique per guest address space; do not clear them globally when
+    // another guest may still be active.
 }
 
 int InstallAudioKit(GuestSceneCalls &calls)
 {
     AudioBackend().EnsureLoaded();
+    auto &ag = gAudioGuest.current();
     int installed = 0;
-    if (!gSessionInstalled) {
+    if (!ag.sessionInstalled) {
         if (void *cls = calls.getClass("AVAudioSession")) {
             SwizzleClassMethod(calls, cls, "sharedInstance", reinterpret_cast<void *>(HookAudioSessionSharedInstance));
             SwizzleInstanceMethod(calls, cls, "setActive:error:", reinterpret_cast<void *>(HookAudioSessionSetActive));
@@ -1642,11 +1635,11 @@ int InstallAudioKit(GuestSceneCalls &calls)
             SwizzleInstanceMethod(calls, cls, "setCategory:mode:routeSharingPolicy:options:error:", reinterpret_cast<void *>(HookAudioSessionSetCategory4));
             SwizzleInstanceMethod(calls, cls, "setMode:error:", reinterpret_cast<void *>(HookAudioSessionSetMode));
             SwizzleInstanceMethod(calls, cls, "overrideOutputAudioPort:error:", reinterpret_cast<void *>(HookAudioSessionOverridePort));
-            gSessionInstalled = true;
+            ag.sessionInstalled = true;
             ++installed;
         }
     }
-    if (!gEngineInstalled) {
+    if (!ag.engineInstalled) {
         if (void *engCls = calls.getClass("AVAudioEngine")) {
             SwizzleInstanceMethod(calls, engCls, "init", reinterpret_cast<void *>(HookAudioEngineInit));
             SwizzleInstanceMethod(calls, engCls, "dealloc", reinterpret_cast<void *>(HookAudioEngineDealloc));
@@ -1729,7 +1722,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
             if (void *inCls = calls.getClass("AVAudioInputNode")) {
                 SwizzleInstanceMethod(calls, inCls, "init", reinterpret_cast<void *>(HookAudioNodeInit));
             }
-            gEngineInstalled = true;
+            ag.engineInstalled = true;
             ++installed;
         }
     }

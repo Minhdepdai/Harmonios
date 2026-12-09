@@ -7,7 +7,7 @@
 namespace hm::probe::kits {
 namespace {
 
-bool gInstalled = false;
+PerGuestState<bool> gInstalled;
 std::once_flag gInitOnce;
 using SensorGetInfosFn = int32_t (*)(void **infos, uint32_t *count);
 SensorGetInfosFn gSensorGetInfos = nullptr;
@@ -41,12 +41,12 @@ void HookMotionStartUpdatesToQueue(void *, void *, void *, void *) { GuestX18Gua
 
 } // namespace
 
-void ResetMotionKit() { gInstalled = false; }
+void ResetMotionKit() { gInstalled.eraseCurrent(); }
 
 bool InstallMotionKit(GuestSceneCalls &calls)
 {
     EnsureLoaded();
-    if (gInstalled) return false;
+    if (gInstalled.current()) return false;
     void *cls = calls.getClass("CMMotionManager");
     if (!cls) return false;
     SwizzleInstanceMethod(calls, cls, "isAccelerometerAvailable", reinterpret_cast<void *>(HookMotionAvailable));
@@ -59,7 +59,7 @@ bool InstallMotionKit(GuestSceneCalls &calls)
     SwizzleInstanceMethod(calls, cls, "stopAccelerometerUpdates", reinterpret_cast<void *>(HookNoopVoid));
     SwizzleInstanceMethod(calls, cls, "stopGyroUpdates", reinterpret_cast<void *>(HookNoopVoid));
     SwizzleInstanceMethod(calls, cls, "stopDeviceMotionUpdates", reinterpret_cast<void *>(HookNoopVoid));
-    gInstalled = true;
+    gInstalled.current() = true;
     return true;
 }
 

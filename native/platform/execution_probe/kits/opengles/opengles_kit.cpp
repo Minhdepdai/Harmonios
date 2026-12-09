@@ -1,5 +1,6 @@
 #include "opengles_kit.h"
 #include "../audio/audio_kit.h"
+#include "harmony_surface_state.h"
 
 #include <algorithm>
 #include <atomic>
@@ -135,6 +136,8 @@ int32_t gPendingWinH = 0;
 bool gSurfaceDirty = false;
 std::atomic<bool> gGlesActive {false};
 std::atomic<bool> gGlesDirectPresenting {false};
+std::atomic<uint64_t> gEglOwnerGuestBegin {0};
+std::atomic<uint64_t> gEglOwnerHandle {0};
 GLuint gLegacyGlkFbo = 0;
 uint64_t gFpsWindowStartNs = 0;
 uint64_t gFpsWindowFrames = 0;
@@ -205,7 +208,7 @@ struct CGPoint2 { double x, y; };
 struct CGSize2 { double width, height; };
 struct CGRect2 { CGPoint2 origin; CGSize2 size; };
 
-bool gInstalled = false;
+PerGuestState<bool> gGlesInstalledByGuest;
 void *gGlesLib = nullptr;
 EGLApi gEgl {};
 std::mutex gEaglMutex;
@@ -1239,7 +1242,17 @@ void HookGlkViewDisplay(void *self, void *)
 {
     GuestX18Guard guard;
     if (!self) return;
+    if (CurrentSession().surface) {
+        std::lock_guard<std::mutex> lock(CurrentSession().surface->mutex);
+        if (!CurrentSession().surface->visible) return;
+    }
+    const uint64_t guestBase = CurrentSession().g_guestBegin;
     gGlesActive.store(true, std::memory_order_release);
+    CurrentSession().glesActive.store(true, std::memory_order_release);
+    if (gEglOwnerGuestBegin.load(std::memory_order_acquire) == 0) {
+        gEglOwnerGuestBegin.store(guestBase, std::memory_order_release);
+        gEglOwnerHandle.store(CurrentSession().logicalPid, std::memory_order_release);
+    }
     GuestSceneCalls calls;
     CGRect2 bounds {};
     int32_t w = 0, h = 0;
@@ -1366,7 +1379,16 @@ void HookGlkViewDisplay(void *self, void *)
 
 void ResetOpenGLESKit()
 {
-    gInstalled = false;
+    gGlesInstalledByGuest.eraseCurrent();
+    const uint64_t base = CurrentSession().g_guestBegin;
+    CurrentSession().glesActive.store(false, std::memory_order_release);
+    const uint64_t owner = gEglOwnerGuestBegin.load(std::memory_order_acquire);
+    if (owner != 0 && owner != base) {
+        // Another live guest owns the EGL direct surface; do not wipe its GLES state.
+        return;
+    }
+    gEglOwnerGuestBegin.store(0, std::memory_order_release);
+    gEglOwnerHandle.store(0, std::memory_order_release);
     gGlesActive.store(false, std::memory_order_release);
     gGlesDirectPresenting.store(false, std::memory_order_release);
     gLegacyGlkFbo = 0;
@@ -1393,17 +1415,19 @@ void ResetOpenGLESKit()
 
 bool IsOpenGLESActive()
 {
-    return gGlesActive.load(std::memory_order_acquire);
+    return CurrentSession().glesActive.load(std::memory_order_acquire);
 }
 
 bool IsOpenGLESDirectPresenting()
 {
-    return gGlesDirectPresenting.load(std::memory_order_acquire);
+    const uint64_t base = CurrentSession().g_guestBegin;
+    const uint64_t owner = gEglOwnerGuestBegin.load(std::memory_order_acquire);
+    return base != 0 && owner == base && gGlesDirectPresenting.load(std::memory_order_acquire);
 }
 
 bool InstallOpenGLESKit(GuestSceneCalls &calls)
 {
-    if (gInstalled) return false;
+    if (gGlesInstalledByGuest.current()) return false;
     void *eaglCls = calls.getClass("EAGLContext");
     if (!eaglCls) return false;
 
@@ -1431,16 +1455,21 @@ bool InstallOpenGLESKit(GuestSceneCalls &calls)
         SwizzleInstanceMethod(calls, glkCls, "drawableWidth", reinterpret_cast<void *>(HookGlkViewDrawableWidth));
         SwizzleInstanceMethod(calls, glkCls, "drawableHeight", reinterpret_cast<void *>(HookGlkViewDrawableHeight));
     }
-    gInstalled = true;
+    gGlesInstalledByGuest.current() = true;
     return true;
 }
 
 } // namespace hm::probe::kits
 
-extern "C" bool hm_gles_attach_surface(uint64_t, const char *surfaceId, uint32_t width, uint32_t height)
+extern "C" bool hm_gles_attach_surface(uint64_t handle, const char *surfaceId, uint32_t width, uint32_t height)
 {
 #if defined(__OHOS__)
     if (!surfaceId || !surfaceId[0] || width == 0 || height == 0) return false;
+    const uint64_t ownerHandle = hm::probe::kits::gEglOwnerHandle.load(std::memory_order_acquire);
+    if (handle != 0 && ownerHandle != 0 && handle != ownerHandle) return false;
+    if (handle != 0 && ownerHandle == 0) {
+        hm::probe::kits::gEglOwnerHandle.store(handle, std::memory_order_release);
+    }
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(surfaceId, &end, 10);
     if (!end || *end != '\0' || parsed == 0) return false;
@@ -1509,8 +1538,12 @@ extern "C" bool hm_gles_attach_native_window(uint64_t, void *nativeWindow, uint3
 #endif
 }
 
-extern "C" void hm_gles_detach_surface(uint64_t)
+extern "C" void hm_gles_detach_surface(uint64_t handle)
 {
+    const uint64_t ownerHandle = hm::probe::kits::gEglOwnerHandle.load(std::memory_order_acquire);
+    if (handle != 0 && ownerHandle != 0 && handle != ownerHandle) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
     if (hm::probe::kits::gPendingGlesWindow) {
         hm::probe::kits::HostDestroyNativeWindow(hm::probe::kits::gPendingGlesWindow, false);
