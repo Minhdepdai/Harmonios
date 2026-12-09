@@ -29,6 +29,7 @@ import {
   createDemoFirmwareCatalog,
   createDemoQueue,
   createDemoSigning,
+  type DataDirInfo,
   type DeviceInfo,
   type EnvironmentReport,
   type FirmwareCatalogItem,
@@ -45,6 +46,7 @@ import {
 import {
   GButton,
   GIconButton,
+  GProgress,
   GToaster,
   colors,
   isDark,
@@ -209,6 +211,142 @@ export function App() {
       tone: res.ok ? "success" : "error",
     });
     scanDevices();
+  };
+
+  const DEFAULT_DATA_DIR_INFO: DataDirInfo = {
+    dataDir: "~/.harmonios-installer",
+    defaultDataDir: "~/.harmonios-installer",
+    isCustom: false,
+    existingBytes: 0,
+    existingItems: 0,
+  };
+  const dataDirInfo = signal<DataDirInfo>(DEFAULT_DATA_DIR_INFO);
+  const dataDirModal = signal<{
+    open: boolean;
+    oldDir: string;
+    newDir: string;
+    existingBytes: number;
+    existingItems: number;
+  }>({
+    open: false,
+    oldDir: "",
+    newDir: "",
+    existingBytes: 0,
+    existingItems: 0,
+  });
+
+  const formatDataBytes = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let val = bytes;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx += 1;
+    }
+    return idx >= 2 ? `${val.toFixed(2)} ${units[idx]}` : `${val.toFixed(0)} ${units[idx]}`;
+  };
+
+  const refreshDataDirInfo = () => {
+    if (demoMode()) return;
+    const info = safeJson<DataDirInfo>(InstallerNative.getDataDir(), DEFAULT_DATA_DIR_INFO);
+    dataDirInfo.set(info);
+  };
+
+  const chooseNewDataDir = () => {
+    if (job().running) {
+      pushToast({ title: "当前有后台任务正在运行，请等待完成后再修改目录", tone: "info" });
+      return;
+    }
+    if (demoMode()) {
+      const cur = dataDirInfo();
+      dataDirModal.set({
+        open: true,
+        oldDir: cur.dataDir,
+        newDir: "D:/HarmoniosData",
+        existingBytes: cur.existingBytes || 12_884_901_888,
+        existingItems: cur.existingItems || 18,
+      });
+      return;
+    }
+    refreshDataDirInfo();
+    const res = safeJson<{ ok?: boolean; cancelled?: boolean; path?: string; error?: string }>(
+      InstallerNative.pickDirectory(),
+      { ok: false, cancelled: true },
+    );
+    if (res.cancelled) return;
+    if (!res.ok || !res.path) {
+      pushToast({ title: "选择目录失败", description: res.error, tone: "error" });
+      return;
+    }
+    const cur = dataDirInfo();
+    if (res.path.trim() === cur.dataDir.trim()) {
+      pushToast({ title: "所选目录与当前数据目录相同", tone: "info" });
+      return;
+    }
+    dataDirModal.set({
+      open: true,
+      oldDir: cur.dataDir,
+      newDir: res.path.trim(),
+      existingBytes: cur.existingBytes,
+      existingItems: cur.existingItems,
+    });
+  };
+
+  const confirmChangeDataDir = (migrateExisting: boolean) => {
+    const modal = dataDirModal();
+    if (!modal.open || !modal.newDir) return;
+    if (demoMode()) {
+      dataDirInfo.set({
+        ...dataDirInfo(),
+        dataDir: modal.newDir,
+        isCustom: true,
+        existingBytes: migrateExisting ? modal.existingBytes : 0,
+        existingItems: migrateExisting ? modal.existingItems : 0,
+      });
+      firmwareCatalog.set(
+        firmwareCatalog().map((fw) => ({
+          ...fw,
+          downloadDir: `${modal.newDir}/downloads`,
+          targetPath: `${modal.newDir}/downloads/${fw.filename}`,
+          downloadedPath:
+            migrateExisting && fw.downloadedPath
+              ? `${modal.newDir}/downloads/${fw.filename}`
+              : migrateExisting
+                ? fw.downloadedPath
+                : null,
+        })),
+      );
+      dataDirModal.set({ open: false, oldDir: "", newDir: "", existingBytes: 0, existingItems: 0 });
+      pushToast({
+        title: migrateExisting ? "已迁移数据并切换目录 (演示)" : "已切换数据目录 (演示)",
+        description: modal.newDir,
+        tone: "success",
+      });
+      return;
+    }
+    const res = safeJson<{ ok?: boolean; message?: string }>(
+      InstallerNative.setDataDir(
+        JSON.stringify({
+          dataDir: modal.newDir,
+          migrateExisting,
+        }),
+      ),
+      { ok: false, message: "修改数据目录失败" },
+    );
+    if (!res.ok) {
+      pushToast({ title: "修改数据目录失败", description: res.message, tone: "error" });
+      return;
+    }
+    if (!migrateExisting) {
+      dataDirModal.set({ open: false, oldDir: "", newDir: "", existingBytes: 0, existingItems: 0 });
+      refreshDataDirInfo();
+      refreshFirmwareCatalog();
+      refreshEnvironment();
+      pushToast({ title: "已切换数据目录", description: modal.newDir, tone: "success" });
+    } else {
+      pushToast({ title: "正在迁移原有数据文件到新目录…", tone: "info" });
+    }
   };
 
   const selectDevice = (dev: DeviceInfo) => {
@@ -1173,9 +1311,10 @@ export function App() {
     refreshEnvironment();
   };
 
-  // Initial device scan
+  // Initial device scan & data directory info
   effect(() => {
     scanDevices();
+    refreshDataDirInfo();
   });
 
   // Auto-scroll logs drawer to bottom whenever opened or new log lines arrive
@@ -1206,6 +1345,21 @@ export function App() {
           pushToast({ title: st.stage || "操作完成", tone: "success" });
           if (lastJobKind === "download-ipsw") {
             refreshFirmwareCatalog();
+          } else if (lastJobKind === "migrate-data-dir") {
+            dataDirModal.set({
+              open: false,
+              oldDir: "",
+              newDir: "",
+              existingBytes: 0,
+              existingItems: 0,
+            });
+            refreshDataDirInfo();
+            refreshFirmwareCatalog();
+            const savedSig = safeJson<SavedSigningConfig>(
+              InstallerNative.getSigningConfig(env().deviceUdid || ""),
+              signing(),
+            );
+            signing.set(savedSig);
           } else if (lastJobKind === "install-firmware") {
             // Step 4 only prepared ioscache locally -> continue with step 5
             step.set("runtime");
@@ -1338,6 +1492,13 @@ export function App() {
           />
         </If>
         <GIconButton
+          testID="btn-change-data-dir-header"
+          icon="folder"
+          label="修改数据目录"
+          on={dataDirInfo().isCustom}
+          onPress={chooseNewDataDir}
+        />
+        <GIconButton
           testID="btn-toggle-logs"
           icon="terminal"
           label="运行日志"
@@ -1430,6 +1591,7 @@ export function App() {
             onCancelDownload={cancelDownloadFirmware}
             onCopyDownloadUrl={copyDownloadUrl}
             onOpenDownloadDir={openExternal}
+            onChangeDataDir={chooseNewDataDir}
             onPickLocalFirmware={pickLocalFirmware}
             onDropLocalFirmware={selectLocalFirmwareForDownloadStep}
             onNextToBuildCache={() => {
@@ -1745,6 +1907,109 @@ export function App() {
                 onPress={reinstallCleanEnvironment}
               />
             </View>
+          </View>
+        </View>
+      </If>
+
+      {/* Data Directory Migration Confirmation Modal */}
+      <If when={dataDirModal().open || (job().running && job().kind === "migrate-data-dir")}>
+        <View
+          testID="modal-data-dir-migrate"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 480,
+              backgroundColor: colors.background,
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: colors.line,
+              padding: 20,
+              gap: 14,
+            }}
+          >
+            <View class="gap-1">
+              <Text class="text-base font-bold text-foreground">
+                {job().running && job().kind === "migrate-data-dir"
+                  ? "正在迁移数据文件..."
+                  : "修改数据存储目录"}
+              </Text>
+              <Text class="text-xs text-muted-foreground">
+                镜像、ioscache 系统缓存、数据包与签名文件都将保存在新目录中（推荐选择非系统盘如 D 盘）。
+              </Text>
+            </View>
+
+            <View class="p-3 rounded-lg bg-inset gap-1.5">
+              <Text class="text-[11px] text-muted-foreground font-mono">
+                原目录：{dataDirModal().oldDir || dataDirInfo().dataDir}
+                {dataDirModal().existingBytes > 0
+                  ? `（已有 ${formatDataBytes(dataDirModal().existingBytes)}）`
+                  : "（当前为空）"}
+              </Text>
+              <Text class="text-[11px] text-foreground font-mono">
+                新目录：{dataDirModal().newDir}
+              </Text>
+            </View>
+
+            <If when={job().running && job().kind === "migrate-data-dir"}>
+              <View class="gap-1.5">
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-xs text-foreground">{job().stage}</Text>
+                  <Text class="text-xs font-mono text-muted-foreground">{job().progress}%</Text>
+                </View>
+                <GProgress value={job().progress / 100} height={8} />
+              </View>
+            </If>
+
+            <If when={!(job().running && job().kind === "migrate-data-dir")}>
+              <View class="gap-3">
+                <Text class="text-xs text-foreground">
+                  是否将原目录中已有的数据文件（已下载的 iOS 镜像、缓存与签名配置）移动到新目录？
+                </Text>
+                <View class="flex-row items-center justify-end gap-2 pt-1 flex-wrap">
+                  <GButton
+                    testID="btn-migrate-data-dir-cancel"
+                    label="取消"
+                    variant="ghost"
+                    size="sm"
+                    onPress={() =>
+                      dataDirModal.set({
+                        open: false,
+                        oldDir: "",
+                        newDir: "",
+                        existingBytes: 0,
+                        existingItems: 0,
+                      })
+                    }
+                  />
+                  <GButton
+                    testID="btn-migrate-data-dir-switch"
+                    label="仅切换，不移动"
+                    variant="secondary"
+                    size="sm"
+                    onPress={() => confirmChangeDataDir(false)}
+                  />
+                  <GButton
+                    testID="btn-migrate-data-dir-move"
+                    label="移动原数据并切换"
+                    variant="primary"
+                    size="sm"
+                    onPress={() => confirmChangeDataDir(true)}
+                  />
+                </View>
+              </View>
+            </If>
           </View>
         </View>
       </If>

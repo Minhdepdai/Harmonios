@@ -10,6 +10,7 @@ import {
   ChevronRight,
   ChevronUp,
   Cpu,
+  FolderOpen,
   House,
   Layers,
   MemoryStick,
@@ -49,6 +50,7 @@ export type IconName =
   | "moon"
   | "monitor"
   | "settings"
+  | "folder"
   | "search"
   | "play"
   | "pause"
@@ -85,6 +87,7 @@ const LUCIDE_MAP: Record<IconName, string> = {
   moon: Moon,
   monitor: Monitor,
   settings: Settings,
+  folder: FolderOpen,
   search: Search,
   play: Play,
   pause: Pause,

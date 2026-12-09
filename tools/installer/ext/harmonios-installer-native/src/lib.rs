@@ -216,4 +216,20 @@ impl InstallerNative {
     pub fn select_signing_profile(profile_id: String, udid: String) -> String {
         InstallerBackend::global().select_signing_profile(&profile_id, &udid)
     }
+
+    /// Open the OS native folder picker and return JSON `{ ok, cancelled, path, error }`.
+    pub fn pick_directory() -> String {
+        InstallerBackend::global().pick_directory()
+    }
+
+    /// Get current data storage directory and disk usage JSON `{ dataDir, defaultDataDir, isCustom, existingBytes, existingItems }`.
+    pub fn get_data_dir() -> String {
+        InstallerBackend::global().get_data_dir_info()
+    }
+
+    /// Switch data storage directory (and optionally migrate existing files via background job).
+    pub fn set_data_dir(options_json: String) -> String {
+        let (ok, message) = InstallerBackend::global().set_data_dir(&options_json);
+        serde_json::json!({ "ok": ok, "message": message }).to_string()
+    }
 }

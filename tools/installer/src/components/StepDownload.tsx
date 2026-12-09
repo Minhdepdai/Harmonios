@@ -31,6 +31,7 @@ export interface StepDownloadProps {
   onCancelDownload: () => void;
   onCopyDownloadUrl: (item: FirmwareCatalogItem) => void;
   onOpenDownloadDir: (dir: string) => void;
+  onChangeDataDir: () => void;
   onPickLocalFirmware: () => void;
   onDropLocalFirmware: (path: string) => void;
   onNextToBuildCache: () => void;
@@ -172,16 +173,26 @@ export function StepDownload(props: StepDownloadProps) {
                             {fw.downloadedPath ?? fw.targetPath ?? fw.downloadDir}
                           </Text>
                         </View>
-                        <If when={Boolean(fw.downloadDir)}>
+                        <View class="flex-row items-center gap-1">
                           <GButton
-                            label="打开目录"
+                            testID="btn-change-data-dir-download"
+                            label="修改目录"
                             variant="ghost"
                             size="sm"
-                            onPress={() => {
-                              if (fw.downloadDir) props.onOpenDownloadDir(fw.downloadDir);
-                            }}
+                            disabled={isDownloading()}
+                            onPress={props.onChangeDataDir}
                           />
-                        </If>
+                          <If when={Boolean(fw.downloadDir)}>
+                            <GButton
+                              label="打开目录"
+                              variant="ghost"
+                              size="sm"
+                              onPress={() => {
+                                if (fw.downloadDir) props.onOpenDownloadDir(fw.downloadDir);
+                              }}
+                            />
+                          </If>
+                        </View>
                       </View>
                     </If>
                   </View>

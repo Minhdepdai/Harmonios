@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_BUNDLE: &str = "fun.oboard.harmonios";
@@ -2306,6 +2306,143 @@ impl InstallerBackend {
         }
     }
 
+    pub fn pick_directory(&self) -> String {
+        match run_native_directory_picker() {
+            Ok(Some(path)) if !path.is_empty() => {
+                json!({ "ok": true, "cancelled": false, "path": path }).to_string()
+            }
+            Ok(_) => json!({ "ok": false, "cancelled": true, "path": "" }).to_string(),
+            Err(e) => {
+                json!({ "ok": false, "cancelled": false, "path": "", "error": e }).to_string()
+            }
+        }
+    }
+
+    pub fn get_data_dir_info(&self) -> String {
+        let cur = installer_work_dir();
+        let def = default_installer_work_dir();
+        let (existing_bytes, existing_items) = dir_usage_stats(&cur);
+        json!({
+            "dataDir": cur.to_string_lossy(),
+            "defaultDataDir": def.to_string_lossy(),
+            "isCustom": cur != def,
+            "existingBytes": existing_bytes,
+            "existingItems": existing_items,
+        })
+        .to_string()
+    }
+
+    pub fn set_data_dir(&self, options_json: &str) -> (bool, String) {
+        {
+            let st = self.job.lock().unwrap();
+            if st.running {
+                return (false, "当前有后台任务正在运行，请等待完成后再修改数据目录".into());
+            }
+        }
+        let opts: Value = serde_json::from_str(options_json).unwrap_or_else(|_| json!({}));
+        let raw_dir = opts["dataDir"].as_str().unwrap_or("").trim();
+        let migrate = opts["migrateExisting"].as_bool().unwrap_or(false);
+        if raw_dir.is_empty() {
+            return (false, "请选择有效的数据存储目录".into());
+        }
+        let normalized = normalize_dropped_path(raw_dir);
+        let new_dir = PathBuf::from(&normalized);
+        let old_dir = installer_work_dir();
+        if is_same_or_nested_dir(&old_dir, &new_dir) {
+            return (
+                false,
+                "新数据目录不能与当前目录相同，也不能是当前目录的子目录或父目录".into(),
+            );
+        }
+        if let Err(e) = fs::create_dir_all(&new_dir) {
+            return (false, format!("无法创建目标目录 {}: {e}", new_dir.display()));
+        }
+        let probe = new_dir.join(format!(".hm-write-probe-{}", std::process::id()));
+        if let Err(e) = fs::write(&probe, b"ok") {
+            return (false, format!("目标目录不可写 {}: {e}", new_dir.display()));
+        }
+        let _ = fs::remove_file(&probe);
+
+        if !migrate {
+            if let Err(e) = persist_data_dir(&new_dir) {
+                return (false, e);
+            }
+            self.reload_signing_from_work_dir();
+            self.push_log("info", format!("已切换数据目录至 {}", new_dir.display()));
+            return (true, format!("已切换数据目录至 {}", new_dir.display()));
+        }
+
+        if let Err(e) = self.try_begin_job("migrate-data-dir", "正在准备迁移数据文件...") {
+            return (false, e);
+        }
+        let old_clone = old_dir.clone();
+        let new_clone = new_dir.clone();
+        spawn_guarded_job(move |me| {
+            me.push_log(
+                "info",
+                format!("开始迁移数据目录: {} -> {}", old_clone.display(), new_clone.display()),
+            );
+            let (total_bytes, _) = dir_usage_stats(&old_clone);
+            let mut moved_bytes = 0u64;
+            let res = migrate_directory_contents(&old_clone, &new_clone, &mut |delta| {
+                moved_bytes = moved_bytes.saturating_add(delta);
+                let pct = if total_bytes > 0 {
+                    (5 + ((moved_bytes.saturating_mul(85)) / total_bytes).min(85)) as u8
+                } else {
+                    50
+                };
+                me.update_job(
+                    format!(
+                        "正在迁移数据文件 ({:.1} MB / {:.1} MB)...",
+                        moved_bytes as f64 / 1_048_576.0,
+                        total_bytes as f64 / 1_048_576.0
+                    ),
+                    pct,
+                );
+            });
+            match res {
+                Ok(count) => {
+                    me.update_job("正在更新配置文件路径...", 94);
+                    rewrite_migrated_paths(&old_clone, &new_clone);
+                    if let Err(e) = persist_data_dir(&new_clone) {
+                        me.push_log("error", format!("保存新数据目录配置失败: {e}"));
+                        me.finish_job(false, "保存配置失败", Some(e), None);
+                        return;
+                    }
+                    me.reload_signing_from_work_dir();
+                    me.push_log(
+                        "info",
+                        format!("数据目录迁移完成（共处理 {count} 项）-> {}", new_clone.display()),
+                    );
+                    me.finish_job(
+                        true,
+                        "数据目录迁移完成",
+                        None,
+                        Some(json!({
+                            "ok": true,
+                            "dataDir": new_clone.to_string_lossy(),
+                            "migrated": true,
+                            "count": count
+                        })),
+                    );
+                }
+                Err(e) => {
+                    me.push_log("error", format!("迁移数据目录失败: {e}"));
+                    me.finish_job(false, "迁移数据目录失败", Some(e), None);
+                }
+            }
+        });
+        (true, "已开始迁移数据文件".into())
+    }
+
+    fn reload_signing_from_work_dir(&self) {
+        let cfg = signing_config_file_path()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|s| serde_json::from_str::<SavedSigningConfig>(&s).ok())
+            .unwrap_or_default();
+        *self.signing.lock().unwrap() = cfg;
+    }
+
     pub fn open_external(&self, target: &str) -> (bool, String) {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -4149,12 +4286,299 @@ fn is_rootfs_sysroot_complete(dir: &Path) -> bool {
     .all(|rel| dir.join(rel).is_file())
 }
 
-fn installer_work_dir() -> PathBuf {
+fn default_installer_work_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join(".harmonios-installer")
+}
+
+fn installer_bootstrap_config_path() -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(".harmonios-installer-config.json")
+}
+
+static WORK_DIR_STATE: OnceLock<RwLock<PathBuf>> = OnceLock::new();
+
+fn installer_work_dir() -> PathBuf {
+    let lock = WORK_DIR_STATE.get_or_init(|| {
+        let configured = fs::read_to_string(installer_bootstrap_config_path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v["dataDir"].as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        RwLock::new(configured.unwrap_or_else(default_installer_work_dir))
+    });
+    lock.read().unwrap().clone()
+}
+
+fn persist_data_dir(new_dir: &Path) -> std::result::Result<(), String> {
+    let cfg_path = installer_bootstrap_config_path();
+    let payload = json!({ "dataDir": new_dir.to_string_lossy() });
+    let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+    fs::write(&cfg_path, text).map_err(|e| format!("写入数据目录配置失败: {e}"))?;
+    let lock = WORK_DIR_STATE.get_or_init(|| RwLock::new(new_dir.to_path_buf()));
+    *lock.write().unwrap() = new_dir.to_path_buf();
+    Ok(())
+}
+
+fn normalize_path_for_compare(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = p.to_path_buf();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if !cur.pop() {
+            return p.to_path_buf();
+        }
+    }
+    let mut base = cur.canonicalize().unwrap_or(cur);
+    for seg in suffix.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
+fn is_same_or_nested_dir(a: &Path, b: &Path) -> bool {
+    let na = normalize_path_for_compare(a);
+    let nb = normalize_path_for_compare(b);
+    na == nb || nb.starts_with(&na) || na.starts_with(&nb)
+}
+
+fn dir_usage_stats(dir: &Path) -> (u64, usize) {
+    fn walk(p: &Path, bytes: &mut u64, files: &mut usize) {
+        let Ok(rd) = fs::read_dir(p) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, bytes, files);
+            } else if meta.is_file() {
+                *bytes = bytes.saturating_add(meta.len());
+                *files += 1;
+            }
+        }
+    }
+    if !dir.is_dir() {
+        return (0, 0);
+    }
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    walk(dir, &mut bytes, &mut files);
+    (bytes, files)
+}
+
+fn copy_file_with_progress(
+    src: &Path,
+    dst: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> std::result::Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut reader = fs::File::open(src).map_err(|e| format!("读取 {} 失败: {e}", src.display()))?;
+    let mut writer =
+        fs::File::create(dst).map_err(|e| format!("写入 {} 失败: {e}", dst.display()))?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取 {} 失败: {e}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入 {} 失败: {e}", dst.display()))?;
+        on_bytes(n as u64);
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn copy_dir_recursive_with_progress(
+    src: &Path,
+    dst: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> std::result::Result<usize, String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录 {} 失败: {e}", dst.display()))?;
+    let mut count = 0usize;
+    let rd = fs::read_dir(src).map_err(|e| format!("读取目录 {} 失败: {e}", src.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&sp).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            count += copy_dir_recursive_with_progress(&sp, &dp, on_bytes)?;
+        } else if meta.is_file() {
+            copy_file_with_progress(&sp, &dp, on_bytes)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn migrate_directory_contents(
+    old_dir: &Path,
+    new_dir: &Path,
+    on_bytes: &mut dyn FnMut(u64),
+) -> std::result::Result<usize, String> {
+    if !old_dir.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(new_dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let mut moved = 0usize;
+    let rd = fs::read_dir(old_dir).map_err(|e| format!("读取原目录失败: {e}"))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let src = entry.path();
+        let dst = new_dir.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let item_bytes = if meta.is_dir() {
+            dir_usage_stats(&src).0
+        } else {
+            meta.len()
+        };
+        // Fast path: atomic rename when on the same filesystem and target doesn't exist
+        if !dst.exists() && fs::rename(&src, &dst).is_ok() {
+            on_bytes(item_bytes);
+            moved += 1;
+            continue;
+        }
+        // Cross-device fallback (e.g. C:\ -> D:\ on Windows): copy then remove source
+        if meta.is_dir() {
+            moved += copy_dir_recursive_with_progress(&src, &dst, on_bytes)?;
+            let _ = fs::remove_dir_all(&src);
+        } else if meta.is_file() {
+            copy_file_with_progress(&src, &dst, on_bytes)?;
+            let _ = fs::remove_file(&src);
+            moved += 1;
+        }
+    }
+    Ok(moved)
+}
+
+fn rewrite_migrated_paths(old_dir: &Path, new_dir: &Path) {
+    let old_str = old_dir.to_string_lossy();
+    let new_str = new_dir.to_string_lossy();
+    let rewrite_str = |s: &str| -> String {
+        if s.starts_with(old_str.as_ref()) {
+            format!("{}{}", new_str, &s[old_str.len()..])
+        } else {
+            s.to_string()
+        }
+    };
+    for rel in [
+        "firmware-extracted/last-systemos-dmg.txt",
+        "firmware-extracted/last-ipsw-path.txt",
+    ] {
+        let p = new_dir.join(rel);
+        if let Ok(content) = fs::read_to_string(&p) {
+            let updated = rewrite_str(content.trim());
+            if updated != content.trim() {
+                let _ = fs::write(&p, updated);
+            }
+        }
+    }
+    let sig_path = new_dir.join("signing.json");
+    if let Ok(content) = fs::read_to_string(&sig_path) {
+        if let Ok(mut cfg) = serde_json::from_str::<SavedSigningConfig>(&content) {
+            cfg.keystore_file = rewrite_str(&cfg.keystore_file);
+            cfg.app_cert_file = rewrite_str(&cfg.app_cert_file);
+            cfg.profile_file = rewrite_str(&cfg.profile_file);
+            if let Ok(out) = serde_json::to_string_pretty(&cfg) {
+                let _ = fs::write(&sig_path, out);
+            }
+        }
+    }
+}
+
+fn run_native_directory_picker() -> std::result::Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"set f to choose folder with prompt "选择 Harmonios 数据存储目录（镜像、缓存与签名）"
+return POSIX path of f"#;
+        let out = Command::new("osascript")
+            .args(["-e", script])
+            .output()
+            .map_err(|e| format!("无法打开文件夹选择器: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("-128") || err.contains("User canceled") {
+                return Ok(None);
+            }
+            return Err(err.trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        return Ok((!path.is_empty()).then_some(path));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择 Harmonios 数据存储目录（建议选择 D 盘等非系统盘）'
+$dlg.ShowNewFolderButton = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.SelectedPath
+}"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("无法打开文件夹选择器: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok((!path.is_empty()).then_some(path));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=选择 Harmonios 数据存储目录"])
+            .output()
+            .map_err(|e| format!("无法打开文件夹选择器 (需要 zenity): {e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok((!path.is_empty()).then_some(path));
+    }
 }
 
 fn run_native_file_picker(kind: &str) -> std::result::Result<Vec<String>, String> {
@@ -4891,5 +5315,60 @@ mod tests {
         assert!(out_hap.is_file());
         assert!(fs::metadata(&out_hap).unwrap().len() > 10_000_000);
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn validates_and_migrates_data_dir_with_path_rewrite() {
+        let base = std::env::temp_dir().join(format!("hm_datadir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        fs::create_dir_all(old_dir.join("firmware-extracted")).unwrap();
+        fs::create_dir_all(old_dir.join("signing")).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+
+        assert!(is_same_or_nested_dir(&old_dir, &old_dir));
+        assert!(is_same_or_nested_dir(&old_dir, &old_dir.join("sub")));
+        assert!(is_same_or_nested_dir(&old_dir.join("sub"), &old_dir));
+        assert!(!is_same_or_nested_dir(&old_dir, &new_dir));
+
+        let ipsw_rec = old_dir.join("firmware-extracted/last-ipsw-path.txt");
+        let old_ipsw = old_dir.join("downloads/test.ipsw");
+        fs::write(&ipsw_rec, old_ipsw.to_string_lossy().as_ref()).unwrap();
+
+        let cfg = SavedSigningConfig {
+            keystore_file: old_dir.join("signing/dev.p12").to_string_lossy().into_owned(),
+            app_cert_file: old_dir.join("signing/dev.cer").to_string_lossy().into_owned(),
+            profile_file: old_dir.join("signing/dev.p7b").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        fs::write(
+            old_dir.join("signing.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+
+        let mut moved_bytes = 0u64;
+        let count = migrate_directory_contents(&old_dir, &new_dir, &mut |b| moved_bytes += b)
+            .expect("migration must succeed");
+        assert!(count >= 2);
+        assert!(moved_bytes > 0);
+        rewrite_migrated_paths(&old_dir, &new_dir);
+
+        let rewritten_ipsw =
+            fs::read_to_string(new_dir.join("firmware-extracted/last-ipsw-path.txt")).unwrap();
+        assert_eq!(
+            PathBuf::from(rewritten_ipsw.trim()),
+            new_dir.join("downloads/test.ipsw")
+        );
+        let rewritten_cfg: SavedSigningConfig =
+            serde_json::from_str(&fs::read_to_string(new_dir.join("signing.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            PathBuf::from(&rewritten_cfg.keystore_file),
+            new_dir.join("signing/dev.p12")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -7,6 +7,14 @@ export type InstallerStep =
   | "install";
 export type InstallerTabId = "setup" | "apps" | "firmware" | "signing";
 
+export interface DataDirInfo {
+  dataDir: string;
+  defaultDataDir: string;
+  isCustom: boolean;
+  existingBytes: number;
+  existingItems: number;
+}
+
 export interface FirmwareCatalogItem {
   id: string;
   title: string;
