@@ -1,0 +1,1078 @@
+#include "urlsession_kit.h"
+
+#include "../../session_state.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
+namespace hm::probe::kits {
+namespace {
+
+struct PendingHttpRequest {
+    uint64_t requestId = 0;
+    uint64_t handle = 0;
+    std::string url;
+    std::string method;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::vector<uint8_t> body;
+    uint32_t timeoutMs = 30000;
+};
+
+struct LiveUrlTask {
+    uint64_t requestId = 0;
+    uint64_t handle = 0;
+    void *session = nullptr;         // retained NSURLSession*
+    void *task = nullptr;            // retained NSURLSessionTask*
+    void *request = nullptr;         // retained NSURLRequest*
+    void *uploadData = nullptr;      // retained NSData* (optional)
+    void *completionBlock = nullptr; // copied ObjC block (optional)
+    void *response = nullptr;        // retained NSHTTPURLResponse* once received
+    void *error = nullptr;           // retained NSError* once received
+    int64_t state = 1;               // 0=Running, 1=Suspended, 2=Canceling, 3=Completed
+    bool resumed = false;
+    bool cancelled = false;
+};
+
+struct PendingHttpResponse {
+    uint64_t requestId = 0;
+    int32_t statusCode = 0;
+    std::string headersJson;
+    std::vector<uint8_t> body;
+    int32_t errorCode = 0;
+    std::string errorMsg;
+};
+
+struct GlobalDispositionBlockDesc {
+    unsigned long reserved;
+    unsigned long size;
+};
+
+struct GlobalDispositionBlock {
+    void *isa;
+    int flags;
+    int reserved;
+    void (*invoke)(void *, int64_t);
+    GlobalDispositionBlockDesc *descriptor;
+};
+
+void NoopDispositionInvoke(void *, int64_t) {}
+
+GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlock)};
+GlobalDispositionBlock gDispositionBlock {
+    nullptr,
+    (1 << 28), // BLOCK_IS_GLOBAL
+    0,
+    NoopDispositionInvoke,
+    &gDispositionBlockDesc,
+};
+
+std::mutex gHttpMutex;
+bool gInstalled = false;
+std::atomic<uint64_t> gNextReqId {1};
+void *gOrigDataTaskReq = nullptr;
+void *gOrigDataTaskReqCb = nullptr;
+void *gOrigDataTaskUrl = nullptr;
+void *gOrigDataTaskUrlCb = nullptr;
+void *gOrigUploadTaskReqData = nullptr;
+void *gOrigUploadTaskReqDataCb = nullptr;
+
+std::unordered_map<void *, void *> gOrigTaskResumeByCls;
+std::unordered_map<void *, void *> gOrigTaskCancelByCls;
+std::unordered_map<void *, void *> gOrigTaskResponseByCls;
+std::unordered_map<void *, void *> gOrigTaskErrorByCls;
+std::unordered_map<void *, void *> gOrigTaskStateByCls;
+std::unordered_map<void *, void *> gTaskResponseByPtr;
+std::unordered_map<void *, void *> gTaskErrorByPtr;
+std::unordered_map<void *, int64_t> gTaskStateByPtr;
+
+std::unordered_map<void *, uint64_t> gReqIdByTaskPtr;
+std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
+std::deque<PendingHttpRequest> gPendingReqs;
+std::deque<PendingHttpResponse> gPendingResps;
+
+void *CopyGuestBlock(void *block)
+{
+    if (!block) return nullptr;
+    using CopyFn = void *(*)(const void *);
+    static CopyFn blockCopy = nullptr;
+    if (!blockCopy) {
+        blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("__Block_copy"));
+        if (!blockCopy) blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("_Block_copy"));
+    }
+    return blockCopy ? blockCopy(block) : block;
+}
+
+void ReleaseGuestBlock(void *block)
+{
+    if (!block) return;
+    using RelFn = void (*)(const void *);
+    static RelFn blockRel = nullptr;
+    if (!blockRel) {
+        blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("__Block_release"));
+        if (!blockRel) blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("_Block_release"));
+    }
+    if (blockRel) blockRel(block);
+}
+
+void RetainGuestObj(GuestSceneCalls &calls, void *obj)
+{
+    if (obj) calls.callObject(obj, "retain");
+}
+
+void ReleaseGuestObj(GuestSceneCalls &calls, void *obj)
+{
+    if (obj) calls.callObject(obj, "release");
+}
+
+std::string EscapeJson(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (unsigned char c : in) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 0x20) continue;
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string Base64Encode(const std::vector<uint8_t> &data)
+{
+    static constexpr char kTab[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+    size_t i = 0;
+    while (i + 3 <= data.size()) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8) |
+                           static_cast<uint32_t>(data[i + 2]);
+        out.push_back(kTab[(v >> 18) & 63]);
+        out.push_back(kTab[(v >> 12) & 63]);
+        out.push_back(kTab[(v >> 6) & 63]);
+        out.push_back(kTab[v & 63]);
+        i += 3;
+    }
+    const size_t rem = data.size() - i;
+    if (rem == 1) {
+        const uint32_t v = static_cast<uint32_t>(data[i]) << 16;
+        out.push_back(kTab[(v >> 18) & 63]);
+        out.push_back(kTab[(v >> 12) & 63]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           (static_cast<uint32_t>(data[i + 1]) << 8);
+        out.push_back(kTab[(v >> 18) & 63]);
+        out.push_back(kTab[(v >> 12) & 63]);
+        out.push_back(kTab[(v >> 6) & 63]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+void CollectHeadersFromDict(
+    GuestSceneCalls &calls,
+    void *dict,
+    std::unordered_map<std::string, std::string> &out)
+{
+    if (!dict) return;
+    void *keys = calls.callObject(dict, "allKeys");
+    if (!keys) return;
+    const uint64_t count = calls.callCount(keys, "count");
+    void *atIdxImp = calls.lookup(keys, "objectAtIndex:");
+    if (!atIdxImp) return;
+    using AtIdxFn = void *(*)(void *, void *, uint64_t);
+    for (uint64_t i = 0; i < count && i < 64; ++i) {
+        void *kObj = reinterpret_cast<AtIdxFn>(atIdxImp)(keys, calls.selector("objectAtIndex:"), i);
+        if (!kObj) continue;
+        void *vObj = calls.callObjects(dict, "objectForKey:", kObj);
+        if (!vObj) continue;
+        const std::string k = GuestStringToUtf8(calls, kObj);
+        const std::string v = GuestStringToUtf8(calls, vObj);
+        if (!k.empty()) out[k] = v;
+    }
+}
+
+void ExtractBytesFromNSData(GuestSceneCalls &calls, void *dataObj, std::vector<uint8_t> &out)
+{
+    if (!dataObj) return;
+    const uint64_t len = calls.callCount(dataObj, "length");
+    if (len == 0 || len > 16 * 1024 * 1024) return;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(calls.callObject(dataObj, "bytes"));
+    if (bytes) {
+        out.assign(bytes, bytes + len);
+    }
+}
+
+std::string PreviewBodyForTrace(const std::vector<uint8_t> &body, bool &isBinary, size_t maxBytes = 1024)
+{
+    isBinary = false;
+    if (body.empty()) return {};
+    const size_t n = body.size() < maxBytes ? body.size() : maxBytes;
+    bool hasInvalidUtf8 = false;
+    if (body.size() >= 2 && body[0] == 0x1f && body[1] == 0x8b) {
+        isBinary = true; // gzip
+    } else {
+        size_t nonPrint = 0;
+        size_t i = 0;
+        while (i < n) {
+            const uint8_t b = body[i];
+            if (b == 0) {
+                isBinary = true;
+                break;
+            }
+            if (b < 0x20) {
+                if (b != '\n' && b != '\r' && b != '\t') ++nonPrint;
+                ++i;
+            } else if (b < 0x80) {
+                ++i;
+            } else if ((b & 0xe0) == 0xc0 && i + 1 < n && (body[i + 1] & 0xc0) == 0x80) {
+                i += 2;
+            } else if ((b & 0xf0) == 0xe0 && i + 2 < n && (body[i + 1] & 0xc0) == 0x80 && (body[i + 2] & 0xc0) == 0x80) {
+                i += 3;
+            } else if ((b & 0xf8) == 0xf0 && i + 3 < n && (body[i + 1] & 0xc0) == 0x80 && (body[i + 2] & 0xc0) == 0x80 && (body[i + 3] & 0xc0) == 0x80) {
+                i += 4;
+            } else {
+                hasInvalidUtf8 = true;
+                break;
+            }
+        }
+        if (hasInvalidUtf8 || nonPrint * 20 > n) {
+            isBinary = true;
+        }
+    }
+    if (isBinary) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        const size_t hn = body.size() < 96 ? body.size() : 96;
+        std::string out;
+        out.reserve(hn * 3 + 32);
+        char prefix[48];
+        std::snprintf(prefix, sizeof(prefix), "[binary %zu B] ", body.size());
+        out += prefix;
+        for (size_t i = 0; i < hn; ++i) {
+            if (i > 0) out.push_back(' ');
+            out.push_back(kHex[body[i] >> 4]);
+            out.push_back(kHex[body[i] & 0xf]);
+        }
+        if (body.size() > hn) out += " ...";
+        return out;
+    }
+    std::string text(reinterpret_cast<const char *>(body.data()), n);
+    if (body.size() > n) text += "\n... (truncated)";
+    return text;
+}
+
+void EmitReqTraceLog(const PendingHttpRequest &pending)
+{
+    bool isBin = false;
+    const std::string bodyPreview = PreviewBodyForTrace(pending.body, isBin, 1024);
+    std::string j = "{\"ev\":\"req\",\"id\":" + std::to_string(pending.requestId) +
+        ",\"method\":\"" + EscapeJson(pending.method) +
+        "\",\"url\":\"" + EscapeJson(pending.url) +
+        "\",\"reqSize\":" + std::to_string(pending.body.size()) +
+        ",\"reqBodyBinary\":" + std::string(isBin ? "true" : "false") +
+        ",\"reqHeaders\":{";
+    size_t hdrBytes = 0;
+    bool first = true;
+    for (const auto &kv : pending.headers) {
+        if (hdrBytes > 1000) break;
+        if (!first) j.push_back(',');
+        first = false;
+        const std::string ek = EscapeJson(kv.first);
+        const std::string ev = EscapeJson(kv.second);
+        j += "\"" + ek + "\":\"" + ev + "\"";
+        hdrBytes += ek.size() + ev.size() + 6;
+    }
+    j += "},\"reqBody\":\"" + EscapeJson(bodyPreview) + "\"}";
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNetTrace", "%{public}s", j.c_str());
+}
+
+void EmitRespTraceLog(const PendingHttpResponse &resp)
+{
+    bool isBin = false;
+    const std::string bodyPreview = PreviewBodyForTrace(resp.body, isBin, 1200);
+    std::string hdrs = resp.headersJson.empty() ? "{}" : resp.headersJson;
+    if (hdrs.size() > 1100) hdrs = "{}";
+    std::string j = "{\"ev\":\"resp\",\"id\":" + std::to_string(resp.requestId) +
+        ",\"status\":" + std::to_string(resp.statusCode) +
+        ",\"respSize\":" + std::to_string(resp.body.size()) +
+        ",\"err\":" + std::to_string(resp.errorCode) +
+        ",\"errMsg\":\"" + EscapeJson(resp.errorMsg) +
+        "\",\"respBodyBinary\":" + std::string(isBin ? "true" : "false") +
+        ",\"respHeaders\":" + hdrs +
+        ",\"respBody\":\"" + EscapeJson(bodyPreview) + "\"}";
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNetTrace", "%{public}s", j.c_str());
+}
+
+void WakeGuestScene()
+{
+    auto &session = CurrentSession();
+    std::lock_guard<std::mutex> lock(session.sceneEventMutex);
+    if (session.g_activeProcess && session.sceneEventSourceReady.load(std::memory_order_acquire)) {
+        hm_process_post_scene_event(session.g_activeProcess);
+    }
+}
+
+void HookTaskResume(void *self, void *cmd);
+void HookTaskCancel(void *self, void *cmd);
+void *HookTaskResponse(void *self, void *cmd);
+void *HookTaskError(void *self, void *cmd);
+int64_t HookTaskState(void *self, void *cmd);
+
+void SwizzleTaskSelectorOnce(
+    GuestSceneCalls &calls,
+    void *cls,
+    const char *selName,
+    void *hookFn,
+    std::unordered_map<void *, void *> &origByCls)
+{
+    if (!cls || !selName || !hookFn) return;
+    if (origByCls.find(cls) != origByCls.end()) return;
+    // Check if this class already inherits our hook from a previously swizzled superclass.
+    void *curImp = calls.lookup(cls, selName);
+    if (curImp && hm_pac_strip_instruction(reinterpret_cast<uint64_t>(curImp)) ==
+                  hm_pac_strip_instruction(reinterpret_cast<uint64_t>(hookFn))) {
+        // Reuse the original IMP already captured for the superclass.
+        void *fallbackOrig = nullptr;
+        for (const auto &kv : origByCls) {
+            if (kv.second && kv.second != hookFn) {
+                fallbackOrig = kv.second;
+                break;
+            }
+        }
+        origByCls[cls] = fallbackOrig;
+        return;
+    }
+    void *orig = SwizzleInstanceMethod(calls, cls, selName, hookFn);
+    if (orig && hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)) ==
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(hookFn))) {
+        orig = nullptr;
+    }
+    origByCls[cls] = orig;
+}
+
+void EnsureTaskClassSwizzled(GuestSceneCalls &calls, void *task)
+{
+    if (!task) return;
+    void *cls = calls.getObjectClass(task);
+    if (!cls) return;
+    std::lock_guard<std::mutex> lock(gHttpMutex);
+    if (gOrigTaskResumeByCls.find(cls) != gOrigTaskResumeByCls.end()) return;
+    SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gOrigTaskResumeByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gOrigTaskCancelByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gOrigTaskResponseByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gOrigTaskErrorByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gOrigTaskStateByCls);
+}
+
+void *LookupOrigTaskImpLocked(
+    const std::unordered_map<void *, void *> &origByCls,
+    void *cls,
+    void *hookFn)
+{
+    auto it = origByCls.find(cls);
+    if (it != origByCls.end() && it->second && it->second != hookFn) {
+        return it->second;
+    }
+    for (const auto &kv : origByCls) {
+        if (kv.second && kv.second != hookFn) return kv.second;
+    }
+    return nullptr;
+}
+
+void *HookTaskResponse(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gTaskResponseByPtr.find(self);
+        if (it != gTaskResponseByPtr.end()) return it->second;
+    }
+    GuestSceneCalls calls;
+    void *orig = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        orig = LookupOrigTaskImpLocked(gOrigTaskResponseByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResponse));
+    }
+    if (orig) {
+        using OrigFn = void *(*)(void *, void *);
+        return reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
+    return nullptr;
+}
+
+void *HookTaskError(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gTaskErrorByPtr.find(self);
+        if (it != gTaskErrorByPtr.end()) return it->second;
+    }
+    GuestSceneCalls calls;
+    void *orig = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        orig = LookupOrigTaskImpLocked(gOrigTaskErrorByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskError));
+    }
+    if (orig) {
+        using OrigFn = void *(*)(void *, void *);
+        return reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
+    return nullptr;
+}
+
+int64_t HookTaskState(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gTaskStateByPtr.find(self);
+        if (it != gTaskStateByPtr.end()) return it->second;
+    }
+    GuestSceneCalls calls;
+    void *orig = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        orig = LookupOrigTaskImpLocked(gOrigTaskStateByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskState));
+    }
+    if (orig) {
+        using OrigFn = int64_t (*)(void *, void *);
+        return reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
+    return 1;
+}
+
+void RegisterLiveTask(
+    GuestSceneCalls &calls,
+    void *session,
+    void *task,
+    void *req,
+    void *uploadData,
+    void *completionBlock)
+{
+    if (!task || !req) return;
+    void *urlObj = calls.callObject(req, "URL");
+    void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
+    const std::string url = GuestStringToUtf8(calls, absObj);
+    if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+        return; // Let CFNetwork handle non-HTTP schemes (e.g. file://, data:)
+    }
+    EnsureTaskClassSwizzled(calls, task);
+
+    LiveUrlTask live;
+    live.requestId = gNextReqId.fetch_add(1, std::memory_order_relaxed);
+    live.handle = CurrentSession().logicalPid;
+    live.session = session;
+    live.task = task;
+    live.request = req;
+    live.uploadData = uploadData;
+    live.completionBlock = CopyGuestBlock(completionBlock);
+    RetainGuestObj(calls, live.session);
+    RetainGuestObj(calls, live.task);
+    RetainGuestObj(calls, live.request);
+    RetainGuestObj(calls, live.uploadData);
+
+    std::lock_guard<std::mutex> lock(gHttpMutex);
+    gReqIdByTaskPtr[task] = live.requestId;
+    gTaskStateByPtr[task] = 1; // Suspended
+    gLiveTasks[live.requestId] = live;
+}
+
+void HookTaskResume(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    uint64_t reqId = 0;
+    void *sessionObj = nullptr;
+    void *reqObj = nullptr;
+    void *uploadDataObj = nullptr;
+    uint64_t handle = 0;
+    bool intercepted = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gReqIdByTaskPtr.find(self);
+        if (it != gReqIdByTaskPtr.end()) {
+            auto tit = gLiveTasks.find(it->second);
+            if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
+                tit->second.resumed = true;
+                tit->second.state = 0;
+                gTaskStateByPtr[self] = 0; // Running
+                reqId = tit->second.requestId;
+                handle = tit->second.handle;
+                sessionObj = tit->second.session;
+                reqObj = tit->second.request;
+                uploadDataObj = tit->second.uploadData;
+                intercepted = true;
+            } else if (tit != gLiveTasks.end()) {
+                return; // already resumed or cancelled
+            }
+        }
+    }
+    if (!intercepted) {
+        void *orig = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            orig = LookupOrigTaskImpLocked(gOrigTaskResumeByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResume));
+        }
+        if (orig) {
+            using OrigFn = void (*)(void *, void *);
+            reinterpret_cast<OrigFn>(orig)(self, cmd);
+        }
+        return;
+    }
+
+    PendingHttpRequest pending;
+    pending.requestId = reqId;
+    pending.handle = handle;
+    void *urlObj = calls.callObject(reqObj, "URL");
+    void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
+    pending.url = GuestStringToUtf8(calls, absObj);
+    void *methodObj = calls.callObject(reqObj, "HTTPMethod");
+    pending.method = GuestStringToUtf8(calls, methodObj);
+    if (pending.method.empty()) pending.method = "GET";
+
+    std::unordered_map<std::string, std::string> hdrMap;
+    if (sessionObj) {
+        void *cfg = calls.callObject(sessionObj, "configuration");
+        if (cfg) {
+            void *addHdrs = calls.callObject(cfg, "HTTPAdditionalHeaders");
+            CollectHeadersFromDict(calls, addHdrs, hdrMap);
+        }
+    }
+    void *reqHdrs = calls.callObject(reqObj, "allHTTPHeaderFields");
+    CollectHeadersFromDict(calls, reqHdrs, hdrMap);
+    for (auto &kv : hdrMap) {
+        pending.headers.emplace_back(std::move(kv.first), std::move(kv.second));
+    }
+
+    if (uploadDataObj) {
+        ExtractBytesFromNSData(calls, uploadDataObj, pending.body);
+    } else {
+        void *bodyObj = calls.callObject(reqObj, "HTTPBody");
+        ExtractBytesFromNSData(calls, bodyObj, pending.body);
+    }
+
+    using TimeoutFn = double (*)(void *, void *);
+    if (void *imp = calls.lookup(reqObj, "timeoutInterval")) {
+        const double t = reinterpret_cast<TimeoutFn>(imp)(reqObj, calls.selector("timeoutInterval"));
+        if (t > 1.0 && t < 120.0) {
+            pending.timeoutMs = static_cast<uint32_t>(t * 1000.0);
+        }
+    }
+
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "HTTP enqueue id=%{public}llu %{public}s %{public}s body=%{public}zu hdrs=%{public}zu",
+        static_cast<unsigned long long>(pending.requestId),
+        pending.method.c_str(), pending.url.c_str(),
+        pending.body.size(), pending.headers.size());
+    EmitReqTraceLog(pending);
+
+    std::lock_guard<std::mutex> lock(gHttpMutex);
+    gPendingReqs.push_back(std::move(pending));
+}
+
+void HookTaskCancel(void *self, void *cmd)
+{
+    GuestX18Guard guard;
+    uint64_t reqId = 0;
+    bool wasResumed = false;
+    bool intercepted = false;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        auto it = gReqIdByTaskPtr.find(self);
+        if (it != gReqIdByTaskPtr.end()) {
+            auto tit = gLiveTasks.find(it->second);
+            if (tit != gLiveTasks.end()) {
+                tit->second.cancelled = true;
+                reqId = tit->second.requestId;
+                wasResumed = tit->second.resumed;
+                intercepted = true;
+            }
+        }
+    }
+    if (intercepted) {
+        if (wasResumed) {
+            PendingHttpResponse resp;
+            resp.requestId = reqId;
+            resp.errorCode = -999; // NSURLErrorCancelled
+            resp.errorMsg = "cancelled";
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gPendingResps.push_back(std::move(resp));
+            WakeGuestScene();
+        }
+        return;
+    }
+    GuestSceneCalls calls;
+    void *orig = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        orig = LookupOrigTaskImpLocked(gOrigTaskCancelByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskCancel));
+    }
+    if (orig) {
+        using OrigFn = void (*)(void *, void *);
+        reinterpret_cast<OrigFn>(orig)(self, cmd);
+    }
+}
+
+void *HookDataTaskReq(void *self, void *cmd, void *req)
+{
+    GuestX18Guard guard;
+    if (!gOrigDataTaskReq) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskReq)(self, cmd, req);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
+    }
+    return task;
+}
+
+void *HookDataTaskReqCb(void *self, void *cmd, void *req, void *cb)
+{
+    GuestX18Guard guard;
+    if (!gOrigDataTaskReqCb) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskReqCb)(self, cmd, req, cb);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, cb);
+    }
+    return task;
+}
+
+void *HookDataTaskUrl(void *self, void *cmd, void *url)
+{
+    GuestX18Guard guard;
+    if (!gOrigDataTaskUrl) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskUrl)(self, cmd, url);
+    if (task && url) {
+        GuestSceneCalls calls;
+        void *reqCls = calls.getClass("NSURLRequest");
+        void *req = reqCls ? calls.callObjects(reqCls, "requestWithURL:", url) : nullptr;
+        if (req) RegisterLiveTask(calls, self, task, req, nullptr, nullptr);
+    }
+    return task;
+}
+
+void *HookDataTaskUrlCb(void *self, void *cmd, void *url, void *cb)
+{
+    GuestX18Guard guard;
+    if (!gOrigDataTaskUrlCb) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigDataTaskUrlCb)(self, cmd, url, cb);
+    if (task && url) {
+        GuestSceneCalls calls;
+        void *reqCls = calls.getClass("NSURLRequest");
+        void *req = reqCls ? calls.callObjects(reqCls, "requestWithURL:", url) : nullptr;
+        if (req) RegisterLiveTask(calls, self, task, req, nullptr, cb);
+    }
+    return task;
+}
+
+void *HookUploadTaskReqData(void *self, void *cmd, void *req, void *bodyData)
+{
+    GuestX18Guard guard;
+    if (!gOrigUploadTaskReqData) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigUploadTaskReqData)(self, cmd, req, bodyData);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, bodyData, nullptr);
+    }
+    return task;
+}
+
+void *HookUploadTaskReqDataCb(void *self, void *cmd, void *req, void *bodyData, void *cb)
+{
+    GuestX18Guard guard;
+    if (!gOrigUploadTaskReqDataCb) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(gOrigUploadTaskReqDataCb)(self, cmd, req, bodyData, cb);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, bodyData, cb);
+    }
+    return task;
+}
+
+void *MakeGuestNSData(GuestSceneCalls &calls, const std::vector<uint8_t> &bytes)
+{
+    void *cls = calls.getClass("NSData");
+    if (!cls) return nullptr;
+    if (bytes.empty()) {
+        return calls.callObject(cls, "data");
+    }
+    void *imp = calls.lookup(cls, "dataWithBytes:length:");
+    if (!imp) return calls.callObject(cls, "data");
+    using DataFn = void *(*)(void *, void *, const void *, uint64_t);
+    return reinterpret_cast<DataFn>(imp)(cls, calls.selector("dataWithBytes:length:"), bytes.data(), bytes.size());
+}
+
+void *ParseHeadersJsonToDict(GuestSceneCalls &calls, const std::string &headersJson, bool bodyIsGzip)
+{
+    void *dictCls = calls.getClass("NSMutableDictionary");
+    if (!dictCls) return nullptr;
+    void *out = calls.callObject(dictCls, "dictionary");
+    if (!out || headersJson.empty() || headersJson == "{}") return out;
+    void *jsonCls = calls.getClass("NSJSONSerialization");
+    void *dataCls = calls.getClass("NSData");
+    if (!jsonCls || !dataCls) return out;
+    void *dataImp = calls.lookup(dataCls, "dataWithBytes:length:");
+    void *jsonImp = calls.lookup(jsonCls, "JSONObjectWithData:options:error:");
+    if (!dataImp || !jsonImp) return out;
+    using DataFn = void *(*)(void *, void *, const void *, uint64_t);
+    using JsonFn = void *(*)(void *, void *, void *, uint64_t, void *);
+    void *jsonData = reinterpret_cast<DataFn>(dataImp)(
+        dataCls, calls.selector("dataWithBytes:length:"), headersJson.data(), headersJson.size());
+    void *parsed = jsonData ? reinterpret_cast<JsonFn>(jsonImp)(
+        jsonCls, calls.selector("JSONObjectWithData:options:error:"), jsonData, 0, nullptr) : nullptr;
+    void *nsDictCls = calls.getClass("NSDictionary");
+    void *nsStrCls = calls.getClass("NSString");
+    if (!parsed || !nsDictCls || !nsStrCls) return out;
+    using IsKindFn = bool (*)(void *, void *, void *);
+    void *isKindImp = calls.lookup(parsed, "isKindOfClass:");
+    if (!isKindImp || !reinterpret_cast<IsKindFn>(isKindImp)(parsed, calls.selector("isKindOfClass:"), nsDictCls)) {
+        return out;
+    }
+    void *keys = calls.callObject(parsed, "allKeys");
+    if (!keys) return out;
+    const uint64_t count = calls.callCount(keys, "count");
+    void *atIdxImp = calls.lookup(keys, "objectAtIndex:");
+    if (!atIdxImp) return out;
+    using AtIdxFn = void *(*)(void *, void *, uint64_t);
+    for (uint64_t i = 0; i < count; ++i) {
+        void *k = reinterpret_cast<AtIdxFn>(atIdxImp)(keys, calls.selector("objectAtIndex:"), i);
+        if (!k) continue;
+        if (!bodyIsGzip) {
+            std::string ks = GuestStringToUtf8(calls, k);
+            for (char &ch : ks) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (ks == "content-encoding" || ks == "content-length") continue;
+        }
+        void *v = calls.callObjects(parsed, "objectForKey:", k);
+        if (!v) continue;
+        void *vStr = v;
+        if (void *vIsKind = calls.lookup(v, "isKindOfClass:")) {
+            if (!reinterpret_cast<IsKindFn>(vIsKind)(v, calls.selector("isKindOfClass:"), nsStrCls)) {
+                vStr = calls.callObject(v, "description");
+            }
+        }
+        if (vStr) {
+            calls.callObjects(out, "setObject:forKey:", vStr, k);
+        }
+    }
+    return out;
+}
+
+void *MakeGuestHttpResponse(GuestSceneCalls &calls, void *urlObj, int32_t statusCode, const std::string &headersJson, bool bodyIsGzip)
+{
+    void *respCls = calls.getClass("NSHTTPURLResponse");
+    if (!respCls || !urlObj) return nullptr;
+    void *alloc = calls.callObject(respCls, "alloc");
+    if (!alloc) return nullptr;
+    void *imp = calls.lookup(alloc, "initWithURL:statusCode:HTTPVersion:headerFields:");
+    if (!imp) return nullptr;
+    void *ver = Utf8ToGuestString(calls, "HTTP/1.1");
+    void *hdrs = ParseHeadersJsonToDict(calls, headersJson, bodyIsGzip);
+    using InitFn = void *(*)(void *, void *, void *, int64_t, void *, void *);
+    void *resp = reinterpret_cast<InitFn>(imp)(
+        alloc, calls.selector("initWithURL:statusCode:HTTPVersion:headerFields:"),
+        urlObj, static_cast<int64_t>(statusCode), ver, hdrs);
+    if (resp) calls.callObject(resp, "autorelease");
+    return resp;
+}
+
+void *MakeGuestUrlError(GuestSceneCalls &calls, int32_t code, const std::string &msg)
+{
+    void *errCls = calls.getClass("NSError");
+    if (!errCls) return nullptr;
+    void *domain = Utf8ToGuestString(calls, "NSURLErrorDomain");
+    void *dictCls = calls.getClass("NSDictionary");
+    void *key = Utf8ToGuestString(calls, "NSLocalizedDescription");
+    void *val = Utf8ToGuestString(calls, msg.empty() ? "Network request failed" : msg.c_str());
+    void *userInfo = (dictCls && key && val)
+        ? calls.callObjects(dictCls, "dictionaryWithObject:forKey:", val, key)
+        : nullptr;
+    void *imp = calls.lookup(errCls, "errorWithDomain:code:userInfo:");
+    if (!imp) return nullptr;
+    using ErrFn = void *(*)(void *, void *, void *, int64_t, void *);
+    return reinterpret_cast<ErrFn>(imp)(
+        errCls, calls.selector("errorWithDomain:code:userInfo:"),
+        domain, static_cast<int64_t>(code), userInfo);
+}
+
+bool GuestRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
+{
+    if (!obj || !selName) return false;
+    void *imp = calls.lookup(obj, "respondsToSelector:");
+    if (!imp) return false;
+    using Fn = bool (*)(void *, void *, void *);
+    return reinterpret_cast<Fn>(imp)(obj, calls.selector("respondsToSelector:"), calls.selector(selName));
+}
+
+} // namespace
+
+void ResetUrlSessionKit()
+{
+    std::lock_guard<std::mutex> lock(gHttpMutex);
+    gInstalled = false;
+    gOrigDataTaskReq = nullptr;
+    gOrigDataTaskReqCb = nullptr;
+    gOrigDataTaskUrl = nullptr;
+    gOrigDataTaskUrlCb = nullptr;
+    gOrigUploadTaskReqData = nullptr;
+    gOrigUploadTaskReqDataCb = nullptr;
+    gOrigTaskResumeByCls.clear();
+    gOrigTaskCancelByCls.clear();
+    gOrigTaskResponseByCls.clear();
+    gOrigTaskErrorByCls.clear();
+    gOrigTaskStateByCls.clear();
+    gTaskResponseByPtr.clear();
+    gTaskErrorByPtr.clear();
+    gTaskStateByPtr.clear();
+    gReqIdByTaskPtr.clear();
+    gLiveTasks.clear();
+    gPendingReqs.clear();
+    gPendingResps.clear();
+}
+
+bool InstallUrlSessionKit(GuestSceneCalls &calls)
+{
+    if (gInstalled) return false;
+    void *sessCls = calls.getClass("NSURLSession");
+    if (!sessCls) return false;
+    gDispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
+    gOrigDataTaskReq = SwizzleInstanceMethod(calls, sessCls,
+        "dataTaskWithRequest:", reinterpret_cast<void *>(HookDataTaskReq));
+    gOrigDataTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
+        "dataTaskWithRequest:completionHandler:", reinterpret_cast<void *>(HookDataTaskReqCb));
+    gOrigDataTaskUrl = SwizzleInstanceMethod(calls, sessCls,
+        "dataTaskWithURL:", reinterpret_cast<void *>(HookDataTaskUrl));
+    gOrigDataTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
+        "dataTaskWithURL:completionHandler:", reinterpret_cast<void *>(HookDataTaskUrlCb));
+    gOrigUploadTaskReqData = SwizzleInstanceMethod(calls, sessCls,
+        "uploadTaskWithRequest:fromData:", reinterpret_cast<void *>(HookUploadTaskReqData));
+    gOrigUploadTaskReqDataCb = SwizzleInstanceMethod(calls, sessCls,
+        "uploadTaskWithRequest:fromData:completionHandler:", reinterpret_cast<void *>(HookUploadTaskReqDataCb));
+    gInstalled = true;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+        "Installed NSURLSession -> HarmonyOS NetworkKit bridge");
+    return true;
+}
+
+bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
+{
+    std::deque<PendingHttpResponse> resps;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        if (gPendingResps.empty()) return false;
+        resps.swap(gPendingResps);
+    }
+    bool delivered = false;
+    for (const auto &resp : resps) {
+        LiveUrlTask live;
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            auto it = gLiveTasks.find(resp.requestId);
+            if (it != gLiveTasks.end()) {
+                live = it->second;
+                gReqIdByTaskPtr.erase(live.task);
+                gLiveTasks.erase(it);
+                found = true;
+            }
+        }
+        if (!found) continue;
+
+        void *urlObj = live.request ? calls.callObject(live.request, "URL") : nullptr;
+        const bool bodyIsGzip = resp.body.size() >= 2 && resp.body[0] == 0x1f && resp.body[1] == 0x8b;
+        void *nsResp = (resp.errorCode == 0)
+            ? MakeGuestHttpResponse(calls, urlObj, resp.statusCode, resp.headersJson, bodyIsGzip)
+            : nullptr;
+        void *nsData = (resp.errorCode == 0)
+            ? MakeGuestNSData(calls, resp.body)
+            : nullptr;
+        void *nsErr = (resp.errorCode != 0)
+            ? MakeGuestUrlError(calls, resp.errorCode, resp.errorMsg)
+            : nullptr;
+
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+            "HTTP deliver id=%{public}llu status=%{public}d bytes=%{public}zu err=%{public}d cb=%{public}d",
+            static_cast<unsigned long long>(resp.requestId),
+            resp.statusCode, resp.body.size(), resp.errorCode,
+            live.completionBlock ? 1 : 0);
+        EmitRespTraceLog(resp);
+
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gTaskResponseByPtr[live.task] = nsResp;
+            gTaskErrorByPtr[live.task] = nsErr;
+            gTaskStateByPtr[live.task] = 3; // Completed
+        }
+
+        if (live.completionBlock) {
+            auto *lit = reinterpret_cast<GuestBlockLiteral *>(live.completionBlock);
+            const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
+            if (fnAddr) {
+                using CbFn = void (*)(void *, void *, void *, void *);
+                reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, nsData, nsResp, nsErr);
+            }
+            ReleaseGuestBlock(live.completionBlock);
+        } else if (live.session) {
+            void *del = calls.callObject(live.session, "delegate");
+            if (del) {
+                if (resp.errorCode == 0) {
+                    if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
+                        void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
+                        if (imp) {
+                            using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
+                            reinterpret_cast<RecvRespFn>(imp)(
+                                del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
+                                live.session, live.task, nsResp, &gDispositionBlock);
+                        }
+                    }
+                    if (nsData && !resp.body.empty() &&
+                        GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveData:")) {
+                        calls.callObjects(del, "URLSession:dataTask:didReceiveData:",
+                            live.session, live.task, nsData);
+                    }
+                    if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
+                        calls.callObjects(del, "URLSession:task:didCompleteWithError:",
+                            live.session, live.task, nullptr);
+                    }
+                } else {
+                    if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
+                        calls.callObjects(del, "URLSession:task:didCompleteWithError:",
+                            live.session, live.task, nsErr);
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gTaskResponseByPtr.erase(live.task);
+            gTaskErrorByPtr.erase(live.task);
+            gTaskStateByPtr.erase(live.task);
+        }
+
+        ReleaseGuestObj(calls, live.uploadData);
+        ReleaseGuestObj(calls, live.request);
+        ReleaseGuestObj(calls, live.task);
+        ReleaseGuestObj(calls, live.session);
+        delivered = true;
+    }
+    if (delivered) {
+        auto &session = CurrentSession();
+        session.sceneNeedsFrame.store(true, std::memory_order_release);
+        hm_frame_schedule_arm_settle(session.frameSchedule);
+    }
+    return delivered;
+}
+
+} // namespace hm::probe::kits
+
+extern "C" size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capacity)
+{
+    if (!outJson || capacity < 4) return 0;
+    outJson[0] = '\0';
+    std::vector<hm::probe::kits::PendingHttpRequest> batch;
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
+        if (hm::probe::kits::gPendingReqs.empty()) return 0;
+        size_t approxSize = 2;
+        auto it = hm::probe::kits::gPendingReqs.begin();
+        while (it != hm::probe::kits::gPendingReqs.end() && batch.size() < 8) {
+            if (handle != 0 && it->handle != 0 && it->handle != handle) {
+                ++it;
+                continue;
+            }
+            const size_t est = it->url.size() + (it->body.size() * 4) / 3 + 512;
+            if (!batch.empty() && approxSize + est + 64 >= capacity) break;
+            approxSize += est;
+            batch.push_back(std::move(*it));
+            it = hm::probe::kits::gPendingReqs.erase(it);
+        }
+    }
+    if (batch.empty()) return 0;
+    std::string json = "[";
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const auto &r = batch[i];
+        if (i > 0) json.push_back(',');
+        json += "{\"id\":" + std::to_string(r.requestId) +
+            ",\"url\":\"" + hm::probe::kits::EscapeJson(r.url) +
+            "\",\"method\":\"" + hm::probe::kits::EscapeJson(r.method) +
+            "\",\"timeoutMs\":" + std::to_string(r.timeoutMs) +
+            ",\"bodyBase64\":\"" + hm::probe::kits::Base64Encode(r.body) +
+            "\",\"headers\":[";
+        for (size_t h = 0; h < r.headers.size(); ++h) {
+            if (h > 0) json.push_back(',');
+            json += "[\"" + hm::probe::kits::EscapeJson(r.headers[h].first) +
+                "\",\"" + hm::probe::kits::EscapeJson(r.headers[h].second) + "\"]";
+        }
+        json += "]}";
+    }
+    json.push_back(']');
+    if (json.size() >= capacity) {
+        // Too large for caller buffer; fail-safe empty.
+        return 0;
+    }
+    std::memcpy(outJson, json.data(), json.size() + 1);
+    return json.size();
+}
+
+extern "C" bool hm_urlsession_post_response(
+    uint64_t,
+    uint64_t requestId,
+    int32_t statusCode,
+    const char *headersJson,
+    const uint8_t *body,
+    size_t bodyLen,
+    int32_t errorCode,
+    const char *errorMsg)
+{
+    hm::probe::kits::PendingHttpResponse resp;
+    resp.requestId = requestId;
+    resp.statusCode = statusCode;
+    if (headersJson) resp.headersJson = headersJson;
+    if (body && bodyLen > 0) resp.body.assign(body, body + bodyLen);
+    resp.errorCode = errorCode;
+    if (errorMsg) resp.errorMsg = errorMsg;
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
+        hm::probe::kits::gPendingResps.push_back(std::move(resp));
+    }
+    hm::probe::kits::WakeGuestScene();
+    return true;
+}
+#else
+namespace hm::probe::kits {
+void ResetUrlSessionKit() {}
+bool InstallUrlSessionKit(GuestSceneCalls &) { return false; }
+bool DispatchUrlSessionEvents(GuestSceneCalls &) { return false; }
+}
+extern "C" size_t hm_urlsession_poll_requests(uint64_t, char *outJson, size_t)
+{
+    if (outJson) outJson[0] = '\0';
+    return 0;
+}
+extern "C" bool hm_urlsession_post_response(uint64_t, uint64_t, int32_t, const char *, const uint8_t *, size_t, int32_t, const char *)
+{
+    return false;
+}
+#endif

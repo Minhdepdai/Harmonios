@@ -8,6 +8,7 @@ import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { uiMaterial, window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
+import { http } from '@kit.NetworkKit';
 import inputMethod from '@ohos.inputMethod';
 import { BenchmarkTrace } from '../BenchmarkTrace';
 import { loadRuntime, loadRuntimeSession, RuntimeExports, GuestTargetDescriptor } from 'libhm_load_probe___HM_MODULE_NAME__.so';
@@ -30,6 +31,15 @@ interface DocPickerReq {
   id: number;
   multiple: boolean;
   dataRoot: string;
+}
+
+interface GuestHttpReq {
+  id: number;
+  url: string;
+  method: string;
+  timeoutMs: number;
+  bodyBase64: string;
+  headers: Array<Array<string>>;
 }
 
 interface ShareItemPayload {
@@ -380,11 +390,11 @@ struct HostWebViewItem {
   }
 
   build() {
-    Web({ src: '', controller: this.item.controller })
+    Web({ src: 'about:blank', controller: this.item.controller })
       .position({ x: this.item.x, y: this.item.y })
       .width(Math.max(1, this.item.w))
       .height(Math.max(1, this.item.h))
-      .visibility(this.hostVisible && this.item.visible ? Visibility.Visible : Visibility.None)
+      .visibility(this.hostVisible && this.item.visible ? Visibility.Visible : Visibility.Hidden)
       .hitTestBehavior(this.hostVisible && this.item.visible ? HitTestMode.Default : HitTestMode.None)
       .javaScriptAccess(true)
       .domStorageAccess(true)
@@ -407,11 +417,9 @@ struct HostWebViewItem {
       })
       .onControllerAttached(() => {
         this.item.attached = true;
-        if (this.item.w >= 2 && this.item.h >= 2) {
-          const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
-          for (const cmd of queued) {
-            this.onExecuteCommand(this.item, cmd);
-          }
+        const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
+        for (const cmd of queued) {
+          this.onExecuteCommand(this.item, cmd);
         }
       })
       .onPageBegin((event: OnPageBeginEvent) => {
@@ -836,7 +844,7 @@ struct AppRunner {
   }
 
   private executeWebViewCommand(item: HostWebViewOverlay, cmd: WebViewCommand): void {
-    if (!item.attached || item.w < 2 || item.h < 2) {
+    if (!item.attached) {
       item.pendingCommands.push(cmd);
       return;
     }
@@ -1104,7 +1112,89 @@ struct AppRunner {
     });
   }
 
+  private pollHttpRequests(): void {
+    if (this.managedHandle <= 0 || !this.runtime || !this.runtime.pollGuestSessionHttpRequests || !this.runtime.postGuestSessionHttpResponse) {
+      return;
+    }
+    let raw = '';
+    try {
+      raw = this.runtime.pollGuestSessionHttpRequests(this.managedHandle);
+    } catch (_) {
+      return;
+    }
+    if (!raw || raw.length < 3) return;
+    let reqs: Array<GuestHttpReq> = [];
+    try {
+      reqs = JSON.parse(raw) as Array<GuestHttpReq>;
+    } catch (_) {
+      return;
+    }
+    const handle = this.managedHandle;
+    const b64 = new util.Base64Helper();
+    for (let i = 0; i < reqs.length; i++) {
+      const req = reqs[i];
+      const client = http.createHttp();
+      const hdrs: Record<string, string> = {};
+      if (req.headers) {
+        for (let h = 0; h < req.headers.length; h++) {
+          const pair = req.headers[h];
+          if (pair && pair.length >= 2 && pair[0]) {
+            const lk = pair[0].toLowerCase();
+            if (lk === 'content-length' || lk === 'host') continue;
+            hdrs[pair[0]] = pair[1] ?? '';
+          }
+        }
+      }
+      let methodEnum = http.RequestMethod.GET;
+      const m = (req.method || 'GET').toUpperCase();
+      if (m === 'POST') methodEnum = http.RequestMethod.POST;
+      else if (m === 'PUT') methodEnum = http.RequestMethod.PUT;
+      else if (m === 'DELETE') methodEnum = http.RequestMethod.DELETE;
+      else if (m === 'HEAD') methodEnum = http.RequestMethod.HEAD;
+      else if (m === 'OPTIONS') methodEnum = http.RequestMethod.OPTIONS;
+      let extraData: ArrayBuffer | undefined = undefined;
+      if (req.bodyBase64 && req.bodyBase64.length > 0) {
+        try {
+          const bytes = b64.decodeSync(req.bodyBase64);
+          extraData = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        } catch (_) {}
+      }
+      const timeout = req.timeoutMs > 1000 ? req.timeoutMs : 30000;
+      const opts: http.HttpRequestOptions = {
+        method: methodEnum,
+        header: hdrs,
+        extraData: extraData,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: timeout,
+        readTimeout: timeout
+      };
+      client.request(req.url, opts).then((resp: http.HttpResponse) => {
+        let outBuf = new ArrayBuffer(0);
+        if (resp.result instanceof ArrayBuffer) {
+          outBuf = resp.result;
+        } else if (typeof resp.result === 'string' && resp.result.length > 0) {
+          const enc = util.TextEncoder.create('utf-8').encodeInto(resp.result);
+          outBuf = enc.buffer.slice(enc.byteOffset, enc.byteOffset + enc.byteLength);
+        }
+        let hdrJson = '{}';
+        try {
+          if (resp.header) hdrJson = JSON.stringify(resp.header);
+        } catch (_) {}
+        this.runtime?.postGuestSessionHttpResponse?.(
+          handle, req.id, Number(resp.responseCode || 200), hdrJson, outBuf, 0, '');
+        try { client.destroy(); } catch (_) {}
+      }).catch((err: Object) => {
+        let msg = '';
+        try { msg = JSON.stringify(err); } catch (_) { msg = String(err); }
+        this.runtime?.postGuestSessionHttpResponse?.(
+          handle, req.id, 0, '{}', new ArrayBuffer(0), -1009, msg);
+        try { client.destroy(); } catch (_) {}
+      });
+    }
+  }
+
   private pollWebViews(): void {
+    this.pollHttpRequests();
     this.pollDocumentPicker();
     this.pollShare();
     if (this.managedHandle <= 0 || !this.runtime) return;
@@ -1166,7 +1256,7 @@ struct AppRunner {
       this.webViews = filtered;
     }
     for (const view of filtered) {
-      if (view.attached && view.w >= 2 && view.h >= 2 && view.pendingCommands.length > 0) {
+      if (view.attached && view.pendingCommands.length > 0) {
         const queued = view.pendingCommands.splice(0, view.pendingCommands.length);
         for (const q of queued) {
           this.executeWebViewCommand(view, q);

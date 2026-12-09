@@ -1,3 +1,38 @@
+### 2026-12-09 打通 Candy Crush Saga 网络/条款同意/主队列派发并进入第 1 关可玩（MRT-AL10）
+
+彻底定位并修复 Candy Crush Saga 1.322.0 点击 `Play` 后停留在主标题页的三重根因，在 MRT-AL10（`10.0.0.140:37269`）真机上跑通条款同意、服务端 RPC、关卡加载、进入第 1 关及触摸滑动三消全链路（`hmruntime-default-signed.hsp` SHA-256 `5408b3a410f3...`）：
+1. **`WKWebView` → ArkWeb 桥接修复（`native/platform/execution_probe/webkit_bridge.{h,cpp}`、`templates/apphost/.../AppRunner.ets`）**：
+   - 根因：King `PopupWebviewFacade` 的 `userContentController:didReceiveScriptMessage:` 对 `message.name` 做指针相等比较（`cmp x21, x22`）而非 `isEqualToString:`；此外 ArkTS 侧 `item.w < 2 || item.h < 2` 门控与 `Visibility.None` 阻断了预加载隐藏 `WKWebView` 的指令执行。
+   - 修复：在 `WebViewHandlerEntry` 中保留并原样返回 `addScriptMessageHandler:name:` 传入的客态 `NSString *nameObj` 指针；为 `HMBridgeScriptMessage` 补齐 `frameInfo`/`isMainFrame`；`SyncWebViewGeometries` 支持任意已挂载 `UIWindow`；`AppRunner.ets` 移除小尺寸门控并改用 `Visibility.Hidden` + `Web({ src: 'about:blank' })`。
+   - 真机验证：Terms of Use（`toupp.html`）弹窗正常弹出，点击 `ACCEPT` 成功触发 `ACCEPT_REGULATION` 并持久化；`Retrieve My Progress` 正常打开中文 King 账号页面。
+2. **通用 `NSURLSession` → HarmonyOS `@kit.NetworkKit` 桥接（`native/platform/execution_probe/kits/network/urlsession_kit.{h,cpp}`、`hmruntime/src/main/cpp/CMakeLists.txt`、`kit_bridges.cpp`、`scene_events.cpp`、`napi_init.cpp`、`Index.d.ts`、`AppRunner.ets`）**：
+   - 根因：客态 `CFNetwork`/`libnetwork.dylib` 因缺少 `mDNSResponder`/`necp` XPC 守护进程导致所有 HTTPS 请求卡死 60s（`netSockets=0`）。
+   - 修复：拦截 `NSURLSession` `dataTaskWithRequest:` / `dataTaskWithURL:` / `uploadTaskWithRequest:fromData:` 及 completionHandler 变体，动态 swizzle 具体 `NSURLSessionTask` 子类的 `resume`/`cancel`/`response`/`error`/`state`（通过 `SwizzleTaskSelectorOnce` + `LookupOrigTaskImpLocked` 避免多子类共享父类 `Method` 时二次 swizzle 引发自递归栈溢出死锁），经 NAPI 交由鸿蒙 `http.createHttp()` 发起真实 HTTPS 请求；若宿主机已自动解压 gzip 响应体，自动剥离 `content-encoding`/`content-length` 头后在客态主线程投递 completion block 或 `NSURLSessionDataDelegate`。
+   - 真机验证：`ClientApi`（`POST .../rpc/ClientApi`）返回 `HTTP 200`、Braze 返回 `HTTP 201`，CDN 成功下载关卡 JSON（`1_106496383.json` 等）。
+3. **`ATTrackingManager` 异步回调与 `libdispatch` 主队列排空（`native/platform/execution_probe/kits/foundation/foundation_kit.{h,cpp}`、`scene_events.cpp`）**：
+   - 根因：`usdk::AttConsent` 将合规完成回调 `dispatch_async` 到 `dispatch_get_main_queue()`，但 `CADisplayLink` 渲染循环期间 `CFRunLoop` 未排空主队列 Mach port，导致 `ComplianceHub::OnEnterGame` 永不完成。
+   - 修复：将 `ATTrackingManager.requestTrackingAuthorizationWithCompletionHandler:` 改为 `_Block_copy` 后在下一帧 `DispatchFoundationEvents` 异步回投 `status=2`（Denied），并在 `DispatchFoundationEvents` 周期调用 `_dispatch_main_queue_callback_4CF` 排空客态主队列。
+4. **真机与回归验收**：
+   - MRT-AL10 干净版 HSP（`5408b3a410f3...`）端到端复验：冷启动 → 主标题页 → 点击 `Play` → `Loading...` → 进入 Level 1（8×8 完整糖果棋盘、28 步、目标 40 颗蓝色糖果，原生 `1272×2860` OpenGL ES 3.2 渲染且状态栏隐藏）；实测触摸滑动交换蓝糖果成功三消，剩余步数 `28 → 27`、蓝色目标 `40 → 37`、雪人头像切换笑脸、顶部新糖果下落补齐，全程零崩溃。
+   - 回归检查：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
+### 2026-12-09 完善 Harmonios Inspector Network 面板（F12 风格）与 `NSURLSession` 实时网络遥测（MRT-AL10）
+
+为 `tools/inspector` 新增类浏览器 F12 DevTools 的 **Network** 抓包面板，并打通端到端真机实时网络采集链路（`hmruntime-default-signed.hsp` SHA-256 `81298d380ba1...`）：
+1. **运行时 `NSURLSession` → 鸿蒙 `NetworkKit` 桥接与 `HarmoniosNetTrace` 结构化遥测（`native/platform/execution_probe/kits/network/urlsession_kit.{h,cpp}`、`harmonios/src/main/cpp/napi_init.cpp`、`templates/apphost/.../AppRunner.ets`）**：
+   - 拦截 `NSURLSession`（`dataTaskWithRequest:`/`dataTaskWithURL:`/`uploadTaskWithRequest:fromData:` 及对应 completionHandler 变体）与任务具体子类 `resume`/`cancel`/`response`/`error`/`state`，经 NAPI 交由鸿蒙 `@kit.NetworkKit` (`http.createHttp()`) 发起真实 HTTPS 请求并回投 Delegate / completionHandler。
+   - 同步输出结构化 `HarmoniosNetTrace` JSON（请求/响应头、状态码、错误码、文本或 gzip/二进制十六进制预览），同时修复 `WKWebView` `WKScriptMessage.name` 指针复原、`Web({ src: 'about:blank' })` 与 `ATTrackingManager` 异步回调。
+2. **Inspector Rust 原生网络采集器（`tools/inspector/ext/harmonios-inspector-native/src/{parsers.rs,backend.rs,lib.rs}`）**：
+   - 将 `HarmoniosNet`、`HarmoniosNetTrace`、`HarmoniosWebKit`、`HarmoniosDNS` 纳入实时 `hilog` 流，自动合并请求与响应、计算耗时、推断 MIME 与资源类型（`xhr`/`doc`/`img`/`dns`），提供 `get_network_requests`、`clear_network_requests`、`set_network_recording` 三个原生接口。
+3. **浏览器 F12 风格 Network UI 与 `nsh-icon` 矢量图标迁移（`tools/inspector/src/components/NetworkTab.tsx`、`App.tsx`、`src/types.ts`、`src/icons.tsx`、`nsh.json`）**：
+   - 工具栏支持录制/暂停、清空、关键字搜索、类型过滤（`All`/`Fetch/XHR`/`Doc`/`DNS`/`Errors`）与 `Preserve log` 开关；
+   - 主表格展示 `Name`/`Status`/`Method`/`Type`/`Size`/`Time`/`Waterfall` 时间轴，底部状态栏实时统计请求数、传输体积、平均耗时与错误数；
+   - 点击任意请求展开右侧可调宽抽屉，含 `Headers`（General / Response Headers / Request Headers）、`Payload`、`Response`（自动 JSON 美化与二进制预览）、`Timing` 与 `Copy cURL`，并在 Demo Mode 提供完整演示数据；
+   - 通过 `nsh add` 引入 `nsh-icon` v0.2.4 与 `nsh-icon-lucide` v0.2.4，将 `src/icons.tsx` 中的全部 34 个手绘 Canvas 图标统一替换为 Lucide SVG 矢量图标。
+4. **验证证据**：
+   - `tools/inspector` 全套检查与测试：`RUSTC_WRAPPER="" nsh check && RUSTC_WRAPPER="" nsh test` **5 passed, 0 failed**（含 4 项 Rust `parsers::tests` 单元测试与 `App.test.tsx` 端到端 UI 交互验收）。
+   - MRT-AL10 真机实测：Candy Crush Saga 启动自动捕获 `HarmoniosNetTrace` 实时请求/响应 JSON（`POST https://candycrush-live.ext.p.midasplayer.cloud/rpc/ClientApi` 返回 `200 OK` 与完整响应头/JSON-RPC body，gzip 负载自动识别为 `reqBodyBinary: true` 十六进制预览；Terms of Use 与 King Account `WKWebView` 弹窗均正常加载与交互）。
+
 ### 2026-12-09 接入 HarmonyOS 原生 OpenGL ES（EGL + GLESv3）跑通 Candy Crush Saga 并对齐 iOS 状态栏显隐与颜色（MRT-AL10）
 
 对照华为 HarmonyOS NDK 官方 OpenGL ES 文档（`libEGL.so` + `libGLESv3.so`）完成硬件 OpenGL ES 桥接，并在 MRT-AL10（`10.0.0.140:37269`）上完成 Candy Crush Saga 1.322.0 与 iOS 状态栏同步验收（`hmruntime-default-signed.hsp` SHA-256 `89e4a57864fe...`）：

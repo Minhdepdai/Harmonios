@@ -3,6 +3,8 @@
 #include "webkit_bridge.h"
 #include "kits/document_picker/document_picker_kit.h"
 #include "kits/share/share_kit.h"
+#include "kits/network/urlsession_kit.h"
+#include "kits/foundation/foundation_kit.h"
 #include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
@@ -434,6 +436,8 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         {
             GuestSceneCalls calls;
             DispatchWebViewEvents(session, calls);
+            kits::DispatchUrlSessionEvents(calls);
+            kits::DispatchFoundationEvents(calls);
             kits::DispatchDocumentPickerEvents(calls);
             kits::DispatchShareEvents(calls);
             TickGuestDisplayLinks(session, calls);
@@ -1411,7 +1415,9 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     }
     const bool deliveredTouch = deferTouchToUpdateLink ? false : DispatchSceneTouches(*session, calls);
     const bool deliveredWeb = DispatchWebViewEvents(*session, calls);
-    const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredTouch;
+    const bool deliveredHttp = kits::DispatchUrlSessionEvents(calls);
+    const bool deliveredFoundation = kits::DispatchFoundationEvents(calls);
+    const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredHttp || deliveredFoundation || deliveredTouch;
     if (!guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
         if (!session->sceneActivatedPosted &&
             session->surface && session->surface->visible &&

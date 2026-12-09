@@ -13,6 +13,7 @@
 #include "kits/logging/logging_kit.h"
 #include "kits/motion/motion_kit.h"
 #include "kits/network/dns_kit.h"
+#include "kits/network/urlsession_kit.h"
 #include "kits/notifications/notifications_kit.h"
 #include "kits/opengles/opengles_kit.h"
 #include "kits/photos/photos_kit.h"
@@ -55,6 +56,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
         kits::ResetDocumentPickerKit();
         kits::ResetShareKit();
         kits::ResetDnsKit();
+        kits::ResetUrlSessionKit();
         kits::ResetSecurityKit();
     }
 
@@ -77,6 +79,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
     installedNow += kits::InstallShareKit(calls) ? 1 : 0;
     installedNow += kits::InstallDnsKit(calls) ? 1 : 0;
+    installedNow += kits::InstallUrlSessionKit(calls) ? 1 : 0;
     installedNow += kits::InstallSecurityKit(calls) ? 1 : 0;
 
     if (installedNow > 0) {

@@ -30,6 +30,11 @@ struct WebViewHostEvent {
     uint32_t flags = 0; // bit0=ok, bit1=canGoBack, bit2=canGoForward
 };
 
+struct WebViewHandlerEntry {
+    void *handler = nullptr; // guest-retained WKScriptMessageHandler
+    void *nameObj = nullptr; // guest-retained original NSString * passed to addScriptMessageHandler:name:
+};
+
 struct WebViewRecord {
     uint32_t id = 0;
     void *guestWebView = nullptr;
@@ -45,7 +50,7 @@ struct WebViewRecord {
     std::string url;
     std::string title;
     std::vector<std::string> handlerNames;
-    std::unordered_map<std::string, void *> handlers; // guest-retained WKScriptMessageHandler
+    std::unordered_map<std::string, WebViewHandlerEntry> handlers;
     std::vector<std::string> userScripts;
     std::vector<std::string> customSchemes;
 };
@@ -57,7 +62,7 @@ struct WebViewBridgeState {
     std::unordered_map<uint32_t, WebViewRecord> views;
     std::unordered_map<void *, uint32_t> viewIdByGuest;
     // Handlers & scripts registered on a WKUserContentController before initWithFrame:configuration:
-    std::unordered_map<void *, std::unordered_map<std::string, void *>> handlersByController;
+    std::unordered_map<void *, std::unordered_map<std::string, WebViewHandlerEntry>> handlersByController;
     std::unordered_map<void *, std::vector<std::string>> scriptsByController;
     // Custom URL schemes registered on a WKWebViewConfiguration before initWithFrame:configuration:
     std::unordered_map<void *, std::vector<std::string>> schemesByConfig;

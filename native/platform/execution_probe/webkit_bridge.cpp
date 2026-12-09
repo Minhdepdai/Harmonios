@@ -456,6 +456,8 @@ void SetAssoc(void *obj, const void *key, void *val, uintptr_t policy = 1 /* OBJ
 void *HMBridgeMsgBody(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kMsgBodyKey); }
 void *HMBridgeMsgName(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kMsgNameKey); }
 void *HMBridgeMsgWebView(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kMsgWebViewKey); }
+bool HMBridgeFrameInfoIsMainFrame(void *, void *) { GuestX18Guard g; return true; }
+void *HMBridgeMsgFrameInfo(void *self, void *) { GuestX18Guard g; return self; }
 
 void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
 {
@@ -477,6 +479,8 @@ void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
     addMethod(cls, calls.selector("body"), reinterpret_cast<void *>(&HMBridgeMsgBody), "@@:");
     addMethod(cls, calls.selector("name"), reinterpret_cast<void *>(&HMBridgeMsgName), "@@:");
     addMethod(cls, calls.selector("webView"), reinterpret_cast<void *>(&HMBridgeMsgWebView), "@@:");
+    addMethod(cls, calls.selector("frameInfo"), reinterpret_cast<void *>(&HMBridgeMsgFrameInfo), "@@:");
+    addMethod(cls, calls.selector("isMainFrame"), reinterpret_cast<void *>(&HMBridgeFrameInfoIsMainFrame), "B@:");
     regCls(cls);
     gWebKitHooks.scriptMessageClass = cls;
     return cls;
@@ -499,9 +503,9 @@ uint32_t EnsureWebViewRegistered(GuestSessionState &session, GuestSceneCalls &ca
     if (ucc) {
         const auto hit = bridge.handlersByController.find(ucc);
         if (hit != bridge.handlersByController.end()) {
-            for (const auto &[name, handler] : hit->second) {
+            for (const auto &[name, entry] : hit->second) {
                 rec.handlerNames.push_back(name);
-                rec.handlers[name] = handler;
+                rec.handlers[name] = entry;
             }
         }
         const auto sit = bridge.scriptsByController.find(ucc);
@@ -535,15 +539,18 @@ void HookAddScriptMessageHandler(void *self, void *sel, void *handler, void *nam
         auto &bridge = CurrentSession().webViewBridge;
         std::lock_guard<std::mutex> lock(bridge.mutex);
         GuestCFRetain(handler);
+        if (nameObj) GuestCFRetain(nameObj);
         auto &map = bridge.handlersByController[self];
-        if (auto old = map.find(name); old != map.end() && old->second) {
-            GuestCFRelease(old->second);
+        if (auto old = map.find(name); old != map.end()) {
+            if (old->second.handler) GuestCFRelease(old->second.handler);
+            if (old->second.nameObj) GuestCFRelease(old->second.nameObj);
         }
-        map[name] = handler;
+        const WebViewHandlerEntry entry {handler, nameObj};
+        map[name] = entry;
         // Also propagate to any already-registered WKWebView using this controller
         for (auto &[id, rec] : bridge.views) {
             if (rec.userContentController == self) {
-                rec.handlers[name] = handler;
+                rec.handlers[name] = entry;
                 if (std::find(rec.handlerNames.begin(), rec.handlerNames.end(), name) == rec.handlerNames.end()) {
                     rec.handlerNames.push_back(name);
                 }
@@ -568,14 +575,17 @@ void HookAddScriptMessageHandlerWorld(void *self, void *sel, void *handler, void
         auto &bridge = CurrentSession().webViewBridge;
         std::lock_guard<std::mutex> lock(bridge.mutex);
         GuestCFRetain(handler);
+        if (nameObj) GuestCFRetain(nameObj);
         auto &map = bridge.handlersByController[self];
-        if (auto old = map.find(name); old != map.end() && old->second) {
-            GuestCFRelease(old->second);
+        if (auto old = map.find(name); old != map.end()) {
+            if (old->second.handler) GuestCFRelease(old->second.handler);
+            if (old->second.nameObj) GuestCFRelease(old->second.nameObj);
         }
-        map[name] = handler;
+        const WebViewHandlerEntry entry {handler, nameObj};
+        map[name] = entry;
         for (auto &[id, rec] : bridge.views) {
             if (rec.userContentController == self) {
-                rec.handlers[name] = handler;
+                rec.handlers[name] = entry;
                 if (std::find(rec.handlerNames.begin(), rec.handlerNames.end(), name) == rec.handlerNames.end()) {
                     rec.handlerNames.push_back(name);
                 }
@@ -600,7 +610,8 @@ void HookRemoveScriptMessageHandler(void *self, void *sel, void *nameObj)
         if (it != bridge.handlersByController.end()) {
             auto hit = it->second.find(name);
             if (hit != it->second.end()) {
-                if (hit->second) GuestCFRelease(hit->second);
+                if (hit->second.handler) GuestCFRelease(hit->second.handler);
+                if (hit->second.nameObj) GuestCFRelease(hit->second.nameObj);
                 it->second.erase(hit);
             }
         }
@@ -956,6 +967,8 @@ void *HookWKWebViewLoadFileURL(void *self, void *, void *fileUrlObj, void *)
             it->second.isLoading = true;
         }
         bridge.hostCommands.push_back({id, 0, "loadUrl", url, ""});
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+            "loadFileURL id=%{public}u url=%{public}s", id, url.c_str());
     }
     return nullptr;
 }
@@ -979,8 +992,8 @@ void HookWKWebViewEvaluateJS(void *self, void *, void *scriptObj, void *completi
         bridge.hostCommands.push_back({id, evalId, "evalJs", script, ""});
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
-        "evaluateJavaScript id=%{public}u evalId=%{public}u len=%{public}zu",
-        id, evalId, script.size());
+        "evaluateJavaScript id=%{public}u evalId=%{public}u len=%{public}zu head=%{public}.140s",
+        id, evalId, script.size(), script.c_str());
 }
 
 void HookWKWebViewEvaluateJSInFrame(void *self, void *sel, void *scriptObj, void *, void *, void *completionBlock)
@@ -1249,7 +1262,7 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
     using AlphaFn = double (*)(void *, void *);
     for (const auto &[id, wv] : liveViews) {
         void *wvWindow = calls.callObject(wv, "window");
-        bool visible = (wvWindow != nullptr && wvWindow == window);
+        bool visible = (wvWindow != nullptr);
         for (void *cur = wv; visible && cur; cur = calls.callObject(cur, "superview")) {
             if (calls.callCount(cur, "isHidden")) { visible = false; break; }
             if (void *alphaImp = calls.lookup(cur, "alpha")) {
@@ -1264,7 +1277,7 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
             void *convImp = calls.lookup(wv, "convertRect:toView:");
             if (boundsImp && convImp) {
                 const CGRect b = reinterpret_cast<BoundsFn>(boundsImp)(wv, calls.selector("bounds"));
-                rect = reinterpret_cast<ConvertFn>(convImp)(wv, calls.selector("convertRect:toView:"), b, window);
+                rect = reinterpret_cast<ConvertFn>(convImp)(wv, calls.selector("convertRect:toView:"), b, wvWindow);
             }
             if (!std::isfinite(rect.x) || !std::isfinite(rect.y) ||
                 !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
@@ -1300,6 +1313,7 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
         void *wv = nullptr;
         void *ucc = nullptr;
         void *handler = nullptr;
+        void *handlerNameObj = nullptr;
         void *evalBlock = nullptr;
         {
             auto &bridge = session.webViewBridge;
@@ -1323,7 +1337,10 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
                     it->second.title = ev.arg1;
                 } else if (ev.type == "scriptMessage") {
                     auto hit = it->second.handlers.find(ev.arg1);
-                    if (hit != it->second.handlers.end()) handler = hit->second;
+                    if (hit != it->second.handlers.end()) {
+                        handler = hit->second.handler;
+                        handlerNameObj = hit->second.nameObj;
+                    }
                 }
             }
             if (ev.type == "evalResult" && ev.evalId != 0) {
@@ -1418,8 +1435,9 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
             void *msgCls = EnsureScriptMessageClass(calls);
             void *msg = msgCls ? calls.callObject(calls.callObject(msgCls, "alloc"), "init") : nullptr;
             if (msg) {
-                SetAssoc(msg, &kMsgBodyKey, ParseJsonToGuestObj(calls, ev.arg2));
-                SetAssoc(msg, &kMsgNameKey, Utf8ToGuestNSString(calls, ev.arg1));
+                void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+                SetAssoc(msg, &kMsgBodyKey, bodyObj);
+                SetAssoc(msg, &kMsgNameKey, handlerNameObj ? handlerNameObj : Utf8ToGuestNSString(calls, ev.arg1));
                 SetAssoc(msg, &kMsgWebViewKey, wv);
                 if (GuestRespondsTo(calls, handler, "userContentController:didReceiveScriptMessage:")) {
                     calls.callObjects(handler, "userContentController:didReceiveScriptMessage:", ucc, msg);

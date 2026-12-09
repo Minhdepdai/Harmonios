@@ -12,6 +12,10 @@ bool hm_docpicker_post_result(uint64_t handle, uint64_t requestId, bool cancelle
 size_t hm_share_poll_request(uint64_t handle, char *outJson, size_t capacity);
 bool hm_share_post_result(uint64_t handle, uint64_t requestId, bool completed);
 bool hm_share_post_open_url(uint64_t handle, const char *url);
+size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capacity);
+bool hm_urlsession_post_response(
+    uint64_t handle, uint64_t requestId, int32_t statusCode, const char *headersJson,
+    const uint8_t *body, size_t bodyLen, int32_t errorCode, const char *errorMsg);
 }
 #include <hilog/log.h>
 #include <memory>
@@ -1029,6 +1033,43 @@ napi_value GuestOpenUrl(napi_env env, napi_callback_info info) {
     napi_get_boolean(env, hm_share_post_open_url(handle, url.c_str()), &result);
     return result;
 }
+napi_value GuestHttpPoll(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1]; uint64_t handle = 0;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1 || !ReadGuestHandle(env, args[0], handle)) {
+        napi_throw_type_error(env, nullptr, "Expected guest handle");
+        return nullptr;
+    }
+    std::vector<char> buf(256 * 1024, '\0');
+    hm_urlsession_poll_requests(handle, buf.data(), buf.size());
+    return Text(env, buf.data());
+}
+napi_value GuestHttpResponse(napi_env env, napi_callback_info info) {
+    size_t argc = 7; napi_value args[7], result; uint64_t handle = 0;
+    int64_t reqId = 0; int32_t statusCode = 0; std::string headersJson;
+    int32_t errorCode = 0; std::string errorMsg;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 7 || !ReadGuestHandle(env, args[0], handle) ||
+        napi_get_value_int64(env, args[1], &reqId) != napi_ok ||
+        napi_get_value_int32(env, args[2], &statusCode) != napi_ok ||
+        !ReadString(env, args[3], headersJson) ||
+        napi_get_value_int32(env, args[5], &errorCode) != napi_ok ||
+        !ReadString(env, args[6], errorMsg)) {
+        napi_throw_type_error(env, nullptr, "Expected handle, reqId, status, headersJson, bodyBuf, errCode, errMsg");
+        return nullptr;
+    }
+    void *bodyData = nullptr;
+    size_t bodyLen = 0;
+    bool isBuf = false;
+    if (napi_is_arraybuffer(env, args[4], &isBuf) == napi_ok && isBuf) {
+        napi_get_arraybuffer_info(env, args[4], &bodyData, &bodyLen);
+    }
+    const bool ok = hm_urlsession_post_response(
+        handle, static_cast<uint64_t>(reqId), statusCode, headersJson.c_str(),
+        reinterpret_cast<const uint8_t *>(bodyData), bodyLen, errorCode, errorMsg.c_str());
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
 
 // Liquid Glass switch (host Settings tab). Default OFF; applies to the
 // guest render path on the next frame without restarting the guest.
@@ -1070,6 +1111,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"pollGuestSessionShare",nullptr,GuestSharePoll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionShareResult",nullptr,GuestShareResult,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionOpenUrl",nullptr,GuestOpenUrl,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"pollGuestSessionHttpRequests",nullptr,GuestHttpPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"postGuestSessionHttpResponse",nullptr,GuestHttpResponse,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},

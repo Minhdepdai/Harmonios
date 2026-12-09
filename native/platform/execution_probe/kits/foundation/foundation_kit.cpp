@@ -772,16 +772,46 @@ void *HookEnumeratorAtURL(
     return nullptr;
 }
 
+static std::mutex gAttMutex;
+static std::vector<void *> gPendingAttHandlers;
+
+void *CopyAttBlock(void *block)
+{
+    if (!block) return nullptr;
+    using CopyFn = void *(*)(const void *);
+    static CopyFn blockCopy = nullptr;
+    if (!blockCopy) {
+        blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("__Block_copy"));
+        if (!blockCopy) blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("_Block_copy"));
+    }
+    return blockCopy ? blockCopy(block) : block;
+}
+
+void ReleaseAttBlock(void *block)
+{
+    if (!block) return;
+    using RelFn = void (*)(const void *);
+    static RelFn blockRel = nullptr;
+    if (!blockRel) {
+        blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("__Block_release"));
+        if (!blockRel) blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("_Block_release"));
+    }
+    if (blockRel) blockRel(block);
+}
+
 int64_t HookAttTrackingStatus(void *, void *)
 {
-    GuestX18Guard guard;
     return 2; // ATTrackingManagerAuthorizationStatusDenied
 }
 
 void HookAttRequestTracking(void *, void *, void *handler)
 {
     GuestX18Guard guard;
-    if (handler) InvokeBlockInt64(handler, 2);
+    if (handler) {
+        void *copied = CopyAttBlock(handler);
+        std::lock_guard<std::mutex> lock(gAttMutex);
+        gPendingAttHandlers.push_back(copied);
+    }
 }
 
 } // namespace
@@ -793,6 +823,10 @@ void ResetFoundationKit()
     gProvisioningInstalled = false;
     gFileManagerDirUrlInstalled = false;
     gAttInstalled = false;
+    {
+        std::lock_guard<std::mutex> lock(gAttMutex);
+        gPendingAttHandlers.clear();
+    }
     gOrigContentsOfDirAtUrl = nullptr;
     gOrigEnumeratorAtUrl = nullptr;
     std::lock_guard<std::recursive_mutex> lock(gUserDefaultsMutex);
@@ -875,6 +909,47 @@ int InstallFoundationKit(GuestSceneCalls &calls)
         gProvisioningInstalled = true;
     }
     return installed;
+}
+
+bool DispatchFoundationEvents(GuestSceneCalls &)
+{
+    bool delivered = false;
+    std::vector<void *> handlers;
+    {
+        std::lock_guard<std::mutex> lock(gAttMutex);
+        if (!gPendingAttHandlers.empty()) {
+            handlers.swap(gPendingAttHandlers);
+        }
+    }
+    for (void *h : handlers) {
+        InvokeBlockInt64(h, 2);
+        ReleaseAttBlock(h);
+        delivered = true;
+    }
+    // Drain libdispatch main queue in case CFRunLoop did not service the main-queue Mach port.
+    using MainQDrainFn = void (*)(void *);
+    static MainQDrainFn drainFn = nullptr;
+    static bool drainLookedUp = false;
+    if (!drainLookedUp) {
+        drainLookedUp = true;
+        using DlsymFn = void *(*)(void *, const char *);
+        if (auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
+            void *sym = dlsymFn(reinterpret_cast<void *>(static_cast<intptr_t>(-2)),
+                "_dispatch_main_queue_callback_4CF");
+            if (sym) {
+                drainFn = reinterpret_cast<MainQDrainFn>(
+                    hm_pac_strip_instruction(reinterpret_cast<uint64_t>(sym)));
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosATT",
+                    "Resolved _dispatch_main_queue_callback_4CF=%{public}p", reinterpret_cast<void *>(drainFn));
+            }
+        }
+    }
+    if (drainFn) {
+        uint64_t dummyMsg[8] {};
+        SyncCurrentGuestX18();
+        drainFn(dummyMsg);
+    }
+    return delivered;
 }
 
 } // namespace hm::probe::kits
