@@ -156,10 +156,12 @@ bool SceneIdleStackMatches(const State &state)
         }
         // Fallback CoreFoundation __CFRunLoopRun / __CFRunLoopServiceMachPort
         // idle ranges (covers both raw caches and on-device IPSW-generated caches).
+        // Do NOT match libsystem_kernel (0xb7ef0000..0xb7f00000) here: every
+        // mach_msg call in the process has lr inside libsystem_kernel, which
+        // would hijack the main thread mid-call while holding os_unfair_lock
+        // (e.g. CFBundle/CoreAnimation) and trigger __os_unfair_lock_recursive_abort.
         if ((offset >= 6508144ULL && offset < 6515028ULL) ||
-            (offset >= 6571040ULL && offset < 6571920ULL) ||
-            (offset >= 0xb7ef0000ULL && offset <= 0xb7f00000ULL) ||
-            (offset >= 0x2eaf0000ULL && offset <= 0x2eb20000ULL)) {
+            (offset >= 6571040ULL && offset < 6571920ULL)) {
             return true;
         }
         // For retries: match CoreFoundation CFRunLoop and libdispatch main-queue idle wait ranges
