@@ -129,6 +129,7 @@ interface ManagedGuestStateSnapshot {
   crashExceptionReason?: string;
   statusBarHidden?: number;
   statusBarStyle?: number;
+  glesActive?: boolean;
 }
 
 interface StagingMarker {
@@ -473,6 +474,7 @@ struct AppRunner {
   @State splashSpec: SplashSpec | null = null;
   @State webViews: HostWebViewOverlay[] = [];
   @State appBundleDir: string = '';
+  @State glesActive: boolean = false;
 
   private splashImages: Map<string, image.PixelMap> = new Map<string, image.PixelMap>();
 
@@ -483,6 +485,11 @@ struct AppRunner {
   @LocalStorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
 
   private renderController: GuestSurfaceController = new GuestSurfaceController(() => this.attachRenderSurface());
+  private glesController: GuestSurfaceController = new GuestSurfaceController(() => this.attachGlesSurface(true));
+  private glesSurfaceReady: boolean = false;
+  private glesSurfaceId: string = '';
+  private glesSurfaceWidth: number = 0;
+  private glesSurfaceHeight: number = 0;
   private surfaceReady: boolean = false;
   private surfaceId: string = '';
   private surfaceWidth: number = 0;
@@ -712,6 +719,13 @@ struct AppRunner {
     try {
       const snapshot = JSON.parse(rawState) as ManagedGuestStateSnapshot;
       this.syncGuestStatusBar(snapshot.statusBarHidden, snapshot.statusBarStyle);
+      const nextGles = Boolean(snapshot.glesActive);
+      if (nextGles !== this.glesActive) {
+        this.glesActive = nextGles;
+        if (nextGles && !this.frameVisible) {
+          this.frameVisible = true;
+        }
+      }
       if (snapshot.finished && !snapshot.stopRequested) {
         this.handleGuestCrash(rawState, snapshot);
       }
@@ -1756,6 +1770,42 @@ struct AppRunner {
     }
   }
 
+  private attachGlesSurface(force: boolean = false): void {
+    if (!this.glesSurfaceReady || this.managedHandle <= 0) return;
+    try {
+      const surfaceId = this.glesController.getXComponentSurfaceId();
+      const rect = this.glesController.getXComponentSurfaceRect();
+      const width = Math.round(rect.surfaceWidth);
+      const height = Math.round(rect.surfaceHeight);
+      if (!surfaceId || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      if (!force && surfaceId === this.glesSurfaceId && width === this.glesSurfaceWidth && height === this.glesSurfaceHeight) return;
+      const runtime = this.ensureRuntime();
+      if (runtime.attachGuestGlesSurface) {
+        const ok = runtime.attachGuestGlesSurface(this.managedHandle, surfaceId, width, height);
+        hilog.info(0x484d, 'AppRunner', 'attachGlesSurface: ok=%{public}d (%{public}d x %{public}d)', ok ? 1 : 0, width, height);
+        if (ok) {
+          this.glesSurfaceId = surfaceId;
+          this.glesSurfaceWidth = width;
+          this.glesSurfaceHeight = height;
+        }
+      }
+    } catch (e) {
+      hilog.error(0x484d, 'AppRunner', 'attachGlesSurface error: %{public}s', String(e));
+    }
+  }
+
+  private detachGlesSurface(): void {
+    this.glesSurfaceReady = false;
+    this.glesSurfaceId = '';
+    this.glesSurfaceWidth = 0;
+    this.glesSurfaceHeight = 0;
+    try {
+      if (this.managedHandle > 0 && this.runtime?.detachGuestGlesSurface) {
+        this.runtime.detachGuestGlesSurface(this.managedHandle);
+      }
+    } catch (_) {}
+  }
+
   private detachRenderSurface(): void {
     this.surfaceReady = false;
     this.surfaceId = '';
@@ -1801,6 +1851,20 @@ struct AppRunner {
             }
           }
         })
+      if (this.glesActive) {
+        XComponent({
+          type: XComponentType.SURFACE,
+          controller: this.glesController
+        })
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .onLoad(() => {
+            this.glesSurfaceReady = true;
+            this.attachGlesSurface(true);
+          })
+          .onDestroy(() => this.detachGlesSurface())
+      }
       ForEach(this.webViews, (item: HostWebViewOverlay) => {
         HostWebViewItem({
           item: item,

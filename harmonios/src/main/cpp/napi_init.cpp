@@ -16,6 +16,8 @@ size_t hm_urlsession_poll_requests(uint64_t handle, char *outJson, size_t capaci
 bool hm_urlsession_post_response(
     uint64_t handle, uint64_t requestId, int32_t statusCode, const char *headersJson,
     const uint8_t *body, size_t bodyLen, int32_t errorCode, const char *errorMsg);
+bool hm_gles_attach_surface(uint64_t handle, const char *surfaceId, uint32_t width, uint32_t height);
+void hm_gles_detach_surface(uint64_t handle);
 }
 #include <hilog/log.h>
 #include <memory>
@@ -1071,6 +1073,40 @@ napi_value GuestHttpResponse(napi_env env, napi_callback_info info) {
     return result;
 }
 
+napi_value GuestGlesSurfaceAttach(napi_env env, napi_callback_info info) {
+    size_t argc = 4; napi_value args[4];
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 4) {
+        napi_throw_type_error(env, nullptr, "Expected handle, surfaceId, width, height");
+        return nullptr;
+    }
+    int64_t handle = 0;
+    std::string surfaceId;
+    uint32_t width = 0, height = 0;
+    if (napi_get_value_int64(env, args[0], &handle) != napi_ok ||
+        !ReadString(env, args[1], surfaceId) ||
+        napi_get_value_uint32(env, args[2], &width) != napi_ok ||
+        napi_get_value_uint32(env, args[3], &height) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "Invalid GLES surface arguments");
+        return nullptr;
+    }
+    const bool ok = hm_gles_attach_surface(static_cast<uint64_t>(handle), surfaceId.c_str(), width, height);
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+napi_value GuestGlesSurfaceDetach(napi_env env, napi_callback_info info) {
+    size_t argc = 1; napi_value args[1];
+    int64_t handle = 0;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc >= 1) {
+        napi_get_value_int64(env, args[0], &handle);
+    }
+    hm_gles_detach_surface(static_cast<uint64_t>(handle));
+    napi_value result;
+    napi_get_undefined(env, &result);
+    return result;
+}
+
 // Liquid Glass switch (host Settings tab). Default OFF; applies to the
 // guest render path on the next frame without restarting the guest.
 napi_value SetLiquidGlassEnabled(napi_env env,napi_callback_info info) {
@@ -1113,6 +1149,8 @@ napi_value Init(napi_env env, napi_value exports)
         {"postGuestSessionOpenUrl",nullptr,GuestOpenUrl,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"pollGuestSessionHttpRequests",nullptr,GuestHttpPoll,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"postGuestSessionHttpResponse",nullptr,GuestHttpResponse,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"attachGuestGlesSurface",nullptr,GuestGlesSurfaceAttach,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"detachGuestGlesSurface",nullptr,GuestGlesSurfaceDetach,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},

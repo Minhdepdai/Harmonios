@@ -5,6 +5,7 @@
 #include "kits/share/share_kit.h"
 #include "kits/network/urlsession_kit.h"
 #include "kits/foundation/foundation_kit.h"
+#include "kits/opengles/opengles_kit.h"
 #include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface_state.h"
@@ -465,6 +466,14 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
         if (HasPendingPhaseTransitionTouch(session)) return;
         const auto remaining = hm_frame_schedule_advance_update(session.frameSchedule);
         if (remaining < 0 && !session.sceneNeedsFrame.load(std::memory_order_acquire)) return;
+        if (kits::IsOpenGLESDirectPresenting() &&
+            session.scenePaints.load(std::memory_order_relaxed) >= 16 &&
+            !session.guestSurfaceGeometryChanged.load(std::memory_order_acquire)) {
+            // OpenGL ES is presenting directly to its own hardware EGLWindowSurface;
+            // do not spend 2-5ms per frame repainting CoreAnimation/Vulkan underneath.
+            session.sceneNeedsFrame.store(false, std::memory_order_release);
+            return;
+        }
         session.sceneNeedsFrame.store(false, std::memory_order_release);
         // Paint at EVERY update while the countdown runs: the toggle
         // transition animates for ~0.3s and the user-facing frame rate is
@@ -1349,6 +1358,12 @@ void SceneBeforeWaiting(void *, uint64_t activity, void *info)
         std::lock_guard<std::mutex> lock(session->surface->mutex);
         if (!session->surface->visible || !session->surface->window) return;
     }
+    if (kits::IsOpenGLESDirectPresenting() &&
+            session->scenePaints.load(std::memory_order_relaxed) >= 16 &&
+            !session->guestSurfaceGeometryChanged.load(std::memory_order_acquire)) {
+        session->sceneNeedsFrame.store(false, std::memory_order_release);
+        return;
+    }
     session->sceneNeedsFrame.store(false, std::memory_order_release);
     session->scenePainting = true;
     if (!GuestSceneCalls{}.RefreshEstablishedWindow())
@@ -1639,10 +1654,22 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                     }
                 }
                 if (!recentlyPaintedByUpdateLink) {
-                    session->sceneNeedsFrame.store(false, std::memory_order_release);
-                    session->scenePainting = true;
-                    if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
-                    session->scenePainting = false;
+                    // When OpenGL ES is presenting directly to its own hardware EGLWindowSurface,
+                    // skip per-tick CoreAnimation/Vulkan repaints so the full 120Hz budget goes to
+                    // GLES. Still run an occasional lightweight refresh (~every 30 ticks) or on
+                    // explicit geometry change to keep WebView/statusBar metadata in sync.
+                    static thread_local uint32_t glesCaThrottle = 0;
+                    const bool glesDirect = hm::probe::kits::IsOpenGLESDirectPresenting();
+                    const bool allowCaPaint = !glesDirect ||
+                        session->guestSurfaceGeometryChanged.load(std::memory_order_acquire) ||
+                        (++glesCaThrottle >= 120);
+                    if (allowCaPaint) {
+                        glesCaThrottle = 0;
+                        session->sceneNeedsFrame.store(false, std::memory_order_release);
+                        session->scenePainting = true;
+                        if (!calls.RefreshEstablishedWindow()) session->scenePaintFailures.fetch_add(1, std::memory_order_relaxed);
+                        session->scenePainting = false;
+                    }
                 }
             }
         }

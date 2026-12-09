@@ -4,9 +4,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <dlfcn.h>
 #include <mutex>
+#include <native_window/external_window.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -46,6 +49,7 @@ constexpr EGLint EGL_DEPTH_SIZE = 0x3025;
 constexpr EGLint EGL_STENCIL_SIZE = 0x3026;
 constexpr EGLint EGL_SURFACE_TYPE = 0x3033;
 constexpr EGLint EGL_PBUFFER_BIT = 0x0001;
+constexpr EGLint EGL_WINDOW_BIT = 0x0004;
 constexpr EGLint EGL_RENDERABLE_TYPE = 0x3040;
 constexpr EGLint EGL_OPENGL_ES2_BIT = 0x0004;
 constexpr EGLint EGL_WIDTH = 0x3057;
@@ -59,6 +63,8 @@ constexpr GLenum GL_VENDOR = 0x1F00;
 constexpr GLenum GL_RENDERER = 0x1F01;
 constexpr GLenum GL_VERSION = 0x1F02;
 constexpr GLenum GL_FRAMEBUFFER = 0x8D40;
+constexpr GLenum GL_READ_FRAMEBUFFER = 0x8CA8;
+constexpr GLenum GL_DRAW_FRAMEBUFFER = 0x8CA9;
 constexpr GLenum GL_RENDERBUFFER = 0x8D41;
 constexpr GLenum GL_COLOR_ATTACHMENT0 = 0x8CE0;
 constexpr GLenum GL_DEPTH_ATTACHMENT = 0x8D00;
@@ -76,16 +82,40 @@ struct EGLApi {
     EGLBoolean (*bindAPI)(uint32_t) = nullptr;
     EGLBoolean (*chooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) = nullptr;
     EGLSurface (*createPbufferSurface)(EGLDisplay, EGLConfig, const EGLint *) = nullptr;
+    EGLSurface (*createWindowSurface)(EGLDisplay, EGLConfig, void *, const EGLint *) = nullptr;
     EGLContext (*createContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *) = nullptr;
     EGLBoolean (*makeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = nullptr;
+    EGLBoolean (*swapBuffers)(EGLDisplay, EGLSurface) = nullptr;
+    EGLBoolean (*swapInterval)(EGLDisplay, EGLint) = nullptr;
     EGLBoolean (*destroyContext)(EGLDisplay, EGLContext) = nullptr;
     EGLBoolean (*destroySurface)(EGLDisplay, EGLSurface) = nullptr;
     EGLint (*getError)() = nullptr;
     EGLDisplay display = nullptr;
     EGLConfig config = nullptr;
     EGLSurface dummySurface = nullptr;
+    EGLSurface windowSurface = nullptr;
+    EGLSurface currentSurface = nullptr;
+    EGLContext currentContext = nullptr;
+    OHNativeWindow *boundWindow = nullptr;
+    int32_t winWidth = 0;
+    int32_t winHeight = 0;
+    bool swapIntervalApplied = false;
     bool ready = false;
 };
+
+std::mutex gSurfaceMutex;
+OHNativeWindow *gPendingGlesWindow = nullptr;
+uint64_t gPendingSurfaceId = 0;
+int32_t gPendingWinW = 0;
+int32_t gPendingWinH = 0;
+bool gSurfaceDirty = false;
+std::atomic<bool> gGlesActive {false};
+std::atomic<bool> gGlesDirectPresenting {false};
+GLuint gLegacyGlkFbo = 0;
+uint64_t gFpsWindowStartNs = 0;
+uint64_t gFpsWindowFrames = 0;
+uint64_t gFpsDrawNsAcc = 0;
+uint64_t gFpsSwapNsAcc = 0;
 
 struct EaglContextState {
     uint64_t api = 2;
@@ -230,8 +260,12 @@ Fn_glBindFramebuffer gHost_glBindFramebuffer = nullptr;
 void Thunk_glBindFramebuffer(GLenum target, GLuint framebuffer)
 {
     GuestX18Guard guard;
-    if (target == GL_FRAMEBUFFER && framebuffer == 0 && gActiveScreenFbo != 0) {
-        framebuffer = gActiveScreenFbo;
+    if (target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER) {
+        if (framebuffer == 0 && gActiveScreenFbo != 0) {
+            framebuffer = gActiveScreenFbo;
+        } else if (gEgl.windowSurface != nullptr && gLegacyGlkFbo != 0 && framebuffer == gLegacyGlkFbo) {
+            framebuffer = 0;
+        }
     }
     if (gHost_glBindFramebuffer) gHost_glBindFramebuffer(target, framebuffer);
 }
@@ -540,8 +574,11 @@ bool InitHostEglAndGles()
     gEgl.bindAPI = reinterpret_cast<decltype(gEgl.bindAPI)>(dlsym(gEgl.lib, "eglBindAPI"));
     gEgl.chooseConfig = reinterpret_cast<decltype(gEgl.chooseConfig)>(dlsym(gEgl.lib, "eglChooseConfig"));
     gEgl.createPbufferSurface = reinterpret_cast<decltype(gEgl.createPbufferSurface)>(dlsym(gEgl.lib, "eglCreatePbufferSurface"));
+    gEgl.createWindowSurface = reinterpret_cast<decltype(gEgl.createWindowSurface)>(dlsym(gEgl.lib, "eglCreateWindowSurface"));
     gEgl.createContext = reinterpret_cast<decltype(gEgl.createContext)>(dlsym(gEgl.lib, "eglCreateContext"));
     gEgl.makeCurrent = reinterpret_cast<decltype(gEgl.makeCurrent)>(dlsym(gEgl.lib, "eglMakeCurrent"));
+    gEgl.swapBuffers = reinterpret_cast<decltype(gEgl.swapBuffers)>(dlsym(gEgl.lib, "eglSwapBuffers"));
+    gEgl.swapInterval = reinterpret_cast<decltype(gEgl.swapInterval)>(dlsym(gEgl.lib, "eglSwapInterval"));
     gEgl.destroyContext = reinterpret_cast<decltype(gEgl.destroyContext)>(dlsym(gEgl.lib, "eglDestroyContext"));
     gEgl.destroySurface = reinterpret_cast<decltype(gEgl.destroySurface)>(dlsym(gEgl.lib, "eglDestroySurface"));
     gEgl.getError = reinterpret_cast<decltype(gEgl.getError)>(dlsym(gEgl.lib, "eglGetError"));
@@ -558,7 +595,7 @@ bool InitHostEglAndGles()
     }
     if (gEgl.bindAPI) gEgl.bindAPI(EGL_OPENGL_ES_API);
     const EGLint cfgAttribs[] = {
-        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
@@ -571,7 +608,7 @@ bool InitHostEglAndGles()
     EGLint numCfg = 0;
     if (!gEgl.chooseConfig(gEgl.display, cfgAttribs, &gEgl.config, 1, &numCfg) || numCfg < 1) {
         const EGLint fallbackAttribs[] = {
-            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+            EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
             EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
             EGL_NONE
@@ -735,6 +772,7 @@ void EnsureGlkViewFbo(GlkViewState &st, int32_t wantW, int32_t wantH)
         return;
     }
     if (!st.fbo) gHost_glGenFramebuffers(1, &st.fbo);
+    gLegacyGlkFbo = st.fbo;
     if (!st.colorRb) gHost_glGenRenderbuffers(1, &st.colorRb);
     if (!st.depthStencilRb) gHost_glGenRenderbuffers(1, &st.depthStencilRb);
 
@@ -756,11 +794,69 @@ void EnsureGlkViewFbo(GlkViewState &st, int32_t wantW, int32_t wantH)
         st.fbo, wantW, wantH, status);
 }
 
+void SyncDirectEglSurfaceIfNeeded()
+{
+    if (!gEgl.ready || !gEgl.createWindowSurface) return;
+    OHNativeWindow *newWin = nullptr;
+    int32_t newW = 0, newH = 0;
+    {
+        std::lock_guard<std::mutex> lock(gSurfaceMutex);
+        if (!gSurfaceDirty) return;
+        newWin = gPendingGlesWindow;
+        gPendingGlesWindow = nullptr;
+        newW = gPendingWinW;
+        newH = gPendingWinH;
+        gSurfaceDirty = false;
+    }
+    if (gEgl.windowSurface) {
+        gEgl.makeCurrent(gEgl.display, nullptr, nullptr, nullptr);
+        gEgl.currentSurface = nullptr;
+        gEgl.currentContext = nullptr;
+        if (gEgl.destroySurface) gEgl.destroySurface(gEgl.display, gEgl.windowSurface);
+        gEgl.windowSurface = nullptr;
+        gEgl.swapIntervalApplied = false;
+    }
+    if (gEgl.boundWindow) {
+        OH_NativeWindow_CleanCache(gEgl.boundWindow);
+        OH_NativeWindow_DestroyNativeWindow(gEgl.boundWindow);
+        gEgl.boundWindow = nullptr;
+    }
+    gEgl.winWidth = 0;
+    gEgl.winHeight = 0;
+    if (newWin) {
+        EGLSurface surf = gEgl.createWindowSurface(gEgl.display, gEgl.config, newWin, nullptr);
+        if (surf) {
+            gEgl.windowSurface = surf;
+            gEgl.boundWindow = newWin;
+            gEgl.winWidth = newW;
+            gEgl.winHeight = newH;
+            gEgl.swapIntervalApplied = false;
+            gGlesDirectPresenting.store(true, std::memory_order_release);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+                "Direct EGLWindowSurface ready surf=%{public}p size=%{public}dx%{public}d",
+                surf, newW, newH);
+        } else {
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGLES",
+                "eglCreateWindowSurface failed err=0x%{public}x", gEgl.getError ? gEgl.getError() : 0);
+            OH_NativeWindow_DestroyNativeWindow(newWin);
+            gGlesDirectPresenting.store(false, std::memory_order_release);
+    gLegacyGlkFbo = 0;
+        }
+    } else {
+        gGlesDirectPresenting.store(false, std::memory_order_release);
+    gLegacyGlkFbo = 0;
+    }
+}
+
 bool MakeEaglCurrentInternal(void *ctx)
 {
     if (!gEgl.ready) return true;
     if (!ctx) {
-        gEgl.makeCurrent(gEgl.display, nullptr, nullptr, nullptr);
+        if (gEgl.currentContext != nullptr || gEgl.currentSurface != nullptr) {
+            gEgl.makeCurrent(gEgl.display, nullptr, nullptr, nullptr);
+            gEgl.currentSurface = nullptr;
+            gEgl.currentContext = nullptr;
+        }
         gCurrentEaglContext = nullptr;
         return true;
     }
@@ -771,8 +867,21 @@ bool MakeEaglCurrentInternal(void *ctx)
         if (it != gEaglContexts.end()) eglCtx = it->second.eglCtx;
     }
     if (!eglCtx) return false;
-    const EGLBoolean ok = gEgl.makeCurrent(gEgl.display, gEgl.dummySurface, gEgl.dummySurface, eglCtx);
-    if (ok) gCurrentEaglContext = ctx;
+    EGLSurface surf = gEgl.windowSurface ? gEgl.windowSurface : gEgl.dummySurface;
+    if (gEgl.currentContext == eglCtx && gEgl.currentSurface == surf) {
+        gCurrentEaglContext = ctx;
+        return true;
+    }
+    const EGLBoolean ok = gEgl.makeCurrent(gEgl.display, surf, surf, eglCtx);
+    if (ok) {
+        gEgl.currentSurface = surf;
+        gEgl.currentContext = eglCtx;
+        gCurrentEaglContext = ctx;
+        if (gEgl.windowSurface && !gEgl.swapIntervalApplied && gEgl.swapInterval) {
+            gEgl.swapInterval(gEgl.display, 0);
+            gEgl.swapIntervalApplied = true;
+        }
+    }
     return ok != 0;
 }
 
@@ -1057,7 +1166,14 @@ void HookGlkViewBindDrawable(void *self, void *)
         st = ref;
     }
     if (!ctx) ctx = gCurrentEaglContext;
+    SyncDirectEglSurfaceIfNeeded();
     if (!ctx || !MakeEaglCurrentInternal(ctx)) return;
+    if (gEgl.windowSurface && gEgl.winWidth > 0 && gEgl.winHeight > 0) {
+        gActiveScreenFbo = 0;
+        if (gHost_glBindFramebuffer) gHost_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (gHost_glViewport) gHost_glViewport(0, 0, gEgl.winWidth, gEgl.winHeight);
+        return;
+    }
     EnsureGlkViewFbo(st, w, h);
     {
         std::lock_guard<std::mutex> lock(gEaglMutex);
@@ -1100,6 +1216,7 @@ void HookGlkViewDisplay(void *self, void *)
 {
     GuestX18Guard guard;
     if (!self) return;
+    gGlesActive.store(true, std::memory_order_release);
     GuestSceneCalls calls;
     CGRect2 bounds {};
     int32_t w = 0, h = 0;
@@ -1114,7 +1231,70 @@ void HookGlkViewDisplay(void *self, void *)
         st = ref;
     }
     if (!ctx) ctx = gCurrentEaglContext;
+    SyncDirectEglSurfaceIfNeeded();
     if (!ctx || !MakeEaglCurrentInternal(ctx)) return;
+
+    const bool directEgl = (gEgl.windowSurface != nullptr && gEgl.swapBuffers != nullptr &&
+                            gEgl.winWidth > 0 && gEgl.winHeight > 0);
+    if (directEgl) {
+        st.width = gEgl.winWidth;
+        st.height = gEgl.winHeight;
+        st.frameCount++;
+        {
+            std::lock_guard<std::mutex> lock(gEaglMutex);
+            auto &ref = gGlkViews[self];
+            ref.width = st.width;
+            ref.height = st.height;
+            ref.frameCount = st.frameCount;
+        }
+        const GLuint prevFbo = gActiveScreenFbo;
+        gActiveScreenFbo = 0;
+        if (gHost_glBindFramebuffer) gHost_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        if (gHost_glViewport) gHost_glViewport(0, 0, st.width, st.height);
+
+        timespec t0 {}, t1 {}, t2 {};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        void *delegate = calls.lookup(self, "delegate") ? calls.callObject(self, "delegate") : nullptr;
+        if (delegate && calls.lookup(delegate, "glkView:drawInRect:")) {
+            using DrawDelegateFn = void (*)(void *, void *, void *, CGRect2);
+            const auto fn = reinterpret_cast<DrawDelegateFn>(calls.lookup(delegate, "glkView:drawInRect:"));
+            fn(delegate, calls.selector("glkView:drawInRect:"), self, bounds);
+        } else if (void *drawImp = calls.lookup(self, "drawRect:")) {
+            using DrawRectFn = void (*)(void *, void *, CGRect2);
+            reinterpret_cast<DrawRectFn>(drawImp)(self, calls.selector("drawRect:"), bounds);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+
+        gEgl.swapBuffers(gEgl.display, gEgl.windowSurface);
+
+        clock_gettime(CLOCK_MONOTONIC, &t2);
+        const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;
+        const uint64_t t1Ns = uint64_t(t1.tv_sec) * 1000000000ULL + t1.tv_nsec;
+        const uint64_t t2Ns = uint64_t(t2.tv_sec) * 1000000000ULL + t2.tv_nsec;
+        if (gFpsWindowStartNs == 0) {
+            gFpsWindowStartNs = t2Ns;
+            gFpsWindowFrames = 0;
+            gFpsDrawNsAcc = 0;
+            gFpsSwapNsAcc = 0;
+        }
+        ++gFpsWindowFrames;
+        if (t1Ns >= t0Ns) gFpsDrawNsAcc += (t1Ns - t0Ns);
+        if (t2Ns >= t1Ns) gFpsSwapNsAcc += (t2Ns - t1Ns);
+        if (t2Ns - gFpsWindowStartNs >= 2000000000ULL) {
+            const double fps = double(gFpsWindowFrames) * 1e9 / double(t2Ns - gFpsWindowStartNs);
+            const double avgDrawMs = double(gFpsDrawNsAcc) / (1e6 * double(gFpsWindowFrames));
+            const double avgSwapMs = double(gFpsSwapNsAcc) / (1e6 * double(gFpsWindowFrames));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+                "GLKView direct-EGL frame=%{public}llu size=%{public}dx%{public}d fps=%{public}.1f draw=%{public}.2fms swap=%{public}.2fms",
+                (unsigned long long)st.frameCount, st.width, st.height, fps, avgDrawMs, avgSwapMs);
+            gFpsWindowStartNs = t2Ns;
+            gFpsWindowFrames = 0;
+            gFpsDrawNsAcc = 0;
+            gFpsSwapNsAcc = 0;
+        }
+        gActiveScreenFbo = prevFbo;
+        return;
+    }
 
     EnsureGlkViewFbo(st, w, h);
     st.frameCount++;
@@ -1163,12 +1343,38 @@ void HookGlkViewDisplay(void *self, void *)
 void ResetOpenGLESKit()
 {
     gInstalled = false;
+    gGlesActive.store(false, std::memory_order_release);
+    gGlesDirectPresenting.store(false, std::memory_order_release);
+    gLegacyGlkFbo = 0;
+    gFpsWindowStartNs = 0;
+    gFpsWindowFrames = 0;
+    {
+        std::lock_guard<std::mutex> lock(gSurfaceMutex);
+        if (gPendingGlesWindow) {
+            OH_NativeWindow_DestroyNativeWindow(gPendingGlesWindow);
+            gPendingGlesWindow = nullptr;
+        }
+        gPendingSurfaceId = 0;
+        gPendingWinW = 0;
+        gPendingWinH = 0;
+        gSurfaceDirty = true;
+    }
     std::lock_guard<std::mutex> lock(gEaglMutex);
     gEaglContexts.clear();
     gGlkViews.clear();
     gCachedEaglSharegroup = nullptr;
     gSharedEglContext = nullptr;
     gCgSyms = {};
+}
+
+bool IsOpenGLESActive()
+{
+    return gGlesActive.load(std::memory_order_acquire);
+}
+
+bool IsOpenGLESDirectPresenting()
+{
+    return gGlesDirectPresenting.load(std::memory_order_acquire);
 }
 
 bool InstallOpenGLESKit(GuestSceneCalls &calls)
@@ -1206,4 +1412,66 @@ bool InstallOpenGLESKit(GuestSceneCalls &calls)
 }
 
 } // namespace hm::probe::kits
+
+extern "C" bool hm_gles_attach_surface(uint64_t, const char *surfaceId, uint32_t width, uint32_t height)
+{
+    if (!surfaceId || !surfaceId[0] || width == 0 || height == 0) return false;
+    char *end = nullptr;
+    const unsigned long long parsed = std::strtoull(surfaceId, &end, 10);
+    if (!end || *end != '\0' || parsed == 0) return false;
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
+        if (hm::probe::kits::gPendingSurfaceId == parsed &&
+            hm::probe::kits::gPendingWinW == static_cast<int32_t>(width) &&
+            hm::probe::kits::gPendingWinH == static_cast<int32_t>(height)) {
+            return true;
+        }
+    }
+    OHNativeWindow *win = nullptr;
+    if (OH_NativeWindow_CreateNativeWindowFromSurfaceId(static_cast<uint64_t>(parsed), &win) != 0 || !win) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGLES",
+            "OH_NativeWindow_CreateNativeWindowFromSurfaceId failed id=%{public}s", surfaceId);
+        return false;
+    }
+    (void)OH_NativeWindow_NativeWindowHandleOpt(win, SET_BUFFER_GEOMETRY,
+        static_cast<int32_t>(width), static_cast<int32_t>(height));
+    (void)OH_NativeWindow_NativeWindowHandleOpt(win, SET_SWAP_INTERVAL, 0);
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
+        if (hm::probe::kits::gPendingGlesWindow) {
+            OH_NativeWindow_DestroyNativeWindow(hm::probe::kits::gPendingGlesWindow);
+        }
+        hm::probe::kits::gPendingGlesWindow = win;
+        hm::probe::kits::gPendingSurfaceId = static_cast<uint64_t>(parsed);
+        hm::probe::kits::gPendingWinW = static_cast<int32_t>(width);
+        hm::probe::kits::gPendingWinH = static_cast<int32_t>(height);
+        hm::probe::kits::gSurfaceDirty = true;
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+        "Queued GLES NativeWindow id=%{public}s size=%{public}ux%{public}u", surfaceId, width, height);
+    return true;
+}
+
+extern "C" void hm_gles_detach_surface(uint64_t)
+{
+    std::lock_guard<std::mutex> lock(hm::probe::kits::gSurfaceMutex);
+    if (hm::probe::kits::gPendingGlesWindow) {
+        OH_NativeWindow_DestroyNativeWindow(hm::probe::kits::gPendingGlesWindow);
+        hm::probe::kits::gPendingGlesWindow = nullptr;
+    }
+    hm::probe::kits::gPendingSurfaceId = 0;
+    hm::probe::kits::gPendingWinW = 0;
+    hm::probe::kits::gPendingWinH = 0;
+    hm::probe::kits::gSurfaceDirty = true;
+    hm::probe::kits::gGlesDirectPresenting.store(false, std::memory_order_release);
+}
+#else
+namespace hm::probe::kits {
+void ResetOpenGLESKit() {}
+bool InstallOpenGLESKit(GuestSceneCalls &) { return false; }
+bool IsOpenGLESActive() { return false; }
+bool IsOpenGLESDirectPresenting() { return false; }
+}
+extern "C" bool hm_gles_attach_surface(uint64_t, const char *, uint32_t, uint32_t) { return false; }
+extern "C" void hm_gles_detach_surface(uint64_t) {}
 #endif

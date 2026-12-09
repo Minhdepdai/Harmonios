@@ -1,3 +1,16 @@
+### 2026-12-09 OpenGL ES 零拷贝硬件直出 `EGLWindowSurface`，Candy Crush 帧率从 21 FPS 提升至 120 FPS（MRT-AL10）
+
+针对 OpenGL ES 离屏 FBO 回读路径在 `1272×2860` 下受限于 ~19–21 FPS（52ms/帧）的性能瓶颈，改为独立 `XComponent` + 硬件 `EGLWindowSurface` 零拷贝直出（`hmruntime-default-signed.hsp` SHA-256 `96caccadc177...`）：
+1. **独立 GLES `XComponent` 与 `EGLWindowSurface` 零拷贝直出（`native/platform/execution_probe/kits/opengles/opengles_kit.{h,cpp}`、`harmonios/src/main/cpp/napi_init.cpp`、`templates/apphost/.../AppRunner.ets`、`guest_registry.cpp`）**：
+   - 根因：原路径每帧执行 `glReadPixels`（14.55 MB GPU→CPU 同步回读 ~28ms）→ `CFDataCreate` 拷贝 → `CGImageCreate` → `CARenderer` Vulkan 重上传（~10ms），占满帧预算。
+   - 优化：在 `ManagedGuestState` 暴露 `glesActive`，`AppRunner.ets` 按需在 CoreAnimation `XComponent` 与 ArkWeb 之间挂载独立 GLES `XComponent`（`.hitTestBehavior(HitTestMode.None)` 透传触摸），通过 `attachGuestGlesSurface` → `OH_NativeWindow_CreateNativeWindowFromSurfaceId` 交给 `opengles_kit.cpp` 直接创建 `EGLWindowSurface`（`EGL_ALPHA_SIZE=8`、`eglSwapInterval(0)`）并以 `eglSwapBuffers` 硬件直出；彻底省去 `glReadPixels`、`CFData`、`CGImage` 与 Vulkan 拷贝。
+   - 兼容性与开销优化：在 `Thunk_glBindFramebuffer` 将启动首帧遗留的离屏 `gLegacyGlkFbo` 自动重定向至硬件 FBO 0（避免游戏缓存 FBO 1 后画到不可见离屏缓冲）；在 `MakeEaglCurrentInternal` 缓存当前 `(EGLContext, EGLSurface)` 跳过冗余 `eglMakeCurrent`。
+2. **直出模式下屏蔽底层冗余 CoreAnimation/Vulkan 重绘（`native/platform/execution_probe/scene_events.cpp`）**：
+   - 在 `scenePaints >= 16` 启动预热完成后，直出 GLES 期间跳过 `UIUpdateLink` Phase 2 与 `CFRunLoopObserver` 的每帧 `RefreshEstablishedWindow()`（原每次耗 2.0–5.2ms），并在刷新 tick 保留 1 Hz 轻量同步以维护状态栏与 WebView 元数据，将完整 120Hz `OH_DisplaySoloist` 帧预算留给 OpenGL ES。
+3. **真机实测与回归验收**：
+   - MRT-AL10 真机（`1272×2860` 原生分辨率）：Candy Crush Saga 主标题页达 **108–181 FPS**（`draw=3.29ms, swap=0.59ms`），Level 1 实玩稳态达 **108–122.4 FPS**（`draw=5.73–6.53ms, swap=0.57–0.64ms`），较原先 ~19–21 FPS 提升约 **6×**，画面清晰正向、状态栏隐藏与触摸交互均正常。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **393 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 打通 Candy Crush Saga 网络/条款同意/主队列派发并进入第 1 关可玩（MRT-AL10）
 
 彻底定位并修复 Candy Crush Saga 1.322.0 点击 `Play` 后停留在主标题页的三重根因，在 MRT-AL10（`10.0.0.140:37269`）真机上跑通条款同意、服务端 RPC、关卡加载、进入第 1 关及触摸滑动三消全链路（`hmruntime-default-signed.hsp` SHA-256 `5408b3a410f3...`）：

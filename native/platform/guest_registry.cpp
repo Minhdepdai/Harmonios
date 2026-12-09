@@ -5,6 +5,7 @@
 #include "target_image.h"
 #include "entry_prologue.h"
 #include "execution_probe.h"
+#include "execution_probe/kits/opengles/opengles_kit.h"
 #include "../graphics/frame_diagnostics.h"
 #include "../graphics/harmony_surface_state.h"
 #include <atomic>
@@ -531,6 +532,7 @@ std::string hm_guest_registry_state(uint64_t id,bool sampleRoot) {
        <<",\"scenePaints\":"<<session.scenePaints.load()<<",\"scenePaintFailures\":"<<session.scenePaintFailures.load()
        <<",\"statusBarHidden\":"<<session.statusBarHidden.load(std::memory_order_relaxed)
        <<",\"statusBarStyle\":"<<session.statusBarStyle.load(std::memory_order_relaxed)
+       <<",\"glesActive\":"<<(hm::probe::kits::IsOpenGLESActive()?"true":"false")
        <<",\"imageOrientationConversions\":"<<session.renderer->imageOrientationConversions.load()
        <<",\"backingRasterConversions\":"<<session.renderer->backingRaster.conversions.load()
        <<",\"backingRasterContextCreates\":"<<session.renderer->backingRaster.contextCreates.load()

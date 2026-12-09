@@ -113,6 +113,8 @@ export interface RuntimeExports {
   postGuestSessionOpenUrl: (handle: number, url: string) => boolean;
   pollGuestSessionHttpRequests?: (handle: number) => string;
   postGuestSessionHttpResponse?: (handle: number, requestId: number, statusCode: number, headersJson: string, body: ArrayBuffer, errorCode: number, errorMsg: string) => boolean;
+  attachGuestGlesSurface?: (handle: number, surfaceId: string, width: number, height: number) => boolean;
+  detachGuestGlesSurface?: (handle: number) => void;
   runNetworkProbe: (address: string, port: number, payload?: string) => Promise<NetworkProbeResult>;
   runDiagnostics: (directory: string, executable: string, sysroot: string) => Promise<DiagnosticsResult>;
   getPrivateDiagnosticState: () => string;
