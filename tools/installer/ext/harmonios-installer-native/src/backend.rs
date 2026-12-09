@@ -1016,7 +1016,16 @@ impl InstallerBackend {
             .to_ascii_lowercase();
         if ext == "ipsw" {
             match inspect_ipsw(&path) {
-                Ok(summary) => json!({ "ok": true, "kind": "ipsw", "ipsw": summary }),
+                Ok(summary) => {
+                    if let Some(parent) = last_ipsw_path_record().parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(
+                        last_ipsw_path_record(),
+                        path.to_string_lossy().as_ref(),
+                    );
+                    json!({ "ok": true, "kind": "ipsw", "ipsw": summary })
+                }
                 Err(e) => json!({ "ok": false, "error": e }),
             }
         } else {
@@ -1354,6 +1363,10 @@ impl InstallerBackend {
                     self.push_log("warn", format!("从 IPSW RootFS 提取系统资源失败: {e}"));
                     rootfs_err = Some(e);
                 }
+            } else {
+                let msg = "未找到原始 .ipsw 镜像路径（若镜像存放在外部目录且使用旧版安装器导入过，请先回到第 3 步「下载镜像」重新选择一次 .ipsw 文件，再回到本页点击「补全运行环境」）".to_string();
+                self.push_log("warn", &msg);
+                rootfs_err = Some(msg);
             }
         }
         let has_complete_rootfs = explicit_local_fw.is_some() || is_rootfs_sysroot_complete(&rootfs_stage);
@@ -1445,6 +1458,11 @@ impl InstallerBackend {
                     format!("Uploading cache backing file {local_cache} -> {remote_cache_backing}..."),
                 );
                 self.stage_file_to_device(target, &bundle, Path::new(&local_cache), remote_cache_backing)?;
+            } else {
+                self.push_log(
+                    "warn",
+                    "未在本机找到 dyld_shared_cache_arm64e，无法推送 cache backing file；请先在第 3/4 步重新选择 .ipsw 镜像。",
+                );
             }
         }
 
@@ -4844,6 +4862,34 @@ mod tests {
             repacked.ability_name,
             fs::metadata(&out_hap).unwrap().len()
         );
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    #[ignore = "requires local CandyCrush64BIT12.2.ipa and extracted iOS 27 cache"]
+    fn repacks_real_candy_crush_ipa() {
+        let ipa = PathBuf::from("/Users/oboard/Downloads/CandyCrush64BIT12.2.ipa");
+        assert!(ipa.is_file(), "missing {}", ipa.display());
+        let backend = InstallerBackend::new();
+        let tc = backend.toolchain();
+        let cache = backend.find_ios_cache_path().expect("local ios27 cache");
+        let tmpl = tc.guest_template_hap.expect("guest shell template");
+        let out_dir = std::env::temp_dir().join("hm-candy-crush-test");
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        let out_hap = out_dir.join("candycrush-unsigned.hap");
+        let repacked = repack_guest_hap(
+            Path::new(&tmpl),
+            &ipa,
+            Path::new(&cache),
+            "fun.oboard.hamintosh",
+            1000041,
+            &out_hap,
+        )
+        .expect("CandyCrush64BIT12.2.ipa repack must succeed");
+        eprintln!("REPACKED CANDY CRUSH: {repacked:?}");
+        assert!(out_hap.is_file());
+        assert!(fs::metadata(&out_hap).unwrap().len() > 10_000_000);
         let _ = fs::remove_dir_all(&out_dir);
     }
 }

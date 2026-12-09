@@ -80,6 +80,15 @@ fn checked_library_with_weak<'a>(
         .map(|d| d.path.as_str())
         .ok_or_else(|| "invalid Swift library ordinal".into())
 }
+fn normalize_swift_cache_library(lib: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(name) = lib.strip_prefix("@rpath/") {
+        if name.starts_with("libswift") && name.ends_with(".dylib") {
+            return std::borrow::Cow::Owned(format!("/usr/lib/swift/{name}"));
+        }
+    }
+    std::borrow::Cow::Borrowed(lib)
+}
+
 fn checked_library<'a>(m: &'a Image, b: &Fixup, i: &macho::fixups::Import) -> Result<&'a str> {
     checked_library_with_weak(m, b, i, false)
 }
@@ -290,7 +299,7 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                                             if bf.authentication.is_some() {
                                                 continue;
                                             }
-                                            if checked_library(m, bf, i)?
+                                            if normalize_swift_cache_library(checked_library(m, bf, i)?)
                                                 != "/usr/lib/swift/libswiftCore.dylib"
                                             {
                                                 return Err("unexpected opaque runtime".into());
@@ -355,7 +364,8 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                 if bf.authentication.is_some() || bd.authentication.is_some() {
                     continue;
                 }
-                if checked_library(m, bf, fi)? != "/usr/lib/swift/libswiftCore.dylib"
+                if normalize_swift_cache_library(checked_library(m, bf, fi)?)
+                    != "/usr/lib/swift/libswiftCore.dylib"
                     || !data(m, base, ds, 8, true)
                 {
                     return Err("invalid Swift witness call".into());
@@ -1602,7 +1612,14 @@ pub fn build_target_elf_file(
 
     let mut witnesses = Vec::with_capacity(s.witness.len());
     for (slot, caller, lib, name, weak) in &s.witness {
-        match cache::export(&c, lib, name, true) {
+        let lib = normalize_swift_cache_library(lib);
+        if lib.starts_with("@rpath/")
+            || lib.starts_with("@executable_path/")
+            || lib.starts_with("@loader_path/")
+        {
+            continue;
+        }
+        match cache::export(&c, &lib, name, true) {
             Ok(t) => witnesses.push((*slot, t, *caller)),
             Err(_) if *weak => continue,
             Err(err) => return Err(err),
@@ -1612,22 +1629,36 @@ pub fn build_target_elf_file(
     let mut abi_refs = Vec::new();
     let mut resolved_libs = BTreeSet::new();
     for (slot, lib, name, diversity) in &s.protocols {
+        let lib = normalize_swift_cache_library(lib);
+        if lib.starts_with("@rpath/")
+            || lib.starts_with("@executable_path/")
+            || lib.starts_with("@loader_path/")
+        {
+            continue;
+        }
         let t = if *diversity == 0x2e3f {
-            cache::value_witness_export(&c, lib, name)?
+            cache::value_witness_export(&c, &lib, name)?
         } else {
-            cache::export(&c, lib, name, true)?
+            cache::export(&c, &lib, name, true)?
         };
-        resolved_libs.insert(lib.clone());
+        resolved_libs.insert(lib.into_owned());
         abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
     }
     for (slot, lib, name, diversity) in &s.weak_protocols {
+        let lib = normalize_swift_cache_library(lib);
+        if lib.starts_with("@rpath/")
+            || lib.starts_with("@executable_path/")
+            || lib.starts_with("@loader_path/")
+        {
+            continue;
+        }
         let resolved = if *diversity == 0x2e3f {
-            cache::value_witness_export(&c, lib, name)
+            cache::value_witness_export(&c, &lib, name)
         } else {
-            cache::export(&c, lib, name, true)
+            cache::export(&c, &lib, name, true)
         };
         if let Ok(t) = resolved {
-            resolved_libs.insert(lib.clone());
+            resolved_libs.insert(lib.into_owned());
             abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
         }
     }
