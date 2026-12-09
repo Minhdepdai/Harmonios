@@ -1409,8 +1409,14 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
             std::lock_guard<std::mutex> lock(session->surface->mutex);
             visible = session->surface->visible;
         }
-        if (visible != session->scenePublishedVisible &&
-                PublishGuestVisibility(calls, session->sceneVisibilityTarget, visible)) {
+        if (visible != session->scenePublishedVisible) {
+            kits::SetAudioOutputPaused(!visible);
+            // Only publish foreground=true to iOS 26/27 FBSScene: publishing
+            // foreground=false without a live FrontBoard server hits a UIKit
+            // snapshot/deactivation SIGTRAP (brk #0) and leaves scene locks held.
+            if (visible) {
+                PublishGuestVisibility(calls, session->sceneVisibilityTarget, true);
+            }
             session->scenePublishedVisible = visible;
         }
     }

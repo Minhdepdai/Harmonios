@@ -1,3 +1,17 @@
+### 2026-12-09 打通 Candy Crush Saga 低延迟 CoreAudio `AudioUnit` 音频输出、修复启动崩溃与前后台切换 `SIGTRAP`（MRT-AL10）
+
+在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`，客态模块 `guest_candy_crush_sag_bff93d8c`）上补齐 CoreAudio `AudioUnit` (`RemoteIO`) 到 HarmonyOS `OH_AudioRenderer` 的低延迟音频桥接，并修复新容器冷启动 `NSDictionary` 崩溃与退后台 `SIGTRAP`：
+1. **CoreAudio `AudioUnit` (`RemoteIO`) → `OH_AudioRenderer` 低延迟桥接（`audio_kit.h`、`audio_kit.cpp`、`scene_events.cpp`、`opengles_kit.cpp`）**：
+   - 对 `.app/` 客体 Mach-O GOT 补丁 `AudioComponentFindNext`（匹配 `kAudioUnitType_Output = 'auou'`）、`AudioComponentInstanceNew/Dispose`、`AudioUnitSetProperty/GetProperty/GetPropertyInfo/AddPropertyListener/RemovePropertyListenerWithUserData/Initialize/Uninitialize/Reset`、`AudioOutputUnitStart/Stop`（Candy Crush 命中 10/10 入口）。
+   - 采用客体主线程（`ObserveUpdatePhase<0>`、`SceneRunLoopObserver` 及 GLES 直出 `swapBuffers` 后）经 `SyncCurrentGuestX18()` 泵送 `AURenderCallback`（支持 Float32/Int16/Int32 交错与平面格式转 S16LE）至 `32768 * ch` 环形缓冲，宿主机 `libohaudio.so` 音频回调线程仅做无客体态 PCM 拷贝，避免宿主机线程缺失 Darwin TLS/`x18` 崩溃。
+   - 启用 `OH_AudioStreamBuilder_SetRendererInfo(AUDIOSTREAM_USAGE_GAME = 11)` 与 `OH_AudioStreamBuilder_SetLatencyMode(AUDIOSTREAM_LATENCY_MODE_FAST = 1)`，并根据宿主机回调长度 `lastCallbackSamples` 动态自适配缓冲目标（`max(40ms, 2 * cbSamples + 512 * ch)`），彻底消除普通模式下 ~93ms 回调块导致的持续 underrun 卡顿与高延迟。
+2. **修复新容器冷启动 `NSInvalidArgumentException` 与退后台 `SIGTRAP(5)`（`foundation_kit.cpp`、`scene_events.cpp`、`audio_kit.cpp`）**：
+   - 修复 `CTTelephonyNetworkInfo.subscriberCellularProvider` / `serviceSubscriberCellularProviders` 返回 `nil` 导致 `CTCarrier.mobileCountryCode` 落回空串、且缺失 ICU 数据时 `NSNumberFormatter -numberFromString:` 返回 `nil` 触发 `NSDictionary` `objects[7]` (`mcc`) 崩溃：提供遵循 iOS 16+ 规范的 `"65535"` 占位 `CTCarrier` 与 `NSNumberFormatter -numberFromString:` `strtoll`/`strtod` 回退解析。
+   - 修复退后台时向无 FrontBoard 服务的 iOS 26/27 `FBSScene` 发送 `PublishGuestVisibility(..., false)` 触发 `SIGTRAP(5) at cache+0x50cb9d8`：退后台跳过 `setForeground:NO` 场景更新，并新增 `SetAudioOutputPaused(!visible)` 在退后台时暂停 `OH_AudioRenderer`、回前台时自动恢复。
+3. **真机与回归验收**：
+   - MRT-AL10 真机实测：Candy Crush Saga 启动并完成 Home 退后台再切回前台全流程零崩溃；`OH_AudioRenderer` 硬件回调降至 **5ms**（`cbSamples=480`），稳态期间（`writeCbs 2614 → 4749`）连续 **2,135 次音频回调 0 次 underrun**（`peak=2628–6465`），同时 GLES 直出稳定 **146–179 FPS**；退后台日志 `SetAudioOutputPaused paused=1`、回前台 `paused=0` 声音与画面均无缝恢复。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **394 passed, 0 failed**（373 unit + 5 cache + 6 fixups + 10 macho）；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 Android 从零完整真机闭环验收：单 APK + 端侧 IPSW 导入 + 16 KiB 按需 W^X `ioscache` + 端侧 IPA 转换点亮（Xiaomi 12S）
 
 在 Xiaomi 12S（`10.0.0.189:38033`，Android 15 / API 35）彻底卸载 `org.harmonios.android`（移除旧 2.31 GiB Split APK 与全部缓存），仅安装单个 68 MB `app-release.apk`（`pm path` 确认为唯一 `base.apk`，零 Split APK），完成从零端侧 IPSW 导入、端侧 IPA 转换与首帧点亮闭环：

@@ -905,6 +905,7 @@ struct HmAudioUnit {
 std::mutex gAudioUnitsMutex;
 std::vector<HmAudioUnit *> gAudioUnits;
 bool gAudioUnitGotPatched = false;
+bool gAudioOutputPaused = false;
 
 using OrigFindNextFn = void *(*)(void *, const CaAudioComponentDescription *);
 using OrigInstanceNewFn = int32_t (*)(void *, void **);
@@ -1545,6 +1546,7 @@ void InstallAudioUnitGotHooks()
 
 void PumpAudioUnits()
 {
+    if (gAudioOutputPaused) return;
     std::vector<HmAudioUnit *> active;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
@@ -1557,11 +1559,38 @@ void PumpAudioUnits()
     }
 }
 
+void SetAudioOutputPaused(bool paused)
+{
+    if (gAudioOutputPaused == paused) return;
+    gAudioOutputPaused = paused;
+    auto &b = AudioBackend();
+    std::vector<HmAudioUnit *> active;
+    {
+        std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+        for (auto *u : gAudioUnits) {
+            if (u && u->running && u->ohRenderer) active.push_back(u);
+        }
+    }
+    for (auto *u : active) {
+        if (paused) {
+            if (b.audioRendererPause) b.audioRendererPause(u->ohRenderer);
+            else if (b.audioRendererStop) b.audioRendererStop(u->ohRenderer);
+        } else {
+            PumpOneAudioUnit(u, 6);
+            if (b.audioRendererStart) b.audioRendererStart(u->ohRenderer);
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "SetAudioOutputPaused paused=%{public}d units=%{public}zu",
+        paused ? 1 : 0, active.size());
+}
+
 void ResetAudioKit()
 {
     gSessionInstalled = false;
     gEngineInstalled = false;
     gAudioUnitGotPatched = false;
+    gAudioOutputPaused = false;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
         for (auto *u : gAudioUnits) {
