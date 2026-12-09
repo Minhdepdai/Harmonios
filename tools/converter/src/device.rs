@@ -59,7 +59,7 @@ impl DeviceManager {
                 device,
                 "shell",
                 "ls",
-                "/data/app/el2/100/base/fun.oboard.hamintosh/haps/harmonios/files/apps",
+                "/data/app/el2/100/base/fun.oboard.harmonios/haps/harmonios/files/apps",
             ])
             .output()
             .map_err(|e| format!("Failed to list apps on device: {e}"))?;
@@ -77,7 +77,7 @@ impl DeviceManager {
 
     pub fn remove_app_from_device(&self, device: &str, app_dir_name: &str) -> Result<(), String> {
         let target_dir = format!(
-            "/data/app/el2/100/base/fun.oboard.hamintosh/haps/harmonios/files/apps/{}",
+            "/data/app/el2/100/base/fun.oboard.harmonios/haps/harmonios/files/apps/{}",
             app_dir_name
         );
         let output = Command::new(&self.hdc_path)

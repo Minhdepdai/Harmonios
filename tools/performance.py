@@ -17,7 +17,7 @@ import time
 import uuid
 
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-BUNDLE = 'fun.oboard.hamintosh'
+BUNDLE = 'fun.oboard.harmonios'
 CONTROL = 'data/storage/el2/base/files/harmonios-performance'
 MODES = ('off', 'baseline', 'skip-layer-layout', 'skip-layer-display')
 PHASES = ('prepare', 'walk', 'flush', 'carender')

@@ -282,7 +282,7 @@ export function createDemoState(): InspectorState {
     connected: false,
     target: "demo (start server.py for live HDC)",
     devices: [],
-    bundle: "fun.oboard.hamintosh",
+    bundle: "fun.oboard.harmonios",
     hostPid: 20876,
     nproc: 8,
     liveFps: 31.2,
@@ -365,7 +365,7 @@ export function createDemoState(): InspectorState {
     threads: [
       { tid: 24806, name: "guest-main", state: "R", cpu: 36.4, totalTicks: 18420 },
       { tid: 24958, name: "PresentWorker", state: "S", cpu: 19.2, totalTicks: 11204 },
-      { tid: 20876, name: "board.hamintosh", state: "S", cpu: 4.1, totalTicks: 3120 },
+      { tid: 20876, name: "board.harmonios", state: "S", cpu: 4.1, totalTicks: 3120 },
       { tid: 24812, name: "vk-submit", state: "S", cpu: 3.5, totalTicks: 2640 },
     ],
     metricsHistory,

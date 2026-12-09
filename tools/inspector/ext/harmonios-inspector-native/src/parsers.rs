@@ -354,7 +354,7 @@ pub fn parse_hidumper_mem(text: &str) -> MemSnapshot {
 }
 
 pub fn parse_hilog_raw(line: &str) -> Option<(LogEntry, String)> {
-    // Format: "12-05 01:55:34.662 20935 24806 I A0484D/fun.oboard.hamintosh/HarmoniosClock: msg"
+    // Format: "12-05 01:55:34.662 20935 24806 I A0484D/fun.oboard.harmonios/HarmoniosClock: msg"
     let mut parts = line.splitn(6, char::is_whitespace);
     let date = parts.next()?;
     if date.len() != 5 || !date.contains('-') {
@@ -1173,7 +1173,7 @@ C: host vulkan shadermodule (Total memory: 3814616)
 
     #[test]
     fn parses_hilog_paint_and_timeline() {
-        let line = "12-05 01:55:34.664 20935 24806 I A0484D/fun.oboard.hamintosh/HarmoniosClock: Paint stages guest=1001 paint=98 walk=2.2ms flush=3.2ms render=37.8ms regions=0 present=1.9ms success=1";
+        let line = "12-05 01:55:34.664 20935 24806 I A0484D/fun.oboard.harmonios/HarmoniosClock: Paint stages guest=1001 paint=98 walk=2.2ms flush=3.2ms render=37.8ms regions=0 present=1.9ms success=1";
         let entry = parse_hilog_header(line).expect("header");
         assert_eq!(entry.tag, "HarmoniosClock");
         assert_eq!(entry.pid, 20935);

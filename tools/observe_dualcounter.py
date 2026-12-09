@@ -9,7 +9,7 @@ from pathlib import Path
 from verify_packaged_guest import inspect_guest_package
 ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-HOST='fun.oboard.hamintosh'
+HOST='fun.oboard.harmonios'
 APPS={'A':('guest_dualcountera_1c93fad6','Guest_90b50c6cAbility'),'B':('guest_dualcounterb_42a2bb6f','Guest_33410d70Ability')}
 def run(device,output,seconds,install,start_second=False,background_seconds=30,stop_after=False):
     if shutil.disk_usage(ROOT).free<8*1024**3:raise RuntimeError("8 GiB reserve")

@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BUNDLE_NAME: &str = "fun.oboard.hamintosh";
+const BUNDLE_NAME: &str = "fun.oboard.harmonios";
 const REMOTE_MIRROR_PATH: &str = "/data/local/tmp/hm_inspector_mirror.jpeg";
 const REMOTE_PERF_PREFIX: &str = "/data/local/tmp/hm_inspector_perf_";
 

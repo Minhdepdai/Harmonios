@@ -10,7 +10,7 @@ say() { printf '\n== %s ==\n' "$1"; }
 
 say '1. boot a guest'
 bash /tmp/toggle-up.sh 2>&1 | tail -2
-PID=$("$HDC" -t "$DEVICE" shell pidof fun.oboard.hamintosh 2>/dev/null | tr -d '\r')
+PID=$("$HDC" -t "$DEVICE" shell pidof fun.oboard.harmonios 2>/dev/null | tr -d '\r')
 echo "pid=$PID"
 [ -z "$PID" ] && { echo 'guest did not start'; exit 1; }
 
@@ -43,7 +43,7 @@ fi
 say '6. the text is still mirrored: try reflecting only one owner class'
 echo '   From step 4, pick the owner= of a mirrored line (e.g. the SwiftUI one), then:'
 echo "     printf 'SwiftUI' > /tmp/o"
-echo "     \"$HDC\" -t \"$DEVICE\" file send -b fun.oboard.hamintosh /tmp/o $FILES/harmonios-reflect-owner"
+echo "     \"$HDC\" -t \"$DEVICE\" file send -b fun.oboard.harmonios /tmp/o $FILES/harmonios-reflect-owner"
 echo '     # restart the guest and rerun step 3'
 echo '   Values: all | none | <substring of the delegate class name>'
 exit 1

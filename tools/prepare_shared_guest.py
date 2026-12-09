@@ -86,7 +86,7 @@ def prepare(ipa,reuse_module=None):
     assert marker in text
     row='    '+json.dumps({'name':module,'srcPath':f'./apps/{module}','targets':[{'name':'default','applyToProducts':['default']} ]})+',\n'
     if not re.search(r'"name"\s*:\s*"'+re.escape(module)+r'"',text):profile.write_text(text.replace(marker,row+marker))
-    result={'purpose':'single-host-shared-guest','hostBundle':'fun.oboard.hamintosh','versionCode':1000041,'moduleName':module,'abilityName':ability,'manifest':manifest,'sourceIpaSha256':hashlib.sha256(ipa.read_bytes()).hexdigest(),'destination':str(destination),'installsPerformed':False,'sharedPackagesBuilt':False,'reusedModule':reused}
+    result={'purpose':'single-host-shared-guest','hostBundle':'fun.oboard.harmonios','versionCode':1000041,'moduleName':module,'abilityName':ability,'manifest':manifest,'sourceIpaSha256':hashlib.sha256(ipa.read_bytes()).hexdigest(),'destination':str(destination),'installsPerformed':False,'sharedPackagesBuilt':False,'reusedModule':reused}
     (destination/'.shared-host-preparation.json').write_text(json.dumps(result,indent=2)+'\n')
     print(json.dumps(result,ensure_ascii=False),flush=True)
 if __name__=='__main__':

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_BUNDLE: &str = "fun.oboard.hamintosh";
+const DEFAULT_BUNDLE: &str = "fun.oboard.harmonios";
 const DEFAULT_VERSION_CODE: u32 = 1000041;
 const MAX_LOGS: usize = 600;
 /// Feature switches + build-specific instruction patches used to generate ioscache.
@@ -4571,7 +4571,7 @@ mod tests {
 
     #[test]
     fn parses_bm_dump_guest_metadata() {
-        let sample = r#"fun.oboard.hamintosh:
+        let sample = r#"fun.oboard.harmonios:
         {
           "applicationInfo": {
             "versionCode": 1000041,
@@ -4620,7 +4620,7 @@ mod tests {
                 "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n"
             )
         };
-        let p7b_body = br#"DER{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.hamintosh"},"debug-info":{"device-ids":["UDID-1"]}}"#;
+        let p7b_body = br#"DER{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.harmonios"},"debug-info":{"device-ids":["UDID-1"]}}"#;
 
         let ks1 = dir.join("old.p12");
         let cer1 = dir.join("old.cer");
@@ -4851,7 +4851,7 @@ mod tests {
             Path::new(&tmpl),
             &ipa,
             Path::new(&cache),
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             1000041,
             &out_hap,
         )
@@ -4882,7 +4882,7 @@ mod tests {
             Path::new(&tmpl),
             &ipa,
             Path::new(&cache),
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             1000041,
             &out_hap,
         )

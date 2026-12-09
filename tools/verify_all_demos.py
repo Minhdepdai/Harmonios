@@ -27,7 +27,7 @@ def hdc(*args, timeout=30):
 
 
 def stop_host():
-    hdc("shell", "aa", "force-stop", "fun.oboard.hamintosh")
+    hdc("shell", "aa", "force-stop", "fun.oboard.harmonios")
     time.sleep(1)
 
 

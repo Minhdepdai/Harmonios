@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-HOST = 'fun.oboard.hamintosh'
+HOST = 'fun.oboard.harmonios'
 APPS = {'A': ('guest_dualcountera_1c93fad6', 'Guest_90b50c6cAbility'),
         'B': ('guest_dualcounterb_42a2bb6f', 'Guest_33410d70Ability')}
 

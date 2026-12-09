@@ -508,7 +508,7 @@ export function StepEnvironment(props: StepEnvironmentProps) {
                                         </If>
                                       </View>
                                       <Text class="text-[11px] text-muted-foreground font-mono">
-                                        {p.bundleName || "fun.oboard.hamintosh"}
+                                        {p.bundleName || "fun.oboard.harmonios"}
                                         {p.fingerprint ? ` · 指纹 ${shortFp(p.fingerprint)}` : ""}
                                       </Text>
                                     </View>

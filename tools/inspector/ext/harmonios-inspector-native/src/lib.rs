@@ -182,14 +182,14 @@ impl InspectorNative {
             return "{\"ok\":false,\"message\":\"missing module/ability\"}".into();
         }
         let (ok, msg) = Backend::global()
-            .run_shell_async(format!("aa start -b fun.oboard.hamintosh -m {module} -a {ability}"));
+            .run_shell_async(format!("aa start -b fun.oboard.harmonios -m {module} -a {ability}"));
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
     }
 
-    /// Force-stop the Harmonios host process (`fun.oboard.hamintosh`).
+    /// Force-stop the Harmonios host process (`fun.oboard.harmonios`).
     pub fn stop_host() -> String {
         let (ok, msg) = Backend::global()
-            .run_shell_async("aa force-stop fun.oboard.hamintosh".into());
+            .run_shell_async("aa force-stop fun.oboard.harmonios".into());
         serde_json::json!({ "ok": ok, "message": msg }).to_string()
     }
 

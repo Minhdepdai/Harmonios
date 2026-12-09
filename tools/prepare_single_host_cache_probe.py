@@ -29,7 +29,7 @@ profile=json.loads(subprocess.check_output([node,'-e',script,str(json5),str(ROOT
 profile['modules']=[{'name':'multiguestdiag','srcPath':'./entry','targets':[{'name':'default','applyToProducts':['default']}]}]
 (OUTPUT/'build-profile.json5').write_text(json.dumps(profile,indent=2))
 app=json.loads((ROOT/'AppScope/app.json5').read_text())
-assert app['app']['bundleName']=='fun.oboard.hamintosh'
+assert app['app']['bundleName']=='fun.oboard.harmonios'
 (OUTPUT/'AppScope/app.json5').write_text(json.dumps(app,indent=2))
 p=OUTPUT/'entry/src/main/module.json5';manifest=json.loads(p.read_text());manifest['module']['name']='multiguestdiag';manifest['module']['type']='feature'
 for ability in manifest['module']['abilities']:ability.pop('skills',None)

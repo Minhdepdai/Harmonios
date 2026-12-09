@@ -15,7 +15,7 @@ import time
 import zipfile
 ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-BUNDLE='fun.oboard.hamintosh'
+BUNDLE='fun.oboard.harmonios'
 MODULE='guest_contentmatrixb_2db154a6'
 GUEST='org.harmonios.contentmatrix.b'
 

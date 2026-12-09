@@ -8,7 +8,7 @@ import argparse,hashlib,json,re,shutil,subprocess,time,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 HDC='/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-HOST='fun.oboard.hamintosh'
+HOST='fun.oboard.harmonios'
 A=('guest_contentmatrixa_44eb1db5','Guest_b8adf0c7Ability','org.harmonios.contentmatrix.a')
 B=('guest_contentmatrixb_2db154a6','Guest_b231ce91Ability','org.harmonios.contentmatrix.b')
 def verify(device,output):

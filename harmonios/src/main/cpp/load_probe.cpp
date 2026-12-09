@@ -25,7 +25,7 @@ namespace {
 #define HM_RUNTIME_LIBRARY_NAME "libharmonios.so"
 #endif
 #ifndef HM_RUNTIME_MODULE_PATH
-#define HM_RUNTIME_MODULE_PATH "fun.oboard.hamintosh/hmruntime"
+#define HM_RUNTIME_MODULE_PATH "fun.oboard.harmonios/hmruntime"
 #endif
 
 void *cacheHandle = nullptr;

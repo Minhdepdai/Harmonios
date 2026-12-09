@@ -16,7 +16,7 @@ from pathlib import Path
 import verify_toggle_native_input as toggle
 
 
-HOST = 'fun.oboard.hamintosh'
+HOST = 'fun.oboard.harmonios'
 GUEST = 'org.harmonios.components.swiftui.toggle'
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 ROOT = Path(__file__).resolve().parents[1]

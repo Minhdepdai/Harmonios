@@ -1699,7 +1699,7 @@ mod tests {
         if path == API_PROVISION_LIST {
             let resp = json!({
                 "list": [
-                    { "id": "PROV-OLD-1", "provisionName": "fun.oboard.hamintosh" }
+                    { "id": "PROV-OLD-1", "provisionName": "fun.oboard.harmonios" }
                 ]
             })
             .to_string();
@@ -1747,7 +1747,7 @@ mod tests {
         }
 
         if path == "/dl/debug.p7b" {
-            let fake_p7b = br#"DER{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.hamintosh"},"debug-info":{"device-ids":["A003778CEF02B61234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12"]}}"#;
+            let fake_p7b = br#"DER{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.harmonios"},"debug-info":{"device-ids":["A003778CEF02B61234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12"]}}"#;
             send(stream, 200, "application/octet-stream", fake_p7b);
             return;
         }
@@ -1849,7 +1849,7 @@ mod tests {
             &ep,
             &dir,
             udid,
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             false,
             Duration::from_secs(5),
             &cancel,
@@ -1901,7 +1901,7 @@ mod tests {
             &ep,
             &dir,
             udid,
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             false,
             Duration::from_secs(5),
             &cancel,
@@ -2007,7 +2007,7 @@ mod tests {
             &ep,
             &dir,
             udid,
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             true,
             Duration::from_secs(10),
             &cancel,
@@ -2051,7 +2051,7 @@ mod tests {
         let inspected =
             harmonios_converter::toolkit::hap_repack::inspect_p7b_profile(&res.p7b_path, Some(udid))
                 .unwrap();
-        assert_eq!(inspected.bundle_name, "fun.oboard.hamintosh");
+        assert_eq!(inspected.bundle_name, "fun.oboard.harmonios");
         assert_eq!(inspected.device_authorized, Some(true));
 
         stop.store(true, Ordering::Relaxed);

@@ -17,7 +17,7 @@ import time
 from PIL import Image
 
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-HOST = 'fun.oboard.hamintosh'
+HOST = 'fun.oboard.harmonios'
 GUEST = 'org.harmonios.components.swiftui.toggle'
 CASE = 'swiftui.toggle'
 

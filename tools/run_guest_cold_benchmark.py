@@ -15,7 +15,7 @@ from summarize_guest_benchmark import summarize
 
 ROOT = Path(__file__).resolve().parents[1]
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
-HOST = 'fun.oboard.hamintosh'
+HOST = 'fun.oboard.harmonios'
 
 
 def run_benchmark(args, output):

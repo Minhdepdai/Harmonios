@@ -34,7 +34,7 @@ def link(source, destination):
 def prepare(bundle, output, guest=None):
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*){2,}', bundle):
         raise ValueError('bundle must be a Harmony reverse-domain identifier')
-    if bundle == 'fun.oboard.hamintosh':
+    if bundle == 'fun.oboard.harmonios':
         raise ValueError('standalone host must have a distinct bundle name')
     if output.exists():
         raise ValueError(f'refusing to overwrite {output}')

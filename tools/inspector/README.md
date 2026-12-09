@@ -14,7 +14,7 @@ nsh run tools/inspector
 ```
 
 On startup, Harmonios Inspector opens on the **Device Picker** screen:
-- Automatically scans connected HarmonyOS devices via `hdc list targets` (displaying device model such as `MRT-AL10`, target address, and active `fun.oboard.hamintosh` PID).
+- Automatically scans connected HarmonyOS devices via `hdc list targets` (displaying device model such as `MRT-AL10`, target address, and active `fun.oboard.harmonios` PID).
 - Supports wireless device connection (`hdc tconn host:port`) right from the picker.
 - Includes **Demo Mode** for offline UI inspection, and a **Switch Device** button in the top bar to switch devices at any time.
 

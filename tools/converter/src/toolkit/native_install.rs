@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const BUNDLE: &str = "fun.oboard.hamintosh";
+const BUNDLE: &str = "fun.oboard.harmonios";
 const HVIGOR: &str = "/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw";
 const RUNTIME_HSP: &str = "hmruntime/build/default/outputs/default/hmruntime-default-signed.hsp";
 const CACHE_HSP: &str = "ioscache/build/default/outputs/default/ioscache-default-signed.hsp";

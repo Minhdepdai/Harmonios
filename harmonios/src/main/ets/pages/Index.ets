@@ -285,7 +285,7 @@ struct Index {
     this.lastInspectedIpaWork = undefined;
     this.inspectedIpa = undefined;
     const want: Want = {
-      bundleName: 'fun.oboard.hamintosh',
+      bundleName: 'fun.oboard.harmonios',
       abilityName: app.abilityName,
       moduleName: app.moduleName,
       parameters: { 'bundleId': app.bundleId, 'appName': app.name }
@@ -718,7 +718,7 @@ struct Index {
     this.detachRenderSurface();
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const want: Want = {
-      bundleName: 'fun.oboard.hamintosh', moduleName: springBoard.moduleName,
+      bundleName: 'fun.oboard.harmonios', moduleName: springBoard.moduleName,
       abilityName: springBoard.abilityName,
       parameters: { 'bundleId': springBoard.bundleId, 'appName': springBoard.name }
     };
@@ -807,7 +807,7 @@ struct Index {
       const iconPath = await this.resolveShortcutIcon(app, context);
       const shortcutId = this.shortcutIdFor(app);
       const want: Want = {
-        bundleName: 'fun.oboard.hamintosh',
+        bundleName: 'fun.oboard.harmonios',
         moduleName: app.moduleName,
         abilityName: app.abilityName,
         parameters: {

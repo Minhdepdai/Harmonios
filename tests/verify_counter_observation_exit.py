@@ -37,7 +37,7 @@ class CounterObservationExit(unittest.TestCase):
             if command[:3] == ['shell', 'bm', 'dump']:
                 text = json.dumps({'versionCode': 1000041, 'hapModuleInfos': [{'name': module}]})
             elif command[:2] == ['shell', 'ps']:
-                text = 'PID ARGS\n31809 fun.oboard.hamintosh\n'
+                text = 'PID ARGS\n31809 fun.oboard.harmonios\n'
             elif command[:2] == ['shell', 'hilog']:
                 text = '11-18 11:59:04.353 31809 31809 I app/ManagedGuestState: ' + json.dumps(state)
             else:

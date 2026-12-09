@@ -294,7 +294,7 @@ fn launch_result(text: String) -> Result<()> {
 pub(super) fn configure_input_acceleration(device: &str, output: &Path) -> Result<()> {
     Device {
         id: Some(device),
-        bundle: "fun.oboard.hamintosh",
+        bundle: "fun.oboard.harmonios",
         compress_transfer: true,
     }
     .configure_sigtrap(None, output)
@@ -953,7 +953,7 @@ pub fn execute(a: &[String], collect_only: bool) -> Result<()> {
         .map_err(|_| "another harmonios device run owns this workspace".to_string())?;
     let d = Device {
         id: option(a, "--device"),
-        bundle: option(a, "--bundle").unwrap_or("fun.oboard.hamintosh"),
+        bundle: option(a, "--bundle").unwrap_or("fun.oboard.harmonios"),
         compress_transfer: !a.iter().any(|arg| arg == "--no-compress-transfer"),
     };
     let hap = r.join("harmonios/build/default/outputs/default/harmonios-default-signed.hap");
@@ -1246,7 +1246,7 @@ pub(super) fn app_debug_action(
 ) -> Result<()> {
     let d = Device {
         id: option(args, "--device"),
-        bundle: option(args, "--bundle").unwrap_or("fun.oboard.hamintosh"),
+        bundle: option(args, "--bundle").unwrap_or("fun.oboard.harmonios"),
         compress_transfer: true,
     };
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;

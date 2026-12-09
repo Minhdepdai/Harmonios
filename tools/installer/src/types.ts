@@ -250,7 +250,7 @@ export interface JobStatus {
 export function createDemoEnvironment(): EnvironmentReport {
   return {
     target: "10.0.0.140:37269",
-    bundleName: "fun.oboard.hamintosh",
+    bundleName: "fun.oboard.harmonios",
     deviceUdid: "DEMO-UDID-9F8A7B6C5D4E3F2A1B0C",
     deviceModel: "MRT-AL10 (Demo)",
     deviceOs: "OpenHarmony-7.0.0.105",
@@ -313,7 +313,7 @@ export function createDemoEnvironment(): EnvironmentReport {
         label: "Signing Certificate & UDID Profile",
         ok: true,
         status: "ok",
-        detail: "debugKey (fun.oboard.hamintosh) · UDID Authorized",
+        detail: "debugKey (fun.oboard.harmonios) · UDID Authorized",
       },
       {
         id: "templates",
@@ -338,7 +338,7 @@ export function createDemoEnvironment(): EnvironmentReport {
       },
     ],
     deviceChecks: [
-      { id: "dev-launcher", label: "Harmonios Launcher HAP", ok: true, status: "ok", detail: "Installed (fun.oboard.hamintosh, v1000041)" },
+      { id: "dev-launcher", label: "Harmonios Launcher HAP", ok: true, status: "ok", detail: "Installed (fun.oboard.harmonios, v1000041)" },
       { id: "dev-runtime", label: "hmruntime Shared Runtime HSP", ok: true, status: "ok", detail: "Installed (Rust Darwin kernel + Metal2Vulkan)" },
       { id: "dev-ioscache", label: "ioscache Signed Frameworks HSP", ok: true, status: "ok", detail: "Installed (libhm_ioscache.so)" },
       { id: "dev-datapack", label: "Device cache-data.pack", ok: true, status: "ok", detail: "Staged in app sandbox" },
@@ -366,7 +366,7 @@ export function createDemoEnvironment(): EnvironmentReport {
     ],
     profile: {
       path: "~/.ohos/config/debug.p7b",
-      bundleName: "fun.oboard.hamintosh",
+      bundleName: "fun.oboard.harmonios",
       profileType: "debug",
       udids: ["DEMO-UDID-9F8A7B6C5D4E3F2A1B0C"],
       validFrom: 1760000000,
@@ -441,7 +441,7 @@ export function createDemoQueue(): InspectedAppPackage[] {
 
 export function createDemoSigning(): SavedSigningConfig {
   return {
-    bundleName: "fun.oboard.hamintosh",
+    bundleName: "fun.oboard.harmonios",
     keystoreFile: "~/.ohos/config/harmonios.p12",
     keystorePwd: "demo-password",
     keyAlias: "debugKey",

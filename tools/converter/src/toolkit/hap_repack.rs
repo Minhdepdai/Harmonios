@@ -736,7 +736,7 @@ pub fn repack_guest_hap(
         .to_string();
     let old_bundle = tmpl_module_json["app"]["bundleName"]
         .as_str()
-        .unwrap_or("fun.oboard.hamintosh")
+        .unwrap_or("fun.oboard.harmonios")
         .to_string();
 
     if old_bundle != host_bundle_name && old_bundle.len() != host_bundle_name.len() {
@@ -1799,12 +1799,12 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("test.p7b");
         let mut raw = vec![0x30, 0x82, 0x01, 0x00]; // fake DER prefix
-        raw.extend_from_slice(br#"{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.hamintosh"},"debug-info":{"device-ids":["UDID-AAA-111"]},"validity":{"not-before":1700000000,"not-after":1900000000}}"#);
+        raw.extend_from_slice(br#"{"type":"debug","bundle-info":{"bundle-name":"fun.oboard.harmonios"},"debug-info":{"device-ids":["UDID-AAA-111"]},"validity":{"not-before":1700000000,"not-after":1900000000}}"#);
         raw.extend_from_slice(&[0x00, 0x01, 0x02]);
         fs::write(&p, raw).unwrap();
 
         let info = inspect_p7b_profile(&p, Some("UDID-AAA-111")).unwrap();
-        assert_eq!(info.bundle_name, "fun.oboard.hamintosh");
+        assert_eq!(info.bundle_name, "fun.oboard.harmonios");
         assert_eq!(info.device_authorized, Some(true));
         let info2 = inspect_p7b_profile(&p, Some("OTHER-UDID")).unwrap();
         assert_eq!(info2.device_authorized, Some(false));
@@ -1824,12 +1824,12 @@ mod tests {
             let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
             zw.start_file("module.json", opts).unwrap();
             zw.write_all(
-                br#"{"app":{"bundleName":"fun.oboard.hamintosh","versionCode":1000001},"module":{"name":"harmonios","dependencies":[{"moduleName":"hmruntime","versionCode":1000001}]}}"#,
+                br#"{"app":{"bundleName":"fun.oboard.harmonios","versionCode":1000001},"module":{"name":"harmonios","dependencies":[{"moduleName":"hmruntime","versionCode":1000001}]}}"#,
             )
             .unwrap();
             zw.start_file("pack.info", opts).unwrap();
             zw.write_all(
-                br#"{"summary":{"app":{"bundleName":"fun.oboard.hamintosh","version":{"code":1000001}}}}"#,
+                br#"{"summary":{"app":{"bundleName":"fun.oboard.harmonios","version":{"code":1000001}}}}"#,
             )
             .unwrap();
             zw.start_file("resources/rawfile/target/leftover.bin", opts)
@@ -2032,7 +2032,7 @@ mod tests {
             &tmpl,
             &fake_app,
             &cache,
-            "fun.oboard.hamintosh",
+            "fun.oboard.harmonios",
             1000041,
             &out_hap,
         )

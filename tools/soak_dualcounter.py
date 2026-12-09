@@ -11,7 +11,7 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-HOST = 'fun.oboard.hamintosh'
+HOST = 'fun.oboard.harmonios'
 HDC = '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc'
 GUESTS = {'A': 'org.harmonios.dualcounter.a', 'B': 'org.harmonios.dualcounter.b'}
 

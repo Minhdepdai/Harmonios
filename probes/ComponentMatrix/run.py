@@ -15,7 +15,7 @@ from build import CASES, ROOT, digest
 from Tools.analyze import features, changed_fraction, component_box
 from Tools.capture import capture_readiness
 
-HOST = "fun.oboard.hamintosh"
+HOST = "fun.oboard.harmonios"
 TAGS = "HarmoniosProbe,HarmoniosTouch,HarmoniosGuest,HarmoniosScene,HarmoniosCARenderer,AppRunner,HarmoniosSignal,Harmonios"
 INTERACTIVE = {"button", "switch", "toggle", "slider", "textfield", "scroll", "table", "list", "navigation", "counter", "weather"}
 

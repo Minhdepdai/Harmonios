@@ -102,7 +102,7 @@ def main():
     with zipfile.ZipFile(hsp) as archive:
         info = json.loads(archive.read('module.json'))
         assert (info['app']['bundleName'], info['app']['versionCode'], info['module']['name']) == (
-            'fun.oboard.hamintosh', 1000041, 'hmruntime')
+            'fun.oboard.harmonios', 1000041, 'hmruntime')
     subprocess.run(['cp', '-c', str(hsp), str(output / 'runtime-1000041.hsp')], check=True)
     manifest['hspSHA256'] = hashlib.sha256(hsp.read_bytes()).hexdigest()
     save()
