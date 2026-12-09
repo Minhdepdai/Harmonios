@@ -209,8 +209,18 @@ where
             self.stream.read_exact(&mut encrypted_segment_data)?;
             let segment_data = aes_aead_decrypt(&key, &encrypted_segment_data, &[], &hmac)?;
 
+            let already_raw = self
+                .runtime_data
+                .cluster_headers
+                .get(&cluster_index)
+                .and_then(|ch| ch.segment_info.get(segment_index as usize))
+                .map(|si| {
+                    si.compressed_size == si.decompressed_size
+                        && Sha256::digest(&segment_data).as_slice() == si.checksum.as_slice()
+                })
+                .unwrap_or(false);
             let decoder = &mut self.runtime_data.lzfse_decoder;
-            let decompressed = if is_lzfse_segment(&segment_data) {
+            let decompressed = if !already_raw && is_lzfse_segment(&segment_data) {
                 let mut out = Vec::new();
                 decoder.decode_bytes(&segment_data, &mut out)?;
                 out
@@ -277,13 +287,22 @@ where
             ),
         );
 
+        if segment_info.compressed_size == 0 {
+            return Ok(vec![0u8; segment_info.decompressed_size as usize]);
+        }
+
         self.stream.seek(std::io::SeekFrom::Start(segment_offset))?;
         let mut encrypted_segment_data = vec![0u8; segment_info.compressed_size as usize];
         self.stream.read_exact(&mut encrypted_segment_data)?;
         let segment_data = aes_aead_decrypt(&sk, &encrypted_segment_data, &[], &segment_hmac)?;
 
+        // In AEA, incompressible segments (e.g. APFS blocks containing LZFSE-compressed
+        // files that happen to begin with `bvx2`/`bvx-`) are stored uncompressed with
+        // `compressed_size == decompressed_size`. Never pass already-raw segments to LZFSE.
+        let already_raw = segment_info.compressed_size == segment_info.decompressed_size
+            && Sha256::digest(&segment_data).as_slice() == segment_info.checksum.as_slice();
         let decoder = &mut self.runtime_data.lzfse_decoder;
-        let decompressed = if is_lzfse_segment(&segment_data) {
+        let decompressed = if !already_raw && is_lzfse_segment(&segment_data) {
             let mut out = Vec::new();
             decoder.decode_bytes(&segment_data, &mut out)?;
             out

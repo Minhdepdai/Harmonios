@@ -2069,6 +2069,10 @@ impl InstallerBackend {
                 return Err(format!("在手机创建目录 {parent} 失败: {}", mk.trim()));
             }
         }
+        #[cfg(target_os = "windows")]
+        let local_arg = local.to_string_lossy().replace('/', "\\");
+        #[cfg(not(target_os = "windows"))]
+        let local_arg = local.to_string_lossy().into_owned();
         let out = self.run_hdc(
             Some(target),
             &[
@@ -2077,15 +2081,17 @@ impl InstallerBackend {
                 "-b",
                 bundle,
                 "-z",
-                &local.to_string_lossy(),
+                &local_arg,
                 remote,
             ],
         )?;
-        if out.contains("[Fail]") || out.to_ascii_lowercase().contains("error:") {
+        let low = out.to_ascii_lowercase();
+        let finished_ok = out.contains("FileTransfer finish");
+        if out.contains("[Fail]")
+            || (!finished_ok && (low.contains("error") || low.contains("fail") || low.contains("not exist")))
+        {
             return Err(format!(
-                "推送文件到手机失败 ({} -> {}): {}",
-                local.display(),
-                remote,
+                "推送文件到手机失败 ({local_arg} -> {remote}): {}",
                 out.trim()
             ));
         }
@@ -2242,9 +2248,17 @@ impl InstallerBackend {
     }
 
     fn find_ios_cache_path(&self) -> Option<String> {
-        let mut cands = vec![installer_work_dir().join("firmware-extracted/cache/dyld_shared_cache_arm64e")];
+        let mut cands = vec![installer_work_dir()
+            .join("firmware-extracted")
+            .join("cache")
+            .join("dyld_shared_cache_arm64e")];
         if let Some(ref ws) = self.workspace_root {
-            cands.push(ws.join("artifacts/ios27-system/cache/dyld_shared_cache_arm64e"));
+            cands.push(
+                ws.join("artifacts")
+                    .join("ios27-system")
+                    .join("cache")
+                    .join("dyld_shared_cache_arm64e"),
+            );
         }
         cands
             .into_iter()
