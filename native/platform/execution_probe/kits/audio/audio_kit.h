@@ -6,5 +6,6 @@ namespace hm::probe::kits {
 
 void ResetAudioKit();
 int InstallAudioKit(GuestSceneCalls &calls);
+void PumpAudioUnits();
 
 } // namespace hm::probe::kits

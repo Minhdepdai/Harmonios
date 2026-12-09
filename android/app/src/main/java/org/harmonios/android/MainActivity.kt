@@ -34,12 +34,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.PhoneIphone
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.PhoneIphone
 import androidx.compose.material.icons.outlined.Tune
-import org.harmonios.android.simulator.FullIosTab
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -410,11 +407,7 @@ private fun HarmoniosLauncherApp(
             LargeTopAppBar(
                 title = {
                     Text(
-                        text = when (selectedTab) {
-                            0 -> "Harmonios"
-                            1 -> "Full iOS"
-                            else -> "Runtime"
-                        },
+                        text = if (selectedTab == 0) "Harmonios" else "Runtime",
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -453,18 +446,7 @@ private fun HarmoniosLauncherApp(
                     onClick = { selectedTab = 1 },
                     icon = {
                         Icon(
-                            if (selectedTab == 1) Icons.Filled.PhoneIphone else Icons.Outlined.PhoneIphone,
-                            contentDescription = "Full iOS"
-                        )
-                    },
-                    label = { Text("Full iOS") }
-                )
-                NavigationBarItem(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
-                    icon = {
-                        Icon(
-                            if (selectedTab == 2) Icons.Filled.Tune else Icons.Outlined.Tune,
+                            if (selectedTab == 1) Icons.Filled.Tune else Icons.Outlined.Tune,
                             contentDescription = "Runtime"
                         )
                     },
@@ -473,48 +455,35 @@ private fun HarmoniosLauncherApp(
             }
         }
     ) { innerPadding ->
-        when (selectedTab) {
-            0 -> {
-                AppsHomeTab(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    apps = apps,
-                    turnipActive = readiness.turnipPresent && useTurnip,
-                    onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
-                    onDelete = { app ->
-                        scope.launch {
-                            withContext(Dispatchers.IO) { IpaInstaller.deleteInstalledApp(context, app.id) }
-                            reloadApps()
-                        }
+        if (selectedTab == 0) {
+            AppsHomeTab(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                apps = apps,
+                turnipActive = readiness.turnipPresent && useTurnip,
+                onLaunch = { app -> onLaunchGuest(app, useTurnip, liquidGlass, isDarkResolved) },
+                onDelete = { app ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { IpaInstaller.deleteInstalledApp(context, app.id) }
+                        reloadApps()
                     }
-                )
-            }
-            1 -> {
-                FullIosTab(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    onShowMessage = { msg ->
-                        scope.launch { snackbarHostState.showSnackbar(msg) }
-                    }
-                )
-            }
-            else -> {
-                RuntimeSettingsTab(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    readiness = readiness,
-                    useTurnip = useTurnip,
-                    onUseTurnipChange = { useTurnip = it },
-                    liquidGlass = liquidGlass,
-                    onLiquidGlassChange = { liquidGlass = it },
-                    themeMode = themeMode,
-                    onThemeModeChange = onThemeModeChange,
-                    onOpenWizard = { showWizard = true }
-                )
-            }
+                }
+            )
+        } else {
+            RuntimeSettingsTab(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                readiness = readiness,
+                useTurnip = useTurnip,
+                onUseTurnipChange = { useTurnip = it },
+                liquidGlass = liquidGlass,
+                onLiquidGlassChange = { liquidGlass = it },
+                themeMode = themeMode,
+                onThemeModeChange = onThemeModeChange,
+                onOpenWizard = { showWizard = true }
+            )
         }
     }
 }

@@ -5,6 +5,7 @@
 #include "kits/share/share_kit.h"
 #include "kits/network/urlsession_kit.h"
 #include "kits/foundation/foundation_kit.h"
+#include "kits/audio/audio_kit.h"
 #include "kits/opengles/opengles_kit.h"
 #include "jsvm_bridge.h"
 #include "ca_renderer_state.h"
@@ -439,6 +440,7 @@ void ObserveUpdatePhase(void *, void *, void *, void *)
             DispatchWebViewEvents(session, calls);
             kits::DispatchUrlSessionEvents(calls);
             kits::DispatchFoundationEvents(calls);
+            kits::PumpAudioUnits();
             kits::DispatchDocumentPickerEvents(calls);
             kits::DispatchShareEvents(calls);
             TickGuestDisplayLinks(session, calls);
@@ -1432,6 +1434,7 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
     const bool deliveredWeb = DispatchWebViewEvents(*session, calls);
     const bool deliveredHttp = kits::DispatchUrlSessionEvents(calls);
     const bool deliveredFoundation = kits::DispatchFoundationEvents(calls);
+    kits::PumpAudioUnits();
     const bool delivered = DispatchSceneText(*session, calls) || deliveredWeb || deliveredHttp || deliveredFoundation || deliveredTouch;
     if (!guestWorker && !session->scenePainting && !session->stopRequested.load(std::memory_order_acquire)) {
         if (!session->sceneActivatedPosted &&

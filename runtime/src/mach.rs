@@ -628,6 +628,47 @@ impl Space {
         0
     }
 
+    /// Atomically move `member` out of all existing port sets and (if `after != 0`)
+    /// insert it into `after`. Implements `_kernelrpc_mach_port_move_member_trap` (-20).
+    pub fn move_member(&self, member: u32, after: u32) -> u32 {
+        let member_index = (member >> 8).wrapping_sub(1) as usize;
+        let Some(member_slot) = self.slots.get(member_index) else {
+            return 15;
+        };
+        let member_value = member_slot.load(Ordering::Acquire);
+        if member_value & 255 != (member & 255) as u64 {
+            return 15;
+        }
+        if member_value & RECEIVE == 0 {
+            return 17;
+        }
+        let target_index = if after != 0 {
+            let idx = (after >> 8).wrapping_sub(1) as usize;
+            let Some(set_slot) = self.slots.get(idx) else {
+                return 15;
+            };
+            let set_value = set_slot.load(Ordering::Acquire);
+            if set_value & 255 != (after & 255) as u64 {
+                return 15;
+            }
+            if set_value & PORT_SET == 0 {
+                return 17;
+            }
+            Some(idx)
+        } else {
+            None
+        };
+        let word = member_index / 64;
+        let bit = 1u64 << (member_index % 64);
+        for set in self.members.iter() {
+            set[word].fetch_and(!bit, Ordering::AcqRel);
+        }
+        if let Some(idx) = target_index {
+            self.members[idx][word].fetch_or(bit, Ordering::AcqRel);
+        }
+        0
+    }
+
     pub fn port_set_contains(&self, port_set: u32, member: u32) -> bool {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;

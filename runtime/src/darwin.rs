@@ -108,7 +108,7 @@ use abi::{
 const DARWIN_ENOSYS: u64 = Errno::Enosys.as_u64();
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct TrapFrame {
     pub number: i64,
     pub arguments: [u64; 8],
@@ -1032,6 +1032,117 @@ impl Process {
         })
     }
 
+    fn dispatch_readv(&self, frame: &mut TrapFrame) -> bool {
+        let fd = frame.arguments[0];
+        let iov_ptr = frame.arguments[1];
+        let iovcnt = frame.arguments[2] as i32;
+        if !(0..=1024).contains(&iovcnt) {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        }
+        if iovcnt == 0 {
+            return self.complete_bsd_ok(frame, 0);
+        }
+        let Some(copy_in) = self.copy_in else {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        };
+        let mut total = 0u64;
+        for i in 0..(iovcnt as u64) {
+            let mut iov = [0u8; 16];
+            let err = unsafe { copy_in(self.host_context, iov_ptr + i * 16, iov.as_mut_ptr(), 16) };
+            if err != 0 {
+                return if total > 0 {
+                    self.complete_bsd_ok(frame, total)
+                } else {
+                    self.complete_bsd_errno(frame, Errno::Efault)
+                };
+            }
+            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let mut sub = *frame;
+            sub.number = Syscall::Read.raw() as i64;
+            sub.arguments[0] = fd;
+            sub.arguments[1] = base;
+            sub.arguments[2] = len;
+            match files::read(self, &sub) {
+                Some(Ok(n)) => {
+                    total += n;
+                    if n < len {
+                        break;
+                    }
+                }
+                Some(Err(e)) => {
+                    return if total > 0 {
+                        self.complete_bsd_ok(frame, total)
+                    } else {
+                        self.complete_bsd_err(frame, e)
+                    };
+                }
+                None => return self.complete_bsd_errno(frame, Errno::Ebadf),
+            }
+        }
+        self.complete_bsd_ok(frame, total)
+    }
+
+    fn dispatch_writev(&self, frame: &mut TrapFrame) -> bool {
+        let fd = frame.arguments[0];
+        let iov_ptr = frame.arguments[1];
+        let iovcnt = frame.arguments[2] as i32;
+        if !(0..=1024).contains(&iovcnt) {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        }
+        if iovcnt == 0 {
+            return self.complete_bsd_ok(frame, 0);
+        }
+        let Some(copy_in) = self.copy_in else {
+            return self.complete_bsd_errno(frame, Errno::Efault);
+        };
+        let mut total = 0u64;
+        for i in 0..(iovcnt as u64) {
+            let mut iov = [0u8; 16];
+            let err = unsafe { copy_in(self.host_context, iov_ptr + i * 16, iov.as_mut_ptr(), 16) };
+            if err != 0 {
+                return if total > 0 {
+                    self.complete_bsd_ok(frame, total)
+                } else {
+                    self.complete_bsd_errno(frame, Errno::Efault)
+                };
+            }
+            let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+            let len = u64::from_le_bytes(iov[8..16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let mut sub = *frame;
+            sub.number = Syscall::Write.raw() as i64;
+            sub.arguments[0] = fd;
+            sub.arguments[1] = base;
+            sub.arguments[2] = len;
+            if self.dispatch_write(&mut sub, Syscall::Write).is_none() {
+                return if total > 0 {
+                    self.complete_bsd_ok(frame, total)
+                } else {
+                    self.complete_bsd_errno(frame, Errno::Ebadf)
+                };
+            }
+            if (sub.nzcv & CARRY) != 0 {
+                return if total > 0 {
+                    self.complete_bsd_ok(frame, total)
+                } else {
+                    self.complete_bsd_err(frame, sub.result[0] as u32)
+                };
+            }
+            let n = sub.result[0];
+            total += n;
+            if n < len {
+                break;
+            }
+        }
+        self.complete_bsd_ok(frame, total)
+    }
+
     fn dispatch_fcntl(&self, frame: &mut TrapFrame) -> Option<bool> {
         if let Some(result) = network::fcntl(self, frame) {
             return Some(self.complete_bsd_result(frame, result));
@@ -1784,6 +1895,26 @@ impl Process {
                 .dispatch_dup(frame)
                 .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
 
+            Syscall::Dup2 => {
+                let old_fd = frame.arguments[0] as u32;
+                let new_fd = frame.arguments[1] as u32;
+                if old_fd == new_fd
+                    && self
+                        .files
+                        .lease(old_fd, self.host_context, self.close)
+                        .is_some()
+                {
+                    self.complete_bsd_ok(frame, u64::from(new_fd))
+                } else {
+                    self.complete_unsupported(frame, syscall.raw())
+                }
+            }
+
+            Syscall::Getdtablesize => self.complete_bsd_ok(frame, 10240),
+
+            Syscall::Readv => self.dispatch_readv(frame),
+            Syscall::Writev => self.dispatch_writev(frame),
+
             Syscall::Pipe => self.dispatch_pipe(frame),
 
             Syscall::Fcntl => self
@@ -1865,6 +1996,11 @@ impl Process {
                 Some((error, _)) => self.complete_bsd_err(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+            Syscall::ProcInfoExtendedId => match proc_info::query_extended_id(self, frame) {
+                Some((0, result)) => self.complete_bsd_ok(frame, result),
+                Some((error, _)) => self.complete_bsd_err(frame, error),
+                None => self.complete_unsupported(frame, syscall.raw()),
+            },
             Syscall::Sysctl => match sysctl::query(self, frame) {
                 Some(error) => self.complete_bsd_status(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
@@ -1873,7 +2009,7 @@ impl Process {
                 Some(error) => self.complete_bsd_status(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
-            Syscall::Csops => match csops::csops(self, frame) {
+            Syscall::Csops | Syscall::CsopsAudittoken => match csops::csops(self, frame) {
                 Some(error) => self.complete_bsd_status(frame, error),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
@@ -1973,6 +2109,9 @@ impl Process {
                 Some(result) => self.complete_bsd_result(frame, result),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+            Syscall::Kevent64 | Syscall::KqueueWorkloopCtl => {
+                self.complete_unsupported(frame, syscall.raw())
+            }
             Syscall::KeventId => match kevent::id(self, frame) {
                 Some(result) => self.complete_bsd_result(frame, result),
                 None => self.complete_unsupported(frame, syscall.raw()),
@@ -2009,6 +2148,9 @@ impl Process {
                 self.handled.fetch_add(1, Ordering::Relaxed);
                 true
             }
+            Syscall::PsynchRwRdlock
+            | Syscall::PsynchRwWrlock
+            | Syscall::PsynchRwUnlock => self.complete_unsupported(frame, syscall.raw()),
             Syscall::UlockWait | Syscall::UlockWake | Syscall::UlockWait2 => {
                 let owner = self as *const Self as usize;
                 let result = if syscall != Syscall::UlockWake {
@@ -2096,6 +2238,26 @@ impl Process {
                 };
                 self.complete_mach(frame, u64::from(error))
             }
+            Syscall::MachWaitUntil => {
+                let deadline = frame.arguments[0];
+                if let Some(clock) = self.clock {
+                    let mut now = 0u64;
+                    if unsafe { clock(self.host_context, ClockKind::Monotonic.raw(), &mut now) } == 0
+                        && deadline > now
+                    {
+                        let wait_ns = (deadline - now).min(60_000_000_000);
+                        let hooks = self.wait_leave.zip(self.wait_enter);
+                        if let Some((leave, _)) = hooks {
+                            unsafe { leave() };
+                        }
+                        std::thread::sleep(std::time::Duration::from_nanos(wait_ns));
+                        if let Some((_, enter)) = hooks {
+                            unsafe { enter() };
+                        }
+                    }
+                }
+                self.complete_mach(frame, 0)
+            }
             Syscall::HostCreateMachVoucher => self
                 .dispatch_host_create_mach_voucher(frame)
                 .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
@@ -2111,7 +2273,7 @@ impl Process {
                 threads::swap_reply(self, name);
                 self.complete_mach(frame, u64::from(name))
             }
-            Syscall::MachMsg => match ipc::message(self, frame) {
+            Syscall::MachMsg | Syscall::MachMsgOverwrite => match ipc::message(self, frame) {
                 Some(result) => self.complete_mach(frame, u64::from(result)),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
@@ -2119,7 +2281,23 @@ impl Process {
                 Some(result) => self.complete_mach(frame, u64::from(result)),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
-            Syscall::TaskNameForPid => self.dispatch_task_name_for_pid(frame),
+            Syscall::TaskNameForPid | Syscall::TaskForPid => self.dispatch_task_name_for_pid(frame),
+            Syscall::PidForTask => {
+                let target_port = frame.arguments[0] as u32;
+                let out_ptr = frame.arguments[1];
+                if target_port != IdentityPort::Task.as_u64() as u32 {
+                    return self.complete_mach(frame, 5); // KERN_FAILURE
+                }
+                if let Some(copy_out) = self.copy_out {
+                    let pid_bytes = self.pid.to_le_bytes();
+                    let err = unsafe {
+                        copy_out(self.host_context, out_ptr, pid_bytes.as_ptr(), pid_bytes.len())
+                    };
+                    self.complete_mach(frame, u64::from(err))
+                } else {
+                    self.complete_mach(frame, 5)
+                }
+            }
             Syscall::TaskDyldProcessInfoNotifyGet => {
                 self.dispatch_dyld_process_info_notify_get(frame)
             }
@@ -2130,13 +2308,16 @@ impl Process {
             Syscall::SemaphoreSignal
             | Syscall::SemaphoreSignalAll
             | Syscall::SemaphoreWait
-            | Syscall::SemaphoreTimedwait => match semaphore::dispatch(self, frame) {
+            | Syscall::SemaphoreWaitSignal
+            | Syscall::SemaphoreTimedwait
+            | Syscall::SemaphoreTimedwaitSignal => match semaphore::dispatch(self, frame) {
                 Some(result) => self.complete_mach(frame, u64::from(result)),
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
 
             Syscall::MachPortAllocate
             | Syscall::MachPortInsertRight
+            | Syscall::MachPortMoveMember
             | Syscall::MachPortInsertMember
             | Syscall::MachPortExtractMember
             | Syscall::MachPortDestruct
@@ -2301,6 +2482,64 @@ impl Process {
             | Syscall::MachPortDeallocate
             | Syscall::MachVmProtect => self.complete_unsupported(frame, syscall.raw()),
 
+            // Additional Darwin BSD syscalls absorbed from XNU / iDroid kernel audit.
+            Syscall::KdebugTrace | Syscall::KdebugTrace64 | Syscall::KdebugTraceString => {
+                self.complete_bsd_ok(frame, 0)
+            }
+            Syscall::KdebugTypefilter => self.complete_bsd_errno(frame, Errno::Einval),
+            Syscall::Msync
+            | Syscall::Madvise
+            | Syscall::Mlock
+            | Syscall::Munlock
+            | Syscall::Minherit
+            | Syscall::Sync
+            | Syscall::Setuid
+            | Syscall::Setgid
+            | Syscall::Seteuid
+            | Syscall::Setegid
+            | Syscall::Setreuid
+            | Syscall::Setregid
+            | Syscall::Setgroups
+            | Syscall::Initgroups
+            | Syscall::Setpgid
+            | Syscall::Setpriority
+            | Syscall::Getpriority
+            | Syscall::Iopolicysys
+            | Syscall::ProcessPolicy
+            | Syscall::MemorystatusControl
+            | Syscall::Telemetry
+            | Syscall::ProcUuidPolicy
+            | Syscall::SystemOverride
+            | Syscall::Coalition
+            | Syscall::CoalitionInfo
+            | Syscall::Csrctl
+            | Syscall::Persona
+            | Syscall::ObjcBpAssistCfgNp
+            | Syscall::MemorystatusGetLevel
+            | Syscall::Umask
+            | Syscall::Getpgrp
+            | Syscall::Setsid
+            | Syscall::Getpgid
+            | Syscall::Getsid
+            | Syscall::Getgroups
+            | Syscall::Sigpending
+            | Syscall::Sigaltstack
+            | Syscall::Getrusage
+            | Syscall::Gethostuuid
+            | Syscall::Mincore
+            | Syscall::ThreadSelfcounts
+            | Syscall::ThreadSelfusage
+            | Syscall::Fsctl
+            | Syscall::Ffsctl
+            | Syscall::Chdir
+            | Syscall::Fchdir
+            | Syscall::Truncate
+            | Syscall::Socketpair
+            | Syscall::TaskInspectForPid
+            | Syscall::TaskReadForPid
+            | Syscall::TerminateWithPayload
+            | Syscall::AbortWithPayload => self.complete_unsupported(frame, syscall.raw()),
+
             // Aliases collapsed by `Syscall::normalize` above.
             Syscall::WriteNocancel
             | Syscall::OpenNocancel
@@ -2312,6 +2551,8 @@ impl Process {
             | Syscall::Fdatasync
             | Syscall::FsyncNocancel
             | Syscall::ConnectNocancel
+            | Syscall::ReadvNocancel
+            | Syscall::WritevNocancel
             | Syscall::SendtoNocancel
             | Syscall::PwriteNocancel
             | Syscall::PollNocancel

@@ -8,7 +8,7 @@
 #ifdef HM_SIGNAL_ROUTER_PIN_MODULE
 #include <dlfcn.h>
 #endif
-#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+#if (defined(__OHOS__) || defined(__ANDROID__)) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
 #include <cstdint>
 #include <fcntl.h>
 #include "hm_log.h"
@@ -31,7 +31,7 @@ int initializationError = 0;
 void *runtimePin = nullptr;
 #endif
 
-#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+#if (defined(__OHOS__) || defined(__ANDROID__)) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
 // AArch64 OHOS rt_sigaction uses the kernel mask and an explicit restorer.
 // Preserve the action's mask, flags and restorer when changing its entry.
 struct KernelSignalAction {
@@ -177,7 +177,7 @@ int EnsureGuestSignalRouter(GuestSignalHandler handler, GuestBreakpointFilter fi
         }
         installedHandler=handler;
         installedFilter=filter;
-#if defined(__OHOS__) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+#if (defined(__OHOS__) || defined(__ANDROID__)) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
         InstallBreakpointRoute(handler, filter);
         InstallSegvDataFaultRoute(handler);
 #endif

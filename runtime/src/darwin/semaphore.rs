@@ -4,8 +4,8 @@ use super::{Process, TrapFrame};
 use std::sync::{atomic::Ordering, Mutex};
 use std::time::{Duration, Instant};
 
-const LIMIT: usize = 32;
-const WAITERS: usize = 16;
+const LIMIT: usize = 256;
+const WAITERS: usize = 32;
 #[derive(Clone, Copy, Default)]
 struct Waiter {
     id: u64,
@@ -20,7 +20,7 @@ struct Entry {
     waiters: [Waiter; WAITERS],
 }
 struct Pool {
-    entries: [Entry; LIMIT],
+    entries: Vec<Entry>,
     waits: u64,
     signals: u64,
     last_wait: u32,
@@ -30,7 +30,7 @@ pub(crate) struct State(Mutex<Pool>);
 impl Default for State {
     fn default() -> Self {
         Self(Mutex::new(Pool {
-            entries: [Entry::default(); LIMIT],
+            entries: vec![Entry::default(); LIMIT],
             waits: 0,
             signals: 0,
             last_wait: 0,
@@ -172,7 +172,7 @@ impl State {
 }
 
 pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    if !matches!(frame.number, -33 | -34 | -36 | -38) {
+    if !matches!(frame.number, -33 | -34 | -36 | -37 | -38 | -39) {
         return None;
     }
     let name = frame.arguments[0] as u32;
@@ -192,9 +192,28 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         process.xpc.notify();
         return Some(result);
     }
-    let timeout = if frame.number == -38 {
-        let sec = frame.arguments[1] as u32;
-        let nsec = frame.arguments[2] as u32 as i32;
+    // semaphore_wait_signal_trap (-37) and semaphore_timedwait_signal_trap (-39):
+    // atomically signal arguments[1] before waiting on arguments[0].
+    let is_wait_signal = matches!(frame.number, -37 | -39);
+    if is_wait_signal {
+        let sig_name = frame.arguments[1] as u32;
+        if frame.arguments[1] != u64::from(sig_name)
+            || !process.ports.has_send(sig_name)
+            || !process.semaphores.contains(sig_name)
+        {
+            return Some(4);
+        }
+        let sig_res = process.semaphores.signal(sig_name);
+        process.xpc.notify();
+        if sig_res != 0 {
+            return Some(sig_res);
+        }
+    }
+    let timeout = if frame.number == -38 || frame.number == -39 {
+        let sec_idx = if frame.number == -39 { 2 } else { 1 };
+        let nsec_idx = sec_idx + 1;
+        let sec = frame.arguments[sec_idx] as u32;
+        let nsec = frame.arguments[nsec_idx] as u32 as i32;
         if !(0..1_000_000_000).contains(&nsec) {
             return Some(4); // KERN_INVALID_ARGUMENT
         }

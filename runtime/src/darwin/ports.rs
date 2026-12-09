@@ -26,6 +26,7 @@ enum MachTrap {
     PortDestruct = -25,
     PortAllocate = -16,
     PortModRefs = -19,
+    PortMoveMember = -20,
     PortInsertRight = -21,
     PortInsertMember = -22,
     PortExtractMember = -23,
@@ -49,6 +50,7 @@ impl MachTrap {
             -25 => Self::PortDestruct,
             -16 => Self::PortAllocate,
             -19 => Self::PortModRefs,
+            -20 => Self::PortMoveMember,
             -21 => Self::PortInsertRight,
             -22 => Self::PortInsertMember,
             -23 => Self::PortExtractMember,
@@ -315,6 +317,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         MachTrap::PortInsertMember => {
             Some(process.ports.insert_member(name, frame.arguments[2] as u32))
+        }
+        MachTrap::PortMoveMember => {
+            Some(process.ports.move_member(name, frame.arguments[2] as u32))
         }
         MachTrap::PortExtractMember => Some(
             process

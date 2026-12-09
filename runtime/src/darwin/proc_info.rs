@@ -1,14 +1,27 @@
 //! Darwin proc_info(2) queries that can be answered by the compatibility
 //! process model. XNU returns fixed ABI structures; unsupported flavors remain
 //! explicit errors instead of returning partial success.
+use super::abi::{SANDBOX_GID, SANDBOX_UID};
 use super::{Process, TrapFrame};
 
+const PROC_INFO_CALL_LISTPIDS: u64 = 1;
 const PROC_INFO_CALL_PIDINFO: u64 = 2;
-const PROC_PIDPATHINFO: u64 = 2;
+const PROC_PIDPATHINFO_LEGACY: u64 = 2;
+const PROC_PIDTBSDINFO: u64 = 3;
+const PROC_PIDTASKINFO: u64 = 4;
+const PROC_PIDPATHINFO: u64 = 11;
+const PROC_PIDT_SHORTBSDINFO: u64 = 13;
+const PROC_PIDUNIQIDENTIFIERINFO: u64 = 17;
+const PROC_PIDT_BSDINFOWITHUNIQID: u64 = 18;
+const PROC_PIDPLATFORMINFO: u64 = 30;
 const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
 const MAXPATHLEN: usize = 1024;
-const PROC_PIDUNIQIDENTIFIERINFO: u64 = 17;
+const PROC_PIDTBSDINFO_SIZE: usize = 136;
+const PROC_PIDT_SHORTBSDINFO_SIZE: usize = 64;
+const PROC_PIDTASKINFO_SIZE: usize = 96;
 const PROC_PIDUNIQIDENTIFIERINFO_SIZE: usize = 56;
+const PROC_PIDT_BSDINFOWITHUNIQID_SIZE: usize = 192;
+const PLATFORM_IOS: u32 = 2;
 const ESRCH: u32 = 3;
 const ENOMEM: u32 = 12;
 const EFAULT: u32 = 14;
@@ -16,6 +29,67 @@ const EINVAL: u32 = 22;
 
 fn unique_identity(pid: u32, generation: u32) -> u64 {
     (u64::from(pid) << 32) | u64::from(generation)
+}
+
+fn exe_basename(process: &Process) -> &[u8] {
+    if process.executable.is_null() || process.executable_len == 0 {
+        return b"guest";
+    }
+    let full = unsafe {
+        std::slice::from_raw_parts(process.executable.cast::<u8>(), process.executable_len)
+    };
+    let trimmed = full.split(|&b| b == 0).next().unwrap_or(full);
+    match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(pos) if pos + 1 < trimmed.len() => &trimmed[pos + 1..],
+        _ => trimmed,
+    }
+}
+
+fn write_bsdinfo(process: &Process) -> [u8; PROC_PIDTBSDINFO_SIZE] {
+    let mut b = [0u8; PROC_PIDTBSDINFO_SIZE];
+    let uid = SANDBOX_UID as u32;
+    let gid = SANDBOX_GID as u32;
+    let header: [u32; 11] = [
+        0x10, // P_LP64
+        2,    // SRUN
+        0,
+        process.pid,
+        process.parent_pid,
+        uid,
+        gid,
+        uid,
+        gid,
+        uid,
+        gid,
+    ];
+    for (i, v) in header.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let name = exe_basename(process);
+    let comm_len = name.len().min(15);
+    b[48..48 + comm_len].copy_from_slice(&name[..comm_len]);
+    let name_len = name.len().min(31);
+    b[64..64 + name_len].copy_from_slice(&name[..name_len]);
+    b[100..104].copy_from_slice(&process.pid.to_le_bytes()); // pgid
+    b
+}
+
+fn write_short_bsdinfo(process: &Process) -> [u8; PROC_PIDT_SHORTBSDINFO_SIZE] {
+    let mut b = [0u8; PROC_PIDT_SHORTBSDINFO_SIZE];
+    let uid = SANDBOX_UID as u32;
+    let gid = SANDBOX_GID as u32;
+    let head: [u32; 4] = [process.pid, process.parent_pid, process.pid, 2];
+    for (i, v) in head.iter().enumerate() {
+        b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let name = exe_basename(process);
+    let comm_len = name.len().min(15);
+    b[16..16 + comm_len].copy_from_slice(&name[..comm_len]);
+    let tail: [u32; 7] = [0x10, uid, gid, uid, gid, uid, gid];
+    for (i, v) in tail.iter().enumerate() {
+        b[32 + i * 4..36 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b
 }
 
 fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
@@ -30,48 +104,95 @@ fn write_struct(process: &Process) -> [u8; PROC_PIDUNIQIDENTIFIERINFO_SIZE] {
     bytes
 }
 
+pub(super) fn query_extended_id(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> {
+    // proc_info_extended_id(callnum, pid, flavor, flags, ext_id, arg, buffer, buffersize)
+    let flags = frame.arguments[3] as u32;
+    if (flags & 3) == 3 {
+        return Some((EINVAL, 0));
+    }
+    let mut mapped = *frame;
+    mapped.arguments[3] = frame.arguments[5];
+    mapped.arguments[4] = frame.arguments[6];
+    mapped.arguments[5] = frame.arguments[7];
+    query(process, &mapped)
+}
+
 pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<(u32, u64)> {
     let call = frame.arguments[0];
     let pid = frame.arguments[1] as u32;
     let flavor = frame.arguments[2];
+    let buffer = frame.arguments[4];
+    let size = frame.arguments[5];
+    if call == PROC_INFO_CALL_LISTPIDS {
+        if buffer == 0 {
+            return Some((0, 4));
+        }
+        if size < 4 {
+            return Some((ENOMEM, 0));
+        }
+        let Some(copy_out) = process.copy_out else {
+            return Some((EFAULT, 0));
+        };
+        let pid_bytes = process.pid.to_le_bytes();
+        let error =
+            unsafe { copy_out(process.host_context, buffer, pid_bytes.as_ptr(), pid_bytes.len()) };
+        return Some(if error == 0 { (0, 4) } else { (EFAULT, 0) });
+    }
     if call != PROC_INFO_CALL_PIDINFO {
         return Some((EINVAL, 0));
     }
-    if pid != process.pid {
+    if pid != process.pid && pid != 0 {
         return Some((ESRCH, 0));
     }
-    let buffer = frame.arguments[4];
-    let size = frame.arguments[5];
     let Some(copy_out) = process.copy_out else {
         return Some((EFAULT, 0));
     };
-    if flavor == PROC_PIDPATHINFO {
-        if !(MAXPATHLEN as u64..=PROC_PIDPATHINFO_MAXSIZE as u64).contains(&size) {
+    let copy_fixed = |bytes: &[u8]| -> Option<(u32, u64)> {
+        if buffer == 0 || size < bytes.len() as u64 {
             return Some((ENOMEM, 0));
         }
-        if buffer == 0 || process.executable.is_null() || process.executable_len >= MAXPATHLEN {
-            return Some((ENOMEM, 0));
+        let error = unsafe { copy_out(process.host_context, buffer, bytes.as_ptr(), bytes.len()) };
+        Some(if error != 0 {
+            (EFAULT, 0)
+        } else {
+            (0, bytes.len() as u64)
+        })
+    };
+    match flavor {
+        PROC_PIDPATHINFO | PROC_PIDPATHINFO_LEGACY => {
+            if !(MAXPATHLEN as u64..=PROC_PIDPATHINFO_MAXSIZE as u64).contains(&size) {
+                return Some((ENOMEM, 0));
+            }
+            if buffer == 0 || process.executable.is_null() || process.executable_len >= MAXPATHLEN {
+                return Some((ENOMEM, 0));
+            }
+            let mut path = [0u8; MAXPATHLEN];
+            let source = unsafe {
+                std::slice::from_raw_parts(process.executable.cast::<u8>(), process.executable_len)
+            };
+            path[..source.len()].copy_from_slice(source);
+            let error = unsafe { copy_out(process.host_context, buffer, path.as_ptr(), path.len()) };
+            Some(if error == 0 { (0, 0) } else { (EFAULT, 0) })
         }
-        let mut path = [0u8; MAXPATHLEN];
-        let source = unsafe {
-            std::slice::from_raw_parts(process.executable.cast::<u8>(), process.executable_len)
-        };
-        path[..source.len()].copy_from_slice(source);
-        let error = unsafe { copy_out(process.host_context, buffer, path.as_ptr(), path.len()) };
-        return Some(if error == 0 { (0, 0) } else { (EFAULT, 0) });
-    }
-    if flavor != PROC_PIDUNIQIDENTIFIERINFO {
-        return Some((EINVAL, 0));
-    }
-    if buffer == 0 || size < PROC_PIDUNIQIDENTIFIERINFO_SIZE as u64 {
-        return Some((ENOMEM, 0));
-    }
-    let bytes = write_struct(process);
-    let error = unsafe { copy_out(process.host_context, buffer, bytes.as_ptr(), bytes.len()) };
-    if error != 0 {
-        Some((EFAULT, 0))
-    } else {
-        Some((0, PROC_PIDUNIQIDENTIFIERINFO_SIZE as u64))
+        PROC_PIDTBSDINFO => copy_fixed(&write_bsdinfo(process)),
+        PROC_PIDT_SHORTBSDINFO => copy_fixed(&write_short_bsdinfo(process)),
+        PROC_PIDTASKINFO => {
+            let mut b = [0u8; PROC_PIDTASKINFO_SIZE];
+            let vsz: u64 = 1u64 << 32;
+            let rsz: u64 = 64u64 << 20;
+            b[0..8].copy_from_slice(&vsz.to_le_bytes());
+            b[8..16].copy_from_slice(&rsz.to_le_bytes());
+            copy_fixed(&b)
+        }
+        PROC_PIDUNIQIDENTIFIERINFO => copy_fixed(&write_struct(process)),
+        PROC_PIDT_BSDINFOWITHUNIQID => {
+            let mut b = [0u8; PROC_PIDT_BSDINFOWITHUNIQID_SIZE];
+            b[0..PROC_PIDTBSDINFO_SIZE].copy_from_slice(&write_bsdinfo(process));
+            b[PROC_PIDTBSDINFO_SIZE..].copy_from_slice(&write_struct(process));
+            copy_fixed(&b)
+        }
+        PROC_PIDPLATFORMINFO => copy_fixed(&PLATFORM_IOS.to_le_bytes()),
+        _ => Some((EINVAL, 0)),
     }
 }
 
@@ -138,8 +259,16 @@ mod tests {
         frame.arguments[1] = 1235;
         assert_eq!(query(&process, &frame), Some((ESRCH, 0)));
         frame.arguments[1] = 1234;
-        frame.arguments[2] = 4;
+        frame.arguments[2] = 999;
         assert_eq!(query(&process, &frame), Some((EINVAL, 0)));
+        frame.arguments[2] = PROC_PIDPLATFORMINFO;
+        frame.arguments[5] = 4;
+        assert_eq!(query(&process, &frame), Some((0, 4)));
+        assert_eq!(u32::from_le_bytes(output[0..4].try_into().unwrap()), PLATFORM_IOS);
+        frame.arguments[2] = PROC_PIDTBSDINFO;
+        frame.arguments[5] = PROC_PIDTBSDINFO_SIZE as u64;
+        assert_eq!(query(&process, &frame), Some((0, PROC_PIDTBSDINFO_SIZE as u64)));
+        assert_eq!(u32::from_le_bytes(output[12..16].try_into().unwrap()), 1234);
         frame.arguments[2] = PROC_PIDUNIQIDENTIFIERINFO;
         frame.arguments[5] = 55;
         assert_eq!(query(&process, &frame), Some((ENOMEM, 0)));

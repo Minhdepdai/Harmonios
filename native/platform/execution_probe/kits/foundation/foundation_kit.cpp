@@ -17,6 +17,141 @@ bool gFileCoordInstalled = false;
 bool gProvisioningInstalled = false;
 bool gFileManagerDirUrlInstalled = false;
 bool gAttInstalled = false;
+bool gCtCarrierInstalled = false;
+bool gNumberFormatterInstalled = false;
+void *gOrigNumberFromString = nullptr;
+void *gStubCtCarrier = nullptr;
+uint64_t gStubCtCarrierCacheBase = 0;
+
+void *HookNumberFormatterNumberFromString(void *self, void *sel, void *strObj)
+{
+    GuestX18Guard guard;
+    if (gOrigNumberFromString) {
+        using OrigFn = void *(*)(void *, void *, void *);
+        SyncCurrentGuestX18();
+        void *res = reinterpret_cast<OrigFn>(gOrigNumberFromString)(self, sel, strObj);
+        if (res) return res;
+    }
+    if (!strObj) return nullptr;
+    GuestSceneCalls calls;
+    std::string s = GuestStringToUtf8(calls, strObj);
+    // Trim leading/trailing whitespace
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r')) ++start;
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r')) --end;
+    if (start >= end) return nullptr;
+    std::string trimmed = s.substr(start, end - start);
+    void *numCls = calls.getClass("NSNumber");
+    if (!numCls) return nullptr;
+    char *endPtr = nullptr;
+    if (trimmed.find('.') == std::string::npos && trimmed.find('e') == std::string::npos && trimmed.find('E') == std::string::npos) {
+        long long iv = std::strtoll(trimmed.c_str(), &endPtr, 10);
+        if (endPtr && *endPtr == '\0') {
+            using NumLLFn = void *(*)(void *, void *, long long);
+            if (void *imp = calls.lookup(numCls, "numberWithLongLong:")) {
+                return reinterpret_cast<NumLLFn>(imp)(numCls, calls.selector("numberWithLongLong:"), iv);
+            }
+        }
+    }
+    endPtr = nullptr;
+    double dv = std::strtod(trimmed.c_str(), &endPtr);
+    if (endPtr && *endPtr == '\0') {
+        using NumDblFn = void *(*)(void *, void *, double);
+        if (void *imp = calls.lookup(numCls, "numberWithDouble:")) {
+            return reinterpret_cast<NumDblFn>(imp)(numCls, calls.selector("numberWithDouble:"), dv);
+        }
+    }
+    return nullptr;
+}
+
+void *HookCtCarrierNumericCode(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    static int logged = 0;
+    if (++logged <= 2) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "CTCarrier numeric code hook called -> 65535");
+    }
+    // Match iOS 16+ deprecated CTCarrier placeholder ("65535") so callers passing
+    // mobileCountryCode/mobileNetworkCode to NSNumberFormatter always get a valid NSNumber.
+    return Utf8ToGuestString(calls, "65535");
+}
+
+void *HookCtCarrierIsoCode(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    return Utf8ToGuestString(calls, "--");
+}
+
+bool HookCtCarrierAllowsVoip(void *, void *)
+{
+    GuestX18Guard guard;
+    return true;
+}
+
+void *HookCtSubscriberCellularProvider(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const uint64_t base = CurrentSession().g_guestBegin;
+    if (gStubCtCarrierCacheBase == base && gStubCtCarrier) return gStubCtCarrier;
+    void *obj = nullptr;
+    if (void *ctCls = calls.getClass("CTCarrier")) {
+        obj = calls.callObject(calls.callObject(ctCls, "alloc"), "init");
+    }
+    if (!obj) {
+        void *stubCls = calls.getClass("HMStubCTCarrier");
+        if (!stubCls) {
+            using AllocClsFn = void *(*)(void *, const char *, size_t);
+            using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+            using RegClsFn = void (*)(void *);
+            const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+            const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+            const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+            if (allocCls && addMethod && regCls) {
+                stubCls = allocCls(calls.getClass("NSObject"), "HMStubCTCarrier", 0);
+                if (stubCls) {
+                    addMethod(stubCls, calls.selector("mobileCountryCode"), reinterpret_cast<void *>(&HookCtCarrierNumericCode), "@@:");
+                    addMethod(stubCls, calls.selector("mobileNetworkCode"), reinterpret_cast<void *>(&HookCtCarrierNumericCode), "@@:");
+                    addMethod(stubCls, calls.selector("isoCountryCode"), reinterpret_cast<void *>(&HookCtCarrierIsoCode), "@@:");
+                    addMethod(stubCls, calls.selector("carrierName"), reinterpret_cast<void *>(&HookCtCarrierIsoCode), "@@:");
+                    addMethod(stubCls, calls.selector("allowsVOIP"), reinterpret_cast<void *>(&HookCtCarrierAllowsVoip), "B@:");
+                    regCls(stubCls);
+                }
+            }
+        }
+        if (stubCls) {
+            obj = calls.callObject(calls.callObject(stubCls, "alloc"), "init");
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+        "CTTelephonyNetworkInfo.subscriberCellularProvider -> %{public}p", obj);
+    if (obj) {
+        gStubCtCarrier = obj;
+        gStubCtCarrierCacheBase = base;
+    }
+    return obj;
+}
+
+void *HookCtServiceSubscriberCellularProviders(void *, void *)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    void *carrier = HookCtSubscriberCellularProvider(nullptr, nullptr);
+    if (!carrier) return nullptr;
+    void *dictCls = calls.getClass("NSDictionary");
+    void *key = Utf8ToGuestString(calls, "0000000100000001");
+    if (!dictCls || !key) return nullptr;
+    using DictWithObjKeyFn = void *(*)(void *, void *, void *, void *);
+    if (void *imp = calls.lookup(dictCls, "dictionaryWithObject:forKey:")) {
+        return reinterpret_cast<DictWithObjKeyFn>(imp)(
+            dictCls, calls.selector("dictionaryWithObject:forKey:"), carrier, key);
+    }
+    return nullptr;
+}
 void *gOrigContentsOfDirAtUrl = nullptr;
 void *gOrigEnumeratorAtUrl = nullptr;
 
@@ -828,6 +963,11 @@ void ResetFoundationKit()
     gProvisioningInstalled = false;
     gFileManagerDirUrlInstalled = false;
     gAttInstalled = false;
+    gCtCarrierInstalled = false;
+    gNumberFormatterInstalled = false;
+    gOrigNumberFromString = nullptr;
+    gStubCtCarrier = nullptr;
+    gStubCtCarrierCacheBase = 0;
     {
         std::lock_guard<std::mutex> lock(gAttMutex);
         gPendingAttHandlers.clear();
@@ -924,6 +1064,36 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             SwizzleClassMethod(calls, attCls, "requestTrackingAuthorizationWithCompletionHandler:",
                 reinterpret_cast<void *>(HookAttRequestTracking));
             gAttInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gCtCarrierInstalled) {
+        if (void *ctCls = calls.getClass("CTCarrier")) {
+            SwizzleInstanceMethod(calls, ctCls, "mobileCountryCode",
+                reinterpret_cast<void *>(HookCtCarrierNumericCode));
+            SwizzleInstanceMethod(calls, ctCls, "mobileNetworkCode",
+                reinterpret_cast<void *>(HookCtCarrierNumericCode));
+            SwizzleInstanceMethod(calls, ctCls, "isoCountryCode",
+                reinterpret_cast<void *>(HookCtCarrierIsoCode));
+            SwizzleInstanceMethod(calls, ctCls, "carrierName",
+                reinterpret_cast<void *>(HookCtCarrierIsoCode));
+            if (void *netInfoCls = calls.getClass("CTTelephonyNetworkInfo")) {
+                SwizzleInstanceMethod(calls, netInfoCls, "subscriberCellularProvider",
+                    reinterpret_cast<void *>(HookCtSubscriberCellularProvider));
+                SwizzleInstanceMethod(calls, netInfoCls, "serviceSubscriberCellularProviders",
+                    reinterpret_cast<void *>(HookCtServiceSubscriberCellularProviders));
+            }
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+                "Swizzled CTCarrier + CTTelephonyNetworkInfo.subscriberCellularProvider");
+            gCtCarrierInstalled = true;
+            ++installed;
+        }
+    }
+    if (!gNumberFormatterInstalled) {
+        if (void *nfCls = calls.getClass("NSNumberFormatter")) {
+            gOrigNumberFromString = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
+                reinterpret_cast<void *>(HookNumberFormatterNumberFromString));
+            gNumberFormatterInstalled = true;
             ++installed;
         }
     }

@@ -1,4 +1,5 @@
 #include "opengles_kit.h"
+#include "../audio/audio_kit.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1288,6 +1289,7 @@ void HookGlkViewDisplay(void *self, void *)
         clock_gettime(CLOCK_MONOTONIC, &t1);
 
         gEgl.swapBuffers(gEgl.display, gEgl.windowSurface);
+        PumpAudioUnits();
 
         clock_gettime(CLOCK_MONOTONIC, &t2);
         const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;

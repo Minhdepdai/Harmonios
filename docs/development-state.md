@@ -14,6 +14,24 @@
    - 仅使用手机端生成的 `files/guest/sysroot/libhm_ioscache.so`（`Loaded lazy W^X libhm_ioscache.so ... span=6395478016 segs=287`）与手机端转换的 `LBox.ipa`（`app_d6c69be4`，`aot_target.so` 1.23 MB）：**2.07s** 完成首帧呈现（`scene.present elapsedMs=1376.738`、`Vulkan swapchain active: fmt=R8G8B8A8_UNORM mode=MAILBOX imgs=5 extent=1080x2400`），Store 主界面、搜索栏、SF Symbols 与底部 Tab 像素级清晰渲染（`artifacts/android_zero_lbox_rendered.png`），零崩溃。
    - 内置 `Calculator` 亦通过同一按需 W^X 路径于 **1.31s** 完成 `scene.present`（`sinceBeginMs=1313.730`），随后在 `libdispatch.dylib + 0x3c974`（`cache+0x2eb2a974`）触发一次 `SIGTRAP(5)`，待后续单独排查。
 
+### 2026-12-09 对标 `tiann/iDroid` 强化 Harmonios 公共 Darwin/Mach 内核与双端零 FFI 快路径（MRT-AL10 + Xiaomi 12S）
+
+对照 `external_refs/iDroid/kernel/`（仅保留为参考目录，不在 Android 单独做割裂双模式壳）对 Harmonios 公共运行时内核做系统性审计与升级，使 **HarmonyOS（MRT-AL10）与 Android（Xiaomi 12S）双端同步受益**：
+1. **Mach 陷阱、信号量与端口集补齐（`runtime/src/mach.rs`、`runtime/src/darwin/{abi.rs,ports.rs,semaphore.rs}`、`runtime/src/darwin.rs`）**：
+   - 新增 `_kernelrpc_mach_port_move_member_trap`（`-20`，`PortSpace::move_member` 原子移出旧端口集并加入目标端口集）、`mach_msg_overwrite_trap`（`-32`）、`semaphore_wait_signal_trap`（`-37`）、`semaphore_timedwait_signal_trap`（`-39`）、`task_for_pid`（`-45`）、`pid_for_task`（`-46`）与 `mach_wait_until_trap`（`-90`，释放客态门控休眠）。
+   - 将 `semaphore::Pool` 由栈内固定 `[Entry; 32]` 改为堆分配 `Vec<Entry>` 并扩容至 `256` 信号量 × `32` 等待槽（同时避免 `Process` 结构体膨胀导致线程栈溢出）。
+2. **XNU `proc_info` 扩展、分散/聚集 I/O 与 `psynch_rw` 读写锁实现（`runtime/src/darwin/{psynch.rs,proc_info.rs,abi.rs}`、`runtime/src/darwin.rs`）**：
+   - 在 `proc_info.rs` 补齐 `PROC_INFO_CALL_LISTPIDS`（`1`）、`PROC_PIDTBSDINFO`（`3`，136B）、`PROC_PIDTASKINFO`（`4`，96B）、`PROC_PIDPATHINFO`（`11`，兼容旧 `2`）、`PROC_PIDT_SHORTBSDINFO`（`13`，64B）、`PROC_PIDT_BSDINFOWITHUNIQID`（`18`，192B）、`PROC_PIDPLATFORMINFO`（`30` → `PLATFORM_IOS=2`）与 `proc_info_extended_id`（`545`）。
+   - 补齐 `readv`/`readv_nocancel`（`120`/`411`）、`writev`/`writev_nocancel`（`121`/`412`）、`dup2`（`90`，同 fd 校验）、`getdtablesize`（`89`）、`csops_audittoken`（`170`）、`kdebug_trace*`（`177`–`180`）。
+   - 在 `psynch.rs` 完成 XNU 序列号读写锁实现（`306`/`307`/`308`，含 `want==0` 防自旋与 10s 空闲重置及单测），当前在 `darwin.rs` 暂保持显式 `ENOSYS` 入口待后续高并发压测验证后再开启。
+   - 踩坑与教训：① 不可将 `kevent64`（`369`）别名至 `kevent::qos`（ABI 参数序不同），也不可对未完整建模的 `madvise`/`objc_bp_assist_cfg_np`/`kqueue_workloop_ctl` 盲目返回 `Ok(0)`，否则 `GSFontInitialize` 阶段会触发内存损坏崩溃；② `darwin_dispatch.cpp` 若在 `DispatchDarwinTrap` 头部对 `-3`/`-4` 提前 `return true` 绕过尾部调度与 TSD 同步逻辑，会偶发导致冷启动卡黑屏/`Preparing guest`，改为统一走 Rust 标准分发路径后双端均正常出界面。
+3. **Android 快速信号路由扩展（`native/platform/execution_probe/signal_router.cpp`）**：
+   - 将 `SYS_rt_sigaction` 直连快速信号路由（`TryFastGuestTlsBreakpoint` / `TryFastGuestCacheDataFault`）由 `__OHOS__` 独占扩展至 `__OHOS__ || __ANDROID__`，使 Android 端同样绕过 ART `libsigchain.so` 的每陷阱开销。
+4. **双端真机与回归验证**：
+   - **HarmonyOS MRT-AL10**（`hmruntime-default-signed.hsp` 热装）：UTM SE 冷启动 5–9s 内正常出界面并进入持续 Vulkan Swapchain 渲染（`Paint stages guest=1000 paint=1..18 walk=1.1ms flush=0.6ms render=7.9ms present=vk_swapchain success=1`，`nonBlackPixels=3637920`），零崩溃。
+   - **Android Xiaomi 12S**（`app-release.apk` 热装）：`Calculator`（`GuestSlot0Activity`）正常点亮完整暗色 SwiftUI 界面并持续渲染，零崩溃。
+   - **回归测试**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **394 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-09 UTM SE 原生 UI 渲染、虚拟机创建持久化与 QEMU 框架/文件兼容修复（MRT-AL10）
 
 在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`，客态模块 `guest_utm_se_163369e2`）真机上完成 UTM SE v5.0.9 启动、iOS 26 液态玻璃与弹窗渲染、新建/保存虚拟机与全量 56 个 QEMU 框架加载：

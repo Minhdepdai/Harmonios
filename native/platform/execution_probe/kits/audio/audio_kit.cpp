@@ -1,8 +1,16 @@
 #include "audio_kit.h"
+#include "cache_image.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <unordered_map>
+#include <vector>
 #if defined(__OHOS__)
 #include <ohaudio/native_audio_session_manager.h>
 #endif
@@ -19,6 +27,8 @@ struct OhAudioBackend {
     using AudioBuilderCreateFn = int32_t (*)(void **builder, int32_t type);
     using AudioBuilderDestroyFn = int32_t (*)(void *builder);
     using AudioBuilderSetIntFn = int32_t (*)(void *builder, int32_t value);
+    using AudioWriteDataCb = int32_t (*)(void *renderer, void *userData, void *audioData, int32_t audioDataSize);
+    using AudioBuilderSetWriteCbFn = int32_t (*)(void *builder, AudioWriteDataCb callback, void *userData);
     using AudioBuilderGenRendererFn = int32_t (*)(void *builder, void **renderer);
     using AudioRendererCtrlFn = int32_t (*)(void *renderer);
 
@@ -30,6 +40,8 @@ struct OhAudioBackend {
     AudioBuilderSetIntFn audioBuilderSetRate = nullptr;
     AudioBuilderSetIntFn audioBuilderSetChannels = nullptr;
     AudioBuilderSetIntFn audioBuilderSetFormat = nullptr;
+    AudioBuilderSetIntFn audioBuilderSetRendererInfo = nullptr;
+    AudioBuilderSetWriteCbFn audioBuilderSetWriteCb = nullptr;
     AudioBuilderGenRendererFn audioBuilderGenRenderer = nullptr;
     AudioRendererCtrlFn audioRendererStart = nullptr;
     AudioRendererCtrlFn audioRendererStop = nullptr;
@@ -57,6 +69,10 @@ struct OhAudioBackend {
                     dlsym(h, "OH_AudioStreamBuilder_SetChannelCount"));
                 audioBuilderSetFormat = reinterpret_cast<AudioBuilderSetIntFn>(
                     dlsym(h, "OH_AudioStreamBuilder_SetSampleFormat"));
+                audioBuilderSetRendererInfo = reinterpret_cast<AudioBuilderSetIntFn>(
+                    dlsym(h, "OH_AudioStreamBuilder_SetRendererInfo"));
+                audioBuilderSetWriteCb = reinterpret_cast<AudioBuilderSetWriteCbFn>(
+                    dlsym(h, "OH_AudioStreamBuilder_SetRendererWriteDataCallback"));
                 audioBuilderGenRenderer = reinterpret_cast<AudioBuilderGenRendererFn>(
                     dlsym(h, "OH_AudioStreamBuilder_GenerateRenderer"));
                 audioRendererStart = reinterpret_cast<AudioRendererCtrlFn>(
@@ -767,12 +783,776 @@ void HookAudioMixerSetOutputVolume(void *self, void *, float vol)
 
 
 
+// ---------------------------------------------------------------------------
+// CoreAudio AudioUnit (RemoteIO) -> HarmonyOS OH_AudioRenderer bridge
+// ---------------------------------------------------------------------------
+
+struct CaAudioComponentDescription {
+    uint32_t componentType;
+    uint32_t componentSubType;
+    uint32_t componentManufacturer;
+    uint32_t componentFlags;
+    uint32_t componentFlagsMask;
+};
+
+struct CaAudioStreamBasicDescription {
+    double   mSampleRate;
+    uint32_t mFormatID;
+    uint32_t mFormatFlags;
+    uint32_t mBytesPerPacket;
+    uint32_t mFramesPerPacket;
+    uint32_t mBytesPerFrame;
+    uint32_t mChannelsPerFrame;
+    uint32_t mBitsPerChannel;
+    uint32_t mReserved;
+};
+static_assert(sizeof(CaAudioStreamBasicDescription) == 40, "ASBD size mismatch");
+
+struct CaSmpteTime {
+    int16_t  mSubframes;
+    int16_t  mSubframeDivisor;
+    uint32_t mCounter;
+    uint32_t mType;
+    uint32_t mFlags;
+    int16_t  mHours;
+    int16_t  mMinutes;
+    int16_t  mSeconds;
+    int16_t  mFrames;
+};
+
+struct CaAudioTimeStamp {
+    double      mSampleTime;
+    uint64_t    mHostTime;
+    double      mRateScalar;
+    uint64_t    mWordClockTime;
+    CaSmpteTime mSMPTETime;
+    uint32_t    mFlags;
+    uint32_t    mReserved;
+};
+static_assert(sizeof(CaAudioTimeStamp) == 64, "AudioTimeStamp size mismatch");
+
+struct CaAudioBuffer {
+    uint32_t mNumberChannels;
+    uint32_t mDataByteSize;
+    void    *mData;
+};
+
+struct CaAudioBufferList {
+    uint32_t      mNumberBuffers;
+    CaAudioBuffer mBuffers[2];
+};
+static_assert(offsetof(CaAudioBufferList, mBuffers) == 8, "AudioBufferList alignment mismatch");
+
+using CaRenderCallbackFn = int32_t (*)(
+    void *inRefCon, uint32_t *ioActionFlags, const CaAudioTimeStamp *inTimeStamp,
+    uint32_t inBusNumber, uint32_t inNumberFrames, CaAudioBufferList *ioData);
+
+struct CaAURenderCallbackStruct {
+    CaRenderCallbackFn inputProc;
+    void *inputProcRefCon;
+};
+
+constexpr uint32_t kCaAudioUnitTypeOutput = 0x61756f75U;        // 'auou'
+constexpr uint32_t kCaAudioFormatLinearPCM = 0x6c70636dU;       // 'lpcm'
+constexpr uint32_t kCaFormatFlagIsFloat = 1U << 0;
+constexpr uint32_t kCaFormatFlagIsSignedInt = 1U << 2;
+constexpr uint32_t kCaFormatFlagIsPacked = 1U << 3;
+constexpr uint32_t kCaFormatFlagIsNonInterleaved = 1U << 5;
+constexpr uint32_t kCaUnitMagic = 0x484d4155U;                  // 'HMAU'
+
+static void *const kSyntheticRemoteIoComponent = reinterpret_cast<void *>(static_cast<uintptr_t>(0x484d4143ULL));
+
+struct HmAudioUnit {
+    uint32_t magic = kCaUnitMagic;
+    CaAudioStreamBasicDescription format {};
+    CaRenderCallbackFn renderProc = nullptr;
+    void *renderRefCon = nullptr;
+    uint32_t maxFramesPerSlice = 4096;
+    bool initialized = false;
+    bool running = false;
+    uint64_t sampleTime = 0;
+    void *ohRenderer = nullptr;
+    int32_t ohRate = 44100;
+    int32_t ohChannels = 2;
+
+    std::mutex ringMutex;
+    std::vector<int16_t> ring;
+    size_t ringRead = 0;
+    size_t ringWrite = 0;
+    size_t ringCount = 0;
+    uint64_t pumpedChunks = 0;
+    uint64_t writeCallbacks = 0;
+    uint64_t underruns = 0;
+
+    HmAudioUnit()
+    {
+        format.mSampleRate = 44100.0;
+        format.mFormatID = kCaAudioFormatLinearPCM;
+        format.mFormatFlags = kCaFormatFlagIsSignedInt | kCaFormatFlagIsPacked;
+        format.mFramesPerPacket = 1;
+        format.mChannelsPerFrame = 2;
+        format.mBitsPerChannel = 16;
+        format.mBytesPerFrame = 4;
+        format.mBytesPerPacket = 4;
+        ring.resize(16384 * 2, 0);
+    }
+};
+
+std::mutex gAudioUnitsMutex;
+std::vector<HmAudioUnit *> gAudioUnits;
+bool gAudioUnitGotPatched = false;
+
+using OrigFindNextFn = void *(*)(void *, const CaAudioComponentDescription *);
+using OrigInstanceNewFn = int32_t (*)(void *, void **);
+using OrigInstanceDisposeFn = int32_t (*)(void *);
+using OrigSetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, const void *, uint32_t);
+using OrigGetPropFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, void *, uint32_t *);
+using OrigGetPropInfoFn = int32_t (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t *, uint8_t *);
+using OrigAddListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
+using OrigRemoveListenerFn = int32_t (*)(void *, uint32_t, void *, void *);
+using OrigUnitCtrlFn = int32_t (*)(void *);
+using OrigUnitResetFn = int32_t (*)(void *, uint32_t, uint32_t);
+
+OrigFindNextFn gOrigAudioCompFindNext = nullptr;
+OrigInstanceNewFn gOrigAudioCompNew = nullptr;
+OrigInstanceDisposeFn gOrigAudioCompDispose = nullptr;
+OrigSetPropFn gOrigAudioUnitSetProp = nullptr;
+OrigGetPropFn gOrigAudioUnitGetProp = nullptr;
+OrigGetPropInfoFn gOrigAudioUnitGetPropInfo = nullptr;
+OrigAddListenerFn gOrigAudioUnitAddListener = nullptr;
+OrigRemoveListenerFn gOrigAudioUnitRemoveListener = nullptr;
+OrigUnitCtrlFn gOrigAudioUnitInit = nullptr;
+OrigUnitCtrlFn gOrigAudioUnitUninit = nullptr;
+OrigUnitResetFn gOrigAudioUnitReset = nullptr;
+OrigUnitCtrlFn gOrigAudioOutputStart = nullptr;
+OrigUnitCtrlFn gOrigAudioOutputStop = nullptr;
+
+bool IsHmAudioUnit(void *ptr)
+{
+    if (!ptr) return false;
+    std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+    return std::find(gAudioUnits.begin(), gAudioUnits.end(), static_cast<HmAudioUnit *>(ptr)) != gAudioUnits.end();
+}
+
+int32_t OhAudioWriteDataCb(void *, void *userData, void *audioData, int32_t audioDataSize)
+{
+    auto *unit = static_cast<HmAudioUnit *>(userData);
+    if (!unit || !audioData || audioDataSize <= 0) return 0;
+    auto *dst = static_cast<int16_t *>(audioData);
+    const size_t wantSamples = static_cast<size_t>(audioDataSize) / sizeof(int16_t);
+    std::lock_guard<std::mutex> lock(unit->ringMutex);
+    ++unit->writeCallbacks;
+    const size_t cap = unit->ring.size();
+    const size_t avail = std::min(wantSamples, unit->ringCount);
+    for (size_t i = 0; i < avail; ++i) {
+        dst[i] = unit->ring[unit->ringRead];
+        unit->ringRead = (unit->ringRead + 1) % cap;
+    }
+    unit->ringCount -= avail;
+    if (avail < wantSamples) {
+        std::memset(dst + avail, 0, (wantSamples - avail) * sizeof(int16_t));
+        ++unit->underruns;
+    }
+    return 0; // AUDIO_DATA_CALLBACK_RESULT_VALID
+}
+
+inline int16_t FloatToS16(float v)
+{
+    if (!(v == v)) return 0; // NaN guard
+    if (v > 1.0f) v = 1.0f;
+    else if (v < -1.0f) v = -1.0f;
+    return static_cast<int16_t>(v * 32767.0f);
+}
+
+void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
+{
+    if (!unit || !unit->running || !unit->renderProc) return;
+    const uint32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1U : 2U;
+    const uint32_t rate = unit->format.mSampleRate >= 8000.0 ? static_cast<uint32_t>(unit->format.mSampleRate) : 44100U;
+    const size_t targetSamples = std::max<size_t>(2048U * ch, static_cast<size_t>((rate * 75ULL) / 1000ULL) * ch);
+    const uint32_t chunkFrames = 512;
+    const bool isFloat = (unit->format.mFormatFlags & kCaFormatFlagIsFloat) != 0;
+    const bool isNonInterleaved = (unit->format.mFormatFlags & kCaFormatFlagIsNonInterleaved) != 0;
+    const uint32_t bits = unit->format.mBitsPerChannel ? unit->format.mBitsPerChannel : 16U;
+    const uint32_t sampleBytes = std::max<uint32_t>(2U, bits / 8U);
+
+    static thread_local std::vector<uint8_t> scratchA;
+    static thread_local std::vector<uint8_t> scratchB;
+    static thread_local std::vector<int16_t> converted;
+
+    for (int iter = 0; iter < maxChunks; ++iter) {
+        {
+            std::lock_guard<std::mutex> lock(unit->ringMutex);
+            if (unit->ringCount >= targetSamples) break;
+            if (unit->ring.size() - unit->ringCount < static_cast<size_t>(chunkFrames) * ch) break;
+        }
+        CaAudioBufferList abl {};
+        if (isNonInterleaved && ch == 2) {
+            const uint32_t planeBytes = chunkFrames * sampleBytes;
+            scratchA.assign(planeBytes, 0);
+            scratchB.assign(planeBytes, 0);
+            abl.mNumberBuffers = 2;
+            abl.mBuffers[0] = {1, planeBytes, scratchA.data()};
+            abl.mBuffers[1] = {1, planeBytes, scratchB.data()};
+        } else {
+            const uint32_t bufBytes = chunkFrames * ch * sampleBytes;
+            scratchA.assign(bufBytes, 0);
+            abl.mNumberBuffers = 1;
+            abl.mBuffers[0] = {ch, bufBytes, scratchA.data()};
+        }
+        uint32_t actionFlags = 0;
+        CaAudioTimeStamp ts {};
+        ts.mSampleTime = static_cast<double>(unit->sampleTime);
+        ts.mRateScalar = 1.0;
+        ts.mFlags = 1U; // kAudioTimeStampSampleTimeValid
+        const auto proc = reinterpret_cast<CaRenderCallbackFn>(
+            hm_pac_strip_instruction(reinterpret_cast<uint64_t>(unit->renderProc)));
+        SyncCurrentGuestX18();
+        const int32_t status = proc(unit->renderRefCon, &actionFlags, &ts, 0, chunkFrames, &abl);
+        unit->sampleTime += chunkFrames;
+        if (status != 0) break;
+
+        converted.resize(static_cast<size_t>(chunkFrames) * ch);
+        if ((actionFlags & (1U << 4)) != 0) { // kAudioUnitRenderAction_OutputIsSilence
+            std::fill(converted.begin(), converted.end(), int16_t(0));
+        } else if (isFloat && bits == 32) {
+            if (isNonInterleaved && ch == 2 && abl.mNumberBuffers >= 2 && abl.mBuffers[0].mData && abl.mBuffers[1].mData) {
+                const auto *l = static_cast<const float *>(abl.mBuffers[0].mData);
+                const auto *r = static_cast<const float *>(abl.mBuffers[1].mData);
+                for (uint32_t f = 0; f < chunkFrames; ++f) {
+                    converted[f * 2] = FloatToS16(l[f]);
+                    converted[f * 2 + 1] = FloatToS16(r[f]);
+                }
+            } else if (abl.mBuffers[0].mData) {
+                const auto *src = static_cast<const float *>(abl.mBuffers[0].mData);
+                for (size_t i = 0; i < converted.size(); ++i) converted[i] = FloatToS16(src[i]);
+            }
+        } else if (bits == 16) {
+            if (isNonInterleaved && ch == 2 && abl.mNumberBuffers >= 2 && abl.mBuffers[0].mData && abl.mBuffers[1].mData) {
+                const auto *l = static_cast<const int16_t *>(abl.mBuffers[0].mData);
+                const auto *r = static_cast<const int16_t *>(abl.mBuffers[1].mData);
+                for (uint32_t f = 0; f < chunkFrames; ++f) {
+                    converted[f * 2] = l[f];
+                    converted[f * 2 + 1] = r[f];
+                }
+            } else if (abl.mBuffers[0].mData) {
+                std::memcpy(converted.data(), abl.mBuffers[0].mData, converted.size() * sizeof(int16_t));
+            }
+        } else if (bits == 32 && !isFloat) {
+            // 8.24 fixed-point (kAudioFormatFlagsCanonical) or signed 32-bit PCM
+            const int shift = ((unit->format.mFormatFlags >> 7) & 0x3fU) == 24 ? 9 : 16;
+            if (isNonInterleaved && ch == 2 && abl.mNumberBuffers >= 2 && abl.mBuffers[0].mData && abl.mBuffers[1].mData) {
+                const auto *l = static_cast<const int32_t *>(abl.mBuffers[0].mData);
+                const auto *r = static_cast<const int32_t *>(abl.mBuffers[1].mData);
+                for (uint32_t f = 0; f < chunkFrames; ++f) {
+                    converted[f * 2] = static_cast<int16_t>(std::clamp<int32_t>(l[f] >> shift, -32768, 32767));
+                    converted[f * 2 + 1] = static_cast<int16_t>(std::clamp<int32_t>(r[f] >> shift, -32768, 32767));
+                }
+            } else if (abl.mBuffers[0].mData) {
+                const auto *src = static_cast<const int32_t *>(abl.mBuffers[0].mData);
+                for (size_t i = 0; i < converted.size(); ++i) {
+                    converted[i] = static_cast<int16_t>(std::clamp<int32_t>(src[i] >> shift, -32768, 32767));
+                }
+            }
+        } else {
+            std::fill(converted.begin(), converted.end(), int16_t(0));
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(unit->ringMutex);
+            const size_t cap = unit->ring.size();
+            const size_t space = cap - unit->ringCount;
+            const size_t pushN = std::min(space, converted.size());
+            for (size_t i = 0; i < pushN; ++i) {
+                unit->ring[unit->ringWrite] = converted[i];
+                unit->ringWrite = (unit->ringWrite + 1) % cap;
+            }
+            unit->ringCount += pushN;
+            ++unit->pumpedChunks;
+            if (unit->pumpedChunks == 1 || unit->pumpedChunks == 10 ||
+                unit->pumpedChunks == 50 || unit->pumpedChunks == 200 ||
+                (unit->pumpedChunks % 500 == 0)) {
+                int16_t peak = 0;
+                for (int16_t s : converted) {
+                    int16_t a = s == INT16_MIN ? INT16_MAX : (s < 0 ? static_cast<int16_t>(-s) : s);
+                    if (a > peak) peak = a;
+                }
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                    "AudioUnit pump chunks=%{public}llu writeCbs=%{public}llu underruns=%{public}llu peak=%{public}d",
+                    (unsigned long long)unit->pumpedChunks, (unsigned long long)unit->writeCallbacks,
+                    (unsigned long long)unit->underruns, (int)peak);
+            }
+        }
+    }
+}
+
+void StopOhRendererForUnit(HmAudioUnit *unit)
+{
+    if (!unit) return;
+    unit->running = false;
+    auto &b = AudioBackend();
+    if (unit->ohRenderer) {
+        if (b.audioRendererStop) b.audioRendererStop(unit->ohRenderer);
+        if (b.audioRendererRelease) b.audioRendererRelease(unit->ohRenderer);
+        unit->ohRenderer = nullptr;
+    }
+    std::lock_guard<std::mutex> lock(unit->ringMutex);
+    unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+}
+
+void *HookAudioComponentFindNext(void *inComponent, const CaAudioComponentDescription *inDesc)
+{
+    GuestX18Guard guard;
+    if (!inComponent && inDesc && inDesc->componentType == kCaAudioUnitTypeOutput) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "AudioComponentFindNext matched output type=0x%{public}x sub=0x%{public}x",
+            inDesc->componentType, inDesc->componentSubType);
+        return kSyntheticRemoteIoComponent;
+    }
+    if (inComponent == kSyntheticRemoteIoComponent) return nullptr;
+    if (gOrigAudioCompFindNext) {
+        SyncCurrentGuestX18();
+        return gOrigAudioCompFindNext(inComponent, inDesc);
+    }
+    return nullptr;
+}
+
+int32_t HookAudioComponentInstanceNew(void *inComponent, void **outInstance)
+{
+    GuestX18Guard guard;
+    if (inComponent == kSyntheticRemoteIoComponent) {
+        if (!outInstance) return -50; // paramErr
+        auto *unit = new HmAudioUnit();
+        {
+            std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+            gAudioUnits.push_back(unit);
+        }
+        *outInstance = unit;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "AudioComponentInstanceNew created HmAudioUnit=%{public}p", unit);
+        return 0;
+    }
+    if (gOrigAudioCompNew) {
+        SyncCurrentGuestX18();
+        return gOrigAudioCompNew(inComponent, outInstance);
+    }
+    return -3000;
+}
+
+int32_t HookAudioComponentInstanceDispose(void *inInstance)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inInstance)) {
+        auto *unit = static_cast<HmAudioUnit *>(inInstance);
+        StopOhRendererForUnit(unit);
+        {
+            std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+            gAudioUnits.erase(std::remove(gAudioUnits.begin(), gAudioUnits.end(), unit), gAudioUnits.end());
+        }
+        delete unit;
+        return 0;
+    }
+    if (gOrigAudioCompDispose) {
+        SyncCurrentGuestX18();
+        return gOrigAudioCompDispose(inInstance);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitSetProperty(void *inUnit, uint32_t inID, uint32_t inScope,
+    uint32_t inElement, const void *inData, uint32_t inDataSize)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioUnit(inUnit)) {
+        if (gOrigAudioUnitSetProp) {
+            SyncCurrentGuestX18();
+            return gOrigAudioUnitSetProp(inUnit, inID, inScope, inElement, inData, inDataSize);
+        }
+        return 0;
+    }
+    auto *unit = static_cast<HmAudioUnit *>(inUnit);
+    if (inID == 8 /* kAudioUnitProperty_StreamFormat */ && inData && inDataSize >= sizeof(CaAudioStreamBasicDescription)) {
+        // Playback format is set on kAudioUnitScope_Input (1) bus 0 (or Output scope 2 bus 0).
+        if (inElement == 0) {
+            std::memcpy(&unit->format, inData, sizeof(CaAudioStreamBasicDescription));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "AudioUnitSetProperty StreamFormat scope=%{public}u rate=%.0f ch=%{public}u bits=%{public}u flags=0x%{public}x",
+                inScope, unit->format.mSampleRate, unit->format.mChannelsPerFrame,
+                unit->format.mBitsPerChannel, unit->format.mFormatFlags);
+        }
+        return 0;
+    }
+    if (inID == 23 /* kAudioUnitProperty_SetRenderCallback */ && inData && inDataSize >= sizeof(CaAURenderCallbackStruct)) {
+        const auto *cb = static_cast<const CaAURenderCallbackStruct *>(inData);
+        unit->renderProc = cb->inputProc;
+        unit->renderRefCon = cb->inputProcRefCon;
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "AudioUnitSetProperty SetRenderCallback proc=%{public}p refCon=%{public}p",
+            reinterpret_cast<void *>(unit->renderProc), unit->renderRefCon);
+        return 0;
+    }
+    if (inID == 2 /* kAudioUnitProperty_SampleRate */ && inData && inDataSize >= sizeof(double)) {
+        double sr = 44100.0;
+        std::memcpy(&sr, inData, sizeof(double));
+        if (sr >= 8000.0) unit->format.mSampleRate = sr;
+        return 0;
+    }
+    if (inID == 14 /* kAudioUnitProperty_MaximumFramesPerSlice */ && inData && inDataSize >= sizeof(uint32_t)) {
+        std::memcpy(&unit->maxFramesPerSlice, inData, sizeof(uint32_t));
+        return 0;
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitGetProperty(void *inUnit, uint32_t inID, uint32_t inScope,
+    uint32_t inElement, void *outData, uint32_t *ioDataSize)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioUnit(inUnit)) {
+        if (gOrigAudioUnitGetProp) {
+            SyncCurrentGuestX18();
+            return gOrigAudioUnitGetProp(inUnit, inID, inScope, inElement, outData, ioDataSize);
+        }
+        return 0;
+    }
+    auto *unit = static_cast<HmAudioUnit *>(inUnit);
+    if (!outData || !ioDataSize) return -50;
+    if (inID == 8 /* kAudioUnitProperty_StreamFormat */) {
+        if (*ioDataSize < sizeof(CaAudioStreamBasicDescription)) return -50;
+        std::memcpy(outData, &unit->format, sizeof(CaAudioStreamBasicDescription));
+        *ioDataSize = sizeof(CaAudioStreamBasicDescription);
+        return 0;
+    }
+    if (inID == 2 /* kAudioUnitProperty_SampleRate */) {
+        if (*ioDataSize < sizeof(double)) return -50;
+        std::memcpy(outData, &unit->format.mSampleRate, sizeof(double));
+        *ioDataSize = sizeof(double);
+        return 0;
+    }
+    if (inID == 14 /* kAudioUnitProperty_MaximumFramesPerSlice */) {
+        if (*ioDataSize < sizeof(uint32_t)) return -50;
+        std::memcpy(outData, &unit->maxFramesPerSlice, sizeof(uint32_t));
+        *ioDataSize = sizeof(uint32_t);
+        return 0;
+    }
+    if (inID == 2001 /* kAudioOutputUnitProperty_IsRunning */) {
+        if (*ioDataSize < sizeof(uint32_t)) return -50;
+        uint32_t val = unit->running ? 1U : 0U;
+        std::memcpy(outData, &val, sizeof(uint32_t));
+        *ioDataSize = sizeof(uint32_t);
+        return 0;
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitGetPropertyInfo(void *inUnit, uint32_t inID, uint32_t inScope,
+    uint32_t inElement, uint32_t *outDataSize, uint8_t *outWritable)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioUnit(inUnit)) {
+        if (gOrigAudioUnitGetPropInfo) {
+            SyncCurrentGuestX18();
+            return gOrigAudioUnitGetPropInfo(inUnit, inID, inScope, inElement, outDataSize, outWritable);
+        }
+        return 0;
+    }
+    if (outWritable) *outWritable = 1;
+    if (outDataSize) {
+        if (inID == 8) *outDataSize = sizeof(CaAudioStreamBasicDescription);
+        else if (inID == 2) *outDataSize = sizeof(double);
+        else if (inID == 23) *outDataSize = sizeof(CaAURenderCallbackStruct);
+        else *outDataSize = sizeof(uint32_t);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitAddPropertyListener(void *inUnit, uint32_t inID, void *inProc, void *inUserData)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inUnit)) return 0;
+    if (gOrigAudioUnitAddListener) {
+        SyncCurrentGuestX18();
+        return gOrigAudioUnitAddListener(inUnit, inID, inProc, inUserData);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitRemovePropertyListener(void *inUnit, uint32_t inID, void *inProc, void *inUserData)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inUnit)) return 0;
+    if (gOrigAudioUnitRemoveListener) {
+        SyncCurrentGuestX18();
+        return gOrigAudioUnitRemoveListener(inUnit, inID, inProc, inUserData);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitInitialize(void *inUnit)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inUnit)) {
+        static_cast<HmAudioUnit *>(inUnit)->initialized = true;
+        return 0;
+    }
+    if (gOrigAudioUnitInit) {
+        SyncCurrentGuestX18();
+        return gOrigAudioUnitInit(inUnit);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitUninitialize(void *inUnit)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inUnit)) {
+        auto *unit = static_cast<HmAudioUnit *>(inUnit);
+        StopOhRendererForUnit(unit);
+        unit->initialized = false;
+        return 0;
+    }
+    if (gOrigAudioUnitUninit) {
+        SyncCurrentGuestX18();
+        return gOrigAudioUnitUninit(inUnit);
+    }
+    return 0;
+}
+
+int32_t HookAudioUnitReset(void *inUnit, uint32_t inScope, uint32_t inElement)
+{
+    GuestX18Guard guard;
+    if (IsHmAudioUnit(inUnit)) {
+        auto *unit = static_cast<HmAudioUnit *>(inUnit);
+        std::lock_guard<std::mutex> lock(unit->ringMutex);
+        unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+        return 0;
+    }
+    if (gOrigAudioUnitReset) {
+        SyncCurrentGuestX18();
+        return gOrigAudioUnitReset(inUnit, inScope, inElement);
+    }
+    return 0;
+}
+
+int32_t HookAudioOutputUnitStart(void *inUnit)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioUnit(inUnit)) {
+        if (gOrigAudioOutputStart) {
+            SyncCurrentGuestX18();
+            return gOrigAudioOutputStart(inUnit);
+        }
+        return 0;
+    }
+    auto *unit = static_cast<HmAudioUnit *>(inUnit);
+    if (unit->running && unit->ohRenderer) return 0;
+    auto &b = AudioBackend();
+    b.EnsureLoaded();
+    const int32_t rate = unit->format.mSampleRate >= 8000.0
+        ? static_cast<int32_t>(unit->format.mSampleRate) : 44100;
+    const int32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1 : 2;
+    unit->ohRate = rate;
+    unit->ohChannels = ch;
+    {
+        std::lock_guard<std::mutex> lock(unit->ringMutex);
+        unit->ring.assign(16384U * static_cast<size_t>(ch), 0);
+        unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+    }
+    unit->running = true;
+    // Pre-fill ring buffer before starting OH_AudioRenderer so first callback has valid PCM.
+    PumpOneAudioUnit(unit, 3);
+
+    int32_t genRes = -1, startRes = -1;
+    if (b.audioBuilderCreate && b.audioBuilderGenRenderer && b.audioRendererStart && b.audioBuilderSetWriteCb) {
+        void *builder = nullptr;
+        if (b.audioBuilderCreate(&builder, 1 /* AUDIOSTREAM_TYPE_RENDERER */) == 0 && builder) {
+            if (b.audioBuilderSetRate) b.audioBuilderSetRate(builder, rate);
+            if (b.audioBuilderSetChannels) b.audioBuilderSetChannels(builder, ch);
+            if (b.audioBuilderSetFormat) b.audioBuilderSetFormat(builder, 1 /* AUDIOSTREAM_SAMPLE_S16LE */);
+            if (b.audioBuilderSetRendererInfo) b.audioBuilderSetRendererInfo(builder, 11 /* AUDIOSTREAM_USAGE_GAME */);
+            b.audioBuilderSetWriteCb(builder, OhAudioWriteDataCb, unit);
+            void *renderer = nullptr;
+            genRes = b.audioBuilderGenRenderer(builder, &renderer);
+            if (b.audioBuilderDestroy) b.audioBuilderDestroy(builder);
+            if (genRes == 0 && renderer) {
+                unit->ohRenderer = renderer;
+                startRes = b.audioRendererStart(renderer);
+            }
+        }
+    }
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioOutputUnitStart unit=%{public}p rate=%{public}d ch=%{public}d bits=%{public}u flags=0x%{public}x gen=%{public}d start=%{public}d",
+        unit, rate, ch, unit->format.mBitsPerChannel, unit->format.mFormatFlags, genRes, startRes);
+    return 0;
+}
+
+int32_t HookAudioOutputUnitStop(void *inUnit)
+{
+    GuestX18Guard guard;
+    if (!IsHmAudioUnit(inUnit)) {
+        if (gOrigAudioOutputStop) {
+            SyncCurrentGuestX18();
+            return gOrigAudioOutputStop(inUnit);
+        }
+        return 0;
+    }
+    auto *unit = static_cast<HmAudioUnit *>(inUnit);
+    StopOhRendererForUnit(unit);
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioOutputUnitStop unit=%{public}p chunks=%{public}llu writeCbs=%{public}llu underruns=%{public}llu",
+        unit, (unsigned long long)unit->pumpedChunks, (unsigned long long)unit->writeCallbacks,
+        (unsigned long long)unit->underruns);
+    return 0;
+}
+
+struct AudioMachHeader64 {
+    uint32_t magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved;
+};
+struct AudioLoadCommand {
+    uint32_t cmd, cmdsize;
+};
+struct AudioSegmentCommand64 {
+    uint32_t cmd, cmdsize;
+    char segname[16];
+    uint64_t vmaddr, vmsize, fileoff, filesize;
+    uint32_t maxprot, initprot, nsects, flags;
+};
+struct AudioSection64 {
+    char sectname[16];
+    char segname[16];
+    uint64_t addr, size;
+    uint32_t offset, align, reloff, nreloc, flags, r1, r2, r3;
+};
+
+int PatchAudioGotInImage(const AudioMachHeader64 *hdr, intptr_t slide,
+                         const std::unordered_map<uint64_t, void *> &patchMap)
+{
+    if (!hdr || hdr->magic != 0xfeedfacfU || patchMap.empty()) return 0;
+    int patched = 0;
+    const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uint8_t *cursor = reinterpret_cast<const uint8_t *>(hdr) + sizeof(AudioMachHeader64);
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        const auto *lc = reinterpret_cast<const AudioLoadCommand *>(cursor);
+        if (lc->cmd == 0x19 /* LC_SEGMENT_64 */) {
+            const auto *seg = reinterpret_cast<const AudioSegmentCommand64 *>(cursor);
+            if (std::strncmp(seg->segname, "__DATA", 6) == 0 ||
+                std::strncmp(seg->segname, "__AUTH", 6) == 0) {
+                const auto *sects = reinterpret_cast<const AudioSection64 *>(cursor + sizeof(AudioSegmentCommand64));
+                for (uint32_t s = 0; s < seg->nsects; ++s) {
+                    const auto &sec = sects[s];
+                    if (std::strncmp(sec.sectname, "__got", 5) != 0 &&
+                        std::strncmp(sec.sectname, "__la_symbol_ptr", 15) != 0 &&
+                        std::strncmp(sec.sectname, "__auth_got", 10) != 0) {
+                        continue;
+                    }
+                    auto *slots = reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(sec.addr) + slide);
+                    const size_t count = sec.size / sizeof(uint64_t);
+                    for (size_t k = 0; k < count; ++k) {
+                        const uint64_t stripped = hm_pac_strip_instruction(slots[k]);
+                        auto it = patchMap.find(stripped);
+                        if (it == patchMap.end()) continue;
+                        const uintptr_t pageAddr = reinterpret_cast<uintptr_t>(&slots[k]) & ~(pageSize - 1);
+                        mprotect(reinterpret_cast<void *>(pageAddr), pageSize, PROT_READ | PROT_WRITE);
+                        slots[k] = reinterpret_cast<uint64_t>(it->second);
+                        ++patched;
+                    }
+                }
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    return patched;
+}
+
+void InstallAudioUnitGotHooks()
+{
+    if (gAudioUnitGotPatched) return;
+    using DlsymFn = void *(*)(void *, const char *);
+    using ImageCountFn = uint32_t (*)();
+    using ImageHeaderFn = const AudioMachHeader64 *(*)(uint32_t);
+    using ImageSlideFn = intptr_t (*)(uint32_t);
+    using ImageNameFn = const char *(*)(uint32_t);
+
+    const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsymFn) return;
+    void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    const auto imgCountFn = reinterpret_cast<ImageCountFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_image_count"))));
+    const auto imgHdrFn = reinterpret_cast<ImageHeaderFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_header"))));
+    const auto imgSlideFn = reinterpret_cast<ImageSlideFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_vmaddr_slide"))));
+    const auto imgNameFn = reinterpret_cast<ImageNameFn>(
+        hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_name"))));
+    if (!imgCountFn || !imgHdrFn || !imgSlideFn || !imgNameFn) return;
+
+    std::unordered_map<uint64_t, void *> patchMap;
+    auto reg = [&](const char *sym, void *hook, auto &origOut) {
+        if (void *p = dlsymFn(rtldDefault, sym)) {
+            const uint64_t addr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(p));
+            if (addr) {
+                origOut = reinterpret_cast<std::remove_reference_t<decltype(origOut)>>(addr);
+                patchMap[addr] = hook;
+            }
+        }
+    };
+    reg("AudioComponentFindNext", reinterpret_cast<void *>(&HookAudioComponentFindNext), gOrigAudioCompFindNext);
+    reg("AudioComponentInstanceNew", reinterpret_cast<void *>(&HookAudioComponentInstanceNew), gOrigAudioCompNew);
+    reg("AudioComponentInstanceDispose", reinterpret_cast<void *>(&HookAudioComponentInstanceDispose), gOrigAudioCompDispose);
+    reg("AudioUnitSetProperty", reinterpret_cast<void *>(&HookAudioUnitSetProperty), gOrigAudioUnitSetProp);
+    reg("AudioUnitGetProperty", reinterpret_cast<void *>(&HookAudioUnitGetProperty), gOrigAudioUnitGetProp);
+    reg("AudioUnitGetPropertyInfo", reinterpret_cast<void *>(&HookAudioUnitGetPropertyInfo), gOrigAudioUnitGetPropInfo);
+    reg("AudioUnitAddPropertyListener", reinterpret_cast<void *>(&HookAudioUnitAddPropertyListener), gOrigAudioUnitAddListener);
+    reg("AudioUnitRemovePropertyListenerWithUserData", reinterpret_cast<void *>(&HookAudioUnitRemovePropertyListener), gOrigAudioUnitRemoveListener);
+    reg("AudioUnitInitialize", reinterpret_cast<void *>(&HookAudioUnitInitialize), gOrigAudioUnitInit);
+    reg("AudioUnitUninitialize", reinterpret_cast<void *>(&HookAudioUnitUninitialize), gOrigAudioUnitUninit);
+    reg("AudioUnitReset", reinterpret_cast<void *>(&HookAudioUnitReset), gOrigAudioUnitReset);
+    reg("AudioOutputUnitStart", reinterpret_cast<void *>(&HookAudioOutputUnitStart), gOrigAudioOutputStart);
+    reg("AudioOutputUnitStop", reinterpret_cast<void *>(&HookAudioOutputUnitStop), gOrigAudioOutputStop);
+
+    if (patchMap.empty()) return;
+    const uint32_t count = imgCountFn();
+    for (uint32_t i = 0; i < count; ++i) {
+        const char *name = imgNameFn(i);
+        if (!name || std::strstr(name, ".app/") == nullptr) continue;
+        const int n = PatchAudioGotInImage(imgHdrFn(i), imgSlideFn(i), patchMap);
+        if (n > 0) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "Patched %{public}d AudioUnit GOT entries in %{public}s", n, name);
+        }
+    }
+    gAudioUnitGotPatched = true;
+}
+
 } // namespace
+
+void PumpAudioUnits()
+{
+    std::vector<HmAudioUnit *> active;
+    {
+        std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+        for (auto *u : gAudioUnits) {
+            if (u && u->running && u->renderProc) active.push_back(u);
+        }
+    }
+    for (auto *u : active) {
+        PumpOneAudioUnit(u, 6);
+    }
+}
 
 void ResetAudioKit()
 {
     gSessionInstalled = false;
     gEngineInstalled = false;
+    gAudioUnitGotPatched = false;
+    {
+        std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
+        for (auto *u : gAudioUnits) {
+            StopOhRendererForUnit(u);
+            delete u;
+        }
+        gAudioUnits.clear();
+    }
     gStubAudioSession = nullptr;
     gStubAudioRoute = nullptr;
     gStubAudioCacheBase = 0;
@@ -888,6 +1668,7 @@ int InstallAudioKit(GuestSceneCalls &calls)
             ++installed;
         }
     }
+    InstallAudioUnitGotHooks();
     return installed;
 }
 
