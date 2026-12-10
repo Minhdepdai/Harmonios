@@ -927,6 +927,27 @@ impl OhosInstallerEngine {
         });
         self.run_hdc(Some(&dev.addr), &args)
     }
+
+    pub fn uninstall_app(&self, module_name: &str) -> Result<String, String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("无线调试未连接".into());
+        }
+        if !module_name.starts_with("guest_") {
+            return Err("仅支持卸载已安装的 iOS 应用".into());
+        }
+        let bundle = self.target_bundle();
+        let out = self.run_hdc(
+            Some(&dev.addr),
+            &["shell", "bm", "uninstall", "-n", &bundle, "-m", module_name],
+        )?;
+        let low = out.to_ascii_lowercase();
+        if low.contains("error:") || low.contains("failed") || low.contains("[fail]") {
+            return Err(format!("卸载失败: {}", out.trim()));
+        }
+        let _ = self.refresh_device(&dev.addr);
+        Ok(out.trim().to_string())
+    }
 }
 
 fn collect_files_recursive(dir: &Path, sysroot: &Path, out: &mut Vec<(PathBuf, String)>) {

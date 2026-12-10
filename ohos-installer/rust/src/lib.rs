@@ -150,3 +150,12 @@ pub extern "C" fn hm_ohos_inst_launch_app(
         Err(e) => err_json(e),
     }
 }
+
+#[no_mangle]
+pub extern "C" fn hm_ohos_inst_uninstall_app(module_name: *const c_char) -> *mut c_char {
+    let m = cstr(module_name);
+    match OhosInstallerEngine::get().and_then(|eng| eng.uninstall_app(&m)) {
+        Ok(out) => ok_json(json!({ "output": out })),
+        Err(e) => err_json(e),
+    }
+}

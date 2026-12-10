@@ -156,6 +156,10 @@ export function launchApp(moduleName: string, abilityName: string): void {
   parseEnvelope<Object>(native.launchApp(moduleName, abilityName));
 }
 
+export function uninstallApp(moduleName: string): void {
+  parseEnvelope<Object>(native.uninstallApp(moduleName));
+}
+
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) {
     return '未知';

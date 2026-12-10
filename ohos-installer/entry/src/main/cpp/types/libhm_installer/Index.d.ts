@@ -8,3 +8,4 @@ export const startImportIpsw: (ipswPath: string) => string;
 export const startInstallEnv: () => string;
 export const startInstallIpa: (ipaPath: string, launch: boolean) => string;
 export const launchApp: (moduleName: string, abilityName: string) => string;
+export const uninstallApp: (moduleName: string) => string;

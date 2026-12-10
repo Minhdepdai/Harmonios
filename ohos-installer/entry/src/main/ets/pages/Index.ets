@@ -19,7 +19,8 @@ import {
   startHuaweiSign,
   startImportIpsw,
   startInstallEnv,
-  startInstallIpa
+  startInstallIpa,
+  uninstallApp
 } from '../model/InstallerBridge';
 
 const DOMAIN = 0x484d;
@@ -288,6 +289,32 @@ struct Index {
     } catch (err) {
       this.showToast(`启动失败: ${String(err)}`);
     }
+  }
+
+  private onConfirmUninstallGuest(app: InstalledGuestItem): void {
+    this.getUIContext().showAlertDialog({
+      title: `卸载「${app.name}」`,
+      message: `确定要卸载 ${app.name} (${app.bundleId}) 吗？`,
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {}
+      },
+      secondaryButton: {
+        value: '卸载',
+        fontColor: '#E84026',
+        action: () => {
+          try {
+            uninstallApp(app.moduleName);
+            this.snapshot = getSnapshot();
+            this.showToast(`已卸载 ${app.name}`);
+          } catch (err) {
+            this.showToast(`卸载失败: ${String(err)}`);
+          }
+        }
+      }
+    });
   }
 
   private onOpenHarmonios(): void {
@@ -720,6 +747,14 @@ struct Index {
               .alignItems(HorizontalAlign.Start)
               .layoutWeight(1)
 
+              Button('卸载')
+                .fontSize(12)
+                .height(32)
+                .borderRadius(16)
+                .backgroundColor('#1AE84026')
+                .fontColor('#E84026')
+                .onClick(() => this.onConfirmUninstallGuest(app))
+
               Button('打开')
                 .fontSize(12)
                 .height(32)
@@ -731,7 +766,7 @@ struct Index {
             .backgroundColor($r('app.color.card_background'))
             .borderRadius(14)
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
-          })
+          }, (app: InstalledGuestItem) => app.moduleName)
         }
         .width('100%')
       }
