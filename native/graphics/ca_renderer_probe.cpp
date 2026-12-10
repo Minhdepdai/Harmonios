@@ -2987,23 +2987,81 @@ bool ReadbackLength(void *self, size_t &result, uint64_t bytesPerRow,
 {
     HmMetalTextureInfo info {};
     if (!GetTextureInfo(self, info)) return false;
-    const uint64_t texelSize = (info.pixel_format == kA8Unorm || info.pixel_format == 10 || info.pixel_format == 11) ? 1 :
-        (info.pixel_format == 30 || info.pixel_format == 31 || info.pixel_format == 25) ? 2 :
-        (info.pixel_format == kBGRA10XR || info.pixel_format == kRGBA16Unorm ||
-         (info.pixel_format >= 552 && info.pixel_format <= 555)) ? 8 : 4;
-    if (region.size.width > std::numeric_limits<uint64_t>::max() / texelSize) return false;
-    const uint64_t packedRow = region.size.width * texelSize;
     auto checked = [](uint64_t a, uint64_t b, uint64_t &out) {
         if (a && b > std::numeric_limits<uint64_t>::max() / a) return false;
         out = a * b;
         return true;
     };
+    const uint64_t fmt = info.pixel_format;
+    // Compressed block formats (BC, PVRTC, EAC/ETC2, ASTC): compute block grid
+    // dimensions and block byte size so replaceRegion uploads pass BufferRange.
+    uint64_t blockW = 1, blockH = 1, blockBytes = 0;
+    if (fmt == 130 || fmt == 131 || fmt == 140 || fmt == 141) { // BC1, BC4
+        blockW = 4; blockH = 4; blockBytes = 8;
+    } else if (fmt == 132 || fmt == 133 || fmt == 134 || fmt == 135 ||
+               fmt == 142 || fmt == 143 || fmt == 150 || fmt == 151 ||
+               fmt == 152 || fmt == 153) { // BC2, BC3, BC5, BC6H, BC7
+        blockW = 4; blockH = 4; blockBytes = 16;
+    } else if (fmt == 160 || fmt == 161 || fmt == 164 || fmt == 165) { // PVRTC 2bpp
+        blockW = 8; blockH = 4; blockBytes = 8;
+    } else if (fmt == 162 || fmt == 163 || fmt == 166 || fmt == 167) { // PVRTC 4bpp
+        blockW = 4; blockH = 4; blockBytes = 8;
+    } else if (fmt == 170 || fmt == 172 || fmt == 180 || fmt == 181 ||
+               fmt == 182 || fmt == 183) { // EAC_R11, ETC2_RGB8, ETC2_RGB8A1
+        blockW = 4; blockH = 4; blockBytes = 8;
+    } else if (fmt == 174 || fmt == 176 || fmt == 178 || fmt == 179) { // EAC_RG11, EAC_RGBA8
+        blockW = 4; blockH = 4; blockBytes = 16;
+    } else if ((fmt >= 186 && fmt <= 198) || (fmt >= 204 && fmt <= 216) ||
+               (fmt >= 222 && fmt <= 234)) { // ASTC sRGB / LDR / HDR
+        const uint64_t base = fmt >= 222 ? 222 : (fmt >= 204 ? 204 : 186);
+        static constexpr uint8_t kAstcW[13] = {4, 5, 5, 6, 6, 8, 8, 8, 10, 10, 10, 10, 12};
+        static constexpr uint8_t kAstcH[13] = {4, 4, 5, 5, 6, 5, 6, 8, 5, 6, 8, 10, 10};
+        const uint64_t idx = fmt - base;
+        if (idx < 13) { blockW = kAstcW[idx]; blockH = kAstcH[idx]; blockBytes = 16; }
+        else { blockW = 12; blockH = 12; blockBytes = 16; }
+    } else if (fmt == 199 || fmt == 217 || fmt == 235) { // ASTC 12x12
+        blockW = 12; blockH = 12; blockBytes = 16;
+    }
+
+    uint64_t packedRow = 0;
+    uint64_t rowCount = region.size.height;
+    if (blockBytes > 0) {
+        const uint64_t blocksX = (region.size.width + blockW - 1) / blockW;
+        rowCount = (region.size.height + blockH - 1) / blockH;
+        // PVRTC requires at least 32 bytes (minimum 2x2 blocks).
+        if (fmt >= 160 && fmt <= 167) {
+            const uint64_t minX = blocksX < 2 ? 2 : blocksX;
+            const uint64_t minY = rowCount < 2 ? 2 : rowCount;
+            packedRow = minX * blockBytes;
+            rowCount = minY;
+        } else {
+            packedRow = blocksX * blockBytes;
+        }
+    } else {
+        const uint64_t texelSize =
+            (fmt == kA8Unorm || fmt == 10 || fmt == 11 || fmt == 12 || fmt == 13 || fmt == 14) ? 1 :
+            (fmt == 20 || fmt == 22 || fmt == 23 || fmt == 24 || fmt == 25 ||
+             fmt == 30 || fmt == 31 || fmt == 32 || fmt == 33 || fmt == 34 ||
+             fmt == 40 || fmt == 41 || fmt == 42 || fmt == 43) ? 2 :
+            (fmt == kBGRA10XR || fmt == kRGBA16Unorm ||
+             (fmt >= 103 && fmt <= 105) || (fmt >= 110 && fmt <= 115) ||
+             (fmt >= 552 && fmt <= 555)) ? 8 :
+            (fmt >= 123 && fmt <= 125) ? 16 : 4;
+        if (region.size.width > std::numeric_limits<uint64_t>::max() / texelSize) return false;
+        packedRow = region.size.width * texelSize;
+    }
+
     uint64_t rowSpan = packedRow;
-    if (bytesPerRow && region.size.height > 1) {
+    if (bytesPerRow && rowCount > 1) {
         uint64_t rows = 0;
-        if (!checked(bytesPerRow, region.size.height - 1, rows) ||
+        if (!checked(bytesPerRow, rowCount - 1, rows) ||
             rows > std::numeric_limits<uint64_t>::max() - packedRow) return false;
         rowSpan = rows + packedRow;
+    } else if (bytesPerRow == 0 && rowCount > 1) {
+        if (!checked(packedRow, rowCount, rowSpan)) return false;
+    }
+    if (bytesPerImage && region.size.depth == 1 && bytesPerImage > rowSpan) {
+        rowSpan = bytesPerImage;
     }
     uint64_t span = rowSpan;
     if (bytesPerImage && region.size.depth > 1) {
@@ -3095,7 +3153,14 @@ void TextureReplaceRegionSlice(void *self, void *, MTLRegion region, uint64_t le
     if (hm_metal_objc_texture_replace_region(Handle(self), bytes, bytesLength,
             bytesPerRow, bytesPerImage, &converted, level, slice) != 0) {
         t_facadeError = BridgeError();
-        Log("ERROR", "replaceRegion: " + t_facadeError);
+        HmMetalTextureInfo dbgInfo {};
+        GetTextureInfo(self, dbgInfo);
+        Log("ERROR", "replaceRegion: " + t_facadeError +
+            " fmt=" + std::to_string(dbgInfo.pixel_format) +
+            " reg=" + std::to_string(region.size.width) + "x" + std::to_string(region.size.height) +
+            "x" + std::to_string(region.size.depth) +
+            " bpr=" + std::to_string(bytesPerRow) + " bpi=" + std::to_string(bytesPerImage) +
+            " len=" + std::to_string(bytesLength));
         return;
     }
     if (FacadeVerbose()) Log("INFO", "real texture replaceRegion upload completed");
@@ -3737,6 +3802,20 @@ void EncoderSetViewport(void *self, void *, MTLViewport viewport)
     viewport.originY *= geometry.scaleY;
     viewport.width *= geometry.scaleX;
     viewport.height *= geometry.scaleY;
+    // CARenderer truncates non-integer logical bounds (e.g. 2860 / 3.5 = 817.14
+    // -> 817.0), leaving a sub-point gap at the bottom/right edge (817 * 3.5 =
+    // 2859.5) so Vulkan's top-left rule misses the last pixel row (y = 2859).
+    if (geometry.width && geometry.height &&
+            viewport.originX == 0.0 && viewport.originY == 0.0) {
+        if (viewport.width < geometry.width &&
+                geometry.width - viewport.width <= geometry.scaleX) {
+            viewport.width = geometry.width;
+        }
+        if (viewport.height < geometry.height &&
+                geometry.height - viewport.height <= geometry.scaleY) {
+            viewport.height = geometry.height;
+        }
+    }
 #ifdef HM_CA_SNAPSHOT_CANDIDATE
     {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
