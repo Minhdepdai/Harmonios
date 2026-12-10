@@ -9,6 +9,10 @@
    - [cache.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache.rs)：新增 `CACHE_MEMO` 缓存已打开文件句柄（Unix `pread`）、解析后的 `Image` 头与导出表 trie 字节，消除每次符号查找重复打开与读取数 MB 导出表的闪存 I/O。
    - [hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs) / [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：去除 `inspect_ipa_or_app` 在打包阶段的冗余全量解压；`.ipa`/`.tipa` 改为选择性仅提取核心二进制/框架/元数据 + `ZipWriter::raw_copy_file_rename` 零解压零重压缩直拷资源，并为 `ZipWriter`/`ZipArchive` 增加 4 MiB / 1 MiB 缓冲；接入细分进度条与分阶段耗时日志。
    - 真机实测（MRT-AL10，101 MB `Candy Crush Saga` IPA，`target.so = 117 MB`）：**转换打包 `7.20s`**（原 `70.43s`）、签名 `2.86s`、安装 `4.46s`，**全流程总耗时 `14.52s`**；`tools/converter` 77/77、`tools/installer-core` 7/7 单元测试全部通过。
+3. **压缩 `ohos-installer` 安装包体积（`71 MB → 21 MB`，缩减 70.4%）**：
+   - [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh)：同步 `harmonios-unsigned.hap` 模板时自动剥离开发态残留的 `resources/rawfile/{target,sysroot,probes}/`、`libs/x86_64/` 与 `ets/sourceMaps.map`（`17.72 MB → 1.70 MB`）；并将最终未签名 HAP 内的 `resources/rawfile/templates/*` 与原生 `.so` 改为 Deflate level-9 压缩（保留 `resources.index` / `.abc` / `.png` 为 `Stored`）。
+   - [Cargo.toml](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/Cargo.toml) / [CMakeLists.txt](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/CMakeLists.txt) / [module.json5](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/module.json5)：启用 Rust `opt-level = "z"` + `lto = "thin"` + `strip = "symbols"` + `panic = "abort"`（同时为 `aea-tools`/`aes`/`sha2` 保留 `opt-level = 3` 保障解密性能）、链接 `-Wl,--gc-sections -Wl,--strip-all` 及 `compressNativeLibs: true`。
+   - 真机实测（MRT-AL10）：`Harmonios-Installer-ohos-unsigned.hap` 与 `signed.hap` 均降至 **21 MB**，热装与启动自动连机进入 Step 4 验证正常。
 
 ### 2026-12-10 纯 Rust ELF 生成器补齐内嵌 Frameworks/dylibs 打包（MRT-AL10）
 

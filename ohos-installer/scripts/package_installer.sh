@@ -95,6 +95,33 @@ copy_first "ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
 
+# Strip leaked dev target/sysroot/x86_64/sourceMaps from bundled harmonios-unsigned.hap
+python3 - "$TMPL_DST/harmonios-unsigned.hap" <<'PY'
+import sys, zipfile, os
+path = sys.argv[1]
+tmp = path + ".slim"
+drop_prefixes = (
+    "resources/rawfile/target/",
+    "resources/rawfile/sysroot/",
+    "resources/rawfile/probes/",
+    "libs/x86_64/",
+)
+before = os.path.getsize(path)
+with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+    for info in zin.infolist():
+        name = info.filename
+        if info.is_dir():
+            continue
+        if name == "ets/sourceMaps.map" or any(name.startswith(p) for p in drop_prefixes):
+            continue
+        raw = zin.read(name)
+        method = zipfile.ZIP_STORED if (name.endswith(".so") or name.endswith(".abc") or name == "resources.index") else zipfile.ZIP_DEFLATED
+        zout.writestr(name, raw, compress_type=method)
+os.replace(tmp, path)
+after = os.path.getsize(path)
+print(f"    slimmed harmonios-unsigned.hap: {before/1048576:.2f} MB -> {after/1048576:.2f} MB")
+PY
+
 echo "==> [2/4] Cross-compiling harmonios-ohos-installer (aarch64-unknown-linux-ohos)..."
 OHOS_NDK_HOME="$OHOS_SDK" \
 CC_aarch64_unknown_linux_ohos="$OHOS_SDK/native/llvm/bin/clang" \
@@ -114,6 +141,29 @@ fi
 (cd "$INST_DIR" && "$HVIGORW" assembleHap -p module=entry@default -p product=default --no-daemon)
 
 UNSIGNED_HAP="$INST_DIR/entry/build/default/outputs/default/entry-default-unsigned.hap"
+
+# Recompress large rawfile templates & native libs inside the unsigned HAP
+python3 - "$UNSIGNED_HAP" <<'PY'
+import sys, zipfile, os
+path = sys.argv[1]
+tmp = path + ".opt"
+before = os.path.getsize(path)
+with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+    for info in zin.infolist():
+        name = info.filename
+        if info.is_dir() or name == "ets/sourceMaps.map":
+            continue
+        raw = zin.read(name)
+        # Keep HarmonyOS-required Stored entries uncompressed; deflate rawfile templates & native libs
+        if name == "resources.index" or name.endswith(".abc") or name.endswith(".png"):
+            zout.writestr(name, raw, compress_type=zipfile.ZIP_STORED)
+        else:
+            zout.writestr(name, raw, compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+os.replace(tmp, path)
+after = os.path.getsize(path)
+print(f"    compressed installer HAP: {before/1048576:.2f} MB -> {after/1048576:.2f} MB")
+PY
+
 mkdir -p "$DIST_DIR"
 OUT_UNSIGNED="$DIST_DIR/Harmonios-Installer-ohos-unsigned.hap"
 cp "$UNSIGNED_HAP" "$OUT_UNSIGNED"
