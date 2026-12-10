@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "guest_registry.h"
 #include "kits/audio/audio_kit.h"
 #include "../objc_aot.h"
 #if defined(__aarch64__)
@@ -639,7 +640,11 @@ bool DispatchDarwinTrap(int number, void *context)
         CurrentSession().stopRequested.store(true, std::memory_order_release);
         kits::ResetAudioKit();
         hm_process_stop_threads(proc);
-        ::_exit(exitCode & 0xff);
+        if (hm_guest_registry_running_count() <= 1) {
+            ::_exit(exitCode & 0xff);
+        }
+        if (activeProbe) siglongjmp(*activeProbe, 1);
+        return false;
     }
     if (dynamicGuest && frame.number == 361) {
         // __bsdthread_terminate(stackaddr, freesize, kport, sem) never returns

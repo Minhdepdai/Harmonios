@@ -4777,6 +4777,7 @@ void PresentMetalDrawable(void *drawable)
         h = it->second.height;
     }
     if (!texture || !layer || !w || !h) return;
+    if (!hm_harmony_surface_is_visible()) return;
     const uint64_t texHandle = Handle(texture);
     if (!texHandle) return;
 

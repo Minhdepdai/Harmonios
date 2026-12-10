@@ -30,6 +30,7 @@ std::string hm_guest_registry_frames(uint64_t handle);
 
 HmRenderSurfaceResult hm_guest_registry_attach_surface(uint64_t,const HmGuestSurfaceOptions &);
 HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t,bool);
+size_t hm_guest_registry_running_count();
 bool hm_guest_registry_detach_surface(uint64_t);
 bool hm_guest_registry_surface_attached(uint64_t);
 bool hm_guest_registry_set_interface_style(uint64_t, int32_t);

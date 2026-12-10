@@ -1034,9 +1034,9 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
         std::lock_guard<std::mutex> lock(unit->ringMutex);
         cbSamples = unit->lastCallbackSamples;
     }
-    // Keep ~80ms (safely > 2 frames at 25 FPS, still 2.5x lower than old 207ms)
-    // buffered at 48 kHz FAST mode so 5ms callbacks never underrun between frames.
-    const size_t minMsSamples = static_cast<size_t>((ohRate * 80ULL) / 1000ULL) * ch;
+    // Keep ~140ms buffered at 48 kHz FAST mode (5ms callbacks) so Unity GC
+    // pauses (35-50ms) and heavy frames never underrun the ring buffer.
+    const size_t minMsSamples = static_cast<size_t>((ohRate * 140ULL) / 1000ULL) * ch;
     const size_t cbTargetSamples = cbSamples > 0 ? (cbSamples * 2 + 512U * ch) : minMsSamples;
     const size_t targetSamples = std::min<size_t>(
         16384U * ch, std::max<size_t>(minMsSamples, cbTargetSamples));
@@ -1467,8 +1467,8 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
         unit->lastCallbackSamples = 0;
     }
     unit->running = true;
-    // Pre-fill ring buffer (~40ms) before starting OH_AudioRenderer so first callback has valid PCM.
-    PumpOneAudioUnit(unit, 3);
+    // Pre-fill ring buffer (~128ms) before starting OH_AudioRenderer so first callback has valid PCM.
+    PumpOneAudioUnit(unit, 6);
 
     int32_t genRes = -1, startRes = -1;
     if (b.audioBuilderCreate && b.audioBuilderGenRenderer && b.audioRendererStart && b.audioBuilderSetWriteCb) {
@@ -1649,6 +1649,7 @@ struct HmAvAudioPlayer {
     int fd = -1;
     int32_t state = 0; // AVPlayerState: 0=IDLE, 1=INITIALIZED, 2=PREPARED, 3=PLAYING, 4=PAUSED, 5=STOPPED, 6=COMPLETED
     bool wantPlay = false;
+    bool pausedByBackground = false;
     float volume = 1.0f;
     int64_t loops = 0;
     void *delegate = nullptr;
@@ -1672,7 +1673,7 @@ void OnOhAvPlayerInfo(void *player, int32_t type, int32_t extra)
         HmAvAudioPlayer *st = it->second;
         st->state = extra;
         if (extra == 2 /* AV_PREPARED */) {
-            shouldPlay = st->wantPlay;
+            shouldPlay = st->wantPlay && !st->pausedByBackground;
             loop = (st->loops != 0);
             vol = st->volume;
         }
@@ -1840,15 +1841,17 @@ bool HookAvAudioPlayerPlay(void *self, void *)
     GuestX18Guard guard;
     void *ohPlayer = nullptr;
     int32_t state = 0;
+    bool bgPaused = false;
     {
         std::lock_guard<std::mutex> lock(gAvPlayersMutex);
         auto it = gAvPlayersByGuest.find(self);
         if (it == gAvPlayersByGuest.end() || !it->second) return true;
         it->second->wantPlay = true;
+        bgPaused = it->second->pausedByBackground;
         ohPlayer = it->second->ohPlayer;
         state = it->second->state;
     }
-    if (ohPlayer && gOhAvPlayer.available) {
+    if (!bgPaused && ohPlayer && gOhAvPlayer.available) {
         if (state == 2 /* PREPARED */ || state == 4 /* PAUSED */ || state == 6 /* COMPLETED */) {
             gOhAvPlayer.play(ohPlayer);
         } else if (state == 5 /* STOPPED */) {
@@ -2089,7 +2092,7 @@ void PumpAudioUnits()
         }
     }
     for (auto *u : active) {
-        PumpOneAudioUnit(u, 6);
+        PumpOneAudioUnit(u, 8);
     }
 }
 
@@ -2097,29 +2100,59 @@ void SetAudioOutputPaused(bool paused)
 {
     const uint64_t base = CurrentSession().g_guestBegin;
     auto &b = AudioBackend();
-    std::vector<HmAudioUnit *> active;
+    std::vector<HmAudioUnit *> activeUnits;
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
         for (auto *u : gAudioUnits) {
             if (u && u->guestBegin == base && u->running && u->ohRenderer && u->paused != paused) {
                 u->paused = paused;
-                active.push_back(u);
+                activeUnits.push_back(u);
             }
         }
     }
-    if (active.empty()) return;
-    for (auto *u : active) {
+    for (auto *u : activeUnits) {
         if (paused) {
             if (b.audioRendererPause) b.audioRendererPause(u->ohRenderer);
             else if (b.audioRendererStop) b.audioRendererStop(u->ohRenderer);
         } else {
-            PumpOneAudioUnit(u, 6);
             if (b.audioRendererStart) b.audioRendererStart(u->ohRenderer);
         }
     }
-    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
-        "SetAudioOutputPaused paused=%{public}d units=%{public}zu",
-        paused ? 1 : 0, active.size());
+    std::vector<std::pair<void *, bool>> avActions;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        for (auto &kv : gAvPlayersByGuest) {
+            HmAvAudioPlayer *p = kv.second;
+            if (!p || p->guestBegin != base || !p->ohPlayer) continue;
+            if (paused) {
+                if (!p->pausedByBackground) {
+                    p->pausedByBackground = true;
+                    if (p->state == 3 /* PLAYING */) {
+                        avActions.emplace_back(p->ohPlayer, false);
+                    }
+                }
+            } else {
+                if (p->pausedByBackground) {
+                    p->pausedByBackground = false;
+                    if (p->wantPlay && (p->state == 2 /* PREPARED */ || p->state == 4 /* PAUSED */)) {
+                        avActions.emplace_back(p->ohPlayer, true);
+                    }
+                }
+            }
+        }
+    }
+    for (const auto &act : avActions) {
+        if (act.second) {
+            if (gOhAvPlayer.play) gOhAvPlayer.play(act.first);
+        } else {
+            if (gOhAvPlayer.pause) gOhAvPlayer.pause(act.first);
+        }
+    }
+    if (!activeUnits.empty() || !avActions.empty()) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+            "SetAudioOutputPaused paused=%{public}d units=%{public}zu avPlayers=%{public}zu",
+            paused ? 1 : 0, activeUnits.size(), avActions.size());
+    }
 }
 
 void ResetAudioKit()

@@ -6,6 +6,7 @@
 #include "entry_prologue.h"
 #include "execution_probe.h"
 #include "execution_probe/kits/opengles/opengles_kit.h"
+namespace hm::probe::kits { void SetAudioOutputPaused(bool paused); }
 #include "../graphics/frame_diagnostics.h"
 #include "../graphics/harmony_surface_state.h"
 #include <atomic>
@@ -678,6 +679,7 @@ HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t id,bool visible) {
     auto &session=record->owner->session;
     hm::probe::GuestSessionScope scope(session);
     auto result=hm_harmony_surface_set_visible(visible);
+    hm::probe::kits::SetAudioOutputPaused(!visible);
     if(visible) {
         session.sceneNeedsFrame.store(true,std::memory_order_release);
         if(session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
@@ -690,6 +692,15 @@ HmRenderSurfaceResult hm_guest_registry_set_visible(uint64_t id,bool visible) {
             hm_process_post_scene_event(session.g_activeProcess);
     }
     return result;
+}
+size_t hm_guest_registry_running_count() {
+    auto &registry = Sessions();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    size_t count = 0;
+    for (const auto &kv : registry.records) {
+        if (kv.second && !kv.second->finished) ++count;
+    }
+    return count;
 }
 bool hm_guest_registry_detach_surface(uint64_t id) {
     auto record=Find(id);if(!record)return false;
