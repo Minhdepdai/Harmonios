@@ -13,8 +13,8 @@ use harmonios_installer_core::native_sign::{
     generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
 };
 use harmonios_converter::toolkit::hap_repack::{
-    fast_file_fingerprint, inspect_p7b_profile, read_package_build_info, repack_guest_hap,
-    repack_ioscache_hsp, SigningMaterial,
+    fast_file_fingerprint, inspect_p7b_profile, read_package_build_info, repack_base_hap_or_hsp,
+    repack_guest_hap, repack_ioscache_hsp, SigningMaterial,
 };
 use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub struct PersistedState {
     pub sign_alg: String,
     #[serde(default)]
     pub installed_runtime_fingerprint: String,
+    #[serde(default)]
+    pub installed_runtime_version_code: u32,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -482,7 +484,19 @@ impl OhosInstallerEngine {
     }
 
     pub fn get_snapshot(&self) -> InstallerSnapshot {
-        let device = self.device.lock().map(|d| d.clone()).unwrap_or_default();
+        let mut device = self.device.lock().map(|d| d.clone()).unwrap_or_default();
+        let persisted_vcode = self
+            .persisted
+            .lock()
+            .ok()
+            .map(|p| p.installed_runtime_version_code)
+            .unwrap_or(0);
+        let effective_device_vcode = if !device.has_launcher && !device.has_runtime {
+            0
+        } else {
+            device.version_code.max(persisted_vcode)
+        };
+        device.version_code = effective_device_vcode;
         let target_bundle = self.target_bundle();
         let (signing_ready, signing_summary) = match self.signing_material() {
             Ok(m) => {
@@ -760,17 +774,21 @@ impl OhosInstallerEngine {
         }
 
         let (bundled_vc, bundled_fp) = self.bundled_runtime_info();
-        let need_ioscache = !dev.has_ioscache || (dev.version_code > 0 && dev.version_code != bundled_vc);
+        let target_bms_vc = if dev.version_code > 0 && dev.has_ioscache {
+            dev.version_code
+        } else {
+            bundled_vc
+        };
 
         let mut install_queue: Vec<(u8, &str, PathBuf)> = Vec::new();
-        if need_ioscache {
+        if !dev.has_ioscache {
             let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
             if !cache_so.is_file() || !tmpl_ioscache.is_file() {
-                return Err("版本升级需要同步更新系统缓存，请前往「3 固件」重新导入 .ipsw".into());
+                return Err("缺少系统缓存 (ioscache)，请前往「3 固件」导入 .ipsw".into());
             }
-            self.set_progress(15, "版本有变更，正在重新打包系统缓存 (ioscache.hsp)...");
+            self.set_progress(15, "正在打包系统缓存 (ioscache.hsp)...");
             let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
-            repack_ioscache_hsp(&tmpl_ioscache, &cache_so, &bundle, bundled_vc, &ioscache_unsigned)?;
+            repack_ioscache_hsp(&tmpl_ioscache, &cache_so, &bundle, target_bms_vc, &ioscache_unsigned)?;
             self.set_progress(35, "正在签名 ioscache.hsp...");
             let ioscache_signed = work.join("ioscache-signed.hsp");
             sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
@@ -778,53 +796,57 @@ impl OhosInstallerEngine {
             install_queue.push((60, "ioscache.hsp", ioscache_signed));
         }
 
+        // In-place runtime/launcher upgrade: align hmruntime.hsp & harmonios.hap to the
+        // device's existing BMS versionCode so BMS updates them cleanly in ~4s without
+        // touching the 2.3 GB ioscache.hsp or wiping any installed guest_* modules.
+        let runtime_unsigned = work.join("hmruntime-unsigned.hsp");
+        let entry_unsigned = work.join("harmonios-unsigned.hap");
         let runtime_signed = work.join("hmruntime-signed.hsp");
         let entry_signed = work.join("harmonios-signed.hap");
 
+        self.set_progress(25, "正在准备新版运行环境 (hmruntime.hsp)...");
+        let runtime_src = if target_bms_vc != bundled_vc {
+            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_bms_vc, &runtime_unsigned)?;
+            runtime_unsigned.as_path()
+        } else {
+            tmpl_runtime.as_path()
+        };
         self.set_progress(45, "正在签名新版运行环境 (hmruntime.hsp)...");
-        sign_hap_native(&signing, &tmpl_runtime, &runtime_signed)?;
+        sign_hap_native(&signing, runtime_src, &runtime_signed)?;
+        let _ = fs::remove_file(&runtime_unsigned);
 
-        self.set_progress(58, "正在签名新版果易通主程序 (harmonios.hap)...");
-        sign_hap_native(&signing, &tmpl_entry, &entry_signed)?;
+        self.set_progress(58, "正在准备并签名新版果易通主程序 (harmonios.hap)...");
+        let entry_src = if target_bms_vc != bundled_vc {
+            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_bms_vc, &entry_unsigned)?;
+            entry_unsigned.as_path()
+        } else {
+            tmpl_entry.as_path()
+        };
+        sign_hap_native(&signing, entry_src, &entry_signed)?;
+        let _ = fs::remove_file(&entry_unsigned);
 
         install_queue.push((75, "hmruntime.hsp", runtime_signed));
         install_queue.push((90, "harmonios.hap", entry_signed));
 
-        if need_ioscache {
-            // Atomic multi-module install so HarmonyOS upgrades versionCode across
-            // ioscache + hmruntime + harmonios in a single `bm install` transaction.
-            self.set_progress(75, "正在同步更新系统缓存、运行环境与果易通...");
-            let path_strs: Vec<String> = install_queue
-                .iter()
-                .map(|(_, _, p)| p.to_string_lossy().to_string())
-                .collect();
-            let mut args: Vec<&str> = vec!["install", "-r"];
-            for s in &path_strs {
-                args.push(s.as_str());
-            }
-            let out = self.run_hdc(Some(&dev.addr), &args)?;
-            self.push_log(format!("install bundle update: {}", out.trim()));
+        for (pct, label, path) in install_queue {
+            self.set_progress(pct, format!("正在更新 {label}..."));
+            let pstr = path.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(&path);
+            self.push_log(format!("install {label}: {}", out.trim()));
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
-                return Err(format!("更新运行环境失败: {}", out.trim()));
-            }
-        } else {
-            for (pct, label, path) in install_queue {
-                self.set_progress(pct, format!("正在更新 {label}..."));
-                let pstr = path.to_string_lossy().to_string();
-                let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
-                self.push_log(format!("install {label}: {}", out.trim()));
-                if !out.to_ascii_lowercase().contains("install bundle successfully") {
-                    return Err(format!("更新 {label} 失败: {}", out.trim()));
-                }
+                return Err(format!("更新 {label} 失败: {}", out.trim()));
             }
         }
+        let _ = fs::remove_file(work.join("ioscache-signed.hsp"));
 
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
+            p.installed_runtime_version_code = bundled_vc;
         }
         self.save_persisted();
         let _ = self.refresh_device(&dev.addr);
-        Ok("果易通与运行环境已更新至最新版".into())
+        Ok(format!("果易通与运行环境已更新至 vCode {bundled_vc}"))
     }
 
     fn run_import_ipsw_and_install_env_inner(
@@ -933,9 +955,13 @@ impl OhosInstallerEngine {
         std::thread::sleep(Duration::from_millis(1200));
 
         self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
+        let _ = fs::remove_file(&ioscache_signed);
+        let _ = fs::remove_file(&runtime_signed);
+        let _ = fs::remove_file(&entry_signed);
         let (_, bundled_fp) = self.bundled_runtime_info();
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
+            p.installed_runtime_version_code = target_version_code;
         }
         self.save_persisted();
         let _ = self.refresh_device(addr);
