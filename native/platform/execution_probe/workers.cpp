@@ -222,6 +222,11 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             if (anonymousEvent) anonymousLock = std::unique_lock<std::mutex>(anonymousEventMutex);
             if (sigsetjmp(jump, 1) == 0) {
                 activeProbe = &jump;
+                // Release the global guest gate while executing guest userspace
+                // so a workqueue thread spinning in userspace (e.g. ios_waitpid)
+                // never starves dynamic pthreads or the main thread. Trap entry
+                // reacquires the gate via DynamicGuestGateGuard.
+                GuestWaitLeave();
                 // Registered ARM64e C function pointers use IA/zero. Failed
                 // authentication stays invalid and is caught by this guard.
                 const auto authenticated = hm_pac_auth_function(entry);
@@ -232,6 +237,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     flags, eventUpcall ? 1 : 0);
                 worker.diagnostics = "pthread-entry-returned-unexpectedly";
             }
+            if (anonymousLock.owns_lock()) anonymousLock.unlock();
+            if (!guestGateHeld) GuestWaitEnter();
             activeProbe = nullptr;
             if (workerParked) {
                 initialized = true;

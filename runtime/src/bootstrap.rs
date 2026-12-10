@@ -53,6 +53,11 @@ fn build_stack_inner(
         "MallocAllowInternalSecurity=1",
         "MallocSecureAllocator=0",
         "MallocNanoZone=0",
+        "PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "USER=mobile",
+        "LOGNAME=mobile",
+        "SHELL=/bin/sh",
+        "LANG=en_US.UTF-8",
         // Diagnostic: make Apple dyld narrate every initializer so the log
         // pinpoints the framework whose static init does not complete.
         "DYLD_PRINT_INITIALIZERS=1",
@@ -206,7 +211,7 @@ mod tests {
         assert_eq!(word(1), 1);
         assert_eq!(word(2), layout.argument_pointer);
         assert_eq!(word(3), 0);
-        const ENVS: usize = 5;
+        const ENVS: usize = 10;
         for i in 0..ENVS {
             assert!(
                 i == 0 || word(4 + i) > word(4 + i - 1),

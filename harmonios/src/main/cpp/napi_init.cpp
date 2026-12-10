@@ -495,10 +495,10 @@ void Complete(napi_env env, napi_status status, void *data)
     napi_delete_async_work(env, state->work);
 }
 
-bool ReadString(napi_env env, napi_value arg, std::string &out)
+bool ReadString(napi_env env, napi_value arg, std::string &out, size_t maxLength = 8192)
 {
     size_t length = 0;
-    if (napi_get_value_string_utf8(env, arg, nullptr, 0, &length) != napi_ok || length > 8192) return false;
+    if (napi_get_value_string_utf8(env, arg, nullptr, 0, &length) != napi_ok || length > maxLength) return false;
     out.resize(length + 1);
     if (napi_get_value_string_utf8(env, arg, out.data(), out.size(), &length) != napi_ok) return false;
     out.resize(length);
@@ -965,11 +965,14 @@ napi_value GuestWebViewEvent(napi_env env, napi_callback_info info) {
     uint32_t webViewId = 0, evalId = 0, flags = 0;
     std::string type, arg1, arg2, arg3;
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    constexpr size_t kMaxWebViewPayload = 32 * 1024 * 1024;
     if (argc != 8 || !ReadGuestHandle(env, args[0], handle) || !ReadString(env, args[1], type) ||
         napi_get_value_uint32(env, args[2], &webViewId) != napi_ok ||
         napi_get_value_uint32(env, args[3], &evalId) != napi_ok ||
-        !ReadString(env, args[4], arg1) || !ReadString(env, args[5], arg2) ||
-        !ReadString(env, args[6], arg3) || napi_get_value_uint32(env, args[7], &flags) != napi_ok) {
+        !ReadString(env, args[4], arg1, kMaxWebViewPayload) ||
+        !ReadString(env, args[5], arg2, kMaxWebViewPayload) ||
+        !ReadString(env, args[6], arg3, kMaxWebViewPayload) ||
+        napi_get_value_uint32(env, args[7], &flags) != napi_ok) {
         napi_throw_type_error(env, nullptr, "Expected handle, type, webViewId, evalId, arg1, arg2, arg3, flags");
         return nullptr;
     }

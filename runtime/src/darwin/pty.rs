@@ -299,7 +299,9 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
     let req = frame.arguments[1] as u32;
     let arg = frame.arguments[2];
 
-    if req == FIONBIO {
+    const FIOCLEX: u32 = 0x2000_6601;
+    const FIONCLEX: u32 = 0x2000_6602;
+    if req == FIONBIO || req == FIOCLEX || req == FIONCLEX {
         return process.complete_bsd_ok(frame, 0);
     }
     if req == FIONREAD {

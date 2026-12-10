@@ -1,3 +1,30 @@
+### 2026-12-11 完美打通 `CodeApp.ipa`（VS Code on iOS：Monaco Editor + xterm.js + `ios_system` + `python3_ios`）端到端运行（MRT-AL10）
+
+面向 `/goal 完美运行 /Users/oboard/Development/Harmonios/artifacts/ipa-suite/level4/CodeApp.ipa`（`thebaselab.VS-Code` v1.12.4，369 MB，ARM64 SwiftUI + UIKit + WebKit + Monaco Editor + xterm.js + `GCDWebServer` + `ios_system` + 394 个内嵌框架），在 MRT-AL10（`10.0.0.140:37269`）上完成全链路根因修复与真机验证：
+
+1. **多框架 ELF `PT_LOAD` 预算裁剪与依赖优先级排序**（[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)）：
+   - 根因：394 个内嵌 `.framework` 生成约 1,500 个 `PT_LOAD`，超出 HarmonyOS `ld-musl` 映射上限导致 `dlopen` 返回 `errno=13 (EACCES)`。
+   - 修复：`collect_embedded_dylibs_for_elf` 对主程序直接/传递链接的 `@rpath` 框架（`ios_system`、`curl_ios`、`NMSSH`、`openssl`、`libssh2`、`NodeMobile`）做 BFS 优先保留，再按核心 CLI 工具（`shell`、`files`、`text`、`lg2`、`Clibgit2`、`clang`、`libLLVM`、`python3_ios` 等）排序并设 `MAX_EMBEDDED_PT_LOADS = 220`，后置 `python3_ios-*`/`pythonA-*` 扩展模块。
+2. **标准 POSIX 环境变量注入**（[bootstrap.rs](file:///Users/oboard/Development/Harmonios/runtime/src/bootstrap.rs)）：
+   - 为 guest `envp` 补齐 `PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`、`USER=mobile`、`LOGNAME=mobile`、`SHELL=/bin/sh`、`LANG=en_US.UTF-8`，修复 `ios_system.framework` 因 `getenv("PATH") == NULL` 触发的 `NSInvalidArgumentException: +[NSString stringWithCString:encoding:]: NULL cString`。
+3. **修复 GCD workqueue 线程与动态 pthread 之间的全局 guest 门锁死锁**（[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)、[internal.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/internal.h)）：
+   - 根因：GCD workqueue 线程执行 guest 代码期间长期持有全局 `guestMutex`；当后台 worker 在 `_ios_waitpid` 纯用户态自旋等待动态 pthread（`ar`）完成时，动态 pthread 在下次系统调用处阻塞于 `GuestWaitEnter()`，引发互锁卡死。
+   - 修复：进入 `hm_enter_workqueue_thread` 前释放 `GuestWaitLeave()`（遵循 `anonymousLock` → `guestMutex` 锁序），并将 `DynamicGuestGateGuard` 泛化为 `guestWorker && !guestGateHeld` 按需加解锁，恢复稳态 ~100 FPS 持续渲染。
+4. **双栈 `AF_INET6` 网络 + `IPV6_V6ONLY=1` 默认值 + `EVFILT_READ` Socket/Pipe 就绪轮询**（[guest_network.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_network.cpp)、[network.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/network.rs)、[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)）：
+   - 补齐 `AF_INET6`（Darwin `30` → Linux `10`）在 `socket`/`bind`/`accept`/`connect`/`getsockname`/`getpeername`/`setsockopt(IPV6_V6ONLY)` 全路径转换，并在创建 `AF_INET6` socket 时默认开启 `IPV6_V6ONLY=1` 避免双栈 `GCDWebServer` 绑定 `0.0.0.0:20234` 与 `[::]:20234` 报 `EADDRINUSE`。
+   - 扩展 `kevent.rs` 的 `poll_readable_fd` 同时轮询 PTY、Socket（`poll(POLLIN)`）与 Pipe（`poll(POLLIN)` + `FIONREAD` / `POLLHUP`），打通 `GCDWebServer` HTTP 请求受理（`127.0.0.1:20233`/`20234` 返回 HTTP 200）及 `FileHandle.readabilityHandler` 终端 stdout/stderr 实时流输出。
+5. **`WKWebView` → `ArkWeb` 桥接补全**（[webkit_bridge.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/webkit_bridge.cpp)、[napi_init.cpp](file:///Users/oboard/Development/Harmonios/harmonios/src/main/cpp/napi_init.cpp)）：
+   - `SyncWebViewGeometries` 通过 `hitTest:withEvent:` 裁剪被 SwiftUI 顶栏/弹窗遮挡的后台 `WKWebView` 区域，防止 Monaco 覆盖 Welcome / New File 弹窗。
+   - `napi_init.cpp` 中 `GuestWebViewEvent` 字符串上限由 8 KiB 放宽至 32 MiB，修复 Monaco `editor.getActions()` 等大 JSON 回调被 `ReadString` 拒绝导致初始化卡在加载页的问题。
+   - `HookAddUserScript` 遵循 `WKUserScript.injectionTime`（`atDocumentEnd` 延迟至 `DOMContentLoaded` 并防重复执行），消除 `MarkdownView` 欢迎页 `window.showMarkdown is not a function` 报错。
+   - 补齐 `WKNavigationDelegate` `webView:decidePolicyForNavigationAction:decisionHandler:` 链接点击拦截（`HMBridgeNavigationAction` + `_NSConcreteGlobalBlock` 回调），打通 Welcome 页 `New file` / `Open file` / `Open folder` 原生 SwiftUI 动作。
+6. **内嵌 AOT dylib `__bss` 写权限校验与 CPython `FIOCLEX`/`getentropy` 修复**（[objc_aot.cpp](file:///Users/oboard/Development/Harmonios/native/platform/objc_aot.cpp)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)、[pty.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/pty.rs)）：
+   - `objc_aot.cpp` 在保留内嵌 AOT dylib 时为可写数据/BSS 页同步标记 `RW (3)`，并在 `hm_guest_getentropy` 增加 `/dev/urandom` 回退，修复 `python3_ios.framework` `_Py_HashRandomization_Init` 报 `EFAULT`。
+   - `pty.rs` 的 `ioctl` 支持 `FIOCLEX (0x20006601)` 与 `FIONCLEX (0x20006602)`，修复 CPython `_io.FileIO` / `importlib` 报 `OSError: [Errno 45] Operation not supported`。
+7. **真机端到端验证（MRT-AL10，`10.0.0.140:37269`）与回归测试**：
+   - 真机实测完整闭环并截图确认：启动进入 Code App v1.12.4 Welcome 页（零报错） → 点击 **New file** 弹出原生 SwiftUI 模板页与系统输入法 → 点击 **Python** 创建 `default.py` 并在 **Monaco Editor** 完整渲染语法高亮代码与底部 `Ln 1, Col 1 UTF-8` 状态栏 → 点击 **▶ Run** 动态加载 `python3_ios.framework` 在底部集成 **xterm.js Terminal** 输出 **`Documents $ python3` / `Hello World!`**，零崩溃。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer`（**377 passed, 0 failed, 0 warnings**）与 `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib`（**77 passed, 0 failed**）全部通过。
+
 ### 2026-12-11 打通 iOS 27 原生 `arm64e` 系统应用 AOT + PrivateFramework 缓存/资源叠加管线（MRT-AL10）
 
 面向 `/goal 完美运行 iOS 全部系统 app`（采用 Route A：强化 Harmonios 进程内轻量 FrontBoard 宿主 + 跨鸿蒙/安卓共享 `native/`/`tools/converter/` 管线，不拉起完整 `SpringBoard.app` + 20 个系统守护进程）：

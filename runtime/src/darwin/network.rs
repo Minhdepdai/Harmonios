@@ -138,15 +138,26 @@ fn host_socket<'a>(process: &'a Process, raw: u64) -> Result<DescriptorLease<'a>
 }
 
 fn read_address(process: &Process, pointer: u64, length: u64) -> Result<HmNetAddress, u32> {
-    // XNU sockaddr_in is exactly 16 bytes: len, family, port, IPv4, zero[8].
-    // getsockaddr_s overwrites the internal sa_len with the syscall length, so
-    // legacy guests need not initialize the first byte themselves.
+    // XNU sockaddr_in is 16 bytes; sockaddr_in6 is 28 bytes.
     if pointer == 0 {
         return Err(EINVAL);
     }
+    if length == 28 {
+        let mut bytes = [0u8; 28];
+        copy_in(process, pointer, &mut bytes)?;
+        if bytes[1] != 30 {
+            return Err(EAFNOSUPPORT);
+        }
+        let mut address = HmNetAddress {
+            family: 30,
+            address: [0; 16],
+            port: u16::from_be_bytes([bytes[2], bytes[3]]),
+            scope_id: u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        };
+        address.address.copy_from_slice(&bytes[8..24]);
+        return Ok(address);
+    }
     if length != 16 {
-        // NET-1 accepts the canonical IPv4 sockaddr_in only. This also avoids
-        // ignoring an inaccessible tail in a noncanonical extended address.
         return Err(if length > 128 { 63 } else { EINVAL });
     }
     let mut bytes = [0u8; 16];
@@ -185,7 +196,7 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
         frame.arguments[1] as u32,
         frame.arguments[2] as u32,
     );
-    if domain != 2 {
+    if domain != 2 && domain != 30 {
         return Err(EAFNOSUPPORT);
     }
     if kind != 1 {
@@ -476,15 +487,57 @@ fn host_sockaddr_in(address: &HmNetAddress) -> [u8; 16] {
     sa
 }
 
+fn host_sockaddr_in6(address: &HmNetAddress) -> [u8; 28] {
+    let mut sa = [0u8; 28];
+    if cfg!(target_os = "macos") {
+        sa[0] = 28;
+        sa[1] = 30; // Darwin AF_INET6
+    } else {
+        // Linux / HarmonyOS: u16 sin6_family = AF_INET6 (10) in little-endian.
+        sa[0] = 10;
+        sa[1] = 0;
+    }
+    sa[2..4].copy_from_slice(&address.port.to_be_bytes());
+    sa[8..24].copy_from_slice(&address.address);
+    sa[24..28].copy_from_slice(&address.scope_id.to_le_bytes());
+    sa
+}
+
+fn host_sockaddr_to_darwin(host_addr: &[u8], out: &mut [u8; 28]) -> usize {
+    let is_v6 = if cfg!(target_os = "macos") {
+        host_addr.len() >= 28 && host_addr[1] == 30
+    } else {
+        host_addr.len() >= 28 && u16::from_le_bytes([host_addr[0], host_addr[1]]) == 10
+    };
+    if is_v6 {
+        out.fill(0);
+        out[0] = 28;
+        out[1] = 30; // Darwin AF_INET6
+        out[2..28].copy_from_slice(&host_addr[2..28]);
+        28
+    } else {
+        out.fill(0);
+        out[0] = 16;
+        out[1] = 2; // Darwin AF_INET
+        out[2..8].copy_from_slice(&host_addr[2..8]);
+        16
+    }
+}
+
 fn bind_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     extern "C" {
         fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
     }
     let host = host_socket(process, frame.arguments[0])?;
     let address = read_address(process, frame.arguments[1], frame.arguments[2])?;
-    let sa = host_sockaddr_in(&address);
     let _gate = HostGate::new(process);
-    let rc = unsafe { bind(host.host(), sa.as_ptr(), sa.len() as u32) };
+    let rc = if address.family == 30 {
+        let sa = host_sockaddr_in6(&address);
+        unsafe { bind(host.host(), sa.as_ptr(), sa.len() as u32) }
+    } else {
+        let sa = host_sockaddr_in(&address);
+        unsafe { bind(host.host(), sa.as_ptr(), sa.len() as u32) }
+    };
     if rc == 0 {
         Ok(0)
     } else {
@@ -543,13 +596,11 @@ fn accept_socket(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
         return Err(EMFILE);
     };
     if addr_ptr != 0 && len_ptr != 0 {
-        let mut darwin_sa = [0u8; 16];
-        darwin_sa[0] = 16;
-        darwin_sa[1] = 2; // AF_INET
-        darwin_sa[2..8].copy_from_slice(&host_addr[2..8]);
-        let write_len = guest_cap.min(darwin_sa.len());
+        let mut darwin_sa = [0u8; 28];
+        let sa_len = host_sockaddr_to_darwin(&host_addr[..host_len as usize], &mut darwin_sa);
+        let write_len = guest_cap.min(sa_len);
         copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
-        copy_out(process, len_ptr, &(darwin_sa.len() as u32).to_le_bytes())?;
+        copy_out(process, len_ptr, &(sa_len as u32).to_le_bytes())?;
     }
     Ok(u64::from(guest))
 }
@@ -558,27 +609,40 @@ fn setsockopt(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     let host = host_socket(process, frame.arguments[0])?;
     let level = frame.arguments[1] as u32;
     let optname = frame.arguments[2] as u32;
-    // Forward SO_REUSEADDR (Darwin SOL_SOCKET=0xffff, SO_REUSEADDR=0x0004) so
-    // local servers can rebind immediately across guest restarts.
-    if level == 0xffff && optname == 0x0004 && frame.arguments[3] != 0 && frame.arguments[4] >= 4 {
-        let mut val = [0u8; 4];
-        if copy_in(process, frame.arguments[3], &mut val).is_ok() {
-            extern "C" {
-                fn setsockopt(
-                    fd: i32,
-                    level: i32,
-                    optname: i32,
-                    optval: *const u8,
-                    optlen: u32,
-                ) -> i32;
-            }
-            let (host_level, host_opt) = if cfg!(target_os = "macos") {
-                (0xffff_i32, 0x0004_i32)
-            } else {
-                (1_i32, 2_i32) // Linux SOL_SOCKET=1, SO_REUSEADDR=2
-            };
-            unsafe {
-                setsockopt(host.host(), host_level, host_opt, val.as_ptr(), 4);
+    // Forward SO_REUSEADDR (Darwin SOL_SOCKET=0xffff, SO_REUSEADDR=0x0004) and
+    // IPV6_V6ONLY (Darwin IPPROTO_IPV6=41, IPV6_V6ONLY=27) so dual-stack local
+    // servers (e.g. GCDWebServer) can bind IPv4 + IPv6 on the same port.
+    let forwarded = if level == 0xffff && optname == 0x0004 {
+        Some(if cfg!(target_os = "macos") {
+            (0xffff_i32, 0x0004_i32)
+        } else {
+            (1_i32, 2_i32) // Linux SOL_SOCKET=1, SO_REUSEADDR=2
+        })
+    } else if level == 41 && optname == 27 {
+        Some(if cfg!(target_os = "macos") {
+            (41_i32, 27_i32)
+        } else {
+            (41_i32, 26_i32) // Linux IPPROTO_IPV6=41, IPV6_V6ONLY=26
+        })
+    } else {
+        None
+    };
+    if let Some((host_level, host_opt)) = forwarded {
+        if frame.arguments[3] != 0 && frame.arguments[4] >= 4 {
+            let mut val = [0u8; 4];
+            if copy_in(process, frame.arguments[3], &mut val).is_ok() {
+                extern "C" {
+                    fn setsockopt(
+                        fd: i32,
+                        level: i32,
+                        optname: i32,
+                        optval: *const u8,
+                        optlen: u32,
+                    ) -> i32;
+                }
+                unsafe {
+                    setsockopt(host.host(), host_level, host_opt, val.as_ptr(), 4);
+                }
             }
         }
     }
@@ -614,14 +678,11 @@ fn sock_endpoint_name(process: &Process, frame: &TrapFrame, peer: bool) -> Resul
     if rc != 0 {
         return Err(57); // ENOTCONN
     }
-    // Convert host sockaddr_in to Darwin 16-byte sockaddr_in ([len=16, family=2, port, ip, 0..0]).
-    let mut darwin_sa = [0u8; 16];
-    darwin_sa[0] = 16;
-    darwin_sa[1] = 2; // AF_INET
-    darwin_sa[2..8].copy_from_slice(&host_addr[2..8]);
-    let write_len = guest_cap.min(darwin_sa.len());
+    let mut darwin_sa = [0u8; 28];
+    let sa_len = host_sockaddr_to_darwin(&host_addr[..host_len as usize], &mut darwin_sa);
+    let write_len = guest_cap.min(sa_len);
     copy_out(process, addr_ptr, &darwin_sa[..write_len])?;
-    copy_out(process, len_ptr, &(darwin_sa.len() as u32).to_le_bytes())?;
+    copy_out(process, len_ptr, &(sa_len as u32).to_le_bytes())?;
     Ok(0)
 }
 

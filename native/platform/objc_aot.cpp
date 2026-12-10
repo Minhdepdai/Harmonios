@@ -210,7 +210,12 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
         if (!e.reserved && rounded == e.view.span) {
             *address = reinterpret_cast<uintptr_t>(e.view.image);
             e.reserved = true;
-            std::fill(e.permissions.begin(), e.permissions.end(), 0);
+            for (size_t p = 0; p < e.permissions.size(); ++p) {
+                // Writable data/bss pages are already mapped RW by the host ELF PT_LOAD;
+                // dyld's mmap() only covers filesize, leaving trailing __bss pages at 0
+                // unless we reflect their RW protection here for CanAccess/getentropy.
+                e.permissions[p] = (p < e.maxPermissions.size() && e.maxPermissions[p] == 3) ? 3 : 0;
+            }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
                 "Reserved embedded AOT dylib %{public}s at 0x%{public}llx (span=0x%{public}llx)",
                 e.view.relativePath.c_str(), (unsigned long long)*address, (unsigned long long)e.view.span);

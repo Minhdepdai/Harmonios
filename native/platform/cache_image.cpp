@@ -790,7 +790,23 @@ extern "C" uint32_t hm_guest_getentropy(const void *context, uint64_t address, u
     if (!size) return 0;
     if (!cache) return 14; // Darwin EFAULT
     if (!CanAccess(cache, address, size, 2)) return 14;
-    if (getentropy(reinterpret_cast<void *>(address), size)) return errno == EFAULT ? 14 : 5;
+    if (getentropy(reinterpret_cast<void *>(address), size)) {
+        const int err = errno;
+        if (err == EFAULT) return 14;
+        const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            size_t done = 0;
+            auto *dst = reinterpret_cast<uint8_t *>(address);
+            while (done < size) {
+                const ssize_t n = read(fd, dst + done, size - done);
+                if (n <= 0) break;
+                done += static_cast<size_t>(n);
+            }
+            close(fd);
+            if (done == size) return 0;
+        }
+        return 5;
+    }
     return 0;
 #else
     return 78;

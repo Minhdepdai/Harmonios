@@ -325,8 +325,16 @@ struct GuestX18Guard {
     }
 };
 struct DynamicGuestGateGuard {
-    DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitEnter(); }
-    ~DynamicGuestGateGuard() { if (dynamicGuest) GuestWaitLeave(); }
+    bool acquired = false;
+    DynamicGuestGateGuard() {
+        if (guestWorker && !guestGateHeld) {
+            GuestWaitEnter();
+            acquired = true;
+        }
+    }
+    ~DynamicGuestGateGuard() {
+        if (acquired) GuestWaitLeave();
+    }
 };
 #endif
 void CollectProbeResult(HmProbeResult &result, uint64_t startingFrame,

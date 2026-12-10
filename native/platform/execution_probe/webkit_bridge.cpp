@@ -47,6 +47,7 @@ struct WebKitHookImps {
     void *origRemoveAllUserScripts = nullptr;
     void *origSetSchemeHandler = nullptr;
     void *scriptMessageClass = nullptr;
+    void *navigationActionClass = nullptr;
 };
 
 thread_local WebKitHookImps gWebKitHooks;
@@ -486,6 +487,77 @@ void *EnsureScriptMessageClass(const GuestSceneCalls &calls)
     return cls;
 }
 
+// Runtime ObjC class HMBridgeNavigationAction (responds to -request, -navigationType, -sourceFrame, -targetFrame)
+const char kNavActionRequestKey = 0;
+
+void *HMBridgeNavActionRequest(void *self, void *) { GuestX18Guard g; return GetAssoc(self, &kNavActionRequestKey); }
+int64_t HMBridgeNavActionType(void *, void *) { GuestX18Guard g; return 0; /* WKNavigationTypeLinkActivated */ }
+void *HMBridgeNavActionFrame(void *self, void *) { GuestX18Guard g; return self; }
+int64_t HMBridgeNavActionZero(void *, void *) { GuestX18Guard g; return 0; }
+
+void *EnsureNavigationActionClass(const GuestSceneCalls &calls)
+{
+    if (gWebKitHooks.navigationActionClass) return gWebKitHooks.navigationActionClass;
+    void *existing = calls.getClass("HMBridgeNavigationAction");
+    if (existing) {
+        gWebKitHooks.navigationActionClass = existing;
+        return existing;
+    }
+    using AllocClsFn = void *(*)(void *, const char *, size_t);
+    using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+    using RegClsFn = void (*)(void *);
+    const auto allocCls = reinterpret_cast<AllocClsFn>(GuestObjcRuntimeSymbol("_objc_allocateClassPair"));
+    const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
+    const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
+    if (!allocCls || !addMethod || !regCls) return nullptr;
+    void *cls = allocCls(calls.getClass("NSObject"), "HMBridgeNavigationAction", 0);
+    if (!cls) return nullptr;
+    addMethod(cls, calls.selector("request"), reinterpret_cast<void *>(&HMBridgeNavActionRequest), "@@:");
+    addMethod(cls, calls.selector("navigationType"), reinterpret_cast<void *>(&HMBridgeNavActionType), "q@:");
+    addMethod(cls, calls.selector("sourceFrame"), reinterpret_cast<void *>(&HMBridgeNavActionFrame), "@@:");
+    addMethod(cls, calls.selector("targetFrame"), reinterpret_cast<void *>(&HMBridgeNavActionFrame), "@@:");
+    addMethod(cls, calls.selector("isMainFrame"), reinterpret_cast<void *>(&HMBridgeFrameInfoIsMainFrame), "B@:");
+    addMethod(cls, calls.selector("modifierFlags"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
+    addMethod(cls, calls.selector("buttonNumber"), reinterpret_cast<void *>(&HMBridgeNavActionZero), "q@:");
+    regCls(cls);
+    gWebKitHooks.navigationActionClass = cls;
+    return cls;
+}
+
+struct NavPolicyBlockDescriptor {
+    unsigned long reserved;
+    unsigned long size;
+};
+
+struct NavPolicyDecisionBlock {
+    void *isa;
+    uint32_t flags;
+    uint32_t reserved;
+    void (*invoke)(NavPolicyDecisionBlock *, int64_t);
+    NavPolicyBlockDescriptor *descriptor;
+    GuestSessionState *session;
+    uint32_t webViewId;
+    std::string url;
+    bool decided;
+};
+
+NavPolicyBlockDescriptor gNavPolicyBlockDescriptor {0, sizeof(NavPolicyDecisionBlock)};
+
+void NavPolicyDecisionInvoke(NavPolicyDecisionBlock *block, int64_t policy)
+{
+    GuestX18Guard g;
+    if (!block || block->decided) return;
+    block->decided = true;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+        "decidePolicy id=%{public}u url=%{public}s policy=%{public}lld",
+        block->webViewId, block->url.c_str(), static_cast<long long>(policy));
+    if (policy == 1 /* WKNavigationActionPolicyAllow */ && block->session && !block->url.empty()) {
+        auto &bridge = block->session->webViewBridge;
+        std::lock_guard<std::mutex> lock(bridge.mutex);
+        bridge.hostCommands.push_back({block->webViewId, 0, "loadUrl", block->url, ""});
+    }
+}
+
 uint32_t EnsureWebViewRegistered(GuestSessionState &session, GuestSceneCalls &calls, void *wv, void *config)
 {
     if (!wv) return 0;
@@ -637,20 +709,36 @@ void HookAddUserScript(void *self, void *sel, void *userScriptObj)
     if (self && userScriptObj) {
         void *srcObj = calls.callObject(userScriptObj, "source");
         const std::string src = GuestNSStringToUtf8(calls, srcObj);
+        int64_t injectionTime = 0;
+        if (void *imp = calls.lookup(userScriptObj, "injectionTime")) {
+            using Fn = int64_t (*)(void *, void *);
+            injectionTime = reinterpret_cast<Fn>(imp)(userScriptObj, calls.selector("injectionTime"));
+        }
         if (!src.empty()) {
+            std::string wrapped = src;
+            if (injectionTime == 1) {
+                static std::atomic<uint64_t> sScriptSeq {1};
+                const uint64_t seq = sScriptSeq.fetch_add(1, std::memory_order_relaxed);
+                const std::string guard = "__hmEndUS_" + std::to_string(seq);
+                wrapped = "(function(){if(window." + guard + ")return;window." + guard + "=1;"
+                    "var __r=function(){\n" + src + "\n};"
+                    "if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__r,{once:true});}"
+                    "else{__r();}})();";
+            }
             auto &bridge = CurrentSession().webViewBridge;
             std::lock_guard<std::mutex> lock(bridge.mutex);
             auto &vec = bridge.scriptsByController[self];
             if (vec.size() < 32) {
-                vec.push_back(src);
+                vec.push_back(wrapped);
                 for (auto &[id, rec] : bridge.views) {
                     if (rec.userContentController == self) {
-                        rec.userScripts.push_back(src);
+                        rec.userScripts.push_back(wrapped);
                     }
                 }
             }
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
-                "addUserScript ucc=%{public}p len=%{public}zu", self, src.size());
+                "addUserScript ucc=%{public}p len=%{public}zu time=%{public}lld",
+                self, src.size(), static_cast<long long>(injectionTime));
         }
     }
     if (gWebKitHooks.origAddUserScript) {
@@ -1257,10 +1345,17 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
             if (rec.guestWebView) liveViews.emplace_back(id, rec.guestWebView);
         }
     }
+    struct LocalPoint { double x, y; };
     using BoundsFn = CGRect (*)(void *, void *);
     using ConvertFn = CGRect (*)(void *, void *, CGRect, void *);
     using AlphaFn = double (*)(void *, void *);
-    for (const auto &[id, wv] : liveViews) {
+    using HitTestFn = void *(*)(void *, void *, LocalPoint, void *);
+    using IsDescendantFn = bool (*)(void *, void *, void *);
+    void *selHitTest = calls.selector("hitTest:withEvent:");
+    void *selIsDescendant = calls.selector("isDescendantOfView:");
+    for (const auto &entry : liveViews) {
+        const uint32_t id = entry.first;
+        void *wv = entry.second;
         void *wvWindow = calls.callObject(wv, "window");
         bool visible = (wvWindow != nullptr);
         for (void *cur = wv; visible && cur; cur = calls.callObject(cur, "superview")) {
@@ -1283,6 +1378,61 @@ void SyncWebViewGeometries(GuestSessionState &session, GuestSceneCalls &calls, v
                 !std::isfinite(rect.width) || !std::isfinite(rect.height) ||
                 rect.width < 1.0 || rect.height < 1.0) {
                 visible = false;
+            }
+        }
+        // Native ArkWeb overlays render above the Vulkan UIKit surface. Use UIKit's
+        // authoritative window hit-test so occluded background WKWebViews (e.g.
+        // Monaco behind SwiftUI Welcome/Sidebar/Sheets) stay hidden and overlapping
+        // UINavigationBars / sidebars are clipped instead of covered by ArkWeb.
+        if (visible && wvWindow && selHitTest && selIsDescendant) {
+            void *hitImp = calls.lookup(wvWindow, "hitTest:withEvent:");
+            if (hitImp) {
+                auto hitsWv = [&](double px, double py) -> bool {
+                    SyncCurrentGuestX18();
+                    void *hit = reinterpret_cast<HitTestFn>(hitImp)(
+                        wvWindow, selHitTest, LocalPoint {px, py}, nullptr);
+                    if (!hit) return false;
+                    if (hit == wv) return true;
+                    void *descImp = calls.lookup(hit, "isDescendantOfView:");
+                    if (!descImp) return false;
+                    SyncCurrentGuestX18();
+                    return reinterpret_cast<IsDescendantFn>(descImp)(hit, selIsDescendant, wv);
+                };
+                const double cx = rect.x + rect.width * 0.5;
+                const double cy = rect.y + rect.height * 0.5;
+                const double padX = std::min(16.0, rect.width * 0.25);
+                const double padY = std::min(16.0, rect.height * 0.25);
+                const bool anyHit =
+                    hitsWv(cx, cy) ||
+                    hitsWv(rect.x + padX, rect.y + padY) ||
+                    hitsWv(rect.x + rect.width - padX, rect.y + padY) ||
+                    hitsWv(rect.x + padX, rect.y + rect.height - padY) ||
+                    hitsWv(rect.x + rect.width - padX, rect.y + rect.height - padY);
+                if (!anyHit) {
+                    visible = false;
+                } else {
+                    // Clip top edge below overlapping UINavigationBar / toolbar.
+                    if (!hitsWv(cx, rect.y + 6.0)) {
+                        const double maxTop = rect.y + std::min(140.0, rect.height * 0.5);
+                        double y = rect.y + 8.0;
+                        while (y < maxTop && !hitsWv(cx, y)) y += 8.0;
+                        if (y < rect.y + rect.height - 1.0 && hitsWv(cx, y)) {
+                            rect.height -= (y - rect.y);
+                            rect.y = y;
+                        }
+                    }
+                    // Clip left edge right of an overlapping sidebar panel.
+                    const double midY = rect.y + rect.height * 0.5;
+                    if (!hitsWv(rect.x + 8.0, midY)) {
+                        const double maxLeft = rect.x + rect.width - 16.0;
+                        double x = rect.x + 16.0;
+                        while (x < maxLeft && !hitsWv(x, midY)) x += 16.0;
+                        if (x < rect.x + rect.width - 1.0 && hitsWv(x, midY)) {
+                            rect.width -= (x - rect.x);
+                            rect.x = x;
+                        }
+                    }
+                }
             }
         }
         std::lock_guard<std::mutex> lock(bridge.mutex);
@@ -1428,6 +1578,50 @@ bool DispatchWebViewEvents(GuestSessionState &session, GuestSceneCalls &calls)
                 calls.callObjects(del, "webView:didFailNavigation:withError:", wv, nullptr, errObj);
             }
             delivered = true;
+        } else if (ev.type == "scriptMessage" && ev.arg1 == "__hm_nav_action") {
+            void *bodyObj = ParseJsonToGuestObj(calls, ev.arg2);
+            std::string urlStr;
+            if (bodyObj && GuestRespondsTo(calls, bodyObj, "objectForKey:")) {
+                void *urlVal = calls.callObjects(bodyObj, "objectForKey:", Utf8ToGuestNSString(calls, "url"));
+                urlStr = GuestNSStringToUtf8(calls, urlVal);
+            }
+            if (!urlStr.empty()) {
+                void *del = calls.callObject(wv, "navigationDelegate");
+                if (del && GuestRespondsTo(calls, del, "webView:decidePolicyForNavigationAction:decisionHandler:")) {
+                    void *nsUrlCls = calls.getClass("NSURL");
+                    void *nsReqCls = calls.getClass("NSURLRequest");
+                    void *nsUrl = nsUrlCls ? calls.callObjects(nsUrlCls, "URLWithString:", Utf8ToGuestNSString(calls, urlStr)) : nullptr;
+                    void *nsReq = (nsReqCls && nsUrl) ? calls.callObjects(nsReqCls, "requestWithURL:", nsUrl) : nullptr;
+                    void *actCls = EnsureNavigationActionClass(calls);
+                    void *navAct = actCls ? calls.callObject(calls.callObject(actCls, "alloc"), "init") : nullptr;
+                    void *globalBlockIsa = GuestDlsym("_NSConcreteGlobalBlock");
+                    if (navAct && nsReq && globalBlockIsa) {
+                        SetAssoc(navAct, &kNavActionRequestKey, nsReq);
+                        auto *blk = new NavPolicyDecisionBlock {
+                            globalBlockIsa,
+                            (1u << 28) /* BLOCK_IS_GLOBAL */,
+                            0,
+                            &NavPolicyDecisionInvoke,
+                            &gNavPolicyBlockDescriptor,
+                            &session,
+                            ev.webViewId,
+                            urlStr,
+                            false
+                        };
+                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
+                            "Dispatching decidePolicy id=%{public}u url=%{public}s",
+                            ev.webViewId, urlStr.c_str());
+                        calls.callObjects(del, "webView:decidePolicyForNavigationAction:decisionHandler:", wv, navAct, blk);
+                        calls.callObject(navAct, "release");
+                        delivered = true;
+                    }
+                } else {
+                    auto &bridge = session.webViewBridge;
+                    std::lock_guard<std::mutex> lock(bridge.mutex);
+                    bridge.hostCommands.push_back({ev.webViewId, 0, "loadUrl", urlStr, ""});
+                    delivered = true;
+                }
+            }
         } else if (ev.type == "scriptMessage" && handler) {
             OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosWebKit",
                 "Delivering scriptMessage id=%{public}u name=%{public}s body=%{public}s",
@@ -1480,8 +1674,19 @@ std::string PollSessionWebViewsJson(GuestSessionState &session)
             AppendJsonEscaped(out, rec.customSchemes[i]);
         }
         out += "],\"userScripts\":[";
+        static const std::string kNavInterceptScript =
+            "(function(){if(window.__hmNavHooked)return;window.__hmNavHooked=1;"
+            "document.addEventListener('click',function(e){"
+            "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
+            "if(!a)return;var h=a.getAttribute('href');"
+            "if(!h||h.indexOf('#')===0||h.indexOf('javascript:')===0)return;"
+            "if(window.__hmBridge&&window.__hmBridge.post){"
+            "e.preventDefault();e.stopPropagation();"
+            "window.__hmBridge.post('__hm_nav_action',JSON.stringify({url:a.href}));"
+            "}},true);})();";
+        AppendJsonEscaped(out, kNavInterceptScript);
         for (size_t i = 0; i < rec.userScripts.size(); ++i) {
-            if (i) out.push_back(',');
+            out.push_back(',');
             AppendJsonEscaped(out, rec.userScripts[i]);
         }
         out += "]}";

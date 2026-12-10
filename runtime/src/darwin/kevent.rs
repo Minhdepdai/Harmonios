@@ -246,6 +246,52 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+fn poll_readable_fd(process: &Process, fd: u32) -> Option<u64> {
+    if super::pty::is_pty_fd(process, fd) {
+        return super::pty::poll_readable(process, fd);
+    }
+    let lease = process.files.lease(fd, process.host_context, process.close)?;
+    let host_fd = lease.host();
+    if host_fd < 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+    }
+    let mut pfd = PollFd {
+        fd: host_fd,
+        events: 0x0001, // POLLIN
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd, 1, 0) };
+    if rc <= 0 || (pfd.revents & 0x0019) == 0 {
+        return None;
+    }
+    if lease.kind() == crate::vfs::DescriptorKind::Socket {
+        return Some(1);
+    }
+    #[cfg(target_os = "macos")]
+    const FIONREAD: usize = 0x4004_667f;
+    #[cfg(not(target_os = "macos"))]
+    const FIONREAD: usize = 0x541b;
+    let mut avail: i32 = 0;
+    if unsafe { ioctl(host_fd, FIONREAD, &mut avail) } == 0 && avail > 0 {
+        return Some(avail as u64);
+    }
+    // Pipe/FIFO EOF or error (POLLERR=0x0008, POLLHUP=0x0010)
+    if (pfd.revents & 0x0018) != 0 {
+        return Some(1);
+    }
+    None
+}
+
 impl State {
     fn signal_manager(&self) {
         self.manager_epoch.fetch_add(1, Ordering::AcqRel);
@@ -545,8 +591,7 @@ impl State {
                 if reg.workloop != 0
                     && reg.enabled
                     && !self.machport_leased(reg.workloop)
-                    && super::pty::is_pty_fd(process, reg.ident as u32)
-                    && super::pty::poll_readable(process, reg.ident as u32).is_some()
+                    && poll_readable_fd(process, reg.ident as u32).is_some()
                 {
                     return reg.workloop;
                 }
@@ -595,13 +640,10 @@ impl State {
         }
         if let Ok(mut regs) = self.pty_reads.try_lock() {
             for reg in regs.iter_mut() {
-                if reg.workloop != workloop
-                    || !reg.enabled
-                    || !super::pty::is_pty_fd(process, reg.ident as u32)
-                {
+                if reg.workloop != workloop || !reg.enabled {
                     continue;
                 }
-                let Some(avail) = super::pty::poll_readable(process, reg.ident as u32) else {
+                let Some(avail) = poll_readable_fd(process, reg.ident as u32) else {
                     continue;
                 };
                 self.machport_leases[lease].store(workloop, Ordering::Release);
@@ -1163,8 +1205,7 @@ impl State {
         regs.iter().any(|r| {
             r.workloop == 0
                 && r.enabled
-                && super::pty::is_pty_fd(process, r.ident as u32)
-                && super::pty::poll_readable(process, r.ident as u32).is_some()
+                && poll_readable_fd(process, r.ident as u32).is_some()
         })
     }
 
@@ -1177,13 +1218,10 @@ impl State {
             return false;
         };
         for reg in regs.iter_mut() {
-            if reg.workloop != 0
-                || !reg.enabled
-                || !super::pty::is_pty_fd(process, reg.ident as u32)
-            {
+            if reg.workloop != 0 || !reg.enabled {
                 continue;
             }
-            let Some(avail) = super::pty::poll_readable(process, reg.ident as u32) else {
+            let Some(avail) = poll_readable_fd(process, reg.ident as u32) else {
                 continue;
             };
             let mut bytes = reg.raw_event;

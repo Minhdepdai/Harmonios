@@ -1069,10 +1069,63 @@ fn collect_embedded_dylibs_for_elf(
     } else {
         return Vec::new();
     };
-    let candidates = collect_framework_candidates(&bundle_dir);
+    let mut candidates = collect_framework_candidates(&bundle_dir);
+    // Prioritize directly/transitively linked @rpath frameworks first, then
+    // core top-level tool frameworks, and cap total PT_LOAD segments to stay
+    // safely within OHOS ld-musl / CODE_SIGN program-header limits (apps like
+    // CodeApp ship 394 frameworks / ~1500 PT_LOADs, which causes dlopen EACCES).
+    let mut linked_rels: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut by_rel: std::collections::HashMap<String, std::path::PathBuf> =
+            candidates.iter().cloned().collect();
+        let mut queue: std::collections::VecDeque<std::path::PathBuf> =
+            std::collections::VecDeque::new();
+        queue.push_back(target_exe.to_path_buf());
+        let mut seen_paths: BTreeSet<std::path::PathBuf> = BTreeSet::new();
+        while let Some(cur_path) = queue.pop_front() {
+            if !seen_paths.insert(cur_path.clone()) {
+                continue;
+            }
+            let Ok(b) = read(&cur_path) else {
+                continue;
+            };
+            let Ok(parsed) = macho::parse(&b) else {
+                continue;
+            };
+            for dep in &parsed.dependencies {
+                if let Some(rest) = dep.path.strip_prefix("@rpath/") {
+                    let rel = format!("Frameworks/{rest}");
+                    if let Some(dep_path) = by_rel.get(&rel) {
+                        if linked_rels.insert(rel) {
+                            queue.push_back(dep_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = &mut by_rel;
+    }
+    candidates.sort_by(|(rel_a, _), (rel_b, _)| {
+        let prio = |rel: &str| -> u8 {
+            if linked_rels.contains(rel) {
+                0
+            } else if rel.contains("/python3_ios-") || rel.contains("/pythonA-") {
+                2
+            } else {
+                1
+            }
+        };
+        prio(rel_a).cmp(&prio(rel_b)).then_with(|| rel_a.cmp(rel_b))
+    });
+    const MAX_EMBEDDED_PT_LOADS: usize = 220;
+    let mut total_embedded_segs = 0usize;
     let mut out = Vec::new();
     let mut total_bytes = 0u64;
     for (rel, raw_path) in candidates {
+        let is_required = linked_rels.contains(&rel);
+        if !is_required && total_embedded_segs >= MAX_EMBEDDED_PT_LOADS {
+            continue;
+        }
         let Ok(canon) = raw_path.canonicalize() else {
             continue;
         };
@@ -1206,6 +1259,7 @@ fn collect_embedded_dylibs_for_elf(
                 bytes: seg_bytes,
             });
         }
+        total_embedded_segs += elf_segs.len();
         out.push(super::elf_builder::EmbeddedDylibData {
             relative_path: rel,
             span,

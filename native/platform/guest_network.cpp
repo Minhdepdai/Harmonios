@@ -14,6 +14,7 @@
 
 namespace {
 constexpr uint32_t kDarwinAfInet = 2;
+constexpr uint32_t kDarwinAfInet6 = 30;
 constexpr uint32_t kDarwinSockStream = 1;
 constexpr uint32_t kDarwinIpprotoTcp = 6;
 constexpr uint32_t kDarwinMsgOob = 0x1;
@@ -105,16 +106,26 @@ extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
 {
     if (!descriptor) return 14;
     *descriptor = -1;
-    if (domain != kDarwinAfInet) return 47;
+    if (domain != kDarwinAfInet && domain != kDarwinAfInet6) return 47;
     // TODO(NET-1): support Darwin SOCK_NONBLOCK/SOCK_CLOEXEC only after their
     // target-iOS XNU definitions are audited. NET-1 currently accepts exactly
     // SOCK_STREAM and rejects every type flag instead of guessing their values.
     hm_net_socket_calls.fetch_add(1, std::memory_order_relaxed);
     if (type != kDarwinSockStream) return 41;
     if (protocol != 0 && protocol != kDarwinIpprotoTcp) return 43;
-    const int fd = socket(AF_INET, SOCK_STREAM,
+    const int hostDomain = domain == kDarwinAfInet6 ? AF_INET6 : AF_INET;
+    const int fd = socket(hostDomain, SOCK_STREAM,
         protocol == kDarwinIpprotoTcp ? IPPROTO_TCP : 0);
     if (fd < 0) return HmDarwinError(errno);
+#if defined(IPV6_V6ONLY)
+    if (hostDomain == AF_INET6) {
+        // Default to V6ONLY so dual-socket servers (e.g. GCDWebServer binding
+        // 0.0.0.0:port and [::]:port separately) never collide with EADDRINUSE
+        // on Linux/OHOS. Explicit setsockopt(IPV6_V6ONLY, 0) can still override.
+        const int v6only = 1;
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    }
+#endif
 #if !defined(MSG_NOSIGNAL) && defined(SO_NOSIGPIPE)
     const int enabled = 1;
     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
@@ -131,6 +142,16 @@ extern "C" uint32_t hm_guest_net_connect(const void *, int32_t descriptor,
     const HmNetAddress *address)
 {
     hm_net_connect_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!address) return 14;
+    if (address->family == kDarwinAfInet6) {
+        sockaddr_in6 host6 {};
+        host6.sin6_family = AF_INET6;
+        host6.sin6_port = htons(address->port);
+        std::memcpy(&host6.sin6_addr, address->address, 16);
+        host6.sin6_scope_id = address->scope_id;
+        return connect(descriptor, reinterpret_cast<const sockaddr *>(&host6),
+            sizeof(host6)) == 0 ? 0 : HmDarwinError(errno);
+    }
     sockaddr_in host {};
     const uint32_t error = ToHostIpv4(address, host);
     if (error) return error;
