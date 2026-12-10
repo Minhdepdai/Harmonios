@@ -197,7 +197,7 @@ struct RendererSessionState {
         uint32_t width = 0;
         uint32_t height = 0;
         uint64_t pixelFormat = 0;
-        void *textures[3] {nullptr, nullptr, nullptr};
+        void *textures[4] {nullptr, nullptr, nullptr, nullptr};
         uint32_t nextIndex = 0;
     };
     std::unordered_map<void *, MetalLayerTexturePool> metalTexturePools;

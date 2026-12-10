@@ -51,7 +51,6 @@
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface.h"
-namespace hm::probe::kits { void PumpAudioUnits(); }
 
 #if __has_include(<hilog/log.h>) || defined(__ANDROID__)
 #include "hm_log.h"
@@ -4814,7 +4813,6 @@ void PresentMetalDrawable(void *drawable)
             }
             if (directOk) {
                 clock_gettime(CLOCK_MONOTONIC, &t1);
-                hm::probe::kits::PumpAudioUnits();
                 const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;
                 const uint64_t t1Ns = uint64_t(t1.tv_sec) * 1000000000ULL + t1.tv_nsec;
                 hm::probe::CurrentSession().lastMetalDirectPresentNs.store(
@@ -5053,7 +5051,7 @@ void *HookMetalLayerNextDrawable(void *self, void *)
             pool.nextIndex = 0;
         }
         poolSlot = pool.nextIndex;
-        pool.nextIndex = (pool.nextIndex + 1) % 3;
+        pool.nextIndex = (pool.nextIndex + 1) % 4;
         if (pool.textures[poolSlot]) {
             texture = pool.textures[poolSlot];
         }

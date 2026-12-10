@@ -2,7 +2,9 @@
 #include "cache_image.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
@@ -10,6 +12,7 @@
 #include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -954,6 +957,10 @@ struct HmAudioUnit {
     double resampleFrac = 0.0;
 
     std::mutex ringMutex;
+    std::condition_variable ioCv;
+    std::atomic<bool> ioThreadRunning {false};
+    std::atomic<bool> ioThreadStop {false};
+    bool ioThreadExited = true;
     std::vector<int16_t> ring;
     size_t ringRead = 0;
     size_t ringWrite = 0;
@@ -993,19 +1000,24 @@ int32_t OhAudioWriteDataCb(void *, void *userData, void *audioData, int32_t audi
     if (!unit || !audioData || audioDataSize <= 0) return 0;
     auto *dst = static_cast<int16_t *>(audioData);
     const size_t wantSamples = static_cast<size_t>(audioDataSize) / sizeof(int16_t);
-    std::lock_guard<std::mutex> lock(unit->ringMutex);
-    ++unit->writeCallbacks;
-    unit->lastCallbackSamples = wantSamples;
-    const size_t cap = unit->ring.size();
-    const size_t avail = std::min(wantSamples, unit->ringCount);
-    for (size_t i = 0; i < avail; ++i) {
-        dst[i] = unit->ring[unit->ringRead];
-        unit->ringRead = (unit->ringRead + 1) % cap;
+    {
+        std::lock_guard<std::mutex> lock(unit->ringMutex);
+        ++unit->writeCallbacks;
+        unit->lastCallbackSamples = wantSamples;
+        const size_t cap = unit->ring.size();
+        const size_t avail = std::min(wantSamples, unit->ringCount);
+        for (size_t i = 0; i < avail; ++i) {
+            dst[i] = unit->ring[unit->ringRead];
+            unit->ringRead = (unit->ringRead + 1) % cap;
+        }
+        unit->ringCount -= avail;
+        if (avail < wantSamples) {
+            std::memset(dst + avail, 0, (wantSamples - avail) * sizeof(int16_t));
+            ++unit->underruns;
+        }
     }
-    unit->ringCount -= avail;
-    if (avail < wantSamples) {
-        std::memset(dst + avail, 0, (wantSamples - avail) * sizeof(int16_t));
-        ++unit->underruns;
+    if (unit->ioThreadRunning.load(std::memory_order_acquire)) {
+        unit->ioCv.notify_one();
     }
     return 0; // AUDIO_DATA_CALLBACK_RESULT_VALID
 }
@@ -1034,13 +1046,16 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
         std::lock_guard<std::mutex> lock(unit->ringMutex);
         cbSamples = unit->lastCallbackSamples;
     }
-    // Keep ~140ms buffered at 48 kHz FAST mode (5ms callbacks) so Unity GC
-    // pauses (35-50ms) and heavy frames never underrun the ring buffer.
-    const size_t minMsSamples = static_cast<size_t>((ohRate * 140ULL) / 1000ULL) * ch;
+    // Keep ~120ms buffered when driven by the dedicated CoreAudio IOProc guest
+    // pthread (or ~140ms on main-thread fallback) at 48 kHz FAST mode (5ms callbacks)
+    // so even Boehm GC stop-the-world pauses never underrun the ring buffer.
+    const uint64_t targetMs = unit->ioThreadRunning.load(std::memory_order_acquire) ? 120ULL : 140ULL;
+    const size_t minMsSamples = static_cast<size_t>((ohRate * targetMs) / 1000ULL) * ch;
     const size_t cbTargetSamples = cbSamples > 0 ? (cbSamples * 2 + 512U * ch) : minMsSamples;
     const size_t targetSamples = std::min<size_t>(
         16384U * ch, std::max<size_t>(minMsSamples, cbTargetSamples));
-    const uint32_t chunkFrames = 512;
+    // Match iOS RemoteIO ~10.67ms slice (256 frames @ 24kHz, 512 frames @ 44.1/48kHz).
+    const uint32_t chunkFrames = (guestRate <= 24000U) ? 256U : 512U;
     const size_t maxOutSamples = static_cast<size_t>(
         (static_cast<uint64_t>(chunkFrames) * ohRate + guestRate - 1) / guestRate + 4) * ch;
     const bool isFloat = (unit->format.mFormatFlags & kCaFormatFlagIsFloat) != 0;
@@ -1186,18 +1201,82 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
     }
 }
 
+void *AudioUnitIoThreadMain(void *arg)
+{
+    GuestX18Guard guard;
+    auto *unit = static_cast<HmAudioUnit *>(arg);
+    if (!unit) return nullptr;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioUnit IOProc guest pthread started unit=%{public}p", unit);
+    while (unit->running && !unit->ioThreadStop.load(std::memory_order_acquire) &&
+           !CurrentSession().stopRequested.load(std::memory_order_acquire)) {
+        if (unit->paused) {
+            std::unique_lock<std::mutex> lock(unit->ringMutex);
+            unit->ioCv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+                return !unit->paused || !unit->running ||
+                       unit->ioThreadStop.load(std::memory_order_acquire);
+            });
+            continue;
+        }
+        const uint32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1U : 2U;
+        const uint32_t ohRate = unit->ohRate >= 8000 ? static_cast<uint32_t>(unit->ohRate) : 48000U;
+        const size_t targetSamples = static_cast<size_t>((ohRate * 120ULL) / 1000ULL) * ch;
+        bool needChunk = false;
+        {
+            std::unique_lock<std::mutex> lock(unit->ringMutex);
+            unit->ioCv.wait_for(lock, std::chrono::milliseconds(10), [&]() {
+                return !unit->running || unit->paused ||
+                       unit->ioThreadStop.load(std::memory_order_acquire) ||
+                       unit->ringCount < targetSamples;
+            });
+            needChunk = unit->running && !unit->paused &&
+                        !unit->ioThreadStop.load(std::memory_order_acquire) &&
+                        unit->ringCount < targetSamples;
+        }
+        if (needChunk) {
+            // Pull exactly ONE ~10.67ms chunk per iteration so async guest mixer
+            // threads (e.g. FMOD OutputCoreAudio) never have readPos overtake writePos.
+            PumpOneAudioUnit(unit, 1);
+            bool stillLow = false;
+            {
+                std::lock_guard<std::mutex> lock(unit->ringMutex);
+                stillLow = unit->ringCount < targetSamples;
+            }
+            if (stillLow) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(unit->ringMutex);
+        unit->ioThreadRunning.store(false, std::memory_order_release);
+        unit->ioThreadExited = true;
+    }
+    unit->ioCv.notify_all();
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AudioUnit IOProc guest pthread exited unit=%{public}p", unit);
+    return nullptr;
+}
+
 void StopOhRendererForUnit(HmAudioUnit *unit)
 {
     if (!unit) return;
     unit->running = false;
+    unit->ioThreadStop.store(true, std::memory_order_release);
+    unit->ioCv.notify_all();
     auto &b = AudioBackend();
     if (unit->ohRenderer) {
         if (b.audioRendererStop) b.audioRendererStop(unit->ohRenderer);
         if (b.audioRendererRelease) b.audioRendererRelease(unit->ohRenderer);
         unit->ohRenderer = nullptr;
     }
-    std::lock_guard<std::mutex> lock(unit->ringMutex);
-    unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+    {
+        std::unique_lock<std::mutex> lock(unit->ringMutex);
+        unit->ioCv.wait_for(lock, std::chrono::milliseconds(200), [&]() {
+            return unit->ioThreadExited;
+        });
+        unit->ringRead = unit->ringWrite = unit->ringCount = 0;
+    }
 }
 
 void *HookAudioComponentFindNext(void *inComponent, const CaAudioComponentDescription *inDesc)
@@ -1467,8 +1546,48 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
         unit->lastCallbackSamples = 0;
     }
     unit->running = true;
-    // Pre-fill ring buffer (~128ms) before starting OH_AudioRenderer so first callback has valid PCM.
-    PumpOneAudioUnit(unit, 6);
+    unit->ioThreadStop.store(false, std::memory_order_release);
+
+    // Spawn a dedicated Darwin guest pthread as the CoreAudio RemoteIO IOProc
+    // thread so AudioUnit render callbacks run steadily every ~10.67ms even when
+    // the guest main thread is busy loading scenes or running GC.
+    bool spawnedIoThread = false;
+    if (unit->ioThreadExited) {
+        using DlsymFn = void *(*)(void *, const char *);
+        using PthreadCreateFn = int (*)(void **, const void *, void *(*)(void *), void *);
+        using PthreadDetachFn = int (*)(void *);
+        if (const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
+            void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+            const auto ptCreate = reinterpret_cast<PthreadCreateFn>(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "pthread_create"))));
+            const auto ptDetach = reinterpret_cast<PthreadDetachFn>(
+                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "pthread_detach"))));
+            if (ptCreate) {
+                {
+                    std::lock_guard<std::mutex> lock(unit->ringMutex);
+                    unit->ioThreadExited = false;
+                    unit->ioThreadRunning.store(true, std::memory_order_release);
+                }
+                void *guestTid = nullptr;
+                SyncCurrentGuestX18();
+                if (ptCreate(&guestTid, nullptr, &AudioUnitIoThreadMain, unit) == 0) {
+                    spawnedIoThread = true;
+                    if (ptDetach && guestTid) {
+                        SyncCurrentGuestX18();
+                        ptDetach(guestTid);
+                    }
+                } else {
+                    std::lock_guard<std::mutex> lock(unit->ringMutex);
+                    unit->ioThreadRunning.store(false, std::memory_order_release);
+                    unit->ioThreadExited = true;
+                }
+            }
+        }
+    }
+    if (!spawnedIoThread) {
+        // Main-thread fallback: prefill 1 chunk only (never burst-spin).
+        PumpOneAudioUnit(unit, 1);
+    }
 
     int32_t genRes = -1, startRes = -1;
     if (b.audioBuilderCreate && b.audioBuilderGenRenderer && b.audioRendererStart && b.audioBuilderSetWriteCb) {
@@ -2086,7 +2205,8 @@ void PumpAudioUnits()
     {
         std::lock_guard<std::mutex> lock(gAudioUnitsMutex);
         for (auto *u : gAudioUnits) {
-            if (u && u->guestBegin == base && u->running && !u->paused && u->renderProc) {
+            if (u && u->guestBegin == base && u->running && !u->paused && u->renderProc &&
+                !u->ioThreadRunning.load(std::memory_order_acquire)) {
                 active.push_back(u);
             }
         }
@@ -2111,6 +2231,7 @@ void SetAudioOutputPaused(bool paused)
         }
     }
     for (auto *u : activeUnits) {
+        u->ioCv.notify_all();
         if (paused) {
             if (b.audioRendererPause) b.audioRendererPause(u->ohRenderer);
             else if (b.audioRendererStop) b.audioRendererStop(u->ohRenderer);

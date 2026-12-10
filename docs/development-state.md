@@ -1,3 +1,15 @@
+### 2026-12-11 修复《捣蛋猪》FMOD 音频时序错乱/渲染线程死锁与《Candy Crush Saga》旧版 Metal 1.x 黑屏（MRT-AL10）
+
+1. **彻底修复《捣蛋猪》卡死与 FMOD 音频时序错乱**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)、[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：
+   - **移除渲染线程音频泵死锁源并扩容纹理池**：移除 `PresentMetalDrawable`（Unity Metal 渲染线程）中跨线程调用 `PumpAudioUnits()` 引发的随机卡死风险，同时将 `MetalLayerTexturePool` 环形池从 3 槽扩至 4 槽。
+   - **独立 CoreAudio RemoteIO IOProc guest pthread**：反汇编 `UnityFramework` 中 FMOD `OutputCoreAudio::renderCallback`（`0x167c504`）确认其本身不做混音，仅从内部环形缓冲 `memcpy` 并唤醒异步 FMOD 混音线程；此前主线程每帧突发连调 2–32 次 `renderCallback` 会导致 `readPos` 套圈越界读到旧音频造成重叠错乱。改为在 `AudioOutputUnitStart` 通过 guest `pthread_create` 启动独立 Darwin guest IOProc 线程，由 `OH_AudioRenderer` FAST 模式（48 kHz / 5ms 回调）唤醒并严格按每次 1 块（~10.67ms：`256` 帧 @ 24 kHz / `512` 帧 @ 48 kHz、120ms 缓冲水位）匀速拉取，同时在 `StopOhRendererForUnit` / `SetAudioOutputPaused` 中干净同步退出与暂停/恢复。
+2. **基于 Mach-O 依赖边界修复《Candy Crush Saga》黑屏（保持上游 `metal2vulkan` 零魔改）**（[scene.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene.cpp)）：
+   - Candy Crush Saga 强链接 `OpenGLES.framework` 且仅弱链接 `Metal.framework`（其可选 Metal 后端内置旧版 Metal 1.1 / LLVM Bitcode v1 `.metallib`，超出上游 `metal2vulkan` 仅支持 Bitcode v2 的范围）。
+   - 在 `scene.cpp` 中通过扫描 `.app/` 镜像 `LC_LOAD_DYLIB` 自动判定：强链接 `OpenGLES.framework` 且未强链接 `Metal.framework` 时跳过提前注册默认 `MTLDevice`（无硬编码类名/包名白名单），让双后端老游戏自然选择 OpenGLES 直出；强链接 `Metal.framework` 或纯 Metal/SwiftUI 应用仍正常注册 Vulkan `MTLDevice`。
+3. **真机验证（MRT-AL10，`10.0.0.140:37269`，`vCode 1000084` / `1000085`）**：
+   - **《捣蛋猪》**：独立 IOProc guest pthread 稳定运行，`CAMetalDrawable direct-VkSwapchain` 稳态 **65–68 FPS**（`present=0.21ms`），无随机卡死；用户真机试听确认**声音时序恢复正常**。
+   - **《Candy Crush Saga》**：自动走 `GLKView direct-EGL`，画面完全恢复且实测 **153–205 FPS**（`draw=2.5–3.9ms`，`swap=0.46–0.65ms`），独立 IOProc 音频线程稳态零欠载（`underruns=21` 恒定不变）。
+
 ### 2026-12-10 端侧性能优化与《捕鱼达人》/《捣蛋猪》全链路完善（MRT-AL10）
 
 1. **修复经典懒绑定二进制 `getaddrinfo` 未被挂钩导致实名认证联网失败**（[dns_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/dns_kit.cpp)）：

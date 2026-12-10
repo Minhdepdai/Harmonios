@@ -1023,10 +1023,62 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         "ConnectionOptions: context=%{public}p init=%{public}s options=%{public}p",
                         context, initName ? initName : "unresolved", options);
                     uiSnapshot.connectionOptions = reinterpret_cast<uint64_t>(options);
-                    // Always register our Vulkan-backed MTLDevice before scene/storyboard
-                    // creation so all Metal-using frameworks and system components share
-                    // the real default device without per-framework class whitelists.
+                    // Register our Vulkan-backed MTLDevice before scene/storyboard creation
+                    // unless the app strongly links OpenGLES and only weakly/never links
+                    // Metal (legacy dual-backend games whose optional Metal path ships
+                    // pre-Metal-2.0 LLVM bitcode v1 shaders unsupported by metal2vulkan).
+                    bool skipEarlyMetalForLegacyGles = false;
                     {
+                        using DlsymFn = void *(*)(void *, const char *);
+                        using ImgCountFn = uint32_t (*)();
+                        using ImgHdrFn = const void *(*)(uint32_t);
+                        using ImgNameFn = const char *(*)(uint32_t);
+                        if (const auto dlsymFn = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"))) {
+                            void *const rtldDefault = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+                            const auto imgCountFn = reinterpret_cast<ImgCountFn>(
+                                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_image_count"))));
+                            const auto imgHdrFn = reinterpret_cast<ImgHdrFn>(
+                                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_header"))));
+                            const auto imgNameFn = reinterpret_cast<ImgNameFn>(
+                                hm_pac_strip_instruction(reinterpret_cast<uint64_t>(dlsymFn(rtldDefault, "_dyld_get_image_name"))));
+                            if (imgCountFn && imgHdrFn && imgNameFn) {
+                                bool strongMetal = false;
+                                bool strongOpenGLES = false;
+                                const uint32_t imgCount = imgCountFn();
+                                for (uint32_t i = 0; i < imgCount; ++i) {
+                                    const char *name = imgNameFn(i);
+                                    if (!name || std::strstr(name, ".app/") == nullptr) continue;
+                                    const auto *hdr = static_cast<const uint32_t *>(imgHdrFn(i));
+                                    if (!hdr || hdr[0] != 0xfeedfacfU /* MH_MAGIC_64 */) continue;
+                                    const uint32_t ncmds = hdr[4];
+                                    const uint32_t sizeofcmds = hdr[5];
+                                    const auto *cmdBytes = reinterpret_cast<const uint8_t *>(hdr) + 32;
+                                    uint32_t off = 0;
+                                    for (uint32_t c = 0; c < ncmds && off + 8 <= sizeofcmds; ++c) {
+                                        uint32_t cmd = 0, cmdsize = 0;
+                                        std::memcpy(&cmd, cmdBytes + off, 4);
+                                        std::memcpy(&cmdsize, cmdBytes + off + 4, 4);
+                                        if (cmdsize < 8 || off + cmdsize > sizeofcmds) break;
+                                        if (cmd == 0x0cU /* LC_LOAD_DYLIB */ && cmdsize >= 24) {
+                                            uint32_t nameOff = 0;
+                                            std::memcpy(&nameOff, cmdBytes + off + 8, 4);
+                                            if (nameOff < cmdsize) {
+                                                const char *dylib = reinterpret_cast<const char *>(cmdBytes + off + nameOff);
+                                                if (std::strstr(dylib, "/Metal.framework/")) strongMetal = true;
+                                                if (std::strstr(dylib, "/OpenGLES.framework/")) strongOpenGLES = true;
+                                            }
+                                        }
+                                        off += cmdsize;
+                                    }
+                                }
+                                skipEarlyMetalForLegacyGles = strongOpenGLES && !strongMetal;
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Graphics backend probe: strongMetal=%{public}d strongOpenGLES=%{public}d skipEarlyMetal=%{public}d",
+                                    strongMetal ? 1 : 0, strongOpenGLES ? 1 : 0, skipEarlyMetalForLegacyGles ? 1 : 0);
+                            }
+                        }
+                    }
+                    if (!skipEarlyMetalForLegacyGles) {
                         sigjmp_buf mtlJump;
                         auto *prevMtlProbe = activeProbe;
                         if (sigsetjmp(mtlJump, 1) == 0) {
