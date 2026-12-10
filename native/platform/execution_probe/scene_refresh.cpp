@@ -25,6 +25,10 @@ using HmVkSwapchainPresentFn = bool (*)(uint64_t device, uint64_t queue,
 extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
     HmVkSwapchainPresentFn presentFn, char *error, size_t errorSize);
+extern "C" int hm_ca_renderer_render_layer_to_swapchain_regions(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    HmVkSwapchainPresentFn presentFn, uint32_t regionCount, const uint32_t *regions,
+    char *error, size_t errorSize);
 extern "C" uint64_t hm_ca_renderer_create_readback_buffer(size_t byteSize);
 extern "C" int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
@@ -5200,7 +5204,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // and fall back to a full frame when the union is most of the screen
     // or no previous full frame exists to compose onto.
     const bool havePreviousFrame = session.scenePaints.load(std::memory_order_relaxed) > 0 &&
-        session.sceneFramePixels.size() == size;
+        (vkSwapchain || session.sceneFramePixels.size() == size);
     static const bool forceFullReadback = [] {
         const char *flag = getenv("HM_CA_FULL_READBACK");
         return flag && flag[0] == '1';
@@ -5210,7 +5214,7 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // layers as the stack changes. Partial update rects cannot describe
     // those old pixels, and can retain a partially transitioned page.
     const bool navigationTransition = postInput || forcePresent || session.walkMoved.load(std::memory_order_relaxed) > 0;
-    if (!vkSwapchain && havePreviousFrame && !forceFullReadback && !navigationTransition) {
+    if (havePreviousFrame && !forceFullReadback && !navigationTransition) {
         // Merge overlapping rects and keep the union bounded.
         std::sort(dirtyRects.begin(), dirtyRects.end());
         std::vector<std::array<uint32_t, 4>> merged;
@@ -5241,7 +5245,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (!merged.empty() && merged.size() <= 4 && areaOk) {
             for (const auto &m : merged) regions.insert(regions.end(), m.begin(), m.end());
         }
-        hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
+        if (!vkSwapchain) {
+            hm_frame_schedule_record_walk(session.frameSchedule, !dirtyRects.empty());
+        }
     }
     const bool regionRender = !regions.empty();
     const auto regionsStart = std::chrono::steady_clock::now();
@@ -5289,9 +5295,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     // into target.texture and copies/blits directly onto the OHNativeWindow
     // swapchain image on the GPU (zero CPU readback, zero mmap/memcpy).
     if (vkSwapchain) {
-        const int vkResult = hm_ca_renderer_render_layer_to_swapchain(
+        const int vkResult = hm_ca_renderer_render_layer_to_swapchain_regions(
             layer, nullptr, width, height, logicalWidth, logicalHeight,
-            &hm_harmony_surface_present_vk_texture, error, sizeof(error));
+            &hm_harmony_surface_present_vk_texture,
+            static_cast<uint32_t>(regions.size() / 4),
+            regions.empty() ? nullptr : regions.data(),
+            error, sizeof(error));
         if (vkResult == 0) {
             session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
             const auto renderDoneVk = std::chrono::steady_clock::now();

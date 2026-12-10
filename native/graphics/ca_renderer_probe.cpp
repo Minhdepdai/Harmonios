@@ -6395,7 +6395,9 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         if (!target.queue || Kind(target.queue) != FacadeKind::Queue)
             return fail("could not create the real command queue");
     }
+    bool targetNeedsFullFrame = target.frames.load(std::memory_order_relaxed) == 0;
     if (!target.texture || target.width != width || target.height != height) {
+        targetNeedsFullFrame = true;
         void *descriptor = CallObjects(GetClass("MTLTextureDescriptor"),
             "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
             reinterpret_cast<void *>(kBGRA8Unorm), reinterpret_cast<void *>(targetWidth),
@@ -6428,6 +6430,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
             width / logicalWidth, height / logicalHeight, width, height};
     }
     if (!target.renderer) {
+        targetNeedsFullFrame = true;
         void *options = CallObjects(GetClass("NSDictionary"),
             "dictionaryWithObject:forKey:", target.queue, Renderer().entries.rendererQueueKey);
         void *created = options ? CallObjects(GetClass("CARenderer"),
@@ -6447,16 +6450,19 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     // Preserve the working one-shot setup order. A context change must bind
     // the model root afterwards, even when the root object's address is equal.
     if (contextChanged) {
+        targetNeedsFullFrame = true;
         if (!CallVoidObjects(renderer, "setContext:", context))
             return fail("could not select the real layer context");
         target.context = context;
     }
     if (target.root != rootLayer || contextChanged) {
+        targetNeedsFullFrame = true;
         if (!CallVoidObjects(renderer, "setLayer:", rootLayer))
             return fail("could not attach the real root layer to CARenderer");
         target.root = rootLayer; // CARenderer's strong layer property owns it.
     }
     if (target.logicalWidth != logicalWidth || target.logicalHeight != logicalHeight) {
+        targetNeedsFullFrame = true;
         if (!SetRect(renderer, "setBounds:", {{0, 0}, {logicalWidth, logicalHeight}}))
             return fail("could not set the renderer bounds");
         target.logicalWidth = logicalWidth; target.logicalHeight = logicalHeight;
@@ -6604,7 +6610,7 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     hm::graphics::RenderPerformancePhase performance("carender");
 #endif
     const double pxScale = std::isfinite(width / logicalWidth) && logicalWidth > 0 ? width / logicalWidth : 1.0;
-    if (t_layerRegions && t_layerRegionCount) {
+    if (t_layerRegions && t_layerRegionCount && !targetNeedsFullFrame) {
         bool rectsSet = true;
         for (uint32_t i = 0; i < t_layerRegionCount && rectsSet; ++i) {
             const auto &r = t_layerRegions[i];
@@ -6801,19 +6807,33 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
     return 0;
 }
 
-/// Renders the layer tree and presents target.texture directly to a Vulkan
-/// swapchain via `presentFn` (zero CPU readback, zero OHNativeWindow memcpy).
-extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+/// Renders the layer tree (optionally restricted to physical-pixel dirty
+/// regions when `regionCount > 0`) and presents target.texture directly to a
+/// Vulkan swapchain via `presentFn` (zero CPU readback, zero memcpy).
+extern "C" int hm_ca_renderer_render_layer_to_swapchain_regions(void *rootLayer, void *sceneContext,
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
-    VkSwapchainPresentFn presentFn, char *error, size_t errorSize)
+    VkSwapchainPresentFn presentFn, uint32_t regionCount, const uint32_t *regions,
+    char *error, size_t errorSize)
 {
     if (!presentFn) return 1;
     uint8_t dummy = 0;
     t_swapchainPresentFn = presentFn;
+    t_layerRegions = reinterpret_cast<const LayerRenderRegion *>(regions);
+    t_layerRegionCount = regions ? regionCount : 0;
     const int result = hm_ca_renderer_render_layer(rootLayer, sceneContext, width, height,
         logicalWidth, logicalHeight, &dummy, static_cast<size_t>(width) * height * 4, error, errorSize);
+    t_layerRegions = nullptr;
+    t_layerRegionCount = 0;
     t_swapchainPresentFn = nullptr;
     return result;
+}
+
+extern "C" int hm_ca_renderer_render_layer_to_swapchain(void *rootLayer, void *sceneContext,
+    uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
+    VkSwapchainPresentFn presentFn, char *error, size_t errorSize)
+{
+    return hm_ca_renderer_render_layer_to_swapchain_regions(rootLayer, sceneContext, width, height,
+        logicalWidth, logicalHeight, presentFn, 0, nullptr, error, errorSize);
 }
 
 /// Presents the already-rendered target.texture (e.g. from initial frame 0)

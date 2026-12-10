@@ -1,3 +1,18 @@
+### 2026-12-10 `vkSwapchain` 脏区局部重绘与 `psynch_rw` 竞态加固（MRT-AL10 & Xiaomi 12S）
+
+1. **打通 `vkSwapchain` 路径下的 `CoreAnimation` 脏区局部重绘（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）**：
+   - 新增 `hm_ca_renderer_render_layer_to_swapchain_regions`，并在 `hm_ca_renderer_render_layer` 中增加 `targetNeedsFullFrame` 保护（首帧、纹理创建/尺寸变化、renderer/context/rootLayer 切换或逻辑尺寸变化时强制全帧，杜绝未初始化像素残留）。
+   - 在 `scene_refresh.cpp` 中解除 `vkSwapchain` 对脏区合并的屏蔽（`havePreviousFrame` 对 `vkSwapchain` 放开，不再依赖 CPU 回读缓冲 `sceneFramePixels`），当非导航切换且脏区数量 `<= 4` 且总面积 `< 50%` 时，仅向 `CARenderer::addUpdateRect:` 提交脏区矩形并在持久 `target.texture` 上增量合成后直出 Vulkan swapchain；避免 `hm_frame_schedule_record_walk` 在 `vkSwapchain` 下重复记录。
+2. **加固 `psynch_rw` 并发竞态并补充多线程压测（[psynch.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/psynch.rs)）**：
+   - 并发压测 `rwlock_concurrent_prepost_and_waiter_stress_has_no_deadlock` 暴露 `RwQueue::check_init` 在队列已有活跃 prepost/waiter 时仍可能被晚到的 `RWL_I` 标记清空，修复为 `if !self.init_cleared && !self.in_use()`。
+   - 鸿蒙 MRT-AL10 实测开启 `306–308` 运行 UTM SE 连续渲染 66+ 帧无异常，但 Xiaomi 12S 当前处于息屏 `top-sleeping` 无法自动亮屏完成交互压测，因此主干暂保持 `306–308` 走保守 `ENOSYS`（已随时可切开）。
+3. **还原外部子模块**：按要求将 `external_refs/metal2vulkan` 中的本地修改还原至上游干净状态（`git -C external_refs/metal2vulkan checkout -- crates/metal2vulkan-runtime/src/word_fill.rs`）。
+4. **验证证据**：
+   - `RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer`：**397 passed, 0 failed**（376 unit + 5 cache + 6 fixups + 10 macho）。
+   - `RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py`：**3/3 passed**。
+   - **MRT-AL10**：重编并热装 `hmruntime-default-signed.hsp`，UTM SE 冷启动连续稳定输出 Vulkan 帧（`present=vk_swapchain success=1`，`nonBlackPixels=3637920`），零崩溃。
+   - **Xiaomi 12S**：`./gradlew :app:assembleRelease` 编译通过并热装 `app-release.apk`（`bundled-calculator` 启动进入 `GuestSlot0Activity`，因息屏 `top-sleeping` 暂停于 `scene.factory.begin`）。
+
 ### 2026-12-10 融合 `iDroid` 共享内核优化（第 2 轮）：补齐 40+ Apple `sysctl` 键、高频缺失系统调用与 Qualcomm Adreno `vkCmdFillBuffer` 绕行（MRT-AL10 & Xiaomi 12S）
 
 对照 `external_refs/iDroid`（`bsd_sysctl.cpp`、`gpu/patches/metal2vulkan.patch`）与 MRT-AL10 真机 `unsupportedCalls` 遥测，将通用内核与 GPU 渲染优化沉淀到鸿蒙与安卓共享底座：
@@ -15,6 +30,24 @@
    - 单元测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **396 passed, 0 failed**（375 unit + 5 cache + 6 fixups + 10 macho）；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
    - **HarmonyOS（MRT-AL10 `10.0.0.140:37269`）**：重编并热装 `hmruntime-default-signed.hsp`，冷启动 UTM SE（`Guest_61cbd90aAbility`）连续稳定输出 **113 帧** Vulkan 画面（`Paint stages guest=1000 paint=2..112 walk=1.3~5.4ms flush=0.5~2.1ms render=3.8~14.0ms present=vk_swapchain success=1`，`nonBlackPixels=3637920`），零崩溃。
    - **Android（Xiaomi 12S USB `476081df`）**：`./gradlew :app:assembleRelease` 编译通过并热装 `app-release.apk`，冷启动 `bundled-calculator`（`:guest0` PID `5291`）在 **1.32s** 内完成 SwiftUI `UIHostingController<Calculator.ContentView>` 窗口与布局初始化（`scene.window sinceBeginMs=1318.386`、`scene.layout elapsedMs=5.103`），零崩溃（注：验证时手机处于息屏 `mWakefulness=Dozing` 状态且 MIUI 禁止 `adb input` 亮屏，亮屏渲染需手动点亮屏幕查看）。
+
+### 2026-12-10 桌面端引入纯 Rust `muka_rust_hdc`、重构 `tools/installer-core` 并落地独立鸿蒙端侧安装器 `ohos-installer`（MRT-AL10）
+
+完成桌面端 `tools/installer` 去外部 `hdc` 二进制依赖、提取共享纯 Rust 核心库 `tools/installer-core`，并建成独立的鸿蒙端侧安装器 App `fun.oboard.harmonios.installer`（`ohos-installer/`），在 MRT-AL10 真机打通沙箱内纯 Rust `muka_rust_hdc` 回环 `127.0.0.1:37269` 无线调试与 4 步免电脑安装向导：
+1. **引入并库化 `Attect/muka_rust_hdc`（`tools/installer/ext/muka_rust_hdc/`）**：
+   - 暴露 `muka_hdc` 库与进程内 `EmbeddedHdc`（独立 Tokio 运行时 + `127.0.0.1:0` 临时回环监听，跳过 800ms DevEco peek，无需 spawn 外部进程）。
+   - 新增 `usb` / `cli` 可选 Cargo feature（关闭后零 `libusb` / `portable-pty` C 依赖，可直接交叉编译 `aarch64-unknown-linux-ohos`）与 `auth::set_key_dir_override`（支持鸿蒙沙箱持久化 RSA-3072 密钥）。
+   - 补齐 OpenHarmony 沙箱协议支持：`shell -b <bundle> <cmd>` 走 `CMD_UNITY_EXECUTE_EX` 的 `TlvBuf`（`TAG_SHELL_BUNDLE=1` + `TAG_SHELL_CMD=0`），`file send -b <bundle>` 写入 `TransferConfig.reserve1`，并支持带空格引号路径解析。
+   - MRT-AL10 真机实测：`tconn`、`list targets`、`shell param get`、`bm get -u`、`shell -b fun.oboard.harmonios pwd`（返回 `/mnt/debug/100/debug_hap/fun.oboard.harmonios`）、`file send -b`（`FileTransfer finish`）全部一次通过。
+2. **桌面端 `tools/installer` 替换外部 `hdc` 并提取共享 `tools/installer-core`（`tools/installer-core/`、`tools/installer/ext/harmonios-installer-native/`、`tools/installer/scripts/`）**：
+   - 将 `native_sign.rs`、`huawei_sign.rs`、`aea_decrypt.rs` 从 `harmonios-installer-native` 抽至共享 crate `tools/installer-core`（零 `#[path = ...]` 跨目录引用；支持 `native-tls` 桌面默认与 `rustls-tls` 鸿蒙端侧特性切换）。
+   - `backend.rs` 的 `run_hdc` 与预检彻底切换为进程内 `muka_hdc::EmbeddedHdc`；更新 `prepare_bundle_resources.py` 与 `package_windows_cross.sh` 移除外部 `hdc`/`hdc.exe`/`libusb_shared` 打包硬依赖。
+   - 单测与真机验证：`cargo test --manifest-path tools/installer-core/Cargo.toml` 与 `cargo test --manifest-path tools/installer/ext/harmonios-installer-native/Cargo.toml` 全部通过；`embedded_hdc_real_device_smoke` 真机测试（MRT-AL10 `10.0.0.140:37269`）通过。
+3. **独立鸿蒙端侧安装器 `ohos-installer/`（包名 `fun.oboard.harmonios.installer`）**：
+   - 拆分为独立 App 以避免安装/更新 `fun.oboard.harmonios`（`ioscache` / `hmruntime` / `harmonios` / `guest_*`）时被同包名 `bm install` 强杀，并从源头保证全套模块签名 100% 一致。
+   - `ohos-installer/rust/` 集成 `harmonios-converter` + `harmonios-installer-core`（`rustls-tls`）+ `muka-hdc`（纯 Rust TCP），交叉编译为 `aarch64-unknown-linux-ohos` 静态库并由 `ohos-installer/entry/src/main/cpp/napi_init.cpp` 链接为 17.3 MB `libhm_installer.so`；内置 4 个无签名运行时/Guest 模板（总 HAP 55 MB）。
+   - `ohos-installer/entry/src/main/ets/pages/Index.ets` 实现对标 Android 端的 4 步安装向导（1. 连接本机无线调试 → 2. 华为账号 ArkWeb 一键自动签名 → 3. 零拷贝 `/proc/self/fd` 导入 `.ipsw` 并安装全套环境 → 4. 端侧转换/签名/安装任意 `.ipa` 与启动已装应用）。
+   - MRT-AL10 真机实测：使用 `sign_ohos_installer`（纯 Rust `huawei_sign` + `hapsigner`）签名并安装 `entry-default-signed.hap`；启动后 4 个模板全部解压就绪，点击连接本机 `127.0.0.1:37269` 成功触发系统 RSA-3072「始终信任」授权，授权后零弹窗直连成功，完整读出 `MRT-AL10`、UDID、`369.4 GB` 可用空间以及 `fun.oboard.harmonios` 下全部 4 个已安装 iOS 应用（Candy Crush Saga / NewTerm / Sileo / UTM SE）。
 
 ### 2026-12-10 精简鸿蒙宿主 GUI 主界面入口（MRT-AL10）
 

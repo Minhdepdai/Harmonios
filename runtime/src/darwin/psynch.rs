@@ -128,7 +128,7 @@ impl RwQueue {
         if (lgen & RWL_I) == 0 {
             return false;
         }
-        if !self.init_cleared {
+        if !self.init_cleared && !self.in_use() {
             self.clear();
             self.init_cleared = true;
         }
@@ -752,7 +752,7 @@ mod tests {
 
         let state = State::default();
         let stopping = AtomicBool::new(false);
-        thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let waiter =
                 scope.spawn(|| wait(&state, &stopping, Some((leave, enter)), 0x1000, 0x100));
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -822,5 +822,75 @@ mod tests {
         let wbits = state.rw_unlock(0x5000, 0x300, 0x200, 0x300);
         assert_ne!(wbits & RWL_E, 0);
         assert_eq!(*w1.result.lock().unwrap(), Some(wbits));
+    }
+
+    #[test]
+    fn rwlock_concurrent_prepost_and_waiter_stress_has_no_deadlock() {
+        use std::sync::atomic::AtomicU32;
+        let state = State::default();
+        let addr = 0x6000u64;
+
+        // Exercise both prepost-before-register and register-before-unlock races
+        // across multiple threads with strict sequence progression.
+        let seq = AtomicU32::new(0);
+        let completed = AtomicU32::new(0);
+
+        let state_ref = &state;
+        let completed_ref = &completed;
+        std::thread::scope(|scope| {
+            // Spawn 4 reader-writer pairs racing on register vs unlock.
+            for round in 0u32..40 {
+                let s1 = seq.fetch_add(RW_INC, Ordering::AcqRel).wrapping_add(RW_INC);
+                let s2 = seq.fetch_add(RW_INC, Ordering::AcqRel).wrapping_add(RW_INC);
+                let prev = s1.wrapping_sub(RW_INC);
+                let lgen1 = if round == 0 { s1 | RWL_I } else { s1 };
+                let is_writer = (round % 3) == 0;
+                let kind1 = usize::from(is_writer);
+                let kind2 = usize::from(!is_writer);
+
+                let t1 = scope.spawn(move || {
+                    match state_ref.rw_register(addr, kind1, lgen1, s1) {
+                        Ok(bits) => assert_ne!(bits & RW_COUNT, 0),
+                        Err(slot) => {
+                            let mut guard = slot.result.lock().unwrap();
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while guard.is_none() {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                assert!(!rem.is_zero(), "rwlock waiter 1 timed out in round {round}");
+                                guard = slot.wake.wait_timeout(guard, rem).unwrap().0;
+                            }
+                            assert_ne!(guard.unwrap() & RW_COUNT, 0);
+                        }
+                    }
+                    completed_ref.fetch_add(1, Ordering::AcqRel);
+                });
+
+                let t2 = scope.spawn(move || {
+                    match state_ref.rw_register(addr, kind2, s2, s1) {
+                        Ok(bits) => assert_ne!(bits & RW_COUNT, 0),
+                        Err(slot) => {
+                            let mut guard = slot.result.lock().unwrap();
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while guard.is_none() {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                assert!(!rem.is_zero(), "rwlock waiter 2 timed out in round {round}");
+                                guard = slot.wake.wait_timeout(guard, rem).unwrap().0;
+                            }
+                            assert_ne!(guard.unwrap() & RW_COUNT, 0);
+                        }
+                    }
+                    completed_ref.fetch_add(1, Ordering::AcqRel);
+                });
+
+                // Previous holder unlocks [prev, s2] (racing with t1 & t2 registering),
+                // granting t1 (lower seq s1). Once t1 acquires, t1 unlocks [s1, s2]
+                // to grant t2.
+                let _ = state.rw_unlock(addr, s2, prev, s1);
+                t1.join().unwrap();
+                let _ = state.rw_unlock(addr, s2, s1, s2);
+                t2.join().unwrap();
+            }
+        });
+        assert_eq!(completed.load(Ordering::Acquire), 80);
     }
 }
