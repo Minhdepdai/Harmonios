@@ -945,7 +945,7 @@ impl OhosInstallerEngine {
     }
 
     fn run_install_ipa_inner(
-        &self,
+        self: &Arc<Self>,
         addr: &str,
         ipa_path: &Path,
         launch: bool,
@@ -986,25 +986,51 @@ impl OhosInstallerEngine {
         let unsigned_hap = work.join(format!("guest-{ts}-unsigned.hap"));
         let signed_hap = work.join(format!("guest-{ts}-signed.hap"));
 
+        let t_start = std::time::Instant::now();
         self.set_progress(15, "正在转换并打包应用...");
-        let repacked = repack_guest_hap(
+        let hook_engine = Arc::clone(self);
+        harmonios_converter::toolkit::set_progress_hook(Some(Arc::new(move |pct, msg| {
+            hook_engine.set_progress(pct.clamp(15, 63) as u8, msg);
+        })));
+        let repacked_res = repack_guest_hap(
             &tmpl_guest,
             ipa_path,
             &cache_so,
             &bundle,
             version_code,
             &unsigned_hap,
-        )?;
+        );
+        harmonios_converter::toolkit::set_progress_hook(None);
+        let repacked = repacked_res?;
+        let repack_ms = t_start.elapsed().as_millis();
+        self.push_log(format!(
+            "repack {} done in {:.2}s (target.so={} MB)",
+            repacked.app_name,
+            repack_ms as f64 / 1000.0,
+            repacked.target_so_bytes / (1024 * 1024)
+        ));
 
+        let t_sign = std::time::Instant::now();
         self.set_progress(65, format!("正在签名 {}...", repacked.app_name));
         sign_hap_native(&signing, &unsigned_hap, &signed_hap)?;
         let _ = fs::remove_file(&unsigned_hap);
+        self.push_log(format!(
+            "sign {} done in {:.2}s",
+            repacked.app_name,
+            t_sign.elapsed().as_secs_f64()
+        ));
 
+        let t_inst = std::time::Instant::now();
         self.set_progress(82, "正在安装到设备...");
         let pstr = signed_hap.to_string_lossy().to_string();
         let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
         let _ = fs::remove_file(&signed_hap);
-        self.push_log(format!("install guest: {}", out.trim()));
+        self.push_log(format!(
+            "install guest ({:.2}s, total {:.2}s): {}",
+            t_inst.elapsed().as_secs_f64(),
+            t_start.elapsed().as_secs_f64(),
+            out.trim()
+        ));
         if !out.to_ascii_lowercase().contains("install bundle successfully") {
             return Err(format!("安装 {} 失败: {}", repacked.app_name, out.trim()));
         }

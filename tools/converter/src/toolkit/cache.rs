@@ -1,11 +1,50 @@
 use super::Result;
 use harmonios_runtime::cache::{CacheFile, CacheSet, CachedImage, Mapping};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs::File,
     io::{Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
+
+#[derive(Default)]
+struct CacheMemo {
+    uuid: String,
+    files: HashMap<PathBuf, Arc<File>>,
+    images: HashMap<u64, Arc<Image>>,
+    export_tries: HashMap<(u64, usize), Arc<Vec<u8>>>,
+}
+
+static CACHE_MEMO: OnceLock<Mutex<CacheMemo>> = OnceLock::new();
+
+fn cache_uuid(c: &CacheSet) -> &str {
+    c.files.first().map(|f| f.uuid.as_str()).unwrap_or("")
+}
+
+fn with_memo<T>(c: &CacheSet, f: impl FnOnce(&mut CacheMemo) -> T) -> T {
+    let lock = CACHE_MEMO.get_or_init(|| Mutex::new(CacheMemo::default()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let u = cache_uuid(c);
+    if guard.uuid != u {
+        guard.uuid = u.to_string();
+        guard.files.clear();
+        guard.images.clear();
+        guard.export_tries.clear();
+    }
+    f(&mut guard)
+}
+
+fn open_cached_file(c: &CacheSet, path: &Path) -> Result<Arc<File>> {
+    if let Some(f) = with_memo(c, |m| m.files.get(path).cloned()) {
+        return Ok(f);
+    }
+    let opened = Arc::new(File::open(path).map_err(|e| e.to_string())?);
+    with_memo(c, |m| {
+        m.files.insert(path.to_path_buf(), Arc::clone(&opened));
+    });
+    Ok(opened)
+}
 
 fn elf_u16(bytes: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(
@@ -277,10 +316,19 @@ pub fn vm(c: &CacheSet, a: u64, n: usize) -> Result<Vec<u8>> {
         return Err("cache read too large".into());
     }
     let (f, _, o) = location(c, a, n as u64)?;
-    let mut s = File::open(&f.path).map_err(|e| e.to_string())?;
-    s.seek(SeekFrom::Start(o)).map_err(|e| e.to_string())?;
+    let file = open_cached_file(c, &f.path)?;
     let mut b = vec![0; n];
-    s.read_exact(&mut b).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut b, o).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut s = File::open(&f.path).map_err(|e| e.to_string())?;
+        s.seek(SeekFrom::Start(o)).map_err(|e| e.to_string())?;
+        s.read_exact(&mut b).map_err(|e| e.to_string())?;
+    }
     Ok(b)
 }
 pub fn u32le(b: &[u8], p: usize) -> Result<u32> {
@@ -565,6 +613,28 @@ pub fn code_export(c: &CacheSet, path: &str, name: &str) -> Result<u64> {
         .ok_or_else(|| format!("unresolved function export: {path}: {name}"))
 }
 
+fn image_cached(c: &CacheSet, a: u64) -> Result<Arc<Image>> {
+    if let Some(img) = with_memo(c, |m| m.images.get(&a).cloned()) {
+        return Ok(img);
+    }
+    let parsed = Arc::new(image(c, a)?);
+    with_memo(c, |m| {
+        m.images.insert(a, Arc::clone(&parsed));
+    });
+    Ok(parsed)
+}
+
+fn export_trie_cached(c: &CacheSet, a: u64, n: usize) -> Result<Arc<Vec<u8>>> {
+    if let Some(buf) = with_memo(c, |m| m.export_tries.get(&(a, n)).cloned()) {
+        return Ok(buf);
+    }
+    let bytes = Arc::new(vm(c, a, n)?);
+    with_memo(c, |m| {
+        m.export_tries.insert((a, n), Arc::clone(&bytes));
+    });
+    Ok(bytes)
+}
+
 pub fn value_witness_export(c: &CacheSet, path: &str, name: &str) -> Result<u64> {
     let offset = export(c, path, name, false)?;
     let address = c.preferred_base + offset;
@@ -573,7 +643,7 @@ pub fn value_witness_export(c: &CacheSet, path: &str, name: &str) -> Result<u64>
         .iter()
         .find(|i| i.path == path)
         .ok_or("missing witness library")?;
-    let metadata = image(c, owner.address)?;
+    let metadata = image_cached(c, owner.address)?;
     if !address.is_multiple_of(8)
         || !metadata.sections.iter().any(|s| {
             matches!(
@@ -641,9 +711,10 @@ fn resolve(
     let header = find_image(c, path)
         .ok_or_else(|| format!("missing cache image: {path}"))?
         .address;
-    let i = image(c, header)?;
+    let i = image_cached(c, header)?;
     if let Some((a, n)) = i.exports {
-        if let Some(e) = lookup(&vm(c, a, n)?, symbol)? {
+        let trie = export_trie_cached(c, a, n)?;
+        if let Some(e) = lookup(&trie, symbol)? {
             match e {
                 Export::Address(off) => {
                     let addr = header.checked_add(off).ok_or("export overflow")?;
@@ -701,8 +772,8 @@ fn resolve(
         }
     }
     let mut answer = None;
-    for p in i.reexports {
-        if let Some(v) = resolve(c, &p, symbol, kind, seen)? {
+    for p in &i.reexports {
+        if let Some(v) = resolve(c, p, symbol, kind, seen)? {
             if answer.is_some_and(|old| old != v) {
                 return Err("ambiguous reexport target".into());
             }

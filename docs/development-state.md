@@ -1,3 +1,15 @@
+### 2026-12-10 修复 Candy Crush 条款弹窗缺失并大幅优化 IPA 端侧转换打包速度（MRT-AL10）
+
+1. **修复 `ohos-installer` 安装 Candy Crush Saga 后隐私/条款 `WKWebView` 弹窗不弹出导致 `Play` 无响应的问题（`2df4f81`）**：
+   - [hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs)：`bundleDirectory` 改为基于 `inspected.executable`（去除空白与斜杠，如 `candycrushsaga.app`）而非 `CFBundleDisplayName`（`Candy Crush Saga.app` 含空格会导致 King `Popup.mm` 的 `[NSURL URLWithString:@"file://..."]` 返回 `nil`）。
+   - [AppRunner.ets](file:///Users/oboard/Development/Harmonios/templates/apphost/src/main/ets/pages/AppRunner.ets)：修复 `HostWebViewItem` 在 `onControllerAttached` 过早 flush 队列中的 `loadUrl(toupp.html)` 被初始 `Web({ src: 'about:blank' })` 晚 50ms 覆盖的竞态，改为待初始 `about:blank` 在 `onPageEnd` 完成后（含 150ms 兜底）再执行队列命令；同步重编中性模板 `guest-shell-unsigned.hap`。
+   - 真机验证（MRT-AL10）：启动自动弹出 King `Terms of Use` 弹窗 → 点击 `ACCEPT` → 点击 `Play` 顺利进入 Level 1 8×8 糖果棋盘。
+2. **优化 IPA 端侧转换与打包速度（转换打包 `70.43s → 7.20s`，提速 ~9.8×）**：
+   - [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)：消除 `objc()`/`rebase()`/`binding()` 中对 50 万+ `f.fixups` 的 $O(N^2)$ 线性扫描（改为 $O(1)$ `HashMap<u64, &Fixup>` 索引）；重写 `audit()` 的 `__text` 指令扫描直接读切片、零 `Vec<u32>` 堆分配与零重复节表查找；新增 `build_target_elf_bytes` 直接在内存返回 `libhm_target_*.so` 省去 100+ MB 临时文件读写往返。
+   - [cache.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache.rs)：新增 `CACHE_MEMO` 缓存已打开文件句柄（Unix `pread`）、解析后的 `Image` 头与导出表 trie 字节，消除每次符号查找重复打开与读取数 MB 导出表的闪存 I/O。
+   - [hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs) / [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：去除 `inspect_ipa_or_app` 在打包阶段的冗余全量解压；`.ipa`/`.tipa` 改为选择性仅提取核心二进制/框架/元数据 + `ZipWriter::raw_copy_file_rename` 零解压零重压缩直拷资源，并为 `ZipWriter`/`ZipArchive` 增加 4 MiB / 1 MiB 缓冲；接入细分进度条与分阶段耗时日志。
+   - 真机实测（MRT-AL10，101 MB `Candy Crush Saga` IPA，`target.so = 117 MB`）：**转换打包 `7.20s`**（原 `70.43s`）、签名 `2.86s`、安装 `4.46s`，**全流程总耗时 `14.52s`**；`tools/converter` 77/77、`tools/installer-core` 7/7 单元测试全部通过。
+
 ### 2026-12-10 纯 Rust ELF 生成器补齐内嵌 Frameworks/dylibs 打包（MRT-AL10）
 
 修复通过鸿蒙端侧安装器（`ohos-installer`）或桌面端安装器安装含内嵌 `Frameworks/*.framework` 的 iOS 应用（如 Candy Crush Saga）时，启动阶段 dyld 报 `Library not loaded: @rpath/FBAudienceNetwork.framework/FBAudienceNetwork ... fcntl(fd, F_ADDFILESIGS_RETURN) failed with errno=45` 并 `SIGTRAP(5)` 崩溃的问题：

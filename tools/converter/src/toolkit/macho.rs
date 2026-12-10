@@ -10,7 +10,7 @@ use harmonios_runtime::{
     },
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Write as _,
     path::Path,
 };
@@ -50,13 +50,38 @@ fn adrp(w: u32, a: u64, r: u32) -> Option<u64> {
     let imm = ((w >> 5) & 0x7ffff) << 2 | ((w >> 29) & 3);
     (a & !4095).checked_add_signed(signed(imm, 21) * 4096)
 }
-fn binding(f: &Plan, slot: u64) -> Option<(&Fixup, &macho::fixups::Import)> {
-    let b = f.fixups.iter().find(|b| b.vm_offset == slot)?;
+fn build_fixup_index(f: &Plan) -> HashMap<u64, &Fixup> {
+    let mut map = HashMap::with_capacity(f.fixups.len());
+    for fixup in &f.fixups {
+        map.entry(fixup.vm_offset).or_insert(fixup);
+    }
+    map
+}
+fn binding_indexed<'a>(
+    f: &'a Plan,
+    index: &HashMap<u64, &'a Fixup>,
+    slot: u64,
+) -> Option<(&'a Fixup, &'a macho::fixups::Import)> {
+    let b = *index.get(&slot)?;
     if let Target::Bind { import, .. } = b.target {
         Some((b, f.imports.get(import)?))
     } else {
         None
     }
+}
+fn rebase_indexed(index: &HashMap<u64, &Fixup>, o: u64) -> Result<Option<u64>> {
+    if let Some(&b) = index.get(&o) {
+        if let Target::Rebase { offset, high8 } = b.target {
+            if b.authentication.is_some() {
+                return Ok(None);
+            }
+            if high8 != 0 {
+                return Err("expected unsigned ObjC rebase".into());
+            }
+            return Ok(Some(offset));
+        }
+    }
+    Ok(None)
 }
 fn checked_library_with_weak<'a>(
     m: &'a Image,
@@ -116,6 +141,7 @@ struct Swift {
 }
 fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
     let base = f.preferred_base;
+    let fixup_index = build_fixup_index(f);
     let mut out = Swift::default();
     let mut local_types = BTreeMap::new();
     for sec in m
@@ -174,7 +200,7 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
         if !matches!(kind, 0x200 | 0x201) {
             continue;
         }
-        let Some(descriptor) = rebase(f, slot + 16)? else {
+        let Some(descriptor) = rebase_indexed(&fixup_index, slot + 16)? else {
             continue;
         };
         if !local_types.contains_key(&descriptor) {
@@ -185,7 +211,7 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
         }
         let mut functions = vec![];
         for index in 0..8 {
-            let function = rebase(f, table + index * 8)?
+            let function = rebase_indexed(&fixup_index, table + index * 8)?
                 .ok_or("local value witness lacks a function rebase")?;
             if function % 4 != 0
                 || section(m, base + function, 4, "__text").is_none()
@@ -237,64 +263,65 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
         if s.size % 4 != 0 {
             return Err("unaligned code section".into());
         }
-        for a in (s.vm_address..s.vm_address + s.size).step_by(4) {
-            if span(a, 8, s.vm_address, s.size) {
-                let w = words(b, m, a, 2, "__text")?;
-                let (t, r) = (w[0] & 31, (w[0] >> 5) & 31);
-                let field = ((w[1] >> 10) & 0xfff) * 8;
-                if s.flags & 0x80000000 != 0
-                    && m.segments
-                        .iter()
-                        .any(|s| s.protection & 7 == 5 && span(a, 8, s.vm_address, s.vm_size))
-                    && w[0] & 0xffe00c00 == 0xf8400000
-                    && (w[0] >> 12) & 0x1ff == 0x1f8
-                    && w[1] & 0xffc00000 == 0xf9400000
-                    && (w[1] >> 5) & 31 == t
-                    && t != 31
-                    && r != 31
-                    && t != r
-                    && matches!(field, 64 | 72 | 80)
+        let text_off = m.slice_offset + s.file_offset as usize;
+        let text_len = s.size as usize;
+        let text_slice = b
+            .get(text_off..text_off + text_len)
+            .ok_or("truncated __text section")?;
+        let is_exec_rx = s.flags & 0x80000000 != 0
+            && m.segments
+                .iter()
+                .any(|seg| seg.protection & 7 == 5 && span(s.vm_address, s.size, seg.vm_address, seg.vm_size));
+        let word_at = |byte_off: usize| -> u32 {
+            u32::from_le_bytes(text_slice[byte_off..byte_off + 4].try_into().unwrap())
+        };
+        for off in (0..text_len).step_by(4) {
+            let a = s.vm_address + off as u64;
+            let w0 = word_at(off);
+            if off + 8 <= text_len {
+                let w1 = word_at(off + 4);
+                if is_exec_rx
+                    && (w0 & 0xffe00c00) == 0xf8400000
+                    && ((w0 >> 12) & 0x1ff) == 0x1f8
                 {
-                    out.vwt.push((a + 4 - base, w[0], w[1]))
-                }
-                if s.flags & 0x80000000 != 0
-                    && m.segments
-                        .iter()
-                        .any(|s| s.protection & 7 == 5 && span(a, 8, s.vm_address, s.vm_size))
-                    && w[0] & 0xffe00c00 == 0xf8400000
-                    && (w[0] >> 12) & 0x1ff == 0x1f8
-                    && w[1] & 0xffc00000 == 0x91000000
-                    && (w[1] >> 5) & 31 == t
-                    && ((w[1] >> 10) & 0xfff) == 64
-                    && t != 31
-                    && r != 31
-                    && t != r
-                    && w[1] & 31 != 31
-                {
-                    out.addresses.push((
-                        a + 4 - base,
-                        m.slice_offset as u64 + s.file_offset as u64 + a + 4 - s.vm_address,
-                        w[0],
-                        w[1],
-                    ));
+                    let (t, r) = (w0 & 31, (w0 >> 5) & 31);
+                    if t != 31 && r != 31 && t != r && ((w1 >> 5) & 31) == t {
+                        let field = ((w1 >> 10) & 0xfff) * 8;
+                        if (w1 & 0xffc00000) == 0xf9400000 && matches!(field, 64 | 72 | 80) {
+                            out.vwt.push((a + 4 - base, w0, w1));
+                        }
+                        if (w1 & 0xffc00000) == 0x91000000
+                            && ((w1 >> 10) & 0xfff) == 64
+                            && (w1 & 31) != 31
+                        {
+                            out.addresses.push((
+                                a + 4 - base,
+                                m.slice_offset as u64 + s.file_offset as u64 + off as u64 + 4,
+                                w0,
+                                w1,
+                            ));
+                        }
+                    }
                 }
             }
-            if span(a, 16, s.vm_address, s.size) {
-                let w = words(b, m, a, 4, "__text")?;
-                if let Some(page) = adrp(w[0], a, 1) {
-                    if w[1] & 0xffc003ff == 0x91000021
-                        && w[2] == 0x52800022
-                        && w[3] & 0xfc000000 == 0x14000000
+            if off + 16 <= text_len {
+                if let Some(page) = adrp(w0, a, 1) {
+                    let w1 = word_at(off + 4);
+                    let w2 = word_at(off + 8);
+                    let w3 = word_at(off + 12);
+                    if w1 & 0xffc003ff == 0x91000021
+                        && w2 == 0x52800022
+                        && w3 & 0xfc000000 == 0x14000000
                     {
                         let stub = (a + 12)
-                            .checked_add_signed(signed(w[3] & 0x3ffffff, 26) * 4)
+                            .checked_add_signed(signed(w3 & 0x3ffffff, 26) * 4)
                             .ok_or("stub overflow")?;
                         if section(m, stub, 12, "__stubs").is_some() {
                             let st = words(b, m, stub, 3, "__stubs")?;
                             if let Some(p) = adrp(st[0], stub, 16) {
                                 if st[1] & 0xffc003ff == 0xf9400210 && st[2] == 0xd61f0200 {
                                     let slot = p + ((st[1] >> 10) & 0xfff) as u64 * 8 - base;
-                                    if let Some((bf, i)) = binding(f, slot) {
+                                    if let Some((bf, i)) = binding_indexed(f, &fixup_index, slot) {
                                         if i.name == "_swift_getOpaqueTypeConformance2" {
                                             if bf.authentication.is_some() {
                                                 continue;
@@ -304,7 +331,7 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                                             {
                                                 return Err("unexpected opaque runtime".into());
                                             }
-                                            let d = page + ((w[1] >> 10) & 0xfff) as u64;
+                                            let d = page + ((w1 >> 10) & 0xfff) as u64;
                                             if !d.is_multiple_of(4) {
                                                 return Err("unaligned opaque descriptor".into());
                                             }
@@ -329,18 +356,19 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                     }
                 }
             }
-            if !span(a, 12, s.vm_address, s.size) {
+            if off + 12 > text_len {
                 continue;
             }
-            let w = words(b, m, a, 3, "__text")?;
-            let Some(page) = adrp(w[0], a, 0) else {
+            let Some(page) = adrp(w0, a, 0) else {
                 continue;
             };
-            if w[1] & 0xffc003ff != 0xf9400000 || w[2] & 0xfc000000 != 0x94000000 {
+            let w1 = word_at(off + 4);
+            let w2 = word_at(off + 8);
+            if w1 & 0xffc003ff != 0xf9400000 || w2 & 0xfc000000 != 0x94000000 {
                 continue;
             }
             let stub = (a + 8)
-                .checked_add_signed(signed(w[2] & 0x3ffffff, 26) * 4)
+                .checked_add_signed(signed(w2 & 0x3ffffff, 26) * 4)
                 .ok_or("stub overflow")?;
             if section(m, stub, 12, "__stubs").is_none() {
                 continue;
@@ -353,8 +381,11 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
                 continue;
             }
             let fs = sp + ((st[1] >> 10) & 0xfff) as u64 * 8 - base;
-            let ds = page + ((w[1] >> 10) & 0xfff) as u64 * 8 - base;
-            if let (Some((bf, fi)), Some((bd, di))) = (binding(f, fs), binding(f, ds)) {
+            let ds = page + ((w1 >> 10) & 0xfff) as u64 * 8 - base;
+            if let (Some((bf, fi)), Some((bd, di))) = (
+                binding_indexed(f, &fixup_index, fs),
+                binding_indexed(f, &fixup_index, ds),
+            ) {
                 if fi.name != "_swift_getWitnessTable"
                     || !di.name.starts_with("_$s")
                     || !di.name.ends_with("Mc")
@@ -438,22 +469,9 @@ fn audit(b: &[u8], m: &Image, f: &Plan) -> Result<Swift> {
     out.addresses.dedup();
     Ok(out)
 }
-fn rebase(f: &Plan, o: u64) -> Result<Option<u64>> {
-    if let Some(b) = f.fixups.iter().find(|b| b.vm_offset == o) {
-        if let Target::Rebase { offset, high8 } = b.target {
-            if b.authentication.is_some() {
-                return Ok(None);
-            }
-            if high8 != 0 {
-                return Err("expected unsigned ObjC rebase".into());
-            }
-            return Ok(Some(offset));
-        }
-    }
-    Ok(None)
-}
 fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> {
     let base = f.preferred_base;
+    let fixup_index = build_fixup_index(f);
     let mut pending = vec![];
     for s in &m.sections {
         if s.name == "__objc_classlist" {
@@ -466,7 +484,9 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
                 return Err("invalid ObjC class list".into());
             }
             for slot in (o..o + s.size).step_by(8) {
-                pending.push(rebase(f, slot)?.ok_or("class list is not local rebase")?)
+                pending.push(
+                    rebase_indexed(&fixup_index, slot)?.ok_or("class list is not local rebase")?,
+                )
             }
         }
     }
@@ -479,18 +499,18 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
         if classes.len() > 131072 || o % 8 != 0 || !data(m, base, o, 40, true) {
             return Err("class escapes App data".into());
         }
-        let ro = rebase(f, o + 32)?.ok_or("missing class RO")?;
+        let ro = rebase_indexed(&fixup_index, o + 32)?.ok_or("missing class RO")?;
         if !data(m, base, ro & !7, 72, false) {
             return Err("RO outside metadata".into());
         }
         result.push((o + 32, ro, 0x61f8, 0));
-        if let Some(isa) = rebase(f, o)? {
+        if let Some(isa) = rebase_indexed(&fixup_index, o)? {
             pending.push(isa)
         }
     }
     for &o in &classes {
         for (field, div) in [(0, 0x6ae1), (8, 0xb5ab)] {
-            if let Some(b) = f.fixups.iter().find(|b| b.vm_offset == o + field) {
+            if let Some(&b) = fixup_index.get(&(o + field)) {
                 if b.authentication.is_some() {
                     // arm64e binaries already have authenticated ObjC isa/superclass fixups.
                     continue;
@@ -1640,14 +1660,13 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
 }
 
 /// Directly compile a Mach-O ARM64 executable into a HarmonyOS AArch64 ELF64
-/// shared library (`libhm_target_<module>.so`) using the pure-Rust ELF builder
-/// — zero `clang`, zero `ld.lld`, zero intermediate `.S`/`.h`/`.ld` files.
-pub fn build_target_elf_file(
+/// shared library (`libhm_target_<module>.so`) in memory without writing an
+/// intermediate `.so` to disk.
+pub fn build_target_elf_bytes(
     input: &Path,
     cache_path: &Path,
     soname: &str,
-    out_so: &Path,
-) -> Result<serde_json::Value> {
+) -> Result<(Vec<u8>, serde_json::Value)> {
     let path = input.canonicalize().map_err(|e| e.to_string())?;
     let mut b = read(&path)?;
     let mut m = macho::parse(&b)?;
@@ -1935,10 +1954,8 @@ pub fn build_target_elf_file(
     };
 
     let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
-    write(out_so, &elf_bytes)?;
-    Ok(serde_json::json!({
+    let info = serde_json::json!({
         "soname": soname,
-        "output": out_so,
         "elfBytes": elf_bytes.len(),
         "imageSHA256": hash(&b),
         "cacheUUID": uuid_hex,
@@ -1947,7 +1964,23 @@ pub fn build_target_elf_file(
         "entryWitnessInstalled": entry_witness_installed,
         "embeddedDylibCount": embedded_dylib_count,
         "pureRustElf": true,
-    }))
+    });
+    Ok((elf_bytes, info))
+}
+
+/// Directly compile a Mach-O ARM64 executable into a HarmonyOS AArch64 ELF64
+/// shared library (`libhm_target_<module>.so`) using the pure-Rust ELF builder
+/// — zero `clang`, zero `ld.lld`, zero intermediate `.S`/`.h`/`.ld` files.
+pub fn build_target_elf_file(
+    input: &Path,
+    cache_path: &Path,
+    soname: &str,
+    out_so: &Path,
+) -> Result<serde_json::Value> {
+    let (elf_bytes, mut info) = build_target_elf_bytes(input, cache_path, soname)?;
+    write(out_so, &elf_bytes)?;
+    info["output"] = serde_json::json!(out_so);
+    Ok(info)
 }
 pub(super) fn uuid(b: &[u8]) -> Result<String> {
     let n = u32le(b, 16)?;

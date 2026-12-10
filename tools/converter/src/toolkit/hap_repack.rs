@@ -405,6 +405,142 @@ fn resolve_ios_app_bundle_dir(path: &Path) -> Result<PathBuf> {
 
 /// Inspect an `.ipa`, `.tipa` (AirDrop-friendly IPA), or `.app` bundle without modifying it.
 pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
+    inspect_ipa_or_app_inner(path, true)
+}
+
+/// Find the `Payload/<Name>.app/` prefix inside an `.ipa`/`.tipa` ZIP archive.
+fn find_ipa_app_prefix<R: Read + std::io::Seek>(zip: &mut ZipArchive<R>) -> Option<String> {
+    for i in 0..zip.len() {
+        if let Ok(entry) = zip.by_index(i) {
+            let name = entry.name();
+            if let Some(rest) = name.strip_prefix("Payload/") {
+                if let Some(pos) = rest.find(".app/") {
+                    return Some(format!("Payload/{}", &rest[..pos + 5]));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Return true if a relative path inside `<App>.app/` is needed on disk for
+/// AOT ELF conversion, icon extraction, splash extraction, or Info.plist parsing.
+fn is_needed_for_aot_or_meta(rel: &str, executable: &str) -> bool {
+    if rel == "Info.plist" || rel == executable || rel == "Assets.car" {
+        return true;
+    }
+    // Embedded frameworks / dylibs needed by `collect_embedded_dylibs_for_elf`
+    if let Some(fw_rel) = rel.strip_prefix("Frameworks/") {
+        if !fw_rel.contains('/') {
+            // Direct file under Frameworks/ (e.g. libswift*.dylib or extensionless MH_DYLIB)
+            return true;
+        }
+        if let Some((dir, rest)) = fw_rel.split_once('/') {
+            if let Some(stem) = dir.strip_suffix(".framework") {
+                if rest == stem || rest == format!("Versions/A/{stem}") {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    // Root-level PNGs (icons & launch images)
+    if !rel.contains('/') {
+        let lower = rel.to_ascii_lowercase();
+        if lower.ends_with(".png") || lower.ends_with(".nib") {
+            return true;
+        }
+    }
+    // Launch storyboard / nib assets
+    if rel.contains(".storyboardc/") || rel.ends_with(".nib") {
+        return true;
+    }
+    false
+}
+
+/// Selectively extract only the files needed for AOT ELF generation + icon/splash
+/// from an `.ipa`/`.tipa` ZIP archive (skipping hundreds of MB of game/app assets).
+fn extract_ipa_selective<R: Read + std::io::Seek>(
+    zip: &mut ZipArchive<R>,
+    app_prefix: &str,
+    dest_dir: &Path,
+    executable: &str,
+) -> Result<()> {
+    let mut copy_buf = vec![0u8; 256 * 1024];
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.name().strip_prefix(app_prefix) else {
+            continue;
+        };
+        if rel.is_empty() || rel.starts_with('/') || rel.contains("..") {
+            continue;
+        }
+        if !is_needed_for_aot_or_meta(rel, executable) {
+            continue;
+        }
+        let out_path = dest_dir.join(rel);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        loop {
+            let n = entry.read(&mut copy_buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&copy_buf[..n]).map_err(|e| e.to_string())?;
+        }
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Zero-decompression, zero-recompression raw ZIP copy of all `.app` bundle files
+/// directly from a source `.ipa`/`.tipa` into the output HAP ZIP.
+fn raw_copy_ipa_bundle_into_zip<R: Read + std::io::Seek, W: Write + std::io::Seek>(
+    src_zip: &mut ZipArchive<R>,
+    app_prefix: &str,
+    out_zip: &mut ZipWriter<W>,
+    zip_prefix: &str,
+    rel_list: &mut Vec<String>,
+) -> Result<()> {
+    let total = src_zip.len();
+    for i in 0..total {
+        let entry = src_zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel_owned) = entry.name().strip_prefix(app_prefix).map(|s| s.to_string()) else {
+            continue;
+        };
+        if rel_owned.is_empty() || rel_owned.starts_with('/') || rel_owned.contains("..") {
+            continue;
+        }
+        let dst_name = format!("{zip_prefix}/{rel_owned}");
+        let method = entry.compression();
+        if method == CompressionMethod::Stored || method == CompressionMethod::Deflated {
+            out_zip
+                .raw_copy_file_rename(entry, &dst_name)
+                .map_err(|e| format!("raw copy {rel_owned}: {e}"))?;
+        } else {
+            let mut entry = entry;
+            let mut bytes = Vec::with_capacity(entry.size() as usize);
+            entry.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            out_zip
+                .start_file(&dst_name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                .map_err(|e| e.to_string())?;
+            out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+        }
+        rel_list.push(rel_owned);
+    }
+    Ok(())
+}
+
+fn inspect_ipa_or_app_inner(path: &Path, extract_icon: bool) -> Result<InspectedAppPackage> {
     if !path.exists() {
         return Err(format!("文件不存在: {}", path.display()));
     }
@@ -472,17 +608,35 @@ pub fn inspect_ipa_or_app(path: &Path) -> Result<InspectedAppPackage> {
         } else {
             let app = unpack_ipa(path)?;
             let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            // Extract icon into temp dir if present
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "hm-ipa-inspect-{}-{}",
-                std::process::id(),
-                &app.executable_sha256[..8]
-            ));
-            let _ = fs::remove_dir_all(&tmp_dir);
-            let icon = if extract_bundle_to_dir(path, &tmp_dir).is_ok() {
-                let b = find_icon_png_in_app_dir(&tmp_dir, app.icon_filename.as_deref());
+            let icon = if extract_icon {
+                let tmp_dir = std::env::temp_dir().join(format!(
+                    "hm-ipa-inspect-{}-{}",
+                    std::process::id(),
+                    &app.executable_sha256[..8]
+                ));
                 let _ = fs::remove_dir_all(&tmp_dir);
-                b
+                let extracted = if let Ok(f) = File::open(path) {
+                    if let Ok(mut z) = ZipArchive::new(std::io::BufReader::with_capacity(512 * 1024, f)) {
+                        if let Some(prefix) = find_ipa_app_prefix(&mut z) {
+                            let _ = fs::create_dir_all(&tmp_dir);
+                            extract_ipa_selective(&mut z, &prefix, &tmp_dir, "").is_ok()
+                        } else {
+                            extract_bundle_to_dir(path, &tmp_dir).is_ok()
+                        }
+                    } else {
+                        extract_bundle_to_dir(path, &tmp_dir).is_ok()
+                    }
+                } else {
+                    false
+                };
+                if extracted {
+                    let b = find_icon_png_in_app_dir(&tmp_dir, app.icon_filename.as_deref());
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    b
+                } else {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    None
+                }
             } else {
                 None
             };
@@ -681,12 +835,9 @@ fn copy_bundle_dir_into_zip<W: Write + std::io::Seek>(
                 walk(zip, base, &p, zip_prefix, rel_list)?;
             } else if p.is_file() {
                 let bytes = fs::read(&p).map_err(|e| e.to_string())?;
-                let method = if rel.ends_with(".png") || rel.ends_with(".car") {
-                    CompressionMethod::Stored
-                } else {
-                    CompressionMethod::Deflated
-                };
-                let opts = FileOptions::default().compression_method(method);
+                // Store uncompressed for fast on-device/local HAP packaging;
+                // avoids single-threaded Deflate level-6 over large assets & Mach-O binaries.
+                let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
                 zip.start_file(format!("{zip_prefix}/{rel}"), opts)
                     .map_err(|e| e.to_string())?;
                 zip.write_all(&bytes).map_err(|e| e.to_string())?;
@@ -709,7 +860,8 @@ pub fn repack_guest_hap(
     version_code: u32,
     output_unsigned_hap: &Path,
 ) -> Result<RepackedGuestResult> {
-    let inspected = inspect_ipa_or_app(ipa_or_app)?;
+    super::emit_progress(18, "正在解析安装包信息...");
+    let inspected = inspect_ipa_or_app_inner(ipa_or_app, false)?;
     if !inspected.installable {
         return Err(format!(
             "Package cannot be installed: {}",
@@ -720,7 +872,8 @@ pub fn repack_guest_hap(
     // 1. Read template metadata to discover its exact module name & host bundle name
     let tmpl_file =
         File::open(template_hap).map_err(|e| format!("open template HAP {}: {e}", template_hap.display()))?;
-    let mut tmpl_zip = ZipArchive::new(tmpl_file).map_err(|e| format!("invalid template HAP: {e}"))?;
+    let mut tmpl_zip = ZipArchive::new(std::io::BufReader::with_capacity(1024 * 1024, tmpl_file))
+        .map_err(|e| format!("invalid template HAP: {e}"))?;
 
     let tmpl_module_json: Value = {
         let mut f = tmpl_zip
@@ -756,6 +909,10 @@ pub fn repack_guest_hap(
     let new_ability = make_ability_name(&inspected.bundle_id);
 
     // 2. Stage unpacked app bundle in temp workdir & build pure-Rust target ELF
+    super::emit_progress(
+        24,
+        &format!("正在提取 {} 核心二进制与框架...", inspected.name),
+    );
     let work_dir = std::env::temp_dir().join(format!(
         "hm-repack-{}-{}",
         std::process::id(),
@@ -764,29 +921,45 @@ pub fn repack_guest_hap(
     let _ = fs::remove_dir_all(&work_dir);
     let app_stage = work_dir.join("bundle");
     fs::create_dir_all(&app_stage).map_err(|e| e.to_string())?;
+
+    // Fast path for ZIP-based .ipa/.tipa: selectively extract only binaries/frameworks/meta
+    // and later raw-copy all bundle entries directly from the source ZIP without decompression.
+    let mut fast_ipa_zip: Option<(ZipArchive<std::io::BufReader<File>>, String)> = None;
     if ipa_or_app.is_dir() {
         let app_root = resolve_ios_app_bundle_dir(ipa_or_app)?;
         copy_dir_all(&app_root, &app_stage)?;
     } else {
-        extract_bundle_to_dir(ipa_or_app, &app_stage)?;
+        let mut used_fast = false;
+        if let Ok(f) = File::open(ipa_or_app) {
+            if let Ok(mut z) = ZipArchive::new(std::io::BufReader::with_capacity(1024 * 1024, f)) {
+                if let Some(prefix) = find_ipa_app_prefix(&mut z) {
+                    extract_ipa_selective(&mut z, &prefix, &app_stage, &inspected.executable)?;
+                    fast_ipa_zip = Some((z, prefix));
+                    used_fast = true;
+                }
+            }
+        }
+        if !used_fast {
+            extract_bundle_to_dir(ipa_or_app, &app_stage)?;
+        }
     }
     let exec_path = app_stage.join(&inspected.executable);
     let exec_bytes = fs::read(&exec_path)
         .map_err(|e| format!("staged executable missing ({}): {e}", exec_path.display()))?;
 
+    super::emit_progress(35, &format!("正在 AOT 转换 {}...", inspected.name));
     let target_soname = format!("libhm_target_{new_module}.so");
-    let target_so_path = work_dir.join(&target_soname);
-    macho::build_target_elf_file(&exec_path, cache_path, &target_soname, &target_so_path)?;
-    let target_so_bytes = fs::read(&target_so_path).map_err(|e| e.to_string())?;
+    let (target_so_bytes, _) = macho::build_target_elf_bytes(&exec_path, cache_path, &target_soname)?;
     let icon_png = find_icon_png_in_app_dir(&app_stage, None);
 
-    // 3. Assemble new unsigned HAP from template ZIP
+    // 3. Assemble new unsigned HAP from template ZIP (buffered 4 MiB writer)
+    super::emit_progress(50, &format!("正在打包 {} HAP...", inspected.name));
     if let Some(parent) = output_unsigned_hap.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let out_file = File::create(output_unsigned_hap)
         .map_err(|e| format!("create {}: {e}", output_unsigned_hap.display()))?;
-    let mut out_zip = ZipWriter::new(out_file);
+    let mut out_zip = ZipWriter::new(std::io::BufWriter::with_capacity(4 * 1024 * 1024, out_file));
 
     let old_probe_entry = format!("libs/arm64-v8a/libhm_load_probe_{old_module}.so");
     let old_target_entry = format!("libs/arm64-v8a/libhm_target_{old_module}.so");
@@ -943,12 +1116,22 @@ pub fn repack_guest_hap(
 
     // 5. Write resources/rawfile/target/{bundle/..., executable, manifest.json}
     let mut bundle_files = Vec::new();
-    copy_bundle_dir_into_zip(
-        &mut out_zip,
-        &app_stage,
-        "resources/rawfile/target/bundle",
-        &mut bundle_files,
-    )?;
+    if let Some((mut src_zip, app_prefix)) = fast_ipa_zip {
+        raw_copy_ipa_bundle_into_zip(
+            &mut src_zip,
+            &app_prefix,
+            &mut out_zip,
+            "resources/rawfile/target/bundle",
+            &mut bundle_files,
+        )?;
+    } else {
+        copy_bundle_dir_into_zip(
+            &mut out_zip,
+            &app_stage,
+            "resources/rawfile/target/bundle",
+            &mut bundle_files,
+        )?;
+    }
     out_zip
         .start_file(
             "resources/rawfile/target/executable",
