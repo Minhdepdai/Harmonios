@@ -1086,6 +1086,24 @@ impl OhosInstallerEngine {
         let unsigned_hap = work.join(format!("guest-{ts}-unsigned.hap"));
         let signed_hap = work.join(format!("guest-{ts}-signed.hap"));
 
+        let ext = ipa_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "hap" || ext == "hsp" {
+            let signed_pkg = work.join(format!("prebuilt-{ts}-signed.{ext}"));
+            self.set_progress(65, "正在签名预打包模块...");
+            sign_hap_native(&signing, ipa_path, &signed_pkg)?;
+            self.set_progress(82, "正在安装到设备...");
+            let pstr = signed_pkg.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+            let _ = fs::remove_file(&signed_pkg);
+            self.push_log(format!("prebuilt {ext} install: {}", out.trim()));
+            self.set_progress(100, "预打包模块安装成功");
+            return Ok("预打包模块安装成功".to_string());
+        }
+
         let t_start = std::time::Instant::now();
         self.set_progress(15, "正在转换并打包应用...");
         let hook_engine = Arc::clone(self);

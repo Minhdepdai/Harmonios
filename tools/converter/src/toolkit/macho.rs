@@ -499,6 +499,15 @@ fn objc(m: &Image, f: &Plan, c: &CacheSet) -> Result<Vec<(u64, u64, u64, u64)>> 
         if classes.len() > 131072 || o % 8 != 0 || !data(m, base, o, 40, true) {
             return Err("class escapes App data".into());
         }
+        if let Some(&b) = fixup_index.get(&(o + 32)) {
+            if b.authentication.is_some() {
+                // arm64e binaries already carry PAC-authenticated class_ro_t fixups.
+                if let Some(isa) = rebase_indexed(&fixup_index, o)? {
+                    pending.push(isa)
+                }
+                continue;
+            }
+        }
         let ro = rebase_indexed(&fixup_index, o + 32)?.ok_or("missing class RO")?;
         if !data(m, base, ro & !7, 72, false) {
             return Err("RO outside metadata".into());
@@ -1216,8 +1225,31 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
         return Err("invalid Mach-O role".into());
     }
     let path = input.canonicalize().map_err(|e| e.to_string())?;
-    let b = read(&path)?;
-    let m = macho::parse(&b)?;
+    let mut b = read(&path)?;
+    let mut m = macho::parse(&b)?;
+    let is_arm64e = (m.cpu_subtype & 0x00ff_ffff) == 2;
+    if m.architecture != "arm64"
+        || m.encrypted
+        || !matches!(m.file_type, 2 | 7)
+        || (role == "target" && (m.file_type != 2 || (!is_arm64e && (m.cpu_subtype & 0x00ff_ffff) != 0)))
+    {
+        return Err("AOT requires ARM64/ARM64e executable or bootstrap dyld".into());
+    }
+    if role == "target" && is_arm64e {
+        // Strip PAC instructions for keys-off runtime execution and normalize subtype to arm64.
+        let pac = super::pacstrip::strip_macho_code(&mut b)?;
+        if !pac.left.is_empty() {
+            return Err(format!(
+                "unrewritable PAC instructions remain in arm64e target ({} sites)",
+                pac.left.len()
+            ));
+        }
+        let subtype_off = m.slice_offset + 8;
+        if subtype_off + 4 <= b.len() {
+            b[subtype_off..subtype_off + 4].copy_from_slice(&0u32.to_le_bytes());
+        }
+        m = macho::parse(&b)?;
+    }
     let target_plan = if role == "target" {
         let fixups = macho::fixups::parse(&b, &m)?;
         let swift = audit(&b, &m, &fixups)?;
@@ -1225,13 +1257,6 @@ pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     } else {
         None
     };
-    if m.architecture != "arm64"
-        || m.encrypted
-        || !matches!(m.file_type, 2 | 7)
-        || role == "target" && (m.file_type != 2 || m.cpu_subtype & 0xffffff != 0)
-    {
-        return Err("AOT requires ARM64 executable or bootstrap dyld".into());
-    }
     let mut segs = m
         .segments
         .iter()
@@ -1826,58 +1851,65 @@ pub fn build_target_elf_bytes(
     }
 
     let c = cache::load(cache_path)?;
-    let ob = objc(&m, &f, &c)?;
-
-    let mut witnesses = Vec::with_capacity(s.witness.len());
-    for (slot, caller, lib, name, weak) in &s.witness {
-        let lib = normalize_swift_cache_library(lib);
-        if lib.starts_with("@rpath/")
-            || lib.starts_with("@executable_path/")
-            || lib.starts_with("@loader_path/")
-        {
-            continue;
-        }
-        match cache::export(&c, &lib, name, true) {
-            Ok(t) => witnesses.push((*slot, t, *caller)),
-            Err(_) if *weak => continue,
-            Err(err) => return Err(err),
-        }
-    }
-
+    // Native arm64e binaries (Apple system apps) already carry exact arm64e
+    // PAC-authenticated chained fixups on every ObjC/Swift slot that requires
+    // signing; skip arm64->arm64e synthetic PAC-upgrade cache lookups.
+    let mut ob = Vec::new();
+    let mut witnesses = Vec::new();
     let mut abi_refs = Vec::new();
     let mut resolved_libs = BTreeSet::new();
-    for (slot, lib, name, diversity) in &s.protocols {
-        let lib = normalize_swift_cache_library(lib);
-        if lib.starts_with("@rpath/")
-            || lib.starts_with("@executable_path/")
-            || lib.starts_with("@loader_path/")
-        {
-            continue;
+    if !is_arm64e {
+        ob = objc(&m, &f, &c)?;
+
+        witnesses.reserve(s.witness.len());
+        for (slot, caller, lib, name, weak) in &s.witness {
+            let lib = normalize_swift_cache_library(lib);
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
+            match cache::export(&c, &lib, name, true) {
+                Ok(t) => witnesses.push((*slot, t, *caller)),
+                Err(_) if *weak => continue,
+                Err(err) => return Err(err),
+            }
         }
-        let t = if *diversity == 0x2e3f {
-            cache::value_witness_export(&c, &lib, name)?
-        } else {
-            cache::export(&c, &lib, name, true)?
-        };
-        resolved_libs.insert(lib.into_owned());
-        abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
-    }
-    for (slot, lib, name, diversity) in &s.weak_protocols {
-        let lib = normalize_swift_cache_library(lib);
-        if lib.starts_with("@rpath/")
-            || lib.starts_with("@executable_path/")
-            || lib.starts_with("@loader_path/")
-        {
-            continue;
-        }
-        let resolved = if *diversity == 0x2e3f {
-            cache::value_witness_export(&c, &lib, name)
-        } else {
-            cache::export(&c, &lib, name, true)
-        };
-        if let Ok(t) = resolved {
+
+        for (slot, lib, name, diversity) in &s.protocols {
+            let lib = normalize_swift_cache_library(lib);
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
+            let t = if *diversity == 0x2e3f {
+                cache::value_witness_export(&c, &lib, name)?
+            } else {
+                cache::export(&c, &lib, name, true)?
+            };
             resolved_libs.insert(lib.into_owned());
             abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
+        }
+        for (slot, lib, name, diversity) in &s.weak_protocols {
+            let lib = normalize_swift_cache_library(lib);
+            if lib.starts_with("@rpath/")
+                || lib.starts_with("@executable_path/")
+                || lib.starts_with("@loader_path/")
+            {
+                continue;
+            }
+            let resolved = if *diversity == 0x2e3f {
+                cache::value_witness_export(&c, &lib, name)
+            } else {
+                cache::export(&c, &lib, name, true)
+            };
+            if let Ok(t) = resolved {
+                resolved_libs.insert(lib.into_owned());
+                abi_refs.push((*slot, t, 1u64, 0u64, 0u64, *diversity));
+            }
         }
     }
     for &(slot, target, first, second) in &s.types {
@@ -1994,6 +2026,34 @@ pub fn build_target_elf_bytes(
     let embedded_dylibs = collect_embedded_dylibs_for_elf(&path);
     let embedded_dylib_count = embedded_dylibs.len();
 
+    let cache_overlays = if is_arm64e {
+        if let Some(ioscache_so) = std::env::var_os("HM_IOSCACHE_SO_FOR_OVERLAY") {
+            let ioscache_so = std::path::PathBuf::from(ioscache_so);
+            if ioscache_so.is_file() {
+                let ovs = super::cache_pack::compute_missing_cache_overlays(
+                    &path,
+                    cache_path,
+                    &ioscache_so,
+                )?;
+                let total_mb: f64 =
+                    ovs.iter().map(|o| o.bytes.len()).sum::<usize>() as f64 / (1024.0 * 1024.0);
+                eprintln!(
+                    "==> computed {} missing PrivateFramework cache overlays ({:.2} MiB)",
+                    ovs.len(),
+                    total_mb
+                );
+                ovs
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let cache_overlay_count = cache_overlays.len();
+
     let elf_input = super::elf_builder::TargetElfInput {
         span: end - base,
         entry_offset,
@@ -2016,6 +2076,7 @@ pub fn build_target_elf_bytes(
         objc_cache_uuid: uuid_bytes,
         objc_pointers: ob,
         embedded_dylibs,
+        cache_overlays,
     };
 
     let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
@@ -2028,6 +2089,7 @@ pub fn build_target_elf_bytes(
         "entryOffset": entry_offset,
         "entryWitnessInstalled": entry_witness_installed,
         "embeddedDylibCount": embedded_dylib_count,
+        "cacheOverlayCount": cache_overlay_count,
         "pureRustElf": true,
     });
     Ok((elf_bytes, info))

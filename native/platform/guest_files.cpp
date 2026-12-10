@@ -425,6 +425,13 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         return OpenBelow(bundle, guest + bundleLength + (guest[bundleLength] == '/'),
             flags, descriptor);
     }
+    char bundleSysroot[1048] {};
+    if (bundleLength && bundleLength + 13 < sizeof(bundleSysroot)) {
+        std::memcpy(bundleSysroot, image->executable, bundleLength);
+        std::memcpy(bundleSysroot + bundleLength, "/.hm_sysroot", 13);
+        const uint32_t ovErr = OpenBelow(bundleSysroot, guest + 1, flags, descriptor);
+        if (ovErr == 0) return 0;
+    }
     uint32_t err = OpenBelow(image->sysroot, guest + 1, flags, descriptor);
     if (err == 2 && !std::strncmp(guest, "/usr/share/icu/", 15) && guest[15] != '\0') {
         err = OpenBelow(image->sysroot, guest + 15, flags, descriptor);

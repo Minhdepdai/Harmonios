@@ -507,6 +507,7 @@ fn raw_copy_ipa_bundle_into_zip<R: Read + std::io::Seek, W: Write + std::io::See
     out_zip: &mut ZipWriter<W>,
     zip_prefix: &str,
     rel_list: &mut Vec<String>,
+    exec_override: Option<(&str, &[u8])>,
 ) -> Result<()> {
     let total = src_zip.len();
     for i in 0..total {
@@ -521,6 +522,16 @@ fn raw_copy_ipa_bundle_into_zip<R: Read + std::io::Seek, W: Write + std::io::See
             continue;
         }
         let dst_name = format!("{zip_prefix}/{rel_owned}");
+        if let Some((ov_rel, ov_bytes)) = exec_override {
+            if rel_owned == ov_rel {
+                out_zip
+                    .start_file(&dst_name, FileOptions::default().compression_method(CompressionMethod::Stored))
+                    .map_err(|e| e.to_string())?;
+                out_zip.write_all(ov_bytes).map_err(|e| e.to_string())?;
+                rel_list.push(rel_owned);
+                continue;
+            }
+        }
         let method = entry.compression();
         if method == CompressionMethod::Stored || method == CompressionMethod::Deflated {
             out_zip
@@ -950,6 +961,25 @@ pub fn repack_guest_hap(
     super::emit_progress(35, &format!("正在 AOT 转换 {}...", inspected.name));
     let target_soname = format!("libhm_target_{new_module}.so");
     let (target_so_bytes, _) = macho::build_target_elf_bytes(&exec_path, cache_path, &target_soname)?;
+    let mut exec_bytes = exec_bytes;
+    let mut exec_overridden = false;
+    if let Ok(parsed) = harmonios_runtime::macho::parse(&exec_bytes) {
+        if (parsed.cpu_subtype & 0x00ff_ffff) == 2 {
+            let pac = super::pacstrip::strip_macho_code(&mut exec_bytes)?;
+            if !pac.left.is_empty() {
+                return Err(format!(
+                    "unrewritable PAC instructions remain in arm64e target ({} sites)",
+                    pac.left.len()
+                ));
+            }
+            let subtype_off = parsed.slice_offset + 8;
+            if subtype_off + 4 <= exec_bytes.len() {
+                exec_bytes[subtype_off..subtype_off + 4].copy_from_slice(&0u32.to_le_bytes());
+            }
+            let _ = fs::write(&exec_path, &exec_bytes);
+            exec_overridden = true;
+        }
+    }
     let icon_png = find_icon_png_in_app_dir(&app_stage, None);
 
     // 3. Assemble new unsigned HAP from template ZIP (buffered 4 MiB writer)
@@ -1123,6 +1153,11 @@ pub fn repack_guest_hap(
             &mut out_zip,
             "resources/rawfile/target/bundle",
             &mut bundle_files,
+            if exec_overridden {
+                Some((inspected.executable.as_str(), exec_bytes.as_slice()))
+            } else {
+                None
+            },
         )?;
     } else {
         copy_bundle_dir_into_zip(
@@ -1131,6 +1166,101 @@ pub fn repack_guest_hap(
             "resources/rawfile/target/bundle",
             &mut bundle_files,
         )?;
+    }
+    if exec_overridden {
+        if let Ok(rootfs_str) = std::env::var("HM_IOS_ROOTFS") {
+            let rootfs = PathBuf::from(rootfs_str);
+            if rootfs.is_dir() {
+                if let Ok(fw_dirs) =
+                    super::cache_pack::collect_app_framework_dirs(&exec_path, cache_path)
+                {
+                    let mut total_res_bytes: u64 = 0;
+                    const MAX_RES_OVERLAY_BYTES: u64 = 48 * 1024 * 1024;
+                    let mut stack: Vec<(PathBuf, String)> = Vec::new();
+                    for fw in fw_dirs.iter().rev() {
+                        let rel = fw.trim_start_matches('/');
+                        let src_dir = rootfs.join(rel);
+                        if src_dir.is_dir() {
+                            stack.push((src_dir, rel.to_string()));
+                        }
+                    }
+                    let mut res_count = 0usize;
+                    while let Some((dir, rel_prefix)) = stack.pop() {
+                        let Ok(entries) = fs::read_dir(&dir) else {
+                            continue;
+                        };
+                        for entry in entries.flatten() {
+                            let path = entry.path();
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            let Ok(meta) = fs::symlink_metadata(&path) else {
+                                continue;
+                            };
+                            if meta.file_type().is_symlink() {
+                                continue;
+                            }
+                            if meta.is_dir() {
+                                // Keep Base/en/zh locales; skip 40+ other .lproj dirs to stay lean.
+                                if name.ends_with(".lproj")
+                                    && !matches!(
+                                        name.as_str(),
+                                        "Base.lproj"
+                                            | "en.lproj"
+                                            | "en_US.lproj"
+                                            | "zh_CN.lproj"
+                                            | "zh-Hans.lproj"
+                                    )
+                                {
+                                    continue;
+                                }
+                                stack.push((path, format!("{rel_prefix}/{name}")));
+                            } else if meta.is_file() {
+                                let len = meta.len();
+                                if len == 0 || len > 16 * 1024 * 1024 {
+                                    continue;
+                                }
+                                if total_res_bytes + len > MAX_RES_OVERLAY_BYTES {
+                                    continue;
+                                }
+                                let Ok(bytes) = fs::read(&path) else {
+                                    continue;
+                                };
+                                // Skip Mach-O binaries; only pack resources (.momd, .car, .plist, .nib, .loctable, etc.)
+                                if bytes.len() >= 4
+                                    && matches!(
+                                        &bytes[0..4],
+                                        [0xcf, 0xfa, 0xed, 0xfe]
+                                            | [0xca, 0xfe, 0xba, 0xbe]
+                                            | [0xce, 0xfa, 0xed, 0xfe]
+                                    )
+                                {
+                                    continue;
+                                }
+                                let bundle_rel = format!(".hm_sysroot/{rel_prefix}/{name}");
+                                let zip_path = format!("resources/rawfile/target/bundle/{bundle_rel}");
+                                out_zip
+                                    .start_file(
+                                        &zip_path,
+                                        FileOptions::default()
+                                            .compression_method(CompressionMethod::Deflated),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                out_zip.write_all(&bytes).map_err(|e| e.to_string())?;
+                                bundle_files.push(bundle_rel);
+                                total_res_bytes += len;
+                                res_count += 1;
+                            }
+                        }
+                    }
+                    if res_count > 0 {
+                        eprintln!(
+                            "==> packed {res_count} PrivateFramework resource files ({:.2} MiB) from {} frameworks",
+                            total_res_bytes as f64 / (1024.0 * 1024.0),
+                            fw_dirs.len()
+                        );
+                    }
+                }
+            }
+        }
     }
     out_zip
         .start_file(
@@ -1180,11 +1310,16 @@ pub fn repack_guest_hap(
     } else {
         format!("{bundle_dir_stem}.app")
     };
+    let manifest_sha256 = if exec_overridden {
+        super::hash(&exec_bytes)
+    } else {
+        inspected.sha256.clone()
+    };
     let mut target_manifest = json!({
         "name": inspected.name,
         "bundleId": inspected.bundle_id,
         "minimumOS": inspected.minimum_os,
-        "sha256": inspected.sha256,
+        "sha256": manifest_sha256,
         "executable": inspected.executable,
         "version": inspected.version,
         "size": inspected.size_label,

@@ -120,6 +120,14 @@ pub struct EmbeddedDylibData {
 }
 
 #[derive(Clone, Debug)]
+pub struct CacheOverlayData {
+    /// Offset from `dyld_shared_cache` preferred base (16 KiB aligned).
+    pub cache_offset: u64,
+    /// PAC-stripped + TLS/syscall-rewritten executable bytes (16 KiB aligned length).
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
 pub struct TargetElfInput {
     pub span: u64,
     pub entry_offset: u64,
@@ -142,6 +150,7 @@ pub struct TargetElfInput {
     pub objc_cache_uuid: [u8; 16],
     pub objc_pointers: Vec<(u64, u64, u64, u64)>,
     pub embedded_dylibs: Vec<EmbeddedDylibData>,
+    pub cache_overlays: Vec<CacheOverlayData>,
 }
 
 #[derive(Clone, Debug)]
@@ -674,7 +683,20 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     // 11: .got
     // 12..12+N: .hm_target_i
     // 12+N: .shstrtab
+    const SHIDX_RODATA: u16 = 7;
     const SHIDX_TEXT: u16 = 8;
+
+    let overlay_table_size = if input.cache_overlays.is_empty() {
+        0u64
+    } else {
+        16 + (input.cache_overlays.len() as u64) * 24
+    };
+    let off_overlays_in_rodata = if overlay_table_size > 0 {
+        let placeholder = vec![0u8; overlay_table_size as usize];
+        Some(push_ro(8, &placeholder))
+    } else {
+        None
+    };
 
     let mut dynstr = StrTab::new();
     let str_needed = dynstr.add("libharmonios.so");
@@ -682,11 +704,19 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     let str_bind = dynstr.add("hm_runtime_bind_target_v1");
 
     let mut exported = vec![
-        ("hm_target_descriptor_v1".to_string(), 12u64),
-        ("hm_target_register_v1".to_string(), 20u64),
+        ("hm_target_descriptor_v1".to_string(), 12u64, STT_FUNC, SHIDX_TEXT),
+        ("hm_target_register_v1".to_string(), 20u64, STT_FUNC, SHIDX_TEXT),
     ];
+    if overlay_table_size > 0 {
+        exported.push((
+            "hm_target_cache_overlays_v1".to_string(),
+            overlay_table_size,
+            STT_OBJECT,
+            SHIDX_RODATA,
+        ));
+    }
     let gnu_nbuckets = 2u32;
-    exported.sort_by_key(|(name, _)| gnu_hash(name.as_bytes()) % gnu_nbuckets);
+    exported.sort_by_key(|(name, _, _, _)| gnu_hash(name.as_bytes()) % gnu_nbuckets);
 
     let mut dynsyms = vec![
         DynSym {
@@ -707,14 +737,14 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         },
     ];
     let symoffset = dynsyms.len() as u32;
-    for (name, size) in &exported {
+    for (name, size, stt, shndx) in &exported {
         let name_off = dynstr.add(name);
         dynsyms.push(DynSym {
             name: name.clone(),
             name_off,
-            info: (STB_GLOBAL << 4) | STT_FUNC,
-            shndx: SHIDX_TEXT,
-            value: 0, // patched once .text vaddr is known
+            info: (STB_GLOBAL << 4) | *stt,
+            shndx: *shndx,
+            value: 0, // patched once section vaddr is known
             size: *size,
         });
     }
@@ -733,9 +763,11 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
 
     // Program headers count:
     // PHDR + LOAD(R) + LOAD(RX .text) + LOAD(RW relro/dyn/got) + N*LOAD(target segs)
-    // + M*LOAD(embedded dylib segs) + DYNAMIC + GNU_RELRO + GNU_STACK + NOTE
+    // + M*LOAD(embedded dylib segs) + optional LOAD(RX cache overlays)
+    // + DYNAMIC + GNU_RELRO + GNU_STACK + NOTE
     let total_embedded_segs: usize = input.embedded_dylibs.iter().map(|d| d.segments.len()).sum();
-    let phnum = 8 + input.segments.len() + total_embedded_segs;
+    let overlay_phdr_count = usize::from(!input.cache_overlays.is_empty());
+    let phnum = 8 + input.segments.len() + total_embedded_segs + overlay_phdr_count;
     let phdr_bytes = (phnum * 56) as u64;
 
     // Layout LOAD 0 (R): starts at vaddr=0, off=0
@@ -774,7 +806,7 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     let vaddr_text = off_text;
     let size_text = 32u64; // 12 bytes (descriptor_v1) + 20 bytes (register_v1)
 
-    // Assign symbol values in .text
+    // Assign symbol values in .text / .rodata
     let mut desc_fn_vaddr = 0u64;
     let mut reg_fn_vaddr = 0u64;
     for sym in &mut dynsyms[symoffset as usize..] {
@@ -784,6 +816,10 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         } else if sym.name == "hm_target_register_v1" {
             sym.value = vaddr_text + 12;
             reg_fn_vaddr = sym.value;
+        } else if sym.name == "hm_target_cache_overlays_v1" {
+            if let Some(ov_ro_off) = off_overlays_in_rodata {
+                sym.value = off_rodata + ov_ro_off;
+            }
         }
     }
 
@@ -835,6 +871,27 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         dylib_seg_file_offsets.push(seg_offs);
         cur_image_off = dylib_base_off + align_up(d.span, PAGE_16K);
     }
+    let overlay_seg_info: Option<(u64, u64)> = if !input.cache_overlays.is_empty() {
+        let ov_base_off = align_up(cur_image_off, PAGE_16K);
+        let mut ov_cursor = ov_base_off;
+        let ro_start = off_overlays_in_rodata.unwrap() as usize;
+        rodata[ro_start..ro_start + 4].copy_from_slice(&0x484d_4f56u32.to_le_bytes()); // "HMOV"
+        rodata[ro_start + 4..ro_start + 8].copy_from_slice(&1u32.to_le_bytes());
+        rodata[ro_start + 8..ro_start + 16]
+            .copy_from_slice(&(input.cache_overlays.len() as u64).to_le_bytes());
+        for (idx, ov) in input.cache_overlays.iter().enumerate() {
+            let entry_off = ro_start + 16 + idx * 24;
+            let sz = align_up(ov.bytes.len() as u64, PAGE_16K);
+            rodata[entry_off..entry_off + 8].copy_from_slice(&ov.cache_offset.to_le_bytes());
+            rodata[entry_off + 8..entry_off + 16].copy_from_slice(&ov_cursor.to_le_bytes());
+            rodata[entry_off + 16..entry_off + 24].copy_from_slice(&sz.to_le_bytes());
+            ov_cursor += sz;
+        }
+        cur_image_off = ov_cursor;
+        Some((ov_base_off, ov_cursor - ov_base_off))
+    } else {
+        None
+    };
     let image_end_off = cur_image_off;
 
     // Encode .text AArch64 stubs
@@ -1046,6 +1103,18 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
                 p_align: seg_align,
             });
         }
+    }
+    if let Some((ov_off, ov_size)) = overlay_seg_info {
+        phdrs.push(Phdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: ov_off,
+            p_vaddr: ov_off,
+            p_paddr: ov_off,
+            p_filesz: ov_size,
+            p_memsz: ov_size,
+            p_align: PAGE_16K,
+        });
     }
     phdrs.push(Phdr {
         p_type: PT_DYNAMIC,
@@ -1299,6 +1368,21 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
             });
         }
     }
+    if let Some((ov_off, ov_size)) = overlay_seg_info {
+        let name = shstrtab.add(".hm_cache_overlays");
+        shdrs.push(Shdr {
+            sh_name: name,
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            sh_addr: ov_off,
+            sh_offset: ov_off,
+            sh_size: ov_size,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: PAGE_16K,
+            sh_entsize: 0,
+        });
+    }
     let off_shstrtab = image_end_off;
     let n_shstrtab = shstrtab.add(".shstrtab");
     let shstrndx = shdrs.len() as u16;
@@ -1360,6 +1444,16 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
             pad_to(&mut elf, foff as usize);
             elf.extend_from_slice(&s.bytes);
             pad_to(&mut elf, (foff + s.vm_size) as usize);
+        }
+    }
+    if let Some((ov_off, _)) = overlay_seg_info {
+        let mut cursor = ov_off;
+        for ov in &input.cache_overlays {
+            pad_to(&mut elf, cursor as usize);
+            elf.extend_from_slice(&ov.bytes);
+            let sz = align_up(ov.bytes.len() as u64, PAGE_16K);
+            cursor += sz;
+            pad_to(&mut elf, cursor as usize);
         }
     }
     pad_to(&mut elf, off_shstrtab as usize);
@@ -1961,6 +2055,7 @@ mod tests {
             objc_cache_uuid: [0x11; 16],
             objc_pointers: vec![(0x4000, 0x100, 0, 0)],
             embedded_dylibs: vec![],
+            cache_overlays: vec![],
         };
 
         let elf = build_target_elf("libhm_target_guest_demo_12345678.so", &input).unwrap();
@@ -2051,6 +2146,7 @@ mod tests {
                     },
                 ],
             }],
+            cache_overlays: vec![],
         };
 
         let elf = build_target_elf("libhm_target_guest_fw_12345678.so", &input).unwrap();

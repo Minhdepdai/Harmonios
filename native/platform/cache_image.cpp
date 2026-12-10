@@ -401,6 +401,99 @@ static HmCacheImage PrepareCacheView([[maybe_unused]] uint8_t *base,
         }
     }
 #endif
+    if (target && target->segments) {
+        Dl_info targetInfo {};
+        if (dladdr(target->segments, &targetInfo) && targetInfo.dli_fname && targetInfo.dli_fbase) {
+            void *handle = dlopen(targetInfo.dli_fname, RTLD_LAZY);
+            struct OverlayEntry {
+                uint64_t cacheOffset;
+                uint64_t fileOffset;
+                uint64_t size;
+            };
+            struct OverlayHeader {
+                uint32_t magic;
+                uint32_t version;
+                uint64_t count;
+                OverlayEntry entries[1];
+            };
+            const auto *ov = handle
+                ? static_cast<const OverlayHeader *>(dlsym(handle, "hm_target_cache_overlays_v1"))
+                : nullptr;
+            if (ov && ov->magic == 0x484d4f56U && ov->version == 1 && ov->count > 0 && ov->count <= 8192) {
+                int ovFd = open(targetInfo.dli_fname, O_RDONLY | O_CLOEXEC);
+                if (ovFd < 0 && targetInfo.dli_fname[0] != '/') {
+                    std::string fullPath = std::string("/data/storage/el1/bundle/libs/arm64/") + targetInfo.dli_fname;
+                    ovFd = open(fullPath.c_str(), O_RDONLY | O_CLOEXEC);
+                }
+                if (ovFd >= 0) {
+                    uint64_t mappedCount = 0;
+                    uint64_t mappedBytes = 0;
+                    for (uint64_t i = 0; i < ov->count; ++i) {
+                        const auto &e = ov->entries[i];
+                        if (e.size == 0 || (e.cacheOffset & 0x3fffU) || (e.size & 0x3fffU) ||
+                            (e.fileOffset & 0xfffU) || e.cacheOffset >= span || e.size > span - e.cacheOffset) {
+                            continue;
+                        }
+                        if (Contains(ranges, e.cacheOffset, e.size, 5)) continue;
+                        if (mmap(base + e.cacheOffset, e.size, PROT_READ | PROT_EXEC,
+                                MAP_PRIVATE | MAP_FIXED, ovFd, static_cast<off_t>(e.fileOffset)) != MAP_FAILED) {
+                            const uint64_t ovStart = e.cacheOffset;
+                            const uint64_t ovEnd = e.cacheOffset + e.size;
+                            // Trim/split any existing non-executable ranges overlapping [ovStart, ovEnd).
+                            std::vector<Range> updated;
+                            updated.reserve(ranges.size() + 2);
+                            bool inserted = false;
+                            auto makeOvRange = [&]() {
+                                Range r {ovStart, e.size, 5, nullptr, {}};
+                                r.pageProtection.assign((e.size + 0x3fff) / 0x4000, 5);
+                                return r;
+                            };
+                            for (auto &existing : ranges) {
+                                const uint64_t exStart = existing.start;
+                                const uint64_t exEnd = existing.start + existing.size;
+                                if (exEnd <= ovStart) {
+                                    updated.push_back(std::move(existing));
+                                    continue;
+                                }
+                                if (exStart >= ovEnd) {
+                                    if (!inserted) {
+                                        updated.push_back(makeOvRange());
+                                        inserted = true;
+                                    }
+                                    updated.push_back(std::move(existing));
+                                    continue;
+                                }
+                                if (exStart < ovStart) {
+                                    Range left {exStart, ovStart - exStart, existing.protection, existing.original, {}};
+                                    left.pageProtection.assign((left.size + 0x3fff) / 0x4000, left.protection);
+                                    updated.push_back(std::move(left));
+                                }
+                                if (!inserted) {
+                                    updated.push_back(makeOvRange());
+                                    inserted = true;
+                                }
+                                if (exEnd > ovEnd) {
+                                    const uint8_t *rightOrig = existing.original
+                                        ? (existing.original + (ovEnd - exStart)) : nullptr;
+                                    Range right {ovEnd, exEnd - ovEnd, existing.protection, rightOrig, {}};
+                                    right.pageProtection.assign((right.size + 0x3fff) / 0x4000, right.protection);
+                                    updated.push_back(std::move(right));
+                                }
+                            }
+                            if (!inserted) updated.push_back(makeOvRange());
+                            ranges = std::move(updated);
+                            ++mappedCount;
+                            mappedBytes += e.size;
+                        }
+                    }
+                    close(ovFd);
+                    (void)mappedCount;
+                    (void)mappedBytes;
+                }
+            }
+            if (handle) dlclose(handle);
+        }
+    }
     for (const auto &relocation : cacheTemplate->relocations) {
         const auto storage = reinterpret_cast<uintptr_t>(base) + relocation.storage;
         uint64_t value = reinterpret_cast<uintptr_t>(base) + relocation.target;

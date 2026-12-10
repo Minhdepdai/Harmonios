@@ -1,3 +1,45 @@
+### 2026-12-11 打通 iOS 27 原生 `arm64e` 系统应用 AOT + PrivateFramework 缓存/资源叠加管线（MRT-AL10）
+
+面向 `/goal 完美运行 iOS 全部系统 app`（采用 Route A：强化 Harmonios 进程内轻量 FrontBoard 宿主 + 跨鸿蒙/安卓共享 `native/`/`tools/converter/` 管线，不拉起完整 `SpringBoard.app` + 20 个系统守护进程）：
+
+1. **`arm64e` Apple 原生系统应用 AOT 与打包管线打通**（[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)、[hap_repack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/hap_repack.rs)）：
+   - 在 `pack_macho` / `build_target_elf_bytes` 中支持 `arm64e`（`cpu_subtype == 2`）系统应用：执行 PAC 剥离并规范化为 `subtype 0`，跳过 `arm64→arm64e` 合成 PAC 升级查找与已认证 `class_ro_t`（`o + 32`）重复修复。
+   - 在 `repack_guest_hap` 中同步写入剥离后主二进制并重算 `target_manifest["sha256"]`，消除 `guest-entry-mismatch`。
+2. **Per-Guest 私有框架可执行缓存叠加（`hm_target_cache_overlays_v1`）**（[cache_pack.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/cache_pack.rs)、[elf_builder.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/elf_builder.rs)、[cache_image.cpp](file:///Users/oboard/Development/Harmonios/native/platform/cache_image.cpp)）：
+   - 根因：Apple 一方系统应用主程序多为轻量壳，主体代码位于 2.3 GB `libhm_ioscache.so` 裁剪掉的 PrivateFrameworks（`CompassUI`、`NotesShared`、`SettingsHost`、`RemindersUICore`、`WeatherCore`、`PhotosUIPrivate`、`CameraUI` 等），而 `cache-data.pack` 已覆盖 100% 对应 `__DATA` 页。
+   - 新增 `compute_missing_cache_overlays()`：基于完整 78 分片 `dyld_shared_cache_arm64e`（优先挂载的 SystemCryptex 原版镜像，规避 `artifacts/ios27-system/cache` 中损坏零页分片）对应用传递依赖做 BFS，减去 `libhm_ioscache.so` 已有 RX 区间，对缺失代码页统一执行 `svc #0x80 → brk #0x484d`、`mrs xN, tpidrro_el0 → mov xN, x18` 与 `pacstrip::rewrite_word`（含跨空洞逐页回退路径），写入 `libhm_target_*.so` 的 `.hm_cache_overlays` `PT_LOAD` 段并导出 `hm_target_cache_overlays_v1`。
+   - `cache_image.cpp` 在 `PrepareCacheView` 中通过 `dladdr(target->segments, ...)` 定位 `libhm_target_*.so` 并以 `MAP_FIXED` 叠加缺失 RX 页、拆分重叠的非执行区间。
+3. **Per-Guest 私有框架资源叠加与通用系统应用兼容修复**（[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)、[code_signature.cpp](file:///Users/oboard/Development/Harmonios/native/platform/code_signature.cpp)、[scene_runtime.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_runtime.cpp)、[session_state.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/session_state.h)）：
+   - `code_signature.cpp` 将单份 entitlements blob 校验上限由 64 KiB 放宽至 1 MiB（解决 `Preferences.app` 报 `code-signature-entitlements-invalid`）。
+   - `guest_files.cpp` 在查询 `image->sysroot` 前优先查找 `<App.app>/.hm_sysroot/`，配合 `hap_repack.rs` 按 BFS 邻近度打包直接依赖 PrivateFrameworks 的轻量资源（`.momd`、`.car`、`.plist`、`.nib`、`.loctable` 等，过滤非 `Base`/`en`/`zh` 语言包），修复 `MobileNotes.app` 缺失 `NotesShared.framework` CoreData 模型导致的 `NSPersistentStoreCoordinator with a nil model` 崩溃。
+   - `scene_runtime.cpp` 新增 `GuestCreateDirectoryAtURL` 保护 `url == nil` 场景；`ohos-installer/rust/src/engine.rs` 与 `tools/installer/ext/harmonios-installer-native/examples/install_system_app.rs` 支持预打包 `.hap`/`.hsp` 直通端侧签名安装（约 5–20 秒/应用）。
+4. **真机验证矩阵（MRT-AL10，`10.0.0.140:37269`，iOS 27.0 `24A437` 原生系统应用，共实测 17 款）**：
+   - **完整/清晰渲染原生 iOS 27 UI（零崩溃）**：
+     - **`Compass.app`**（`com.apple.compass`）：像素级 360° 刻度盘、北向红标、N/E/S/W、0–330° 刻度与中心水平仪（46+ 帧）。
+     - **`Reminders.app`**（`com.apple.reminders`）：可交互！完整渲染「Welcome to Reminders」引导页 → 点击 Continue 进入 Liquid Glass 主界面与弹窗（105+ 帧）。
+     - **`Calculator.app`**（`com.apple.calculator`）：原生 iOS 27 SwiftUI 计算器键盘 + 历史记录/模式按钮清晰渲染。
+     - **`Camera.app`**（`com.apple.camera`）：原生 iOS 27 Liquid Glass 相机控制栏渲染（83+ 帧，无真机相机流直通故取景器黑底）。
+   - **已出帧/建窗并持续运行（零崩溃，待补齐更多守护进程/资源）**：
+     - **`Clock (MobileTimer.app)`**（8 帧）、**`Calendar (MobileCal.app)`**（2 帧）、**`Tips.app`**（6 帧）、**`Contacts.app`**（已建 `UIWindow`）、**`Photos.app`**（已载入 3519 数据页，等待 PhotoLibrary XPC）、**`Files.app`**、**`VoiceMemos.app`**。
+   - **已知后续阻塞（均已定位根因，未标为完成）**：
+     - **`Settings (Preferences.app)`**：已进入 `SettingsApp.SettingsNavigationSplitView` 并完成外观切换，随后在 `AttributeGraph` 读 TLS 栈帧时触发 `SIGSEGV(11)`。
+     - **`Notes (MobileNotes.app)`**：已越过 CoreData `nil model` 崩溃，下一步在 `NotesSupport`/`Notes.framework` 触发 `NSInvalidArgumentException: You must pass a name cachePath into initWithName:`。
+     - **`Weather.app`**：已越过 `createDirectoryAtURL:nil`，随后在 `Foundation+0xa29d0` 因 `WeatherDaemon` 系统组容器（`containermanagerd`）返回 nil 触发 Swift `SIGTRAP(5)`。
+     - **`Stocks.app`**（`SIGTRAP(5) at cache+0x5f65cd9c`）、**`Books.app`**（`SIGILL(4) at cache+0x1841f9568`）、**`Journal.app`**（`CKException: (null)`，CloudKit 容器）。
+   - **回归测试**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **398 passed, 0 failed**。
+
+### 2026-12-11 修复 Filza `Open with` / `UTType` 崩溃并补齐通用 CoreServices `UTType` C API 桥接（MRT-AL10）
+
+1. **根因定位（两处崩溃同源）**：
+   - 反汇编 `Filza` 崩溃栈确认两份报告分别发生在 `-[FileItem UTType]`（`target+0x1e707c`）与 `-[FileItem mimeType]`（`target+0x1e710c`）：二者调用 `UTTypeCreatePreferredIdentifierForTag(kUTTagClassFilenameExtension, ext, NULL)` 时，系统库经 XPC 查询 `com.apple.LaunchServices.database` 失败并返回 `NULL`。
+   - `-[FileItem UTType]` 将 `NULL` 传入 `[NSString stringWithString:]` 触发 `NSInvalidArgumentException: *** -[NSPlaceholderString initWithString:]: nil argument`；`-[FileItem mimeType]` 随后调用 `CFRelease(NULL)` 触发 `SIGTRAP(5) at cache+0x7c1ad4`。
+2. **修复**（[foundation_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/foundation/foundation_kit.cpp)）：
+   - 在 `InstallFoundationKit` 中新增 `InstallUtTypeHooks()`，通过 Mach-O `LC_SYMTAB`/`LC_DYSYMTAB` 间接符号表与已绑定 GOT 双路径挂钩所有非系统镜像中的 `_UTTypeCreatePreferredIdentifierForTag`、`_UTTypeCopyPreferredTagWithClass`、`_UTTypeConformsTo`、`_UTTypeEqual`、`_UTTypeCreateAllIdentifiersForTag`、`_UTTypeCopyAllTagsWithClass`。
+   - 内置常见扩展名 / MIME / UTI 映射与父级继承链，严格遵循 CoreFoundation Create/Copy `+1` 持有语义（以 `[[NSString alloc] initWithUTF8String:]` 分配以兼容任意后台线程及 `CFRelease`），对未知或空扩展名稳定返回 `public.data` 而非 `NULL`。
+3. **真机验证（MRT-AL10，`10.0.0.140:37269`，`vCode 1000086`）**：
+   - `hmruntime` HSP 编译通过，经 `ohos-installer/scripts/package_installer.sh --install 10.0.0.140:37269` 与 `harmonios installer update-runtime` 热更至 `vCode 1000086`。
+   - 启动 `Filza`（`guest_filza6_d39e15cf`），日志确认 `Patched 3 UTType GOT/lazy entries in .../Filza.app/Filza`；进入 `settings.fzs → Open with` 页面完整渲染应用列表，零 `NSInvalidArgumentException`、零 `SIGTRAP` 崩溃。
+
 ### 2026-12-11 `ohos-installer` 端侧安装器适配深色模式（MRT-AL10）
 
 1. **新增深色资源色板并语义化全部状态/提示颜色**（[color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/base/element/color.json)、[color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/dark/element/color.json)）：

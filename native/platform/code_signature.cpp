@@ -132,7 +132,7 @@ std::string hm_prepare_code_signature(HmCacheImage &image)
         const uint32_t magic = Be32(signature.data() + offset), length = Be32(signature.data() + offset + 4);
         if (length < 8 || length > embeddedSize - offset ||
             (type == 5 && magic != XmlEntitlementsMagic) || (type == 7 && magic != DerEntitlementsMagic) ||
-            length > 64 * 1024) return "code-signature-entitlements-invalid";
+            length > 1024 * 1024) return "code-signature-entitlements-invalid";
         auto &blob = type == 5 ? image.entitlementsXml : image.entitlementsDer;
         blob.assign(signature.begin() + offset, signature.begin() + offset + length);
     }

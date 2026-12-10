@@ -1323,6 +1323,295 @@ pub fn cache_primary_uuid(primary: &Path) -> Result<String> {
     Ok(cache::load(primary)?.files[0].uuid.clone())
 }
 
+/// Read the sorted, non-overlapping executable (`protection & 4 != 0`) cache
+/// offset ranges `[start, end)` already mapped inside a packaged `libhm_ioscache.so`.
+pub fn read_ioscache_rx_ranges(ioscache_so: &Path) -> Result<Vec<(u64, u64)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(ioscache_so)
+        .map_err(|e| format!("open ioscache {}: {e}", ioscache_so.display()))?;
+    let mut ehdr = [0u8; 64];
+    f.read_exact(&mut ehdr).map_err(|e| e.to_string())?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 {
+        return Err("ioscache is not ELF64".into());
+    }
+    let shoff = u64::from_le_bytes(ehdr[40..48].try_into().unwrap());
+    let shentsize = u16::from_le_bytes(ehdr[58..60].try_into().unwrap()) as u64;
+    let shnum = u16::from_le_bytes(ehdr[60..62].try_into().unwrap()) as usize;
+    if shoff == 0 || shentsize < 64 || shnum == 0 {
+        return Err("ioscache missing section headers".into());
+    }
+    f.seek(SeekFrom::Start(shoff)).map_err(|e| e.to_string())?;
+    let mut sh_buf = vec![0u8; (shentsize as usize) * shnum];
+    f.read_exact(&mut sh_buf).map_err(|e| e.to_string())?;
+    let mut desc_bytes = None;
+    for i in 0..shnum {
+        let off = i * (shentsize as usize);
+        let sh_type = u32::from_le_bytes(sh_buf[off + 4..off + 8].try_into().unwrap());
+        let sh_offset = u64::from_le_bytes(sh_buf[off + 24..off + 32].try_into().unwrap());
+        let sh_size = u64::from_le_bytes(sh_buf[off + 32..off + 40].try_into().unwrap());
+        if sh_type != 1 || sh_size < 64 || sh_size > 256 * 1024 * 1024 {
+            continue;
+        }
+        let mut magic = [0u8; 8];
+        f.seek(SeekFrom::Start(sh_offset)).map_err(|e| e.to_string())?;
+        if f.read_exact(&mut magic).is_ok() && &magic == b"HMCACHE1" {
+            let mut raw = vec![0u8; sh_size as usize];
+            f.seek(SeekFrom::Start(sh_offset)).map_err(|e| e.to_string())?;
+            f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+            desc_bytes = Some(raw);
+            break;
+        }
+    }
+    let meta = desc_bytes.ok_or("HMCACHE1 descriptor section not found in libhm_ioscache.so")?;
+    let count = u64::from_le_bytes(meta[48..56].try_into().unwrap()) as usize;
+    if 64 + count * 32 > meta.len() {
+        return Err("truncated HMCACHE1 range table".into());
+    }
+    let mut rx = Vec::new();
+    for i in 0..count {
+        let p = 64 + i * 32;
+        let start = u64::from_le_bytes(meta[p..p + 8].try_into().unwrap());
+        let size = u64::from_le_bytes(meta[p + 8..p + 16].try_into().unwrap());
+        let prot = u64::from_le_bytes(meta[p + 16..p + 24].try_into().unwrap());
+        if (prot & 4) != 0 && size > 0 {
+            rx.push((start, start + size));
+        }
+    }
+    rx.sort_unstable();
+    Ok(rx)
+}
+
+/// Subtract sorted non-overlapping `covered` intervals from `[start, end)`.
+fn subtract_intervals(start: u64, end: u64, covered: &[(u64, u64)], out: &mut Vec<(u64, u64)>) {
+    let mut cur = start;
+    let idx = covered.partition_point(|&(_, cend)| cend <= start);
+    for &(cstart, cend) in &covered[idx..] {
+        if cstart >= end {
+            break;
+        }
+        if cstart > cur {
+            out.push((cur, cstart.min(end)));
+        }
+        if cend >= end {
+            return;
+        }
+        if cend > cur {
+            cur = cend;
+        }
+    }
+    if cur < end {
+        out.push((cur, end));
+    }
+}
+
+/// Compute PAC-stripped + TLS/syscall-rewritten executable cache overlay blocks
+/// for all transitive `dyld_shared_cache` dependencies of `exec_path` that are
+/// not already mapped executable inside `ioscache_so`.
+pub fn compute_missing_cache_overlays(
+    exec_path: &Path,
+    full_cache_path: &Path,
+    ioscache_so: &Path,
+) -> Result<Vec<super::elf_builder::CacheOverlayData>> {
+    let existing_rx = read_ioscache_rx_ranges(ioscache_so)?;
+    let c = cache::load(full_cache_path)?;
+    let mut by_path: std::collections::HashMap<&str, u64> =
+        std::collections::HashMap::with_capacity(c.images.len());
+    for img in &c.images {
+        by_path.insert(img.path.as_str(), img.address);
+    }
+    let exec_bytes = super::read(exec_path)?;
+    let app_image = harmonios_runtime::macho::parse(&exec_bytes)?;
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    for dep in &app_image.dependencies {
+        if let Some(&addr) = by_path.get(dep.path.as_str()) {
+            queue.push_back(addr);
+        }
+    }
+    let mut missing_spans: Vec<(u64, u64)> = Vec::new();
+    let mut code_sections: Vec<(u64, u64, String)> = Vec::new();
+    while let Some(addr) = queue.pop_front() {
+        if !visited.insert(addr) {
+            continue;
+        }
+        let Ok(meta) = cache::image(&c, addr) else {
+            continue;
+        };
+        let image_path = c
+            .images
+            .iter()
+            .find(|i| i.address == addr)
+            .map(|i| i.path.clone())
+            .unwrap_or_default();
+        for dep in meta.dependencies.iter().chain(meta.reexports.iter()) {
+            if let Some(&dep_addr) = by_path.get(dep.as_str()) {
+                if !visited.contains(&dep_addr) {
+                    queue.push_back(dep_addr);
+                }
+            }
+        }
+        for s in &meta.sections {
+            if (s.flags & 0x8000_0400) == 0 || s.size == 0 || s.address < c.preferred_base {
+                continue;
+            }
+            let sec_off = s.address - c.preferred_base;
+            let page_start = sec_off & !(PAGE - 1);
+            let page_end = round(sec_off + s.size);
+            let before = missing_spans.len();
+            subtract_intervals(page_start, page_end, &existing_rx, &mut missing_spans);
+            if missing_spans.len() > before {
+                code_sections.push((sec_off, s.size, image_path.clone()));
+            }
+        }
+    }
+    if missing_spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    missing_spans.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for (s, e) in missing_spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    let rewrite_overlay = |start: u64, bytes: &mut [u8]| {
+        let end = start + bytes.len() as u64;
+        for &(sec_off, sec_size, ref img_path) in &code_sections {
+            let cs = sec_off.max(start);
+            let ce = (sec_off + sec_size).min(end);
+            if cs >= ce {
+                continue;
+            }
+            let ldra_allowed = pacstrip::ldra_whitelisted(img_path);
+            let mut p = ((cs - start) as usize) & !3;
+            let p_end = ((ce - start) as usize) & !3;
+            while p + 4 <= p_end {
+                let w = u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+                let mut handled = false;
+                if w == 0xd400_1001 {
+                    bytes[p..p + 4].copy_from_slice(&0xd429_09a0u32.to_le_bytes());
+                    handled = true;
+                } else if (w & !31) == 0xd53b_d060 {
+                    let reg = w & 31;
+                    bytes[p..p + 4].copy_from_slice(&(0xaa12_03e0u32 | reg).to_le_bytes());
+                    handled = true;
+                }
+                if !handled && pacstrip::may_contain_pac(w) {
+                    if let (Some(rep), Some(class)) = pacstrip::rewrite_word(w) {
+                        let is_ldra = matches!(class, "LDRAA" | "LDRAB");
+                        if !is_ldra || ldra_allowed {
+                            bytes[p..p + 4].copy_from_slice(&rep.to_le_bytes());
+                        }
+                    }
+                }
+                p += 4;
+            }
+        }
+    };
+    // Split merged intervals at cache mapping boundaries so each `cache::read` succeeds.
+    let mut overlays = Vec::with_capacity(merged.len());
+    for (start, end) in merged {
+        let size = end - start;
+        let Ok(mut bytes) = cache::vm(&c, c.preferred_base + start, size as usize) else {
+            // Fall back to page-by-page read if a span straddles an unmapped gap.
+            let mut cur_start = None;
+            let mut cur_bytes = Vec::new();
+            let mut off = start;
+            while off < end {
+                if let Ok(page) = cache::vm(&c, c.preferred_base + off, PAGE as usize) {
+                    if cur_start.is_none() {
+                        cur_start = Some(off);
+                    }
+                    cur_bytes.extend_from_slice(&page);
+                } else if let Some(cs) = cur_start.take() {
+                    rewrite_overlay(cs, &mut cur_bytes);
+                    overlays.push(super::elf_builder::CacheOverlayData {
+                        cache_offset: cs,
+                        bytes: std::mem::take(&mut cur_bytes),
+                    });
+                }
+                off += PAGE;
+            }
+            if let Some(cs) = cur_start {
+                rewrite_overlay(cs, &mut cur_bytes);
+                overlays.push(super::elf_builder::CacheOverlayData {
+                    cache_offset: cs,
+                    bytes: cur_bytes,
+                });
+            }
+            continue;
+        };
+        rewrite_overlay(start, &mut bytes);
+        overlays.push(super::elf_builder::CacheOverlayData {
+            cache_offset: start,
+            bytes,
+        });
+    }
+    Ok(overlays)
+}
+
+/// Collect unique `/System/Library/PrivateFrameworks/<Fw>.framework` directory
+/// paths referenced by `exec_path` in `full_cache_path`, ordered by BFS
+/// proximity (direct dependencies first, then depth-1, etc.) so app-specific
+/// PrivateFrameworks (`NotesShared`, `WeatherCore`, `PhotosUIPrivate`, etc.)
+/// are always prioritized ahead of deep transitive system frameworks.
+pub fn collect_app_framework_dirs(
+    exec_path: &Path,
+    full_cache_path: &Path,
+) -> Result<Vec<String>> {
+    let c = cache::load(full_cache_path)?;
+    let mut by_path: std::collections::HashMap<&str, u64> =
+        std::collections::HashMap::with_capacity(c.images.len());
+    for img in &c.images {
+        by_path.insert(img.path.as_str(), img.address);
+    }
+    let exec_bytes = super::read(exec_path)?;
+    let app_image = harmonios_runtime::macho::parse(&exec_bytes)?;
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut seen_dirs = BTreeSet::new();
+    let mut fw_dirs = Vec::new();
+    for dep in &app_image.dependencies {
+        if let Some(&addr) = by_path.get(dep.path.as_str()) {
+            queue.push_back((addr, 0u32));
+        }
+    }
+    while let Some((addr, depth)) = queue.pop_front() {
+        if !visited.insert(addr) {
+            continue;
+        }
+        let Ok(meta) = cache::image(&c, addr) else {
+            continue;
+        };
+        if let Some(img) = c.images.iter().find(|i| i.address == addr) {
+            if img.path.starts_with("/System/Library/PrivateFrameworks/") {
+                if let Some(idx) = img.path.find(".framework/") {
+                    let dir = img.path[..idx + ".framework".len()].to_string();
+                    if seen_dirs.insert(dir.clone()) {
+                        fw_dirs.push(dir);
+                    }
+                }
+            }
+        }
+        // Cap BFS depth at 3 so we include app-specific and immediate helper
+        // PrivateFrameworks without pulling in 1,100 unrelated OS frameworks.
+        if depth < 3 {
+            for dep in meta.dependencies.iter().chain(meta.reexports.iter()) {
+                if let Some(&dep_addr) = by_path.get(dep.as_str()) {
+                    if !visited.contains(&dep_addr) {
+                        queue.push_back((dep_addr, depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    Ok(fw_dirs)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

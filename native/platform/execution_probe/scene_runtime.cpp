@@ -430,6 +430,20 @@ static void *GuestAppGroupContainerURL(void *self, void *cmd, void *groupIdentif
     return groupUrl;
 }
 
+static bool GuestCreateDirectoryAtURL(void *self, void *sel, void *url, bool withIntermediates, void *attrs, void **errorOut)
+{
+    auto &session = CurrentSession();
+    if (!url) {
+        if (errorOut) *errorOut = nullptr;
+        return true;
+    }
+    const uint64_t origAddr = session.origCreateDirectoryAtURL.load(std::memory_order_acquire);
+    if (!origAddr) return false;
+    using OrigFn = bool (*)(void *, void *, void *, bool, void *, void **);
+    SyncCurrentGuestX18();
+    return reinterpret_cast<OrigFn>(origAddr)(self, sel, url, withIntermediates, attrs, errorOut);
+}
+
 bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &calls)
 {
     // Apps with App Groups (iSH, SideStore, Feather, Delta, UTM, LiveContainer)
@@ -446,6 +460,12 @@ bool InstallGuestAppGroupContainerFallback(GuestSceneCalls &calls)
     const auto getMethod = reinterpret_cast<GetMethod>(GuestObjcRuntimeSymbol("_class_getInstanceMethod"));
     const auto setImplementation = reinterpret_cast<SetImplementation>(GuestObjcRuntimeSymbol("_method_setImplementation"));
     if (!getMethod || !setImplementation) return false;
+    if (void *m = getMethod(fmClass, calls.selector("createDirectoryAtURL:withIntermediateDirectories:attributes:error:"))) {
+        SyncCurrentGuestX18();
+        void *orig = setImplementation(m, reinterpret_cast<void *>(GuestCreateDirectoryAtURL));
+        session.origCreateDirectoryAtURL.store(
+            hm_pac_strip_instruction(reinterpret_cast<uint64_t>(orig)), std::memory_order_release);
+    }
     if (void *m = getMethod(fmClass, calls.selector("containerURLForSecurityApplicationGroupIdentifier:"))) {
         SyncCurrentGuestX18();
         void *orig = setImplementation(m, reinterpret_cast<void *>(GuestAppGroupContainerURL));
