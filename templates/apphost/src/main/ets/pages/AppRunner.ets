@@ -390,6 +390,17 @@ struct HostWebViewItem {
     }
   }
 
+  private controllerAttached: boolean = false;
+
+  private flushPendingCommands(): void {
+    if (!this.controllerAttached || this.item.attached) return;
+    this.item.attached = true;
+    const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
+    for (const cmd of queued) {
+      this.onExecuteCommand(this.item, cmd);
+    }
+  }
+
   build() {
     Web({ src: 'about:blank', controller: this.item.controller })
       .position({ x: this.item.x, y: this.item.y })
@@ -417,11 +428,13 @@ struct HostWebViewItem {
         controller: this.item.controller
       })
       .onControllerAttached(() => {
-        this.item.attached = true;
-        const queued = this.item.pendingCommands.splice(0, this.item.pendingCommands.length);
-        for (const cmd of queued) {
-          this.onExecuteCommand(this.item, cmd);
-        }
+        this.controllerAttached = true;
+        // Defer flushing queued loadUrl/loadData until initial `about:blank`
+        // finishes in onPageEnd so ArkWeb's initial src load cannot overwrite
+        // a queued file:// or https:// navigation; fallback after 150ms.
+        setTimeout(() => {
+          this.flushPendingCommands();
+        }, 150);
       })
       .onPageBegin((event: OnPageBeginEvent) => {
         if (!this.item.hasLoaded) return;
@@ -431,6 +444,10 @@ struct HostWebViewItem {
         this.onPostEvent('didStart', this.item.id, 0, url, '', '', 0);
       })
       .onPageEnd((event: OnPageEndEvent) => {
+        if (!this.item.attached) {
+          this.flushPendingCommands();
+          return;
+        }
         if (!this.item.hasLoaded) return;
         const url = event.url || '';
         if (url === '' || url === 'about:blank') return;

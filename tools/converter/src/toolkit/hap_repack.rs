@@ -988,6 +988,15 @@ pub fn repack_guest_hap(
         out_zip.write_all(&splash_json).map_err(|e| e.to_string())?;
     }
 
+    let bundle_dir_stem = inspected
+        .executable
+        .trim()
+        .replace(|c: char| c.is_whitespace() || c == '/' || c == '\\', "_");
+    let bundle_directory = if bundle_dir_stem.is_empty() {
+        "App.app".to_string()
+    } else {
+        format!("{bundle_dir_stem}.app")
+    };
     let mut target_manifest = json!({
         "name": inspected.name,
         "bundleId": inspected.bundle_id,
@@ -996,7 +1005,7 @@ pub fn repack_guest_hap(
         "executable": inspected.executable,
         "version": inspected.version,
         "size": inspected.size_label,
-        "bundleDirectory": format!("{}.app", inspected.name),
+        "bundleDirectory": bundle_directory,
         "bundleFiles": bundle_files,
     });
     if icon_png.is_some() {
