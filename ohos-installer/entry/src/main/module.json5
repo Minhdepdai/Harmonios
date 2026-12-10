@@ -47,17 +47,20 @@
             "uris": [
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.ipa",
+                "utd": "fun.oboard.harmonios.installer.ipa",
+                "linkFeature": "FileOpen",
                 "maxFileSupported": 1
               },
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.tipa",
+                "utd": "fun.oboard.harmonios.installer.tipa",
+                "linkFeature": "FileOpen",
                 "maxFileSupported": 1
               },
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.deb",
+                "utd": "fun.oboard.harmonios.installer.deb",
+                "linkFeature": "FileOpen",
                 "maxFileSupported": 1
               }
             ]
@@ -69,17 +72,17 @@
             "uris": [
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.ipa",
+                "utd": "fun.oboard.harmonios.installer.ipa",
                 "maxFileSupported": 1
               },
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.tipa",
+                "utd": "fun.oboard.harmonios.installer.tipa",
                 "maxFileSupported": 1
               },
               {
                 "scheme": "file",
-                "utd": "fun.oboard.harmonios.deb",
+                "utd": "fun.oboard.harmonios.installer.deb",
                 "maxFileSupported": 1
               }
             ]

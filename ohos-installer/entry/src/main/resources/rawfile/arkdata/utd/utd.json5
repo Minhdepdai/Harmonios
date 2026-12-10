@@ -1,7 +1,7 @@
 {
   "UniformDataTypeDeclarations": [
     {
-      "TypeId": "fun.oboard.harmonios.ipa",
+      "TypeId": "fun.oboard.harmonios.installer.ipa",
       "BelongingToTypes": [
         "general.archive"
       ],
@@ -9,14 +9,13 @@
         ".ipa"
       ],
       "MIMETypes": [
-        "application/octet-stream",
         "application/x-ios-app"
       ],
       "Description": "iOS App Archive (.ipa)",
       "ReferenceURL": ""
     },
     {
-      "TypeId": "fun.oboard.harmonios.tipa",
+      "TypeId": "fun.oboard.harmonios.installer.tipa",
       "BelongingToTypes": [
         "general.archive"
       ],
@@ -24,14 +23,13 @@
         ".tipa"
       ],
       "MIMETypes": [
-        "application/octet-stream",
         "application/x-trollstore-ipa"
       ],
       "Description": "TrollStore iOS App Archive (.tipa)",
       "ReferenceURL": ""
     },
     {
-      "TypeId": "fun.oboard.harmonios.deb",
+      "TypeId": "fun.oboard.harmonios.installer.deb",
       "BelongingToTypes": [
         "general.archive"
       ],
