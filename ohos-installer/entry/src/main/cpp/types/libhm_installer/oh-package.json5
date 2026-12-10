@@ -1,0 +1,6 @@
+{
+  "name": "libhm_installer.so",
+  "types": "./Index.d.ts",
+  "version": "1.0.0",
+  "description": "Native Rust bridge for Harmonios On-Device Installer"
+}

@@ -1,0 +1,195 @@
+#include <napi/native_api.h>
+#include <hilog/log.h>
+#include <string>
+#include <vector>
+
+extern "C" {
+void hm_ohos_inst_free_str(char *ptr);
+char *hm_ohos_inst_init(const char *files_dir, const char *templates_dir);
+char *hm_ohos_inst_get_snapshot();
+char *hm_ohos_inst_connect_hdc(const char *addr);
+char *hm_ohos_inst_start_huawei_sign();
+char *hm_ohos_inst_cancel_huawei_sign();
+char *hm_ohos_inst_import_signing(
+    const char *p12,
+    const char *cer,
+    const char *p7b,
+    const char *password,
+    const char *alias);
+char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
+char *hm_ohos_inst_start_install_env();
+char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
+char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name);
+}
+
+namespace {
+
+std::string ReadStringArg(napi_env env, napi_value val) {
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok) {
+        return "";
+    }
+    std::string out(len, '\0');
+    if (len > 0) {
+        napi_get_value_string_utf8(env, val, &out[0], len + 1, &len);
+    }
+    return out;
+}
+
+napi_value TakeRustString(napi_env env, char *ptr) {
+    napi_value out = nullptr;
+    if (!ptr) {
+        napi_create_string_utf8(env, "{\"ok\":false,\"error\":\"null response\"}", NAPI_AUTO_LENGTH, &out);
+        return out;
+    }
+    napi_create_string_utf8(env, ptr, NAPI_AUTO_LENGTH, &out);
+    hm_ohos_inst_free_str(ptr);
+    return out;
+}
+
+napi_value NapiInit(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string filesDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string templatesDir = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    return TakeRustString(env, hm_ohos_inst_init(filesDir.c_str(), templatesDir.c_str()));
+}
+
+napi_value NapiGetSnapshot(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_get_snapshot());
+}
+
+struct ConnectWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string addr;
+    std::string result;
+};
+
+napi_value NapiConnectHdc(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    auto *ctx = new ConnectWork();
+    ctx->addr = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "hm_inst_connect_hdc", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env,
+        nullptr,
+        name,
+        [](napi_env, void *data) {
+            auto *w = static_cast<ConnectWork *>(data);
+            char *raw = hm_ohos_inst_connect_hdc(w->addr.c_str());
+            if (raw) {
+                w->result.assign(raw);
+                hm_ohos_inst_free_str(raw);
+            } else {
+                w->result = "{\"ok\":false,\"error\":\"null response\"}";
+            }
+        },
+        [](napi_env env, napi_status, void *data) {
+            auto *w = static_cast<ConnectWork *>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, w->result.c_str(), w->result.size(), &val);
+            napi_resolve_deferred(env, w->deferred, val);
+            napi_delete_async_work(env, w->work);
+            delete w;
+        },
+        ctx,
+        &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value NapiStartHuaweiSign(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_start_huawei_sign());
+}
+
+napi_value NapiCancelHuaweiSign(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_cancel_huawei_sign());
+}
+
+napi_value NapiImportSigning(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5] = {};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string p12 = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string cer = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    std::string p7b = argc >= 3 ? ReadStringArg(env, argv[2]) : "";
+    std::string pwd = argc >= 4 ? ReadStringArg(env, argv[3]) : "";
+    std::string alias = argc >= 5 ? ReadStringArg(env, argv[4]) : "debugKey";
+    return TakeRustString(
+        env,
+        hm_ohos_inst_import_signing(p12.c_str(), cer.c_str(), p7b.c_str(), pwd.c_str(), alias.c_str()));
+}
+
+napi_value NapiStartImportIpsw(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return TakeRustString(env, hm_ohos_inst_start_import_ipsw(path.c_str()));
+}
+
+napi_value NapiStartInstallEnv(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_start_install_env());
+}
+
+napi_value NapiStartInstallIpa(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string path = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    bool launch = true;
+    if (argc >= 2) {
+        napi_get_value_bool(env, argv[1], &launch);
+    }
+    return TakeRustString(env, hm_ohos_inst_start_install_ipa(path.c_str(), launch));
+}
+
+napi_value NapiLaunchApp(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string mod = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string abil = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    return TakeRustString(env, hm_ohos_inst_launch_app(mod.c_str(), abil.c_str()));
+}
+
+napi_value RegisterModule(napi_env env, napi_value exports) {
+    napi_property_descriptor desc[] = {
+        {"init", nullptr, NapiInit, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getSnapshot", nullptr, NapiGetSnapshot, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"connectHdc", nullptr, NapiConnectHdc, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startHuaweiSign", nullptr, NapiStartHuaweiSign, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelHuaweiSign", nullptr, NapiCancelHuaweiSign, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"importSigning", nullptr, NapiImportSigning, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startImportIpsw", nullptr, NapiStartImportIpsw, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startInstallEnv", nullptr, NapiStartInstallEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
+    };
+    napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
+    return exports;
+}
+
+napi_module gInstallerModule = {
+    1,
+    0,
+    nullptr,
+    RegisterModule,
+    "hm_installer",
+    nullptr,
+    {0},
+};
+
+} // namespace
+
+extern "C" __attribute__((constructor)) void RegisterHmInstallerModule(void) {
+    napi_module_register(&gInstallerModule);
+}

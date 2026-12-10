@@ -1,0 +1,1015 @@
+//! On-device HarmonyOS Installer engine (pure Rust).
+//!
+//! Combines:
+//! - `muka-hdc` (TCP-only embedded HDC client for local wireless debugging)
+//! - `harmonios-converter` (IPSW import, AOT ELF generation, zero-hvigor HAP/HSP repacking)
+//! - `hapsigner` (`native_sign.rs`) + Huawei AGC OAuth auto-signing (`huawei_sign.rs`)
+//!
+//! All long-running operations run on background worker threads and publish live
+//! progress/log snapshots via JSON so ArkTS UI never blocks.
+
+use harmonios_installer_core::huawei_sign::{self, HuaweiAuthStatus, HuaweiEndpoints};
+use harmonios_installer_core::native_sign::{
+    generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
+};
+use harmonios_converter::toolkit::hap_repack::{
+    inspect_p7b_profile, read_package_build_info, repack_guest_hap, repack_ioscache_hsp,
+    SigningMaterial,
+};
+use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DEFAULT_TARGET_BUNDLE: &str = "fun.oboard.harmonios";
+const DEFAULT_VERSION_CODE: u32 = 1000041;
+const MAX_LOGS: usize = 300;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    pub hdc_addr: String,
+    pub target_bundle: String,
+    pub keystore_file: String,
+    pub keystore_pwd: String,
+    pub key_alias: String,
+    pub key_pwd: String,
+    pub app_cert_file: String,
+    pub profile_file: String,
+    pub sign_alg: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledGuestItem {
+    pub name: String,
+    pub bundle_id: String,
+    pub module_name: String,
+    pub ability_name: String,
+    pub version: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStatus {
+    pub connected: bool,
+    pub addr: String,
+    pub model: String,
+    pub udid: String,
+    pub free_bytes: u64,
+    pub version_code: u32,
+    pub has_launcher: bool,
+    pub has_runtime: bool,
+    pub has_ioscache: bool,
+    pub installed_apps: Vec<InstalledGuestItem>,
+    pub last_error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobStatus {
+    pub running: bool,
+    pub kind: String,
+    pub stage: String,
+    pub progress: u8,
+    pub done: bool,
+    pub ok: bool,
+    pub error: String,
+    pub logs: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerSnapshot {
+    pub initialized: bool,
+    pub target_bundle: String,
+    pub device: DeviceStatus,
+    pub signing_ready: bool,
+    pub signing_summary: String,
+    pub huawei_auth: HuaweiAuthStatus,
+    pub pending_auth_url: String,
+    pub ioscache_so_ready: bool,
+    pub data_pack_ready: bool,
+    pub templates_ready: bool,
+    pub job: JobStatus,
+}
+
+struct JobInner {
+    running: bool,
+    kind: String,
+    stage: String,
+    progress: u8,
+    done: bool,
+    ok: bool,
+    error: String,
+    logs: VecDeque<String>,
+}
+
+impl Default for JobInner {
+    fn default() -> Self {
+        Self {
+            running: false,
+            kind: String::new(),
+            stage: String::new(),
+            progress: 0,
+            done: false,
+            ok: false,
+            error: String::new(),
+            logs: VecDeque::new(),
+        }
+    }
+}
+
+pub struct OhosInstallerEngine {
+    files_dir: PathBuf,
+    templates_dir: PathBuf,
+    persisted: Mutex<PersistedState>,
+    device: Mutex<DeviceStatus>,
+    job: Mutex<JobInner>,
+    pending_auth_url: Mutex<String>,
+    huawei_cancel: Arc<AtomicBool>,
+}
+
+static ENGINE: OnceLock<Arc<OhosInstallerEngine>> = OnceLock::new();
+
+impl OhosInstallerEngine {
+    pub fn init(files_dir: PathBuf, templates_dir: PathBuf) -> Result<Arc<Self>, String> {
+        fs::create_dir_all(&files_dir).map_err(|e| format!("create files_dir failed: {e}"))?;
+        let key_dir = files_dir.join(".harmony");
+        fs::create_dir_all(&key_dir).ok();
+        // Pre-configure embedded HDC key directory inside app sandbox
+        let _ = muka_hdc::EmbeddedHdc::global(Some(key_dir));
+
+        let state_path = files_dir.join("installer-state.json");
+        let mut persisted: PersistedState = fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if persisted.target_bundle.trim().is_empty() {
+            persisted.target_bundle = DEFAULT_TARGET_BUNDLE.to_string();
+        }
+        if persisted.sign_alg.trim().is_empty() {
+            persisted.sign_alg = "SHA256withECDSA".to_string();
+        }
+        if persisted.key_alias.trim().is_empty() {
+            persisted.key_alias = "debugKey".to_string();
+        }
+
+        let initial_addr = persisted.hdc_addr.clone();
+        let engine = Arc::new(Self {
+            files_dir,
+            templates_dir,
+            persisted: Mutex::new(persisted),
+            device: Mutex::new(DeviceStatus {
+                addr: initial_addr,
+                ..Default::default()
+            }),
+            job: Mutex::new(JobInner::default()),
+            pending_auth_url: Mutex::new(String::new()),
+            huawei_cancel: Arc::new(AtomicBool::new(false)),
+        });
+        let _ = ENGINE.set(engine.clone());
+        Ok(ENGINE.get().cloned().unwrap_or(engine))
+    }
+
+    pub fn get() -> Result<Arc<Self>, String> {
+        ENGINE
+            .get()
+            .cloned()
+            .ok_or_else(|| "Installer engine not initialized".to_string())
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.files_dir.join("installer-state.json")
+    }
+
+    fn token_cache_path(&self) -> PathBuf {
+        self.signing_dir().join("huawei-auth.json")
+    }
+
+    fn signing_dir(&self) -> PathBuf {
+        self.files_dir.join("signing")
+    }
+
+    fn sysroot_dir(&self) -> PathBuf {
+        self.files_dir.join("sysroot")
+    }
+
+    fn work_dir(&self) -> PathBuf {
+        self.files_dir.join("work")
+    }
+
+    fn save_persisted(&self) {
+        if let Ok(guard) = self.persisted.lock() {
+            if let Ok(json) = serde_json::to_string_pretty(&*guard) {
+                let _ = fs::write(self.state_path(), json);
+            }
+        }
+    }
+
+    fn target_bundle(&self) -> String {
+        self.persisted
+            .lock()
+            .map(|p| {
+                if p.target_bundle.trim().is_empty() {
+                    DEFAULT_TARGET_BUNDLE.to_string()
+                } else {
+                    p.target_bundle.clone()
+                }
+            })
+            .unwrap_or_else(|_| DEFAULT_TARGET_BUNDLE.to_string())
+    }
+
+    fn signing_material(&self) -> Result<SigningMaterial, String> {
+        let p = self.persisted.lock().map_err(|e| e.to_string())?;
+        if p.keystore_file.is_empty() || p.app_cert_file.is_empty() || p.profile_file.is_empty() {
+            return Err("签名凭证未配置，请先登录华为账号自动签名或导入证书".into());
+        }
+        if !Path::new(&p.keystore_file).is_file()
+            || !Path::new(&p.app_cert_file).is_file()
+            || !Path::new(&p.profile_file).is_file()
+        {
+            return Err("签名凭证文件缺失，请重新生成或导入".into());
+        }
+        Ok(SigningMaterial {
+            keystore_file: p.keystore_file.clone(),
+            keystore_pwd: p.keystore_pwd.clone(),
+            key_alias: p.key_alias.clone(),
+            key_pwd: if p.key_pwd.is_empty() {
+                p.keystore_pwd.clone()
+            } else {
+                p.key_pwd.clone()
+            },
+            app_cert_file: p.app_cert_file.clone(),
+            profile_file: p.profile_file.clone(),
+            sign_alg: if p.sign_alg.is_empty() {
+                "SHA256withECDSA".to_string()
+            } else {
+                p.sign_alg.clone()
+            },
+            compatible_version: 12,
+        })
+    }
+
+    fn run_hdc(&self, target: Option<&str>, args: &[&str]) -> Result<String, String> {
+        let hdc = muka_hdc::EmbeddedHdc::global(Some(self.files_dir.join(".harmony")))?;
+        let out = hdc.run(target, args)?;
+        let trimmed = out.trim();
+        if trimmed.starts_with("[Fail]") {
+            return Err(trimmed.to_string());
+        }
+        Ok(out)
+    }
+
+    fn push_log(&self, line: impl Into<String>) {
+        if let Ok(mut job) = self.job.lock() {
+            if job.logs.len() >= MAX_LOGS {
+                job.logs.pop_front();
+            }
+            job.logs.push_back(line.into());
+        }
+    }
+
+    fn set_progress(&self, progress: u8, stage: impl Into<String>) {
+        let s = stage.into();
+        if let Ok(mut job) = self.job.lock() {
+            job.progress = progress.min(100);
+            job.stage = s.clone();
+            if job.logs.len() >= MAX_LOGS {
+                job.logs.pop_front();
+            }
+            job.logs.push_back(format!("[{progress}%] {s}"));
+        }
+    }
+
+    fn begin_job(&self, kind: &str, stage: &str) -> Result<(), String> {
+        let mut job = self.job.lock().map_err(|e| e.to_string())?;
+        if job.running {
+            return Err(format!("已有任务正在运行: {}", job.kind));
+        }
+        job.running = true;
+        job.kind = kind.to_string();
+        job.stage = stage.to_string();
+        job.progress = 1;
+        job.done = false;
+        job.ok = false;
+        job.error.clear();
+        job.logs.clear();
+        job.logs.push_back(format!("[1%] {stage}"));
+        Ok(())
+    }
+
+    fn finish_job(&self, res: Result<String, String>) {
+        if let Ok(mut job) = self.job.lock() {
+            job.running = false;
+            job.done = true;
+            match res {
+                Ok(msg) => {
+                    job.ok = true;
+                    job.progress = 100;
+                    job.stage = msg.clone();
+                    job.logs.push_back(format!("[100%] {msg}"));
+                }
+                Err(err) => {
+                    job.ok = false;
+                    job.error = err.clone();
+                    job.stage = format!("失败: {err}");
+                    job.logs.push_back(format!("[ERROR] {err}"));
+                }
+            }
+        }
+    }
+
+    /// Connect to local/wireless HarmonyOS `hdcd` (e.g. `127.0.0.1:37269` or `10.0.0.140:37269`)
+    /// and probe device model, UDID, free space, and installed Harmonios modules.
+    pub fn connect_device(&self, raw_addr: &str) -> Result<DeviceStatus, String> {
+        let addr = raw_addr.trim();
+        if addr.is_empty() {
+            return Err("请输入无线调试地址，例如 127.0.0.1:端口号".into());
+        }
+        let conn_out = self.run_hdc(None, &["tconn", addr]).map_err(|e| {
+            let msg = format!("连接无线调试 {addr} 失败: {e}");
+            if let Ok(mut d) = self.device.lock() {
+                d.connected = false;
+                d.addr = addr.to_string();
+                d.last_error = msg.clone();
+            }
+            msg
+        })?;
+        if conn_out.contains("[Fail]") {
+            let msg = format!("连接无线调试 {addr} 失败: {}", conn_out.trim());
+            if let Ok(mut d) = self.device.lock() {
+                d.connected = false;
+                d.addr = addr.to_string();
+                d.last_error = msg.clone();
+            }
+            return Err(msg);
+        }
+
+        if let Ok(mut p) = self.persisted.lock() {
+            p.hdc_addr = addr.to_string();
+        }
+        self.save_persisted();
+
+        self.refresh_device(addr)
+    }
+
+    pub fn refresh_device(&self, addr: &str) -> Result<DeviceStatus, String> {
+        let model = self
+            .run_hdc(Some(addr), &["shell", "param", "get", "const.product.model"])
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let udid_raw = self
+            .run_hdc(Some(addr), &["shell", "bm", "get", "-u"])
+            .unwrap_or_default();
+        let udid = udid_raw
+            .lines()
+            .map(str::trim)
+            .find(|l| l.len() >= 32 && l.chars().all(|c| c.is_ascii_hexdigit()))
+            .unwrap_or("")
+            .to_string();
+
+        if model.is_empty() && udid.is_empty() {
+            let msg = "已连上端口但未通过调试授权，请在手机弹出的「允许无线调试」窗口点允许后重试".to_string();
+            if let Ok(mut d) = self.device.lock() {
+                d.connected = false;
+                d.addr = addr.to_string();
+                d.last_error = msg.clone();
+            }
+            return Err(msg);
+        }
+
+        let free_bytes = self
+            .run_hdc(Some(addr), &["shell", "df -k /data"])
+            .ok()
+            .and_then(|out| parse_df_k_avail(&out))
+            .unwrap_or(0);
+
+        let bundle = self.target_bundle();
+        let dump = self
+            .run_hdc(Some(addr), &["shell", "bm", "dump", "-n", &bundle])
+            .unwrap_or_default();
+        let (version_code, has_launcher, has_runtime, has_ioscache, installed_apps) =
+            parse_bm_dump(&dump);
+
+        let status = DeviceStatus {
+            connected: true,
+            addr: addr.to_string(),
+            model,
+            udid,
+            free_bytes,
+            version_code,
+            has_launcher,
+            has_runtime,
+            has_ioscache,
+            installed_apps,
+            last_error: String::new(),
+        };
+        if let Ok(mut d) = self.device.lock() {
+            *d = status.clone();
+        }
+        Ok(status)
+    }
+
+    pub fn get_snapshot(&self) -> InstallerSnapshot {
+        let device = self.device.lock().map(|d| d.clone()).unwrap_or_default();
+        let target_bundle = self.target_bundle();
+        let (signing_ready, signing_summary) = match self.signing_material() {
+            Ok(m) => {
+                let detail = inspect_p7b_profile(Path::new(&m.profile_file), None)
+                    .map(|p| format!("{} · {}", p.bundle_name, p.profile_type))
+                    .unwrap_or_else(|_| "证书与 Profile 已就绪".into());
+                (true, detail)
+            }
+            Err(e) => (false, e),
+        };
+        let huawei_auth = huawei_sign::auth_status_from_cache(&self.token_cache_path());
+        let pending_auth_url = self
+            .pending_auth_url
+            .lock()
+            .map(|u| u.clone())
+            .unwrap_or_default();
+
+        let sysroot = self.sysroot_dir();
+        let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file();
+        let data_pack_ready = sysroot.join("cache-data.pack").is_file();
+        let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
+            && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
+            && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
+            && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
+
+        let job = self
+            .job
+            .lock()
+            .map(|j| JobStatus {
+                running: j.running,
+                kind: j.kind.clone(),
+                stage: j.stage.clone(),
+                progress: j.progress,
+                done: j.done,
+                ok: j.ok,
+                error: j.error.clone(),
+                logs: j.logs.iter().cloned().collect(),
+            })
+            .unwrap_or_default();
+
+        InstallerSnapshot {
+            initialized: true,
+            target_bundle,
+            device,
+            signing_ready,
+            signing_summary,
+            huawei_auth,
+            pending_auth_url,
+            ioscache_so_ready,
+            data_pack_ready,
+            templates_ready,
+            job,
+        }
+    }
+
+    pub fn import_signing_files(
+        &self,
+        p12_src: &str,
+        cer_src: &str,
+        p7b_src: &str,
+        password: &str,
+        alias: &str,
+    ) -> Result<String, String> {
+        let dir = self.signing_dir();
+        fs::create_dir_all(&dir).map_err(|e| format!("create signing dir failed: {e}"))?;
+        let p12_dst = dir.join("imported.p12");
+        let cer_dst = dir.join("imported.cer");
+        let p7b_dst = dir.join("imported.p7b");
+        fs::copy(p12_src, &p12_dst).map_err(|e| format!("copy .p12 failed: {e}"))?;
+        fs::copy(cer_src, &cer_dst).map_err(|e| format!("copy .cer failed: {e}"))?;
+        fs::copy(p7b_src, &p7b_dst).map_err(|e| format!("copy .p7b failed: {e}"))?;
+
+        let resolved_alias = if alias.trim().is_empty() {
+            "debugKey"
+        } else {
+            alias.trim()
+        };
+        verify_keystore_matches_cert(&p12_dst, password, resolved_alias, password, &cer_dst)?;
+        let prof = inspect_p7b_profile(&p7b_dst, None)?;
+
+        {
+            let mut p = self.persisted.lock().map_err(|e| e.to_string())?;
+            p.keystore_file = p12_dst.to_string_lossy().to_string();
+            p.keystore_pwd = password.to_string();
+            p.key_alias = resolved_alias.to_string();
+            p.key_pwd = password.to_string();
+            p.app_cert_file = cer_dst.to_string_lossy().to_string();
+            p.profile_file = p7b_dst.to_string_lossy().to_string();
+            if !prof.bundle_name.is_empty() {
+                p.target_bundle = prof.bundle_name.clone();
+            }
+        }
+        self.save_persisted();
+        Ok(format!("签名凭证导入成功 ({})", prof.bundle_name))
+    }
+
+    pub fn start_huawei_auto_sign(self: &Arc<Self>) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected || dev.udid.is_empty() {
+            return Err("请先连接本机无线调试以获取设备 UDID".into());
+        }
+        self.begin_job("huawei-sign", "正在启动华为开发者自动签名...")?;
+        self.huawei_cancel.store(false, Ordering::SeqCst);
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.run_huawei_auto_sign_inner(&dev.udid, &dev.model);
+            if let Ok(mut u) = engine.pending_auth_url.lock() {
+                u.clear();
+            }
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    pub fn cancel_huawei_auth(&self) {
+        self.huawei_cancel.store(true, Ordering::SeqCst);
+        if let Ok(mut u) = self.pending_auth_url.lock() {
+            u.clear();
+        }
+    }
+
+    fn run_huawei_auto_sign_inner(&self, udid: &str, _model: &str) -> Result<String, String> {
+        let signing_dir = self.signing_dir();
+        fs::create_dir_all(&signing_dir).map_err(|e| e.to_string())?;
+        let bundle = self.target_bundle();
+        let endpoints = HuaweiEndpoints::production();
+
+        let p12_path = signing_dir.join("harmonios_debug.p12");
+        let csr_path = signing_dir.join("harmonios_debug.csr");
+        let key_alias = "debugKey";
+        let key_pwd = "harmonios123456";
+        let subject = "C=CN,O=Harmonios,OU=Debug,CN=Harmonios On-Device Debug";
+
+        let pending_url = &self.pending_auth_url;
+        let p12_for_csr = p12_path.clone();
+        let csr_for_csr = csr_path.clone();
+        let res = huawei_sign::execute_huawei_auto_sign(
+            &endpoints,
+            &signing_dir,
+            udid,
+            &bundle,
+            false,
+            Duration::from_secs(300),
+            &self.huawei_cancel,
+            |url| {
+                if let Ok(mut guard) = pending_url.lock() {
+                    *guard = url.to_string();
+                }
+                self.push_log(format!("请在打开的华为账号页面完成登录授权: {url}"));
+                Ok(())
+            },
+            || {
+                generate_keystore_and_csr(&p12_for_csr, &csr_for_csr, key_alias, key_pwd, subject)?;
+                fs::read_to_string(&csr_for_csr).map_err(|e| format!("读取 CSR 失败: {e}"))
+            },
+            |msg, pct| {
+                self.set_progress(pct, msg);
+            },
+        )?;
+
+        {
+            let mut p = self.persisted.lock().map_err(|e| e.to_string())?;
+            p.keystore_file = p12_path.to_string_lossy().to_string();
+            p.keystore_pwd = key_pwd.to_string();
+            p.key_alias = key_alias.to_string();
+            p.key_pwd = key_pwd.to_string();
+            p.app_cert_file = res.cer_path.to_string_lossy().to_string();
+            p.profile_file = res.p7b_path.to_string_lossy().to_string();
+            p.sign_alg = "SHA256withECDSA".to_string();
+        }
+        self.save_persisted();
+        Ok(format!("华为账号自动签名完成 ({})", res.user_name))
+    }
+
+    pub fn start_import_ipsw_and_install_env(
+        self: &Arc<Self>,
+        ipsw_path: String,
+    ) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接本机无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        self.begin_job("ipsw-env", "正在准备导入 iOS 固件 (.ipsw)...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.run_import_ipsw_and_install_env_inner(&dev.addr, Path::new(&ipsw_path));
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    pub fn start_install_env_only(self: &Arc<Self>) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接本机无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        if !self.sysroot_dir().join("libhm_ioscache.so").is_file() {
+            return Err("尚未生成 libhm_ioscache.so，请先导入 iOS 固件 (.ipsw)".into());
+        }
+        self.begin_job("install-env", "正在打包并签名 Harmonios 运行环境...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.install_base_environment(&dev.addr);
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn run_import_ipsw_and_install_env_inner(
+        self: &Arc<Self>,
+        addr: &str,
+        ipsw_path: &Path,
+    ) -> Result<String, String> {
+        struct ProgressHookGuard;
+        impl Drop for ProgressHookGuard {
+            fn drop(&mut self) {
+                set_progress_hook(None);
+            }
+        }
+
+        let sysroot = self.sysroot_dir();
+        self.set_progress(5, "正在解析并解密 IPSW（生成系统缓存与字体资源）...");
+        let engine_for_cb = Arc::clone(self);
+        set_progress_hook(Some(Arc::new(move |pct, msg| {
+            // Map import_ipsw_to_sysroot's 0..=100 into overall 5..=70.
+            let mapped = 5u8.saturating_add(((pct.min(100) * 65) / 100) as u8);
+            engine_for_cb.set_progress(mapped, msg);
+        })));
+        let _guard = ProgressHookGuard;
+        import_ipsw_to_sysroot(ipsw_path, &sysroot)?;
+        drop(_guard);
+        self.set_progress(70, "IPSW 解密与资源构建完成，开始打包并签名运行环境...");
+        self.install_base_environment(addr)
+    }
+
+    fn install_base_environment(&self, addr: &str) -> Result<String, String> {
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        let work = self.work_dir().join("env");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+
+        let cache_so = sysroot.join("libhm_ioscache.so");
+        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
+        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
+        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
+        for p in [&tmpl_ioscache, &tmpl_runtime, &tmpl_entry] {
+            if !p.is_file() {
+                return Err(format!("缺少内置运行时模板: {}", p.display()));
+            }
+        }
+
+        let target_version_code = read_package_build_info(&tmpl_runtime)
+            .ok()
+            .map(|info| info.version_code)
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                read_package_build_info(&tmpl_entry)
+                    .ok()
+                    .map(|info| info.version_code)
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or(DEFAULT_VERSION_CODE);
+
+        // 1. Repack ioscache HSP
+        self.set_progress(72, "正在打包 ioscache.hsp...");
+        let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
+        repack_ioscache_hsp(
+            &tmpl_ioscache,
+            &cache_so,
+            &bundle,
+            target_version_code,
+            &ioscache_unsigned,
+        )?;
+
+        // 2. Sign ioscache, hmruntime, harmonios with the SAME signing material
+        let ioscache_signed = work.join("ioscache-signed.hsp");
+        let runtime_signed = work.join("hmruntime-signed.hsp");
+        let entry_signed = work.join("harmonios-signed.hap");
+
+        self.set_progress(78, "正在签名 ioscache.hsp...");
+        sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
+        let _ = fs::remove_file(&ioscache_unsigned);
+
+        self.set_progress(83, "正在签名 hmruntime.hsp...");
+        sign_hap_native(&signing, &tmpl_runtime, &runtime_signed)?;
+
+        self.set_progress(86, "正在签名 harmonios.hap...");
+        sign_hap_native(&signing, &tmpl_entry, &entry_signed)?;
+
+        // 3. Install via embedded muka_hdc in dependency order: ioscache -> hmruntime -> harmonios
+        for (pct, label, path) in [
+            (88u8, "ioscache.hsp", &ioscache_signed),
+            (92u8, "hmruntime.hsp", &runtime_signed),
+            (94u8, "harmonios.hap", &entry_signed),
+        ] {
+            self.set_progress(pct, format!("正在通过本机无线调试安装 {label}..."));
+            let pstr = path.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+            self.push_log(format!("install {label}: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("安装 {label} 失败: {}", out.trim()));
+            }
+        }
+
+        // 4. Wake sandbox once so `shell -b` / `file send -b` works, then push sysroot resources
+        self.set_progress(96, "正在初始化运行环境沙箱并同步 cache-data.pack / 字体...");
+        let _ = self.run_hdc(
+            Some(addr),
+            &["shell", "aa", "start", "-a", "HarmoniosAbility", "-b", &bundle],
+        );
+        std::thread::sleep(Duration::from_millis(1200));
+
+        self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
+        let _ = self.refresh_device(addr);
+        Ok("Harmonios 运行环境（ioscache + hmruntime + 主程序）安装完成".into())
+    }
+
+    fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        for name in ["cache-data.pack", "cache-info.json"] {
+            let p = sysroot.join(name);
+            if p.is_file() {
+                files.push((p, format!("data/storage/el2/base/files/sysroot/{name}")));
+            }
+        }
+        let sys_dir = sysroot.join("System");
+        if sys_dir.is_dir() {
+            collect_files_recursive(&sys_dir, sysroot, &mut files);
+        }
+        for usr_sub in ["usr/lib", "usr/share/icu", "usr/share/locale", "usr/share/langid"] {
+            let sub_dir = sysroot.join(usr_sub);
+            if sub_dir.is_dir() {
+                collect_files_recursive(&sub_dir, sysroot, &mut files);
+            }
+        }
+        for tz in [
+            "usr/share/zoneinfo.default/UTC",
+            "usr/share/zoneinfo.default/PRC",
+            "usr/share/zoneinfo.default/Asia/Shanghai",
+        ] {
+            let p = sysroot.join(tz);
+            if p.is_file() {
+                files.push((p, format!("data/storage/el2/base/files/sysroot/{tz}")));
+            }
+        }
+
+        let total = files.len().max(1);
+        for (idx, (local, remote)) in files.into_iter().enumerate() {
+            if idx % 10 == 0 || idx + 1 == total {
+                let pct = 96u8.saturating_add(((idx * 3) / total) as u8).min(99);
+                let leaf = local
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file");
+                self.set_progress(pct, format!("正在同步系统资源 ({}/{total}): {leaf}", idx + 1));
+            }
+            if let Some(parent) = Path::new(&remote).parent() {
+                let pstr = parent.to_string_lossy().to_string();
+                let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, "mkdir", "-p", &pstr]);
+            }
+            let lstr = local.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, &remote])?;
+            if out.contains("[Fail]") {
+                return Err(format!("推送 {remote} 失败: {}", out.trim()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn start_install_ipa(
+        self: &Arc<Self>,
+        ipa_path: String,
+        launch: bool,
+    ) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接本机无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
+        if !cache_so.is_file() {
+            return Err("本地缺少 libhm_ioscache.so，请先完成步骤 3（导入 IPSW）".into());
+        }
+        self.begin_job("install-ipa", "正在准备安装包...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.run_install_ipa_inner(&dev.addr, Path::new(&ipa_path), launch);
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn run_install_ipa_inner(
+        &self,
+        addr: &str,
+        ipa_path: &Path,
+        launch: bool,
+    ) -> Result<String, String> {
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let sysroot = self.sysroot_dir();
+        let cache_so = sysroot.join("libhm_ioscache.so");
+        let tmpl_guest = self.templates_dir.join("guest-shell-unsigned.hap");
+        if !tmpl_guest.is_file() {
+            return Err(format!("缺少内置 Guest 模板: {}", tmpl_guest.display()));
+        }
+
+        // Point harmonios-converter's cache loader at on-device sysroot metadata
+        let cache_info = sysroot.join("cache-info.json");
+        let data_pack = sysroot.join("cache-data.pack");
+        if cache_info.is_file() {
+            std::env::set_var("HM_CACHE_INFO", &cache_info);
+        }
+        if data_pack.is_file() {
+            std::env::set_var("HM_CACHE_DATA_PACK", &data_pack);
+        }
+
+        let version_code = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| d.version_code)
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_VERSION_CODE);
+
+        let work = self.work_dir().join("ipa");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let unsigned_hap = work.join(format!("guest-{ts}-unsigned.hap"));
+        let signed_hap = work.join(format!("guest-{ts}-signed.hap"));
+
+        self.set_progress(15, "正在转换并打包应用...");
+        let repacked = repack_guest_hap(
+            &tmpl_guest,
+            ipa_path,
+            &cache_so,
+            &bundle,
+            version_code,
+            &unsigned_hap,
+        )?;
+
+        self.set_progress(65, format!("正在签名 {}...", repacked.app_name));
+        sign_hap_native(&signing, &unsigned_hap, &signed_hap)?;
+        let _ = fs::remove_file(&unsigned_hap);
+
+        self.set_progress(82, "正在安装到设备...");
+        let pstr = signed_hap.to_string_lossy().to_string();
+        let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
+        let _ = fs::remove_file(&signed_hap);
+        self.push_log(format!("install guest: {}", out.trim()));
+        if !out.to_ascii_lowercase().contains("install bundle successfully") {
+            return Err(format!("安装 {} 失败: {}", repacked.app_name, out.trim()));
+        }
+
+        let _ = self.refresh_device(addr);
+        if launch {
+            self.set_progress(95, format!("正在启动 {}...", repacked.app_name));
+            let _ = self.run_hdc(
+                Some(addr),
+                &[
+                    "shell",
+                    "aa",
+                    "start",
+                    "-b",
+                    &bundle,
+                    "-m",
+                    &repacked.module_name,
+                    "-a",
+                    &repacked.ability_name,
+                ],
+            );
+        }
+        Ok(format!("{} 安装成功", repacked.app_name))
+    }
+
+    pub fn launch_app(
+        &self,
+        module_name: &str,
+        ability_name: &str,
+    ) -> Result<String, String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("无线调试未连接".into());
+        }
+        let bundle = self.target_bundle();
+        let mut args = vec!["shell", "aa", "start", "-b", &bundle];
+        if !module_name.is_empty() {
+            args.push("-m");
+            args.push(module_name);
+        }
+        args.push("-a");
+        args.push(if ability_name.is_empty() {
+            "HarmoniosAbility"
+        } else {
+            ability_name
+        });
+        self.run_hdc(Some(&dev.addr), &args)
+    }
+}
+
+fn collect_files_recursive(dir: &Path, sysroot: &Path, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files_recursive(&path, sysroot, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(sysroot) {
+                let remote = format!(
+                    "data/storage/el2/base/files/sysroot/{}",
+                    rel.to_string_lossy().replace('\\', "/")
+                );
+                out.push((path, remote));
+            }
+        }
+    }
+}
+
+fn parse_df_k_avail(out: &str) -> Option<u64> {
+    for line in out.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 {
+            if let Ok(kb) = cols[3].parse::<u64>() {
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+    }
+    None
+}
+
+fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>) {
+    let start = match dump.find('{') {
+        Some(idx) => idx,
+        None => return (0, false, false, false, Vec::new()),
+    };
+    let Ok(root) = serde_json::from_str::<Value>(&dump[start..]) else {
+        return (0, false, false, false, Vec::new());
+    };
+    let version_code = root
+        .get("versionCode")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            root.get("applicationInfo")
+                .and_then(|a| a.get("versionCode"))
+                .and_then(|v| v.as_u64())
+        })
+        .unwrap_or(0) as u32;
+    let mut has_launcher = false;
+    let mut has_runtime = false;
+    let mut has_ioscache = false;
+    let mut apps = Vec::new();
+
+    if let Some(modules) = root.get("hapModuleInfos").and_then(|v| v.as_array()) {
+        for m in modules {
+            let name = m.get("moduleName").and_then(|v| v.as_str()).unwrap_or("");
+            match name {
+                "harmonios" => has_launcher = true,
+                "hmruntime" => has_runtime = true,
+                "ioscache" => has_ioscache = true,
+                _ => {}
+            }
+            if let Some(metas) = m.get("metadata").and_then(|v| v.as_array()) {
+                for meta in metas {
+                    if meta.get("name").and_then(|v| v.as_str()) == Some("harmonios.guest") {
+                        if let Some(val_str) = meta.get("value").and_then(|v| v.as_str()) {
+                            if let Ok(g) = serde_json::from_str::<Value>(val_str) {
+                                apps.push(InstalledGuestItem {
+                                    name: g["name"].as_str().unwrap_or(name).to_string(),
+                                    bundle_id: g["bundleId"].as_str().unwrap_or("").to_string(),
+                                    module_name: g["moduleName"].as_str().unwrap_or(name).to_string(),
+                                    ability_name: g["abilityName"].as_str().unwrap_or("").to_string(),
+                                    version: g["version"].as_str().unwrap_or("1.0").to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (version_code, has_launcher, has_runtime, has_ioscache, apps)
+}

@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "1.0.0",
+  "description": "Harmonios On-Device Installer Entry",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libhm_installer.so": "file:./src/main/cpp/types/libhm_installer"
+  }
+}

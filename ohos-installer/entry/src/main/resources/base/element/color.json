@@ -1,0 +1,32 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#F4F6FA"
+    },
+    {
+      "name": "page_background",
+      "value": "#F4F6FA"
+    },
+    {
+      "name": "card_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "inset_background",
+      "value": "#EEF1F6"
+    },
+    {
+      "name": "text_primary",
+      "value": "#111827"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#5B6475"
+    },
+    {
+      "name": "border_subtle",
+      "value": "#E5E7EB"
+    }
+  ]
+}

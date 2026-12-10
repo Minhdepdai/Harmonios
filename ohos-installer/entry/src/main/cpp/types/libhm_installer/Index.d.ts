@@ -1,0 +1,10 @@
+export const init: (filesDir: string, templatesDir: string) => string;
+export const getSnapshot: () => string;
+export const connectHdc: (addr: string) => Promise<string>;
+export const startHuaweiSign: () => string;
+export const cancelHuaweiSign: () => string;
+export const importSigning: (p12: string, cer: string, p7b: string, password: string, alias: string) => string;
+export const startImportIpsw: (ipswPath: string) => string;
+export const startInstallEnv: () => string;
+export const startInstallIpa: (ipaPath: string, launch: boolean) => string;
+export const launchApp: (moduleName: string, abilityName: string) => string;

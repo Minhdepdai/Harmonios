@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Harmonios On-Device Installer"
+    },
+    {
+      "name": "InstallerAbility_desc",
+      "value": "Install Harmonios runtime and iOS IPA packages on-device"
+    },
+    {
+      "name": "InstallerAbility_label",
+      "value": "果易通安装器"
+    }
+  ]
+}
