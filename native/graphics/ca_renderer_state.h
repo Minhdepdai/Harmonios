@@ -193,6 +193,14 @@ struct RendererSessionState {
     std::mutex metalLayerMutex;
     std::unordered_map<void *, MetalDrawableEntry> metalDrawables;
     std::unordered_map<void *, PendingMetalLayerFrame> pendingMetalFrames;
+    struct MetalLayerTexturePool {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t pixelFormat = 0;
+        void *textures[3] {nullptr, nullptr, nullptr};
+        uint32_t nextIndex = 0;
+    };
+    std::unordered_map<void *, MetalLayerTexturePool> metalTexturePools;
     void *metalDrawableClass = nullptr;
     bool metalLayerBridgeReady = false;
     std::atomic<uint64_t> metalDrawableIdSeq {0};

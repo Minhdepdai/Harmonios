@@ -51,6 +51,7 @@
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
 #include "harmony_surface.h"
+namespace hm::probe::kits { void PumpAudioUnits(); }
 
 #if __has_include(<hilog/log.h>) || defined(__ANDROID__)
 #include "hm_log.h"
@@ -4812,6 +4813,7 @@ void PresentMetalDrawable(void *drawable)
             }
             if (directOk) {
                 clock_gettime(CLOCK_MONOTONIC, &t1);
+                hm::probe::kits::PumpAudioUnits();
                 const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;
                 const uint64_t t1Ns = uint64_t(t1.tv_sec) * 1000000000ULL + t1.tv_nsec;
                 hm::probe::CurrentSession().lastMetalDirectPresentNs.store(
@@ -5029,28 +5031,77 @@ void *HookMetalLayerNextDrawable(void *self, void *)
     }
     if (!device) return nullptr;
 
-    void *descCls = GetClass("MTLTextureDescriptor");
-    void *desc = nullptr;
-    if (descCls) {
-        using MakeDesc = void *(*)(void *, void *, uint64_t, uint64_t, uint64_t, bool);
-        if (void *imp = Lookup(descCls, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")) {
-            desc = reinterpret_cast<MakeDesc>(imp)(descCls,
-                Selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
-                pixelFormat, w, h, false);
+    // Reuse a triple-buffered MTLTexture pool per (layer, w, h, pixelFormat)
+    // to avoid per-frame 14+ MB VkImage/vkAllocateMemory/vkFreeMemory stalls.
+    void *texture = nullptr;
+    std::vector<void *> stalePoolTextures;
+    uint32_t poolSlot = 0;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        auto &pool = Renderer().metalTexturePools[self];
+        if (pool.width != w || pool.height != h || pool.pixelFormat != pixelFormat) {
+            for (void *&t : pool.textures) {
+                if (t) {
+                    stalePoolTextures.push_back(t);
+                    t = nullptr;
+                }
+            }
+            pool.width = w;
+            pool.height = h;
+            pool.pixelFormat = pixelFormat;
+            pool.nextIndex = 0;
+        }
+        poolSlot = pool.nextIndex;
+        pool.nextIndex = (pool.nextIndex + 1) % 3;
+        if (pool.textures[poolSlot]) {
+            texture = pool.textures[poolSlot];
         }
     }
-    if (desc) {
-        SetUint(desc, "setUsage:", kTextureUsageRenderTarget | kTextureUsageShaderRead);
+    for (void *t : stalePoolTextures) {
+        CallVoid(t, "release");
     }
-    void *texture = desc ? DeviceNewTexture(device, nullptr, desc) : nullptr;
-    if (!texture) {
-        uint64_t texHandle = hm_metal_objc_device_new_texture_ex(Handle(device), w, h, 1, 1, 1, 1,
-            kTextureType2D, static_cast<uint32_t>(kTextureUsageRenderTarget | kTextureUsageShaderRead),
-            pixelFormat, 0);
-        if (!texHandle) return nullptr;
-        texture = MakeFacade(FacadeKind::Texture, texHandle);
+    if (texture) {
+        CallObject(texture, "retain");
+    } else {
+        void *descCls = GetClass("MTLTextureDescriptor");
+        void *desc = nullptr;
+        if (descCls) {
+            using MakeDesc = void *(*)(void *, void *, uint64_t, uint64_t, uint64_t, bool);
+            if (void *imp = Lookup(descCls, "texture2DDescriptorWithPixelFormat:width:height:mipmapped:")) {
+                desc = reinterpret_cast<MakeDesc>(imp)(descCls,
+                    Selector("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+                    pixelFormat, w, h, false);
+            }
+        }
+        if (desc) {
+            SetUint(desc, "setUsage:", kTextureUsageRenderTarget | kTextureUsageShaderRead);
+        }
+        texture = desc ? DeviceNewTexture(device, nullptr, desc) : nullptr;
+        if (!texture) {
+            uint64_t texHandle = hm_metal_objc_device_new_texture_ex(Handle(device), w, h, 1, 1, 1, 1,
+                kTextureType2D, static_cast<uint32_t>(kTextureUsageRenderTarget | kTextureUsageShaderRead),
+                pixelFormat, 0);
+            if (!texHandle) return nullptr;
+            texture = MakeFacade(FacadeKind::Texture, texHandle);
+        }
+        if (!texture) return nullptr;
+        // Retain one reference in the triple-buffered pool (matching current geometry).
+        bool storedInPool = false;
+        {
+            std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+            auto it = Renderer().metalTexturePools.find(self);
+            if (it != Renderer().metalTexturePools.end() &&
+                it->second.width == w && it->second.height == h &&
+                it->second.pixelFormat == pixelFormat &&
+                it->second.textures[poolSlot] == nullptr) {
+                it->second.textures[poolSlot] = texture;
+                storedInPool = true;
+            }
+        }
+        if (storedInPool) {
+            CallObject(texture, "retain");
+        }
     }
-    if (!texture) return nullptr;
 
     void *drawableCls = Renderer().metalDrawableClass;
     if (!drawableCls) {

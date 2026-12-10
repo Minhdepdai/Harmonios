@@ -15,7 +15,11 @@
 6. **大幅提升 Unity Metal 游戏（《捣蛋猪》）帧率：3–4 FPS → 26–30 FPS（满载菜单）/ 60–71 FPS（过场）**：
    - **`CAMetalLayer` 全屏零拷贝直出 Vulkan Swapchain**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)、[session_state.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/session_state.h)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：全屏 `CAMetalLayer`（含 1px 取整容差）直接走 `hm_harmony_surface_present_vk_texture` GPU blit 上屏并跳过重复 `CARenderer` 合成，消除每帧 14.55 MB `hm_metal_objc_texture_get_bytes` CPU 回读与 `CGImage` 拷贝，单帧 `present` 耗时从 `~150ms` 降至 **`0.41ms`**。
    - **内嵌框架 `TPIDRRO_EL0` 改写升级为单周期 `mov xN, x18`**（[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)）：消除 `UnityFramework.framework` 每秒 ~20,000 次 `SIGTRAP` 陷入，`tlsFastTraps` 从 **`2,558,503`** 降至 **`5`**。
-7. **真机验证（MRT-AL10，`10.0.0.140:37269`，`vCode 1000079`）**：
+   - **`CAMetalLayer.nextDrawable` 3 缓冲 `MTLTexture` 池复用**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)）：按 `(layer, w, h, pixelFormat)` 复用 3 张 `MTLTexture` 消除每帧 14.5 MB `VkImage` 分配/释放，过场帧率进一步升至 **92.5 FPS**，主界面稳态 **26.6–28.8 FPS**。
+7. **修复 Unity FMOD (`AudioUnit`) 24 kHz 音频时序错乱与欠载**（[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)、[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)）：
+   - `OH_AudioRenderer` 统一以硬件原生 **48,000 Hz** 打开以真正启用 `AUDIOSTREAM_LATENCY_MODE_FAST`（单次回调由 `4458` 样本/93ms 降至 **`480` 样本/5ms**），在 `PumpOneAudioUnit` 中对 24 kHz→48 kHz 做跨块连续线性重采样，目标缓冲水位收敛至 80ms（原 207ms），加原子防重入锁并在 `PresentMetalDrawable` 同步驱动 `PumpAudioUnits()`。
+   - 实测稳态播放 10.67s 音频用时 10.66–10.71s（1:1 精确实时同步），2,142 次回调仅 1 次欠载（99.95% 无断音）。
+8. **真机验证（MRT-AL10，`10.0.0.140:37269`，`vCode 1000081`）**：
    - 《捕鱼达人》：实名认证联网成功、点击「开始游戏」无异常、`EAGL direct-EGL` 实测 **97.8–106.3 FPS**（`blit+swap=5.5ms`）、`OH_AVPlayer` 正常播放背景音乐 `GameMusic/6.mp3`、点击防沉迷「确定」干净退出。
    - 《捣蛋猪》：`CAMetalDrawable direct-VkSwapchain` 实测 `present=0.41–0.47ms`，过场 **60.2–71.5 FPS**、主界面满载动画 **24.5–29.5 FPS**，`tlsFastTraps=5`。
 

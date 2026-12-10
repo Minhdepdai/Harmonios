@@ -945,10 +945,13 @@ struct HmAudioUnit {
     bool initialized = false;
     bool running = false;
     bool paused = false;
+    std::atomic<bool> pumping {false};
     uint64_t sampleTime = 0;
     void *ohRenderer = nullptr;
-    int32_t ohRate = 44100;
+    int32_t ohRate = 48000;
     int32_t ohChannels = 2;
+    int16_t resamplePrev[2] {0, 0};
+    double resampleFrac = 0.0;
 
     std::mutex ringMutex;
     std::vector<int16_t> ring;
@@ -1018,20 +1021,28 @@ inline int16_t FloatToS16(float v)
 void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
 {
     if (!unit || !unit->running || !unit->renderProc) return;
+    if (unit->pumping.exchange(true, std::memory_order_acquire)) return;
+    struct PumpGuard {
+        std::atomic<bool> &flag;
+        ~PumpGuard() { flag.store(false, std::memory_order_release); }
+    } pumpGuard {unit->pumping};
     const uint32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1U : 2U;
-    const uint32_t rate = unit->format.mSampleRate >= 8000.0 ? static_cast<uint32_t>(unit->format.mSampleRate) : 44100U;
+    const uint32_t guestRate = unit->format.mSampleRate >= 8000.0 ? static_cast<uint32_t>(unit->format.mSampleRate) : 44100U;
+    const uint32_t ohRate = unit->ohRate >= 8000 ? static_cast<uint32_t>(unit->ohRate) : 48000U;
     size_t cbSamples = 0;
     {
         std::lock_guard<std::mutex> lock(unit->ringMutex);
         cbSamples = unit->lastCallbackSamples;
     }
-    // Keep at least 2x OH_AudioRenderer callback size (or 40ms in FAST mode) buffered
-    // so OhAudioWriteDataCb never underruns while keeping latency minimal.
-    const size_t minMsSamples = static_cast<size_t>((rate * 40ULL) / 1000ULL) * ch;
+    // Keep ~80ms (safely > 2 frames at 25 FPS, still 2.5x lower than old 207ms)
+    // buffered at 48 kHz FAST mode so 5ms callbacks never underrun between frames.
+    const size_t minMsSamples = static_cast<size_t>((ohRate * 80ULL) / 1000ULL) * ch;
     const size_t cbTargetSamples = cbSamples > 0 ? (cbSamples * 2 + 512U * ch) : minMsSamples;
     const size_t targetSamples = std::min<size_t>(
-        24576U * ch, std::max<size_t>(minMsSamples, cbTargetSamples));
+        16384U * ch, std::max<size_t>(minMsSamples, cbTargetSamples));
     const uint32_t chunkFrames = 512;
+    const size_t maxOutSamples = static_cast<size_t>(
+        (static_cast<uint64_t>(chunkFrames) * ohRate + guestRate - 1) / guestRate + 4) * ch;
     const bool isFloat = (unit->format.mFormatFlags & kCaFormatFlagIsFloat) != 0;
     const bool isNonInterleaved = (unit->format.mFormatFlags & kCaFormatFlagIsNonInterleaved) != 0;
     const uint32_t bits = unit->format.mBitsPerChannel ? unit->format.mBitsPerChannel : 16U;
@@ -1040,12 +1051,13 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
     static thread_local std::vector<uint8_t> scratchA;
     static thread_local std::vector<uint8_t> scratchB;
     static thread_local std::vector<int16_t> converted;
+    static thread_local std::vector<int16_t> resampled;
 
     for (int iter = 0; iter < maxChunks; ++iter) {
         {
             std::lock_guard<std::mutex> lock(unit->ringMutex);
             if (unit->ringCount >= targetSamples) break;
-            if (unit->ring.size() - unit->ringCount < static_cast<size_t>(chunkFrames) * ch) break;
+            if (unit->ring.size() - unit->ringCount < maxOutSamples) break;
         }
         CaAudioBufferList abl {};
         if (isNonInterleaved && ch == 2) {
@@ -1119,13 +1131,40 @@ void PumpOneAudioUnit(HmAudioUnit *unit, int maxChunks)
             std::fill(converted.begin(), converted.end(), int16_t(0));
         }
 
+        const std::vector<int16_t> *outBuf = &converted;
+        if (guestRate != ohRate) {
+            resampled.clear();
+            const double step = static_cast<double>(guestRate) / static_cast<double>(ohRate);
+            double pos = unit->resampleFrac;
+            const double limit = static_cast<double>(chunkFrames);
+            while (pos < limit) {
+                const int64_t idx = static_cast<int64_t>(std::floor(pos));
+                const double frac = pos - static_cast<double>(idx);
+                for (uint32_t c = 0; c < ch; ++c) {
+                    const int16_t s0 = (idx < 0)
+                        ? unit->resamplePrev[c]
+                        : converted[static_cast<size_t>(idx) * ch + c];
+                    const int64_t idx1 = std::min<int64_t>(idx + 1, static_cast<int64_t>(chunkFrames) - 1);
+                    const int16_t s1 = converted[static_cast<size_t>(idx1) * ch + c];
+                    const double v = static_cast<double>(s0) * (1.0 - frac) + static_cast<double>(s1) * frac;
+                    resampled.push_back(static_cast<int16_t>(std::clamp(std::lround(v), -32768L, 32767L)));
+                }
+                pos += step;
+            }
+            for (uint32_t c = 0; c < ch; ++c) {
+                unit->resamplePrev[c] = converted[static_cast<size_t>(chunkFrames - 1) * ch + c];
+            }
+            unit->resampleFrac = pos - limit;
+            outBuf = &resampled;
+        }
+
         {
             std::lock_guard<std::mutex> lock(unit->ringMutex);
             const size_t cap = unit->ring.size();
             const size_t space = cap - unit->ringCount;
-            const size_t pushN = std::min(space, converted.size());
+            const size_t pushN = std::min(space, outBuf->size());
             for (size_t i = 0; i < pushN; ++i) {
-                unit->ring[unit->ringWrite] = converted[i];
+                unit->ring[unit->ringWrite] = (*outBuf)[i];
                 unit->ringWrite = (unit->ringWrite + 1) % cap;
             }
             unit->ringCount += pushN;
@@ -1410,11 +1449,17 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
     if (unit->running && unit->ohRenderer) return 0;
     auto &b = AudioBackend();
     b.EnsureLoaded();
-    const int32_t rate = unit->format.mSampleRate >= 8000.0
+    const int32_t guestRate = unit->format.mSampleRate >= 8000.0
         ? static_cast<int32_t>(unit->format.mSampleRate) : 44100;
+    // Always open OH_AudioRenderer at 48 kHz so HarmonyOS grants
+    // AUDIOSTREAM_LATENCY_MODE_FAST (~10ms callbacks instead of 93ms NORMAL mode).
+    const int32_t ohRate = 48000;
     const int32_t ch = (unit->format.mChannelsPerFrame == 1) ? 1 : 2;
-    unit->ohRate = rate;
+    unit->ohRate = ohRate;
     unit->ohChannels = ch;
+    unit->resamplePrev[0] = 0;
+    unit->resamplePrev[1] = 0;
+    unit->resampleFrac = 0.0;
     {
         std::lock_guard<std::mutex> lock(unit->ringMutex);
         unit->ring.assign(32768U * static_cast<size_t>(ch), 0);
@@ -1422,14 +1467,14 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
         unit->lastCallbackSamples = 0;
     }
     unit->running = true;
-    // Pre-fill ring buffer before starting OH_AudioRenderer so first callback has valid PCM.
-    PumpOneAudioUnit(unit, 6);
+    // Pre-fill ring buffer (~40ms) before starting OH_AudioRenderer so first callback has valid PCM.
+    PumpOneAudioUnit(unit, 3);
 
     int32_t genRes = -1, startRes = -1;
     if (b.audioBuilderCreate && b.audioBuilderGenRenderer && b.audioRendererStart && b.audioBuilderSetWriteCb) {
         void *builder = nullptr;
         if (b.audioBuilderCreate(&builder, 1 /* AUDIOSTREAM_TYPE_RENDERER */) == 0 && builder) {
-            if (b.audioBuilderSetRate) b.audioBuilderSetRate(builder, rate);
+            if (b.audioBuilderSetRate) b.audioBuilderSetRate(builder, ohRate);
             if (b.audioBuilderSetChannels) b.audioBuilderSetChannels(builder, ch);
             if (b.audioBuilderSetFormat) b.audioBuilderSetFormat(builder, 1 /* AUDIOSTREAM_SAMPLE_S16LE */);
             if (b.audioBuilderSetRendererInfo) b.audioBuilderSetRendererInfo(builder, 11 /* AUDIOSTREAM_USAGE_GAME */);
@@ -1445,8 +1490,8 @@ int32_t HookAudioOutputUnitStart(void *inUnit)
         }
     }
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
-        "AudioOutputUnitStart unit=%{public}p rate=%{public}d ch=%{public}d bits=%{public}u flags=0x%{public}x gen=%{public}d start=%{public}d",
-        unit, rate, ch, unit->format.mBitsPerChannel, unit->format.mFormatFlags, genRes, startRes);
+        "AudioOutputUnitStart unit=%{public}p guestRate=%{public}d ohRate=%{public}d ch=%{public}d bits=%{public}u flags=0x%{public}x gen=%{public}d start=%{public}d",
+        unit, guestRate, ohRate, ch, unit->format.mBitsPerChannel, unit->format.mFormatFlags, genRes, startRes);
     return 0;
 }
 
@@ -2044,7 +2089,7 @@ void PumpAudioUnits()
         }
     }
     for (auto *u : active) {
-        PumpOneAudioUnit(u, 16);
+        PumpOneAudioUnit(u, 6);
     }
 }
 
