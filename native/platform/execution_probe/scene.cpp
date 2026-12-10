@@ -1023,16 +1023,10 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                         "ConnectionOptions: context=%{public}p init=%{public}s options=%{public}p",
                         context, initName ? initName : "unresolved", options);
                     uiSnapshot.connectionOptions = reinterpret_cast<uint64_t>(options);
-                    // Register our Vulkan-backed MTLDevice before scene/storyboard creation
-                    // ONLY for frameworks like Flutter (rendering_api_selection.mm) that
-                    // require MTLCreateSystemDefaultDevice() before UIWindow creation.
-                    // Leaving it unregistered for native SwiftUI/UIKit apps avoids routing
-                    // Apple private RenderBox shaders (e.g. Liquid Glass path_clear_frag_lph)
-                    // through metal2vulkan.
-                    if (getClass("FlutterEngine") || getClass("FlutterViewController") ||
-                            getClass("FlutterAppDelegate") || getClass("CMPMetalLayer") ||
-                            getClass("CMPMetalDrawablesHandler") || getClass("UnityFramework") ||
-                            getClass("UnityAppController")) {
+                    // Always register our Vulkan-backed MTLDevice before scene/storyboard
+                    // creation so all Metal-using frameworks and system components share
+                    // the real default device without per-framework class whitelists.
+                    {
                         sigjmp_buf mtlJump;
                         auto *prevMtlProbe = activeProbe;
                         if (sigsetjmp(mtlJump, 1) == 0) {
