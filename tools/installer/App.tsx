@@ -221,6 +221,7 @@ export function App() {
     existingItems: 0,
   };
   const dataDirInfo = signal<DataDirInfo>(DEFAULT_DATA_DIR_INFO);
+  const showAboutModal = signal(false);
   const dataDirModal = signal<{
     open: boolean;
     oldDir: string;
@@ -1511,6 +1512,13 @@ export function App() {
           label={isDark() ? "浅色模式" : "深色模式"}
           onPress={toggleAppearance}
         />
+        <GIconButton
+          testID="btn-about"
+          icon="info"
+          label="关于"
+          on={showAboutModal()}
+          onPress={() => showAboutModal.set(true)}
+        />
       </View>
     </View>
   );
@@ -2010,6 +2018,71 @@ export function App() {
                 </View>
               </View>
             </If>
+          </View>
+        </View>
+      </If>
+
+      {/* About Modal */}
+      <If when={showAboutModal()}>
+        <View
+          testID="modal-about"
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.48)",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 400,
+              backgroundColor: colors.background,
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: colors.line,
+              padding: 20,
+              gap: 14,
+            }}
+          >
+            <View class="gap-1">
+              <Text class="text-base font-bold text-foreground">关于 Harmonios Installer</Text>
+              <Text class="text-xs text-muted-foreground">果易通桌面安装器</Text>
+            </View>
+
+            <View class="p-3 rounded-lg bg-inset gap-2">
+              <View class="flex-row items-center justify-between">
+                <Text class="text-xs text-muted-foreground">GitHub</Text>
+                <Text class="text-xs font-semibold text-foreground">@oboard</Text>
+              </View>
+              <View class="flex-row items-center justify-between">
+                <Text class="text-xs text-muted-foreground">主页</Text>
+                <Text class="text-xs font-mono text-muted-foreground">https://github.com/oboard</Text>
+              </View>
+            </View>
+
+            <View class="flex-row items-center justify-end gap-2 pt-1">
+              <GButton
+                testID="btn-about-close"
+                label="关闭"
+                variant="ghost"
+                size="sm"
+                onPress={() => showAboutModal.set(false)}
+              />
+              <GButton
+                testID="btn-about-github"
+                label="打开 GitHub"
+                icon="external-link"
+                variant="primary"
+                size="sm"
+                onPress={() => openExternal("https://github.com/oboard")}
+              />
+            </View>
           </View>
         </View>
       </If>

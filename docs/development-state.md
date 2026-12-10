@@ -1,3 +1,16 @@
+### 2026-12-10 安装器与主界面「关于」补充 GitHub 信息（`@oboard`）
+
+为各端主界面与安装器的关于区域补充 GitHub `@oboard`（点击可跳转 `https://github.com/oboard`）：
+1. **HarmonyOS 宿主主界面（[Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets)）**：在 `About & Specifications` 卡片中新增 `GitHub` → `@oboard` 条目，点击通过 `ohos.want.action.viewData` 打开浏览器。
+2. **HarmonyOS 端侧安装器（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）**：顶栏新增「关于」按钮及 `aboutSheet` 弹窗（展示版本与可点击的 `GitHub · @oboard`），并在滚动区域底部补充可点击的 `GitHub @oboard` 入口。
+3. **桌面端安装器（[App.tsx](file:///Users/oboard/Development/Harmonios/tools/installer/App.tsx)、[icons.tsx](file:///Users/oboard/Development/Harmonios/tools/installer/src/icons.tsx)、[App.test.tsx](file:///Users/oboard/Development/Harmonios/tools/installer/App.test.tsx)）**：顶栏新增「关于」图标按钮及关于弹窗，展示 `@oboard` 与 `https://github.com/oboard` 并支持一键打开外部浏览器。
+4. **Android 主界面（[MainActivity.kt](file:///Users/oboard/Development/Harmonios/android/app/src/main/java/org/harmonios/android/MainActivity.kt)）**：在 `Runtime` 设置页新增 `About` 卡片，展示可点击的 `GitHub` → `@oboard`。
+5. **验证证据**：
+   - `hvigorw assembleHap -p module=harmonios@default -p product=default --no-daemon`：**BUILD SUCCESSFUL**（15.9s）。
+   - `cd ohos-installer && hvigorw assembleHap -p module=entry@default -p product=default --no-daemon`：**BUILD SUCCESSFUL**（11.1s）。
+   - `cd android && ./gradlew :app:compileReleaseKotlin`：**BUILD SUCCESSFUL**（23s）。
+   - `cd tools/installer && nsh test App.test.tsx`：新增用例 `About modal shows GitHub @oboard` **通过**（注：既有 6-step guided flow 用例因 Toast 遮挡 `btn-select-profile-demo_deveco_locked` 仍存在既有失败，未动其逻辑）。
+
 ### 2026-12-10 `vkSwapchain` 脏区局部重绘与 `psynch_rw` 竞态加固（MRT-AL10 & Xiaomi 12S）
 
 1. **打通 `vkSwapchain` 路径下的 `CoreAnimation` 脏区局部重绘（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）**：
@@ -47,7 +60,15 @@
    - 拆分为独立 App 以避免安装/更新 `fun.oboard.harmonios`（`ioscache` / `hmruntime` / `harmonios` / `guest_*`）时被同包名 `bm install` 强杀，并从源头保证全套模块签名 100% 一致。
    - `ohos-installer/rust/` 集成 `harmonios-converter` + `harmonios-installer-core`（`rustls-tls`）+ `muka-hdc`（纯 Rust TCP），交叉编译为 `aarch64-unknown-linux-ohos` 静态库并由 `ohos-installer/entry/src/main/cpp/napi_init.cpp` 链接为 17.3 MB `libhm_installer.so`；内置 4 个无签名运行时/Guest 模板（总 HAP 55 MB）。
    - `ohos-installer/entry/src/main/ets/pages/Index.ets` 实现对标 Android 端的 4 步安装向导（1. 连接本机无线调试 → 2. 华为账号 ArkWeb 一键自动签名 → 3. 零拷贝 `/proc/self/fd` 导入 `.ipsw` 并安装全套环境 → 4. 端侧转换/签名/安装任意 `.ipa` 与启动已装应用）。
-   - MRT-AL10 真机实测：使用 `sign_ohos_installer`（纯 Rust `huawei_sign` + `hapsigner`）签名并安装 `entry-default-signed.hap`；启动后 4 个模板全部解压就绪，点击连接本机 `127.0.0.1:37269` 成功触发系统 RSA-3072「始终信任」授权，授权后零弹窗直连成功，完整读出 `MRT-AL10`、UDID、`369.4 GB` 可用空间以及 `fun.oboard.harmonios` 下全部 4 个已安装 iOS 应用（Candy Crush Saga / NewTerm / Sileo / UTM SE）。
+   - **独立安装器打包脚本与从零干净重装真机全链路验收（MRT-AL10）**：
+     - 新增 [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh)，一键同步无签名模板、交叉编译 Rust 静态库、运行 `hvigorw`、调用 `sign_ohos_installer` 生成未签名/已签名 HAP 至 `ohos-installer/dist/`（可选 `--install <addr>`）。
+     - 彻底卸载手机上原有 `fun.oboard.harmonios` 与 `fun.oboard.harmonios.installer` 后，仅安装单个 `Harmonios-Installer-ohos-signed.hap` 走完 4 步向导：
+       - **Step 1**：本机回环 `127.0.0.1:37269` 新生成 RSA-3072 密钥并授权连接，读出 `MRT-AL10` / UDID / 存储空间。
+       - **Step 2**：内置 ArkWeb 完成华为开发者账号 OAuth 登录，在手机端自动生成 `harmonios_debug.p12` / `.cer` / `.p7b`（`fun.oboard.harmonios · debug`，180 天）。
+       - **Step 3**：通过 `/proc/self/fd` 零拷贝直读手机 `Download/iPhone14,8_27.0_24A437_Restore.ipsw`，约 2 分钟在手机端纯 Rust 完成 `Cryptex1,SystemOS`（`043-68557-706.dmg.aea`）解密、生成 `libhm_ioscache.so`（2.3 GB）、打包 `cache-data.pack`（2.1 GB）与 `cache-info.json`（656 KB）；注：本机该份 IPSW 的 RootFS 成员 `043-69946-658.dmg.aea` 已知存在损坏，被纯 Rust AEA HMAC-SHA256 准确拦截于 segment `(5, 35)`。随后修复 [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) 中打包 `ioscache.hsp` 硬编码 `versionCode = 1000000` 导致与 `hmruntime`/`harmonios`（`1000041`）报 `code:9568305` 依赖不匹配的缺陷（改为动态读取内置模板 `versionCode`），在手机端一次完成 `ioscache.hsp` → `hmruntime.hsp` → `harmonios.hap` 统一签名安装并将 `cache-data.pack` 同步至 `fun.oboard.harmonios` 沙箱。
+       - **Step 4**：在手机端选中 `Download/UIKitTaskList.ipa`，原地 AOT 转换、统一证书签名、安装 `guest_grocery_list_60_c5231831` 并自动拉起 `Guest_24715890Ability`；实测成功加载手机端生成的 `libhm_ioscache.so`（`Target/cache UUID match: 1`）、进入 Apple `dyld`、执行 `AppCode` 并完成 `SceneConfiguration`（零崩溃；因本次 IPSW 损坏跳过 RootFS 字体/UIKit 资源提取，首帧停在 `Preparing guest`，使用完整 IPSW 时可补齐 RootFS 资源）。
+   - **端侧自装 IPA 全链路真机闭环实测（MRT-AL10）**：修复 `HM_CACHE_INFO` / `HM_CACHE_DATA_PACK` 环境变量指向沙箱 `sysroot/`、自动解析设备现有 `fun.oboard.harmonios` 的 `versionCode`（`1000041`）以及统一 `applicationContext.filesDir` 后，在 MRT-AL10 上由 `fun.oboard.harmonios.installer` 独立完成 `UIKitTaskList.ipa` 的原地 AOT 转换 → `hapsigner` 签名 → `127.0.0.1:37269` 回环 `muka_rust_hdc install -r` 安装为 `guest_grocery_list_60_c5231831`（`org.harmonios.tasklist.uikit`）→ 自动拉起并像素级点亮 `Grocery List` 原生 UIKit 界面（全程 <15s，零电脑参与）；支持 `.ipa` / `.tipa` / `.deb` / `.app` 并精简用户向 UI 文案。
+   - 回归验证：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **397 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
 
 ### 2026-12-10 精简鸿蒙宿主 GUI 主界面入口（MRT-AL10）
 

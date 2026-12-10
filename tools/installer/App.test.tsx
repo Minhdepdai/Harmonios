@@ -101,3 +101,12 @@ test("Harmonios Installer 6-step guided flow: device, signing, download (progres
   expect(app.texts().some((t) => t.startsWith("运行日志"))).toBe(true);
   await app.press("id:btn-toggle-theme");
 });
+
+test("About modal shows GitHub @oboard", async () => {
+  const app = await open("./App.tsx", { width: 840, height: 640, platform: "macos" });
+  await app.press("id:btn-about");
+  expect(app.texts()).toContain("@oboard");
+  expect(app.texts()).toContain("https://github.com/oboard");
+  await app.press("id:btn-about-close");
+  expect(app.texts()).not.toContain("关于 Harmonios Installer");
+});

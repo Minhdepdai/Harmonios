@@ -10,8 +10,10 @@ import {
   ChevronRight,
   ChevronUp,
   Cpu,
+  ExternalLink,
   FolderOpen,
   House,
+  Info,
   Layers,
   MemoryStick,
   Minus,
@@ -73,7 +75,9 @@ export type IconName =
   | "wifi"
   | "camera"
   | "power"
-  | "upload";
+  | "upload"
+  | "info"
+  | "external-link";
 
 const LUCIDE_MAP: Record<IconName, string> = {
   activity: Activity,
@@ -111,6 +115,8 @@ const LUCIDE_MAP: Record<IconName, string> = {
   camera: Camera,
   power: Power,
   upload: Upload,
+  info: Info,
+  "external-link": ExternalLink,
 };
 
 export function Icon(props: {

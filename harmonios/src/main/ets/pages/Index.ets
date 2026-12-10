@@ -14,6 +14,8 @@ const TAB_BAR_HEIGHT = 56;
 const TAB_BAR_MIN_BOTTOM_MARGIN = 28;
 const TAB_BAR_NAVIGATION_GAP = 12;
 const TAB_BAR_CONTENT_GAP = 16;
+const SHOW_SIMULATOR_ENTRY = false;
+const SHOW_INSTALL_IPA_ENTRY = false;
 
 interface TargetManifest {
   name: string;
@@ -1100,7 +1102,7 @@ struct Index {
         .padding({ left: 10, right: 12, top: 5, bottom: 5 })
         .backgroundColor($r('sys.color.ohos_id_color_component_normal'))
         .borderRadius(14)
-      } else {
+      } else if (SHOW_SIMULATOR_ENTRY) {
         Button('进入模拟器')
           .fontSize(12)
           .onClick(() => this.enterSimulator())
@@ -1131,30 +1133,34 @@ struct Index {
 
         Blank()
 
-        Button('进入模拟器')
-          .fontSize(12)
-          .onClick(() => this.enterSimulator())
+        if (SHOW_SIMULATOR_ENTRY) {
+          Button('进入模拟器')
+            .fontSize(12)
+            .onClick(() => this.enterSimulator())
+        }
       }
       .width('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 8 })
 
-      Button({ type: ButtonType.Normal, stateEffect: true }) {
-        Row({ space: 8 }) {
-          SymbolGlyph($r('sys.symbol.plus'))
-            .fontSize(16)
-            .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
-          Text('Install IPA')
-            .fontSize(15)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
+      if (SHOW_INSTALL_IPA_ENTRY) {
+        Button({ type: ButtonType.Normal, stateEffect: true }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.plus'))
+              .fontSize(16)
+              .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
+            Text('Install IPA')
+              .fontSize(15)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
+          }
         }
+        .width('100%')
+        .height(44)
+        .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+        .borderRadius(14)
+        .margin({ left: 16, right: 16, top: 8 })
+        .onClick(() => this.inspectSelectedIpa())
       }
-      .width('100%')
-      .height(44)
-      .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
-      .borderRadius(14)
-      .margin({ left: 16, right: 16, top: 8 })
-      .onClick(() => this.inspectSelectedIpa())
 
       List({ space: 12, scroller: this.appsListScroller }) {
         ForEach(this.appsList, (app: AppItem) => {
@@ -1657,6 +1663,26 @@ struct Index {
               }
               .width('100%')
               .padding({ top: 12, bottom: 12 })
+
+              Divider().color($r('app.color.border_subtle'))
+
+              Row() {
+                Text('GitHub')
+                  .fontSize(14)
+                  .fontColor($r('app.color.text_primary'))
+                Blank()
+                Row({ space: 4 }) {
+                  Text('@oboard')
+                    .fontSize(14)
+                    .fontColor('#2563EB')
+                  SymbolGlyph($r('sys.symbol.chevron_right'))
+                    .fontSize(12)
+                    .fontColor([$r('app.color.text_tertiary')])
+                }
+              }
+              .width('100%')
+              .padding({ top: 12, bottom: 12 })
+              .onClick(() => this.openExternalUrl('https://github.com/oboard'))
             }
             .width('100%')
             .padding({ left: 16, right: 16, top: 4, bottom: 4 })
@@ -1678,6 +1704,22 @@ struct Index {
     .width('100%')
     .height('100%')
     .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
+  }
+
+  private openExternalUrl(url: string): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        entities: ['entity.system.browsable'],
+        uri: url
+      };
+      context.startAbility(want).catch((err: Error) => {
+        hilog.error(0x484d, 'Harmonios', 'openExternalUrl failed: %{public}s', err.message);
+      });
+    } catch (err) {
+      hilog.error(0x484d, 'Harmonios', 'openExternalUrl error: %{public}s', String(err));
+    }
   }
 
   private floatingTabBarBottomMargin(): number {
