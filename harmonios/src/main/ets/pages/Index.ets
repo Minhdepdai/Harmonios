@@ -1113,20 +1113,38 @@ struct Index {
     .padding({ left: 16, right: 16 })
   }
 
+  private openInstallerApp(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'fun.oboard.harmonios.installer',
+        abilityName: 'InstallerAbility'
+      };
+      context.startAbility(want).catch((err: BusinessError) => {
+        hilog.warn(0x484d, 'Harmonios', 'openInstallerApp failed: %{public}s', err.message);
+        this.getUIContext().getPromptAction().showToast({
+          message: '请先安装「果易通安装器」',
+          duration: 2200
+        });
+      });
+    } catch (err) {
+      hilog.warn(0x484d, 'Harmonios', 'openInstallerApp error: %{public}s', String(err));
+    }
+  }
+
   // --- Tab 0: Applications (Harmonios Launcher Catalog & Runner) ---
   @Builder
   private applicationsCatalogView() {
     Column() {
-      // Header matching mockup
       Row() {
         Column({ space: 4 }) {
           Text($r('app.string.app_name'))
-            .fontSize(24)
+            .fontSize(26)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
-          Text('Applications')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
+          Text(this.appsList.length > 0 ? `已安装 ${this.appsList.length} 个应用` : '已安装的应用')
+            .fontSize(13)
+            .fontWeight(FontWeight.Normal)
             .fontColor($r('app.color.text_secondary'))
         }
         .alignItems(HorizontalAlign.Start)
@@ -1140,7 +1158,7 @@ struct Index {
         }
       }
       .width('100%')
-      .padding({ left: 16, right: 16, top: 12, bottom: 8 })
+      .padding({ left: 20, right: 20, top: 14, bottom: 10 })
 
       if (SHOW_INSTALL_IPA_ENTRY) {
         Button({ type: ButtonType.Normal, stateEffect: true }) {
@@ -1148,7 +1166,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.plus'))
               .fontSize(16)
               .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
-            Text('Install IPA')
+            Text('安装应用')
               .fontSize(15)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
@@ -1162,87 +1180,118 @@ struct Index {
         .onClick(() => this.inspectSelectedIpa())
       }
 
-      List({ space: 12, scroller: this.appsListScroller }) {
-        ForEach(this.appsList, (app: AppItem) => {
-          ListItem() {
-            Row({ space: 14 }) {
-              // Real iOS App Icon
-              Image(app.icon)
-                .alt($r('app.media.startIcon'))
-                .width(52)
-                .height(52)
-                .borderRadius(13)
-                .objectFit(ImageFit.Cover)
-                .shadow({ radius: 6, color: '#1A000000', offsetY: 2 })
+      if (this.appsList.length === 0) {
+        Column({ space: 14 }) {
+          SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+            .fontSize(42)
+            .fontColor([$r('app.color.text_tertiary')])
+          Text('暂无已安装的应用')
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+          Text('前往「果易通安装器」选择 .ipa、.tipa、.deb 或 .app 安装包，安装后将显示在这里。')
+            .fontSize(13)
+            .lineHeight(20)
+            .textAlign(TextAlign.Center)
+            .fontColor($r('app.color.text_secondary'))
+            .padding({ left: 12, right: 12 })
+          Button('打开果易通安装器')
+            .height(40)
+            .borderRadius(20)
+            .fontSize(14)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .padding({ left: 24, right: 24 })
+            .margin({ top: 4 })
+            .onClick(() => this.openInstallerApp())
+        }
+        .width('100%')
+        .padding({ left: 24, right: 24, top: 40, bottom: 40 })
+        .backgroundColor($r('app.color.card_background'))
+        .borderRadius(20)
+        .border({ width: 0.5, color: $r('app.color.border_subtle') })
+        .margin({ left: 16, right: 16, top: 12 })
+      } else {
+        List({ space: 12, scroller: this.appsListScroller }) {
+          ForEach(this.appsList, (app: AppItem) => {
+            ListItem() {
+              Row({ space: 14 }) {
+                Image(app.icon)
+                  .alt($r('app.media.startIcon'))
+                  .width(52)
+                  .height(52)
+                  .borderRadius(13)
+                  .objectFit(ImageFit.Cover)
+                  .shadow({ radius: 6, color: '#14000000', offsetY: 2 })
 
-              Column({ space: 4 }) {
-                Text(app.name)
-                  .fontSize(16)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor($r('app.color.text_primary'))
-                Text(app.versionInfo)
-                  .fontSize(10.5)
-                  .lineHeight(15)
-                  .fontColor($r('app.color.text_secondary'))
-                  .wordBreak(WordBreak.BREAK_ALL)
-                  .maxLines(2)
-                  .textOverflow({ overflow: TextOverflow.Ellipsis })
-              }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                Row({ space: 4 }) {
-                  if (this.shortcutBusyId === app.id) {
-                    LoadingProgress()
-                      .width(14)
-                      .height(14)
-                      .color($r('sys.color.ohos_id_color_emphasize'))
-                  } else {
-                    SymbolGlyph($r('sys.symbol.house'))
-                      .fontSize(14)
-                      .fontColor([$r('sys.color.ohos_id_color_emphasize')])
-                    Text('Home')
-                      .fontSize(12)
-                      .fontWeight(FontWeight.Medium)
-                      .fontColor($r('sys.color.ohos_id_color_emphasize'))
-                  }
+                Column({ space: 3 }) {
+                  Text(app.name)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('app.color.text_primary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(app.versionInfo)
+                    .fontSize(11.5)
+                    .lineHeight(16)
+                    .fontColor($r('app.color.text_secondary'))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
                 }
-                .padding({ left: 10, right: 10, top: 7, bottom: 7 })
-              }
-              .backgroundColor($r('app.color.inset_background'))
-              .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
-              .accessibilityText(`Add ${app.name} to Home screen`)
-              .onClick(() => this.addAppToHomeScreen(app))
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
 
-              Button({ type: ButtonType.Capsule, stateEffect: true }) {
-                Text('Open')
-                  .fontSize(13)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor(app.isRunnable ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_tertiary'))
-                  .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Row({ space: 4 }) {
+                    if (this.shortcutBusyId === app.id) {
+                      LoadingProgress()
+                        .width(14)
+                        .height(14)
+                        .color($r('sys.color.ohos_id_color_emphasize'))
+                    } else {
+                      SymbolGlyph($r('sys.symbol.house'))
+                        .fontSize(13)
+                        .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+                      Text('桌面')
+                        .fontSize(12)
+                        .fontWeight(FontWeight.Medium)
+                        .fontColor($r('sys.color.ohos_id_color_emphasize'))
+                    }
+                  }
+                  .padding({ left: 10, right: 10, top: 7, bottom: 7 })
+                }
+                .backgroundColor($r('app.color.inset_background'))
+                .enabled(app.isRunnable && this.shortcutBusyId.length === 0)
+                .accessibilityText(`将 ${app.name} 添加到桌面`)
+                .onClick(() => this.addAppToHomeScreen(app))
+
+                Button({ type: ButtonType.Capsule, stateEffect: true }) {
+                  Text('打开')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(app.isRunnable ? $r('sys.color.ohos_id_color_text_primary_contrary') : $r('app.color.text_tertiary'))
+                    .padding({ left: 16, right: 16, top: 7, bottom: 7 })
+                }
+                .backgroundColor(app.isRunnable ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
+                .enabled(app.isRunnable)
+                .onClick(() => {
+                  if (app.isRunnable) this.openInstalledApp(app);
+                })
               }
-              .backgroundColor(app.isRunnable ? $r('sys.color.ohos_id_color_emphasize') : $r('app.color.inset_background'))
-              .enabled(app.isRunnable)
-              .onClick(() => {
-                if (app.isRunnable) this.openInstalledApp(app);
-              })
+              .width('100%')
+              .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+              .backgroundColor($r('app.color.card_background'))
+              .borderRadius(16)
+              .border({ width: 0.5, color: $r('app.color.border_subtle') })
             }
-            .width('100%')
-            .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-            .backgroundColor($r('app.color.card_background'))
-            .borderRadius(16)
-            .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            .shadow({ radius: 6, color: '#06000000', offsetY: 2 })
-          }
-        })
-
+          }, (app: AppItem) => app.id)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ left: 16, right: 16, top: 6 })
+        .contentEndOffset(this.floatingTabBarContentInset())
+        .scrollBar(BarState.Off)
       }
-      .width('100%')
-      .layoutWeight(1)
-      .padding({ left: 16, right: 16, top: 8 })
-      .contentEndOffset(this.floatingTabBarContentInset())
-      .scrollBar(BarState.Off)
     }
     .width('100%')
     .height('100%')
@@ -1502,17 +1551,25 @@ struct Index {
     .padding({ top: this.safeTop, left: this.safeLeft, right: this.safeRight })
   }
 
-  // --- Tab 2: Settings & System Probes (Grouped List Style) ---
+  // --- Tab 2: Settings (Clean Grouped List Style) ---
   @Builder
   private settingsTab() {
     Column() {
-      this.topHeader('Settings')
+      Row() {
+        Text('设置')
+          .fontSize(26)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+      }
+      .width('100%')
+      .padding({ left: 20, right: 20, top: 14, bottom: 10 })
 
-      List({ space: 16, scroller: this.settingsListScroller }) {
+      List({ space: 18, scroller: this.settingsListScroller }) {
         // Group 0: Appearance & Rendering
         ListItem() {
           Column({ space: 8 }) {
-            Text('Appearance & Rendering')
+            Text('显示与外观')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
@@ -1520,13 +1577,13 @@ struct Index {
 
             Row({ space: 12 }) {
               Column({ space: 4 }) {
-                Text('Liquid Glass')
+                Text('液态玻璃 (Liquid Glass)')
                   .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('app.color.text_primary'))
-                Text('Use iOS 26 Liquid Glass materials and surfaces. Turn off for classic iOS styling. Takes effect on next app launch.')
-                  .fontSize(12)
-                  .lineHeight(17)
+                Text('启用 iOS 液态玻璃材质效果，关闭则使用经典样式，下次打开应用时生效。')
+                  .fontSize(12.5)
+                  .lineHeight(18)
                   .fontColor($r('app.color.text_secondary'))
               }
               .alignItems(HorizontalAlign.Start)
@@ -1545,74 +1602,51 @@ struct Index {
             .backgroundColor($r('app.color.card_background'))
             .borderRadius(16)
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
 
-        // Group 1: Probe Gate Overview
+        // Group 1: Installer shortcut
         ListItem() {
           Column({ space: 8 }) {
-            Text('Execution Gate & Verification')
+            Text('应用管理')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
               .margin({ left: 4 })
 
-            Column({ space: 10 }) {
-              Text(this.gate)
-                .fontSize(12)
-                .lineHeight(20)
-                .fontFamily('monospace')
-                .fontColor($r('app.color.text_primary'))
-                .copyOption(CopyOptions.InApp)
+            Row() {
+              Column({ space: 3 }) {
+                Text('果易通安装器')
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_primary'))
+                Text('导入固件、安装或卸载 iOS 应用')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              Blank()
+              SymbolGlyph($r('sys.symbol.chevron_right'))
+                .fontSize(14)
+                .fontColor([$r('app.color.text_tertiary')])
             }
-            .alignItems(HorizontalAlign.Start)
             .width('100%')
             .padding(16)
             .backgroundColor($r('app.color.card_background'))
             .borderRadius(16)
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
+            .onClick(() => this.openInstallerApp())
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
         }
 
-        // Group 2: Detailed Dyld & Kernel Report
+        // Group 2: About
         ListItem() {
           Column({ space: 8 }) {
-            Text('Darwin Kernel Compatibility Report')
-              .fontSize(13)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_secondary'))
-              .margin({ left: 4 })
-
-            Column({ space: 10 }) {
-              Text(this.details || 'Waiting for diagnostic report...')
-                .fontSize(11)
-                .lineHeight(18)
-                .fontFamily('monospace')
-                .fontColor($r('app.color.text_secondary'))
-                .copyOption(CopyOptions.InApp)
-            }
-            .alignItems(HorizontalAlign.Start)
-            .width('100%')
-            .padding(16)
-            .backgroundColor($r('app.color.card_background'))
-            .borderRadius(16)
-            .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
-          }
-          .alignItems(HorizontalAlign.Start)
-          .width('100%')
-        }
-
-        // Group 3: Architecture & About Specs
-        ListItem() {
-          Column({ space: 8 }) {
-            Text('About & Specifications')
+            Text('关于')
               .fontSize(13)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('app.color.text_secondary'))
@@ -1620,76 +1654,43 @@ struct Index {
 
             Column() {
               Row() {
-                Text('Version')
-                  .fontSize(14)
+                Text('版本')
+                  .fontSize(15)
                   .fontColor($r('app.color.text_primary'))
                 Blank()
-                Text('v1.0.0 (ARM64 Native)')
+                Text('v1.0.0')
                   .fontSize(14)
                   .fontColor($r('app.color.text_secondary'))
               }
               .width('100%')
-              .padding({ top: 12, bottom: 12 })
-
-              Divider().color($r('app.color.border_subtle'))
-
-              Row() {
-                Text('Architecture')
-                  .fontSize(14)
-                  .fontColor($r('app.color.text_primary'))
-                Blank()
-                Text('Mach-O → Signed ELF AOT')
-                  .fontSize(14)
-                  .fontColor($r('app.color.text_secondary'))
-              }
-              .width('100%')
-              .padding({ top: 12, bottom: 12 })
-
-              Divider().color($r('app.color.border_subtle'))
-
-              Row() {
-                Text('Report Status')
-                  .fontSize(14)
-                  .fontColor($r('app.color.text_primary'))
-                Blank()
-                Row({ space: 4 }) {
-                  Text(this.reportPath ? 'Saved' : 'Pending')
-                    .fontSize(14)
-                    .fontColor($r('app.color.text_secondary'))
-                  SymbolGlyph($r('sys.symbol.chevron_right'))
-                    .fontSize(12)
-                    .fontColor([$r('app.color.text_tertiary')])
-                }
-              }
-              .width('100%')
-              .padding({ top: 12, bottom: 12 })
+              .padding({ top: 14, bottom: 14 })
 
               Divider().color($r('app.color.border_subtle'))
 
               Row() {
                 Text('GitHub')
-                  .fontSize(14)
+                  .fontSize(15)
                   .fontColor($r('app.color.text_primary'))
                 Blank()
                 Row({ space: 4 }) {
                   Text('@oboard')
                     .fontSize(14)
-                    .fontColor('#2563EB')
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.ohos_id_color_emphasize'))
                   SymbolGlyph($r('sys.symbol.chevron_right'))
                     .fontSize(12)
                     .fontColor([$r('app.color.text_tertiary')])
                 }
               }
               .width('100%')
-              .padding({ top: 12, bottom: 12 })
+              .padding({ top: 14, bottom: 14 })
               .onClick(() => this.openExternalUrl('https://github.com/oboard'))
             }
             .width('100%')
-            .padding({ left: 16, right: 16, top: 4, bottom: 4 })
+            .padding({ left: 16, right: 16, top: 2, bottom: 2 })
             .backgroundColor($r('app.color.card_background'))
             .borderRadius(16)
             .border({ width: 0.5, color: $r('app.color.border_subtle') })
-            .shadow({ radius: 6, color: '#08000000', offsetY: 2 })
           }
           .alignItems(HorizontalAlign.Start)
           .width('100%')
@@ -1756,12 +1757,12 @@ struct Index {
         TabContent() {
           this.appsTab()
         }
-        .tabBar(this.bottomTabBar($r('sys.symbol.house'), $r('sys.symbol.house_fill'), 'Home'))
+        .tabBar(this.bottomTabBar($r('sys.symbol.house'), $r('sys.symbol.house_fill'), '应用'))
 
         TabContent() {
           this.settingsTab()
         }
-        .tabBar(this.bottomTabBar($r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), 'Settings'))
+        .tabBar(this.bottomTabBar($r('sys.symbol.gearshape'), $r('sys.symbol.gearshape_fill'), '设置'))
       }
       .vertical(false)
       .barMode(BarMode.Fixed)
