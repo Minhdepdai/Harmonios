@@ -1,3 +1,16 @@
+### 2026-12-11 `ohos-installer` 端侧安装器适配深色模式（MRT-AL10）
+
+1. **新增深色资源色板并语义化全部状态/提示颜色**（[color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/base/element/color.json)、[color.json](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/resources/dark/element/color.json)）：
+   - 新增 `resources/dark/element/color.json`，提供深色背景/卡片/输入框/边框/文本层次（`#0E1117` / `#171C24` / `#222935` / `#2A3342` / `#F1F5F9` / `#94A3B8`）及对应的启动窗口背景 `start_window_background`。
+   - 补齐 `status_success`、`status_warning`、`status_danger`、`danger_soft`、`link_accent`、`log_background`、`log_text` 以及运行环境更新卡片专用色（`update_card_bg`/`border`/`title`/`text`、`update_badge_bg`/`text`、`update_button_bg`）。
+2. **系统状态栏/导航栏前景色随深浅色动态同步**（[InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets)）：
+   - 参照 `HarmoniosAbility` 新增 `updateSystemBars`、`onConfigurationUpdate`、`onForeground` 与 `onWindowStageDestroy`，在深色模式下将状态栏与导航栏内容色切换为 `#F1F5F9`（浅色为 `#111827`），并实时响应系统深浅色切换。
+3. **移除页面硬编码颜色并适配输入框/弹窗/内置 WebView**（[Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)）：
+   - 替换 `CheckItemRow`、顶部连接状态胶囊、进度卡片、卸载按钮、卸载确认弹窗、关于弹窗 `@oboard` 链接、日志终端及 Step 4 运行环境更新卡片中的全部硬编码浅色 Hex；为 `TextInput` 显式设置 `fontColor`/`placeholderColor`，为华为登录 `bindSheet` 补充 `backgroundColor` 并开启 `Web.darkMode(WebDarkMode.Auto)`。
+4. **验证证据**：
+   - `ohos-installer/scripts/package_installer.sh --install 10.0.0.140:37269`：**BUILD SUCCESSFUL**，成功签名并热装至 MRT-AL10（`vCode 1000085` 保持幂等不变）。
+   - **MRT-AL10 深色模式真机截图验证**：Step 4（安装应用）、Step 1（连接无线调试 + `TextInput` + `CheckItemRow`）及「关于果易通安装器」底部弹窗显示清晰，状态栏图标与文本对比度正常。
+
 ### 2026-12-11 修复《捣蛋猪》FMOD 音频时序错乱/渲染线程死锁与《Candy Crush Saga》旧版 Metal 1.x 黑屏（MRT-AL10）
 
 1. **彻底修复《捣蛋猪》卡死与 FMOD 音频时序错乱**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)、[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：

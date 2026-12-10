@@ -1,0 +1,88 @@
+{
+  "color": [
+    {
+      "name": "start_window_background",
+      "value": "#0E1117"
+    },
+    {
+      "name": "page_background",
+      "value": "#0E1117"
+    },
+    {
+      "name": "card_background",
+      "value": "#171C24"
+    },
+    {
+      "name": "inset_background",
+      "value": "#222935"
+    },
+    {
+      "name": "text_primary",
+      "value": "#F1F5F9"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#94A3B8"
+    },
+    {
+      "name": "border_subtle",
+      "value": "#2A3342"
+    },
+    {
+      "name": "status_success",
+      "value": "#4ADE80"
+    },
+    {
+      "name": "status_warning",
+      "value": "#FBBF24"
+    },
+    {
+      "name": "status_danger",
+      "value": "#FF6B57"
+    },
+    {
+      "name": "danger_soft",
+      "value": "#2EFF6B57"
+    },
+    {
+      "name": "link_accent",
+      "value": "#60A5FA"
+    },
+    {
+      "name": "log_background",
+      "value": "#090C12"
+    },
+    {
+      "name": "log_text",
+      "value": "#94A3B8"
+    },
+    {
+      "name": "update_card_bg",
+      "value": "#13261B"
+    },
+    {
+      "name": "update_card_border",
+      "value": "#28593C"
+    },
+    {
+      "name": "update_card_title",
+      "value": "#86EFAC"
+    },
+    {
+      "name": "update_card_text",
+      "value": "#BBF7D0"
+    },
+    {
+      "name": "update_badge_bg",
+      "value": "#2E22C55E"
+    },
+    {
+      "name": "update_badge_text",
+      "value": "#86EFAC"
+    },
+    {
+      "name": "update_button_bg",
+      "value": "#16A34A"
+    }
+  ]
+}

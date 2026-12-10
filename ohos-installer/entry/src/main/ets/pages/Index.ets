@@ -38,7 +38,7 @@ struct CheckItemRow {
     Row({ space: 12 }) {
       SymbolGlyph(this.ok ? $r('sys.symbol.checkmark_circle_fill') : $r('sys.symbol.exclamationmark_circle'))
         .fontSize(20)
-        .fontColor([this.ok ? '#16A34A' : '#D97706'])
+        .fontColor([this.ok ? $r('app.color.status_success') : $r('app.color.status_warning')])
       Column({ space: 3 }) {
         Text(this.title)
           .fontSize(15)
@@ -494,7 +494,7 @@ struct Index {
       },
       secondaryButton: {
         value: '卸载',
-        fontColor: '#E84026',
+        fontColor: $r('app.color.status_danger'),
         action: () => {
           try {
             uninstallApp(app.moduleName);
@@ -584,7 +584,7 @@ struct Index {
             Text(AUTHOR_GITHUB_HANDLE)
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
-              .fontColor('#2563EB')
+              .fontColor($r('app.color.link_accent'))
             SymbolGlyph($r('sys.symbol.chevron_right'))
               .fontSize(12)
               .fontColor([$r('app.color.text_secondary')])
@@ -630,6 +630,7 @@ struct Index {
         Web({ src: this.authUrl, controller: this.webController })
           .javaScriptAccess(true)
           .domStorageAccess(true)
+          .darkMode(WebDarkMode.Auto)
           .width('100%')
           .layoutWeight(1)
       }
@@ -671,7 +672,7 @@ struct Index {
             .fontWeight(FontWeight.Medium)
             .fontColor(this.snapshot.job.running
               ? $r('sys.color.ohos_id_color_emphasize')
-              : (this.snapshot.job.ok ? '#16A34A' : '#E84026'))
+              : (this.snapshot.job.ok ? $r('app.color.status_success') : $r('app.color.status_danger')))
           Blank()
           Text(`${this.snapshot.job.progress}%`)
             .fontSize(13)
@@ -692,7 +693,7 @@ struct Index {
           .width('100%')
           .color(this.snapshot.job.ok || this.snapshot.job.running
             ? $r('sys.color.ohos_id_color_emphasize')
-            : '#E84026')
+            : $r('app.color.status_danger'))
 
         Text(this.snapshot.job.stage)
           .fontSize(12.5)
@@ -707,7 +708,7 @@ struct Index {
                 Text(line)
                   .fontSize(10.5)
                   .fontFamily('monospace')
-                  .fontColor('#94A3B8')
+                  .fontColor($r('app.color.log_text'))
                   .width('100%')
               })
             }
@@ -716,7 +717,7 @@ struct Index {
           }
           .width('100%')
           .height(104)
-          .backgroundColor('#0F172A')
+          .backgroundColor($r('app.color.log_background'))
           .borderRadius(10)
         }
       }
@@ -755,6 +756,8 @@ struct Index {
         TextInput({ placeholder: '例如 127.0.0.1:37269', text: this.hdcAddrInput })
           .width('100%')
           .height(44)
+          .fontColor($r('app.color.text_primary'))
+          .placeholderColor($r('app.color.text_secondary'))
           .backgroundColor($r('app.color.inset_background'))
           .borderRadius(12)
           .onChange((val: string) => {
@@ -1011,11 +1014,11 @@ struct Index {
           Row({ space: 8 }) {
             SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
               .fontSize(18)
-              .fontColor(['#16A34A'])
+              .fontColor([$r('app.color.status_success')])
             Text('发现新版果易通与运行环境')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor('#166534')
+              .fontColor($r('app.color.update_card_title'))
               .layoutWeight(1)
           }
           .width('100%')
@@ -1026,9 +1029,9 @@ struct Index {
               .fontSize(11.5)
               .fontWeight(FontWeight.Medium)
               .fontFamily('monospace')
-              .fontColor('#15803D')
+              .fontColor($r('app.color.update_badge_text'))
               .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .backgroundColor('#2216A34A')
+              .backgroundColor($r('app.color.update_badge_bg'))
               .borderRadius(6)
           }
           .width('100%')
@@ -1036,23 +1039,23 @@ struct Index {
           Text('当前安装器内置新版运行环境，点击一键更新并保留已安装的应用与数据。')
             .fontSize(12.5)
             .lineHeight(18)
-            .fontColor('#166534')
+            .fontColor($r('app.color.update_card_text'))
             .width('100%')
 
           Button('立即更新果易通与运行环境')
             .width('100%')
             .height(42)
             .borderRadius(12)
-            .backgroundColor('#16A34A')
+            .backgroundColor($r('app.color.update_button_bg'))
             .fontColor('#FFFFFF')
             .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
             .onClick(() => this.onUpdateRuntime())
         }
         .width('100%')
         .padding(16)
-        .backgroundColor('#1416A34A')
+        .backgroundColor($r('app.color.update_card_bg'))
         .borderRadius(16)
-        .border({ width: 1, color: '#4516A34A' })
+        .border({ width: 1, color: $r('app.color.update_card_border') })
       }
 
       Column({ space: 10 }) {
@@ -1136,8 +1139,8 @@ struct Index {
                   .height(30)
                   .padding({ left: 12, right: 12 })
                   .borderRadius(15)
-                  .backgroundColor('#1AE84026')
-                  .fontColor('#E84026')
+                  .backgroundColor($r('app.color.danger_soft'))
+                  .fontColor($r('app.color.status_danger'))
                   .onClick(() => this.onConfirmUninstallGuest(app))
 
                 Button('打开')
@@ -1174,11 +1177,11 @@ struct Index {
           Blank()
           Row({ space: 5 }) {
             Circle({ width: 7, height: 7 })
-              .fill(this.snapshot?.device.connected ? '#16A34A' : '#D97706')
+              .fill(this.snapshot?.device.connected ? $r('app.color.status_success') : $r('app.color.status_warning'))
             Text(this.connecting ? '连接中' : (this.snapshot?.device.connected ? '已连接' : '未连接'))
               .fontSize(12)
               .fontWeight(FontWeight.Medium)
-              .fontColor(this.snapshot?.device.connected ? '#16A34A' : '#D97706')
+              .fontColor(this.snapshot?.device.connected ? $r('app.color.status_success') : $r('app.color.status_warning'))
           }
           .padding({ left: 8, right: 8, top: 4, bottom: 4 })
           .backgroundColor($r('app.color.inset_background'))
@@ -1290,7 +1293,8 @@ struct Index {
     .backgroundColor($r('app.color.page_background'))
     .bindSheet(this.authSheetVisible, this.huaweiAuthSheet(), {
       height: SheetSize.LARGE,
-      showClose: false
+      showClose: false,
+      backgroundColor: $r('app.color.page_background')
     })
   }
 }

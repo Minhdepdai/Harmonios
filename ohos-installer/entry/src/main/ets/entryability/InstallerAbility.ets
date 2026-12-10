@@ -1,4 +1,4 @@
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -7,6 +7,50 @@ import { window } from '@kit.ArkUI';
 const DOMAIN = 0x484d;
 
 export default class InstallerAbility extends UIAbility {
+  private mainWindow: window.Window | undefined = undefined;
+  private readonly avoidAreaListener = (): void => {
+    this.updateAvoidArea();
+  };
+
+  private updateAvoidArea(): void {
+    const mainWindow = this.mainWindow;
+    if (!mainWindow) {
+      return;
+    }
+    try {
+      const sys = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const nav = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const uiCtx = mainWindow.getUIContext();
+      AppStorage.setOrCreate('safeTop', uiCtx.px2vp(sys.topRect.height));
+      AppStorage.setOrCreate('safeBottom', uiCtx.px2vp(Math.max(sys.bottomRect.height, nav.bottomRect.height)));
+    } catch (_) {}
+  }
+
+  private async updateSystemBars(colorMode?: number): Promise<void> {
+    const mainWindow = this.mainWindow;
+    if (!mainWindow) {
+      return;
+    }
+    try {
+      const mode = colorMode ?? this.context.resourceManager.getConfigurationSync().colorMode;
+      const dark = mode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      const foreground = dark ? '#F1F5F9' : '#111827';
+      await mainWindow.setWindowSystemBarProperties({
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000',
+        statusBarContentColor: foreground,
+        navigationBarContentColor: foreground
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, 'HmInstaller', 'System bar update warning: %{public}s', String(err));
+    }
+  }
+
+  onConfigurationUpdate(newConfig: Configuration): void {
+    this.updateSystemBars(newConfig.colorMode);
+    this.updateAvoidArea();
+  }
+
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_NOT_SET);
@@ -130,21 +174,24 @@ export default class InstallerAbility extends UIAbility {
       }
       try {
         const mainWindow = windowStage.getMainWindowSync();
+        this.mainWindow = mainWindow;
         mainWindow.setWindowLayoutFullScreen(true);
-        const updateAvoid = () => {
-          try {
-            const sys = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-            const nav = mainWindow.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-            const uiCtx = mainWindow.getUIContext();
-            AppStorage.setOrCreate('safeTop', uiCtx.px2vp(sys.topRect.height));
-            AppStorage.setOrCreate('safeBottom', uiCtx.px2vp(Math.max(sys.bottomRect.height, nav.bottomRect.height)));
-          } catch (_) {}
-        };
-        updateAvoid();
-        mainWindow.on('avoidAreaChange', () => updateAvoid());
+        this.updateSystemBars();
+        this.updateAvoidArea();
+        mainWindow.on('avoidAreaChange', this.avoidAreaListener);
       } catch (e) {
         hilog.warn(DOMAIN, 'HmInstaller', 'Window setup warning: %{public}s', String(e));
       }
     });
+  }
+
+  onWindowStageDestroy(): void {
+    this.mainWindow?.off('avoidAreaChange', this.avoidAreaListener);
+    this.mainWindow = undefined;
+  }
+
+  onForeground(): void {
+    this.updateSystemBars();
+    this.updateAvoidArea();
   }
 }

@@ -27,6 +27,62 @@
     {
       "name": "border_subtle",
       "value": "#E5E7EB"
+    },
+    {
+      "name": "status_success",
+      "value": "#16A34A"
+    },
+    {
+      "name": "status_warning",
+      "value": "#D97706"
+    },
+    {
+      "name": "status_danger",
+      "value": "#E84026"
+    },
+    {
+      "name": "danger_soft",
+      "value": "#1AE84026"
+    },
+    {
+      "name": "link_accent",
+      "value": "#2563EB"
+    },
+    {
+      "name": "log_background",
+      "value": "#0F172A"
+    },
+    {
+      "name": "log_text",
+      "value": "#94A3B8"
+    },
+    {
+      "name": "update_card_bg",
+      "value": "#1416A34A"
+    },
+    {
+      "name": "update_card_border",
+      "value": "#4516A34A"
+    },
+    {
+      "name": "update_card_title",
+      "value": "#166534"
+    },
+    {
+      "name": "update_card_text",
+      "value": "#166534"
+    },
+    {
+      "name": "update_badge_bg",
+      "value": "#2216A34A"
+    },
+    {
+      "name": "update_badge_text",
+      "value": "#15803D"
+    },
+    {
+      "name": "update_button_bg",
+      "value": "#16A34A"
     }
   ]
 }
