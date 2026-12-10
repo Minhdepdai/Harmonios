@@ -111,19 +111,23 @@ struct AppRunner {
   private managedStateTimer: number = -1;
   private lastStatusBarHidden: number = -1;
   private lastStatusBarStyle: number = -1;
+  private lastOrientationMask: number = 0;
 
   private syncGuestStatusBarFromRaw(rawState: string): void {
     try {
       const parsed = JSON.parse(rawState) as Record<string, Object>;
       const hidden = typeof parsed['statusBarHidden'] === 'number' ? parsed['statusBarHidden'] as number : -1;
       const style = typeof parsed['statusBarStyle'] === 'number' ? parsed['statusBarStyle'] as number : -1;
+      const orientMask = typeof parsed['orientationMask'] === 'number' ? parsed['orientationMask'] as number : 0;
       const nextHidden = hidden >= 0 ? hidden : this.lastStatusBarHidden;
       const nextStyle = style >= 0 ? style : this.lastStatusBarStyle;
       const hiddenChanged = nextHidden !== this.lastStatusBarHidden && nextHidden >= 0;
       const styleChanged = nextStyle !== this.lastStatusBarStyle && nextStyle >= 0;
-      if (!hiddenChanged && !styleChanged) return;
+      const orientChanged = orientMask > 0 && orientMask !== this.lastOrientationMask;
+      if (!hiddenChanged && !styleChanged && !orientChanged) return;
       this.lastStatusBarHidden = nextHidden;
       this.lastStatusBarStyle = nextStyle;
+      if (orientChanged) this.lastOrientationMask = orientMask;
       const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
       if (!hostContext) return;
       const contentColor = nextStyle === 1 ? '#FFFFFF' :
@@ -138,6 +142,21 @@ struct AppRunner {
             statusBarColor: '#00000000',
             statusBarContentColor: contentColor
           }).catch(() => {});
+        }
+        if (orientChanged) {
+          const hasPortrait = (orientMask & 0x06) !== 0;
+          const hasLandscape = (orientMask & 0x18) !== 0;
+          let preferred = window.Orientation.PORTRAIT;
+          if (hasLandscape && !hasPortrait) {
+            preferred = (orientMask & 0x18) === 0x18 ? window.Orientation.AUTO_ROTATION_LANDSCAPE :
+              ((orientMask & 0x10) !== 0 ? window.Orientation.LANDSCAPE : window.Orientation.LANDSCAPE_INVERTED);
+          } else if (hasPortrait && !hasLandscape) {
+            preferred = (orientMask & 0x06) === 0x06 ? window.Orientation.AUTO_ROTATION_PORTRAIT :
+              ((orientMask & 0x02) !== 0 ? window.Orientation.PORTRAIT : window.Orientation.PORTRAIT_INVERTED);
+          } else if (hasPortrait && hasLandscape) {
+            preferred = window.Orientation.AUTO_ROTATION_RESTRICTED;
+          }
+          win.setPreferredOrientation(preferred).catch(() => {});
         }
       }).catch(() => {});
     } catch (_) {}

@@ -65,8 +65,11 @@ struct GuestSessionState {
     // iOS status bar state synced from UIViewController / UIApplication / Info.plist:
     // statusBarHidden: -1 unknown, 0 visible, 1 hidden
     // statusBarStyle:  -1 unknown, 0 default, 1 lightContent (#FFFFFF), 3 darkContent (#000000)
+    // orientationMask: iOS UIInterfaceOrientationMask bitmask (0 unknown, 2 Portrait,
+    //                  4 PortraitUpsideDown, 8 LandscapeRight, 16 LandscapeLeft)
     std::atomic<int32_t> statusBarHidden {-1};
     std::atomic<int32_t> statusBarStyle {-1};
+    std::atomic<int32_t> orientationMask {0};
     std::atomic<bool> glesActive {false};
     std::atomic<void *> origLayerAddAnimationImp {nullptr};
     std::atomic<void *> origLayerRemoveAnimationImp {nullptr};

@@ -129,6 +129,7 @@ interface ManagedGuestStateSnapshot {
   crashExceptionReason?: string;
   statusBarHidden?: number;
   statusBarStyle?: number;
+  orientationMask?: number;
   glesActive?: boolean;
 }
 
@@ -518,6 +519,7 @@ struct AppRunner {
   private managedStateLogTicks: number = 0;
   private lastStatusBarHidden: number = -1;
   private lastStatusBarStyle: number = -1;
+  private lastOrientationMask: number = 0;
   private crashHandled: boolean = false;
   private textFocusTimer: number = -1;
   private webViewTimer: number = -1;
@@ -736,6 +738,7 @@ struct AppRunner {
     try {
       const snapshot = JSON.parse(rawState) as ManagedGuestStateSnapshot;
       this.syncGuestStatusBar(snapshot.statusBarHidden, snapshot.statusBarStyle);
+      this.syncGuestOrientation(snapshot.orientationMask);
       const nextGles = Boolean(snapshot.glesActive);
       if (nextGles !== this.glesActive) {
         this.glesActive = nextGles;
@@ -775,6 +778,40 @@ struct AppRunner {
       hilog.info(0x484d, 'AppRunner',
         'Synced iOS status bar hidden=%{public}d style=%{public}d color=%{public}s',
         nextHidden, nextStyle, contentColor);
+    }).catch(() => {});
+  }
+
+  private syncGuestOrientation(mask?: number): void {
+    if (typeof mask !== 'number' || mask <= 0 || mask === this.lastOrientationMask) return;
+    this.lastOrientationMask = mask;
+    const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!hostContext) return;
+    const hasPortrait = (mask & 0x06) !== 0; // Portrait (2) | PortraitUpsideDown (4)
+    const hasLandscape = (mask & 0x18) !== 0; // LandscapeRight (8) | LandscapeLeft (16)
+    let preferred = window.Orientation.PORTRAIT;
+    if (hasLandscape && !hasPortrait) {
+      if ((mask & 0x18) === 0x18) {
+        preferred = window.Orientation.AUTO_ROTATION_LANDSCAPE;
+      } else if ((mask & 0x10) !== 0) {
+        preferred = window.Orientation.LANDSCAPE;
+      } else {
+        preferred = window.Orientation.LANDSCAPE_INVERTED;
+      }
+    } else if (hasPortrait && !hasLandscape) {
+      if ((mask & 0x06) === 0x06) {
+        preferred = window.Orientation.AUTO_ROTATION_PORTRAIT;
+      } else if ((mask & 0x02) !== 0) {
+        preferred = window.Orientation.PORTRAIT;
+      } else {
+        preferred = window.Orientation.PORTRAIT_INVERTED;
+      }
+    } else if (hasPortrait && hasLandscape) {
+      preferred = window.Orientation.AUTO_ROTATION_RESTRICTED;
+    }
+    window.getLastWindow(hostContext).then((win: window.Window) => {
+      win.setPreferredOrientation(preferred).catch(() => {});
+      hilog.info(0x484d, 'AppRunner',
+        'Synced iOS orientation mask=0x%{public}x preferred=%{public}d', mask, preferred);
     }).catch(() => {});
   }
 

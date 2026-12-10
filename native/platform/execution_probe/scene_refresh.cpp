@@ -3979,6 +3979,53 @@ static void UpdateGuestStatusBar(
             "StatusBar guest=%{public}llu hidden=%{public}d style=%{public}d vcBased=%{public}d plistHidden=%{public}d",
             (unsigned long long)session.logicalPid, hidden, style, vcBased ? 1 : 0, plistHidden ? 1 : 0);
     }
+
+    // Resolve UIInterfaceOrientationMask (bit 1=Portrait, 2=PortraitUpsideDown,
+    // 3=LandscapeRight, 4=LandscapeLeft) from Info.plist, UIApplication, and active VC.
+    int32_t plistOrient = 0;
+    if (void *orients = infoValue("UISupportedInterfaceOrientations")) {
+        if (calls.lookup(orients, "count") && calls.lookup(orients, "objectAtIndex:")) {
+            const uint64_t n = calls.callCount(orients, "count");
+            for (uint64_t i = 0; i < n && i < 8; ++i) {
+                void *item = calls.callObjects(orients, "objectAtIndex:", reinterpret_cast<void *>(i));
+                if (!item || !calls.lookup(item, "UTF8String")) continue;
+                const char *s = reinterpret_cast<const char *>(calls.callObject(item, "UTF8String"));
+                if (!s) continue;
+                if (std::strcmp(s, "UIInterfaceOrientationPortrait") == 0) plistOrient |= (1 << 1);
+                else if (std::strcmp(s, "UIInterfaceOrientationPortraitUpsideDown") == 0) plistOrient |= (1 << 2);
+                else if (std::strcmp(s, "UIInterfaceOrientationLandscapeRight") == 0) plistOrient |= (1 << 3);
+                else if (std::strcmp(s, "UIInterfaceOrientationLandscapeLeft") == 0) plistOrient |= (1 << 4);
+            }
+        }
+    }
+    int32_t appOrient = 0;
+    void *appClsOrient = calls.getClass("UIApplication");
+    void *appOrientObj = appClsOrient ? calls.callObject(appClsOrient, "sharedApplication") : nullptr;
+    if (appOrientObj && window && calls.lookup(appOrientObj, "supportedInterfaceOrientationsForWindow:")) {
+        appOrient = static_cast<int32_t>(
+            reinterpret_cast<uint64_t (*)(void *, void *, void *)>(
+                calls.lookup(appOrientObj, "supportedInterfaceOrientationsForWindow:"))(
+                appOrientObj, calls.selector("supportedInterfaceOrientationsForWindow:"), window) & 0x1E);
+    }
+    int32_t vcOrient = 0;
+    if (rootController) {
+        void *leafVC = findLeafVC(rootController, "topViewController");
+        if (leafVC && calls.lookup(leafVC, "supportedInterfaceOrientations")) {
+            vcOrient = static_cast<int32_t>(calls.callCount(leafVC, "supportedInterfaceOrientations") & 0x1E);
+        }
+    }
+    int32_t orientMask = appOrient ? appOrient : plistOrient;
+    if (vcOrient) {
+        orientMask = orientMask ? ((orientMask & vcOrient) ? (orientMask & vcOrient) : vcOrient) : vcOrient;
+    }
+    if (orientMask != 0) {
+        const int32_t prevOrient = session.orientationMask.exchange(orientMask, std::memory_order_relaxed);
+        if (prevOrient != orientMask) {
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                "Orientation guest=%{public}llu mask=0x%{public}x (plist=0x%{public}x app=0x%{public}x vc=0x%{public}x)",
+                (unsigned long long)session.logicalPid, orientMask, plistOrient, appOrient, vcOrient);
+        }
+    }
 }
 
 bool GuestSceneCalls::RefreshEstablishedWindow()
