@@ -326,6 +326,8 @@ struct Index {
   private runtime?: RuntimeExports;
   private cacheMigrationStarted: boolean = false;
   @State liquidGlassEnabled: boolean = true;
+  @State appVersionText: string = 'v1.0.0';
+  @State appVersionCode: number = 0;
   private liquidGlassSettingsLoaded: boolean = false;
   private handledNetworkProbeRequest: number = 0;
   private networkProbeInFlight: boolean = false;
@@ -336,6 +338,7 @@ struct Index {
   }
 
   aboutToAppear(): void {
+    this.loadSelfBundleVersion();
     this.appendLog('system', 'Harmonios runtime initializing...');
     this.loadLiquidGlassSetting();
     // Do not launch a hidden guest behind the launcher. Open must be the only
@@ -345,6 +348,16 @@ struct Index {
     this.migrateSharedCacheData();
     this.appendLog('system', `Vulkan preflight: ${this.ensureRuntime().vulkanPreflight()}`);
     this.runStoredNetworkProbe();
+  }
+
+  private loadSelfBundleVersion(): void {
+    try {
+      const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+      this.appVersionText = info.versionName ? `v${info.versionName}` : 'v1.0.0';
+      this.appVersionCode = info.versionCode;
+    } catch (error) {
+      hilog.warn(0x484d, 'Harmonios', 'Failed to read self bundle version: %{public}s', String(error));
+    }
   }
 
   private settingsFilePath(): string | undefined {
@@ -1658,8 +1671,23 @@ struct Index {
                   .fontSize(15)
                   .fontColor($r('app.color.text_primary'))
                 Blank()
-                Text('v1.0.0')
+                Text(this.appVersionCode > 0 ? `${this.appVersionText} (${this.appVersionCode})` : this.appVersionText)
                   .fontSize(14)
+                  .fontColor($r('app.color.text_secondary'))
+              }
+              .width('100%')
+              .padding({ top: 14, bottom: 14 })
+
+              Divider().color($r('app.color.border_subtle'))
+
+              Row() {
+                Text('versionCode')
+                  .fontSize(15)
+                  .fontColor($r('app.color.text_primary'))
+                Blank()
+                Text(this.appVersionCode > 0 ? `${this.appVersionCode}` : '-')
+                  .fontSize(14)
+                  .fontFamily('monospace')
                   .fontColor($r('app.color.text_secondary'))
               }
               .width('100%')

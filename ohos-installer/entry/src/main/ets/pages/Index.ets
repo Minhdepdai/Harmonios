@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
@@ -73,6 +73,8 @@ struct Index {
   @State authUrl: string = '';
   @State aboutSheetVisible: boolean = false;
   @State showJobLogs: boolean = false;
+  @State installerVersionName: string = '1.0.0';
+  @State installerVersionCode: number = 0;
 
   private pollTimer: number = -1;
   private webController: webview.WebviewController = new webview.WebviewController();
@@ -114,6 +116,13 @@ struct Index {
 
   private async bootstrap(): Promise<void> {
     try {
+      try {
+        const selfInfo = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
+        if (selfInfo.versionName) {
+          this.installerVersionName = selfInfo.versionName;
+        }
+        this.installerVersionCode = selfInfo.versionCode;
+      } catch (_) {}
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const baseFilesDir = context.getApplicationContext().filesDir;
       const templatesDir = await ensureTemplatesExtracted(context);
@@ -395,12 +404,44 @@ struct Index {
 
       Column() {
         Row() {
-          Text('版本')
+          Text('安装器版本')
             .fontSize(14)
             .fontColor($r('app.color.text_primary'))
           Blank()
-          Text('v1.0.0')
+          Text(this.installerVersionCode > 0
+            ? `v${this.installerVersionName} (${this.installerVersionCode})`
+            : `v${this.installerVersionName}`)
             .fontSize(14)
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .padding({ top: 12, bottom: 12 })
+
+        Divider().color($r('app.color.border_subtle'))
+
+        Row() {
+          Text('内置运行环境 versionCode')
+            .fontSize(14)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          Text(this.snapshot && this.snapshot.bundledVersionCode > 0 ? `${this.snapshot.bundledVersionCode}` : '-')
+            .fontSize(14)
+            .fontFamily('monospace')
+            .fontColor($r('app.color.text_secondary'))
+        }
+        .width('100%')
+        .padding({ top: 12, bottom: 12 })
+
+        Divider().color($r('app.color.border_subtle'))
+
+        Row() {
+          Text('设备已装 versionCode')
+            .fontSize(14)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          Text(this.snapshot && this.snapshot.device.versionCode > 0 ? `${this.snapshot.device.versionCode}` : '未安装')
+            .fontSize(14)
+            .fontFamily('monospace')
             .fontColor($r('app.color.text_secondary'))
         }
         .width('100%')
@@ -761,11 +802,44 @@ struct Index {
 
       if (this.snapshot) {
         Column({ space: 8 }) {
-          CheckItemRow({ title: '果易通', detail: this.snapshot.device.hasLauncher ? '已安装' : '未安装', ok: this.snapshot.device.hasLauncher })
+          CheckItemRow({
+            title: '果易通',
+            detail: this.snapshot.device.hasLauncher
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : '未安装',
+            ok: this.snapshot.device.hasLauncher
+          })
           Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({ title: '运行环境', detail: this.snapshot.device.hasRuntime ? '已安装' : '未安装', ok: this.snapshot.device.hasRuntime })
+          CheckItemRow({
+            title: '运行环境',
+            detail: this.snapshot.device.hasRuntime
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : '未安装',
+            ok: this.snapshot.device.hasRuntime
+          })
           Divider().color($r('app.color.border_subtle'))
-          CheckItemRow({ title: '系统缓存', detail: this.snapshot.device.hasIoscache ? '已安装' : '未安装', ok: this.snapshot.device.hasIoscache })
+          CheckItemRow({
+            title: '系统缓存',
+            detail: this.snapshot.device.hasIoscache
+              ? `已安装 · versionCode ${this.snapshot.device.versionCode}`
+              : '未安装',
+            ok: this.snapshot.device.hasIoscache
+          })
+          if (this.snapshot.bundledVersionCode > 0) {
+            Divider().color($r('app.color.border_subtle'))
+            Row() {
+              Text('内置模板 versionCode')
+                .fontSize(12.5)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text(`${this.snapshot.bundledVersionCode}`)
+                .fontSize(12.5)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.text_primary'))
+            }
+            .width('100%')
+            .padding({ top: 4, bottom: 2 })
+          }
 
           if (this.snapshot.ioscacheSoReady) {
             Button('重新安装运行环境')
@@ -820,7 +894,7 @@ struct Index {
           }
           .width('100%')
 
-          Text('当前安装器包含新版果易通主界面与运行环境，点击下方按钮一键更新（保留已安装的 iOS 应用与数据，无需重新导入固件）。')
+          Text(`当前安装器包含新版果易通与运行环境（设备 ${this.snapshot.device.versionCode} → 内置 ${this.snapshot.bundledVersionCode}），点击一键更新并保留已安装的应用与数据。`)
             .fontSize(12.5)
             .lineHeight(18)
             .fontColor($r('app.color.text_secondary'))
@@ -870,14 +944,23 @@ struct Index {
 
       if (this.snapshot) {
         Column({ space: 8 }) {
-          Text(this.snapshot.device.installedApps.length > 0
-            ? `已安装应用 (${this.snapshot.device.installedApps.length})`
-            : '已安装应用')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.text_secondary'))
-            .margin({ left: 4 })
-            .width('100%')
+          Row() {
+            Text(this.snapshot.device.installedApps.length > 0
+              ? `已安装应用 (${this.snapshot.device.installedApps.length})`
+              : '已安装应用')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.text_secondary'))
+            Blank()
+            if (this.snapshot.device.versionCode > 0) {
+              Text(`vCode ${this.snapshot.device.versionCode}`)
+                .fontSize(11.5)
+                .fontFamily('monospace')
+                .fontColor($r('app.color.text_secondary'))
+            }
+          }
+          .padding({ left: 4, right: 4 })
+          .width('100%')
 
           if (this.snapshot.device.installedApps.length === 0) {
             Text('暂无已安装的应用，点击上方「选择安装包」开始安装。')

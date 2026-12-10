@@ -19,6 +19,7 @@ export interface DeviceStatus {
   model: string;
   udid: string;
   freeBytes: number;
+  versionCode: number;
   hasLauncher: boolean;
   hasRuntime: boolean;
   hasIoscache: boolean;
