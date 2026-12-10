@@ -525,14 +525,6 @@ struct Index {
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Blank()
-        Button('关闭')
-          .fontSize(13)
-          .height(32)
-          .backgroundColor($r('app.color.inset_background'))
-          .fontColor($r('app.color.text_primary'))
-          .onClick(() => {
-            this.aboutSheetVisible = false;
-          })
       }
       .width('100%')
 
