@@ -1147,15 +1147,44 @@ fn collect_embedded_dylibs_for_elf(
                 Vec::new()
             };
             if (s.protection & 4) != 0 {
-                let mut scan = 0usize;
-                while scan + 4 <= seg_bytes.len() {
-                    if u32::from_le_bytes(seg_bytes[scan..scan + 4].try_into().unwrap())
-                        == DARWIN_SVC_80
-                    {
-                        seg_bytes[scan..scan + 4]
-                            .copy_from_slice(&HARMONIOS_SVC_BRK.to_le_bytes());
+                let code_ranges: Vec<(usize, usize)> = m
+                    .sections
+                    .iter()
+                    .filter(|sec| {
+                        let off = u64::from(sec.file_offset);
+                        (sec.flags & 0x8000_0400) != 0
+                            && off >= s.file_offset
+                            && off + sec.size <= s.file_offset + s.file_size
+                    })
+                    .map(|sec| {
+                        let rel_start = (u64::from(sec.file_offset) - s.file_offset) as usize;
+                        let rel_end = rel_start.saturating_add(sec.size as usize).min(seg_bytes.len());
+                        (rel_start, rel_end)
+                    })
+                    .collect();
+                let ranges: Vec<(usize, usize)> = if code_ranges.is_empty() {
+                    vec![(0, seg_bytes.len())]
+                } else {
+                    code_ranges
+                };
+                for (r_start, r_end) in ranges {
+                    let mut scan = r_start;
+                    while scan + 4 <= r_end {
+                        let w = u32::from_le_bytes(seg_bytes[scan..scan + 4].try_into().unwrap());
+                        let replacement = if w == DARWIN_SVC_80 {
+                            Some(HARMONIOS_SVC_BRK)
+                        } else if (w & !31) == 0xd53b_d060 {
+                            // Rewrite `mrs xN, TPIDRRO_EL0` -> `brk #(0x4a00 + rd)` so
+                            // embedded frameworks (e.g. UnityFramework) read guest Darwin TLS.
+                            Some(0xd429_4000 | ((w & 31) << 5))
+                        } else {
+                            None
+                        };
+                        if let Some(v) = replacement {
+                            seg_bytes[scan..scan + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        scan += 4;
                     }
-                    scan += 4;
                 }
             }
             elf_segs.push(super::elf_builder::EmbeddedDylibSegmentData {
@@ -1735,6 +1764,41 @@ pub fn build_target_elf_bytes(
                 .get(src_start..src_end)
                 .ok_or("truncated Mach-O segment bytes")?;
             seg_bytes[..src.len()].copy_from_slice(src);
+
+            if (seg.protection & 4) != 0 {
+                let code_ranges: Vec<(usize, usize)> = m
+                    .sections
+                    .iter()
+                    .filter(|sec| {
+                        let off = u64::from(sec.file_offset);
+                        (sec.flags & 0x8000_0400) != 0
+                            && off >= seg.file_offset
+                            && off + sec.size <= seg.file_offset + seg.file_size
+                    })
+                    .map(|sec| {
+                        let rel_start = (u64::from(sec.file_offset) - seg.file_offset) as usize;
+                        let rel_end = rel_start.saturating_add(sec.size as usize).min(src.len());
+                        (rel_start, rel_end)
+                    })
+                    .collect();
+                for (r_start, r_end) in code_ranges {
+                    let mut scan = r_start;
+                    while scan + 4 <= r_end {
+                        let w = u32::from_le_bytes(seg_bytes[scan..scan + 4].try_into().unwrap());
+                        let replacement = if w == DARWIN_SVC_80 {
+                            Some(HARMONIOS_SVC_BRK)
+                        } else if (w & !31) == 0xd53b_d060 {
+                            Some(0xd429_4000 | ((w & 31) << 5))
+                        } else {
+                            None
+                        };
+                        if let Some(v) = replacement {
+                            seg_bytes[scan..scan + 4].copy_from_slice(&v.to_le_bytes());
+                        }
+                        scan += 4;
+                    }
+                }
+            }
 
             let seg_file_start = m.slice_offset as u64 + seg.file_offset;
             let seg_file_end = seg_file_start + seg.file_size;

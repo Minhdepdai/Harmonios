@@ -30,6 +30,7 @@ void hm_objc_aot_note_mapped_fd(const void *context, int32_t descriptor);
 int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t size, uint64_t mask,
     uint32_t flags, uint32_t protection);
 bool hm_objc_aot_access(const void *context, uint64_t address, size_t size, uint32_t protection);
+bool hm_objc_aot_contains_code(const void *context, uintptr_t address) noexcept;
 // -1 means the address/file does not belong to this signed AOT image.
 int32_t hm_objc_aot_protect(const void *context, uint64_t address, uint64_t size, uint32_t protection);
 int32_t hm_objc_aot_deallocate(const void *context, uint64_t address, uint64_t size);

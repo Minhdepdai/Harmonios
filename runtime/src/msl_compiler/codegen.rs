@@ -936,6 +936,10 @@ impl<'a> Codegen<'a> {
                             "air.vertex_id"
                         } else if attrs.iter().any(|a| matches!(a, MslAttr::InstanceId)) {
                             "air.instance_id"
+                        } else if attrs.iter().any(|a| matches!(a, MslAttr::BaseVertex)) {
+                            "air.base_vertex"
+                        } else if attrs.iter().any(|a| matches!(a, MslAttr::BaseInstance)) {
+                            "air.base_instance"
                         } else if attrs.iter().any(|a| matches!(a, MslAttr::FrontFacing)) {
                             "air.front_facing"
                         } else if attrs.iter().any(|a| matches!(a, MslAttr::PointCoord)) {

@@ -1031,7 +1031,8 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                     // through metal2vulkan.
                     if (getClass("FlutterEngine") || getClass("FlutterViewController") ||
                             getClass("FlutterAppDelegate") || getClass("CMPMetalLayer") ||
-                            getClass("CMPMetalDrawablesHandler")) {
+                            getClass("CMPMetalDrawablesHandler") || getClass("UnityFramework") ||
+                            getClass("UnityAppController")) {
                         sigjmp_buf mtlJump;
                         auto *prevMtlProbe = activeProbe;
                         if (sigsetjmp(mtlJump, 1) == 0) {

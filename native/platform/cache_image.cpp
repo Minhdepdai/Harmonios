@@ -626,7 +626,46 @@ extern "C" uint32_t hm_cache_vm_protect(const void *context, uint64_t address,
     // protection to the new upper bound per XNU vm_map_protect semantics.
     if (dataPager.Contains(address, size)) return dataPager.Protect(address, size, protection & 7);
     const auto view = FindMapping(cache, address, size);
-    if (!view.pages) return 1; // KERN_INVALID_ADDRESS
+    if (!view.pages) {
+        const uint32_t targetProt = protection & 7;
+        if (!setMaximum && (targetProt & 4) == 0 && address <= UINT64_MAX - size) {
+            auto &anonymousRegions = cache->memory->anonymousRegions;
+            const uint64_t end = address + size;
+            uint64_t cursor = address;
+            while (cursor < end) {
+                bool advanced = false;
+                for (const auto &r : anonymousRegions) {
+                    if (!r.base) continue;
+                    const auto base = reinterpret_cast<uintptr_t>(r.base);
+                    if (cursor >= base && cursor < base + r.size) {
+                        cursor = std::min<uint64_t>(end, base + r.size);
+                        advanced = true;
+                        break;
+                    }
+                }
+                if (!advanced) break;
+            }
+            if (cursor == end) {
+                if (mprotect(reinterpret_cast<void *>(address), size, targetProt)) return 2;
+                for (auto &r : anonymousRegions) {
+                    if (!r.base) continue;
+                    const auto base = reinterpret_cast<uintptr_t>(r.base);
+                    const uint64_t rEnd = base + r.size;
+                    const uint64_t ovStart = std::max<uint64_t>(address, base);
+                    const uint64_t ovEnd = std::min<uint64_t>(end, rEnd);
+                    if (ovStart < ovEnd) {
+                        const size_t first = (ovStart - base) / 0x4000;
+                        const size_t count = (ovEnd - ovStart) / 0x4000;
+                        if (first + count <= r.permissions.size()) {
+                            std::fill_n(r.permissions.begin() + first, count, targetProt);
+                        }
+                    }
+                }
+                return 0;
+            }
+        }
+        return 1; // KERN_INVALID_ADDRESS
+    }
     if ((view.protection & (protection & 7)) != (protection & 7)) return 2;
     // VM_PROT_COPY asks for a private copy; ELF data mappings already use COW.
     const uint32_t targetProt = protection & 7;
@@ -777,16 +816,24 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
         const uint64_t address = *addressPointer;
         if (!address || address % 0x4000 || address > UINT64_MAX - rounded) return 4;
         const uint64_t end = address + rounded;
-        bool contained = false;
-        for (const auto &r : anonymousRegions) {
-            if (!r.base) continue;
-            const auto base = reinterpret_cast<uintptr_t>(r.base);
-            if (address >= base && end <= base + r.size) {
-                contained = true;
-                break;
+        // Check if [address, end) is covered by one or more contiguous
+        // anonymousRegions (Boehm GC coalesces adjacent heap allocations and
+        // unmaps/remaps across region boundaries via mmap(MAP_FIXED|MAP_ANON)).
+        uint64_t cursor = address;
+        while (cursor < end) {
+            bool advanced = false;
+            for (const auto &r : anonymousRegions) {
+                if (!r.base) continue;
+                const auto base = reinterpret_cast<uintptr_t>(r.base);
+                if (cursor >= base && cursor < base + r.size) {
+                    cursor = std::min<uint64_t>(end, base + r.size);
+                    advanced = true;
+                    break;
+                }
             }
+            if (!advanced) break;
         }
-        if (!contained) {
+        if (cursor != end) {
             auto &dataPager = cache->memory->dataPager;
             const auto cacheBase = reinterpret_cast<uintptr_t>(cache->base);
             if (cacheBase && address >= cacheBase && dataPager.Contains(address, rounded)) {
@@ -798,20 +845,28 @@ extern "C" uint32_t hm_guest_vm_map(const void *context, uint64_t *addressPointe
             }
             return 1;
         }
-        if (hm_guest_vm_deallocate(context, address, rounded)) return 1;
+        // Atomically overwrite [address, end) in-place with fresh anonymous
+        // pages without splitting anonymousRegions slots.
         auto *mapped = static_cast<uint8_t *>(mmap(reinterpret_cast<void *>(address), rounded,
             protection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
         if (mapped == MAP_FAILED || reinterpret_cast<uintptr_t>(mapped) != address) return 3;
-        Anonymous *slot = nullptr;
-        for (auto &r : anonymousRegions) if (!r.base) { slot = &r; break; }
-        if (!slot) {
-            munmap(mapped, rounded);
-            return 3;
+        for (auto &r : anonymousRegions) {
+            if (!r.base) continue;
+            const auto base = reinterpret_cast<uintptr_t>(r.base);
+            const uint64_t rEnd = base + r.size;
+            const uint64_t ovStart = std::max<uint64_t>(address, base);
+            const uint64_t ovEnd = std::min<uint64_t>(end, rEnd);
+            if (ovStart < ovEnd) {
+                const auto startPage = (ovStart - base) / 0x4000;
+                const auto pageCount = (ovEnd - ovStart) / 0x4000;
+                if (startPage + pageCount <= r.permissions.size()) {
+                    std::fill_n(r.permissions.begin() + startPage, pageCount, protection);
+                }
+                if (ovStart == base && ovEnd == rEnd) {
+                    r.purgeable = false;
+                }
+            }
         }
-        slot->size = rounded;
-        std::fill_n(slot->permissions.begin(), rounded / 0x4000, protection);
-        slot->purgeable = false;
-        slot->base = mapped;
         return 0;
     }
     const auto allocFlags = userFlags & ~0x88U; // Allow optional RANDOM_ADDR (0x08) / PERMANENT (0x80).

@@ -1,6 +1,6 @@
 //! Recursive-descent parser for Metal Shading Language (MSL).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::*;
 use super::lexer::Token;
@@ -10,6 +10,7 @@ pub fn parse(tokens: &[Token]) -> Result<TranslationUnit, String> {
         toks: tokens,
         pos: 0,
         struct_names: HashSet::new(),
+        const_int_arrays: HashMap::new(),
     };
     p.parse_tu()
 }
@@ -18,6 +19,7 @@ struct Parser<'a> {
     toks: &'a [Token],
     pos: usize,
     struct_names: HashSet<String>,
+    const_int_arrays: HashMap<String, Vec<u32>>,
 }
 
 impl<'a> Parser<'a> {
@@ -131,20 +133,44 @@ impl<'a> Parser<'a> {
             let ret_ty = self.parse_type()?;
             let name = self.expect_ident()?;
 
-            // Array suffix for global const `constant float kA[4] = ...;`
+            // Array suffix for global const `constant float kA[4] = ...;` or `constexpr constant uint xlt_remap_o[] = {...};`
             if (*self.peek() == Token::LBracket && *self.peek_at(1) != Token::LBracket)
                 || matches!(self.peek(), Token::Eq | Token::Semi)
             {
                 let mut ty = ret_ty;
+                let mut unsized_array = false;
                 if *self.peek() == Token::LBracket && *self.peek_at(1) != Token::LBracket {
                     self.bump();
-                    let n = self.parse_array_len()?;
-                    self.expect(&Token::RBracket)?;
-                    ty = MslType::Array(Box::new(ty), n);
+                    if self.eat(&Token::RBracket) {
+                        unsized_array = true;
+                    } else {
+                        let n = self.parse_array_len()?;
+                        self.expect(&Token::RBracket)?;
+                        ty = MslType::Array(Box::new(ty), n);
+                    }
                 }
                 if self.eat(&Token::Eq) {
                     let init = self.parse_expr()?;
                     self.expect(&Token::Semi)?;
+                    if unsized_array {
+                        let n = match &init {
+                            Expr::InitList(elems) => elems.len(),
+                            _ => return Err("unsized array requires initializer list".into()),
+                        };
+                        ty = MslType::Array(Box::new(ty), n);
+                    }
+                    if let Expr::InitList(elems) = &init {
+                        let vals: Option<Vec<u32>> = elems
+                            .iter()
+                            .map(|e| match e {
+                                Expr::IntLit(v, _) if *v >= 0 => Some(*v as u32),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(vals) = vals {
+                            self.const_int_arrays.insert(name.clone(), vals);
+                        }
+                    }
                     let _ = is_global_const;
                     globals.push(GlobalConst { name, ty, init });
                 } else {
@@ -250,16 +276,28 @@ impl<'a> Parser<'a> {
                     let arg = match self.bump() {
                         Token::IntLit(v, _) => Some(v as u32),
                         Token::Ident(s) => {
-                            let res = match key.as_str() {
-                                "user" => MslAttr::User(s),
-                                _ => MslAttr::Other(format!("{key}({s})")),
-                            };
-                            self.expect(&Token::RParen)?;
-                            attrs.push(res);
-                            if !self.eat(&Token::Comma) {
-                                break;
+                            if self.eat(&Token::LBracket) {
+                                let idx = self.parse_array_len()?;
+                                self.expect(&Token::RBracket)?;
+                                let resolved = self
+                                    .const_int_arrays
+                                    .get(&s)
+                                    .and_then(|arr| arr.get(idx))
+                                    .copied()
+                                    .ok_or_else(|| format!("unresolved constexpr array '{s}[{idx}]' in attr"))?;
+                                Some(resolved)
+                            } else {
+                                let res = match key.as_str() {
+                                    "user" => MslAttr::User(s),
+                                    _ => MslAttr::Other(format!("{key}({s})")),
+                                };
+                                self.expect(&Token::RParen)?;
+                                attrs.push(res);
+                                if !self.eat(&Token::Comma) {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         other => return Err(format!("unexpected attr arg {other:?}")),
                     };
@@ -279,6 +317,8 @@ impl<'a> Parser<'a> {
                         "position" => MslAttr::Position,
                         "vertex_id" => MslAttr::VertexId,
                         "instance_id" => MslAttr::InstanceId,
+                        "base_vertex" => MslAttr::BaseVertex,
+                        "base_instance" => MslAttr::BaseInstance,
                         "front_facing" => MslAttr::FrontFacing,
                         "point_size" => MslAttr::PointSize,
                         "point_coord" => MslAttr::PointCoord,
@@ -615,27 +655,57 @@ impl<'a> Parser<'a> {
         if self.eat(&Token::MinusMinus) {
             return Ok(Expr::Unary(UnaryOp::PreDec, Box::new(self.parse_unary()?)));
         }
-        // C-style cast `(type)expr`
+        // C-style cast `(type)expr` or compound literal `(StructType) { .field = val, ... }`
         if *self.peek() == Token::LParen {
             if let Token::Ident(s) = self.peek_at(1) {
-                if parse_builtin_type(s).is_some() && *self.peek_at(2) == Token::RParen {
-                    self.pos += 1;
-                    let ty = self.parse_type()?;
-                    self.expect(&Token::RParen)?;
-                    let e = self.parse_unary()?;
-                    return Ok(Expr::Cast(ty, Box::new(e)));
+                let s = s.clone();
+                if *self.peek_at(2) == Token::RParen {
+                    if *self.peek_at(3) == Token::LBrace && self.struct_names.contains(&s) {
+                        self.pos += 4;
+                        let mut fields = Vec::new();
+                        while *self.peek() != Token::RBrace && *self.peek() != Token::Eof {
+                            let fname = if self.eat(&Token::Dot) {
+                                let name = self.expect_ident()?;
+                                self.expect(&Token::Eq)?;
+                                Some(name)
+                            } else {
+                                None
+                            };
+                            let val = self.parse_expr()?;
+                            fields.push((fname, val));
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RBrace)?;
+                        return Ok(Expr::StructLit(s, fields));
+                    }
+                    if parse_builtin_type(&s).is_some() {
+                        self.pos += 1;
+                        let ty = self.parse_type()?;
+                        self.expect(&Token::RParen)?;
+                        let e = self.parse_unary()?;
+                        return Ok(Expr::Cast(ty, Box::new(e)));
+                    }
                 }
             }
         }
-        // `static_cast<T>(expr)`
-        if self.is_ident("static_cast") && *self.peek_at(1) == Token::Lt {
+        // `static_cast<T>(expr)` and `as_type<T>(expr)`
+        if (self.is_ident("static_cast") || self.is_ident("as_type"))
+            && *self.peek_at(1) == Token::Lt
+        {
+            let is_bitcast = self.is_ident("as_type");
             self.pos += 2;
             let ty = self.parse_type()?;
             self.expect(&Token::Gt)?;
             self.expect(&Token::LParen)?;
             let e = self.parse_expr()?;
             self.expect(&Token::RParen)?;
-            return Ok(Expr::Cast(ty, Box::new(e)));
+            return Ok(if is_bitcast {
+                Expr::Bitcast(ty, Box::new(e))
+            } else {
+                Expr::Cast(ty, Box::new(e))
+            });
         }
         self.parse_postfix()
     }

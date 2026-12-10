@@ -19,6 +19,11 @@ const KERN_ARGMAX: u32 = 8;
 const KERN_SECURELEVEL: u32 = 9;
 const KERN_HOSTNAME: u32 = 10;
 const KERN_BOOTTIME: u32 = 21;
+const KERN_PROC: u32 = 14;
+const KERN_PROC_PID: u32 = 1;
+const KINFO_PROC_SIZE: usize = 648;
+const KINFO_PROC_PID_OFFSET: usize = 40;
+const KINFO_PROC_PPID_OFFSET: usize = 560;
 const KERN_MAXFILESPERPROC: u32 = 29;
 const KERN_MAXPROCPERUID: u32 = 30;
 const KERN_USRSTACK64: u32 = 59;
@@ -85,7 +90,13 @@ fn realtime_usecs() -> u64 {
 }
 
 fn boottime_bytes() -> [u8; 16] {
-    let sec = (realtime_usecs() / 1_000_000).saturating_sub(60) as i64;
+    // kern.boottime must remain constant across queries; libsystem's
+    // clock_gettime(CLOCK_MONOTONIC) computes (gettimeofday() - kern.boottime),
+    // so recomputing boottime from realtime_usecs() caused CLOCK_MONOTONIC to
+    // wrap backwards by 1.0s every second.
+    static BOOTTIME_SEC: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let sec = *BOOTTIME_SEC
+        .get_or_init(|| (realtime_usecs() / 1_000_000).saturating_sub(60) as i64);
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&sec.to_le_bytes());
     out
@@ -360,7 +371,39 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
 
 pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let read = process.copy_in?;
-    if frame.arguments[1] != 2 {
+    let namelen = frame.arguments[1];
+    if namelen == 4 {
+        let mut mib_bytes = [0u8; 16];
+        if unsafe {
+            read(
+                process.host_context,
+                frame.arguments[0],
+                mib_bytes.as_mut_ptr(),
+                mib_bytes.len(),
+            )
+        } != 0
+        {
+            return Some(14);
+        }
+        let m0 = u32::from_le_bytes(mib_bytes[0..4].try_into().unwrap());
+        let m1 = u32::from_le_bytes(mib_bytes[4..8].try_into().unwrap());
+        let m2 = u32::from_le_bytes(mib_bytes[8..12].try_into().unwrap());
+        let m3 = u32::from_le_bytes(mib_bytes[12..16].try_into().unwrap());
+        if m0 == CTL_KERN && m1 == KERN_PROC && m2 == KERN_PROC_PID {
+            if let Some(err) = reject_write(frame) {
+                return Some(err);
+            }
+            let mut kinfo = [0u8; KINFO_PROC_SIZE];
+            let pid = if m3 != 0 { m3 as i32 } else { process.pid as i32 };
+            kinfo[KINFO_PROC_PID_OFFSET..KINFO_PROC_PID_OFFSET + 4]
+                .copy_from_slice(&pid.to_le_bytes());
+            kinfo[KINFO_PROC_PPID_OFFSET..KINFO_PROC_PPID_OFFSET + 4]
+                .copy_from_slice(&1i32.to_le_bytes());
+            return emit(process, frame, &kinfo);
+        }
+        return None;
+    }
+    if namelen != 2 {
         return None;
     }
     let mut mib_bytes = [0u8; 8];

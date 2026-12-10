@@ -396,7 +396,23 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     return Some(0);
                 }
                 if selector != 13 {
-                    return None;
+                    // Other IOSurface IOConnectMethod selectors (e.g. selector 41
+                    // queried by CAMetalLayer / Unity during display setup): return
+                    // kIOReturnUnsupported as a clean MIG reply so callers fall back
+                    // gracefully instead of hitting an unhandled Mach trap.
+                    if word(request, 0)? != 0x1513
+                        || request.get(24..32)? != NDR
+                        || a[5] as u32 != 0
+                    {
+                        return None;
+                    }
+                    let bytes = status_reply(id, local, 0xe000_02c7);
+                    if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) }
+                        != 0
+                    {
+                        return Some(0x10004008);
+                    }
+                    return Some(0);
                 }
                 // IOSurface's limits query has no inputs or OOL output. In the
                 // packed io_connect_method request, inband_outputCnt follows

@@ -267,8 +267,12 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             const auto raw = Q(slot);
             const auto target = raw & ((1ULL << 34) - 1);
             const bool auth = raw >> 63;
+            // Match Apple dyld & runtime/src/cache/slide.rs: iOS 27 .dylddata pages can
+            // contain v5 slide pointers whose runtimeOffset + valueAdd exceeds regionSize
+            // (e.g. encoded/tagged ObjC table entries sharing a 16 KiB page with normal
+            // pointers), so do not reject the whole page when target >= span_.
             if ((!auth && ((raw >> 42) & 0x3ff)) || m.valueAdd > UINT64_MAX - target ||
-                m.valueAdd + target < preferred_ || m.valueAdd + target - preferred_ >= span_)
+                m.valueAdd + target < preferred_)
                 return fail("cache-data-rebase-invalid");
             uint64_t value = reinterpret_cast<uintptr_t>(base_) + m.valueAdd + target - preferred_;
             if (auth) {

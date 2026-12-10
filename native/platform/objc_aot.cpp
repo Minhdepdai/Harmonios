@@ -235,6 +235,29 @@ int32_t hm_objc_aot_reserve(const void *context, uint64_t *address, uint64_t siz
     return -1;
 }
 
+bool hm_objc_aot_contains_code(const void *context, uintptr_t address) noexcept
+{
+#ifdef HM_HAS_OBJC_AOT
+    const auto *state = State(context);
+    if (!state) return false;
+    for (const auto &e : state->embedded) {
+        if (!e.reserved || !e.view.image || !e.view.span) continue;
+        const auto base = reinterpret_cast<uintptr_t>(e.view.image);
+        if (address < base || address - base >= e.view.span) continue;
+        const auto offset = static_cast<uint64_t>(address - base);
+        for (const auto &seg : e.view.segments) {
+            if ((seg.protection & 4) && offset >= seg.vmOffset && offset - seg.vmOffset < seg.vmSize) {
+                return true;
+            }
+        }
+    }
+#else
+    (void)context;
+    (void)address;
+#endif
+    return false;
+}
+
 bool hm_objc_aot_access(const void *context, uint64_t address, size_t size, uint32_t protection)
 {
 #ifdef HM_HAS_OBJC_AOT

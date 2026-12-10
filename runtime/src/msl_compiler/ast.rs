@@ -58,6 +58,8 @@ pub enum MslAttr {
     Sampler(u32),
     VertexId,
     InstanceId,
+    BaseVertex,
+    BaseInstance,
     FrontFacing,
     PointSize,
     PointCoord,

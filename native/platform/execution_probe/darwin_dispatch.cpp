@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../objc_aot.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
 #include "target_image.h"
@@ -115,12 +116,16 @@ bool InAppCode(uintptr_t address)
 {
 #if defined(__aarch64__) && defined(HM_HAS_AOT_TARGET)
     const auto base = reinterpret_cast<uintptr_t>(activeApp);
-    if (!base || address < base) return false;
-    const auto offset = address - base;
-    for (size_t index = 0; index < HM_TARGET_SEGMENT_COUNT; ++index) {
-        const auto &segment = HM_TARGET_SEGMENTS[index];
-        if (segment.protection & 4 && offset >= segment.offset &&
-            offset - segment.offset < segment.size) return true;
+    if (base && address >= base) {
+        const auto offset = address - base;
+        for (size_t index = 0; index < HM_TARGET_SEGMENT_COUNT; ++index) {
+            const auto &segment = HM_TARGET_SEGMENTS[index];
+            if (segment.protection & 4 && offset >= segment.offset &&
+                offset - segment.offset < segment.size) return true;
+        }
+    }
+    if (activeGuest && hm_objc_aot_contains_code(activeGuest, address)) {
+        return true;
     }
 #endif
     return false;

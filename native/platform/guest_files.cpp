@@ -39,8 +39,8 @@ void Store(uint8_t *output, size_t at, T value)
 
 uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descriptor, mode_t mode = 0)
 {
-    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return DarwinError(errno);
+    std::vector<std::string_view> parts;
+    bool trailingDot = false;
     const char *part = relative;
     while (*part) {
         while (*part == '/') ++part;
@@ -48,20 +48,42 @@ uint32_t OpenBelow(const char *root, const char *relative, int flags, int *descr
         const char *end = part;
         while (*end && *end != '/') ++end;
         const size_t count = end - part;
-        if ((count == 1 && part[0] == '.') ||
-            (count == 2 && part[0] == '.' && part[1] == '.')) {
+        if (count == 1 && part[0] == '.') {
+            trailingDot = true;
+            part = end;
+            continue;
+        }
+        if (count == 2 && part[0] == '.' && part[1] == '.') {
+            if (parts.empty()) return 13; // Cannot escape above confined root.
+            parts.pop_back();
+            trailingDot = true;
+            part = end;
+            continue;
+        }
+        trailingDot = false;
+        parts.emplace_back(part, count);
+        part = end;
+    }
+    if (trailingDot && (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC))) {
+        return 21; // EISDIR
+    }
+    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return DarwinError(errno);
+    for (size_t i = 0; i < parts.size(); ++i) {
+        const auto &seg = parts[i];
+        if (seg.size() >= 1024) {
             close(fd);
-            return 13;
+            return 63; // ENAMETOOLONG
         }
         char component[1024] {};
-        std::memcpy(component, part, count);
-        const int next = openat(fd, component, *end ?
+        std::memcpy(component, seg.data(), seg.size());
+        const bool isLast = (i + 1 == parts.size());
+        const int next = openat(fd, component, !isLast ?
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW : flags, mode);
         const int error = errno;
         close(fd);
         if (next < 0) return DarwinError(error == ELOOP ? EACCES : error);
         fd = next;
-        part = end;
     }
     *descriptor = fd;
     return 0;
@@ -156,10 +178,12 @@ void EnsureSyntheticSystemResources(const HmCacheImage *image)
     const std::string ffDir = sysDir + "/FeatureFlags";
     const std::string ffDomainDir = ffDir + "/Domain";
     const std::string cmDir = sysDir + "/CoreMaterial.framework";
+    const std::string metalDir = sysDir + "/Metal.framework";
     mkdir(sysDir.c_str(), 0755);
     mkdir(ffDir.c_str(), 0755);
     mkdir(ffDomainDir.c_str(), 0755);
     mkdir(cmDir.c_str(), 0755);
+    mkdir(metalDir.c_str(), 0755);
 
     // Pre-create writable rootless APT/dpkg hierarchy for package managers (e.g. Sileo).
     const char *const jbDirs[] = {
@@ -261,6 +285,19 @@ void EnsureSyntheticSystemResources(const HmCacheImage *image)
         "</dict></plist>\n";
     WriteSyntheticFileIfChanged(cmDir + "/Info.plist", kCmInfo);
 
+    static const char kMetalInfo[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>\n"
+        "  <key>CFBundleIdentifier</key><string>com.apple.Metal</string>\n"
+        "  <key>CFBundleName</key><string>Metal</string>\n"
+        "  <key>CFBundleExecutable</key><string>Metal</string>\n"
+        "  <key>CFBundlePackageType</key><string>FMWK</string>\n"
+        "  <key>CFBundleShortVersionString</key><string>1.0</string>\n"
+        "  <key>CFBundleVersion</key><string>1</string>\n"
+        "</dict></plist>\n";
+    WriteSyntheticFileIfChanged(metalDir + "/Info.plist", kMetalInfo);
+
     static const char kLightRecipe[] =
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -326,6 +363,7 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         constexpr std::string_view kFfPrefix = "/System/Library/FeatureFlags";
         constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
         constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
+        constexpr std::string_view kMetalFwPrefix = "/System/Library/Frameworks/Metal.framework";
         const std::string_view gv(guest);
         if (gv == "/var" || gv == "/var/" || gv == "/private" || gv == "/private/" ||
                 gv == "/private/var" || gv == "/private/var/") {
@@ -361,6 +399,11 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         if (gv == kCmPrefix || (gv.size() > kCmPrefix.size() && gv.substr(0, kCmPrefix.size()) == kCmPrefix && gv[kCmPrefix.size()] == '/')) {
             EnsureSyntheticSystemResources(image);
             const std::string rel = ".hm_sys/CoreMaterial.framework" + std::string(gv.substr(kCmPrefix.size()));
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
+        if (gv == kMetalFwPrefix || (gv.size() > kMetalFwPrefix.size() && gv.substr(0, kMetalFwPrefix.size()) == kMetalFwPrefix && gv[kMetalFwPrefix.size()] == '/')) {
+            EnsureSyntheticSystemResources(image);
+            const std::string rel = ".hm_sys/Metal.framework" + std::string(gv.substr(kMetalFwPrefix.size()));
             return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
         }
     }

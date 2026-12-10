@@ -49,6 +49,7 @@ const MAP_RESILIENT_CODESIGN: u32 = 0x2000;
 const MAP_RESILIENT_MEDIA: u32 = 0x4000;
 const MAP_UNIX03: u32 = 0x40000;
 const VM_FLAGS_ANYWHERE: u32 = 1;
+const VM_FLAGS_OVERWRITE: u32 = 0x4000;
 const MAX_MAPPING: u64 = 1 << 30;
 
 fn mach_map_error(result: u32) -> u32 {
@@ -87,6 +88,45 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
         return Some(Err(Errno::Einval.code()));
     }
     if protection & 4 != 0 || flags & MAP_FIXED != 0 {
+        // Non-executable anonymous MAP_FIXED (e.g. Boehm GC GC_unmap/GC_remap
+        // replacing subranges with PROT_NONE or fresh zero pages) delegates to
+        // vm_map with VM_FLAGS_OVERWRITE, which validates the range is owned by
+        // the guest before overwriting it.
+        if protection & 4 == 0 && flags & MAP_ANON != 0 {
+            let sharing = flags & 3;
+            if sharing != MAP_PRIVATE && sharing != MAP_SHARED {
+                return Some(Err(Errno::Einval.code()));
+            }
+            let allowed = MAP_SHARED
+                | MAP_PRIVATE
+                | MAP_FIXED
+                | MAP_ANON
+                | MAP_RESILIENT_CODESIGN
+                | MAP_RESILIENT_MEDIA
+                | MAP_UNIX03;
+            if flags & !allowed != 0 {
+                return Some(Err(Errno::Enotsup.code()));
+            }
+            let mut address = a[0];
+            if address == 0 || address & PAGE_MASK != 0 {
+                return Some(Err(Errno::Einval.code()));
+            }
+            let Some(map) = process.vm_map else {
+                return Some(Err(Errno::Enotsup.code()));
+            };
+            let result = unsafe {
+                map(
+                    process.host_context,
+                    &mut address,
+                    size,
+                    PAGE_MASK,
+                    VM_FLAGS_OVERWRITE,
+                    protection,
+                )
+            };
+            let error = mach_map_error(result);
+            return Some(if error == 0 { Ok(address) } else { Err(error) });
+        }
         // No executable mmap is performed here. The native callback may only
         // identify an existing immutable mapping from the signed HAP.
         let allowed = MAP_PRIVATE | MAP_FIXED | MAP_UNIX03;
@@ -488,6 +528,22 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_fixed_mmap_routes_through_vm_map_overwrite() {
+        let mut host = MappingHost::default();
+        let mut process = Process::new(1, 0, 2);
+        process.host_context = (&mut host as *mut MappingHost).cast();
+        process.vm_map = Some(vm_map);
+        let mut frame = mmap_frame(0x7001_0000, 0x1_0000, 0, 0x1012, u32::MAX as u64, 0);
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [0x7000_0000, 0]);
+        assert_eq!((host.map_calls, host.file_calls), (1, 0));
+        assert_eq!(
+            (host.size, host.mask, host.flags, host.protection),
+            (0x1_0000, PAGE_MASK, VM_FLAGS_OVERWRITE, 0)
+        );
+    }
+
+    #[test]
     fn mmap_rejects_executable_shared_fixed_and_unknown_guest_descriptors() {
         let mut host = MappingHost::default();
         let mut process = Process::new(1, 0, 2);
@@ -497,7 +553,8 @@ mod tests {
         for (protection, flags, fd, error) in [
             (5, 0x1002, 0, 45),
             (3, 0x0001, 99, 9),
-            (1, 0x1012, 0, 45),
+            (1, 0x1012, 0, 22), // MAP_FIXED | MAP_ANON with addr=0 -> EINVAL
+            (5, 0x1012, 0, 45), // PROT_EXEC | MAP_FIXED | MAP_ANON -> ENOTSUP
             (1, 0x40002, 99, 9),
             (1, 0x20000002, 3, 45),
         ] {
