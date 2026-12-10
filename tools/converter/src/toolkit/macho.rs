@@ -1027,6 +1027,140 @@ fn emit_embedded_dylibs(
     Ok(())
 }
 
+fn collect_embedded_dylibs_for_elf(
+    target_exe: &Path,
+) -> Vec<super::elf_builder::EmbeddedDylibData> {
+    let Some(parent) = target_exe.parent() else {
+        return Vec::new();
+    };
+    let bundle_dir = if parent.join("Frameworks").is_dir() {
+        parent.to_path_buf()
+    } else if parent.join("bundle").join("Frameworks").is_dir() {
+        parent.join("bundle")
+    } else {
+        return Vec::new();
+    };
+    let candidates = collect_framework_candidates(&bundle_dir);
+    let mut out = Vec::new();
+    let mut total_bytes = 0u64;
+    for (rel, raw_path) in candidates {
+        let Ok(canon) = raw_path.canonicalize() else {
+            continue;
+        };
+        let Ok(mut bytes) = read(&canon) else {
+            continue;
+        };
+        let Ok(mut m) = macho::parse(&bytes) else {
+            continue;
+        };
+        if m.architecture != "arm64" || m.encrypted || m.file_type != 6 {
+            continue;
+        }
+        let slice_size = bytes.len().saturating_sub(m.slice_offset);
+        let (mut sig_off, mut sig_sz, mut code_end) =
+            parse_dylib_signature(&bytes, m.slice_offset, slice_size);
+        if sig_off == 0 && sig_sz == 0 {
+            #[cfg(target_os = "macos")]
+            {
+                if let Ok(meta) = std::fs::metadata(&canon) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&canon, perms);
+                    }
+                }
+                if let Ok(signed) = std::process::Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-", "--timestamp=none"])
+                    .arg(&canon)
+                    .output()
+                {
+                    if signed.status.success() {
+                        if let Ok(reloaded) = read(&canon) {
+                            if let Ok(reparsed) = macho::parse(&reloaded) {
+                                bytes = reloaded;
+                                m = reparsed;
+                                let new_slice = bytes.len().saturating_sub(m.slice_offset);
+                                (sig_off, sig_sz, code_end) =
+                                    parse_dylib_signature(&bytes, m.slice_offset, new_slice);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut segs: Vec<_> = m
+            .segments
+            .iter()
+            .filter(|s| s.protection != 0 && s.vm_size != 0 && (s.protection & 6) != 6)
+            .collect();
+        segs.sort_by_key(|s| s.vm_address);
+        let Some(text) = segs.first() else {
+            continue;
+        };
+        if text.name != "__TEXT" || text.file_offset != 0 {
+            continue;
+        }
+        let dylib_base = text.vm_address;
+        let dylib_end = segs
+            .iter()
+            .map(|s| s.vm_address + s.vm_size)
+            .max()
+            .unwrap_or(dylib_base);
+        let span = (dylib_end - dylib_base + 0x3fff) & !0x3fff;
+        if span == 0 || span > 512 * 1024 * 1024 || total_bytes + span > 2048 * 1024 * 1024 {
+            continue;
+        }
+        total_bytes += span;
+        let mut elf_segs = Vec::with_capacity(segs.len());
+        for s in &segs {
+            let mut seg_bytes = if s.file_size > 0 {
+                let start = (m.slice_offset as u64 + s.file_offset) as usize;
+                let max_len = (s.file_size.min(s.vm_size)) as usize;
+                let end = start.saturating_add(max_len).min(bytes.len());
+                if start < end {
+                    bytes[start..end].to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if (s.protection & 4) != 0 {
+                let mut scan = 0usize;
+                while scan + 4 <= seg_bytes.len() {
+                    if u32::from_le_bytes(seg_bytes[scan..scan + 4].try_into().unwrap())
+                        == DARWIN_SVC_80
+                    {
+                        seg_bytes[scan..scan + 4]
+                            .copy_from_slice(&HARMONIOS_SVC_BRK.to_le_bytes());
+                    }
+                    scan += 4;
+                }
+            }
+            elf_segs.push(super::elf_builder::EmbeddedDylibSegmentData {
+                vm_offset: s.vm_address - dylib_base,
+                vm_size: s.vm_size,
+                file_offset: s.file_offset,
+                file_size: s.file_size,
+                protection: s.protection as u32,
+                bytes: seg_bytes,
+            });
+        }
+        out.push(super::elf_builder::EmbeddedDylibData {
+            relative_path: rel,
+            span,
+            file_size: bytes.len() as u64,
+            slice_offset: m.slice_offset as u64,
+            signature_offset: sig_off,
+            signature_size: sig_sz,
+            code_end,
+            segments: elf_segs,
+        });
+    }
+    out
+}
+
 pub fn pack(input: &Path, out: &Path, role: &str) -> Result<()> {
     if !matches!(role, "target" | "bootstrap" | "dyld") {
         return Err("invalid Mach-O role".into());
@@ -1773,6 +1907,9 @@ pub fn build_target_elf_file(
         }
     }
 
+    let embedded_dylibs = collect_embedded_dylibs_for_elf(&path);
+    let embedded_dylib_count = embedded_dylibs.len();
+
     let elf_input = super::elf_builder::TargetElfInput {
         span: end - base,
         entry_offset,
@@ -1794,6 +1931,7 @@ pub fn build_target_elf_file(
         swift_abi_auth_sites: auth_sites,
         objc_cache_uuid: uuid_bytes,
         objc_pointers: ob,
+        embedded_dylibs,
     };
 
     let elf_bytes = super::elf_builder::build_target_elf(soname, &elf_input)?;
@@ -1807,6 +1945,7 @@ pub fn build_target_elf_file(
         "span": end - base,
         "entryOffset": entry_offset,
         "entryWitnessInstalled": entry_witness_installed,
+        "embeddedDylibCount": embedded_dylib_count,
         "pureRustElf": true,
     }))
 }

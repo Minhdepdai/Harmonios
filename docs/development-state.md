@@ -1,3 +1,14 @@
+### 2026-12-10 纯 Rust ELF 生成器补齐内嵌 Frameworks/dylibs 打包（MRT-AL10）
+
+修复通过鸿蒙端侧安装器（`ohos-installer`）或桌面端安装器安装含内嵌 `Frameworks/*.framework` 的 iOS 应用（如 Candy Crush Saga）时，启动阶段 dyld 报 `Library not loaded: @rpath/FBAudienceNetwork.framework/FBAudienceNetwork ... fcntl(fd, F_ADDFILESIGS_RETURN) failed with errno=45` 并 `SIGTRAP(5)` 崩溃的问题：
+1. **根因**：纯 Rust ELF 生成路径 [elf_builder.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/elf_builder.rs) 与 [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)（`build_target_elf_file`）之前沿用旧 256 字节 `HmTargetDescriptor`，未写入尾部 `embeddedDylibs` / `embeddedDylibCount`（总长应为 272 字节）且未打包 `Frameworks/` 下的 ARM64 dylib 段，导致 `hmruntime` 未将内嵌框架注册到 `objc.embedded`，dyld 发起 `F_ADDFILESIGS_RETURN` 时被拒（`ENOTSUP`）。
+2. **修复**：
+   - [elf_builder.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/elf_builder.rs)：将 `HM_TARGET_DESCRIPTOR_SIZE` 升级为 `272`，新增 `EmbeddedDylibData` / `EmbeddedDylibSegmentData`，在 `build_target_elf` 中依次布局每个内嵌 dylib 的 16 KiB 对齐段（对应 `PT_LOAD` 与 `.hm_dylib_*` 节）、`.rodata` 路径串与 `HmEmbeddedDylibSegment[]`、`.data.rel.ro` 中的 `HmEmbeddedDylibDescriptor[]` 及对应 `R_AARCH64_RELATIVE` 重定位；补充单测 `builds_valid_ohos_target_elf64_with_embedded_dylibs`。
+   - [macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)：新增 `collect_embedded_dylibs_for_elf`，扫描 `.app/Frameworks/`（兼容 `bundle/Frameworks/`），提取 ARM64 `MH_DYLIB` 段并将可执行段内 `svc #0x80` 改写为 `brk #0x484d`，填入 `TargetElfInput.embedded_dylibs`。
+3. **验证证据**：
+   - 单元测试：`RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib` **77 passed, 0 failed**；`RUSTC_WRAPPER="" cargo test --manifest-path tools/installer-core/Cargo.toml` **7 passed, 0 failed**。
+   - **MRT-AL10（`10.0.0.140:37269`）**：通过 `ohos-installer/scripts/package_installer.sh --install 10.0.0.140:37269` 重编签名并安装新版端侧安装器，在手机端重新转换并安装 `Candy Crush Saga`（`guest_candy_crush_sag_bff93d8c`），启动后顺利通过 `FBAudienceNetwork` 等内嵌框架加载并直接进入游戏主界面（`appExecuted=true`，`validFrameCount=21`，`glesActive=true`，`crashed=false`）。
+
 ### 2026-12-10 安装器与主界面「关于」补充 GitHub 信息（`@oboard`）
 
 为各端主界面与安装器的关于区域补充 GitHub `@oboard`（点击可跳转 `https://github.com/oboard`）：

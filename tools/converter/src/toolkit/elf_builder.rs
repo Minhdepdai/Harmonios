@@ -74,7 +74,7 @@ const STT_FUNC: u8 = 2;
 const SHN_UNDEF: u16 = 0;
 
 const HM_TARGET_DESCRIPTOR_ABI_VERSION: u32 = 1;
-const HM_TARGET_DESCRIPTOR_SIZE: u32 = 256;
+const HM_TARGET_DESCRIPTOR_SIZE: u32 = 272;
 
 /// Exact 28-byte `.note.ohos.ident` emitted by OpenHarmony LLVM/BiSheng.
 const OHOS_IDENT_NOTE: [u8; 28] = [
@@ -93,6 +93,30 @@ pub struct TargetSegmentData {
     pub protection: u64,
     /// Raw file bytes (length <= vm_size, zero-padded to vm_size).
     pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedDylibSegmentData {
+    pub vm_offset: u64,
+    pub vm_size: u64,
+    pub file_offset: u64,
+    pub file_size: u64,
+    /// Darwin protection bits: 1=R, 2=W, 4=X
+    pub protection: u32,
+    /// Raw file bytes (length <= vm_size, zero-padded to vm_size).
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedDylibData {
+    pub relative_path: String,
+    pub span: u64,
+    pub file_size: u64,
+    pub slice_offset: u64,
+    pub signature_offset: u32,
+    pub signature_size: u32,
+    pub code_end: u64,
+    pub segments: Vec<EmbeddedDylibSegmentData>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +141,7 @@ pub struct TargetElfInput {
     pub swift_abi_auth_sites: Vec<(u64, u64, u64)>,
     pub objc_cache_uuid: [u8; 16],
     pub objc_pointers: Vec<(u64, u64, u64, u64)>,
+    pub embedded_dylibs: Vec<EmbeddedDylibData>,
 }
 
 #[derive(Clone, Debug)]
@@ -420,6 +445,35 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
             return Err("target segment bytes exceed vm_size".into());
         }
     }
+    for d in &input.embedded_dylibs {
+        if d.segments.is_empty() || d.span == 0 {
+            return Err(format!(
+                "embedded dylib '{}' requires non-empty segments and span",
+                d.relative_path
+            ));
+        }
+        let span_aligned = align_up(d.span, PAGE_16K);
+        for s in &d.segments {
+            if s.vm_size == 0 || s.vm_offset + s.vm_size > span_aligned {
+                return Err(format!(
+                    "embedded dylib '{}' segment out of span: vm_offset={:#x} vm_size={:#x} span={:#x}",
+                    d.relative_path, s.vm_offset, s.vm_size, d.span
+                ));
+            }
+            if s.protection & 6 == 6 {
+                return Err(format!(
+                    "embedded dylib '{}' rejects writable executable segment",
+                    d.relative_path
+                ));
+            }
+            if s.bytes.len() as u64 > s.vm_size {
+                return Err(format!(
+                    "embedded dylib '{}' segment bytes exceed vm_size",
+                    d.relative_path
+                ));
+            }
+        }
+    }
 
     // Build .rodata payload (pure data arrays & C strings, zero pointers inside).
     let mut rodata = Vec::new();
@@ -584,6 +638,26 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     }
     let off_objc_ptrs = push_ro(8, &buf);
 
+    // 14. Embedded dylib relativePath C strings and HmEmbeddedDylibSegment[] arrays
+    let mut embedded_path_ro_offsets = Vec::with_capacity(input.embedded_dylibs.len());
+    let mut embedded_segs_ro_offsets = Vec::with_capacity(input.embedded_dylibs.len());
+    for d in &input.embedded_dylibs {
+        let mut path_bytes = d.relative_path.as_bytes().to_vec();
+        path_bytes.push(0);
+        embedded_path_ro_offsets.push(push_ro(1, &path_bytes));
+
+        buf.clear();
+        for s in &d.segments {
+            buf.extend_from_slice(&s.vm_offset.to_le_bytes());
+            buf.extend_from_slice(&s.vm_size.to_le_bytes());
+            buf.extend_from_slice(&s.file_offset.to_le_bytes());
+            buf.extend_from_slice(&s.file_size.to_le_bytes());
+            buf.extend_from_slice(&s.protection.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        }
+        embedded_segs_ro_offsets.push(push_ro(8, &buf));
+    }
+
     // Dynamic strings & symbols.
     // Section indices:
     // 0: NULL
@@ -649,17 +723,19 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     let sysv_hash_bytes = build_sysv_hash_table(&dynsyms, 3);
 
     // Count relocations:
-    // - 14 R_AARCH64_RELATIVE inside HmTargetDescriptor
+    // - 15 R_AARCH64_RELATIVE inside HmTargetDescriptor
     // - input.objc_runtime_symbols.len() R_AARCH64_RELATIVE inside objc_runtime_symbols[]
+    // - input.embedded_dylibs.len() * 3 R_AARCH64_RELATIVE inside embedded_dylibs[]
     // - 1 R_AARCH64_GLOB_DAT for .got[0] -> hm_runtime_bind_target_v1
-    let relative_count = 14 + input.objc_runtime_symbols.len();
+    let relative_count = 15 + input.objc_runtime_symbols.len() + input.embedded_dylibs.len() * 3;
     let total_relas = relative_count + 1;
     let rela_size = (total_relas * 24) as u64;
 
     // Program headers count:
     // PHDR + LOAD(R) + LOAD(RX .text) + LOAD(RW relro/dyn/got) + N*LOAD(target segs)
-    // + DYNAMIC + GNU_RELRO + GNU_STACK + NOTE
-    let phnum = 8 + input.segments.len();
+    // + M*LOAD(embedded dylib segs) + DYNAMIC + GNU_RELRO + GNU_STACK + NOTE
+    let total_embedded_segs: usize = input.embedded_dylibs.iter().map(|d| d.segments.len()).sum();
+    let phnum = 8 + input.segments.len() + total_embedded_segs;
     let phdr_bytes = (phnum * 56) as u64;
 
     // Layout LOAD 0 (R): starts at vaddr=0, off=0
@@ -716,9 +792,12 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     let vaddr_rw = off_rw;
     let vaddr_descriptor = vaddr_rw;
     let objc_syms_entries = input.objc_runtime_symbols.len().max(1);
-    let off_objc_syms_in_rw = HM_TARGET_DESCRIPTOR_SIZE as u64; // 256 (8-byte aligned)
+    let off_objc_syms_in_rw = HM_TARGET_DESCRIPTOR_SIZE as u64; // 272 (8-byte aligned)
     let vaddr_objc_syms = vaddr_rw + off_objc_syms_in_rw;
-    let size_relro = off_objc_syms_in_rw + (objc_syms_entries * 16) as u64;
+    let embedded_dylibs_entries = input.embedded_dylibs.len().max(1);
+    let off_embedded_dylibs_in_rw = off_objc_syms_in_rw + (objc_syms_entries * 16) as u64;
+    let vaddr_embedded_dylibs = vaddr_rw + off_embedded_dylibs_in_rw;
+    let size_relro = off_embedded_dylibs_in_rw + (embedded_dylibs_entries * 72) as u64;
 
     let off_dynamic = align_up(off_rw + size_relro, 8);
     let vaddr_dynamic = off_dynamic;
@@ -741,7 +820,22 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         let foff = target_base_off + s.offset;
         seg_file_offsets.push((foff, vaddr));
     }
-    let image_end_off = target_base_off + align_up(input.span, PAGE_16K);
+    let mut cur_image_off = target_base_off + align_up(input.span, PAGE_16K);
+    let mut dylib_base_vaddrs = Vec::with_capacity(input.embedded_dylibs.len());
+    let mut dylib_seg_file_offsets: Vec<Vec<(u64, u64)>> =
+        Vec::with_capacity(input.embedded_dylibs.len());
+    for d in &input.embedded_dylibs {
+        let dylib_base_off = align_up(cur_image_off, PAGE_16K);
+        let dylib_base_vaddr = dylib_base_off;
+        dylib_base_vaddrs.push(dylib_base_vaddr);
+        let mut seg_offs = Vec::with_capacity(d.segments.len());
+        for s in &d.segments {
+            seg_offs.push((dylib_base_off + s.vm_offset, dylib_base_vaddr + s.vm_offset));
+        }
+        dylib_seg_file_offsets.push(seg_offs);
+        cur_image_off = dylib_base_off + align_up(d.span, PAGE_16K);
+    }
+    let image_end_off = cur_image_off;
 
     // Encode .text AArch64 stubs
     let mut text_bytes = Vec::with_capacity(32);
@@ -815,6 +909,8 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
     push_rel_ptr(&mut relro_bytes, &mut rela_bytes, ro(off_cache_uuid));
     push_rel_ptr(&mut relro_bytes, &mut rela_bytes, ro(off_objc_ptrs));
     relro_bytes.extend_from_slice(&(input.objc_pointers.len() as u64).to_le_bytes());
+    push_rel_ptr(&mut relro_bytes, &mut rela_bytes, vaddr_embedded_dylibs);
+    relro_bytes.extend_from_slice(&(input.embedded_dylibs.len() as u64).to_le_bytes());
 
     assert_eq!(relro_bytes.len(), HM_TARGET_DESCRIPTOR_SIZE as usize);
 
@@ -825,6 +921,32 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         for (i, (_, offset)) in input.objc_runtime_symbols.iter().enumerate() {
             push_rel_ptr(&mut relro_bytes, &mut rela_bytes, ro(objc_name_ro_offsets[i]));
             relro_bytes.extend_from_slice(&offset.to_le_bytes());
+        }
+    }
+
+    // HmEmbeddedDylibDescriptor[] (72 bytes each)
+    if input.embedded_dylibs.is_empty() {
+        relro_bytes.resize(relro_bytes.len() + 72, 0);
+    } else {
+        for (k, d) in input.embedded_dylibs.iter().enumerate() {
+            push_rel_ptr(
+                &mut relro_bytes,
+                &mut rela_bytes,
+                ro(embedded_path_ro_offsets[k]),
+            );
+            push_rel_ptr(&mut relro_bytes, &mut rela_bytes, dylib_base_vaddrs[k]);
+            relro_bytes.extend_from_slice(&d.span.to_le_bytes());
+            relro_bytes.extend_from_slice(&d.file_size.to_le_bytes());
+            relro_bytes.extend_from_slice(&d.slice_offset.to_le_bytes());
+            relro_bytes.extend_from_slice(&d.signature_offset.to_le_bytes());
+            relro_bytes.extend_from_slice(&d.signature_size.to_le_bytes());
+            relro_bytes.extend_from_slice(&d.code_end.to_le_bytes());
+            push_rel_ptr(
+                &mut relro_bytes,
+                &mut rela_bytes,
+                ro(embedded_segs_ro_offsets[k]),
+            );
+            relro_bytes.extend_from_slice(&(d.segments.len() as u64).to_le_bytes());
         }
     }
 
@@ -904,6 +1026,26 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
             p_memsz: s.vm_size,
             p_align: PAGE_16K,
         });
+    }
+    for (k, d) in input.embedded_dylibs.iter().enumerate() {
+        for (i, s) in d.segments.iter().enumerate() {
+            let (foff, vaddr) = dylib_seg_file_offsets[k][i];
+            let seg_align = if vaddr % PAGE_16K == 0 {
+                PAGE_16K
+            } else {
+                PAGE_4K
+            };
+            phdrs.push(Phdr {
+                p_type: PT_LOAD,
+                p_flags: darwin_prot_to_elf_flags(s.protection as u64),
+                p_offset: foff,
+                p_vaddr: vaddr,
+                p_paddr: vaddr,
+                p_filesz: s.vm_size,
+                p_memsz: s.vm_size,
+                p_align: seg_align,
+            });
+        }
     }
     phdrs.push(Phdr {
         p_type: PT_DYNAMIC,
@@ -1128,6 +1270,35 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
             sh_entsize: 0,
         });
     }
+    for (k, d) in input.embedded_dylibs.iter().enumerate() {
+        for (i, s) in d.segments.iter().enumerate() {
+            let name = shstrtab.add(&format!(".hm_dylib_{k}_{i}"));
+            let (foff, vaddr) = dylib_seg_file_offsets[k][i];
+            let mut flags = SHF_ALLOC;
+            if s.protection & 2 != 0 {
+                flags |= SHF_WRITE;
+            }
+            if s.protection & 4 != 0 {
+                flags |= SHF_EXECINSTR;
+            }
+            shdrs.push(Shdr {
+                sh_name: name,
+                sh_type: SHT_PROGBITS,
+                sh_flags: flags,
+                sh_addr: vaddr,
+                sh_offset: foff,
+                sh_size: s.vm_size,
+                sh_link: 0,
+                sh_info: 0,
+                sh_addralign: if vaddr % PAGE_16K == 0 {
+                    PAGE_16K
+                } else {
+                    PAGE_4K
+                },
+                sh_entsize: 0,
+            });
+        }
+    }
     let off_shstrtab = image_end_off;
     let n_shstrtab = shstrtab.add(".shstrtab");
     let shstrndx = shdrs.len() as u16;
@@ -1182,6 +1353,14 @@ pub fn build_target_elf(soname: &str, input: &TargetElfInput) -> Result<Vec<u8>>
         pad_to(&mut elf, foff as usize);
         elf.extend_from_slice(&s.bytes);
         pad_to(&mut elf, (foff + s.vm_size) as usize);
+    }
+    for (k, d) in input.embedded_dylibs.iter().enumerate() {
+        for (i, s) in d.segments.iter().enumerate() {
+            let (foff, _) = dylib_seg_file_offsets[k][i];
+            pad_to(&mut elf, foff as usize);
+            elf.extend_from_slice(&s.bytes);
+            pad_to(&mut elf, (foff + s.vm_size) as usize);
+        }
     }
     pad_to(&mut elf, off_shstrtab as usize);
     elf.extend_from_slice(&shstrtab.bytes);
@@ -1781,6 +1960,7 @@ mod tests {
             swift_abi_auth_sites: vec![],
             objc_cache_uuid: [0x11; 16],
             objc_pointers: vec![(0x4000, 0x100, 0, 0)],
+            embedded_dylibs: vec![],
         };
 
         let elf = build_target_elf("libhm_target_guest_demo_12345678.so", &input).unwrap();
@@ -1814,6 +1994,99 @@ mod tests {
         let entry_file = text_load.1 as usize + 0x100;
         assert_eq!(u32le(&elf, entry_file), 0x5280_0540);
         assert_eq!(u32le(&elf, entry_file + 4), 0xd65f_03c0);
+    }
+
+    #[test]
+    fn builds_valid_ohos_target_elf64_with_embedded_dylibs() {
+        let input = TargetElfInput {
+            span: 0x4000,
+            entry_offset: 0,
+            entry_original_word: 0xd65f_03c0,
+            entry_replay_kind: 0,
+            entry_witness_installed: 0,
+            entry_witness_instruction: 0xd43f_ffc0,
+            swift_vwt_address_brk: 0xd42a_0020,
+            segments: vec![TargetSegmentData {
+                offset: 0,
+                vm_size: 0x4000,
+                protection: 5,
+                bytes: vec![0x11; 0x4000],
+            }],
+            swift_vwt_address_sites: vec![],
+            swift_local_types: vec![],
+            swift_local_conformances: vec![],
+            swift_value_witness_loads: vec![],
+            swift_opaques: vec![],
+            swift_witnesses: vec![],
+            swift_abi_references: vec![],
+            objc_runtime_symbols: vec![],
+            scene_idle_ranges: vec![],
+            swift_abi_auth_sites: vec![],
+            objc_cache_uuid: [0x22; 16],
+            objc_pointers: vec![],
+            embedded_dylibs: vec![EmbeddedDylibData {
+                relative_path: "Frameworks/Foo.framework/Foo".into(),
+                span: 0x8000,
+                file_size: 0x8000,
+                slice_offset: 0,
+                signature_offset: 0x7000,
+                signature_size: 0x400,
+                code_end: 0x7000,
+                segments: vec![
+                    EmbeddedDylibSegmentData {
+                        vm_offset: 0,
+                        vm_size: 0x4000,
+                        file_offset: 0,
+                        file_size: 0x4000,
+                        protection: 5, // R|X
+                        bytes: vec![0x55; 0x4000],
+                    },
+                    EmbeddedDylibSegmentData {
+                        vm_offset: 0x4000,
+                        vm_size: 0x4000,
+                        file_offset: 0x4000,
+                        file_size: 0x4000,
+                        protection: 3, // R|W
+                        bytes: vec![0x66; 0x4000],
+                    },
+                ],
+            }],
+        };
+
+        let elf = build_target_elf("libhm_target_guest_fw_12345678.so", &input).unwrap();
+        let phoff = u64le(&elf, 32) as usize;
+        let phnum = u16le(&elf, 56) as usize;
+        let mut loads = Vec::new();
+        for i in 0..phnum {
+            let p = phoff + i * 56;
+            if u32le(&elf, p) == PT_LOAD {
+                let p_flags = u32le(&elf, p + 4);
+                let p_offset = u64le(&elf, p + 8);
+                let p_vaddr = u64le(&elf, p + 16);
+                let p_filesz = u64le(&elf, p + 32);
+                assert_ne!(p_flags & (PF_W | PF_X), PF_W | PF_X);
+                loads.push((p_flags, p_offset, p_vaddr, p_filesz));
+            }
+        }
+        // R, RX(.text), RW(relro/dyn/got), target __TEXT, dylib __TEXT, dylib __DATA
+        assert_eq!(loads.len(), 6);
+        let rw_off = loads[2].1 as usize;
+        // Verify HmTargetDescriptor.structSize == 272 and embeddedDylibCount == 1
+        assert_eq!(u32le(&elf, rw_off + 4), 272);
+        let emb_ptr = u64le(&elf, rw_off + 256) as usize;
+        let emb_count = u64le(&elf, rw_off + 264);
+        assert_eq!(emb_count, 1);
+        // Verify HmEmbeddedDylibDescriptor fields
+        let rel_path_off = u64le(&elf, emb_ptr) as usize;
+        assert_eq!(
+            &elf[rel_path_off..rel_path_off + 28],
+            b"Frameworks/Foo.framework/Foo"
+        );
+        let dylib_img_off = u64le(&elf, emb_ptr + 8) as usize;
+        assert_eq!(dylib_img_off as u64, loads[4].2);
+        assert_eq!(elf[dylib_img_off], 0x55);
+        assert_eq!(elf[dylib_img_off + 0x4000], 0x66);
+        assert_eq!(u64le(&elf, emb_ptr + 64), 2); // segmentCount
     }
 
     #[test]
