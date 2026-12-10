@@ -137,6 +137,58 @@ void *FindTextFirstResponder(GuestSceneCalls &calls, void *view, unsigned depth,
     return nullptr;
 }
 
+void SyncGuestFirstResponderFocus(GuestSessionState &session, GuestSceneCalls &calls, void *window)
+{
+    if (!window) return;
+    void *winFirst = calls.callObject(window, "firstResponder");
+    void *responder = nullptr;
+    if (winFirst && calls.lookup(winFirst, "insertText:") && calls.lookup(winFirst, "deleteBackward")) {
+        responder = winFirst;
+    } else {
+        unsigned remaining = 2048;
+        responder = FindTextFirstResponder(calls, window, 0, remaining);
+    }
+
+    if (session.guestTextTarget) {
+        const bool wrongWindow = calls.callObject(session.guestTextTarget, "window") != window;
+        const bool resigned = session.guestTextTargetFromFirstResponder &&
+            !calls.callCount(session.guestTextTarget, "isFirstResponder");
+        const bool switched = responder != nullptr && responder != session.guestTextTarget;
+        if (wrongWindow || resigned || switched) {
+            ClearTextEditingVisuals(session, calls);
+            calls.callObject(session.guestTextTarget, "release");
+            session.guestTextTarget = nullptr;
+            session.guestTextTargetFromFirstResponder = false;
+            if (!switched) {
+                std::lock_guard<std::mutex> lock(session.guestTextMutex);
+                session.guestTextEvents.clear();
+            }
+        }
+    }
+
+    if (!session.guestTextTarget && responder) {
+        calls.callObject(responder, "retain");
+        session.guestTextTarget = responder;
+        session.guestTextTargetFromFirstResponder = true;
+        void *t = calls.lookup(responder, "text") ? calls.callObject(responder, "text") : nullptr;
+        const uint64_t len = t ? calls.callCount(t, "length") : 0;
+        session.textCursorOffset = len;
+        session.textSelectStart = len;
+        session.textSelectEnd = len;
+    }
+
+    const bool focused = session.guestTextTarget != nullptr;
+    const bool previous = session.guestTextFocused.exchange(focused, std::memory_order_acq_rel);
+    if (previous != focused) {
+        void *active = session.guestTextTarget;
+        const char *name = active ? calls.getClassName(calls.getObjectClass(active)) : "none";
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
+            "guest=%{public}llu textFocus=%{public}d class=%{public}s fromFR=%{public}d",
+            (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown",
+            int(session.guestTextTargetFromFirstResponder));
+    }
+}
+
 bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
 {
     if (!HasPendingGuestTouch()) return false;
@@ -153,32 +205,7 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
     // text fields focus on touch completion (when persistentTouch clears).
     const bool checkFocus = session.guestTextTarget != nullptr || session.persistentTouch == nullptr;
     if (checkFocus) {
-        unsigned remaining = 2048;
-        void *responder = session.guestTextTarget;
-        if (responder && calls.callObject(responder, "window") != window) {
-            ClearTextEditingVisuals(session, calls);
-            calls.callObject(responder, "release");
-            responder = session.guestTextTarget = nullptr;
-            std::lock_guard<std::mutex> lock(session.guestTextMutex);
-            session.guestTextEvents.clear();
-            session.guestTextFocused.store(false, std::memory_order_release);
-        }
-        if (!responder) {
-            void *winFirst = calls.callObject(window, "firstResponder");
-            if (winFirst && calls.lookup(winFirst, "insertText:") && calls.lookup(winFirst, "deleteBackward")) {
-                responder = winFirst;
-            } else {
-                responder = FindTextFirstResponder(calls, window, 0, remaining);
-            }
-        }
-        const bool focused = responder != nullptr;
-        const bool previous = session.guestTextFocused.exchange(focused, std::memory_order_acq_rel);
-        if (previous != focused) {
-            const char *name = responder ? calls.getClassName(calls.getObjectClass(responder)) : "none";
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosInput",
-                "guest=%{public}llu textFocus=%{public}d class=%{public}s",
-                (unsigned long long)session.logicalPid, int(focused), name ? name : "unknown");
-        }
+        SyncGuestFirstResponderFocus(session, calls, window);
     }
     FlushGuestX18Audit(session);
     session.sceneNeedsFrame.store(true, std::memory_order_release);
@@ -188,13 +215,27 @@ bool DispatchSceneTouches(GuestSessionState &session, GuestSceneCalls &calls)
 
 bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
 {
+    auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
     std::deque<GuestTextEvent> events;
     {
         std::lock_guard<std::mutex> lock(session.guestTextMutex);
         events.swap(session.guestTextEvents);
     }
-    if (events.empty()) return false;
-    auto *window = reinterpret_cast<void *>(session.g_establishedWindow.load(std::memory_order_acquire));
+    if (events.empty()) {
+        // Periodically poll firstResponder so games that attach/detach IME
+        // asynchronously inside CADisplayLink (e.g. Cocos2d-x EAGLView) open
+        // and close the HarmonyOS keyboard reliably.
+        static thread_local std::chrono::steady_clock::time_point lastFocusPoll {};
+        const auto now = std::chrono::steady_clock::now();
+        if (window && (now - lastFocusPoll) >= std::chrono::milliseconds(80)) {
+            lastFocusPoll = now;
+            SyncGuestFirstResponderFocus(session, calls, window);
+        }
+        return false;
+    }
+    if (window) {
+        SyncGuestFirstResponderFocus(session, calls, window);
+    }
     void *target = session.guestTextTarget;
     if (!target || !window || calls.callObject(target, "window") != window) return false;
     for (const auto &event : events) {
@@ -231,13 +272,23 @@ bool DispatchSceneText(GuestSessionState &session, GuestSceneCalls &calls)
                         (unsigned long long)session.logicalPid, registered, (unsigned long long)submitEvent);
                     calls.callObjects(target, "sendActionsForControlEvents:",
                         reinterpret_cast<void *>(submitEvent));
+                } else if (calls.lookup(target, "insertText:")) {
+                    // Custom UIKeyInput views (e.g. Cocos2d-x EAGLView) expect "\n"
+                    // via insertText: to commit and close IME.
+                    void *nl = calls.callObjects(calls.getClass("NSString"), "stringWithUTF8String:",
+                        const_cast<char *>("\n"));
+                    if (nl) calls.callObjects(target, "insertText:", nl);
                 }
             } else {
                 notifyDidEndEditing();
             }
+            if (calls.callCount(target, "isFirstResponder")) {
+                calls.callObject(target, "resignFirstResponder");
+            }
             ClearTextEditingVisuals(session, calls);
             calls.callObject(target, "release");
             session.guestTextTarget = nullptr;
+            session.guestTextTargetFromFirstResponder = false;
             std::lock_guard<std::mutex> lock(session.guestTextMutex);
             session.guestTextEvents.clear();
             session.guestTextFocused.store(false, std::memory_order_release);

@@ -1144,6 +1144,23 @@ void ApplyGuestTextEdit(GuestSessionState &session, const GuestSceneCalls &calls
     void *window, void *target, const GuestTextEvent &event)
 {
     if (!target) return;
+    // Custom UIKeyInput targets (e.g. Cocos2d-x EAGLView) do not expose UIKit's
+    // text/setText: properties; forward insertText:/deleteBackward directly without
+    // drawing a synthetic UIKit caret overlay over the OpenGL/Metal canvas.
+    const bool hasTextProp = calls.lookup(target, "text") != nullptr && calls.lookup(target, "setText:") != nullptr;
+    if (!hasTextProp) {
+        if (event.operation == 0) {
+            void *insertNs = MakeNSString(calls, event.text.c_str());
+            if (insertNs) calls.callObjects(target, "insertText:", insertNs);
+        } else if (event.operation == 1) {
+            int32_t remaining = std::max<int32_t>(event.count, 1);
+            for (int32_t i = 0; i < remaining; ++i) {
+                calls.callObject(target, "deleteBackward");
+            }
+        }
+        return;
+    }
+
     HideTextEditMenu(session, calls);
     ClampSessionSelection(session, calls);
 

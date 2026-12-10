@@ -182,6 +182,7 @@ struct GuestSessionState {
     // The guest root thread owns the retained UIKit object. Other threads
     // communicate only through the bounded event queue and focus flag.
     void *guestTextTarget = nullptr;
+    bool guestTextTargetFromFirstResponder = false;
     // Guest-root-owned text editing state (cursor, selection, overlays, actions menu).
     uint64_t textCursorOffset = 0;
     uint64_t textSelectStart = 0;
