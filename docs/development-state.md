@@ -1,3 +1,21 @@
+### 2026-12-10 融合 `iDroid` 共享内核优化（第 2 轮）：补齐 40+ Apple `sysctl` 键、高频缺失系统调用与 Qualcomm Adreno `vkCmdFillBuffer` 绕行（MRT-AL10 & Xiaomi 12S）
+
+对照 `external_refs/iDroid`（`bsd_sysctl.cpp`、`gpu/patches/metal2vulkan.patch`）与 MRT-AL10 真机 `unsupportedCalls` 遥测，将通用内核与 GPU 渲染优化沉淀到鸿蒙与安卓共享底座：
+1. **扩展 Apple `sysctl` 覆盖（[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)）**：
+   - 补齐标准 `CTL_KERN` 数字 MIB（`KERN_OSREVISION=3`、`KERN_VERSION=4`、`KERN_MAXVNODES=5`、`KERN_SECURELEVEL=9`、`KERN_HOSTNAME=10`、`KERN_BOOTTIME=21`、`KERN_USRSTACK64=59`）及 35+ 常用命名键（`kern.osproductversioncompat`、`kern.osreleasetype`、`kern.osbuildconfig`、`kern.uuid`、`kern.bootsessionuuid`、`kern.osvariant_status`、`kern.monotonicclock*`、`kern.memorystatus_level`、`kern.num_tasks/threads`、`kern.exclaves_*`、`kern.prng.user_reseed_count`、`hw.availcpu`、`hw.cpu64bit_capable`、`hw.cpufamily`、`hw.cpusubfamily`、`hw.pagesize32`、`hw.targettype`、`hw.optional.armv8_crc32`、`vm.page_free_count`、`machdep.wake_abstime/conttime` 等），保留 `security.mac.*` 与 `vm.malloc_ranges` 返回 `ENOENT` 以兼容 `libmalloc` 回退逻辑。
+2. **补齐真机高频缺失 BSD 系统调用（[abi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/abi.rs)、[darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)）**：
+   - `thread_selfcounts`（`186`，原单次启动 ~304 次 `ENOSYS`）：支持 `THSC_CPI`（1）/ `THSC_TIME_CPI`（2）/ `THSC_TIME_ENERGY_CPI`（3），按请求长度清零回写并返回 `0`。
+   - `bsdthread_ctl`（`478`）：补齐标准 QoS 覆盖子操作（`0x10` `SetQos`、`0x20` `SetSelf`、`0x40` `QosOverrideStart`、`0x80` `QosOverrideEnd`、`0x100` `SetQosDispatchPriorityAndOverrides`、`0x200` `QosOverrideReset`、`0x400` `QosOverrideDispatch`），保留 `0x800` 参数校验。
+   - `sigaltstack`（`53`）：若 `oss != NULL`，按 Darwin ARM64 24 字节布局写入 `SS_DISABLE (4)` 并返回 `0`。
+   - `getfsstat64`（`347`）：复用 APFS 根挂载 `build_root_statfs64()`，`buf == NULL` 时返回 `1`，缓冲区足够时回写单条 `statfs64` 并返回 `1`。
+3. **修复高通 Adreno 专有驱动 `vkCmdFillBuffer` 静默跳过缺陷（[word_fill.rs](file:///Users/oboard/Development/Harmonios/external_refs/metal2vulkan/crates/metal2vulkan-runtime/src/word_fill.rs)）**：
+   - 在 `word_fill::record` 中检测 `metal2vulkan::vk::DriverId::QUALCOMM_PROPRIETARY` 且 `offset != 0 && offset % 65536 == 0 && size < 65536` 时改走既有 `vkCmdUpdateBuffer` 路径，消除高通驱动静默丢填充问题；非高通驱动（Maleoon/Mali/MoltenVK）零开销。
+   - 经评估未直接引入 `iDroid` 的 `driver_guard.rs`（其通过 `libc::sigaction` 劫持 `SIGSEGV` 会与 Harmonios Android 端通过 `SYS_rt_sigaction` 绕过 `libsigchain` 的客态信号路由冲突）。
+4. **验证证据**：
+   - 单元测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **396 passed, 0 failed**（375 unit + 5 cache + 6 fixups + 10 macho）；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+   - **HarmonyOS（MRT-AL10 `10.0.0.140:37269`）**：重编并热装 `hmruntime-default-signed.hsp`，冷启动 UTM SE（`Guest_61cbd90aAbility`）连续稳定输出 **113 帧** Vulkan 画面（`Paint stages guest=1000 paint=2..112 walk=1.3~5.4ms flush=0.5~2.1ms render=3.8~14.0ms present=vk_swapchain success=1`，`nonBlackPixels=3637920`），零崩溃。
+   - **Android（Xiaomi 12S USB `476081df`）**：`./gradlew :app:assembleRelease` 编译通过并热装 `app-release.apk`，冷启动 `bundled-calculator`（`:guest0` PID `5291`）在 **1.32s** 内完成 SwiftUI `UIHostingController<Calculator.ContentView>` 窗口与布局初始化（`scene.window sinceBeginMs=1318.386`、`scene.layout elapsedMs=5.103`），零崩溃（注：验证时手机处于息屏 `mWakefulness=Dozing` 状态且 MIUI 禁止 `adb input` 亮屏，亮屏渲染需手动点亮屏幕查看）。
+
 ### 2026-12-10 精简鸿蒙宿主 GUI 主界面入口（MRT-AL10）
 
 在 [Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets) 中新增特性开关 `SHOW_SIMULATOR_ENTRY = false` 与 `SHOW_INSTALL_IPA_ENTRY = false`，暂时隐藏主界面（及 Settings/Logs 顶栏）中的「进入模拟器」与「Install IPA」入口，保留底层实现逻辑待功能完善后重新展示：

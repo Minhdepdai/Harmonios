@@ -322,6 +322,13 @@ impl WorkqOp {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u64)]
 pub(crate) enum BsdthreadCtlOp {
+    SetQos = 0x10,
+    SetSelf = 0x20,
+    QosOverrideStart = 0x40,
+    QosOverrideEnd = 0x80,
+    SetQosDispatchPriorityAndOverrides = 0x100,
+    QosOverrideReset = 0x200,
+    QosOverrideDispatch = 0x400,
     QosMaxParallelism = 0x800,
     WorkqAllowKill = 0x1000,
 }
@@ -329,6 +336,13 @@ pub(crate) enum BsdthreadCtlOp {
 impl BsdthreadCtlOp {
     pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
         Some(match raw {
+            0x10 => Self::SetQos,
+            0x20 => Self::SetSelf,
+            0x40 => Self::QosOverrideStart,
+            0x80 => Self::QosOverrideEnd,
+            0x100 => Self::SetQosDispatchPriorityAndOverrides,
+            0x200 => Self::QosOverrideReset,
+            0x400 => Self::QosOverrideDispatch,
             0x800 => Self::QosMaxParallelism,
             0x1000 => Self::WorkqAllowKill,
             _ => return None,
@@ -584,6 +598,7 @@ pub(crate) enum Syscall {
     Getdirentries64 = 344,
     Statfs64 = 345,
     Fstatfs64 = 346,
+    Getfsstat64 = 347,
     GuardedFtruncateNp = 352,
     BsdthreadCreate = 360,
     Kqueue = 362,
@@ -891,6 +906,7 @@ impl Syscall {
             344 => Self::Getdirentries64,
             345 => Self::Statfs64,
             346 => Self::Fstatfs64,
+            347 => Self::Getfsstat64,
             352 => Self::GuardedFtruncateNp,
             360 => Self::BsdthreadCreate,
             362 => Self::Kqueue,

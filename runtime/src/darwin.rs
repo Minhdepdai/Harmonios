@@ -718,13 +718,7 @@ impl Process {
         None
     }
 
-    fn dispatch_statfs(&self, frame: &mut TrapFrame, is_fd: bool) -> bool {
-        // statfs64(path, buf) / fstatfs64(fd, buf): report a local APFS
-        // filesystem so SQLite WAL / CoreData / Foundation volume queries succeed.
-        if is_fd && self.files.host(frame.arguments[0] as u32).is_none() {
-            return self.complete_bsd_errno(frame, Errno::Ebadf);
-        }
-        let out_addr = frame.arguments[1];
+    fn build_root_statfs64() -> [u8; STATFS64_SIZE] {
         let mut buf = [0u8; STATFS64_SIZE];
         buf[0..4].copy_from_slice(&4096u32.to_le_bytes()); // f_bsize
         buf[4..8].copy_from_slice(&65536i32.to_le_bytes()); // f_iosize
@@ -741,6 +735,17 @@ impl Process {
         buf[72..76].copy_from_slice(b"apfs");
         buf[88..89].copy_from_slice(b"/");
         buf[1112..1124].copy_from_slice(b"/dev/disk1s1");
+        buf
+    }
+
+    fn dispatch_statfs(&self, frame: &mut TrapFrame, is_fd: bool) -> bool {
+        // statfs64(path, buf) / fstatfs64(fd, buf): report a local APFS
+        // filesystem so SQLite WAL / CoreData / Foundation volume queries succeed.
+        if is_fd && self.files.host(frame.arguments[0] as u32).is_none() {
+            return self.complete_bsd_errno(frame, Errno::Ebadf);
+        }
+        let out_addr = frame.arguments[1];
+        let buf = Self::build_root_statfs64();
         let err = self.copy_out.map_or(Errno::Efault.code(), |write| unsafe {
             if write(self.host_context, out_addr, buf.as_ptr(), buf.len()) == 0 {
                 0
@@ -749,6 +754,68 @@ impl Process {
             }
         });
         self.complete_bsd_status(frame, err)
+    }
+
+    fn dispatch_getfsstat64(&self, frame: &mut TrapFrame) -> bool {
+        // getfsstat64(struct statfs64 *buf, int bufsize, int flags)
+        let out_addr = frame.arguments[0];
+        let bufsize = frame.arguments[1] as i32;
+        if out_addr == 0 {
+            return self.complete_bsd_ok(frame, 1);
+        }
+        if bufsize < 0 {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        }
+        if (bufsize as usize) < STATFS64_SIZE {
+            return self.complete_bsd_ok(frame, 0);
+        }
+        let buf = Self::build_root_statfs64();
+        let ok = self.copy_out.is_some_and(|write| unsafe {
+            write(self.host_context, out_addr, buf.as_ptr(), buf.len()) == 0
+        });
+        if ok {
+            self.complete_bsd_ok(frame, 1)
+        } else {
+            self.complete_bsd_errno(frame, Errno::Efault)
+        }
+    }
+
+    fn dispatch_sigaltstack(&self, frame: &mut TrapFrame) -> bool {
+        // sigaltstack(const stack_t *ss, stack_t *oss): Darwin struct sigaltstack
+        // is 24 bytes ({ void *ss_sp; size_t ss_size; int ss_flags; int pad; }).
+        let oss = frame.arguments[1];
+        if oss != 0 {
+            const SS_DISABLE: i32 = 4;
+            let mut old = [0u8; 24];
+            old[16..20].copy_from_slice(&SS_DISABLE.to_le_bytes());
+            let ok = self.copy_out.is_some_and(|write| unsafe {
+                write(self.host_context, oss, old.as_ptr(), old.len()) == 0
+            });
+            if !ok {
+                return self.complete_bsd_errno(frame, Errno::Efault);
+            }
+        }
+        self.complete_bsd_ok(frame, 0)
+    }
+
+    fn dispatch_thread_selfcounts(&self, frame: &mut TrapFrame) -> bool {
+        // thread_selfcounts(int type, void *buf, size_t nbytes):
+        // THSC_CPI (1) = 16B, THSC_TIME_CPI (2) = 48B, THSC_TIME_ENERGY_CPI (3) = 56B.
+        let kind = frame.arguments[0] as i32;
+        let out_addr = frame.arguments[1];
+        let nbytes = frame.arguments[2] as usize;
+        if !(1..=3).contains(&kind) || out_addr == 0 || nbytes == 0 || nbytes > 64 {
+            return self.complete_bsd_errno(frame, Errno::Einval);
+        }
+        let zeros = [0u8; 64];
+        let ok = self.copy_out.is_some_and(|write| unsafe {
+            write(self.host_context, out_addr, zeros.as_ptr(), nbytes) == 0
+        });
+        if ok {
+            self.complete_bsd_ok(frame, 0)
+        } else {
+            self.complete_bsd_errno(frame, Errno::Efault)
+        }
     }
 
     fn dispatch_host_create_mach_voucher(&self, frame: &mut TrapFrame) -> Option<bool> {
@@ -1477,6 +1544,13 @@ impl Process {
                     Some(self.complete_bsd_ok(frame, parallelism))
                 }
             }
+            BsdthreadCtlOp::SetQos
+            | BsdthreadCtlOp::SetSelf
+            | BsdthreadCtlOp::QosOverrideStart
+            | BsdthreadCtlOp::QosOverrideEnd
+            | BsdthreadCtlOp::SetQosDispatchPriorityAndOverrides
+            | BsdthreadCtlOp::QosOverrideReset
+            | BsdthreadCtlOp::QosOverrideDispatch => Some(self.complete_bsd_ok(frame, 0)),
             BsdthreadCtlOp::WorkqAllowKill => {
                 // __bsdthread_ctl(BSDTHREAD_CTL_WORKQ_ALLOW_KILL): toggles whether
                 // the workqueue may be killed under memory pressure.
@@ -1881,6 +1955,9 @@ impl Process {
 
             Syscall::Statfs | Syscall::Statfs64 => self.dispatch_statfs(frame, false),
             Syscall::Fstatfs | Syscall::Fstatfs64 => self.dispatch_statfs(frame, true),
+            Syscall::Getfsstat64 => self.dispatch_getfsstat64(frame),
+            Syscall::Sigaltstack => self.dispatch_sigaltstack(frame),
+            Syscall::ThreadSelfcounts => self.dispatch_thread_selfcounts(frame),
 
             Syscall::Getattrlist => match files::getattrlist(self, frame) {
                 Some(error) => self.complete_bsd_status(frame, error),
@@ -2523,11 +2600,9 @@ impl Process {
             | Syscall::Getsid
             | Syscall::Getgroups
             | Syscall::Sigpending
-            | Syscall::Sigaltstack
             | Syscall::Getrusage
             | Syscall::Gethostuuid
             | Syscall::Mincore
-            | Syscall::ThreadSelfcounts
             | Syscall::ThreadSelfusage
             | Syscall::Fsctl
             | Syscall::Ffsctl
@@ -4110,6 +4185,82 @@ mod tests {
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result, [expected, 0]);
         assert_eq!(frame.nzcv & CARRY, 0);
+        for op in [0x10u64, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400] {
+            frame.arguments = [op, 0, 0, 0, 0, 0, 0, 0];
+            assert!(process.dispatch(&mut frame));
+            assert_eq!(frame.result, [0, 0]);
+            assert_eq!(frame.nzcv & CARRY, 0);
+        }
+    }
+
+    #[test]
+    fn thread_selfcounts_sigaltstack_and_getfsstat64_follow_darwin_abi() {
+        let mut memory = vec![0xaau8; 4096];
+        unsafe extern "C" fn write_vec(
+            context: *const std::ffi::c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            let mem = &mut *(context as *mut Vec<u8>);
+            let Some(end) = (address as usize).checked_add(size) else {
+                return 14;
+            };
+            let Some(slice) = mem.get_mut(address as usize..end) else {
+                return 14;
+            };
+            slice.copy_from_slice(std::slice::from_raw_parts(data, size));
+            0
+        }
+        let mut process = Process::new(1, 0, 2);
+        process.copy_out = Some(write_vec);
+        process.host_context = (&mut memory as *mut Vec<u8>).cast();
+
+        // thread_selfcounts(THSC_CPI=1, buf=64, nbytes=16) zero-fills buffer.
+        let mut frame = TrapFrame {
+            number: 186,
+            arguments: [1, 64, 16, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [0, 0]);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert_eq!(&memory[64..80], &[0u8; 16]);
+
+        // sigaltstack(NULL, oss=128) reports SS_DISABLE (4) at offset 16..20.
+        let mut frame = TrapFrame {
+            number: 53,
+            arguments: [0, 128, 0, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [0, 0]);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert_eq!(
+            i32::from_le_bytes(memory[144..148].try_into().unwrap()),
+            4
+        );
+
+        // getfsstat64(NULL, 0, MNT_NOWAIT) returns 1 mount.
+        let mut frame = TrapFrame {
+            number: 347,
+            arguments: [0, 0, 2, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [1, 0]);
+        assert_eq!(frame.nzcv & CARRY, 0);
+
+        // getfsstat64(buf=256, STATFS64_SIZE, MNT_NOWAIT) writes APFS root and returns 1.
+        let mut frame = TrapFrame {
+            number: 347,
+            arguments: [256, STATFS64_SIZE as u64, 2, 0, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert!(process.dispatch(&mut frame));
+        assert_eq!(frame.result, [1, 0]);
+        assert_eq!(frame.nzcv & CARRY, 0);
+        assert_eq!(&memory[256 + 72..256 + 76], b"apfs");
     }
 
     #[test]

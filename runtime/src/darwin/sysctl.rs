@@ -10,11 +10,18 @@ const CTL_HW: u32 = 6;
 
 const KERN_OSTYPE: u32 = 1;
 const KERN_OSRELEASE: u32 = 2;
+const KERN_OSREVISION: u32 = 3;
+const KERN_VERSION: u32 = 4;
+const KERN_MAXVNODES: u32 = 5;
 const KERN_MAXPROC: u32 = 6;
 const KERN_MAXFILES: u32 = 7;
 const KERN_ARGMAX: u32 = 8;
+const KERN_SECURELEVEL: u32 = 9;
+const KERN_HOSTNAME: u32 = 10;
+const KERN_BOOTTIME: u32 = 21;
 const KERN_MAXFILESPERPROC: u32 = 29;
 const KERN_MAXPROCPERUID: u32 = 30;
+const KERN_USRSTACK64: u32 = 59;
 const KERN_OSVERSION: u32 = 65;
 
 const HW_MACHINE: u32 = 1;
@@ -46,11 +53,43 @@ const PRIV_CPUSUBTYPE: [u32; 2] = [PRIV_DOMAIN, 4];
 const PRIV_OPT_ONE: [u32; 2] = [PRIV_DOMAIN, 5];
 const PRIV_OPT_ZERO: [u32; 2] = [PRIV_DOMAIN, 6];
 const PRIV_NPERFLEVELS: [u32; 2] = [PRIV_DOMAIN, 7];
+const PRIV_OSRELEASETYPE: [u32; 2] = [PRIV_DOMAIN, 8];
+const PRIV_OSBUILDCONFIG: [u32; 2] = [PRIV_DOMAIN, 9];
+const PRIV_UUID: [u32; 2] = [PRIV_DOMAIN, 10];
+const PRIV_BOOTSESSIONUUID: [u32; 2] = [PRIV_DOMAIN, 11];
+const PRIV_ZERO_U64: [u32; 2] = [PRIV_DOMAIN, 12];
+const PRIV_EMPTY_STR: [u32; 2] = [PRIV_DOMAIN, 13];
+const PRIV_NUM_TASKS: [u32; 2] = [PRIV_DOMAIN, 14];
+const PRIV_NUM_THREADS: [u32; 2] = [PRIV_DOMAIN, 15];
+const PRIV_MEMORYSTATUS_LEVEL: [u32; 2] = [PRIV_DOMAIN, 16];
+const PRIV_EXCLAVES_STATUS: [u32; 2] = [PRIV_DOMAIN, 17];
+const PRIV_MONOTONICCLOCK_USECS: [u32; 2] = [PRIV_DOMAIN, 18];
+const PRIV_WAKETIME: [u32; 2] = [PRIV_DOMAIN, 19];
+const PRIV_CPUFAMILY: [u32; 2] = [PRIV_DOMAIN, 20];
+const PRIV_CPUSUBFAMILY: [u32; 2] = [PRIV_DOMAIN, 21];
+const PRIV_TARGETTYPE: [u32; 2] = [PRIV_DOMAIN, 22];
+const PRIV_PAGE_FREE_COUNT: [u32; 2] = [PRIV_DOMAIN, 23];
+const PRIV_PAGE_FREE_TARGET: [u32; 2] = [PRIV_DOMAIN, 24];
 
 const GUEST_PAGE_SIZE: i32 = 16384; // iOS ARM64 16 KiB software page size
 const GUEST_MEMSIZE: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB
 const GUEST_PHYSMEM32: u32 = 0x8000_0000; // 2 GiB (standard 32-bit XNU cap)
 const GUEST_TBFREQ: u64 = 24_000_000; // 24 MHz Apple ARM64 timebase
+const GUEST_USRSTACK64: u64 = 0x1_7000_0000;
+
+fn realtime_usecs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(1_700_000_000_000_000)
+}
+
+fn boottime_bytes() -> [u8; 16] {
+    let sec = (realtime_usecs() / 1_000_000).saturating_sub(60) as i64;
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&sec.to_le_bytes());
+    out
+}
 
 fn host_ncpu() -> i32 {
     std::thread::available_parallelism()
@@ -118,6 +157,7 @@ enum SysctlValue {
     Uint32(u32),
     Uint64(u64),
     Bytes(&'static [u8]),
+    Timeval([u8; 16]),
 }
 
 fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Option<u32> {
@@ -129,6 +169,7 @@ fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Optio
         SysctlValue::Uint32(v) => emit(process, frame, &v.to_le_bytes()),
         SysctlValue::Uint64(v) => emit(process, frame, &v.to_le_bytes()),
         SysctlValue::Bytes(b) => emit(process, frame, b),
+        SysctlValue::Timeval(b) => emit(process, frame, &b),
     }
 }
 
@@ -136,11 +177,20 @@ fn lookup_mib(mib: [u32; 2]) -> Option<SysctlValue> {
     match mib {
         [CTL_KERN, KERN_OSTYPE] => Some(SysctlValue::Bytes(b"Darwin\0")),
         [CTL_KERN, KERN_OSRELEASE] => Some(SysctlValue::Bytes(b"26.0.0\0")),
+        [CTL_KERN, KERN_OSREVISION] => Some(SysctlValue::Int(199506)),
+        [CTL_KERN, KERN_VERSION] => Some(SysctlValue::Bytes(
+            b"Darwin Kernel Version 26.0.0: root:xnu-11417.0.0/RELEASE_ARM64_T8130\0",
+        )),
+        [CTL_KERN, KERN_MAXVNODES] => Some(SysctlValue::Int(150_000)),
         [CTL_KERN, KERN_MAXPROC] => Some(SysctlValue::Int(2048)),
         [CTL_KERN, KERN_MAXFILES] => Some(SysctlValue::Int(10240)),
         [CTL_KERN, KERN_ARGMAX] => Some(SysctlValue::Int(1024 * 1024)),
+        [CTL_KERN, KERN_SECURELEVEL] => Some(SysctlValue::Int(0)),
+        [CTL_KERN, KERN_HOSTNAME] => Some(SysctlValue::Bytes(b"iPhone\0")),
+        [CTL_KERN, KERN_BOOTTIME] => Some(SysctlValue::Timeval(boottime_bytes())),
         [CTL_KERN, KERN_MAXFILESPERPROC] => Some(SysctlValue::Int(10240)),
         [CTL_KERN, KERN_MAXPROCPERUID] => Some(SysctlValue::Int(2048)),
+        [CTL_KERN, KERN_USRSTACK64] => Some(SysctlValue::Uint64(GUEST_USRSTACK64)),
         [CTL_KERN, KERN_OSVERSION] => Some(SysctlValue::Bytes(b"24A335\0")),
 
         [CTL_HW, HW_MACHINE] | [CTL_HW, HW_PRODUCT] => Some(SysctlValue::Bytes(b"iPhone17,1\0")),
@@ -164,6 +214,27 @@ fn lookup_mib(mib: [u32; 2]) -> Option<SysctlValue> {
         x if x == PRIV_OPT_ONE => Some(SysctlValue::Int(1)),
         x if x == PRIV_OPT_ZERO => Some(SysctlValue::Int(0)),
         x if x == PRIV_NPERFLEVELS => Some(SysctlValue::Int(1)),
+        x if x == PRIV_OSRELEASETYPE => Some(SysctlValue::Bytes(b"User\0")),
+        x if x == PRIV_OSBUILDCONFIG => Some(SysctlValue::Bytes(b"user\0")),
+        x if x == PRIV_UUID => Some(SysctlValue::Bytes(
+            b"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27\0",
+        )),
+        x if x == PRIV_BOOTSESSIONUUID => Some(SysctlValue::Bytes(
+            b"6F1B2B7C-34A4-4E0C-9B0A-1D4D8E2A9C10\0",
+        )),
+        x if x == PRIV_ZERO_U64 => Some(SysctlValue::Uint64(0)),
+        x if x == PRIV_EMPTY_STR => Some(SysctlValue::Bytes(b"\0")),
+        x if x == PRIV_NUM_TASKS => Some(SysctlValue::Int(4096)),
+        x if x == PRIV_NUM_THREADS => Some(SysctlValue::Int(20480)),
+        x if x == PRIV_MEMORYSTATUS_LEVEL => Some(SysctlValue::Int(80)),
+        x if x == PRIV_EXCLAVES_STATUS => Some(SysctlValue::Int(0xff)), // EXCLAVES_STATUS_NOT_SUPPORTED
+        x if x == PRIV_MONOTONICCLOCK_USECS => Some(SysctlValue::Uint64(realtime_usecs())),
+        x if x == PRIV_WAKETIME => Some(SysctlValue::Timeval([0u8; 16])),
+        x if x == PRIV_CPUFAMILY => Some(SysctlValue::Uint32(0xda33_d83d)),
+        x if x == PRIV_CPUSUBFAMILY => Some(SysctlValue::Int(2)),
+        x if x == PRIV_TARGETTYPE => Some(SysctlValue::Bytes(b"D93\0")),
+        x if x == PRIV_PAGE_FREE_COUNT => Some(SysctlValue::Int(100_000)),
+        x if x == PRIV_PAGE_FREE_TARGET => Some(SysctlValue::Int(4000)),
         _ => None,
     }
 }
@@ -184,28 +255,71 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         b"vm.malloc_ranges" => Some(NameLookup::Errno(2)),
         b"kern.ostype" => Some(NameLookup::Oid([CTL_KERN, KERN_OSTYPE])),
         b"kern.osrelease" => Some(NameLookup::Oid([CTL_KERN, KERN_OSRELEASE])),
+        b"kern.osrevision" => Some(NameLookup::Oid([CTL_KERN, KERN_OSREVISION])),
+        b"kern.version" => Some(NameLookup::Oid([CTL_KERN, KERN_VERSION])),
+        b"kern.maxvnodes" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXVNODES])),
         b"kern.osversion" => Some(NameLookup::Oid([CTL_KERN, KERN_OSVERSION])),
-        b"kern.osproductversion" => Some(NameLookup::Oid(PRIV_OSPRODUCTVERSION)),
+        b"kern.osproductversion" | b"kern.osproductversioncompat" => {
+            Some(NameLookup::Oid(PRIV_OSPRODUCTVERSION))
+        }
+        b"kern.osreleasetype" => Some(NameLookup::Oid(PRIV_OSRELEASETYPE)),
+        b"kern.osbuildconfig" => Some(NameLookup::Oid(PRIV_OSBUILDCONFIG)),
         b"kern.maxproc" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXPROC])),
         b"kern.maxfiles" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXFILES])),
         b"kern.argmax" => Some(NameLookup::Oid([CTL_KERN, KERN_ARGMAX])),
+        b"kern.securelevel" => Some(NameLookup::Oid([CTL_KERN, KERN_SECURELEVEL])),
+        b"kern.hostname" => Some(NameLookup::Oid([CTL_KERN, KERN_HOSTNAME])),
+        b"kern.boottime" => Some(NameLookup::Oid([CTL_KERN, KERN_BOOTTIME])),
+        b"kern.waketime" => Some(NameLookup::Oid(PRIV_WAKETIME)),
         b"kern.maxfilesperproc" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXFILESPERPROC])),
         b"kern.maxprocperuid" => Some(NameLookup::Oid([CTL_KERN, KERN_MAXPROCPERUID])),
+        b"kern.usrstack64" => Some(NameLookup::Oid([CTL_KERN, KERN_USRSTACK64])),
         b"kern.secure_kernel" => Some(NameLookup::Oid(PRIV_SECURE_KERNEL)),
+        b"kern.hv_vmm_present"
+        | b"kern.willshutdown"
+        | b"kern.development"
+        | b"kern.tcsm_available"
+        | b"kern.minimalboot" => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
+        b"kern.monotonicclock"
+        | b"kern.monotonicclock_rate_usecs"
+        | b"kern.exclaves_relaxed_requirements"
+        | b"kern.initproc_spawned" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+        b"kern.monotonicclock_usecs" => Some(NameLookup::Oid(PRIV_MONOTONICCLOCK_USECS)),
+        b"kern.exclaves_status" => Some(NameLookup::Oid(PRIV_EXCLAVES_STATUS)),
+        b"kern.num_tasks" => Some(NameLookup::Oid(PRIV_NUM_TASKS)),
+        b"kern.num_threads" => Some(NameLookup::Oid(PRIV_NUM_THREADS)),
+        b"kern.memorystatus_level" => Some(NameLookup::Oid(PRIV_MEMORYSTATUS_LEVEL)),
+        b"kern.uuid" => Some(NameLookup::Oid(PRIV_UUID)),
+        b"kern.bootsessionuuid" => Some(NameLookup::Oid(PRIV_BOOTSESSIONUUID)),
+        b"kern.osvariant_status"
+        | b"kern.dyld_system_flags"
+        | b"kern.dyld_flags"
+        | b"kern.prng.user_reseed_count" => Some(NameLookup::Oid(PRIV_ZERO_U64)),
+        b"kern.bootobjectspath" => Some(NameLookup::Oid(PRIV_EMPTY_STR)),
 
         b"hw.machine" => Some(NameLookup::Oid([CTL_HW, HW_MACHINE])),
         b"hw.product" => Some(NameLookup::Oid([CTL_HW, HW_PRODUCT])),
         b"hw.model" => Some(NameLookup::Oid([CTL_HW, HW_MODEL])),
         b"hw.target" => Some(NameLookup::Oid([CTL_HW, HW_TARGET])),
-        b"hw.machinearch" => Some(NameLookup::Oid([CTL_HW, HW_MACHINE_ARCH])),
-        b"hw.pagesize" | b"hw.pagesize_compat" | b"vm.pagesize" | b"vm.page_size" => {
-            Some(NameLookup::Oid([CTL_HW, HW_PAGESIZE]))
+        b"hw.targettype" | b"hw.jetsam_properties_product_type" => {
+            Some(NameLookup::Oid(PRIV_TARGETTYPE))
         }
+        b"hw.osenvironment" => Some(NameLookup::Oid(PRIV_EMPTY_STR)),
+        b"hw.ephemeral_storage" | b"hw.features.allows_security_research" => {
+            Some(NameLookup::Oid(PRIV_OPT_ZERO))
+        }
+        b"hw.machinearch" => Some(NameLookup::Oid([CTL_HW, HW_MACHINE_ARCH])),
+        b"hw.pagesize"
+        | b"hw.pagesize32"
+        | b"hw.pagesize_compat"
+        | b"vm.pagesize"
+        | b"vm.page_size" => Some(NameLookup::Oid([CTL_HW, HW_PAGESIZE])),
         b"hw.memsize" | b"hw.memsize_usable" => Some(NameLookup::Oid([CTL_HW, HW_MEMSIZE])),
         b"hw.physmem" => Some(NameLookup::Oid([CTL_HW, HW_PHYSMEM])),
         b"hw.usermem" => Some(NameLookup::Oid([CTL_HW, HW_USERMEM])),
         b"hw.byteorder" => Some(NameLookup::Oid([CTL_HW, HW_BYTEORDER])),
         b"hw.ncpu"
+        | b"hw.availcpu"
         | b"hw.activecpu"
         | b"hw.logicalcpu"
         | b"hw.logicalcpu_max"
@@ -223,11 +337,23 @@ fn lookup_name(name: &[u8]) -> Option<NameLookup> {
         b"hw.tbfrequency" => Some(NameLookup::Oid([CTL_HW, HW_TB_FREQ])),
         b"hw.cputype" => Some(NameLookup::Oid(PRIV_CPUTYPE)),
         b"hw.cpusubtype" => Some(NameLookup::Oid(PRIV_CPUSUBTYPE)),
+        b"hw.cpu64bit_capable" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+        b"hw.cpufamily" => Some(NameLookup::Oid(PRIV_CPUFAMILY)),
+        b"hw.cpusubfamily" => Some(NameLookup::Oid(PRIV_CPUSUBFAMILY)),
         b"hw.optional.arm64"
         | b"hw.optional.floatingpoint"
         | b"hw.optional.neon"
-        | b"hw.optional.neon_fp16" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
+        | b"hw.optional.neon_fp16"
+        | b"hw.optional.armv8_crc32" => Some(NameLookup::Oid(PRIV_OPT_ONE)),
         _ if name.starts_with(b"hw.optional.") => Some(NameLookup::Oid(PRIV_OPT_ZERO)),
+        b"vm.ecc.enabled" | b"vm.memory_pressure" | b"vm.shared_region_pager_reclaimed" => {
+            Some(NameLookup::Oid(PRIV_OPT_ZERO))
+        }
+        b"vm.page_free_count" => Some(NameLookup::Oid(PRIV_PAGE_FREE_COUNT)),
+        b"vm.vm_page_free_target" => Some(NameLookup::Oid(PRIV_PAGE_FREE_TARGET)),
+        b"machdep.wake_abstime" | b"machdep.wake_conttime" => {
+            Some(NameLookup::Oid(PRIV_ZERO_U64))
+        }
         _ => None,
     }
 }
@@ -470,5 +596,54 @@ mod tests {
         };
         assert_eq!(query_by_name(&process, &byname), Some(0));
         assert_eq!(u64::from_le_bytes(memory[512..520].try_into().unwrap()), GUEST_MEMSIZE);
+    }
+
+    #[test]
+    fn extended_kern_hw_and_machdep_sysctls_return_darwin_values() {
+        let mut memory = [0u8; 2048];
+        let mut process = Process::new(1, 0, 2);
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = (&mut memory as *mut [u8; 2048]).cast();
+
+        // Numeric MIB: kern.boottime (16-byte struct timeval)
+        memory[0..4].copy_from_slice(&CTL_KERN.to_le_bytes());
+        memory[4..8].copy_from_slice(&KERN_BOOTTIME.to_le_bytes());
+        memory[520..528].copy_from_slice(&16u64.to_le_bytes());
+        let boottime = TrapFrame {
+            number: 202,
+            arguments: [0, 2, 512, 520, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(query(&process, &boottime), Some(0));
+        assert_eq!(u64::from_le_bytes(memory[520..528].try_into().unwrap()), 16);
+        assert!(i64::from_le_bytes(memory[512..520].try_into().unwrap()) > 0);
+
+        // Named sysctl: kern.osvariant_status (u64 == 0)
+        let name = b"kern.osvariant_status";
+        memory[64..64 + name.len()].copy_from_slice(name);
+        memory[520..528].copy_from_slice(&8u64.to_le_bytes());
+        let byname = TrapFrame {
+            number: 274,
+            arguments: [64, name.len() as u64, 512, 520, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(query_by_name(&process, &byname), Some(0));
+        assert_eq!(u64::from_le_bytes(memory[512..520].try_into().unwrap()), 0);
+
+        // Named sysctl: hw.cpufamily (u32 == 0xda33d83d)
+        let name = b"hw.cpufamily";
+        memory[64..64 + name.len()].copy_from_slice(name);
+        memory[520..528].copy_from_slice(&4u64.to_le_bytes());
+        let byname = TrapFrame {
+            number: 274,
+            arguments: [64, name.len() as u64, 512, 520, 0, 0, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(query_by_name(&process, &byname), Some(0));
+        assert_eq!(
+            u32::from_le_bytes(memory[512..516].try_into().unwrap()),
+            0xda33_d83d
+        );
     }
 }
