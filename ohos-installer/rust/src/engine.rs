@@ -112,6 +112,11 @@ struct JobInner {
     ok: bool,
     error: String,
     logs: VecDeque<String>,
+    cli_job_id: String,
+    bundle_id: String,
+    app_name: String,
+    module_name: String,
+    ability_name: String,
 }
 
 impl Default for JobInner {
@@ -125,6 +130,11 @@ impl Default for JobInner {
             ok: false,
             error: String::new(),
             logs: VecDeque::new(),
+            cli_job_id: String::new(),
+            bundle_id: String::new(),
+            app_name: String::new(),
+            module_name: String::new(),
+            ability_name: String::new(),
         }
     }
 }
@@ -279,6 +289,42 @@ impl OhosInstallerEngine {
         }
     }
 
+    fn write_cli_status_locked(&self, job: &JobInner) {
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let version_code = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| d.version_code)
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "jobId": job.cli_job_id,
+            "kind": job.kind,
+            "running": job.running,
+            "done": job.done,
+            "ok": job.ok,
+            "progress": job.progress,
+            "stage": job.stage,
+            "error": job.error,
+            "bundleId": job.bundle_id,
+            "appName": job.app_name,
+            "moduleName": job.module_name,
+            "abilityName": job.ability_name,
+            "versionCode": version_code,
+            "updatedAt": updated_at,
+        });
+        let dst = self.files_dir.join("cli_status.json");
+        let tmp = self.files_dir.join("cli_status.json.tmp");
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            if fs::write(&tmp, bytes).is_ok() {
+                let _ = fs::rename(&tmp, &dst);
+            }
+        }
+    }
+
     fn set_progress(&self, progress: u8, stage: impl Into<String>) {
         let s = stage.into();
         if let Ok(mut job) = self.job.lock() {
@@ -288,6 +334,7 @@ impl OhosInstallerEngine {
                 job.logs.pop_front();
             }
             job.logs.push_back(format!("[{progress}%] {s}"));
+            self.write_cli_status_locked(&job);
         }
     }
 
@@ -296,6 +343,12 @@ impl OhosInstallerEngine {
         if job.running {
             return Err(format!("已有任务正在运行: {}", job.kind));
         }
+        let job_id_path = self.files_dir.join("cli_job_id.txt");
+        let cli_job_id = fs::read_to_string(&job_id_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let _ = fs::remove_file(&job_id_path);
         job.running = true;
         job.kind = kind.to_string();
         job.stage = stage.to_string();
@@ -305,6 +358,12 @@ impl OhosInstallerEngine {
         job.error.clear();
         job.logs.clear();
         job.logs.push_back(format!("[1%] {stage}"));
+        job.cli_job_id = cli_job_id;
+        job.bundle_id.clear();
+        job.app_name.clear();
+        job.module_name.clear();
+        job.ability_name.clear();
+        self.write_cli_status_locked(&job);
         Ok(())
     }
 
@@ -326,6 +385,7 @@ impl OhosInstallerEngine {
                     job.logs.push_back(format!("[ERROR] {err}"));
                 }
             }
+            self.write_cli_status_locked(&job);
         }
     }
 
@@ -1016,6 +1076,12 @@ impl OhosInstallerEngine {
         );
         harmonios_converter::toolkit::set_progress_hook(None);
         let repacked = repacked_res?;
+        if let Ok(mut job) = self.job.lock() {
+            job.bundle_id = repacked.bundle_id.clone();
+            job.app_name = repacked.app_name.clone();
+            job.module_name = repacked.module_name.clone();
+            job.ability_name = repacked.ability_name.clone();
+        }
         let repack_ms = t_start.elapsed().as_millis();
         self.push_log(format!(
             "repack {} done in {:.2}s (target.so={} MB)",
@@ -1039,6 +1105,13 @@ impl OhosInstallerEngine {
         let pstr = signed_hap.to_string_lossy().to_string();
         let out = self.run_hdc(Some(addr), &["install", "-r", &pstr])?;
         let _ = fs::remove_file(&signed_hap);
+        if ipa_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("cli-"))
+        {
+            let _ = fs::remove_file(ipa_path);
+        }
         self.push_log(format!(
             "install guest ({:.2}s, total {:.2}s): {}",
             t_inst.elapsed().as_secs_f64(),

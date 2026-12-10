@@ -26,9 +26,19 @@ export default class InstallerAbility extends UIAbility {
     if (!want) {
       return;
     }
+    const cliJobId = (want.parameters?.['cliJobId'] as string | undefined) ?? '';
+    const cliAction = (want.parameters?.['cliAction'] as string | undefined) ?? '';
+    const launchRaw = want.parameters?.['autoInstallLaunch'];
+    const autoLaunch = launchRaw === true || launchRaw === 'true' || launchRaw === '1';
+
+    if (cliAction.length > 0) {
+      this.publishIncomingTask('', autoLaunch, cliJobId, cliAction);
+      return;
+    }
+
     const autoIpa = want.parameters?.['autoInstallIpa'] as string | undefined;
     if (autoIpa && autoIpa.length > 0) {
-      this.publishIncomingPackage(autoIpa);
+      this.publishIncomingTask(autoIpa, autoLaunch, cliJobId, 'install');
       return;
     }
 
@@ -100,7 +110,14 @@ export default class InstallerAbility extends UIAbility {
   }
 
   private publishIncomingPackage(localPath: string): void {
+    this.publishIncomingTask(localPath, false, '', 'install');
+  }
+
+  private publishIncomingTask(localPath: string, launch: boolean, cliJobId: string, cliAction: string): void {
     AppStorage.setOrCreate('incomingPkgPath', localPath);
+    AppStorage.setOrCreate('incomingPkgLaunch', launch);
+    AppStorage.setOrCreate('incomingCliJobId', cliJobId);
+    AppStorage.setOrCreate('incomingCliAction', cliAction);
     const prev = AppStorage.get<number>('incomingPkgSeq') ?? 0;
     AppStorage.setOrCreate('incomingPkgSeq', prev + 1);
   }

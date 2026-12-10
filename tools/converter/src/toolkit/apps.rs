@@ -9,7 +9,9 @@ use std::{
 };
 
 const HOST_BUNDLE: &str = "fun.oboard.harmonios";
-const HELP: &str = "harmonios install <App.ipa|App.tipa|App.app> [--device ID] [--launch]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
+const INSTALLER_BUNDLE: &str = "fun.oboard.harmonios.installer";
+const INSTALLER_ABILITY: &str = "InstallerAbility";
+const HELP: &str = "harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device ID] [--launch] [--via-installer|--local]\nharmonios install --selected-ipa <bundle-id> [--device ID] [--launch]\nharmonios installer <status|update-runtime|deploy> [--device ID] [--timeout SECONDS]\nharmonios setup runtime|ioscache [--device ID] [--output DIR] [--force]\nharmonios run <bundle-id> [--device ID] [--fast]\nharmonios debug <bundle-id> [run|collect|logs|status|threads|memory|crashes|screenshot|report|frames|analyze|stop]\nharmonios apps\n\nOptions: --device ID --bundle HOST_ID --output DIR --timeout SECONDS --pid PID --no-screenshot\n         --via-installer / --installer: delegate installation to on-device fun.oboard.harmonios.installer (auto when installed)\n         --local: force legacy desktop hvigor/DevEco guest HAP build & sign\n         --fast: directly launch the registered independent guest HAP\n         --no-launch: install only (default); --launch: install and launch\n\nDebug defaults to run, saving the report, screenshot and timeout evidence (240s default).\ndebug collect captures the current independent HAP without launching it.\nreport/analyze use the latest local report; logs/status/screenshot/stop use HDC.\nThe bundle-id is the guest's CFBundleIdentifier; --bundle is the Harmony host.";
 
 #[derive(Default, Debug)]
 struct Options {
@@ -25,6 +27,8 @@ struct Options {
     guest_only: bool,
     force: bool,
     no_screenshot: bool,
+    via_installer: bool,
+    local: bool,
 }
 impl Options {
     fn parse(args: &[String]) -> Result<Self> {
@@ -72,6 +76,8 @@ impl Options {
                 "--guest-only" => o.guest_only = true,
                 "--force" => o.force = true,
                 "--no-screenshot" => o.no_screenshot = true,
+                "--via-installer" | "--installer" => o.via_installer = true,
+                "--local" => o.local = true,
                 _ => return Err(format!("unknown option: {key}\n{HELP}")),
             }
             i += 1;
@@ -81,6 +87,9 @@ impl Options {
         }
         if o.launch && o.no_launch {
             return Err("--launch conflicts with --no-launch".into());
+        }
+        if o.via_installer && o.local {
+            return Err("--via-installer conflicts with --local".into());
         }
         Ok(o)
     }
@@ -684,6 +693,11 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&registry).unwrap());
         return Ok(());
     }
+    if command == "installer" {
+        let sub = args.get(1).map(String::as_str).unwrap_or("status");
+        let o = Options::parse(if args.len() > 2 { &args[2..] } else { &[] })?;
+        return run_installer_command(sub, &o);
+    }
     let selected_ipa = if command == "install"
         && args.get(1).is_some_and(|argument| argument == "--selected-ipa")
     {
@@ -796,7 +810,67 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
             (Some("deb"), _, true) => InstallSourceKind::Deb,
             _ => return Err("install requires an .ipa/.tipa/.deb file or .app directory".into()),
         };
-        let device = crate::device::DeviceManager::new()?.resolve_deployment_device(o.device.as_deref())?;
+        let device_mgr = crate::device::DeviceManager::new()?;
+        let device = device_mgr.resolve_deployment_device(o.device.as_deref())?;
+        let installer_present = is_on_device_installer_present(&device_mgr.hdc_path, &device);
+        let use_installer = if o.local {
+            false
+        } else if o.via_installer {
+            if !installer_present {
+                return Err(format!(
+                    "on-device installer ({INSTALLER_BUNDLE}) is not installed on {device}; deploy it first with 'harmonios installer deploy --device {device}' or './ohos-installer/scripts/package_installer.sh --sign --install {device}'"
+                ));
+            }
+            true
+        } else {
+            installer_present
+        };
+        if use_installer {
+            let timeout = o
+                .timeout
+                .as_deref()
+                .map(|v| {
+                    v.parse::<f64>()
+                        .map(Duration::from_secs_f64)
+                        .map_err(|_| "invalid --timeout".to_string())
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(300));
+            let status = install_via_on_device_installer(
+                &device_mgr.hdc_path,
+                &device,
+                &source,
+                o.launch,
+                timeout,
+            )?;
+            let bundle_id = status["bundleId"].as_str().unwrap_or("").to_string();
+            let app_name = status["appName"].as_str().unwrap_or("").to_string();
+            let module_name = status["moduleName"].as_str().unwrap_or("").to_string();
+            let ability_name = status["abilityName"].as_str().unwrap_or("").to_string();
+            if !bundle_id.is_empty() {
+                let previous_report = registry["apps"][&bundle_id]["latestOutput"].clone();
+                registry["apps"][&bundle_id] = j!({
+                    "source": source,
+                    "installed": true,
+                    "viaInstaller": true,
+                    "moduleName": module_name,
+                    "abilityName": ability_name,
+                    "hostBundle": HOST_BUNDLE,
+                    "appName": app_name,
+                    "latestOutput": previous_report,
+                });
+                save_registry(&registry)?;
+            }
+            println!(
+                "==> installed {} ({}) on {device} via {INSTALLER_BUNDLE}",
+                if app_name.is_empty() { "app" } else { &app_name },
+                if bundle_id.is_empty() { &module_name } else { &bundle_id }
+            );
+            if !o.launch && !bundle_id.is_empty() {
+                println!("==> open with: harmonios run {bundle_id} --device {device}");
+            }
+            return Ok(());
+        }
         println!("==> preparing {} for {device}", source.display());
         let prepared = match source_kind {
             InstallSourceKind::App => fixtures::prepare_app(&source),
@@ -1009,6 +1083,298 @@ fn verify_guest_frame(report: &Value, first_frame: bool) -> Result<()> {
     ))
 }
 
+fn is_on_device_installer_present(hdc: &Path, device: &str) -> bool {
+    let Ok(output) = Command::new(hdc)
+        .args(["-t", device, "shell", "bm", "dump", "-n", INSTALLER_BUNDLE])
+        .output()
+    else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lower = text.to_ascii_lowercase();
+    text.contains(INSTALLER_BUNDLE)
+        && !lower.contains("error:")
+        && !lower.contains("not found")
+        && !lower.contains("failed to get")
+}
+
+fn zip_app_dir_to_temp_ipa(app_dir: &Path) -> Result<PathBuf> {
+    use std::io::Write;
+    let app_name = app_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("invalid .app directory name")?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("harmonios-cli-{ts}.ipa"));
+    let file = fs::File::create(&out_path).map_err(|e| format!("create temp ipa: {e}"))?;
+    let mut zip = zip::ZipWriter::new(std::io::BufWriter::with_capacity(4 * 1024 * 1024, file));
+    let opts = zip::write::FileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored);
+
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        prefix: &str,
+        zip: &mut zip::ZipWriter<std::io::BufWriter<fs::File>>,
+        opts: zip::write::FileOptions,
+    ) -> Result<()> {
+        for entry in fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let member = format!("{prefix}/{rel}");
+            if path.is_dir() {
+                walk(base, &path, prefix, zip, opts)?;
+            } else if path.is_file() {
+                zip.start_file(&member, opts).map_err(|e| e.to_string())?;
+                let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    walk(app_dir, app_dir, &format!("Payload/{app_name}"), &mut zip, opts)?;
+    zip.finish().map_err(|e| e.to_string())?;
+    Ok(out_path)
+}
+
+fn read_installer_cli_status(hdc: &Path, device: &str) -> Option<Value> {
+    let output = Command::new(hdc)
+        .args([
+            "-t",
+            device,
+            "shell",
+            "-b",
+            INSTALLER_BUNDLE,
+            "cat",
+            "data/storage/el2/base/files/cli_status.json",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<Value>(trimmed).ok()
+}
+
+fn poll_installer_cli_job(
+    hdc: &Path,
+    device: &str,
+    job_id: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let start = Instant::now();
+    let mut last_line = String::new();
+    while start.elapsed() < timeout {
+        if let Some(status) = read_installer_cli_status(hdc, device) {
+            if status["jobId"].as_str() == Some(job_id) {
+                let pct = status["progress"].as_u64().unwrap_or(0);
+                let stage = status["stage"].as_str().unwrap_or("");
+                let line = format!("[{pct}%] {stage}");
+                if line != last_line && !stage.is_empty() {
+                    println!("    {line}");
+                    last_line = line;
+                }
+                if status["done"].as_bool() == Some(true) {
+                    if status["ok"].as_bool() == Some(true) {
+                        return Ok(status);
+                    }
+                    let err = status["error"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| status["stage"].as_str())
+                        .unwrap_or("on-device installer job failed");
+                    return Err(err.to_string());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!(
+        "timed out after {}s waiting for {INSTALLER_BUNDLE} job {job_id}",
+        timeout.as_secs()
+    ))
+}
+
+fn install_via_on_device_installer(
+    hdc: &Path,
+    device: &str,
+    source: &Path,
+    launch: bool,
+    timeout: Duration,
+) -> Result<Value> {
+    let (pkg_to_send, cleanup_temp, ext) = if source.is_dir() {
+        println!("==> packing {} for on-device installer...", source.display());
+        let tmp = zip_app_dir_to_temp_ipa(source)?;
+        (tmp, true, ".ipa".to_string())
+    } else {
+        let ext = source
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_else(|| ".ipa".to_string());
+        (source.to_path_buf(), false, ext)
+    };
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let job_id = format!("cli-{ts}");
+    let remote_rel = format!("data/storage/el2/base/files/work/{job_id}{ext}");
+    let remote_abs = format!("/data/storage/el2/base/files/work/{job_id}{ext}");
+
+    let _ = Command::new(hdc)
+        .args([
+            "-t",
+            device,
+            "shell",
+            "-b",
+            INSTALLER_BUNDLE,
+            "mkdir",
+            "-p",
+            "data/storage/el2/base/files/work",
+        ])
+        .output();
+
+    println!(
+        "==> pushing {} to {INSTALLER_BUNDLE} on {device}...",
+        source.display()
+    );
+    let send_res = super::run(
+        Command::new(hdc)
+            .args(["-t", device, "file", "send", "-b", INSTALLER_BUNDLE])
+            .arg(&pkg_to_send)
+            .arg(&remote_rel),
+    );
+    if cleanup_temp {
+        let _ = fs::remove_file(&pkg_to_send);
+    }
+    send_res.map_err(|e| format!("failed to push package to {INSTALLER_BUNDLE}: {e}"))?;
+
+    println!("==> triggering {INSTALLER_BUNDLE} (job {job_id})...");
+    super::run(Command::new(hdc).args([
+        "-t",
+        device,
+        "shell",
+        "aa",
+        "start",
+        "-a",
+        INSTALLER_ABILITY,
+        "-b",
+        INSTALLER_BUNDLE,
+        "--ps",
+        "autoInstallIpa",
+        &remote_abs,
+        "--ps",
+        "cliJobId",
+        &job_id,
+        "--ps",
+        "autoInstallLaunch",
+        if launch { "true" } else { "false" },
+    ]))
+    .map_err(|e| format!("failed to launch {INSTALLER_BUNDLE}: {e}"))?;
+
+    poll_installer_cli_job(hdc, device, &job_id, timeout)
+}
+
+fn run_installer_command(sub: &str, o: &Options) -> Result<()> {
+    let device_mgr = crate::device::DeviceManager::new()?;
+    let device = device_mgr.resolve_deployment_device(o.device.as_deref())?;
+    let hdc = &device_mgr.hdc_path;
+    match sub {
+        "status" => {
+            let present = is_on_device_installer_present(hdc, &device);
+            let last = if present {
+                read_installer_cli_status(hdc, &device)
+            } else {
+                None
+            };
+            let out = j!({
+                "device": device,
+                "bundle": INSTALLER_BUNDLE,
+                "installed": present,
+                "lastJob": last,
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+            Ok(())
+        }
+        "deploy" => {
+            let hap = root().join("ohos-installer/dist/Harmonios-Installer-ohos-signed.hap");
+            if !hap.is_file() {
+                return Err(format!(
+                    "signed installer HAP not found at {}; build it first with './ohos-installer/scripts/package_installer.sh --sign'",
+                    hap.display()
+                ));
+            }
+            println!("==> deploying {} to {device}...", hap.display());
+            let out = super::run(Command::new(hdc).args(["-t", &device, "install", "-r"]).arg(&hap))?;
+            println!("{}", out.trim());
+            Ok(())
+        }
+        "update-runtime" => {
+            if !is_on_device_installer_present(hdc, &device) {
+                return Err(format!(
+                    "{INSTALLER_BUNDLE} is not installed on {device}; run 'harmonios installer deploy --device {device}' first"
+                ));
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let job_id = format!("cli-{ts}");
+            let timeout = o
+                .timeout
+                .as_deref()
+                .map(|v| {
+                    v.parse::<f64>()
+                        .map(Duration::from_secs_f64)
+                        .map_err(|_| "invalid --timeout".to_string())
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(300));
+            println!("==> triggering runtime update via {INSTALLER_BUNDLE} on {device} (job {job_id})...");
+            super::run(Command::new(hdc).args([
+                "-t",
+                &device,
+                "shell",
+                "aa",
+                "start",
+                "-a",
+                INSTALLER_ABILITY,
+                "-b",
+                INSTALLER_BUNDLE,
+                "--ps",
+                "cliAction",
+                "updateRuntime",
+                "--ps",
+                "cliJobId",
+                &job_id,
+            ]))
+            .map_err(|e| format!("failed to launch {INSTALLER_BUNDLE}: {e}"))?;
+            let status = poll_installer_cli_job(hdc, &device, &job_id, timeout)?;
+            println!(
+                "==> runtime update finished on {device}: {}",
+                status["stage"].as_str().unwrap_or("ok")
+            );
+            Ok(())
+        }
+        _ => Err(format!(
+            "unknown installer subcommand: {sub} (expected status, update-runtime, or deploy)\n{HELP}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,6 +1463,7 @@ mod tests {
             vec!["--output", "--fast"],
             vec!["--fast", "--rebuild"],
             vec!["--launch", "--no-launch"],
+            vec!["--via-installer", "--local"],
             vec!["--unknown"],
             vec!["--timeout", "NaN"],
             vec!["--timeout", "0"],

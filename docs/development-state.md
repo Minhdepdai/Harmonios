@@ -18,6 +18,10 @@
    - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：将 `runtime_update_available` 收敛为严格按 `vCode` 判定（`device.version_code > 0 && bundled_version_code > device.version_code`）；`update_runtime_inner` 在 `vCode` 升级需同步刷新 `ioscache` 时走原子多模块 `hdc install -r`。
    - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：Step 4 运行环境更新提示改为绿色卡片（`#1416A34A` 背景、`#4516A34A` 边框、`#16A34A` 按钮），图标改用 `sys.symbol.arrow_up_circle_fill`，`vCode <device> → <bundled>` 独立成绿色胶囊行避免窄屏溢出。
    - 真机实测（MRT-AL10）：同 `vCode`（`1000041 == 1000041`）不弹出更新卡片；模拟哈希变化触发 `1000041 → 1000042` 自动递增并二跑保持 `1000042` 幂等不变，真机截图验证绿色卡片图标与胶囊排版无溢出。
+5. **`harmonios` CLI 接入端侧安装器 `ohos-installer` 自动委派与远程控制**：
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs) / [InstallerAbility.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/entryability/InstallerAbility.ets) / [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：新增 CLI 任务协议（`cliJobId`、`cliAction=updateRuntime`、`autoInstallLaunch`）及沙箱内原子状态文件 `cli_status.json`（含 `progress`/`stage`/`bundleId`/`moduleName`/`abilityName`/`ok`/`error`），任务结束后自动清理 `work/cli-*` 临时包。
+   - [apps.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/apps.rs) / [main.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/main.rs)：`harmonios install <pkg>` 默认检测设备已安装 `fun.oboard.harmonios.installer` 时自动委派给端侧安装器（支持 `.ipa`/`.tipa`/`.deb`/`.app`、实时流式打印进度并回写本地 registry，也可通过 `--via-installer` 强制或 `--local` 回退桌面构建）；新增 `harmonios installer status|update-runtime|deploy` 子命令。
+   - 真机实测（MRT-AL10）：`harmonios installer deploy`、`harmonios installer status` 与 `harmonios install NavigationStackPath.ipa` 全链路一次通过（`[82%] 正在安装到设备... → [100%] NavigationStackPath 安装成功`），并已同步更新 `/Users/oboard/.cargo/bin/harmonios`。
 
 ### 2026-12-10 纯 Rust ELF 生成器补齐内嵌 Frameworks/dylibs 打包（MRT-AL10）
 

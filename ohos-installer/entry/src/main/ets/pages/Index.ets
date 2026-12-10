@@ -81,6 +81,7 @@ struct Index {
   private webController: webview.WebviewController = new webview.WebviewController();
   private activeIpswFile?: fs.File = undefined;
   private engineReady: boolean = false;
+  private filesDir: string = '';
   private handledIncomingSeq: number = 0;
 
   aboutToAppear(): void {
@@ -128,6 +129,7 @@ struct Index {
       } catch (_) {}
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const baseFilesDir = context.getApplicationContext().filesDir;
+      this.filesDir = baseFilesDir;
       const templatesDir = await ensureTemplatesExtracted(context);
       const snap = initEngine(baseFilesDir, templatesDir);
       this.engineReady = true;
@@ -173,14 +175,62 @@ struct Index {
     }
   }
 
+  private stageCliJobId(jobId: string): void {
+    if (!this.filesDir || jobId.length === 0) {
+      return;
+    }
+    try {
+      const f = fs.openSync(`${this.filesDir}/cli_job_id.txt`, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, jobId);
+      } finally {
+        fs.closeSync(f);
+      }
+    } catch (_) {}
+  }
+
+  private writeCliPreconditionError(jobId: string, kind: string, msg: string): void {
+    if (!this.filesDir || jobId.length === 0) {
+      return;
+    }
+    try {
+      const payload = JSON.stringify({
+        jobId,
+        kind,
+        running: false,
+        done: true,
+        ok: false,
+        progress: 0,
+        stage: msg,
+        error: msg,
+        updatedAt: Math.floor(Date.now() / 1000)
+      });
+      const tmp = `${this.filesDir}/cli_status.json.tmp`;
+      const dst = `${this.filesDir}/cli_status.json`;
+      const f = fs.openSync(tmp, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, payload);
+      } finally {
+        fs.closeSync(f);
+      }
+      fs.renameSync(tmp, dst);
+    } catch (_) {}
+  }
+
   private async consumePendingIncomingPackage(): Promise<void> {
     const seq = AppStorage.get<number>('incomingPkgSeq') ?? 0;
     const pkgPath = AppStorage.get<string>('incomingPkgPath') ?? '';
-    if (seq === 0 || seq === this.handledIncomingSeq || pkgPath.length === 0) {
+    const cliJobId = AppStorage.get<string>('incomingCliJobId') ?? '';
+    const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
+    const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
+    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime')) {
       return;
     }
     this.handledIncomingSeq = seq;
     AppStorage.setOrCreate('incomingPkgPath', '');
+    AppStorage.setOrCreate('incomingCliJobId', '');
+    AppStorage.setOrCreate('incomingCliAction', '');
+    AppStorage.setOrCreate('incomingPkgLaunch', false);
 
     let snap = getSnapshot();
     this.snapshot = snap;
@@ -198,32 +248,59 @@ struct Index {
 
     if (!snap.device.connected) {
       this.step = 0;
-      this.showToast('已收到安装包，请先连接无线调试');
+      const msg = '已收到任务，请先连接本机无线调试';
+      this.writeCliPreconditionError(cliJobId, cliAction, msg);
+      this.showToast(msg);
       return;
     }
     if (!snap.signingReady) {
       this.step = 1;
-      this.showToast('已收到安装包，请先登录华为开发者账号');
-      return;
-    }
-    if (!snap.ioscacheSoReady) {
-      this.step = 2;
-      this.showToast('已收到安装包，请先导入 iOS 固件并安装运行环境');
+      const msg = '已收到任务，请先登录华为开发者账号';
+      this.writeCliPreconditionError(cliJobId, cliAction, msg);
+      this.showToast(msg);
       return;
     }
     if (snap.job.running) {
       this.step = 3;
-      this.showToast('当前有任务正在执行，请稍后再试');
+      const msg = '当前有任务正在执行，请稍后再试';
+      this.writeCliPreconditionError(cliJobId, cliAction, msg);
+      this.showToast(msg);
+      return;
+    }
+
+    if (cliAction === 'updateRuntime') {
+      this.step = 3;
+      try {
+        this.stageCliJobId(cliJobId);
+        startUpdateRuntime();
+        this.snapshot = getSnapshot();
+        this.showToast('正在更新果易通与运行环境...');
+      } catch (err) {
+        const msg = `更新运行环境失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'update-runtime', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
+    if (!snap.ioscacheSoReady) {
+      this.step = 2;
+      const msg = '已收到安装包，请先导入 iOS 固件并安装运行环境';
+      this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
+      this.showToast(msg);
       return;
     }
 
     this.step = 3;
     try {
-      startInstallIpa(pkgPath, false);
+      this.stageCliJobId(cliJobId);
+      startInstallIpa(pkgPath, autoLaunch);
       this.snapshot = getSnapshot();
       this.showToast('已收到安装包，正在安装...');
     } catch (err) {
-      this.showToast(`安装失败: ${String(err)}`);
+      const msg = `安装失败: ${String(err)}`;
+      this.writeCliPreconditionError(cliJobId, 'install-ipa', msg);
+      this.showToast(msg);
     }
   }
 

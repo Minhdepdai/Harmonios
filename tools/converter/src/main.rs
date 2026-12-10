@@ -18,7 +18,8 @@ fn print_usage() {
         r#"Harmonios unified Rust toolchain
 
 Usage:
-    harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device <id>] [--launch]
+    harmonios install <App.ipa|App.tipa|App.deb|App.app> [--device <id>] [--launch] [--via-installer|--local]
+    harmonios installer <status|update-runtime|deploy> [--device <id>] [--timeout <sec>]
     harmonios setup runtime|ioscache [--device <id>] [--force]
     harmonios run <bundle-id> [--device <id>] [--fast]
     harmonios debug <bundle-id> [run|collect|logs|status|screenshot|report|analyze|stop] [options]
@@ -195,7 +196,9 @@ fn main() {
             }
             cmd_convert(Path::new(&args[2]), out)
         }
-        "install" | "run" | "debug" | "setup" | "apps" => toolkit::app_command(&args[1..]),
+        "install" | "installer" | "run" | "debug" | "setup" | "apps" => {
+            toolkit::app_command(&args[1..])
+        }
         "performance" => {
             let status = std::process::Command::new("python3")
                 .arg("-c")
