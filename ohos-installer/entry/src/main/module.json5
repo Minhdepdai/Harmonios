@@ -38,6 +38,50 @@
             "actions": [
               "ohos.want.action.home"
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.ipa",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.tipa",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.deb",
+                "maxFileSupported": 1
+              }
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.ipa",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.tipa",
+                "maxFileSupported": 1
+              },
+              {
+                "scheme": "file",
+                "utd": "fun.oboard.harmonios.deb",
+                "maxFileSupported": 1
+              }
+            ]
           }
         ]
       }

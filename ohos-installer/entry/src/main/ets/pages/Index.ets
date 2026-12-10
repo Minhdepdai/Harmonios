@@ -63,6 +63,7 @@ struct CheckItemRow {
 struct Index {
   @StorageLink('safeTop') safeTop: number = 0;
   @StorageLink('safeBottom') safeBottom: number = 0;
+  @StorageLink('incomingPkgSeq') @Watch('onIncomingPkgChanged') incomingPkgSeq: number = 0;
 
   @State step: number = 0;
   @State snapshot?: InstallerSnapshot = undefined;
@@ -79,6 +80,8 @@ struct Index {
   private pollTimer: number = -1;
   private webController: webview.WebviewController = new webview.WebviewController();
   private activeIpswFile?: fs.File = undefined;
+  private engineReady: boolean = false;
+  private handledIncomingSeq: number = 0;
 
   aboutToAppear(): void {
     this.bootstrap();
@@ -127,6 +130,7 @@ struct Index {
       const baseFilesDir = context.getApplicationContext().filesDir;
       const templatesDir = await ensureTemplatesExtracted(context);
       const snap = initEngine(baseFilesDir, templatesDir);
+      this.engineReady = true;
       this.snapshot = snap;
       if (snap.device.addr && snap.device.addr.length > 0) {
         this.hdcAddrInput = snap.device.addr;
@@ -138,16 +142,6 @@ struct Index {
         this.step = 3;
       }
       this.startPolling();
-
-      const autoIpa = AppStorage.get<string>('autoInstallIpa');
-      if (autoIpa && autoIpa.length > 0 && snap.device.addr && snap.device.addr.length > 0) {
-        AppStorage.setOrCreate('autoInstallIpa', '');
-        this.step = 3;
-        await connectHdc(snap.device.addr);
-        startInstallIpa(autoIpa, false);
-        this.snapshot = getSnapshot();
-        return;
-      }
 
       if (snap.device.addr && snap.device.addr.length > 0 && !snap.device.connected) {
         this.connecting = true;
@@ -164,9 +158,72 @@ struct Index {
           this.connecting = false;
         }
       }
+
+      // Process any file received via Open-With or System Share during cold start
+      await this.consumePendingIncomingPackage();
     } catch (err) {
       this.statusMessage = `初始化失败: ${String(err)}`;
       hilog.error(DOMAIN, 'HmInstaller', 'Bootstrap error: %{public}s', String(err));
+    }
+  }
+
+  private onIncomingPkgChanged(): void {
+    if (this.engineReady) {
+      this.consumePendingIncomingPackage();
+    }
+  }
+
+  private async consumePendingIncomingPackage(): Promise<void> {
+    const seq = AppStorage.get<number>('incomingPkgSeq') ?? 0;
+    const pkgPath = AppStorage.get<string>('incomingPkgPath') ?? '';
+    if (seq === 0 || seq === this.handledIncomingSeq || pkgPath.length === 0) {
+      return;
+    }
+    this.handledIncomingSeq = seq;
+    AppStorage.setOrCreate('incomingPkgPath', '');
+
+    let snap = getSnapshot();
+    this.snapshot = snap;
+    if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
+      this.connecting = true;
+      try {
+        await connectHdc(snap.device.addr);
+        snap = getSnapshot();
+        this.snapshot = snap;
+      } catch (_) {
+      } finally {
+        this.connecting = false;
+      }
+    }
+
+    if (!snap.device.connected) {
+      this.step = 0;
+      this.showToast('已收到安装包，请先连接无线调试');
+      return;
+    }
+    if (!snap.signingReady) {
+      this.step = 1;
+      this.showToast('已收到安装包，请先登录华为开发者账号');
+      return;
+    }
+    if (!snap.ioscacheSoReady) {
+      this.step = 2;
+      this.showToast('已收到安装包，请先导入 iOS 固件并安装运行环境');
+      return;
+    }
+    if (snap.job.running) {
+      this.step = 3;
+      this.showToast('当前有任务正在执行，请稍后再试');
+      return;
+    }
+
+    this.step = 3;
+    try {
+      startInstallIpa(pkgPath, false);
+      this.snapshot = getSnapshot();
+      this.showToast('已收到安装包，正在安装...');
+    } catch (err) {
+      this.showToast(`安装失败: ${String(err)}`);
     }
   }
 

@@ -1,0 +1,49 @@
+{
+  "UniformDataTypeDeclarations": [
+    {
+      "TypeId": "fun.oboard.harmonios.ipa",
+      "BelongingToTypes": [
+        "general.archive"
+      ],
+      "FilenameExtensions": [
+        ".ipa"
+      ],
+      "MIMETypes": [
+        "application/octet-stream",
+        "application/x-ios-app"
+      ],
+      "Description": "iOS App Archive (.ipa)",
+      "ReferenceURL": ""
+    },
+    {
+      "TypeId": "fun.oboard.harmonios.tipa",
+      "BelongingToTypes": [
+        "general.archive"
+      ],
+      "FilenameExtensions": [
+        ".tipa"
+      ],
+      "MIMETypes": [
+        "application/octet-stream",
+        "application/x-trollstore-ipa"
+      ],
+      "Description": "TrollStore iOS App Archive (.tipa)",
+      "ReferenceURL": ""
+    },
+    {
+      "TypeId": "fun.oboard.harmonios.deb",
+      "BelongingToTypes": [
+        "general.archive"
+      ],
+      "FilenameExtensions": [
+        ".deb"
+      ],
+      "MIMETypes": [
+        "application/vnd.debian.binary-package",
+        "application/x-debian-package"
+      ],
+      "Description": "Debian Package (.deb)",
+      "ReferenceURL": ""
+    }
+  ]
+}
