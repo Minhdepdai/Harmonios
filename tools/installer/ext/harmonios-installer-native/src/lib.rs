@@ -11,10 +11,9 @@
 //!   encryption & platform checks) and zero-`hvigorw`/zero-`clang` install
 //!   (pure-Rust ELF64 generator + template HAP repacker + `hap-sign-tool`)
 
-mod aea_decrypt;
+pub use harmonios_installer_core::{aea_decrypt, hapsigner, huawei_sign, native_sign};
+
 mod backend;
-mod huawei_sign;
-mod native_sign;
 
 use backend::InstallerBackend;
 use nsh_core::prelude::*;

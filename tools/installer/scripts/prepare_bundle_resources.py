@@ -570,43 +570,20 @@ def main() -> int:
                 entry["neutralModule"] = neutral_guest_module
             manifest["templates"][p.name] = entry
 
-    # 3. Standalone toolchains (hdc + libusb + optional ipsw). No hap-sign-tool.jar:
-    #    signing is built into the installer, so users never need Java.
+    # 3. Standalone toolchains: both signing (hapsigner-rs) and HDC (muka_rust_hdc)
+    #    are built into the installer binary in pure Rust, so no external hdc/libusb
+    #    or hap-sign-tool.jar is required. Only optional `ipsw` is bundled if present.
     tc_roots: list[Path] = []
     if args.toolchain_dir:
         tc_roots.append(args.toolchain_dir)
     if env_tc := os.environ.get("OHOS_TOOLCHAINS_DIR"):
         tc_roots.append(Path(env_tc))
-    if args.target_os == "macos":
-        tc_roots.append(
-            Path("/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains")
-        )
-    elif args.target_os == "windows":
-        tc_roots.extend(
-            [
-                Path(r"C:\Program Files\Huawei\DevEco Studio\sdk\default\openharmony\toolchains"),
-                Path(os.environ.get("LOCALAPPDATA", "")) / "Huawei/Sdk/openharmony/toolchains",
-            ]
-        )
     tc_roots.append(root / "artifacts/tools")
 
-    hdc_name = "hdc.exe" if args.target_os == "windows" else "hdc"
-    libusb_name = "libusb_shared.dll" if args.target_os == "windows" else "libusb_shared.dylib"
     ipsw_name = "ipsw.exe" if args.target_os == "windows" else "ipsw"
-
-    hdc_src = first_existing([r / hdc_name for r in tc_roots])
-    libusb_src = first_existing([r / libusb_name for r in tc_roots])
     ipsw_src = first_existing([r / ipsw_name for r in tc_roots])
 
-    if not args.allow_missing_toolchains and not hdc_src:
-        raise RuntimeError(
-            f"Missing standalone toolchains (set --toolchain-dir or OHOS_TOOLCHAINS_DIR):\n"
-            f"  {hdc_name}: {hdc_src}"
-        )
-
     for src, dst_name, make_exec in [
-        (hdc_src, hdc_name, True),
-        (libusb_src, libusb_name, False),
         (ipsw_src, ipsw_name, True),
     ]:
         if src and src.is_file():

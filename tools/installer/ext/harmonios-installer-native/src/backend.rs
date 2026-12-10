@@ -273,49 +273,17 @@ impl InstallerBackend {
     }
 
     fn hdc_bin(&self) -> String {
-        self.toolchain()
-            .hdc
-            .unwrap_or_else(|| "hdc".to_string())
+        "built-in muka_rust_hdc (3.2.0f)".to_string()
     }
 
     fn run_hdc(&self, target: Option<&str>, args: &[&str]) -> std::result::Result<String, String> {
-        let bin = self.hdc_bin();
-        let mut cmd = Command::new(&bin);
-        if let Some(parent) = Path::new(&bin).parent() {
-            if parent.is_dir() {
-                #[cfg(target_os = "macos")]
-                cmd.env("DYLD_LIBRARY_PATH", parent);
-                #[cfg(target_os = "linux")]
-                cmd.env("LD_LIBRARY_PATH", parent);
-                #[cfg(target_os = "windows")]
-                {
-                    let cur = std::env::var_os("PATH").unwrap_or_default();
-                    let mut paths = vec![parent.to_path_buf()];
-                    paths.extend(std::env::split_paths(&cur));
-                    if let Ok(joined) = std::env::join_paths(paths) {
-                        cmd.env("PATH", joined);
-                    }
-                }
-            }
+        let hdc = muka_hdc::EmbeddedHdc::global(None)?;
+        let out = hdc.run(target, args)?;
+        let trimmed = out.trim();
+        if trimmed.starts_with("[Fail]") {
+            return Err(trimmed.to_string());
         }
-        if let Some(t) = target {
-            if !t.is_empty() {
-                cmd.args(["-t", t]);
-            }
-        }
-        cmd.args(args);
-        let out = cmd
-            .output()
-            .map_err(|e| format!("failed to execute hdc ({bin}): {e}"))?;
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() {
-            return Err(combined.trim().to_string());
-        }
-        Ok(combined)
+        Ok(out)
     }
 
     fn push_log(&self, level: &str, message: impl Into<String>) {
@@ -633,10 +601,10 @@ impl InstallerBackend {
         let mut host_checks = Vec::new();
         host_checks.push(CheckItem {
             id: "hdc".into(),
-            label: "HDC Bridge".into(),
-            ok: tc.hdc.is_some(),
-            status: if tc.hdc.is_some() { "ok" } else { "missing" }.into(),
-            detail: tc.hdc.clone().unwrap_or_else(|| "Not found (bundle hdc in resources/toolchains/)".into()),
+            label: "Built-in HDC Bridge".into(),
+            ok: true,
+            status: "ok".into(),
+            detail: "muka_rust_hdc (pure-Rust HDC 3.2.0f, USB + Wi-Fi)".into(),
         });
         host_checks.push(CheckItem {
             id: "signer".into(),
@@ -953,7 +921,6 @@ impl InstallerBackend {
         // Base runtime can only be installed once ioscache is on the device or can be
         // installed in the same batch (generated from the iOS image).
         let ready_for_base_install = !target.is_empty()
-            && tc.hdc.is_some()
             && templates_ok
             && ((has_ioscache && !signature_mismatch) || local_ioscache_ready);
         let ready_for_ipa_install = !target.is_empty()
@@ -964,7 +931,7 @@ impl InstallerBackend {
             && ios_cache_path.is_some()
             && tc.guest_template_hap.is_some();
 
-        let device_free_bytes = if !target.is_empty() && tc.hdc.is_some() {
+        let device_free_bytes = if !target.is_empty() {
             self.query_device_free_bytes(target)
         } else {
             None
@@ -4270,8 +4237,8 @@ fn verify_p12_matches_cer(
 
 fn detect_p12_alias(_java_bin: Option<&str>, keystore: &Path, password: &str) -> Option<String> {
     let bytes = fs::read(keystore).ok()?;
-    match hapsigner::SigningKey::from_keystore(&bytes, password, "\u{0}__harmonios_probe__", password) {
-        Err(hapsigner::SignError::KeyAliasNotFound { available, .. }) => available.into_iter().next(),
+    match crate::hapsigner::SigningKey::from_keystore(&bytes, password, "\u{0}__harmonios_probe__", password) {
+        Err(crate::hapsigner::SignError::KeyAliasNotFound { available, .. }) => available.into_iter().next(),
         _ => None,
     }
 }
@@ -5384,5 +5351,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "requires connected HarmonyOS wireless device (set HM_TEST_DEVICE or default 10.0.0.140:37269)"]
+    fn embedded_hdc_real_device_smoke() {
+        let addr = std::env::var("HM_TEST_DEVICE")
+            .unwrap_or_else(|_| "10.0.0.140:37269".to_string());
+        let backend = InstallerBackend::new();
+        let (ok, msg) = backend.connect_address(&addr);
+        assert!(ok, "connect_address failed: {msg}");
+        let list = backend.list_devices();
+        assert!(
+            list.devices.iter().any(|d| d.target == addr),
+            "target {addr} missing from list_devices: {:?}",
+            list.devices
+        );
+        let env = backend.check_environment(&addr);
+        assert!(!env.device_model.is_empty(), "device_model should be non-empty");
+        assert!(!env.device_udid.is_empty(), "device_udid should be non-empty");
+        assert!(env.device_free_bytes.unwrap_or(0) > 0, "device_free_bytes should be > 0");
+        let pwd = backend
+            .run_hdc(Some(&addr), &["shell", "-b", &env.bundle_name, "pwd"])
+            .expect("shell -b pwd must succeed");
+        assert!(
+            pwd.contains(&env.bundle_name),
+            "unexpected sandbox pwd output: {pwd}"
+        );
+        eprintln!(
+            "embedded_hdc_real_device_smoke OK: model={} udid={} free={}B apps={} pwd={}",
+            env.device_model,
+            env.device_udid,
+            env.device_free_bytes.unwrap_or(0),
+            env.installed_apps.len(),
+            pwd.trim()
+        );
     }
 }

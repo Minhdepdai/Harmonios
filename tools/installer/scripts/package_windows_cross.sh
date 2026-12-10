@@ -42,23 +42,8 @@ fi
 
 TMP_TC=""
 CACHE_TC="$INSTALLER_DIR/.cache/win-toolchains"
-if [ -z "$TOOLCHAIN_DIR" ]; then
-  EXISTING_ZIP="$OUT_DIR/Harmonios-Installer-${APP_VERSION}-windows-x64.zip"
-  if [ -f "$CACHE_TC/hdc.exe" ] && [ -f "$CACHE_TC/libusb_shared.dll" ]; then
-    TOOLCHAIN_DIR="$CACHE_TC"
-  elif [ -f "$EXISTING_ZIP" ]; then
-    TMP_TC="$(mktemp -d /tmp/hm-win-tc.XXXXXX)"
-    unzip -q -j "$EXISTING_ZIP" \
-      "Harmonios Installer/toolchains/hdc.exe" \
-      "Harmonios Installer/toolchains/libusb_shared.dll" \
-      -d "$TMP_TC"
-    mkdir -p "$CACHE_TC"
-    cp "$TMP_TC/hdc.exe" "$TMP_TC/libusb_shared.dll" "$CACHE_TC/"
-    TOOLCHAIN_DIR="$TMP_TC"
-  else
-    echo "ERROR: pass --toolchain-dir containing hdc.exe, libusb_shared.dll" >&2
-    exit 1
-  fi
+if [ -z "$TOOLCHAIN_DIR" ] && [ -d "$CACHE_TC" ]; then
+  TOOLCHAIN_DIR="$CACHE_TC"
 fi
 
 STAGE_RES="$(mktemp -d /tmp/hm-win-stage.XXXXXX)"
@@ -153,8 +138,7 @@ fi
 test -f "$FINAL_DIR/runtime/harmonios-unsigned.hap"
 test -f "$FINAL_DIR/runtime/hmruntime-unsigned.hsp"
 test -f "$FINAL_DIR/templates/guest-shell-unsigned.hap"
-test -f "$FINAL_DIR/toolchains/hdc.exe"
-test -f "$FINAL_DIR/toolchains/libusb_shared.dll"
+test ! -e "$FINAL_DIR/toolchains/hdc.exe"            # HDC is built in (muka_rust_hdc)
 test ! -e "$FINAL_DIR/toolchains/hap-sign-tool.jar"  # signing is built in, no Java
 
 echo "==> [4/4] Creating verified portable Windows ZIP..."
