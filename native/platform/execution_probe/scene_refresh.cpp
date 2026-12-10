@@ -5369,6 +5369,22 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         }
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
     }
+    // Skip CARenderer swapchain present while a full-screen CAMetalLayer (e.g.
+    // Unity / Flutter) is actively presenting directly to the Vulkan swapchain.
+    {
+        const uint64_t lastDirect = session.lastMetalDirectPresentNs.load(std::memory_order_acquire);
+        if (lastDirect != 0) {
+            timespec nowTs {};
+            if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+                const uint64_t nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+                if (nowNs >= lastDirect && (nowNs - lastDirect) < 1000000000ULL) {
+                    session.guestSurfaceNeedsPresent.store(false, std::memory_order_release);
+                    hm_frame_schedule_record_walk(session.frameSchedule, anyDirty);
+                    return true;
+                }
+            }
+        }
+    }
     // Zero-copy Vulkan VK_OHOS_surface swapchain present: renders CARenderer
     // into target.texture and copies/blits directly onto the OHNativeWindow
     // swapchain image on the GPU (zero CPU readback, zero mmap/memcpy).

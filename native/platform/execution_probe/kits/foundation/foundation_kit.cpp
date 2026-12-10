@@ -27,8 +27,11 @@ struct FoundationGuestState {
     bool ctCarrierInstalled = false;
     bool numberFormatterInstalled = false;
     bool appearanceTintInstalled = false;
+    bool deviceIdInstalled = false;
     void *origAppearanceTintColor = nullptr;
     void *origNumberFromString = nullptr;
+    void *origIdentifierForVendor = nullptr;
+    void *cachedVendorUuid = nullptr; // retained guest NSUUID*
     void *stubCtCarrier = nullptr;
     void *origContentsOfDirAtUrl = nullptr;
     void *origEnumeratorAtUrl = nullptr;
@@ -55,6 +58,68 @@ struct FoundationGuestState {
 };
 
 PerGuestState<FoundationGuestState> gFoundationGuest;
+
+void *HookUIDeviceIdentifierForVendor(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    auto &fg = gFoundationGuest.current();
+    if (fg.origIdentifierForVendor) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        if (void *res = reinterpret_cast<OrigFn>(fg.origIdentifierForVendor)(self, sel)) {
+            return res;
+        }
+    }
+    if (fg.cachedVendorUuid) {
+        return fg.cachedVendorUuid;
+    }
+    GuestSceneCalls calls;
+    // Derive a deterministic RFC 4122 v4-formatted UUID from the guest bundle ID
+    // so apps receive a stable non-nil identifierForVendor across launches.
+    std::string seed = "fun.oboard.harmonios.guest";
+    if (void *bundleCls = calls.getClass("NSBundle")) {
+        if (void *mainBundle = calls.callObject(bundleCls, "mainBundle")) {
+            if (void *bid = calls.callObject(mainBundle, "bundleIdentifier")) {
+                std::string s = GuestStringToUtf8(calls, bid);
+                if (!s.empty()) seed = s;
+            }
+        }
+    }
+    uint64_t h1 = 0xcbf29ce484222325ULL;
+    uint64_t h2 = 0x84222325cbf29ce4ULL;
+    for (unsigned char c : seed) {
+        h1 ^= c;
+        h1 *= 0x100000001b3ULL;
+        h2 ^= static_cast<uint64_t>(c) * 31ULL;
+        h2 *= 0x9e3779b97f4a7c15ULL;
+    }
+    uint32_t d1 = static_cast<uint32_t>(h1 >> 32);
+    uint16_t d2 = static_cast<uint16_t>((h1 >> 16) & 0xffffU);
+    uint16_t d3 = static_cast<uint16_t>((h1 & 0x0fffU) | 0x4000U);
+    uint16_t d4 = static_cast<uint16_t>(((h2 >> 48) & 0x3fffU) | 0x8000U);
+    uint64_t d5 = h2 & 0x0000ffffffffffffULL;
+    char uuidBuf[40] {};
+    std::snprintf(uuidBuf, sizeof(uuidBuf), "%08X-%04X-%04X-%04X-%012llX",
+        d1, d2, d3, d4, static_cast<unsigned long long>(d5));
+
+    void *uuidCls = calls.getClass("NSUUID");
+    void *uuidStr = Utf8ToGuestString(calls, uuidBuf);
+    if (!uuidCls || !uuidStr) return nullptr;
+    void *allocObj = calls.callObject(uuidCls, "alloc");
+    if (!allocObj) return nullptr;
+    using InitUuidFn = void *(*)(void *, void *, void *);
+    void *imp = calls.lookup(allocObj, "initWithUUIDString:");
+    if (!imp) return nullptr;
+    void *uuidObj = reinterpret_cast<InitUuidFn>(imp)(
+        allocObj, calls.selector("initWithUUIDString:"), uuidStr);
+    if (uuidObj) {
+        fg.cachedVendorUuid = uuidObj; // already +1 retained from alloc/init
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "Synthesized UIDevice.identifierForVendor=%{public}s for %{public}s",
+            uuidBuf, seed.c_str());
+    }
+    return uuidObj;
+}
 
 void *HookAppearanceTintColor(void *self, void *sel)
 {
@@ -1127,6 +1192,14 @@ int InstallFoundationKit(GuestSceneCalls &calls)
                 }
             }
             fg.appearanceTintInstalled = true;
+            ++installed;
+        }
+    }
+    if (!fg.deviceIdInstalled) {
+        if (void *devCls = calls.getClass("UIDevice")) {
+            fg.origIdentifierForVendor = SwizzleInstanceMethod(calls, devCls, "identifierForVendor",
+                reinterpret_cast<void *>(HookUIDeviceIdentifierForVendor));
+            fg.deviceIdInstalled = true;
             ++installed;
         }
     }

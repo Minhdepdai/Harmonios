@@ -1174,9 +1174,10 @@ fn collect_embedded_dylibs_for_elf(
                         let replacement = if w == DARWIN_SVC_80 {
                             Some(HARMONIOS_SVC_BRK)
                         } else if (w & !31) == 0xd53b_d060 {
-                            // Rewrite `mrs xN, TPIDRRO_EL0` -> `brk #(0x4a00 + rd)` so
-                            // embedded frameworks (e.g. UnityFramework) read guest Darwin TLS.
-                            Some(0xd429_4000 | ((w & 31) << 5))
+                            // Rewrite `mrs xN, TPIDRRO_EL0` -> `mov xN, x18` (orr xN, xzr, x18)
+                            // so embedded frameworks (e.g. UnityFramework) read guest Darwin TLS
+                            // in a single cycle without SIGTRAP overhead.
+                            Some(0xaa12_03e0 | (w & 31))
                         } else {
                             None
                         };

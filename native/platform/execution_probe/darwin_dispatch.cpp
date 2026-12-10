@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "kits/audio/audio_kit.h"
 #include "../objc_aot.h"
 #if defined(__aarch64__)
 #ifdef HM_HAS_AOT_TARGET
@@ -629,6 +630,16 @@ bool DispatchDarwinTrap(int number, void *context)
                 (unsigned long long)frame.arguments[0],
                 (unsigned long long)state.regs[30]);
         }
+    }
+    if (frame.number == 1 /* SYS_exit */ || frame.number == 520 /* SYS_terminate_with_payload */) {
+        const int exitCode = static_cast<int>(frame.arguments[0]);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Guest requested process exit via syscall %{public}lld (status=%{public}d)",
+            static_cast<long long>(frame.number), exitCode);
+        CurrentSession().stopRequested.store(true, std::memory_order_release);
+        kits::ResetAudioKit();
+        hm_process_stop_threads(proc);
+        ::_exit(exitCode & 0xff);
     }
     if (dynamicGuest && frame.number == 361) {
         // __bsdthread_terminate(stackaddr, freesize, kport, sem) never returns

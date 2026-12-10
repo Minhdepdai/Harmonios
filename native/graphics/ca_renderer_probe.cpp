@@ -50,6 +50,7 @@
 #endif
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
+#include "harmony_surface.h"
 
 #if __has_include(<hilog/log.h>) || defined(__ANDROID__)
 #include "hm_log.h"
@@ -4777,6 +4778,74 @@ void PresentMetalDrawable(void *drawable)
     if (!texture || !layer || !w || !h) return;
     const uint64_t texHandle = Handle(texture);
     if (!texHandle) return;
+
+    // Fast path: full-screen CAMetalLayer (e.g. Unity / Flutter / Metal games)
+    // presents the Vulkan-backed MTLTexture directly to the OHNativeWindow
+    // VkSwapchain on the GPU, avoiding 14+ MB CPU readback + CGImage + CARenderer.
+    uint32_t surfW = 0, surfH = 0;
+    const bool fullScreenMetalLayer =
+        hm_harmony_surface_is_visible() &&
+        hm_harmony_surface_get_geometry(&surfW, &surfH) &&
+        surfW > 0 && surfH > 0 &&
+        w >= (surfW * 3) / 4 && h >= (surfH * 3) / 4;
+    if (fullScreenMetalLayer && Renderer().defaultDevice) {
+        const uint64_t devHandle = Handle(Renderer().defaultDevice);
+        uint64_t queueHandle = 0;
+        if (auto &r = hm::probe::CurrentSession().renderer) {
+            if (r->layerTarget.queue) queueHandle = Handle(r->layerTarget.queue);
+        }
+        if (!queueHandle && devHandle) {
+            std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+            if (!Renderer().metalDirectQueue) {
+                Renderer().metalDirectQueue = hm_metal_objc_device_new_command_queue(devHandle);
+            }
+            queueHandle = Renderer().metalDirectQueue;
+        }
+        if (devHandle && queueHandle) {
+            timespec t0 {}, t1 {};
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            bool directOk = false;
+            {
+                GraphicsWaitScope wait;
+                directOk = hm_harmony_surface_present_vk_texture(
+                    devHandle, queueHandle, texHandle, surfW, surfH);
+            }
+            if (directOk) {
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;
+                const uint64_t t1Ns = uint64_t(t1.tv_sec) * 1000000000ULL + t1.tv_nsec;
+                hm::probe::CurrentSession().lastMetalDirectPresentNs.store(
+                    t1Ns, std::memory_order_release);
+                const uint64_t count =
+                    Renderer().metalLayerPresentCount.fetch_add(1, std::memory_order_relaxed) + 1;
+#if HM_CA_HAS_HILOG
+                static uint64_t sFpsWinStartNs = 0;
+                static uint32_t sFpsWinFrames = 0;
+                static uint64_t sPresentNsAcc = 0;
+                if (sFpsWinStartNs == 0) {
+                    sFpsWinStartNs = t1Ns;
+                    sFpsWinFrames = 0;
+                    sPresentNsAcc = 0;
+                }
+                ++sFpsWinFrames;
+                if (t1Ns >= t0Ns) sPresentNsAcc += (t1Ns - t0Ns);
+                if (count == 1 || t1Ns - sFpsWinStartNs >= 2000000000ULL) {
+                    const double dt = (t1Ns > sFpsWinStartNs) ? double(t1Ns - sFpsWinStartNs) : 1e9;
+                    const double fps = double(sFpsWinFrames) * 1e9 / dt;
+                    const double avgMs = double(sPresentNsAcc) / (1e6 * double(sFpsWinFrames));
+                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosMetalLayer",
+                        "CAMetalDrawable direct-VkSwapchain count=%{public}llu size=%{public}ux%{public}u fps=%{public}.1f present=%{public}.2fms",
+                        (unsigned long long)count, w, h, fps, avgMs);
+                    sFpsWinStartNs = t1Ns;
+                    sFpsWinFrames = 0;
+                    sPresentNsAcc = 0;
+                }
+#endif
+                return;
+            }
+        }
+    }
+
     std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
     const HmMetalRegion region {0, 0, 0, w, h, 1};
     int rc = 0;

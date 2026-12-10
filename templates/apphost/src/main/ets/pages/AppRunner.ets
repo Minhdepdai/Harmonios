@@ -746,6 +746,12 @@ struct AppRunner {
           this.frameVisible = true;
         }
       }
+      if (snapshot.stopRequested) {
+        const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        hilog.info(0x484d, 'AppRunner', 'Guest requested exit; terminating ability');
+        hostContext?.terminateSelf().catch(() => {});
+        return;
+      }
       if (snapshot.finished && !snapshot.stopRequested) {
         this.handleGuestCrash(rawState, snapshot);
       }

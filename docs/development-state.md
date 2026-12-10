@@ -1,3 +1,24 @@
+### 2026-12-10 端侧性能优化与《捕鱼达人》/《捣蛋猪》全链路完善（MRT-AL10）
+
+1. **修复经典懒绑定二进制 `getaddrinfo` 未被挂钩导致实名认证联网失败**（[dns_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/dns_kit.cpp)）：
+   - `InstallDnsKit()` 此前跳过 `addr < cacheBegin + 0x180000000` 意外排除了位于 `cacheBegin + 0x17f370000` 的 guest 主二进制，且仅按已绑定地址匹配 GOT，导致经典 `__DATA,__la_symbol_ptr` 懒绑定桩在首次调用前全部漏钩。
+   - 改为按系统路径前缀（`/System/`、`/usr/lib/`）过滤共享缓存镜像，并基于 Mach-O `LC_SYMTAB` + `LC_DYSYMTAB` 间接符号表直接挂钩未绑定的 `_getaddrinfo` / `_freeaddrinfo` 槽位；实测 `Fish` `CCHttpClient`/`libcurl` 联网从 `netSockets=0` 恢复至 `netConnectOk=279` 并顺利完成实名认证。
+2. **补齐 `UIDevice.identifierForVendor` 稳定回退**（[foundation_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/foundation/foundation_kit.cpp)）：
+   - 当原实现返回 `nil` 时，基于 `mainBundle.bundleIdentifier` 派生并缓存确定性 RFC 4122 v4 `NSUUID`，修复《捕鱼达人》点击「开始游戏」时 `getUID` 将 `nil` 插入 `NSDictionary` 抛 `NSInvalidArgumentException` 导致按钮无响应。
+3. **OpenGLES `EAGLContext` 接入零拷贝直出 `EGLWindowSurface`（10 FPS → 106 FPS）**（[opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/AppRunner.ets)）：
+   - `AppRunner.ets` 在检测到 `ManagedGuestState.glesActive == true` 时自动挂载全屏直出 `XComponent`（`HitTestMode.None` 透传触控）并调用 `attachGuestGlesSurface`。
+   - `HookEaglPresentRenderbuffer` 在直出 `EGLWindowSurface` 就绪后改用 GPU `glBlitFramebuffer`（临时保护 `GL_SCISSOR_TEST`）+ `eglSwapBuffers` 直出显示，彻底消除每帧 `2860×1272`（14.5 MB）`glReadPixels` + `CFData` + `CGImage` + `CARenderer` 同步回读开销。
+4. **新增 `AVAudioPlayer` → 鸿蒙 `OH_AVPlayer` 音频桥接**（[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：
+   - 动态加载 `libavplayer.so`，Swizzle `AVAudioPlayer` 初始化/播放/暂停/停止/音量/循环/进度/释放方法，支持真实路径与 `NSData`→`memfd_create` 虚拟路径回退，自动在 `AV_PREPARED` 状态触发播放；在 `ResetAudioKit` 中同步停止并释放播放器。
+5. **修复 Darwin `SYS_exit (1)` / `SYS_terminate_with_payload (520)` 未实现导致的退出卡死**（[darwin_dispatch.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/darwin_dispatch.cpp)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/AppRunner.ets)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/templates/apphost/src/main/ets/pages/AppRunner.ets)）：
+   - 拦截 `SYS_exit` / `SYS_terminate_with_payload` 后停止音频与 guest 线程并干净退出进程（避免 `_exit` 陷入 100% CPU 死循环），并在 `AppRunner.ets` 监听 `stopRequested` 触发 `terminateSelf()`。
+6. **大幅提升 Unity Metal 游戏（《捣蛋猪》）帧率：3–4 FPS → 26–30 FPS（满载菜单）/ 60–71 FPS（过场）**：
+   - **`CAMetalLayer` 全屏零拷贝直出 Vulkan Swapchain**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[ca_renderer_state.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_state.h)、[session_state.h](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/session_state.h)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：全屏 `CAMetalLayer`（含 1px 取整容差）直接走 `hm_harmony_surface_present_vk_texture` GPU blit 上屏并跳过重复 `CARenderer` 合成，消除每帧 14.55 MB `hm_metal_objc_texture_get_bytes` CPU 回读与 `CGImage` 拷贝，单帧 `present` 耗时从 `~150ms` 降至 **`0.41ms`**。
+   - **内嵌框架 `TPIDRRO_EL0` 改写升级为单周期 `mov xN, x18`**（[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)）：消除 `UnityFramework.framework` 每秒 ~20,000 次 `SIGTRAP` 陷入，`tlsFastTraps` 从 **`2,558,503`** 降至 **`5`**。
+7. **真机验证（MRT-AL10，`10.0.0.140:37269`，`vCode 1000079`）**：
+   - 《捕鱼达人》：实名认证联网成功、点击「开始游戏」无异常、`EAGL direct-EGL` 实测 **97.8–106.3 FPS**（`blit+swap=5.5ms`）、`OH_AVPlayer` 正常播放背景音乐 `GameMusic/6.mp3`、点击防沉迷「确定」干净退出。
+   - 《捣蛋猪》：`CAMetalDrawable direct-VkSwapchain` 实测 `present=0.41–0.47ms`，过场 **60.2–71.5 FPS**、主界面满载动画 **24.5–29.5 FPS**，`tlsFastTraps=5`。
+
 ### 2026-12-10 Fork `metal2vulkan` 去除 Metal 类名白名单，并端到端跑通 Cocos2d-x《捕鱼达人》（MRT-AL10）
 
 1. **Fork `metal2vulkan` 并无条件注册 Vulkan `MTLDevice`**（[.gitmodules](file:///Users/oboard/Development/Harmonios/.gitmodules)、[scene.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene.cpp)）：

@@ -101,6 +101,12 @@ struct AppRunner {
   @LocalStorageLink('safeRight') @Watch('safeAreaChanged') safeRight: number = 0;
 
   private renderController: GuestSurfaceController = new GuestSurfaceController(() => this.attachRenderSurface());
+  private glesController: GuestSurfaceController = new GuestSurfaceController(() => this.attachGlesSurface());
+  @State glesOverlayActive: boolean = false;
+  private glesSurfaceReady: boolean = false;
+  private glesSurfaceId: string = '';
+  private glesSurfaceWidth: number = 0;
+  private glesSurfaceHeight: number = 0;
   private surfaceReady: boolean = false;
   private surfaceId: string = '';
   private surfaceWidth: number = 0;
@@ -112,10 +118,27 @@ struct AppRunner {
   private lastStatusBarHidden: number = -1;
   private lastStatusBarStyle: number = -1;
   private lastOrientationMask: number = 0;
+  private guestExitHandled: boolean = false;
 
   private syncGuestStatusBarFromRaw(rawState: string): void {
     try {
       const parsed = JSON.parse(rawState) as Record<string, Object>;
+      if ((parsed['finished'] === true || parsed['stopRequested'] === true) && !this.guestExitHandled) {
+        this.guestExitHandled = true;
+        const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+        hilog.info(0x484d, 'AppRunner', 'Guest exited cleanly; terminating host ability');
+        hostContext?.terminateSelf().catch(() => {});
+        return;
+      }
+      const glesActive = parsed['glesActive'] === true;
+      if (glesActive !== this.glesOverlayActive) {
+        this.glesOverlayActive = glesActive;
+        if (glesActive && !this.frameVisible) {
+          this.frameVisible = true;
+        }
+        hilog.info(0x484d, 'AppRunner', 'glesOverlayActive=%{public}d handle=%{public}d',
+          glesActive ? 1 : 0, this.managedHandle);
+      }
       const hidden = typeof parsed['statusBarHidden'] === 'number' ? parsed['statusBarHidden'] as number : -1;
       const style = typeof parsed['statusBarStyle'] === 'number' ? parsed['statusBarStyle'] as number : -1;
       const orientMask = typeof parsed['orientationMask'] === 'number' ? parsed['orientationMask'] as number : 0;
@@ -686,6 +709,42 @@ struct AppRunner {
     }
   }
 
+  private attachGlesSurface(force: boolean = false): void {
+    if (!this.glesSurfaceReady || this.managedHandle <= 0) return;
+    try {
+      const surfaceId = this.glesController.getXComponentSurfaceId();
+      const rect = this.glesController.getXComponentSurfaceRect();
+      const width = Math.round(rect.surfaceWidth);
+      const height = Math.round(rect.surfaceHeight);
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
+      if (!force && surfaceId === this.glesSurfaceId && width === this.glesSurfaceWidth && height === this.glesSurfaceHeight) return;
+      const runtime = this.ensureRuntime();
+      if (runtime.attachGuestGlesSurface) {
+        const ok = runtime.attachGuestGlesSurface(this.managedHandle, surfaceId, width, height);
+        hilog.info(0x484d, 'AppRunner', 'attachGlesSurface: ok=%{public}d (%{public}d x %{public}d)', ok ? 1 : 0, width, height);
+        if (ok) {
+          this.glesSurfaceId = surfaceId;
+          this.glesSurfaceWidth = width;
+          this.glesSurfaceHeight = height;
+        }
+      }
+    } catch (e) {
+      hilog.error(0x484d, 'AppRunner', 'attachGlesSurface error: %{public}s', String(e));
+    }
+  }
+
+  private detachGlesSurface(): void {
+    this.glesSurfaceReady = false;
+    this.glesSurfaceId = '';
+    this.glesSurfaceWidth = 0;
+    this.glesSurfaceHeight = 0;
+    try {
+      if (this.managedHandle > 0 && this.runtime?.detachGuestGlesSurface) {
+        this.runtime.detachGuestGlesSurface(this.managedHandle);
+      }
+    } catch (_) {}
+  }
+
   private detachRenderSurface(): void {
     this.surfaceReady = false;
     this.surfaceId = '';
@@ -723,6 +782,20 @@ struct AppRunner {
             }
           }
         })
+      if (this.glesOverlayActive && this.managedHandle > 0) {
+        XComponent({
+          type: XComponentType.SURFACE,
+          controller: this.glesController
+        })
+          .width('100%')
+          .height('100%')
+          .hitTestBehavior(HitTestMode.None)
+          .onLoad(() => {
+            this.glesSurfaceReady = true;
+            this.attachGlesSurface(true);
+          })
+          .onDestroy(() => this.detachGlesSurface())
+      }
       if (!this.frameVisible && this.splashSpec !== null) {
         Stack({ alignContent: Alignment.TopStart }) {
           ForEach(this.splashSpec.elements, (el: SplashElementSpec) => {

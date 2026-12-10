@@ -93,6 +93,46 @@ struct Section64 {
     uint32_t reserved3;
 };
 
+struct SymtabCommand {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+};
+
+struct DysymtabCommand {
+    uint32_t cmd;
+    uint32_t cmdsize;
+    uint32_t ilocalsym;
+    uint32_t nlocalsym;
+    uint32_t iextdefsym;
+    uint32_t nextdefsym;
+    uint32_t iundefsym;
+    uint32_t nundefsym;
+    uint32_t tocoff;
+    uint32_t ntoc;
+    uint32_t modtaboff;
+    uint32_t nmodtab;
+    uint32_t extrefsymoff;
+    uint32_t nextrefsyms;
+    uint32_t indirectsymoff;
+    uint32_t nindirectsyms;
+    uint32_t extreloff;
+    uint32_t nextrel;
+    uint32_t locreloff;
+    uint32_t nlocrel;
+};
+
+struct Nlist64 {
+    uint32_t n_strx;
+    uint8_t n_type;
+    uint8_t n_sect;
+    uint16_t n_desc;
+    uint64_t n_value;
+};
+
 struct DnsGuestState {
     bool installed = false;
     void *origFreeaddrinfo = nullptr;
@@ -282,17 +322,57 @@ void PatchGotInImage(uint64_t imageBase, const char *imageName,
     if (hdr->magic != 0xfeedfacfU) return;
     const uint8_t *cursor = reinterpret_cast<const uint8_t *>(hdr + 1);
     int64_t slide = 0;
+    const SegmentCommand64 *linkeditSeg = nullptr;
+    const SymtabCommand *symtabCmd = nullptr;
+    const DysymtabCommand *dysymtabCmd = nullptr;
     for (uint32_t i = 0; i < hdr->ncmds; ++i) {
         const auto *lc = reinterpret_cast<const LoadCommand *>(cursor);
         if (lc->cmd == 0x19U) {
             const auto *seg = reinterpret_cast<const SegmentCommand64 *>(cursor);
             if (std::strncmp(seg->segname, "__TEXT", 6) == 0) {
                 slide = static_cast<int64_t>(imageBase) - static_cast<int64_t>(seg->vmaddr);
-                break;
+            } else if (std::strncmp(seg->segname, "__LINKEDIT", 10) == 0) {
+                linkeditSeg = seg;
             }
+        } else if (lc->cmd == 0x2U) {
+            symtabCmd = reinterpret_cast<const SymtabCommand *>(cursor);
+        } else if (lc->cmd == 0xbU) {
+            dysymtabCmd = reinterpret_cast<const DysymtabCommand *>(cursor);
         }
         cursor += lc->cmdsize;
     }
+
+    const Nlist64 *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *indirectSyms = nullptr;
+    uint32_t nsyms = 0;
+    uint32_t strsize = 0;
+    uint32_t nindirectsyms = 0;
+    if (linkeditSeg && symtabCmd && dysymtabCmd &&
+        linkeditSeg->vmsize > 0 && linkeditSeg->filesize > 0 &&
+        symtabCmd->symoff >= linkeditSeg->fileoff &&
+        symtabCmd->stroff >= linkeditSeg->fileoff &&
+        dysymtabCmd->indirectsymoff >= linkeditSeg->fileoff) {
+        const uint64_t linkeditEnd = linkeditSeg->fileoff + linkeditSeg->filesize;
+        const uint64_t symEnd = static_cast<uint64_t>(symtabCmd->symoff) +
+            static_cast<uint64_t>(symtabCmd->nsyms) * sizeof(Nlist64);
+        const uint64_t strEnd = static_cast<uint64_t>(symtabCmd->stroff) +
+            static_cast<uint64_t>(symtabCmd->strsize);
+        const uint64_t indEnd = static_cast<uint64_t>(dysymtabCmd->indirectsymoff) +
+            static_cast<uint64_t>(dysymtabCmd->nindirectsyms) * sizeof(uint32_t);
+        if (symEnd <= linkeditEnd && strEnd <= linkeditEnd && indEnd <= linkeditEnd) {
+            const uint64_t linkeditBase =
+                static_cast<uint64_t>(static_cast<int64_t>(linkeditSeg->vmaddr) + slide) -
+                linkeditSeg->fileoff;
+            symtab = reinterpret_cast<const Nlist64 *>(linkeditBase + symtabCmd->symoff);
+            strtab = reinterpret_cast<const char *>(linkeditBase + symtabCmd->stroff);
+            indirectSyms = reinterpret_cast<const uint32_t *>(linkeditBase + dysymtabCmd->indirectsymoff);
+            nsyms = symtabCmd->nsyms;
+            strsize = symtabCmd->strsize;
+            nindirectsyms = dysymtabCmd->nindirectsyms;
+        }
+    }
+
     cursor = reinterpret_cast<const uint8_t *>(hdr + 1);
     const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     int patched = 0;
@@ -303,7 +383,8 @@ void PatchGotInImage(uint64_t imageBase, const char *imageName,
             const auto *sects = reinterpret_cast<const Section64 *>(seg + 1);
             for (uint32_t s = 0; s < seg->nsects; ++s) {
                 const uint32_t sectType = sects[s].flags & 0xffU;
-                const bool isPtrSect = (sectType == 6U || sectType == 7U) ||
+                const bool isIndirectSymSect = (sectType == 6U || sectType == 7U);
+                const bool isPtrSect = isIndirectSymSect ||
                     std::strncmp(sects[s].sectname, "__got", 5) == 0 ||
                     std::strncmp(sects[s].sectname, "__la_symbol_ptr", 15) == 0 ||
                     std::strncmp(sects[s].sectname, "__auth_got", 10) == 0;
@@ -312,12 +393,33 @@ void PatchGotInImage(uint64_t imageBase, const char *imageName,
                 const size_t count = sects[s].size / sizeof(uint64_t);
                 auto *slots = reinterpret_cast<uint64_t *>(sectAddr);
                 for (size_t k = 0; k < count; ++k) {
-                    const uint64_t stripped = hm_pac_strip_instruction(slots[k]);
                     uint64_t replacement = 0;
-                    if (targetGetaddrinfo && stripped == targetGetaddrinfo) {
-                        replacement = reinterpret_cast<uint64_t>(&HookDarwinGetaddrinfo);
-                    } else if (targetFreeaddrinfo && stripped == targetFreeaddrinfo) {
-                        replacement = reinterpret_cast<uint64_t>(&HookDarwinFreeaddrinfo);
+                    // First match via Mach-O indirect symbol table so unbound
+                    // __la_symbol_ptr (lazy stubs) are also hooked before first call.
+                    if (isIndirectSymSect && symtab && strtab && indirectSyms) {
+                        const uint64_t indIdx = static_cast<uint64_t>(sects[s].reserved1) + k;
+                        if (indIdx < nindirectsyms) {
+                            const uint32_t symIdx = indirectSyms[indIdx];
+                            if ((symIdx & 0xc0000000U) == 0 && symIdx < nsyms) {
+                                const uint32_t strx = symtab[symIdx].n_strx;
+                                if (strx < strsize) {
+                                    const char *symName = strtab + strx;
+                                    if (std::strcmp(symName, "_getaddrinfo") == 0) {
+                                        replacement = reinterpret_cast<uint64_t>(&HookDarwinGetaddrinfo);
+                                    } else if (std::strcmp(symName, "_freeaddrinfo") == 0) {
+                                        replacement = reinterpret_cast<uint64_t>(&HookDarwinFreeaddrinfo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!replacement) {
+                        const uint64_t stripped = hm_pac_strip_instruction(slots[k]);
+                        if (targetGetaddrinfo && stripped == targetGetaddrinfo) {
+                            replacement = reinterpret_cast<uint64_t>(&HookDarwinGetaddrinfo);
+                        } else if (targetFreeaddrinfo && stripped == targetFreeaddrinfo) {
+                            replacement = reinterpret_cast<uint64_t>(&HookDarwinFreeaddrinfo);
+                        }
                     }
                     if (!replacement) continue;
                     const uintptr_t page = reinterpret_cast<uintptr_t>(&slots[k]) & ~(pageSize - 1);
@@ -377,14 +479,18 @@ bool InstallDnsKit(GuestSceneCalls &)
 
     SyncCurrentGuestX18();
     const uint32_t count = imageCount();
-    const uint64_t cacheBegin = CurrentSession().g_guestBegin;
     for (uint32_t i = 0; i < count; ++i) {
         SyncCurrentGuestX18();
         const void *hdr = imageHeader(i);
         const char *name = imageName(i);
         if (!hdr || !name) continue;
+        // Skip Apple system frameworks/dylibs in the dyld shared cache; patch the
+        // guest app executable and any bundled frameworks/dylibs.
+        if (std::strncmp(name, "/System/", 8) == 0 ||
+            std::strncmp(name, "/usr/lib/", 9) == 0) {
+            continue;
+        }
         const uint64_t addr = reinterpret_cast<uint64_t>(hdr);
-        if (cacheBegin && addr >= cacheBegin && addr < cacheBegin + 0x180000000ULL) continue;
         PatchGotInImage(addr, name, targetGet, targetFree);
     }
     dg.installed = true;

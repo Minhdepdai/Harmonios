@@ -90,6 +90,9 @@ constexpr GLenum GL_VERSION = 0x1F02;
 constexpr GLenum GL_FRAMEBUFFER = 0x8D40;
 constexpr GLenum GL_READ_FRAMEBUFFER = 0x8CA8;
 constexpr GLenum GL_DRAW_FRAMEBUFFER = 0x8CA9;
+constexpr GLenum GL_SCISSOR_TEST = 0x0C11;
+constexpr GLbitfield GL_COLOR_BUFFER_BIT = 0x00004000;
+constexpr GLenum GL_LINEAR = 0x2601;
 constexpr GLenum GL_RENDERBUFFER = 0x8D41;
 constexpr GLenum GL_COLOR_ATTACHMENT0 = 0x8CE0;
 constexpr GLenum GL_DEPTH_ATTACHMENT = 0x8D00;
@@ -336,6 +339,7 @@ HM_GL_DECL_VOID(glDepthMask, (GLboolean f), (f))
 HM_GL_DECL_VOID(glDepthRangef, (GLclampf n, GLclampf f), (n, f))
 HM_GL_DECL_VOID(glDetachShader, (GLuint p, GLuint s), (p, s))
 HM_GL_DECL_VOID(glDisable, (GLenum c), (c))
+HM_GL_DECL_VOID(glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield mask, GLenum filter), (sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter))
 HM_GL_DECL_VOID(glDisableVertexAttribArray, (GLuint i), (i))
 HM_GL_DECL_VOID(glDrawArrays, (GLenum m, GLint f, GLsizei c), (m, f, c))
 HM_GL_DECL_VOID(glDrawElements, (GLenum m, GLsizei c, GLenum t, const void *i), (m, c, t, i))
@@ -542,6 +546,7 @@ const HostGlEntry kGlEntries[] = {
     HM_GL_ENTRY(glDepthRangef),
     HM_GL_ENTRY(glDetachShader),
     HM_GL_ENTRY(glDisable),
+    HM_GL_ENTRY(glBlitFramebuffer),
     HM_GL_ENTRY(glDisableVertexAttribArray),
     HM_GL_ENTRY(glDrawArrays),
     HM_GL_ENTRY(glDrawElements),
@@ -1133,6 +1138,18 @@ bool HookEaglPresentRenderbuffer(void *self, void *, uint64_t)
 {
     GuestX18Guard guard;
     if (!self) return false;
+    if (CurrentSession().surface) {
+        std::lock_guard<std::mutex> lock(CurrentSession().surface->mutex);
+        if (!CurrentSession().surface->visible) return true;
+    }
+    const uint64_t guestBase = CurrentSession().g_guestBegin;
+    gGlesActive.store(true, std::memory_order_release);
+    CurrentSession().glesActive.store(true, std::memory_order_release);
+    if (gEglOwnerGuestBegin.load(std::memory_order_acquire) == 0) {
+        gEglOwnerGuestBegin.store(guestBase, std::memory_order_release);
+        gEglOwnerHandle.store(CurrentSession().logicalPid, std::memory_order_release);
+    }
+
     void *layer = nullptr;
     int32_t w = 0, h = 0;
     {
@@ -1144,6 +1161,54 @@ bool HookEaglPresentRenderbuffer(void *self, void *, uint64_t)
             h = it->second.drawableH;
         }
     }
+
+    SyncDirectEglSurfaceIfNeeded();
+    if (MakeEaglCurrentInternal(self) &&
+        gEgl.windowSurface != nullptr && gEgl.swapBuffers != nullptr &&
+        gEgl.winWidth > 0 && gEgl.winHeight > 0 &&
+        w > 0 && h > 0 &&
+        gHost_glBlitFramebuffer && gHost_glBindFramebuffer && gHost_glGetIntegerv) {
+        timespec t0 {}, t1 {};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+
+        GLint guestFbo = 0;
+        gHost_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &guestFbo);
+        if (guestFbo != 0) {
+            const GLboolean scissorOn = gHost_glIsEnabled ? gHost_glIsEnabled(GL_SCISSOR_TEST) : 0;
+            if (scissorOn && gHost_glDisable) gHost_glDisable(GL_SCISSOR_TEST);
+            gHost_glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(guestFbo));
+            gHost_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+            gHost_glBlitFramebuffer(0, 0, w, h, 0, 0, gEgl.winWidth, gEgl.winHeight,
+                GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            gHost_glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(guestFbo));
+            if (scissorOn && gHost_glEnable) gHost_glEnable(GL_SCISSOR_TEST);
+        }
+        gEgl.swapBuffers(gEgl.display, gEgl.windowSurface);
+        PumpAudioUnits();
+
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const uint64_t t0Ns = uint64_t(t0.tv_sec) * 1000000000ULL + t0.tv_nsec;
+        const uint64_t t1Ns = uint64_t(t1.tv_sec) * 1000000000ULL + t1.tv_nsec;
+        if (gFpsWindowStartNs == 0) {
+            gFpsWindowStartNs = t1Ns;
+            gFpsWindowFrames = 0;
+            gFpsSwapNsAcc = 0;
+        }
+        ++gFpsWindowFrames;
+        if (t1Ns >= t0Ns) gFpsSwapNsAcc += (t1Ns - t0Ns);
+        if (t1Ns - gFpsWindowStartNs >= 2000000000ULL) {
+            const double fps = double(gFpsWindowFrames) * 1e9 / double(t1Ns - gFpsWindowStartNs);
+            const double avgSwapMs = double(gFpsSwapNsAcc) / (1e6 * double(gFpsWindowFrames));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGLES",
+                "EAGL direct-EGL size=%{public}dx%{public}d->%{public}dx%{public}d fps=%{public}.1f blit+swap=%{public}.2fms",
+                w, h, gEgl.winWidth, gEgl.winHeight, fps, avgSwapMs);
+            gFpsWindowStartNs = t1Ns;
+            gFpsWindowFrames = 0;
+            gFpsSwapNsAcc = 0;
+        }
+        return true;
+    }
+
     if (layer && w > 0 && h > 0 && gHost_glGetIntegerv) {
         GLint fbo = 0;
         gHost_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);

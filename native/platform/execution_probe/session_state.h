@@ -71,6 +71,7 @@ struct GuestSessionState {
     std::atomic<int32_t> statusBarStyle {-1};
     std::atomic<int32_t> orientationMask {0};
     std::atomic<bool> glesActive {false};
+    std::atomic<uint64_t> lastMetalDirectPresentNs {0};
     std::atomic<void *> origLayerAddAnimationImp {nullptr};
     std::atomic<void *> origLayerRemoveAnimationImp {nullptr};
     std::atomic<void *> origWindowMakeKeyAndVisibleImp {nullptr};

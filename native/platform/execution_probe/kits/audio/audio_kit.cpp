@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <mutex>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -145,6 +147,7 @@ using OrigUnitResetFn = int32_t (*)(void *, uint32_t, uint32_t);
 struct AudioGuestState {
     bool sessionInstalled = false;
     bool engineInstalled = false;
+    bool avAudioPlayerInstalled = false;
     bool audioUnitGotPatched = false;
     void *stubAudioSession = nullptr;
     void *stubAudioSessionDelegate = nullptr;
@@ -1525,6 +1528,446 @@ int PatchAudioGotInImage(const AudioMachHeader64 *hdr, intptr_t slide,
     return patched;
 }
 
+// ---------------------------------------------------------------------------
+// AVAudioPlayer -> HarmonyOS OH_AVPlayer bridge (MP3/AAC/WAV/M4A/CAF BGM)
+// ---------------------------------------------------------------------------
+
+struct OhAvPlayerApi {
+    std::once_flag initOnce;
+    using CreateFn = void *(*)();
+    using SetFdSourceFn = int32_t (*)(void *player, int32_t fd, int64_t offset, int64_t size);
+    using PrepareFn = int32_t (*)(void *player);
+    using PlayFn = int32_t (*)(void *player);
+    using PauseFn = int32_t (*)(void *player);
+    using StopFn = int32_t (*)(void *player);
+    using ResetFn = int32_t (*)(void *player);
+    using ReleaseFn = int32_t (*)(void *player);
+    using SetVolumeFn = int32_t (*)(void *player, float left, float right);
+    using SetLoopingFn = int32_t (*)(void *player, bool loop);
+    using SeekFn = int32_t (*)(void *player, int32_t ms, int32_t mode);
+    using OnInfoFn = void (*)(void *player, int32_t type, int32_t extra);
+    using OnErrorFn = void (*)(void *player, int32_t errorCode, const char *errorMsg);
+    struct Callback {
+        OnInfoFn onInfo;
+        OnErrorFn onError;
+    };
+    using SetCallbackFn = int32_t (*)(void *player, Callback cb);
+
+    CreateFn create = nullptr;
+    SetFdSourceFn setFdSource = nullptr;
+    PrepareFn prepare = nullptr;
+    PlayFn play = nullptr;
+    PauseFn pause = nullptr;
+    StopFn stop = nullptr;
+    ResetFn reset = nullptr;
+    ReleaseFn release = nullptr;
+    SetVolumeFn setVolume = nullptr;
+    SetLoopingFn setLooping = nullptr;
+    SeekFn seek = nullptr;
+    SetCallbackFn setCallback = nullptr;
+    bool available = false;
+
+    void EnsureLoaded()
+    {
+        std::call_once(initOnce, [this]() {
+            void *h = dlopen("libavplayer.so", RTLD_LAZY | RTLD_LOCAL);
+            if (!h) h = dlopen("libmedia_kit.so", RTLD_LAZY | RTLD_LOCAL);
+            if (!h) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAudio",
+                    "OH_AVPlayer library not available");
+                return;
+            }
+            create = reinterpret_cast<CreateFn>(dlsym(h, "OH_AVPlayer_Create"));
+            setFdSource = reinterpret_cast<SetFdSourceFn>(dlsym(h, "OH_AVPlayer_SetFDSource"));
+            prepare = reinterpret_cast<PrepareFn>(dlsym(h, "OH_AVPlayer_Prepare"));
+            play = reinterpret_cast<PlayFn>(dlsym(h, "OH_AVPlayer_Play"));
+            pause = reinterpret_cast<PauseFn>(dlsym(h, "OH_AVPlayer_Pause"));
+            stop = reinterpret_cast<StopFn>(dlsym(h, "OH_AVPlayer_Stop"));
+            reset = reinterpret_cast<ResetFn>(dlsym(h, "OH_AVPlayer_Reset"));
+            release = reinterpret_cast<ReleaseFn>(dlsym(h, "OH_AVPlayer_Release"));
+            setVolume = reinterpret_cast<SetVolumeFn>(dlsym(h, "OH_AVPlayer_SetVolume"));
+            setLooping = reinterpret_cast<SetLoopingFn>(dlsym(h, "OH_AVPlayer_SetLooping"));
+            seek = reinterpret_cast<SeekFn>(dlsym(h, "OH_AVPlayer_Seek"));
+            setCallback = reinterpret_cast<SetCallbackFn>(dlsym(h, "OH_AVPlayer_SetPlayerCallback"));
+            available = (create && setFdSource && prepare && play && pause && stop && release);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "OH_AVPlayer loaded available=%{public}d", available ? 1 : 0);
+        });
+    }
+};
+
+OhAvPlayerApi gOhAvPlayer;
+
+struct HmAvAudioPlayer {
+    uint64_t guestBegin = 0;
+    void *ohPlayer = nullptr;
+    int fd = -1;
+    int32_t state = 0; // AVPlayerState: 0=IDLE, 1=INITIALIZED, 2=PREPARED, 3=PLAYING, 4=PAUSED, 5=STOPPED, 6=COMPLETED
+    bool wantPlay = false;
+    float volume = 1.0f;
+    int64_t loops = 0;
+    void *delegate = nullptr;
+    std::string path;
+};
+
+std::mutex gAvPlayersMutex;
+std::unordered_map<void *, HmAvAudioPlayer *> gAvPlayersByGuest;
+std::unordered_map<void *, HmAvAudioPlayer *> gAvPlayersByOh;
+
+void OnOhAvPlayerInfo(void *player, int32_t type, int32_t extra)
+{
+    if (type != 4 /* AV_INFO_TYPE_STATE_CHANGE */) return;
+    bool shouldPlay = false;
+    bool loop = false;
+    float vol = 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByOh.find(player);
+        if (it == gAvPlayersByOh.end() || !it->second) return;
+        HmAvAudioPlayer *st = it->second;
+        st->state = extra;
+        if (extra == 2 /* AV_PREPARED */) {
+            shouldPlay = st->wantPlay;
+            loop = (st->loops != 0);
+            vol = st->volume;
+        }
+    }
+    if (extra == 2 /* AV_PREPARED */) {
+        if (gOhAvPlayer.setLooping) gOhAvPlayer.setLooping(player, loop);
+        if (gOhAvPlayer.setVolume) gOhAvPlayer.setVolume(player, vol, vol);
+        if (shouldPlay && gOhAvPlayer.play) {
+            const int32_t rc = gOhAvPlayer.play(player);
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "OH_AVPlayer auto-play on PREPARED player=%{public}p rc=%{public}d", player, rc);
+        }
+    }
+}
+
+void OnOhAvPlayerError(void *player, int32_t errorCode, const char *errorMsg)
+{
+    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAudio",
+        "OH_AVPlayer error player=%{public}p code=%{public}d msg=%{public}s",
+        player, errorCode, errorMsg ? errorMsg : "");
+}
+
+int OpenGuestAudioFd(GuestSceneCalls &calls, void *urlObj, void *dataObj, int64_t &outSize, std::string &outLabel)
+{
+    outSize = 0;
+    if (urlObj) {
+        if (void *pathObj = calls.callObject(urlObj, "path")) {
+            std::string gpath = GuestStringToUtf8(calls, pathObj);
+            outLabel = gpath;
+            int fd = ::open(gpath.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                struct stat st {};
+                if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                    outSize = st.st_size;
+                    return fd;
+                }
+                ::close(fd);
+            }
+            // Fallback: read via guest NSData (handles virtual VFS paths) into memfd.
+            if (!dataObj) {
+                if (void *nsDataCls = calls.getClass("NSData")) {
+                    dataObj = calls.callObjects(nsDataCls, "dataWithContentsOfURL:", urlObj);
+                }
+            }
+        }
+    }
+    if (dataObj) {
+        using LenFn = uint64_t (*)(void *, void *);
+        using BytesFn = const void *(*)(void *, void *);
+        auto lenImp = reinterpret_cast<LenFn>(calls.lookup(dataObj, "length"));
+        auto bytesImp = reinterpret_cast<BytesFn>(calls.lookup(dataObj, "bytes"));
+        if (lenImp && bytesImp) {
+            const uint64_t len = lenImp(dataObj, calls.selector("length"));
+            const void *bytes = bytesImp(dataObj, calls.selector("bytes"));
+            if (bytes && len > 0 && len < 256ULL * 1024ULL * 1024ULL) {
+                int mfd = memfd_create("hm_avaudioplayer", MFD_CLOEXEC);
+                if (mfd >= 0) {
+                    const uint8_t *p = static_cast<const uint8_t *>(bytes);
+                    size_t remaining = static_cast<size_t>(len);
+                    bool ok = true;
+                    while (remaining > 0) {
+                        ssize_t w = ::write(mfd, p, remaining);
+                        if (w <= 0) { ok = false; break; }
+                        p += w;
+                        remaining -= static_cast<size_t>(w);
+                    }
+                    if (ok && ::lseek(mfd, 0, SEEK_SET) == 0) {
+                        outSize = static_cast<int64_t>(len);
+                        return mfd;
+                    }
+                    ::close(mfd);
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+void *InitAvAudioPlayerCommon(void *self, void *urlObj, void *dataObj, void **outError)
+{
+    if (!self) return nullptr;
+    if (outError) *outError = nullptr;
+    gOhAvPlayer.EnsureLoaded();
+    if (!gOhAvPlayer.available) return self;
+
+    GuestSceneCalls calls;
+    int64_t fileSize = 0;
+    std::string label;
+    const int fd = OpenGuestAudioFd(calls, urlObj, dataObj, fileSize, label);
+    if (fd < 0 || fileSize <= 0) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosAudio",
+            "AVAudioPlayer failed to open audio source path=%{public}s", label.c_str());
+        return self;
+    }
+
+    void *ohPlayer = gOhAvPlayer.create();
+    if (!ohPlayer) {
+        ::close(fd);
+        return self;
+    }
+
+    auto *st = new HmAvAudioPlayer();
+    st->guestBegin = CurrentSession().g_guestBegin;
+    st->ohPlayer = ohPlayer;
+    st->fd = fd;
+    st->path = label;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto oldIt = gAvPlayersByGuest.find(self);
+        if (oldIt != gAvPlayersByGuest.end() && oldIt->second) {
+            HmAvAudioPlayer *old = oldIt->second;
+            gAvPlayersByOh.erase(old->ohPlayer);
+            if (old->ohPlayer && gOhAvPlayer.release) gOhAvPlayer.release(old->ohPlayer);
+            if (old->fd >= 0) ::close(old->fd);
+            delete old;
+        }
+        gAvPlayersByGuest[self] = st;
+        gAvPlayersByOh[ohPlayer] = st;
+    }
+
+    if (gOhAvPlayer.setCallback) {
+        OhAvPlayerApi::Callback cb {OnOhAvPlayerInfo, OnOhAvPlayerError};
+        gOhAvPlayer.setCallback(ohPlayer, cb);
+    }
+    const int32_t fdRc = gOhAvPlayer.setFdSource(ohPlayer, fd, 0, fileSize);
+    const int32_t prepRc = (fdRc == 0) ? gOhAvPlayer.prepare(ohPlayer) : fdRc;
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+        "AVAudioPlayer bridged self=%{public}p oh=%{public}p size=%{public}lld fdRc=%{public}d prepRc=%{public}d path=%{public}s",
+        self, ohPlayer, static_cast<long long>(fileSize), fdRc, prepRc, label.c_str());
+    return self;
+}
+
+void *HookAvAudioPlayerInitWithUrl(void *self, void *, void *urlObj, void **outError)
+{
+    GuestX18Guard guard;
+    return InitAvAudioPlayerCommon(self, urlObj, nullptr, outError);
+}
+
+void *HookAvAudioPlayerInitWithUrlHint(void *self, void *, void *urlObj, void *, void **outError)
+{
+    GuestX18Guard guard;
+    return InitAvAudioPlayerCommon(self, urlObj, nullptr, outError);
+}
+
+void *HookAvAudioPlayerInitWithData(void *self, void *, void *dataObj, void **outError)
+{
+    GuestX18Guard guard;
+    return InitAvAudioPlayerCommon(self, nullptr, dataObj, outError);
+}
+
+void *HookAvAudioPlayerInitWithDataHint(void *self, void *, void *dataObj, void *, void **outError)
+{
+    GuestX18Guard guard;
+    return InitAvAudioPlayerCommon(self, nullptr, dataObj, outError);
+}
+
+bool HookAvAudioPlayerPrepareToPlay(void *, void *)
+{
+    GuestX18Guard guard;
+    return true;
+}
+
+bool HookAvAudioPlayerPlay(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return true;
+        it->second->wantPlay = true;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.available) {
+        if (state == 2 /* PREPARED */ || state == 4 /* PAUSED */ || state == 6 /* COMPLETED */) {
+            gOhAvPlayer.play(ohPlayer);
+        } else if (state == 5 /* STOPPED */) {
+            gOhAvPlayer.prepare(ohPlayer);
+        }
+    }
+    return true;
+}
+
+void HookAvAudioPlayerPause(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return;
+        it->second->wantPlay = false;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.pause && state == 3 /* PLAYING */) {
+        gOhAvPlayer.pause(ohPlayer);
+    }
+}
+
+void HookAvAudioPlayerStop(void *self, void *)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return;
+        it->second->wantPlay = false;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.stop && (state == 2 || state == 3 || state == 4 || state == 6)) {
+        gOhAvPlayer.stop(ohPlayer);
+    }
+}
+
+bool HookAvAudioPlayerIsPlaying(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return it != gAvPlayersByGuest.end() && it->second && (it->second->state == 3 || it->second->wantPlay);
+}
+
+void HookAvAudioPlayerSetVolume(void *self, void *, float vol)
+{
+    GuestX18Guard guard;
+    const float clamped = std::clamp(vol, 0.0f, 1.0f);
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return;
+        it->second->volume = clamped;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.setVolume && state >= 2 && state <= 6) {
+        gOhAvPlayer.setVolume(ohPlayer, clamped, clamped);
+    }
+}
+
+float HookAvAudioPlayerVolume(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->volume : 1.0f;
+}
+
+void HookAvAudioPlayerSetLoops(void *self, void *, int64_t loops)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return;
+        it->second->loops = loops;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.setLooping && state >= 2 && state <= 6) {
+        gOhAvPlayer.setLooping(ohPlayer, loops != 0);
+    }
+}
+
+int64_t HookAvAudioPlayerLoops(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->loops : 0;
+}
+
+void HookAvAudioPlayerSetDelegate(void *self, void *, void *delegate)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    if (it != gAvPlayersByGuest.end() && it->second) it->second->delegate = delegate;
+}
+
+void *HookAvAudioPlayerDelegate(void *self, void *)
+{
+    GuestX18Guard guard;
+    std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+    auto it = gAvPlayersByGuest.find(self);
+    return (it != gAvPlayersByGuest.end() && it->second) ? it->second->delegate : nullptr;
+}
+
+void HookAvAudioPlayerSetCurrentTime(void *self, void *, double secs)
+{
+    GuestX18Guard guard;
+    void *ohPlayer = nullptr;
+    int32_t state = 0;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it == gAvPlayersByGuest.end() || !it->second) return;
+        ohPlayer = it->second->ohPlayer;
+        state = it->second->state;
+    }
+    if (ohPlayer && gOhAvPlayer.seek && (state == 2 || state == 3 || state == 4 || state == 6)) {
+        const int32_t ms = static_cast<int32_t>(std::max(0.0, secs * 1000.0));
+        gOhAvPlayer.seek(ohPlayer, ms, 0);
+    }
+}
+
+void HookAvAudioPlayerDealloc(void *self, void *)
+{
+    GuestX18Guard guard;
+    HmAvAudioPlayer *st = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        auto it = gAvPlayersByGuest.find(self);
+        if (it != gAvPlayersByGuest.end()) {
+            st = it->second;
+            gAvPlayersByGuest.erase(it);
+            if (st) gAvPlayersByOh.erase(st->ohPlayer);
+        }
+    }
+    if (st) {
+        if (st->ohPlayer && gOhAvPlayer.release) gOhAvPlayer.release(st->ohPlayer);
+        if (st->fd >= 0) ::close(st->fd);
+        delete st;
+    }
+    using FreeFn = void (*)(void *);
+    if (const auto dispose = reinterpret_cast<FreeFn>(HmGuestObjcRuntimeSymbol("_object_dispose"))) {
+        dispose(self);
+    }
+}
+
 void InstallAudioUnitGotHooks()
 {
     auto &ag = gAudioGuest.current();
@@ -1656,6 +2099,28 @@ void ResetAudioKit()
         StopOhRendererForUnit(u);
         delete u;
     }
+    std::vector<HmAvAudioPlayer *> avToDelete;
+    {
+        std::lock_guard<std::mutex> lock(gAvPlayersMutex);
+        for (auto it = gAvPlayersByGuest.begin(); it != gAvPlayersByGuest.end(); ) {
+            HmAvAudioPlayer *p = it->second;
+            if (!base || !p || p->guestBegin == base) {
+                if (p) {
+                    gAvPlayersByOh.erase(p->ohPlayer);
+                    avToDelete.push_back(p);
+                }
+                it = gAvPlayersByGuest.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto *p : avToDelete) {
+        if (p->ohPlayer && gOhAvPlayer.stop) gOhAvPlayer.stop(p->ohPlayer);
+        if (p->ohPlayer && gOhAvPlayer.release) gOhAvPlayer.release(p->ohPlayer);
+        if (p->fd >= 0) ::close(p->fd);
+        delete p;
+    }
     // Note: gAudioEngines and gAudioNodes are keyed by guest ObjC object pointers
     // which are unique per guest address space; do not clear them globally when
     // another guest may still be active.
@@ -1766,6 +2231,48 @@ int InstallAudioKit(GuestSceneCalls &calls)
             }
             ag.engineInstalled = true;
             ++installed;
+        }
+    }
+    if (!ag.avAudioPlayerInstalled) {
+        if (void *avpCls = calls.getClass("AVAudioPlayer")) {
+            SwizzleInstanceMethod(calls, avpCls, "initWithContentsOfURL:error:",
+                reinterpret_cast<void *>(HookAvAudioPlayerInitWithUrl));
+            SwizzleInstanceMethod(calls, avpCls, "initWithContentsOfURL:fileTypeHint:error:",
+                reinterpret_cast<void *>(HookAvAudioPlayerInitWithUrlHint));
+            SwizzleInstanceMethod(calls, avpCls, "initWithData:error:",
+                reinterpret_cast<void *>(HookAvAudioPlayerInitWithData));
+            SwizzleInstanceMethod(calls, avpCls, "initWithData:fileTypeHint:error:",
+                reinterpret_cast<void *>(HookAvAudioPlayerInitWithDataHint));
+            SwizzleInstanceMethod(calls, avpCls, "prepareToPlay",
+                reinterpret_cast<void *>(HookAvAudioPlayerPrepareToPlay));
+            SwizzleInstanceMethod(calls, avpCls, "play",
+                reinterpret_cast<void *>(HookAvAudioPlayerPlay));
+            SwizzleInstanceMethod(calls, avpCls, "pause",
+                reinterpret_cast<void *>(HookAvAudioPlayerPause));
+            SwizzleInstanceMethod(calls, avpCls, "stop",
+                reinterpret_cast<void *>(HookAvAudioPlayerStop));
+            SwizzleInstanceMethod(calls, avpCls, "isPlaying",
+                reinterpret_cast<void *>(HookAvAudioPlayerIsPlaying));
+            SwizzleInstanceMethod(calls, avpCls, "setVolume:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetVolume));
+            SwizzleInstanceMethod(calls, avpCls, "volume",
+                reinterpret_cast<void *>(HookAvAudioPlayerVolume));
+            SwizzleInstanceMethod(calls, avpCls, "setNumberOfLoops:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetLoops));
+            SwizzleInstanceMethod(calls, avpCls, "numberOfLoops",
+                reinterpret_cast<void *>(HookAvAudioPlayerLoops));
+            SwizzleInstanceMethod(calls, avpCls, "setDelegate:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetDelegate));
+            SwizzleInstanceMethod(calls, avpCls, "delegate",
+                reinterpret_cast<void *>(HookAvAudioPlayerDelegate));
+            SwizzleInstanceMethod(calls, avpCls, "setCurrentTime:",
+                reinterpret_cast<void *>(HookAvAudioPlayerSetCurrentTime));
+            SwizzleInstanceMethod(calls, avpCls, "dealloc",
+                reinterpret_cast<void *>(HookAvAudioPlayerDealloc));
+            ag.avAudioPlayerInstalled = true;
+            ++installed;
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosAudio",
+                "Installed AVAudioPlayer -> OH_AVPlayer bridge");
         }
     }
     InstallAudioUnitGotHooks();

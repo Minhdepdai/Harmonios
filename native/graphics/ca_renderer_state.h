@@ -197,6 +197,7 @@ struct RendererSessionState {
     bool metalLayerBridgeReady = false;
     std::atomic<uint64_t> metalDrawableIdSeq {0};
     std::atomic<uint64_t> metalLayerPresentCount {0};
+    uint64_t metalDirectQueue = 0;
     void *(*cfDataCreate)(void *, const uint8_t *, int64_t) = nullptr;
     void *(*cgDataProviderCreateWithCFData)(void *) = nullptr;
     void (*cfRelease)(void *) = nullptr;
