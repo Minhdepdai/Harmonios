@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 use lzfse_rust::LzfseRingDecoder;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -333,6 +334,128 @@ where
         }
 
         Ok(decompressed)
+    }
+
+    /// Decrypt and decompress all non-empty segments in `cluster_index` using
+    /// bounded-memory multi-core parallelism (`rayon`), delivering each segment
+    /// in exact index order to `on_segment`.
+    pub fn decrypt_cluster_parallel<F>(
+        &mut self,
+        cluster_index: u32,
+        batch_size: usize,
+        mut on_segment: F,
+    ) -> Result<()>
+    where
+        F: FnMut(u32, &[u8]) -> std::io::Result<()>,
+    {
+        self.ensure_cluster_header_loaded(cluster_index)?;
+        let ck = *self.runtime_data.ck.get(&cluster_index).ok_or_else(|| {
+            anyhow::anyhow!("Cluster key not found for cluster {}", cluster_index)
+        })?;
+        let cluster_data_start = self
+            .dictionary
+            .cluster_map
+            .get(&cluster_index)
+            .map(|(offset, length, _, _)| *offset + *length)
+            .ok_or_else(|| anyhow::anyhow!("Cluster header not found in dictionary"))?;
+
+        let (seg_infos, seg_hmacs) = {
+            let ch = self.get_cluster_header(cluster_index)?;
+            (ch.segment_info.clone(), ch.segment_hmacs.clone())
+        };
+
+        let batch_cap = batch_size.max(1);
+        let mut cur_offset = cluster_data_start;
+        let mut cursor = 0usize;
+        let total_segs = seg_infos.len();
+
+        while cursor < total_segs {
+            let mut batch = Vec::with_capacity(batch_cap);
+            while cursor < total_segs && batch.len() < batch_cap {
+                let seg_idx = cursor as u32;
+                let info = seg_infos[cursor].clone();
+                let hmac = seg_hmacs[cursor];
+                let comp_len = info.compressed_size as usize;
+                let seg_offset = cur_offset;
+                cur_offset += comp_len as u64;
+                cursor += 1;
+
+                if info.decompressed_size == 0 {
+                    continue;
+                }
+                if comp_len == 0 {
+                    batch.push((seg_idx, info, hmac, Vec::new()));
+                } else {
+                    self.stream.seek(std::io::SeekFrom::Start(seg_offset))?;
+                    let mut enc = vec![0u8; comp_len];
+                    self.stream.read_exact(&mut enc)?;
+                    batch.push((seg_idx, info, hmac, enc));
+                }
+            }
+
+            if batch.is_empty() {
+                continue;
+            }
+
+            let decoded: Vec<Result<(u32, Vec<u8>)>> = batch
+                .into_par_iter()
+                .map(|(seg_idx, info, hmac, enc)| {
+                    if info.compressed_size == 0 {
+                        return Ok((seg_idx, vec![0u8; info.decompressed_size as usize]));
+                    }
+                    let sk = derive_segment_key(&ck, seg_idx);
+                    let segment_data = aes_aead_decrypt(&sk, &enc, &[], &hmac)?;
+
+                    let expected_size = info.decompressed_size as usize;
+                    let already_raw = info.compressed_size == info.decompressed_size
+                        && Sha256::digest(&segment_data).as_slice() == info.checksum.as_slice();
+                    if already_raw {
+                        if expected_size != segment_data.len() {
+                            return Err(anyhow::anyhow!(
+                                "Size mismatch: expected {}, got {}",
+                                expected_size,
+                                segment_data.len()
+                            ));
+                        }
+                        return Ok((seg_idx, segment_data));
+                    }
+
+                    let decompressed = if is_lzfse_segment(&segment_data) {
+                        let mut decoder = LzfseRingDecoder::default();
+                        let mut out = Vec::with_capacity(expected_size);
+                        decoder.decode_bytes(&segment_data, &mut out)?;
+                        out
+                    } else {
+                        segment_data
+                    };
+
+                    if expected_size != decompressed.len() {
+                        return Err(anyhow::anyhow!(
+                            "Size mismatch: expected {}, got {}",
+                            expected_size,
+                            decompressed.len()
+                        ));
+                    }
+                    if !decompressed.is_empty() {
+                        let actual_checksum = Sha256::digest(&decompressed);
+                        if info.checksum != actual_checksum.as_slice() {
+                            return Err(anyhow::anyhow!(
+                                "Checksum mismatch: expected {:x?}, got {:x?}",
+                                info.checksum,
+                                actual_checksum
+                            ));
+                        }
+                    }
+                    Ok((seg_idx, decompressed))
+                })
+                .collect();
+
+            for item in decoded {
+                let (seg_idx, bytes) = item?;
+                on_segment(seg_idx, &bytes)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn cluster_count(&mut self) -> Result<u32> {

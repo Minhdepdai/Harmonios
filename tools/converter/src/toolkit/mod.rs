@@ -449,10 +449,32 @@ pub(crate) fn app_command(args: &[String]) -> Result<()> {
     apps::execute(args)
 }
 
-fn emit_progress(pct: u32, message: &str) {
+type ProgressHook = std::sync::Arc<dyn Fn(u32, &str) + Send + Sync>;
+
+static PROGRESS_HOOK: std::sync::OnceLock<std::sync::RwLock<Option<ProgressHook>>> =
+    std::sync::OnceLock::new();
+
+/// Register an optional in-process progress callback for `import_ipsw_to_sysroot`
+/// and `extract_sysroot_resources` (used by on-device installers that link the
+/// converter directly instead of spawning a CLI subprocess).
+pub fn set_progress_hook(hook: Option<ProgressHook>) {
+    let lock = PROGRESS_HOOK.get_or_init(|| std::sync::RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = hook;
+    }
+}
+
+pub(crate) fn emit_progress(pct: u32, message: &str) {
     use std::io::Write;
     println!("PROGRESS {pct} {message}");
     let _ = std::io::stdout().flush();
+    if let Some(lock) = PROGRESS_HOOK.get() {
+        if let Ok(guard) = lock.read() {
+            if let Some(cb) = guard.as_ref() {
+                cb(pct, message);
+            }
+        }
+    }
 }
 
 /// Feature switches + build-specific instruction patches for iOS 27.0 (24A437).

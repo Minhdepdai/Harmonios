@@ -988,7 +988,18 @@ pub fn extract_sysroot_resources(
     };
 
     // 1. Common resources (fonts, CoreEmoji, QuartzCore default.metallib)
-    for &rel in COMMON_SYSTEM_RESOURCE_FILES {
+    let total_common = COMMON_SYSTEM_RESOURCE_FILES.len();
+    for (idx, &rel) in COMMON_SYSTEM_RESOURCE_FILES.iter().enumerate() {
+        if idx % 6 == 0 || idx + 1 == total_common {
+            let leaf = Path::new(rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(rel);
+            crate::toolkit::emit_progress(
+                95,
+                &format!("提取字体与基础资源 ({}/{total_common}): {leaf}", idx + 1),
+            );
+        }
         let dest = output_dir.join(rel);
         let mut resolved = None;
         if prefer_simulator_for_common && try_dir_file(simulator_root, rel, &dest)? {
@@ -1068,7 +1079,17 @@ pub fn extract_sysroot_resources(
     }
 
     // 3. Build-locked directory trees (UIKitCore Artwork/BoundingPathData, SFSymbols CoreGlyphs)
-    for &rel in BUILD_LOCKED_RESOURCE_TREES {
+    let total_trees = BUILD_LOCKED_RESOURCE_TREES.len();
+    for (idx, &rel) in BUILD_LOCKED_RESOURCE_TREES.iter().enumerate() {
+        let leaf = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel);
+        let tree_pct = 96 + ((idx * 3) / total_trees.max(1)) as u32;
+        crate::toolkit::emit_progress(
+            tree_pct.min(99),
+            &format!("提取系统资源包 ({}/{total_trees}): {leaf}", idx + 1),
+        );
         let dest = output_dir.join(rel);
         let mut extracted_from: Option<&str> = None;
         if let Some(reader) = apfs.as_mut() {

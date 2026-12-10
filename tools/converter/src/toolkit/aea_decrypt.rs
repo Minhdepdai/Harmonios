@@ -261,29 +261,17 @@ where
     let mut written: u64 = 0;
     let mut last_reported: u64 = 0;
     for cluster_idx in 0..cluster_count {
-        let seg_sizes: Vec<u32> = reader
-            .get_cluster_header(cluster_idx)
-            .map_err(|e| format!("Failed to read AEA cluster header #{cluster_idx}: {e}"))?
-            .segment_info
-            .iter()
-            .map(|s| s.decompressed_size)
-            .collect();
-        for (seg_idx, decompressed_size) in seg_sizes.into_iter().enumerate() {
-            if decompressed_size == 0 {
-                continue;
-            }
-            let seg = reader
-                .get_segment(cluster_idx, seg_idx as u32)
-                .map_err(|e| format!("Failed to decrypt AEA segment ({cluster_idx},{seg_idx}): {e}"))?;
-            writer
-                .write_all(&seg)
-                .map_err(|e| format!("Failed to write decrypted DMG: {e}"))?;
-            written += seg.len() as u64;
-            if written.saturating_sub(last_reported) >= 32 * 1024 * 1024 || written >= total_bytes {
-                on_progress(written, total_bytes);
-                last_reported = written;
-            }
-        }
+        reader
+            .decrypt_cluster_parallel(cluster_idx, 16, |_seg_idx, seg| {
+                writer.write_all(seg)?;
+                written += seg.len() as u64;
+                if written.saturating_sub(last_reported) >= 32 * 1024 * 1024 || written >= total_bytes {
+                    on_progress(written, total_bytes);
+                    last_reported = written;
+                }
+                Ok(())
+            })
+            .map_err(|e| format!("Failed to decrypt AEA cluster #{cluster_idx}: {e}"))?;
     }
     writer.flush().map_err(|e| e.to_string())?;
     drop(writer);

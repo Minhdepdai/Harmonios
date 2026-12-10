@@ -749,11 +749,25 @@ where
         }
         Ok(true)
     } else {
-        // For non-leaf nodes, visit each child subtree
-        // The number of children is btn_nkeys (each key has an associated child pointer)
-        // Plus there may be one more child than keys (rightmost child).
-        // In APFS B-trees, btn_nkeys IS the number of children for internal nodes.
-        for i in 0..node.node_header.btn_nkeys as usize {
+        // For non-leaf nodes, prune subtrees using separator keys so range scans
+        // run in O(log N + K) instead of scanning the entire B-tree from child 0.
+        // In APFS B-trees, key(i) is the minimum key in child i, so child i holds
+        // keys in [key(i), key(i + 1)).
+        let nkeys = node.node_header.btn_nkeys as usize;
+        for i in 0..nkeys {
+            let key_i = node.key(i, params.fixed_key_size)?;
+            if compare_fn(key_i)? == std::cmp::Ordering::Greater {
+                // Every key in child i and all subsequent children is strictly greater.
+                return Ok(false);
+            }
+            if i + 1 < nkeys {
+                let next_key = node.key(i + 1, params.fixed_key_size)?;
+                if compare_fn(next_key)? == std::cmp::Ordering::Less {
+                    // Every key in child i is strictly less than next_key < target.
+                    continue;
+                }
+            }
+
             let child_oid = node.child_oid(i)?;
             let (child_block, child_node) = read_child(reader, node, child_oid, params)?;
             // A valid tree reaches each node once. A node reached twice means
