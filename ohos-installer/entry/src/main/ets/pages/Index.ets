@@ -20,6 +20,7 @@ import {
   startImportIpsw,
   startInstallEnv,
   startInstallIpa,
+  startUpdateRuntime,
   uninstallApp
 } from '../model/InstallerBridge';
 
@@ -291,6 +292,15 @@ struct Index {
     }
   }
 
+  private onUpdateRuntime(): void {
+    try {
+      startUpdateRuntime();
+      this.snapshot = getSnapshot();
+    } catch (err) {
+      this.showToast(String(err));
+    }
+  }
+
   private async onPickAndInstallIpa(): Promise<void> {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -476,10 +486,10 @@ struct Index {
       return kind === 'huawei-sign';
     }
     if (this.step === 2) {
-      return kind === 'ipsw-env' || kind === 'install-env';
+      return kind === 'ipsw-env' || kind === 'install-env' || kind === 'update-runtime';
     }
     if (this.step === 3) {
-      return kind === 'install-ipa';
+      return kind === 'install-ipa' || kind === 'update-runtime';
     }
     return false;
   }
@@ -795,6 +805,41 @@ struct Index {
           .width('100%')
       }
       .width('100%')
+
+      if (this.snapshot && this.snapshot.runtimeUpdateAvailable) {
+        Column({ space: 10 }) {
+          Row({ space: 8 }) {
+            SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+              .fontSize(16)
+              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+            Text('发现新版果易通与运行环境')
+              .fontSize(15)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('app.color.text_primary'))
+            Blank()
+          }
+          .width('100%')
+
+          Text('当前安装器包含新版果易通主界面与运行环境，点击下方按钮一键更新（保留已安装的 iOS 应用与数据，无需重新导入固件）。')
+            .fontSize(12.5)
+            .lineHeight(18)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+
+          Button('立即更新果易通与运行环境')
+            .width('100%')
+            .height(42)
+            .borderRadius(12)
+            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
+            .onClick(() => this.onUpdateRuntime())
+        }
+        .width('100%')
+        .padding(16)
+        .backgroundColor('#122563EB')
+        .borderRadius(16)
+        .border({ width: 1, color: '#402563EB' })
+      }
 
       Column({ space: 10 }) {
         Button('选择安装包')

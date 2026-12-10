@@ -57,6 +57,8 @@ export interface InstallerSnapshot {
   ioscacheSoReady: boolean;
   dataPackReady: boolean;
   templatesReady: boolean;
+  bundledVersionCode: number;
+  runtimeUpdateAvailable: boolean;
   job: JobStatus;
 }
 
@@ -99,8 +101,29 @@ export async function ensureTemplatesExtracted(context: common.UIAbilityContext)
       let needWrite = true;
       if (fs.accessSync(dest)) {
         const st = fs.statSync(dest);
-        if (st.size === bytes.byteLength) {
-          needWrite = false;
+        if (st.size === bytes.byteLength && bytes.byteLength >= 4096) {
+          // Compare head + tail slices so same-size updates are never skipped
+          const existing = fs.openSync(dest, fs.OpenMode.READ_ONLY);
+          try {
+            const headBuf = new ArrayBuffer(1024);
+            const tailBuf = new ArrayBuffer(1024);
+            fs.readSync(existing.fd, headBuf, { offset: 0, length: 1024 });
+            fs.readSync(existing.fd, tailBuf, { offset: st.size - 1024, length: 1024 });
+            const h = new Uint8Array(headBuf);
+            const t = new Uint8Array(tailBuf);
+            let same = true;
+            for (let i = 0; i < 1024; i++) {
+              if (h[i] !== bytes[i] || t[i] !== bytes[bytes.byteLength - 1024 + i]) {
+                same = false;
+                break;
+              }
+            }
+            if (same) {
+              needWrite = false;
+            }
+          } finally {
+            fs.closeSync(existing);
+          }
         }
       }
       if (needWrite) {
@@ -146,6 +169,10 @@ export function startImportIpsw(ipswPath: string): void {
 
 export function startInstallEnv(): void {
   parseEnvelope<Object>(native.startInstallEnv());
+}
+
+export function startUpdateRuntime(): void {
+  parseEnvelope<Object>(native.startUpdateRuntime());
 }
 
 export function startInstallIpa(ipaPath: string, launch: boolean): void {

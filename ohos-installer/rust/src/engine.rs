@@ -13,8 +13,8 @@ use harmonios_installer_core::native_sign::{
     generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
 };
 use harmonios_converter::toolkit::hap_repack::{
-    inspect_p7b_profile, read_package_build_info, repack_guest_hap, repack_ioscache_hsp,
-    SigningMaterial,
+    fast_file_fingerprint, inspect_p7b_profile, read_package_build_info, repack_guest_hap,
+    repack_ioscache_hsp, SigningMaterial,
 };
 use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,8 @@ pub struct PersistedState {
     pub app_cert_file: String,
     pub profile_file: String,
     pub sign_alg: String,
+    #[serde(default)]
+    pub installed_runtime_fingerprint: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -96,6 +98,8 @@ pub struct InstallerSnapshot {
     pub ioscache_so_ready: bool,
     pub data_pack_ready: bool,
     pub templates_ready: bool,
+    pub bundled_version_code: u32,
+    pub runtime_update_available: bool,
     pub job: JobStatus,
 }
 
@@ -443,6 +447,18 @@ impl OhosInstallerEngine {
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
             && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
+        let (bundled_version_code, bundled_fp) = self.bundled_runtime_info();
+        let installed_fp = self
+            .persisted
+            .lock()
+            .map(|p| p.installed_runtime_fingerprint.clone())
+            .unwrap_or_default();
+        let runtime_update_available = templates_ready
+            && device.has_launcher
+            && device.has_runtime
+            && device.has_ioscache
+            && ((device.version_code > 0 && bundled_version_code > device.version_code)
+                || (!bundled_fp.is_empty() && installed_fp != bundled_fp));
 
         let job = self
             .job
@@ -470,7 +486,32 @@ impl OhosInstallerEngine {
             ioscache_so_ready,
             data_pack_ready,
             templates_ready,
+            bundled_version_code,
+            runtime_update_available,
             job,
+        }
+    }
+
+    fn bundled_runtime_info(&self) -> (u32, String) {
+        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
+        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
+        let vc = read_package_build_info(&tmpl_runtime)
+            .ok()
+            .map(|i| i.version_code)
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                read_package_build_info(&tmpl_entry)
+                    .ok()
+                    .map(|i| i.version_code)
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or(DEFAULT_VERSION_CODE);
+        let fp_entry = fast_file_fingerprint(&tmpl_entry).unwrap_or_default();
+        let fp_runtime = fast_file_fingerprint(&tmpl_runtime).unwrap_or_default();
+        if fp_entry.is_empty() && fp_runtime.is_empty() {
+            (vc, String::new())
+        } else {
+            (vc, format!("{vc}:{fp_entry}:{fp_runtime}"))
         }
     }
 
@@ -632,6 +673,86 @@ impl OhosInstallerEngine {
         Ok(())
     }
 
+    pub fn start_update_runtime(self: &Arc<Self>) -> Result<(), String> {
+        let dev = self.device.lock().map_err(|e| e.to_string())?.clone();
+        if !dev.connected {
+            return Err("请先连接无线调试".into());
+        }
+        let _ = self.signing_material()?;
+        self.begin_job("update-runtime", "正在准备更新果易通与运行环境...")?;
+
+        let engine = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = engine.update_runtime_inner(&dev);
+            engine.finish_job(res);
+        });
+        Ok(())
+    }
+
+    fn update_runtime_inner(&self, dev: &DeviceStatus) -> Result<String, String> {
+        let signing = self.signing_material()?;
+        let bundle = self.target_bundle();
+        let work = self.work_dir().join("env");
+        fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+
+        let tmpl_ioscache = self.templates_dir.join("ioscache-shell-unsigned.hsp");
+        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
+        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
+        for p in [&tmpl_runtime, &tmpl_entry] {
+            if !p.is_file() {
+                return Err(format!("缺少内置运行环境模板: {}", p.display()));
+            }
+        }
+
+        let (bundled_vc, bundled_fp) = self.bundled_runtime_info();
+        let need_ioscache = !dev.has_ioscache || (dev.version_code > 0 && dev.version_code != bundled_vc);
+
+        let mut install_queue: Vec<(u8, &str, PathBuf)> = Vec::new();
+        if need_ioscache {
+            let cache_so = self.sysroot_dir().join("libhm_ioscache.so");
+            if !cache_so.is_file() || !tmpl_ioscache.is_file() {
+                return Err("版本升级需要同步更新系统缓存，请前往「3 固件」重新导入 .ipsw".into());
+            }
+            self.set_progress(15, "版本有变更，正在重新打包系统缓存 (ioscache.hsp)...");
+            let ioscache_unsigned = work.join("ioscache-unsigned.hsp");
+            repack_ioscache_hsp(&tmpl_ioscache, &cache_so, &bundle, bundled_vc, &ioscache_unsigned)?;
+            self.set_progress(35, "正在签名 ioscache.hsp...");
+            let ioscache_signed = work.join("ioscache-signed.hsp");
+            sign_hap_native(&signing, &ioscache_unsigned, &ioscache_signed)?;
+            let _ = fs::remove_file(&ioscache_unsigned);
+            install_queue.push((60, "ioscache.hsp", ioscache_signed));
+        }
+
+        let runtime_signed = work.join("hmruntime-signed.hsp");
+        let entry_signed = work.join("harmonios-signed.hap");
+
+        self.set_progress(45, "正在签名新版运行环境 (hmruntime.hsp)...");
+        sign_hap_native(&signing, &tmpl_runtime, &runtime_signed)?;
+
+        self.set_progress(58, "正在签名新版果易通主程序 (harmonios.hap)...");
+        sign_hap_native(&signing, &tmpl_entry, &entry_signed)?;
+
+        install_queue.push((75, "hmruntime.hsp", runtime_signed));
+        install_queue.push((90, "harmonios.hap", entry_signed));
+
+        for (pct, label, path) in install_queue {
+            self.set_progress(pct, format!("正在更新 {label}..."));
+            let pstr = path.to_string_lossy().to_string();
+            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+            self.push_log(format!("install {label}: {}", out.trim()));
+            if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                return Err(format!("更新 {label} 失败: {}", out.trim()));
+            }
+        }
+
+        if let Ok(mut p) = self.persisted.lock() {
+            p.installed_runtime_fingerprint = bundled_fp;
+        }
+        self.save_persisted();
+        let _ = self.refresh_device(&dev.addr);
+        Ok("果易通与运行环境已更新至最新版".into())
+    }
+
     fn run_import_ipsw_and_install_env_inner(
         self: &Arc<Self>,
         addr: &str,
@@ -738,8 +859,13 @@ impl OhosInstallerEngine {
         std::thread::sleep(Duration::from_millis(1200));
 
         self.sync_sysroot_to_sandbox(addr, &bundle, &sysroot)?;
+        let (_, bundled_fp) = self.bundled_runtime_info();
+        if let Ok(mut p) = self.persisted.lock() {
+            p.installed_runtime_fingerprint = bundled_fp;
+        }
+        self.save_persisted();
         let _ = self.refresh_device(addr);
-        Ok("Harmonios 运行环境（ioscache + hmruntime + 主程序）安装完成".into())
+        Ok("果易通运行环境安装完成".into())
     }
 
     fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {

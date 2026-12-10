@@ -18,6 +18,7 @@ char *hm_ohos_inst_import_signing(
     const char *alias);
 char *hm_ohos_inst_start_import_ipsw(const char *ipsw_path);
 char *hm_ohos_inst_start_install_env();
+char *hm_ohos_inst_start_update_runtime();
 char *hm_ohos_inst_start_install_ipa(const char *ipa_path, bool launch);
 char *hm_ohos_inst_launch_app(const char *module_name, const char *ability_name);
 char *hm_ohos_inst_uninstall_app(const char *module_name);
@@ -141,6 +142,10 @@ napi_value NapiStartInstallEnv(napi_env env, napi_callback_info) {
     return TakeRustString(env, hm_ohos_inst_start_install_env());
 }
 
+napi_value NapiStartUpdateRuntime(napi_env env, napi_callback_info) {
+    return TakeRustString(env, hm_ohos_inst_start_update_runtime());
+}
+
 napi_value NapiStartInstallIpa(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value argv[2] = {nullptr, nullptr};
@@ -180,6 +185,7 @@ napi_value RegisterModule(napi_env env, napi_value exports) {
         {"importSigning", nullptr, NapiImportSigning, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startImportIpsw", nullptr, NapiStartImportIpsw, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallEnv", nullptr, NapiStartInstallEnv, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startUpdateRuntime", nullptr, NapiStartUpdateRuntime, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startInstallIpa", nullptr, NapiStartInstallIpa, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"launchApp", nullptr, NapiLaunchApp, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"uninstallApp", nullptr, NapiUninstallApp, nullptr, nullptr, nullptr, napi_default, nullptr},

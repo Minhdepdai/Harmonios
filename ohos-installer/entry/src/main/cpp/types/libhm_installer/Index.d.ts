@@ -6,6 +6,7 @@ export const cancelHuaweiSign: () => string;
 export const importSigning: (p12: string, cer: string, p7b: string, password: string, alias: string) => string;
 export const startImportIpsw: (ipswPath: string) => string;
 export const startInstallEnv: () => string;
+export const startUpdateRuntime: () => string;
 export const startInstallIpa: (ipaPath: string, launch: boolean) => string;
 export const launchApp: (moduleName: string, abilityName: string) => string;
 export const uninstallApp: (moduleName: string) => string;
