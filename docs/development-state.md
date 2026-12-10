@@ -1,3 +1,19 @@
+### 2026-12-10 Fork `metal2vulkan` 去除 Metal 类名白名单，并端到端跑通 Cocos2d-x《捕鱼达人》（MRT-AL10）
+
+1. **Fork `metal2vulkan` 并无条件注册 Vulkan `MTLDevice`**（[.gitmodules](file:///Users/oboard/Development/Harmonios/.gitmodules)、[scene.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene.cpp)）：
+   - 将 `steelbrain/metal2vulkan` fork 至 `https://github.com/oboard/metal2vulkan.git` 并更新 submodule 远程配置。
+   - 移除 `scene.cpp` 中硬编码的 `FlutterEngine` / `CMPMetalLayer` / `UnityFramework` 等类名白名单，改为始终注册 Vulkan-backed `MTLDevice`。
+   - 真机验证（MRT-AL10，`NavigationStackPath` 原生 SwiftUI + Liquid Glass 返回按钮）：无条件注册 `MTLDevice` 下连续运行 5132 帧零 RenderBox / `metal2vulkan` 报错。
+2. **端到端打通 Cocos2d-x + OpenGLES 2.0 + JSC 游戏《捕鱼达人》（`com.prgame5.fishOnline3`，`/Users/oboard/Downloads/捕鱼达人 破解内购.ipa`）**：
+   - **`HMStubAudioSession` 补齐缺失 selector**（[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：新增 `setDelegate:`、`delegate`、`opaqueSessionID`、`isActive`、`isAudioInputAvailable`、`availableOutputs` 等，解决 CocosDenshion 启动抛 `unrecognized selector`。
+   - **真实主线程栈顶与 `RLIMIT_STACK` 接入**（[darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)、[sysctl.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sysctl.rs)、[harmonios.h](file:///Users/oboard/Development/Harmonios/native/include/harmonios.h)、[execution_probe.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe.cpp)）：新增 `hm_process_set_main_stack` 将真实主栈顶和栈大小同步给 `kern.usrstack64` 与 `getrlimit(RLIMIT_STACK)`，解决此前假栈顶 `0x170000000` 导致 JavaScriptCore `sanitizeStackForVM` 清栈越界 `SIGSEGV`。
+   - **OpenGLES 2.0 OES/EXT/APPLE 扩展桥接与旋转视口兼容**（[opengles_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/opengles/opengles_kit.cpp)）：默认创建向后兼容的 EGL ES 3.0 上下文，补齐 `glMapBufferOES`（基于 `glGetBufferParameteriv` + `glMapBufferRange`）、`glUnmapBufferOES`、`glGen/Bind/DeleteVertexArraysOES`、`glDiscardFramebufferEXT`、`glRenderbufferStorageMultisampleAPPLE`、`glResolveMultisampleFramebufferAPPLE` 桩并支持旋转后 `glViewport` 自动重映射。
+   - **`task_info` MIG 补齐 `TASK_VM_INFO` 与 `TASK_BASIC_INFO_64`**（[ids.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/ids.rs)、[task.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/interfaces/task.rs)）：实现 `flavor=22`（`TASK_VM_INFO`）与 `flavor=5`（`TASK_BASIC_INFO_64`），并对未知 flavor 返回 `KERN_INVALID_ARGUMENT` 而非触发 `SIGTRAP`。
+   - **修复横竖屏切换时 Vulkan swapchain 永久毒化与预横屏启动**（[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/templates/apphost/src/main/ets/pages/AppRunner.ets)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/AppRunner.ets)）：`vulkan swapchain present failed`（如旋转瞬间 `VK_ERROR_OUT_OF_DATE_KHR`）不再永久保留 `target.poisoned = true`；在 `AppRunner.ets` 启动 guest 前读取 `Info.plist` `UISupportedInterfaceOrientations` 预切横屏（并传零安全区边距规避老游戏 `viewSafeAreaInsetsDidChange` 同步重入栈溢出），确保 Cocos2d-x 从第 0 帧即获得正确的横屏渲染与触控坐标。
+3. **验证证据**：
+   - 单元测试：`runtime` **381 passed, 0 failed**；`tools/converter` **77 passed, 0 failed**。
+   - **MRT-AL10（`10.0.0.140:37269`，`vCode 1000069`）**：《捕鱼达人》启动即全屏横屏（`2860 × 1272`）正向渲染标题页，点击「开始游戏」精准命中并弹出实名认证窗口，全程零崩溃。
+
 ### 2026-12-10 端到端跑通 Unity 64 位游戏《捣蛋猪》（Bad Piggies 2.4.390）全流程并支持横屏自动旋转与消除底部 1px 白线（MRT-AL10）
 
 针对 `/Users/oboard/Downloads/Bad Piggies 2.4.390.ipa`（`com.rovio.BadPiggies`，Unity 2020.3.39f1 / ARM64 / 10 个内嵌框架含 `UnityFramework.framework`）、渲染边缘 1px 白线及横屏游戏自动旋转，逐项打通以下 14 处阻塞并完成真机完整游玩实测：
