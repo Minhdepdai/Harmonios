@@ -437,7 +437,68 @@ HM_GL_DECL_VOID(glVertexAttrib3fv, (GLuint i, const GLfloat *v), (i, v))
 HM_GL_DECL_VOID(glVertexAttrib4f, (GLuint i, GLfloat x, GLfloat y, GLfloat z, GLfloat w), (i, x, y, z, w))
 HM_GL_DECL_VOID(glVertexAttrib4fv, (GLuint i, const GLfloat *v), (i, v))
 HM_GL_DECL_VOID(glVertexAttribPointer, (GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void *p), (i, s, t, n, st, p))
-HM_GL_DECL_VOID(glViewport, (GLint x, GLint y, GLsizei w, GLsizei h), (x, y, w, h))
+using Fn_glViewport = void (*)(GLint, GLint, GLsizei, GLsizei);
+Fn_glViewport gHost_glViewport = nullptr;
+void Thunk_glViewport(GLint x, GLint y, GLsizei w, GLsizei h)
+{
+    GuestX18Guard guard;
+    if (!gHost_glViewport) return;
+    // If an OpenGLES game cached the pre-rotation portrait dimensions (e.g.
+    // Cocos2d-x CCEGLView::setFrameSize before the host window rotated to
+    // landscape), remap (0, 0, drawableH, drawableW) -> (0, 0, drawableW, drawableH).
+    if (x == 0 && y == 0 && gCurrentEaglContext) {
+        std::lock_guard<std::mutex> lock(gEaglMutex);
+        auto it = gEaglContexts.find(gCurrentEaglContext);
+        if (it != gEaglContexts.end() && it->second.drawableW > 0 && it->second.drawableH > 0) {
+            const int32_t dw = it->second.drawableW;
+            const int32_t dh = it->second.drawableH;
+            if (w == dh && h == dw && dw != dh) {
+                w = dw;
+                h = dh;
+            }
+        }
+    }
+    gHost_glViewport(x, y, w, h);
+}
+HM_GL_DECL_VOID(glGenVertexArrays, (GLsizei n, GLuint *a), (n, a))
+HM_GL_DECL_VOID(glBindVertexArray, (GLuint a), (a))
+HM_GL_DECL_VOID(glDeleteVertexArrays, (GLsizei n, const GLuint *a), (n, a))
+using GLvoidPtr = void *;
+HM_GL_DECL(glMapBufferRange, GLvoidPtr, (GLenum t, GLintptr o, GLsizeiptr l, GLbitfield a), (t, o, l, a))
+HM_GL_DECL(glUnmapBuffer, GLboolean, (GLenum t), (t))
+HM_GL_DECL_VOID(glInvalidateFramebuffer, (GLenum t, GLsizei n, const GLenum *a), (t, n, a))
+HM_GL_DECL_VOID(glRenderbufferStorageMultisample, (GLenum t, GLsizei s, GLenum f, GLsizei w, GLsizei h), (t, s, f, w, h))
+
+// iOS OpenGLES 2.0 OES/EXT/APPLE extension thunks backed by host GLES 3.0 core.
+void *Thunk_glMapBufferOES(GLenum target, GLenum /*access*/)
+{
+    GuestX18Guard guard;
+    if (!gHost_glMapBufferRange || !gHost_glGetBufferParameteriv) return nullptr;
+    GLint size = 0;
+    gHost_glGetBufferParameteriv(target, 0x8764 /* GL_BUFFER_SIZE */, &size);
+    if (size <= 0) return nullptr;
+    return gHost_glMapBufferRange(target, 0, static_cast<GLsizeiptr>(size),
+        0x0002 /* GL_MAP_WRITE_BIT */ | 0x0008 /* GL_MAP_INVALIDATE_BUFFER_BIT */);
+}
+
+GLboolean Thunk_glUnmapBufferOES(GLenum target)
+{
+    GuestX18Guard guard;
+    return gHost_glUnmapBuffer ? gHost_glUnmapBuffer(target) : 1;
+}
+
+void Thunk_glDiscardFramebufferEXT(GLenum target, GLsizei numAttachments, const GLenum *attachments)
+{
+    GuestX18Guard guard;
+    if (gHost_glInvalidateFramebuffer && numAttachments > 0 && attachments) {
+        gHost_glInvalidateFramebuffer(target, numAttachments, attachments);
+    }
+}
+
+void Thunk_glResolveMultisampleFramebufferAPPLE()
+{
+    GuestX18Guard guard;
+}
 
 #define HM_GL_ENTRY(name) { #name, reinterpret_cast<void **>(&gHost_##name), reinterpret_cast<void *>(&Thunk_##name) }
 
@@ -583,6 +644,13 @@ const HostGlEntry kGlEntries[] = {
     HM_GL_ENTRY(glVertexAttrib4fv),
     HM_GL_ENTRY(glVertexAttribPointer),
     HM_GL_ENTRY(glViewport),
+    HM_GL_ENTRY(glGenVertexArrays),
+    HM_GL_ENTRY(glBindVertexArray),
+    HM_GL_ENTRY(glDeleteVertexArrays),
+    HM_GL_ENTRY(glMapBufferRange),
+    HM_GL_ENTRY(glUnmapBuffer),
+    HM_GL_ENTRY(glInvalidateFramebuffer),
+    HM_GL_ENTRY(glRenderbufferStorageMultisample),
 };
 
 bool InitHostEglAndGles()
@@ -732,6 +800,24 @@ void PatchAllGuestGlGots()
             patchMap[hm_pac_strip_instruction(reinterpret_cast<uint64_t>(guestFn))] = e.thunk;
         }
     }
+    // Map iOS OpenGLES 2.0 OES/EXT/APPLE extension symbols onto our host GLES 3.0 thunks.
+    struct ExtAlias { const char *guestName; void *thunk; bool available; };
+    const ExtAlias kExtAliases[] = {
+        { "glGenVertexArraysOES", reinterpret_cast<void *>(&Thunk_glGenVertexArrays), gHost_glGenVertexArrays != nullptr },
+        { "glBindVertexArrayOES", reinterpret_cast<void *>(&Thunk_glBindVertexArray), gHost_glBindVertexArray != nullptr },
+        { "glDeleteVertexArraysOES", reinterpret_cast<void *>(&Thunk_glDeleteVertexArrays), gHost_glDeleteVertexArrays != nullptr },
+        { "glMapBufferOES", reinterpret_cast<void *>(&Thunk_glMapBufferOES), gHost_glMapBufferRange != nullptr },
+        { "glUnmapBufferOES", reinterpret_cast<void *>(&Thunk_glUnmapBufferOES), gHost_glUnmapBuffer != nullptr },
+        { "glDiscardFramebufferEXT", reinterpret_cast<void *>(&Thunk_glDiscardFramebufferEXT), true },
+        { "glRenderbufferStorageMultisampleAPPLE", reinterpret_cast<void *>(&Thunk_glRenderbufferStorageMultisample), gHost_glRenderbufferStorageMultisample != nullptr },
+        { "glResolveMultisampleFramebufferAPPLE", reinterpret_cast<void *>(&Thunk_glResolveMultisampleFramebufferAPPLE), true },
+    };
+    for (const auto &a : kExtAliases) {
+        if (!a.available) continue;
+        if (void *guestFn = dlsymFn(rtld, a.guestName)) {
+            patchMap[hm_pac_strip_instruction(reinterpret_cast<uint64_t>(guestFn))] = a.thunk;
+        }
+    }
     const uint32_t count = imgCountFn();
     for (uint32_t i = 0; i < count; ++i) {
         const char *name = imgNameFn(i);
@@ -744,7 +830,7 @@ void PatchAllGuestGlGots()
     }
 }
 
-void PresentFboToLayer(GuestSceneCalls &calls, void *layer, GLuint fbo, int32_t w, int32_t h)
+void PresentFboToLayer(GuestSceneCalls &calls, void *layer, GLuint fbo, int32_t w, int32_t h, bool flipY = false)
 {
     if (!layer || w <= 0 || h <= 0 || !gHost_glReadPixels || !gHost_glBindFramebuffer) return;
     ResolveCgSyms();
@@ -760,9 +846,18 @@ void PresentFboToLayer(GuestSceneCalls &calls, void *layer, GLuint fbo, int32_t 
     gHost_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     gHost_glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, gReadbackRaw.data());
 
-    // Pass glReadPixels rows directly: CARenderer's Metal backing already maps
-    // OpenGL bottom-up rows upright when composited into the host surface.
-    void *cfData = gCgSyms.cfDataCreate(nullptr, gReadbackRaw.data(), static_cast<long>(totalBytes));
+    const uint8_t *pixels = gReadbackRaw.data();
+    if (flipY) {
+        gReadbackFlip.resize(totalBytes);
+        for (int32_t row = 0; row < h; ++row) {
+            std::memcpy(
+                gReadbackFlip.data() + static_cast<size_t>(row) * rowBytes,
+                gReadbackRaw.data() + static_cast<size_t>(h - 1 - row) * rowBytes,
+                rowBytes);
+        }
+        pixels = gReadbackFlip.data();
+    }
+    void *cfData = gCgSyms.cfDataCreate(nullptr, pixels, static_cast<long>(totalBytes));
     if (!cfData) return;
     void *provider = gCgSyms.cgDataProviderCreateWithCFData(cfData);
     gCgSyms.cfRelease(cfData);
@@ -918,11 +1013,13 @@ void *HookEaglInitWithApi(void *self, void *, uint64_t api)
     InitHostEglAndGles();
     EGLContext eglCtx = nullptr;
     if (gEgl.ready) {
-        const EGLint ver = (api >= 3) ? 3 : 2;
-        const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, ver, EGL_NONE };
+        // Always prefer an OpenGL ES 3.0 host context (backwards-compatible with
+        // ES 2.0) so OES/APPLE extension thunks (VAOs, glMapBufferOES -> glMapBufferRange)
+        // work seamlessly even when the guest requested kEAGLRenderingAPIOpenGLES2.
+        const EGLint ctxAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
         std::lock_guard<std::mutex> lock(gEaglMutex);
         eglCtx = gEgl.createContext(gEgl.display, gEgl.config, gSharedEglContext, ctxAttribs);
-        if (!eglCtx && ver == 3) {
+        if (!eglCtx) {
             const EGLint ctx2[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
             eglCtx = gEgl.createContext(gEgl.display, gEgl.config, gSharedEglContext, ctx2);
         }
@@ -1019,6 +1116,9 @@ bool HookEaglRenderbufferStorageFromDrawable(void *self, void *, uint64_t target
     if (gHost_glRenderbufferStorage) {
         gHost_glRenderbufferStorage(static_cast<GLenum>(target ? target : GL_RENDERBUFFER), GL_RGBA8, w, h);
     }
+    if (gHost_glViewport) {
+        gHost_glViewport(0, 0, w, h);
+    }
     {
         std::lock_guard<std::mutex> lock(gEaglMutex);
         auto &st = gEaglContexts[self];
@@ -1048,7 +1148,7 @@ bool HookEaglPresentRenderbuffer(void *self, void *, uint64_t)
         GLint fbo = 0;
         gHost_glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
         GuestSceneCalls calls;
-        PresentFboToLayer(calls, layer, static_cast<GLuint>(fbo), w, h);
+        PresentFboToLayer(calls, layer, static_cast<GLuint>(fbo), w, h, /*flipY=*/false);
     }
     return true;
 }

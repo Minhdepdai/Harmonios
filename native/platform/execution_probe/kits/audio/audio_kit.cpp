@@ -147,6 +147,7 @@ struct AudioGuestState {
     bool engineInstalled = false;
     bool audioUnitGotPatched = false;
     void *stubAudioSession = nullptr;
+    void *stubAudioSessionDelegate = nullptr;
     void *stubAudioRoute = nullptr;
     void *cachedAudioFormat = nullptr;
     OrigFindNextFn origAudioCompFindNext = nullptr;
@@ -363,6 +364,33 @@ void *HookAudioSessionCurrentRoute(void *, void *)
     return EnsureStubAudioRoute(calls);
 }
 
+void HookAudioSessionSetDelegate(void *, void *, void *delegate)
+{
+    GuestX18Guard guard;
+    gAudioGuest.current().stubAudioSessionDelegate = delegate;
+}
+
+void *HookAudioSessionDelegate(void *, void *)
+{
+    GuestX18Guard guard;
+    return gAudioGuest.current().stubAudioSessionDelegate;
+}
+
+uint32_t HookAudioSessionOpaqueSessionID(void *, void *)
+{
+    return 1u;
+}
+
+bool HookAudioSessionTrue(void *, void *)
+{
+    return true;
+}
+
+float HookAudioSessionZeroFloat(void *, void *)
+{
+    return 0.0f;
+}
+
 void *HookAudioSessionSharedInstance(void *, void *)
 {
     GuestX18Guard guard;
@@ -421,6 +449,20 @@ void *HookAudioSessionSharedInstance(void *, void *)
         addMethod(cls, calls.selector("availableInputs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
         addMethod(cls, calls.selector("currentRoute"), reinterpret_cast<void *>(&HookAudioSessionCurrentRoute), "@@:");
         addMethod(cls, calls.selector("requestRecordPermission:"), reinterpret_cast<void *>(&HookAudioSessionRequestPerm), "v@:@?");
+        addMethod(cls, calls.selector("setDelegate:"), reinterpret_cast<void *>(&HookAudioSessionSetDelegate), "v@:@");
+        addMethod(cls, calls.selector("delegate"), reinterpret_cast<void *>(&HookAudioSessionDelegate), "@@:");
+        addMethod(cls, calls.selector("inputIsAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("currentHardwareSampleRate"), reinterpret_cast<void *>(&HookAudioSessionSampleRate), "d@:");
+        addMethod(cls, calls.selector("currentHardwareInputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "q@:");
+        addMethod(cls, calls.selector("currentHardwareOutputNumberOfChannels"), reinterpret_cast<void *>(&HookAudioSessionChannels), "q@:");
+        addMethod(cls, calls.selector("opaqueSessionID"), reinterpret_cast<void *>(&HookAudioSessionOpaqueSessionID), "I@:");
+        addMethod(cls, calls.selector("isActive"), reinterpret_cast<void *>(&HookAudioSessionTrue), "B@:");
+        addMethod(cls, calls.selector("isAudioInputAvailable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("isInputGainSettable"), reinterpret_cast<void *>(&HookAudioSessionFalse), "B@:");
+        addMethod(cls, calls.selector("inputGain"), reinterpret_cast<void *>(&HookAudioSessionZeroFloat), "f@:");
+        addMethod(cls, calls.selector("promptStyle"), reinterpret_cast<void *>(&HookAudioSessionZeroInt), "Q@:");
+        addMethod(cls, calls.selector("availableOutputs"), reinterpret_cast<void *>(&HookAudioSessionEmptyArray), "@@:");
+        addMethod(cls, calls.selector("setAggregatedIOPreference:error:"), reinterpret_cast<void *>(&HookAudioSessionSetIntErr), "B@:Q^@");
         regCls(cls);
     }
     void *obj = calls.callObject(calls.callObject(cls, "alloc"), "init");

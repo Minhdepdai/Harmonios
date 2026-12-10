@@ -4291,8 +4291,39 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         if (viewLayer && viewLayer != layer) {
             assign(viewLayer, "setFrame:"); assign(viewLayer, "setBounds:");
         }
+        // Propagate rotation/surface resize to embedded CAEAGLLayer/CAMetalLayer
+        // subviews (e.g. Cocos2d-x CCEAGLView) that were created before the host
+        // window rotated to landscape.
+        void *eaglLayerCls = getClass("CAEAGLLayer");
+        void *metalLayerCls = getClass("CAMetalLayer");
+        auto resizeRenderSubviews = [&](auto &selfRef, void *parent, int depth) -> void {
+            if (!parent || depth > 3) return;
+            void *subs = callObject(parent, "subviews");
+            if (!subs) return;
+            const size_t n = callCount(subs, "count");
+            for (size_t i = 0; i < n && i < 16; ++i) {
+                void *sub = callObjects(subs, "objectAtIndex:", reinterpret_cast<void *>(i));
+                if (!sub) continue;
+                void *subLayer = callObject(sub, "layer");
+                const bool isRenderLayer = subLayer && (
+                    (eaglLayerCls && callObjects(subLayer, "isKindOfClass:", eaglLayerCls) != nullptr) ||
+                    (metalLayerCls && callObjects(subLayer, "isKindOfClass:", metalLayerCls) != nullptr));
+                if (isRenderLayer) {
+                    assign(sub, "setFrame:");
+                    assign(sub, "setBounds:");
+                    assign(subLayer, "setFrame:");
+                    assign(subLayer, "setBounds:");
+                    callObject(sub, "setNeedsLayout");
+                    callObject(sub, "layoutIfNeeded");
+                }
+                selfRef(selfRef, sub, depth + 1);
+            }
+        };
+        resizeRenderSubviews(resizeRenderSubviews, window, 0);
         callObject(window, "setNeedsLayout");
         callObject(view, "setNeedsLayout");
+        callObject(window, "layoutIfNeeded");
+        if (view) callObject(view, "layoutIfNeeded");
     }
     if (geometryChanged) updateLayer(window, true);
     updateLayer(view, true);

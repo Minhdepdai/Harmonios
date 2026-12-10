@@ -815,6 +815,45 @@ struct AppRunner {
     }).catch(() => {});
   }
 
+  private async preOrientFromInfoPlist(appDirectory: string): Promise<boolean> {
+    try {
+      const plistPath = `${appDirectory}/Info.plist`;
+      if (!fs.accessSync(plistPath)) return false;
+      const stat = fs.statSync(plistPath);
+      const readLen = Math.min(stat.size, 65536);
+      if (readLen <= 0) return false;
+      const file = fs.openSync(plistPath, fs.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(readLen);
+      const n = fs.readSync(file.fd, buf);
+      fs.closeSync(file);
+      const bytes = new Uint8Array(buf, 0, n);
+      let text = '';
+      for (let i = 0; i < bytes.length; i++) {
+        const c = bytes[i];
+        text += (c >= 32 && c < 127) ? String.fromCharCode(c) : ' ';
+      }
+      const keyIdx = text.indexOf('UISupportedInterfaceOrientations');
+      if (keyIdx < 0) return false;
+      const landIdx = text.indexOf('UIInterfaceOrientationLandscape', keyIdx);
+      if (landIdx < 0) return false;
+      const portIdx = text.indexOf('UIInterfaceOrientationPortrait', keyIdx);
+      if (portIdx >= 0 && portIdx < landIdx) return false;
+      const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+      if (!hostContext) return false;
+      const win = await window.getLastWindow(hostContext);
+      await win.setPreferredOrientation(window.Orientation.AUTO_ROTATION_LANDSCAPE);
+      this.lastOrientationMask = 24;
+      hilog.info(0x484d, 'AppRunner', 'Pre-oriented landscape from Info.plist before guest start');
+      for (let wait = 0; wait < 20; wait++) {
+        if (this.surfaceWidth > this.surfaceHeight) break;
+        await new Promise<void>((resolve) => { setTimeout(() => resolve(), 25); });
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   aboutToDisappear(): void {
     this.inputPageActive = false;
     this.inputPageGeneration++;
@@ -1713,11 +1752,16 @@ struct AppRunner {
           const path = `${dataRoot}/${directory}`;
           if (!fs.accessSync(path)) fs.mkdirSync(path, true);
         }
+        const preLandscape = await this.preOrientFromInfoPlist(appDirectory);
         this.benchmark?.mark('guest-start-request');
         this.managedHandle = await this.ensureRuntime().startGuestSession(this.managedTarget, `${appDirectory}/${manifest.executable}`, sysrootDirectory, {
           id: this.surfaceId, width: this.surfaceWidth, height: this.surfaceHeight, dataRoot,
-          pixelRatio: this.getUIContext().vp2px(1), top: this.safeTop, left: this.safeLeft,
-          bottom: this.safeBottom, right: this.safeRight, visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle
+          pixelRatio: this.getUIContext().vp2px(1),
+          top: preLandscape ? 0 : this.safeTop,
+          left: preLandscape ? 0 : this.safeLeft,
+          bottom: preLandscape ? 0 : this.safeBottom,
+          right: preLandscape ? 0 : this.safeRight,
+          visible: this.guestActive, interfaceStyle: this.guestInterfaceStyle
         });
         this.benchmark?.mark('guest-handle-ready', this.managedHandle);
         this.guestInterfaceStyleChanged();

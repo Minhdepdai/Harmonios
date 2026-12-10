@@ -6733,7 +6733,13 @@ extern "C" int hm_ca_renderer_render_layer(void *rootLayer, void *sceneContext, 
         }
         copyMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - presentStart).count();
-        if (!presented) return fail("vulkan swapchain present failed");
+        if (!presented) {
+            // Swapchain present can fail transiently during orientation/surface
+            // resize (VK_ERROR_OUT_OF_DATE_KHR); the CARenderer target itself is
+            // still healthy, so do not permanently poison subsequent frames.
+            target.poisoned.store(false, std::memory_order_release);
+            return fail("vulkan swapchain present failed");
+        }
     } else if (directBufferDeferred) {
         const auto blitStart = std::chrono::steady_clock::now();
         const uint64_t copyCmd = hm_metal_objc_queue_command_buffer(Handle(target.queue));
