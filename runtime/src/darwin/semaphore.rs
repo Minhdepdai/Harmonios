@@ -1,5 +1,6 @@
 //! Owned, bounded Mach semaphores. Tokens and FIFO/LIFO grants are real;
 //! the guest gate is released only while waiting for an actual notification.
+use super::abi::{KernReturn, SyncPolicy, Syscall};
 use super::{Process, TrapFrame};
 use std::sync::{atomic::Ordering, Mutex};
 use std::time::{Duration, Instant};
@@ -40,14 +41,17 @@ impl Default for State {
 }
 impl State {
     pub(crate) fn create(&self, process: &Process, policy: u32, count: i32) -> Result<u32, u32> {
-        if !matches!(policy, 0 | 2) || count < 0 {
-            return Err(4);
+        if SyncPolicy::from_raw(policy).is_none() || count < 0 {
+            return Err(KernReturn::InvalidArgument.code());
         }
-        let name = process.ports.construct_send().ok_or(6u32)?;
+        let name = process
+            .ports
+            .construct_send()
+            .ok_or(KernReturn::ResourceShortage.code())?;
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = pool.entries.iter_mut().find(|e| e.name == 0) else {
             process.ports.discard_unpublished(name);
-            return Err(6);
+            return Err(KernReturn::ResourceShortage.code());
         };
         *entry = Entry {
             name,
@@ -75,7 +79,7 @@ impl State {
             .any(|e| e.name == name && name != 0)
     }
     fn grant(entry: &mut Entry) -> u32 {
-        let next = if entry.policy == 2 {
+        let next = if SyncPolicy::from_raw(entry.policy) == Some(SyncPolicy::Lifo) {
             entry
                 .waiters
                 .iter_mut()
@@ -90,12 +94,12 @@ impl State {
         };
         if let Some(waiter) = next {
             waiter.state = 2;
-            0
+            KernReturn::Success.code()
         } else if entry.count < i32::MAX as u32 {
             entry.count += 1;
-            0
+            KernReturn::Success.code()
         } else {
-            6
+            KernReturn::ResourceShortage.code()
         }
     }
     pub(super) fn signal(&self, name: u32) -> u32 {
@@ -105,21 +109,21 @@ impl State {
         pool.entries
             .iter_mut()
             .find(|e| e.name == name)
-            .map_or(4, Self::grant)
+            .map_or(KernReturn::InvalidArgument.code(), Self::grant)
     }
     fn signal_all(&self, name: u32) -> u32 {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         pool.signals += 1;
         pool.last_signal = name;
         let Some(entry) = pool.entries.iter_mut().find(|e| e.name == name) else {
-            return 4;
+            return KernReturn::InvalidArgument.code();
         };
         for waiter in &mut entry.waiters {
             if waiter.state == 1 {
                 waiter.state = 2;
             }
         }
-        0
+        KernReturn::Success.code()
     }
     fn begin(&self, name: u32) -> Result<u64, u32> {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -129,7 +133,7 @@ impl State {
             .entries
             .iter_mut()
             .find(|e| e.name == name)
-            .ok_or(4u32)?;
+            .ok_or(KernReturn::InvalidArgument.code())?;
         if entry.count != 0 {
             entry.count -= 1;
             return Ok(0);
@@ -138,8 +142,11 @@ impl State {
             .waiters
             .iter_mut()
             .find(|w| w.state == 0)
-            .ok_or(6u32)?;
-        entry.next = entry.next.checked_add(1).ok_or(6u32)?;
+            .ok_or(KernReturn::ResourceShortage.code())?;
+        entry.next = entry
+            .next
+            .checked_add(1)
+            .ok_or(KernReturn::ResourceShortage.code())?;
         *waiter = Waiter {
             id: entry.next,
             state: 1,
@@ -149,14 +156,14 @@ impl State {
     fn poll(&self, name: u32, id: u64, cancel: bool) -> Option<u32> {
         let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = pool.entries.iter_mut().find(|e| e.name == name) else {
-            return Some(37);
+            return Some(KernReturn::Terminated.code());
         };
         let Some(index) = entry
             .waiters
             .iter()
             .position(|w| w.id == id && w.state != 0)
         else {
-            return Some(4);
+            return Some(KernReturn::InvalidArgument.code());
         };
         let granted = entry.waiters[index].state == 2;
         if granted || cancel {
@@ -164,7 +171,11 @@ impl State {
             if cancel && granted {
                 Self::grant(entry);
             }
-            Some(if cancel { 14 } else { 0 }) // KERN_ABORTED / success
+            Some(if cancel {
+                KernReturn::Aborted.code()
+            } else {
+                KernReturn::Success.code()
+            })
         } else {
             None
         }
@@ -172,7 +183,16 @@ impl State {
 }
 
 pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    if !matches!(frame.number, -33 | -34 | -36 | -37 | -38 | -39) {
+    let trap = i32::try_from(frame.number).ok().and_then(Syscall::from_raw)?;
+    if !matches!(
+        trap,
+        Syscall::SemaphoreSignal
+            | Syscall::SemaphoreSignalAll
+            | Syscall::SemaphoreWait
+            | Syscall::SemaphoreWaitSignal
+            | Syscall::SemaphoreTimedwait
+            | Syscall::SemaphoreTimedwaitSignal
+    ) {
         return None;
     }
     let name = frame.arguments[0] as u32;
@@ -180,42 +200,52 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || !process.ports.has_send(name)
         || !process.semaphores.contains(name)
     {
-        return Some(4);
+        return Some(KernReturn::InvalidArgument.code());
     }
-    if frame.number == -33 {
+    if trap == Syscall::SemaphoreSignal {
         let result = process.semaphores.signal(name);
         process.xpc.notify();
         return Some(result);
     }
-    if frame.number == -34 {
+    if trap == Syscall::SemaphoreSignalAll {
         let result = process.semaphores.signal_all(name);
         process.xpc.notify();
         return Some(result);
     }
     // semaphore_wait_signal_trap (-37) and semaphore_timedwait_signal_trap (-39):
     // atomically signal arguments[1] before waiting on arguments[0].
-    let is_wait_signal = matches!(frame.number, -37 | -39);
+    let is_wait_signal = matches!(
+        trap,
+        Syscall::SemaphoreWaitSignal | Syscall::SemaphoreTimedwaitSignal
+    );
     if is_wait_signal {
         let sig_name = frame.arguments[1] as u32;
         if frame.arguments[1] != u64::from(sig_name)
             || !process.ports.has_send(sig_name)
             || !process.semaphores.contains(sig_name)
         {
-            return Some(4);
+            return Some(KernReturn::InvalidArgument.code());
         }
         let sig_res = process.semaphores.signal(sig_name);
         process.xpc.notify();
-        if sig_res != 0 {
+        if sig_res != KernReturn::Success.code() {
             return Some(sig_res);
         }
     }
-    let timeout = if frame.number == -38 || frame.number == -39 {
-        let sec_idx = if frame.number == -39 { 2 } else { 1 };
+    let timeout = if matches!(
+        trap,
+        Syscall::SemaphoreTimedwait | Syscall::SemaphoreTimedwaitSignal
+    ) {
+        let sec_idx = if trap == Syscall::SemaphoreTimedwaitSignal {
+            2
+        } else {
+            1
+        };
         let nsec_idx = sec_idx + 1;
         let sec = frame.arguments[sec_idx] as u32;
         let nsec = frame.arguments[nsec_idx] as u32 as i32;
         if !(0..1_000_000_000).contains(&nsec) {
-            return Some(4); // KERN_INVALID_ARGUMENT
+            return Some(KernReturn::InvalidArgument.code());
         }
         Some(Duration::new(u64::from(sec), nsec as u32))
     } else {
@@ -226,12 +256,12 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         Err(e) => return Some(e),
     };
     if id == 0 {
-        return Some(0);
+        return Some(KernReturn::Success.code());
     }
     if let Some(duration) = timeout {
         if duration.is_zero() {
             process.semaphores.poll(name, id, true);
-            return Some(49); // KERN_OPERATION_TIMED_OUT
+            return Some(KernReturn::OperationTimedOut.code());
         }
     }
     let (Some(leave), Some(enter)) = (process.wait_leave, process.wait_enter) else {
@@ -250,10 +280,9 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 let now = Instant::now();
                 if now >= end {
                     let result = process.semaphores.poll(name, id, true);
-                    return Some(match result {
-                        Some(14) => 49, // KERN_OPERATION_TIMED_OUT
-                        Some(other) => other,
-                        None => 49,
+                    return Some(match result.and_then(KernReturn::from_raw) {
+                        Some(KernReturn::Aborted) | None => KernReturn::OperationTimedOut.code(),
+                        Some(other) => other.code(),
                     });
                 }
                 Some(end - now)

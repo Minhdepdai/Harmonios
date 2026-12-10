@@ -7,80 +7,176 @@
 //! `!air.render_target`, `!air.position`). Output is fed directly into
 //! `metal2vulkan::library::Library::from_air`.
 
+use super::ast::AddrSpace;
 use std::collections::HashMap;
 
-// ---- Bitstream constants ----
-const END_BLOCK: u64 = 0;
-const ENTER_SUBBLOCK: u64 = 1;
-const DEFINE_ABBREV: u64 = 2;
-const UNABBREV_RECORD: u64 = 3;
+/// LLVM Bitstream fixed abbreviation IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum BitstreamAbbrevId {
+    EndBlock = 0,
+    EnterSubblock = 1,
+    DefineAbbrev = 2,
+    UnabbrevRecord = 3,
+    FirstApplication = 4,
+}
 
-// ---- Block IDs ----
-const MODULE_BLOCK: u32 = 8;
-const CONSTANTS_BLOCK: u32 = 11;
-const FUNCTION_BLOCK: u32 = 12;
-const IDENTIFICATION_BLOCK: u32 = 13;
-const METADATA_BLOCK: u32 = 15;
-const TYPE_BLOCK: u32 = 17;
-const STRTAB_BLOCK: u32 = 23;
+/// LLVM Bitstream abbreviation operand encodings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum AbbrevEncoding {
+    Vbr = 2,
+    Blob = 5,
+}
 
-// ---- Record codes ----
-const IDENTIFICATION_STRING: u32 = 1;
-const IDENTIFICATION_EPOCH: u32 = 2;
+/// Standard LLVM Bitcode block IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum BlockId {
+    Module = 8,
+    Constants = 11,
+    Function = 12,
+    Identification = 13,
+    Metadata = 15,
+    Type = 17,
+    Strtab = 23,
+}
 
-const MODULE_VERSION: u32 = 1;
-const MODULE_TRIPLE: u32 = 2;
-const MODULE_DATALAYOUT: u32 = 3;
-const MODULE_FUNCTION: u32 = 8;
+/// Record codes inside `IDENTIFICATION_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum IdentificationCode {
+    String = 1,
+    Epoch = 2,
+}
 
-const TYPE_NUMENTRY: u32 = 1;
-const TYPE_VOID: u32 = 2;
-const TYPE_FLOAT: u32 = 3;
-const TYPE_INTEGER: u32 = 7;
-const TYPE_HALF: u32 = 10;
-const TYPE_ARRAY: u32 = 11;
-const TYPE_VECTOR: u32 = 12;
-const TYPE_STRUCT_ANON: u32 = 18;
-const TYPE_FUNCTION: u32 = 21;
-const TYPE_OPAQUE_POINTER: u32 = 25;
+/// Record codes inside `MODULE_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum ModuleCode {
+    Version = 1,
+    Triple = 2,
+    DataLayout = 3,
+    Function = 8,
+}
 
-const CST_SETTYPE: u32 = 1;
-const CST_NULL: u32 = 2;
-const CST_UNDEF: u32 = 3;
-const CST_INTEGER: u32 = 4;
-const CST_FLOAT: u32 = 6;
-const CST_AGGREGATE: u32 = 7;
-const CST_POISON: u32 = 26;
+/// Record codes inside `TYPE_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum TypeCode {
+    NumEntry = 1,
+    Void = 2,
+    Float = 3,
+    Integer = 7,
+    Half = 10,
+    Array = 11,
+    Vector = 12,
+    StructAnon = 18,
+    Function = 21,
+    OpaquePointer = 25,
+}
 
-const METADATA_VALUE: u32 = 2;
-const METADATA_NODE: u32 = 3;
-const METADATA_NAME: u32 = 4;
-const METADATA_NAMED_NODE: u32 = 10;
-const METADATA_STRINGS: u32 = 35;
+/// Record codes inside `CONSTANTS_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum ConstantsCode {
+    SetType = 1,
+    Null = 2,
+    Undef = 3,
+    Integer = 4,
+    Float = 6,
+    Aggregate = 7,
+    Poison = 26,
+}
 
-const FUNC_DECLAREBLOCKS: u32 = 1;
-const FUNC_BINOP: u32 = 2;
-const FUNC_CAST: u32 = 3;
-const FUNC_EXTRACTELT: u32 = 6;
-const FUNC_INSERTELT: u32 = 7;
-const FUNC_SHUFFLEVEC: u32 = 8;
-const FUNC_RET: u32 = 10;
-const FUNC_BR: u32 = 11;
-const FUNC_ALLOCA: u32 = 19;
-const FUNC_LOAD: u32 = 20;
-const FUNC_EXTRACTVAL: u32 = 26;
-const FUNC_INSERTVAL: u32 = 27;
-const FUNC_CMP2: u32 = 28;
-const FUNC_VSELECT: u32 = 29;
-const FUNC_CALL: u32 = 34;
-const FUNC_GEP: u32 = 43;
-const FUNC_STORE: u32 = 44;
-const FUNC_UNOP: u32 = 56;
+/// Record codes inside `METADATA_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum MetadataCode {
+    Value = 2,
+    Node = 3,
+    Name = 4,
+    NamedNode = 10,
+    Strings = 35,
+}
 
-const STRTAB_BLOB: u32 = 1;
+/// Record codes inside `FUNCTION_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum FuncCode {
+    DeclareBlocks = 1,
+    BinOp = 2,
+    Cast = 3,
+    ExtractElt = 6,
+    InsertElt = 7,
+    ShuffleVec = 8,
+    Ret = 10,
+    Br = 11,
+    Alloca = 19,
+    Load = 20,
+    ExtractVal = 26,
+    InsertVal = 27,
+    Cmp2 = 28,
+    VSelect = 29,
+    Call = 34,
+    Gep = 43,
+    Store = 44,
+    UnOp = 56,
+}
+
+/// Record codes inside `STRTAB_BLOCK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum StrtabCode {
+    Blob = 1,
+}
+
+/// LLVM unary operator codes (`FUNC_CODE_INST_UNOP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum UnaryOpCode {
+    FNeg = 0,
+}
+
+/// LLVM calling conventions (`MODULE_CODE_FUNCTION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum CallingConv {
+    C = 0,
+}
+
+/// LLVM linkage types (`MODULE_CODE_FUNCTION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum Linkage {
+    External = 0,
+}
+
+/// LLVM symbol visibility (`MODULE_CODE_FUNCTION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+enum Visibility {
+    Default = 0,
+}
+
+/// LLVM bitcode alignment encoding (`log2(bytes) + 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
+pub enum AirAlign {
+    Align1 = 1,
+    Align4 = 3,
+}
+
+impl AirAlign {
+    pub const fn encoded(self) -> u64 {
+        self as u64
+    }
+}
 
 const CALL_EXPLICIT_TYPE: u64 = 1 << 15;
 const ALLOCA_EXPLICIT_TYPE: u64 = 1 << 6;
+const MD_ENTRY_TAG: u32 = 0x8000_0000;
+const MD_ENTRY_INDEX_MASK: u32 = 0x7FFF_FFFF;
 
 const AIR_DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
 const AIR_TRIPLE: &str = "air64_v28-apple-macosx26.0.0";
@@ -146,9 +242,9 @@ impl BitWriter {
         }
     }
 
-    fn enter_subblock(&mut self, block_id: u32, new_abbrev_width: u32) {
+    fn enter_subblock(&mut self, block_id: BlockId, new_abbrev_width: u32) {
         let w = self.cur_width();
-        self.write_bits(ENTER_SUBBLOCK, w);
+        self.write_bits(BitstreamAbbrevId::EnterSubblock as u64, w);
         self.write_vbr(block_id as u64, 8);
         self.write_vbr(new_abbrev_width as u64, 4);
         self.align32();
@@ -160,7 +256,7 @@ impl BitWriter {
 
     fn end_block(&mut self) {
         let w = self.cur_width();
-        self.write_bits(END_BLOCK, w);
+        self.write_bits(BitstreamAbbrevId::EndBlock as u64, w);
         self.align32();
         self.abbrev_widths.pop();
         if let Some(len_byte_offset) = self.block_len_patches.pop() {
@@ -172,7 +268,7 @@ impl BitWriter {
 
     fn emit_record(&mut self, code: u32, ops: &[u64]) {
         let w = self.cur_width();
-        self.write_bits(UNABBREV_RECORD, w);
+        self.write_bits(BitstreamAbbrevId::UnabbrevRecord as u64, w);
         self.write_vbr(code as u64, 6);
         self.write_vbr(ops.len() as u64, 6);
         for &op in ops {
@@ -180,10 +276,10 @@ impl BitWriter {
         }
     }
 
-    /// Define an abbreviation (id = 4) with `[Lit(code), Vbr(6) * n_vbr, Blob]` and emit one record.
+    /// Define an abbreviation (`FirstApplication` = 4) with `[Lit(code), Vbr(6) * n_vbr, Blob]` and emit one record.
     fn define_blob_abbrev(&mut self, code: u32, n_vbr_ops: usize) {
         let w = self.cur_width();
-        self.write_bits(DEFINE_ABBREV, w);
+        self.write_bits(BitstreamAbbrevId::DefineAbbrev as u64, w);
         let num_ops = 1 + n_vbr_ops + 1;
         self.write_vbr(num_ops as u64, 5);
         // Op 0: Literal(code)
@@ -192,17 +288,17 @@ impl BitWriter {
         // Ops 1..=n_vbr_ops: VBR(6)
         for _ in 0..n_vbr_ops {
             self.write_bits(0, 1); // is_literal = 0
-            self.write_bits(2, 3); // encoding = VBR
-            self.write_vbr(6, 5);  // width = 6
+            self.write_bits(AbbrevEncoding::Vbr as u64, 3);
+            self.write_vbr(6, 5); // width = 6
         }
-        // Final op: Blob (encoding = 5)
+        // Final op: Blob
         self.write_bits(0, 1);
-        self.write_bits(5, 3);
+        self.write_bits(AbbrevEncoding::Blob as u64, 3);
     }
 
-    fn emit_blob_record(&mut self, abbrev_id: u64, vbr_ops: &[u64], blob: &[u8]) {
+    fn emit_blob_record(&mut self, abbrev_id: BitstreamAbbrevId, vbr_ops: &[u64], blob: &[u8]) {
         let w = self.cur_width();
-        self.write_bits(abbrev_id, w);
+        self.write_bits(abbrev_id as u64, w);
         for &op in vbr_ops {
             self.write_vbr(op, 6);
         }
@@ -243,7 +339,7 @@ pub enum AirType {
     Array(u64, u32),  // (len, elem_ty_idx)
     Struct { packed: bool, fields: Vec<u32> },
     Function { ret: u32, params: Vec<u32> },
-    Ptr(u32), // opaque pointer in addrspace
+    Ptr(AddrSpace), // opaque pointer in addrspace
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -258,6 +354,7 @@ pub enum AirConst {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
 pub enum BinOpCode {
     Add = 0,
     Sub = 1,
@@ -275,6 +372,7 @@ pub enum BinOpCode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
 pub enum CastOpCode {
     Trunc = 0,
     ZExt = 1,
@@ -291,6 +389,7 @@ pub enum CastOpCode {
 
 /// LLVM FCmp (0..15) and ICmp (32..41) predicate codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u64)]
 pub enum CmpPred {
     FCmpOeq = 1,
     FCmpOgt = 2,
@@ -315,9 +414,9 @@ pub enum AirInst {
     BinOp { op: BinOpCode, lhs: u32, rhs: u32 },
     FNeg { val: u32 },
     Cast { op: CastOpCode, val: u32, to_ty: u32 },
-    Alloca { ty: u32, count_ty: u32, count_val: u32, align_log2_plus_1: u64 },
-    Load { ptr: u32, ty: u32, align_log2_plus_1: u64 },
-    Store { ptr: u32, val: u32, align_log2_plus_1: u64 },
+    Alloca { ty: u32, count_ty: u32, count_val: u32, align: AirAlign },
+    Load { ptr: u32, ty: u32, align: AirAlign },
+    Store { ptr: u32, val: u32, align: AirAlign },
     Gep { inbounds: bool, src_ty: u32, base: u32, indices: Vec<u32> },
     ExtractElement { vec: u32, idx: u32 },
     InsertElement { vec: u32, elt: u32, idx: u32 },
@@ -410,7 +509,7 @@ impl AirModule {
     pub fn ty_fn(&mut self, ret: u32, params: Vec<u32>) -> u32 {
         self.intern_type(AirType::Function { ret, params })
     }
-    pub fn ty_ptr(&mut self, addrspace: u32) -> u32 {
+    pub fn ty_ptr(&mut self, addrspace: AddrSpace) -> u32 {
         self.intern_type(AirType::Ptr(addrspace))
     }
 
@@ -462,13 +561,13 @@ impl AirModule {
     pub fn md_value(&mut self, ty_idx: u32, val_id: u32) -> u32 {
         let idx = self.md_entries.len() as u32;
         self.md_entries.push(MdEntry::Value { ty_idx, val_id });
-        0x8000_0000 | idx
+        MD_ENTRY_TAG | idx
     }
 
     pub fn md_node(&mut self, ops: Vec<Option<u32>>) -> u32 {
         let idx = self.md_entries.len() as u32;
         self.md_entries.push(MdEntry::Node(ops));
-        0x8000_0000 | idx
+        MD_ENTRY_TAG | idx
     }
 
     pub fn add_named_md(&mut self, name: &str, nodes: Vec<u32>) {
@@ -476,8 +575,8 @@ impl AirModule {
     }
 
     fn resolve_md_id(&self, raw: u32) -> u32 {
-        if (raw & 0x8000_0000) != 0 {
-            self.md_strings.len() as u32 + (raw & 0x7FFF_FFFF)
+        if (raw & MD_ENTRY_TAG) != 0 {
+            self.md_strings.len() as u32 + (raw & MD_ENTRY_INDEX_MASK)
         } else {
             raw
         }
@@ -488,9 +587,9 @@ impl AirModule {
         let mut w = BitWriter::new();
 
         // 1. IDENTIFICATION_BLOCK
-        w.enter_subblock(IDENTIFICATION_BLOCK, 4);
-        w.emit_record(IDENTIFICATION_STRING, &str_to_u64s("Apple LLVM"));
-        w.emit_record(IDENTIFICATION_EPOCH, &[0]);
+        w.enter_subblock(BlockId::Identification, 4);
+        w.emit_record(IdentificationCode::String as u32, &str_to_u64s("Apple LLVM"));
+        w.emit_record(IdentificationCode::Epoch as u32, &[0]);
         w.end_block();
 
         // Build STRTAB for function names
@@ -503,36 +602,42 @@ impl AirModule {
         }
 
         // 2. MODULE_BLOCK
-        w.enter_subblock(MODULE_BLOCK, 4);
-        w.emit_record(MODULE_VERSION, &[2]);
-        w.emit_record(MODULE_TRIPLE, &str_to_u64s(AIR_TRIPLE));
-        w.emit_record(MODULE_DATALAYOUT, &str_to_u64s(AIR_DATALAYOUT));
+        w.enter_subblock(BlockId::Module, 4);
+        w.emit_record(ModuleCode::Version as u32, &[2]);
+        w.emit_record(ModuleCode::Triple as u32, &str_to_u64s(AIR_TRIPLE));
+        w.emit_record(ModuleCode::DataLayout as u32, &str_to_u64s(AIR_DATALAYOUT));
 
         // 2a. TYPE_BLOCK
-        w.enter_subblock(TYPE_BLOCK, 4);
-        w.emit_record(TYPE_NUMENTRY, &[self.types.len() as u64]);
+        w.enter_subblock(BlockId::Type, 4);
+        w.emit_record(TypeCode::NumEntry as u32, &[self.types.len() as u64]);
         for ty in &self.types {
             match ty {
-                AirType::Void => w.emit_record(TYPE_VOID, &[]),
-                AirType::Half => w.emit_record(TYPE_HALF, &[]),
-                AirType::Float => w.emit_record(TYPE_FLOAT, &[]),
-                AirType::Int(bits) => w.emit_record(TYPE_INTEGER, &[*bits as u64]),
-                AirType::Vector(len, elem) => w.emit_record(TYPE_VECTOR, &[*len as u64, *elem as u64]),
-                AirType::Array(len, elem) => w.emit_record(TYPE_ARRAY, &[*len, *elem as u64]),
+                AirType::Void => w.emit_record(TypeCode::Void as u32, &[]),
+                AirType::Half => w.emit_record(TypeCode::Half as u32, &[]),
+                AirType::Float => w.emit_record(TypeCode::Float as u32, &[]),
+                AirType::Int(bits) => w.emit_record(TypeCode::Integer as u32, &[*bits as u64]),
+                AirType::Vector(len, elem) => {
+                    w.emit_record(TypeCode::Vector as u32, &[*len as u64, *elem as u64])
+                }
+                AirType::Array(len, elem) => {
+                    w.emit_record(TypeCode::Array as u32, &[*len, *elem as u64])
+                }
                 AirType::Struct { packed, fields } => {
                     let mut ops = Vec::with_capacity(1 + fields.len());
                     ops.push(u64::from(*packed));
                     ops.extend(fields.iter().map(|&f| f as u64));
-                    w.emit_record(TYPE_STRUCT_ANON, &ops);
+                    w.emit_record(TypeCode::StructAnon as u32, &ops);
                 }
                 AirType::Function { ret, params } => {
                     let mut ops = Vec::with_capacity(2 + params.len());
                     ops.push(0); // is_vararg = false
                     ops.push(*ret as u64);
                     ops.extend(params.iter().map(|&p| p as u64));
-                    w.emit_record(TYPE_FUNCTION, &ops);
+                    w.emit_record(TypeCode::Function as u32, &ops);
                 }
-                AirType::Ptr(space) => w.emit_record(TYPE_OPAQUE_POINTER, &[*space as u64]),
+                AirType::Ptr(space) => {
+                    w.emit_record(TypeCode::OpaquePointer as u32, &[space.raw() as u64])
+                }
             }
         }
         w.end_block();
@@ -544,18 +649,18 @@ impl AirModule {
             //  alignment, section, visibility, gc, unnamed_addr, prologuedata,
             //  dllstorageclass, comdat, prefixdata, personalityfn, preemption_specifier, addrspace]
             w.emit_record(
-                MODULE_FUNCTION,
+                ModuleCode::Function as u32,
                 &[
                     name_off,
                     name_len,
                     f.fn_ty as u64,
-                    0, // C calling conv
+                    CallingConv::C as u64,
                     u64::from(f.is_proto),
-                    0, // External linkage
+                    Linkage::External as u64,
                     0, // no paramattr
                     0, // align 0
                     0, // no section
-                    0, // default visibility
+                    Visibility::Default as u64,
                     0, // no gc
                     0, // no unnamed_addr
                     0, // no prologue
@@ -564,7 +669,7 @@ impl AirModule {
                     0, // no prefix
                     0, // no personality
                     0, // dso_preemptable
-                    0, // program addrspace 0
+                    AddrSpace::Thread.raw() as u64,
                 ],
             );
         }
@@ -576,7 +681,7 @@ impl AirModule {
 
         // 2d. METADATA_BLOCK
         if !self.md_strings.is_empty() || !self.md_entries.is_empty() || !self.named_md.is_empty() {
-            w.enter_subblock(METADATA_BLOCK, 4);
+            w.enter_subblock(BlockId::Metadata, 4);
             if !self.md_strings.is_empty() {
                 // Encode lengths as VBR6 bitstream + concatenated bytes in a blob record
                 let mut len_bits = BitWriter {
@@ -593,13 +698,17 @@ impl AirModule {
                 for s in &self.md_strings {
                     blob.extend_from_slice(s.as_bytes());
                 }
-                w.define_blob_abbrev(METADATA_STRINGS, 2);
-                w.emit_blob_record(4, &[self.md_strings.len() as u64, offset], &blob);
+                w.define_blob_abbrev(MetadataCode::Strings as u32, 2);
+                w.emit_blob_record(
+                    BitstreamAbbrevId::FirstApplication,
+                    &[self.md_strings.len() as u64, offset],
+                    &blob,
+                );
             }
             for entry in &self.md_entries {
                 match entry {
                     MdEntry::Value { ty_idx, val_id } => {
-                        w.emit_record(METADATA_VALUE, &[*ty_idx as u64, *val_id as u64]);
+                        w.emit_record(MetadataCode::Value as u32, &[*ty_idx as u64, *val_id as u64]);
                     }
                     MdEntry::Node(ops) => {
                         let encoded: Vec<u64> = ops
@@ -609,17 +718,17 @@ impl AirModule {
                                 Some(raw) => (self.resolve_md_id(*raw) + 1) as u64,
                             })
                             .collect();
-                        w.emit_record(METADATA_NODE, &encoded);
+                        w.emit_record(MetadataCode::Node as u32, &encoded);
                     }
                 }
             }
             for (name, nodes) in &self.named_md {
-                w.emit_record(METADATA_NAME, &str_to_u64s(name));
+                w.emit_record(MetadataCode::Name as u32, &str_to_u64s(name));
                 let encoded: Vec<u64> = nodes
                     .iter()
                     .map(|&raw| self.resolve_md_id(raw) as u64)
                     .collect();
-                w.emit_record(METADATA_NAMED_NODE, &encoded);
+                w.emit_record(MetadataCode::NamedNode as u32, &encoded);
             }
             w.end_block();
         }
@@ -634,8 +743,8 @@ impl AirModule {
                 AirType::Function { params, .. } => params.len() as u32,
                 _ => 0,
             };
-            w.enter_subblock(FUNCTION_BLOCK, 4);
-            w.emit_record(FUNC_DECLAREBLOCKS, &[f.num_blocks.max(1) as u64]);
+            w.enter_subblock(BlockId::Function, 4);
+            w.emit_record(FuncCode::DeclareBlocks as u32, &[f.num_blocks.max(1) as u64]);
             if !f.local_consts.is_empty() {
                 Self::emit_constants_block(&mut w, &f.local_consts);
             }
@@ -644,28 +753,43 @@ impl AirModule {
                 let rel = |v: u32| -> u64 { next_val.wrapping_sub(v) as u64 };
                 match inst {
                     AirInst::BinOp { op, lhs, rhs } => {
-                        w.emit_record(FUNC_BINOP, &[rel(*lhs), rel(*rhs), *op as u64]);
+                        w.emit_record(FuncCode::BinOp as u32, &[rel(*lhs), rel(*rhs), *op as u64]);
                     }
                     AirInst::FNeg { val } => {
-                        w.emit_record(FUNC_UNOP, &[rel(*val), 0]);
+                        w.emit_record(FuncCode::UnOp as u32, &[rel(*val), UnaryOpCode::FNeg as u64]);
                     }
                     AirInst::Cast { op, val, to_ty } => {
-                        w.emit_record(FUNC_CAST, &[rel(*val), *to_ty as u64, *op as u64]);
-                    }
-                    AirInst::Alloca { ty, count_ty, count_val, align_log2_plus_1 } => {
-                        let rec = ALLOCA_EXPLICIT_TYPE
-                            | (align_log2_plus_1 & 0x1F)
-                            | (((align_log2_plus_1 >> 5) & 0x7) << 8);
                         w.emit_record(
-                            FUNC_ALLOCA,
+                            FuncCode::Cast as u32,
+                            &[rel(*val), *to_ty as u64, *op as u64],
+                        );
+                    }
+                    AirInst::Alloca {
+                        ty,
+                        count_ty,
+                        count_val,
+                        align,
+                    } => {
+                        let align_enc = align.encoded();
+                        let rec = ALLOCA_EXPLICIT_TYPE
+                            | (align_enc & 0x1F)
+                            | (((align_enc >> 5) & 0x7) << 8);
+                        w.emit_record(
+                            FuncCode::Alloca as u32,
                             &[*ty as u64, *count_ty as u64, *count_val as u64, rec],
                         );
                     }
-                    AirInst::Load { ptr, ty, align_log2_plus_1 } => {
-                        w.emit_record(FUNC_LOAD, &[rel(*ptr), *ty as u64, *align_log2_plus_1, 0]);
+                    AirInst::Load { ptr, ty, align } => {
+                        w.emit_record(
+                            FuncCode::Load as u32,
+                            &[rel(*ptr), *ty as u64, align.encoded(), 0],
+                        );
                     }
-                    AirInst::Store { ptr, val, align_log2_plus_1 } => {
-                        w.emit_record(FUNC_STORE, &[rel(*ptr), rel(*val), *align_log2_plus_1, 0]);
+                    AirInst::Store { ptr, val, align } => {
+                        w.emit_record(
+                            FuncCode::Store as u32,
+                            &[rel(*ptr), rel(*val), align.encoded(), 0],
+                        );
                     }
                     AirInst::Gep { inbounds, src_ty, base, indices } => {
                         let mut ops = Vec::with_capacity(3 + indices.len());
@@ -675,56 +799,71 @@ impl AirModule {
                         for &idx in indices {
                             ops.push(rel(idx));
                         }
-                        w.emit_record(FUNC_GEP, &ops);
+                        w.emit_record(FuncCode::Gep as u32, &ops);
                     }
                     AirInst::ExtractElement { vec, idx } => {
-                        w.emit_record(FUNC_EXTRACTELT, &[rel(*vec), rel(*idx)]);
+                        w.emit_record(FuncCode::ExtractElt as u32, &[rel(*vec), rel(*idx)]);
                     }
                     AirInst::InsertElement { vec, elt, idx } => {
-                        w.emit_record(FUNC_INSERTELT, &[rel(*vec), rel(*elt), rel(*idx)]);
+                        w.emit_record(
+                            FuncCode::InsertElt as u32,
+                            &[rel(*vec), rel(*elt), rel(*idx)],
+                        );
                     }
                     AirInst::ShuffleVector { a, b, mask_const } => {
-                        w.emit_record(FUNC_SHUFFLEVEC, &[rel(*a), rel(*b), rel(*mask_const)]);
+                        w.emit_record(
+                            FuncCode::ShuffleVec as u32,
+                            &[rel(*a), rel(*b), rel(*mask_const)],
+                        );
                     }
                     AirInst::ExtractValue { agg, indices } => {
                         let mut ops = Vec::with_capacity(1 + indices.len());
                         ops.push(rel(*agg));
                         ops.extend(indices.iter().map(|&i| i as u64));
-                        w.emit_record(FUNC_EXTRACTVAL, &ops);
+                        w.emit_record(FuncCode::ExtractVal as u32, &ops);
                     }
                     AirInst::InsertValue { agg, val, indices } => {
                         let mut ops = Vec::with_capacity(2 + indices.len());
                         ops.push(rel(*agg));
                         ops.push(rel(*val));
                         ops.extend(indices.iter().map(|&i| i as u64));
-                        w.emit_record(FUNC_INSERTVAL, &ops);
+                        w.emit_record(FuncCode::InsertVal as u32, &ops);
                     }
                     AirInst::Cmp { pred, lhs, rhs } => {
-                        w.emit_record(FUNC_CMP2, &[rel(*lhs), rel(*rhs), *pred as u64]);
+                        w.emit_record(
+                            FuncCode::Cmp2 as u32,
+                            &[rel(*lhs), rel(*rhs), *pred as u64],
+                        );
                     }
                     AirInst::Select { cond, true_val, false_val } => {
-                        w.emit_record(FUNC_VSELECT, &[rel(*true_val), rel(*false_val), rel(*cond)]);
+                        w.emit_record(
+                            FuncCode::VSelect as u32,
+                            &[rel(*true_val), rel(*false_val), rel(*cond)],
+                        );
                     }
                     AirInst::Call { fn_ty, callee, args, .. } => {
                         let mut ops = Vec::with_capacity(4 + args.len());
                         ops.push(0); // attr_list = 0
-                        ops.push(CALL_EXPLICIT_TYPE); // cc = C, explicit_type = 1
+                        ops.push((CallingConv::C as u64) | CALL_EXPLICIT_TYPE);
                         ops.push(*fn_ty as u64);
                         ops.push(rel(*callee));
                         for &arg in args {
                             ops.push(rel(arg));
                         }
-                        w.emit_record(FUNC_CALL, &ops);
+                        w.emit_record(FuncCode::Call as u32, &ops);
                     }
                     AirInst::Br { dest_bb } => {
-                        w.emit_record(FUNC_BR, &[*dest_bb as u64]);
+                        w.emit_record(FuncCode::Br as u32, &[*dest_bb as u64]);
                     }
                     AirInst::CondBr { cond, true_bb, false_bb } => {
-                        w.emit_record(FUNC_BR, &[*true_bb as u64, *false_bb as u64, rel(*cond)]);
+                        w.emit_record(
+                            FuncCode::Br as u32,
+                            &[*true_bb as u64, *false_bb as u64, rel(*cond)],
+                        );
                     }
                     AirInst::Ret { val } => match val {
-                        None => w.emit_record(FUNC_RET, &[]),
-                        Some(v) => w.emit_record(FUNC_RET, &[rel(*v)]),
+                        None => w.emit_record(FuncCode::Ret as u32, &[]),
+                        Some(v) => w.emit_record(FuncCode::Ret as u32, &[rel(*v)]),
                     },
                 }
                 if inst.produces_value() {
@@ -737,16 +876,16 @@ impl AirModule {
         w.end_block(); // MODULE_BLOCK
 
         // 3. STRTAB_BLOCK
-        w.enter_subblock(STRTAB_BLOCK, 4);
-        w.define_blob_abbrev(STRTAB_BLOB, 0);
-        w.emit_blob_record(4, &[], &strtab);
+        w.enter_subblock(BlockId::Strtab, 4);
+        w.define_blob_abbrev(StrtabCode::Blob as u32, 0);
+        w.emit_blob_record(BitstreamAbbrevId::FirstApplication, &[], &strtab);
         w.end_block();
 
         w.finish()
     }
 
     fn emit_constants_block(w: &mut BitWriter, consts: &[AirConst]) {
-        w.enter_subblock(CONSTANTS_BLOCK, 4);
+        w.enter_subblock(BlockId::Constants, 4);
         let mut cur_ty: Option<u32> = None;
         for c in consts {
             let ty = match c {
@@ -759,19 +898,25 @@ impl AirModule {
                 | AirConst::Aggregate(t, _) => *t,
             };
             if cur_ty != Some(ty) {
-                w.emit_record(CST_SETTYPE, &[ty as u64]);
+                w.emit_record(ConstantsCode::SetType as u32, &[ty as u64]);
                 cur_ty = Some(ty);
             }
             match c {
-                AirConst::Null(_) => w.emit_record(CST_NULL, &[]),
-                AirConst::Undef(_) => w.emit_record(CST_UNDEF, &[]),
-                AirConst::Poison(_) => w.emit_record(CST_POISON, &[]),
-                AirConst::Int(_, v) => w.emit_record(CST_INTEGER, &[encode_signed_vbr(*v)]),
-                AirConst::Float32(_, bits) => w.emit_record(CST_FLOAT, &[*bits as u64]),
-                AirConst::Half16(_, bits) => w.emit_record(CST_FLOAT, &[*bits as u64]),
+                AirConst::Null(_) => w.emit_record(ConstantsCode::Null as u32, &[]),
+                AirConst::Undef(_) => w.emit_record(ConstantsCode::Undef as u32, &[]),
+                AirConst::Poison(_) => w.emit_record(ConstantsCode::Poison as u32, &[]),
+                AirConst::Int(_, v) => {
+                    w.emit_record(ConstantsCode::Integer as u32, &[encode_signed_vbr(*v)])
+                }
+                AirConst::Float32(_, bits) => {
+                    w.emit_record(ConstantsCode::Float as u32, &[*bits as u64])
+                }
+                AirConst::Half16(_, bits) => {
+                    w.emit_record(ConstantsCode::Float as u32, &[*bits as u64])
+                }
                 AirConst::Aggregate(_, elems) => {
                     let ops: Vec<u64> = elems.iter().map(|&e| e as u64).collect();
-                    w.emit_record(CST_AGGREGATE, &ops);
+                    w.emit_record(ConstantsCode::Aggregate as u32, &ops);
                 }
             }
         }
@@ -793,7 +938,7 @@ mod tests {
         let vout_ty = m.ty_struct(true, vec![f4_ty, f4_ty]);
         let vfn_ty = m.ty_fn(vout_ty, vec![f2_ty, f4_ty]);
         let ffn_ty = m.ty_fn(f4_ty, vec![f4_ty, f4_ty]);
-        let ptr0_ty = m.ty_ptr(0);
+        let ptr0_ty = m.ty_ptr(AddrSpace::Thread);
 
         let vfn_id = m.add_function(AirFunction {
             name: "vertexMain".to_owned(),

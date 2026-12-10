@@ -1,4 +1,5 @@
 //! Voucher activity-ID ranges shared by the compatibility-kernel instance.
+use super::abi::KernReturn;
 use super::{Process, TrapFrame};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -6,13 +7,13 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn reserve(counter: &AtomicU64, count: i32) -> Result<u64, u32> {
     if !(1..=16).contains(&count) {
-        return Err(4); // KERN_INVALID_ARGUMENT / MACH_ACTIVITY_ID_COUNT_MAX
+        return Err(KernReturn::InvalidArgument.code());
     }
     counter
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(count as u64)
         })
-        .map_err(|_| 6)
+        .map_err(|_| KernReturn::ResourceShortage.code())
 }
 
 pub(super) fn generate(process: &Process, frame: &TrapFrame) -> Option<u32> {

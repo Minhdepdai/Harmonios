@@ -1,9 +1,12 @@
 //! Synchronous messages to compatibility-kernel objects. This is not a daemon
 //! registry: unknown RPCs remain unsupported until their object semantics exist.
+use super::abi::{IdentityPort, KernReturn, MachMsgReturn, Syscall, MPO_INSERT_SEND_RIGHT};
 use super::{Process, TrapFrame};
-
-#[cfg(test)]
-const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
+use crate::mig::ids::{
+    BootstrapStatus, ClockRoutine, HostRoutine, IOKitRoutine, MachPortRoutine, MachVmRoutine,
+    MiscMachRoutine, TaskRoutine, ThreadActRoutine,
+};
+use crate::mig::{MigEncoder, PortDisposition, NDR};
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
@@ -21,7 +24,7 @@ fn service_port(process: &Process, port: &std::sync::atomic::AtomicU32) -> Optio
         }
         return None;
     }
-    let candidate = process.ports.construct(0x10).ok()?;
+    let candidate = process.ports.construct(MPO_INSERT_SEND_RIGHT).ok()?;
     // A local service keeps one send reference for its own dispatch while the
     // MOVE_SEND descriptor gives the guest a separate user reference. Without
     // the service-owned ref, a normal guest deallocation would make later
@@ -94,7 +97,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
-        return Some(0x10000002); // MACH_SEND_INVALID_DATA
+        return Some(MachMsgReturn::SendInvalidData.code());
     }
     let mut message = [0u8; 24];
     let mut auxiliary = [0u8; 128];
@@ -104,7 +107,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         let data = quad(&vectors, at);
         let send_size = word(&vectors, at + 16) as usize;
         if send_size > 4096 || (send_size != 0 && data == 0) {
-            return Some(0x10000002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         }
         if index == 1 && send_size != 0 {
             // libdispatch starts attaching tracing activity after the first
@@ -125,7 +128,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 || word(&auxiliary, 0) as usize != send_size
                 || word(&auxiliary, 4) != 0
             {
-                return Some(0x10000002);
+                return Some(MachMsgReturn::SendInvalidData.code());
             }
         }
         if index == 0
@@ -139,7 +142,7 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     )
                 } != 0)
         {
-            return Some(0x10000002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         }
     }
     let message_size = word(&message, 4);
@@ -147,6 +150,8 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let local = word(&message, 12);
     let voucher = word(&message, 16);
     let id = word(&message, 20);
+    let is_move_send_once =
+        PortDisposition::from_raw(word(&message, 0) & 255) == Some(PortDisposition::MoveSendOnce);
     if message_size < 24
         || u64::from(message_size) > word(&vectors, 16) as u64
         || message_size != word(&vectors, 16)
@@ -155,12 +160,12 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || voucher != a[4] as u32
         || id != (a[4] >> 32) as u32
         || (!process.ports.has_send(remote)
-            && !(word(&message, 0) & 255 == 18 && process.ports.send_once_target(remote).is_some()))
+            && !(is_move_send_once && process.ports.send_once_target(remote).is_some()))
         || (voucher != 0 && !process.ports.has_send(voucher))
     {
-        return Some(0x10000003); // MACH_SEND_INVALID_DEST
+        return Some(MachMsgReturn::SendInvalidDest.code());
     }
-    if word(&message, 0) & 255 == 18 {
+    if is_move_send_once {
         return Some(super::xpc::send_local_with_auxiliary(
             process,
             frame,
@@ -192,10 +197,10 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if a[1] & MACH_SEND_MSG != 0 {
         let message_size = a[2] as usize;
         if message_size < 24 {
-            return Some(0x1000_0002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         }
         let Some(read) = process.copy_in else {
-            return Some(0x1000_0002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         };
         let mut header = [0u8; 24];
         if unsafe {
@@ -207,7 +212,7 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
             )
         } != 0
         {
-            return Some(0x1000_0002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         }
         let mut send_frame = TrapFrame {
             number: frame.number,
@@ -217,7 +222,9 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
         send_frame.arguments[2] = ((message_size as u64) << 32) | u64::from(word(&header, 0));
         send_frame.arguments[3] = u64::from(word(&header, 8));
         send_frame.arguments[4] = u64::from(word(&header, 16));
-        if word(&header, 0) & 255 == 18 && a[1] & MACH_RCV_MSG == 0 {
+        if PortDisposition::from_raw(word(&header, 0) & 255) == Some(PortDisposition::MoveSendOnce)
+            && a[1] & MACH_RCV_MSG == 0
+        {
             return Some(super::xpc::send_local(
                 process,
                 &send_frame,
@@ -230,16 +237,16 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return sent;
         }
         let local = super::xpc::send_local(process, &send_frame, a[0], message_size);
-        if local != 0 {
+        if local != MachMsgReturn::Success.code() {
             return Some(local);
         }
         if a[1] & MACH_RCV_MSG == 0 {
-            return Some(0);
+            return Some(MachMsgReturn::Success.code());
         }
     }
     if a[1] & MACH_RCV_MSG != 0 {
         let mut receive = TrapFrame {
-            number: -47,
+            number: Syscall::MachMsg2 as i64,
             arguments: frame.arguments,
             ..Default::default()
         };
@@ -258,9 +265,9 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 && (process.ports.has_receive(receive_name)
                     || process.ports.has_port_set(receive_name))
             {
-                0x1000_4003
+                MachMsgReturn::RcvTimedOut.code()
             } else {
-                0x1000_4002
+                MachMsgReturn::RcvInvalidName.code()
             },
         );
     }
@@ -299,7 +306,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     header.len(),
                 )
             } == 0
-                && word(&header, 0) & 255 == 18
+                && PortDisposition::from_raw(word(&header, 0) & 255)
+                    == Some(PortDisposition::MoveSendOnce)
             {
                 return Some(super::xpc::send_local(process, frame, a[0], request_size));
             }
@@ -308,9 +316,6 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // libdispatch uses the mach_msg2 message-queue fast path for local
     // send-only notifications. Compatibility services keep their handlers;
     // process-owned receive destinations use the real local FIFO below.
-    const MACH64_SEND_MQ_CALL: u64 = 0x0000_0004_0000_0000;
-    const MACH_SEND_MSG: u64 = 0x1;
-    const MACH_RCV_MSG: u64 = 0x2;
     if a[1] & MACH64_SEND_MQ_CALL != 0 {
         if a[1] & MACH_SEND_MSG == 0 {
             if a[1] & MACH_RCV_MSG == 0 {
@@ -323,9 +328,9 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 if receive != 0
                     && (process.ports.has_receive(receive) || process.ports.has_port_set(receive))
                 {
-                    0x1000_4003 // MACH_RCV_TIMED_OUT
+                    MachMsgReturn::RcvTimedOut.code()
                 } else {
-                    0x1000_4002 // MACH_RCV_INVALID_NAME
+                    MachMsgReturn::RcvInvalidName.code()
                 },
             );
         }
@@ -336,7 +341,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // actual destination lives in the message header. Read it there so the
         // check works for both send-only and combined traps.
         let Some(read) = process.copy_in else {
-            return Some(0x1000_0002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         };
         let mut header = [0u8; 24];
         if unsafe {
@@ -348,7 +353,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             )
         } != 0
         {
-            return Some(0x1000_0002);
+            return Some(MachMsgReturn::SendInvalidData.code());
         }
         let remote = word(&header, 8);
         // The message header's own msgh_size (offset 4) is authoritative; a[2]'s
@@ -364,14 +369,15 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // Accept a local receive destination even without an explicit send ref.
         let dest_ok = process.ports.has_send(remote) || process.ports.has_receive(remote);
         if !dest_ok {
-            return Some(0x1000_0003); // MACH_SEND_INVALID_DEST
+            return Some(MachMsgReturn::SendInvalidDest.code());
         }
         if a[1] & MACH_RCV_MSG == 0 && process.ports.has_receive(remote) {
             return Some(super::xpc::send_local(process, frame, a[0], body_size));
         }
         if a[1] & MACH_RCV_MSG != 0 {
-            let sent = super::xpc::send(process, frame, a[0], request_size).unwrap_or(0x1000_0003);
-            if sent != 0 {
+            let sent = super::xpc::send(process, frame, a[0], request_size)
+                .unwrap_or(MachMsgReturn::SendInvalidDest.code());
+            if sent != MachMsgReturn::Success.code() {
                 return Some(sent);
             }
             // A combined send-and-receive must block until its reply or a queued
@@ -390,47 +396,41 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             receive.arguments[2] = 0;
             return super::xpc::receive(process, &receive).or(Some(
                 if process.ports.has_receive((a[5] >> 32) as u32) {
-                    0x1000_4003
+                    MachMsgReturn::RcvTimedOut.code()
                 } else {
-                    0x1000_4002
+                    MachMsgReturn::RcvInvalidName.code()
                 },
             ));
         }
-        return Some(0);
+        return Some(MachMsgReturn::Success.code());
     }
     // Scalar send-and-receive, kernel-object call, no voucher, descriptors,
     // timeout or receive priority. Other modes need their own state machine.
     // Receive-only operations cannot block the host signal/trap thread. Known
     // process ports currently have no queued reply, so report Darwin's real
     // MACH_RCV_TIMED_OUT and let the guest event loop continue.
-    if a[1] & 0x0000_0002 != 0 && a[1] & 0x0000_0001 == 0 && a[2] == 0 {
+    if a[1] & MACH_RCV_MSG != 0 && a[1] & MACH_SEND_MSG == 0 && a[2] == 0 {
         let receive = (a[5] >> 32) as u32;
         if receive != 0
             && (process.ports.has_receive(receive) || process.ports.has_port_set(receive))
         {
-            return Some(0x10004003);
+            return Some(MachMsgReturn::RcvTimedOut.code());
         }
     }
     let id = (a[4] >> 32) as u32;
-    let restartable = a[3] as u32 == 0x103 && id == 8000;
-    let registry_path =
-        id == 2809 && (44..=552).contains(&request_size) && request_size.is_multiple_of(4);
+    let task_port = IdentityPort::Task.raw();
+    let host_port = IdentityPort::Host.raw();
+    let restartable = a[3] as u32 == task_port
+        && TaskRoutine::from_raw(id) == Some(TaskRoutine::RestartableRangesRegister);
+    let registry_path = IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryFromPath)
+        && (44..=552).contains(&request_size)
+        && request_size.is_multiple_of(4);
     // The empty/default plane occupies one aligned slot, followed by a
     // variable-length io_name_t (2..=128 bytes including the NUL).
-    let registry_property =
-        id == 2889 && (76..=200).contains(&request_size) && request_size.is_multiple_of(4);
-    // Receive-only operations cannot block the host signal/trap thread. Known
-    // process ports currently have no queued reply, so report Darwin's real
-    // MACH_RCV_TIMED_OUT and let the guest event loop continue.
-    if a[1] & 0x0000_0002 != 0 && a[1] & 0x0000_0001 == 0 && a[2] == 0 {
-        let receive = (a[5] >> 32) as u32;
-        if receive != 0
-            && (process.ports.has_receive(receive) || process.ports.has_port_set(receive))
-        {
-            return Some(0x10004003);
-        }
-    }
-    let id = (a[4] >> 32) as u32;
+    let registry_property = IOKitRoutine::from_raw(id)
+        == Some(IOKitRoutine::RegistryEntryGetPropertyBinBuf)
+        && (76..=200).contains(&request_size)
+        && request_size.is_multiple_of(4);
     // The host bootstrap port is process-owned, but this compatibility kernel
     // does not yet register launchd services. XPC service lookup uses ids with
     // the 0x40000000 flag and an attached voucher. Report the destination as
@@ -442,18 +442,17 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if bootstrap != 0 && a[3] as u32 == bootstrap && id & 0x4000_0000 != 0 {
         return None;
     }
-    let port_limits_rpc = a[3] as u32 == 0x103
-        && matches!(
-            id,
-            3201 | 3205 | 3206 | 3214 | 3215 | 3218 | 3228 | 3229 | 3231 | 3232
-        )
+    let port_limits_rpc = a[3] as u32 == task_port
+        && MachPortRoutine::from_raw(id).is_some()
         && (36..=112).contains(&request_size)
         && request_size.is_multiple_of(4);
-    let bootstrap_lookup = (a[3] as u32 == 0x303 || (bootstrap != 0 && a[3] as u32 == bootstrap))
-        && id == 207
+    let bootstrap_lookup = (a[3] as u32 == host_port || (bootstrap != 0 && a[3] as u32 == bootstrap))
+        && id == MiscMachRoutine::BootstrapLookUp.raw()
         && (28..=256).contains(&request_size)
         && request_size.is_multiple_of(4);
-    let thread_running = a[3] as u32 == 0x103 && id == 3412 && request_size == 312;
+    let thread_running = a[3] as u32 == task_port
+        && TaskRoutine::from_raw(id) == Some(TaskRoutine::ThreadCreateRunning)
+        && request_size == 312;
     if !(matches!(
         request_size,
         24 | 36 | 40 | 44 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
@@ -465,7 +464,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || thread_running)
         || a[1] != 0x2_0000_0003
         || (a[2] as u32 & 0x7fff_ffff != 0x1513
-            && !(id == 3600 && a[2] as u32 & 0x7fff_ffff == 0x1511))
+            && !(ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
+                && a[2] as u32 & 0x7fff_ffff == 0x1511))
         || a[4] as u32 != 0
         || a[5] as u32 > 1
         || a[6] >> 32 != 0
@@ -487,75 +487,77 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let known_io_display = process
         .io_display_service_port
         .load(std::sync::atomic::Ordering::Acquire);
-    let deferred_reclamation = remote == 0x103 && id == 90;
-    let valid_destination = matches!(
-        (remote, id),
-        (0x303, 200 | 205 | 206 | 217 | 412)
-            | (
-                0x103,
-                3201 | 3205
-                    | 3206
-                    | 3214
-                    | 3215
-                    | 3218
-                    | 3228
-                    | 3229
-                    | 3231
-                    | 3232
-                    | 3402
-                    | 3405
-                    | 3409
-                    | 3410
-                    | 3411
-                    | 3412
-                    | 3418
-                    | 3419
-                    | 3457
-                    | 3458
-                    | 4807
-                    | 4811
-                    | 4813
-                    | 4829
-                    | 8000
-                    | 8001
+    let deferred_reclamation =
+        remote == task_port && id == MiscMachRoutine::DeferredReclamationBufferInit.raw();
+    let valid_destination = (remote == host_port && HostRoutine::from_raw(id).is_some())
+        || (remote == task_port
+            && (MachPortRoutine::from_raw(id).is_some()
+                || TaskRoutine::from_raw(id).is_some()
+                || MachVmRoutine::from_raw(id).is_some()))
+        || (ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
+            && process.thread_objects.contains(remote))
+        || (TaskRoutine::from_raw(id) == Some(TaskRoutine::IdentityTokenGetTaskPort)
+            && process.ports.has_receive(remote))
+        || (matches!(
+            ThreadActRoutine::from_raw(id),
+            Some(
+                ThreadActRoutine::GetState
+                    | ThreadActRoutine::Suspend
+                    | ThreadActRoutine::Resume
+                    | ThreadActRoutine::Info
+                    | ThreadActRoutine::Policy
+                    | ThreadActRoutine::PolicySet
+                    | ThreadActRoutine::PolicyGet
             )
-    ) || (id == 3600 && process.thread_objects.contains(remote))
-        || (id == 3458 && process.ports.has_receive(remote))
-        || (matches!(id, 3612 | 3616 | 3617 | 3618)
-            && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
-        || (id == 1000 && known_clock != 0 && remote == known_clock)
-        || (id == 2877 && known_io_main != 0 && remote == known_io_main)
-        || (id == 2809 && known_io_main != 0 && remote == known_io_main)
-        || (id == 2810 && known_io_registry != 0 && remote == known_io_registry)
-        || (id == 2889
+        ) && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
+        || (ClockRoutine::from_raw(id) == Some(ClockRoutine::GetTime)
+            && known_clock != 0
+            && remote == known_clock)
+        || (matches!(
+            IOKitRoutine::from_raw(id),
+            Some(
+                IOKitRoutine::ServerVersion
+                    | IOKitRoutine::RegistryEntryFromPath
+                    | IOKitRoutine::ServiceGetMatchingServiceBin
+            )
+        ) && known_io_main != 0
+            && remote == known_io_main)
+        || (IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryGetName)
+            && known_io_registry != 0
+            && remote == known_io_registry)
+        || (IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryGetPropertyBinBuf)
             && ((known_io_registry != 0 && remote == known_io_registry)
                 || (known_io_display != 0 && remote == known_io_display)))
-        || (id == 2880 && known_io_main != 0 && remote == known_io_main)
         || deferred_reclamation
         || bootstrap_lookup;
     if !valid_destination {
         return None;
     }
     let (read, write) = (process.copy_in?, process.copy_out?);
-    if matches!(id, 3402 | 3418 | 3419) && !process.ports.has_send(remote) {
-        if !process.ports.acquire_send(remote) {
-            return Some(0x10000003);
-        }
+    if matches!(
+        TaskRoutine::from_raw(id),
+        Some(
+            TaskRoutine::Threads | TaskRoutine::SemaphoreCreate | TaskRoutine::SemaphoreDestroy
+        )
+    ) && !process.ports.has_send(remote)
+        && !process.ports.acquire_send(remote)
+    {
+        return Some(MachMsgReturn::SendInvalidDest.code());
     }
-    if id == 2809
+    if IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryFromPath)
         && known_io_main != 0
         && remote == known_io_main
         && process.ports.has_receive(remote)
         && !process.ports.has_send(remote)
         && !process.ports.acquire_send(remote)
     {
-        return Some(0x10000003);
+        return Some(MachMsgReturn::SendInvalidDest.code());
     }
     if !process.ports.has_send(remote) {
-        return Some(0x10000003);
+        return Some(MachMsgReturn::SendInvalidDest.code());
     }
     if local != (a[5] >> 32) as u32 || !process.ports.is_reply(local) {
-        return Some(0x10004002);
+        return Some(MachMsgReturn::RcvInvalidName.code());
     }
     let mut request = [0u8; 1064];
     if unsafe {
@@ -567,7 +569,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
-        return Some(0x10000002);
+        return Some(MachMsgReturn::SendInvalidData.code());
     }
     if word(&request, 0) & 0x7fff_ffff != a[2] as u32 & 0x7fff_ffff
         || word(&request, 4) != request_size as u32
@@ -576,7 +578,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || word(&request, 16) != 0
         || word(&request, 20) != id
     {
-        return Some(0x10000010);
+        return Some(MachMsgReturn::SendMsgTooSmall.code());
     }
 
     if bootstrap_lookup {
@@ -598,13 +600,17 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         write_value(&mut reply, 20, id + 100);
         if success {
             write_value(&mut reply, 24, 1);
-            write_value(&mut reply, 28, service_port.unwrap());
-            write_value(&mut reply, 36, 17 << 16);
-            reply[40..48].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
-            write_value(&mut reply, 48, 0);
+            MigEncoder::write_port_descriptor(
+                &mut reply,
+                28,
+                service_port.unwrap(),
+                PortDisposition::MoveSend,
+            );
+            reply[40..48].copy_from_slice(&NDR);
+            write_value(&mut reply, 48, KernReturn::Success.code());
         } else {
-            reply[24..32].copy_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
-            write_value(&mut reply, 32, 1100); // BOOTSTRAP_UNKNOWN_SERVICE
+            reply[24..32].copy_from_slice(&NDR);
+            write_value(&mut reply, 32, BootstrapStatus::UnknownService.code());
         }
         let length = if success { 52 } else { 36 };
         return Some(unsafe { write(process.host_context, a[0], reply.as_ptr(), length) });
@@ -613,7 +619,7 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if deferred_reclamation {
         // Deferred reclamation is optional. Apple clients handle a real
         // KERN_NOT_SUPPORTED without creating a reply message.
-        return Some(46);
+        return Some(KernReturn::NotSupported.code());
     }
 
     let msg = crate::mig::MachMessage::parse(&request[..request_size])?;
@@ -649,29 +655,37 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         )
     } != 0
     {
-        if id == 3215 && is_complex {
-            process.ports.discard_send_once(word(&reply, 28));
+        if is_complex {
+            if MachPortRoutine::from_raw(id) == Some(MachPortRoutine::ExtractRight) {
+                process.ports.discard_send_once(word(&reply, 28));
+            }
+            match TaskRoutine::from_raw(id) {
+                Some(TaskRoutine::SemaphoreCreate) => {
+                    process.semaphores.abandon(process, word(&reply, 28));
+                }
+                Some(TaskRoutine::ThreadCreate | TaskRoutine::ThreadCreateRunning) => {
+                    // The newly created thread was never delivered to the guest. Roll
+                    // back its registry entry and send right instead of leaking it.
+                    process.thread_objects.abandon(process, word(&reply, 28));
+                }
+                Some(TaskRoutine::CreateIdentityToken) => {
+                    process.ports.discard_unpublished(word(&reply, 28));
+                }
+                Some(TaskRoutine::IdentityTokenGetTaskPort) => {
+                    process.ports.deallocate(task_port);
+                }
+                _ => {}
+            }
         }
-        if id == 3418 && is_complex {
-            process.semaphores.abandon(process, word(&reply, 28));
-        }
-        if matches!(id, 3411 | 3412) && is_complex {
-            // The newly created thread was never delivered to the guest. Roll
-            // back its registry entry and send right instead of leaking it.
-            process.thread_objects.abandon(process, word(&reply, 28));
-        }
-        if id == 3457 && is_complex {
-            process.ports.discard_unpublished(word(&reply, 28));
-        }
-        if id == 3458 && is_complex {
-            process.ports.deallocate(0x103);
-        }
-        Some(0x10004008)
+        Some(MachMsgReturn::RcvInvalidData.code())
     } else {
-        if id == 3412 && is_complex && !process.thread_objects.publish(word(&reply, 28)) {
-            return Some(0x10000010);
+        if TaskRoutine::from_raw(id) == Some(TaskRoutine::ThreadCreateRunning)
+            && is_complex
+            && !process.thread_objects.publish(word(&reply, 28))
+        {
+            return Some(MachMsgReturn::SendMsgTooSmall.code());
         }
-        Some(0)
+        Some(MachMsgReturn::Success.code())
     }
 }
 

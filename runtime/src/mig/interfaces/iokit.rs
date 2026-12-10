@@ -1,18 +1,29 @@
+use crate::darwin::abi::{KernReturn, MachMsgReturn};
 use crate::darwin::ipc::{io_display_service, io_registry_service};
 use crate::darwin::{Process, TrapFrame};
+use crate::mig::decoder::PortDisposition;
 use crate::mig::encoder::MigEncoder;
-use crate::mig::message::{MachMessage, MigReply, MACH_RCV_TOO_LARGE, MACH_SEND_INVALID_DEST, NDR};
+use crate::mig::ids::{IOKitRoutine, IOReturn, MachMsgDescriptorType, MigSubsystemId};
+use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
 
 pub struct IOKitSubsystem;
 
 impl MigSubsystem for IOKitSubsystem {
     fn subsystem_id(&self) -> u32 {
-        2800
+        MigSubsystemId::IOKit.raw()
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 2809 | 2877 | 2880 | 2889)
+        matches!(
+            IOKitRoutine::from_raw(id),
+            Some(
+                IOKitRoutine::RegistryEntryFromPath
+                    | IOKitRoutine::ServerVersion
+                    | IOKitRoutine::ServiceGetMatchingServiceBin
+                    | IOKitRoutine::RegistryEntryGetPropertyBinBuf
+            )
+        )
     }
 
     fn dispatch(
@@ -22,8 +33,8 @@ impl MigSubsystem for IOKitSubsystem {
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
         let a = frame.arguments;
-        match request.id {
-            2809 => {
+        match IOKitRoutine::from_raw(request.id)? {
+            IOKitRoutine::RegistryEntryFromPath => {
                 if !(44..=552).contains(&request.size)
                     || !request.size.is_multiple_of(4)
                     || !request.has_ndr_at(24)
@@ -42,7 +53,7 @@ impl MigSubsystem for IOKitSubsystem {
                     return None;
                 }
                 if (a[6] as u32) < 40 {
-                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let path = &request.raw[40..path_end - 1];
                 let service =
@@ -50,7 +61,7 @@ impl MigSubsystem for IOKitSubsystem {
                         // /product is a real IOPlatformDevice registry entry, not
                         // an alias for an AGX or display service.
                         let Some(service) = io_registry_service(process) else {
-                            return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                            return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                         };
                         service
                     } else {
@@ -58,34 +69,32 @@ impl MigSubsystem for IOKitSubsystem {
                     };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
-                MigEncoder::write_word(&mut reply, 28, service);
-                MigEncoder::write_word(&mut reply, 32, 0);
-                MigEncoder::write_word(&mut reply, 36, 17 << 16);
+                MigEncoder::write_port_descriptor(&mut reply, 28, service, PortDisposition::MoveSend);
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
                     complex: true,
                 })
             }
-            2877 => {
+            IOKitRoutine::ServerVersion => {
                 if request.size != 24 {
                     return None;
                 }
                 let size = 44;
                 if (a[6] as u32) < size {
-                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
-                MigEncoder::write_word(&mut reply, 32, 0);
-                reply[36..44].copy_from_slice(&20_210_810u64.to_le_bytes());
+                MigEncoder::write_ndr(&mut reply, 24);
+                MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                MigEncoder::write_quad(&mut reply, 36, 20_210_810);
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: size as usize,
                     complex: false,
                 })
             }
-            2880 => {
+            IOKitRoutine::ServiceGetMatchingServiceBin => {
                 if request.size != 80
                     || !request
                         .raw
@@ -96,23 +105,21 @@ impl MigSubsystem for IOKitSubsystem {
                     return None;
                 }
                 if (a[6] as u32) < 40 {
-                    return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
                 let Some(service) = io_display_service(process) else {
-                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
-                MigEncoder::write_word(&mut reply, 28, service);
-                MigEncoder::write_word(&mut reply, 32, 0);
-                MigEncoder::write_word(&mut reply, 36, 17 << 16);
+                MigEncoder::write_port_descriptor(&mut reply, 28, service, PortDisposition::MoveSend);
                 Some(MigReply::Buffer {
                     bytes: reply,
                     size: 40,
                     complex: true,
                 })
             }
-            2889 => {
+            IOKitRoutine::RegistryEntryGetPropertyBinBuf => {
                 if request.size < 76 || !request.has_ndr_at(24) {
                     return None;
                 }
@@ -147,11 +154,11 @@ impl MigSubsystem for IOKitSubsystem {
                     && property != b"artwork-display-gamut"
                 {
                     if (a[6] as u32) < 36 {
-                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                        return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                     }
                     let mut reply = [0u8; 72];
-                    reply[24..32].copy_from_slice(&NDR);
-                    MigEncoder::write_word(&mut reply, 32, 0xe000_02f0); // kIOReturnNotFound
+                    MigEncoder::write_ndr(&mut reply, 24);
+                    MigEncoder::write_word(&mut reply, 32, IOReturn::NotFound.code());
                     Some(MigReply::Buffer {
                         bytes: reply,
                         size: 36,
@@ -169,10 +176,10 @@ impl MigSubsystem for IOKitSubsystem {
                         return None;
                     }
                     if (a[6] as u32) < 64 {
-                        return Some(MigReply::Status(MACH_RCV_TOO_LARGE));
+                        return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                     }
                     let Some(write) = process.copy_out else {
-                        return Some(MigReply::Status(0x10004008));
+                        return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
                     };
                     let mut value = [0u8; 16];
                     value[..4].copy_from_slice(&[0xd3, 0, 0, 0]);
@@ -189,14 +196,14 @@ impl MigSubsystem for IOKitSubsystem {
                     if unsafe { write(process.host_context, output, value.as_ptr(), value_size) }
                         != 0
                     {
-                        return Some(MigReply::Status(0x10004008));
+                        return Some(MigReply::msg_status(MachMsgReturn::RcvInvalidData));
                     }
                     let mut reply = [0u8; 72];
                     MigEncoder::write_word(&mut reply, 24, 1);
-                    MigEncoder::write_word(&mut reply, 36, 1 << 24); // OOL
+                    MigEncoder::write_word(&mut reply, 36, MachMsgDescriptorType::Ool.type_word());
                     MigEncoder::write_word(&mut reply, 40, 0);
-                    reply[44..52].copy_from_slice(&NDR);
-                    reply[52..60].copy_from_slice(&(value_size as u64).to_le_bytes());
+                    MigEncoder::write_ndr(&mut reply, 44);
+                    MigEncoder::write_quad(&mut reply, 52, value_size as u64);
                     MigEncoder::write_word(&mut reply, 60, 0);
                     Some(MigReply::Buffer {
                         bytes: reply,
@@ -205,7 +212,7 @@ impl MigSubsystem for IOKitSubsystem {
                     })
                 }
             }
-            _ => None,
+            IOKitRoutine::RegistryEntryGetName => None,
         }
     }
 }

@@ -1,5 +1,7 @@
 //! Per-process Mach names and rights. Fixed storage keeps trap-time allocation
 //! independent of the host allocator and signal-unsafe locks.
+use crate::darwin::abi::{KernReturn, MachNotifyId, MPO_INSERT_SEND_RIGHT, MPO_REPLY_PORT};
+use crate::mig::PortDisposition;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 const GENERATION: u64 = 3;
@@ -55,14 +57,16 @@ impl Space {
     /// user ref for ordinary ports. Retain the reply designation for IPC.
     /// Guarding, typed ports and message queue options need separate semantics.
     pub fn construct(&self, flags: u32) -> Result<u32, u32> {
-        if !matches!(flags, 0 | 0x10 | 0x1000) {
-            return Err(46);
+        if flags != 0 && flags != MPO_INSERT_SEND_RIGHT && flags != MPO_REPLY_PORT {
+            return Err(KernReturn::NotSupported.code());
         }
-        let name = self.allocate_receive().ok_or(6u32)?;
-        if flags == 0x1000 {
+        let name = self
+            .allocate_receive()
+            .ok_or(KernReturn::ResourceShortage.code())?;
+        if flags == MPO_REPLY_PORT {
             self.slots[(name >> 8) as usize - 1].fetch_or(REPLY, Ordering::Release);
         }
-        if flags & 0x10 != 0 {
+        if flags & MPO_INSERT_SEND_RIGHT != 0 {
             self.acquire_send(name);
         }
         Ok(name)
@@ -102,9 +106,13 @@ impl Space {
             return Ok(1 << 20);
         }
         let index = (name >> 8).wrapping_sub(1) as usize;
-        let value = self.slots.get(index).ok_or(15u32)?.load(Ordering::Acquire);
+        let value = self
+            .slots
+            .get(index)
+            .ok_or(KernReturn::InvalidName.code())?
+            .load(Ordering::Acquire);
         if value == 0 || value & 255 != (name & 255) as u64 {
-            return Err(15);
+            return Err(KernReturn::InvalidName.code());
         }
         if value == u64::from(name & 255) {
             let target = self.send_once_targets[index].load(Ordering::Acquire);
@@ -126,7 +134,7 @@ impl Space {
                 0
             });
         if rights == 0 {
-            Err(15)
+            Err(KernReturn::InvalidName.code())
         } else {
             Ok(rights)
         }
@@ -143,12 +151,12 @@ impl Space {
         } else {
             self.has_send(name)
         }) {
-            return 17; // KERN_INVALID_RIGHT
+            return KernReturn::InvalidRight.code();
         }
         if self.acquire_send(name) {
-            0
+            KernReturn::Success.code()
         } else {
-            19
+            KernReturn::UrefsOverflow.code()
         }
     }
 
@@ -157,11 +165,11 @@ impl Space {
             return error;
         }
         if !self.has_receive(name) {
-            return 17; // KERN_INVALID_RIGHT
+            return KernReturn::InvalidRight.code();
         }
         let index = (name >> 8) as usize - 1;
         self.contexts[index].store(context, Ordering::Release);
-        0
+        KernReturn::Success.code()
     }
 
     pub fn get_context(&self, name: u32) -> Result<u64, u32> {
@@ -169,14 +177,14 @@ impl Space {
             return Err(error);
         }
         if !self.has_receive(name) {
-            return Err(17); // KERN_INVALID_RIGHT
+            return Err(KernReturn::InvalidRight.code());
         }
         let index = (name >> 8) as usize - 1;
         Ok(self.contexts[index].load(Ordering::Acquire))
     }
 
     pub fn set_guard(&self, name: u32, context: u64) -> bool {
-        self.apply_guard(name, context, false) == 0
+        self.apply_guard(name, context, false) == KernReturn::Success.code()
     }
 
     pub fn apply_guard(&self, name: u32, context: u64, strict: bool) -> u32 {
@@ -184,20 +192,20 @@ impl Space {
             return error;
         }
         if !self.has_receive(name) {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let index = (name >> 8) as usize - 1;
         let slot = &self.slots[index];
         // Guest execution is serialized; no host mutex is taken on a trap.
         if self.guards[index].load(Ordering::Acquire) != 0 {
-            return 4;
+            return KernReturn::InvalidArgument.code();
         }
         self.guards[index].store(context, Ordering::Release);
         slot.fetch_or(
             GUARDED | if strict { STRICT_GUARD } else { 0 },
             Ordering::AcqRel,
         );
-        0
+        KernReturn::Success.code()
     }
 
     pub fn remove_guard(&self, name: u32, context: u64) -> u32 {
@@ -205,18 +213,18 @@ impl Space {
             return error;
         }
         if !self.has_receive(name) {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let index = (name >> 8) as usize - 1;
         let slot = &self.slots[index];
         if slot.load(Ordering::Acquire) & GUARDED == 0
             || self.guards[index].load(Ordering::Acquire) != context
         {
-            return 4;
+            return KernReturn::InvalidArgument.code();
         }
         slot.fetch_and(!(GUARDED | STRICT_GUARD), Ordering::AcqRel);
         self.guards[index].store(0, Ordering::Release);
-        0
+        KernReturn::Success.code()
     }
 
     pub fn guard(&self, name: u32) -> Option<u64> {
@@ -244,9 +252,11 @@ impl Space {
     pub fn make_send_once(&self, receive: u32) -> Result<u32, u32> {
         self.port_type(receive)?;
         if !self.has_receive(receive) {
-            return Err(17);
+            return Err(KernReturn::InvalidRight.code());
         }
-        let name = self.allocate_slot(0).ok_or(6u32)?;
+        let name = self
+            .allocate_slot(0)
+            .ok_or(KernReturn::ResourceShortage.code())?;
         self.send_once_targets[(name >> 8) as usize - 1].store(receive, Ordering::Release);
         Ok(name)
     }
@@ -360,17 +370,17 @@ impl Space {
     pub fn queue_limit(&self, name: u32) -> Result<u32, u32> {
         self.port_type(name)?;
         if !self.has_receive(name) {
-            return Err(17);
+            return Err(KernReturn::InvalidRight.code());
         }
         Ok(self.queue_limits[(name >> 8) as usize - 1].load(Ordering::Acquire))
     }
 
     pub fn set_queue_limit(&self, name: u32, limit: u32) -> Result<(), u32> {
         if limit > 1024 {
-            return Err(18);
-        } // KERN_INVALID_VALUE
+            return Err(KernReturn::InvalidValue.code());
+        }
         if name == 0 || name == u32::MAX {
-            return Err(17);
+            return Err(KernReturn::InvalidRight.code());
         }
         self.queue_limit(name)?;
         self.queue_limits[(name >> 8) as usize - 1].store(limit, Ordering::Release);
@@ -395,11 +405,11 @@ impl Space {
 
     pub fn arm_timer(&self, name: u32, deadline: u64) -> u32 {
         if !self.is_timer(name) {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let index = (name >> 8) as usize - 1;
         self.timers[index].store(deadline, Ordering::Release);
-        0
+        KernReturn::Success.code()
     }
 
     /// Earliest armed deadline reachable from this receiver, for diagnosis only.
@@ -428,7 +438,7 @@ impl Space {
 
     pub fn cancel_timer(&self, name: u32) -> Result<u64, u32> {
         if !self.is_timer(name) {
-            return Err(17);
+            return Err(KernReturn::InvalidRight.code());
         }
         let index = (name >> 8) as usize - 1;
         Ok(self.timers[index].swap(0, Ordering::AcqRel))
@@ -491,28 +501,28 @@ impl Space {
     pub fn destruct(&self, name: u32, delta: i32, guard: u64) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if old == 0 || old & 255 != u64::from(name & 255) {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             if old & RECEIVE == 0 || (delta != 0 && old >> 16 == 0) {
-                return 17;
+                return KernReturn::InvalidRight.code();
             }
             if delta > 0 {
-                return 18;
+                return KernReturn::InvalidValue.code();
             }
             if old & GUARDED != 0 && self.guards[index].load(Ordering::Acquire) != guard {
-                return 4;
+                return KernReturn::InvalidArgument.code();
             }
             let refs = old >> 16;
             let Some(remaining) = refs.checked_sub(-(i64::from(delta)) as u64) else {
-                return 18;
+                return KernReturn::InvalidValue.code();
             };
             if self.notifications[index].load(Ordering::Acquire) != 0 {
-                return 46;
+                return KernReturn::NotSupported.code();
             }
             let new = if remaining == 0 {
                 0
@@ -531,7 +541,7 @@ impl Space {
                     for set in &self.members {
                         set[index / 64].fetch_and(!bit, Ordering::AcqRel);
                     }
-                    return 0;
+                    return KernReturn::Success.code();
                 }
                 Err(actual) => old = actual,
             }
@@ -542,15 +552,15 @@ impl Space {
     pub fn destroy(&self, name: u32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if old == 0 || old & 255 != (name & 255) as u64 {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             if old & RECEIVE == 0 {
-                return 17;
+                return KernReturn::InvalidRight.code();
             }
             match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
@@ -566,7 +576,7 @@ impl Space {
                     for port_set in &self.members {
                         port_set[word].fetch_and(!bit, Ordering::AcqRel);
                     }
-                    return 0;
+                    return KernReturn::Success.code();
                 }
                 Err(actual) => old = actual,
             }
@@ -580,52 +590,52 @@ impl Space {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;
         let Some(member_slot) = self.slots.get(member_index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let Some(set_slot) = self.slots.get(set_index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let member_value = member_slot.load(Ordering::Acquire);
         let set_value = set_slot.load(Ordering::Acquire);
         if member_value & 255 != (member & 255) as u64 || set_value & 255 != (port_set & 255) as u64
         {
-            return 15;
+            return KernReturn::InvalidName.code();
         }
         if member_value & RECEIVE == 0 || set_value & PORT_SET == 0 {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
         if self.members[set_index][word].fetch_or(bit, Ordering::AcqRel) & bit != 0 {
-            return 11; // KERN_ALREADY_IN_SET
+            return KernReturn::AlreadyInSet.code();
         }
-        0
+        KernReturn::Success.code()
     }
 
     pub fn extract_member(&self, member: u32, port_set: u32) -> u32 {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let set_index = (port_set >> 8).wrapping_sub(1) as usize;
         let Some(member_slot) = self.slots.get(member_index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let Some(set_slot) = self.slots.get(set_index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let member_value = member_slot.load(Ordering::Acquire);
         let set_value = set_slot.load(Ordering::Acquire);
         if member_value & 255 != (member & 255) as u64 || set_value & 255 != (port_set & 255) as u64
         {
-            return 15;
+            return KernReturn::InvalidName.code();
         }
         if member_value & RECEIVE == 0 || set_value & PORT_SET == 0 {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let word = member_index / 64;
         let bit = 1u64 << (member_index % 64);
         if self.members[set_index][word].fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
-            return 12; // KERN_NOT_IN_SET
+            return KernReturn::NotInSet.code();
         }
-        0
+        KernReturn::Success.code()
     }
 
     /// Atomically move `member` out of all existing port sets and (if `after != 0`)
@@ -633,26 +643,26 @@ impl Space {
     pub fn move_member(&self, member: u32, after: u32) -> u32 {
         let member_index = (member >> 8).wrapping_sub(1) as usize;
         let Some(member_slot) = self.slots.get(member_index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let member_value = member_slot.load(Ordering::Acquire);
         if member_value & 255 != (member & 255) as u64 {
-            return 15;
+            return KernReturn::InvalidName.code();
         }
         if member_value & RECEIVE == 0 {
-            return 17;
+            return KernReturn::InvalidRight.code();
         }
         let target_index = if after != 0 {
             let idx = (after >> 8).wrapping_sub(1) as usize;
             let Some(set_slot) = self.slots.get(idx) else {
-                return 15;
+                return KernReturn::InvalidName.code();
             };
             let set_value = set_slot.load(Ordering::Acquire);
             if set_value & 255 != (after & 255) as u64 {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             if set_value & PORT_SET == 0 {
-                return 17;
+                return KernReturn::InvalidRight.code();
             }
             Some(idx)
         } else {
@@ -666,7 +676,7 @@ impl Space {
         if let Some(idx) = target_index {
             self.members[idx][word].fetch_or(bit, Ordering::AcqRel);
         }
-        0
+        KernReturn::Success.code()
     }
 
     pub fn port_set_contains(&self, port_set: u32, member: u32) -> bool {
@@ -730,18 +740,22 @@ impl Space {
             value != 0 && value & 255 == (name & 255) as u64
         });
         if !valid_name {
-            return Err(15); // KERN_INVALID_NAME
+            return Err(KernReturn::InvalidName.code());
         }
-        let valid_notify = match notify_poly {
-            21 => self.has_receive(notify) || self.has_send(notify),
-            17 | 19 | 20 => self.has_send(notify),
+        let valid_notify = match PortDisposition::from_raw(notify_poly) {
+            Some(PortDisposition::MakeSendOnce) => {
+                self.has_receive(notify) || self.has_send(notify)
+            }
+            Some(
+                PortDisposition::MoveSend | PortDisposition::CopySend | PortDisposition::MakeSend,
+            ) => self.has_send(notify),
             _ => false,
         };
         if notify != 0 && !valid_notify {
-            return Err(17); // KERN_INVALID_RIGHT
+            return Err(KernReturn::InvalidRight.code());
         }
-        if !matches!(msgid, 65 | 66 | 69 | 70 | 71 | 72) {
-            return Err(4); // KERN_INVALID_ARGUMENT
+        if MachNotifyId::from_raw(msgid).is_none() {
+            return Err(KernReturn::InvalidArgument.code());
         }
         let previous = self.notifications[index].swap(
             if notify == 0 {
@@ -757,17 +771,17 @@ impl Space {
     pub fn deallocate(&self, name: u32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
-            return 15;
-        }; // KERN_INVALID_NAME
+            return KernReturn::InvalidName.code();
+        };
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if old == 0 || old & 255 != (name & 255) as u64 {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             let refs = old >> 16;
             if refs == 0 {
-                return 17;
-            } // KERN_INVALID_RIGHT
+                return KernReturn::InvalidRight.code();
+            }
             let remaining = refs - 1;
             let value = if remaining == 0 && old & (RECEIVE | KERNEL) == 0 {
                 0
@@ -775,7 +789,7 @@ impl Space {
                 (old & 65535) | (remaining << 16)
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return 0,
+                Ok(_) => return KernReturn::Success.code(),
                 Err(actual) => old = actual,
             }
         }
@@ -786,18 +800,18 @@ impl Space {
     pub fn modify_port_set_refs(&self, name: u32, delta: i32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
-            return 15;
+            return KernReturn::InvalidName.code();
         };
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if old == 0 || old & 255 != (name & 255) as u64 {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             if old & PORT_SET == 0 {
-                return 17;
+                return KernReturn::InvalidRight.code();
             }
             match delta {
-                0 => return 0,
+                0 => return KernReturn::Success.code(),
                 -1 => match slot.compare_exchange_weak(old, 0, Ordering::AcqRel, Ordering::Acquire)
                 {
                     Ok(_) => {
@@ -805,12 +819,12 @@ impl Space {
                             .iter()
                             .for_each(|word| word.store(0, Ordering::Release));
                         self.receive_cursors[index].store(0, Ordering::Release);
-                        return 0;
+                        return KernReturn::Success.code();
                     }
                     Err(actual) => old = actual,
                 },
-                delta if delta < -1 => return 18, // KERN_INVALID_VALUE / urefs underflow
-                _ => return 19,                   // KERN_UREFS_OVERFLOW
+                delta if delta < -1 => return KernReturn::InvalidValue.code(),
+                _ => return KernReturn::UrefsOverflow.code(),
             }
         }
     }
@@ -818,34 +832,34 @@ impl Space {
     pub fn modify_send_refs(&self, name: u32, delta: i32) -> u32 {
         let index = (name >> 8).wrapping_sub(1) as usize;
         let Some(slot) = self.slots.get(index) else {
-            return 15;
-        }; // KERN_INVALID_NAME
+            return KernReturn::InvalidName.code();
+        };
         let mut old = slot.load(Ordering::Acquire);
         loop {
             if old == 0 || old & 255 != (name & 255) as u64 {
-                return 15;
+                return KernReturn::InvalidName.code();
             }
             if old & DEAD_NAME != 0 {
-                return 17;
+                return KernReturn::InvalidRight.code();
             }
             let refs = (old >> 16) as i64;
             if refs == 0 {
-                return 17;
-            } // KERN_INVALID_RIGHT
+                return KernReturn::InvalidRight.code();
+            }
             let next = refs + delta as i64;
             if next < 0 {
-                return 18;
-            } // KERN_INVALID_VALUE
+                return KernReturn::InvalidValue.code();
+            }
             if next > u32::MAX as i64 {
-                return 19;
-            } // KERN_UREFS_OVERFLOW
+                return KernReturn::UrefsOverflow.code();
+            }
             let value = if next == 0 && old & (RECEIVE | KERNEL | PORT_SET) == 0 {
                 0
             } else {
                 (old & 65535) | ((next as u64) << 16)
             };
             match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return 0,
+                Ok(_) => return KernReturn::Success.code(),
                 Err(actual) => old = actual,
             }
         }

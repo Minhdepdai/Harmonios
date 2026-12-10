@@ -68,7 +68,7 @@ impl<'a> XpcReplyBuilder<'a> {
         XpcEncoder::put_word(buf, 24, 1); // 1 descriptor
         XpcEncoder::put_word(buf, 28, service_port);
         XpcEncoder::put_word(buf, 32, 0);
-        XpcEncoder::put_word(buf, 36, 17 << 16); // MACH_MSG_TYPE_PORT_SEND
+        XpcEncoder::put_word(buf, 36, crate::mig::PortDisposition::MoveSend.descriptor_word());
         XpcEncoder::put_word(buf, 40, XPC_MAGIC);
         XpcEncoder::put_word(buf, 44, XPC_VERSION);
         XpcEncoder::put_word(buf, 48, XPC_TYPE_DICTIONARY);

@@ -4,12 +4,9 @@
 //! Code-signature mutation, path, blob and entitlement queries need separate
 //! kernel semantics and remain unsupported until they are actually observed.
 
+use super::abi::Errno;
 use super::{Process, TrapFrame};
 use std::mem::size_of;
-
-const ESRCH: u32 = 3;
-const EFAULT: u32 = 14;
-const EINVAL: u32 = 22;
 
 const CS_OPS_STATUS: u64 = 0;
 const CS_VALID: u32 = 0x0000_0001;
@@ -23,21 +20,21 @@ const CS_SIGNED: u32 = 0x2000_0000;
 pub(super) fn csops(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let [pid, operation, address, size, ..] = frame.arguments;
     let Ok(pid) = u32::try_from(pid) else {
-        return Some(ESRCH);
+        return Some(Errno::Esrch.code());
     };
     if pid != 0 && pid != process.pid {
-        return Some(ESRCH);
+        return Some(Errno::Esrch.code());
     }
     if operation != CS_OPS_STATUS {
         return None;
     }
     if size < size_of::<u32>() as u64 {
-        return Some(EINVAL);
+        return Some(Errno::Einval.code());
     }
     let write = process.copy_out?;
     let status = (CS_VALID | CS_SIGNED).to_le_bytes();
     let error = unsafe { write(process.host_context, address, status.as_ptr(), status.len()) };
-    Some(if error == 0 { 0 } else { EFAULT })
+    Some(if error == 0 { 0 } else { Errno::Efault.code() })
 }
 
 #[cfg(test)]
@@ -66,7 +63,7 @@ mod tests {
         size: usize,
     ) -> u32 {
         if address != 0x100 || size != 4 {
-            return EFAULT;
+            return Errno::Efault.code();
         }
         let host = &mut *(context as *mut Host);
         host.calls += 1;
@@ -112,13 +109,19 @@ mod tests {
     fn unknown_pid_operation_and_short_output_do_not_touch_guest_memory() {
         let mut host = Host::default();
         let process = process(&mut host);
-        assert_eq!(csops(&process, &frame(1, CS_OPS_STATUS, 4)), Some(ESRCH));
+        assert_eq!(
+            csops(&process, &frame(1, CS_OPS_STATUS, 4)),
+            Some(Errno::Esrch.code())
+        );
         assert_eq!(
             csops(&process, &frame(u64::MAX, CS_OPS_STATUS, 4)),
-            Some(ESRCH)
+            Some(Errno::Esrch.code())
         );
         assert_eq!(csops(&process, &frame(0, 1, 4)), None);
-        assert_eq!(csops(&process, &frame(0, CS_OPS_STATUS, 3)), Some(EINVAL));
+        assert_eq!(
+            csops(&process, &frame(0, CS_OPS_STATUS, 3)),
+            Some(Errno::Einval.code())
+        );
         assert_eq!(host.calls, 0);
         assert_eq!(host.bytes, [0xaa; 8]);
     }
@@ -129,7 +132,7 @@ mod tests {
         let process = process(&mut host);
         let mut call = frame(0, CS_OPS_STATUS, 4);
         call.arguments[2] = 0x200;
-        assert_eq!(csops(&process, &call), Some(EFAULT));
+        assert_eq!(csops(&process, &call), Some(Errno::Efault.code()));
         assert_eq!(host.bytes, [0xaa; 8]);
     }
 }

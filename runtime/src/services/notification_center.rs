@@ -48,22 +48,30 @@ impl SystemService for NotificationCenterService {
         {
             return None;
         }
+        use crate::darwin::abi::{KernReturn, MigReturn};
         use crate::darwin::xpc::{put, word};
+        use crate::mig::PortDisposition;
         let reply_port = word(request, 12)?;
         if reply_port == 0 {
             return None;
         }
         let id = word(request, 20)?;
         let request_bits = word(request, 0)?;
-        let disposition = match (request_bits >> 8) & 0xff {
-            18 | 21 => 18,
-            17 | 19 | 20 => 17,
+        let disposition = match PortDisposition::from_raw((request_bits >> 8) & 0xff) {
+            Some(PortDisposition::MoveSendOnce | PortDisposition::MakeSendOnce) => {
+                PortDisposition::MoveSendOnce.raw()
+            }
+            Some(
+                PortDisposition::MoveSend | PortDisposition::CopySend | PortDisposition::MakeSend,
+            ) => PortDisposition::MoveSend.raw(),
             _ => return None,
         };
         let result = match id {
-            CHECK_IN | FILTERED_CHECK_IN if request.len() == 24 && request_bits >> 31 == 0 => 0,
-            CHECK_IN | FILTERED_CHECK_IN => -304i32, // MIG_BAD_ARGUMENTS
-            _ => -303i32,                            // MIG_BAD_ID
+            CHECK_IN | FILTERED_CHECK_IN if request.len() == 24 && request_bits >> 31 == 0 => {
+                KernReturn::Success.code() as i32
+            }
+            CHECK_IN | FILTERED_CHECK_IN => MigReturn::BadArguments.as_i32(),
+            _ => MigReturn::BadId.as_i32(),
         };
         let length = if result == 0 { 48 } else { 36 };
         reply_buf.get_mut(..length)?.fill(0);

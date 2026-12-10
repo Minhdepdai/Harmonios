@@ -107,14 +107,80 @@ impl ClockKind {
 
 /// Mach port right selector (`mach/port.h`, `MACH_PORT_RIGHT_*`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u64)]
+#[repr(u32)]
 pub(crate) enum MachPortRight {
     Send = 0,
+    Receive = 1,
+    #[allow(dead_code)]
+    SendOnce = 2,
+    PortSet = 3,
+    #[allow(dead_code)]
+    DeadName = 4,
 }
 
 impl MachPortRight {
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Send,
+            1 => Self::Receive,
+            2 => Self::SendOnce,
+            3 => Self::PortSet,
+            4 => Self::DeadName,
+            _ => return None,
+        })
+    }
+
     pub(crate) const fn raw(self) -> u64 {
-        self as u64
+        self as u32 as u64
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_u32(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Mach notification message IDs (`mach/notify.h`, `MACH_NOTIFY_*`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum MachNotifyId {
+    PortDeleted = 65,
+    MsgAccepted = 66,
+    PortDestroyed = 69,
+    NoSenders = 70,
+    SendOnce = 71,
+    DeadName = 72,
+}
+
+impl MachNotifyId {
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            65 => Self::PortDeleted,
+            66 => Self::MsgAccepted,
+            69 => Self::PortDestroyed,
+            70 => Self::NoSenders,
+            71 => Self::SendOnce,
+            72 => Self::DeadName,
+            _ => return None,
+        })
+    }
+}
+
+/// Mach semaphore synchronization policies (`mach/sync_policy.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum SyncPolicy {
+    Fifo = 0,
+    Lifo = 2,
+}
+
+impl SyncPolicy {
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Fifo,
+            2 => Self::Lifo,
+            _ => return None,
+        })
     }
 }
 
@@ -161,32 +227,94 @@ impl Errno {
 pub(crate) enum KernReturn {
     Success = 0,
     InvalidAddress = 1,
-    #[allow(dead_code)]
+    ProtectionFailure = 2,
     NoSpace = 3,
     InvalidArgument = 4,
     Failure = 5,
     ResourceShortage = 6,
     MemoryError = 10,
-    #[allow(dead_code)]
     AlreadyInSet = 11,
-    #[allow(dead_code)]
     NotInSet = 12,
-    #[allow(dead_code)]
+    Aborted = 14,
     InvalidName = 15,
-    #[allow(dead_code)]
     InvalidRight = 17,
+    InvalidValue = 18,
+    UrefsOverflow = 19,
+    Terminated = 37,
     NotSupported = 46,
-    #[allow(dead_code)]
     OperationTimedOut = 49,
 }
 
 impl KernReturn {
+    pub(crate) const fn from_raw(raw: u32) -> Option<Self> {
+        Some(match raw {
+            0 => Self::Success,
+            1 => Self::InvalidAddress,
+            2 => Self::ProtectionFailure,
+            3 => Self::NoSpace,
+            4 => Self::InvalidArgument,
+            5 => Self::Failure,
+            6 => Self::ResourceShortage,
+            10 => Self::MemoryError,
+            11 => Self::AlreadyInSet,
+            12 => Self::NotInSet,
+            14 => Self::Aborted,
+            15 => Self::InvalidName,
+            17 => Self::InvalidRight,
+            18 => Self::InvalidValue,
+            19 => Self::UrefsOverflow,
+            37 => Self::Terminated,
+            46 => Self::NotSupported,
+            49 => Self::OperationTimedOut,
+            _ => return None,
+        })
+    }
+
     pub(crate) const fn code(self) -> u32 {
         self as u32
     }
 
     pub(crate) const fn as_u64(self) -> u64 {
         self as u32 as u64
+    }
+}
+
+/// MIG protocol error codes (`mach/mig_errors.h`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub(crate) enum MigReturn {
+    BadId = -303,
+    BadArguments = -304,
+}
+
+impl MigReturn {
+    pub(crate) const fn code(self) -> u32 {
+        self as i32 as u32
+    }
+
+    pub(crate) const fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Mach IPC message return codes (`mach/message.h`, `MACH_SEND_*` / `MACH_RCV_*`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub(crate) enum MachMsgReturn {
+    Success = 0,
+    SendInvalidData = 0x1000_0002,
+    SendInvalidDest = 0x1000_0003,
+    SendTimedOut = 0x1000_0004,
+    SendMsgTooSmall = 0x1000_0010,
+    RcvInvalidName = 0x1000_4002,
+    RcvTimedOut = 0x1000_4003,
+    RcvTooLarge = 0x1000_4004,
+    RcvInvalidData = 0x1000_4008,
+}
+
+impl MachMsgReturn {
+    pub(crate) const fn code(self) -> u32 {
+        self as u32
     }
 }
 
@@ -1045,7 +1173,11 @@ mod tests {
         assert_eq!(size_of::<WorkqOp>(), size_of::<u64>());
         assert_eq!(size_of::<BsdthreadCtlOp>(), size_of::<u64>());
         assert_eq!(size_of::<Arm64MachineOp>(), size_of::<u64>());
-        assert_eq!(size_of::<MachPortRight>(), size_of::<u64>());
+        assert_eq!(size_of::<MachPortRight>(), size_of::<u32>());
+        assert_eq!(size_of::<MachNotifyId>(), size_of::<u32>());
+        assert_eq!(size_of::<SyncPolicy>(), size_of::<u32>());
+        assert_eq!(size_of::<MigReturn>(), size_of::<i32>());
+        assert_eq!(size_of::<MachMsgReturn>(), size_of::<u32>());
     }
 
     #[test]

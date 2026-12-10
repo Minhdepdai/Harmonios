@@ -1,10 +1,22 @@
 //! AST types for Metal Shading Language (MSL).
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Metal / AIR pointer address spaces (`ptr addrspace(n)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
 pub enum AddrSpace {
-    Thread,
-    Constant,
-    Device,
+    Thread = 0,
+    Device = 1,
+    Constant = 2,
+}
+
+impl AddrSpace {
+    pub const fn raw(self) -> u32 {
+        self as u32
+    }
+
+    pub const fn as_i64(self) -> i64 {
+        self as u32 as i64
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,5 +206,7 @@ pub enum Expr {
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Cast(MslType, Box<Expr>),
+    Bitcast(MslType, Box<Expr>),
+    StructLit(String, Vec<(Option<String>, Expr)>),
     InitList(Vec<Expr>),
 }

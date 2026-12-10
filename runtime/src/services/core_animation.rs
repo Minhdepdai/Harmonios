@@ -1,12 +1,13 @@
 use super::system_service::{
     MachOutOfLine, MachOutOfLineData, MachOutOfLineSegment, MachServiceResult, SystemService,
 };
+use crate::darwin::abi::{KernReturn, MigReturn};
 use crate::darwin::Process;
+use crate::mig::ids::MachMsgDescriptorType;
+use crate::mig::{PortDisposition, NDR};
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-const MIG_BAD_ID: i32 = -303;
-const MIG_BAD_ARGUMENTS: i32 = -304;
 const CAS_GET_DISPLAYS: u32 = 0x9d27;
 const CAS_GET_DISPLAY_INFO: u32 = 0x9d28;
 const MAIN_DISPLAY_ID: u32 = 1;
@@ -15,7 +16,6 @@ const CAS_DISPLAY_REPLY_SIZE: usize = 56;
 // encoded as one NUL byte padded to a four-byte boundary.
 const DISPLAY_INFO_REPLY_SIZE: usize = 532;
 const DISPLAY_INFO_STRING_PADDING: usize = 12;
-const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 const DISPLAY_LIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><array><dict>
 <key>kCADisplayName</key><string>Internal</string>
@@ -73,7 +73,7 @@ impl CoreAnimationRenderService {
         Self::put(reply, 40, 8);
         let mut rates = [0; 24];
         Self::put(reply, 88, rates.len() as u32);
-        reply[102] = 17; // MACH_MSG_TYPE_PORT_SEND
+        reply[102] = PortDisposition::MoveSend.raw() as u8;
         reply[120..128].copy_from_slice(&NDR);
         for offset in [140, 152, 164] {
             Self::put(reply, offset, 1);
@@ -223,7 +223,7 @@ impl SystemService for CoreAnimationRenderService {
                     Self::put(reply_buf, 24, 1);
                     reply_buf[36] = 1; // deallocate
                     reply_buf[37] = 1; // MACH_MSG_VIRTUAL_COPY
-                    reply_buf[39] = 1; // MACH_MSG_OOL_DESCRIPTOR
+                    reply_buf[39] = MachMsgDescriptorType::Ool.raw() as u8;
                     Self::put(reply_buf, 40, displays.len() as u32);
                     reply_buf[44..52].copy_from_slice(&NDR);
                     Self::put(reply_buf, 52, displays.len() as u32);
@@ -232,13 +232,13 @@ impl SystemService for CoreAnimationRenderService {
                         MachOutOfLine::one(28, MachOutOfLineData::Static(displays)),
                     ));
                 }
-                5 // KERN_FAILURE for unsupported options
+                KernReturn::Failure.code() as i32
             } else {
-                MIG_BAD_ARGUMENTS
+                MigReturn::BadArguments.as_i32()
             }
         } else if id == CAS_GET_DISPLAY_INFO {
             if bits & 0x8000_0000 != 0 || request.len() != 36 {
-                MIG_BAD_ARGUMENTS
+                MigReturn::BadArguments.as_i32()
             } else {
                 let display_id = Self::word(request, 32)?;
                 if display_id == MAIN_DISPLAY_ID {
@@ -266,10 +266,10 @@ impl SystemService for CoreAnimationRenderService {
                         ));
                     }
                 }
-                5
+                KernReturn::Failure.code() as i32
             }
         } else {
-            MIG_BAD_ID
+            MigReturn::BadId.as_i32()
         };
         if let Some(console) = process.console {
             let mut storage = [0u8; 112];

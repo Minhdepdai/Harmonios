@@ -2,10 +2,12 @@
 //! osfmk/ipc/mach_kernelrpc.c, mach_port.c and bsd/libkern/copyio.h.
 //! Transfers between different names and EXC_GUARD delivery remain explicit
 //! unsupported boundaries; successful calls update actual process-owned rights.
+use super::abi::{IdentityPort, KernReturn, MachPortRight, Syscall};
 use super::{Process, TrapFrame};
+use crate::mig::ids::MachPortFlavor;
+use crate::mig::PortDisposition;
 use std::mem::size_of;
 
-const SELF_TASK_PORT: u32 = 0x103;
 const MACH_PORT_NULL: u32 = 0;
 const MACH_PORT_DEAD: u32 = u32::MAX;
 const NO_PORT_OPTIONS: u32 = 0;
@@ -17,121 +19,6 @@ const MACH_PORT_TYPE_RECEIVE: u32 = 1 << 17;
 const MACH_PORT_TYPE_PORT_SET: u32 = 1 << 19;
 #[cfg(test)]
 const MACH_PORT_TYPE_DEAD_NAME: u32 = 1 << 20;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(i32)]
-enum MachTrap {
-    PortType = -76,
-    PortGetAttributes = -40,
-    PortDestruct = -25,
-    PortAllocate = -16,
-    PortModRefs = -19,
-    PortMoveMember = -20,
-    PortInsertRight = -21,
-    PortInsertMember = -22,
-    PortExtractMember = -23,
-    PortGuard = -41,
-    PortUnguard = -42,
-    SwtchPri = -59,
-    Swtch = -60,
-    ThreadSwitch = -61,
-    TimerCreate = -91,
-    TimerDestroy = -92,
-    TimerArm = -93,
-    TimerCancel = -94,
-    TimerArmLeeway = -95,
-}
-
-impl MachTrap {
-    fn from_raw(value: i64) -> Option<Self> {
-        Some(match value {
-            -76 => Self::PortType,
-            -40 => Self::PortGetAttributes,
-            -25 => Self::PortDestruct,
-            -16 => Self::PortAllocate,
-            -19 => Self::PortModRefs,
-            -20 => Self::PortMoveMember,
-            -21 => Self::PortInsertRight,
-            -22 => Self::PortInsertMember,
-            -23 => Self::PortExtractMember,
-            -41 => Self::PortGuard,
-            -42 => Self::PortUnguard,
-            -59 => Self::SwtchPri,
-            -60 => Self::Swtch,
-            -61 => Self::ThreadSwitch,
-            -91 => Self::TimerCreate,
-            -92 => Self::TimerDestroy,
-            -93 => Self::TimerArm,
-            -94 => Self::TimerCancel,
-            -95 => Self::TimerArmLeeway,
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-enum PortRight {
-    Receive = 1,
-    PortSet = 3,
-}
-
-impl PortRight {
-    fn from_raw(value: u32) -> Option<Self> {
-        Some(match value {
-            1 => Self::Receive,
-            3 => Self::PortSet,
-            _ => return None,
-        })
-    }
-
-    #[cfg(test)]
-    const fn raw(self) -> u32 {
-        self as u32
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-enum PortDisposition {
-    CopySend = 19,
-    MakeSend = 20,
-}
-
-impl PortDisposition {
-    fn from_raw(value: u32) -> Option<Self> {
-        Some(match value {
-            19 => Self::CopySend,
-            20 => Self::MakeSend,
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u32)]
-enum KernReturn {
-    Success = 0,
-    Failure = 1,
-    NoSpace = 6,
-    MemoryError = 10,
-    #[cfg(test)]
-    AlreadyInSet = 11,
-    #[cfg(test)]
-    NotInSet = 12,
-    #[cfg(test)]
-    InvalidName = 15,
-    #[cfg(test)]
-    InvalidRight = 17,
-    #[cfg(test)]
-    NotSupported = 46,
-}
-
-impl KernReturn {
-    const fn code(self) -> u32 {
-        self as u32
-    }
-}
 
 fn copy_word(process: &Process, address: u64, value: u32) -> u32 {
     let Some(write) = process.copy_out else {
@@ -154,42 +41,46 @@ fn copy_word(process: &Process, address: u64, value: u32) -> u32 {
 }
 
 pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
-    let trap = MachTrap::from_raw(frame.number)?;
+    let trap = i32::try_from(frame.number).ok().and_then(Syscall::from_raw)?;
 
     match trap {
-        MachTrap::PortModRefs => {
-            if frame.arguments[0] != u64::from(SELF_TASK_PORT) {
+        Syscall::MachPortModRefs => {
+            if frame.arguments[0] != IdentityPort::Task.as_u64() {
                 return None;
             }
             let name = frame.arguments[1] as u32;
             let delta = frame.arguments[3] as i32;
-            return match frame.arguments[2] {
-                1 => Some(process.ports.modify_send_refs(name, delta)),
-                3 => Some(process.ports.modify_port_set_refs(name, delta)),
-                _ => None, // Only MACH_PORT_RIGHT_SEND and MACH_PORT_RIGHT_PORT_SET are modeled here.
+            return match MachPortRight::from_raw(frame.arguments[2] as u32) {
+                Some(MachPortRight::Receive) => Some(process.ports.modify_send_refs(name, delta)),
+                Some(MachPortRight::PortSet) => {
+                    Some(process.ports.modify_port_set_refs(name, delta))
+                }
+                _ => None, // Only MACH_PORT_RIGHT_RECEIVE and MACH_PORT_RIGHT_PORT_SET are modeled here.
             };
         }
-        MachTrap::TimerCreate => {
+        Syscall::MkTimerCreate => {
             return Some(process.ports.construct_timer().unwrap_or(MACH_PORT_NULL));
         }
-        MachTrap::SwtchPri | MachTrap::Swtch | MachTrap::ThreadSwitch => {
+        Syscall::SwtchPri | Syscall::Swtch | Syscall::ThreadSwitch => {
             std::thread::yield_now();
             return Some(KernReturn::Success.code());
         }
-        MachTrap::TimerDestroy => return Some(process.ports.destroy(frame.arguments[0] as u32)),
-        MachTrap::TimerArm => {
+        Syscall::MkTimerDestroy => {
+            return Some(process.ports.destroy(frame.arguments[0] as u32));
+        }
+        Syscall::MkTimerArm => {
             process
                 .timer_arms
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
             let result = process
                 .ports
                 .arm_timer(frame.arguments[0] as u32, frame.arguments[1]);
-            if result == 0 {
+            if result == KernReturn::Success.code() {
                 process.xpc.notify();
             }
             return Some(result);
         }
-        MachTrap::TimerArmLeeway => {
+        Syscall::MkTimerArmLeeway => {
             // mk_timer_arm_leeway(name, flags, expire_time, leeway): flags and
             // leeway do not move the absolute deadline out of argument two.
             process
@@ -198,12 +89,12 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             let result = process
                 .ports
                 .arm_timer(frame.arguments[0] as u32, frame.arguments[2]);
-            if result == 0 {
+            if result == KernReturn::Success.code() {
                 process.xpc.notify();
             }
             return Some(result);
         }
-        MachTrap::TimerCancel => {
+        Syscall::MkTimerCancel => {
             process
                 .timer_cancels_by_guest
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -218,7 +109,7 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                             size_of::<u64>(),
                         )
                     },
-                    None => KernReturn::Failure.code(),
+                    None => KernReturn::InvalidAddress.code(),
                 },
                 Err(error) => error,
             };
@@ -227,26 +118,26 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
         _ => {}
     }
 
-    if frame.arguments[0] as u32 != SELF_TASK_PORT {
+    if frame.arguments[0] as u32 != IdentityPort::Task.raw() {
         return None;
     }
     let name = frame.arguments[1] as u32;
     match trap {
-        MachTrap::PortDestruct => {
+        Syscall::MachPortDestruct => {
             let error =
                 process
                     .ports
                     .destruct(name, frame.arguments[2] as u32 as i32, frame.arguments[3]);
             // Guard violations require EXC_GUARD delivery. Keep the attempt
             // terminal while that exception transport remains unavailable.
-            match error {
-                4 | 46 => None,
-                error => Some(error),
+            match KernReturn::from_raw(error) {
+                Some(KernReturn::InvalidArgument | KernReturn::NotSupported) => None,
+                _ => Some(error),
             }
         }
-        MachTrap::PortGetAttributes => {
+        Syscall::MachPortGetAttributes => {
             let (Some(read), Some(write)) = (process.copy_in, process.copy_out) else {
-                return Some(10);
+                return Some(KernReturn::MemoryError.code());
             };
             let mut count = [0u8; 4];
             if unsafe {
@@ -258,23 +149,24 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 )
             } != 0
             {
-                return Some(10);
+                return Some(KernReturn::MemoryError.code());
             }
-            if frame.arguments[2] != 1 {
-                return Some(4);
+            if MachPortFlavor::from_raw(frame.arguments[2] as u32) != Some(MachPortFlavor::Limits)
+            {
+                return Some(KernReturn::InvalidArgument.code());
             }
             if u32::from_le_bytes(count) < 1 {
-                return Some(5);
+                return Some(KernReturn::Failure.code());
             }
-            if name == 0 || name == u32::MAX {
+            if name == MACH_PORT_NULL || name == MACH_PORT_DEAD {
                 return Some(copy_word(process, frame.arguments[4], 0));
             }
             let limit = match process.ports.queue_limit(name) {
                 Ok(value) => value,
                 Err(error) => return Some(error),
             };
-            if copy_word(process, frame.arguments[4], 1) != 0 {
-                return Some(10);
+            if copy_word(process, frame.arguments[4], 1) != KernReturn::Success.code() {
+                return Some(KernReturn::MemoryError.code());
             }
             Some(
                 if unsafe {
@@ -286,24 +178,25 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     )
                 } == 0
                 {
-                    0
+                    KernReturn::Success.code()
                 } else {
-                    10
+                    KernReturn::MemoryError.code()
                 },
             )
         }
-        MachTrap::PortType => Some(match process.ports.port_type(name) {
+        Syscall::MachPortType => Some(match process.ports.port_type(name) {
             Ok(rights) => copy_word(process, frame.arguments[2], rights),
             Err(error) => error,
         }),
-        MachTrap::PortAllocate => {
-            let right = PortRight::from_raw(frame.arguments[1] as u32)?;
+        Syscall::MachPortAllocate => {
+            let right = MachPortRight::from_raw(frame.arguments[1] as u32)?;
             let allocated = match right {
-                PortRight::Receive => process.ports.construct(NO_PORT_OPTIONS),
-                PortRight::PortSet => process
+                MachPortRight::Receive => process.ports.construct(NO_PORT_OPTIONS),
+                MachPortRight::PortSet => process
                     .ports
                     .allocate_port_set()
-                    .ok_or(KernReturn::NoSpace.code()),
+                    .ok_or(KernReturn::ResourceShortage.code()),
+                _ => return None,
             };
             let name = match allocated {
                 Ok(name) => name,
@@ -315,19 +208,25 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
             }
             Some(error)
         }
-        MachTrap::PortInsertMember => {
+        Syscall::MachPortInsertMember => {
             Some(process.ports.insert_member(name, frame.arguments[2] as u32))
         }
-        MachTrap::PortMoveMember => {
+        Syscall::MachPortMoveMember => {
             Some(process.ports.move_member(name, frame.arguments[2] as u32))
         }
-        MachTrap::PortExtractMember => Some(
+        Syscall::MachPortExtractMember => Some(
             process
                 .ports
                 .extract_member(name, frame.arguments[2] as u32),
         ),
-        MachTrap::PortInsertRight => {
+        Syscall::MachPortInsertRight => {
             let disposition = PortDisposition::from_raw(frame.arguments[3] as u32)?;
+            if !matches!(
+                disposition,
+                PortDisposition::CopySend | PortDisposition::MakeSend
+            ) {
+                return None;
+            }
             if name != frame.arguments[2] as u32 || name == MACH_PORT_DEAD {
                 return None;
             }
@@ -337,13 +236,13 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     .insert_send(name, disposition == PortDisposition::MakeSend),
             )
         }
-        MachTrap::PortGuard | MachTrap::PortUnguard => {
+        Syscall::MachPortGuard | Syscall::MachPortUnguard => {
             // Invalid calls can raise EXC_GUARD in XNU. Stop explicitly until
             // guest exception delivery exists, leaving the guard untouched.
             if !process.ports.has_receive(name) {
                 return None;
             }
-            let error = if trap == MachTrap::PortGuard {
+            let error = if trap == Syscall::MachPortGuard {
                 process
                     .ports
                     .apply_guard(name, frame.arguments[2], frame.arguments[3] as u32 != 0)
@@ -391,7 +290,7 @@ mod tests {
         process.copy_out = Some(copy);
         let name = process.ports.construct(0x10).unwrap();
         let mut trap = trap_frame(
-            MachTrap::PortGetAttributes,
+            Syscall::MachPortGetAttributes,
             [0x103, name.into(), 1, 32, 64, 0, 0, 0],
         );
         assert!(process.dispatch(&mut trap));
@@ -454,7 +353,9 @@ mod tests {
         KernReturn::Success.code()
     }
 
-    fn trap_frame(number: MachTrap, arguments: [u64; 8]) -> TrapFrame {
+    const SELF_TASK_PORT: u32 = IdentityPort::Task.raw();
+
+    fn trap_frame(number: Syscall, arguments: [u64; 8]) -> TrapFrame {
         TrapFrame {
             number: number as i64,
             arguments,
@@ -475,7 +376,7 @@ mod tests {
         let process = Process::new(1, 0, 2);
         let name = process.ports.construct(0).unwrap();
         let mut frame = trap_frame(
-            MachTrap::PortDestruct,
+            Syscall::MachPortDestruct,
             [0x103, name.into(), 0, 0, 0, 0, 0, 0],
         );
         assert!(process.dispatch(&mut frame));
@@ -501,10 +402,10 @@ mod tests {
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_out = Some(write);
         let mut frame = trap_frame(
-            MachTrap::PortAllocate,
+            Syscall::MachPortAllocate,
             [
                 SELF_TASK_PORT as u64,
-                PortRight::Receive.raw() as u64,
+                MachPortRight::Receive.as_u32() as u64,
                 INVALID_ADDRESS,
                 0,
                 0,
@@ -526,7 +427,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(name >> 8, 4); // slot rolled back; generation still advances
-        frame = trap_frame(MachTrap::PortType, task_arguments(name, OUTPUT_ADDRESS));
+        frame = trap_frame(Syscall::MachPortType, task_arguments(name, OUTPUT_ADDRESS));
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
         assert_eq!(
@@ -538,7 +439,7 @@ mod tests {
             MACH_PORT_TYPE_RECEIVE
         );
         frame = trap_frame(
-            MachTrap::PortInsertRight,
+            Syscall::MachPortInsertRight,
             [
                 SELF_TASK_PORT as u64,
                 name as u64,
@@ -572,7 +473,7 @@ mod tests {
         let name = process.ports.construct_send().unwrap();
         assert!(process.ports.acquire_send(name));
         let mut frame = trap_frame(
-            MachTrap::PortModRefs,
+            Syscall::MachPortModRefs,
             [
                 SELF_TASK_PORT as u64,
                 name as u64,
@@ -603,7 +504,7 @@ mod tests {
         let port_set = process.ports.allocate_port_set().unwrap();
         assert_eq!(process.ports.insert_member(member, port_set), 0);
         let mut frame = trap_frame(
-            MachTrap::PortModRefs,
+            Syscall::MachPortModRefs,
             [
                 SELF_TASK_PORT as u64,
                 port_set as u64,
@@ -629,7 +530,7 @@ mod tests {
         let mut memory = [0u8; 72];
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_out = Some(write);
-        let mut frame = trap_frame(MachTrap::TimerCreate, [0; 8]);
+        let mut frame = trap_frame(Syscall::MkTimerCreate, [0; 8]);
         assert!(process.dispatch(&mut frame));
         let timer = frame.result[0] as u32;
         assert_ne!(timer, MACH_PORT_NULL);
@@ -638,7 +539,7 @@ mod tests {
         assert!(process.ports.has_send(timer));
 
         frame = trap_frame(
-            MachTrap::TimerArm,
+            Syscall::MkTimerArm,
             [timer as u64, TIMER_DEADLINE, 0, 0, 0, 0, 0, 0],
         );
         assert!(process.dispatch(&mut frame));
@@ -646,7 +547,7 @@ mod tests {
         assert_eq!(process.ports.timer_deadline(timer), Some(TIMER_DEADLINE));
 
         frame = trap_frame(
-            MachTrap::TimerCancel,
+            Syscall::MkTimerCancel,
             [timer as u64, OUTPUT_ADDRESS, 0, 0, 0, 0, 0, 0],
         );
         assert!(process.dispatch(&mut frame));
@@ -661,7 +562,7 @@ mod tests {
         );
         assert_eq!(process.ports.timer_deadline(timer), None);
 
-        frame = trap_frame(MachTrap::TimerDestroy, [timer as u64, 0, 0, 0, 0, 0, 0, 0]);
+        frame = trap_frame(Syscall::MkTimerDestroy, [timer as u64, 0, 0, 0, 0, 0, 0, 0]);
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
         assert!(!process.ports.has_receive(timer));
@@ -670,11 +571,11 @@ mod tests {
     #[test]
     fn timer_arm_leeway_reads_the_deadline_from_argument_two() {
         let process = Process::new(1, 0, 2);
-        let mut frame = trap_frame(MachTrap::TimerCreate, [0; 8]);
+        let mut frame = trap_frame(Syscall::MkTimerCreate, [0; 8]);
         assert!(process.dispatch(&mut frame));
         let timer = frame.result[0] as u32;
         frame = trap_frame(
-            MachTrap::TimerArmLeeway,
+            Syscall::MkTimerArmLeeway,
             [timer as u64, 1, TIMER_DEADLINE, 0x1234_5678, 0, 0, 0, 0],
         );
         assert!(process.dispatch(&mut frame));
@@ -690,10 +591,10 @@ mod tests {
         process.host_context = memory.as_mut_ptr().cast();
         process.copy_out = Some(write);
         let mut frame = trap_frame(
-            MachTrap::PortAllocate,
+            Syscall::MachPortAllocate,
             [
                 SELF_TASK_PORT as u64,
-                PortRight::PortSet.raw() as u64,
+                MachPortRight::PortSet.as_u32() as u64,
                 OUTPUT_ADDRESS,
                 0,
                 0,
@@ -717,7 +618,7 @@ mod tests {
 
         let member = process.ports.construct(NO_PORT_OPTIONS).unwrap();
         frame = trap_frame(
-            MachTrap::PortInsertMember,
+            Syscall::MachPortInsertMember,
             [
                 SELF_TASK_PORT as u64,
                 member as u64,
@@ -734,7 +635,7 @@ mod tests {
         assert!(process.ports.port_set_contains(port_set, member));
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::AlreadyInSet));
-        frame.number = MachTrap::PortExtractMember as i64;
+        frame.number = Syscall::MachPortExtractMember as i64;
         assert!(process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::Success));
         assert!(!process.ports.port_set_contains(port_set, member));
@@ -752,7 +653,7 @@ mod tests {
             (name, code(KernReturn::MemoryError)),
             (MACH_PORT_DEAD, code(KernReturn::MemoryError)),
         ] {
-            let mut frame = trap_frame(MachTrap::PortType, task_arguments(name, INVALID_ADDRESS));
+            let mut frame = trap_frame(Syscall::MachPortType, task_arguments(name, INVALID_ADDRESS));
             assert!(process.dispatch(&mut frame));
             assert_eq!(frame.result[0], expected);
         }
@@ -760,7 +661,7 @@ mod tests {
             process.ports.port_type(MACH_PORT_DEAD),
             Ok(MACH_PORT_TYPE_DEAD_NAME)
         );
-        let mut frame = trap_frame(MachTrap::PortType, [0x203, name as u64, 32, 0, 0, 0, 0, 0]);
+        let mut frame = trap_frame(Syscall::MachPortType, [0x203, name as u64, 32, 0, 0, 0, 0, 0]);
         assert!(!process.dispatch(&mut frame));
         assert_eq!(frame.result[0], code(KernReturn::NotSupported));
     }
@@ -770,7 +671,7 @@ mod tests {
         let process = Process::new(1, 0, 2);
         let name = process.ports.construct(NO_PORT_OPTIONS).unwrap();
         let mut frame = trap_frame(
-            MachTrap::PortGuard,
+            Syscall::MachPortGuard,
             [
                 SELF_TASK_PORT as u64,
                 name as u64,
@@ -785,19 +686,19 @@ mod tests {
         assert!(process.dispatch(&mut frame));
         assert_eq!(process.ports.guard(name), Some(GUARD_CONTEXT));
         assert!(!process.dispatch(&mut frame));
-        frame.number = MachTrap::PortUnguard as i64;
+        frame.number = Syscall::MachPortUnguard as i64;
         frame.arguments[2] = OTHER_GUARD_CONTEXT;
         assert!(!process.dispatch(&mut frame));
         assert_eq!(process.ports.guard(name), Some(GUARD_CONTEXT));
         frame.arguments[2] = GUARD_CONTEXT;
         assert!(process.dispatch(&mut frame));
         assert_eq!(process.ports.guard(name), None);
-        frame.number = MachTrap::PortGuard as i64;
+        frame.number = Syscall::MachPortGuard as i64;
         frame.arguments[2] = 0; // A zero guard is valid and still guarded.
         assert!(process.dispatch(&mut frame));
         assert_eq!(process.ports.guard(name), Some(0));
         assert!(process.dispatch(&mut frame)); // XNU permits reapplying a zero context
-        frame.number = MachTrap::PortUnguard as i64;
+        frame.number = Syscall::MachPortUnguard as i64;
         assert!(process.dispatch(&mut frame));
         assert_eq!(process.ports.guard(name), None);
     }
@@ -807,7 +708,7 @@ mod tests {
         let process = Process::new(1, 0, 2);
         for right in [0, 2, 4, u32::MAX] {
             let mut frame = trap_frame(
-                MachTrap::PortAllocate,
+                Syscall::MachPortAllocate,
                 [SELF_TASK_PORT as u64, right as u64, 32, 0, 0, 0, 0, 0],
             );
             assert!(!process.dispatch(&mut frame));
@@ -815,7 +716,7 @@ mod tests {
         let name = process.ports.construct(NO_PORT_OPTIONS).unwrap();
         assert_eq!(name, 0x403);
         let mut frame = trap_frame(
-            MachTrap::PortInsertRight,
+            Syscall::MachPortInsertRight,
             [
                 SELF_TASK_PORT as u64,
                 name as u64,

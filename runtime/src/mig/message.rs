@@ -1,10 +1,12 @@
+use crate::darwin::abi::{KernReturn, MachMsgReturn};
+
 pub const NDR: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0];
 
-pub const MACH_RCV_TOO_LARGE: u32 = 0x10004004;
-pub const MACH_RCV_INVALID_DATA: u32 = 0x10004008;
-pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
-pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
-pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000010;
+pub const MACH_RCV_TOO_LARGE: u32 = MachMsgReturn::RcvTooLarge.code();
+pub const MACH_RCV_INVALID_DATA: u32 = MachMsgReturn::RcvInvalidData.code();
+pub const MACH_SEND_INVALID_DEST: u32 = MachMsgReturn::SendInvalidDest.code();
+pub const MACH_SEND_TIMED_OUT: u32 = MachMsgReturn::SendTimedOut.code();
+pub const MACH_SEND_MSG_TOO_SMALL: u32 = MachMsgReturn::SendMsgTooSmall.code();
 
 #[derive(Debug, Clone, Copy)]
 pub struct MachMessage<'a> {
@@ -102,5 +104,13 @@ impl MigReply {
 
     pub fn failure(ret_code: u32) -> Self {
         Self::success_scalar(ret_code)
+    }
+
+    pub(crate) fn kern_return(ret: KernReturn) -> Self {
+        Self::success_scalar(ret.code())
+    }
+
+    pub(crate) fn msg_status(status: MachMsgReturn) -> Self {
+        Self::Status(status.code())
     }
 }

@@ -1,20 +1,21 @@
 //! BSD VM operations use the same owned mappings as the Mach VM callbacks.
 //! Error/protection translation follows XNU bsd/kern/kern_mman.c:mprotect.
+use super::abi::{Errno, KernReturn, ARM64_PAGE_MASK};
 use super::{Process, TrapFrame};
 
-const PAGE_MASK: u64 = 0x3fff; // Current iOS ARM64 guest uses 16 KiB pages.
+const PAGE_MASK: u64 = ARM64_PAGE_MASK; // Current iOS ARM64 guest uses 16 KiB pages.
 
 pub(super) fn protect(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let address = frame.arguments[0];
     let length = frame.arguments[1];
     if address & PAGE_MASK != 0 {
-        return Some(22); // EINVAL: mprotect requires an aligned start.
+        return Some(Errno::Einval.code()); // mprotect requires an aligned start.
     }
     let Some(length) = length.checked_add(PAGE_MASK).map(|n| n & !PAGE_MASK) else {
-        return Some(12); // ENOMEM: address range overflows.
+        return Some(Errno::Enomem.code()); // address range overflows.
     };
     if address.checked_add(length).is_none() {
-        return Some(12);
+        return Some(Errno::Enomem.code());
     }
     // XNU masks other bits away. TRUSTED and STRIP_READ have distinct code
     // signing / execute-only semantics; keep them explicit unsupported calls
@@ -32,11 +33,11 @@ pub(super) fn protect(process: &Process, frame: &TrapFrame) -> Option<u32> {
     }
     let callback = process.vm_protect?;
     let result = unsafe { callback(process.host_context, address, length, 0, protection) };
-    Some(match result {
-        0 => 0,
-        1 => 12, // KERN_INVALID_ADDRESS -> ENOMEM
-        2 => 13, // KERN_PROTECTION_FAILURE -> EACCES
-        _ => 22, // Other Mach failures -> EINVAL
+    Some(match KernReturn::from_raw(result) {
+        Some(KernReturn::Success) => 0,
+        Some(KernReturn::InvalidAddress) => Errno::Enomem.code(),
+        Some(KernReturn::ProtectionFailure) => Errno::Eacces.code(),
+        _ => Errno::Einval.code(), // Other Mach failures -> EINVAL
     })
 }
 
@@ -51,13 +52,13 @@ const VM_FLAGS_ANYWHERE: u32 = 1;
 const MAX_MAPPING: u64 = 1 << 30;
 
 fn mach_map_error(result: u32) -> u32 {
-    match result {
-        0 => 0,
-        1 | 3 => 12, // KERN_INVALID_ADDRESS / KERN_NO_SPACE
-        2 => 13,     // KERN_PROTECTION_FAILURE
-        4 => 22,     // KERN_INVALID_ARGUMENT
-        46 => 45,    // KERN_NOT_SUPPORTED
-        _ => 5,      // EIO: preserve failure instead of inventing success
+    match KernReturn::from_raw(result) {
+        Some(KernReturn::Success) => 0,
+        Some(KernReturn::InvalidAddress | KernReturn::NoSpace) => Errno::Enomem.code(),
+        Some(KernReturn::ProtectionFailure) => Errno::Eacces.code(),
+        Some(KernReturn::InvalidArgument) => Errno::Einval.code(),
+        Some(KernReturn::NotSupported) => Errno::Enotsup.code(),
+        _ => Errno::Eio.code(), // preserve failure instead of inventing success
     }
 }
 
@@ -77,26 +78,26 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     let descriptor = a[4] as u32;
     let offset = a[5];
     if size == 0 {
-        return Some(Err(22));
+        return Some(Err(Errno::Einval.code()));
     }
     if size > MAX_MAPPING {
-        return Some(Err(12));
+        return Some(Err(Errno::Enomem.code()));
     }
     if protection & !7 != 0 {
-        return Some(Err(22));
+        return Some(Err(Errno::Einval.code()));
     }
     if protection & 4 != 0 || flags & MAP_FIXED != 0 {
         // No executable mmap is performed here. The native callback may only
         // identify an existing immutable mapping from the signed HAP.
         let allowed = MAP_PRIVATE | MAP_FIXED | MAP_UNIX03;
         if flags & !allowed != 0 || flags & 3 != MAP_PRIVATE || protection & 6 == 6 {
-            return Some(Err(45));
+            return Some(Err(Errno::Enotsup.code()));
         }
         let Some(host_fd) = process.files.host(descriptor) else {
-            return Some(Err(9));
+            return Some(Err(Errno::Ebadf.code()));
         };
         let Some(map) = process.aot_map_file else {
-            return Some(Err(45));
+            return Some(Err(Errno::Enotsup.code()));
         };
         let mut address = a[0];
         let error = unsafe {
@@ -114,7 +115,7 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     }
     let sharing = flags & 3;
     if sharing != MAP_PRIVATE && sharing != MAP_SHARED {
-        return Some(Err(22));
+        return Some(Err(Errno::Einval.code()));
     }
     // Both MAP_PRIVATE and MAP_SHARED (including writable SQLite WAL -shm
     // mappings on sandbox-validated VFS descriptors) are allowed as long as
@@ -122,13 +123,13 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     let allowed =
         MAP_SHARED | MAP_PRIVATE | MAP_ANON | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA | MAP_UNIX03;
     if flags & !allowed != 0 {
-        return Some(Err(45));
+        return Some(Err(Errno::Enotsup.code()));
     }
 
     let mut address = a[0];
     if flags & MAP_ANON != 0 {
         let Some(map) = process.vm_map else {
-            return Some(Err(45));
+            return Some(Err(Errno::Enotsup.code()));
         };
         let mut vm_flags = VM_FLAGS_ANYWHERE;
         // On Darwin, MAP_ANON encodes VM_MAKE_TAG(tag) | VM_FLAGS_* in fd
@@ -153,10 +154,10 @@ pub(super) fn mmap(process: &Process, frame: &TrapFrame) -> Option<Result<u64, u
     // A file-backed call must reference a descriptor already known to the VFS.
     // A raw host fd supplied by the guest is never accepted.
     let Some(host_fd) = process.files.host(descriptor) else {
-        return Some(Err(9)); // EBADF
+        return Some(Err(Errno::Ebadf.code()));
     };
     let Some(map_file) = process.map_file else {
-        return Some(Err(45));
+        return Some(Err(Errno::Enotsup.code()));
     };
     let error = unsafe {
         map_file(
@@ -176,21 +177,21 @@ pub(super) fn unmap(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let address = frame.arguments[0];
     let length = frame.arguments[1];
     if address & PAGE_MASK != 0 || length == 0 {
-        return Some(22); // EINVAL: Darwin requires a non-empty page-aligned range.
+        return Some(Errno::Einval.code()); // Darwin requires a non-empty page-aligned range.
     }
     let Some(length) = length.checked_add(PAGE_MASK).map(|n| n & !PAGE_MASK) else {
-        return Some(12); // ENOMEM: address range overflows.
+        return Some(Errno::Enomem.code()); // address range overflows.
     };
     if address.checked_add(length).is_none() {
-        return Some(12);
+        return Some(Errno::Enomem.code());
     }
     let callback = process.vm_deallocate?;
     let result = unsafe { callback(process.host_context, address, length) };
-    Some(match result {
-        0 => 0,
-        1 => 12, // KERN_INVALID_ADDRESS -> ENOMEM
-        2 => 13, // KERN_PROTECTION_FAILURE -> EACCES
-        _ => 22, // Other Mach failures -> EINVAL
+    Some(match KernReturn::from_raw(result) {
+        Some(KernReturn::Success) => 0,
+        Some(KernReturn::InvalidAddress) => Errno::Enomem.code(),
+        Some(KernReturn::ProtectionFailure) => Errno::Eacces.code(),
+        _ => Errno::Einval.code(), // Other Mach failures -> EINVAL
     })
 }
 

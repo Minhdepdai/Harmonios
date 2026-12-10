@@ -1,3 +1,4 @@
+use super::decoder::PortDisposition;
 use super::message::NDR;
 
 pub struct MigEncoder;
@@ -21,9 +22,14 @@ impl MigEncoder {
         }
     }
 
-    pub fn write_port_descriptor(buf: &mut [u8], offset: usize, port: u32, disposition: u32) {
+    pub fn write_port_descriptor(
+        buf: &mut [u8],
+        offset: usize,
+        port: u32,
+        disposition: PortDisposition,
+    ) {
         Self::write_word(buf, offset, port);
         Self::write_word(buf, offset + 4, 0);
-        Self::write_word(buf, offset + 8, (disposition & 0xff) << 16);
+        Self::write_word(buf, offset + 8, disposition.descriptor_word());
     }
 }

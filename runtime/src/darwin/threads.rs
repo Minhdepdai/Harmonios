@@ -1,4 +1,5 @@
 //! Guest thread state follows the host thread without replacing host TLS.
+use super::abi::KernReturn;
 use super::{Process, TrapFrame};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -136,6 +137,20 @@ impl Objects {
         None
     }
 
+    pub(crate) fn state_for_port(&self, port: u32) -> Option<DynamicThreadState> {
+        if port == 0 {
+            return None;
+        }
+        for (index, slot) in self.ports.iter().enumerate() {
+            let current = slot.load(Ordering::Acquire);
+            if Self::name(current) == port && current & Self::INITIALIZING == 0 {
+                let record = unsafe { *self.records[index].0.get() };
+                return Some(record.state);
+            }
+        }
+        None
+    }
+
     pub(crate) fn publish(&self, port: u32) -> bool {
         self.ports.iter().any(|slot| {
             slot.compare_exchange(
@@ -201,10 +216,10 @@ impl Objects {
                 continue;
             }
             if value & Self::TERMINATED != 0 {
-                return 37; // KERN_TERMINATED
+                return KernReturn::Terminated.code();
             }
             if value & Self::EXECUTING != 0 {
-                return 46; // Running cancellation needs a real runner stop path.
+                return KernReturn::NotSupported.code(); // Running cancellation needs a real runner stop path.
             }
             if slot
                 .compare_exchange(
@@ -216,17 +231,17 @@ impl Objects {
                 .is_ok()
             {
                 let result = process.ports.deallocate(port);
-                if result != 0 {
+                if result != KernReturn::Success.code() {
                     slot.store(value, Ordering::Release);
                     return result;
                 }
                 if !process.ports.has_send(port) {
                     slot.store(0, Ordering::Release);
                 }
-                return 0;
+                return KernReturn::Success.code();
             }
         }
-        15 // KERN_INVALID_NAME
+        KernReturn::InvalidName.code()
     }
 
     fn pop(&self, index: usize, out: *mut DynamicThreadStart) -> bool {

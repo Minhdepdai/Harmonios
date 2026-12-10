@@ -1,17 +1,20 @@
+use crate::darwin::abi::{IdentityPort, KernReturn, MachMsgReturn};
 use crate::darwin::{Process, TrapFrame};
+use crate::mig::decoder::PortDisposition;
 use crate::mig::encoder::MigEncoder;
-use crate::mig::message::{MachMessage, MigReply, MACH_SEND_INVALID_DEST, NDR};
+use crate::mig::ids::{MachVmRoutine, MigSubsystemId};
+use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
 
 pub struct VmSubsystem;
 
 impl MigSubsystem for VmSubsystem {
     fn subsystem_id(&self) -> u32 {
-        4800
+        MigSubsystemId::MachVm.raw()
     }
 
     fn can_handle(&self, id: u32) -> bool {
-        matches!(id, 4807 | 4811 | 4813 | 4829)
+        MachVmRoutine::from_raw(id).is_some()
     }
 
     fn dispatch(
@@ -20,11 +23,11 @@ impl MigSubsystem for VmSubsystem {
         _frame: &TrapFrame,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        if request.remote != 0x103 {
+        if request.remote != IdentityPort::Task.raw() {
             return None;
         }
-        match request.id {
-            4807 => {
+        match MachVmRoutine::from_raw(request.id)? {
+            MachVmRoutine::ReadOverwrite => {
                 if request.size != 56 {
                     return None;
                 }
@@ -32,9 +35,9 @@ impl MigSubsystem for VmSubsystem {
                 let size = request.quad(40)?;
                 let dst = request.quad(48)?;
                 let error = if size == 0 {
-                    0
+                    KernReturn::Success
                 } else if size > 64 * 1024 * 1024 {
-                    1
+                    KernReturn::InvalidAddress
                 } else if let (Some(read), Some(write)) = (process.copy_in, process.copy_out) {
                     let mut buf = vec![0u8; size as usize];
                     let r1 =
@@ -42,26 +45,19 @@ impl MigSubsystem for VmSubsystem {
                     let r2 = if r1 == 0 {
                         unsafe { write(process.host_context, dst, buf.as_ptr(), size as usize) }
                     } else {
-                        1
+                        KernReturn::InvalidAddress.code()
                     };
                     if r1 == 0 && r2 == 0 {
-                        0
+                        KernReturn::Success
                     } else {
-                        1
+                        KernReturn::InvalidAddress
                     }
                 } else {
-                    1
+                    KernReturn::InvalidAddress
                 };
-                let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
-                MigEncoder::write_word(&mut reply, 32, error);
-                Some(MigReply::Buffer {
-                    bytes: reply,
-                    size: 36,
-                    complex: false,
-                })
+                Some(MigReply::kern_return(error))
             }
-            4811 => {
+            MachVmRoutine::Map => {
                 if request.size != 100
                     || !request.is_complex()
                     || request.word(24)? != 1
@@ -70,7 +66,7 @@ impl MigSubsystem for VmSubsystem {
                     return None;
                 }
                 let Some(map) = process.vm_map else {
-                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
                 let mut address = request.quad(48)?;
                 let size = request.quad(56)?;
@@ -92,10 +88,10 @@ impl MigSubsystem for VmSubsystem {
                     )
                 };
                 let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, error);
-                let size = if error == 0 {
-                    reply[36..44].copy_from_slice(&address.to_le_bytes());
+                let size = if error == KernReturn::Success.code() {
+                    MigEncoder::write_quad(&mut reply, 36, address);
                     44
                 } else {
                     36
@@ -106,19 +102,19 @@ impl MigSubsystem for VmSubsystem {
                     complex: false,
                 })
             }
-            4813 => {
+            MachVmRoutine::Remap => {
                 if request.size != 92
                     || !request.is_complex()
                     || request.word(24)? != 1
-                    || request.word(28)? != 0x103
+                    || request.word(28)? != IdentityPort::Task.raw()
                     || request.word(32)? != 0
-                    || request.word(36)? != 19 << 16
+                    || request.word(36)? != PortDisposition::CopySend.descriptor_word()
                     || !request.has_ndr_at(40)
                 {
                     return None;
                 }
                 let Some(remap) = process.vm_remap else {
-                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
                 let mut address = request.quad(48)?;
                 let mut current = 0;
@@ -138,10 +134,10 @@ impl MigSubsystem for VmSubsystem {
                     )
                 };
                 let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, error);
-                let size = if error == 0 {
-                    reply[36..44].copy_from_slice(&address.to_le_bytes());
+                let size = if error == KernReturn::Success.code() {
+                    MigEncoder::write_quad(&mut reply, 36, address);
                     MigEncoder::write_word(&mut reply, 44, current);
                     MigEncoder::write_word(&mut reply, 48, maximum);
                     52
@@ -154,12 +150,12 @@ impl MigSubsystem for VmSubsystem {
                     complex: false,
                 })
             }
-            4829 => {
+            MachVmRoutine::Reallocate => {
                 if request.size != 80 || request.is_complex() || !request.has_ndr_at(24) {
                     return None;
                 }
                 let Some(reallocate) = process.vm_reallocate else {
-                    return Some(MigReply::Status(MACH_SEND_INVALID_DEST));
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
                 };
                 let source = request.quad(32)?;
                 let source_size = request.quad(40)?;
@@ -177,10 +173,10 @@ impl MigSubsystem for VmSubsystem {
                     )
                 };
                 let mut reply = [0u8; 72];
-                reply[24..32].copy_from_slice(&NDR);
+                MigEncoder::write_ndr(&mut reply, 24);
                 MigEncoder::write_word(&mut reply, 32, error);
-                let size = if error == 0 {
-                    reply[36..44].copy_from_slice(&destination.to_le_bytes());
+                let size = if error == KernReturn::Success.code() {
+                    MigEncoder::write_quad(&mut reply, 36, destination);
                     44
                 } else {
                     36
@@ -191,7 +187,6 @@ impl MigSubsystem for VmSubsystem {
                     complex: false,
                 })
             }
-            _ => None,
         }
     }
 }

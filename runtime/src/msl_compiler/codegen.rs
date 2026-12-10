@@ -58,11 +58,33 @@ struct FnBuilder {
     ret_single_field_idx: Option<usize>,
 }
 
-const PARAM_TAG: u32 = 0x4000_0000;
-const LOCAL_CONST_TAG: u32 = 0x8000_0000;
-const INST_TAG: u32 = 0xC000_0000;
-const TAG_MASK: u32 = 0xC000_0000;
-const IDX_MASK: u32 = 0x3FFF_FFFF;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum ValueTag {
+    Module = 0x0000_0000,
+    Param = 0x4000_0000,
+    LocalConst = 0x8000_0000,
+    Inst = 0xC000_0000,
+}
+
+impl ValueTag {
+    const MASK: u32 = 0xC000_0000;
+    const IDX_MASK: u32 = 0x3FFF_FFFF;
+
+    const fn tag(self, idx: u32) -> u32 {
+        (self as u32) | idx
+    }
+
+    const fn decode(raw: u32) -> (Self, u32) {
+        let kind = match raw & Self::MASK {
+            0x4000_0000 => Self::Param,
+            0x8000_0000 => Self::LocalConst,
+            0xC000_0000 => Self::Inst,
+            _ => Self::Module,
+        };
+        (kind, raw & Self::IDX_MASK)
+    }
+}
 
 impl FnBuilder {
     fn new(
@@ -91,17 +113,17 @@ impl FnBuilder {
     }
 
     fn param_val(&self, idx: u32) -> u32 {
-        PARAM_TAG | idx
+        ValueTag::Param.tag(idx)
     }
 
     fn const_val(&mut self, c: AirConst) -> u32 {
         if let Some(&idx) = self.local_const_map.get(&c) {
-            return LOCAL_CONST_TAG | idx;
+            return ValueTag::LocalConst.tag(idx);
         }
         let idx = self.local_consts.len() as u32;
         self.local_consts.push(c.clone());
         self.local_const_map.insert(c, idx);
-        LOCAL_CONST_TAG | idx
+        ValueTag::LocalConst.tag(idx)
     }
 
     fn emit(&mut self, inst: AirInst) -> u32 {
@@ -124,7 +146,7 @@ impl FnBuilder {
         if is_term {
             self.cur_terminated = true;
         }
-        orig_id.map_or(0, |id| INST_TAG | id)
+        orig_id.map_or(0, |id| ValueTag::Inst.tag(id))
     }
 
     fn new_block(&mut self) -> usize {
@@ -184,12 +206,12 @@ impl FnBuilder {
         }
 
         let resolve = |v: u32| -> u32 {
-            match v & TAG_MASK {
-                0 => v, // module-level value (function or global const)
-                PARAM_TAG => param_base + (v & IDX_MASK),
-                LOCAL_CONST_TAG => const_base + (v & IDX_MASK),
-                INST_TAG => inst_remap[(v & IDX_MASK) as usize],
-                _ => v,
+            let (tag, idx) = ValueTag::decode(v);
+            match tag {
+                ValueTag::Module => v, // module-level value (function or global const)
+                ValueTag::Param => param_base + idx,
+                ValueTag::LocalConst => const_base + idx,
+                ValueTag::Inst => inst_remap[idx as usize],
             }
         };
 
@@ -213,21 +235,21 @@ impl FnBuilder {
                     AirInst::BinOp { op, lhs, rhs } => AirInst::BinOp { op, lhs: resolve(lhs), rhs: resolve(rhs) },
                     AirInst::FNeg { val } => AirInst::FNeg { val: resolve(val) },
                     AirInst::Cast { op, val, to_ty } => AirInst::Cast { op, val: resolve(val), to_ty },
-                    AirInst::Alloca { ty, count_ty, count_val, align_log2_plus_1 } => AirInst::Alloca {
+                    AirInst::Alloca { ty, count_ty, count_val, align } => AirInst::Alloca {
                         ty,
                         count_ty,
                         count_val: resolve(count_val),
-                        align_log2_plus_1,
+                        align,
                     },
-                    AirInst::Load { ptr, ty, align_log2_plus_1 } => AirInst::Load {
+                    AirInst::Load { ptr, ty, align } => AirInst::Load {
                         ptr: resolve(ptr),
                         ty,
-                        align_log2_plus_1,
+                        align,
                     },
-                    AirInst::Store { ptr, val, align_log2_plus_1 } => AirInst::Store {
+                    AirInst::Store { ptr, val, align } => AirInst::Store {
                         ptr: resolve(ptr),
                         val: resolve(val),
-                        align_log2_plus_1,
+                        align,
                     },
                     AirInst::Gep { inbounds, src_ty, base, indices } => AirInst::Gep {
                         inbounds,
@@ -354,20 +376,13 @@ impl<'a> Codegen<'a> {
                 let col_ty = self.lower_type(&MslType::Vec(sc.clone(), *rows))?;
                 self.air.ty_array(*cols as u64, col_ty)
             }
-            MslType::Texture2D(_) => self.air.ty_ptr(1),
-            MslType::Sampler => self.air.ty_ptr(2),
+            MslType::Texture2D(_) => self.air.ty_ptr(AddrSpace::Device),
+            MslType::Sampler => self.air.ty_ptr(AddrSpace::Constant),
             MslType::Array(elem, n) => {
                 let e = self.lower_type(elem)?;
                 self.air.ty_array(*n as u64, e)
             }
-            MslType::Ptr(space, _) | MslType::Ref(space, _) => {
-                let sp = match space {
-                    AddrSpace::Thread => 0,
-                    AddrSpace::Device => 1,
-                    AddrSpace::Constant => 2,
-                };
-                self.air.ty_ptr(sp)
-            }
+            MslType::Ptr(space, _) | MslType::Ref(space, _) => self.air.ty_ptr(*space),
             MslType::Struct(name) => {
                 let st = *self
                     .structs
@@ -694,7 +709,7 @@ impl<'a> Codegen<'a> {
         // Phase 3: Now ALL functions & intrinsics are registered! Emit module metadata constants
         // and finalize all function bodies with exact `module_val_base`.
         let i32_ty = self.air.ty_i32();
-        let ptr0_ty = self.air.ty_ptr(0);
+        let ptr0_ty = self.air.ty_ptr(AddrSpace::Thread);
 
         let mut vertex_roots = Vec::new();
         let mut fragment_roots = Vec::new();
@@ -858,12 +873,7 @@ impl<'a> Codegen<'a> {
                     ParamBinding::Buffer { slot, addr_space, pointee } => {
                         let c_slot = self.air.intern_global_const(AirConst::Int(i32_ty, *slot as i64));
                         let mv_slot = self.air.md_value(i32_ty, c_slot);
-                        let sp_num = match addr_space {
-                            AddrSpace::Constant => 2,
-                            AddrSpace::Device => 1,
-                            AddrSpace::Thread => 0,
-                        };
-                        let c_sp = self.air.intern_global_const(AirConst::Int(i32_ty, sp_num));
+                        let c_sp = self.air.intern_global_const(AirConst::Int(i32_ty, addr_space.as_i64()));
                         let mv_sp = self.air.md_value(i32_ty, c_sp);
                         let s_buf = self.air.md_string("air.buffer");
                         let s_read = self.air.md_string("air.read");
@@ -1039,7 +1049,7 @@ impl<'a> Codegen<'a> {
             ty: aty,
             count_ty: i32_ty,
             count_val: c1,
-            align_log2_plus_1: 3, // align 4
+            align: AirAlign::Align4,
         }))
     }
 
@@ -1125,7 +1135,7 @@ impl<'a> Codegen<'a> {
                 Ok(fb.emit(AirInst::Load {
                     ptr,
                     ty: aty,
-                    align_log2_plus_1: 1,
+                    align: AirAlign::Align1,
                 }))
             }
         }
@@ -1206,7 +1216,7 @@ impl<'a> Codegen<'a> {
                 fb.emit(AirInst::Store {
                     ptr,
                     val,
-                    align_log2_plus_1: 1,
+                    align: AirAlign::Align1,
                 });
                 Ok(())
             }
@@ -1670,6 +1680,23 @@ impl<'a> Codegen<'a> {
                 let v = self.emit_expr(fb, inner)?;
                 self.convert_val(fb, v, to_ty)
             }
+            Expr::Bitcast(to_ty, inner) => {
+                let v = self.emit_expr(fb, inner)?;
+                if v.ty == *to_ty {
+                    Ok(v)
+                } else {
+                    let to_aty = self.lower_type(to_ty)?;
+                    let cast = fb.emit(AirInst::Cast {
+                        op: CastOpCode::Bitcast,
+                        val: v.val,
+                        to_ty: to_aty,
+                    });
+                    Ok(TypedVal {
+                        val: cast,
+                        ty: to_ty.clone(),
+                    })
+                }
+            }
             Expr::Member(base, field) => {
                 // Fast path: if base is a buffer/struct lvalue, GEP directly!
                 if let Ok((bptr, bty)) = self.emit_lvalue_ptr(fb, base) {
@@ -1831,6 +1858,36 @@ impl<'a> Codegen<'a> {
             }
             Expr::Call(name, args) => self.emit_call(fb, name, args),
             Expr::MethodCall(recv, method, args) => self.emit_method_call(fb, recv, method, args),
+            Expr::StructLit(st_name, fields) => {
+                let st = *self
+                    .structs
+                    .get(st_name)
+                    .ok_or_else(|| format!("unknown struct '{st_name}'"))?;
+                let target = MslType::Struct(st_name.clone());
+                let aty = self.lower_type(&target)?;
+                let mut acc = fb.const_val(AirConst::Null(aty));
+                for (pos, (fname, fexpr)) in fields.iter().enumerate() {
+                    let (fi, fdecl) = if let Some(name) = fname {
+                        st.fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == *name)
+                            .ok_or_else(|| format!("unknown field '{name}' on struct '{st_name}'"))?
+                    } else {
+                        st.fields
+                            .get(pos)
+                            .map(|f| (pos, f))
+                            .ok_or_else(|| format!("too many initializers for struct '{st_name}'"))?
+                    };
+                    let fv = self.emit_expr_as(fb, fexpr, &fdecl.ty)?;
+                    acc = fb.emit(AirInst::InsertValue {
+                        agg: acc,
+                        val: fv.val,
+                        indices: vec![fi as u32],
+                    });
+                }
+                Ok(TypedVal { val: acc, ty: target })
+            }
             Expr::InitList(_) => Err("untyped initializer list in expression".to_owned()),
         }
     }
@@ -2098,8 +2155,8 @@ impl<'a> Codegen<'a> {
                 }
                 let smp = self.emit_expr(fb, &args[0])?;
                 let uv = self.emit_expr_as(fb, &args[1], &MslType::Vec(ScalarTy::Float, 2))?;
-                let p1 = self.air.ty_ptr(1);
-                let p2 = self.air.ty_ptr(2);
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
+                let p2 = self.air.ty_ptr(AddrSpace::Constant);
                 let f32_ty = self.air.ty_float();
                 let v2f32 = self.air.ty_vec(2, f32_ty);
                 let i1_ty = self.air.ty_i1();
@@ -2137,7 +2194,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     self.const_i32(fb, 0)
                 };
-                let p1 = self.air.ty_ptr(1);
+                let p1 = self.air.ty_ptr(AddrSpace::Device);
                 let i32_ty = self.air.ty_i32();
                 let v2i32 = self.air.ty_vec(2, i32_ty);
                 let (ret_msl, intr_name) = if *elem_sc == ScalarTy::Half {

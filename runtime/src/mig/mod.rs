@@ -1,10 +1,11 @@
 pub mod decoder;
 pub mod encoder;
+pub mod ids;
 pub mod interfaces;
 pub mod message;
 pub mod registry;
 
-pub use decoder::MigDecoder;
+pub use decoder::{MigDecoder, PortDisposition};
 pub use encoder::MigEncoder;
 pub use message::{MachMessage, MigReply, NDR};
 pub use registry::{MigRegistry, MigSubsystem};

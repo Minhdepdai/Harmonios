@@ -6,7 +6,7 @@
 use std::ffi::{c_char, c_void};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-mod abi;
+pub(crate) mod abi;
 mod activity;
 mod csops;
 mod display;
@@ -2362,8 +2362,8 @@ impl Process {
             Syscall::PidForTask => {
                 let target_port = frame.arguments[0] as u32;
                 let out_ptr = frame.arguments[1];
-                if target_port != IdentityPort::Task.as_u64() as u32 {
-                    return self.complete_mach(frame, 5); // KERN_FAILURE
+                if target_port != IdentityPort::Task.raw() {
+                    return self.complete_mach(frame, KernReturn::Failure.as_u64());
                 }
                 if let Some(copy_out) = self.copy_out {
                     let pid_bytes = self.pid.to_le_bytes();
@@ -2372,7 +2372,7 @@ impl Process {
                     };
                     self.complete_mach(frame, u64::from(err))
                 } else {
-                    self.complete_mach(frame, 5)
+                    self.complete_mach(frame, KernReturn::Failure.as_u64())
                 }
             }
             Syscall::TaskDyldProcessInfoNotifyGet => {
@@ -2563,9 +2563,18 @@ impl Process {
             Syscall::KdebugTrace | Syscall::KdebugTrace64 | Syscall::KdebugTraceString => {
                 self.complete_bsd_ok(frame, 0)
             }
+            Syscall::Madvise => {
+                // Only advisory hints MADV_NORMAL(0)..MADV_FREE(5) are safe no-ops;
+                // MADV_FREE_REUSABLE(7)/REUSE(8)/CAN_REUSE(9)/ZERO(11) carry zeroing
+                // semantics that libsystem_malloc relies on, so keep them ENOSYS.
+                if frame.arguments[2] <= 5 {
+                    self.complete_bsd_ok(frame, 0)
+                } else {
+                    self.complete_unsupported(frame, syscall.raw())
+                }
+            }
             Syscall::KdebugTypefilter => self.complete_bsd_errno(frame, Errno::Einval),
             Syscall::Msync
-            | Syscall::Madvise
             | Syscall::Mlock
             | Syscall::Munlock
             | Syscall::Minherit

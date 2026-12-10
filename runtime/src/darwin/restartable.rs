@@ -1,4 +1,5 @@
 //! Restartable regions for the current single-guest-thread process model.
+use super::abi::KernReturn;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub(crate) struct Ranges {
@@ -18,16 +19,16 @@ impl Default for Ranges {
 impl Ranges {
     pub(crate) fn register(&self, bytes: &[u8]) -> u32 {
         if bytes.is_empty() || !bytes.len().is_multiple_of(16) {
-            return 4;
+            return KernReturn::InvalidArgument.code();
         }
         let old = self.count.load(Ordering::Acquire);
         let added = bytes.len() / 16;
         if old == u32::MAX {
-            return 5;
+            return KernReturn::Failure.code();
         }
         let total = added;
         if total > 64 {
-            return 3;
+            return KernReturn::NoSpace.code();
         }
         let mut entries = [[0u64; 2]; 64];
         for (out, raw) in entries[..total].iter_mut().zip(bytes.chunks_exact(16)) {
@@ -39,7 +40,7 @@ impl Ranges {
             let length = entry[1] & 0xffff;
             let recovery = (entry[1] >> 16) & 0xffff;
             let Some(end) = entry[0].checked_add(length) else {
-                return 4;
+                return KernReturn::InvalidArgument.code();
             };
             if length > 0x1000
                 || recovery > 0x1000
@@ -47,26 +48,26 @@ impl Ranges {
                 || entry[0].checked_add(recovery).is_none()
                 || (index + 1 < total && end > entries[index + 1][0])
             {
-                return 4;
+                return KernReturn::InvalidArgument.code();
             }
         }
         // Match a release XNU task: registration is allowed only once.
         if old != 0 {
-            return 46;
+            return KernReturn::NotSupported.code();
         }
         if self
             .count
             .compare_exchange(old, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return 5;
+            return KernReturn::Failure.code();
         }
         for (stored, entry) in self.entries.iter().zip(&entries).take(total) {
             stored[0].store(entry[0], Ordering::Relaxed);
             stored[1].store(entry[1], Ordering::Relaxed);
         }
         self.count.store(total as u32, Ordering::Release);
-        0
+        KernReturn::Success.code()
     }
 
     pub(super) fn resume_pc(&self, pc: u64) -> u64 {
