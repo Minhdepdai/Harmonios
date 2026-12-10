@@ -268,6 +268,8 @@ pub struct Process {
     pub(crate) copy_out: Option<CopyOut>,
     pub(crate) copy_in: Option<CopyIn>,
     pub(crate) shared_region_base: u64,
+    pub(crate) stack_top: u64,
+    pub(crate) stack_size: u64,
     pub(crate) display_width: u32,
     pub(crate) display_height: u32,
     pub(crate) display_scale: f32,
@@ -453,6 +455,8 @@ impl Process {
             copy_out: None,
             copy_in: None,
             shared_region_base: 0,
+            stack_top: 0x1_7000_0000,
+            stack_size: 8 * 1024 * 1024,
             // Host display configuration supplies screen dimensions. Do not
             // impersonate a particular phone when no display was configured.
             display_width: 0,
@@ -1753,7 +1757,7 @@ impl Process {
                 }
                 const RLIM_INFINITY: u64 = 0x7fff_ffff_ffff_ffff;
                 let (cur, max): (u64, u64) = match resource {
-                    3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
+                    3 => (self.stack_size, 64 * 1024 * 1024), // RLIMIT_STACK
                     4 => (0, 0),                              // RLIMIT_CORE
                     8 => (10240, 10240),                      // RLIMIT_NOFILE
                     _ => (RLIM_INFINITY, RLIM_INFINITY),
@@ -2659,6 +2663,24 @@ impl Drop for Process {
 #[no_mangle]
 pub extern "C" fn hm_process_create(pid: u32, parent_pid: u32, thread_id: u64) -> *mut Process {
     Box::into_raw(Box::new(Process::new(pid, parent_pid, thread_id)))
+}
+
+/// # Safety
+/// `process` must be a valid pointer returned by `hm_process_create`.
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_set_main_stack(
+    process: *mut Process,
+    stack_top: u64,
+    stack_size: u64,
+) {
+    if let Some(process) = process.as_mut() {
+        if stack_top != 0 {
+            process.stack_top = stack_top;
+        }
+        if stack_size != 0 {
+            process.stack_size = stack_size;
+        }
+    }
 }
 
 /// # Safety

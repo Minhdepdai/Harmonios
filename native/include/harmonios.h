@@ -38,6 +38,7 @@ typedef struct {
 } HmDynamicThreadStart;
 HmProcess *hm_process_create(uint32_t pid, uint32_t parent_pid, uint64_t thread_id);
 void hm_process_set_executable(HmProcess *process, const char *path, size_t length);
+void hm_process_set_main_stack(HmProcess *process, uint64_t stack_top, uint64_t stack_size);
 void hm_process_set_display(HmProcess *process, uint32_t width, uint32_t height,
     float scale, float native_scale);
 void hm_process_set_display_refresh_rate(HmProcess *process, uint32_t hz);

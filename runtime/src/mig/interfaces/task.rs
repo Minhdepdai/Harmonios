@@ -111,9 +111,35 @@ impl MigSubsystem for TaskSubsystem {
                 if request.size != 40 || !request.has_ndr_at(24) {
                     return None;
                 }
-                let flavor = TaskInfoFlavor::from_raw(request.word(32)?)?;
+                let Some(flavor) = TaskInfoFlavor::from_raw(request.word(32)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                };
                 let count = request.word(36)?;
                 match flavor {
+                    TaskInfoFlavor::TaskBasic64 => {
+                        // TASK_BASIC_INFO_64: 40 bytes (10 natural_t words).
+                        const BASIC64_WORDS: u32 = 10;
+                        const REPLY_SIZE: u32 = 40 + BASIC64_WORDS * 4;
+                        if count < BASIC64_WORDS {
+                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                        }
+                        if (a[6] as u32) < REPLY_SIZE {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut reply = vec![0u8; REPLY_SIZE as usize];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, BASIC64_WORDS);
+                        // suspend_count (4 = 0), virtual_size (8 at 44), resident_size (8 at 52),
+                        // user_time (8 at 60), system_time (8 at 68), policy (4 at 76)
+                        MigEncoder::write_quad(&mut reply, 44, 512 * 1024 * 1024);
+                        MigEncoder::write_quad(&mut reply, 52, 128 * 1024 * 1024);
+                        MigEncoder::write_word(&mut reply, 76, SchedulingPolicy::Timeshare.raw());
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
+                    }
                     TaskInfoFlavor::AuditToken => {
                         const TOKEN_WORDS: u32 = 8;
                         const REPLY_SIZE: u32 = 40 + TOKEN_WORDS * 4;
@@ -166,6 +192,41 @@ impl MigSubsystem for TaskSubsystem {
                         MigEncoder::write_quad(&mut reply, 56, 128 * 1024 * 1024);
                         // user_time (8), system_time (8), policy (4 = POLICY_TIMESHARE), suspend_count (4 = 0)
                         MigEncoder::write_word(&mut reply, 80, SchedulingPolicy::Timeshare.raw());
+                        Some(MigReply::LargeBuffer {
+                            bytes: reply,
+                            complex: false,
+                        })
+                    }
+                    TaskInfoFlavor::TaskVmInfo => {
+                        // TASK_VM_INFO: rev0..rev5 spans 22..96 natural_t words.
+                        const MAX_VM_WORDS: u32 = 96;
+                        let words = count.min(MAX_VM_WORDS);
+                        if words < 8 {
+                            return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                        }
+                        let reply_size = 40 + words * 4;
+                        if (a[6] as u32) < reply_size {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut reply = vec![0u8; reply_size as usize];
+                        MigEncoder::write_ndr(&mut reply, 24);
+                        MigEncoder::write_word(&mut reply, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut reply, 36, words);
+                        // virtual_size (0), region_count (8), page_size (12),
+                        // resident_size (16), resident_size_peak (24)
+                        MigEncoder::write_quad(&mut reply, 40, 512 * 1024 * 1024);
+                        MigEncoder::write_word(&mut reply, 48, 64);
+                        MigEncoder::write_word(&mut reply, 52, 16384);
+                        MigEncoder::write_quad(&mut reply, 56, 128 * 1024 * 1024);
+                        MigEncoder::write_quad(&mut reply, 64, 128 * 1024 * 1024);
+                        if words * 4 >= 168 {
+                            // phys_footprint at struct offset 160
+                            MigEncoder::write_quad(&mut reply, 40 + 160, 128 * 1024 * 1024);
+                        }
+                        if words * 4 >= 232 {
+                            // limit_bytes_remaining at struct offset 224 (2 GiB)
+                            MigEncoder::write_quad(&mut reply, 40 + 224, 2 * 1024 * 1024 * 1024);
+                        }
                         Some(MigReply::LargeBuffer {
                             bytes: reply,
                             complex: false,

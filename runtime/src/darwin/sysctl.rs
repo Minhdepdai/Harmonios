@@ -80,7 +80,6 @@ const GUEST_PAGE_SIZE: i32 = 16384; // iOS ARM64 16 KiB software page size
 const GUEST_MEMSIZE: u64 = 6 * 1024 * 1024 * 1024; // 6 GiB
 const GUEST_PHYSMEM32: u32 = 0x8000_0000; // 2 GiB (standard 32-bit XNU cap)
 const GUEST_TBFREQ: u64 = 24_000_000; // 24 MHz Apple ARM64 timebase
-const GUEST_USRSTACK64: u64 = 0x1_7000_0000;
 
 fn realtime_usecs() -> u64 {
     std::time::SystemTime::now()
@@ -184,7 +183,7 @@ fn emit_value(process: &Process, frame: &TrapFrame, value: SysctlValue) -> Optio
     }
 }
 
-fn lookup_mib(mib: [u32; 2]) -> Option<SysctlValue> {
+fn lookup_mib(process: &Process, mib: [u32; 2]) -> Option<SysctlValue> {
     match mib {
         [CTL_KERN, KERN_OSTYPE] => Some(SysctlValue::Bytes(b"Darwin\0")),
         [CTL_KERN, KERN_OSRELEASE] => Some(SysctlValue::Bytes(b"26.0.0\0")),
@@ -201,7 +200,7 @@ fn lookup_mib(mib: [u32; 2]) -> Option<SysctlValue> {
         [CTL_KERN, KERN_BOOTTIME] => Some(SysctlValue::Timeval(boottime_bytes())),
         [CTL_KERN, KERN_MAXFILESPERPROC] => Some(SysctlValue::Int(10240)),
         [CTL_KERN, KERN_MAXPROCPERUID] => Some(SysctlValue::Int(2048)),
-        [CTL_KERN, KERN_USRSTACK64] => Some(SysctlValue::Uint64(GUEST_USRSTACK64)),
+        [CTL_KERN, KERN_USRSTACK64] => Some(SysctlValue::Uint64(process.stack_top)),
         [CTL_KERN, KERN_OSVERSION] => Some(SysctlValue::Bytes(b"24A335\0")),
 
         [CTL_HW, HW_MACHINE] | [CTL_HW, HW_PRODUCT] => Some(SysctlValue::Bytes(b"iPhone17,1\0")),
@@ -429,7 +428,7 @@ pub(super) fn query(process: &Process, frame: &TrapFrame) -> Option<u32> {
         u32::from_le_bytes(mib_bytes[0..4].try_into().unwrap()),
         u32::from_le_bytes(mib_bytes[4..8].try_into().unwrap()),
     ];
-    if let Some(value) = lookup_mib(mib) {
+    if let Some(value) = lookup_mib(process, mib) {
         return emit_value(process, frame, value);
     }
     // CTL_SYSCTL / CTL_SYSCTL_NAME2OID resolves the name in newp to an integer MIB.
@@ -496,7 +495,7 @@ pub(super) fn query_by_name(process: &Process, frame: &TrapFrame) -> Option<u32>
         }
         NameLookup::Errno(err) => Some(err),
         NameLookup::Oid(oid) => {
-            let value = lookup_mib(oid)?;
+            let value = lookup_mib(process, oid)?;
             emit_value(process, frame, value)
         }
     }

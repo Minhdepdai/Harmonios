@@ -126,6 +126,7 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
         if (!process) result.status = "process-create-failed";
         else {
             hm_process_set_executable(process, executable.c_str(), executable.size());
+            hm_process_set_main_stack(process, reinterpret_cast<uintptr_t>(stack) + stackSize, stackSize);
             ConfigureHostDisplay(process);
             hm_process_set_vm_protect(process, hm_cache_vm_protect, &cache);
             hm_process_set_getentropy(process, hm_guest_getentropy);

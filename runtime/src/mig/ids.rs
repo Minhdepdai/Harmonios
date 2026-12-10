@@ -328,15 +328,19 @@ impl TaskFlavor {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum TaskInfoFlavor {
+    TaskBasic64 = 5,
     AuditToken = 15,
     MachTaskBasic = 20,
+    TaskVmInfo = 22,
 }
 
 impl TaskInfoFlavor {
     pub const fn from_raw(raw: u32) -> Option<Self> {
         Some(match raw {
+            5 => Self::TaskBasic64,
             15 => Self::AuditToken,
             20 => Self::MachTaskBasic,
+            22 => Self::TaskVmInfo,
             _ => return None,
         })
     }
