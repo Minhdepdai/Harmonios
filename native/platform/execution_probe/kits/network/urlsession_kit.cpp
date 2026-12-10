@@ -40,6 +40,7 @@ struct LiveUrlTask {
     int64_t state = 1;               // 0=Running, 1=Suspended, 2=Canceling, 3=Completed
     bool resumed = false;
     bool cancelled = false;
+    bool isDownload = false;
 };
 
 struct PendingHttpResponse {
@@ -83,6 +84,10 @@ struct UrlSessionGuestState {
     void *origDataTaskUrlCb = nullptr;
     void *origUploadTaskReqData = nullptr;
     void *origUploadTaskReqDataCb = nullptr;
+    void *origDownloadTaskReq = nullptr;
+    void *origDownloadTaskReqCb = nullptr;
+    void *origDownloadTaskUrl = nullptr;
+    void *origDownloadTaskUrlCb = nullptr;
 };
 PerGuestState<UrlSessionGuestState> gUrlSessionGuest;
 std::mutex gHttpMutex;
@@ -466,7 +471,8 @@ void RegisterLiveTask(
     void *task,
     void *req,
     void *uploadData,
-    void *completionBlock)
+    void *completionBlock,
+    bool isDownload = false)
 {
     if (!task || !req) return;
     void *urlObj = calls.callObject(req, "URL");
@@ -485,6 +491,7 @@ void RegisterLiveTask(
     live.request = req;
     live.uploadData = uploadData;
     live.completionBlock = CopyGuestBlock(completionBlock);
+    live.isDownload = isDownload;
     RetainGuestObj(calls, live.session);
     RetainGuestObj(calls, live.task);
     RetainGuestObj(calls, live.request);
@@ -720,6 +727,85 @@ void *HookUploadTaskReqDataCb(void *self, void *cmd, void *req, void *bodyData, 
     return task;
 }
 
+void *HookDownloadTaskReq(void *self, void *cmd, void *req)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDownloadTaskReq;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, nullptr, true);
+    }
+    return task;
+}
+
+void *HookDownloadTaskReqCb(void *self, void *cmd, void *req, void *cb)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDownloadTaskReqCb;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, req, cb);
+    if (task && req) {
+        GuestSceneCalls calls;
+        RegisterLiveTask(calls, self, task, req, nullptr, cb, true);
+    }
+    return task;
+}
+
+void *HookDownloadTaskUrl(void *self, void *cmd, void *url)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDownloadTaskUrl;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, url);
+    if (task && url) {
+        GuestSceneCalls calls;
+        void *reqCls = calls.getClass("NSURLRequest");
+        void *req = reqCls ? calls.callObjects(reqCls, "requestWithURL:", url) : nullptr;
+        if (req) RegisterLiveTask(calls, self, task, req, nullptr, nullptr, true);
+    }
+    return task;
+}
+
+void *HookDownloadTaskUrlCb(void *self, void *cmd, void *url, void *cb)
+{
+    GuestX18Guard guard;
+    void *orig = gUrlSessionGuest.current().origDownloadTaskUrlCb;
+    if (!orig) return nullptr;
+    using OrigFn = void *(*)(void *, void *, void *, void *);
+    void *task = reinterpret_cast<OrigFn>(orig)(self, cmd, url, cb);
+    if (task && url) {
+        GuestSceneCalls calls;
+        void *reqCls = calls.getClass("NSURLRequest");
+        void *req = reqCls ? calls.callObjects(reqCls, "requestWithURL:", url) : nullptr;
+        if (req) RegisterLiveTask(calls, self, task, req, nullptr, cb, true);
+    }
+    return task;
+}
+
+void *WriteDownloadTempFileUrl(GuestSceneCalls &calls, uint64_t reqId, void *nsData)
+{
+    if (!nsData) return nullptr;
+    void *fmCls = calls.getClass("NSFileManager");
+    void *fm = fmCls ? calls.callObject(fmCls, "defaultManager") : nullptr;
+    void *tmpDirUrl = (fm && calls.lookup(fm, "temporaryDirectory"))
+        ? calls.callObject(fm, "temporaryDirectory") : nullptr;
+    std::string fname = "hm_dl_" + std::to_string(reqId) + ".tmp";
+    void *nameStr = Utf8ToGuestString(calls, fname.c_str());
+    void *fileUrl = (tmpDirUrl && nameStr)
+        ? calls.callObjects(tmpDirUrl, "URLByAppendingPathComponent:", nameStr) : nullptr;
+    if (!fileUrl) return nullptr;
+    if (void *writeImp = calls.lookup(nsData, "writeToURL:atomically:")) {
+        using WriteFn = bool (*)(void *, void *, void *, bool);
+        reinterpret_cast<WriteFn>(writeImp)(nsData, calls.selector("writeToURL:atomically:"), fileUrl, true);
+    }
+    return fileUrl;
+}
+
 void *MakeGuestNSData(GuestSceneCalls &calls, const std::vector<uint8_t> &bytes)
 {
     void *cls = calls.getClass("NSData");
@@ -862,6 +948,14 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
         "uploadTaskWithRequest:fromData:", reinterpret_cast<void *>(HookUploadTaskReqData));
     gs.origUploadTaskReqDataCb = SwizzleInstanceMethod(calls, sessCls,
         "uploadTaskWithRequest:fromData:completionHandler:", reinterpret_cast<void *>(HookUploadTaskReqDataCb));
+    gs.origDownloadTaskReq = SwizzleInstanceMethod(calls, sessCls,
+        "downloadTaskWithRequest:", reinterpret_cast<void *>(HookDownloadTaskReq));
+    gs.origDownloadTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
+        "downloadTaskWithRequest:completionHandler:", reinterpret_cast<void *>(HookDownloadTaskReqCb));
+    gs.origDownloadTaskUrl = SwizzleInstanceMethod(calls, sessCls,
+        "downloadTaskWithURL:", reinterpret_cast<void *>(HookDownloadTaskUrl));
+    gs.origDownloadTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
+        "downloadTaskWithURL:completionHandler:", reinterpret_cast<void *>(HookDownloadTaskUrlCb));
     gs.installed = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
         "Installed NSURLSession -> HarmonyOS NetworkKit bridge");
@@ -923,31 +1017,54 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
             gTaskStateByPtr[live.task] = 3; // Completed
         }
 
+        void *dlFileUrl = (live.isDownload && resp.errorCode == 0 && nsData)
+            ? WriteDownloadTempFileUrl(calls, resp.requestId, nsData)
+            : nullptr;
+
         if (live.completionBlock) {
             auto *lit = reinterpret_cast<GuestBlockLiteral *>(live.completionBlock);
             const uint64_t fnAddr = hm_pac_strip_instruction(reinterpret_cast<uint64_t>(lit->invoke));
             if (fnAddr) {
                 using CbFn = void (*)(void *, void *, void *, void *);
-                reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, nsData, nsResp, nsErr);
+                reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, live.isDownload ? dlFileUrl : nsData, nsResp, nsErr);
             }
             ReleaseGuestBlock(live.completionBlock);
         } else if (live.session) {
             void *del = calls.callObject(live.session, "delegate");
             if (del) {
                 if (resp.errorCode == 0) {
-                    if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
-                        void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
-                        if (imp) {
-                            using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
-                            reinterpret_cast<RecvRespFn>(imp)(
-                                del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
-                                live.session, live.task, nsResp, &gDispositionBlock);
+                    if (live.isDownload) {
+                        if (!resp.body.empty() &&
+                            GuestRespondsTo(calls, del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:")) {
+                            void *imp = calls.lookup(del, "URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:");
+                            if (imp) {
+                                using ProgFn = void (*)(void *, void *, void *, void *, int64_t, int64_t, int64_t);
+                                const int64_t sz = static_cast<int64_t>(resp.body.size());
+                                reinterpret_cast<ProgFn>(imp)(
+                                    del, calls.selector("URLSession:downloadTask:didWriteData:totalBytesWritten:totalBytesExpectedToWrite:"),
+                                    live.session, live.task, sz, sz, sz);
+                            }
                         }
-                    }
-                    if (nsData && !resp.body.empty() &&
-                        GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveData:")) {
-                        calls.callObjects(del, "URLSession:dataTask:didReceiveData:",
-                            live.session, live.task, nsData);
+                        if (dlFileUrl &&
+                            GuestRespondsTo(calls, del, "URLSession:downloadTask:didFinishDownloadingToURL:")) {
+                            calls.callObjects(del, "URLSession:downloadTask:didFinishDownloadingToURL:",
+                                live.session, live.task, dlFileUrl);
+                        }
+                    } else {
+                        if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
+                            void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
+                            if (imp) {
+                                using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
+                                reinterpret_cast<RecvRespFn>(imp)(
+                                    del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
+                                    live.session, live.task, nsResp, &gDispositionBlock);
+                            }
+                        }
+                        if (nsData && !resp.body.empty() &&
+                            GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveData:")) {
+                            calls.callObjects(del, "URLSession:dataTask:didReceiveData:",
+                                live.session, live.task, nsData);
+                        }
                     }
                     if (GuestRespondsTo(calls, del, "URLSession:task:didCompleteWithError:")) {
                         calls.callObjects(del, "URLSession:task:didCompleteWithError:",

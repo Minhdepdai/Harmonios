@@ -1,3 +1,24 @@
+### 2026-12-10 精简鸿蒙宿主 GUI 主界面入口（MRT-AL10）
+
+在 [Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets) 中新增特性开关 `SHOW_SIMULATOR_ENTRY = false` 与 `SHOW_INSTALL_IPA_ENTRY = false`，暂时隐藏主界面（及 Settings/Logs 顶栏）中的「进入模拟器」与「Install IPA」入口，保留底层实现逻辑待功能完善后重新展示：
+- 编译：`hvigorw assembleHap -p module=harmonios@default -p product=default --no-daemon` 通过（9.69s）。
+- 真机验证（MRT-AL10 `10.0.0.140:37269`）：热装 `harmonios-default-signed.hap` 并启动 `HarmoniosAbility`，截屏确认主界面顶部仅保留标题与已安装应用列表，两个未完善入口已隐藏。
+
+### 2026-12-10 跑通 Sileo 2.5.1 与 NewTerm 3.0b1：补齐 `NSURLSessionDownloadTask`、`_UIAppearance -tintColor` 与 `/var/jb` 可写目录（MRT-AL10）
+
+在 MRT-AL10（`10.0.0.140:37269`，宿主包名 `fun.oboard.harmonios`）安装并真机验收官方 **NewTerm 3.0b1**（`guest_newterm_6e9e2ebb`）与 **Sileo 2.5.1**（`guest_sileo_8350fc37`，将 Procursus 官方 `libzstd.1.dylib`/`liblzma.5.dylib`/`libiosexec.1.dylib` 打包为自包含 `artifacts/sileo/Sileo-2.5.1-standalone.ipa`）：
+1. **修复 Sileo 2.5.1 启动 `SIGTRAP(5) at app+0xb6838`（`foundation_kit.cpp`）**：
+   - Sileo 解析 Featured 页面时对 `UINavigationBar.appearance().tintColor!` 做强制解包，在 iOS 26/27 下 `_UIAppearance` 代理默认返回 `nil`。在 `foundation_kit.cpp` 为 `_UIAppearance -tintColor` 增加按 Guest 隔离的 Hook，原实现返回 `nil` 时回退至 `[UIColor systemTealColor]`/`systemBlueColor`，消除启动崩溃。
+2. **补齐 `NSURLSessionDownloadTask` 桥接（`urlsession_kit.cpp`）**：
+   - 新增 `downloadTaskWithRequest:`、`downloadTaskWithRequest:completionHandler:`、`downloadTaskWithURL:`、`downloadTaskWithURL:completionHandler:` 桥接，将下载内容落盘至 `NSFileManager.temporaryDirectory` 临时文件并回调 `completionHandler(fileURL, response, error)` 或 `URLSession:downloadTask:didWriteData:...` / `didFinishDownloadingToURL:` / `didCompleteWithError:`。
+   - 修复 Sileo 刷新软件源时因 `downloadTask` 落回无 `mDNSResponder` 的原生 CFNetwork 导致 `A server with the specified hostname could not be found` 的问题；实测成功拉取 Chariz/Havoc 的 `Release` 与 `Packages.zst`（171 KB）并经内嵌 `libzstd.1.dylib` 解压解析出 182+ 真实软件包。
+3. **映射可写 rootless `/var/jb` 目录与 APT/dpkg 布局（`guest_files.cpp`、`runtime/src/darwin/files.rs`）**：
+   - 将 `/var/jb`、`/private/var/jb` 纳入客态可写 `dataRoot` 映射并预建 `etc/apt/sources.list.d`、`etc/apt/sileo.list.d`、`var/lib/apt/sileolists`、`var/lib/dpkg/status` 及 `.procursus_strapped` 标记，消除 Sileo 添加软件源时的 `NSCocoaErrorDomain error 513`。
+4. **真机与回归验收**：
+   - **NewTerm 3.0b1**：冷启动直接进入高仿 iOS PTY 终端（`Last login: ... on ttys000`、`iPhone:~ mobile%`），支持新建多标签页、系统键盘输入与 Settings（Font/Theme）页面，零崩溃（注：新建第 2 标签页在键盘动画期间偶发窄列换行待后续跟进）。
+   - **Sileo 2.5.1**：`Download Analytics` 引导页、Featured（实时拉取 `featuredpage.getsileo.app` 横幅与图标）、New、Sources（添加 Chariz/Havoc 源无 `error 513`、拉取并解压 182+ 包）、Packages、Search、包详情 Depiction（`Details`/`Changelog`）与 Settings（Theme/Tint/Icons）均正常交互渲染，零崩溃（注：实际安装 `.deb` 仍受限于无越狱 rootfs 下的 `/var/jb/usr/bin/apt-get` 外部二进制）。
+   - 回归测试：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer` **394 passed, 0 failed**；`RUSTC_WRAPPER="" python3 tools/run_renderer_checks.py` **3/3 passed**。
+
 ### 2026-12-10 加固同进程多 Guest（线程伪装进程）隔离：OpenGLES 归属、全量 Kit `PerGuestState<T>` 与跨 Guest 事件队列隔离（MRT-AL10）
 
 修复在共享宿主进程 `fun.oboard.harmonios` 内先打开 Candy Crush Saga 再打开 UTM SE 时，UTM SE 误呈现 Candy Crush 画面/splash 且两个 Guest 相互污染导致 `SIGSEGV(11) at cache+0x413a1c` 的多 Guest 隔离缺陷：

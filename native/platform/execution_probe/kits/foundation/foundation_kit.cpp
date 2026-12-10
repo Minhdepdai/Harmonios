@@ -26,6 +26,8 @@ struct FoundationGuestState {
     bool attInstalled = false;
     bool ctCarrierInstalled = false;
     bool numberFormatterInstalled = false;
+    bool appearanceTintInstalled = false;
+    void *origAppearanceTintColor = nullptr;
     void *origNumberFromString = nullptr;
     void *stubCtCarrier = nullptr;
     void *origContentsOfDirAtUrl = nullptr;
@@ -53,6 +55,22 @@ struct FoundationGuestState {
 };
 
 PerGuestState<FoundationGuestState> gFoundationGuest;
+
+void *HookAppearanceTintColor(void *self, void *sel)
+{
+    GuestX18Guard guard;
+    if (void *orig = gFoundationGuest.current().origAppearanceTintColor) {
+        using OrigFn = void *(*)(void *, void *);
+        SyncCurrentGuestX18();
+        if (void *res = reinterpret_cast<OrigFn>(orig)(self, sel)) return res;
+    }
+    GuestSceneCalls calls;
+    if (void *colorCls = calls.getClass("UIColor")) {
+        if (void *c = calls.callObject(colorCls, "systemTealColor")) return c;
+        if (void *c = calls.callObject(colorCls, "systemBlueColor")) return c;
+    }
+    return nullptr;
+}
 
 void *HookNumberFormatterNumberFromString(void *self, void *sel, void *strObj)
 {
@@ -1091,6 +1109,24 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             fg.origNumberFromString = SwizzleInstanceMethod(calls, nfCls, "numberFromString:",
                 reinterpret_cast<void *>(HookNumberFormatterNumberFromString));
             fg.numberFormatterInstalled = true;
+            ++installed;
+        }
+    }
+    if (!fg.appearanceTintInstalled) {
+        if (void *appCls = calls.getClass("_UIAppearance")) {
+            void *orig = SwizzleInstanceMethod(calls, appCls, "tintColor",
+                reinterpret_cast<void *>(HookAppearanceTintColor));
+            if (orig) {
+                fg.origAppearanceTintColor = orig;
+            } else {
+                using AddMethodFn = bool (*)(void *, void *, void *, const char *);
+                if (auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"))) {
+                    SyncCurrentGuestX18();
+                    addMethod(appCls, calls.selector("tintColor"),
+                        reinterpret_cast<void *>(HookAppearanceTintColor), "@@:");
+                }
+            }
+            fg.appearanceTintInstalled = true;
             ++installed;
         }
     }

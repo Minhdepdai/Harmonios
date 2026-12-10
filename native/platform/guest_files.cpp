@@ -71,6 +71,8 @@ constexpr std::string_view kMobileHomes[] = {
     "/HarmoniosData",
     "/var/mobile",
     "/private/var/mobile",
+    "/var/jb",
+    "/private/var/jb",
 };
 
 const char *DataRelative(const HmCacheImage *image, const char *path)
@@ -158,6 +160,31 @@ void EnsureSyntheticSystemResources(const HmCacheImage *image)
     mkdir(ffDir.c_str(), 0755);
     mkdir(ffDomainDir.c_str(), 0755);
     mkdir(cmDir.c_str(), 0755);
+
+    // Pre-create writable rootless APT/dpkg hierarchy for package managers (e.g. Sileo).
+    const char *const jbDirs[] = {
+        "/etc", "/etc/apt", "/etc/apt/sources.list.d", "/etc/apt/sileo.list.d", "/etc/apt/apt.conf.d",
+        "/var", "/var/lib", "/var/lib/apt", "/var/lib/apt/lists", "/var/lib/apt/lists/partial",
+        "/var/lib/apt/sileolists",
+        "/var/lib/dpkg", "/var/lib/dpkg/info",
+        "/var/cache", "/var/cache/apt", "/var/cache/apt/archives", "/var/cache/apt/archives/partial",
+    };
+    for (const char *rel : jbDirs) {
+        mkdir((image->dataRoot + rel).c_str(), 0755);
+    }
+    const char *const jbMarkerFiles[] = {
+        "/var/lib/dpkg/status",
+        "/.procursus_strapped",
+    };
+    for (const char *rel : jbMarkerFiles) {
+        const std::string p = image->dataRoot + rel;
+        struct stat st {};
+        if (stat(p.c_str(), &st) != 0) {
+            if (int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644); fd >= 0) {
+                close(fd);
+            }
+        }
+    }
 
     const char *solBool = image->liquidGlassEnabled ? "<true/>" : "<false/>";
     std::string swiftuiFf =

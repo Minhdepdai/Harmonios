@@ -268,6 +268,8 @@ pub(super) fn getattrlist(process: &Process, frame: &TrapFrame) -> Option<u32> {
         crate::bootstrap::GUEST_DATA_HOME.as_bytes(),
         b"/var/mobile",
         b"/private/var/mobile",
+        b"/var/jb",
+        b"/private/var/jb",
     ]
     .iter()
     .any(|prefix| {
