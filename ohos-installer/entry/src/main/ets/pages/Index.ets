@@ -940,36 +940,50 @@ struct Index {
       if (this.snapshot && this.snapshot.runtimeUpdateAvailable) {
         Column({ space: 10 }) {
           Row({ space: 8 }) {
-            SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-              .fontSize(16)
-              .fontColor([$r('sys.color.ohos_id_color_emphasize')])
+            SymbolGlyph($r('sys.symbol.arrow_up_circle_fill'))
+              .fontSize(18)
+              .fontColor(['#16A34A'])
             Text('发现新版果易通与运行环境')
               .fontSize(15)
               .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-            Blank()
+              .fontColor('#166534')
+              .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row() {
+            Text(`vCode ${this.snapshot.device.versionCode} → ${this.snapshot.bundledVersionCode}`)
+              .fontSize(11.5)
+              .fontWeight(FontWeight.Medium)
+              .fontFamily('monospace')
+              .fontColor('#15803D')
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .backgroundColor('#2216A34A')
+              .borderRadius(6)
           }
           .width('100%')
 
-          Text(`当前安装器包含新版果易通与运行环境（设备 ${this.snapshot.device.versionCode} → 内置 ${this.snapshot.bundledVersionCode}），点击一键更新并保留已安装的应用与数据。`)
+          Text('当前安装器内置新版运行环境，点击一键更新并保留已安装的应用与数据。')
             .fontSize(12.5)
             .lineHeight(18)
-            .fontColor($r('app.color.text_secondary'))
+            .fontColor('#166534')
             .width('100%')
 
           Button('立即更新果易通与运行环境')
             .width('100%')
             .height(42)
             .borderRadius(12)
-            .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+            .backgroundColor('#16A34A')
+            .fontColor('#FFFFFF')
             .enabled(this.snapshot.device.connected && this.snapshot.signingReady && !this.snapshot.job.running)
             .onClick(() => this.onUpdateRuntime())
         }
         .width('100%')
         .padding(16)
-        .backgroundColor('#122563EB')
+        .backgroundColor('#1416A34A')
         .borderRadius(16)
-        .border({ width: 1, color: '#402563EB' })
+        .border({ width: 1, color: '#4516A34A' })
       }
 
       Column({ space: 10 }) {

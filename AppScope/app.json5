@@ -2,7 +2,7 @@
   "app": {
     "bundleName": "fun.oboard.harmonios",
     "vendor": "example",
-    "versionCode": 1000041,
+    "versionCode": 1000042,
     "versionName": "1.0.0",
     "buildVersion": "1",
     "icon": "$media:layered_image",

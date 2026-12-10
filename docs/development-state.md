@@ -13,6 +13,11 @@
    - [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh)：同步 `harmonios-unsigned.hap` 模板时自动剥离开发态残留的 `resources/rawfile/{target,sysroot,probes}/`、`libs/x86_64/` 与 `ets/sourceMaps.map`（`17.72 MB → 1.70 MB`）；并将最终未签名 HAP 内的 `resources/rawfile/templates/*` 与原生 `.so` 改为 Deflate level-9 压缩（保留 `resources.index` / `.abc` / `.png` 为 `Stored`）。
    - [Cargo.toml](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/Cargo.toml) / [CMakeLists.txt](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/cpp/CMakeLists.txt) / [module.json5](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/module.json5)：启用 Rust `opt-level = "z"` + `lto = "thin"` + `strip = "symbols"` + `panic = "abort"`（同时为 `aea-tools`/`aes`/`sha2` 保留 `opt-level = 3` 保障解密性能）、链接 `-Wl,--gc-sections -Wl,--strip-all` 及 `compressNativeLibs: true`。
    - 真机实测（MRT-AL10）：`Harmonios-Installer-ohos-unsigned.hap` 与 `signed.hap` 均降至 **21 MB**，热装与启动自动连机进入 Step 4 验证正常。
+4. **打包时按 runtime 内容哈希自动递增 `vCode` 并以绿色卡片按 `vCode` 提示更新**：
+   - [package_installer.sh](file:///Users/oboard/Development/Harmonios/ohos-installer/scripts/package_installer.sh)：计算内置 `harmonios-unsigned.hap` + `hmruntime-unsigned.hsp` 的确定性 SHA-256（归零 `module.json` 与 `pack.info` 中的 `versionCode` 后哈希），与 [runtime-version.json](file:///Users/oboard/Development/Harmonios/ohos-installer/runtime-version.json) 对比；哈希变化时自动递增 [app.json5](file:///Users/oboard/Development/Harmonios/AppScope/app.json5) 的 `versionCode` 并将其回写至全部 4 个内置模板的 `module.json` 与 `pack.info`；哈希未变化时保持 `vCode` 幂等不变。
+   - [engine.rs](file:///Users/oboard/Development/Harmonios/ohos-installer/rust/src/engine.rs)：将 `runtime_update_available` 收敛为严格按 `vCode` 判定（`device.version_code > 0 && bundled_version_code > device.version_code`）；`update_runtime_inner` 在 `vCode` 升级需同步刷新 `ioscache` 时走原子多模块 `hdc install -r`。
+   - [Index.ets](file:///Users/oboard/Development/Harmonios/ohos-installer/entry/src/main/ets/pages/Index.ets)：Step 4 运行环境更新提示改为绿色卡片（`#1416A34A` 背景、`#4516A34A` 边框、`#16A34A` 按钮），图标改用 `sys.symbol.arrow_up_circle_fill`，`vCode <device> → <bundled>` 独立成绿色胶囊行避免窄屏溢出。
+   - 真机实测（MRT-AL10）：同 `vCode`（`1000041 == 1000041`）不弹出更新卡片；模拟哈希变化触发 `1000041 → 1000042` 自动递增并二跑保持 `1000042` 幂等不变，真机截图验证绿色卡片图标与胶囊排版无溢出。
 
 ### 2026-12-10 纯 Rust ELF 生成器补齐内嵌 Frameworks/dylibs 打包（MRT-AL10）
 

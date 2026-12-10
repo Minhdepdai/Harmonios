@@ -95,19 +95,28 @@ copy_first "ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/.cache/templates/ioscache-shell-unsigned.hsp" \
   "$ROOT_DIR/tools/installer/dist/macos/Harmonios Installer.app/Contents/Resources/templates/ioscache-shell-unsigned.hsp"
 
-# Strip leaked dev target/sysroot/x86_64/sourceMaps from bundled harmonios-unsigned.hap
-python3 - "$TMPL_DST/harmonios-unsigned.hap" <<'PY'
-import sys, zipfile, os
-path = sys.argv[1]
-tmp = path + ".slim"
+# Strip leaked dev target/sysroot/x86_64/sourceMaps from bundled harmonios-unsigned.hap,
+# then auto-bump AppScope/app.json5 versionCode whenever runtime payload hash changes,
+# and stamp the authoritative versionCode into all 4 bundled templates.
+python3 - "$ROOT_DIR/AppScope/app.json5" "$INST_DIR/runtime-version.json" "$TMPL_DST" <<'PY'
+import sys, zipfile, os, json, re, hashlib
+
+app_json5_path, state_path, tmpl_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+harmonios_hap = os.path.join(tmpl_dir, "harmonios-unsigned.hap")
+hmruntime_hsp = os.path.join(tmpl_dir, "hmruntime-unsigned.hsp")
+guest_hap = os.path.join(tmpl_dir, "guest-shell-unsigned.hap")
+ioscache_hsp = os.path.join(tmpl_dir, "ioscache-shell-unsigned.hsp")
+
+# 1. Slim harmonios-unsigned.hap
 drop_prefixes = (
     "resources/rawfile/target/",
     "resources/rawfile/sysroot/",
     "resources/rawfile/probes/",
     "libs/x86_64/",
 )
-before = os.path.getsize(path)
-with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
+tmp = harmonios_hap + ".slim"
+before = os.path.getsize(harmonios_hap)
+with zipfile.ZipFile(harmonios_hap, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
     for info in zin.infolist():
         name = info.filename
         if info.is_dir():
@@ -117,9 +126,103 @@ with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(tmp, "w") as zout:
         raw = zin.read(name)
         method = zipfile.ZIP_STORED if (name.endswith(".so") or name.endswith(".abc") or name == "resources.index") else zipfile.ZIP_DEFLATED
         zout.writestr(name, raw, compress_type=method)
-os.replace(tmp, path)
-after = os.path.getsize(path)
+os.replace(tmp, harmonios_hap)
+after = os.path.getsize(harmonios_hap)
 print(f"    slimmed harmonios-unsigned.hap: {before/1048576:.2f} MB -> {after/1048576:.2f} MB")
+
+# 2. Compute deterministic content hash of harmonios + hmruntime (ignoring versionCode fields)
+def normalized_zip_hash(h, label, zpath):
+    h.update(label.encode())
+    with zipfile.ZipFile(zpath, "r") as z:
+        for name in sorted(z.namelist()):
+            if name.endswith("/"):
+                continue
+            raw = z.read(name)
+            if name == "module.json":
+                obj = json.loads(raw)
+                if isinstance(obj.get("app"), dict):
+                    obj["app"]["versionCode"] = 0
+                raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+            elif name == "pack.info":
+                obj = json.loads(raw)
+                if isinstance(obj.get("summary"), dict) and isinstance(obj["summary"].get("app"), dict):
+                    if isinstance(obj["summary"]["app"].get("version"), dict):
+                        obj["summary"]["app"]["version"]["code"] = 0
+                raw = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+            h.update(name.encode())
+            h.update(hashlib.sha256(raw).digest())
+
+h = hashlib.sha256()
+normalized_zip_hash(h, "harmonios", harmonios_hap)
+normalized_zip_hash(h, "hmruntime", hmruntime_hsp)
+runtime_hash = h.hexdigest()
+
+# 3. Read current versionCode from AppScope/app.json5 and compare with saved runtimeHash
+app_text = open(app_json5_path, "r", encoding="utf-8").read()
+m = re.search(r'("versionCode"\s*:\s*)(\d+)', app_text)
+if not m:
+    raise SystemExit(f"ERROR: versionCode not found in {app_json5_path}")
+vcode = int(m.group(2))
+
+prev_hash = ""
+if os.path.isfile(state_path):
+    try:
+        prev_hash = json.load(open(state_path, "r", encoding="utf-8")).get("runtimeHash", "")
+    except Exception:
+        prev_hash = ""
+
+if prev_hash and prev_hash != runtime_hash:
+    vcode += 1
+    new_text = app_text[:m.start(2)] + str(vcode) + app_text[m.end(2):]
+    open(app_json5_path, "w", encoding="utf-8").write(new_text)
+    print(f"    runtime hash changed ({prev_hash[:12]} -> {runtime_hash[:12]}), bumped vCode -> {vcode}")
+elif not prev_hash:
+    # First time recording state: bump +1 if device/previous build already used this vCode?
+    # Keep current vCode on initial baseline capture unless hash changes subsequently.
+    print(f"    recorded initial runtime hash {runtime_hash[:12]} at vCode {vcode}")
+else:
+    print(f"    runtime hash unchanged ({runtime_hash[:12]}), keeping vCode {vcode}")
+
+with open(state_path, "w", encoding="utf-8") as sf:
+    json.dump({"runtimeHash": runtime_hash, "versionCode": vcode}, sf, indent=2)
+    sf.write("\n")
+
+# 4. Stamp authoritative versionCode into module.json & pack.info of all 4 templates
+def stamp_vcode(zpath, vc):
+    if not os.path.isfile(zpath):
+        return
+    with zipfile.ZipFile(zpath, "r") as zin:
+        need_patch = False
+        if "module.json" in zin.namelist():
+            mj = json.loads(zin.read("module.json"))
+            if mj.get("app", {}).get("versionCode") != vc:
+                need_patch = True
+        if not need_patch:
+            return
+        tmp_z = zpath + ".vc"
+        with zipfile.ZipFile(tmp_z, "w") as zout:
+            for info in zin.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                raw = zin.read(name)
+                if name == "module.json":
+                    obj = json.loads(raw)
+                    if isinstance(obj.get("app"), dict):
+                        obj["app"]["versionCode"] = vc
+                    raw = json.dumps(obj, separators=(",", ":")).encode()
+                elif name == "pack.info":
+                    obj = json.loads(raw)
+                    if isinstance(obj.get("summary"), dict) and isinstance(obj["summary"].get("app"), dict):
+                        if isinstance(obj["summary"]["app"].get("version"), dict):
+                            obj["summary"]["app"]["version"]["code"] = vc
+                    raw = json.dumps(obj, separators=(",", ":")).encode()
+                zout.writestr(name, raw, compress_type=info.compress_type)
+    os.replace(tmp_z, zpath)
+    print(f"    stamped vCode {vc} -> {os.path.basename(zpath)}")
+
+for zp in (harmonios_hap, hmruntime_hsp, guest_hap, ioscache_hsp):
+    stamp_vcode(zp, vcode)
 PY
 
 echo "==> [2/4] Cross-compiling harmonios-ohos-installer (aarch64-unknown-linux-ohos)..."

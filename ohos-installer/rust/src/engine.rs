@@ -447,18 +447,13 @@ impl OhosInstallerEngine {
             && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
             && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
             && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
-        let (bundled_version_code, bundled_fp) = self.bundled_runtime_info();
-        let installed_fp = self
-            .persisted
-            .lock()
-            .map(|p| p.installed_runtime_fingerprint.clone())
-            .unwrap_or_default();
+        let (bundled_version_code, _bundled_fp) = self.bundled_runtime_info();
         let runtime_update_available = templates_ready
             && device.has_launcher
             && device.has_runtime
             && device.has_ioscache
-            && ((device.version_code > 0 && bundled_version_code > device.version_code)
-                || (!bundled_fp.is_empty() && installed_fp != bundled_fp));
+            && device.version_code > 0
+            && bundled_version_code > device.version_code;
 
         let job = self
             .job
@@ -735,13 +730,32 @@ impl OhosInstallerEngine {
         install_queue.push((75, "hmruntime.hsp", runtime_signed));
         install_queue.push((90, "harmonios.hap", entry_signed));
 
-        for (pct, label, path) in install_queue {
-            self.set_progress(pct, format!("正在更新 {label}..."));
-            let pstr = path.to_string_lossy().to_string();
-            let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
-            self.push_log(format!("install {label}: {}", out.trim()));
+        if need_ioscache {
+            // Atomic multi-module install so HarmonyOS upgrades versionCode across
+            // ioscache + hmruntime + harmonios in a single `bm install` transaction.
+            self.set_progress(75, "正在同步更新系统缓存、运行环境与果易通...");
+            let path_strs: Vec<String> = install_queue
+                .iter()
+                .map(|(_, _, p)| p.to_string_lossy().to_string())
+                .collect();
+            let mut args: Vec<&str> = vec!["install", "-r"];
+            for s in &path_strs {
+                args.push(s.as_str());
+            }
+            let out = self.run_hdc(Some(&dev.addr), &args)?;
+            self.push_log(format!("install bundle update: {}", out.trim()));
             if !out.to_ascii_lowercase().contains("install bundle successfully") {
-                return Err(format!("更新 {label} 失败: {}", out.trim()));
+                return Err(format!("更新运行环境失败: {}", out.trim()));
+            }
+        } else {
+            for (pct, label, path) in install_queue {
+                self.set_progress(pct, format!("正在更新 {label}..."));
+                let pstr = path.to_string_lossy().to_string();
+                let out = self.run_hdc(Some(&dev.addr), &["install", "-r", &pstr])?;
+                self.push_log(format!("install {label}: {}", out.trim()));
+                if !out.to_ascii_lowercase().contains("install bundle successfully") {
+                    return Err(format!("更新 {label} 失败: {}", out.trim()));
+                }
             }
         }
 
