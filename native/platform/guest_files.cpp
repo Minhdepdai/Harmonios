@@ -365,6 +365,40 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
         constexpr std::string_view kMetalFwPrefix = "/System/Library/Frameworks/Metal.framework";
         const std::string_view gv(guest);
+        if (gv == "/etc" || gv == "/etc/" || gv == "/private/etc" || gv == "/private/etc/" ||
+                gv == "/etc/passwd" || gv == "/private/etc/passwd" ||
+                gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd" ||
+                gv == "/etc/group" || gv == "/private/etc/group") {
+            EnsureSyntheticSystemResources(image);
+            const std::string etcDir = image->dataRoot + "/.hm_sys/etc";
+            (void)mkdir(etcDir.c_str(), 0755);
+            WriteSyntheticFileIfChanged(etcDir + "/passwd",
+                "root:*:0:0:System Administrator:/var/root:/bin/sh\n"
+                "mobile:*:501:501:Mobile User:/var/mobile:/bin/sh\n"
+                "mobile:*:2000:2000:Mobile User:/var/mobile:/bin/sh\n"
+                "nobody:*:-2:-2:Unprivileged User:/var/empty:/usr/bin/false\n");
+            WriteSyntheticFileIfChanged(etcDir + "/master.passwd",
+                "root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n"
+                "mobile:*:501:501::0:0:Mobile User:/var/mobile:/bin/sh\n"
+                "mobile:*:2000:2000::0:0:Mobile User:/var/mobile:/bin/sh\n"
+                "nobody:*:-2:-2::0:0:Unprivileged User:/var/empty:/usr/bin/false\n");
+            WriteSyntheticFileIfChanged(etcDir + "/group",
+                "wheel:*:0:root\n"
+                "staff:*:20:root,mobile\n"
+                "mobile:*:501:mobile\n"
+                "mobile:*:2000:mobile\n"
+                "nobody:*:-2:\n");
+            if (gv == "/etc/passwd" || gv == "/private/etc/passwd") {
+                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/passwd", flags, descriptor);
+            }
+            if (gv == "/etc/master.passwd" || gv == "/private/etc/master.passwd") {
+                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/master.passwd", flags, descriptor);
+            }
+            if (gv == "/etc/group" || gv == "/private/etc/group") {
+                return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc/group", flags, descriptor);
+            }
+            return OpenBelow(image->dataRoot.c_str(), ".hm_sys/etc", flags, descriptor);
+        }
         if (gv == "/var" || gv == "/var/" || gv == "/private" || gv == "/private/" ||
                 gv == "/private/var" || gv == "/private/var/") {
             EnsureSyntheticSystemResources(image);

@@ -9,7 +9,10 @@ use super::{Process, TrapFrame};
 
 const EFAULT: u32 = 14;
 const ERANGE: u32 = 34;
+const SANDBOX_CHECK_PID: u64 = 0;
+const SANDBOX_RELEASE_EXTENSION: u64 = 3;
 const GET_CONTAINER_PATH: u64 = 4;
+const SANDBOX_CHECK_AUDIT_TOKEN: u64 = 7;
 const GET_CONTAINER_EXPECTED: u64 = 67;
 const AMFI_CHECK_DYLD_POLICY_SELF: u64 = 90;
 // AMFI_DYLD_OUTPUT_ALLOW_AT_PATH (0x1) | AMFI_DYLD_OUTPUT_ALLOW_FALLBACK_PATHS (0x8)
@@ -82,7 +85,7 @@ fn get_container_path(process: &Process, arguments: u64) -> u32 {
     let storage_class = read_u64(&values, 8);
     let output = read_u64(&values, 16);
     let output_size = read_u64(&values, 24);
-    if pid != i64::from(process.pid) || storage_class != 0 {
+    if (pid != 0 && pid != i64::from(process.pid)) || storage_class != 0 {
         return 22;
     }
     let mut data_home = [0u8; crate::bootstrap::GUEST_DATA_HOME.len() + 1];
@@ -132,10 +135,26 @@ fn amfi_check_dyld_policy(process: &Process, policy_ptr: u64, arguments: u64) ->
     Some(0)
 }
 
+fn is_sandbox_policy(process: &Process, policy_ptr: u64) -> bool {
+    let Some(copy_in) = process.copy_in else {
+        return false;
+    };
+    let mut policy = [0u8; 8];
+    policy_ptr != 0
+        && unsafe { copy_in(process.host_context, policy_ptr, policy.as_mut_ptr(), policy.len()) }
+            == 0
+        && &policy == b"Sandbox\0"
+}
+
 /// Dispatch the audited `sandbox_ms` operations. `None` identifies an
 /// unsupported operation; the caller maps that to Darwin ENOSYS.
 pub(super) fn sandbox_ms(process: &Process, frame: &TrapFrame) -> Option<u32> {
     match frame.arguments[1] {
+        SANDBOX_CHECK_PID | SANDBOX_CHECK_AUDIT_TOKEN | SANDBOX_RELEASE_EXTENSION
+            if is_sandbox_policy(process, frame.arguments[0]) =>
+        {
+            Some(0)
+        }
         GET_CONTAINER_PATH => Some(get_container_path(process, frame.arguments[2])),
         GET_CONTAINER_EXPECTED => Some(get_container_expected(process, frame.arguments[2])),
         AMFI_CHECK_DYLD_POLICY_SELF => {

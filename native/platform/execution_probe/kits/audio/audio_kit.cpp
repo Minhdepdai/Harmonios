@@ -338,6 +338,11 @@ void *HookAudioRouteEmptyArray(void *, void *)
     return CreateGuestEmptyArray(calls);
 }
 
+void *HookAudioStubInit(void *self, void *)
+{
+    return self;
+}
+
 void *EnsureStubAudioRoute(GuestSceneCalls &calls)
 {
     auto &ag = gAudioGuest.current();
@@ -351,8 +356,11 @@ void *EnsureStubAudioRoute(GuestSceneCalls &calls)
         const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
         const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
         if (!allocCls || !addMethod || !regCls) return nullptr;
-        cls = allocCls(calls.getClass("NSObject"), "HMStubAudioSessionRoute", 0);
+        void *routeSuper = calls.getClass("AVAudioSessionRouteDescription");
+        if (!routeSuper) routeSuper = calls.getClass("NSObject");
+        cls = allocCls(routeSuper, "HMStubAudioSessionRoute", 0);
         if (!cls) return nullptr;
+        addMethod(cls, calls.selector("init"), reinterpret_cast<void *>(&HookAudioStubInit), "@@:");
         addMethod(cls, calls.selector("inputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
         addMethod(cls, calls.selector("outputs"), reinterpret_cast<void *>(&HookAudioRouteEmptyArray), "@@:");
         regCls(cls);
@@ -413,8 +421,11 @@ void *HookAudioSessionSharedInstance(void *, void *)
         const auto addMethod = reinterpret_cast<AddMethodFn>(GuestObjcRuntimeSymbol("_class_addMethod"));
         const auto regCls = reinterpret_cast<RegClsFn>(GuestObjcRuntimeSymbol("_objc_registerClassPair"));
         if (!allocCls || !addMethod || !regCls) return nullptr;
-        cls = allocCls(calls.getClass("NSObject"), "HMStubAudioSession", 0);
+        void *sessionSuper = calls.getClass("AVAudioSession");
+        if (!sessionSuper) sessionSuper = calls.getClass("NSObject");
+        cls = allocCls(sessionSuper, "HMStubAudioSession", 0);
         if (!cls) return nullptr;
+        addMethod(cls, calls.selector("init"), reinterpret_cast<void *>(&HookAudioStubInit), "@@:");
         addMethod(cls, calls.selector("isKindOfClass:"), reinterpret_cast<void *>(&HookAudioSessionIsKindOfClass), "B@:#");
         addMethod(cls, calls.selector("setActive:error:"), reinterpret_cast<void *>(&HookAudioSessionSetActive), "B@:B^@");
         addMethod(cls, calls.selector("setActive:withOptions:error:"), reinterpret_cast<void *>(&HookAudioSessionSetActiveOpts), "B@:BQ^@");

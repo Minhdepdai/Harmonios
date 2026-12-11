@@ -779,7 +779,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
 
         for service in process.bootstrap_namespace.all_services() {
             if service.can_handle_xpc(payload, remote_dest, process, &buffers.connections) {
-                let mut temp_reply = [0u8; 512];
+                let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
                 let reply_len = service
                     .handle_xpc(payload, reply_port, remote_dest, process, &mut temp_reply)
                     .unwrap_or(0);
@@ -812,13 +812,20 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             static DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
                 let mut writer = FixedWriter::<256>::new();
+                let mut preview = [b'.'; 64];
+                let plen = payload.len().min(preview.len());
+                for i in 0..plen {
+                    let b = payload[i];
+                    preview[i] = if (0x20..=0x7e).contains(&b) { b } else { b'.' };
+                }
                 let _ = writeln!(
                     writer,
-                    "xpc send dropped unhandled: id=0x{:x} size={} remote=0x{:x} bits=0x{:x}",
+                    "xpc send dropped unhandled: id=0x{:x} size={} remote=0x{:x} bits=0x{:x} body={}",
                     id,
                     size,
                     remote_dest,
-                    word(request, 0).unwrap_or(0)
+                    word(request, 0).unwrap_or(0),
+                    std::str::from_utf8(&preview[..plen]).unwrap_or("")
                 );
                 unsafe {
                     console(

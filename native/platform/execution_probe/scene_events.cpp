@@ -1534,16 +1534,28 @@ void SceneEventReceived(void *, void *message, int64_t size, void *info)
                             if (appFgName) calls.callObjects(nc, "postNotificationName:object:", appFgName, appObj);
                         }
                         if (windowScene) {
+                            void *sceneDelegate = calls.callObject(windowScene, "delegate");
+                            if (sceneDelegate && calls.lookup(sceneDelegate, "sceneWillEnterForeground:")) {
+                                calls.callObjects(sceneDelegate, "sceneWillEnterForeground:", windowScene);
+                            }
                             void *sceneFgName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
                                 const_cast<char *>("UISceneWillEnterForegroundNotification"));
                             if (sceneFgName) calls.callObjects(nc, "postNotificationName:object:", sceneFgName, windowScene);
                         }
                         if (appObj) {
+                            void *appDel = calls.callObject(appObj, "delegate");
+                            if (appDel && calls.lookup(appDel, "applicationDidBecomeActive:")) {
+                                calls.callObjects(appDel, "applicationDidBecomeActive:", appObj);
+                            }
                             void *appActName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
                                 const_cast<char *>("UIApplicationDidBecomeActiveNotification"));
                             if (appActName) calls.callObjects(nc, "postNotificationName:object:", appActName, appObj);
                         }
                         if (windowScene) {
+                            void *sceneDelegate = calls.callObject(windowScene, "delegate");
+                            if (sceneDelegate && calls.lookup(sceneDelegate, "sceneDidBecomeActive:")) {
+                                calls.callObjects(sceneDelegate, "sceneDidBecomeActive:", windowScene);
+                            }
                             void *sceneActName = calls.callObjects(nsStrCls, "stringWithUTF8String:",
                                 const_cast<char *>("UISceneDidActivateNotification"));
                             if (sceneActName) calls.callObjects(nc, "postNotificationName:object:", sceneActName, windowScene);

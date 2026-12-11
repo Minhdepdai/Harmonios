@@ -1074,7 +1074,7 @@ mod tests {
         while process.ports.allocate_receive().is_some() {
             available += 1;
         }
-        assert_eq!(available, 251); // 256 minus three reserved and two owned.
+        assert_eq!(available, 1019); // 1024 minus three reserved and two owned.
     }
 
     #[test]
@@ -2372,6 +2372,60 @@ mod tests {
                 0,
                 0x2_0000_0003,
                 (96 << 32) | 0x1513,
+                ((local as u64) << 32) | u64::from(registry),
+                2889 << 32,
+                (local as u64) << 32,
+                72,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!((word(&memory, 0), word(&memory, 4)), (0x1200, 36));
+        assert_eq!((word(&memory, 12), word(&memory, 20)), (local, 2989));
+        assert_eq!(word(&memory, 32), 0xe000_02f0);
+    }
+
+    #[test]
+    fn iokit_property_bin_buf_accepts_named_plane_and_search_options() {
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 128];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        let registry = process.ports.construct(0x10).unwrap();
+        process
+            .io_registry_port
+            .store(registry, std::sync::atomic::Ordering::Release);
+        let local = process.ports.construct(0x1000).unwrap();
+        memory.fill(0);
+        // Plane "IODeviceTree\0" (13 bytes, padded to 16 at 40..56),
+        // name_offset=0 at 56, name_size=13 at 60, name="wifi-address\0" at 64..77,
+        // options=3 (kIORegistryIterateRecursively|Parents) at 80,
+        // output ptr at 84..92, capacity at 92..100 => total size 100.
+        for (offset, value) in [
+            (0, 0x1513u32),
+            (4, 100),
+            (8, registry),
+            (12, local),
+            (20, 2889),
+            (36, 13),
+            (60, 13),
+            (80, 3),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        memory[24..32].copy_from_slice(&NDR);
+        memory[40..53].copy_from_slice(b"IODeviceTree\0");
+        memory[64..77].copy_from_slice(b"wifi-address\0");
+        memory[84..92].copy_from_slice(&104u64.to_le_bytes());
+        memory[92..100].copy_from_slice(&2048u64.to_le_bytes());
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                (100 << 32) | 0x1513,
                 ((local as u64) << 32) | u64::from(registry),
                 2889 << 32,
                 (local as u64) << 32,

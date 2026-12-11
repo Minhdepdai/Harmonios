@@ -95,20 +95,25 @@ impl MigSubsystem for IOKitSubsystem {
                 })
             }
             IOKitRoutine::ServiceGetMatchingServiceBin => {
-                if request.size != 80
-                    || !request
-                        .raw
-                        .windows(15)
-                        .any(|window| window == b"IOProviderClass")
-                    || !request.raw.windows(9).any(|window| window == b"AppleCLCD")
-                {
+                if request.size < 40 || !request.size.is_multiple_of(4) {
                     return None;
                 }
                 if (a[6] as u32) < 40 {
                     return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                 }
-                let Some(service) = io_display_service(process) else {
-                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                let is_display = request.size == 80
+                    && request
+                        .raw
+                        .windows(15)
+                        .any(|window| window == b"IOProviderClass")
+                    && request.raw.windows(9).any(|window| window == b"AppleCLCD");
+                let service = if is_display {
+                    let Some(service) = io_display_service(process) else {
+                        return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                    };
+                    service
+                } else {
+                    0
                 };
                 let mut reply = [0u8; 72];
                 MigEncoder::write_word(&mut reply, 24, 1);
@@ -123,32 +128,44 @@ impl MigSubsystem for IOKitSubsystem {
                 if request.size < 76 || !request.has_ndr_at(24) {
                     return None;
                 }
-                // io_registry_entry_get_property_bin_buf: optional empty plane,
-                // or one NUL byte; then the property name, options, caller
-                // buffer and its inout capacity. Preserve the older zero-plane
-                // captures as well as the full 104-byte form.
-                if request.word(32)? != 0
-                    || !matches!(request.word(36)?, 0 | 1)
-                    || (request.word(36)? == 1 && request.raw[40] != 0)
-                    || request.word(44)? != 0
-                {
+                // io_registry_entry_get_property_bin_buf: plane string
+                // (empty, single NUL, or named plane such as "IODeviceTree"),
+                // then property name, search options, caller buffer and inout
+                // capacity.
+                if request.word(32)? != 0 {
                     return None;
                 }
-                let name_size = request.word(48)? as usize;
-                let name_end = 52usize.checked_add(name_size)?;
+                let plane_size = request.word(36)? as usize;
+                if plane_size > 128 {
+                    return None;
+                }
+                let plane_end = 40usize.checked_add(plane_size)?;
+                if plane_end > request.size {
+                    return None;
+                }
+                if plane_size > 0 && request.raw[plane_end - 1] != 0 {
+                    return None;
+                }
+                let plane_padded = (plane_size.max(1) + 3) & !3;
+                let name_header = 40usize.checked_add(plane_padded)?;
+                if name_header.checked_add(8)? > request.size || request.word(name_header)? != 0 {
+                    return None;
+                }
+                let name_size = request.word(name_header + 4)? as usize;
+                let name_start = name_header + 8;
+                let name_end = name_start.checked_add(name_size)?;
                 let options_offset = (name_end + 3) & !3;
                 let output_offset = options_offset.checked_add(4)?;
                 let capacity_offset = output_offset.checked_add(8)?;
                 if !(2..=128).contains(&name_size)
                     || name_end > request.size
                     || request.raw[name_end - 1] != 0
-                    || request.raw[52..name_end - 1].contains(&0)
+                    || request.raw[name_start..name_end - 1].contains(&0)
                     || capacity_offset + 8 != request.size
-                    || request.word(options_offset)? != 0
                 {
                     return None;
                 }
-                let property = &request.raw[52..name_end - 1];
+                let property = &request.raw[name_start..name_end - 1];
                 if property != b"APTDevice"
                     && property != b"supports-apt"
                     && property != b"artwork-display-gamut"

@@ -5,5 +5,5 @@ pub mod encoder;
 pub mod types;
 
 pub use decoder::XpcDecoder;
-pub use encoder::{XpcEncoder, XpcReplyBuilder};
+pub use encoder::{XpcArrayValueBuilder, XpcDictValueBuilder, XpcEncoder, XpcReplyBuilder};
 pub use types::*;

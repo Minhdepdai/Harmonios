@@ -14,14 +14,15 @@ const TIMER: u64 = 1 << 13;
 const DEAD_NAME: u64 = 1 << 14;
 const KERNEL: u64 = 1 << 15;
 const SEND_ONE: u64 = 1 << 16;
-const CAPACITY: usize = 256;
+const CAPACITY: usize = 1024;
+const MEMBER_WORDS: usize = CAPACITY / 64;
 
-pub struct Space {
+pub struct SpaceTables {
     slots: [AtomicU64; CAPACITY],
     guards: [AtomicU64; CAPACITY],
     contexts: [AtomicU64; CAPACITY],
     notifications: [AtomicU64; CAPACITY],
-    members: [[AtomicU64; 4]; CAPACITY],
+    members: [[AtomicU64; MEMBER_WORDS]; CAPACITY],
     timers: [AtomicU64; CAPACITY],
     queue_limits: [AtomicU32; CAPACITY],
     next_generation: [AtomicU32; CAPACITY],
@@ -29,26 +30,42 @@ pub struct Space {
     send_once_targets: [AtomicU32; CAPACITY],
 }
 
+pub struct Space {
+    tables: Box<SpaceTables>,
+}
+
+impl std::ops::Deref for Space {
+    type Target = SpaceTables;
+    fn deref(&self) -> &Self::Target {
+        &self.tables
+    }
+}
+
 impl Default for Space {
     fn default() -> Self {
-        let space = Self {
-            slots: std::array::from_fn(|_| AtomicU64::new(0)),
-            guards: std::array::from_fn(|_| AtomicU64::new(0)),
-            contexts: std::array::from_fn(|_| AtomicU64::new(0)),
-            notifications: std::array::from_fn(|_| AtomicU64::new(0)),
-            members: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            timers: std::array::from_fn(|_| AtomicU64::new(0)),
-            queue_limits: std::array::from_fn(|_| AtomicU32::new(5)),
-            next_generation: std::array::from_fn(|_| AtomicU32::new(3)),
-            receive_cursors: std::array::from_fn(|_| AtomicU32::new(0)),
-            send_once_targets: std::array::from_fn(|_| AtomicU32::new(0)),
+        // Heap-allocate the fixed tables once at process creation so `Process`
+        // stays small on the stack while trap-time operations never allocate.
+        let mut tables = unsafe {
+            let layout = std::alloc::Layout::new::<SpaceTables>();
+            let ptr = std::alloc::alloc_zeroed(layout) as *mut SpaceTables;
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(ptr)
         };
+        for slot in &tables.queue_limits {
+            slot.store(5, Ordering::Relaxed);
+        }
+        for slot in &tables.next_generation {
+            slot.store(3, Ordering::Relaxed);
+        }
         // Kernel-backed objects are available before the first self trap.
         // Each self trap creates a new user reference to its send right.
-        for slot in &space.slots[..3] {
+        for slot in &tables.slots[..3] {
             slot.store(GENERATION | KERNEL, Ordering::Relaxed);
         }
-        space
+        let _ = &mut tables;
+        Self { tables }
     }
 }
 
@@ -521,7 +538,11 @@ impl Space {
             let Some(remaining) = refs.checked_sub(-(i64::from(delta)) as u64) else {
                 return KernReturn::InvalidValue.code();
             };
-            if self.notifications[index].load(Ordering::Acquire) != 0 {
+            let notif = self.notifications[index].load(Ordering::Acquire);
+            if notif != 0 && (notif >> 32) == 69 {
+                // Preserve MACH_NOTIFY_PORT_DESTROYED refusal; allow destructing
+                // ports with NO_SENDERS (70) or DEAD_NAME (72) registrations so
+                // libxpc connection teardowns do not leak Mach port slots.
                 return KernReturn::NotSupported.code();
             }
             let new = if remaining == 0 {
@@ -533,6 +554,7 @@ impl Space {
                 Ok(_) => {
                     self.guards[index].store(0, Ordering::Release);
                     self.contexts[index].store(0, Ordering::Release);
+                    self.notifications[index].store(0, Ordering::Release);
                     self.timers[index].store(0, Ordering::Release);
                     self.members[index]
                         .iter()

@@ -1,3 +1,32 @@
+### 2026-12-11 系统级底层 Darwin/Mach/XPC/IOKit/VFS/UIScene 修复批量解锁 iOS 27 原生系统应用（MRT-AL10）
+
+面向 `/goal 完美运行 iOS 全部系统 app`，遵循用户「从底层改、不逐个堆 app 级 bridge、尽量复用 iOS 真实系统代码」原则，完成 7 项通用底层机制修复并在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）真机复测：
+
+1. **补齐本地渲染路径 `UISceneDelegate` 前台激活回调**（[scene_events.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_events.cpp)）：
+   - 根因：`rendersLocally == true` 且 `FBSScene` 回退为 `pseudoScene` 时，仅发送 `NSNotification` 而未调用 `sceneWillEnterForeground:`、`sceneDidBecomeActive:` 与 `applicationDidBecomeActive:`。
+   - 修复：在延迟前台激活路径补齐委托回调，直接解锁 **`Clock`（`MobileTimer.app`）** 完整原生 iOS 27 Liquid Glass UI（世界时钟 + 底部悬浮标签栏，实测可点击切换 **Stopwatch** 标签页）。
+2. **修复 Mach 端口销毁泄漏并扩容端口表（`256 → 1024`）**（[mach.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mach.rs)、[ipc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ipc.rs)）：
+   - 根因：`Space::destruct` 拒绝销毁已注册 `MACH_NOTIFY_NO_SENDERS (70)` 或 `MACH_NOTIFY_DEAD_NAME (72)` 的端口（返回 `NotSupported`），导致 `libxpc` 连接重试持续泄漏端口直至 `KERN_NO_SPACE (6)` 触发 `syscall 521` 中止。
+   - 修复：允许清理 `NO_SENDERS`/`DEAD_NAME` 通知并保留 `PORT_DESTROYED (69)` 拒绝语义；扩容 `Space::CAPACITY` 至 `1024` 并将 `SpaceTables` 堆分配一次（避免 `Process` 栈帧膨胀）。
+3. **补全 Apple XPC 线缆类型解码器 + 扩容 XPC 回复缓冲 + 注册 `MobileGestalt` / `ContainerManager` 本地服务**（[types.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/types.rs)、[decoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/decoder.rs)、[encoder.rs](file:///Users/oboard/Development/Harmonios/runtime/src/xpc/encoder.rs)、[containermanager.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/containermanager.rs)、[mod.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/mod.rs)、[system_service.rs](file:///Users/oboard/Development/Harmonios/runtime/src/services/system_service.rs)、[xpc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/xpc.rs)）：
+   - 解码器新增 `DOUBLE`、`POINTER`、`DATE`、`DATA`、`FD`、`SHMEM`、`ENDPOINT`、`ACTIVITY`、`MACH_RECV`，消除此前每应用 24+ 条 `id=0x40000000` XPC 消息静默丢弃；回复缓冲由 512B 扩至 `1096B`。
+   - 注册 `com.apple.mobilegestalt.xpc` 与 `com.apple.containermanagerd` / `.system` 本地服务。
+4. **修复 IOKit MIG `RegistryEntryGetPropertyBinBuf` 命名平面与搜索选项解析**（[iokit.rs](file:///Users/oboard/Development/Harmonios/runtime/src/mig/interfaces/iokit.rs)、[ipc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/ipc.rs)）：
+   - 根因：`io_registry_entry_get_property_bin_buf (2889)` 此前仅接受空平面且要求 `options == 0`，当 `MobileWiFi` / `libMobileGestalt` 传入 `"IODeviceTree"` 平面或非零 `kIORegistryIterateRecursively` 选项时返回未处理并触发 `SIGTRAP → siglongjmp`，破坏 `AttributeGraph` 栈上 `UpdateStack` 导致随后在 `AttributeGraph+0xcfb0` 触发 `SIGSEGV(11)`。
+   - 修复：完整解析任意 NUL 结尾平面名与搜索选项，且 `ServiceGetMatchingServiceBin` 对非 `AppleCLCD` 服务返回 `MACH_PORT_NULL` 而非未处理陷阱。直接解锁 **`Settings`（`com.apple.Preferences`）** 完整渲染原生 iOS 27 Liquid Glass 设置主界面（`Apple Account`、`Airplane Mode`、`General`、`Accessibility`、`Appearance`、`Control Center`、`Display & Brightness`、`Home Screen & App Library`、`Search`、`Wallpaper` 与底部搜索按钮）。
+5. **Darwin `Sandbox` 策略系统调用仿真**（[sandbox.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/sandbox.rs)）：
+   - 支持 `__mac_syscall("Sandbox", ...)` 的 `SANDBOX_CHECK_PID (0)`、`SANDBOX_CHECK_AUDIT_TOKEN (7)`、`SANDBOX_RELEASE_EXTENSION (3)` 返回允许，并支持 `GET_CONTAINER_PATH (4)` 中 `pid == 0` 自查询。
+6. **合成 `/etc/passwd`、`/etc/master.passwd`、`/etc/group` 并映射 `SANDBOX_UID (2000)`**（[guest_files.cpp](file:///Users/oboard/Development/Harmonios/native/platform/guest_files.cpp)）：
+   - 根因：Darwin `getuid()`/`geteuid()` 返回 `SANDBOX_UID = 2000`，导致 `getpwuid(getuid())` / `CPSharedResourcesDirectory()` / `NSHomeDirectoryForUser()` 在系统框架中统一返回 `NULL`。
+   - 修复：在合成用户数据库中同时定义 `mobile`（`501` 与 `2000` → `/var/mobile`），一举解锁 **`Weather`（`com.apple.weather`）**（60fps 持续渲染 175+ 帧动态蓝天背景与底部 Liquid Glass 按钮，触控高亮响应正常），并同步消除 **`Notes`**（`You must pass a name cachePath into initWithName:`）、**`Photos`**（`initFileURLWithPath: nil`）、**`Calendar`**（`writeToFile: nil`）三者的空路径异常。
+7. **`HMStubAudioSession` 真实父类继承与防递归 `-init`**（[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：
+   - `HMStubAudioSession` 继承真实 `AVAudioSession`（修复 `Photos` 的 `photosAudioSessionCategory` 未识别选择器崩溃），同时覆写 `-init` 返回 `self` 防止调用单例 `-[AVAudioSession init]` 触发无限递归栈溢出（修复 `Tips` 崩溃，现 `status=running, frames=5`）。
+8. **真机验证汇总（MRT-AL10，17 款 iOS 27.0 `24A437` 系统应用）与单测**：
+   - **已渲染真实原生 iOS 27 UI（7 款，零崩溃）**：**`Compass`**、**`Reminders`**（可交互）、**`Calculator`**、**`Camera`**、**`Clock`**（新增，179+ 帧，可交互切页）、**`Settings`**（新增，完整设置主界面）、**`Weather`**（新增，175+ 帧 60fps 动态背景与按钮）。
+   - **已无崩溃持续运行（6 款，未标为完成，待补齐私有框架资源包/守护进程）**：`Tips`（5 帧白屏）、`Notes`（105 帧黑屏，缺 `NotesEditor.framework` `ICNoteEditorDateView.nib`）、`Photos`（2 帧）、`Contacts`（`ContactsSplitViewController` 已建窗，主线程等待 `libdispatch` ulock）、`Files`、`VoiceMemos`（缺 `.momd` 资源）。
+   - **仍待后续排查的崩溃（4 款）**：`Calendar`（已越过空文件异常并建窗 `sublayers=1`，后在 `libswiftObservation+0x1750` `SIGSEGV`）、`Journal`（`CKException`）、`Stocks`（`NewsFeed` `SIGTRAP`）、`Books`（`SIGILL`）。
+   - **回归测试**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer`（**379 passed, 0 failed**）与 `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib`（**77 passed, 0 failed**）全绿。
+
 ### 2026-12-11 完美打通 `CodeApp.ipa`（VS Code on iOS：Monaco Editor + xterm.js + `ios_system` + `python3_ios`）端到端运行（MRT-AL10）
 
 面向 `/goal 完美运行 /Users/oboard/Development/Harmonios/artifacts/ipa-suite/level4/CodeApp.ipa`（`thebaselab.VS-Code` v1.12.4，369 MB，ARM64 SwiftUI + UIKit + WebKit + Monaco Editor + xterm.js + `GCDWebServer` + `ios_system` + 394 个内嵌框架），在 MRT-AL10（`10.0.0.140:37269`）上完成全链路根因修复与真机验证：

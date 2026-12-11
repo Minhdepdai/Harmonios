@@ -57,7 +57,7 @@ impl SystemService for RunningBoardService {
         reply_port: u32,
         _remote_dest: u32,
         _process: &Process,
-        reply_buf: &mut [u8; 512],
+        reply_buf: &mut [u8],
     ) -> Option<usize> {
         Some(XpcEncoder::build_rbs_unavailable_reply(
             reply_buf, reply_port,

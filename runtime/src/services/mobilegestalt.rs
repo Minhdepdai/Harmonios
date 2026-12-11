@@ -1,6 +1,5 @@
 use super::system_service::{SystemService, XpcMessage};
 use crate::darwin::Process;
-use crate::darwin::xpc::FixedWriter;
 use crate::xpc::{XpcDecoder, XpcReplyBuilder};
 use std::io::Write as _;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -74,7 +73,7 @@ impl SystemService for MobileGestaltService {
         reply_port: u32,
         _remote_dest: u32,
         process: &Process,
-        reply_buf: &mut [u8; 1024],
+        reply_buf: &mut [u8],
     ) -> Option<usize> {
         if let Some(console) = process.console {
             let mut writer = crate::darwin::xpc::FixedWriter::<192>::new();
