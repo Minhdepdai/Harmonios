@@ -12,7 +12,7 @@ use crate::services::CfprefsdService;
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
-use crate::mig::ids::{MiscMachRoutine, NotifyRoutine};
+use crate::mig::ids::MiscMachRoutine;
 use crate::mig::{MachMessage, MigDecoder};
 use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
 use std::cell::UnsafeCell;
@@ -1432,12 +1432,14 @@ fn encode_trailer(
 
 fn requested_trailer(options: u64) -> Option<usize> {
     match (options >> 24) & 0xff {
-        0 => Some(8),
-        1 => Some(12),
-        2 => Some(20),
-        3 => Some(52),
-        4 => Some(60),
-        7 => Some(68),
+        0 => Some(8),  // MACH_RCV_TRAILER_NULL (format_0)
+        1 => Some(12), // MACH_RCV_TRAILER_SEQNO
+        2 => Some(20), // MACH_RCV_TRAILER_SENDER
+        3 => Some(52), // MACH_RCV_TRAILER_AUDIT
+        4 => Some(60), // MACH_RCV_TRAILER_CTX
+        5 => Some(68), // MACH_RCV_TRAILER_AV (mach_msg_mac_trailer_t)
+        6 => Some(68), // MACH_RCV_TRAILER_LABELS
+        7 => Some(68), // MACH_RCV_TRAILER_FILTER
         _ => None,
     }
 }
@@ -1903,8 +1905,7 @@ pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, _vector: bool)
             1 => receive_timer_once(process, frame),
             2 => receive_once(process, frame),
             3 => receive_local_once(process, frame),
-            4 => receive_vpm_once(process, frame),
-            _ => None,
+            4 | _ => receive_vpm_once(process, frame),
         };
         if let Some(result) = result {
             if result == 0 {
@@ -1952,37 +1953,23 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
             return Some(0x10004002);
         }
-        // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> MobileGestalt) block
-        // on a single private reply port, never a RunLoop port set or scene port.
-        // If no peer replies within 500ms, deliver a real XNU MACH_NOTIFY_SEND_ONCE
-        // (msgh_id = 71) from the kernel so libdispatch / MIG unwind cleanly with
-        // MIG_SERVER_DIED / XPC_ERROR_CONNECTION_INTERRUPTED instead of trapping
-        // with "Reply received on unexpected port" on MACH_RCV_PORT_DIED.
+        // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> com.apple.lsd.advertisingidentifiers
+        // or MobileGestalt) block on a single private reply port, never a RunLoop port set or
+        // scene port. If no peer replies within 500ms, return MACH_RCV_PORT_DIED (0x10004006):
+        // iOS 27 libdispatch's _dispatch_mach_send_and_wait_for_reply explicitly checks
+        // w23 == 0x10004006 to dispose the special reply port and return NULL
+        // (XPC_ERROR_CONNECTION_INTERRUPTED), whereas delivering a synthetic
+        // MACH_NOTIFY_SEND_ONCE with kr == 0 traps at cache+0x2eb2a924 ("Reply received on
+        // unexpected port") whenever dmr->dmr_reply_port == 0.
         if !is_port_set && !is_scene_port && started.elapsed() >= Duration::from_millis(500) {
             console_line(
                 process,
                 format_args!(
-                    "XpcReceive reply timeout pid={} port=0x{port:x} elapsedMs={} -> MACH_NOTIFY_SEND_ONCE",
+                    "XpcReceive reply timeout pid={} port=0x{port:x} elapsedMs={} -> MACH_RCV_PORT_DIED",
                     process.pid,
                     started.elapsed().as_millis()
                 ),
             );
-            let queued = process.xpc.with(|buffers| {
-                buffers.push_reply(port, ReplySender::Kernel, |reply| {
-                    put(reply, 0, 0x1200); // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND_ONCE)
-                    put(reply, 4, 24);
-                    put(reply, 8, 0);
-                    put(reply, 12, port);
-                    put(reply, 16, 0);
-                    put(reply, 20, NotifyRoutine::SendOnce.raw()); // MACH_NOTIFY_SEND_ONCE
-                    24
-                })
-            });
-            if queued == Some(true) {
-                if let Some(res) = receive_ready(process, frame, vector) {
-                    return Some(res);
-                }
-            }
             return Some(0x1000_4006);
         }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
@@ -2412,9 +2399,7 @@ mod tests {
             arguments: [4096, 0x0700_420e, 0, 0, 0, u64::from(reply_port) << 32, 512, 0],
             ..Default::default()
         };
-        assert_eq!(receive(&process, &frame), Some(0));
-        assert_eq!(word(&memory, 4096 + 20), Some(71)); // MACH_NOTIFY_SEND_ONCE
-        assert_eq!(word(&memory, 4096 + 12), Some(reply_port));
+        assert_eq!(receive(&process, &frame), Some(0x1000_4006));
     }
 
     #[test]
@@ -3483,5 +3468,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(receive_once(&process, &scalar_check), None);
+    }
+
+    #[test]
+    fn requested_trailer_supports_all_mach_trailer_formats_zero_through_seven() {
+        let expected = [
+            (0u64, Some(8usize)),
+            (1, Some(12)),
+            (2, Some(20)),
+            (3, Some(52)),
+            (4, Some(60)),
+            (5, Some(68)),
+            (6, Some(68)),
+            (7, Some(68)),
+            (8, None),
+            (255, None),
+        ];
+        for (format, size) in expected {
+            assert_eq!(requested_trailer(format << 24), size, "format={format}");
+        }
     }
 }

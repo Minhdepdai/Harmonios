@@ -607,30 +607,35 @@ impl State {
     }
 
     fn pop_machport(&self, process: &Process, workloop: u64, output: *mut u8) -> bool {
-        if self.machport_leased(workloop) {
-            return false;
-        }
-        let Some(lease) = self
-            .machport_leases
-            .iter()
-            .position(|slot| slot.load(Ordering::Acquire) == 0)
-        else {
-            return false;
+        // Reserve the machport lease atomically with workloop_requests under
+        // workloop_lock so a workloop can never be simultaneously delivered to
+        // two workers (one via machport_leases and one via workloop_requests),
+        // which causes libdispatch "Invalid wlh state" refcount underflows.
+        let lease = {
+            let _guard = WorkloopGuard::lock(&self.workloop_lock);
+            if self.machport_leased(workloop) {
+                return false;
+            }
+            let Some(slot) = self
+                .machport_leases
+                .iter()
+                .position(|slot| slot.load(Ordering::Acquire) == 0)
+            else {
+                return false;
+            };
+            self.machport_leases[slot].store(workloop, Ordering::Release);
+            slot
         };
-        if self.machport_leases[lease]
-            .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
         for registration in &self.machports {
+            if registration.workloop.load(Ordering::Acquire) != workloop
+                || registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) != 0
+            {
+                continue;
+            }
             let ident = registration.ident.load(Ordering::Acquire) as u32;
             let was_ready = registration.ready.swap(false, Ordering::AcqRel);
             let has_vpm = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
-            if registration.workloop.load(Ordering::Acquire) != workloop
-                || registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) != 0
-                || (!was_ready && !has_vpm)
-            {
+            if !was_ready && !has_vpm {
                 continue;
             }
             let mut bytes = [0u8; KEVENT_QOS_SIZE];
@@ -647,7 +652,6 @@ impl State {
                 registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-            self.machport_leases[lease].store(workloop, Ordering::Release);
             return true;
         }
         if let Ok(mut regs) = self.pty_reads.try_lock() {
@@ -658,7 +662,6 @@ impl State {
                 let Some(avail) = poll_readable_fd(process, reg.ident as u32) else {
                     continue;
                 };
-                self.machport_leases[lease].store(workloop, Ordering::Release);
                 let mut bytes = reg.raw_event;
                 bytes[8..10].copy_from_slice(&EVFILT_READ.to_le_bytes());
                 let flags = u16::from_le_bytes(bytes[10..12].try_into().unwrap())
@@ -672,6 +675,7 @@ impl State {
                 return true;
             }
         }
+        let _guard = WorkloopGuard::lock(&self.workloop_lock);
         self.machport_leases[lease].store(0, Ordering::Release);
         false
     }
@@ -1096,7 +1100,11 @@ fn dispatch_changes(
             apply()
         };
         if let Err(error) = result {
-            log_rejected_event(process, &event, workloop, error);
+            // ESTALE (70) on EVFILT_WORKLOOP is normal XNU debounce when userspace
+            // changed dq_state concurrently; avoid spamming stderr[fatal].
+            if !(note.filter == EVFILT_WORKLOOP && error == 70) {
+                log_rejected_event(process, &event, workloop, error);
+            }
         }
         let wants_receipt = note.flags & EV_RECEIPT != 0 || result.is_err();
         if wants_receipt && output_count < nevents {
@@ -1147,12 +1155,46 @@ pub unsafe extern "C" fn hm_process_pop_workloop_event(
     let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
     for (index, slot) in process.workqueue.workloop_requests.iter().enumerate() {
         let ident = slot.load(Ordering::Acquire);
-        if ident == 0 || ident & LEASED != 0 {
+        if ident == 0
+            || ident & LEASED != 0
+            || process
+                .workqueue
+                .machport_leases
+                .iter()
+                .any(|lease| lease.load(Ordering::Acquire) == (ident & IDENT_MASK))
+        {
             continue;
         }
         let mut bytes = [0u8; KEVENT_QOS_SIZE];
         for (i, word) in process.workqueue.workloop_events[index].iter().enumerate() {
             write_u64(&mut bytes, i * 8, word.load(Ordering::Relaxed));
+        }
+        // Re-validate libdispatch's userspace workloop state (`EV_EXTIDX_WL_ADDR`
+        // at offset 48, `WL_MASK` at 56, `WL_VALUE` at 64) before delivering a
+        // queued or redriven `EVFILT_WORKLOOP` upcall. If an in-flight worker
+        // already drained the queue and cleared `DRAIN_PENDED` (bit 0) or
+        // `ENQUEUED` (bit 37) without emitting `EV_DELETE`, delivering the
+        // stale request trips `BUG IN LIBDISPATCH: Invalid wlh state`.
+        let wl_addr = read_u64(&bytes, 48);
+        let wl_mask = read_u64(&bytes, 56);
+        let wl_value = read_u64(&bytes, 64);
+        if wl_addr != 0 && wl_addr.is_multiple_of(8) && wl_mask & 1 != 0 {
+            if let Some(read) = process.copy_in {
+                let mut state_bytes = [0u8; 8];
+                if unsafe { read(process.host_context, wl_addr, state_bytes.as_mut_ptr(), 8) } == 0
+                {
+                    const WL_STATE_MASK: u64 = 0x0000_0060_0000_0001;
+                    const WL_STATE_EXPECTED: u64 = 0x0000_0020_0000_0001;
+                    let cur = u64::from_le_bytes(state_bytes);
+                    let stale = ((wl_value & WL_STATE_MASK) == WL_STATE_EXPECTED
+                        && (cur & WL_STATE_MASK) != WL_STATE_EXPECTED)
+                        || ((wl_value & 1) == 1 && (cur & 1) == 0);
+                    if stale {
+                        slot.store(0, Ordering::Release);
+                        continue;
+                    }
+                }
+            }
         }
         // Deliver the actual registered userspace-work knote, with command
         // modifiers removed. This is not a dummy event to force a callback.
@@ -1176,12 +1218,12 @@ pub unsafe extern "C" fn hm_process_finish_workloop(process: *const Process, ide
     let Some(process) = process.as_ref() else {
         return;
     };
+    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
     for slot in &process.workqueue.machport_leases {
         if slot.load(Ordering::Acquire) == ident {
             slot.store(0, Ordering::Release);
         }
     }
-    let _guard = WorkloopGuard::lock(&process.workqueue.workloop_lock);
     for slot in &process.workqueue.workloop_requests {
         let value = slot.load(Ordering::Acquire);
         if value & IDENT_MASK == ident && value & LEASED != 0 {
@@ -2477,5 +2519,95 @@ mod tests {
         assert_eq!(trap.result, [1, 0]);
         assert_eq!(trap.nzcv & super::super::CARRY, 0);
         assert_eq!(read_u64(&memory.0, 0x120), 0);
+    }
+
+    #[test]
+    fn workloop_request_cannot_overlap_active_machport_lease_on_same_workloop() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let port = process.ports.construct(0x10).unwrap();
+        let workloop = 0x5000u64;
+        register_machport(&process, &mut memory, workloop, port, EV_ADD | EV_ENABLE);
+        assert_eq!(send_local_message(&process, &mut memory, port, 91), 0);
+
+        // Worker A leases workloop via Machport delivery.
+        let mut event = [0u8; KEVENT_QOS_SIZE];
+        assert!(unsafe { hm_process_pop_machport_event(&process, workloop, event.as_mut_ptr()) });
+
+        // Another thread enqueues a userspace EVFILT_WORKLOOP request on the SAME workloop.
+        let mut wl_note = manager_note(EV_ADD | EV_ENABLE, 0x111);
+        wl_note.filter = EVFILT_WORKLOOP;
+        wl_note.ident = workloop;
+        write_event(&mut memory, 0, wl_note);
+        let mut trap = frame(BASE, 1, 0, 0, 0x403);
+        trap.number = 375;
+        trap.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap));
+        assert_eq!(trap.result[0], 0);
+
+        // Worker B must NOT pop the workloop request while Worker A still holds the machport lease!
+        let mut event2 = [0u8; KEVENT_QOS_SIZE];
+        assert!(!unsafe { hm_process_pop_workloop_event(&process, event2.as_mut_ptr()) });
+
+        // Once Worker A finishes, Worker B can pop the queued workloop request cleanly.
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+        assert!(unsafe { hm_process_pop_workloop_event(&process, event2.as_mut_ptr()) });
+        assert_eq!(read_u64(&event2, 0), workloop);
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+    }
+
+    #[test]
+    fn stale_redriven_workloop_request_is_dropped_when_dq_state_already_drained() {
+        let mut memory = Memory(vec![0u8; 0x400]);
+        let process = process(&mut memory);
+        let workloop = 0x6000u64;
+        let state_offset = 0x200usize;
+        let state_addr = BASE + state_offset as u64;
+        let pended_state: u64 = 0x0000_0020_0000_0001; // ENQUEUED | DRAIN_PENDED
+        write_u64(&mut memory.0, state_offset, pended_state);
+
+        let mut note_bytes = [0u8; KEVENT_QOS_SIZE];
+        write_u64(&mut note_bytes, 0, workloop);
+        note_bytes[8..10].copy_from_slice(&EVFILT_WORKLOOP.to_le_bytes());
+        note_bytes[10..12].copy_from_slice(&(EV_ADD | EV_ENABLE).to_le_bytes());
+        note_bytes[24..28].copy_from_slice(&0x111u32.to_le_bytes());
+        write_u64(&mut note_bytes, 48, state_addr);
+        write_u64(&mut note_bytes, 56, 0x0000_0037_0000_0001);
+        write_u64(&mut note_bytes, 64, pended_state);
+        memory.0[0..KEVENT_QOS_SIZE].copy_from_slice(&note_bytes);
+
+        // Initial EV_ADD and pop (Worker A leases workloop).
+        let mut trap = frame(BASE, 1, 0, 0, 0x403);
+        trap.number = 375;
+        trap.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap));
+        let mut out = [0u8; KEVENT_QOS_SIZE];
+        assert!(unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
+
+        // Concurrent EV_ADD while Worker A is running sets REDRIVE.
+        let mut trap2 = frame(BASE, 1, 0, 0, 0x403);
+        trap2.number = 375;
+        trap2.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap2));
+
+        // Worker A drains the new item itself and clears ENQUEUED/DRAIN_PENDED,
+        // then parks without EV_DELETE.
+        write_u64(&mut memory.0, state_offset, 0);
+        unsafe { hm_process_finish_workloop(&process, workloop) };
+
+        // Popping must discard the stale REDRIVE instead of triggering Invalid wlh state.
+        assert!(!unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
+
+        // Conversely, if ENQUEUED|DRAIN_PENDED remain set (even with QoS/dirty bits
+        // updated), the request MUST still be delivered.
+        write_u64(&mut memory.0, state_offset, pended_state);
+        let mut trap3 = frame(BASE, 1, 0, 0, 0x403);
+        trap3.number = 375;
+        trap3.arguments[0] = workloop;
+        assert!(process.dispatch(&mut trap3));
+        write_u64(&mut memory.0, state_offset, pended_state | (0x14u64 << 32));
+        assert!(unsafe { hm_process_pop_workloop_event(&process, out.as_mut_ptr()) });
+        assert_eq!(read_u64(&out, 0), workloop);
+        unsafe { hm_process_finish_workloop(&process, workloop) };
     }
 }

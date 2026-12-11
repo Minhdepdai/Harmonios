@@ -34,6 +34,8 @@ struct LocationState {
     void *origXpcInitMach1 = nullptr;
     void *origPerformRequests = nullptr;
     void *origGenerateToken = nullptr;
+    void *origDefaultCities = nullptr;
+    const char *(*selGetName)(void *) = nullptr;
     uint32_t authLogCount = 0;
 
     uint64_t (*dispatchTime)(uint64_t, int64_t) = nullptr;
@@ -524,12 +526,11 @@ void *HookTicketForReverseGeocodeAny(void *, void *sel)
     GuestX18Guard guard;
     auto &st = gLocState.current();
     using SelNameFn = const char *(*)(void *);
-    static SelNameFn selGetName = nullptr;
-    if (!selGetName) {
-        selGetName = reinterpret_cast<SelNameFn>(hm_pac_sign_pointer(
+    if (!st.selGetName) {
+        st.selGetName = reinterpret_cast<SelNameFn>(hm_pac_sign_pointer(
             hm_pac_strip_instruction(GuestObjcRuntimeSymbol("_sel_getName")), 0, 0));
     }
-    const char *sname = (sel && selGetName) ? selGetName(sel) : "?";
+    const char *sname = (sel && st.selGetName) ? st.selGetName(sel) : "?";
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
         "GeoServices: %{public}s -> HMGeoTicket(Beijing)", sname ? sname : "?");
     return CreateGeoTicket(st);
@@ -653,16 +654,15 @@ bool HookNWPathUsesInterfaceType(void *, void *, int64_t ifaceType)
     return ifaceType == 1; // NWInterfaceTypeWiFi
 }
 
-void *origDefaultCities = nullptr;
 void *HookWCDefaultCities(void *self, void *sel)
 {
     GuestX18Guard guard;
-    void *res = nullptr;
-    if (origDefaultCities) {
-        using Fn = void *(*)(void *, void *);
-        res = reinterpret_cast<Fn>(origDefaultCities)(self, sel);
-    }
     auto &st = gLocState.current();
+    void *res = nullptr;
+    if (st.origDefaultCities) {
+        using Fn = void *(*)(void *, void *);
+        res = reinterpret_cast<Fn>(st.origDefaultCities)(self, sel);
+    }
     unsigned long cnt = res ? st.calls.callCount(res, "count") : 0;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
         "WeatherCore: WCDefaultCityManager.defaultCities -> count=%{public}lu", cnt);
@@ -784,8 +784,8 @@ bool InstallLocationKit(GuestSceneCalls &calls)
         SwizzleInstanceMethod(calls, clsNWPath, "usesInterfaceType:", reinterpret_cast<void *>(HookNWPathUsesInterfaceType));
     }
     if (void *clsDefCity = calls.getClass("WCDefaultCityManager")) {
-        origDefaultCities = SwizzleInstanceMethod(calls, clsDefCity, "defaultCities",
-                                                  reinterpret_cast<void *>(HookWCDefaultCities));
+        st.origDefaultCities = SwizzleInstanceMethod(calls, clsDefCity, "defaultCities",
+                                                     reinterpret_cast<void *>(HookWCDefaultCities));
     }
 
     // For Weather.app, configure Apple's built-in WeatherCore/WeatherDaemon TeaSettings

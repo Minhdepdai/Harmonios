@@ -531,14 +531,14 @@ bool DispatchDarwinTrap(int number, void *context)
             AuditKeventChanges(changes);
             const int deferredResult = hm_darwin_dispatch(proc, &changes);
             if (deferredResult != 0 || changes.result[0]) {
-                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
-                    "Deferred kevent failed: syscall=%{public}lld ident=0x%{public}llx dispatch=%{public}d result=0x%{public}llx flags=0x%{public}llx",
-                    (long long)changes.number, (unsigned long long)changes.arguments[0], deferredResult,
-                    (unsigned long long)changes.result[0], (unsigned long long)changes.arguments[7]);
                 // Benign changelist errors (ENOENT=2 on EV_DELETE of an already-removed
                 // kevent, ESTALE=70 on workloop debounce) must still park the worker
                 // rather than falling back to SIGTRAP after libpthread tore down state.
                 if (deferredResult != 0 || (changes.result[0] != 2 && changes.result[0] != 70)) {
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                        "Deferred kevent failed: syscall=%{public}lld ident=0x%{public}llx dispatch=%{public}d result=0x%{public}llx flags=0x%{public}llx",
+                        (long long)changes.number, (unsigned long long)changes.arguments[0], deferredResult,
+                        (unsigned long long)changes.result[0], (unsigned long long)changes.arguments[7]);
                     return false;
                 }
             }

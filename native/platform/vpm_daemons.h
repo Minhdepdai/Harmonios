@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -14,7 +15,13 @@ struct DaemonSpec {
     std::string dataRoot;
     uint64_t activeHandle = 0;
     bool launching = false;
+    bool failed = false;
+    std::chrono::steady_clock::time_point failedAt {};
 };
+
+/// Notify VPM that a headless virtual daemon handle exited/crashed so
+/// subsequent on-demand lookups fail fast instead of stalling for 3.5s each.
+void hm_vpm_notify_daemon_exited(uint64_t handle);
 
 /// Register an AOT-packaged Apple system daemon or .appex extension with the
 /// in-process Virtual Process Model (VPM) manager. Also installs the on-demand

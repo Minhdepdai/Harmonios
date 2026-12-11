@@ -355,6 +355,26 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                         (unsigned long long)id, worker.signal);
                 }
                 if (timerEvent) hm_process_finish_timer(process);
+                // Clear per-upcall libdispatch TSD pointers (queue, basepri,
+                // wlh, and especially TSD+0xe8 __TSD_DISPATCH_DEFERRED_ITEMS
+                // which points at the aborted stack frame &di). Otherwise the
+                // next upcall on this worker sees non-zero TSD+0xe8, calls
+                // free() on the stale stack address in a loop, and can fault
+                // while holding _dispatch_mgr_q's lock.
+                {
+                    const uint64_t zero = 0;
+                    static constexpr uint64_t kDispatchTransientTsds[] = {
+                        0x28, 0xa0, 0xc8, 0xd8, 0xe8
+                    };
+                    for (uint64_t offset : kDispatchTransientTsds) {
+                        std::memcpy(reinterpret_cast<void *>(self + tsd + offset),
+                            &zero, sizeof(zero));
+                    }
+                    if (dq) {
+                        std::memcpy(reinterpret_cast<void *>(self + tsd + dq),
+                            &zero, sizeof(zero));
+                    }
+                }
                 if (retireWorker) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",
                         "Retired startup worker=%{public}llu after a bounded guest fault; root remains live",

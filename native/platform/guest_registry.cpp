@@ -305,6 +305,7 @@ uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::strin
             catch(...) {result.status="guest-root-host-exception";}
             owner.executionActive=false;
             hm::graphics::hm_ca_context_remove_owner(static_cast<uint32_t>(owner.session.logicalPid));
+            if (isHeadless) hm::vpm::hm_vpm_notify_daemon_exited(record->id);
             OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
                 "Managed root finished handle=%{public}llu status=%{public}s signal=%{public}d pc=0x%{public}llx address=0x%{public}llx detail=%{public}s",
                 (unsigned long long)record->id,result.status.c_str(),result.signal,

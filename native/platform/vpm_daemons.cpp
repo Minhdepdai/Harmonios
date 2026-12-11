@@ -20,6 +20,7 @@ using HmOnDemandDaemonSpawnFn = bool (*)(const char *);
 using HmOnDemandExecSpawnFn = uint64_t (*)(const char *);
 void hm_mach_hub_set_spawner(HmOnDemandDaemonSpawnFn spawner);
 void hm_mach_hub_set_exec_spawner(HmOnDemandExecSpawnFn spawner);
+void hm_mach_hub_abort_service_activation(const char *serviceName);
 }
 
 namespace hm::vpm {
@@ -164,6 +165,12 @@ uint64_t StartDaemonAtIndexLocked(Manager &mgr, size_t idx, std::unique_lock<std
     if (spec.launching) {
         return 0;
     }
+    if (spec.failed &&
+        (std::chrono::steady_clock::now() - spec.failedAt) < std::chrono::seconds(60)) {
+        error = "vpm-daemon-cooldown";
+        return 0;
+    }
+    spec.failed = false;
     spec.launching = true;
     const std::string targetSo = spec.targetSoName;
     const std::string execPath = spec.executablePath;
@@ -275,7 +282,13 @@ bool OnDemandMachServiceSpawner(const char *serviceName) {
     {
         auto &mgr = GlobalManager();
         std::lock_guard<std::mutex> lock(mgr.mutex);
-        if (mgr.byService.find(serviceName) == mgr.byService.end()) return false;
+        auto it = mgr.byService.find(serviceName);
+        if (it == mgr.byService.end()) return false;
+        const auto &spec = mgr.daemons[it->second];
+        if (spec.failed &&
+            (std::chrono::steady_clock::now() - spec.failedAt) < std::chrono::seconds(60)) {
+            return false;
+        }
     }
     return EnqueueSpawnOnHostThread(serviceName, false, false) != 0;
 }
@@ -286,6 +299,34 @@ uint64_t OnDemandExecSpawner(const char *execPath) {
 }
 
 } // namespace
+
+void hm_vpm_notify_daemon_exited(uint64_t handle) {
+    if (handle == 0) return;
+    std::vector<std::string> servicesToAbort;
+    std::string label;
+    {
+        auto &mgr = GlobalManager();
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        for (auto &spec : mgr.daemons) {
+            if (spec.activeHandle == handle) {
+                spec.activeHandle = 0;
+                spec.failed = true;
+                spec.failedAt = std::chrono::steady_clock::now();
+                label = spec.label;
+                servicesToAbort = spec.machServices;
+                break;
+            }
+        }
+    }
+    for (const auto &svc : servicesToAbort) {
+        hm_mach_hub_abort_service_activation(svc.c_str());
+    }
+    if (!label.empty()) {
+        OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosVPM",
+            "Virtual daemon %{public}s (handle=%{public}llu) exited; aborted %{public}zu service activations",
+            label.c_str(), (unsigned long long)handle, servicesToAbort.size());
+    }
+}
 
 void hm_vpm_register_daemon(
     const std::string &label,

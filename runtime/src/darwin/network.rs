@@ -199,11 +199,22 @@ fn create(process: &Process, frame: &TrapFrame) -> Result<u64, u32> {
     if domain != 2 && domain != 30 {
         return Err(EAFNOSUPPORT);
     }
-    if kind != 1 {
-        return Err(EPROTOTYPE);
-    }
-    if protocol != 0 && protocol != 6 {
-        return Err(EPROTONOSUPPORT);
+    match kind {
+        1 => {
+            if protocol != 0 && protocol != 6 {
+                return Err(EPROTONOSUPPORT);
+            }
+        }
+        2 => {
+            let valid_dgram_proto = protocol == 0
+                || protocol == 17
+                || (domain == 2 && protocol == 1)
+                || (domain == 30 && protocol == 58);
+            if !valid_dgram_proto {
+                return Err(EPROTONOSUPPORT);
+            }
+        }
+        _ => return Err(EPROTOTYPE),
     }
     let callback = process.net_socket.ok_or(ENOSYS)?;
     // Socket creation requires the common close ABI so insertion failure and
@@ -1564,5 +1575,34 @@ mod tests {
         assert_eq!(frame.result[0], EINVAL as u64);
         assert_eq!(host.shutdown_calls, 1);
         GATE.with(|gate| assert_eq!(gate.get(), (2, 2)));
+    }
+
+    #[test]
+    fn dgram_udp_and_icmp_sockets_are_accepted() {
+        unsafe extern "C" fn create_any_socket(
+            _: *const c_void,
+            _domain: u32,
+            _kind: u32,
+            _protocol: u32,
+            output: *mut i32,
+        ) -> u32 {
+            *output = 92;
+            0
+        }
+        let mut host = Host::new();
+        let mut proc = process(&mut host);
+        proc.net_socket = Some(create_any_socket);
+        // AF_INET + SOCK_DGRAM + IPPROTO_ICMP (Unity Ping)
+        let mut icmp = trap(97, [2, 2, 1, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut icmp));
+        assert_eq!(icmp.nzcv & super::super::CARRY, 0);
+        // AF_INET + SOCK_DGRAM + IPPROTO_UDP
+        let mut udp = trap(97, [2, 2, 17, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut udp));
+        assert_eq!(udp.nzcv & super::super::CARRY, 0);
+        // Invalid protocol for SOCK_DGRAM still fails with EPROTONOSUPPORT
+        let mut bad = trap(97, [2, 2, 6, 0, 0, 0, 0, 0]);
+        assert!(proc.dispatch(&mut bad));
+        assert_eq!(bad.result[0], EPROTONOSUPPORT as u64);
     }
 }

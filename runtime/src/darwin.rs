@@ -2736,6 +2736,16 @@ pub extern "C" fn hm_mach_hub_set_exec_spawner(spawner: Option<OnDemandExecSpawn
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn hm_mach_hub_abort_service_activation(name: *const std::ffi::c_char) {
+    if name.is_null() {
+        return;
+    }
+    if let Ok(service) = std::ffi::CStr::from_ptr(name).to_str() {
+        crate::mach_hub::MachHub::global().abort_service_activation(service);
+    }
+}
+
 /// # Safety
 /// `process` must be a valid pointer returned by `hm_process_create`.
 #[no_mangle]

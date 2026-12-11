@@ -16,7 +16,11 @@ namespace {
 constexpr uint32_t kDarwinAfInet = 2;
 constexpr uint32_t kDarwinAfInet6 = 30;
 constexpr uint32_t kDarwinSockStream = 1;
+constexpr uint32_t kDarwinSockDgram = 2;
+constexpr uint32_t kDarwinIpprotoIcmp = 1;
 constexpr uint32_t kDarwinIpprotoTcp = 6;
+constexpr uint32_t kDarwinIpprotoUdp = 17;
+constexpr uint32_t kDarwinIpprotoIcmpv6 = 58;
 constexpr uint32_t kDarwinMsgOob = 0x1;
 constexpr uint32_t kDarwinMsgPeek = 0x2;
 constexpr uint32_t kDarwinMsgDontroute = 0x4;
@@ -111,11 +115,24 @@ extern "C" uint32_t hm_guest_net_socket_create(const void *, uint32_t domain,
     // target-iOS XNU definitions are audited. NET-1 currently accepts exactly
     // SOCK_STREAM and rejects every type flag instead of guessing their values.
     hm_net_socket_calls.fetch_add(1, std::memory_order_relaxed);
-    if (type != kDarwinSockStream) return 41;
-    if (protocol != 0 && protocol != kDarwinIpprotoTcp) return 43;
+    int hostType = 0;
+    int hostProto = 0;
+    if (type == kDarwinSockStream) {
+        if (protocol != 0 && protocol != kDarwinIpprotoTcp) return 43;
+        hostType = SOCK_STREAM;
+        hostProto = protocol == kDarwinIpprotoTcp ? IPPROTO_TCP : 0;
+    } else if (type == kDarwinSockDgram) {
+        hostType = SOCK_DGRAM;
+        if (protocol == 0) hostProto = 0;
+        else if (protocol == kDarwinIpprotoUdp) hostProto = IPPROTO_UDP;
+        else if (protocol == kDarwinIpprotoIcmp && domain == kDarwinAfInet) hostProto = IPPROTO_ICMP;
+        else if (protocol == kDarwinIpprotoIcmpv6 && domain == kDarwinAfInet6) hostProto = IPPROTO_ICMPV6;
+        else return 43;
+    } else {
+        return 41;
+    }
     const int hostDomain = domain == kDarwinAfInet6 ? AF_INET6 : AF_INET;
-    const int fd = socket(hostDomain, SOCK_STREAM,
-        protocol == kDarwinIpprotoTcp ? IPPROTO_TCP : 0);
+    const int fd = socket(hostDomain, hostType, hostProto);
     if (fd < 0) return HmDarwinError(errno);
 #if defined(IPV6_V6ONLY)
     if (hostDomain == AF_INET6) {

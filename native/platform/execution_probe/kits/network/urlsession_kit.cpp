@@ -69,13 +69,6 @@ struct GlobalDispositionBlock {
 void NoopDispositionInvoke(void *, int64_t) {}
 
 GlobalDispositionBlockDesc gDispositionBlockDesc {0, sizeof(GlobalDispositionBlock)};
-GlobalDispositionBlock gDispositionBlock {
-    nullptr,
-    (1 << 28), // BLOCK_IS_GLOBAL
-    0,
-    NoopDispositionInvoke,
-    &gDispositionBlockDesc,
-};
 
 struct UrlSessionGuestState {
     bool installed = false;
@@ -89,16 +82,25 @@ struct UrlSessionGuestState {
     void *origDownloadTaskReqCb = nullptr;
     void *origDownloadTaskUrl = nullptr;
     void *origDownloadTaskUrlCb = nullptr;
+    void *blockCopyFn = nullptr;
+    void *blockReleaseFn = nullptr;
+    GlobalDispositionBlock dispositionBlock {
+        nullptr,
+        (1 << 28), // BLOCK_IS_GLOBAL
+        0,
+        NoopDispositionInvoke,
+        &gDispositionBlockDesc,
+    };
+    std::unordered_map<void *, void *> origTaskResumeByCls;
+    std::unordered_map<void *, void *> origTaskCancelByCls;
+    std::unordered_map<void *, void *> origTaskResponseByCls;
+    std::unordered_map<void *, void *> origTaskErrorByCls;
+    std::unordered_map<void *, void *> origTaskStateByCls;
 };
 PerGuestState<UrlSessionGuestState> gUrlSessionGuest;
 std::mutex gHttpMutex;
 std::atomic<uint64_t> gNextReqId {1};
 
-std::unordered_map<void *, void *> gOrigTaskResumeByCls;
-std::unordered_map<void *, void *> gOrigTaskCancelByCls;
-std::unordered_map<void *, void *> gOrigTaskResponseByCls;
-std::unordered_map<void *, void *> gOrigTaskErrorByCls;
-std::unordered_map<void *, void *> gOrigTaskStateByCls;
 std::unordered_map<void *, void *> gTaskResponseByPtr;
 std::unordered_map<void *, void *> gTaskErrorByPtr;
 std::unordered_map<void *, int64_t> gTaskStateByPtr;
@@ -113,24 +115,26 @@ void *CopyGuestBlock(void *block)
 {
     if (!block) return nullptr;
     using CopyFn = void *(*)(const void *);
-    static CopyFn blockCopy = nullptr;
-    if (!blockCopy) {
-        blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("__Block_copy"));
-        if (!blockCopy) blockCopy = reinterpret_cast<CopyFn>(GuestObjcRuntimeSymbol("_Block_copy"));
+    auto &gs = gUrlSessionGuest.current();
+    if (!gs.blockCopyFn) {
+        gs.blockCopyFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("__Block_copy"));
+        if (!gs.blockCopyFn) gs.blockCopyFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_Block_copy"));
     }
-    return blockCopy ? blockCopy(block) : block;
+    auto fn = reinterpret_cast<CopyFn>(gs.blockCopyFn);
+    return fn ? fn(block) : block;
 }
 
 void ReleaseGuestBlock(void *block)
 {
     if (!block) return;
     using RelFn = void (*)(const void *);
-    static RelFn blockRel = nullptr;
-    if (!blockRel) {
-        blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("__Block_release"));
-        if (!blockRel) blockRel = reinterpret_cast<RelFn>(GuestObjcRuntimeSymbol("_Block_release"));
+    auto &gs = gUrlSessionGuest.current();
+    if (!gs.blockReleaseFn) {
+        gs.blockReleaseFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("__Block_release"));
+        if (!gs.blockReleaseFn) gs.blockReleaseFn = reinterpret_cast<void *>(GuestObjcRuntimeSymbol("_Block_release"));
     }
-    if (blockRel) blockRel(block);
+    auto fn = reinterpret_cast<RelFn>(gs.blockReleaseFn);
+    if (fn) fn(block);
 }
 
 void RetainGuestObj(GuestSceneCalls &calls, void *obj)
@@ -380,13 +384,14 @@ void EnsureTaskClassSwizzled(GuestSceneCalls &calls, void *task)
     if (!task) return;
     void *cls = calls.getObjectClass(task);
     if (!cls) return;
+    auto &gs = gUrlSessionGuest.current();
     std::lock_guard<std::mutex> lock(gHttpMutex);
-    if (gOrigTaskResumeByCls.find(cls) != gOrigTaskResumeByCls.end()) return;
-    SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gOrigTaskResumeByCls);
-    SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gOrigTaskCancelByCls);
-    SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gOrigTaskResponseByCls);
-    SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gOrigTaskErrorByCls);
-    SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gOrigTaskStateByCls);
+    if (gs.origTaskResumeByCls.find(cls) != gs.origTaskResumeByCls.end()) return;
+    SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gs.origTaskResumeByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gs.origTaskCancelByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gs.origTaskResponseByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gs.origTaskErrorByCls);
+    SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gs.origTaskStateByCls);
 }
 
 void *LookupOrigTaskImpLocked(
@@ -413,10 +418,11 @@ void *HookTaskResponse(void *self, void *cmd)
         if (it != gTaskResponseByPtr.end()) return it->second;
     }
     GuestSceneCalls calls;
+    auto &gs = gUrlSessionGuest.current();
     void *orig = nullptr;
     {
         std::lock_guard<std::mutex> lock(gHttpMutex);
-        orig = LookupOrigTaskImpLocked(gOrigTaskResponseByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResponse));
+        orig = LookupOrigTaskImpLocked(gs.origTaskResponseByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResponse));
     }
     if (orig) {
         using OrigFn = void *(*)(void *, void *);
@@ -434,10 +440,11 @@ void *HookTaskError(void *self, void *cmd)
         if (it != gTaskErrorByPtr.end()) return it->second;
     }
     GuestSceneCalls calls;
+    auto &gs = gUrlSessionGuest.current();
     void *orig = nullptr;
     {
         std::lock_guard<std::mutex> lock(gHttpMutex);
-        orig = LookupOrigTaskImpLocked(gOrigTaskErrorByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskError));
+        orig = LookupOrigTaskImpLocked(gs.origTaskErrorByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskError));
     }
     if (orig) {
         using OrigFn = void *(*)(void *, void *);
@@ -455,10 +462,11 @@ int64_t HookTaskState(void *self, void *cmd)
         if (it != gTaskStateByPtr.end()) return it->second;
     }
     GuestSceneCalls calls;
+    auto &gs = gUrlSessionGuest.current();
     void *orig = nullptr;
     {
         std::lock_guard<std::mutex> lock(gHttpMutex);
-        orig = LookupOrigTaskImpLocked(gOrigTaskStateByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskState));
+        orig = LookupOrigTaskImpLocked(gs.origTaskStateByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskState));
     }
     if (orig) {
         using OrigFn = int64_t (*)(void *, void *);
@@ -572,10 +580,11 @@ void HookTaskResume(void *self, void *cmd)
         }
     }
     if (!intercepted) {
+        auto &gs = gUrlSessionGuest.current();
         void *orig = nullptr;
         {
             std::lock_guard<std::mutex> lock(gHttpMutex);
-            orig = LookupOrigTaskImpLocked(gOrigTaskResumeByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResume));
+            orig = LookupOrigTaskImpLocked(gs.origTaskResumeByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskResume));
         }
         if (orig) {
             using OrigFn = void (*)(void *, void *);
@@ -708,10 +717,11 @@ void HookTaskCancel(void *self, void *cmd)
         return;
     }
     GuestSceneCalls calls;
+    auto &gs = gUrlSessionGuest.current();
     void *orig = nullptr;
     {
         std::lock_guard<std::mutex> lock(gHttpMutex);
-        orig = LookupOrigTaskImpLocked(gOrigTaskCancelByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskCancel));
+        orig = LookupOrigTaskImpLocked(gs.origTaskCancelByCls, calls.getObjectClass(self), reinterpret_cast<void *>(HookTaskCancel));
     }
     if (orig) {
         using OrigFn = void (*)(void *, void *);
@@ -1004,25 +1014,47 @@ bool GuestRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
 
 void ResetUrlSessionKit()
 {
-    gUrlSessionGuest.eraseCurrent();
     const uint64_t myHandle = CurrentSession().logicalPid;
-    if (myHandle == 0) return;
-    std::lock_guard<std::mutex> lock(gHttpMutex);
-    gPendingReqs.erase(
-        std::remove_if(gPendingReqs.begin(), gPendingReqs.end(),
-            [myHandle](const PendingHttpRequest &r) { return r.handle == myHandle; }),
-        gPendingReqs.end());
-    for (auto it = gLiveTasks.begin(); it != gLiveTasks.end(); ) {
-        if (it->second.handle == myHandle) {
-            gReqIdByTaskPtr.erase(it->second.task);
-            gTaskResponseByPtr.erase(it->second.task);
-            gTaskErrorByPtr.erase(it->second.task);
-            gTaskStateByPtr.erase(it->second.task);
-            it = gLiveTasks.erase(it);
-        } else {
-            ++it;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        if (myHandle != 0) {
+            std::unordered_set<uint64_t> removedReqIds;
+            gPendingReqs.erase(
+                std::remove_if(gPendingReqs.begin(), gPendingReqs.end(),
+                    [myHandle, &removedReqIds](const PendingHttpRequest &r) {
+                        if (r.handle == myHandle) {
+                            removedReqIds.insert(r.requestId);
+                            return true;
+                        }
+                        return false;
+                    }),
+                gPendingReqs.end());
+            for (auto it = gLiveTasks.begin(); it != gLiveTasks.end(); ) {
+                if (it->second.handle == myHandle) {
+                    removedReqIds.insert(it->first);
+                    gReqIdByTaskPtr.erase(it->second.task);
+                    gTaskResponseByPtr.erase(it->second.task);
+                    gTaskErrorByPtr.erase(it->second.task);
+                    gTaskStateByPtr.erase(it->second.task);
+                    it = gLiveTasks.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (uint64_t reqId : removedReqIds) {
+                gWeatherKitReqs.erase(reqId);
+            }
+            if (!removedReqIds.empty()) {
+                gPendingResps.erase(
+                    std::remove_if(gPendingResps.begin(), gPendingResps.end(),
+                        [&removedReqIds](const PendingHttpResponse &r) {
+                            return removedReqIds.count(r.requestId) != 0;
+                        }),
+                    gPendingResps.end());
+            }
         }
     }
+    gUrlSessionGuest.eraseCurrent();
 }
 
 bool InstallUrlSessionKit(GuestSceneCalls &calls)
@@ -1031,7 +1063,7 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
     if (gs.installed) return false;
     void *sessCls = calls.getClass("NSURLSession");
     if (!sessCls) return false;
-    gDispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
+    gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
     gs.origDataTaskReq = SwizzleInstanceMethod(calls, sessCls,
         "dataTaskWithRequest:", reinterpret_cast<void *>(HookDataTaskReq));
     gs.origDataTaskReqCb = SwizzleInstanceMethod(calls, sessCls,
@@ -1065,14 +1097,17 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
         "__NSCFBackgroundDataTask",
     };
     int swizzledTasks = 0;
-    for (const char *tc : taskClasses) {
-        if (void *cls = calls.getClass(tc)) {
-            SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gOrigTaskResumeByCls);
-            SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gOrigTaskCancelByCls);
-            SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gOrigTaskResponseByCls);
-            SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gOrigTaskErrorByCls);
-            SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gOrigTaskStateByCls);
-            ++swizzledTasks;
+    {
+        std::lock_guard<std::mutex> lock(gHttpMutex);
+        for (const char *tc : taskClasses) {
+            if (void *cls = calls.getClass(tc)) {
+                SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gs.origTaskResumeByCls);
+                SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gs.origTaskCancelByCls);
+                SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gs.origTaskResponseByCls);
+                SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gs.origTaskErrorByCls);
+                SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gs.origTaskStateByCls);
+                ++swizzledTasks;
+            }
         }
     }
     gs.installed = true;
@@ -1175,10 +1210,14 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
                         if (nsResp && GuestRespondsTo(calls, del, "URLSession:dataTask:didReceiveResponse:completionHandler:")) {
                             void *imp = calls.lookup(del, "URLSession:dataTask:didReceiveResponse:completionHandler:");
                             if (imp) {
+                                auto &gs = gUrlSessionGuest.current();
+                                if (!gs.dispositionBlock.isa) {
+                                    gs.dispositionBlock.isa = calls.getClass("__NSGlobalBlock__");
+                                }
                                 using RecvRespFn = void (*)(void *, void *, void *, void *, void *, void *);
                                 reinterpret_cast<RecvRespFn>(imp)(
                                     del, calls.selector("URLSession:dataTask:didReceiveResponse:completionHandler:"),
-                                    live.session, live.task, nsResp, &gDispositionBlock);
+                                    live.session, live.task, nsResp, &gs.dispositionBlock);
                             }
                         }
                         if (nsData && !resp.body.empty() &&

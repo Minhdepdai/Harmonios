@@ -178,6 +178,10 @@ struct HubState {
     exec_spawner: Option<OnDemandExecSpawner>,
     /// Services currently being activated so concurrent lookups coalesce.
     activating: HashMap<String, Instant>,
+    /// Services whose on-demand daemon crashed or timed out recently; lookups
+    /// return `None` immediately during cooldown instead of stalling the
+    /// caller's main thread for 3.5 seconds per retry.
+    failed_services: HashMap<String, Instant>,
     /// Shared VM memory entries (`mach_make_memory_entry_64` -> `(addr, size)`)
     /// keyed by `GlobalPortId` so `xpc_shmem_t` transfers across virtual processes.
     memory_entries: HashMap<GlobalPortId, (u64, u64)>,
@@ -193,6 +197,7 @@ impl Default for HubState {
             spawner: None,
             exec_spawner: None,
             activating: HashMap::new(),
+            failed_services: HashMap::new(),
             memory_entries: HashMap::new(),
         }
     }
@@ -365,8 +370,19 @@ impl MachHub {
         );
         state.services.insert(name.to_string(), global_id);
         state.activating.remove(name);
+        state.failed_services.remove(name);
         self.service_ready.notify_all();
         Ok(recv_port)
+    }
+
+    /// Record that the on-demand daemon backing `name` exited before checking in
+    /// so any waiter in `lookup_service` wakes up immediately and subsequent
+    /// retries fail fast during the cooldown window.
+    pub fn abort_service_activation(&self, name: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.activating.remove(name);
+        state.failed_services.insert(name.to_string(), Instant::now());
+        self.service_ready.notify_all();
     }
 
     /// Returns true if a live virtual process has checked in `name`.
@@ -391,6 +407,15 @@ impl MachHub {
 
         if let Some(port) = Self::grant_service_send_locked(&mut state, process, name) {
             return Some(port);
+        }
+
+        // Fail fast if this service's virtual daemon recently crashed or timed out.
+        if state
+            .failed_services
+            .get(name)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return None;
         }
 
         // If an on-demand daemon spawner is installed, trigger it once and wait
@@ -423,8 +448,19 @@ impl MachHub {
                 );
                 return Some(port);
             }
+            if state
+                .failed_services
+                .get(name)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return None;
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() || process.stopping.load(Ordering::Acquire) {
+                state.activating.remove(name);
+                if remaining.is_zero() {
+                    state.failed_services.insert(name.to_string(), Instant::now());
+                }
                 return None;
             }
             let (guard, _) = self
@@ -1268,5 +1304,39 @@ mod tests {
             &server_vm.mem[mapped_ool..mapped_ool + ool_payload.len()],
             ool_payload
         );
+    }
+
+    #[test]
+    fn abort_service_activation_wakes_lookup_and_fails_fast_during_cooldown() {
+        let hub = Arc::new(MachHub::new());
+        let spawn_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let spawn_calls_clone = spawn_calls.clone();
+        let hub_clone = hub.clone();
+        hub.set_on_demand_spawner(Some(Arc::new(move |svc| {
+            spawn_calls_clone.fetch_add(1, Ordering::SeqCst);
+            let h = hub_clone.clone();
+            let s = svc.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                h.abort_service_activation(&s);
+            });
+            true
+        })));
+
+        let client = Process::new(77, 1, 2);
+        let t0 = Instant::now();
+        assert_eq!(hub.lookup_service(&client, "com.apple.lsd.open"), None);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "aborted daemon should wake lookup_service immediately, took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
+
+        // Second lookup during cooldown must fail immediately without re-spawning or waiting 3.5s.
+        let t1 = Instant::now();
+        assert_eq!(hub.lookup_service(&client, "com.apple.lsd.open"), None);
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 1);
     }
 }
