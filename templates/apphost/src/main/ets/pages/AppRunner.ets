@@ -1,4 +1,4 @@
-import { common, Want } from '@kit.AbilityKit';
+import { bundleManager, common, Want } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { uniformTypeDescriptor as utd } from '@kit.ArkData';
@@ -25,6 +25,18 @@ class GuestSurfaceController extends XComponentController {
   onSurfaceChanged(_surfaceId: string, _rect: SurfaceRect): void {
     this.resized();
   }
+}
+
+interface SpringBoardGuestMeta {
+  name?: string;
+  bundleId?: string;
+  moduleName?: string;
+  abilityName?: string;
+}
+
+interface SpringBoardLaunchReq {
+  bundleId?: string;
+  ts?: number;
 }
 
 interface DocPickerReq {
@@ -523,6 +535,8 @@ struct AppRunner {
   private crashHandled: boolean = false;
   private textFocusTimer: number = -1;
   private webViewTimer: number = -1;
+  private springBoardLaunchTimer: number = -1;
+  private lastSpringBoardLaunchTs: number = 0;
   private inputAttached: boolean = false;
   private inputAttaching: boolean = false;
   private inputPageActive: boolean = false;
@@ -684,6 +698,7 @@ struct AppRunner {
     if (this.managedStateTimer >= 0) { clearInterval(this.managedStateTimer); this.managedStateTimer = -1; }
     if (this.textFocusTimer >= 0) { clearInterval(this.textFocusTimer); this.textFocusTimer = -1; }
     if (this.webViewTimer >= 0) { clearInterval(this.webViewTimer); this.webViewTimer = -1; }
+    if (this.springBoardLaunchTimer >= 0) { clearInterval(this.springBoardLaunchTimer); this.springBoardLaunchTimer = -1; }
     this.webViews = [];
     if (this.inputAttached) {
       this.inputAttached = false;
@@ -869,6 +884,8 @@ struct AppRunner {
     this.textFocusTimer = -1;
     if (this.webViewTimer >= 0) clearInterval(this.webViewTimer);
     this.webViewTimer = -1;
+    if (this.springBoardLaunchTimer >= 0) clearInterval(this.springBoardLaunchTimer);
+    this.springBoardLaunchTimer = -1;
     this.webViews = [];
     if (this.inputAttached) {
       this.inputAttached = false;
@@ -1304,6 +1321,57 @@ struct AppRunner {
         try { client.destroy(); } catch (_) {}
       });
     }
+  }
+
+  private pollSpringBoardHomeLaunch(): void {
+    if (!this.guestDataRoot) return;
+    const reqPath = `${this.guestDataRoot}/Library/SpringBoard/launch_request.json`;
+    try {
+      if (!fs.accessSync(reqPath)) return;
+      const text = fs.readTextSync(reqPath);
+      try { fs.unlinkSync(reqPath); } catch (_) {}
+      const req = JSON.parse(text) as SpringBoardLaunchReq;
+      const bid = req.bundleId?.trim() ?? '';
+      const ts = req.ts ?? 0;
+      if (bid.length === 0 || (ts > 0 && ts === this.lastSpringBoardLaunchTs)) return;
+      this.lastSpringBoardLaunchTs = ts;
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      hilog.info(0x484d, 'AppRunner', 'Foreground SpringBoardHome launch request: %{public}s', bid);
+      if (bid === 'fun.oboard.harmonios.installer') {
+        context.startAbility({ bundleName: 'fun.oboard.harmonios.installer', abilityName: 'InstallerAbility' })
+          .catch((err: Object) => hilog.error(0x484d, 'AppRunner', 'Installer launch failed: %{public}s', String(err)));
+        return;
+      }
+      const flags = bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_HAP_MODULE |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_ABILITY |
+        bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_METADATA;
+      const info = bundleManager.getBundleInfoForSelfSync(flags);
+      const modules = info.hapModulesInfo || [];
+      for (const mod of modules) {
+        const metas = mod.metadata || [];
+        for (const m of metas) {
+          if (m.name !== 'harmonios.guest') continue;
+          try {
+            const guest = JSON.parse(m.value) as SpringBoardGuestMeta;
+            if (guest.bundleId && guest.bundleId.toLowerCase() === bid.toLowerCase() &&
+              guest.moduleName && guest.abilityName) {
+              const want: Want = {
+                bundleName: 'fun.oboard.harmonios',
+                moduleName: guest.moduleName,
+                abilityName: guest.abilityName,
+                parameters: { 'bundleId': guest.bundleId, 'appName': guest.name || guest.bundleId }
+              };
+              hilog.info(0x484d, 'AppRunner', 'Launching %{public}s via foreground GuestAbility (%{public}s/%{public}s)',
+                guest.bundleId, guest.moduleName, guest.abilityName);
+              context.startAbility(want).catch((err: Object) => {
+                hilog.error(0x484d, 'AppRunner', 'Foreground startAbility failed: %{public}s', String(err));
+              });
+              return;
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
 
   private pollWebViews(): void {
@@ -1781,6 +1849,9 @@ struct AppRunner {
         }, 400);
         this.textFocusTimer = setInterval(() => { this.updateTextFocus(); }, 200);
         this.webViewTimer = setInterval(() => { this.pollWebViews(); }, 33);
+        if (this.bundleId === 'fun.oboard.harmonios.home') {
+          this.springBoardLaunchTimer = setInterval(() => { this.pollSpringBoardHomeLaunch(); }, 100);
+        }
         this.deliverIncomingWant(this.currentWant);
         return;
       }

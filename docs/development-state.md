@@ -1,3 +1,27 @@
+### 2026-12-11 真机跑通苹果原生 iOS 27 `SpringBoardHome.framework` 真实主屏幕（MRT-AL10）
+
+响应用户要求（拒绝 ArkUI 仿制桌面，直接运行苹果真实 `SpringBoardHome.framework` 且尽量全部复用原生视图、减少手写 UI 代码），构建了极薄原生 ARM64 iOS 宿主 `HarmoniosHome.app`（`fun.oboard.harmonios.home`）并在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）完成真机全链路验证：
+
+1. **纯原生 `SpringBoardHome.framework`（226.0.7）宿主**（[main.m](file:///Users/oboard/Development/Harmonios/tools/springboard_home/main.m)、[SpringBoardHome.tbd](file:///Users/oboard/Development/Harmonios/tools/springboard_home/SpringBoardHome.tbd)、[build.sh](file:///Users/oboard/Development/Harmonios/tools/springboard_home/build.sh)、[Info.plist](file:///Users/oboard/Development/Harmonios/tools/springboard_home/Info.plist)）：
+   - 直接链接 `/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome`，以真实 `SBHIconManager` + `SBHIconModel` + `SBIconModelMemoryStore` + `SBHDefaultIconListLayoutProvider`（`screenType=15`，`iPhone 13 mini D16` 375×812pt，匹配 MRT-AL10 363.4×817.1pt 屏幕）+ `SBRootFolderController` + `SBRootFolderView` + `SBDockView` + `SBIconListPageControl` 驱动全部 30 款已安装 iOS 应用。
+   - **彻底绕过 `PLKCachedImageGenerator` 死锁**：`StallFrames` 符号化定位主线程在 `__os_unfair_lock_lock_slow` ← `PLKCachedImageGenerator` ← `SBIconLabelImageCache` 永久挂死（后台 GCD worker 持锁中止）；swizzle `SBIconLabelImageCache` 5 个方法直接同步走 `SBIconLabelImage`，彻底消除死锁并稳定跑在 **100+ FPS**（含 `SBHClockApplicationIconImageView` 真实 `CADisplayLink` 秒针实时走动）。
+   - **纯原生图标、文字与 Dock 渲染（零手画 UI 覆盖层）**：
+     - `RenderUprightIcon` 通过 `CGBitmapContext` 纵向翻转修复 `SBIconImageView` 直传 `CALayer.contents` 导致的图标倒立，所有 30 款图标 100% 正立圆角；`Calendar` 通过 `SBHIconManager` 返回 `SBHApplicationIcon` 直接使用真实应用 PNG。
+     - swizzle `SBIconLabelViewDefaultFactory` 启用苹果内置 `SBIconSimpleLabelView`，并在 `SBMutableIconLabelImageParameters` 设置 `colorspaceGrayscale = NO` + `textColor = whiteColor`，零手写 `UILabel` 即可由苹果原生视图渲染全部白色 SF UI 图标文字与自动紧缩（如 `Candy Crush Saga`）。
+     - 删除手画 Dock 胶囊、手画 Edit/Done 按钮与手画假小组件卡片，完全交由苹果原生 `SBDockView`（零灰色矩形底框，底部边距正常）、`SBRootFolderView`（`showsDoneButtonWhileEditing = YES` / `showsEditMenuButtonWhileEditing = YES`）与 `SBCloseBoxView` 渲染。
+     - 保持离屏分页 `SBIconListView.contentVisibility = 0` 并按需补齐延迟图标内容，彻底修复第 2 页 `Code`/`Filza` 图标 2px 裁切问题。
+2. **鸿蒙目录同步与前台应用启动桥接**（[Index.ets](file:///Users/oboard/Development/Harmonios/harmonios/src/main/ets/pages/Index.ets)、[AppRunner.ets](file:///Users/oboard/Development/Harmonios/templates/apphost/src/main/ets/pages/AppRunner.ets)）：
+   - `Index.ets` 将全部 30 款已安装 guest 应用清单与图标导出至 `${guestDataRoot}/Library/SpringBoard/{apps.json, icons/*.png}`，并在顶部提供「iOS 桌面」入口。
+   - **修复后台 `startAbility` 报 201 权限错误**：将 `launch_request.json` 轮询从后台 `Index.ets` 移入前台 `GuestAbility`（`AppRunner.ets` 中仅对 `fun.oboard.harmonios.home` 启用），并重建 `guest-shell-unsigned.hap` 模板；点击真实 `SpringBoardHome` Dock 栏 `Settings` 图标实机直启原生 iOS `Settings`（零 201 错误）。
+3. **编辑模式、拖动重排与卸载能力（MRT-AL10 真机实测与边界说明）**：
+   - **已真机验证**：左右翻页（真实 `SBIconListPageControl` 页点同步）、长按进入苹果原生 CoreAnimation 抖动编辑模式 + 原生 `SBCloseBoxView` 关闭角标 + 原生 `SBRootFolderView` 顶栏编辑按钮、长按拖动图标实时修改真实 `SBIconListModel` 并触发苹果原生重排（如将 `Reminders` 从第 1 列拖至第 4 列）、点击 `-` 角标弹出原生 iOS `UIAlertController` 卸载确认并同步写入 `uninstall_request.json` / `hidden_apps.json`、点击 Dock/网格图标直启对应 iOS 应用（已验证打开 `Settings`）。
+   - **未完成边界（如实记录）**：真机 iOS WidgetKit 小组件（`.appex` 扩展）依赖跨进程 `chronod` + `ExtensionKit` 守护进程，当前运行时尚未实现 `chronod`（已主动移除临时手画假小组件，避免以假乱真）；系统级跨进程 `UIDragInteraction` 依赖 `druid` XPC 守护进程，当前通过进程内手势直接驱动真实 `SBIconListModel` 实现重排。
+4. **踩坑与恢复备忘**：
+   - iOS 27 `SBDockView` 将 Dock 图标容器透明度与 `setBackgroundAlpha:` 耦合，且 `Dock` 图标位于其内部玻璃容器中：切勿设 `backgroundAlpha = 0.0` 或隐藏 `dockView` 子视图，否则 Dock 4 个图标全部消失。
+   - `iconManager:backgroundViewForComponentsOfType:` 必须返回 `UIVisualEffectView`（返回普通 `UIView` 会导致 `SBCloseBoxView` 在 `setEditing:YES` 时触发未识别选择器并中断编辑模式）。
+   - 避免在 `SpringBoardHome` 宿主自定义视图上无谓设置 `masksToBounds = YES`（当前 CA 管线易产生未裁圆角的矩形框）。
+   - 每次重编 `HarmoniosHome.app` 安装新 `guest_ios_home_<hash>` 模块后，应执行 `bm uninstall -n fun.oboard.harmonios -m <old_module>` 清理旧哈希模块。
+
 ### 2026-12-11 Settings 图标、高帧滑动、Weather 渲染/NECP 在线与 iOS 桌面启动器落地（MRT-AL10）
 
 围绕用户四项交付目标（「天气要正常显示，设置图标要正常显示，滑动帧率要高，然后就可以把桌面做起来了」），完成底层渲染/网络/调度修复与 iOS 风格桌面启动器，并在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）真机逐项验证：

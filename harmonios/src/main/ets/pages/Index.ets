@@ -61,6 +61,17 @@ interface GuestMetadata {
   icon?: string;
 }
 
+interface SpringBoardAppRecord {
+  name: string;
+  bundleId: string;
+  iconFile: string;
+}
+
+interface SpringBoardLaunchRequest {
+  bundleId?: string;
+  ts?: number;
+}
+
 interface AppItem {
   id: string;
   name: string;
@@ -325,6 +336,8 @@ struct Index {
 
   private runtime?: RuntimeExports;
   private cacheMigrationStarted: boolean = false;
+  private springBoardLaunchTimer: number = -1;
+  private lastHandledLaunchTs: number = 0;
   @State liquidGlassEnabled: boolean = true;
   @State appVersionText: string = 'v1.0.0';
   @State appVersionCode: number = 0;
@@ -345,9 +358,17 @@ struct Index {
     // entry that starts an app; otherwise the first Open becomes a slow second
     // runtime boot and presents a black surface while the old run is cancelled.
     this.loadInstalledApps();
+    this.syncSpringBoardHomeCatalog();
     this.migrateSharedCacheData();
     this.appendLog('system', `Vulkan preflight: ${this.ensureRuntime().vulkanPreflight()}`);
     this.runStoredNetworkProbe();
+  }
+
+  aboutToDisappear(): void {
+    if (this.springBoardLaunchTimer >= 0) {
+      clearInterval(this.springBoardLaunchTimer);
+      this.springBoardLaunchTimer = -1;
+    }
   }
 
   private loadSelfBundleVersion(): void {
@@ -465,6 +486,7 @@ struct Index {
 
   onPageShow(): void {
     this.loadInstalledApps();
+    this.syncSpringBoardHomeCatalog();
   }
 
   private isStandardPng(bytes: Uint8Array): boolean {
@@ -718,6 +740,112 @@ struct Index {
       hilog.warn(0x484d, 'Harmonios', 'Failed to enumerate installed guest modules: %{public}s', String(error));
     }
     this.appsList = Array.from(byBundle.values());
+  }
+
+  private normalizeSpringBoardDisplayName(app: AppItem): string {
+    const id = app.bundleId.toLowerCase();
+    if (id === 'com.apple.compass' || app.name.toLowerCase() === 'com.apple.compass') {
+      return 'Compass';
+    }
+    if (id === 'com.apple.translate' || app.name === 'SequoiaTranslator') {
+      return 'Translate';
+    }
+    return app.name;
+  }
+
+  private springBoardDir(context: common.UIAbilityContext): string {
+    return `${context.getApplicationContext().filesDir}/guest-data/fun.oboard.harmonios.home/Library/SpringBoard`;
+  }
+
+  private syncSpringBoardHomeCatalog(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const sbDir = this.springBoardDir(context);
+      const iconsDir = `${sbDir}/icons`;
+      if (!fs.accessSync(iconsDir)) {
+        fs.mkdirSync(iconsDir, true);
+      }
+      const catalog: SpringBoardAppRecord[] = [];
+      for (const app of this.appsList) {
+        if (app.bundleId === 'fun.oboard.harmonios.home') {
+          continue;
+        }
+        let iconFile = '';
+        if (typeof app.icon === 'string' && app.icon.startsWith('file://')) {
+          const srcPath = app.icon.substring('file://'.length);
+          if (fs.accessSync(srcPath)) {
+            const safeName = `${app.bundleId.replace(/[^A-Za-z0-9._-]/g, '_')}.png`;
+            const dstPath = `${iconsDir}/${safeName}`;
+            try {
+              fs.copyFileSync(srcPath, dstPath);
+              iconFile = safeName;
+            } catch (_) {}
+          }
+        }
+        catalog.push({
+          name: this.normalizeSpringBoardDisplayName(app),
+          bundleId: app.bundleId,
+          iconFile: iconFile
+        });
+      }
+      this.write(`${sbDir}/apps.json`, JSON.stringify(catalog));
+      hilog.info(0x484d, 'Harmonios', 'Synced %{public}d apps to real SpringBoardHome catalog', catalog.length);
+    } catch (error) {
+      hilog.warn(0x484d, 'Harmonios', 'syncSpringBoardHomeCatalog failed: %{public}s', String(error));
+    }
+  }
+
+  private startSpringBoardLaunchWatcher(): void {
+    if (this.springBoardLaunchTimer >= 0) {
+      return;
+    }
+    this.springBoardLaunchTimer = setInterval(() => {
+      this.pollSpringBoardLaunchRequest();
+    }, 120);
+  }
+
+  private pollSpringBoardLaunchRequest(): void {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const reqPath = `${this.springBoardDir(context)}/launch_request.json`;
+      if (!fs.accessSync(reqPath)) {
+        return;
+      }
+      const text = fs.readTextSync(reqPath);
+      try {
+        fs.unlinkSync(reqPath);
+      } catch (_) {}
+      const req = JSON.parse(text) as SpringBoardLaunchRequest;
+      const bid = req.bundleId?.trim() ?? '';
+      const ts = req.ts ?? 0;
+      if (bid.length === 0 || (ts > 0 && ts === this.lastHandledLaunchTs)) {
+        return;
+      }
+      this.lastHandledLaunchTs = ts;
+      hilog.info(0x484d, 'Harmonios', 'SpringBoardHome launch request: %{public}s', bid);
+      if (bid === 'fun.oboard.harmonios.installer') {
+        this.openInstallerApp();
+        return;
+      }
+      const target = this.appsList.find((app: AppItem) => app.bundleId.toLowerCase() === bid.toLowerCase());
+      if (target) {
+        this.openInstalledApp(target);
+      }
+    } catch (_) {}
+  }
+
+  private openRealSpringBoardHome(): void {
+    this.loadInstalledApps();
+    this.syncSpringBoardHomeCatalog();
+    const homeApp = this.appsList.find((app: AppItem) => app.bundleId === 'fun.oboard.harmonios.home');
+    if (homeApp) {
+      this.openInstalledApp(homeApp);
+    } else {
+      this.getUIContext().getPromptAction().showToast({
+        message: '未找到 iOS Home (SpringBoardHome) 模块',
+        duration: 2500
+      });
+    }
   }
 
   private enterSimulator(): void {
@@ -1163,6 +1291,23 @@ struct Index {
         .alignItems(HorizontalAlign.Start)
 
         Blank()
+
+        if (this.appsList.some((app: AppItem) => app.bundleId === 'fun.oboard.harmonios.home')) {
+          Button({ type: ButtonType.Capsule, stateEffect: true }) {
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                .fontSize(14)
+                .fontColor([$r('sys.color.ohos_id_color_text_primary_contrary')])
+              Text('iOS 桌面')
+                .fontSize(13)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.ohos_id_color_text_primary_contrary'))
+            }
+            .padding({ left: 12, right: 14, top: 7, bottom: 7 })
+          }
+          .backgroundColor($r('sys.color.ohos_id_color_emphasize'))
+          .onClick(() => this.openRealSpringBoardHome())
+        }
 
         if (SHOW_SIMULATOR_ENTRY) {
           Button('进入模拟器')
