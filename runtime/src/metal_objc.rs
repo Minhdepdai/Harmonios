@@ -2899,6 +2899,19 @@ pub unsafe extern "C" fn hm_metal_objc_device_supports_family(device: u64, famil
     })
 }
 
+/// Returns true when the underlying Vulkan GPU exposes rasterization-order
+/// color attachment access or fragment-shader pixel interlock, enabling
+/// Apple's native QuartzCore Liquid Glass (`FramebufferFetch` / `[[color(0)]]`)
+/// shaders to compile and execute directly through metal2vulkan.
+#[no_mangle]
+pub unsafe extern "C" fn hm_metal_objc_device_supports_framebuffer_fetch(device: u64) -> bool {
+    protect(false, || {
+        let dev = unsafe { handle_ref::<Device>(device, "device")? };
+        let frag = dev.compile_device().profile().fragment();
+        Ok(frag.rasterization_order_color_access || frag.pixel_interlock)
+    })
+}
+
 /// Execute an inline GPU Vulkan Frosted Glass or Liquid Glass pass on `target_texture`,
 /// chained asynchronously between `prev_cmd` (committed here) and `next_cmd` via Vulkan
 /// binary semaphores so foreground layers draw sharply on top with zero CPU stalls.

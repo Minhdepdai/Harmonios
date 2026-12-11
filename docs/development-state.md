@@ -1,3 +1,12 @@
+### 2026-12-11 按 Vulkan `FramebufferFetch` 能力自动直通原生 iOS 液态玻璃并停止误杀普通 `CAFilter`（MRT-AL10）
+
+1. **硬件能力动态分流**（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)、[ca_layer_renderer.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_layer_renderer.h)、[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：
+   - 根因验证：直通实验确认 iOS 27 `QuartzCore` 无条件在 `fixed_frag_lph_cpf` 中使用 Metal `FramebufferFetch`（`[[color(0)]]`）；`metal2vulkan` 依赖 Vulkan `VK_EXT_rasterization_order_attachment_access` 或 `VK_EXT_fragment_shader_interlock`，而 MRT-AL10 Maleoon 920C 驱动未暴露这两项扩展。
+   - 修复：新增 `hm_metal_objc_device_supports_framebuffer_fetch` 与 `hm_ca_renderer_supports_native_liquid_glass()`，在支持该扩展的 Vulkan GPU（如新一代 Adreno/Mali/桌面端）上自动绕过代理层、直通 **100% 苹果原生 `CARenderer` 液态玻璃**；在不支持的 GPU（如 MRT-AL10）上保留 GPU 玻璃代理。
+2. **停止一刀切清除非玻璃图层的普通 `CAFilter`**（[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：
+   - 仅当普通图层 `filters` 含 `glassBackground` / `vibrantColorMatrix` / 已烘焙 `colorMatrix` 时才清除，其余原生 `CAFilter` 交由 `CARenderer` 原生渲染。
+   - **MRT-AL10 真机验证**：日志确认 `Native Apple Liquid Glass (FramebufferFetch) supported=0`，`Settings` 顶部卡片原本隐身的**蓝色点阵 Apple Account 图标**恢复清晰渲染，`Calculator` 顶部圆角玻璃按钮与键盘无白块回归。
+
 ### 2026-12-11 系统级底层 Darwin/Mach/XPC/IOKit/VFS/UIScene 修复批量解锁 iOS 27 原生系统应用（MRT-AL10）
 
 面向 `/goal 完美运行 iOS 全部系统 app`，遵循用户「从底层改、不逐个堆 app 级 bridge、尽量复用 iOS 真实系统代码」原则，完成 7 项通用底层机制修复并在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）真机复测：

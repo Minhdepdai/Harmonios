@@ -314,6 +314,7 @@ int32_t hm_metal_objc_blit_copy_texture_to_texture(uint64_t encoder, uint64_t sr
     uint64_t dst_level, uint64_t dst_x, uint64_t dst_y, uint64_t dst_z);
 int32_t hm_metal_objc_blit_generate_mipmaps(uint64_t encoder, uint64_t texture);
 bool hm_metal_objc_device_supports_family(uint64_t device, int64_t family);
+bool hm_metal_objc_device_supports_framebuffer_fetch(uint64_t device);
 int32_t hm_metal_objc_glass_render(uint64_t device, uint64_t queue, uint64_t target_texture,
     uint64_t prev_cmd, uint64_t next_cmd, const HmGlassDescriptor *desc, uint64_t blur_epoch);
 int32_t hm_metal_objc_glass_render_batch(uint64_t device, uint64_t queue, uint64_t target_texture,
@@ -7194,6 +7195,30 @@ extern "C" int hm_ca_renderer_probe_scene2(char *json, size_t len)
 extern "C" int hm_ca_renderer_probe_scene3(char *json, size_t len)
 {
     return RunProbeEntry(json, len, 3);
+}
+
+extern "C" bool hm_ca_renderer_supports_native_liquid_glass()
+{
+    static std::atomic<int> cached {-1};
+    const int v = cached.load(std::memory_order_acquire);
+    if (v >= 0) return v != 0;
+    uint64_t devHandle = 0;
+    {
+        std::lock_guard<std::mutex> lock(Renderer().handleMutex);
+        if (Renderer().defaultDevice) {
+            if (auto it = Renderer().handles.find(Renderer().defaultDevice); it != Renderer().handles.end()) {
+                devHandle = it->second.handle;
+            }
+        }
+    }
+    if (!devHandle) return false;
+    const bool supported = hm_metal_objc_device_supports_framebuffer_fetch(devHandle);
+    cached.store(supported ? 1 : 0, std::memory_order_release);
+#if HM_CA_HAS_HILOG
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosCARenderer",
+        "Native Apple Liquid Glass (FramebufferFetch) supported=%{public}d", int(supported));
+#endif
+    return supported;
 }
 
 extern "C" bool hm_ca_renderer_register_default_metal_device()

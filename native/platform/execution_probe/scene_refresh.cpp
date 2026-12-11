@@ -34,6 +34,7 @@ extern "C" int hm_ca_renderer_render_layer_to_buffer(void *rootLayer, void *scen
     uint32_t width, uint32_t height, double logicalWidth, double logicalHeight,
     uint64_t dstBuffer, uint32_t dstStride, char *error, size_t errorSize, void **outCopyBuffer);
 extern "C" bool hm_ca_renderer_flush_metal_layers();
+extern "C" bool hm_ca_renderer_supports_native_liquid_glass();
 extern "C" int hm_ca_renderer_readback_texture(void *texture, uint8_t *output,
     size_t outputSize, uint32_t width, uint32_t height);
 extern "C" int hm_ca_renderer_readback_texture_strided(void *texture, uint8_t *output,
@@ -1186,6 +1187,12 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         }
     }
 
+    void *const layerObjCls = calls.getObjectClass(layer);
+    // When the Vulkan GPU supports FramebufferFetch (rasterization-order color
+    // attachment access or fragment-shader pixel interlock), let QuartzCore
+    // CARenderer execute Apple's native Liquid Glass / CABackdropLayer /
+    // CASDFLayer / CAFilter Metal shaders directly without neutralization.
+    if (!hm_ca_renderer_supports_native_liquid_glass()) {
     // 1. SwiftUI.SDFLayer (iOS 26/27 Liquid Glass container): synthesize fast
     //    hardware CALayer glass pills with exact geometry, cornerRadius, and tint,
     //    then neutralize nested CASDFLayer/CABackdropLayer so CARenderer runs at 60 FPS.
@@ -1536,25 +1543,29 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     }
 
     // 4. Preserve vibrantColorMatrix / colorMatrix on foreground glyph & shape layers
-    //    before stripping CAFilters (prevents invisible black-on-dark / white-on-light text).
-    //    Skip hidden CASDFLayer nodes whose live filters drive SwiftUI's animated tint.
+    //    before stripping only glass/vibrant CAFilters; keep ordinary non-glass
+    //    CAFilters intact so Apple's CARenderer renders them natively (e.g.
+    //    Settings Apple Account dotted logo).
     if (layerClass && std::strcmp(layerClass, "CASDFLayer") == 0) return;
-    void *const layerObjCls = calls.getObjectClass(layer);
     void *const selFlts = calls.selector("filters");
     void *const selBgFlts = calls.selector("backgroundFilters");
     void *const selCompFlt = calls.selector("compositingFilter");
     if (void *filters = calls.callObjectFast(layer, layerObjCls, selFlts)) {
         GuestColorMatrix mat {};
         bool hasGlassBg = false, hasVib = false;
-        if (ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib)) {
+        const bool hasColorMat = ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib);
+        if (hasColorMat) {
             ApplyVibrantMatrixToLayer(calls, layer, mat);
         }
-        calls.callObjects(layer, "setFilters:", nullptr);
+        if (hasGlassBg || hasVib || hasColorMat) {
+            calls.callObjects(layer, "setFilters:", nullptr);
+        }
     }
     if (calls.callObjectFast(layer, layerObjCls, selBgFlts))
         calls.callObjects(layer, "setBackgroundFilters:", nullptr);
     if (calls.callObjectFast(layer, layerObjCls, selCompFlt))
         calls.callObjects(layer, "setCompositingFilter:", nullptr);
+    } // !hm_ca_renderer_supports_native_liquid_glass()
 
     // Fix SwiftUI interactive glass button press highlight (unmasked opaque white UIView
     // CALayer with cornerRadius=0, contents=nil, sublayers=0 that normally relies on a
