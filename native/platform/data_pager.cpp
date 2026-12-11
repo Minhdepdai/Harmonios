@@ -6,6 +6,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include <mutex>
 #include <string>
@@ -244,15 +247,33 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
     auto *page = base_ + m.start + index * PAGE;
     uint8_t crc[4];
     if (!Read(fd_, m.crcOffset + index * 4, crc, 4)) { error_ = "cache-data-crc-read-failed"; return false; }
+#if defined(__linux__)
+    // Stage, verify, rebase, and protect the 16 KiB page in a private anonymous
+    // mapping first, then publish it atomically onto `page` via mremap(MREMAP_FIXED).
+    // Mapping `page` RW in-place before rebasing allows concurrent guest threads
+    // to read raw unrebased v5 slide pointers (e.g. 0x8f64000140c93378) and crash.
+    void *stagingRaw = mmap(nullptr, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stagingRaw == MAP_FAILED) {
+        error_ = "cache-data-page-map-failed"; return false;
+    }
+    auto *staging = static_cast<uint8_t *>(stagingRaw);
+    const auto fail = [&](const char *error) {
+        error_ = error;
+        munmap(staging, PAGE);
+        return false;
+    };
+#else
     if (mmap(page, PAGE, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
         error_ = "cache-data-page-map-failed"; return false;
     }
+    auto *staging = page;
     const auto fail = [&](const char *error) {
         error_ = error;
         mmap(page, PAGE, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         return false;
     };
-    if (!Read(fd_, m.dataOffset + index * PAGE, page, PAGE) || Crc(page, PAGE) != W(crc))
+#endif
+    if (!Read(fd_, m.dataOffset + index * PAGE, staging, PAGE) || Crc(staging, PAGE) != W(crc))
         return fail("cache-data-page-crc-mismatch");
     if (m.slidePage) for (uint64_t sub = 0; sub < PAGE; sub += m.slidePage) {
         const auto slideIndex = (index * PAGE + sub) / m.slidePage;
@@ -263,7 +284,8 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
         uint64_t at = start;
         while (true) {
             if (at % 8 || at + 8 > m.slidePage) return fail("cache-data-chain-outside-page");
-            auto *slot = page + sub + at;
+            auto *slot = staging + sub + at;
+            const auto slotFinalAddr = reinterpret_cast<uintptr_t>(page) + sub + at;
             const auto raw = Q(slot);
             const auto target = raw & ((1ULL << 34) - 1);
             const bool auth = raw >> 63;
@@ -279,7 +301,7 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
                 if (!signer_) return fail("cache-data-pac-signer-missing");
                 const auto diversity = (raw >> 34) & 0xffff;
                 const auto modifier = raw & (1ULL << 50) ?
-                    ((reinterpret_cast<uintptr_t>(slot) & 0x0000ffffffffffffULL) | (diversity << 48)) : diversity;
+                    ((slotFinalAddr & 0x0000ffffffffffffULL) | (diversity << 48)) : diversity;
                 value = signer_(value, modifier, raw & (1ULL << 51) ? 2 : 0);
             } else value |= ((raw >> 34) & 255) << 56;
             std::memcpy(slot, &value, 8);
@@ -288,7 +310,14 @@ bool HmDataPager::Load(Mapping &m, uint64_t index) {
             at += next;
         }
     }
-    if (mprotect(page, PAGE, m.permissions[index])) return fail("cache-data-page-protection-failed");
+    if (mprotect(staging, PAGE, m.permissions[index])) return fail("cache-data-page-protection-failed");
+#if defined(__linux__)
+    // MREMAP_MAYMOVE (1) | MREMAP_FIXED (2) = 3.
+    const long remapped = syscall(SYS_mremap, staging, PAGE, PAGE, 3L, page);
+    if (remapped < 0 || reinterpret_cast<void *>(remapped) != page) {
+        return fail("cache-data-page-remap-failed");
+    }
+#endif
     m.loaded[index] = 2; ++pages_;
     return true;
 }

@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "kits/audio/audio_kit.h"
 #include <cmath>
 #include <ctime>
 
@@ -163,6 +164,8 @@ bool DispatchSessionTouch(GuestSessionState &session,int32_t type,double x,doubl
 void CancelGuestSession(GuestSessionState &session) {
     // Join the presenter before the surface goes away.
     StopPresentWorker(session);
-    GuestSessionScope scope(session);hm_cancel_execution_probe();
+    GuestSessionScope scope(session);
+    kits::ResetAudioKit();
+    hm_cancel_execution_probe();
 }
 } // namespace hm::probe

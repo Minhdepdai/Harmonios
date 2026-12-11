@@ -196,6 +196,9 @@ void FreeDarwinList(DarwinAddrinfo *head)
     }
 }
 
+extern "C" bool hm_graphics_wait_leave();
+extern "C" void hm_graphics_wait_enter();
+
 int HookDarwinGetaddrinfo(const char *node, const char *service,
     const DarwinAddrinfo *hints, DarwinAddrinfo **res)
 {
@@ -213,7 +216,46 @@ int HookDarwinGetaddrinfo(const char *node, const char *service,
     }
 
     struct addrinfo *linuxRes = nullptr;
+    {
+        // Save live guest SP and callee-saved registers before releasing the
+        // execution gate across blocking ::getaddrinfo so Boehm/IL2CPP GC
+        // scans this thread's live stack if GC runs concurrently.
+        HmProcess *proc = CurrentSession().g_activeProcess;
+        if (proc) {
+            HmDynamicThreadState saved {};
+            uint64_t curSp = 0, curFp = 0, curLr = 0;
+            uint64_t r19 = 0, r20 = 0, r21 = 0, r22 = 0, r23 = 0;
+            uint64_t r24 = 0, r25 = 0, r26 = 0, r27 = 0, r28 = 0;
+            asm volatile(
+                "mov %0, sp\n"
+                "mov %1, x29\n"
+                "mov %2, x30\n"
+                "mov %3, x19\n"
+                "mov %4, x20\n"
+                "mov %5, x21\n"
+                "mov %6, x22\n"
+                "mov %7, x23\n"
+                "mov %8, x24\n"
+                "mov %9, x25\n"
+                "mov %10, x26\n"
+                "mov %11, x27\n"
+                "mov %12, x28\n"
+                : "=r"(curSp), "=r"(curFp), "=r"(curLr),
+                  "=r"(r19), "=r"(r20), "=r"(r21), "=r"(r22), "=r"(r23),
+                  "=r"(r24), "=r"(r25), "=r"(r26), "=r"(r27), "=r"(r28));
+            saved.sp = curSp;
+            saved.fp = curFp;
+            saved.lr = curLr;
+            saved.pc = curLr;
+            saved.x[19] = r19; saved.x[20] = r20; saved.x[21] = r21; saved.x[22] = r22;
+            saved.x[23] = r23; saved.x[24] = r24; saved.x[25] = r25; saved.x[26] = r26;
+            saved.x[27] = r27; saved.x[28] = r28;
+            hm_process_save_current_thread_state(proc, &saved);
+        }
+    }
+    const bool leftGate = hm_graphics_wait_leave();
     const int rc = ::getaddrinfo(node, service, &linuxHints, &linuxRes);
+    if (leftGate) hm_graphics_wait_enter();
     if (rc != 0 || !linuxRes) {
         if (gDnsLogs.fetch_add(1, std::memory_order_relaxed) < 24) {
             OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosDns",

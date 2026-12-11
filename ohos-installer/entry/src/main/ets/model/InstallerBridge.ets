@@ -143,12 +143,21 @@ export async function ensureTemplatesExtracted(context: common.UIAbilityContext)
   return dir;
 }
 
-export function initEngine(filesDir: string, templatesDir: string): InstallerSnapshot {
-  return parseEnvelope<InstallerSnapshot>(native.init(filesDir, templatesDir));
+export async function initEngine(filesDir: string, templatesDir: string): Promise<InstallerSnapshot> {
+  const raw = await native.init(filesDir, templatesDir);
+  return parseEnvelope<InstallerSnapshot>(raw);
 }
 
-export function getSnapshot(): InstallerSnapshot {
-  return parseEnvelope<InstallerSnapshot>(native.getSnapshot());
+export async function getSnapshotRaw(): Promise<string> {
+  return await native.getSnapshot();
+}
+
+export function parseSnapshot(raw: string): InstallerSnapshot {
+  return parseEnvelope<InstallerSnapshot>(raw);
+}
+
+export async function getSnapshot(): Promise<InstallerSnapshot> {
+  return parseSnapshot(await getSnapshotRaw());
 }
 
 export async function connectHdc(addr: string): Promise<DeviceStatus> {
@@ -180,12 +189,14 @@ export function startInstallIpa(ipaPath: string, launch: boolean): void {
   parseEnvelope<Object>(native.startInstallIpa(ipaPath, launch));
 }
 
-export function launchApp(moduleName: string, abilityName: string): void {
-  parseEnvelope<Object>(native.launchApp(moduleName, abilityName));
+export async function launchApp(moduleName: string, abilityName: string): Promise<void> {
+  const raw = await native.launchApp(moduleName, abilityName);
+  parseEnvelope<Object>(raw);
 }
 
-export function uninstallApp(moduleName: string): void {
-  parseEnvelope<Object>(native.uninstallApp(moduleName));
+export async function uninstallApp(moduleName: string): Promise<void> {
+  const raw = await native.uninstallApp(moduleName);
+  parseEnvelope<Object>(raw);
 }
 
 export function formatBytes(bytes: number): string {

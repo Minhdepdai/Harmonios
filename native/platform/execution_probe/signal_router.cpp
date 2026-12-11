@@ -51,34 +51,83 @@ BreakpointRoute breakpointRoute {};
 std::atomic<const BreakpointRoute *> publishedBreakpointRoute {nullptr};
 static_assert(decltype(publishedBreakpointRoute)::is_always_lock_free);
 
-struct SegvRoute {
+struct DirectFaultRoute {
     GuestSignalHandler systemHandler = nullptr;
+    GuestSignalHandler guestHandler = nullptr;
 };
-SegvRoute segvRoute {};
-std::atomic<const SegvRoute *> publishedSegvRoute {nullptr};
+DirectFaultRoute segvRoute {};
+std::atomic<const DirectFaultRoute *> publishedSegvRoute {nullptr};
 static_assert(decltype(publishedSegvRoute)::is_always_lock_free);
+
+DirectFaultRoute busRoute {};
+std::atomic<const DirectFaultRoute *> publishedBusRoute {nullptr};
+DirectFaultRoute illRoute {};
+std::atomic<const DirectFaultRoute *> publishedIllRoute {nullptr};
 
 void RouteSegv(int number, siginfo_t *info, void *context)
 {
     if (TryFastGuestCacheDataFault(info, context)) return;
     const auto &route = *publishedSegvRoute.load(std::memory_order_acquire);
+    if (IsGuestProbeActive()) {
+        const int savedErrno = errno;
+        route.guestHandler(number, info, context);
+        errno = savedErrno;
+        return;
+    }
     route.systemHandler(number, info, context);
+}
+
+void RouteBus(int number, siginfo_t *info, void *context)
+{
+    const auto &route = *publishedBusRoute.load(std::memory_order_acquire);
+    if (IsGuestProbeActive()) {
+        const int savedErrno = errno;
+        route.guestHandler(number, info, context);
+        errno = savedErrno;
+        return;
+    }
+    route.systemHandler(number, info, context);
+}
+
+void RouteIll(int number, siginfo_t *info, void *context)
+{
+    const auto &route = *publishedIllRoute.load(std::memory_order_acquire);
+    if (IsGuestProbeActive()) {
+        const int savedErrno = errno;
+        route.guestHandler(number, info, context);
+        errno = savedErrno;
+        return;
+    }
+    route.systemHandler(number, info, context);
+}
+
+void InstallDirectFaultRoute(
+    int signo,
+    GuestSignalHandler guestHandler,
+    GuestSignalHandler wrapper,
+    DirectFaultRoute &slot,
+    std::atomic<const DirectFaultRoute *> &published,
+    const char *label)
+{
+    KernelSignalAction action {};
+    if (syscall(SYS_rt_sigaction, signo, nullptr, &action, sizeof(action.mask)) != 0 ||
+            !(action.flags & SA_SIGINFO) || (action.flags & SA_RESETHAND) ||
+            reinterpret_cast<uintptr_t>(action.handler) <= 1 || action.handler == guestHandler) {
+        return;
+    }
+    slot = {action.handler, guestHandler};
+    published.store(&slot, std::memory_order_release);
+    action.handler = wrapper;
+    const auto result = syscall(SYS_rt_sigaction, signo, &action, nullptr, sizeof(action.mask));
+    OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
+        "Guest %{public}s direct route installed=%{public}d", label, int(result == 0));
 }
 
 void InstallSegvDataFaultRoute(GuestSignalHandler handler)
 {
-    KernelSignalAction action {};
-    if (syscall(SYS_rt_sigaction, SIGSEGV, nullptr, &action, sizeof(action.mask)) != 0 ||
-            !(action.flags & SA_SIGINFO) || (action.flags & SA_RESETHAND) ||
-            reinterpret_cast<uintptr_t>(action.handler) <= 1 || action.handler == handler) {
-        return;
-    }
-    segvRoute = {action.handler};
-    publishedSegvRoute.store(&segvRoute, std::memory_order_release);
-    action.handler = RouteSegv;
-    const auto result = syscall(SYS_rt_sigaction, SIGSEGV, &action, nullptr, sizeof(action.mask));
-    OH_LOG_Print(LOG_APP, result == 0 ? LOG_INFO : LOG_WARN, 0x484d, "HarmoniosSignal",
-        "Guest SIGSEGV cache-fault route installed=%{public}d", int(result == 0));
+    InstallDirectFaultRoute(SIGSEGV, handler, RouteSegv, segvRoute, publishedSegvRoute, "SIGSEGV");
+    InstallDirectFaultRoute(SIGBUS, handler, RouteBus, busRoute, publishedBusRoute, "SIGBUS");
+    InstallDirectFaultRoute(SIGILL, handler, RouteIll, illRoute, publishedIllRoute, "SIGILL");
 }
 
 void RouteBreakpoint(int number, siginfo_t *info, void *context)
@@ -86,7 +135,20 @@ void RouteBreakpoint(int number, siginfo_t *info, void *context)
     if (TryFastGuestTlsBreakpoint(info, context)) return;
     // Published before the kernel can call this wrapper. Immutable after that.
     const auto &route = *publishedBreakpointRoute.load(std::memory_order_acquire);
-    if (!route.filter(info, context)) {
+    const bool matched = route.filter(info, context);
+    if (!matched) {
+        if (IsGuestProbeActive()) {
+            const auto pc = context ? static_cast<const ucontext_t *>(context)->uc_mcontext.pc : 0;
+            const auto siAddr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
+            const int siCode = info ? info->si_code : -1;
+            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                "RouteBreakpoint fallback via IsGuestProbeActive: pc=0x%{public}llx si_addr=0x%{public}llx si_code=%{public}d",
+                (unsigned long long)pc, (unsigned long long)siAddr, siCode);
+            const int savedErrno = errno;
+            route.guestHandler(number, info, context);
+            errno = savedErrno;
+            return;
+        }
         route.systemHandler(number, info, context);
         return;
     }
@@ -189,6 +251,35 @@ int EnsureGuestSignalRouter(GuestSignalHandler handler, GuestBreakpointFilter fi
         if (sigaction(number,nullptr,&current)) return errno;
         if (!(current.sa_flags&SA_SIGINFO)||current.sa_sigaction!=handler) return EBUSY;
     }
+#if (defined(__OHOS__) || defined(__ANDROID__)) && defined(__aarch64__) && defined(HM_SIGNAL_ROUTER_PIN_MODULE)
+    {
+        // Re-verify kernel rt_sigaction routes in case a dynamically loaded host
+        // library (e.g. V8 JSVM or system middleware) replaced SIGTRAP/SIGSEGV.
+        auto ensureRoute = [&](int signo, GuestSignalHandler wrapper, const char *label) {
+            KernelSignalAction cur {};
+            if (syscall(SYS_rt_sigaction, signo, nullptr, &cur, sizeof(cur.mask)) == 0 &&
+                cur.handler != wrapper) {
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosSignal",
+                    "Kernel %{public}s handler was replaced (%p != %p); restoring direct route",
+                    label, reinterpret_cast<void *>(cur.handler), reinterpret_cast<void *>(wrapper));
+                cur.handler = wrapper;
+                (void)syscall(SYS_rt_sigaction, signo, &cur, nullptr, sizeof(cur.mask));
+            }
+        };
+        if (publishedBreakpointRoute.load(std::memory_order_acquire)) {
+            ensureRoute(SIGTRAP, RouteBreakpoint, "SIGTRAP");
+        }
+        if (publishedSegvRoute.load(std::memory_order_acquire)) {
+            ensureRoute(SIGSEGV, RouteSegv, "SIGSEGV");
+        }
+        if (publishedBusRoute.load(std::memory_order_acquire)) {
+            ensureRoute(SIGBUS, RouteBus, "SIGBUS");
+        }
+        if (publishedIllRoute.load(std::memory_order_acquire)) {
+            ensureRoute(SIGILL, RouteIll, "SIGILL");
+        }
+    }
+#endif
     return 0;
 }
 } // namespace hm::probe

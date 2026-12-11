@@ -14,6 +14,7 @@ extern "C" bool hm_ca_renderer_present_current_target_to_swapchain(
     uint32_t width, uint32_t height, HmVkSwapchainPresentFn presentFn);
 extern "C" bool hm_ca_renderer_register_default_metal_device();
 extern "C" bool hm_ca_renderer_flush_metal_layers();
+extern "C" void hm_ca_renderer_cleanup_session();
 extern "C" bool hm_ca_renderer_supports_native_liquid_glass();
 
 struct HmGlassDescriptor {

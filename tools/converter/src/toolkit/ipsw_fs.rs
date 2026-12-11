@@ -115,6 +115,15 @@ pub const BUILD_LOCKED_RESOURCE_FILES: &[&str] = &[
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/index.plist",
     "System/Library/PrivateFrameworks/SFSymbols.framework/metadata/metadata.store",
     "System/Library/PrivateFrameworks/SFSymbols.framework/_CodeSignature/CodeResources",
+    // Standalone SystemCryptex dylib required by real Apple `pkd`
+    "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon",
+    "System/Library/PrivateFrameworks/PlugInKitDaemon.framework/Info.plist",
+    // Real Apple VPM system daemon executables in their canonical iOS paths
+    "usr/libexec/pkd",
+    "usr/libexec/lsd",
+    "usr/libexec/runningboardd",
+    "System/Library/PrivateFrameworks/DragUI.framework/Support/druid",
+    "System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod",
 ];
 
 pub const BUILD_LOCKED_RESOURCE_TREES: &[&str] = &[
@@ -124,6 +133,20 @@ pub const BUILD_LOCKED_RESOURCE_TREES: &[&str] = &[
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphs.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPriority.bundle",
     "System/Library/PrivateFrameworks/SFSymbols.framework/CoreGlyphsPrivate.bundle",
+    // Shared iOS system framework resources, LaunchDaemons, and VPM daemon bundles
+    "System/Library/LaunchDaemons",
+    "System/Library/PrivateFrameworks/SpringBoardHome.framework",
+    "System/Library/PrivateFrameworks/SpringBoardFoundation.framework",
+    "System/Library/PrivateFrameworks/SpringBoardUIServices.framework",
+    "System/Library/PrivateFrameworks/DragUI.framework",
+    "System/Library/PrivateFrameworks/ChronoCore.framework",
+    "System/Library/PrivateFrameworks/PlatterKit.framework",
+    "System/Library/PrivateFrameworks/MaterialKit.framework",
+    "System/Library/PrivateFrameworks/PlugInKitDaemon.framework",
+    "System/Library/PrivateFrameworks/NotesEditor.framework",
+    "System/Library/PrivateFrameworks/NotesUI.framework",
+    "System/Library/PrivateFrameworks/NotesShared.framework",
+    "System/Library/PrivateFrameworks/WeatherCore.framework",
 ];
 
 /// Core dyld shared cache and standalone loader paths inside an iOS IPSW SystemOS/RamDisk.
@@ -179,7 +202,14 @@ pub struct DiskImage {
     data_fork_offset: u64,
     partitions: Vec<BlkxPartition>,
     is_udif: bool,
+    // Small direct-mapped 4 KiB page cache for raw APFS B-tree node reads
+    raw_page_cache: Vec<(u64, [u8; 4096])>,
+    // Small LRU cache for inflated UDIF zlib chunks (key = data_fork_offset + comp_offset)
+    zlib_chunk_cache: std::collections::VecDeque<(u64, Vec<u8>)>,
 }
+
+const RAW_CACHE_SLOTS: usize = 512; // 2 MiB of hot APFS omap/B-tree blocks
+const ZLIB_CACHE_SLOTS: usize = 32;
 
 impl DiskImage {
     pub fn open(path: &Path) -> Result<Self> {
@@ -208,6 +238,8 @@ impl DiskImage {
                     data_fork_offset,
                     partitions,
                     is_udif: true,
+                    raw_page_cache: Vec::new(),
+                    zlib_chunk_cache: std::collections::VecDeque::with_capacity(ZLIB_CACHE_SLOTS),
                 });
             }
         }
@@ -217,6 +249,8 @@ impl DiskImage {
             data_fork_offset: 0,
             partitions: Vec::new(),
             is_udif: false,
+            raw_page_cache: vec![(u64::MAX, [0u8; 4096]); RAW_CACHE_SLOTS],
+            zlib_chunk_cache: std::collections::VecDeque::new(),
         })
     }
 
@@ -237,6 +271,22 @@ impl DiskImage {
 
     pub fn read_at(&mut self, offset: u64, len: usize) -> Result<Vec<u8>> {
         if !self.is_udif {
+            // Fast path for single 4 KiB APFS B-tree / omap block reads
+            if len == 4096 && (offset & 0xfff) == 0 && !self.raw_page_cache.is_empty() {
+                let page_no = offset >> 12;
+                let slot = (page_no as usize) & (RAW_CACHE_SLOTS - 1);
+                if self.raw_page_cache[slot].0 == page_no {
+                    return Ok(self.raw_page_cache[slot].1.to_vec());
+                }
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| e.to_string())?;
+                self.file
+                    .read_exact(&mut self.raw_page_cache[slot].1)
+                    .map_err(|e| format!("raw image read at {offset:#x}: {e}"))?;
+                self.raw_page_cache[slot].0 = page_no;
+                return Ok(self.raw_page_cache[slot].1.to_vec());
+            }
             let mut out = vec![0u8; len];
             self.file
                 .seek(SeekFrom::Start(offset))
@@ -270,7 +320,10 @@ impl DiskImage {
             };
 
             let rel_sector = sector - part.first_sector;
-            let Some(chunk) = part.chunks.iter().find(|c| {
+            let idx = part
+                .chunks
+                .partition_point(|c| c.sector_start + c.sector_count <= rel_sector);
+            let Some(chunk) = part.chunks.get(idx).filter(|c| {
                 rel_sector >= c.sector_start && rel_sector < c.sector_start + c.sector_count
             }) else {
                 let step = remaining.min(512 - in_sector);
@@ -301,21 +354,36 @@ impl DiskImage {
                         .read_exact(&mut out[dst_pos..dst_pos + step])
                         .map_err(|e| format!("UDIF raw chunk read: {e}"))?;
                 }
-                // Zlib compressed chunk
+                // Zlib compressed chunk (with LRU cache so repeated B-tree reads avoid re-inflating)
                 0x8000_0005 => {
                     let foff = self.data_fork_offset + chunk.comp_offset;
-                    self.file
-                        .seek(SeekFrom::Start(foff))
-                        .map_err(|e| e.to_string())?;
-                    let mut compressed = vec![0u8; chunk.comp_length as usize];
-                    self.file
-                        .read_exact(&mut compressed)
-                        .map_err(|e| format!("UDIF zlib chunk read: {e}"))?;
-                    let mut decoder = ZlibDecoder::new(&compressed[..]);
-                    let mut decompressed = Vec::with_capacity(chunk_total_bytes);
-                    decoder
-                        .read_to_end(&mut decompressed)
-                        .map_err(|e| format!("UDIF zlib inflate: {e}"))?;
+                    let cached_pos = self.zlib_chunk_cache.iter().position(|(k, _)| *k == foff);
+                    let decompressed: &[u8] = if let Some(pos) = cached_pos {
+                        if pos != 0 {
+                            if let Some(item) = self.zlib_chunk_cache.remove(pos) {
+                                self.zlib_chunk_cache.push_front(item);
+                            }
+                        }
+                        &self.zlib_chunk_cache[0].1
+                    } else {
+                        self.file
+                            .seek(SeekFrom::Start(foff))
+                            .map_err(|e| e.to_string())?;
+                        let mut compressed = vec![0u8; chunk.comp_length as usize];
+                        self.file
+                            .read_exact(&mut compressed)
+                            .map_err(|e| format!("UDIF zlib chunk read: {e}"))?;
+                        let mut decoder = ZlibDecoder::new(&compressed[..]);
+                        let mut buf = Vec::with_capacity(chunk_total_bytes);
+                        decoder
+                            .read_to_end(&mut buf)
+                            .map_err(|e| format!("UDIF zlib inflate: {e}"))?;
+                        if self.zlib_chunk_cache.len() >= ZLIB_CACHE_SLOTS {
+                            self.zlib_chunk_cache.pop_back();
+                        }
+                        self.zlib_chunk_cache.push_front((foff, buf));
+                        &self.zlib_chunk_cache[0].1
+                    };
                     if chunk_byte_offset + step > decompressed.len() {
                         return Err("UDIF zlib chunk shorter than sector count".into());
                     }
@@ -590,9 +658,6 @@ impl ApfsReader {
             .get_mut(vol_idx)
             .ok_or("APFS volume index out of range")?;
         let abs = to_abs_apfs_path(rel_path);
-        if !vol.exists(&abs).map_err(|e| format!("APFS exists '{rel_path}': {e}"))? {
-            return Ok(false);
-        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -602,10 +667,12 @@ impl ApfsReader {
         match vol.read_file_to(&abs, &mut out) {
             Ok(_) => Ok(true),
             Err(apfs::ApfsError::FileNotFound(_)) | Err(apfs::ApfsError::NotADirectory(_)) => {
+                drop(out);
                 let _ = std::fs::remove_file(dest);
                 Ok(false)
             }
             Err(e) => {
+                drop(out);
                 let _ = std::fs::remove_file(dest);
                 Err(format!("APFS extract '{rel_path}': {e}"))
             }

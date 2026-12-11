@@ -7,6 +7,7 @@
 #include "harmony_surface_state.h"
 #include "ca_layer_renderer.h"
 #include "ca_renderer_state.h"
+#include "ca_context_registry.h"
 #include "bgra_frame.h"
 #include "frame_diagnostics.h"
 #include "render_performance.h"
@@ -476,6 +477,66 @@ void *GetGlassSentinelImage(uint8_t glassId)
     release(ctx);
     if (img) cachedImages[glassId] = img;
     return img;
+}
+
+bool SyncHostedLayerContents(GuestSceneCalls &calls, void *layer)
+{
+    if (!layer) return false;
+    const uint32_t contextId = static_cast<uint32_t>(calls.callCount(layer, "contextId"));
+    if (!contextId) return false;
+
+    static thread_local uint64_t cacheGuestBegin = 0;
+    static thread_local std::unordered_map<void *, uint64_t> lastHostedGeneration;
+    const uint64_t guestBegin = CurrentSession().g_guestBegin;
+    if (cacheGuestBegin != guestBegin) {
+        cacheGuestBegin = guestBegin;
+        lastHostedGeneration.clear();
+    }
+
+    const uint64_t knownGen = lastHostedGeneration[layer];
+    hm::graphics::CaHostedSurfaceSnapshot snap;
+    if (!hm::graphics::hm_ca_context_snapshot(contextId, knownGen, snap)) {
+        return false;
+    }
+    if (!snap.width || !snap.height || snap.bgraPixels.empty()) return false;
+
+    using CreateCS = void *(*)();
+    using CreateCtx = void *(*)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+    using GetData = void *(*)(void *);
+    using CreateImg = void *(*)(void *);
+    using ReleaseFn = void (*)(void *);
+    const auto createCS = reinterpret_cast<CreateCS>(SceneGraphicsSymbol("CGColorSpaceCreateDeviceRGB"));
+    const auto createCtx = reinterpret_cast<CreateCtx>(SceneGraphicsSymbol("CGBitmapContextCreate"));
+    const auto getData = reinterpret_cast<GetData>(SceneGraphicsSymbol("CGBitmapContextGetData"));
+    const auto createImg = reinterpret_cast<CreateImg>(SceneGraphicsSymbol("CGBitmapContextCreateImage"));
+    const auto release = reinterpret_cast<ReleaseFn>(SceneGraphicsSymbol("CFRelease"));
+    if (!createCS || !createCtx || !getData || !createImg || !release) return false;
+
+    void *cs = createCS();
+    if (!cs) return false;
+    const size_t stride = static_cast<size_t>(snap.width) * 4u;
+    // kCGBitmapByteOrder32Little (0x2000) | kCGImageAlphaPremultipliedFirst (0x2) = BGRA8 premultiplied
+    void *ctx = createCtx(nullptr, snap.width, snap.height, 8, stride, cs, 0x2002u);
+    release(cs);
+    if (!ctx) return false;
+    void *dst = getData(ctx);
+    if (dst) {
+        const size_t copyBytes = std::min(snap.bgraPixels.size(), stride * snap.height);
+        std::memcpy(dst, snap.bgraPixels.data(), copyBytes);
+    }
+    void *img = createImg(ctx);
+    release(ctx);
+    if (!img) return false;
+
+    WithoutLayerActions actions(calls);
+    calls.callObjects(layer, "setContents:", img);
+    using SetDouble = void (*)(void *, void *, double);
+    if (const auto setScale = reinterpret_cast<SetDouble>(calls.lookup(layer, "setContentsScale:"))) {
+        setScale(layer, calls.selector("setContentsScale:"), snap.scale > 0.0 ? snap.scale : 1.0);
+    }
+    release(img);
+    lastHostedGeneration[layer] = snap.generation;
+    return true;
 }
 
 bool ComputeLayerWindowRectPx(GuestSceneCalls &calls, void *layer, hm::graphics::CGRect &outRectPx, double &outScale,
@@ -3400,6 +3461,13 @@ void GuardLayerAddAnimation(void *self, void *selector, void *anim, void *key)
     if (repeatCount >= 1e5f || repeatDuration >= 1e5) return;
     float animSpeed = getFloat("speed");
     if (!std::isfinite(animSpeed) || std::abs(animSpeed) <= 0.001f) return; // paused/scrubbed
+    {
+        void *selfCls = calls.getObjectClass(self);
+        const auto getLayerSpeed = reinterpret_cast<GetFloatFn>(
+            calls.lookupClassSelector(selfCls, calls.selector("speed")));
+        const float layerSpeed = getLayerSpeed ? getLayerSpeed(self, calls.selector("speed")) : 1.0f;
+        if (!std::isfinite(layerSpeed) || std::abs(layerSpeed) <= 0.001f) return; // interactive UIViewPropertyAnimator
+    }
     double duration = getDouble("duration");
     if (duration <= 0.0 && calls.lookupClassSelector(animCls, calls.selector("settlingDuration"))) {
         duration = getDouble("settlingDuration");
@@ -4365,8 +4433,67 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             }
         }
     } overlayWindows(*this, window, layer);
+    // When a full-screen CAMetalLayer (e.g. Unity / Flutter) is active, modal
+    // UIKit presentations (UIAlertController, consent sheets, overlay windows)
+    // must temporarily disable the direct-VkSwapchain shortcut so CARenderer
+    // composites both the Metal background and the UIKit overlay together.
+    bool hasUiOverlay = !overlayWindows.attachedLayers.empty() || overlayWindows.accLayer != nullptr;
+    const char *overlayReason = !overlayWindows.attachedLayers.empty()
+        ? "overlayWindow"
+        : (overlayWindows.accLayer ? "inputAccessory" : "none");
+    if (!hasUiOverlay && controller) {
+        auto hasPresentedVc = [&](auto &selfRef, void *vc, int depth) -> bool {
+            if (!vc || depth > 4) return false;
+            if (lookup(vc, "presentedViewController")) {
+                if (void *pvc = callObject(vc, "presentedViewController")) {
+                    overlayReason = getClassName(getObjectClass(pvc));
+                    return true;
+                }
+            }
+            if (lookup(vc, "childViewControllers")) {
+                void *children = callObject(vc, "childViewControllers");
+                const unsigned long cnt = children ? callCount(children, "count") : 0;
+                for (unsigned long i = 0; i < cnt && i < 12; ++i) {
+                    void *child = callObjects(children, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+                    if (selfRef(selfRef, child, depth + 1)) return true;
+                }
+            }
+            return false;
+        };
+        hasUiOverlay = hasPresentedVc(hasPresentedVc, controller, 0);
+    }
+    if (!hasUiOverlay && lookup(window, "subviews")) {
+        void *subs = callObject(window, "subviews");
+        const unsigned long cnt = subs ? callCount(subs, "count") : 0;
+        using FloatFn = double (*)(void *, void *);
+        for (unsigned long i = 0; i < cnt && i < 16; ++i) {
+            void *sub = callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
+            if (!sub) continue;
+            const char *subCls = getClassName(getObjectClass(sub));
+            if (!subCls || std::strstr(subCls, "Alert") == nullptr) continue;
+            if (lookup(sub, "isHidden") && callCount(sub, "isHidden")) continue;
+            if (lookup(sub, "alpha")) {
+                const double a = reinterpret_cast<FloatFn>(lookup(sub, "alpha"))(sub, selector("alpha"));
+                if (a < 0.01) continue;
+            }
+            hasUiOverlay = true;
+            overlayReason = subCls;
+            break;
+        }
+    }
+    const bool prevUiOverlay =
+        session.metalDirectBlockedByUiOverlay.exchange(hasUiOverlay, std::memory_order_acq_rel);
+    if (hasUiOverlay) {
+        session.lastMetalDirectPresentNs.store(0, std::memory_order_release);
+    }
+    if (hasUiOverlay != prevUiOverlay) {
+        session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+            "Metal direct-VkSwapchain UI overlay active=%{public}d reason=%{public}s",
+            hasUiOverlay ? 1 : 0, overlayReason ? overlayReason : "none");
+    }
     const bool geometryChanged = session.guestSurfaceGeometryChanged.exchange(false, std::memory_order_acq_rel);
-    const bool forcePresent = geometryChanged ||
+    const bool forcePresent = geometryChanged || (hasUiOverlay != prevUiOverlay) ||
         session.guestSurfaceNeedsPresent.load(std::memory_order_acquire);
     if (geometryChanged) {
         ReapplyGuestSafeArea(*this, controller);
@@ -4605,7 +4732,8 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
     RenderPerformancePhase walk("walk");
     bool backingReady = true;
     const auto paintStageStart = std::chrono::steady_clock::now();
-    const bool vkSwapchain = VulkanSwapchainEnabled() && hm_harmony_surface_is_visible();
+    const bool isHeadless = session.headless.load(std::memory_order_relaxed);
+    const bool vkSwapchain = !isHeadless && VulkanSwapchainEnabled() && hm_harmony_surface_is_visible();
     // Dirty-rect collection: physical-pixel rects of layers that moved or
     // re-rasterized this paint. Used by readback/region paths; the zero-copy
     // Vulkan swapchain path presents the full render target and only needs
@@ -4682,6 +4810,12 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         void *const layerCls = getObjectClass(current);
         const char *layerClass = layerCls ? getClassName(layerCls) : nullptr;
         if (!layerCls || !layerClass || !layerClass[0]) return;
+        if (std::strcmp(layerClass, "CALayerHost") == 0) {
+            if (SyncHostedLayerContents(*this, current)) {
+                anyDirty = true;
+                anyLayerDirtyOrNew = true;
+            }
+        }
         const auto prevEarlyIt = lastWindowFrames.find(current);
         const bool seenBefore = prevEarlyIt != lastWindowFrames.end();
         void *layerDelegate = nullptr;
@@ -5527,8 +5661,9 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         session.presentSlot.textureBusy.store(false, std::memory_order_release);
     }
     // Skip CARenderer swapchain present while a full-screen CAMetalLayer (e.g.
-    // Unity / Flutter) is actively presenting directly to the Vulkan swapchain.
-    {
+    // Unity / Flutter) is actively presenting directly to the Vulkan swapchain
+    // and no UIKit overlay (such as UIAlertController) needs compositing.
+    if (!hasUiOverlay) {
         const uint64_t lastDirect = session.lastMetalDirectPresentNs.load(std::memory_order_acquire);
         if (lastDirect != 0) {
             timespec nowTs {};
@@ -5703,7 +5838,17 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
         return flag && flag[0] == '1';
     }();
     HmRenderSurfaceResult presented {true, "present-queued"};
-    if (syncPresent) {
+    if (isHeadless) {
+        const uint32_t ctxId = session.publishedContextId.load(std::memory_order_relaxed);
+        if (ctxId != 0) {
+            hm::graphics::hm_ca_context_publish(
+                ctxId,
+                static_cast<uint32_t>(session.logicalPid),
+                width, height, displayScale,
+                session.sceneFramePixels.data(), size);
+        }
+        presented = {true, "headless-cacontext-published"};
+    } else if (syncPresent) {
         presented = hm_harmony_surface_present_layer_snapshot(
             session.sceneFramePixels.data(), size, width, height, width * 4);
     } else if (!SubmitFrameToPresenter(session, width, height)) {

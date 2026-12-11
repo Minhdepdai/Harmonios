@@ -218,8 +218,11 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
     const auto pc = static_cast<uintptr_t>(state.pc);
     HmProcess *proc = activeProcess ? activeProcess : CurrentSession().g_activeProcess;
     const auto gBegin = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
+    const bool isHeadless = CurrentSession().headless.load(std::memory_order_relaxed);
+    const bool uiKitHeadlessAllowed = !isHeadless ||
+        CurrentSession().enteredUIApplicationMain.load(std::memory_order_acquire);
 #if defined(HM_HAS_AOT_TARGET)
-    const bool sceneInjectionAllowed = !inspectingUiSnapshot &&
+    const bool sceneInjectionAllowed = uiKitHeadlessAllowed && !inspectingUiSnapshot &&
         !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
 #endif
     const auto reg = (instruction >> 5) & 31;
@@ -252,10 +255,11 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
 #endif
     // CARenderServerGetServerPort gate experiment (v2): write -1 to
     // [0x1e7024000+4016] early (dyld stage, long before CA init) so CA's
-    // display query takes the bootstrap path.
-    static bool gate4016Early = false;
-    if (!gate4016Early && activeGuest && gBegin) {
-        gate4016Early = true;
+    // display query takes the bootstrap path (per virtual process).
+    static thread_local uint64_t gate4016GuestBegin = 0;
+    const bool gate4016Done = (gate4016GuestBegin == gBegin && gBegin != 0);
+    if (!gate4016Done && activeGuest && gBegin) {
+        gate4016GuestBegin = gBegin;
         const uint64_t neg1 = 0xFFFFFFFFFFFFFFFFULL;
         const int werr = hm_guest_copy_out(activeGuest,
             gBegin + 0x67024000ULL + 4016,
@@ -264,7 +268,7 @@ bool DispatchGuestTlsBreakpoint(void *context, uint32_t instruction)
             "TSDGate4016 early-write err=%{public}d", werr);
     }
 #if defined(HM_HAS_AOT_TARGET)
-    if (gate4016Early && activeProcess && guestTsdCache.valid &&
+    if (gate4016GuestBegin == gBegin && activeProcess && guestTsdCache.valid &&
             guestTsdCache.process == activeProcess &&
             tlsSession.appCodeExecuted.load(std::memory_order_relaxed) &&
             tlsSession.sceneEventSourceReady.load(std::memory_order_acquire)) {
@@ -289,9 +293,12 @@ bool DispatchDarwinTrap(int number, void *context)
     if (number != SIGTRAP || !context) return false;
     auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
     const auto pc = static_cast<uintptr_t>(state.pc);
+    const bool isHeadless = CurrentSession().headless.load(std::memory_order_relaxed);
+    const bool uiKitHeadlessAllowed = !isHeadless ||
+        CurrentSession().enteredUIApplicationMain.load(std::memory_order_acquire);
     // Event delivery and frame callbacks already own the guest main RunLoop.
     // A nested Apple wait must not become another bootstrap/touch trampoline.
-    const bool sceneInjectionAllowed = !inspectingUiSnapshot &&
+    const bool sceneInjectionAllowed = uiKitHeadlessAllowed && !inspectingUiSnapshot &&
         !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
     const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
     if (!activeProbe || !proc) {
@@ -332,7 +339,8 @@ bool DispatchDarwinTrap(int number, void *context)
             (unsigned long long)bootstrapBegin, (unsigned long long)bootstrapEnd);
         return false;
     }
-    if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
+    if ((guestStopping && guestStopping->load(std::memory_order_acquire)) ||
+            CurrentSession().stopRequested.load(std::memory_order_acquire)) {
         // Same loop hazard as the outside-cache path: a rejected trap that
         // the caller cannot progress would replay forever.
         static thread_local uintptr_t lastStoppedPc = 0;
@@ -359,6 +367,9 @@ bool DispatchDarwinTrap(int number, void *context)
     // can match, since they only ever fire once each at startup.
     if (instruction == 0xd43fffc0U) {
     if (pc == guestBegin + 0x491407cULL) {
+        CurrentSession().enteredUIApplicationMain.store(true, std::memory_order_release);
+        const bool allowUiKitEarly = !inspectingUiSnapshot &&
+            !CurrentSession().sceneEventDispatching && !CurrentSession().scenePainting;
         // UIApplicationMain is exclusively entered from the guest app's main().
         // Apps compiled without an entry-witness-compatible first instruction
         // (e.g. ObjC/C main() starting with `stp`) have HM_TARGET_ENTRY_WITNESS_INSTALLED == 0,
@@ -375,7 +386,7 @@ bool DispatchDarwinTrap(int number, void *context)
                 "AppCode entered via UIApplicationMain (lr=0x%{public}llx, traps=%{public}llu)",
                 (unsigned long long)callerPc, (unsigned long long)trapCount.load(std::memory_order_relaxed));
         }
-        if (!guestWorker && sceneInjectionAllowed && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
+        if (!guestWorker && allowUiKitEarly && !CurrentSession().earlyRuntimeHooksInstalled.load(std::memory_order_acquire) &&
             HM_TARGET_ENTRY_OFFSET != 16384) {
             earlyHooksPending = true;
             sceneResumePc = pc + 4;
@@ -665,7 +676,7 @@ bool DispatchDarwinTrap(int number, void *context)
         CurrentSession().scenePaints.load(std::memory_order_relaxed);
     const auto timerDeliveriesBefore = auditReceive ? hm_process_timer_delivery_count(proc) : 0;
 #endif
-    if (!guestWorker) {
+    if (!guestWorker && !isHeadless) {
         gRootGuestBegin.store(gBegin, std::memory_order_relaxed);
         gRootActiveDarwinPc.store(pc, std::memory_order_relaxed);
         gRootActiveDarwinLr.store(hm_pac_strip_instruction(state.regs[30]), std::memory_order_relaxed);
@@ -675,8 +686,22 @@ bool DispatchDarwinTrap(int number, void *context)
         gRootActiveDarwinArg2.store(frame.arguments[2], std::memory_order_relaxed);
         gRootActiveDarwinSyscall.store(frame.number, std::memory_order_release);
     }
+    {
+        // Keep the thread's live register/SP snapshot up to date before any
+        // potentially blocking Darwin syscall (where GuestWaitLeave releases
+        // the execution gate) so Boehm/IL2CPP GC thread_get_state scans real
+        // stack frames and registers instead of the initial empty thread state.
+        HmDynamicThreadState savedState {};
+        for (size_t i = 0; i < 29; ++i) savedState.x[i] = state.regs[i];
+        savedState.fp = state.regs[29];
+        savedState.lr = state.regs[30];
+        savedState.sp = state.sp;
+        savedState.pc = state.pc;
+        savedState.cpsr = static_cast<uint32_t>(state.pstate);
+        hm_process_save_current_thread_state(proc, &savedState);
+    }
     const int dispatched = hm_darwin_dispatch(proc, &frame);
-    if (!guestWorker) {
+    if (!guestWorker && !isHeadless) {
         gRootActiveDarwinSyscall.store(0, std::memory_order_release);
     }
 #ifdef HM_CA_HOLD_EVENT_PROBE
@@ -853,7 +878,8 @@ bool DispatchDarwinTrap(int number, void *context)
         return false;
     }
     RecordTrap(pc, state.regs[30], frame, dispatched == 0, indirect);
-    if (guestStopping && guestStopping->load(std::memory_order_acquire)) {
+    if ((guestStopping && guestStopping->load(std::memory_order_acquire)) ||
+            CurrentSession().stopRequested.load(std::memory_order_acquire)) {
         cancelledByScheduler = true;
         return false;
     }

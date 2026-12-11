@@ -92,13 +92,20 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
         bool initialized = false, attached = false;
         const auto self = worker.allocation + Guard + Stack;
         activeProcess = process; activeGuest = cache; activeApp = app;
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTRAP);
+        sigaddset(&unblock, SIGSEGV);
+        sigaddset(&unblock, SIGBUS);
+        sigaddset(&unblock, SIGILL);
+        pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true; stopUnknownSyscall = true;
-        while (!stopping.load(std::memory_order_acquire)) {
+        while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
             GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
+            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) { GuestWaitLeave(); break; }
             uint64_t start = 0, entry = 0, tsd = 0, dq = 0;
             uint32_t layout[2] {};
             alignas(8) uint8_t event[72] {};
@@ -368,11 +375,18 @@ void GuestWorkers::RunDynamic() {
         HmTargetScope targetScope(cache->target.get());
 #endif
         activeProcess = process; activeGuest = cache; activeApp = app;
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTRAP);
+        sigaddset(&unblock, SIGSEGV);
+        sigaddset(&unblock, SIGBUS);
+        sigaddset(&unblock, SIGILL);
+        pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
         guestBegin = reinterpret_cast<uintptr_t>(cache->base); guestEnd = guestBegin + cache->span;
         bootstrapBegin = reinterpret_cast<uintptr_t>(cache->bootstrapBase);
         bootstrapEnd = bootstrapBegin + cache->bootstrapSpan;
         guestStopping = &stopping; guestWorker = true; dynamicGuest = true; stopUnknownSyscall = true;
-        while (!stopping.load(std::memory_order_acquire)) {
+        while (!stopping.load(std::memory_order_acquire) && !session->stopRequested.load(std::memory_order_acquire)) {
             HmDynamicThreadStart start {};
             uint32_t slot = 0;
             for (; slot < DynamicSlots; ++slot) {
@@ -383,7 +397,7 @@ void GuestWorkers::RunDynamic() {
                 continue;
             }
             GuestWaitEnter();
-            if (stopping.load(std::memory_order_acquire)) {
+            if (stopping.load(std::memory_order_acquire) || session->stopRequested.load(std::memory_order_acquire)) {
                 hm_process_finish_dynamic_thread(process, slot);
                 GuestWaitLeave();
                 break;
@@ -456,7 +470,8 @@ void GuestWorkers::RunDynamic() {
             dynamicExitFreeSize = 0;
             dynamicExitKport = 0;
             dynamicExitSem = 0;
-            if (!normalExit && !stopping.load(std::memory_order_acquire)) {
+            if (!normalExit && !stopping.load(std::memory_order_acquire) &&
+                    !session->stopRequested.load(std::memory_order_acquire)) {
                 const bool startupFault =
                     !CurrentSession().g_establishedWindow.load(std::memory_order_relaxed);
                 bool localPrimary = false, localRetired = false;

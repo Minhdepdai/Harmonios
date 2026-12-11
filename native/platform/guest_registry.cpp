@@ -9,6 +9,8 @@
 namespace hm::probe::kits { void SetAudioOutputPaused(bool paused); }
 #include "../graphics/frame_diagnostics.h"
 #include "../graphics/harmony_surface_state.h"
+#include "../graphics/ca_context_registry.h"
+#include "vpm_daemons.h"
 #include <atomic>
 
 extern unsigned hm_net_socket_call_count();
@@ -197,16 +199,53 @@ std::string ExpectedTarget(const HmTargetDescriptor &d,const std::string &path,s
     return {};
 }
 }
-uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::string &executable,
-    const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface) {
+namespace {
+uint64_t StartGuestSessionImpl(const HmTargetDescriptor *target,const std::string &executable,
+    const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface,
+    bool headless,const std::string &headlessDataRoot) {
     error.clear();
     if(!hm_target_descriptor_valid(target)||executable.empty()||sysroot.empty()) {error="guest-session-input";return 0;}
-    auto &registry=Sessions();std::lock_guard<std::mutex> lock(registry.mutex);
+    auto &registry=Sessions();
+    std::shared_ptr<GuestRecord> staleRecord;
+    uint64_t staleId=0;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        for(auto &[id,record]:registry.records) {
+            if(record->sourceImage==target->image&&record->owner->executable==executable&&record->owner->sysroot==sysroot) {
+                std::lock_guard<std::mutex> status(record->statusMutex);
+                if(record->finished||record->owner->session.stopRequested.load(std::memory_order_acquire)) {
+                    staleId=id;
+                    staleRecord=record;
+                    break;
+                }
+                return id; // Reopening a live App/Daemon selects its existing address space.
+            }
+        }
+    }
+    if(staleRecord) {
+        staleRecord->owner->session.stopRequested.store(true, std::memory_order_release);
+        hm::probe::CancelGuestSession(staleRecord->owner->session);
+        {
+            std::lock_guard<std::mutex> join(staleRecord->joinMutex);
+            if(staleRecord->root.joinable())staleRecord->root.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            auto it=registry.records.find(staleId);
+            if(it!=registry.records.end()&&it->second==staleRecord)registry.records.erase(it);
+        }
+        OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
+            "Reclaimed finished/stopped guest session handle=%{public}llu before relaunch",
+            (unsigned long long)staleId);
+        staleRecord.reset(); // Unmap old guest views before preparing fresh session.
+    }
+    std::lock_guard<std::mutex> lock(registry.mutex);
     for(auto &[id,record]:registry.records) {
         if(record->sourceImage==target->image&&record->owner->executable==executable&&record->owner->sysroot==sysroot) {
             std::lock_guard<std::mutex> status(record->statusMutex);
-            if(record->finished||record->owner->session.stopRequested.load()) {error="guest-session-closed";return 0;}
-            return id; // Reopening a live App selects its existing address space.
+            if(!record->finished&&!record->owner->session.stopRequested.load(std::memory_order_acquire)) {
+                return id;
+            }
         }
     }
     std::vector<uint8_t> expected;
@@ -216,7 +255,11 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
     record->id=registry.nextId++;record->sourceImage=target->image;record->sourceImageUuid=SourceImageUuid(*target);
     auto &owner=*record->owner;owner.executable=executable;owner.sysroot=sysroot;
     owner.session.logicalPid=record->id;owner.session.diagnosticTimeoutSeconds=0;
-    if(surface) {
+    owner.session.headless.store(headless, std::memory_order_relaxed);
+    if(headless) {
+        owner.cache.dataRoot = headlessDataRoot;
+        owner.session.publishedContextId.store(hm::graphics::hm_ca_context_alloc_id(), std::memory_order_relaxed);
+    } else if(surface) {
         owner.cache.dataRoot = surface->dataRoot;
         hm::probe::GuestSessionScope scope(owner.session);
         owner.session.hostSurfacePixelRatio=surface->pixelRatio;
@@ -239,23 +282,29 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
         record->root=std::thread([record] {
             auto &owner=*record->owner;owner.session.rootTid.store(gettid());owner.executionActive=true;
             HmProbeResult result;
-            // Read the persisted host Settings switch (default ON) so both host
-            // and standalone guest HAP processes always honor the user's choice
-            // (even previously built guest HAPs that haven't been reinstalled).
-            const bool glassWanted = ReadPersistedLiquidGlassSetting(
-                owner.cache.dataRoot, owner.sysroot, true);
-            hm_liquidGlassEnabled.store(glassWanted, std::memory_order_relaxed);
-            owner.cache.liquidGlassEnabled = glassWanted;
-            const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
-            owner.session.designCompatActive.store(!glassWanted && patchResult == 0,
-                std::memory_order_relaxed);
-            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
-                "Liquid Glass launch setting handle=%{public}llu enabled=%{public}d designCompat=%{public}d",
-                (unsigned long long)record->id, glassWanted ? 1 : 0,
-                (!glassWanted && patchResult == 0) ? 1 : 0);
+            const bool isHeadless = owner.session.headless.load(std::memory_order_relaxed);
+            if (!isHeadless) {
+                const bool glassWanted = ReadPersistedLiquidGlassSetting(
+                    owner.cache.dataRoot, owner.sysroot, true);
+                hm_liquidGlassEnabled.store(glassWanted, std::memory_order_relaxed);
+                owner.cache.liquidGlassEnabled = glassWanted;
+                const int patchResult = hm_guest_patch_design_compatibility(owner.executable.c_str(), glassWanted);
+                owner.session.designCompatActive.store(!glassWanted && patchResult == 0,
+                    std::memory_order_relaxed);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "Harmonios",
+                    "Liquid Glass launch setting handle=%{public}llu enabled=%{public}d designCompat=%{public}d",
+                    (unsigned long long)record->id, glassWanted ? 1 : 0,
+                    (!glassWanted && patchResult == 0) ? 1 : 0);
+            } else {
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosVPM",
+                    "Headless virtual process starting handle=%{public}llu exec=%{public}s ctxId=0x%{public}x",
+                    (unsigned long long)record->id, owner.executable.c_str(),
+                    owner.session.publishedContextId.load(std::memory_order_relaxed));
+            }
         try {result=hm_start_prepared_dyld(owner.cache,owner.descriptor.image,owner.executable,owner.sysroot,owner.session);}
             catch(...) {result.status="guest-root-host-exception";}
             owner.executionActive=false;
+            hm::graphics::hm_ca_context_remove_owner(static_cast<uint32_t>(owner.session.logicalPid));
             OH_LOG_Print(LOG_APP,LOG_WARN,0x484d,"Harmonios",
                 "Managed root finished handle=%{public}llu status=%{public}s signal=%{public}d pc=0x%{public}llx address=0x%{public}llx detail=%{public}s",
                 (unsigned long long)record->id,result.status.c_str(),result.signal,
@@ -409,12 +458,39 @@ uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::str
     } catch(...) {registry.records.erase(record->id);error="guest-root-thread-create";return 0;}
     return record->id;
 }
+} // namespace
+
+uint64_t hm_guest_registry_start(const HmTargetDescriptor *target,const std::string &executable,
+    const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface) {
+    if (!sysroot.empty()) {
+        const auto slash = sysroot.rfind('/');
+        if (slash != std::string::npos && slash > 0) {
+            hm::vpm::hm_vpm_load_registry_file(sysroot.substr(0, slash));
+        }
+    }
+    return StartGuestSessionImpl(target, executable, sysroot, error, surface, false, {});
+}
+
+uint64_t hm_guest_registry_start_headless(const HmTargetDescriptor *target,const std::string &executable,
+    const std::string &sysroot,const std::string &dataRoot,std::string &error) {
+    return StartGuestSessionImpl(target, executable, sysroot, error, nullptr, true, dataRoot);
+}
+
 bool hm_guest_registry_stop(uint64_t id) {
     auto record=Find(id);if(!record)return false;
-    record->owner->session.stopRequested.store(true);
+    record->owner->session.stopRequested.store(true, std::memory_order_release);
     hm::probe::CancelGuestSession(record->owner->session);
-    std::lock_guard<std::mutex> join(record->joinMutex);
-    if(record->root.joinable())record->root.join();
+    {
+        std::lock_guard<std::mutex> join(record->joinMutex);
+        if(record->root.joinable())record->root.join();
+    }
+    {
+        auto &registry=Sessions();std::lock_guard<std::mutex> lock(registry.mutex);
+        auto it=registry.records.find(id);
+        if(it!=registry.records.end()&&it->second==record)registry.records.erase(it);
+    }
+    OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
+        "Reclaimed guest session handle=%{public}llu", (unsigned long long)id);
     return true;
 }
 bool hm_guest_registry_touch(uint64_t id,int32_t type,double x,double y) {
@@ -704,7 +780,42 @@ size_t hm_guest_registry_running_count() {
 }
 bool hm_guest_registry_detach_surface(uint64_t id) {
     auto record=Find(id);if(!record)return false;
-    hm::probe::GuestSessionScope scope(record->owner->session);hm_harmony_surface_detach();return true;
+    {
+        hm::probe::GuestSessionScope scope(record->owner->session);
+        hm_harmony_surface_detach();
+    }
+    // XComponent.onDestroy() fires when a GuestAbility WindowStage is destroyed
+    // (e.g. swiped away in Recents), whereas backgrounding only toggles
+    // visibility. Stop and reclaim the guest session asynchronously so memory,
+    // threads, and Vulkan/Audio resources are freed without blocking ArkUI.
+    if(!record->owner->session.headless.load(std::memory_order_acquire)) {
+        const bool firstStop = !record->owner->session.stopRequested.exchange(true, std::memory_order_acq_rel);
+        if(firstStop) {
+            hm::probe::CancelGuestSession(record->owner->session);
+            OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
+                "Surface detached for handle=%{public}llu; reclaiming guest session",
+                (unsigned long long)id);
+            try {
+                std::thread([id, record]() mutable {
+                    {
+                        std::lock_guard<std::mutex> join(record->joinMutex);
+                        if(record->root.joinable())record->root.join();
+                    }
+                    {
+                        auto &registry=Sessions();
+                        std::lock_guard<std::mutex> lock(registry.mutex);
+                        auto it=registry.records.find(id);
+                        if(it!=registry.records.end()&&it->second==record)registry.records.erase(it);
+                    }
+                    record.reset();
+                    OH_LOG_Print(LOG_APP,LOG_INFO,0x484d,"Harmonios",
+                        "Reclaimed guest session handle=%{public}llu after surface detach",
+                        (unsigned long long)id);
+                }).detach();
+            } catch(...) {}
+        }
+    }
+    return true;
 }
 bool hm_guest_registry_surface_attached(uint64_t id) {
     auto record=Find(id);if(!record)return false;

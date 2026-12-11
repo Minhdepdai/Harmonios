@@ -1152,7 +1152,7 @@ pub fn pack(
 /// This list belongs to the toolchain, not to a hand-edited JSON demand file:
 /// every entry is a private framework whose mach service UIKit looks up during
 /// scene connection.
-const RUNTIME_SERVICE_IMAGES: [&str; 11] = [
+const RUNTIME_SERVICE_IMAGES: [&str; 29] = [
     // SFSymbols resolves UIImage(systemName:) for every SwiftUI icon; without
     // it mapped the resolve path returns nil and SwiftUICore asserts (BRK #1).
     "/System/Library/PrivateFrameworks/SFSymbols.framework/SFSymbols",
@@ -1167,6 +1167,27 @@ const RUNTIME_SERVICE_IMAGES: [&str; 11] = [
     "/System/Library/PrivateFrameworks/FontServices.framework/libGSFont.dylib",
     "/System/Library/PrivateFrameworks/FontServices.framework/libGSFontCache.dylib",
     "/System/Library/PrivateFrameworks/FontServices.framework/FontServices",
+    // Core iOS system home, VPM daemon, drag-and-drop, WidgetKit/ExtensionKit,
+    // and system app frameworks so daemons and system apps share one complete
+    // ioscache without per-app cache overlays.
+    "/System/Library/PrivateFrameworks/SpringBoardHome.framework/SpringBoardHome",
+    "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+    "/System/Library/PrivateFrameworks/DragUI.framework/DragUI",
+    "/System/Library/PrivateFrameworks/ChronoCore.framework/ChronoCore",
+    "/System/Library/PrivateFrameworks/ChronoServices.framework/ChronoServices",
+    "/System/Library/Frameworks/WidgetKit.framework/WidgetKit",
+    "/System/Library/Frameworks/ExtensionKit.framework/ExtensionKit",
+    "/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation",
+    "/System/Library/PrivateFrameworks/RunningBoard.framework/RunningBoard",
+    "/System/Library/PrivateFrameworks/RunningBoardServices.framework/RunningBoardServices",
+    "/System/Library/PrivateFrameworks/PlugInKit.framework/PlugInKit",
+    "/System/Library/PrivateFrameworks/Pasteboard.framework/Pasteboard",
+    "/System/Library/PrivateFrameworks/PlatterKit.framework/PlatterKit",
+    "/System/Library/PrivateFrameworks/BannerKit.framework/BannerKit",
+    "/System/Library/PrivateFrameworks/NotesEditor.framework/NotesEditor",
+    "/System/Library/PrivateFrameworks/NotesUI.framework/NotesUI",
+    "/System/Library/PrivateFrameworks/NotesUIServices.framework/NotesUIServices",
+    "/System/Library/PrivateFrameworks/WeatherCore.framework/WeatherCore",
 ];
 
 /// Build the cache demand from the App's own dependency closure.

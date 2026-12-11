@@ -102,6 +102,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/signed_guest_view.cpp"
     "${HM_ROOT}/native/platform/guest_session_owner.cpp"
     "${HM_ROOT}/native/platform/guest_registry.cpp"
+    "${HM_ROOT}/native/platform/vpm_daemons.cpp"
     "${HM_ROOT}/native/platform/guest_network.cpp"
     "${HM_ROOT}/native/platform/network_probe.cpp"
     "${HM_ROOT}/native/platform/objc_aot.cpp"
@@ -109,6 +110,7 @@ set(HM_NATIVE_SOURCES
     "${HM_ROOT}/native/platform/target_image.cpp"
     "${HM_ROOT}/native/graphics/harmony_surface.cpp"
     "${HM_ROOT}/native/graphics/frame_diagnostics.cpp"
+    "${HM_ROOT}/native/graphics/ca_context_registry.cpp"
     "${HM_ROOT}/native/graphics/ca_renderer_probe.cpp")
 
 if(HM_RUST_TARGET STREQUAL "aarch64-unknown-linux-ohos")

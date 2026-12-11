@@ -13,7 +13,7 @@ use harmonios_installer_core::native_sign::{
     generate_keystore_and_csr, sign_hap_native, verify_keystore_matches_cert,
 };
 use harmonios_converter::toolkit::hap_repack::{
-    fast_file_fingerprint, inspect_p7b_profile, read_package_build_info, repack_base_hap_or_hsp,
+    fast_file_fingerprint, inspect_p7b_profile, read_package_version_code, repack_base_hap_or_hsp,
     repack_guest_hap, repack_ioscache_hsp, SigningMaterial,
 };
 use harmonios_converter::toolkit::{import_ipsw_to_sysroot, set_progress_hook};
@@ -141,11 +141,37 @@ impl Default for JobInner {
     }
 }
 
+#[derive(Clone, Debug)]
+struct CachedDiskStatus {
+    signing_ready: bool,
+    signing_summary: String,
+    huawei_auth: HuaweiAuthStatus,
+    ioscache_so_ready: bool,
+    data_pack_ready: bool,
+    templates_ready: bool,
+    bundled_version_code: u32,
+}
+
+impl Default for CachedDiskStatus {
+    fn default() -> Self {
+        Self {
+            signing_ready: false,
+            signing_summary: String::new(),
+            huawei_auth: HuaweiAuthStatus::logged_out(),
+            ioscache_so_ready: false,
+            data_pack_ready: false,
+            templates_ready: false,
+            bundled_version_code: DEFAULT_VERSION_CODE,
+        }
+    }
+}
+
 pub struct OhosInstallerEngine {
     files_dir: PathBuf,
     templates_dir: PathBuf,
     persisted: Mutex<PersistedState>,
     device: Mutex<DeviceStatus>,
+    disk_status: Mutex<CachedDiskStatus>,
     job: Mutex<JobInner>,
     pending_auth_url: Mutex<String>,
     huawei_cancel: Arc<AtomicBool>,
@@ -185,12 +211,15 @@ impl OhosInstallerEngine {
                 addr: initial_addr,
                 ..Default::default()
             }),
+            disk_status: Mutex::new(CachedDiskStatus::default()),
             job: Mutex::new(JobInner::default()),
             pending_auth_url: Mutex::new(String::new()),
             huawei_cancel: Arc::new(AtomicBool::new(false)),
         });
         let _ = ENGINE.set(engine.clone());
-        Ok(ENGINE.get().cloned().unwrap_or(engine))
+        let active = ENGINE.get().cloned().unwrap_or(engine);
+        active.refresh_disk_status();
+        Ok(active)
     }
 
     pub fn get() -> Result<Arc<Self>, String> {
@@ -291,18 +320,8 @@ impl OhosInstallerEngine {
         }
     }
 
-    fn write_cli_status_locked(&self, job: &JobInner) {
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let version_code = self
-            .device
-            .lock()
-            .ok()
-            .map(|d| d.version_code)
-            .unwrap_or(0);
-        let payload = serde_json::json!({
+    fn capture_cli_status(job: &JobInner) -> serde_json::Value {
+        serde_json::json!({
             "jobId": job.cli_job_id,
             "kind": job.kind,
             "running": job.running,
@@ -315,9 +334,24 @@ impl OhosInstallerEngine {
             "appName": job.app_name,
             "moduleName": job.module_name,
             "abilityName": job.ability_name,
-            "versionCode": version_code,
-            "updatedAt": updated_at,
-        });
+        })
+    }
+
+    fn write_cli_status(&self, mut payload: serde_json::Value) {
+        let updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let version_code = self
+            .device
+            .lock()
+            .ok()
+            .map(|d| d.version_code)
+            .unwrap_or(0);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("versionCode".into(), serde_json::json!(version_code));
+            obj.insert("updatedAt".into(), serde_json::json!(updated_at));
+        }
         let dst = self.files_dir.join("cli_status.json");
         let tmp = self.files_dir.join("cli_status.json.tmp");
         if let Ok(bytes) = serde_json::to_vec(&payload) {
@@ -329,48 +363,56 @@ impl OhosInstallerEngine {
 
     fn set_progress(&self, progress: u8, stage: impl Into<String>) {
         let s = stage.into();
-        if let Ok(mut job) = self.job.lock() {
+        let cli_payload = if let Ok(mut job) = self.job.lock() {
             job.progress = progress.min(100);
             job.stage = s.clone();
             if job.logs.len() >= MAX_LOGS {
                 job.logs.pop_front();
             }
             job.logs.push_back(format!("[{progress}%] {s}"));
-            self.write_cli_status_locked(&job);
+            Some(Self::capture_cli_status(&job))
+        } else {
+            None
+        };
+        if let Some(payload) = cli_payload {
+            self.write_cli_status(payload);
         }
     }
 
     fn begin_job(&self, kind: &str, stage: &str) -> Result<(), String> {
-        let mut job = self.job.lock().map_err(|e| e.to_string())?;
-        if job.running {
-            return Err(format!("已有任务正在运行: {}", job.kind));
-        }
         let job_id_path = self.files_dir.join("cli_job_id.txt");
         let cli_job_id = fs::read_to_string(&job_id_path)
             .ok()
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         let _ = fs::remove_file(&job_id_path);
-        job.running = true;
-        job.kind = kind.to_string();
-        job.stage = stage.to_string();
-        job.progress = 1;
-        job.done = false;
-        job.ok = false;
-        job.error.clear();
-        job.logs.clear();
-        job.logs.push_back(format!("[1%] {stage}"));
-        job.cli_job_id = cli_job_id;
-        job.bundle_id.clear();
-        job.app_name.clear();
-        job.module_name.clear();
-        job.ability_name.clear();
-        self.write_cli_status_locked(&job);
+        let cli_payload = {
+            let mut job = self.job.lock().map_err(|e| e.to_string())?;
+            if job.running {
+                return Err(format!("已有任务正在运行: {}", job.kind));
+            }
+            job.running = true;
+            job.kind = kind.to_string();
+            job.stage = stage.to_string();
+            job.progress = 1;
+            job.done = false;
+            job.ok = false;
+            job.error.clear();
+            job.logs.clear();
+            job.logs.push_back(format!("[1%] {stage}"));
+            job.cli_job_id = cli_job_id;
+            job.bundle_id.clear();
+            job.app_name.clear();
+            job.module_name.clear();
+            job.ability_name.clear();
+            Self::capture_cli_status(&job)
+        };
+        self.write_cli_status(cli_payload);
         Ok(())
     }
 
     fn finish_job(&self, res: Result<String, String>) {
-        if let Ok(mut job) = self.job.lock() {
+        let cli_payload = if let Ok(mut job) = self.job.lock() {
             job.running = false;
             job.done = true;
             match res {
@@ -387,7 +429,12 @@ impl OhosInstallerEngine {
                     job.logs.push_back(format!("[ERROR] {err}"));
                 }
             }
-            self.write_cli_status_locked(&job);
+            Some(Self::capture_cli_status(&job))
+        } else {
+            None
+        };
+        if let Some(payload) = cli_payload {
+            self.write_cli_status(payload);
         }
     }
 
@@ -483,6 +530,58 @@ impl OhosInstallerEngine {
         Ok(status)
     }
 
+    fn bundled_version_code_from_disk(&self) -> u32 {
+        let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
+        let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
+        read_package_version_code(&tmpl_runtime)
+            .ok()
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                read_package_version_code(&tmpl_entry)
+                    .ok()
+                    .filter(|&v| v > 0)
+            })
+            .unwrap_or(DEFAULT_VERSION_CODE)
+    }
+
+    /// Recompute filesystem-backed status (signing profile, Huawei auth cache,
+    /// sysroot readiness, template readiness, bundled versionCode) off the hot
+    /// snapshot path so `get_snapshot()` never performs disk I/O or hashing.
+    pub fn refresh_disk_status(&self) {
+        let (signing_ready, signing_summary) = match self.signing_material() {
+            Ok(m) => {
+                let detail = inspect_p7b_profile(Path::new(&m.profile_file), None)
+                    .map(|p| format!("{} · {}", p.bundle_name, p.profile_type))
+                    .unwrap_or_else(|_| "证书与 Profile 已就绪".into());
+                (true, detail)
+            }
+            Err(e) => (false, e),
+        };
+        let huawei_auth = huawei_sign::auth_status_from_cache(&self.token_cache_path());
+        let sysroot = self.sysroot_dir();
+        let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file()
+            && sysroot.join(".ioscache_overrides_v2").is_file();
+        let data_pack_ready = sysroot.join("cache-data.pack").is_file()
+            && sysroot.join(".ioscache_overrides_v2").is_file();
+        let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
+            && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
+            && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
+            && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
+        let bundled_version_code = self.bundled_version_code_from_disk();
+
+        if let Ok(mut cached) = self.disk_status.lock() {
+            *cached = CachedDiskStatus {
+                signing_ready,
+                signing_summary,
+                huawei_auth,
+                ioscache_so_ready,
+                data_pack_ready,
+                templates_ready,
+                bundled_version_code,
+            };
+        }
+    }
+
     pub fn get_snapshot(&self) -> InstallerSnapshot {
         let mut device = self.device.lock().map(|d| d.clone()).unwrap_or_default();
         let persisted_vcode = self
@@ -498,36 +597,23 @@ impl OhosInstallerEngine {
         };
         device.version_code = effective_device_vcode;
         let target_bundle = self.target_bundle();
-        let (signing_ready, signing_summary) = match self.signing_material() {
-            Ok(m) => {
-                let detail = inspect_p7b_profile(Path::new(&m.profile_file), None)
-                    .map(|p| format!("{} · {}", p.bundle_name, p.profile_type))
-                    .unwrap_or_else(|_| "证书与 Profile 已就绪".into());
-                (true, detail)
-            }
-            Err(e) => (false, e),
-        };
-        let huawei_auth = huawei_sign::auth_status_from_cache(&self.token_cache_path());
+        let cached = self
+            .disk_status
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default();
         let pending_auth_url = self
             .pending_auth_url
             .lock()
             .map(|u| u.clone())
             .unwrap_or_default();
 
-        let sysroot = self.sysroot_dir();
-        let ioscache_so_ready = sysroot.join("libhm_ioscache.so").is_file();
-        let data_pack_ready = sysroot.join("cache-data.pack").is_file();
-        let templates_ready = self.templates_dir.join("harmonios-unsigned.hap").is_file()
-            && self.templates_dir.join("hmruntime-unsigned.hsp").is_file()
-            && self.templates_dir.join("guest-shell-unsigned.hap").is_file()
-            && self.templates_dir.join("ioscache-shell-unsigned.hsp").is_file();
-        let (bundled_version_code, _bundled_fp) = self.bundled_runtime_info();
-        let runtime_update_available = templates_ready
+        let runtime_update_available = cached.templates_ready
             && device.has_launcher
             && device.has_runtime
             && device.has_ioscache
             && device.version_code > 0
-            && bundled_version_code > device.version_code;
+            && cached.bundled_version_code > device.version_code;
 
         let job = self
             .job
@@ -548,14 +634,14 @@ impl OhosInstallerEngine {
             initialized: true,
             target_bundle,
             device,
-            signing_ready,
-            signing_summary,
-            huawei_auth,
+            signing_ready: cached.signing_ready,
+            signing_summary: cached.signing_summary,
+            huawei_auth: cached.huawei_auth,
             pending_auth_url,
-            ioscache_so_ready,
-            data_pack_ready,
-            templates_ready,
-            bundled_version_code,
+            ioscache_so_ready: cached.ioscache_so_ready,
+            data_pack_ready: cached.data_pack_ready,
+            templates_ready: cached.templates_ready,
+            bundled_version_code: cached.bundled_version_code,
             runtime_update_available,
             job,
         }
@@ -564,17 +650,7 @@ impl OhosInstallerEngine {
     fn bundled_runtime_info(&self) -> (u32, String) {
         let tmpl_runtime = self.templates_dir.join("hmruntime-unsigned.hsp");
         let tmpl_entry = self.templates_dir.join("harmonios-unsigned.hap");
-        let vc = read_package_build_info(&tmpl_runtime)
-            .ok()
-            .map(|i| i.version_code)
-            .filter(|&v| v > 0)
-            .or_else(|| {
-                read_package_build_info(&tmpl_entry)
-                    .ok()
-                    .map(|i| i.version_code)
-                    .filter(|&v| v > 0)
-            })
-            .unwrap_or(DEFAULT_VERSION_CODE);
+        let vc = self.bundled_version_code_from_disk();
         let fp_entry = fast_file_fingerprint(&tmpl_entry).unwrap_or_default();
         let fp_runtime = fast_file_fingerprint(&tmpl_runtime).unwrap_or_default();
         if fp_entry.is_empty() && fp_runtime.is_empty() {
@@ -622,6 +698,7 @@ impl OhosInstallerEngine {
             }
         }
         self.save_persisted();
+        self.refresh_disk_status();
         Ok(format!("签名凭证导入成功 ({})", prof.bundle_name))
     }
 
@@ -639,6 +716,7 @@ impl OhosInstallerEngine {
             if let Ok(mut u) = engine.pending_auth_url.lock() {
                 u.clear();
             }
+            engine.refresh_disk_status();
             engine.finish_job(res);
         });
         Ok(())
@@ -718,6 +796,7 @@ impl OhosInstallerEngine {
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             let res = engine.run_import_ipsw_and_install_env_inner(&dev.addr, Path::new(&ipsw_path));
+            engine.refresh_disk_status();
             engine.finish_job(res);
         });
         Ok(())
@@ -737,6 +816,7 @@ impl OhosInstallerEngine {
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             let res = engine.install_base_environment(&dev.addr);
+            engine.refresh_disk_status();
             engine.finish_job(res);
         });
         Ok(())
@@ -753,6 +833,7 @@ impl OhosInstallerEngine {
         let engine = Arc::clone(self);
         std::thread::spawn(move || {
             let res = engine.update_runtime_inner(&dev);
+            engine.refresh_disk_status();
             engine.finish_job(res);
         });
         Ok(())
@@ -870,8 +951,17 @@ impl OhosInstallerEngine {
             engine_for_cb.set_progress(mapped, msg);
         })));
         let _guard = ProgressHookGuard;
-        import_ipsw_to_sysroot(ipsw_path, &sysroot)?;
+        let import_res = import_ipsw_to_sysroot(ipsw_path, &sysroot);
         drop(_guard);
+        if ipsw_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("cli-"))
+        {
+            let _ = fs::remove_file(ipsw_path);
+        }
+        import_res?;
+        self.refresh_disk_status();
         self.set_progress(70, "IPSW 解密与资源构建完成，开始打包并签名运行环境...");
         self.install_base_environment(addr)
     }
@@ -893,17 +983,22 @@ impl OhosInstallerEngine {
             }
         }
 
-        let target_version_code = read_package_build_info(&tmpl_runtime)
+        let dev_version_code = self
+            .device
+            .lock()
             .ok()
-            .map(|info| info.version_code)
-            .filter(|&v| v > 0)
-            .or_else(|| {
-                read_package_build_info(&tmpl_entry)
-                    .ok()
-                    .map(|info| info.version_code)
-                    .filter(|&v| v > 0)
-            })
-            .unwrap_or(DEFAULT_VERSION_CODE);
+            .map(|d| d.version_code)
+            .unwrap_or(0);
+        let bundled_version_code = self.bundled_version_code_from_disk();
+        // If Harmonios is already installed with guest_* modules, align the
+        // updated ioscache/hmruntime/harmonios versionCode to the device's
+        // existing BMS versionCode so upgrading ioscache never clashes with
+        // installed guest modules or wipes user apps.
+        let target_version_code = if dev_version_code > 0 {
+            dev_version_code
+        } else {
+            bundled_version_code
+        };
 
         // 1. Repack ioscache HSP
         self.set_progress(72, "正在打包 ioscache.hsp...");
@@ -918,6 +1013,8 @@ impl OhosInstallerEngine {
 
         // 2. Sign ioscache, hmruntime, harmonios with the SAME signing material
         let ioscache_signed = work.join("ioscache-signed.hsp");
+        let runtime_unsigned = work.join("hmruntime-unsigned.hsp");
+        let entry_unsigned = work.join("harmonios-unsigned.hap");
         let runtime_signed = work.join("hmruntime-signed.hsp");
         let entry_signed = work.join("harmonios-signed.hap");
 
@@ -926,10 +1023,24 @@ impl OhosInstallerEngine {
         let _ = fs::remove_file(&ioscache_unsigned);
 
         self.set_progress(83, "正在签名 hmruntime.hsp...");
-        sign_hap_native(&signing, &tmpl_runtime, &runtime_signed)?;
+        let runtime_src = if target_version_code != bundled_version_code {
+            repack_base_hap_or_hsp(&tmpl_runtime, &bundle, target_version_code, &runtime_unsigned)?;
+            runtime_unsigned.as_path()
+        } else {
+            tmpl_runtime.as_path()
+        };
+        sign_hap_native(&signing, runtime_src, &runtime_signed)?;
+        let _ = fs::remove_file(&runtime_unsigned);
 
         self.set_progress(86, "正在签名 harmonios.hap...");
-        sign_hap_native(&signing, &tmpl_entry, &entry_signed)?;
+        let entry_src = if target_version_code != bundled_version_code {
+            repack_base_hap_or_hsp(&tmpl_entry, &bundle, target_version_code, &entry_unsigned)?;
+            entry_unsigned.as_path()
+        } else {
+            tmpl_entry.as_path()
+        };
+        sign_hap_native(&signing, entry_src, &entry_signed)?;
+        let _ = fs::remove_file(&entry_unsigned);
 
         // 3. Install via embedded muka_hdc in dependency order: ioscache -> hmruntime -> harmonios
         for (pct, label, path) in [
@@ -961,7 +1072,7 @@ impl OhosInstallerEngine {
         let (_, bundled_fp) = self.bundled_runtime_info();
         if let Ok(mut p) = self.persisted.lock() {
             p.installed_runtime_fingerprint = bundled_fp;
-            p.installed_runtime_version_code = target_version_code;
+            p.installed_runtime_version_code = bundled_version_code;
         }
         self.save_persisted();
         let _ = self.refresh_device(addr);
@@ -969,21 +1080,21 @@ impl OhosInstallerEngine {
     }
 
     fn sync_sysroot_to_sandbox(&self, addr: &str, bundle: &str, sysroot: &Path) -> Result<(), String> {
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        for name in ["cache-data.pack", "cache-info.json"] {
+        let mut small_files: Vec<(PathBuf, String)> = Vec::new();
+        for name in ["cache-data.pack.json", "cache-info.json"] {
             let p = sysroot.join(name);
             if p.is_file() {
-                files.push((p, format!("data/storage/el2/base/files/sysroot/{name}")));
+                small_files.push((p, name.to_string()));
             }
         }
         let sys_dir = sysroot.join("System");
         if sys_dir.is_dir() {
-            collect_files_recursive(&sys_dir, sysroot, &mut files);
+            collect_rel_files_recursive(&sys_dir, sysroot, &mut small_files);
         }
-        for usr_sub in ["usr/lib", "usr/share/icu", "usr/share/locale", "usr/share/langid"] {
+        for usr_sub in ["usr/lib", "usr/libexec", "usr/share/icu", "usr/share/locale", "usr/share/langid"] {
             let sub_dir = sysroot.join(usr_sub);
             if sub_dir.is_dir() {
-                collect_files_recursive(&sub_dir, sysroot, &mut files);
+                collect_rel_files_recursive(&sub_dir, sysroot, &mut small_files);
             }
         }
         for tz in [
@@ -993,28 +1104,85 @@ impl OhosInstallerEngine {
         ] {
             let p = sysroot.join(tz);
             if p.is_file() {
-                files.push((p, format!("data/storage/el2/base/files/sysroot/{tz}")));
+                small_files.push((p, tz.to_string()));
             }
         }
 
-        let total = files.len().max(1);
-        for (idx, (local, remote)) in files.into_iter().enumerate() {
-            if idx % 10 == 0 || idx + 1 == total {
-                let pct = 96u8.saturating_add(((idx * 3) / total) as u8).min(99);
-                let leaf = local
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file");
-                self.set_progress(pct, format!("正在同步系统资源 ({}/{total}): {leaf}", idx + 1));
-            }
-            if let Some(parent) = Path::new(&remote).parent() {
-                let pstr = parent.to_string_lossy().to_string();
-                let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, "mkdir", "-p", &pstr]);
-            }
-            let lstr = local.to_string_lossy().to_string();
-            let out = self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, &remote])?;
+        let _ = self.run_hdc(
+            Some(addr),
+            &["shell", "-b", bundle, "mkdir", "-p", "data/storage/el2/base/files/sysroot"],
+        );
+
+        // 1. Push large cache-data.pack directly (no duplicate copy into tar).
+        let data_pack = sysroot.join("cache-data.pack");
+        if data_pack.is_file() {
+            self.set_progress(96, "正在同步 cache-data.pack...");
+            let lstr = data_pack.to_string_lossy().to_string();
+            let remote = "data/storage/el2/base/files/sysroot/cache-data.pack";
+            let out = self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote])?;
             if out.contains("[Fail]") {
                 return Err(format!("推送 {remote} 失败: {}", out.trim()));
+            }
+        }
+
+        // 2. Pack all remaining sysroot files into a single uncompressed ustar archive so
+        //    hundreds of framework/LaunchDaemon files transfer in one HDC roundtrip.
+        if !small_files.is_empty() {
+            let work = self.work_dir().join("env");
+            fs::create_dir_all(&work).map_err(|e| e.to_string())?;
+            let tar_local = work.join("sysroot-files.tar");
+            self.set_progress(
+                97,
+                format!("正在打包 {} 个系统资源文件...", small_files.len()),
+            );
+            let tar_ok = write_uncompressed_ustar(&tar_local, &small_files).is_ok();
+            let mut extracted = false;
+            if tar_ok {
+                self.set_progress(98, "正在推送并解压系统资源包...");
+                let lstr = tar_local.to_string_lossy().to_string();
+                let remote_tar = "data/storage/el2/base/files/sysroot/sysroot-files.tar";
+                let send_out =
+                    self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, remote_tar]);
+                let _ = fs::remove_file(&tar_local);
+                if let Ok(out) = send_out {
+                    if !out.contains("[Fail]") {
+                        let untar = self.run_hdc(
+                            Some(addr),
+                            &[
+                                "shell",
+                                "-b",
+                                bundle,
+                                "tar -xf data/storage/el2/base/files/sysroot/sysroot-files.tar -C data/storage/el2/base/files/sysroot && rm -f data/storage/el2/base/files/sysroot/sysroot-files.tar",
+                            ],
+                        );
+                        if untar.is_ok() {
+                            extracted = true;
+                        }
+                    }
+                }
+            }
+            if !extracted {
+                let total = small_files.len().max(1);
+                for (idx, (local, rel)) in small_files.into_iter().enumerate() {
+                    if idx % 10 == 0 || idx + 1 == total {
+                        let pct = 97u8.saturating_add(((idx * 2) / total) as u8).min(99);
+                        let leaf = local
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        self.set_progress(pct, format!("正在同步系统资源 ({}/{total}): {leaf}", idx + 1));
+                    }
+                    let remote = format!("data/storage/el2/base/files/sysroot/{rel}");
+                    if let Some(parent) = Path::new(&remote).parent() {
+                        let pstr = parent.to_string_lossy().to_string();
+                        let _ = self.run_hdc(Some(addr), &["shell", "-b", bundle, "mkdir", "-p", &pstr]);
+                    }
+                    let lstr = local.to_string_lossy().to_string();
+                    let out = self.run_hdc(Some(addr), &["file", "send", "-b", bundle, &lstr, &remote])?;
+                    if out.contains("[Fail]") {
+                        return Err(format!("推送 {remote} 失败: {}", out.trim()));
+                    }
+                }
             }
         }
         Ok(())
@@ -1233,24 +1401,81 @@ impl OhosInstallerEngine {
     }
 }
 
-fn collect_files_recursive(dir: &Path, sysroot: &Path, out: &mut Vec<(PathBuf, String)>) {
+fn collect_rel_files_recursive(dir: &Path, sysroot: &Path, out: &mut Vec<(PathBuf, String)>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_files_recursive(&path, sysroot, out);
+            collect_rel_files_recursive(&path, sysroot, out);
         } else if path.is_file() {
             if let Ok(rel) = path.strip_prefix(sysroot) {
-                let remote = format!(
-                    "data/storage/el2/base/files/sysroot/{}",
-                    rel.to_string_lossy().replace('\\', "/")
-                );
-                out.push((path, remote));
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                out.push((path, rel_str));
             }
         }
     }
+}
+
+fn write_uncompressed_ustar(tar_path: &Path, files: &[(PathBuf, String)]) -> Result<(), String> {
+    use std::io::Write;
+    let out_file = fs::File::create(tar_path).map_err(|e| e.to_string())?;
+    let mut w = std::io::BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    for (src, rel) in files {
+        let meta = fs::metadata(src).map_err(|e| e.to_string())?;
+        let size = meta.len();
+        let rel_bytes = rel.as_bytes();
+        let (prefix, name) = if rel_bytes.len() <= 100 {
+            (&[][..], rel_bytes)
+        } else {
+            // Split at a '/' boundary so prefix <= 155 and name <= 100 (POSIX ustar).
+            let mut split_at = None;
+            for (idx, &b) in rel_bytes.iter().enumerate() {
+                if b == b'/' && idx <= 155 && rel_bytes.len() - idx - 1 <= 100 {
+                    split_at = Some(idx);
+                }
+            }
+            let Some(pos) = split_at else {
+                return Err(format!("tar path exceeds ustar limit: {rel}"));
+            };
+            (&rel_bytes[..pos], &rel_bytes[pos + 1..])
+        };
+
+        let mut hdr = [0u8; 512];
+        hdr[..name.len()].copy_from_slice(name);
+        hdr[100..108].copy_from_slice(b"0000644\0");
+        hdr[108..116].copy_from_slice(b"0000000\0");
+        hdr[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", size);
+        hdr[124..136].copy_from_slice(size_oct.as_bytes());
+        hdr[136..148].copy_from_slice(b"00000000000\0");
+        hdr[148..156].fill(b' ');
+        hdr[156] = b'0';
+        hdr[257..263].copy_from_slice(b"ustar\0");
+        hdr[263..265].copy_from_slice(b"00");
+        if !prefix.is_empty() {
+            hdr[345..345 + prefix.len()].copy_from_slice(prefix);
+        }
+        let cksum: u32 = hdr.iter().map(|&b| b as u32).sum();
+        let cksum_oct = format!("{:06o}\0 ", cksum);
+        hdr[148..156].copy_from_slice(cksum_oct.as_bytes());
+
+        w.write_all(&hdr).map_err(|e| e.to_string())?;
+        let mut src_f = fs::File::open(src).map_err(|e| e.to_string())?;
+        let copied = std::io::copy(&mut src_f, &mut w).map_err(|e| e.to_string())?;
+        if copied != size {
+            return Err(format!("short read while tarring {rel}"));
+        }
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let pad = [0u8; 512];
+            w.write_all(&pad[..512 - rem]).map_err(|e| e.to_string())?;
+        }
+    }
+    w.write_all(&[0u8; 1024]).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn parse_df_k_avail(out: &str) -> Option<u64> {
@@ -1301,9 +1526,20 @@ fn parse_bm_dump(dump: &str) -> (u32, bool, bool, bool, Vec<InstalledGuestItem>)
                     if meta.get("name").and_then(|v| v.as_str()) == Some("harmonios.guest") {
                         if let Some(val_str) = meta.get("value").and_then(|v| v.as_str()) {
                             if let Ok(g) = serde_json::from_str::<Value>(val_str) {
+                                let bid = g["bundleId"].as_str().unwrap_or("");
+                                if matches!(
+                                    bid,
+                                    "com.apple.DragUI.druid"
+                                        | "com.apple.pluginkit.pkd"
+                                        | "com.apple.lsd"
+                                        | "com.apple.runningboardd"
+                                        | "com.apple.chronod"
+                                ) {
+                                    continue;
+                                }
                                 apps.push(InstalledGuestItem {
                                     name: g["name"].as_str().unwrap_or(name).to_string(),
-                                    bundle_id: g["bundleId"].as_str().unwrap_or("").to_string(),
+                                    bundle_id: bid.to_string(),
                                     module_name: g["moduleName"].as_str().unwrap_or(name).to_string(),
                                     ability_name: g["abilityName"].as_str().unwrap_or("").to_string(),
                                     version: g["version"].as_str().unwrap_or("1.0").to_string(),

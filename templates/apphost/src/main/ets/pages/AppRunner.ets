@@ -892,6 +892,12 @@ struct AppRunner {
       this.removeInputListeners();
       this.inputController.detach().catch(() => {});
     }
+    if (this.managedHandle > 0 && !this.crashHandled && this.runtime) {
+      const handle = this.managedHandle;
+      this.detachRenderSurface();
+      this.managedHandle = 0;
+      this.runtime.stopGuestSession(handle).catch(() => {});
+    }
     this.releaseSplashImages();
   }
 

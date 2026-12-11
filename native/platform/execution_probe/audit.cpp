@@ -125,7 +125,7 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
             (size >= 8 && !std::memcmp(text, " -> err=", 8)) ||
             (size >= 9 && !std::memcmp(text, "xpc send:", 9)) ||
             (size >= 10 && !std::memcmp(text, "local XPC:", 10)) ||
-            (size >= 17 && !std::memcmp(text, "bootstrap lookup ", 17)) ||
+            (size >= 25 && !std::memcmp(text, "bootstrap lookup request:", 25)) ||
             (size >= 26 && !std::memcmp(text, "SceneReceive undeliverable", 26)) ||
             (size == 1 && text[0] == '\n') ||
             (size > 0 && text[0] == '/'));
@@ -164,6 +164,15 @@ extern "C" void hm_guest_console(const void *, uint32_t fd, const uint8_t *bytes
                 }
             }
         }
+    }
+    const auto *rawText = reinterpret_cast<const char *>(bytes);
+    const bool isOpenTrace = (fd == 2) && (
+        (size >= 15 && !std::memcmp(rawText, "[open-attempt] ", 15)) ||
+        (size >= 14 && !std::memcmp(rawText, "[open failed] ", 14)) ||
+        (size >= 7 && !std::memcmp(rawText, "[open] ", 7)) ||
+        (size >= 8 && !std::memcmp(rawText, " -> err=", 8)));
+    if (isOpenTrace) {
+        return;
     }
     const char prefix[] = "[guest stderr] ";
     const size_t prefixSize = fd == 2 ? sizeof(prefix) - 1 : 0;

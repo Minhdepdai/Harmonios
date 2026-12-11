@@ -1,4 +1,6 @@
 #include "execution_probe/internal.h"
+#include "execution_probe/kit_bridges.h"
+#include "../graphics/ca_layer_renderer.h"
 #if defined(__aarch64__)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
@@ -168,6 +170,9 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
             Execute(cache.entry, result, 0, process, 0, reinterpret_cast<void *>(sp), appHeader, &cache, &session);
             result.selfRebaseWitness = hm_bootstrap_rebase_witness(cache);
             hm_process_destroy(process);
+            CleanupSessionKitBridges();
+            hm_harmony_surface_destroy_swapchain();
+            hm_ca_renderer_cleanup_session();
             result.status = result.status == "diagnostic-timeout" ? "dyld-diagnostic-timeout" :
                 result.status == "execution-cancelled" ? "dyld-execution-cancelled" :
                 result.signal == SIGTRAP && static_cast<int32_t>(result.syscall) == 521 ? "dyld-aborted" :
@@ -208,6 +213,22 @@ HmProbeResult hm_start_prepared_dyld(HmCacheImage &cache,const void *appHeader,
         detail << " bytes@pc=";
         for (auto byte : faultPcBytes) {
             detail << pcHex[byte >> 4] << pcHex[byte & 15];
+        }
+    }
+    if (faultFrameCount > 0) {
+        const auto cacheStart = reinterpret_cast<uintptr_t>(cache.base);
+        const auto appStart = reinterpret_cast<uintptr_t>(appHeader);
+        detail << ". bt=";
+        for (size_t i = 0; i < faultFrameCount; ++i) {
+            if (i) detail << " <- ";
+            const uint64_t addr = faultFrames[i];
+            if (cacheStart && addr >= cacheStart && addr - cacheStart < 0x180000000ULL) {
+                detail << "cache+0x" << std::hex << (addr - cacheStart);
+            } else if (appStart && addr >= appStart && addr - appStart < 0x20000000ULL) {
+                detail << "app+0x" << std::hex << (addr - appStart);
+            } else {
+                detail << "0x" << std::hex << addr;
+            }
         }
     }
     detail << ". app header=0x" << reinterpret_cast<uintptr_t>(appHeader)

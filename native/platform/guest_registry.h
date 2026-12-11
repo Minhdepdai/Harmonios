@@ -17,6 +17,11 @@ struct HmGuestSurfaceOptions {
 // audited. Reopening a closed owner is rejected rather than reusing its state.
 uint64_t hm_guest_registry_start(const HmTargetDescriptor *,const std::string &executable,
     const std::string &sysroot,std::string &error,const HmGuestSurfaceOptions *surface=nullptr);
+/// Start a headless virtual Darwin process (e.g. druid, chronod, pkd, lsd,
+/// runningboardd, or a WidgetKit .appex) on its own isolated thread without
+/// attaching an OHNativeWindow.
+uint64_t hm_guest_registry_start_headless(const HmTargetDescriptor *,const std::string &executable,
+    const std::string &sysroot,const std::string &dataRoot,std::string &error);
 bool hm_guest_registry_stop(uint64_t handle);
 bool hm_guest_registry_touch(uint64_t handle,int32_t type,double x,double y);
 bool hm_guest_registry_text_focus(uint64_t handle);

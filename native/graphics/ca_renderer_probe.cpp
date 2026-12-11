@@ -4790,7 +4790,9 @@ void PresentMetalDrawable(void *drawable)
         hm_harmony_surface_get_geometry(&surfW, &surfH) &&
         surfW > 0 && surfH > 0 &&
         w >= (surfW * 3) / 4 && h >= (surfH * 3) / 4;
-    if (fullScreenMetalLayer && Renderer().defaultDevice) {
+    const bool uiOverlayActive =
+        hm::probe::CurrentSession().metalDirectBlockedByUiOverlay.load(std::memory_order_acquire);
+    if (fullScreenMetalLayer && !uiOverlayActive && Renderer().defaultDevice) {
         const uint64_t devHandle = Handle(Renderer().defaultDevice);
         uint64_t queueHandle = 0;
         if (auto &r = hm::probe::CurrentSession().renderer) {
@@ -4848,6 +4850,27 @@ void PresentMetalDrawable(void *drawable)
         }
     }
 
+    if (fullScreenMetalLayer && uiOverlayActive) {
+        // While a UIKit overlay (e.g. UIAlertController) is composited over a
+        // full-screen Metal layer, throttle CPU readbacks to ~10 FPS so the
+        // render thread does not saturate memory bandwidth behind a modal alert.
+        timespec nowTs {};
+        uint64_t nowNs = 0;
+        if (clock_gettime(CLOCK_MONOTONIC, &nowTs) == 0) {
+            nowNs = uint64_t(nowTs.tv_sec) * 1000000000ULL + nowTs.tv_nsec;
+        }
+        std::lock_guard<std::mutex> lock(Renderer().metalLayerMutex);
+        if (Renderer().pendingMetalFrames.find(layer) != Renderer().pendingMetalFrames.end()) {
+            return;
+        }
+        if (nowNs && Renderer().lastOverlayReadbackNs &&
+                nowNs > Renderer().lastOverlayReadbackNs &&
+                (nowNs - Renderer().lastOverlayReadbackNs) < 100000000ULL) {
+            return;
+        }
+        Renderer().lastOverlayReadbackNs = nowNs;
+    }
+
     std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
     const HmMetalRegion region {0, 0, 0, w, h, 1};
     int rc = 0;
@@ -4877,6 +4900,7 @@ void PresentMetalDrawable(void *drawable)
         }
     }
     if (oldLayer) CallVoid(oldLayer, "release");
+    hm::probe::CurrentSession().sceneNeedsFrame.store(true, std::memory_order_release);
     const uint64_t count = Renderer().metalLayerPresentCount.fetch_add(1, std::memory_order_relaxed) + 1;
 #if HM_CA_HAS_HILOG
     if (count <= 8 || (count & 31) == 0) {
@@ -5272,6 +5296,53 @@ extern "C" bool hm_ca_renderer_flush_metal_layers()
         CallVoid(txCls, "commit");
     }
     return updated;
+}
+
+extern "C" void hm_ca_renderer_cleanup_session()
+{
+    auto &r = Renderer();
+    if (r.layerTarget.pendingFence) {
+        hm_metal_objc_command_buffer_release(r.layerTarget.pendingFence);
+        r.layerTarget.pendingFence = 0;
+    }
+    uint64_t directQueue = 0;
+    {
+        std::lock_guard<std::mutex> lock(r.metalLayerMutex);
+        directQueue = r.metalDirectQueue;
+        r.metalDirectQueue = 0;
+        r.lastOverlayReadbackNs = 0;
+        r.metalDrawables.clear();
+        r.pendingMetalFrames.clear();
+        r.metalTexturePools.clear();
+    }
+    if (directQueue) hm_metal_objc_queue_release(directQueue);
+    if (r.fallbackRenderPipeline) {
+        hm_metal_objc_pipeline_release(r.fallbackRenderPipeline);
+        r.fallbackRenderPipeline = 0;
+    }
+    std::unordered_map<void *, HandleEntry> staleHandles;
+    {
+        std::lock_guard<std::mutex> lock(r.handleMutex);
+        staleHandles.swap(r.handles);
+        g_handleCacheGen.fetch_add(1, std::memory_order_release);
+    }
+    // Release child Metal/Vulkan handles before releasing MTLDevice handles.
+    for (const auto &kv : staleHandles) {
+        const auto &entry = kv.second;
+        if (entry.snapshotTarget) hm_metal_objc_texture_release(entry.snapshotTarget);
+        if (entry.kind != FacadeKind::Device) ReleaseRustHandle(entry.kind, entry.handle);
+    }
+    for (const auto &kv : staleHandles) {
+        const auto &entry = kv.second;
+        if (entry.kind == FacadeKind::Device) ReleaseRustHandle(entry.kind, entry.handle);
+    }
+    r.roundedTrackFrames.clear();
+    r.registeredDevice = nullptr;
+    r.defaultDevice = nullptr;
+    r.runtimeReady = false;
+    r.facadesReady = false;
+    r.entriesReady = false;
+    r.metalLayerBridgeReady = false;
 }
 
 

@@ -717,6 +717,13 @@ struct Index {
               hilog.warn(0x484d, 'Harmonios', 'Ignoring incomplete guest metadata in %{public}s', moduleInfo.name);
               continue;
             }
+            if (guest.bundleId === 'com.apple.DragUI.druid' ||
+                guest.bundleId === 'com.apple.pluginkit.pkd' ||
+                guest.bundleId === 'com.apple.lsd' ||
+                guest.bundleId === 'com.apple.runningboardd' ||
+                guest.bundleId === 'com.apple.chronod') {
+              continue;
+            }
             const version = guest.version || '1.0';
             const versionInfo = guest.size ? `${version} · ${guest.bundleId} · ${guest.size}` :
               `${version} · ${guest.bundleId}`;
@@ -757,6 +764,15 @@ struct Index {
     return `${context.getApplicationContext().filesDir}/guest-data/fun.oboard.harmonios.home/Library/SpringBoard`;
   }
 
+  private isBackgroundSystemDaemon(bundleId: string): boolean {
+    return bundleId === 'com.apple.DragUI.druid' ||
+      bundleId === 'com.apple.runningboardd' ||
+      bundleId === 'com.apple.lsd' ||
+      bundleId === 'com.apple.pluginkit.pkd' ||
+      bundleId === 'com.apple.chronod' ||
+      bundleId.endsWith('.appex');
+  }
+
   private syncSpringBoardHomeCatalog(): void {
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -767,7 +783,7 @@ struct Index {
       }
       const catalog: SpringBoardAppRecord[] = [];
       for (const app of this.appsList) {
-        if (app.bundleId === 'fun.oboard.harmonios.home') {
+        if (app.bundleId === 'fun.oboard.harmonios.home' || this.isBackgroundSystemDaemon(app.bundleId)) {
           continue;
         }
         let iconFile = '';
@@ -1371,7 +1387,7 @@ struct Index {
         .margin({ left: 16, right: 16, top: 12 })
       } else {
         List({ space: 12, scroller: this.appsListScroller }) {
-          ForEach(this.appsList, (app: AppItem) => {
+          ForEach(this.appsList.filter((app: AppItem) => !this.isBackgroundSystemDaemon(app.bundleId)), (app: AppItem) => {
             ListItem() {
               Row({ space: 14 }) {
                 Image(app.icon)

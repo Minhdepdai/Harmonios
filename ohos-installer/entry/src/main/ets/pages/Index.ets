@@ -9,10 +9,12 @@ import {
   ensureTemplatesExtracted,
   formatBytes,
   getSnapshot,
+  getSnapshotRaw,
   initEngine,
   InstalledGuestItem,
   InstallerSnapshot,
   launchApp,
+  parseSnapshot,
   RECOMMENDED_IPSW_FILENAME,
   RECOMMENDED_IPSW_TITLE,
   RECOMMENDED_IPSW_URL,
@@ -78,6 +80,9 @@ struct Index {
   @State installerVersionCode: number = 0;
 
   private pollTimer: number = -1;
+  private pollInFlight: boolean = false;
+  private pageVisible: boolean = true;
+  private lastSnapshotRaw: string = '';
   private webController: webview.WebviewController = new webview.WebviewController();
   private activeIpswFile?: fs.File = undefined;
   private engineReady: boolean = false;
@@ -85,14 +90,25 @@ struct Index {
   private handledIncomingSeq: number = 0;
 
   aboutToAppear(): void {
+    this.pageVisible = true;
     this.bootstrap();
   }
 
-  aboutToDisappear(): void {
-    if (this.pollTimer >= 0) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = -1;
+  onPageShow(): void {
+    this.pageVisible = true;
+    if (this.engineReady) {
+      this.refreshSnapshotNow();
     }
+  }
+
+  onPageHide(): void {
+    this.pageVisible = false;
+    this.stopPolling();
+  }
+
+  aboutToDisappear(): void {
+    this.pageVisible = false;
+    this.stopPolling();
     this.closeActiveIpswFd();
   }
 
@@ -131,7 +147,7 @@ struct Index {
       const baseFilesDir = context.getApplicationContext().filesDir;
       this.filesDir = baseFilesDir;
       const templatesDir = await ensureTemplatesExtracted(context);
-      const snap = initEngine(baseFilesDir, templatesDir);
+      const snap = await initEngine(baseFilesDir, templatesDir);
       this.engineReady = true;
       this.snapshot = snap;
       if (snap.device.addr && snap.device.addr.length > 0) {
@@ -143,18 +159,19 @@ struct Index {
       if (snap.signingReady && snap.ioscacheSoReady && snap.device.addr && snap.device.addr.length > 0) {
         this.step = 3;
       }
-      this.startPolling();
+      this.scheduleNextPoll();
 
       if (snap.device.addr && snap.device.addr.length > 0 && !snap.device.connected) {
         this.connecting = true;
         try {
           await connectHdc(snap.device.addr);
-          const updated = getSnapshot();
-          this.snapshot = updated;
-          this.step = this.recommendedStep(updated);
+          const updated = await this.refreshSnapshotNow();
+          if (updated) {
+            this.step = this.recommendedStep(updated);
+          }
         } catch (_) {
           // Port may have changed after reboot; guide user to step 1 to update port.
-          this.snapshot = getSnapshot();
+          await this.refreshSnapshotNow();
           this.step = 0;
         } finally {
           this.connecting = false;
@@ -223,7 +240,7 @@ struct Index {
     const cliJobId = AppStorage.get<string>('incomingCliJobId') ?? '';
     const cliAction = AppStorage.get<string>('incomingCliAction') ?? 'install';
     const autoLaunch = AppStorage.get<boolean>('incomingPkgLaunch') ?? false;
-    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime')) {
+    if (seq === 0 || seq === this.handledIncomingSeq || (pkgPath.length === 0 && cliAction !== 'updateRuntime' && cliAction !== 'installEnv')) {
       return;
     }
     this.handledIncomingSeq = seq;
@@ -232,14 +249,12 @@ struct Index {
     AppStorage.setOrCreate('incomingCliAction', '');
     AppStorage.setOrCreate('incomingPkgLaunch', false);
 
-    let snap = getSnapshot();
-    this.snapshot = snap;
+    let snap = await this.refreshSnapshotNow() ?? await getSnapshot();
     if (!snap.device.connected && snap.device.addr && snap.device.addr.length > 0 && !this.connecting) {
       this.connecting = true;
       try {
         await connectHdc(snap.device.addr);
-        snap = getSnapshot();
-        this.snapshot = snap;
+        snap = await this.refreshSnapshotNow() ?? snap;
       } catch (_) {
       } finally {
         this.connecting = false;
@@ -273,11 +288,41 @@ struct Index {
       try {
         this.stageCliJobId(cliJobId);
         startUpdateRuntime();
-        this.snapshot = getSnapshot();
+        await this.refreshSnapshotNow();
         this.showToast('正在更新果易通与运行环境...');
       } catch (err) {
         const msg = `更新运行环境失败: ${String(err)}`;
         this.writeCliPreconditionError(cliJobId, 'update-runtime', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
+    if (cliAction === 'importIpsw') {
+      this.step = 2;
+      try {
+        this.stageCliJobId(cliJobId);
+        startImportIpsw(pkgPath);
+        await this.refreshSnapshotNow();
+        this.showToast('正在解析 IPSW 并重建系统缓存与数据包...');
+      } catch (err) {
+        const msg = `导入 IPSW 失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'ipsw-env', msg);
+        this.showToast(msg);
+      }
+      return;
+    }
+
+    if (cliAction === 'installEnv') {
+      this.step = 2;
+      try {
+        this.stageCliJobId(cliJobId);
+        startInstallEnv();
+        await this.refreshSnapshotNow();
+        this.showToast('正在重新安装运行环境与系统资源...');
+      } catch (err) {
+        const msg = `安装运行环境失败: ${String(err)}`;
+        this.writeCliPreconditionError(cliJobId, 'install-env', msg);
         this.showToast(msg);
       }
       return;
@@ -295,7 +340,7 @@ struct Index {
     try {
       this.stageCliJobId(cliJobId);
       startInstallIpa(pkgPath, autoLaunch);
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
       this.showToast('已收到安装包，正在安装...');
     } catch (err) {
       const msg = `安装失败: ${String(err)}`;
@@ -304,26 +349,84 @@ struct Index {
     }
   }
 
-  private startPolling(): void {
+  private stopPolling(): void {
     if (this.pollTimer >= 0) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = -1;
+    }
+  }
+
+  private pollIntervalMs(): number {
+    const active = this.connecting
+      || this.authSheetVisible
+      || (this.snapshot?.job.running ?? false)
+      || ((this.snapshot?.pendingAuthUrl.length ?? 0) > 0);
+    return active ? 350 : 1500;
+  }
+
+  private applySnapshotRaw(raw: string): InstallerSnapshot | undefined {
+    if (raw === this.lastSnapshotRaw && this.snapshot !== undefined) {
+      return this.snapshot;
+    }
+    const snap = parseSnapshot(raw);
+    this.lastSnapshotRaw = raw;
+    this.snapshot = snap;
+    if (snap.pendingAuthUrl && snap.pendingAuthUrl.length > 0 && snap.pendingAuthUrl !== this.authUrl) {
+      this.authUrl = snap.pendingAuthUrl;
+      this.authSheetVisible = true;
+    } else if (!snap.pendingAuthUrl && this.authSheetVisible) {
+      this.authSheetVisible = false;
+      this.authUrl = '';
+    }
+    if (!snap.job.running && this.activeIpswFile) {
+      this.closeActiveIpswFd();
+    }
+    return snap;
+  }
+
+  private scheduleNextPoll(): void {
+    this.stopPolling();
+    if (!this.pageVisible || !this.engineReady) {
       return;
     }
-    this.pollTimer = setInterval(() => {
-      try {
-        const snap = getSnapshot();
-        this.snapshot = snap;
-        if (snap.pendingAuthUrl && snap.pendingAuthUrl.length > 0 && snap.pendingAuthUrl !== this.authUrl) {
-          this.authUrl = snap.pendingAuthUrl;
-          this.authSheetVisible = true;
-        } else if (!snap.pendingAuthUrl && this.authSheetVisible) {
-          this.authSheetVisible = false;
-          this.authUrl = '';
-        }
-        if (!snap.job.running && this.activeIpswFile) {
-          this.closeActiveIpswFd();
-        }
-      } catch (_) {}
-    }, 350);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = -1;
+      this.pollOnce();
+    }, this.pollIntervalMs());
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (this.pollInFlight || !this.engineReady) {
+      return;
+    }
+    this.pollInFlight = true;
+    try {
+      const raw = await getSnapshotRaw();
+      this.applySnapshotRaw(raw);
+    } catch (_) {
+    } finally {
+      this.pollInFlight = false;
+      if (this.pageVisible && this.engineReady) {
+        this.scheduleNextPoll();
+      }
+    }
+  }
+
+  private async refreshSnapshotNow(): Promise<InstallerSnapshot | undefined> {
+    if (!this.engineReady) {
+      return undefined;
+    }
+    this.stopPolling();
+    try {
+      const raw = await getSnapshotRaw();
+      return this.applySnapshotRaw(raw);
+    } catch (_) {
+      return this.snapshot;
+    } finally {
+      if (this.pageVisible && this.engineReady) {
+        this.scheduleNextPoll();
+      }
+    }
   }
 
   private showToast(msg: string): void {
@@ -348,13 +451,14 @@ struct Index {
     this.statusMessage = `正在连接 ${addr}...`;
     try {
       const dev = await connectHdc(addr);
-      const updated = getSnapshot();
-      this.snapshot = updated;
+      const updated = await this.refreshSnapshotNow();
       this.statusMessage = `已连接 ${dev.model} (${dev.addr})`;
       this.showToast(`连接成功: ${dev.model}`);
-      const next = this.recommendedStep(updated);
-      if (next > this.step) {
-        this.step = next;
+      if (updated) {
+        const next = this.recommendedStep(updated);
+        if (next > this.step) {
+          this.step = next;
+        }
       }
     } catch (err) {
       this.statusMessage = String(err);
@@ -364,10 +468,10 @@ struct Index {
     }
   }
 
-  private onStartHuaweiSign(): void {
+  private async onStartHuaweiSign(): Promise<void> {
     try {
       startHuaweiSign();
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
     } catch (err) {
       this.showToast(String(err));
     }
@@ -419,26 +523,26 @@ struct Index {
       this.activeIpswFile = opened;
       const fdPath = `/proc/self/fd/${opened.fd}`;
       startImportIpsw(fdPath);
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
     } catch (err) {
       this.closeActiveIpswFd();
       this.showToast(`导入 IPSW 失败: ${String(err)}`);
     }
   }
 
-  private onInstallEnvOnly(): void {
+  private async onInstallEnvOnly(): Promise<void> {
     try {
       startInstallEnv();
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
     } catch (err) {
       this.showToast(String(err));
     }
   }
 
-  private onUpdateRuntime(): void {
+  private async onUpdateRuntime(): Promise<void> {
     try {
       startUpdateRuntime();
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
     } catch (err) {
       this.showToast(String(err));
     }
@@ -463,20 +567,20 @@ struct Index {
       const localPkg = `${workDir}/selected${ext}`;
       const src = fs.openSync(uris[0], fs.OpenMode.READ_ONLY);
       try {
-        fs.copyFileSync(src.fd, localPkg);
+        await fs.copyFile(src.fd, localPkg);
       } finally {
         fs.closeSync(src);
       }
       startInstallIpa(localPkg, false);
-      this.snapshot = getSnapshot();
+      await this.refreshSnapshotNow();
     } catch (err) {
       this.showToast(`安装失败: ${String(err)}`);
     }
   }
 
-  private onLaunchGuest(app: InstalledGuestItem): void {
+  private async onLaunchGuest(app: InstalledGuestItem): Promise<void> {
     try {
-      launchApp(app.moduleName, app.abilityName);
+      await launchApp(app.moduleName, app.abilityName);
     } catch (err) {
       this.showToast(`启动失败: ${String(err)}`);
     }
@@ -496,21 +600,25 @@ struct Index {
         value: '卸载',
         fontColor: $r('app.color.status_danger'),
         action: () => {
-          try {
-            uninstallApp(app.moduleName);
-            this.snapshot = getSnapshot();
-            this.showToast(`已卸载 ${app.name}`);
-          } catch (err) {
-            this.showToast(`卸载失败: ${String(err)}`);
-          }
+          this.performUninstallGuest(app);
         }
       }
     });
   }
 
-  private onOpenHarmonios(): void {
+  private async performUninstallGuest(app: InstalledGuestItem): Promise<void> {
     try {
-      launchApp('harmonios', 'HarmoniosAbility');
+      await uninstallApp(app.moduleName);
+      await this.refreshSnapshotNow();
+      this.showToast(`已卸载 ${app.name}`);
+    } catch (err) {
+      this.showToast(`卸载失败: ${String(err)}`);
+    }
+  }
+
+  private async onOpenHarmonios(): Promise<void> {
+    try {
+      await launchApp('harmonios', 'HarmoniosAbility');
     } catch (err) {
       this.showToast(`启动果易通失败: ${String(err)}`);
     }

@@ -1,6 +1,8 @@
 #include <napi/native_api.h>
 #include <hilog/log.h>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -49,44 +51,28 @@ napi_value TakeRustString(napi_env env, char *ptr) {
     return out;
 }
 
-napi_value NapiInit(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2] = {nullptr, nullptr};
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    std::string filesDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
-    std::string templatesDir = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
-    return TakeRustString(env, hm_ohos_inst_init(filesDir.c_str(), templatesDir.c_str()));
-}
-
-napi_value NapiGetSnapshot(napi_env env, napi_callback_info) {
-    return TakeRustString(env, hm_ohos_inst_get_snapshot());
-}
-
-struct ConnectWork {
+struct AsyncRustWork {
     napi_async_work work = nullptr;
     napi_deferred deferred = nullptr;
-    std::string addr;
+    std::function<char *()> fn;
     std::string result;
 };
 
-napi_value NapiConnectHdc(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1] = {nullptr};
-    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
-    auto *ctx = new ConnectWork();
-    ctx->addr = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+napi_value QueueAsyncRustString(napi_env env, const char *workName, std::function<char *()> fn) {
+    auto *ctx = new AsyncRustWork();
+    ctx->fn = std::move(fn);
 
     napi_value promise = nullptr;
     napi_create_promise(env, &ctx->deferred, &promise);
     napi_value name = nullptr;
-    napi_create_string_utf8(env, "hm_inst_connect_hdc", NAPI_AUTO_LENGTH, &name);
+    napi_create_string_utf8(env, workName, NAPI_AUTO_LENGTH, &name);
     napi_create_async_work(
         env,
         nullptr,
         name,
         [](napi_env, void *data) {
-            auto *w = static_cast<ConnectWork *>(data);
-            char *raw = hm_ohos_inst_connect_hdc(w->addr.c_str());
+            auto *w = static_cast<AsyncRustWork *>(data);
+            char *raw = w->fn();
             if (raw) {
                 w->result.assign(raw);
                 hm_ohos_inst_free_str(raw);
@@ -95,7 +81,7 @@ napi_value NapiConnectHdc(napi_env env, napi_callback_info info) {
             }
         },
         [](napi_env env, napi_status, void *data) {
-            auto *w = static_cast<ConnectWork *>(data);
+            auto *w = static_cast<AsyncRustWork *>(data);
             napi_value val = nullptr;
             napi_create_string_utf8(env, w->result.c_str(), w->result.size(), &val);
             napi_resolve_deferred(env, w->deferred, val);
@@ -106,6 +92,33 @@ napi_value NapiConnectHdc(napi_env env, napi_callback_info info) {
         &ctx->work);
     napi_queue_async_work(env, ctx->work);
     return promise;
+}
+
+napi_value NapiInit(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string filesDir = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    std::string templatesDir = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
+    return QueueAsyncRustString(env, "hm_inst_init", [filesDir, templatesDir]() {
+        return hm_ohos_inst_init(filesDir.c_str(), templatesDir.c_str());
+    });
+}
+
+napi_value NapiGetSnapshot(napi_env env, napi_callback_info) {
+    return QueueAsyncRustString(env, "hm_inst_get_snapshot", []() {
+        return hm_ohos_inst_get_snapshot();
+    });
+}
+
+napi_value NapiConnectHdc(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
+    std::string addr = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
+    return QueueAsyncRustString(env, "hm_inst_connect_hdc", [addr]() {
+        return hm_ohos_inst_connect_hdc(addr.c_str());
+    });
 }
 
 napi_value NapiStartHuaweiSign(napi_env env, napi_callback_info) {
@@ -125,9 +138,10 @@ napi_value NapiImportSigning(napi_env env, napi_callback_info info) {
     std::string p7b = argc >= 3 ? ReadStringArg(env, argv[2]) : "";
     std::string pwd = argc >= 4 ? ReadStringArg(env, argv[3]) : "";
     std::string alias = argc >= 5 ? ReadStringArg(env, argv[4]) : "debugKey";
-    return TakeRustString(
-        env,
-        hm_ohos_inst_import_signing(p12.c_str(), cer.c_str(), p7b.c_str(), pwd.c_str(), alias.c_str()));
+    return QueueAsyncRustString(env, "hm_inst_import_signing", [p12, cer, p7b, pwd, alias]() {
+        return hm_ohos_inst_import_signing(
+            p12.c_str(), cer.c_str(), p7b.c_str(), pwd.c_str(), alias.c_str());
+    });
 }
 
 napi_value NapiStartImportIpsw(napi_env env, napi_callback_info info) {
@@ -164,7 +178,9 @@ napi_value NapiLaunchApp(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string mod = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
     std::string abil = argc >= 2 ? ReadStringArg(env, argv[1]) : "";
-    return TakeRustString(env, hm_ohos_inst_launch_app(mod.c_str(), abil.c_str()));
+    return QueueAsyncRustString(env, "hm_inst_launch_app", [mod, abil]() {
+        return hm_ohos_inst_launch_app(mod.c_str(), abil.c_str());
+    });
 }
 
 napi_value NapiUninstallApp(napi_env env, napi_callback_info info) {
@@ -172,7 +188,9 @@ napi_value NapiUninstallApp(napi_env env, napi_callback_info info) {
     napi_value argv[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr);
     std::string mod = argc >= 1 ? ReadStringArg(env, argv[0]) : "";
-    return TakeRustString(env, hm_ohos_inst_uninstall_app(mod.c_str()));
+    return QueueAsyncRustString(env, "hm_inst_uninstall_app", [mod]() {
+        return hm_ohos_inst_uninstall_app(mod.c_str());
+    });
 }
 
 napi_value RegisterModule(napi_env env, napi_value exports) {

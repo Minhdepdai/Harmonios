@@ -132,6 +132,14 @@ void HookPresentViewController(void *self, void *cmd, void *vcToPresent, bool an
         }
     }
     if (void *orig = gDocPickerGuest.current().origPresentVC) {
+        if (vcToPresent) {
+            auto &session = CurrentSession();
+            session.metalDirectBlockedByUiOverlay.store(true, std::memory_order_release);
+            session.lastMetalDirectPresentNs.store(0, std::memory_order_release);
+            session.guestSurfaceNeedsPresent.store(true, std::memory_order_release);
+            session.sceneNeedsFrame.store(true, std::memory_order_release);
+            if (session.frameSchedule) hm_frame_schedule_arm_settle(session.frameSchedule);
+        }
         using OrigFn = void (*)(void *, void *, void *, bool, void *);
         reinterpret_cast<OrigFn>(orig)(self, cmd, vcToPresent, animated, completion);
     }

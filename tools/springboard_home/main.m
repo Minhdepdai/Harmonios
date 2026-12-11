@@ -289,17 +289,11 @@ static UIImage *RenderUprightIcon(UIImage *source, SBIconImageInfo info, BOOL ap
 @class HMHomeViewController;
 static __weak HMHomeViewController *gHomeVC = nil;
 
-@interface HMHomeViewController : UIViewController <UIGestureRecognizerDelegate>
+@interface HMHomeViewController : UIViewController
 @property (strong, nonatomic) CAGradientLayer *wallpaperGradient;
 @property (strong, nonatomic) HMHomeAppDataSource *appDataSource;
 @property (strong, nonatomic) SBHIconManager *iconManager;
 @property (strong, nonatomic) SBHIconModel *iconModel;
-@property (strong, nonatomic) UILongPressGestureRecognizer *dragLongPress;
-@property (strong, nonatomic) id draggingIcon;
-@property (weak, nonatomic) UIView *draggingOriginIconView;
-@property (weak, nonatomic) UIView *draggingCurrentListView;
-@property (strong, nonatomic) UIView *draggingFloatingPreview;
-@property (nonatomic) CGPoint dragTouchOffset;
 - (void)handleCloseBoxTappedForIconView:(UIView *)iconView;
 @end
 
@@ -417,14 +411,6 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     self.wallpaperGradient = grad;
 
     [self setupRealSpringBoardHome];
-
-    // Minimal in-process long-press drag bridge (since cross-process druid XPC daemon is absent)
-    self.dragLongPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPressDrag:)];
-    self.dragLongPress.minimumPressDuration = 0.38;
-    self.dragLongPress.allowableMovement = 20.0;
-    self.dragLongPress.cancelsTouchesInView = NO;
-    self.dragLongPress.delegate = self;
-    [self.view addGestureRecognizer:self.dragLongPress];
 }
 
 - (void)viewDidLayoutSubviews {
@@ -574,9 +560,18 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
 
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 [self ensureAllPagesVisible];
+                id dragMgr = [self.iconManager respondsToSelector:@selector(iconDragManager)]
+                    ? [self.iconManager performSelector:@selector(iconDragManager)] : nil;
+                UIView *curLV = [self currentIconListView];
+                UIView *sampleIV = nil;
+                for (UIView *sub in curLV.subviews) {
+                    if ([NSStringFromClass([sub class]) isEqualToString:@"SBIconView"]) { sampleIV = sub; break; }
+                }
+                HMLog(@"Native SpringBoardHome dragMgr=%@ sampleIconView=%@ interactions=%@",
+                      dragMgr, sampleIV, sampleIV.interactions);
             });
             [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer * _Nonnull t) {
-                if (!self.draggingIcon) [self ensureAllPagesVisible];
+                [self ensureAllPagesVisible];
             }];
         }
     } @catch (NSException *ex) {
@@ -640,108 +635,10 @@ static unsigned long long SelectModernIPhoneScreenType(void) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
-// ============================================================================
-// Minimal drag-reorder bridge mutating Apple's real SBIconListModel
-// ============================================================================
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return (gr == self.dragLongPress) ? !self.draggingIcon : YES;
-}
-
-- (UIView *)findIconViewAtPoint:(CGPoint)pt outListView:(UIView * __autoreleasing *)outLV {
-    for (id lvObj in @[[self dockListView] ?: [NSNull null], [self currentIconListView] ?: [NSNull null]]) {
-        if (![lvObj isKindOfClass:[UIView class]]) continue;
-        UIView *lv = (UIView *)lvObj;
-        CGPoint p = [lv convertPoint:pt fromView:self.view];
-        for (UIView *sub in lv.subviews) {
-            if ([NSStringFromClass([sub class]) isEqualToString:@"SBIconView"] && !sub.hidden && sub.alpha > 0.05 &&
-                CGRectContainsPoint(sub.frame, p)) {
-                if (outLV) *outLV = lv;
-                return sub;
-            }
-        }
-    }
-    return nil;
-}
-
-- (void)handleLongPressDrag:(UILongPressGestureRecognizer *)gr {
-    CGPoint pt = [gr locationInView:self.view];
-    if (gr.state == UIGestureRecognizerStateBegan) {
-        UIView *lv = nil;
-        UIView *iv = [self findIconViewAtPoint:pt outListView:&lv];
-        if (!self.iconManager.isEditing) {
-            self.iconManager.editing = YES;
-            self.dragLongPress.minimumPressDuration = 0.14;
-        }
-        if (!iv) return;
-        id icon = [iv respondsToSelector:@selector(icon)] ? [iv performSelector:@selector(icon)] : nil;
-        if (!icon) return;
-        self.draggingIcon = icon;
-        self.draggingOriginIconView = iv;
-        self.draggingCurrentListView = lv;
-        UIView *rfv = [self rootFolderView];
-        if (rfv && [rfv respondsToSelector:@selector(scrollView)]) {
-            ((UIScrollView *(*)(id, SEL))objc_msgSend)(rfv, @selector(scrollView)).scrollEnabled = NO;
-        }
-        CGRect f = [iv convertRect:iv.bounds toView:self.view];
-        UIView *preview = [iv snapshotViewAfterScreenUpdates:NO] ?: [[UIView alloc] initWithFrame:f];
-        preview.frame = f;
-        preview.userInteractionEnabled = NO;
-        [self.view addSubview:preview];
-        self.draggingFloatingPreview = preview;
-        self.dragTouchOffset = CGPointMake(pt.x - preview.center.x, pt.y - preview.center.y);
-        iv.alpha = 0.0;
-        [UIView animateWithDuration:0.15 animations:^{ preview.transform = CGAffineTransformMakeScale(1.12, 1.12); }];
-    } else if (gr.state == UIGestureRecognizerStateChanged && self.draggingIcon) {
-        self.draggingFloatingPreview.center = CGPointMake(pt.x - self.dragTouchOffset.x * 0.3, pt.y - self.dragTouchOffset.y * 0.3);
-        UIView *dockLV = [self dockListView];
-        UIView *targetLV = [self currentIconListView];
-        if (dockLV && CGRectContainsPoint(CGRectInset([dockLV convertRect:dockLV.bounds toView:self.view], -8, -12), pt)) {
-            NSArray *dockIcons = [[dockLV performSelector:@selector(model)] performSelector:@selector(icons)];
-            if ([dockIcons containsObject:self.draggingIcon] || dockIcons.count < 4) targetLV = dockLV;
-        }
-        if (!targetLV) return;
-        id curModel = [self.draggingCurrentListView performSelector:@selector(model)];
-        id targetModel = [targetLV performSelector:@selector(model)];
-        unsigned long long targetIdx = NSNotFound;
-        if ([targetLV respondsToSelector:@selector(iconAtPoint:includingNearest:index:)]) {
-            ((id (*)(id, SEL, CGPoint, BOOL, unsigned long long *))objc_msgSend)(
-                targetLV, @selector(iconAtPoint:includingNearest:index:), [targetLV convertPoint:pt fromView:self.view], YES, &targetIdx);
-        }
-        NSArray *curIcons = [curModel performSelector:@selector(icons)];
-        NSUInteger curIdx = [curIcons indexOfObject:self.draggingIcon];
-        if (curModel != targetModel || (curIdx != NSNotFound && targetIdx != NSNotFound && targetIdx != curIdx)) {
-            [curModel performSelector:@selector(removeIcon:) withObject:self.draggingIcon];
-            NSArray *after = [targetModel performSelector:@selector(icons)];
-            unsigned long long clamped = MIN(targetIdx, (unsigned long long)after.count);
-            ((id (*)(id, SEL, id, unsigned long long, unsigned long long))objc_msgSend)(
-                targetModel, @selector(insertIcons:atIndex:options:), @[self.draggingIcon], clamped, 0ULL);
-            ((void (*)(id, SEL, double))objc_msgSend)(self.draggingCurrentListView, @selector(layoutIconsIfNeeded:), 0.22);
-            if (targetLV != self.draggingCurrentListView) {
-                ((void (*)(id, SEL, double))objc_msgSend)(targetLV, @selector(layoutIconsIfNeeded:), 0.22);
-            }
-            self.draggingCurrentListView = targetLV;
-            UIView *newIV = ((id (*)(id, SEL, id))objc_msgSend)(targetLV, @selector(displayedIconViewForIcon:), self.draggingIcon);
-            if (self.draggingOriginIconView != newIV) self.draggingOriginIconView.alpha = 1.0;
-            if (newIV) { newIV.alpha = 0.0; self.draggingOriginIconView = newIV; }
-        }
-    } else if (self.draggingIcon && (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled)) {
-        UIView *rfv = [self rootFolderView];
-        if (rfv && [rfv respondsToSelector:@selector(scrollView)]) {
-            ((UIScrollView *(*)(id, SEL))objc_msgSend)(rfv, @selector(scrollView)).scrollEnabled = YES;
-        }
-        UIView *destIV = ((id (*)(id, SEL, id))objc_msgSend)(self.draggingCurrentListView, @selector(displayedIconViewForIcon:), self.draggingIcon) ?: self.draggingOriginIconView;
-        UIView *preview = self.draggingFloatingPreview;
-        CGRect destF = destIV ? [destIV convertRect:destIV.bounds toView:self.view] : preview.frame;
-        self.draggingIcon = nil; self.draggingFloatingPreview = nil; self.draggingOriginIconView = nil; self.draggingCurrentListView = nil;
-        [UIView animateWithDuration:0.18 animations:^{
-            preview.transform = CGAffineTransformIdentity;
-            preview.center = CGPointMake(CGRectGetMidX(destF), CGRectGetMidY(destF));
-        } completion:^(BOOL done) { destIV.alpha = 1.0; [preview removeFromSuperview]; }];
-    }
-}
-
-// SBHIconManagerDelegate
+// SBHIconManagerDelegate (native Apple SBIconDragManager + druid VPM)
 - (BOOL)isEditingAllowedForIconManager:(id)manager { return YES; }
+- (BOOL)isIconDraggingAllowedForIconManager:(id)manager { return YES; }
+- (BOOL)iconManager:(id)manager canBeginIconDragForIconView:(id)iconView { return YES; }
 - (BOOL)iconManager:(id)manager canSaveIconState:(id)state { return NO; }
 - (BOOL)iconManagerCanUseSeparateWindowForRotation:(id)manager { return NO; }
 - (UIInterfaceOrientation)iconManager:(id)manager interfaceOrientationForWindow:(id)window { return UIInterfaceOrientationPortrait; }

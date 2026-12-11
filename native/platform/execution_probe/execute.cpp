@@ -72,6 +72,19 @@ bool Execute(void *entry, HmProbeResult &result, int expected,
     if (const int error=EnsureGuestSignalRouter(ProbeSignal, IsGuestCacheTlsBreakpoint)) {
         result.error=error;result.status="signal-router-unavailable";return false;
     }
+    // Virtual processes (VPM daemons) spawned on-demand from inside another
+    // guest's SIGTRAP syscall handler inherit SIGTRAP blocked in their POSIX
+    // signal mask. On Linux/ARM64, executing `brk` with SIGTRAP blocked causes
+    // force_sig_fault to bypass the signal handler and kill the entire process.
+    {
+        sigset_t unblock;
+        sigemptyset(&unblock);
+        sigaddset(&unblock, SIGTRAP);
+        sigaddset(&unblock, SIGSEGV);
+        sigaddset(&unblock, SIGBUS);
+        sigaddset(&unblock, SIGILL);
+        pthread_sigmask(SIG_UNBLOCK, &unblock, nullptr);
+    }
 #if defined(__aarch64__)
     GuestRootSignalStack signalStack(cache && CurrentSession().logicalPid != 0);
 #endif

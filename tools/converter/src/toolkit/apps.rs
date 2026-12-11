@@ -695,8 +695,15 @@ pub(super) fn execute(args: &[String]) -> Result<()> {
     }
     if command == "installer" {
         let sub = args.get(1).map(String::as_str).unwrap_or("status");
-        let o = Options::parse(if args.len() > 2 { &args[2..] } else { &[] })?;
-        return run_installer_command(sub, &o);
+        let (extra_arg, opt_slice) = if sub == "import-ipsw"
+            && args.get(2).is_some_and(|s| !s.starts_with('-'))
+        {
+            (Some(args[2].as_str()), &args[3..])
+        } else {
+            (None, if args.len() > 2 { &args[2..] } else { &[] })
+        };
+        let o = Options::parse(opt_slice)?;
+        return run_installer_command(sub, extra_arg, &o);
     }
     let selected_ipa = if command == "install"
         && args.get(1).is_some_and(|argument| argument == "--selected-ipa")
@@ -1288,7 +1295,7 @@ fn install_via_on_device_installer(
     poll_installer_cli_job(hdc, device, &job_id, timeout)
 }
 
-fn run_installer_command(sub: &str, o: &Options) -> Result<()> {
+fn run_installer_command(sub: &str, extra_arg: Option<&str>, o: &Options) -> Result<()> {
     let device_mgr = crate::device::DeviceManager::new()?;
     let device = device_mgr.resolve_deployment_device(o.device.as_deref())?;
     let hdc = &device_mgr.hdc_path;
@@ -1369,8 +1376,129 @@ fn run_installer_command(sub: &str, o: &Options) -> Result<()> {
             );
             Ok(())
         }
+        "import-ipsw" => {
+            if !is_on_device_installer_present(hdc, &device) {
+                return Err(format!(
+                    "{INSTALLER_BUNDLE} is not installed on {device}; run 'harmonios installer deploy --device {device}' first"
+                ));
+            }
+            let device_ipsw = extra_arg.ok_or(
+                "import-ipsw requires the on-device .ipsw path (e.g. /storage/media/100/local/files/Docs/Download/com.huawei.hmos.browser/iPhone14,8_27.0_24A437_Restore.ipsw)",
+            )?;
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let job_id = format!("cli-{ts}");
+            let timeout = o
+                .timeout
+                .as_deref()
+                .map(|v| {
+                    v.parse::<f64>()
+                        .map(Duration::from_secs_f64)
+                        .map_err(|_| "invalid --timeout".to_string())
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(1800));
+            let sandbox_ipsw = if device_ipsw.starts_with("/data/storage/el2/base/") {
+                device_ipsw.to_string()
+            } else {
+                let rel = format!("data/storage/el2/base/files/work/{job_id}.ipsw");
+                let abs = format!("/data/storage/el2/base/files/work/{job_id}.ipsw");
+                println!("==> staging on-device IPSW into {INSTALLER_BUNDLE} sandbox...");
+                super::run(Command::new(hdc).args([
+                    "-t",
+                    &device,
+                    "shell",
+                    "-b",
+                    INSTALLER_BUNDLE,
+                    &format!("mkdir -p data/storage/el2/base/files/work && cp '{device_ipsw}' '{rel}' && chmod 666 '{rel}'"),
+                ]))
+                .map_err(|e| format!("failed to stage on-device IPSW: {e}"))?;
+                abs
+            };
+            println!(
+                "==> triggering on-device IPSW import & base-env upgrade on {device} (job {job_id})..."
+            );
+            super::run(Command::new(hdc).args([
+                "-t",
+                &device,
+                "shell",
+                "aa",
+                "start",
+                "-a",
+                INSTALLER_ABILITY,
+                "-b",
+                INSTALLER_BUNDLE,
+                "--ps",
+                "cliAction",
+                "importIpsw",
+                "--ps",
+                "autoInstallIpa",
+                &sandbox_ipsw,
+                "--ps",
+                "cliJobId",
+                &job_id,
+            ]))
+            .map_err(|e| format!("failed to launch {INSTALLER_BUNDLE}: {e}"))?;
+            let status = poll_installer_cli_job(hdc, &device, &job_id, timeout)?;
+            println!(
+                "==> on-device IPSW import finished on {device}: {}",
+                status["stage"].as_str().unwrap_or("ok")
+            );
+            Ok(())
+        }
+        "install-env" => {
+            if !is_on_device_installer_present(hdc, &device) {
+                return Err(format!(
+                    "{INSTALLER_BUNDLE} is not installed on {device}; run 'harmonios installer deploy --device {device}' first"
+                ));
+            }
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let job_id = format!("cli-{ts}");
+            let timeout = o
+                .timeout
+                .as_deref()
+                .map(|v| {
+                    v.parse::<f64>()
+                        .map(Duration::from_secs_f64)
+                        .map_err(|_| "invalid --timeout".to_string())
+                })
+                .transpose()?
+                .unwrap_or_else(|| Duration::from_secs(600));
+            println!(
+                "==> triggering base-env reinstall via {INSTALLER_BUNDLE} on {device} (job {job_id})..."
+            );
+            super::run(Command::new(hdc).args([
+                "-t",
+                &device,
+                "shell",
+                "aa",
+                "start",
+                "-a",
+                INSTALLER_ABILITY,
+                "-b",
+                INSTALLER_BUNDLE,
+                "--ps",
+                "cliAction",
+                "installEnv",
+                "--ps",
+                "cliJobId",
+                &job_id,
+            ]))
+            .map_err(|e| format!("failed to launch {INSTALLER_BUNDLE}: {e}"))?;
+            let status = poll_installer_cli_job(hdc, &device, &job_id, timeout)?;
+            println!(
+                "==> base-env install finished on {device}: {}",
+                status["stage"].as_str().unwrap_or("ok")
+            );
+            Ok(())
+        }
         _ => Err(format!(
-            "unknown installer subcommand: {sub} (expected status, update-runtime, or deploy)\n{HELP}"
+            "unknown installer subcommand: {sub} (expected status, update-runtime, import-ipsw, install-env, or deploy)\n{HELP}"
         )),
     }
 }

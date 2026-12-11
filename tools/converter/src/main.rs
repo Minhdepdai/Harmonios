@@ -251,6 +251,7 @@ fn main() {
         | "repeat-run-acceptance"
         | "stage-sysroot"
         | "stage-system-resources"
+        | "build-standard-ioscache"
         | "pack-cache-data"
         | "pack-objc-trampolines"
         | "pack-cache-overlay"

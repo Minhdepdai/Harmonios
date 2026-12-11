@@ -1056,6 +1056,41 @@ fn emit_embedded_dylibs(
     Ok(())
 }
 
+fn find_standalone_system_dylib(abs_dep_path: &str) -> Option<std::path::PathBuf> {
+    let rel = abs_dep_path.strip_prefix('/')?;
+    if rel.is_empty() || rel.contains("..") {
+        return None;
+    }
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(env_root) = std::env::var("HARMONIOS_IOS_ROOTFS") {
+        if !env_root.is_empty() {
+            roots.push(std::path::PathBuf::from(env_root));
+        }
+    }
+    roots.push(std::path::PathBuf::from("/Volumes/Rave24A437.D28OS"));
+    roots.push(std::path::PathBuf::from("/Volumes/Rave24A437.D28SystemCryptex"));
+    roots.push(std::path::PathBuf::from("/data/storage/el2/base/files/sysroot"));
+    roots.push(std::path::PathBuf::from("/data/storage/el2/base/files/work/sysroot"));
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("artifacts/ios27-system/sysroot"));
+    }
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.join("System/Library/PrivateFrameworks").is_dir() && !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+    for root in roots {
+        let candidate = root.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn collect_embedded_dylibs_for_elf(
     target_exe: &Path,
 ) -> Vec<super::elf_builder::EmbeddedDylibData> {
@@ -1063,17 +1098,22 @@ fn collect_embedded_dylibs_for_elf(
         return Vec::new();
     };
     let bundle_dir = if parent.join("Frameworks").is_dir() {
-        parent.to_path_buf()
+        Some(parent.to_path_buf())
     } else if parent.join("bundle").join("Frameworks").is_dir() {
-        parent.join("bundle")
+        Some(parent.join("bundle"))
     } else {
-        return Vec::new();
+        None
     };
-    let mut candidates = collect_framework_candidates(&bundle_dir);
+    let mut candidates = bundle_dir
+        .as_deref()
+        .map(collect_framework_candidates)
+        .unwrap_or_default();
     // Prioritize directly/transitively linked @rpath frameworks first, then
     // core top-level tool frameworks, and cap total PT_LOAD segments to stay
     // safely within OHOS ld-musl / CODE_SIGN program-header limits (apps like
     // CodeApp ship 394 frameworks / ~1500 PT_LOADs, which causes dlopen EACCES).
+    // Also discover non-cache standalone system dylibs (e.g. PlugInKitDaemon)
+    // referenced via absolute paths so daemons like pkd pass F_ADDFILESIGS_RETURN.
     let mut linked_rels: BTreeSet<String> = BTreeSet::new();
     {
         let mut by_rel: std::collections::HashMap<String, std::path::PathBuf> =
@@ -1098,6 +1138,17 @@ fn collect_embedded_dylibs_for_elf(
                     if let Some(dep_path) = by_rel.get(&rel) {
                         if linked_rels.insert(rel) {
                             queue.push_back(dep_path.clone());
+                        }
+                    }
+                } else if dep.path.starts_with('/') {
+                    let rel = dep.path.trim_start_matches('/').to_string();
+                    if !by_rel.contains_key(&rel) {
+                        if let Some(sys_path) = find_standalone_system_dylib(&dep.path) {
+                            by_rel.insert(rel.clone(), sys_path.clone());
+                            candidates.push((rel.clone(), sys_path.clone()));
+                            if linked_rels.insert(rel) {
+                                queue.push_back(sys_path);
+                            }
                         }
                     }
                 }

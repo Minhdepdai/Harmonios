@@ -395,6 +395,11 @@ int GuestBreakpointScope() noexcept
     return guestBreakpointScope.load(std::memory_order_relaxed);
 }
 
+bool IsGuestProbeActive() noexcept
+{
+    return activeProbe != nullptr;
+}
+
 bool TryFastGuestCacheDataFault(const siginfo_t *info, const void *context) noexcept
 {
 #if defined(__OHOS__) && defined(__aarch64__)
@@ -426,27 +431,16 @@ bool IsGuestCacheTlsBreakpoint(const siginfo_t *info, const void *context) noexc
     const auto pc = static_cast<const ucontext_t *>(context)->uc_mcontext.pc;
     if (pc != reinterpret_cast<uintptr_t>(info->si_addr) || (pc & 3)) return false;
     const bool inCache = pc >= guestBegin && pc < guestEnd && guestEnd - pc >= sizeof(uint32_t);
-    const bool inApp = !inCache && InAppCode(pc);
-    if (!inCache && !inApp) return false;
-    constexpr uint32_t tlsBreakpoint = 0xd4294000U;
-    constexpr uint32_t registerMask = 31U << 5;
-    const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
-    // The runtime installs two breakpoint encodings in the guest images:
-    // `brk #0x4A00|x` for a TLS read and `brk #0x484D` for the syscall and
-    // AOT dispatch trampoline. Both belong to the runtime, so both have to
-    // reach it directly instead of through the platform fault handler.
-    constexpr uint32_t dispatchBreakpoint = 0xd42909a0U;
-    const bool tls = (instruction & ~registerMask) == tlsBreakpoint;
-    const bool ctFontSkip = instruction == 0xd43fffc0U &&
-        (pc == guestBegin + 0x1a251610ULL || pc == guestBegin + 0x1a24c6ccULL);
-    if (!tls && instruction != dispatchBreakpoint && !ctFontSkip) return false;
-    // Every guest TLS read has to reach the runtime's emulator. The
-    // platform handler that would otherwise see the breakpoint logs the
-    // signal and unwinds the guest stack before it chains here, and that
-    // work alone consumed more than half of the guest main thread while a
-    // NavigationStack push was committing. The scope still selects when a
-    // pending touch may interrupt the guest, but it must not decide who
-    // services the breakpoint itself.
+    const bool inBootstrap = !inCache && bootstrapBegin && bootstrapEnd > bootstrapBegin &&
+        pc >= bootstrapBegin && pc < bootstrapEnd && bootstrapEnd - pc >= sizeof(uint32_t);
+    const bool inApp = !inCache && !inBootstrap && InAppCode(pc);
+    if (!inCache && !inBootstrap && !inApp) return false;
+    // Any SIGTRAP inside guest code (cache, dyld bootstrap, or target app/dylibs)
+    // belongs to the guest runtime: TLS reads (`brk #0x4a00|r`), syscall/AOT
+    // dispatch (`brk #0x484d`), runtime breakpoints (`brk #0xfffe`), and guest
+    // traps (`brk #0`/`brk #1`) that ProbeSignal must isolate to the faulting
+    // virtual process via siglongjmp rather than letting HarmonyOS
+    // DFX_SignalHandler/processdump kill the entire host process.
     return true;
 #else
     (void)info;
@@ -459,9 +453,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
 {
 #if defined(__aarch64__)
     if (number == SIGTRAP && context && IsGuestCacheTlsBreakpoint(info, context)) {
-        // The outer route has already matched the active guest and opcode.
-        // Avoid recording identical per-trap diagnostics before the existing
-        // TLS emulation. All other signals retain the complete dispatch path.
+        // The outer route has already matched the active guest and code range.
+        // Fast-path our runtime opcodes; let guest brk #0/#1 fall through to
+        // full ProbeSignal diagnostics + per-virtual-process siglongjmp.
         const auto pc = static_cast<ucontext_t *>(context)->uc_mcontext.pc;
         const auto instruction = *reinterpret_cast<const uint32_t *>(pc);
         if (instruction == 0xd43fffc0U &&
@@ -472,7 +466,9 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
         }
         if ((instruction & 0xfffffc1fU) == 0xd4294000U) {
             if (DispatchGuestTlsBreakpoint(context, instruction)) return;
-        } else if (DispatchDarwinTrap(number, context)) return;
+        } else if (instruction == 0xd42909a0U || instruction == 0xd43fffc0U) {
+            if (DispatchDarwinTrap(number, context)) return;
+        }
     }
     if (context) {
         auto &registers=static_cast<ucontext_t *>(context)->uc_mcontext;

@@ -1005,8 +1005,24 @@ bool GuestRespondsTo(GuestSceneCalls &calls, void *obj, const char *selName)
 void ResetUrlSessionKit()
 {
     gUrlSessionGuest.eraseCurrent();
-    // Do NOT clear process-wide task/class maps when another guest is active;
-    // class & task pointers are already unique per guest address space.
+    const uint64_t myHandle = CurrentSession().logicalPid;
+    if (myHandle == 0) return;
+    std::lock_guard<std::mutex> lock(gHttpMutex);
+    gPendingReqs.erase(
+        std::remove_if(gPendingReqs.begin(), gPendingReqs.end(),
+            [myHandle](const PendingHttpRequest &r) { return r.handle == myHandle; }),
+        gPendingReqs.end());
+    for (auto it = gLiveTasks.begin(); it != gLiveTasks.end(); ) {
+        if (it->second.handle == myHandle) {
+            gReqIdByTaskPtr.erase(it->second.task);
+            gTaskResponseByPtr.erase(it->second.task);
+            gTaskErrorByPtr.erase(it->second.task);
+            gTaskStateByPtr.erase(it->second.task);
+            it = gLiveTasks.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 bool InstallUrlSessionKit(GuestSceneCalls &calls)

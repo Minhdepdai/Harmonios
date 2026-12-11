@@ -1259,15 +1259,18 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                                         }
                                     }
                                 }
-                                if (respondsToSelector(appDelCls, selector("application:willFinishLaunchingWithOptions:"))) {
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                        "Calling application:willFinishLaunchingWithOptions: on %{public}p", appDel);
-                                    callObjects(appDel, "application:willFinishLaunchingWithOptions:", application, nullptr);
-                                }
-                                if (respondsToSelector(appDelCls, selector("application:didFinishLaunchingWithOptions:"))) {
-                                    OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
-                                        "Calling application:didFinishLaunchingWithOptions: on %{public}p", appDel);
-                                    callObjects(appDel, "application:didFinishLaunchingWithOptions:", application, nullptr);
+                                if (!CurrentSession().syntheticDidFinishLaunchingDone.exchange(
+                                        true, std::memory_order_acq_rel)) {
+                                    if (respondsToSelector(appDelCls, selector("application:willFinishLaunchingWithOptions:"))) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Calling application:willFinishLaunchingWithOptions: on %{public}p", appDel);
+                                        callObjects(appDel, "application:willFinishLaunchingWithOptions:", application, nullptr);
+                                    }
+                                    if (respondsToSelector(appDelCls, selector("application:didFinishLaunchingWithOptions:"))) {
+                                        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                            "Calling application:didFinishLaunchingWithOptions: on %{public}p", appDel);
+                                        callObjects(appDel, "application:didFinishLaunchingWithOptions:", application, nullptr);
+                                    }
                                 }
                                 void *win = callObject(appDel, "window");
                                 if (!win) win = callObject(application, "keyWindow");
@@ -1391,6 +1394,33 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
                     "FBSScene creation faulted at stage %{public}u failureStage=%{public}u pc=0x%{public}llx, continuing without bailing out!",
                     uiSnapshot.stage, uiSnapshot.failureStage, (unsigned long long)uiSnapshot.faultPc);
+                if (CurrentSession().headless.load(std::memory_order_acquire) &&
+                    !CurrentSession().syntheticDidFinishLaunchingDone.exchange(true, std::memory_order_acq_rel)) {
+                    void *appDel = callObject(application, "delegate");
+                    if (appDel) {
+                        void *appDelCls = getObjectClass(appDel);
+                        sigjmp_buf launchJump;
+                        auto *prevLaunchProbe = activeProbe;
+                        if (sigsetjmp(launchJump, 1) == 0) {
+                            activeProbe = &launchJump;
+                            if (respondsToSelector(appDelCls, selector("application:willFinishLaunchingWithOptions:"))) {
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Headless fallback: calling application:willFinishLaunchingWithOptions: on %{public}p", appDel);
+                                callObjects(appDel, "application:willFinishLaunchingWithOptions:", application, nullptr);
+                            }
+                            if (respondsToSelector(appDelCls, selector("application:didFinishLaunchingWithOptions:"))) {
+                                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene",
+                                    "Headless fallback: calling application:didFinishLaunchingWithOptions: on %{public}p", appDel);
+                                callObjects(appDel, "application:didFinishLaunchingWithOptions:", application, nullptr);
+                            }
+                            activeProbe = prevLaunchProbe;
+                        } else {
+                            activeProbe = prevLaunchProbe;
+                            OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                                "Headless fallback didFinishLaunchingWithOptions: faulted; continuing");
+                        }
+                    }
+                }
                 if (uiSnapshot.uiScene && uiSnapshot.stage == 28) {
                     void *scene = reinterpret_cast<void *>(uiSnapshot.uiScene);
                     sigjmp_buf finishJump;

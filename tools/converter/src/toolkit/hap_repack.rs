@@ -1392,6 +1392,20 @@ pub fn fast_file_fingerprint(path: &Path) -> Result<String> {
     Ok(hex[..16].to_string())
 }
 
+/// Fast version-code-only lookup from a HAP/HSP package's `module.json`
+/// without reading or hashing any binary payload entries.
+pub fn read_package_version_code(pkg: &Path) -> Result<u32> {
+    let f = File::open(pkg).map_err(|e| format!("open {}: {e}", pkg.display()))?;
+    let mut zip = ZipArchive::new(f).map_err(|e| e.to_string())?;
+    let mut entry = zip
+        .by_name("module.json")
+        .map_err(|e| format!("{} missing module.json: {e}", pkg.display()))?;
+    let mut s = String::new();
+    entry.read_to_string(&mut s).map_err(|e| e.to_string())?;
+    let mj: Value = serde_json::from_str(&s).map_err(|e| e.to_string())?;
+    Ok(mj["app"]["versionCode"].as_u64().unwrap_or(1000041) as u32)
+}
+
 /// Read a HAP/HSP package's module name, `versionCode`, `versionName`, and deterministic
 /// 16-hex `payloadSha256` (from embedded `harmonios.build` metadata or key payload entries).
 pub fn read_package_build_info(pkg: &Path) -> Result<ModuleBuildInfo> {

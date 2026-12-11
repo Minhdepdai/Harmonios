@@ -2,6 +2,7 @@
 #include "harmonios.h"
 #include "execution_probe.h"
 #include "guest_registry.h"
+#include "vpm_daemons.h"
 #include "entry_prologue.h"
 #include "harmony_surface.h"
 #include "frame_diagnostics.h"
@@ -1127,6 +1128,59 @@ napi_value SetLiquidGlassEnabled(napi_env env,napi_callback_info info) {
     return result;
 }
 
+napi_value RegisterVpmDaemon(napi_env env, napi_callback_info info)
+{
+    size_t argc = 6;
+    napi_value args[6] {};
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 6) {
+        napi_throw_type_error(env, nullptr, "Expected (label, servicesCsv, targetSo, execPath, sysroot, dataRoot)");
+        return nullptr;
+    }
+    std::string label, servicesCsv, targetSo, execPath, sysroot, dataRoot;
+    if (!ReadString(env, args[0], label) || !ReadString(env, args[1], servicesCsv) ||
+        !ReadString(env, args[2], targetSo) || !ReadString(env, args[3], execPath) ||
+        !ReadString(env, args[4], sysroot) || !ReadString(env, args[5], dataRoot)) {
+        napi_throw_type_error(env, nullptr, "Invalid string argument to registerVpmDaemon");
+        return nullptr;
+    }
+    std::vector<std::string> services;
+    size_t start = 0;
+    while (start <= servicesCsv.size()) {
+        const size_t comma = servicesCsv.find(',', start);
+        std::string item = comma == std::string::npos
+            ? servicesCsv.substr(start) : servicesCsv.substr(start, comma - start);
+        if (!item.empty()) services.push_back(std::move(item));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    hm::vpm::hm_vpm_register_daemon(label, services, targetSo, execPath, sysroot, dataRoot);
+    napi_value result;
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
+napi_value StartVpmDaemon(napi_env env, napi_callback_info info)
+{
+    size_t argc = 1;
+    napi_value args[1] {};
+    std::string labelOrService;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) != napi_ok || argc < 1 ||
+        !ReadString(env, args[0], labelOrService)) {
+        napi_throw_type_error(env, nullptr, "Expected daemon label or Mach service name");
+        return nullptr;
+    }
+    std::string error;
+    const uint64_t handle = hm::vpm::hm_vpm_start_daemon(labelOrService, error);
+    napi_value result;
+    napi_create_double(env, static_cast<double>(handle), &result);
+    return result;
+}
+
+napi_value ListVpmDaemons(napi_env env, napi_callback_info)
+{
+    return Text(env, hm::vpm::hm_vpm_list_daemons_json());
+}
+
 napi_value Init(napi_env env, napi_value exports)
 {
     napi_property_descriptor desc[] = {
@@ -1158,6 +1212,9 @@ napi_value Init(napi_env env, napi_value exports)
         {"runPrivateDiagnostics", nullptr, RunDiagnostics, nullptr, nullptr, nullptr, napi_default, reinterpret_cast<void *>(1)},
         {"getPrivateDiagnosticState",nullptr,PrivateDiagnosticState,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"setLiquidGlassEnabled",nullptr,SetLiquidGlassEnabled,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"registerVpmDaemon",nullptr,RegisterVpmDaemon,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"startVpmDaemon",nullptr,StartVpmDaemon,nullptr,nullptr,nullptr,napi_default,nullptr},
+        {"listVpmDaemons",nullptr,ListVpmDaemons,nullptr,nullptr,nullptr,napi_default,nullptr},
         {"runNetworkProbe", nullptr, RunNetworkProbe, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"attachRenderSurface", nullptr, AttachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"detachRenderSurface", nullptr, DetachRenderSurface, nullptr, nullptr, nullptr, napi_default, nullptr},

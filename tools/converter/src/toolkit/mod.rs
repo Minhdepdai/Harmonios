@@ -265,6 +265,24 @@ pub fn dispatch(a: Vec<String>) -> Result<()> {
             );
             Ok(())
         }
+        "build-standard-ioscache" => {
+            let primary = Path::new(arg(&a, 1)?);
+            let out = Path::new(arg(&a, 2)?);
+            let mut overrides: Value = serde_json::from_str(CACHE_DEMAND_OVERRIDES)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            overrides["primaryUUID"] = serde_json::json!(CACHE_DEMAND_OVERRIDES_UUID);
+            let manifest = cache_pack::build_standard_ioscache(primary, out, Some(&overrides))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "library": manifest["library"],
+                    "selectedBytes": manifest["selectedBytes"],
+                    "ranges": manifest["ranges"].as_array().map(|v| v.len()).unwrap_or(0),
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         "pack-cache-data" => {
             let manifest = data_pack::pack(Path::new(arg(&a, 1)?), Path::new(arg(&a, 2)?))?;
             println!(
@@ -508,7 +526,7 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
     let cache_ready = sysroot_dir.join("libhm_ioscache.so").is_file()
         && sysroot_dir.join("cache-data.pack").is_file()
         && sysroot_dir.join("cache-info.json").is_file()
-        && sysroot_dir.join(".ioscache_overrides_v1").is_file();
+        && sysroot_dir.join(".ioscache_overrides_v2").is_file();
 
     if !cache_ready {
         // 1. Extract & decrypt SystemOS DMG
@@ -578,7 +596,7 @@ pub fn import_ipsw_to_sysroot(ipsw_path: &Path, sysroot_dir: &Path) -> Result<()
         emit_progress(76, "Writing cache-info.json...");
         let info = harmonios_runtime::cache::read(&primary)?;
         write_json(&sysroot_dir.join("cache-info.json"), &info)?;
-        let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v1"), b"1");
+        let _ = std::fs::write(sysroot_dir.join(".ioscache_overrides_v2"), b"2");
 
         // Reclaim ~4 GB raw dyld_shared_cache immediately
         let _ = std::fs::remove_dir_all(&cache_dir);

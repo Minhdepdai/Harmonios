@@ -76,7 +76,8 @@ export default class InstallerAbility extends UIAbility {
     const autoLaunch = launchRaw === true || launchRaw === 'true' || launchRaw === '1';
 
     if (cliAction.length > 0) {
-      this.publishIncomingTask('', autoLaunch, cliJobId, cliAction);
+      const cliPkg = (want.parameters?.['autoInstallIpa'] as string | undefined) ?? '';
+      this.publishIncomingTask(cliPkg, autoLaunch, cliJobId, cliAction);
       return;
     }
 

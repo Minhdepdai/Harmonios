@@ -29,38 +29,37 @@ namespace hm::probe {
 namespace {
 
 std::mutex gKitCoordinatorMutex;
-uint64_t gKitCacheBase = 0;
 
 } // namespace
+
+void CleanupSessionKitBridges()
+{
+    std::lock_guard<std::mutex> lock(gKitCoordinatorMutex);
+    kits::ResetHapticsKit();
+    kits::ResetIconServicesKit();
+    kits::ResetAudioKit();
+    kits::ResetNotificationsKit();
+    kits::ResetLocationKit();
+    kits::ResetMotionKit();
+    kits::ResetCloudKitAndCoreData();
+    kits::ResetPhotosKit();
+    kits::ResetLocalAuthKit();
+    kits::ResetStoreKit();
+    kits::ResetBluetoothKit();
+    kits::ResetFoundationKit();
+    kits::ResetOpenGLESKit();
+    kits::ResetLoggingKit();
+    kits::ResetDocumentPickerKit();
+    kits::ResetShareKit();
+    kits::ResetDnsKit();
+    kits::ResetUrlSessionKit();
+    kits::ResetSecurityKit();
+}
 
 void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
 {
     if (!hm_guest_pac_is_stripped()) return;
     std::lock_guard<std::mutex> lock(gKitCoordinatorMutex);
-
-    const uint64_t cacheBase = CurrentSession().g_guestBegin;
-    if (gKitCacheBase != cacheBase) {
-        gKitCacheBase = cacheBase;
-        kits::ResetHapticsKit();
-        kits::ResetIconServicesKit();
-        kits::ResetAudioKit();
-        kits::ResetNotificationsKit();
-        kits::ResetLocationKit();
-        kits::ResetMotionKit();
-        kits::ResetCloudKitAndCoreData();
-        kits::ResetPhotosKit();
-        kits::ResetLocalAuthKit();
-        kits::ResetStoreKit();
-        kits::ResetBluetoothKit();
-        kits::ResetFoundationKit();
-        kits::ResetOpenGLESKit();
-        kits::ResetLoggingKit();
-        kits::ResetDocumentPickerKit();
-        kits::ResetShareKit();
-        kits::ResetDnsKit();
-        kits::ResetUrlSessionKit();
-        kits::ResetSecurityKit();
-    }
 
     kits::EnsureAvCodecKitLoaded();
 
@@ -95,5 +94,6 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
 #else
 namespace hm::probe {
 void EnsureKitBridgesInstalled(GuestSceneCalls &) {}
+void CleanupSessionKitBridges() {}
 } // namespace hm::probe
 #endif

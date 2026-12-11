@@ -72,6 +72,7 @@ struct GuestSessionState {
     std::atomic<int32_t> orientationMask {0};
     std::atomic<bool> glesActive {false};
     std::atomic<uint64_t> lastMetalDirectPresentNs {0};
+    std::atomic<bool> metalDirectBlockedByUiOverlay {false};
     std::atomic<void *> origLayerAddAnimationImp {nullptr};
     std::atomic<void *> origLayerRemoveAnimationImp {nullptr};
     std::atomic<void *> origWindowMakeKeyAndVisibleImp {nullptr};
@@ -365,6 +366,13 @@ struct GuestSessionState {
     bool appleHidSetupFaulted=false,bksDeliveryProbeFaulted=false;
     bool fbsMethodsDumped=false,sceneConnectionMethodsDumped=false;
     bool hostingMethodsDumped=false,symbolClassesDumped=false,bitmapFormatProbeDone=false;
+    // Virtual Process Model (VPM): headless daemon / .appex virtual processes
+    // run on background threads without an OHNativeWindow and publish any
+    // offscreen CAContext frames into CaContextRegistry for CALayerHost.
+    std::atomic<bool> headless {false};
+    std::atomic<bool> enteredUIApplicationMain {false};
+    std::atomic<bool> syntheticDidFinishLaunchingDone {false};
+    std::atomic<uint32_t> publishedContextId {0};
 
 };
 GuestSessionState &CurrentSession() noexcept;
