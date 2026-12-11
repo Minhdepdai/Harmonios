@@ -21,10 +21,13 @@
    - 修复：在合成用户数据库中同时定义 `mobile`（`501` 与 `2000` → `/var/mobile`），一举解锁 **`Weather`（`com.apple.weather`）**（60fps 持续渲染 175+ 帧动态蓝天背景与底部 Liquid Glass 按钮，触控高亮响应正常），并同步消除 **`Notes`**（`You must pass a name cachePath into initWithName:`）、**`Photos`**（`initFileURLWithPath: nil`）、**`Calendar`**（`writeToFile: nil`）三者的空路径异常。
 7. **`HMStubAudioSession` 真实父类继承与防递归 `-init`**（[audio_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/audio/audio_kit.cpp)）：
    - `HMStubAudioSession` 继承真实 `AVAudioSession`（修复 `Photos` 的 `photosAudioSessionCategory` 未识别选择器崩溃），同时覆写 `-init` 返回 `self` 防止调用单例 `-[AVAudioSession init]` 触发无限递归栈溢出（修复 `Tips` 崩溃，现 `status=running, frames=5`）。
-8. **真机验证汇总（MRT-AL10，17 款 iOS 27.0 `24A437` 系统应用）与单测**：
-   - **已渲染真实原生 iOS 27 UI（7 款，零崩溃）**：**`Compass`**、**`Reminders`**（可交互）、**`Calculator`**、**`Camera`**、**`Clock`**（新增，179+ 帧，可交互切页）、**`Settings`**（新增，完整设置主界面）、**`Weather`**（新增，175+ 帧 60fps 动态背景与按钮）。
-   - **已无崩溃持续运行（6 款，未标为完成，待补齐私有框架资源包/守护进程）**：`Tips`（5 帧白屏）、`Notes`（105 帧黑屏，缺 `NotesEditor.framework` `ICNoteEditorDateView.nib`）、`Photos`（2 帧）、`Contacts`（`ContactsSplitViewController` 已建窗，主线程等待 `libdispatch` ulock）、`Files`、`VoiceMemos`（缺 `.momd` 资源）。
-   - **仍待后续排查的崩溃（4 款）**：`Calendar`（已越过空文件异常并建窗 `sublayers=1`，后在 `libswiftObservation+0x1750` `SIGSEGV`）、`Journal`（`CKException`）、`Stocks`（`NewsFeed` `SIGTRAP`）、`Books`（`SIGILL`）。
+8. **ARM64e 嵌入式框架离线 PAC 剥离 + `SIGILL` 兜底仿真 + 延迟建窗场景前台激活**（[macho.rs](file:///Users/oboard/Development/Harmonios/tools/converter/src/toolkit/macho.rs)、[signal.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/signal.cpp)、[scene.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene.cpp)）：
+   - `macho.rs` 的 `collect_embedded_dylibs_for_elf` 对嵌入式 `arm64e` 框架同步执行 `pacstrip::rewrite_word` 并规范化 `cpu_subtype = 0`；`signal.cpp` 补充通用 ARM64e PAC 指令（`braa`/`brab`/`blraa`/`blrab`/`retaa`/`retab`/`pac*`/`aut*`/`xpac*`/`ldraa`/`ldrab`）`SIGILL` 剥离仿真，将 `Books` 的 `SIGILL` 崩溃彻底消除且运行信号数从 `250,234` 降至 `75`。
+   - `scene.cpp` 在 `window == nil` 但 `UISceneDelegate` 已就绪时主动触发 `sceneWillEnterForeground:` / `sceneDidBecomeActive:` 并重检窗口；重打包 `VoiceMemos` 补齐 `.hm_sysroot` 资源后 CoreData `nil model` 异常消失。
+9. **真机验证汇总（MRT-AL10，共实测 24 款 iOS 27.0 `24A437` 系统应用）与单测**：
+   - **已渲染真实原生 iOS 27 UI（9 款，零崩溃）**：**`Compass`**、**`Reminders`**（可交互）、**`Calculator`**、**`Camera`**、**`Clock`**（新增，179+ 帧，可交互切页）、**`Settings`**（新增，完整设置主界面）、**`Weather`**（新增，175+ 帧 60fps 动态背景与按钮）、**`Translate`（`SequoiaTranslator.app`）**（新增，清晰渲染 Welcome to Translate 界面与 SF Symbols 图标）、**`Preview`（`Preview.app`）**（新增，完整渲染 No Document 页面并联动鸿蒙原生文件选择器）。
+   - **已无崩溃持续运行（11 款，未标为完成，待补齐私有框架资源/守护进程）**：`Books`（`SIGILL` 已修复）、`VoiceMemos`（CoreData 模型已修复）、`Tips`（5 帧白屏）、`Notes`（105 帧黑屏，缺 `NotesEditor.framework` `ICNoteEditorDateView.nib`）、`Photos`（2 帧）、`Contacts`（已建 `ContactsSplitViewController` 窗口）、`Files`、`Magnifier`（1 帧）、`Measure`、`Passwords`、`Passbook`。
+   - **仍待后续排查的崩溃（4 款）**：`Calendar`（`libswiftObservation+0x1750` `SIGSEGV`）、`Journal`（`CKException`）、`Stocks`（`NewsFeed` `SIGTRAP`）、`Shortcuts`（`SIGTRAP`）。
    - **回归测试**：`RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer`（**379 passed, 0 failed**）与 `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib`（**77 passed, 0 failed**）全绿。
 
 ### 2026-12-11 完美打通 `CodeApp.ipa`（VS Code on iOS：Monaco Editor + xterm.js + `ios_system` + `python3_ios`）端到端运行（MRT-AL10）

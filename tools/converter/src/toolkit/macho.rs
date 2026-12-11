@@ -1194,6 +1194,7 @@ fn collect_embedded_dylibs_for_elf(
             continue;
         }
         total_bytes += span;
+        let is_arm64e_dylib = (m.cpu_subtype & 0x00ff_ffff) == 2;
         let mut elf_segs = Vec::with_capacity(segs.len());
         for s in &segs {
             let mut seg_bytes = if s.file_size > 0 {
@@ -1208,6 +1209,10 @@ fn collect_embedded_dylibs_for_elf(
             } else {
                 Vec::new()
             };
+            if is_arm64e_dylib && s.file_offset == 0 && seg_bytes.len() >= 12 {
+                // Normalize embedded arm64e dylib subtype to arm64 for keys-off execution.
+                seg_bytes[8..12].copy_from_slice(&0u32.to_le_bytes());
+            }
             if (s.protection & 4) != 0 {
                 let code_ranges: Vec<(usize, usize)> = m
                     .sections
@@ -1240,6 +1245,8 @@ fn collect_embedded_dylibs_for_elf(
                             // so embedded frameworks (e.g. UnityFramework) read guest Darwin TLS
                             // in a single cycle without SIGTRAP overhead.
                             Some(0xaa12_03e0 | (w & 31))
+                        } else if is_arm64e_dylib {
+                            super::pacstrip::rewrite_word(w).0
                         } else {
                             None
                         };

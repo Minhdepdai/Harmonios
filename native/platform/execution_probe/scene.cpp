@@ -1470,6 +1470,37 @@ int GuestSceneCalls::Probe(const HmCacheImage *guest, uint64_t base)
                 }
             }
         }
+        if (!window && sceneDel) {
+            // Some iOS system apps (e.g. VoiceMemos, Files) defer UIWindow
+            // creation until sceneWillEnterForeground: / sceneDidBecomeActive:.
+            sigjmp_buf fgJump;
+            auto *prevFgProbe = activeProbe;
+            if (sigsetjmp(fgJump, 1) == 0) {
+                activeProbe = &fgJump;
+                if (lookup(sceneDel, "sceneWillEnterForeground:")) {
+                    callObjects(sceneDel, "sceneWillEnterForeground:", sceneObj);
+                }
+                if (lookup(sceneDel, "sceneDidBecomeActive:")) {
+                    callObjects(sceneDel, "sceneDidBecomeActive:", sceneObj);
+                }
+                if (void *delWin = lookup(sceneDel, "window") ? callObject(sceneDel, "window") : nullptr) {
+                    window = delWin;
+                }
+                if (!window) {
+                    void *sw = callObject(sceneObj, "windows");
+                    window = sw ? callObject(sw, "firstObject") : nullptr;
+                }
+                if (!window) {
+                    void *aw = callObject(application, "windows");
+                    window = aw ? callObject(aw, "firstObject") : nullptr;
+                }
+                activeProbe = prevFgProbe;
+            } else {
+                activeProbe = prevFgProbe;
+                OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosScene",
+                    "Deferred scene foreground activation faulted; continuing without window");
+            }
+        }
     }
     uiSnapshot.window = reinterpret_cast<uint64_t>(window);
     if (window) CurrentSession().g_establishedWindow.store(reinterpret_cast<uint64_t>(window), std::memory_order_release);

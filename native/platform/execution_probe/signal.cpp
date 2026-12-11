@@ -577,6 +577,83 @@ void ProbeSignal(int number, siginfo_t *info, void *context)
     if (AdaptSignedSwiftValueWitness(number, info, context)) return;
     if (AdaptUnsignedObjcPointer(number, context)) return;
 #if defined(__aarch64__)
+    if (number == SIGILL && context && activeGuest && (static_cast<ucontext_t *>(context)->uc_mcontext.pc & 3) == 0) {
+        auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
+        const uint32_t insn = *reinterpret_cast<const uint32_t *>(state.pc);
+        bool handled = false;
+        if ((insn & 0xfffffc00U) == 0xd71f0800U || (insn & 0xfffffc00U) == 0xd71f0c00U) {
+            // braa / brab xN, xM
+            const uint32_t rn = (insn >> 5) & 31U;
+            state.pc = hm_pac_strip_instruction(rn == 31U ? 0ULL : state.regs[rn]);
+            handled = true;
+        } else if ((insn & 0xfffffc00U) == 0xd73f0800U || (insn & 0xfffffc00U) == 0xd73f0c00U) {
+            // blraa / blrab xN, xM
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint64_t target = hm_pac_strip_instruction(rn == 31U ? 0ULL : state.regs[rn]);
+            state.regs[30] = state.pc + 4;
+            state.pc = target;
+            handled = true;
+        } else if ((insn & 0xfffffc1fU) == 0xd61f081fU || (insn & 0xfffffc1fU) == 0xd61f0c1fU) {
+            // braaz / brabz xN
+            const uint32_t rn = (insn >> 5) & 31U;
+            state.pc = hm_pac_strip_instruction(rn == 31U ? 0ULL : state.regs[rn]);
+            handled = true;
+        } else if ((insn & 0xfffffc1fU) == 0xd63f081fU || (insn & 0xfffffc1fU) == 0xd63f0c1fU) {
+            // blraaz / blrabz xN
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint64_t target = hm_pac_strip_instruction(rn == 31U ? 0ULL : state.regs[rn]);
+            state.regs[30] = state.pc + 4;
+            state.pc = target;
+            handled = true;
+        } else if (insn == 0xd65f0bffU || insn == 0xd65f0fffU) {
+            // retaa / retab
+            state.pc = hm_pac_strip_instruction(state.regs[30]);
+            handled = true;
+        } else if ((insn & 0xfffff000U) == 0xdac10000U || (insn & 0xfffff000U) == 0xdac12000U) {
+            // pacia / pacib / pacda / pacdb / paciza / pacizb / pacdza / pacdzb
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0xfffff000U) == 0xdac11000U || (insn & 0xfffff000U) == 0xdac13000U ||
+                   (insn & 0xffffffe0U) == 0xdac143e0U || (insn & 0xffffffe0U) == 0xdac147e0U) {
+            // autia / autib / autda / autdb / autiz* / autdz* / xpaci / xpacd
+            const uint32_t rd = insn & 31U;
+            if (rd < 31U) state.regs[rd] = hm_pac_strip_data(state.regs[rd]);
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0xffe0fc00U) == 0x9ac03000U) {
+            // pacga xD, xN, xM
+            const uint32_t rd = insn & 31U;
+            if (rd < 31U) state.regs[rd] = 0;
+            state.pc += 4;
+            handled = true;
+        } else if ((insn & 0xff200400U) == 0xf8200400U) {
+            // ldraa / ldrab xT, [xN, #simm10]{!}
+            const int64_t sBit = (insn >> 22) & 1U;
+            const int64_t imm9 = (insn >> 12) & 0x1ffU;
+            const int64_t offset = ((sBit ? -512LL : 0LL) + imm9) * 8LL;
+            const bool writeback = ((insn >> 11) & 1U) != 0;
+            const uint32_t rn = (insn >> 5) & 31U;
+            const uint32_t rt = insn & 31U;
+            const uint64_t base = (rn == 31U) ? state.sp : hm_pac_strip_data(state.regs[rn]);
+            const uint64_t addr = static_cast<uint64_t>(static_cast<int64_t>(base) + offset);
+            uint64_t val = 0;
+            if (hm_guest_copy_in(activeGuest, addr, reinterpret_cast<uint8_t *>(&val), sizeof(val)) == 0) {
+                if (rt < 31U) state.regs[rt] = val;
+                if (writeback) {
+                    if (rn == 31U) state.sp = addr;
+                    else state.regs[rn] = addr;
+                }
+                state.pc += 4;
+                handled = true;
+            }
+        }
+        if (handled) {
+            trapCount.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+#endif
+#if defined(__aarch64__)
     if (number == SIGSEGV && context && activeGuest) {
         auto &state = static_cast<ucontext_t *>(context)->uc_mcontext;
         const auto gBase = guestBegin ? guestBegin : CurrentSession().g_guestBegin;
