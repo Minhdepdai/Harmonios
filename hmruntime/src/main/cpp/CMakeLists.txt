@@ -72,6 +72,7 @@ set(HM_EXECUTION_PROBE_SOURCES
     "${HM_ROOT}/native/platform/execution_probe/kits/common/kit_common.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/avcodec/avcodec_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/haptics/haptics_kit.cpp"
+    "${HM_ROOT}/native/platform/execution_probe/kits/iconservices/iconservices_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/audio/audio_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/notifications/notifications_kit.cpp"
     "${HM_ROOT}/native/platform/execution_probe/kits/location/location_kit.cpp"

@@ -217,10 +217,11 @@ bool ReadCGColorRGBA(void *cgColor, float &r, float &g, float &b, float &a)
 }
 
 bool ExtractColorMatrixFromFilters(GuestSceneCalls &calls, void *filters, GuestColorMatrix &outMat,
-    bool &hasGlassBackground, bool &hasVibrantMatrix)
+    bool &hasGlassBackground, bool &hasVibrantMatrix, bool *outHasUnsupported = nullptr)
 {
     hasGlassBackground = false;
     hasVibrantMatrix = false;
+    if (outHasUnsupported) *outHasUnsupported = false;
     if (!filters) return false;
     const unsigned long count = calls.callCount(filters, "count");
     if (!count) return false;
@@ -235,6 +236,18 @@ bool ExtractColorMatrixFromFilters(GuestSceneCalls &calls, void *filters, GuestC
         if (!typeStr) continue;
         if (std::strcmp(typeStr, "glassBackground") == 0) {
             hasGlassBackground = true;
+            continue;
+        }
+        if (std::strcmp(typeStr, "gaussianBlur") == 0 ||
+            std::strcmp(typeStr, "variableBlur") == 0 ||
+            std::strcmp(typeStr, "dropShadow") == 0 ||
+            std::strcmp(typeStr, "luminanceCurveMap") == 0 ||
+            std::strcmp(typeStr, "luminanceMap") == 0 ||
+            std::strcmp(typeStr, "luminanceToAlpha") == 0 ||
+            std::strcmp(typeStr, "luminanceCompression") == 0 ||
+            std::strcmp(typeStr, "colorSaturate") == 0 ||
+            std::strcmp(typeStr, "edrGain") == 0) {
+            if (outHasUnsupported) *outHasUnsupported = true;
             continue;
         }
         if (std::strcmp(typeStr, "vibrantColorMatrix") == 0 || std::strcmp(typeStr, "colorMatrix") == 0) {
@@ -287,28 +300,28 @@ bool ReadNSDataBytes(GuestSceneCalls &calls, void *nsData, void *out, size_t exp
     return true;
 }
 
-void ApplyMatrixToPixelsABGR(uint8_t *pixels, size_t width, size_t height, const GuestColorMatrix &mat)
+void ApplyMatrixToPixelsBGRA(uint8_t *pixels, size_t width, size_t height, const GuestColorMatrix &mat)
 {
     if (!pixels || !width || !height) return;
     const float *m = mat.m;
     const size_t total = width * height;
     for (size_t i = 0; i < total; ++i) {
         uint8_t *px = pixels + i * 4;
-        const uint8_t a8 = px[0];
+        const uint8_t a8 = px[3];
         if (a8 == 0) continue;
         const float a = a8 * (1.0f / 255.0f);
         const float invA = 1.0f / a;
-        const float r = px[3] * (1.0f / 255.0f) * invA;
-        const float g = px[2] * (1.0f / 255.0f) * invA;
-        const float b = px[1] * (1.0f / 255.0f) * invA;
+        const float r = px[2] * (1.0f / 255.0f) * invA;
+        const float g = px[1] * (1.0f / 255.0f) * invA;
+        const float b = px[0] * (1.0f / 255.0f) * invA;
         const float nr = std::clamp(m[0] * r + m[1] * g + m[2] * b + m[3] * a + m[4], 0.0f, 1.0f);
         const float ng = std::clamp(m[5] * r + m[6] * g + m[7] * b + m[8] * a + m[9], 0.0f, 1.0f);
         const float nb = std::clamp(m[10] * r + m[11] * g + m[12] * b + m[13] * a + m[14], 0.0f, 1.0f);
         const float na = std::clamp(m[15] * r + m[16] * g + m[17] * b + m[18] * a + m[19], 0.0f, 1.0f);
-        px[0] = static_cast<uint8_t>(std::lround(na * 255.0f));
-        px[1] = static_cast<uint8_t>(std::lround(nb * na * 255.0f));
-        px[2] = static_cast<uint8_t>(std::lround(ng * na * 255.0f));
-        px[3] = static_cast<uint8_t>(std::lround(nr * na * 255.0f));
+        px[3] = static_cast<uint8_t>(std::lround(na * 255.0f));
+        px[0] = static_cast<uint8_t>(std::lround(nb * na * 255.0f));
+        px[1] = static_cast<uint8_t>(std::lround(ng * na * 255.0f));
+        px[2] = static_cast<uint8_t>(std::lround(nr * na * 255.0f));
     }
 }
 
@@ -644,10 +657,10 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
     };
 
     const bool darkMode = IsLayerDarkMode(calls, sdfHost);
-    const float baseR = darkMode ? 0.165f : 0.955f;
-    const float baseG = darkMode ? 0.165f : 0.955f;
-    const float baseB = darkMode ? 0.175f : 0.970f;
-    const float baseA = darkMode ? 0.94f : 0.96f;
+    const float baseR = darkMode ? 0.22f : 0.97f;
+    const float baseG = darkMode ? 0.22f : 0.97f;
+    const float baseB = darkMode ? 0.24f : 0.99f;
+    const float baseA = darkMode ? 0.34f : 0.46f;
 
     std::vector<GlassPill> pills;
     std::vector<TintGroup> tintGroups;
@@ -685,9 +698,10 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                 double rad = getR ? getR(node, calls.selector("cornerRadius")) : 0.0;
                 if (std::isfinite(f.origin.x) && std::isfinite(f.origin.y) &&
                     f.size.width > 1.0 && f.size.height > 1.0) {
-                    // Track rest size per CASDFElementLayer and clamp interactive drag
-                    // expansion to a subtle Apple-like 1.06x lift instead of ballooning
-                    // into neighboring buttons.
+                    // Track rest size per CASDFElementLayer and clamp ONLY small isotropic
+                    // button-press bounce (1.015x..1.35x on both axes). Never clamp genuine
+                    // morph/layout transitions such as a circular Search button expanding
+                    // into a full-width Search Bar capsule.
                     struct RestSize { double w; double h; };
                     RestSize rest {f.size.width, f.size.height};
                     bool isPressed = false;
@@ -695,7 +709,9 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                         if (ReadNSDataBytes(calls, rd, &rest, sizeof(rest)) && rest.w > 1.0 && rest.h > 1.0) {
                             const double sw = f.size.width / rest.w;
                             const double sh = f.size.height / rest.h;
-                            if (sw > 1.015 || sh > 1.015) {
+                            const bool isotropicPress = (sw > 1.015 || sh > 1.015) &&
+                                sw <= 1.35 && sh <= 1.35 && std::fabs(sw - sh) <= 0.22;
+                            if (isotropicPress) {
                                 isPressed = true;
                                 const double maxScale = 1.06;
                                 const double cx = f.origin.x + f.size.width * 0.5;
@@ -704,9 +720,8 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                                 if (sh > maxScale) f.size.height = rest.h * maxScale;
                                 f.origin.x = cx - f.size.width * 0.5;
                                 f.origin.y = cy - f.size.height * 0.5;
-                            } else if (sw < 0.70 || sh < 0.70) {
-                                // Only update rest size on genuine layout/orientation changes,
-                                // never on transient 0.85-0.98x button press-shrink animations.
+                            } else if (sw > 1.35 || sh > 1.35 || sw < 0.72 || sh < 0.72 || std::fabs(sw - sh) > 0.22) {
+                                // Accept genuine morph/layout/orientation resize (e.g. circle -> search bar).
                                 rest = {f.size.width, f.size.height};
                                 if (void *nd = MakeNSDataCopy(calls, &rest, sizeof(rest)))
                                     SetAssociatedObj(node, &kSdfRestSizeKey, nd, 1);
@@ -716,8 +731,8 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                         if (void *nd = MakeNSDataCopy(calls, &rest, sizeof(rest)))
                             SetAssociatedObj(node, &kSdfRestSizeKey, nd, 1);
                     }
-                    // Keep circular pills perfectly circular even when scaled.
-                    if (rad > 0.0 && std::fabs(rest.w - rest.h) <= 2.0 && rad >= rest.w * 0.45) {
+                    // Keep circular pills perfectly circular only when the pill is actually square.
+                    if (rad > 0.0 && std::fabs(f.size.width - f.size.height) <= 2.0 && rad >= f.size.width * 0.45) {
                         rad = std::min(f.size.width, f.size.height) * 0.5;
                     }
                     out.push_back(CollectedElem{f, rad, isPressed});
@@ -905,6 +920,7 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                     pill.r = pill.r * (1.0f - ta) + tg.tint.r * ta;
                     pill.g = pill.g * (1.0f - ta) + tg.tint.g * ta;
                     pill.b = pill.b * (1.0f - ta) + tg.tint.b * ta;
+                    pill.a = std::max(pill.a, std::clamp(baseA + ta * (0.86f - baseA), baseA, 0.88f));
                     pill.maxTintA = std::max(pill.maxTintA, ta);
                 }
             }
@@ -968,11 +984,28 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
                     if (firstSupSub && firstSupSub != anc) {
                         void *fd = calls.callObject(firstSupSub, "delegate");
                         const char *fdCls = fd ? calls.getClassName(calls.getObjectClass(fd)) : nullptr;
-                        if (fdCls && (std::strstr(fdCls, "GlassInteraction") != nullptr ||
-                                std::strstr(fdCls, "ButtonBar") != nullptr ||
-                                std::strstr(fdCls, "NavigationBarPlatter") != nullptr ||
-                                std::strstr(fdCls, "HostedViewContainer") != nullptr ||
-                                std::strstr(fdCls, "_UIInheritedView") != nullptr)) {
+                        void *ancDel = calls.callObject(anc, "delegate");
+                        const char *ancCls = ancDel ? calls.getClassName(calls.getObjectClass(ancDel)) : nullptr;
+                        const bool ancIsGlassBg = (anc == sdfParent) || (ancCls && (
+                            std::strstr(ancCls, "Glass") != nullptr ||
+                            std::strstr(ancCls, "Backdrop") != nullptr ||
+                            std::strstr(ancCls, "Background") != nullptr ||
+                            std::strstr(ancCls, "Platter") != nullptr ||
+                            std::strstr(ancCls, "SDF") != nullptr ||
+                            std::strstr(ancCls, "Effect") != nullptr));
+                        const bool firstIsContent = fdCls && (
+                            std::strstr(fdCls, "GlassInteraction") != nullptr ||
+                            std::strstr(fdCls, "ButtonBar") != nullptr ||
+                            std::strstr(fdCls, "NavigationBarPlatter") != nullptr ||
+                            std::strstr(fdCls, "HostedViewContainer") != nullptr ||
+                            std::strstr(fdCls, "_UIInheritedView") != nullptr ||
+                            std::strstr(fdCls, "UIButton") != nullptr ||
+                            std::strstr(fdCls, "UIImageView") != nullptr ||
+                            std::strstr(fdCls, "UILabel") != nullptr ||
+                            std::strstr(fdCls, "BarItem") != nullptr ||
+                            std::strstr(fdCls, "Search") != nullptr ||
+                            std::strstr(fdCls, "ContentView") != nullptr);
+                        if (ancIsGlassBg || firstIsContent) {
                             needGpReorder = true;
                             reorderParent = sup;
                             reorderChild = anc;
@@ -1090,6 +1123,40 @@ void SyncGlassProxyForSDFLayer(GuestSceneCalls &calls, void *sdfHost)
 void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *layerClass, const char *delegateClass)
 {
     if (!layer) return;
+
+    // On iOS 27, a collapsed bottom circular Search button (InlineSearchBarViewRepresentation)
+    // sizes UISearchBarTextField to 44x28 and leaves UISearchBarTextFieldLabel ("Search")
+    // at x=40.5, w=3.5 sticking out past the right edge of the circular frosted glass pill.
+    // Hide the placeholder/canvas sublayers while collapsed (width <= 58pt) and reveal them
+    // automatically once expanded into a full-width search bar.
+    if (delegateClass && (std::strcmp(delegateClass, "UISearchBarTextFieldLabel") == 0 ||
+            std::strcmp(delegateClass, "_UISearchTextFieldCanvasView") == 0)) {
+        void *sup = calls.callObject(layer, "superlayer");
+        if (sup) {
+            using GetRect = hm::graphics::CGRect (*)(void *, void *);
+            const auto getF = reinterpret_cast<GetRect>(calls.lookup(sup, "frame"));
+            const auto sf = getF ? getF(sup, calls.selector("frame")) : hm::graphics::CGRect{};
+            if (sf.size.width > 1.0 && sf.size.width <= 58.0) {
+                if (!calls.callCount(layer, "isHidden")) {
+                    WithoutLayerActions actions(calls);
+                    calls.callObjects(layer, "setHidden:", reinterpret_cast<void *>(1));
+                }
+                return;
+            } else if (sf.size.width > 58.0 && calls.callCount(layer, "isHidden")) {
+                WithoutLayerActions actions(calls);
+                calls.callObjects(layer, "setHidden:", nullptr);
+            }
+        }
+    }
+    if (delegateClass && std::strcmp(delegateClass, "UISearchBarTextField") == 0) {
+        using GetRect = hm::graphics::CGRect (*)(void *, void *);
+        const auto getF = reinterpret_cast<GetRect>(calls.lookup(layer, "frame"));
+        const auto f = getF ? getF(layer, calls.selector("frame")) : hm::graphics::CGRect{};
+        if (f.size.width > 1.0 && f.size.width <= 58.0 && !calls.callCount(layer, "masksToBounds")) {
+            WithoutLayerActions actions(calls);
+            calls.callObjects(layer, "setMasksToBounds:", reinterpret_cast<void *>(1));
+        }
+    }
 
     // 1b. iOS 26 NavigationStack toolbar transitions (e.g. "Continue", "Save", "<")
     //     wrap NavigationBarPlatterRepresentable inside a SwiftUI._UIInheritedView
@@ -1221,12 +1288,20 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     void *sub = calls.callObjects(subs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(i));
                     void *sd = sub ? calls.callObject(sub, "delegate") : nullptr;
                     const char *sdCls = sd ? calls.getClassName(calls.getObjectClass(sd)) : nullptr;
-                    if (sdCls && std::strstr(sdCls, "UIPlatformGlassInteractionView") != nullptr) {
-                        if (const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(layer, "setOpacity:"))) {
-                            WithoutLayerActions opAct(calls);
-                            setOp(layer, calls.selector("setOpacity:"), 1.0f);
+                    const char *subLCls = sub ? calls.getClassName(calls.getObjectClass(sub)) : nullptr;
+                    if ((sdCls && (std::strstr(sdCls, "UIPlatformGlassInteractionView") != nullptr ||
+                                   std::strstr(sdCls, "BarItem") != nullptr ||
+                                   std::strstr(sdCls, "Button") != nullptr ||
+                                   std::strstr(sdCls, "ImageView") != nullptr)) ||
+                        (subLCls && std::strstr(subLCls, "CGDrawingLayer") != nullptr)) {
+                        void *ak = calls.callObject(layer, "animationKeys");
+                        if (!ak || calls.callCount(ak, "count") == 0) {
+                            if (const auto setOp = reinterpret_cast<SetFlt>(calls.lookup(layer, "setOpacity:"))) {
+                                WithoutLayerActions opAct(calls);
+                                setOp(layer, calls.selector("setOpacity:"), 1.0f);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -1291,6 +1366,9 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
                     if (pdCls && (std::strstr(pdCls, "MagicMorph") != nullptr ||
                             std::strstr(pdCls, "MorphAnimation") != nullptr ||
                             std::strstr(pdCls, "InProcessLayerAnimation") != nullptr ||
+                            std::strstr(pdCls, "Glass") != nullptr ||
+                            std::strstr(pdCls, "BarButton") != nullptr ||
+                            std::strstr(pdCls, "Search") != nullptr ||
                             std::strcmp(pdCls, "_UILiquidLensView") == 0)) {
                         isMorphOrSdfPortal = true;
                         break;
@@ -1478,19 +1556,19 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
         } else if (useLiquidGlass && rad <= 0.0 && lb.size.height > 0.0) {
             rad = std::min(lb.size.width, lb.size.height) * 0.5;
         }
-        float r = darkMode ? 0.16f : 0.96f;
-        float g = darkMode ? 0.16f : 0.96f;
-        float b = darkMode ? 0.18f : 0.98f;
-        float a = isCompactLens ? (darkMode ? 0.16f : 0.20f)
-                                : (insideAlertCard ? (darkMode ? 0.72f : 0.80f)
-                                : (hasGlassBg ? (darkMode ? 0.34f : 0.40f)
-                                              : (darkMode ? 0.52f : 0.58f)));
+        float r = darkMode ? 0.22f : 0.96f;
+        float g = darkMode ? 0.22f : 0.96f;
+        float b = darkMode ? 0.24f : 0.98f;
+        float a = isCompactLens ? (darkMode ? 0.18f : 0.22f)
+                                : (insideAlertCard ? (darkMode ? 0.56f : 0.68f)
+                                : (hasGlassBg ? (darkMode ? 0.28f : 0.36f)
+                                              : (darkMode ? 0.38f : 0.46f)));
         if (hasMat && !isCompactLens) {
             const float bg = darkMode ? 0.08f : 0.96f;
-            r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.12f : 0.88f, darkMode ? 0.35f : 0.99f);
-            g = std::clamp(mat.m[6] * bg + mat.m[9], darkMode ? 0.12f : 0.88f, darkMode ? 0.35f : 0.99f);
-            b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.13f : 0.90f, darkMode ? 0.37f : 0.99f);
-            a = std::clamp((mat.m[18] + mat.m[19]) * 0.62f, 0.36f, 0.68f);
+            r = std::clamp(mat.m[0] * bg + mat.m[4], darkMode ? 0.14f : 0.88f, darkMode ? 0.35f : 0.99f);
+            g = std::clamp(mat.m[6] * bg + mat.m[9], darkMode ? 0.14f : 0.88f, darkMode ? 0.35f : 0.99f);
+            b = std::clamp(mat.m[12] * bg + mat.m[14], darkMode ? 0.15f : 0.90f, darkMode ? 0.37f : 0.99f);
+            a = std::clamp((mat.m[18] + mat.m[19]) * 0.48f, 0.26f, 0.52f);
         }
         // Navigation bar / scroll-edge wide backdrop sits behind large-title headings
         // ("Start", "Operating System", "Settings"): on iOS 26 at scroll top, the
@@ -1555,12 +1633,12 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
     void *const selCompFlt = calls.selector("compositingFilter");
     if (void *filters = calls.callObjectFast(layer, layerObjCls, selFlts)) {
         GuestColorMatrix mat {};
-        bool hasGlassBg = false, hasVib = false;
-        const bool hasColorMat = ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib);
+        bool hasGlassBg = false, hasVib = false, hasUnsupported = false;
+        const bool hasColorMat = ExtractColorMatrixFromFilters(calls, filters, mat, hasGlassBg, hasVib, &hasUnsupported);
         if (hasColorMat) {
             ApplyVibrantMatrixToLayer(calls, layer, mat);
         }
-        if (hasGlassBg || hasVib || hasColorMat) {
+        if (hasGlassBg || hasVib || hasColorMat || hasUnsupported) {
             calls.callObjects(layer, "setFilters:", nullptr);
         }
     }
@@ -1695,8 +1773,8 @@ void PrepareCompatibleLayer(GuestSceneCalls &calls, void *layer, const char *lay
             if (const auto setR = reinterpret_cast<SetDouble>(calls.lookup(layer, "setCornerRadius:")))
                 setR(layer, calls.selector("setCornerRadius:"), rad);
             InstallGpuGlassSentinel(calls, layer, rad, 1 /* Liquid Glass */,
-                darkMode ? 0.155f : 0.96f, darkMode ? 0.155f : 0.96f, darkMode ? 0.165f : 0.98f,
-                darkMode ? 0.76f : 0.76f, darkMode, 0u);
+                darkMode ? 0.22f : 0.96f, darkMode ? 0.22f : 0.96f, darkMode ? 0.24f : 0.98f,
+                darkMode ? 0.38f : 0.48f, darkMode, 0u);
 
             // Sync selected tab tint: find SelectedContentView, _UILiquidLensView,
             // and ContentView among sublayers. Hide only the matching unselected
@@ -2206,7 +2284,7 @@ bool PrepareGuestImageLayer(GuestSceneCalls &calls, void *layer,
         context = create(nullptr, width, height, 8, width, nullptr, 7 /* kCGImageAlphaOnly */);
     } else {
         void *cs = colorSpace();
-        context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2001) : nullptr;
+        context = cs ? create(nullptr, width, height, 8, width * 4, cs, 0x2002) : nullptr;
         if (cs) release(cs);
     }
     if (!context) return false;
@@ -2398,7 +2476,7 @@ bool RefreshSwitchTrack(GuestSceneCalls &calls, void *clipLayer, const CGRect &b
     const CGRect rect {{0, 0}, {double(width), double(height)}};
     const double scaleX = width / bounds.size.width, scaleY = height / bounds.size.height;
     auto *colorSpace = cs();
-    void *context = colorSpace ? create(nullptr, width, height, 8, width * 4, colorSpace, 0x2001) : nullptr;
+    void *context = colorSpace ? create(nullptr, width, height, 8, width * 4, colorSpace, 0x2002) : nullptr;
     if (colorSpace) release(colorSpace);
     if (!context) {
         return stopReplacing();
@@ -2495,7 +2573,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
             target->context = nullptr;
             if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
             if (!raster.colorSpace) return false;
-            target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2001);
+            target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2002);
             if (!target->context) return false;
             target->width = width; target->height = height;
             raster.contextCreates.fetch_add(1, std::memory_order_relaxed);
@@ -2504,7 +2582,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
         raster.clear(target->context, {{0, 0}, {double(width), double(height)}});
         drawFn(target->context, {{0, 0}, {double(width), double(height)}}, contents);
         if (void *pixels = raster.data ? raster.data(target->context) : nullptr) {
-            ApplyMatrixToPixelsABGR(static_cast<uint8_t *>(pixels), width, height, pendingMat);
+            ApplyMatrixToPixelsBGRA(static_cast<uint8_t *>(pixels), width, height, pendingMat);
         }
         void *image = raster.createImage(target->context);
         if (!image) return false;
@@ -2588,7 +2666,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
         // CoreGraphics owns the bitmap storage. A CGImage snapshot must never
         // reference a temporary host vector that expires after this call.
         if (!raster.colorSpace) return false;
-        target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2001);
+        target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2002);
         if (!target->context) return false;
         target->width = width; target->height = height;
         raster.contextCreates.fetch_add(1, std::memory_order_relaxed);
@@ -2602,7 +2680,7 @@ bool RasterizeBackingStore(GuestSceneCalls &calls, void *layer, bool &didRasteri
     raster.restore(target->context);
     void *pixels = raster.data ? raster.data(target->context) : nullptr;
     if (hasPendingMat && pixels) {
-        ApplyMatrixToPixelsABGR(static_cast<uint8_t *>(pixels), width, height, pendingMat);
+        ApplyMatrixToPixelsBGRA(static_cast<uint8_t *>(pixels), width, height, pendingMat);
         if (void *hd = MakeNSDataCopy(calls, &pendingMatHash, sizeof(pendingMatHash)))
             SetAssociatedObj(layer, &kAppliedColorMatrixHashKey, hd, 1);
     }
@@ -2701,7 +2779,7 @@ bool RasterizeShapeLayer(GuestSceneCalls &calls, void *layer, bool &didRasterize
         target->context = nullptr;
         if (!raster.colorSpace) raster.colorSpace = raster.createColorSpace();
         if (!raster.colorSpace) return true;
-        target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2001);
+        target->context = raster.createContext(nullptr, width, height, 8, width * 4, raster.colorSpace, 0x2002);
         if (!target->context) return true;
         target->width = width; target->height = height;
         raster.contextCreates.fetch_add(1, std::memory_order_relaxed);
@@ -4914,12 +4992,30 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
             }
             const auto mtb = callCount(current, "masksToBounds");
             const auto mc = callCount(current, "maskedCorners");
+            bool cellHasBgFill = isSheet || (callObject(current, "backgroundColor") != nullptr);
+            if (!cellHasBgFill) {
+                void *cSubs = callObjectFast(current, layerCls, selSublayers);
+                const unsigned long cn = cSubs ? callCountFast(cSubs, getObjectClass(cSubs), selCount) : 0;
+                for (unsigned long ci = 0; ci < cn && ci < 4 && !cellHasBgFill; ++ci) {
+                    void *ch = callObjects(cSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(ci));
+                    if (ch && callObject(ch, "backgroundColor") != nullptr) cellHasBgFill = true;
+                    if (!cellHasBgFill && ch) {
+                        void *gcSubs = callObject(ch, "sublayers");
+                        const unsigned long gcn = gcSubs ? callCount(gcSubs, "count") : 0;
+                        for (unsigned long gi = 0; gi < gcn && gi < 3; ++gi) {
+                            void *gch = callObjects(gcSubs, "objectAtIndexedSubscript:", reinterpret_cast<void *>(gi));
+                            if (gch && callObject(gch, "backgroundColor") != nullptr) { cellHasBgFill = true; break; }
+                        }
+                    }
+                }
+            }
             if (mtb && mc != 0 && ph > 8.0) {
                 using GetDouble = double (*)(void *, void *);
                 using SetDouble = void (*)(void *, void *, double);
                 using SetUInt = void (*)(void *, void *, unsigned long);
                 const auto getCR = reinterpret_cast<GetDouble>(lookup(current, "cornerRadius"));
                 const double cr = getCR ? getCR(current, selector("cornerRadius")) : 0.0;
+                if (cellHasBgFill || cr >= 0.5) {
                 const double targetRadius = cr >= 0.5 ? cr : (isSheet ? 38.0 : std::min(26.0, ph * 0.5));
                 const unsigned long targetMask = isSheet ? 0x3UL : mc;
                 if (!cachedContinuousCurve && lookup(current, "setCornerCurve:")) {
@@ -4993,6 +5089,53 @@ bool GuestSceneCalls::RefreshEstablishedWindow()
                 }
                 if (needPropagate) {
                     propagate(propagate, current, 1);
+                }
+                }
+            }
+        }
+        if (count == 1) {
+            using GetDouble = double (*)(void *, void *);
+            using SetDouble = void (*)(void *, void *, double);
+            using SetUInt = void (*)(void *, void *, unsigned long);
+            const auto getCR = reinterpret_cast<GetDouble>(lookup(current, "cornerRadius"));
+            const double cr = getCR ? getCR(current, selector("cornerRadius")) : 0.0;
+            const auto mtb = callCount(current, "masksToBounds");
+            if (cr >= 0.5 && mtb && callObject(current, "backgroundColor") == nullptr &&
+                callObject(current, "contents") == nullptr) {
+                void *child = callObjects(children, "objectAtIndexedSubscript:", nullptr);
+                const char *childCls = child ? getClassName(getObjectClass(child)) : nullptr;
+                if (child && childCls && std::strstr(childCls, "GradientLayer") != nullptr) {
+                    const auto mc = callCount(current, "maskedCorners");
+                    void *curve = lookup(current, "cornerCurve") ? callObject(current, "cornerCurve") : nullptr;
+                    WithoutLayerActions actions(*this);
+                    if (const auto setCR = reinterpret_cast<SetDouble>(lookup(child, "setCornerRadius:")))
+                        setCR(child, selector("setCornerRadius:"), cr);
+                    if (const auto setMC = reinterpret_cast<SetUInt>(lookup(child, "setMaskedCorners:")))
+                        setMC(child, selector("setMaskedCorners:"), mc);
+                    if (curve && lookup(child, "setCornerCurve:"))
+                        callObjects(child, "setCornerCurve:", curve);
+                    if (lookup(child, "setMasksToBounds:"))
+                        callObjects(child, "setMasksToBounds:", reinterpret_cast<void *>(1));
+                    if (const auto setParentCR = reinterpret_cast<SetDouble>(lookup(current, "setCornerRadius:")))
+                        setParentCR(current, selector("setCornerRadius:"), 0.0);
+                    if (lookup(current, "setMasksToBounds:"))
+                        callObjects(current, "setMasksToBounds:", nullptr);
+                    // Also round same-size solid background superlayer (e.g. SwiftUI._UIGraphicsView)
+                    // so its square corners never poke out behind the rounded gradient card.
+                    if (void *sup = callObject(current, "superlayer")) {
+                        if (callObject(sup, "backgroundColor") != nullptr) {
+                            const auto getSupCR = reinterpret_cast<GetDouble>(lookup(sup, "cornerRadius"));
+                            const double supCR = getSupCR ? getSupCR(sup, selector("cornerRadius")) : 0.0;
+                            if (supCR < 0.5) {
+                                if (const auto setSupCR = reinterpret_cast<SetDouble>(lookup(sup, "setCornerRadius:")))
+                                    setSupCR(sup, selector("setCornerRadius:"), cr);
+                                if (const auto setSupMC = reinterpret_cast<SetUInt>(lookup(sup, "setMaskedCorners:")))
+                                    setSupMC(sup, selector("setMaskedCorners:"), mc);
+                                if (curve && lookup(sup, "setCornerCurve:"))
+                                    callObjects(sup, "setCornerCurve:", curve);
+                            }
+                        }
+                    }
                 }
             }
         }

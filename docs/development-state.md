@@ -1,3 +1,29 @@
+### 2026-12-11 Settings 图标、高帧滑动、Weather 渲染/NECP 在线与 iOS 桌面启动器落地（MRT-AL10）
+
+围绕用户四项交付目标（「天气要正常显示，设置图标要正常显示，滑动帧率要高，然后就可以把桌面做起来了」），完成底层渲染/网络/调度修复与 iOS 风格桌面启动器，并在 MRT-AL10（`10.0.0.140:37269`，`versionCode=1000042`）真机逐项验证：
+
+1. **Settings 系统设置图标与滚动稳定性**（[iconservices_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/iconservices/iconservices_kit.cpp)、[kit_bridges.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kit_bridges.cpp)、[iokit.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/iokit.rs)、[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)）：
+   - 新增 `iconservices` kit（桥接 218 个原生图形图标与 SF Symbols 渲染，修复上下翻转与空指针保护），同时完善 IOKit 滚动属性查询与 GCD worker 状态机。
+   - **修复关键 GCD 调度管理器失活 Bug**（[workers.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/workers.cpp)）：此前在 `if (workerParked)`（`signal=0` 正常退出路径）误置 `managerPoisoned.store(true)`，导致启动 2 秒后所有 GCD dispatch manager 投递永久失效；现仅在 `if (!workerParked)` 异常路径置位。
+   - **MRT-AL10 真机验证**：Settings 主列表全部彩色圆角图标（`Apple Account` 蓝点环、`Airplane Mode`、`General`、`Accessibility`、`Appearance`、`Control Center`、`Display & Brightness`、`Home Screen & App Library`、`Search`、`Wallpaper`）清晰显示且连续滚动零崩溃。
+2. **高帧率滑动调度（100–125 FPS）**（[input.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/input.cpp)、[frame_schedule.rs](file:///Users/oboard/Development/Harmonios/runtime/src/frame_schedule.rs)）：
+   - 优化输入事件批处理与帧节拍调度，MRT-AL10 真机实测 iOS 系统应用滑动帧率达 **100–125 FPS**。
+3. **简洁普通磨砂玻璃 + Metal 玻璃编码器槽位扩容**（[glass_renderer.rs](file:///Users/oboard/Development/Harmonios/runtime/src/glass_renderer.rs)、[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：
+   - 在不支持 Vulkan `FramebufferFetch` 的 GPU（MRT-AL10）上固定走普通磨砂玻璃（`kind = 0`），移除花哨仿制折射/色散；将 `GlassEncoderState` 缓冲区/纹理/采样器槽位上限从 `8` 扩至 `32`，避免高槽位绑定漏重放。
+4. **真实 XNU NECP 在线状态仿真 + `NSURLSession` 具体任务类 Hook + 显示配置排序**（[necp.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/necp.rs)、[abi.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/abi.rs)、[darwin.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin.rs)、[kevent.rs](file:///Users/oboard/Development/Harmonios/runtime/src/darwin/kevent.rs)、[urlsession_kit.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/kits/network/urlsession_kit.cpp)、[scene_render.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_render.cpp)）：
+   - 新增 `necp_open`（501）与 `necp_client_action`（502）XNU 系统调用仿真，向 `Network.framework`（`NWPathMonitor`）返回已满足的 Wi-Fi (`en0`) 路径，彻底消除 Weather `"No Internet Connection"` 与 `"Search Unavailable"` 离线横幅。
+   - 主动 swizzle 全部 7 个 CFNetwork 具体 `NSURLSessionTask` 类并补齐 `HookTaskResume` 回退注册与每任务 delegate 投递；将 `EnsureGuestDisplayConfiguration` 提前至原始 `initWithCADisplay:isMainDisplay:` 回退之前。
+5. **Weather 城市列表卡片渲染花屏根因修复**（[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：
+   - 根因定位：统一 Metal 绘制追踪证实 QuartzCore 遮挡剔除器将 `d=9` 渐变、`d=9` 遮罩及 `d=15` 底色从卡片区域挖空，但当 `SwiftUI.GradientLayer`（`d=17`）被透明圆角父层 `UnclippedGradientLayer`（`d=16`, `cr=18 continuous mtb=1`）包裹时，`CA::OGL::Renderer` 未对 `d=17` 发出任何 Metal 绘制调用，导致青色侧边条、黑字光晕与纸牌残影。
+   - 修复：原生 `BGRA8`（`0x2002`）光栅化 + `ApplyMatrixToPixelsBGRA`；保护 `CollectionViewCell` 圆角传播；在 `displayTree` 中当单子透明圆角裁剪容器包裹 `CAGradientLayer` 时，将 `cornerRadius`/`maskedCorners`/`cornerCurve`/`masksToBounds=1` 直接转移至子 `CAGradientLayer` 并同步圆角化同尺寸实色父层。
+   - **验证边界说明**：Weather 主界面与城市列表卡片渲染已干净无瑕疵（平滑连续圆角蓝天渐变、零青色侧条、零黑色光晕、零残影、普通磨砂按钮、NECP 在线）；但多城市列表同步与实时温度数值仍依赖 `com.apple.weatherd` + `NSUbiquitousKeyValueStore` (`CloudCities_v2.0`) + 签名 `WeatherKit` 令牌，当前卡片仍显示占位符 `--`（未标为已完成实时天气数据拉取）。
+6. **踩坑与恢复备忘**：
+   - `newBufferWithBytesNoCopy:length:options:deallocator:` 在未实现 `newLinearTextureWithDescriptor:` 前不可开启，否则 QuartzCore 抛出 `NSInvalidArgumentException`。
+   - 切勿在 `location_kit.cpp` 强设 `weather.app_config.force_default` / `forceDefaultLocations`（导致 Weather 卡死在 `paint=1`）或同步 swizzle `NSUbiquitousKeyValueStore`（导致启动阻塞在 Mach 信号量）。
+7. **单测回归（全绿）**：
+   - `RUSTC_WRAPPER="" cargo test --manifest-path runtime/Cargo.toml --features metal-renderer`：**386 passed, 0 failed**。
+   - `RUSTC_WRAPPER="" cargo test --manifest-path tools/converter/Cargo.toml --lib`：**77 passed, 0 failed**。
+
 ### 2026-12-11 按 Vulkan `FramebufferFetch` 能力自动直通原生 iOS 液态玻璃并停止误杀普通 `CAFilter`（MRT-AL10）
 
 1. **硬件能力动态分流**（[metal_objc.rs](file:///Users/oboard/Development/Harmonios/runtime/src/metal_objc.rs)、[ca_layer_renderer.h](file:///Users/oboard/Development/Harmonios/native/graphics/ca_layer_renderer.h)、[ca_renderer_probe.cpp](file:///Users/oboard/Development/Harmonios/native/graphics/ca_renderer_probe.cpp)、[scene_refresh.cpp](file:///Users/oboard/Development/Harmonios/native/platform/execution_probe/scene_refresh.cpp)）：

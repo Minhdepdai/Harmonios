@@ -247,6 +247,9 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) {
 }
 
 fn poll_readable_fd(process: &Process, fd: u32) -> Option<u64> {
+    if process.necp.contains(fd) {
+        return process.necp.poll_readable(fd);
+    }
     if super::pty::is_pty_fd(process, fd) {
         return super::pty::poll_readable(process, fd);
     }

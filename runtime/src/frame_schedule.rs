@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-const TOUCH_REPAINTS: u32 = 60;
-const SETTLE_REPAINTS: u32 = 3;
+const TOUCH_REPAINTS: u32 = 180;
+const SETTLE_REPAINTS: u32 = 12;
 
 pub struct FrameSchedule {
     remaining: AtomicU32,
@@ -222,9 +222,10 @@ mod tests {
         assert_eq!(schedule.advance_update(), None);
         unsafe { hm_frame_schedule_arm_settle(&schedule) };
         assert!(!schedule.presentation_bootstrap(2));
-        assert_eq!(schedule.advance_update(), Some(2));
-        assert_eq!(schedule.advance_update(), Some(1));
-        assert_eq!(schedule.advance_update(), Some(0));
+        assert_eq!(schedule.advance_update(), Some(SETTLE_REPAINTS - 1));
+        for expected in (0..SETTLE_REPAINTS - 1).rev() {
+            assert_eq!(schedule.advance_update(), Some(expected));
+        }
         assert_eq!(schedule.advance_update(), None);
     }
 
@@ -233,12 +234,12 @@ mod tests {
         let schedule = FrameSchedule::default();
         unsafe { hm_frame_schedule_arm_touch(&schedule) };
         assert!(schedule.presentation_bootstrap(2));
-        assert_eq!(schedule.advance_update(), Some(59));
+        assert_eq!(schedule.advance_update(), Some(TOUCH_REPAINTS - 1));
         assert!(schedule.presentation_bootstrap(2));
-        assert_eq!(schedule.advance_update(), Some(58));
+        assert_eq!(schedule.advance_update(), Some(TOUCH_REPAINTS - 2));
         assert!(!schedule.presentation_bootstrap(2));
         unsafe { hm_frame_schedule_arm_touch(&schedule) };
-        assert_eq!(schedule.advance_update(), Some(59));
+        assert_eq!(schedule.advance_update(), Some(TOUCH_REPAINTS - 1));
     }
 
     #[test]

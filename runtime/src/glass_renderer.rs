@@ -546,9 +546,9 @@ fn build_glass_frag_spv() -> Vec<u32> {
     let c_spec_amb_lt = b.const_f32(t_f32, 0.14);
     let c_spec_amb_dk = b.const_f32(t_f32, 0.09);
     let c_sheen_k = b.const_f32(t_f32, 0.065);
-    let c_frost_edge_k = b.const_f32(t_f32, 0.65);
-    let c_frost_rim_lt = b.const_f32(t_f32, 0.10);
-    let c_frost_rim_dk = b.const_f32(t_f32, 0.05);
+    let c_frost_edge_k = b.const_f32(t_f32, 0.55);
+    let c_frost_rim_lt = b.const_f32(t_f32, 0.16);
+    let c_frost_rim_dk = b.const_f32(t_f32, 0.14);
 
     let main = b.begin_main(t_void, t_fn);
 

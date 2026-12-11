@@ -130,7 +130,8 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
             // UIApplication startup. Once the application exists and ordinary
             // workloop/Machport delivery fails, service the real registered
             // manager event before root queues; complete its lease after park.
-            const bool managerEvent = (CurrentSession().applicationEstablished.load(std::memory_order_acquire)
+            const bool managerEvent = !managerPoisoned.load(std::memory_order_acquire) &&
+                (CurrentSession().applicationEstablished.load(std::memory_order_acquire)
 #ifdef HM_HAS_AOT_TARGET
                 || HM_TARGET_ENTRY_OFFSET == 16384
 #endif
@@ -339,7 +340,13 @@ void GuestWorkers::Run(Worker &worker, uint64_t id) {
                     faultFrameCount > 4 ? (unsigned long long)faultFrames[4] : 0ULL,
                     faultFrameCount > 5 ? (unsigned long long)faultFrames[5] : 0ULL);
                 if (worker.workloop) hm_process_finish_workloop(process, worker.workloop);
-                if (managerEvent) hm_process_finish_manager(process);
+                if (managerEvent) {
+                    managerPoisoned.store(true, std::memory_order_release);
+                    hm_process_finish_manager(process);
+                    OH_LOG_Print(LOG_APP, LOG_WARN, 0x484d, "HarmoniosGuest",
+                        "Disabled further dispatch manager deliveries after worker=%{public}llu fault signal=%{public}d",
+                        (unsigned long long)id, worker.signal);
+                }
                 if (timerEvent) hm_process_finish_timer(process);
                 if (retireWorker) {
                     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosGuest",

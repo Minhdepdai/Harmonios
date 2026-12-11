@@ -1591,6 +1591,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
         void *screen = windowScene ? callObject(windowScene, "screen") : nullptr;
         if (!screen) screen = callObject(getClass("UIScreen"), "mainScreen");
         if (screen && !callObject(screen, "displayConfiguration")) {
+            EnsureGuestDisplayConfiguration(*this, screen);
+        }
+        if (screen && !callObject(screen, "displayConfiguration")) {
             void *fbsConfigClass = getClass("FBSDisplayConfiguration");
             void *caDisplayClass = getClass("CADisplay");
             void *dispConfig = nullptr;
@@ -1607,11 +1610,9 @@ void GuestSceneCalls::InspectWindow(void *window, void *application, const HmCac
             }
             if (dispConfig && lookup(screen, "setDisplayConfiguration:")) {
                 callObjects(screen, "setDisplayConfiguration:", dispConfig);
-                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Populated [UIScreen setDisplayConfiguration:] with %{public}p", dispConfig);
+                OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosScene", "Populated [UIScreen setDisplayConfiguration:] fallback with %{public}p", dispConfig);
             }
         }
-        if (screen && !callObject(screen,"displayConfiguration"))
-            EnsureGuestDisplayConfiguration(*this,screen);
         auto assigned = readRect(screen, "bounds");
         const uint64_t inspectContentStartedNs = inspectNow();
         {

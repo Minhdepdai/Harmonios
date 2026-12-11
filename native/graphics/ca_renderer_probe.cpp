@@ -345,13 +345,13 @@ struct GlassEncoderState {
     double viewport[6] {};
     bool hasScissor = false;
     uint64_t scissor[4] {};
-    GlassBufSlot vBuf[8] {};
-    GlassBufSlot fBuf[8] {};
-    uint64_t fTex[8] {};
-    bool fTexBound[8] {};
-    uint8_t fTexGlassId[8] {};
-    uint64_t fSamp[8] {};
-    bool fSampBound[8] {};
+    GlassBufSlot vBuf[32] {};
+    GlassBufSlot fBuf[32] {};
+    uint64_t fTex[32] {};
+    bool fTexBound[32] {};
+    uint8_t fTexGlassId[32] {};
+    uint64_t fSamp[32] {};
+    bool fSampBound[32] {};
     uint64_t depthStencil = 0;
     bool hasDepthStencil = false;
     uint32_t stencilFront = 0, stencilBack = 0;
@@ -3889,7 +3889,7 @@ void EncoderSetBufferOffset(void *self, uint64_t offset, uint64_t index, bool fr
         t_facadeError = BridgeError();
         Log("ERROR", "set buffer offset: " + t_facadeError);
     } else {
-        if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
+        if (index < 32 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
             if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
                 auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
@@ -4112,7 +4112,7 @@ void EncoderSetBuffer(void *self, void *buffer, uint64_t offset, uint64_t index,
         t_facadeError = BridgeError();
         Log("ERROR", std::string(fragment ? "setFragmentBuffer: " : "setVertexBuffer: ") + t_facadeError);
     } else {
-        if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
+        if (index < 32 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
             std::lock_guard<std::mutex> glock(gGlassMutex);
             if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
                 auto &slot = fragment ? it->second.fBuf[index] : it->second.vBuf[index];
@@ -4165,7 +4165,7 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
         }
     }
     uint8_t texGlassId = 0;
-    if (glassActive && texture && index < 8) {
+    if (glassActive && texture && index < 32) {
         std::lock_guard<std::mutex> lock(Renderer().handleMutex);
         if (auto found = Renderer().handles.find(texture); found != Renderer().handles.end())
             texGlassId = found->second.glassId;
@@ -4188,12 +4188,12 @@ void EncoderSetFragmentTexture(void *self, void *, void *texture, uint64_t index
     if (glassActive) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
-            if (index < 8) {
+            if (index < 32) {
                 it->second.fTex[index] = textureHandle;
                 it->second.fTexBound[index] = true;
                 it->second.fTexGlassId[index] = texGlassId;
                 uint8_t active = 0;
-                for (int s = 0; s < 8; ++s) {
+                for (int s = 0; s < 32; ++s) {
                     if (it->second.fTexGlassId[s]) { active = it->second.fTexGlassId[s]; break; }
                 }
                 it->second.boundGlassId = active;
@@ -4241,7 +4241,7 @@ void EncoderSetFragmentSampler(void *self, void *, void *sampler, uint64_t index
         Log("ERROR", "setFragmentSamplerState: " + t_facadeError);
         return;
     }
-    if (index < 8 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
+    if (index < 32 && gGlassAnyRegistered.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             it->second.fSamp[index] = sampHandle;
@@ -4330,7 +4330,7 @@ void EncoderSetVertexBytes(void *self, void *, const void *bytes, uint64_t lengt
     if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 0) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setVertexBytes: " + t_facadeError);
-    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 8 && bytes && length <= 4096) {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 32 && bytes && length <= 4096) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             auto &slot = it->second.vBuf[index];
@@ -4347,7 +4347,7 @@ void EncoderSetFragmentBytes(void *self, void *, const void *bytes, uint64_t len
     if (hm_metal_objc_encoder_set_bytes(Handle(self), reinterpret_cast<const uint8_t *>(bytes), length, index, 1) != 0) {
         t_facadeError = BridgeError();
         Log("ERROR", "setFragmentBytes: " + t_facadeError);
-    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 8 && bytes && length <= 4096) {
+    } else if (gGlassAnyRegistered.load(std::memory_order_relaxed) && index < 32 && bytes && length <= 4096) {
         std::lock_guard<std::mutex> glock(gGlassMutex);
         if (auto it = gGlassEncoders.find(self); it != gGlassEncoders.end()) {
             auto &slot = it->second.fBuf[index];
@@ -4548,7 +4548,7 @@ static bool FlushPendingGlassBatch(void *encoderFacade, bool reopenEncoder)
         hm_metal_objc_encoder_set_scissor(newEncHandle, stCopy.scissor[0], stCopy.scissor[1],
             stCopy.scissor[2], stCopy.scissor[3]);
     }
-    for (uint64_t i = 0; i < 8; ++i) {
+    for (uint64_t i = 0; i < 32; ++i) {
         if (stCopy.vBuf[i].bound) {
             if (stCopy.vBuf[i].isBytes) {
                 hm_metal_objc_encoder_set_bytes(newEncHandle, stCopy.vBuf[i].inlineBytes.data(),

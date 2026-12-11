@@ -15,6 +15,7 @@ mod iokit;
 pub(crate) mod ipc;
 mod kevent;
 mod memory;
+mod necp;
 mod network;
 mod ordinary_kqueue;
 mod ports;
@@ -259,6 +260,7 @@ pub struct Process {
     pub(crate) bootstrap_namespace: crate::services::BootstrapNamespace,
     pub(crate) workqueue: kevent::State,
     pub(crate) ordinary_kqueue: ordinary_kqueue::State,
+    pub(crate) necp: necp::State,
     pub(crate) root_threads: workqueue::State,
     pub(crate) thread_objects: threads::Objects,
     pub(crate) work_intervals: WorkIntervals,
@@ -446,6 +448,7 @@ impl Process {
             bootstrap_namespace: crate::services::default_bootstrap(),
             workqueue: kevent::State::default(),
             ordinary_kqueue: ordinary_kqueue::State::default(),
+            necp: necp::State::default(),
             root_threads: workqueue::State::default(),
             thread_objects: threads::Objects::default(),
             work_intervals: WorkIntervals::new(),
@@ -662,8 +665,10 @@ impl Process {
 
     fn dispatch_write(&self, frame: &mut TrapFrame, syscall: Syscall) -> Option<bool> {
         if syscall == Syscall::Write {
-            if self.ordinary_kqueue.contains(frame.arguments[0] as u32) {
-                // XNU kqueueops uses fo_no_read/fo_no_write (ENXIO), not EBADF.
+            if self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                || self.necp.contains(frame.arguments[0] as u32)
+            {
+                // XNU kqueueops/necp use fo_no_read/fo_no_write (ENXIO), not EBADF.
                 return Some(self.complete_bsd_errno(frame, Errno::Enxio));
             }
             if let Some(result) = network::write(self, frame) {
@@ -1247,7 +1252,8 @@ impl Process {
                 Some(self.complete_bsd_status(frame, error))
             }
             cmd => {
-                if self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                if (self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                    || self.necp.contains(frame.arguments[0] as u32))
                     && matches!(
                         cmd,
                         FcntlCommand::GetFd
@@ -1786,9 +1792,10 @@ impl Process {
 
             Syscall::Read | Syscall::Pread | Syscall::ReadNocancel | Syscall::PreadNocancel => {
                 if syscall == Syscall::Read
-                    && self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                    && (self.ordinary_kqueue.contains(frame.arguments[0] as u32)
+                        || self.necp.contains(frame.arguments[0] as u32))
                 {
-                    // XNU kqueueops uses fo_no_read/fo_no_write (ENXIO), not EBADF.
+                    // XNU kqueueops/necp use fo_no_read/fo_no_write (ENXIO), not EBADF.
                     return self.complete_bsd_errno(frame, Errno::Enxio);
                 }
                 let result = network::read(self, frame).or_else(|| files::read(self, frame));
@@ -1812,7 +1819,9 @@ impl Process {
                 .unwrap_or_else(|| self.complete_unsupported(frame, syscall.raw())),
 
             Syscall::Close | Syscall::GuardedCloseNp => {
-                if self.ordinary_kqueue.close(frame.arguments[0] as u32) {
+                if self.ordinary_kqueue.close(frame.arguments[0] as u32)
+                    || self.necp.close(frame.arguments[0] as u32)
+                {
                     return self.complete_bsd_ok(frame, 0);
                 }
                 if let (Some(_open), Some(close)) = (self.open, self.close) {
@@ -1895,7 +1904,9 @@ impl Process {
                 let error = u32::try_from(frame.arguments[0])
                     .ok()
                     .filter(|&fd| {
-                        self.ordinary_kqueue.contains(fd) || self.files.host(fd).is_some()
+                        self.ordinary_kqueue.contains(fd)
+                            || self.necp.contains(fd)
+                            || self.files.host(fd).is_some()
                     })
                     .map_or(Errno::Ebadf.code(), |_| 0);
                 self.complete_bsd_status(frame, error)
@@ -2156,6 +2167,8 @@ impl Process {
                 }
                 None => self.complete_unsupported(frame, syscall.raw()),
             },
+            Syscall::NecpOpen => necp::open(self, frame),
+            Syscall::NecpClientAction => necp::client_action(self, frame),
             Syscall::CrossarchTrap => {
                 // This ARM64 host does not provide cross-architecture translation.
                 // Namespace zero follows XNU's documented ENOTSUP result, including

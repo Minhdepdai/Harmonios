@@ -31,6 +31,7 @@ struct GuestWorkers {
     GuestSessionState *session;
     std::atomic<bool> stopping {false};
     std::atomic<bool> timedOut {false};
+    std::atomic<bool> managerPoisoned {false};
     std::mutex timerMutex;
     std::mutex anonymousEventMutex;
     std::condition_variable timerCondition;

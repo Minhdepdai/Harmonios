@@ -1,4 +1,5 @@
 #include "guest_files.h"
+#include "city_info_db.h"
 #include "cache_image.h"
 #include "darwin_errno.h"
 #include <atomic>
@@ -364,6 +365,7 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         constexpr std::string_view kPrefFfPrefix = "/Library/Preferences/FeatureFlags";
         constexpr std::string_view kCmPrefix = "/System/Library/PrivateFrameworks/CoreMaterial.framework";
         constexpr std::string_view kMetalFwPrefix = "/System/Library/Frameworks/Metal.framework";
+        constexpr std::string_view kAppSupportPrefix = "/System/Library/PrivateFrameworks/AppSupport.framework";
         const std::string_view gv(guest);
         if (gv == "/etc" || gv == "/etc/" || gv == "/private/etc" || gv == "/private/etc/" ||
                 gv == "/etc/passwd" || gv == "/private/etc/passwd" ||
@@ -438,6 +440,36 @@ uint32_t OpenConfined(const HmCacheImage *image, const char *guest, int flags, i
         if (gv == kMetalFwPrefix || (gv.size() > kMetalFwPrefix.size() && gv.substr(0, kMetalFwPrefix.size()) == kMetalFwPrefix && gv[kMetalFwPrefix.size()] == '/')) {
             EnsureSyntheticSystemResources(image);
             const std::string rel = ".hm_sys/Metal.framework" + std::string(gv.substr(kMetalFwPrefix.size()));
+            return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
+        }
+        if (gv == kAppSupportPrefix || (gv.size() > kAppSupportPrefix.size() && gv.substr(0, kAppSupportPrefix.size()) == kAppSupportPrefix && gv[kAppSupportPrefix.size()] == '/')) {
+            EnsureSyntheticSystemResources(image);
+            const std::string asDir = image->dataRoot + "/.hm_sys/AppSupport.framework";
+            (void)mkdir(asDir.c_str(), 0755);
+            const std::string dbPath = asDir + "/CityInfo.db";
+            struct stat st {};
+            if (stat(dbPath.c_str(), &st) != 0 || static_cast<size_t>(st.st_size) != hm::sysdata::kCityInfoDbSize) {
+                const int wfd = open(dbPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (wfd >= 0) {
+                    const uint8_t *ptr = hm::sysdata::kCityInfoDb;
+                    size_t rem = hm::sysdata::kCityInfoDbSize;
+                    while (rem > 0) {
+                        const ssize_t n = write(wfd, ptr, rem);
+                        if (n <= 0) break;
+                        ptr += n;
+                        rem -= static_cast<size_t>(n);
+                    }
+                    close(wfd);
+                }
+            }
+            WriteSyntheticFileIfChanged(asDir + "/Info.plist",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                "<plist version=\"1.0\"><dict>"
+                "<key>CFBundleIdentifier</key><string>com.apple.AppSupport</string>"
+                "<key>CFBundleName</key><string>AppSupport</string>"
+                "</dict></plist>\n");
+            const std::string rel = ".hm_sys/AppSupport.framework" + std::string(gv.substr(kAppSupportPrefix.size()));
             return OpenBelow(image->dataRoot.c_str(), rel.c_str(), flags, descriptor);
         }
     }

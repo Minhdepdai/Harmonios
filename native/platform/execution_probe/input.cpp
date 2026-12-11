@@ -133,7 +133,7 @@ extern "C" bool hm_dispatch_guest_touch(int32_t type, double x, double y)
             "hm_dispatch_guest_touch: type=%{public}d x=%{public}f y=%{public}f ns=%{public}llu process=%{public}p",
             type, x, y, (unsigned long long)event.timestampNs, CurrentSession().g_activeProcess);
     }
-    if (type == 1) hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
+    if (type == 0 || type == 1 || type == 2) hm_frame_schedule_arm_touch(CurrentSession().frameSchedule);
     hm_touch_queue_push(CurrentSession().guestTouchQueue, event);
     if (CurrentSession().g_activeProcess) {
         if (CurrentSession().sceneEventSourceReady.load(std::memory_order_acquire))

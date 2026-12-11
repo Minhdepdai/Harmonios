@@ -497,18 +497,20 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 return Some(0);
             }
             if id == 2880 {
-                // io_service_get_matching_services carries an inband binary
-                // dictionary: NDR, matchingCnt, then exactly matchingCnt bytes.
-                // Keep this layout check independent of the 2881 routine.
+                // io_service_get_matching_service_bin carries an inband binary
+                // dictionary: NDR, matchingCnt, then matchingCnt bytes (4-byte MIG padded).
                 if word(request, 0)? != 0x1513 || request.get(24..32)? != NDR || a[5] as u32 != 0 {
                     return None;
                 }
                 let count = word(request, 32)? as usize;
-                if count == 0 || count > 256 || size != 36 + count {
+                let padded = (count + 3) & !3;
+                if count == 0 || count > 256 || (size != 36 + count && size != 36 + padded) {
                     return None;
                 }
                 let dictionary = request.get(36..36 + count)?;
-                matching(dictionary)?;
+                if word(dictionary, 0) != Some(0xd3) {
+                    return None;
+                }
                 if dictionary
                     .windows(b"IOPlatformExpertDevice".len())
                     .any(|window| window == b"IOPlatformExpertDevice")
@@ -526,54 +528,8 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     }
                     return Some(0);
                 }
-                if !dictionary
-                    .windows(b"AGXAccelerator".len())
-                    .any(|window| window == b"AGXAccelerator")
-                    && !dictionary
-                        .windows(b"AppleKeyStore".len())
-                        .any(|window| window == b"AppleKeyStore")
-                    && !dictionary
-                        .windows(b"AppleSEPKeyStore".len())
-                        .any(|window| window == b"AppleSEPKeyStore")
-                    && !dictionary
-                        .windows(b"AppleCredentialManager".len())
-                        .any(|window| window == b"AppleCredentialManager")
-                    && !dictionary
-                        .windows(b"IOPMrootDomain".len())
-                        .any(|window| window == b"IOPMrootDomain")
-                    && !dictionary
-                        .windows(b"AppleMobileFileIntegrity".len())
-                        .any(|window| window == b"AppleMobileFileIntegrity")
-                    && !dictionary
-                        .windows(b"AppleM2ScalerCSCDriver".len())
-                        .any(|window| window == b"AppleM2ScalerCSCDriver")
-                    && !dictionary
-                        .windows(b"AppleJPEGDriver".len())
-                        .any(|window| window == b"AppleJPEGDriver")
-                    && !dictionary
-                        .windows(b"AppleAVE2Driver".len())
-                        .any(|window| window == b"AppleAVE2Driver")
-                    && !dictionary
-                        .windows(b"AppleAVD".len())
-                        .any(|window| window == b"AppleAVD")
-                    && !dictionary
-                        .windows(b"AppleProResHW".len())
-                        .any(|window| window == b"AppleProResHW")
-                    && !dictionary
-                        .windows(b"IOMobileFramebuffer".len())
-                        .any(|window| window == b"IOMobileFramebuffer")
-                    && !dictionary
-                        .windows(b"AppleVideoToolboxParavirtualizationDriver".len())
-                        .any(|window| window == b"AppleVideoToolboxParavirtualizationDriver")
-                    && !dictionary
-                        .windows(b"AppleParavirtGPU".len())
-                        .any(|window| window == b"AppleParavirtGPU")
-                {
-                    return None;
-                }
                 // This is the singular io_service_get_matching_service_bin.
-                // XNU returns kIOReturnNotFound when copyMatchingService is
-                // null; never return an iterator or another service here.
+                // XNU returns kIOReturnNotFound when no matching service exists.
                 let bytes = status_reply(id, local, 0xe000_02f0);
                 if unsafe { write(process.host_context, a[0], bytes.as_ptr(), bytes.len()) } != 0 {
                     return Some(0x10004008);
@@ -585,11 +541,16 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     return None;
                 }
                 let count = word(request, 32)? as usize;
-                if count == 0 || count > 256 || size != 36 + count {
+                let padded = (count + 3) & !3;
+                if count == 0 || count > 256 || (size != 36 + count && size != 36 + padded) {
                     return None;
                 }
-                let rule = matching(request.get(36..36 + count)?)?;
-                let core_surface = request[36..36 + count]
+                let dictionary = request.get(36..36 + count)?;
+                if word(dictionary, 0) != Some(0xd3) {
+                    return None;
+                }
+                let rule = matching(dictionary).unwrap_or_default();
+                let core_surface = dictionary
                     .windows(b"IOCoreSurfaceRoot".len())
                     .any(|window| window == b"IOCoreSurfaceRoot");
                 let Some(iterator) = process.ports.construct_send() else {

@@ -1,4 +1,5 @@
 #include "urlsession_kit.h"
+#include "weatherkit_bridge.h"
 
 #include "../../session_state.h"
 
@@ -104,6 +105,7 @@ std::unordered_map<void *, int64_t> gTaskStateByPtr;
 
 std::unordered_map<void *, uint64_t> gReqIdByTaskPtr;
 std::unordered_map<uint64_t, LiveUrlTask> gLiveTasks;
+std::unordered_map<uint64_t, WeatherKitRequestMeta> gWeatherKitReqs;
 std::deque<PendingHttpRequest> gPendingReqs;
 std::deque<PendingHttpResponse> gPendingResps;
 
@@ -534,6 +536,42 @@ void HookTaskResume(void *self, void *cmd)
         }
     }
     if (!intercepted) {
+        // Fallback for tasks created via concrete CFNetwork factories
+        // (__NSURLSessionLocal, Swift URLSession async data(for:), etc.) that bypassed
+        // the NSURLSession base-class factory swizzles.
+        void *req = calls.lookup(self, "currentRequest") ? calls.callObject(self, "currentRequest") : nullptr;
+        if (!req && calls.lookup(self, "originalRequest")) req = calls.callObject(self, "originalRequest");
+        void *urlObj = req ? calls.callObject(req, "URL") : nullptr;
+        void *absObj = urlObj ? calls.callObject(urlObj, "absoluteString") : nullptr;
+        const std::string fallbackUrl = GuestStringToUtf8(calls, absObj);
+        if (fallbackUrl.rfind("http://", 0) == 0 || fallbackUrl.rfind("https://", 0) == 0) {
+            void *sess = calls.lookup(self, "session") ? calls.callObject(self, "session") : nullptr;
+            if (!sess && calls.lookup(self, "_session")) sess = calls.callObject(self, "_session");
+            const char *tcls = calls.getClassName(calls.getObjectClass(self));
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                "NSURLSession fallback resume intercept cls=%{public}s sess=%{public}p url=%{public}s",
+                tcls ? tcls : "?", sess, fallbackUrl.c_str());
+            RegisterLiveTask(calls, sess, self, req, nullptr, nullptr,
+                tcls && std::strstr(tcls, "Download") != nullptr);
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            auto it = gReqIdByTaskPtr.find(self);
+            if (it != gReqIdByTaskPtr.end()) {
+                auto tit = gLiveTasks.find(it->second);
+                if (tit != gLiveTasks.end() && !tit->second.resumed && !tit->second.cancelled) {
+                    tit->second.resumed = true;
+                    tit->second.state = 0;
+                    gTaskStateByPtr[self] = 0;
+                    reqId = tit->second.requestId;
+                    handle = tit->second.handle;
+                    sessionObj = tit->second.session;
+                    reqObj = tit->second.request;
+                    uploadDataObj = tit->second.uploadData;
+                    intercepted = true;
+                }
+            }
+        }
+    }
+    if (!intercepted) {
         void *orig = nullptr;
         {
             std::lock_guard<std::mutex> lock(gHttpMutex);
@@ -582,6 +620,48 @@ void HookTaskResume(void *self, void *cmd)
         const double t = reinterpret_cast<TimeoutFn>(imp)(reqObj, calls.selector("timeoutInterval"));
         if (t > 1.0 && t < 120.0) {
             pending.timeoutMs = static_cast<uint32_t>(t * 1000.0);
+        }
+    }
+
+    // Live WeatherKit v2 <-> Open-Meteo bridge:
+    // 1) Serve /availability immediately so WeatherDaemon knows currentWeather,
+    //    forecastHourly, and forecastDaily are available.
+    // 2) Rewrite Apple WeatherKit /weather/{lang}/{lat}/{lon} requests to live
+    //    Open-Meteo and translate the live JSON response back into Apple
+    //    WeatherKit v2 JSON in hm_urlsession_post_response.
+    if (IsWeatherKitAvailabilityUrl(pending.url)) {
+        static const char kAvail[] = "[\"currentWeather\",\"forecastDaily\",\"forecastHourly\"]";
+        PendingHttpResponse resp;
+        resp.requestId = pending.requestId;
+        resp.statusCode = 200;
+        resp.headersJson = "{\"Content-Type\":\"application/json\"}";
+        resp.body.assign(reinterpret_cast<const uint8_t *>(kAvail),
+                         reinterpret_cast<const uint8_t *>(kAvail) + sizeof(kAvail) - 1);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+            "WeatherKit availability synthetic 200 id=%{public}llu url=%{public}s",
+            static_cast<unsigned long long>(pending.requestId), pending.url.c_str());
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gPendingResps.push_back(std::move(resp));
+        }
+        WakeGuestScene();
+        return;
+    }
+    WeatherKitRequestMeta wkMeta {};
+    if (ParseWeatherKitWeatherUrl(pending.url, wkMeta)) {
+        const std::string omUrl = BuildOpenMeteoUrl(wkMeta.lat, wkMeta.lon);
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+            "WeatherKit -> Open-Meteo id=%{public}llu (%.4f,%.4f) orig=%{public}s",
+            static_cast<unsigned long long>(pending.requestId),
+            wkMeta.lat, wkMeta.lon, pending.url.c_str());
+        pending.url = omUrl;
+        pending.method = "GET";
+        pending.headers.clear();
+        pending.headers.emplace_back("Accept", "application/json");
+        pending.body.clear();
+        {
+            std::lock_guard<std::mutex> lock(gHttpMutex);
+            gWeatherKitReqs[pending.requestId] = wkMeta;
         }
     }
 
@@ -956,9 +1036,32 @@ bool InstallUrlSessionKit(GuestSceneCalls &calls)
         "downloadTaskWithURL:", reinterpret_cast<void *>(HookDownloadTaskUrl));
     gs.origDownloadTaskUrlCb = SwizzleInstanceMethod(calls, sessCls,
         "downloadTaskWithURL:completionHandler:", reinterpret_cast<void *>(HookDownloadTaskUrlCb));
+    // Also proactively swizzle concrete CFNetwork task classes so tasks created
+    // through private factories (__NSURLSessionLocal / Swift async URLSession.data(for:))
+    // are intercepted on -resume even if the base NSURLSession factory wasn't called.
+    const char *taskClasses[] = {
+        "NSURLSessionTask",
+        "__NSCFLocalSessionTask",
+        "__NSCFLocalDataTask",
+        "__NSCFLocalUploadTask",
+        "__NSCFLocalDownloadTask",
+        "__NSCFBackgroundSessionTask",
+        "__NSCFBackgroundDataTask",
+    };
+    int swizzledTasks = 0;
+    for (const char *tc : taskClasses) {
+        if (void *cls = calls.getClass(tc)) {
+            SwizzleTaskSelectorOnce(calls, cls, "resume", reinterpret_cast<void *>(HookTaskResume), gOrigTaskResumeByCls);
+            SwizzleTaskSelectorOnce(calls, cls, "cancel", reinterpret_cast<void *>(HookTaskCancel), gOrigTaskCancelByCls);
+            SwizzleTaskSelectorOnce(calls, cls, "response", reinterpret_cast<void *>(HookTaskResponse), gOrigTaskResponseByCls);
+            SwizzleTaskSelectorOnce(calls, cls, "error", reinterpret_cast<void *>(HookTaskError), gOrigTaskErrorByCls);
+            SwizzleTaskSelectorOnce(calls, cls, "state", reinterpret_cast<void *>(HookTaskState), gOrigTaskStateByCls);
+            ++swizzledTasks;
+        }
+    }
     gs.installed = true;
     OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
-        "Installed NSURLSession -> HarmonyOS NetworkKit bridge");
+        "Installed NSURLSession -> HarmonyOS NetworkKit bridge (taskClasses=%{public}d)", swizzledTasks);
     return true;
 }
 
@@ -1029,8 +1132,10 @@ bool DispatchUrlSessionEvents(GuestSceneCalls &calls)
                 reinterpret_cast<CbFn>(fnAddr)(live.completionBlock, live.isDownload ? dlFileUrl : nsData, nsResp, nsErr);
             }
             ReleaseGuestBlock(live.completionBlock);
-        } else if (live.session) {
-            void *del = calls.callObject(live.session, "delegate");
+        } else if (live.session || live.task) {
+            void *del = (live.task && calls.lookup(live.task, "delegate"))
+                ? calls.callObject(live.task, "delegate") : nullptr;
+            if (!del && live.session) del = calls.callObject(live.session, "delegate");
             if (del) {
                 if (resp.errorCode == 0) {
                     if (live.isDownload) {
@@ -1168,6 +1273,31 @@ extern "C" bool hm_urlsession_post_response(
     if (body && bodyLen > 0) resp.body.assign(body, body + bodyLen);
     resp.errorCode = errorCode;
     if (errorMsg) resp.errorMsg = errorMsg;
+
+    hm::probe::kits::WeatherKitRequestMeta wkMeta {};
+    bool isWeatherKit = false;
+    {
+        std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
+        auto it = hm::probe::kits::gWeatherKitReqs.find(requestId);
+        if (it != hm::probe::kits::gWeatherKitReqs.end()) {
+            wkMeta = it->second;
+            hm::probe::kits::gWeatherKitReqs.erase(it);
+            isWeatherKit = true;
+        }
+    }
+    if (isWeatherKit && resp.errorCode == 0 && !resp.body.empty()) {
+        const std::string omJson(reinterpret_cast<const char *>(resp.body.data()), resp.body.size());
+        const std::string wkJson = hm::probe::kits::TranslateOpenMeteoToWeatherKitV2(omJson, wkMeta);
+        if (!wkJson.empty()) {
+            resp.statusCode = 200;
+            resp.headersJson = "{\"Content-Type\":\"application/json\"}";
+            resp.body.assign(wkJson.begin(), wkJson.end());
+            OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosNet",
+                "WeatherKit <- Open-Meteo translated id=%{public}llu bytes=%{public}zu",
+                static_cast<unsigned long long>(requestId), resp.body.size());
+        }
+    }
+
     {
         std::lock_guard<std::mutex> lock(hm::probe::kits::gHttpMutex);
         hm::probe::kits::gPendingResps.push_back(std::move(resp));

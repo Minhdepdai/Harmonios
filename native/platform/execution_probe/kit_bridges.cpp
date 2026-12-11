@@ -8,6 +8,7 @@
 #include "kits/document_picker/document_picker_kit.h"
 #include "kits/foundation/foundation_kit.h"
 #include "kits/haptics/haptics_kit.h"
+#include "kits/iconservices/iconservices_kit.h"
 #include "kits/localauth/localauth_kit.h"
 #include "kits/location/location_kit.h"
 #include "kits/logging/logging_kit.h"
@@ -41,6 +42,7 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     if (gKitCacheBase != cacheBase) {
         gKitCacheBase = cacheBase;
         kits::ResetHapticsKit();
+        kits::ResetIconServicesKit();
         kits::ResetAudioKit();
         kits::ResetNotificationsKit();
         kits::ResetLocationKit();
@@ -63,7 +65,9 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     kits::EnsureAvCodecKitLoaded();
 
     int installedNow = 0;
+    installedNow += kits::InstallFoundationKit(calls);
     installedNow += kits::InstallHapticsKit(calls) ? 1 : 0;
+    installedNow += kits::InstallIconServicesKit(calls) ? 1 : 0;
     installedNow += kits::InstallAudioKit(calls);
     installedNow += kits::InstallNotificationsKit(calls) ? 1 : 0;
     installedNow += kits::InstallLocationKit(calls) ? 1 : 0;
@@ -73,7 +77,6 @@ void EnsureKitBridgesInstalled(GuestSceneCalls &calls)
     installedNow += kits::InstallLocalAuthKit(calls) ? 1 : 0;
     installedNow += kits::InstallStoreKit(calls) ? 1 : 0;
     installedNow += kits::InstallBluetoothKit(calls) ? 1 : 0;
-    installedNow += kits::InstallFoundationKit(calls);
     installedNow += kits::InstallOpenGLESKit(calls) ? 1 : 0;
     installedNow += kits::InstallLoggingKit(calls) ? 1 : 0;
     installedNow += kits::InstallDocumentPickerKit(calls) ? 1 : 0;
