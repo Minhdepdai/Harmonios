@@ -1,10 +1,13 @@
 #include "foundation_kit.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <mutex>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -28,6 +31,7 @@ struct FoundationGuestState {
     bool numberFormatterInstalled = false;
     bool appearanceTintInstalled = false;
     bool deviceIdInstalled = false;
+    bool utTypeInstalled = false;
     void *origAppearanceTintColor = nullptr;
     void *origNumberFromString = nullptr;
     void *origIdentifierForVendor = nullptr;
@@ -1048,6 +1052,562 @@ void HookAttRequestTracking(void *, void *, void *handler)
     }
 }
 
+struct UtTypeEntry {
+    const char *ext;
+    const char *uti;
+    const char *mime;
+    const char *parent;
+};
+
+constexpr UtTypeEntry kUtTypeTable[] = {
+    // Images
+    {"png", "public.png", "image/png", "public.image"},
+    {"jpg", "public.jpeg", "image/jpeg", "public.image"},
+    {"jpeg", "public.jpeg", "image/jpeg", "public.image"},
+    {"gif", "com.compuserve.gif", "image/gif", "public.image"},
+    {"webp", "org.webmproject.webp", "image/webp", "public.image"},
+    {"heic", "public.heic", "image/heic", "public.image"},
+    {"heif", "public.heif", "image/heif", "public.image"},
+    {"bmp", "com.microsoft.bmp", "image/bmp", "public.image"},
+    {"tif", "public.tiff", "image/tiff", "public.image"},
+    {"tiff", "public.tiff", "image/tiff", "public.image"},
+    {"ico", "com.microsoft.ico", "image/x-icon", "public.image"},
+    {"svg", "public.svg-image", "image/svg+xml", "public.image"},
+    {"icns", "com.apple.icns", "image/icns", "public.image"},
+    // Audio
+    {"mp3", "public.mp3", "audio/mpeg", "public.audio"},
+    {"m4a", "public.mpeg-4-audio", "audio/mp4", "public.audio"},
+    {"aac", "public.aac-audio", "audio/aac", "public.audio"},
+    {"wav", "com.microsoft.waveform-audio", "audio/wav", "public.audio"},
+    {"aiff", "public.aiff-audio", "audio/aiff", "public.audio"},
+    {"aif", "public.aiff-audio", "audio/aiff", "public.audio"},
+    {"flac", "org.xiph.flac", "audio/flac", "public.audio"},
+    {"ogg", "org.xiph.ogg-audio", "audio/ogg", "public.audio"},
+    {"caf", "com.apple.coreaudio-format", "audio/x-caf", "public.audio"},
+    {"mid", "public.midi-audio", "audio/midi", "public.audio"},
+    {"midi", "public.midi-audio", "audio/midi", "public.audio"},
+    // Video / Movie
+    {"mp4", "public.mpeg-4", "video/mp4", "public.movie"},
+    {"m4v", "com.apple.m4v-video", "video/x-m4v", "public.movie"},
+    {"mov", "com.apple.quicktime-movie", "video/quicktime", "public.movie"},
+    {"qt", "com.apple.quicktime-movie", "video/quicktime", "public.movie"},
+    {"avi", "public.avi", "video/x-msvideo", "public.movie"},
+    {"mkv", "org.matroska.mkv", "video/x-matroska", "public.movie"},
+    {"webm", "org.webmproject.webm", "video/webm", "public.movie"},
+    {"mpg", "public.mpeg", "video/mpeg", "public.movie"},
+    {"mpeg", "public.mpeg", "video/mpeg", "public.movie"},
+    {"3gp", "public.3gpp", "video/3gpp", "public.movie"},
+    // Text, Markup, Documents, Source Code
+    {"txt", "public.plain-text", "text/plain", "public.text"},
+    {"text", "public.plain-text", "text/plain", "public.text"},
+    {"log", "public.plain-text", "text/plain", "public.text"},
+    {"ini", "public.plain-text", "text/plain", "public.text"},
+    {"cfg", "public.plain-text", "text/plain", "public.text"},
+    {"conf", "public.plain-text", "text/plain", "public.text"},
+    {"strings", "public.plain-text", "text/plain", "public.text"},
+    {"json", "public.json", "application/json", "public.text"},
+    {"xml", "public.xml", "application/xml", "public.text"},
+    {"html", "public.html", "text/html", "public.text"},
+    {"htm", "public.html", "text/html", "public.text"},
+    {"css", "public.css", "text/css", "public.text"},
+    {"js", "com.netscape.javascript-source", "application/javascript", "public.source-code"},
+    {"mjs", "com.netscape.javascript-source", "application/javascript", "public.source-code"},
+    {"ts", "public.typescript-source", "application/typescript", "public.source-code"},
+    {"md", "net.daringfireball.markdown", "text/markdown", "public.plain-text"},
+    {"markdown", "net.daringfireball.markdown", "text/markdown", "public.plain-text"},
+    {"csv", "public.comma-separated-values-text", "text/csv", "public.plain-text"},
+    {"yaml", "public.yaml", "application/x-yaml", "public.text"},
+    {"yml", "public.yaml", "application/x-yaml", "public.text"},
+    {"plist", "com.apple.property-list", "application/x-plist", "public.data"},
+    {"rtf", "public.rtf", "text/rtf", "public.text"},
+    {"pdf", "com.adobe.pdf", "application/pdf", "public.data"},
+    {"c", "public.c-source", "text/x-c", "public.source-code"},
+    {"h", "public.c-header", "text/x-c", "public.source-code"},
+    {"cpp", "public.c-plus-plus-source", "text/x-c++", "public.source-code"},
+    {"cc", "public.c-plus-plus-source", "text/x-c++", "public.source-code"},
+    {"cxx", "public.c-plus-plus-source", "text/x-c++", "public.source-code"},
+    {"mm", "public.objective-c-plus-plus-source", "text/x-c++", "public.source-code"},
+    {"m", "public.objective-c-source", "text/x-objcsrc", "public.source-code"},
+    {"swift", "public.swift-source", "text/x-swift", "public.source-code"},
+    {"py", "public.python-script", "text/x-python", "public.source-code"},
+    {"sh", "public.shell-script", "application/x-sh", "public.source-code"},
+    {"bash", "public.shell-script", "application/x-sh", "public.source-code"},
+    {"zsh", "public.shell-script", "application/x-sh", "public.source-code"},
+    {"rb", "public.ruby-script", "text/x-ruby", "public.source-code"},
+    {"php", "public.php-script", "application/x-httpd-php", "public.source-code"},
+    {"java", "com.sun.java-source", "text/x-java-source", "public.source-code"},
+    {"rs", "public.rust-source", "text/x-rust", "public.source-code"},
+    {"go", "public.go-source", "text/x-go", "public.source-code"},
+    {"sql", "public.sql", "application/sql", "public.plain-text"},
+    // Archives & Packages
+    {"zip", "public.zip-archive", "application/zip", "public.archive"},
+    {"gz", "org.gnu.gnu-zip-archive", "application/gzip", "public.archive"},
+    {"gzip", "org.gnu.gnu-zip-archive", "application/gzip", "public.archive"},
+    {"tar", "public.tar-archive", "application/x-tar", "public.archive"},
+    {"bz2", "public.bzip2-archive", "application/x-bzip2", "public.archive"},
+    {"xz", "org.tukaani.xz-archive", "application/x-xz", "public.archive"},
+    {"7z", "org.7-zip.7-zip-archive", "application/x-7z-compressed", "public.archive"},
+    {"rar", "com.rarlab.rar-archive", "application/vnd.rar", "public.archive"},
+    {"ipa", "com.apple.itunes.ipa", "application/octet-stream", "public.zip-archive"},
+    {"tipa", "com.apple.itunes.ipa", "application/octet-stream", "public.zip-archive"},
+    {"deb", "org.debian.deb-archive", "application/vnd.debian.binary-package", "public.archive"},
+    {"dmg", "com.apple.disk-image-udif", "application/x-apple-diskimage", "public.data"},
+    // Office, Databases, Fonts, Binary
+    {"doc", "com.microsoft.word.doc", "application/msword", "public.data"},
+    {"docx", "org.openxmlformats.wordprocessingml.document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "public.data"},
+    {"xls", "com.microsoft.excel.xls", "application/vnd.ms-excel", "public.data"},
+    {"xlsx", "org.openxmlformats.spreadsheetml.sheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "public.data"},
+    {"ppt", "com.microsoft.powerpoint.ppt", "application/vnd.ms-powerpoint", "public.data"},
+    {"pptx", "org.openxmlformats.presentationml.presentation", "application/vnd.openxmlformats-officedocument.presentationml.presentation", "public.data"},
+    {"db", "public.database", "application/x-sqlite3", "public.data"},
+    {"sqlite", "public.database", "application/x-sqlite3", "public.data"},
+    {"sqlite3", "public.database", "application/x-sqlite3", "public.data"},
+    {"ttf", "public.truetype-ttf-font", "font/ttf", "public.font"},
+    {"otf", "public.opentype-font", "font/otf", "public.font"},
+    {"dylib", "com.apple.mach-o-binary", "application/octet-stream", "public.data"},
+    {"so", "public.data", "application/octet-stream", "public.item"},
+    {"bin", "public.data", "application/octet-stream", "public.item"},
+    {"dat", "public.data", "application/octet-stream", "public.item"},
+};
+
+std::string UtLowerAscii(std::string s)
+{
+    for (char &c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+void *AllocRetainedGuestString(GuestSceneCalls &calls, const std::string &utf8)
+{
+    void *strCls = calls.getClass("NSString");
+    if (!strCls) return nullptr;
+    void *allocObj = calls.callObject(strCls, "alloc");
+    if (!allocObj) return nullptr;
+    using InitUtf8Fn = void *(*)(void *, void *, const char *);
+    void *imp = calls.lookup(allocObj, "initWithUTF8String:");
+    if (!imp) return nullptr;
+    SyncCurrentGuestX18();
+    return reinterpret_cast<InitUtf8Fn>(imp)(
+        allocObj, calls.selector("initWithUTF8String:"), utf8.c_str());
+}
+
+void *AllocRetainedGuestSingleStringArray(GuestSceneCalls &calls, const std::string &utf8)
+{
+    void *strObj = AllocRetainedGuestString(calls, utf8);
+    if (!strObj) return nullptr;
+    void *arrCls = calls.getClass("NSArray");
+    void *arrObj = nullptr;
+    if (arrCls) {
+        if (void *allocArr = calls.callObject(arrCls, "alloc")) {
+            using InitObjsFn = void *(*)(void *, void *, void **, unsigned long);
+            if (void *imp = calls.lookup(allocArr, "initWithObjects:count:")) {
+                void *elems[1] = {strObj};
+                SyncCurrentGuestX18();
+                arrObj = reinterpret_cast<InitObjsFn>(imp)(
+                    allocArr, calls.selector("initWithObjects:count:"), elems, 1);
+            }
+        }
+    }
+    calls.callObject(strObj, "release");
+    return arrObj;
+}
+
+std::string ResolvePreferredUtiForTag(const std::string &tagClass, const std::string &rawTag,
+    const std::string &conformingTo)
+{
+    std::string tag = UtLowerAscii(rawTag);
+    if (tagClass == "public.filename-extension") {
+        while (!tag.empty() && tag.front() == '.') {
+            tag.erase(tag.begin());
+        }
+        if (!tag.empty()) {
+            for (const auto &entry : kUtTypeTable) {
+                if (tag == entry.ext) {
+                    return entry.uti;
+                }
+            }
+        }
+    } else if (tagClass == "public.mime-type") {
+        if (!tag.empty()) {
+            for (const auto &entry : kUtTypeTable) {
+                if (tag == entry.mime) {
+                    return entry.uti;
+                }
+            }
+            if (tag.rfind("image/", 0) == 0) return "public.image";
+            if (tag.rfind("audio/", 0) == 0) return "public.audio";
+            if (tag.rfind("video/", 0) == 0) return "public.movie";
+            if (tag.rfind("text/", 0) == 0) return "public.plain-text";
+        }
+    }
+    if (!conformingTo.empty()) {
+        return conformingTo;
+    }
+    return "public.data";
+}
+
+const char *ResolveUtParent(const std::string &uti)
+{
+    for (const auto &entry : kUtTypeTable) {
+        if (uti == entry.uti) {
+            return entry.parent;
+        }
+    }
+    if (uti == "public.source-code") return "public.plain-text";
+    if (uti == "public.plain-text") return "public.text";
+    if (uti == "public.text") return "public.data";
+    if (uti == "public.image") return "public.data";
+    if (uti == "public.audio") return "public.audiovisual-content";
+    if (uti == "public.movie") return "public.video";
+    if (uti == "public.video") return "public.audiovisual-content";
+    if (uti == "public.audiovisual-content") return "public.data";
+    if (uti == "public.archive") return "public.data";
+    if (uti == "public.font") return "public.data";
+    if (uti == "public.data") return "public.item";
+    if (uti == "public.content") return "public.item";
+    if (uti == "public.folder") return "public.directory";
+    if (uti == "public.directory") return "public.item";
+    if (uti == "public.zip-archive") return "public.archive";
+    return nullptr;
+}
+
+void *HookUTTypeCreatePreferredIdentifierForTag(void *inTagClass, void *inTag, void *inConformingToUTI)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string tagClass = UtLowerAscii(GuestStringToUtf8(calls, inTagClass));
+    const std::string tag = GuestStringToUtf8(calls, inTag);
+    const std::string conformingTo = GuestStringToUtf8(calls, inConformingToUTI);
+    const std::string uti = ResolvePreferredUtiForTag(tagClass, tag, conformingTo);
+    return AllocRetainedGuestString(calls, uti);
+}
+
+void *HookUTTypeCopyPreferredTagWithClass(void *inUTI, void *inTagClass)
+{
+    GuestX18Guard guard;
+    if (!inUTI || !inTagClass) return nullptr;
+    GuestSceneCalls calls;
+    const std::string uti = UtLowerAscii(GuestStringToUtf8(calls, inUTI));
+    const std::string tagClass = UtLowerAscii(GuestStringToUtf8(calls, inTagClass));
+    if (uti.empty()) return nullptr;
+    if (tagClass == "public.mime-type") {
+        for (const auto &entry : kUtTypeTable) {
+            if (uti == entry.uti) {
+                return AllocRetainedGuestString(calls, entry.mime);
+            }
+        }
+        if (uti == "public.plain-text" || uti == "public.text") {
+            return AllocRetainedGuestString(calls, "text/plain");
+        }
+        if (uti == "public.data" || uti == "public.item") {
+            return AllocRetainedGuestString(calls, "application/octet-stream");
+        }
+        return nullptr;
+    }
+    if (tagClass == "public.filename-extension") {
+        for (const auto &entry : kUtTypeTable) {
+            if (uti == entry.uti) {
+                return AllocRetainedGuestString(calls, entry.ext);
+            }
+        }
+        return nullptr;
+    }
+    return nullptr;
+}
+
+uint8_t HookUTTypeConformsTo(void *inUTI, void *inConformsToUTI)
+{
+    GuestX18Guard guard;
+    if (!inUTI || !inConformsToUTI) return 0;
+    GuestSceneCalls calls;
+    std::string cur = UtLowerAscii(GuestStringToUtf8(calls, inUTI));
+    const std::string target = UtLowerAscii(GuestStringToUtf8(calls, inConformsToUTI));
+    if (cur.empty() || target.empty()) return 0;
+    for (int depth = 0; depth < 12; ++depth) {
+        if (cur == target) return 1;
+        if (target == "public.content" &&
+            (cur == "public.text" || cur == "public.image" ||
+             cur == "public.audiovisual-content" || cur == "com.adobe.pdf")) {
+            return 1;
+        }
+        const char *parent = ResolveUtParent(cur);
+        if (!parent) break;
+        cur = parent;
+    }
+    return 0;
+}
+
+uint8_t HookUTTypeEqual(void *inUTI1, void *inUTI2)
+{
+    GuestX18Guard guard;
+    if (!inUTI1 || !inUTI2) return 0;
+    GuestSceneCalls calls;
+    return UtLowerAscii(GuestStringToUtf8(calls, inUTI1)) ==
+        UtLowerAscii(GuestStringToUtf8(calls, inUTI2)) ? 1 : 0;
+}
+
+void *HookUTTypeCreateAllIdentifiersForTag(void *inTagClass, void *inTag, void *inConformingToUTI)
+{
+    GuestX18Guard guard;
+    GuestSceneCalls calls;
+    const std::string tagClass = UtLowerAscii(GuestStringToUtf8(calls, inTagClass));
+    const std::string tag = GuestStringToUtf8(calls, inTag);
+    const std::string conformingTo = GuestStringToUtf8(calls, inConformingToUTI);
+    const std::string uti = ResolvePreferredUtiForTag(tagClass, tag, conformingTo);
+    return AllocRetainedGuestSingleStringArray(calls, uti);
+}
+
+void *HookUTTypeCopyAllTagsWithClass(void *inUTI, void *inTagClass)
+{
+    GuestX18Guard guard;
+    void *tag = HookUTTypeCopyPreferredTagWithClass(inUTI, inTagClass);
+    if (!tag) return nullptr;
+    GuestSceneCalls calls;
+    void *arrCls = calls.getClass("NSArray");
+    void *arrObj = nullptr;
+    if (arrCls) {
+        if (void *allocArr = calls.callObject(arrCls, "alloc")) {
+            using InitObjsFn = void *(*)(void *, void *, void **, unsigned long);
+            if (void *imp = calls.lookup(allocArr, "initWithObjects:count:")) {
+                void *elems[1] = {tag};
+                SyncCurrentGuestX18();
+                arrObj = reinterpret_cast<InitObjsFn>(imp)(
+                    allocArr, calls.selector("initWithObjects:count:"), elems, 1);
+            }
+        }
+    }
+    calls.callObject(tag, "release");
+    return arrObj;
+}
+
+struct UtMachHeader64 {
+    uint32_t magic;
+    uint32_t cputype;
+    uint32_t cpusubtype;
+    uint32_t filetype;
+    uint32_t ncmds;
+    uint32_t sizeofcmds;
+    uint32_t flags;
+    uint32_t reserved;
+};
+struct UtLoadCommand { uint32_t cmd; uint32_t cmdsize; };
+struct UtSegmentCommand64 {
+    uint32_t cmd; uint32_t cmdsize; char segname[16];
+    uint64_t vmaddr; uint64_t vmsize; uint64_t fileoff; uint64_t filesize;
+    uint32_t maxprot; uint32_t initprot; uint32_t nsects; uint32_t flags;
+};
+struct UtSection64 {
+    char sectname[16]; char segname[16];
+    uint64_t addr; uint64_t size; uint32_t offset; uint32_t align;
+    uint32_t reloff; uint32_t nreloc; uint32_t flags;
+    uint32_t reserved1; uint32_t reserved2; uint32_t reserved3;
+};
+struct UtSymtabCommand {
+    uint32_t cmd; uint32_t cmdsize;
+    uint32_t symoff; uint32_t nsyms; uint32_t stroff; uint32_t strsize;
+};
+struct UtDysymtabCommand {
+    uint32_t cmd; uint32_t cmdsize;
+    uint32_t ilocalsym; uint32_t nlocalsym; uint32_t iextdefsym; uint32_t nextdefsym;
+    uint32_t iundefsym; uint32_t nundefsym; uint32_t tocoff; uint32_t ntoc;
+    uint32_t modtaboff; uint32_t nmodtab; uint32_t extrefsymoff; uint32_t nextrefsyms;
+    uint32_t indirectsymoff; uint32_t nindirectsyms; uint32_t extreloff; uint32_t nextrel;
+    uint32_t locreloff; uint32_t nlocrel;
+};
+struct UtNlist64 {
+    uint32_t n_strx; uint8_t n_type; uint8_t n_sect; uint16_t n_desc; uint64_t n_value;
+};
+
+struct UtTypeTarget {
+    const char *symName;
+    uint64_t resolvedAddr;
+    uint64_t replacement;
+};
+
+int PatchUtTypeGotInImage(uint64_t imageBase, const char *imageName,
+    const UtTypeTarget *targets, size_t targetCount)
+{
+    if (!imageBase) return 0;
+    const auto *hdr = reinterpret_cast<const UtMachHeader64 *>(imageBase);
+    if (hdr->magic != 0xfeedfacfU) return 0;
+    const uint8_t *cursor = reinterpret_cast<const uint8_t *>(hdr + 1);
+    int64_t slide = 0;
+    const UtSegmentCommand64 *linkeditSeg = nullptr;
+    const UtSymtabCommand *symtabCmd = nullptr;
+    const UtDysymtabCommand *dysymtabCmd = nullptr;
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        const auto *lc = reinterpret_cast<const UtLoadCommand *>(cursor);
+        if (lc->cmd == 0x19U) {
+            const auto *seg = reinterpret_cast<const UtSegmentCommand64 *>(cursor);
+            if (std::strncmp(seg->segname, "__TEXT", 6) == 0) {
+                slide = static_cast<int64_t>(imageBase) - static_cast<int64_t>(seg->vmaddr);
+            } else if (std::strncmp(seg->segname, "__LINKEDIT", 10) == 0) {
+                linkeditSeg = seg;
+            }
+        } else if (lc->cmd == 0x2U) {
+            symtabCmd = reinterpret_cast<const UtSymtabCommand *>(cursor);
+        } else if (lc->cmd == 0xbU) {
+            dysymtabCmd = reinterpret_cast<const UtDysymtabCommand *>(cursor);
+        }
+        cursor += lc->cmdsize;
+    }
+
+    const UtNlist64 *symtab = nullptr;
+    const char *strtab = nullptr;
+    const uint32_t *indirectSyms = nullptr;
+    uint32_t nsyms = 0;
+    uint32_t strsize = 0;
+    uint32_t nindirectsyms = 0;
+    if (linkeditSeg && symtabCmd && dysymtabCmd &&
+        linkeditSeg->vmsize > 0 && linkeditSeg->filesize > 0 &&
+        symtabCmd->symoff >= linkeditSeg->fileoff &&
+        symtabCmd->stroff >= linkeditSeg->fileoff &&
+        dysymtabCmd->indirectsymoff >= linkeditSeg->fileoff) {
+        const uint64_t linkeditEnd = linkeditSeg->fileoff + linkeditSeg->filesize;
+        const uint64_t symEnd = static_cast<uint64_t>(symtabCmd->symoff) +
+            static_cast<uint64_t>(symtabCmd->nsyms) * sizeof(UtNlist64);
+        const uint64_t strEnd = static_cast<uint64_t>(symtabCmd->stroff) +
+            static_cast<uint64_t>(symtabCmd->strsize);
+        const uint64_t indEnd = static_cast<uint64_t>(dysymtabCmd->indirectsymoff) +
+            static_cast<uint64_t>(dysymtabCmd->nindirectsyms) * sizeof(uint32_t);
+        if (symEnd <= linkeditEnd && strEnd <= linkeditEnd && indEnd <= linkeditEnd) {
+            const uint64_t linkeditBase =
+                static_cast<uint64_t>(static_cast<int64_t>(linkeditSeg->vmaddr) + slide) -
+                linkeditSeg->fileoff;
+            symtab = reinterpret_cast<const UtNlist64 *>(linkeditBase + symtabCmd->symoff);
+            strtab = reinterpret_cast<const char *>(linkeditBase + symtabCmd->stroff);
+            indirectSyms = reinterpret_cast<const uint32_t *>(linkeditBase + dysymtabCmd->indirectsymoff);
+            nsyms = symtabCmd->nsyms;
+            strsize = symtabCmd->strsize;
+            nindirectsyms = dysymtabCmd->nindirectsyms;
+        }
+    }
+
+    cursor = reinterpret_cast<const uint8_t *>(hdr + 1);
+    const size_t pageSize = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    int patched = 0;
+    for (uint32_t i = 0; i < hdr->ncmds; ++i) {
+        const auto *lc = reinterpret_cast<const UtLoadCommand *>(cursor);
+        if (lc->cmd == 0x19U) {
+            const auto *seg = reinterpret_cast<const UtSegmentCommand64 *>(cursor);
+            const auto *sects = reinterpret_cast<const UtSection64 *>(seg + 1);
+            for (uint32_t s = 0; s < seg->nsects; ++s) {
+                const uint32_t sectType = sects[s].flags & 0xffU;
+                const bool isIndirectSymSect = (sectType == 6U || sectType == 7U);
+                const bool isPtrSect = isIndirectSymSect ||
+                    std::strncmp(sects[s].sectname, "__got", 5) == 0 ||
+                    std::strncmp(sects[s].sectname, "__la_symbol_ptr", 15) == 0 ||
+                    std::strncmp(sects[s].sectname, "__auth_got", 10) == 0;
+                if (!isPtrSect || sects[s].size < 8) continue;
+                const uint64_t sectAddr = static_cast<uint64_t>(static_cast<int64_t>(sects[s].addr) + slide);
+                const size_t count = sects[s].size / sizeof(uint64_t);
+                auto *slots = reinterpret_cast<uint64_t *>(sectAddr);
+                for (size_t k = 0; k < count; ++k) {
+                    uint64_t replacement = 0;
+                    if (isIndirectSymSect && symtab && strtab && indirectSyms) {
+                        const uint64_t indIdx = static_cast<uint64_t>(sects[s].reserved1) + k;
+                        if (indIdx < nindirectsyms) {
+                            const uint32_t symIdx = indirectSyms[indIdx];
+                            if ((symIdx & 0xc0000000U) == 0 && symIdx < nsyms) {
+                                const uint32_t strx = symtab[symIdx].n_strx;
+                                if (strx < strsize) {
+                                    const char *symName = strtab + strx;
+                                    for (size_t t = 0; t < targetCount; ++t) {
+                                        if (std::strcmp(symName, targets[t].symName) == 0) {
+                                            replacement = targets[t].replacement;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!replacement) {
+                        const uint64_t stripped = hm_pac_strip_instruction(slots[k]);
+                        for (size_t t = 0; t < targetCount; ++t) {
+                            if (targets[t].resolvedAddr && stripped == targets[t].resolvedAddr) {
+                                replacement = targets[t].replacement;
+                                break;
+                            }
+                        }
+                    }
+                    if (!replacement) continue;
+                    const uintptr_t page = reinterpret_cast<uintptr_t>(&slots[k]) & ~(pageSize - 1);
+                    mprotect(reinterpret_cast<void *>(page), pageSize, PROT_READ | PROT_WRITE);
+                    slots[k] = replacement;
+                    ++patched;
+                }
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    if (patched > 0) {
+        OH_LOG_Print(LOG_APP, LOG_INFO, 0x484d, "HarmoniosKits",
+            "Patched %{public}d UTType GOT/lazy entries in %{public}s",
+            patched, imageName ? imageName : "unknown");
+    }
+    return patched;
+}
+
+bool InstallUtTypeHooks()
+{
+    using DlsymFn = void *(*)(void *, const char *);
+    using ImageCountFn = uint32_t (*)();
+    using ImageHeaderFn = const void *(*)(uint32_t);
+    using ImageNameFn = const char *(*)(uint32_t);
+
+    const auto dlsym = reinterpret_cast<DlsymFn>(GuestObjcRuntimeSymbol("_dlsym"));
+    if (!dlsym) return false;
+    auto *global = reinterpret_cast<void *>(static_cast<intptr_t>(-2));
+    auto resolve = [&](const char *sym) -> uint64_t {
+        SyncCurrentGuestX18();
+        void *p = dlsym(global, sym);
+        return p ? hm_pac_strip_instruction(reinterpret_cast<uint64_t>(p)) : 0;
+    };
+
+    const auto imageCount = reinterpret_cast<ImageCountFn>(
+        hm_pac_sign_pointer(resolve("_dyld_image_count"), 0, 0));
+    const auto imageHeader = reinterpret_cast<ImageHeaderFn>(
+        hm_pac_sign_pointer(resolve("_dyld_get_image_header"), 0, 0));
+    const auto imageName = reinterpret_cast<ImageNameFn>(
+        hm_pac_sign_pointer(resolve("_dyld_get_image_name"), 0, 0));
+    if (!imageCount || !imageHeader || !imageName) return false;
+
+    const UtTypeTarget targets[] = {
+        {"_UTTypeCreatePreferredIdentifierForTag", resolve("UTTypeCreatePreferredIdentifierForTag"),
+            reinterpret_cast<uint64_t>(&HookUTTypeCreatePreferredIdentifierForTag)},
+        {"_UTTypeCopyPreferredTagWithClass", resolve("UTTypeCopyPreferredTagWithClass"),
+            reinterpret_cast<uint64_t>(&HookUTTypeCopyPreferredTagWithClass)},
+        {"_UTTypeConformsTo", resolve("UTTypeConformsTo"),
+            reinterpret_cast<uint64_t>(&HookUTTypeConformsTo)},
+        {"_UTTypeEqual", resolve("UTTypeEqual"),
+            reinterpret_cast<uint64_t>(&HookUTTypeEqual)},
+        {"_UTTypeCreateAllIdentifiersForTag", resolve("UTTypeCreateAllIdentifiersForTag"),
+            reinterpret_cast<uint64_t>(&HookUTTypeCreateAllIdentifiersForTag)},
+        {"_UTTypeCopyAllTagsWithClass", resolve("UTTypeCopyAllTagsWithClass"),
+            reinterpret_cast<uint64_t>(&HookUTTypeCopyAllTagsWithClass)},
+    };
+
+    SyncCurrentGuestX18();
+    const uint32_t count = imageCount();
+    int totalPatched = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        SyncCurrentGuestX18();
+        const void *hdr = imageHeader(i);
+        const char *name = imageName(i);
+        if (!hdr || !name) continue;
+        if (std::strncmp(name, "/System/", 8) == 0 ||
+            std::strncmp(name, "/usr/lib/", 9) == 0) {
+            continue;
+        }
+        totalPatched += PatchUtTypeGotInImage(
+            reinterpret_cast<uint64_t>(hdr), name, targets, sizeof(targets) / sizeof(targets[0]));
+    }
+    (void)totalPatched;
+    return true;
+}
+
 } // namespace
 
 void ResetFoundationKit()
@@ -1200,6 +1760,12 @@ int InstallFoundationKit(GuestSceneCalls &calls)
             fg.origIdentifierForVendor = SwizzleInstanceMethod(calls, devCls, "identifierForVendor",
                 reinterpret_cast<void *>(HookUIDeviceIdentifierForVendor));
             fg.deviceIdInstalled = true;
+            ++installed;
+        }
+    }
+    if (!fg.utTypeInstalled) {
+        if (InstallUtTypeHooks()) {
+            fg.utTypeInstalled = true;
             ++installed;
         }
     }
