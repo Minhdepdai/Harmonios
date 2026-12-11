@@ -530,7 +530,10 @@ bool InstallGpuGlassSentinel(GuestSceneCalls &calls, void *layer, double radiusP
     desc.width = static_cast<float>(rectPx.size.width);
     desc.height = static_cast<float>(rectPx.size.height);
     desc.corner_radius = static_cast<float>(std::max(0.0, radiusPts) * scale);
-    desc.kind = kind;
+    // On GPUs without native Apple Liquid Glass (FramebufferFetch), use plain
+    // Frosted Glass (kind = 0) without synthetic refraction/dispersion/sheen.
+    (void)kind;
+    desc.kind = 0u;
     desc.dark_mode = darkMode ? 1u : 0u;
     desc.flags = flags;
     desc.tint_r = r;
