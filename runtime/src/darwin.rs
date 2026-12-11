@@ -239,6 +239,8 @@ pub struct Process {
     pub(crate) core_animation_reply_deliveries: AtomicU64,
     pub(crate) identity_ports: [(Syscall, IdentityPort); 3],
     pub(crate) ports: crate::mach::Space,
+    pub(crate) mach_hub: std::sync::Arc<crate::mach_hub::MachHub>,
+    pub(crate) vpm_inbox: std::sync::Arc<crate::mach_hub::ProcessInbox>,
     pub(crate) bootstrap_port: AtomicU32,
     pub(crate) notification_center_port: AtomicU32,
     pub(crate) backboard_hid_services_port: AtomicU32,
@@ -390,6 +392,15 @@ impl Process {
     }
 
     pub fn new(pid: u32, parent_pid: u32, thread_id: u64) -> Self {
+        Self::new_with_hub(pid, parent_pid, thread_id, crate::mach_hub::MachHub::global())
+    }
+
+    pub fn new_with_hub(
+        pid: u32,
+        parent_pid: u32,
+        thread_id: u64,
+        mach_hub: std::sync::Arc<crate::mach_hub::MachHub>,
+    ) -> Self {
         Self {
             pid,
             parent_pid,
@@ -427,6 +438,8 @@ impl Process {
                 (Syscall::HostSelf, IdentityPort::Host),
             ],
             ports: crate::mach::Space::default(),
+            mach_hub,
+            vpm_inbox: std::sync::Arc::new(crate::mach_hub::ProcessInbox::new()),
             bootstrap_port: AtomicU32::new(0),
             notification_center_port: AtomicU32::new(0),
             backboard_hid_services_port: AtomicU32::new(0),
@@ -2577,17 +2590,18 @@ impl Process {
             | Syscall::MachVmProtect => self.complete_unsupported(frame, syscall.raw()),
 
             // Additional Darwin BSD syscalls absorbed from XNU / iDroid kernel audit.
-            Syscall::KdebugTrace | Syscall::KdebugTrace64 | Syscall::KdebugTraceString => {
-                self.complete_bsd_ok(frame, 0)
-            }
+            Syscall::KdebugTrace
+            | Syscall::KdebugTrace64
+            | Syscall::KdebugTraceString
+            | Syscall::Iopolicysys => self.complete_bsd_ok(frame, 0),
             Syscall::Madvise => {
                 // Only advisory hints MADV_NORMAL(0)..MADV_FREE(5) are safe no-ops;
                 // MADV_FREE_REUSABLE(7)/REUSE(8)/CAN_REUSE(9)/ZERO(11) carry zeroing
-                // semantics that libsystem_malloc relies on, so keep them ENOSYS.
+                // semantics that libsystem_malloc relies on, so return ENOTSUP quietly.
                 if frame.arguments[2] <= 5 {
                     self.complete_bsd_ok(frame, 0)
                 } else {
-                    self.complete_unsupported(frame, syscall.raw())
+                    self.complete_bsd_errno(frame, Errno::Enotsup)
                 }
             }
             Syscall::KdebugTypefilter => self.complete_bsd_errno(frame, Errno::Einval),
@@ -2607,7 +2621,6 @@ impl Process {
             | Syscall::Setpgid
             | Syscall::Setpriority
             | Syscall::Getpriority
-            | Syscall::Iopolicysys
             | Syscall::ProcessPolicy
             | Syscall::MemorystatusControl
             | Syscall::Telemetry
@@ -2665,6 +2678,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        self.mach_hub.unregister_process(self.pid);
         if let Some(close) = self.close {
             self.files.drain(|fd| unsafe {
                 close(self.host_context, fd);
@@ -2675,7 +2689,51 @@ impl Drop for Process {
 
 #[no_mangle]
 pub extern "C" fn hm_process_create(pid: u32, parent_pid: u32, thread_id: u64) -> *mut Process {
-    Box::into_raw(Box::new(Process::new(pid, parent_pid, thread_id)))
+    let raw = Box::into_raw(Box::new(Process::new(pid, parent_pid, thread_id)));
+    unsafe {
+        (*raw).mach_hub.register_process(raw);
+    }
+    raw
+}
+
+pub type OnDemandDaemonSpawnFn = unsafe extern "C" fn(*const c_char) -> bool;
+pub type OnDemandExecSpawnFn = unsafe extern "C" fn(*const c_char) -> u64;
+
+/// Register a native C++ callback invoked when a virtual process looks up an
+/// on-demand Apple daemon service via `bootstrap_look_up` (e.g. `druid`,
+/// `chronod`, `pkd`, `lsd`).
+#[no_mangle]
+pub extern "C" fn hm_mach_hub_set_spawner(spawner: Option<OnDemandDaemonSpawnFn>) {
+    let hub = crate::mach_hub::MachHub::global();
+    match spawner {
+        Some(func) => {
+            hub.set_on_demand_spawner(Some(std::sync::Arc::new(move |name: &str| {
+                let Ok(cstr) = std::ffi::CString::new(name) else {
+                    return false;
+                };
+                unsafe { func(cstr.as_ptr()) }
+            })));
+        }
+        None => hub.set_on_demand_spawner(None),
+    }
+}
+
+/// Register a native C++ callback invoked by Darwin `posix_spawn` to start a
+/// registered virtual daemon or `.appex` extension inside this host PID.
+#[no_mangle]
+pub extern "C" fn hm_mach_hub_set_exec_spawner(spawner: Option<OnDemandExecSpawnFn>) {
+    let hub = crate::mach_hub::MachHub::global();
+    match spawner {
+        Some(func) => {
+            hub.set_exec_spawner(Some(std::sync::Arc::new(move |path: &str| {
+                let Ok(cstr) = std::ffi::CString::new(path) else {
+                    return 0;
+                };
+                unsafe { func(cstr.as_ptr()) }
+            })));
+        }
+        None => hub.set_exec_spawner(None),
+    }
 }
 
 /// # Safety

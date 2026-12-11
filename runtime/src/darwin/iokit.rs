@@ -4,6 +4,7 @@
 //! input device or dispatching synthetic hardware callbacks.
 use super::ipc::io_registry_service;
 use super::{Process, TrapFrame};
+use crate::mig::ids::{IOKitRoutine, IOReturn};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -232,13 +233,26 @@ fn status_reply(id: u32, local: u32, status: u32) -> [u8; 44] {
 fn empty_reply(id: u32, local: u32) -> [u8; 44] {
     // XNU's is_io_iterator_next returns kIOReturnNoDevice on exhaustion;
     // MIG encodes that as a simple error reply, without an object descriptor.
-    status_reply(id, local, 0xe00002c0)
+    status_reply(id, local, IOReturn::NoDevice.code())
 }
 
 pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
     let id = (a[4] >> 32) as u32;
-    if !matches!(id, 2862 | 2865 | 2866 | 2880 | 2881 | 2884 | 2816 | 2802 | 2806) {
+    if !matches!(
+        IOKitRoutine::from_raw(id),
+        Some(
+            IOKitRoutine::IteratorNext
+                | IOKitRoutine::RegistryCreateIterator
+                | IOKitRoutine::ServiceClose
+                | IOKitRoutine::ServiceOpenExtended
+                | IOKitRoutine::ConnectMethod
+                | IOKitRoutine::ConnectAsyncMethod
+                | IOKitRoutine::ServiceGetMatchingServiceBin
+                | IOKitRoutine::ServiceGetMatchingServicesBin
+                | IOKitRoutine::ServiceAddNotificationBin
+        )
+    ) {
         return None;
     }
     let remote = a[3] as u32;

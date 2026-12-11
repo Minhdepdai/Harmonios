@@ -1,9 +1,10 @@
 use crate::darwin::abi::{KernReturn, MachMsgReturn};
-use crate::darwin::{Process, TrapFrame};
+use crate::darwin::{DynamicThreadState, Process, TrapFrame};
+use crate::mig::decoder::PortDisposition;
 use crate::mig::encoder::MigEncoder;
 use crate::mig::ids::{
     MigSubsystemId, SchedulingPolicy, ThreadActRoutine, ThreadInfoFlavor, ThreadRunState,
-    ThreadStateFlavor,
+    ThreadSpecialPort, ThreadStateFlavor,
 };
 use crate::mig::message::{MachMessage, MigReply};
 use crate::mig::registry::MigSubsystem;
@@ -25,21 +26,31 @@ impl MigSubsystem for ThreadActSubsystem {
         frame: &TrapFrame,
         request: &MachMessage<'_>,
     ) -> Option<MigReply> {
-        if request.is_complex() {
+        let routine = ThreadActRoutine::from_raw(request.id)?;
+        let allows_complex = matches!(
+            routine,
+            ThreadActRoutine::SetSpecialPort
+                | ThreadActRoutine::SetExceptionPorts
+                | ThreadActRoutine::SwapExceptionPorts
+                | ThreadActRoutine::SetMachVoucher
+                | ThreadActRoutine::SwapMachVoucher
+                | ThreadActRoutine::Assign
+        );
+        if request.is_complex() && !allows_complex {
             return None;
         }
-        let routine = ThreadActRoutine::from_raw(request.id)?;
         let allows_known_thread_port = !matches!(routine, ThreadActRoutine::Terminate);
         if !process.thread_objects.contains(request.remote)
             && !(allows_known_thread_port && process.is_known_thread_port(request.remote))
         {
             return None;
         }
-        if (frame.arguments[6] as u32) < 36 {
+        let rcv_cap = frame.arguments[6] as u32;
+        if rcv_cap < 36 {
             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
         }
         match routine {
-            ThreadActRoutine::GetState => {
+            ThreadActRoutine::GetState | ThreadActRoutine::ActGetState => {
                 // thread_get_state: NDR (24..32), flavor (32), old_stateCnt (36).
                 if request.size != 40 || !request.has_ndr_at(24) {
                     return None;
@@ -58,7 +69,7 @@ impl MigSubsystem for ThreadActSubsystem {
                         if max_count >= ARM_THREAD_STATE64_COUNT =>
                     {
                         let reply_size = 40 + (ARM_THREAD_STATE64_COUNT as usize) * 4;
-                        if (frame.arguments[6] as u32) < reply_size as u32 {
+                        if rcv_cap < reply_size as u32 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
                         let mut buf = vec![0u8; reply_size];
@@ -75,7 +86,7 @@ impl MigSubsystem for ThreadActSubsystem {
                         if max_count >= ARM_UNIFIED_THREAD_STATE_COUNT =>
                     {
                         let reply_size = 40 + (ARM_UNIFIED_THREAD_STATE_COUNT as usize) * 4;
-                        if (frame.arguments[6] as u32) < reply_size as u32 {
+                        if rcv_cap < reply_size as u32 {
                             return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
                         }
                         let mut buf = vec![0u8; reply_size];
@@ -97,12 +108,75 @@ impl MigSubsystem for ThreadActSubsystem {
                     _ => Some(MigReply::kern_return(KernReturn::NotSupported)),
                 }
             }
-            ThreadActRoutine::Suspend | ThreadActRoutine::Resume => {
-                // Header-only (24 bytes).
+            ThreadActRoutine::SetState | ThreadActRoutine::ActSetState => {
+                // __Request__thread_set_state_t: NDR(24..32), flavor(32), new_stateCnt(36), new_state(40..).
+                if request.size < 40 || !request.has_ndr_at(24) {
+                    return None;
+                }
+                let flavor = ThreadStateFlavor::from_raw(request.word(32)?);
+                let count = request.word(36)? as usize;
+                if request.size != 40 + count * 4 {
+                    return None;
+                }
+                let raw_offset = match flavor {
+                    Some(ThreadStateFlavor::ArmThreadState64) if count == 68 => 40,
+                    Some(ThreadStateFlavor::ArmUnifiedThreadState) if count == 70 => 48,
+                    _ => return Some(MigReply::kern_return(KernReturn::NotSupported)),
+                };
+                let mut state = DynamicThreadState::default();
+                for (index, value) in state.x.iter_mut().enumerate() {
+                    *value = request.quad(raw_offset + index * 8)?;
+                }
+                state.fp = request.quad(raw_offset + 232)?;
+                state.lr = request.quad(raw_offset + 240)?;
+                state.sp = request.quad(raw_offset + 248)?;
+                state.pc = request.quad(raw_offset + 256)?;
+                state.cpsr = request.word(raw_offset + 264)?;
+                state.flags = request.word(raw_offset + 268)?;
+                if process.thread_objects.set_state_for_port(request.remote, state) {
+                    Some(MigReply::kern_return(KernReturn::Success))
+                } else {
+                    Some(MigReply::kern_return(KernReturn::Terminated))
+                }
+            }
+            ThreadActRoutine::Suspend
+            | ThreadActRoutine::Resume
+            | ThreadActRoutine::Abort
+            | ThreadActRoutine::AbortSafely
+            | ThreadActRoutine::DepressAbort => {
                 if request.size != 24 {
                     return None;
                 }
                 Some(MigReply::kern_return(KernReturn::Success))
+            }
+            ThreadActRoutine::GetSpecialPort => {
+                // __Request__thread_get_special_port_t (36B): NDR(24..32), which_port(32).
+                if request.size != 36 || !request.has_ndr_at(24) {
+                    return None;
+                }
+                let Some(which) = ThreadSpecialPort::from_raw(request.word(32)?) else {
+                    return Some(MigReply::kern_return(KernReturn::InvalidArgument));
+                };
+                if rcv_cap < 40 {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let _ = which;
+                if !process.ports.acquire_send(request.remote) {
+                    return Some(MigReply::msg_status(MachMsgReturn::SendInvalidDest));
+                }
+                let mut reply = [0u8; 72];
+                MigEncoder::write_word(&mut reply, 24, 1);
+                MigEncoder::write_port_descriptor(
+                    &mut reply,
+                    28,
+                    request.remote,
+                    PortDisposition::MoveSend,
+                );
+                Some(MigReply::Buffer {
+                    bytes: reply,
+                    size: 40,
+                    complex: true,
+                })
             }
             ThreadActRoutine::Info => {
                 // thread_info: NDR (24..32), flavor (32), thread_info_outCnt (36).
@@ -111,27 +185,111 @@ impl MigSubsystem for ThreadActSubsystem {
                 }
                 let flavor = ThreadInfoFlavor::from_raw(request.word(32)?);
                 let max_count = request.word(36)?;
-                if flavor == Some(ThreadInfoFlavor::Basic) && max_count >= 10 {
-                    // THREAD_BASIC_INFO (10 words): user_time(2), system_time(2),
-                    // cpu_usage, policy(POLICY_TIMESHARE), run_state(TH_STATE_RUNNING),
-                    // flags, suspend_count, sleep_time.
-                    const BASIC_WORDS: u32 = 10;
-                    const REPLY_SIZE: usize = 40 + (BASIC_WORDS as usize) * 4;
-                    if (frame.arguments[6] as u32) < REPLY_SIZE as u32 {
-                        return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                match flavor {
+                    Some(ThreadInfoFlavor::Basic) if max_count >= 10 => {
+                        const BASIC_WORDS: u32 = 10;
+                        const REPLY_SIZE: usize = 40 + (BASIC_WORDS as usize) * 4;
+                        if rcv_cap < REPLY_SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut buf = vec![0u8; REPLY_SIZE];
+                        MigEncoder::write_ndr(&mut buf, 24);
+                        MigEncoder::write_word(&mut buf, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut buf, 36, BASIC_WORDS);
+                        MigEncoder::write_word(&mut buf, 40 + 20, SchedulingPolicy::Timeshare.raw());
+                        MigEncoder::write_word(&mut buf, 40 + 24, ThreadRunState::Running.raw());
+                        Some(MigReply::LargeBuffer {
+                            bytes: buf,
+                            complex: false,
+                        })
                     }
-                    let mut buf = vec![0u8; REPLY_SIZE];
-                    MigEncoder::write_ndr(&mut buf, 24);
-                    MigEncoder::write_word(&mut buf, 32, KernReturn::Success.code());
-                    MigEncoder::write_word(&mut buf, 36, BASIC_WORDS);
-                    MigEncoder::write_word(&mut buf, 40 + 20, SchedulingPolicy::Timeshare.raw());
-                    MigEncoder::write_word(&mut buf, 40 + 24, ThreadRunState::Running.raw());
-                    return Some(MigReply::LargeBuffer {
-                        bytes: buf,
-                        complex: false,
-                    });
+                    Some(ThreadInfoFlavor::Identifier) if max_count >= 6 => {
+                        // thread_identifier_info_data_t: 6 words (thread_id u64, thread_handle u64, dispatch_qaddr u64)
+                        const ID_WORDS: u32 = 6;
+                        const REPLY_SIZE: usize = 40 + (ID_WORDS as usize) * 4;
+                        if rcv_cap < REPLY_SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let tid = process
+                            .thread_objects
+                            .thread_id_for_port(request.remote)
+                            .unwrap_or(process.thread_id);
+                        let mut buf = [0u8; 72];
+                        MigEncoder::write_ndr(&mut buf, 24);
+                        MigEncoder::write_word(&mut buf, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut buf, 36, ID_WORDS);
+                        MigEncoder::write_quad(&mut buf, 40, tid);
+                        MigEncoder::write_quad(&mut buf, 48, u64::from(request.remote));
+                        MigEncoder::write_quad(&mut buf, 56, 0);
+                        Some(MigReply::Buffer {
+                            bytes: buf,
+                            size: REPLY_SIZE,
+                            complex: false,
+                        })
+                    }
+                    Some(ThreadInfoFlavor::Extended) if max_count >= 28 => {
+                        // thread_extended_info_data_t: 28 words (112 bytes)
+                        const EXT_WORDS: u32 = 28;
+                        const REPLY_SIZE: usize = 40 + (EXT_WORDS as usize) * 4;
+                        if rcv_cap < REPLY_SIZE as u32 {
+                            return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                        }
+                        let mut buf = vec![0u8; REPLY_SIZE];
+                        MigEncoder::write_ndr(&mut buf, 24);
+                        MigEncoder::write_word(&mut buf, 32, KernReturn::Success.code());
+                        MigEncoder::write_word(&mut buf, 36, EXT_WORDS);
+                        MigEncoder::write_word(&mut buf, 40 + 20, SchedulingPolicy::Timeshare.raw());
+                        MigEncoder::write_word(&mut buf, 40 + 24, ThreadRunState::Running.raw());
+                        MigEncoder::write_word(&mut buf, 40 + 36, 31); // pth_curpri
+                        MigEncoder::write_word(&mut buf, 40 + 40, 31); // pth_priority
+                        MigEncoder::write_word(&mut buf, 40 + 44, 63); // pth_maxpriority
+                        Some(MigReply::LargeBuffer {
+                            bytes: buf,
+                            complex: false,
+                        })
+                    }
+                    _ => Some(MigReply::kern_return(KernReturn::NotSupported)),
                 }
-                Some(MigReply::kern_return(KernReturn::NotSupported))
+            }
+            ThreadActRoutine::SetExceptionPorts => {
+                if request.size != 60 || !request.is_complex() || !request.has_ndr_at(40) {
+                    return None;
+                }
+                Some(MigReply::kern_return(KernReturn::Success))
+            }
+            ThreadActRoutine::GetExceptionPorts => {
+                if request.size != 36 || request.is_complex() || !request.has_ndr_at(24) {
+                    return None;
+                }
+                const EMPTY_REPLY_SIZE: u32 = 424;
+                if rcv_cap < EMPTY_REPLY_SIZE {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
+                MigEncoder::write_word(&mut reply, 24, 32);
+                MigEncoder::write_ndr(&mut reply, 412);
+                MigEncoder::write_word(&mut reply, 420, 0);
+                Some(MigReply::LargeBuffer {
+                    bytes: reply,
+                    complex: true,
+                })
+            }
+            ThreadActRoutine::SwapExceptionPorts => {
+                if request.size != 60 || !request.is_complex() || !request.has_ndr_at(40) {
+                    return None;
+                }
+                const EMPTY_REPLY_SIZE: u32 = 424;
+                if rcv_cap < EMPTY_REPLY_SIZE {
+                    return Some(MigReply::msg_status(MachMsgReturn::RcvTooLarge));
+                }
+                let mut reply = vec![0u8; EMPTY_REPLY_SIZE as usize];
+                MigEncoder::write_word(&mut reply, 24, 32);
+                MigEncoder::write_ndr(&mut reply, 412);
+                MigEncoder::write_word(&mut reply, 420, 0);
+                Some(MigReply::LargeBuffer {
+                    bytes: reply,
+                    complex: true,
+                })
             }
             ThreadActRoutine::Policy => {
                 // Legacy thread_policy: NDR, policy, base count/data, set_limit.
@@ -161,8 +319,6 @@ impl MigSubsystem for ThreadActSubsystem {
                 {
                     return None;
                 }
-                // No native scheduling policy has been queried. Let the caller
-                // handle a real KERN_NOT_SUPPORTED; never invent a policy value.
                 Some(MigReply::kern_return(KernReturn::NotSupported))
             }
             ThreadActRoutine::Terminate => {
@@ -172,12 +328,11 @@ impl MigSubsystem for ThreadActSubsystem {
                 if !process.thread_objects.is_live(request.remote) {
                     return Some(MigReply::kern_return(KernReturn::Terminated));
                 }
-                // Only a registered live thread can be terminated. MOVE_SEND consumes
-                // one right while additional copied refs preserve the object lifetime.
                 Some(MigReply::success_scalar(
                     process.thread_objects.terminate(process, request.remote),
                 ))
             }
+            _ => Some(MigReply::kern_return(KernReturn::NotSupported)),
         }
     }
 }

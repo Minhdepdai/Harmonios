@@ -12,6 +12,8 @@ use crate::services::CfprefsdService;
 use crate::services::RunningBoardService;
 #[cfg(test)]
 use crate::xpc::Value;
+use crate::mig::ids::{MiscMachRoutine, NotifyRoutine};
+use crate::mig::{MachMessage, MigDecoder};
 use crate::xpc::{XpcDecoder, XpcEncoder, XpcReplyBuilder};
 use std::cell::UnsafeCell;
 use std::io::Write;
@@ -29,9 +31,14 @@ const RCV_LARGE: u64 = 0x4;
 const RCV_LARGE_IDENTITY: u64 = 0x8;
 const RCV_STACK: u64 = 0x2000;
 const GUEST_PAGE_SIZE: u64 = 0x4000;
-const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = 0x4000_00cf;
-const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = 0x4000_0388;
-const XPC_PIPE_REPLY: u32 = 0x2000_0000;
+const BOOTSTRAP_REGISTER_PIPE_REQUEST: u32 = MiscMachRoutine::BootstrapRegisterPipe.raw();
+const BOOTSTRAP_CHECK_IN_PIPE_REQUEST: u32 = MiscMachRoutine::BootstrapCheckInPipe.raw();
+const BOOTSTRAP_LOOKUP_PIPE_REQUEST: u32 = MiscMachRoutine::BootstrapLookupPipe.raw();
+const DOMAIN_LOOKUP_PIPE_REQUEST: u32 = MiscMachRoutine::DomainLookupPipe.raw();
+const DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST: u32 = MiscMachRoutine::DomainLookupEndpointPipe.raw();
+const DOMAIN_CHECK_IN_PIPE_REQUEST: u32 = MiscMachRoutine::DomainCheckInPipe.raw();
+const BOOTSTRAP_USER_SESSIONS_REQUEST: u32 = MiscMachRoutine::BootstrapUserSessions.raw();
+const XPC_PIPE_REPLY: u32 = MiscMachRoutine::XpcPipeReply.raw();
 const REPLY_CAPACITY: usize = 8;
 // QuartzCore's DisplayInfo MIG reply has a 1096-byte maximum body.
 const MACH_SERVICE_REPLY_CAPACITY: usize = 1096;
@@ -201,7 +208,7 @@ impl Drop for Claim<'_> {
 }
 
 impl State {
-    pub(super) fn notify(&self) {
+    pub(crate) fn notify(&self) {
         let mut epoch = self.epoch.lock().unwrap_or_else(|e| e.into_inner());
         *epoch = epoch.wrapping_add(1);
         self.ready.notify_all();
@@ -354,6 +361,29 @@ fn bootstrap_service_reply(
 }
 
 #[inline]
+fn bootstrap_checkin_reply(
+    bytes: &mut [u8; 512],
+    port: u32,
+    service_recv_port: u32,
+    request_pid: u32,
+    request_execcnt: u32,
+) -> usize {
+    XpcEncoder::build_bootstrap_checkin_reply(
+        bytes,
+        port,
+        service_recv_port,
+        request_pid,
+        request_execcnt,
+    )
+}
+
+fn xpc_routine_field(payload: &[u8]) -> Option<u64> {
+    let root = XpcDecoder::parse_root(payload)?;
+    let val = XpcDecoder::dictionary_get(root, b"routine")?;
+    XpcDecoder::integer(val)
+}
+
+#[inline]
 fn bootstrap_lookup_error(bytes: &mut [u8; 512], port: u32, process: &Process) -> usize {
     XpcEncoder::build_bootstrap_lookup_error(bytes, port, process.pid, process.thread_id as u32)
 }
@@ -371,7 +401,14 @@ fn unavailable_reply(bytes: &mut [u8; 512], port: u32) -> usize {
 }
 
 pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usize) -> Option<u32> {
-    if !(24..=4096).contains(&size) {
+    if !(24..=65536).contains(&size) {
+        return None;
+    }
+    // Cross-virtual-process Mach routing takes priority over local/mock dispatch.
+    if let Some(routed) = process.mach_hub.try_route_send(process, address, size, &[]) {
+        return Some(routed);
+    }
+    if size > 4096 {
         return None;
     }
     let read = process.copy_in?;
@@ -625,9 +662,62 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             return Some(0);
         }
         if let Some(name) = bootstrap_lookup_name(payload) {
-            let is_pipe_lookup = id == BOOTSTRAP_LOOKUP_PIPE_REQUEST && bootstrap_endpoint;
+            let is_pipe_msg = bootstrap_endpoint && (id & 0x4000_0000 != 0);
+            let routine = xpc_routine_field(payload);
+            let is_checkin = bootstrap_endpoint
+                && (id == BOOTSTRAP_CHECK_IN_PIPE_REQUEST
+                    || id == DOMAIN_CHECK_IN_PIPE_REQUEST
+                    || matches!(routine, Some(206 | 805)));
+            let is_pipe_lookup = (id == BOOTSTRAP_LOOKUP_PIPE_REQUEST
+                || id == DOMAIN_LOOKUP_PIPE_REQUEST
+                || id == DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST
+                || id == BOOTSTRAP_REGISTER_PIPE_REQUEST)
+                && bootstrap_endpoint;
             let name_str =
                 std::str::from_utf8(name.strip_suffix(b"\0").unwrap_or(name)).unwrap_or("");
+            if is_checkin {
+                console_line(
+                    process,
+                    format_args!(
+                        "VPM bootstrap check_in: pid={} id=0x{:x} routine={:?} service={}",
+                        process.pid, id, routine, name_str
+                    ),
+                );
+                match process.mach_hub.check_in_service(process, name_str) {
+                    Ok(recv_port) => {
+                        if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
+                            let length = bootstrap_checkin_reply(
+                                reply,
+                                reply_port,
+                                recv_port,
+                                process.pid,
+                                process.thread_id as u32,
+                            );
+                            if is_pipe_msg {
+                                put(reply, 20, XPC_PIPE_REPLY);
+                            }
+                            length
+                        }) {
+                            return Some(SEND_TIMED_OUT);
+                        }
+                    }
+                    Err(_) => {
+                        if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
+                            let length = bootstrap_lookup_error(reply, reply_port, process);
+                            if is_pipe_msg {
+                                put(reply, 20, XPC_PIPE_REPLY);
+                            }
+                            length
+                        }) {
+                            return Some(SEND_TIMED_OUT);
+                        }
+                    }
+                }
+                process.workqueue.machport_message_arrived(reply_port);
+                process.workqueue.dispatch_manager_message_arrived();
+                process.xpc.notify();
+                return Some(0);
+            }
             if let Some(console) = process.console {
                 let mut writer = FixedWriter::<128>::new();
                 let _ = writeln!(writer, "bootstrap lookup request: {}", name_str);
@@ -639,6 +729,40 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                         writer.as_bytes().len(),
                     );
                 }
+            }
+            // Prefer real checked-in virtual daemon services in MachHub before
+            // falling back to local Rust mock SystemServices.
+            if let Some(service_port) = process.mach_hub.lookup_service(process, name_str) {
+                let mut name_copy = [0u8; 128];
+                let nlen = name_str.len().min(name_copy.len());
+                name_copy[..nlen].copy_from_slice(&name_str.as_bytes()[..nlen]);
+                if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
+                    let length = bootstrap_service_reply(
+                        reply,
+                        reply_port,
+                        service_port,
+                        process.pid,
+                        process.thread_id as u32,
+                    );
+                    if is_pipe_lookup || is_pipe_msg {
+                        put(reply, 20, XPC_PIPE_REPLY);
+                    }
+                    length
+                }) {
+                    return Some(SEND_TIMED_OUT);
+                }
+                process.workqueue.machport_message_arrived(reply_port);
+                process.workqueue.dispatch_manager_message_arrived();
+                process.xpc.notify();
+                let logged_name = std::str::from_utf8(&name_copy[..nlen]).unwrap_or("");
+                console_line(
+                    process,
+                    format_args!(
+                        "VPM bootstrap lookup: pid={} service={} -> send_port=0x{:x}",
+                        process.pid, logged_name, service_port
+                    ),
+                );
+                return Some(0);
             }
             if !process.bootstrap_namespace.is_registered(name_str) {
                 if let Some(console) = process.console {
@@ -670,31 +794,9 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                 return Some(0);
             }
             let matched_service = process.bootstrap_namespace.get_service_by_name(name_str);
-            if matched_service.is_some()
-                && matched_service
-                    .as_ref()
-                    .and_then(|svc| svc.bootstrap_port(process))
-                    .is_none()
-            {
-                if let Some(console) = process.console {
-                    let mut writer = FixedWriter::<128>::new();
-                    let _ = writeln!(
-                        writer,
-                        "local XPC: {} lookup dropped (no bootstrap port)",
-                        name_str
-                    );
-                    unsafe {
-                        console(
-                            process.host_context,
-                            2,
-                            writer.as_bytes().as_ptr(),
-                            writer.as_bytes().len(),
-                        );
-                    }
-                }
-            }
             if let Some(service) = matched_service {
                 if let Some(service_port) = service.bootstrap_port(process) {
+                    let _ = process.ports.acquire_send(service_port);
                     if !buffers.push_reply(reply_port, ReplySender::Bootstrap, |reply| {
                         let length = bootstrap_service_reply(
                             reply,
@@ -703,7 +805,7 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                             process.pid,
                             process.thread_id as u32,
                         );
-                        if is_pipe_lookup {
+                        if is_pipe_lookup || is_pipe_msg {
                             put(reply, 20, XPC_PIPE_REPLY);
                         }
                         length
@@ -727,6 +829,22 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
                         }
                     }
                     return Some(0);
+                }
+                if let Some(console) = process.console {
+                    let mut writer = FixedWriter::<128>::new();
+                    let _ = writeln!(
+                        writer,
+                        "local XPC: {} lookup dropped (no bootstrap port)",
+                        name_str
+                    );
+                    unsafe {
+                        console(
+                            process.host_context,
+                            2,
+                            writer.as_bytes().as_ptr(),
+                            writer.as_bytes().len(),
+                        );
+                    }
                 }
             }
             return None;
@@ -773,20 +891,81 @@ pub(super) fn send(process: &Process, frame: &TrapFrame, address: u64, size: usi
             process.xpc.notify();
             return Some(0);
         }
-        if id != 0x4000_0000 && id != 207 || word(request, 0)? & 0x8000_ffff != 0x1513 {
+        let is_xpc_req_id = id == MiscMachRoutine::XpcMessage.raw()
+            || id == MiscMachRoutine::XpcConnectionRequest.raw()
+            || id == MiscMachRoutine::XpcPipeReply.raw()
+            || id == MiscMachRoutine::BootstrapLookUp.raw();
+        let bits = word(request, 0)?;
+        let remote_disp = bits & 0xff;
+        let local_disp = (bits >> 8) & 0xff;
+        let is_complex_req = bits & 0x8000_0000 != 0;
+        let valid_xpc_bits = matches!(remote_disp, 0x11 | 0x13 | 0x14)
+            && matches!(local_disp, 0x00 | 0x12 | 0x13 | 0x14 | 0x15);
+        if !is_xpc_req_id || !valid_xpc_bits {
+            if buffers.connections.contains(&remote_dest) {
+                console_line(
+                    process,
+                    format_args!(
+                        "VPM unmatched conn send: pid={} id=0x{:x} bits=0x{:x} size={} remote=0x{:x} reply=0x{:x}",
+                        process.pid, id, bits, size, remote_dest, reply_port
+                    ),
+                );
+            }
             return None;
         }
+        let xpc_payload: &[u8] = if !is_complex_req {
+            payload
+        } else {
+            let parsed_end = MachMessage::parse(request)
+                .and_then(|msg| MigDecoder::body_end_offset(&msg))
+                .filter(|&off| word(request, off) == Some(crate::xpc::XPC_MAGIC))
+                .and_then(|off| request.get(off..));
+            parsed_end.or_else(|| {
+                let mut off = 28usize;
+                let limit = request.len().min(28 + 16 * 16 + 16);
+                while off + 4 <= limit {
+                    if word(request, off) == Some(crate::xpc::XPC_MAGIC) {
+                        return request.get(off..);
+                    }
+                    off += 4;
+                }
+                None
+            })?
+        };
 
         for service in process.bootstrap_namespace.all_services() {
-            if service.can_handle_xpc(payload, remote_dest, process, &buffers.connections) {
+            if service.can_handle_xpc(xpc_payload, remote_dest, process, &buffers.connections) {
                 let mut temp_reply = [0u8; MACH_SERVICE_REPLY_CAPACITY];
                 let reply_len = service
-                    .handle_xpc(payload, reply_port, remote_dest, process, &mut temp_reply)
+                    .handle_xpc(xpc_payload, reply_port, remote_dest, process, &mut temp_reply)
                     .unwrap_or(0);
-                if !buffers.push_reply(reply_port, ReplySender::LocalProcess, |reply| {
-                    reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
-                    reply_len
-                }) {
+                if service.name() != "com.apple.cfprefsd.daemon" {
+                    console_line(
+                        process,
+                        format_args!(
+                            "[local-xpc] svc={} id=0x{:x} bits=0x{:x} remote=0x{:x} reply=0x{:x} len={} reply_id=0x{:x}",
+                            service.name(),
+                            id,
+                            bits,
+                            remote_dest,
+                            reply_port,
+                            reply_len,
+                            word(&temp_reply, 20).unwrap_or(0),
+                        ),
+                    );
+                }
+                if reply_len > temp_reply.len() {
+                    return Some(INVALID_DATA);
+                }
+                if !buffers.push_mach_reply(
+                    reply_port,
+                    ReplySender::LocalProcess,
+                    None,
+                    |reply| {
+                        reply[..reply_len].copy_from_slice(&temp_reply[..reply_len]);
+                        reply_len
+                    },
+                ) {
                     return Some(SEND_TIMED_OUT);
                 }
                 process.workqueue.machport_message_arrived(reply_port);
@@ -885,7 +1064,7 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
     let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
     let address = u64::from_le_bytes(event[40..48].try_into().unwrap());
     let capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
-    process
+    let local_delivered = process
         .xpc
         .with(|buffers| {
             let Some(index) = (0..buffers.local_message_count).find(|i| {
@@ -964,7 +1143,90 @@ pub(super) fn complete_machport_event(process: &Process, event: &mut [u8; 72]) -
             }
             true
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if local_delivered {
+        return true;
+    }
+    complete_vpm_machport_event(process, event)
+}
+
+fn complete_vpm_machport_event(process: &Process, event: &mut [u8; 72]) -> bool {
+    let ident = u64::from_le_bytes(event[0..8].try_into().unwrap()) as u32;
+    let options = u32::from_le_bytes(event[24..28].try_into().unwrap());
+    let address = u64::from_le_bytes(event[40..48].try_into().unwrap());
+    let capacity = u64::from_le_bytes(event[48..56].try_into().unwrap());
+
+    if options & 2 == 0 {
+        let Some((dest_port, _, _)) = process.vpm_inbox.peek_matching(&process.ports, ident) else {
+            return false;
+        };
+        event[32..40].copy_from_slice(&u64::from(dest_port).to_le_bytes());
+        return true;
+    }
+
+    let Some(mut msg) = process.vpm_inbox.pop_matching(&process.ports, ident) else {
+        return false;
+    };
+    let length = msg.bytes.len();
+    let aux_len = msg.auxiliary.len();
+    let trailer = requested_trailer(u64::from(options));
+    let mut result = RCV_TOO_LARGE;
+    let mut received = false;
+
+    if let Some(trailer) = trailer {
+        let needed = length + trailer + aux_len;
+        if address != 0 && capacity >= needed as u64 {
+            if let Some(write) = process.copy_out {
+                match deliver_vpm_message_bytes(process, write, address, &mut msg, trailer) {
+                    Ok(()) => {
+                        let aux_ok = aux_len == 0
+                            || unsafe {
+                                write(
+                                    process.host_context,
+                                    address + (length + trailer) as u64,
+                                    msg.auxiliary.as_ptr(),
+                                    aux_len,
+                                )
+                            } == 0;
+                        if aux_ok {
+                            result = 0;
+                            received = true;
+                        } else {
+                            result = RCV_INVALID_DATA;
+                        }
+                    }
+                    Err(err) => result = err,
+                }
+            } else {
+                result = RCV_INVALID_DATA;
+            }
+        }
+    } else {
+        result = RCV_INVALID_DATA;
+    }
+
+    let size = if received {
+        length + trailer.unwrap()
+    } else if result == RCV_TOO_LARGE {
+        length
+    } else {
+        0
+    };
+    let port = if result == RCV_TOO_LARGE && options & 8 != 0 {
+        msg.dest_port
+    } else {
+        0
+    };
+    if result == RCV_TOO_LARGE {
+        // Peek failed due to insufficient buffer: leave message at front for retry.
+        process.vpm_inbox.push_front(msg);
+    }
+    event[24..28].copy_from_slice(&result.to_le_bytes());
+    event[32..40].copy_from_slice(&u64::from(port).to_le_bytes());
+    event[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+    event[56..64].fill(0);
+    event[64..72].copy_from_slice(&(aux_len as u64).to_le_bytes());
+    true
 }
 
 /// Enqueue an ordinary send-only Mach message to a receive right owned by this
@@ -987,6 +1249,12 @@ pub(super) fn send_local_with_auxiliary(
     auxiliary: &[u8],
 ) -> u32 {
     if auxiliary.len() > 128 { return INVALID_DATA; }
+    if let Some(routed) = process
+        .mach_hub
+        .try_route_send(process, address, message_size, auxiliary)
+    {
+        return routed;
+    }
     let Some(read) = process.copy_in else {
         return INVALID_DATA;
     };
@@ -1088,7 +1356,7 @@ pub(super) fn send_local_with_auxiliary(
 
 /// Dropping a live send-once right delivers MACH_NOTIFY_SEND_ONCE. Merely
 /// clearing its name would lose a real notification on which clients can wait.
-pub(super) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
+pub(crate) fn drop_send_once(process: &Process, name: u32) -> Option<u32> {
     let target = process.ports.send_once_object(name)?;
     if !process.ports.has_receive(target) {
         return Some(if process.ports.discard_send_once(name) { 0 } else { 15 });
@@ -1355,6 +1623,19 @@ fn receive_local_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         // never serviced.
         message.bytes[12..16].copy_from_slice(&message.port.to_le_bytes());
         if layout.capacity < length + trailer {
+            if a[1] & RCV_LARGE != 0 && layout.capacity >= 8 {
+                if let Some(size_address) = layout.address.checked_add(4) {
+                    let bytes = (length as u32).to_le_bytes();
+                    let _ = unsafe { write(process.host_context, size_address, bytes.as_ptr(), 4) };
+                }
+                if a[1] & RCV_LARGE_IDENTITY != 0 && layout.capacity >= 16 {
+                    if let Some(port_address) = layout.address.checked_add(12) {
+                        let bytes = message.port.to_le_bytes();
+                        let _ =
+                            unsafe { write(process.host_context, port_address, bytes.as_ptr(), 4) };
+                    }
+                }
+            }
             return Some(RCV_TOO_LARGE);
         }
         encode_trailer(
@@ -1453,24 +1734,182 @@ fn receive_timer_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     Some(0)
 }
 
-pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, vector: bool) -> Option<u32> {
+fn encode_trailer_explicit(
+    bytes: &mut [u8],
+    length: usize,
+    trailer: usize,
+    uid: u32,
+    pid: u32,
+    tid: u32,
+) {
+    bytes[length..length + trailer].fill(0);
+    put(bytes, length + 4, trailer as u32);
+    if trailer >= 20 {
+        put(bytes, length + 12, uid);
+        put(bytes, length + 16, uid);
+        if trailer >= 52 {
+            for (field, value) in [u32::MAX, uid, uid, uid, uid, pid, 100, tid]
+                .into_iter()
+                .enumerate()
+            {
+                put(bytes, length + 20 + field * 4, value);
+            }
+        }
+    }
+}
+
+fn copy_out_of_line_sized(
+    process: &Process,
+    write: super::CopyOut,
+    bytes: &[u8],
+) -> Result<(u64, u64), u32> {
+    if bytes.is_empty() {
+        return Ok((0, 0));
+    }
+    let (Some(map), Some(deallocate)) = (process.vm_map, process.vm_deallocate) else {
+        return Err(RCV_BODY_VM_SPACE);
+    };
+    let page = GUEST_PAGE_SIZE;
+    let alloc_size = ((bytes.len() as u64) + page - 1) & !(page - 1);
+    let mut address = 0;
+    if unsafe { map(process.host_context, &mut address, alloc_size, page - 1, 1, 3) } != 0 {
+        return Err(RCV_BODY_VM_SPACE);
+    }
+    if unsafe { write(process.host_context, address, bytes.as_ptr(), bytes.len()) } != 0 {
+        unsafe { deallocate(process.host_context, address, alloc_size) };
+        return Err(RCV_INVALID_DATA);
+    }
+    Ok((address, alloc_size))
+}
+
+fn deliver_vpm_message_bytes(
+    process: &Process,
+    write: super::CopyOut,
+    dest_address: u64,
+    msg: &mut crate::mach_hub::DeliveredMessage,
+    trailer: usize,
+) -> Result<(), u32> {
+    let mut mappings: Vec<(usize, u64, u64)> = Vec::new();
+    for seg in &msg.ool_segments {
+        match copy_out_of_line_sized(process, write, &seg.data) {
+            Ok((addr, alloc_size)) => {
+                let off = seg.descriptor_address_offset;
+                if off + 8 <= msg.bytes.len() {
+                    msg.bytes[off..off + 8].copy_from_slice(&addr.to_le_bytes());
+                }
+                if alloc_size > 0 {
+                    mappings.push((off, addr, alloc_size));
+                }
+            }
+            Err(err) => {
+                if let Some(deallocate) = process.vm_deallocate {
+                    for (_, addr, alloc_size) in mappings {
+                        unsafe { deallocate(process.host_context, addr, alloc_size) };
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    let body_len = msg.bytes.len();
+    let mut out = vec![0u8; body_len + trailer];
+    out[..body_len].copy_from_slice(&msg.bytes);
+    encode_trailer_explicit(
+        &mut out,
+        body_len,
+        trailer,
+        msg.sender_uid,
+        msg.sender_pid,
+        msg.sender_tid,
+    );
+    if unsafe { write(process.host_context, dest_address, out.as_ptr(), out.len()) } != 0 {
+        if let Some(deallocate) = process.vm_deallocate {
+            for (_, addr, alloc_size) in mappings {
+                unsafe { deallocate(process.host_context, addr, alloc_size) };
+            }
+        }
+        return Err(RCV_INVALID_DATA);
+    }
+    Ok(())
+}
+
+fn receive_vpm_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
+    let a = frame.arguments;
+    let port = (a[5] >> 32) as u32;
+    if !process.ports.has_receive(port) && !process.ports.has_port_set(port) {
+        return None;
+    }
+    let layout = local_receive_layout(process, frame)?;
+    if layout.address == 0 {
+        return None;
+    }
+    let trailer = requested_trailer(a[1])?;
+    let write = process.copy_out?;
+    let mut msg = process.vpm_inbox.pop_matching(&process.ports, port)?;
+    let length = msg.bytes.len();
+    if layout.capacity < length + trailer {
+        let dest_port = msg.dest_port;
+        process.vpm_inbox.push_front(msg);
+        if a[1] & RCV_LARGE != 0 && a[1] & RCV_STACK == 0 && layout.capacity >= 16 {
+            if let Some(size_addr) = layout.address.checked_add(4) {
+                let bytes = (length as u32).to_le_bytes();
+                let _ = unsafe { write(process.host_context, size_addr, bytes.as_ptr(), 4) };
+            }
+            if a[1] & RCV_LARGE_IDENTITY != 0 {
+                if let Some(port_addr) = layout.address.checked_add(12) {
+                    let bytes = dest_port.to_le_bytes();
+                    let _ = unsafe { write(process.host_context, port_addr, bytes.as_ptr(), 4) };
+                }
+            }
+        }
+        return Some(RCV_TOO_LARGE);
+    }
+    if let Err(err) = deliver_vpm_message_bytes(process, write, layout.address, &mut msg, trailer) {
+        return Some(err);
+    }
+    let empty_aux = [0u8; 8];
+    let aux = if msg.auxiliary.is_empty() {
+        &empty_aux[..]
+    } else {
+        msg.auxiliary.as_slice()
+    };
+    if layout.auxiliary_address != 0
+        && layout.auxiliary_capacity >= aux.len()
+        && unsafe {
+            write(
+                process.host_context,
+                layout.auxiliary_address,
+                aux.as_ptr(),
+                aux.len(),
+            )
+        } != 0
+    {
+        return Some(RCV_INVALID_DATA);
+    }
+    Some(0)
+}
+
+pub(super) fn receive_ready(process: &Process, frame: &TrapFrame, _vector: bool) -> Option<u32> {
     let receiver = (frame.arguments[5] >> 32) as u32;
-    let start = process.ports.receive_cursor(receiver) % 4;
+    let start = process.ports.receive_cursor(receiver) % 5;
     // A busy scene source must not cancel a due gesture timer before it can
-    // run. Likewise animation timers must not starve main-queue messages.
+    // run. Likewise animation timers must not starve main-queue or cross-VPM messages.
     // Rotate only after real successful delivery; failed copyout leaves both
     // the queued event and its scheduling position intact.
-    for offset in 0..4 {
-        let source = (start + offset) % 4;
+    for offset in 0..5 {
+        let source = (start + offset) % 5;
         let result = match source {
             0 => receive_scene_once(process, frame),
             1 => receive_timer_once(process, frame),
-            2 if !vector => receive_once(process, frame),
+            2 => receive_once(process, frame),
             3 => receive_local_once(process, frame),
+            4 => receive_vpm_once(process, frame),
             _ => None,
         };
         if let Some(result) = result {
-            if result == 0 { process.ports.set_receive_cursor(receiver, (source + 1) % 4); }
+            if result == 0 {
+                process.ports.set_receive_cursor(receiver, (source + 1) % 5);
+            }
             return Some(result);
         }
     }
@@ -1515,17 +1954,35 @@ pub(super) fn receive(process: &Process, frame: &TrapFrame) -> Option<u32> {
         }
         // Synchronous XPC/MIG waits (e.g. NSXPCConnection -> MobileGestalt) block
         // on a single private reply port, never a RunLoop port set or scene port.
-        // If no peer replies within 500ms, report MACH_RCV_PORT_DIED (0x10004006)
-        // so libdispatch's _dispatch_mach_send_and_wait_for_reply cleans up the
-        // reply port instead of deadlocking the guest main thread forever.
+        // If no peer replies within 500ms, deliver a real XNU MACH_NOTIFY_SEND_ONCE
+        // (msgh_id = 71) from the kernel so libdispatch / MIG unwind cleanly with
+        // MIG_SERVER_DIED / XPC_ERROR_CONNECTION_INTERRUPTED instead of trapping
+        // with "Reply received on unexpected port" on MACH_RCV_PORT_DIED.
         if !is_port_set && !is_scene_port && started.elapsed() >= Duration::from_millis(500) {
             console_line(
                 process,
                 format_args!(
-                    "XpcReceive reply timeout port=0x{port:x} elapsedMs={}",
+                    "XpcReceive reply timeout pid={} port=0x{port:x} elapsedMs={} -> MACH_NOTIFY_SEND_ONCE",
+                    process.pid,
                     started.elapsed().as_millis()
                 ),
             );
+            let queued = process.xpc.with(|buffers| {
+                buffers.push_reply(port, ReplySender::Kernel, |reply| {
+                    put(reply, 0, 0x1200); // MACH_MSGH_BITS(0, MACH_MSG_TYPE_PORT_SEND_ONCE)
+                    put(reply, 4, 24);
+                    put(reply, 8, 0);
+                    put(reply, 12, port);
+                    put(reply, 16, 0);
+                    put(reply, 20, NotifyRoutine::SendOnce.raw()); // MACH_NOTIFY_SEND_ONCE
+                    24
+                })
+            });
+            if queued == Some(true) {
+                if let Some(res) = receive_ready(process, frame, vector) {
+                    return Some(res);
+                }
+            }
             return Some(0x1000_4006);
         }
         let epoch = process.xpc.epoch.lock().unwrap_or_else(|e| e.into_inner());
@@ -1584,21 +2041,42 @@ fn copy_out_of_line(process: &Process, write: super::CopyOut, bytes: &[u8]) -> R
 
 fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let a = frame.arguments;
-    if a[1] & 3 != 2 || a[1] & 0x1_0000_0000 != 0 {
+    if a[1] & 3 != 2 {
+        return None;
+    }
+    let vector = a[1] & 0x1_0000_0000 != 0;
+    let layout = local_receive_layout(process, frame)?;
+    if vector && layout.address == 0 {
         return None;
     }
     let port = (a[5] >> 32) as u32;
+    let port_set = process.ports.has_port_set(port);
     let write = process.copy_out?;
     process.xpc.with(|buffers| {
-        let index = (0..buffers.reply_count).find(|index| buffers.replies[*index].port == port)?;
+        let index = (0..buffers.reply_count).find(|index| {
+            let member = buffers.replies[*index].port;
+            member == port || (port_set && process.ports.port_set_contains(port, member))
+        })?;
         let trailer = requested_trailer(a[1])?;
         let length = buffers.replies[index].length;
-        let capacity = a[6] as u32 as usize;
+        let reply_port = buffers.replies[index].port;
+        let capacity = layout.capacity;
         if capacity < length + trailer {
+            console_line(
+                process,
+                format_args!(
+                    "XpcReceive RCV_TOO_LARGE pid={} port=0x{:x} cap={} need={} opt=0x{:x}",
+                    process.pid,
+                    reply_port,
+                    capacity,
+                    length + trailer,
+                    a[1]
+                ),
+            );
             // XNU leaves the message queued with MACH_RCV_LARGE and writes
             // only the message size, excluding the requested trailer.
             if a[1] & RCV_LARGE != 0 && a[1] & RCV_STACK == 0 && capacity >= 16 {
-                let Some(size_address) = a[0].checked_add(4) else {
+                let Some(size_address) = layout.address.checked_add(4) else {
                     return Some(RCV_INVALID_DATA);
                 };
                 let bytes = (length as u32).to_le_bytes();
@@ -1606,11 +2084,12 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
                     return Some(RCV_INVALID_DATA);
                 }
                 if a[1] & RCV_LARGE_IDENTITY != 0 {
-                    let Some(port_address) = a[0].checked_add(12) else {
+                    let Some(port_address) = layout.address.checked_add(12) else {
                         return Some(RCV_INVALID_DATA);
                     };
-                    let bytes = port.to_le_bytes();
-                    if unsafe { write(process.host_context, port_address, bytes.as_ptr(), 4) } != 0 {
+                    let bytes = reply_port.to_le_bytes();
+                    if unsafe { write(process.host_context, port_address, bytes.as_ptr(), 4) } != 0
+                    {
                         return Some(RCV_INVALID_DATA);
                     }
                 }
@@ -1647,7 +2126,40 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
             }
         }
         encode_trailer(process, &mut reply.bytes, length, trailer, reply.sender);
-        if unsafe { write(process.host_context, a[0], reply.bytes.as_ptr(), length + trailer) } != 0 {
+        if unsafe {
+            write(
+                process.host_context,
+                layout.address,
+                reply.bytes.as_ptr(),
+                length + trailer,
+            )
+        } != 0
+        {
+            if let Some(deallocate) = process.vm_deallocate {
+                for (field, address) in mappings[..mapping_count].iter().flatten() {
+                    unsafe {
+                        deallocate(process.host_context, *address, GUEST_PAGE_SIZE);
+                    }
+                    reply.bytes[*field..*field + 8].fill(0);
+                }
+            }
+            return Some(RCV_INVALID_DATA);
+        }
+        // Vectored mach_msg2 callers supply an auxiliary receive vector (e.g.
+        // libxpc _xpc_pipe_mach_msg). Write the 8-byte empty auxiliary header
+        // when space is provided, matching XNU and receive_local_once.
+        let empty_auxiliary = [0u8; 8];
+        if layout.auxiliary_address != 0
+            && layout.auxiliary_capacity >= empty_auxiliary.len()
+            && unsafe {
+                write(
+                    process.host_context,
+                    layout.auxiliary_address,
+                    empty_auxiliary.as_ptr(),
+                    empty_auxiliary.len(),
+                )
+            } != 0
+        {
             if let Some(deallocate) = process.vm_deallocate {
                 for (field, address) in mappings[..mapping_count].iter().flatten() {
                     unsafe {
@@ -1661,7 +2173,9 @@ fn receive_once(process: &Process, frame: &TrapFrame) -> Option<u32> {
         if matches!(reply.sender, ReplySender::LocalProcess)
             && word(&reply.bytes, 20) == Some(0x9d8c)
         {
-            process.core_animation_reply_deliveries.fetch_add(1, Ordering::AcqRel);
+            process
+                .core_animation_reply_deliveries
+                .fetch_add(1, Ordering::AcqRel);
         }
         buffers.remove_reply(index);
         Some(0)
@@ -1898,7 +2412,9 @@ mod tests {
             arguments: [4096, 0x0700_420e, 0, 0, 0, u64::from(reply_port) << 32, 512, 0],
             ..Default::default()
         };
-        assert_eq!(receive(&process, &frame), Some(0x1000_4006));
+        assert_eq!(receive(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 4096 + 20), Some(71)); // MACH_NOTIFY_SEND_ONCE
+        assert_eq!(word(&memory, 4096 + 12), Some(reply_port));
     }
 
     #[test]
@@ -2880,5 +3396,92 @@ mod tests {
             integer(dictionary_get(root, b"__RBSXPCError__").unwrap()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn vectored_mach_msg2_delivers_queued_xpc_bootstrap_reply_and_handles_rcv_too_large() {
+        let mut process = Process::new(42, 1, 99);
+        let mut memory = [0u8; 8192];
+        process.copy_in = Some(read);
+        process.copy_out = Some(write);
+        process.host_context = memory.as_mut_ptr().cast();
+
+        let bootstrap = super::super::ipc::bootstrap_service(&process).unwrap();
+        let reply_port = process.ports.construct(0x10).unwrap();
+
+        let mut payload = [0x4058_5043u32.to_le_bytes(), 5u32.to_le_bytes()].concat();
+        payload.extend(dict(&[
+            ("handle", number(0)),
+            ("flags", number(0)),
+            ("name", text("com.apple.containermanagerd.system")),
+            ("type", number(7)),
+            ("lookup-handle", number(0)),
+        ]));
+        let send_size = 24 + payload.len();
+        assert_eq!(send_size, 0xb8);
+
+        let msg_addr = 1024usize;
+        let aux_addr = 2048usize;
+        let vec_addr = 256usize;
+        put(&mut memory[msg_addr..], 0, 0x1513);
+        put(&mut memory[msg_addr..], 4, send_size as u32);
+        put(&mut memory[msg_addr..], 8, bootstrap);
+        put(&mut memory[msg_addr..], 12, reply_port);
+        put(&mut memory[msg_addr..], 16, 0);
+        put(&mut memory[msg_addr..], 20, DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST);
+        memory[msg_addr + 24..msg_addr + send_size].copy_from_slice(&payload);
+
+        // Auxiliary send vector (40-byte opaque activity header).
+        put(&mut memory[aux_addr..], 0, 0x28);
+        put(&mut memory[aux_addr..], 4, 0);
+        memory[aux_addr + 8..aux_addr + 0x28].fill(0xaa);
+
+        // First test RCV_TOO_LARGE on a too-small vectored receive buffer, then retry.
+        memory[vec_addr..vec_addr + 8].copy_from_slice(&(msg_addr as u64).to_le_bytes());
+        memory[vec_addr + 8..vec_addr + 16].copy_from_slice(&0u64.to_le_bytes());
+        put(&mut memory[vec_addr..], 16, send_size as u32);
+        put(&mut memory[vec_addr..], 20, 64); // smaller than 116 + 68 = 184
+        memory[vec_addr + 24..vec_addr + 32].copy_from_slice(&(aux_addr as u64).to_le_bytes());
+        memory[vec_addr + 32..vec_addr + 40].copy_from_slice(&0u64.to_le_bytes());
+        put(&mut memory[vec_addr..], 40, 0x28);
+        put(&mut memory[vec_addr..], 44, 0x80);
+
+        let frame = TrapFrame {
+            number: -47,
+            arguments: [
+                vec_addr as u64,
+                0x5_0000_0003 | RCV_LARGE | (7 << 24),
+                (2u64 << 32) | 0x1513,
+                (u64::from(reply_port) << 32) | u64::from(bootstrap),
+                u64::from(DOMAIN_LOOKUP_ENDPOINT_PIPE_REQUEST) << 32,
+                u64::from(reply_port) << 32,
+                0,
+                0,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(super::super::ipc::message2(&process, &frame), Some(RCV_TOO_LARGE));
+        assert_eq!(word(&memory[msg_addr..], 4), Some(116));
+
+        // Retry receive-only with vectors[0].rcv_size = 0xb8 (116 + 68).
+        put(&mut memory[vec_addr..], 20, 0xb8);
+        let mut retry = frame;
+        retry.arguments[1] &= !1; // clear MACH_SEND_MSG
+        assert_eq!(super::super::ipc::message2(&process, &retry), Some(0));
+        assert_eq!(word(&memory[msg_addr..], 0), Some(0x8000_1200));
+        assert_eq!(word(&memory[msg_addr..], 4), Some(116));
+        assert_eq!(word(&memory[msg_addr..], 12), Some(reply_port));
+        assert_eq!(word(&memory[msg_addr..], 20), Some(XPC_PIPE_REPLY));
+        let service_port = word(&memory[msg_addr..], 28).unwrap();
+        assert!(service_port != 0 && process.ports.has_send(service_port));
+        // Empty 8-byte auxiliary EOF header written to vectors[1].
+        assert_eq!(&memory[aux_addr..aux_addr + 8], &[0u8; 8]);
+        // No stale reply remains queued on reply_port for a subsequent scalar receive.
+        let scalar_check = TrapFrame {
+            number: -47,
+            arguments: [4096, 2 | (7 << 24), 0, 0, 0, u64::from(reply_port) << 32, 512, 0],
+            ..Default::default()
+        };
+        assert_eq!(receive_once(&process, &scalar_check), None);
     }
 }

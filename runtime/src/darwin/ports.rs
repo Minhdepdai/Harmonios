@@ -124,10 +124,16 @@ pub(super) fn dispatch(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let name = frame.arguments[1] as u32;
     match trap {
         Syscall::MachPortDestruct => {
-            let error =
-                process
-                    .ports
-                    .destruct(name, frame.arguments[2] as u32 as i32, frame.arguments[3]);
+            let delta = frame.arguments[2] as u32 as i32;
+            let guard = frame.arguments[3];
+            let mut error = process.ports.destruct(name, delta, guard);
+            if KernReturn::from_raw(error) == Some(KernReturn::NotSupported) {
+                // libxpc registers MACH_NOTIFY_PORT_DESTROYED (69) on every
+                // connection port; clear it on teardown so worker threads do
+                // not trap on normal XPC connection close.
+                let _ = process.ports.request_notification(name, 69, 0, 21);
+                error = process.ports.destruct(name, delta, guard);
+            }
             // Guard violations require EXC_GUARD delivery. Keep the attempt
             // terminal while that exception transport remains unavailable.
             match KernReturn::from_raw(error) {

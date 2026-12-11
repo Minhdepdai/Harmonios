@@ -301,7 +301,7 @@ impl State {
         self.pending.store(true, Ordering::Release);
     }
 
-    pub(super) fn dispatch_manager_message_arrived(&self) {
+    pub(crate) fn dispatch_manager_message_arrived(&self) {
         if self.present.load(Ordering::Acquire) && self.enabled.load(Ordering::Acquire) {
             self.signal_manager();
         }
@@ -557,7 +557,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn machport_message_arrived(&self, port: u32) {
+    pub(crate) fn machport_message_arrived(&self, port: u32) {
         for registration in &self.machports {
             if registration.workloop.load(Ordering::Acquire) != 0
                 && registration.ident.load(Ordering::Acquire) == port as u64
@@ -583,8 +583,11 @@ impl State {
             let workloop = registration.workloop.load(Ordering::Acquire);
             if workloop != 0
                 && registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) == 0
-                && registration.ready.load(Ordering::Acquire)
                 && !self.machport_leased(workloop)
+                && (registration.ready.load(Ordering::Acquire)
+                    || process
+                        .vpm_inbox
+                        .has_pending_for(&process.ports, registration.ident.load(Ordering::Acquire) as u32))
             {
                 return workloop;
             }
@@ -621,9 +624,12 @@ impl State {
             return false;
         }
         for registration in &self.machports {
+            let ident = registration.ident.load(Ordering::Acquire) as u32;
+            let was_ready = registration.ready.swap(false, Ordering::AcqRel);
+            let has_vpm = ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident);
             if registration.workloop.load(Ordering::Acquire) != workloop
                 || registration.flags.load(Ordering::Acquire) & u32::from(EV_DISABLE) != 0
-                || !registration.ready.swap(false, Ordering::AcqRel)
+                || (!was_ready && !has_vpm)
             {
                 continue;
             }
@@ -636,6 +642,9 @@ impl State {
             bytes[10..12].copy_from_slice(&flags.to_le_bytes());
             if !super::xpc::complete_machport_event(process, &mut bytes) {
                 continue;
+            }
+            if ident != 0 && process.vpm_inbox.has_pending_for(&process.ports, ident) {
+                registration.ready.store(true, Ordering::Release);
             }
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
             self.machport_leases[lease].store(workloop, Ordering::Release);

@@ -251,6 +251,194 @@ impl Space {
             .then(|| self.guards[index].load(Ordering::Acquire))
     }
 
+    pub fn swap_guard(&self, name: u32, old_guard: u64, new_guard: u64) -> u32 {
+        if let Err(error) = self.port_type(name) {
+            return error;
+        }
+        if !self.has_receive(name) {
+            return KernReturn::InvalidRight.code();
+        }
+        let index = (name >> 8) as usize - 1;
+        let slot = &self.slots[index];
+        if slot.load(Ordering::Acquire) & GUARDED == 0
+            || self.guards[index].load(Ordering::Acquire) != old_guard
+        {
+            return KernReturn::InvalidArgument.code();
+        }
+        self.guards[index].store(new_guard, Ordering::Release);
+        KernReturn::Success.code()
+    }
+
+    pub(crate) fn get_refs(
+        &self,
+        name: u32,
+        right: crate::darwin::abi::MachPortRight,
+    ) -> Result<u32, u32> {
+        if name == 0 {
+            return Err(KernReturn::InvalidName.code());
+        }
+        if name == u32::MAX {
+            return Ok(u32::from(right == crate::darwin::abi::MachPortRight::DeadName));
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let value = self
+            .slots
+            .get(index)
+            .ok_or(KernReturn::InvalidName.code())?
+            .load(Ordering::Acquire);
+        if value == 0 || value & 255 != u64::from(name & 255) {
+            return Err(KernReturn::InvalidName.code());
+        }
+        if value == u64::from(name & 255) {
+            let target = self.send_once_targets[index].load(Ordering::Acquire);
+            if target != 0 {
+                let alive = self.has_receive(target);
+                return Ok(match right {
+                    crate::darwin::abi::MachPortRight::SendOnce if alive => 1,
+                    crate::darwin::abi::MachPortRight::DeadName if !alive => 1,
+                    _ => 0,
+                });
+            }
+            return Err(KernReturn::InvalidName.code());
+        }
+        Ok(match right {
+            crate::darwin::abi::MachPortRight::Send => {
+                if value & DEAD_NAME != 0 {
+                    0
+                } else {
+                    (value >> 16) as u32
+                }
+            }
+            crate::darwin::abi::MachPortRight::Receive => u32::from(value & RECEIVE != 0),
+            crate::darwin::abi::MachPortRight::SendOnce => 0,
+            crate::darwin::abi::MachPortRight::PortSet => u32::from(value & PORT_SET != 0),
+            crate::darwin::abi::MachPortRight::DeadName => {
+                if value & DEAD_NAME != 0 {
+                    (value >> 16) as u32
+                } else {
+                    0
+                }
+            }
+        })
+    }
+
+    pub fn modify_dead_name_refs(&self, name: u32, delta: i32) -> u32 {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return KernReturn::InvalidName.code();
+        };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == 0 || old & 255 != u64::from(name & 255) {
+                return KernReturn::InvalidName.code();
+            }
+            if old & DEAD_NAME == 0 {
+                return KernReturn::InvalidRight.code();
+            }
+            let refs = (old >> 16) as i64;
+            let next = refs + i64::from(delta);
+            if next < 0 {
+                return KernReturn::InvalidValue.code();
+            }
+            if next > u32::MAX as i64 {
+                return KernReturn::UrefsOverflow.code();
+            }
+            let value = if next == 0 {
+                0
+            } else {
+                (old & 65535) | ((next as u64) << 16)
+            };
+            match slot.compare_exchange_weak(old, value, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return KernReturn::Success.code(),
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    /// Destroy all rights associated with `name` (`mach_port_destroy`).
+    pub fn destroy_name(&self, name: u32) -> u32 {
+        if name == 0 || name == u32::MAX {
+            return KernReturn::Success.code();
+        }
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return KernReturn::InvalidName.code();
+        };
+        let mut old = slot.load(Ordering::Acquire);
+        loop {
+            if old == 0 || old & 255 != u64::from(name & 255) {
+                return KernReturn::InvalidName.code();
+            }
+            if old & GUARDED != 0 {
+                return KernReturn::InvalidArgument.code();
+            }
+            let next = if old & KERNEL != 0 {
+                old & 65535 // preserve kernel identity slot, drop user refs
+            } else {
+                0
+            };
+            match slot.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if next == 0 {
+                        self.guards[index].store(0, Ordering::Release);
+                        self.contexts[index].store(0, Ordering::Release);
+                        self.notifications[index].store(0, Ordering::Release);
+                        self.timers[index].store(0, Ordering::Release);
+                        self.send_once_targets[index].store(0, Ordering::Release);
+                        self.members[index]
+                            .iter()
+                            .for_each(|word| word.store(0, Ordering::Release));
+                        let bit = 1u64 << (index % 64);
+                        let word = index / 64;
+                        for port_set in &self.members {
+                            port_set[word].fetch_and(!bit, Ordering::AcqRel);
+                        }
+                    }
+                    return KernReturn::Success.code();
+                }
+                Err(actual) => old = actual,
+            }
+        }
+    }
+
+    pub fn notification_info(&self, name: u32) -> Option<(u32, u32)> {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let value = self.slots.get(index)?.load(Ordering::Acquire);
+        if value == 0 || value & 255 != u64::from(name & 255) {
+            return None;
+        }
+        let raw = self.notifications[index].load(Ordering::Acquire);
+        (raw != 0).then_some(((raw >> 32) as u32, raw as u32))
+    }
+
+    pub fn member_pset_count(&self, member: u32) -> u32 {
+        let member_index = (member >> 8).wrapping_sub(1) as usize;
+        if !self.has_receive(member) || member_index >= CAPACITY {
+            return 0;
+        }
+        let word = member_index / 64;
+        let bit = 1u64 << (member_index % 64);
+        let mut count = 0u32;
+        for (set_idx, words) in self.members.iter().enumerate() {
+            if self.slots[set_idx].load(Ordering::Acquire) & PORT_SET != 0
+                && words[word].load(Ordering::Acquire) & bit != 0
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Return `(table_size, table_next, table_inuse)` for `mach_port_space_basic_info`.
+    pub fn space_basic_info(&self) -> (u32, u32, u32) {
+        let inuse = self
+            .slots
+            .iter()
+            .filter(|slot| slot.load(Ordering::Acquire) != 0)
+            .count() as u32;
+        (CAPACITY as u32, CAPACITY as u32, inuse)
+    }
+
     pub fn is_reply(&self, name: u32) -> bool {
         let index = (name >> 8).wrapping_sub(1) as usize;
         self.slots.get(index).is_some_and(|slot| {
@@ -319,10 +507,52 @@ impl Space {
                 .is_ok()
     }
 
-    /// A user send right to an object backed by a compatibility service.
+    /// A user send right to an object backed by a compatibility service or
+    /// another virtual process in the shared MachHub.
     /// Its receiver is not a user receive right in this task's namespace.
     pub fn construct_send(&self) -> Option<u32> {
         self.allocate_slot(SEND_ONE)
+    }
+
+    /// A user send-once right to a port owned by another virtual process.
+    /// Distinguished from local send-once rights because `send_once_targets`
+    /// stays 0 while the slot carries `SEND_ONE` only during lookup/dispatch
+    /// via `MachHub`.
+    pub fn allocate_external_send_once(&self) -> Option<u32> {
+        self.allocate_slot(SEND_ONE)
+    }
+
+    /// Remove a receive right from this task's namespace after transferring it
+    /// via `MACH_MSG_TYPE_MOVE_RECEIVE` to another virtual process. Any
+    /// existing send refs remain valid (now backed by the remote owner in
+    /// `MachHub`); if no send refs remain, the slot is freed cleanly.
+    pub fn revoke_receive_keep_send(&self, name: u32) -> bool {
+        let index = (name >> 8).wrapping_sub(1) as usize;
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        let mut current = slot.load(Ordering::Acquire);
+        loop {
+            if current & 255 != u64::from(name & 255) || current & RECEIVE == 0 {
+                return false;
+            }
+            let send_refs = current >> 16;
+            let next = if send_refs > 0 {
+                current & !(RECEIVE | REPLY | GUARDED | STRICT_GUARD)
+            } else {
+                0
+            };
+            match slot.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    if next == 0 {
+                        self.guards[index].store(0, Ordering::Release);
+                        self.notifications[index].store(0, Ordering::Release);
+                    }
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub fn allocate_port_set(&self) -> Option<u32> {

@@ -122,6 +122,10 @@ impl ContainerManagerService {
                 b"/HarmoniosData/GroupContainers",
                 b"/HarmoniosData/GroupContainers/",
             ),
+            10 => (
+                b"/HarmoniosData/DaemonContainers",
+                b"/HarmoniosData/DaemonContainers/",
+            ),
             12 => (
                 b"/HarmoniosData/SystemContainers",
                 b"/HarmoniosData/SystemContainers/",
@@ -197,6 +201,7 @@ impl ContainerManagerService {
         reply_buf: &mut [u8],
         reply_port: u32,
         is_pipe: bool,
+        cmd: u64,
         class: u64,
         identifier: &[u8],
         path: &[u8],
@@ -234,7 +239,14 @@ impl ContainerManagerService {
         builder.put_string(b"ReplyPath", path)?;
         builder.put_uuid(b"UUID", &uuid)?;
         builder.put_string(b"ReplySandboxToken", b"")?;
-        builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
+        if cmd == 39 {
+            // container_query_execute (Command 39) reads ReplyContainerSet + ReplyFlags + ReplyGeneration.
+            builder.put_uint64(b"ReplyGeneration", 1)?;
+            builder.put_uint64(b"ReplyFlags", 0)?;
+            builder.put_raw_value(b"ReplyContainerSet", &arr_buf[..arr_len])?;
+        } else {
+            builder.put_raw_value(b"ReplyContainersArray", &arr_buf[..arr_len])?;
+        }
         builder.finish()
     }
 }
@@ -247,8 +259,14 @@ impl SystemService for ContainerManagerService {
     fn bootstrap_port(&self, process: &Process) -> Option<u32> {
         let existing = self.port.load(Ordering::Acquire);
         if existing != 0 && process.ports.has_receive(existing) {
-            console_line(process, format_args!("[containermanagerd] lookup reuse port=0x{:x}", existing));
-            return Some(existing);
+            if process.ports.has_send(existing) || process.ports.acquire_send(existing) {
+                console_line(
+                    process,
+                    format_args!("[containermanagerd] lookup reuse port=0x{:x}", existing),
+                );
+                return Some(existing);
+            }
+            return None;
         }
         let candidate = process.ports.construct(0x10).ok()?;
         match self.port.compare_exchange(
@@ -322,7 +340,7 @@ impl SystemService for ContainerManagerService {
         );
 
         let is_pipe = id == XPC_PIPE_REQUEST;
-        let len = Self::build_reply(reply_buf, reply_port, is_pipe, class, raw_id, full_path)?;
+        let len = Self::build_reply(reply_buf, reply_port, is_pipe, cmd, class, raw_id, full_path)?;
         Some(MachServiceResult::Reply(len))
     }
 
@@ -385,7 +403,7 @@ impl SystemService for ContainerManagerService {
             ),
         );
 
-        Self::build_reply(reply_buf, reply_port, false, class, raw_id, full_path)
+        Self::build_reply(reply_buf, reply_port, false, cmd, class, raw_id, full_path)
     }
 }
 
@@ -400,6 +418,7 @@ mod tests {
             &mut buf,
             0x1203,
             true,
+            0,
             7,
             b"group.com.apple.notes",
             b"/HarmoniosData/GroupContainers/group.com.apple.notes",
@@ -431,5 +450,26 @@ mod tests {
             mpath.body.strip_suffix(b"\0").unwrap(),
             b"/HarmoniosData/GroupContainers/group.com.apple.notes"
         );
+    }
+
+    #[test]
+    fn containermanager_cmd39_query_reply_round_trips_through_xpc_decoder() {
+        let mut buf = [0u8; 1096];
+        let len = ContainerManagerService::build_reply(
+            &mut buf,
+            0x1503,
+            false,
+            39,
+            13,
+            b"systemgroup.com.apple.lsd.iconscache",
+            b"/HarmoniosData/SystemGroupContainers/systemgroup.com.apple.lsd.iconscache",
+        )
+        .expect("build_reply cmd=39");
+        assert!(len < buf.len());
+        assert_eq!(word(&buf, 20), Some(XPC_CONN_REPLY));
+        let root = XpcDecoder::parse_root(&buf[24..len]).expect("parse_root");
+        let set = XpcDecoder::dictionary_get(root, b"ReplyContainerSet").expect("ReplyContainerSet");
+        assert_eq!(set.kind, XPC_TYPE_ARRAY);
+        assert_eq!(set.count, 1);
     }
 }

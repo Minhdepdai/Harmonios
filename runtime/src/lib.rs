@@ -6,6 +6,7 @@ pub mod frame_diagnostics;
 mod frame_schedule;
 pub mod guest_session;
 pub mod mach;
+pub mod mach_hub;
 pub mod macho;
 #[cfg(all(feature = "metal-renderer", not(windows)))]
 mod air_v1_to_v2;

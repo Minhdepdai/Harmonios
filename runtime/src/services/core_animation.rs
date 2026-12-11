@@ -8,10 +8,23 @@ use crate::mig::{PortDisposition, NDR};
 use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+const CAS_REGISTER_CLIENT: u32 = 0x9d0a;
 const CAS_GET_DISPLAYS: u32 = 0x9d27;
 const CAS_GET_DISPLAY_INFO: u32 = 0x9d28;
 const MAIN_DISPLAY_ID: u32 = 1;
+const CAS_REGISTER_CLIENT_REPLY_SIZE: usize = 80;
 const CAS_DISPLAY_REPLY_SIZE: usize = 56;
+
+static GLOBAL_CONTEXT_ID: AtomicU32 = AtomicU32::new(0x484d_0001);
+
+pub fn alloc_global_context_id() -> u32 {
+    GLOBAL_CONTEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn hm_rust_ca_context_alloc_id() -> u32 {
+    alloc_global_context_id()
+}
 // The fixed portion is 520 bytes. The three optional strings are each
 // encoded as one NUL byte padded to a four-byte boundary.
 const DISPLAY_INFO_REPLY_SIZE: usize = 532;
@@ -208,7 +221,45 @@ impl SystemService for CoreAnimationRenderService {
         Self::put(reply_buf, 12, reply_port);
         Self::put(reply_buf, 20, id.wrapping_add(100));
 
-        let status = if id == CAS_GET_DISPLAYS {
+        let status = if id == CAS_REGISTER_CLIENT {
+            if reply_buf.len() >= CAS_REGISTER_CLIENT_REPLY_SIZE {
+                let server_port = self.port.load(Ordering::Acquire);
+                let aux_port = process.ports.construct(0x10).unwrap_or(server_port);
+                if server_port != 0 {
+                    process.ports.acquire_send(server_port);
+                }
+                let context_id = alloc_global_context_id();
+                Self::put(reply_buf, 0, 0x8000_0000 | reply_bits);
+                Self::put(reply_buf, 4, CAS_REGISTER_CLIENT_REPLY_SIZE as u32);
+                Self::put(reply_buf, 8, 0);
+                Self::put(reply_buf, 12, reply_port);
+                Self::put(reply_buf, 20, id.wrapping_add(100));
+                Self::put(reply_buf, 24, 2); // 2 port descriptors
+                // Descriptor 0: server_port (MOVE_SEND = 17, PORT_DESCRIPTOR = 0)
+                Self::put(reply_buf, 28, server_port);
+                reply_buf[38] = PortDisposition::MoveSend.raw() as u8;
+                reply_buf[39] = MachMsgDescriptorType::Port.raw() as u8;
+                // Descriptor 1: client/aux port (MOVE_SEND = 17, PORT_DESCRIPTOR = 0)
+                Self::put(reply_buf, 40, aux_port);
+                reply_buf[50] = PortDisposition::MoveSend.raw() as u8;
+                reply_buf[51] = MachMsgDescriptorType::Port.raw() as u8;
+                // NDR + context_id + flags + options_len(0) + server_flags(0)
+                reply_buf[52..60].copy_from_slice(&NDR);
+                Self::put(reply_buf, 60, context_id);
+                Self::put(reply_buf, 64, 0);
+                Self::put(reply_buf, 72, 0);
+                Self::put(reply_buf, 76, 0);
+                crate::darwin::xpc::console_line(
+                    process,
+                    format_args!(
+                        "VPM CARenderServer RegisterClient: pid={} contextId=0x{:x}",
+                        process.pid, context_id
+                    ),
+                );
+                return Some(MachServiceResult::Reply(CAS_REGISTER_CLIENT_REPLY_SIZE));
+            }
+            KernReturn::Failure.code() as i32
+        } else if id == CAS_GET_DISPLAYS {
             if bits & 0x8000_0000 == 0 && request.len() == 36 {
                 if Self::word(request, 32)? == 0 {
                     // QuartzCore decodes a CF property list after receiving the

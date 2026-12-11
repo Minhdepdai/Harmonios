@@ -18,7 +18,56 @@ pub use notification_center::NotificationCenterService;
 pub use runningboard::RunningBoardService;
 pub use system_service::{SystemService, XpcMessage};
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+
+/// Persistent Mach service endpoint fallback that keeps `NSXPCConnection` /
+/// `libxpc` clients (such as `druid`'s `DRSystemConnection` to
+/// `com.apple.DragUI.druid.system`) connected when no virtual process has
+/// checked in that Mach service yet. Whenever a real virtual process checks in
+/// the same name via `MachHub`, `MachHub::lookup_service` takes priority.
+#[derive(Debug)]
+struct KeepAliveMachService {
+    service_name: &'static str,
+    port: AtomicU32,
+}
+
+impl KeepAliveMachService {
+    fn new(service_name: &'static str) -> Self {
+        Self {
+            service_name,
+            port: AtomicU32::new(0),
+        }
+    }
+}
+
+impl SystemService for KeepAliveMachService {
+    fn name(&self) -> &'static str {
+        self.service_name
+    }
+
+    fn bootstrap_port(&self, process: &crate::darwin::Process) -> Option<u32> {
+        let existing = self.port.load(Ordering::Acquire);
+        if existing != 0 && process.ports.has_receive(existing) {
+            return Some(existing);
+        }
+        let candidate = process.ports.construct(0x10).ok()?;
+        match self
+            .port
+            .compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Some(candidate),
+            Err(existing) => {
+                process.ports.discard_unpublished(candidate);
+                (existing != 0 && process.ports.has_receive(existing)).then_some(existing)
+            }
+        }
+    }
+
+    fn handle(&self, _request: &XpcMessage) -> Option<XpcMessage> {
+        None
+    }
+}
 
 pub fn default_bootstrap() -> BootstrapNamespace {
     let bs = BootstrapNamespace::new();
@@ -27,6 +76,9 @@ pub fn default_bootstrap() -> BootstrapNamespace {
     bs.register_service(Arc::new(CfprefsdService));
     bs.register_service(Arc::new(BackBoardHidService));
     bs.register_service(Arc::new(MobileGestaltService::default()));
+    bs.register_service(Arc::new(KeepAliveMachService::new(
+        "com.apple.DragUI.druid.system",
+    )));
     let containermanager = Arc::new(ContainerManagerService::default());
     bs.register_service(containermanager.clone());
     bs.register_service_alias("com.apple.containermanagerd.system", containermanager);

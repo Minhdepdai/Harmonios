@@ -2,6 +2,9 @@
 
 use super::types::*;
 
+const MAX_DEPTH: u32 = 8;
+const DEFAULT_BUDGET: u32 = 1024;
+
 pub struct XpcDecoder;
 
 impl XpcDecoder {
@@ -32,7 +35,7 @@ impl XpcDecoder {
         depth: u32,
         budget: &mut u32,
     ) -> Option<Value<'a>> {
-        if depth > 8 || *budget == 0 {
+        if depth > MAX_DEPTH || *budget == 0 {
             return None;
         }
         *budget -= 1;
@@ -41,8 +44,16 @@ impl XpcDecoder {
         let mut count = 0;
         let start = *cursor;
         let body = match kind {
-            XPC_TYPE_NULL | XPC_TYPE_MACH_SEND | XPC_TYPE_FD | XPC_TYPE_ENDPOINT
-            | XPC_TYPE_MACH_RECV => &bytes[start..start],
+            XPC_TYPE_NULL
+            | XPC_TYPE_MACH_SEND
+            | XPC_TYPE_FD
+            | XPC_TYPE_ERROR
+            | XPC_TYPE_CONNECTION
+            | XPC_TYPE_ENDPOINT
+            | XPC_TYPE_SERIALIZER
+            | XPC_TYPE_PIPE
+            | XPC_TYPE_MACH_RECV
+            | XPC_TYPE_FILE_TRANSFER => &bytes[start..start],
             XPC_TYPE_BOOL => {
                 if Self::word(bytes, start)? > 1 {
                     return None;
@@ -54,8 +65,12 @@ impl XpcDecoder {
                 *cursor += 4;
                 bytes.get(start..*cursor)?
             }
-            XPC_TYPE_INT64 | XPC_TYPE_UINT64 | XPC_TYPE_DOUBLE | XPC_TYPE_POINTER
-            | XPC_TYPE_DATE | XPC_TYPE_ACTIVITY => {
+            XPC_TYPE_INT64
+            | XPC_TYPE_UINT64
+            | XPC_TYPE_DOUBLE
+            | XPC_TYPE_POINTER
+            | XPC_TYPE_DATE
+            | XPC_TYPE_ACTIVITY => {
                 *cursor += 8;
                 bytes.get(start..*cursor)?
             }
@@ -78,7 +93,7 @@ impl XpcDecoder {
                 let content = start.checked_add(4)?;
                 let end = content.checked_add(size)?;
                 let text = bytes.get(content..end)?;
-                if text.last() != Some(&0) || text[..text.len() - 1].contains(&0) {
+                if size == 0 || text.last() != Some(&0) || text[..text.len() - 1].contains(&0) {
                     return None;
                 }
                 *cursor = content.checked_add(Self::padded(size)?)?;
@@ -114,7 +129,7 @@ impl XpcDecoder {
             return None;
         }
         let mut cursor = 8;
-        let mut budget = 256;
+        let mut budget = DEFAULT_BUDGET;
         let root = Self::parse_value(bytes, &mut cursor, 0, &mut budget)?;
         if cursor != bytes.len() || root.kind != XPC_TYPE_DICTIONARY {
             return None;
@@ -128,7 +143,7 @@ impl XpcDecoder {
         }
         let mut cursor = 0;
         let mut found = None;
-        let mut budget = 256;
+        let mut budget = DEFAULT_BUDGET;
         for _ in 0..dictionary.count {
             let field = Self::key(dictionary.body, &mut cursor)?;
             let entry = Self::parse_value(dictionary.body, &mut cursor, 0, &mut budget)?;
@@ -142,11 +157,83 @@ impl XpcDecoder {
         found
     }
 
+    pub fn array_get<'a>(array: Value<'a>, index: u32) -> Option<Value<'a>> {
+        if array.kind != XPC_TYPE_ARRAY || index >= array.count {
+            return None;
+        }
+        let mut cursor = 0;
+        let mut budget = DEFAULT_BUDGET;
+        for i in 0..array.count {
+            let item = Self::parse_value(array.body, &mut cursor, 0, &mut budget)?;
+            if i == index {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    pub fn bool_val(value: Value<'_>) -> Option<bool> {
+        if value.kind != XPC_TYPE_BOOL {
+            return None;
+        }
+        Some(Self::word(value.body, 0)? != 0)
+    }
+
+    pub fn int64(value: Value<'_>) -> Option<i64> {
+        if value.kind != XPC_TYPE_INT64 {
+            return None;
+        }
+        Some(i64::from_le_bytes(value.body.try_into().ok()?))
+    }
+
+    pub fn uint64(value: Value<'_>) -> Option<u64> {
+        if value.kind != XPC_TYPE_UINT64 {
+            return None;
+        }
+        Some(u64::from_le_bytes(value.body.try_into().ok()?))
+    }
+
     pub fn integer(value: Value<'_>) -> Option<u64> {
         if !matches!(value.kind, XPC_TYPE_INT64 | XPC_TYPE_UINT64) {
             return None;
         }
         Some(u64::from_le_bytes(value.body.try_into().ok()?))
+    }
+
+    pub fn double(value: Value<'_>) -> Option<f64> {
+        if value.kind != XPC_TYPE_DOUBLE {
+            return None;
+        }
+        Some(f64::from_le_bytes(value.body.try_into().ok()?))
+    }
+
+    pub fn date(value: Value<'_>) -> Option<i64> {
+        if value.kind != XPC_TYPE_DATE {
+            return None;
+        }
+        Some(i64::from_le_bytes(value.body.try_into().ok()?))
+    }
+
+    pub fn data<'a>(value: Value<'a>) -> Option<&'a [u8]> {
+        if value.kind != XPC_TYPE_DATA {
+            return None;
+        }
+        Some(value.body)
+    }
+
+    pub fn string<'a>(value: Value<'a>) -> Option<&'a str> {
+        if value.kind != XPC_TYPE_STRING {
+            return None;
+        }
+        let trimmed = value.body.strip_suffix(b"\0").unwrap_or(value.body);
+        std::str::from_utf8(trimmed).ok()
+    }
+
+    pub fn uuid(value: Value<'_>) -> Option<[u8; 16]> {
+        if value.kind != XPC_TYPE_UUID {
+            return None;
+        }
+        value.body.try_into().ok()
     }
 
     pub fn bootstrap_lookup_name(bytes: &[u8]) -> Option<&[u8]> {

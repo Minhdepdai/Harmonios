@@ -38,6 +38,12 @@ impl MigRegistry {
         self.subsystems.len()
     }
 
+    /// Returns `true` if any registered subsystem recognizes `id` and `remote` is a
+    /// non-null destination port (used to route legacy `mach_msg` synchronous RPCs).
+    pub fn dispatch_target_matches(&self, remote: u32, id: u32) -> bool {
+        remote != 0 && self.subsystems.iter().any(|sub| sub.can_handle(id))
+    }
+
     pub fn dispatch(
         &self,
         process: &Process,

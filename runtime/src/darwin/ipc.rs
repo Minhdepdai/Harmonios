@@ -4,7 +4,8 @@ use super::abi::{IdentityPort, KernReturn, MachMsgReturn, Syscall, MPO_INSERT_SE
 use super::{Process, TrapFrame};
 use crate::mig::ids::{
     BootstrapStatus, ClockRoutine, HostRoutine, IOKitRoutine, MachPortRoutine, MachVmRoutine,
-    MiscMachRoutine, TaskRoutine, ThreadActRoutine,
+    MachVoucherRoutine, MemoryEntryRoutine, MiscMachRoutine, TaskRoutine, ThreadActRoutine,
+    VmMapRoutine,
 };
 use crate::mig::{MigEncoder, PortDisposition, NDR};
 
@@ -81,7 +82,6 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if a[1] & MACH64_MSG_VECTOR == 0
         || a[1] & MACH64_SEND_MQ_CALL == 0
         || a[1] & MACH_SEND_MSG == 0
-        || a[1] & MACH_RCV_MSG != 0
         || a[2] >> 32 != 2
     {
         return None;
@@ -145,7 +145,13 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
             return Some(MachMsgReturn::SendInvalidData.code());
         }
     }
-    let message_size = word(&message, 4);
+    let vec_send_size = word(&vectors, 16);
+    let raw_msg_size = word(&message, 4);
+    let message_size = if raw_msg_size == 0 {
+        vec_send_size
+    } else {
+        raw_msg_size
+    };
     let remote = word(&message, 8);
     let local = word(&message, 12);
     let voucher = word(&message, 16);
@@ -153,39 +159,86 @@ fn send_vector(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let is_move_send_once =
         PortDisposition::from_raw(word(&message, 0) & 255) == Some(PortDisposition::MoveSendOnce);
     if message_size < 24
-        || u64::from(message_size) > word(&vectors, 16) as u64
-        || message_size != word(&vectors, 16)
+        || u64::from(message_size) > vec_send_size as u64
+        || message_size != vec_send_size
         || remote != a[3] as u32
         || local != (a[3] >> 32) as u32
         || voucher != a[4] as u32
         || id != (a[4] >> 32) as u32
         || (!process.ports.has_send(remote)
-            && !(is_move_send_once && process.ports.send_once_target(remote).is_some()))
+            && !(is_move_send_once
+                && (process.ports.send_once_target(remote).is_some()
+                    || process.mach_hub.is_remote_port(process.pid, remote))))
         || (voucher != 0 && !process.ports.has_send(voucher))
     {
         return Some(MachMsgReturn::SendInvalidDest.code());
     }
-    if is_move_send_once {
-        return Some(super::xpc::send_local_with_auxiliary(
+    let send_result = if let Some(routed) = process.mach_hub.try_route_send(
+        process,
+        quad(&vectors, 0),
+        message_size as usize,
+        &auxiliary[..auxiliary_size],
+    ) {
+        Some(routed)
+    } else if is_move_send_once {
+        Some(super::xpc::send_local_with_auxiliary(
             process,
             frame,
             quad(&vectors, 0),
             message_size as usize,
             &auxiliary[..auxiliary_size],
-        ));
+        ))
+    } else {
+        let mut send_frame = TrapFrame {
+            number: frame.number,
+            arguments: frame.arguments,
+            ..Default::default()
+        };
+        send_frame.arguments[2] =
+            (u64::from(message_size) << 32) | u64::from(word(&message, 0));
+        send_frame.arguments[3] = (u64::from(local) << 32) | u64::from(remote);
+        send_frame.arguments[4] = (u64::from(id) << 32) | u64::from(voucher);
+        let sent = super::xpc::send(
+            process,
+            &send_frame,
+            quad(&vectors, 0),
+            message_size as usize,
+        );
+        if sent.is_some() || !process.ports.has_receive(remote) {
+            sent
+        } else {
+            // Keep the opaque activity payload with the ordinary FIFO message.
+            // A RunLoop wakeup can carry the same auxiliary vector as an XPC send.
+            Some(super::xpc::send_local_with_auxiliary(
+                process,
+                frame,
+                quad(&vectors, 0),
+                message_size as usize,
+                &auxiliary[..auxiliary_size],
+            ))
+        }
+    };
+    if a[1] & MACH_RCV_MSG == 0 {
+        return send_result;
     }
-    let sent = super::xpc::send(process, frame, quad(&vectors, 0), message_size as usize);
-    if sent.is_some() || !process.ports.has_receive(remote) {
-        return sent;
+    let status = send_result?;
+    if status != MachMsgReturn::Success.code() {
+        return Some(status);
     }
-    // Keep the opaque activity payload with the ordinary FIFO message.
-    // A RunLoop wakeup can carry the same auxiliary vector as an XPC send.
-    Some(super::xpc::send_local_with_auxiliary(
-        process,
-        frame,
-        quad(&vectors, 0),
-        message_size as usize,
-        &auxiliary[..auxiliary_size],
+    let mut receive = TrapFrame {
+        number: frame.number,
+        arguments: frame.arguments,
+        ..Default::default()
+    };
+    receive.arguments[1] &= !MACH_SEND_MSG;
+    super::xpc::receive(process, &receive).or(Some(
+        if process.ports.has_receive((a[5] >> 32) as u32)
+            || process.ports.has_port_set((a[5] >> 32) as u32)
+        {
+            MachMsgReturn::RcvTimedOut.code()
+        } else {
+            MachMsgReturn::RcvInvalidName.code()
+        },
     ))
 }
 
@@ -214,34 +267,72 @@ pub(super) fn message(process: &Process, frame: &TrapFrame) -> Option<u32> {
         {
             return Some(MachMsgReturn::SendInvalidData.code());
         }
+        let remote_port = word(&header, 8);
+        let local_port = word(&header, 12);
+        let voucher_port = word(&header, 16);
+        let msg_id = word(&header, 20);
+        // Synchronous send+receive targeting a kernel identity/service port via
+        // legacy mach_msg (-31): translate directly into the mach_msg2 MIG path.
+        if a[1] & (MACH_SEND_MSG | MACH_RCV_MSG) == (MACH_SEND_MSG | MACH_RCV_MSG)
+            && process.mig.dispatch_target_matches(remote_port, msg_id)
+        {
+            let mut mig_frame = TrapFrame {
+                number: Syscall::MachMsg2 as i64,
+                arguments: [
+                    a[0],
+                    0x2_0000_0003,
+                    ((message_size as u64) << 32) | u64::from(word(&header, 0)),
+                    (u64::from(local_port) << 32) | u64::from(remote_port),
+                    (u64::from(msg_id) << 32) | u64::from(voucher_port),
+                    (a[4] << 32) | (a[1] & 0x1_0000_0000),
+                    a[3],
+                    0,
+                ],
+                ..Default::default()
+            };
+            // Preserve MACH_RCV_NOTIFY/priority = 0 if legacy rcv_name matches local_port.
+            mig_frame.arguments[5] = u64::from(a[4] as u32) << 32;
+            if let Some(res) = message2(process, &mig_frame) {
+                return Some(res);
+            }
+        }
         let mut send_frame = TrapFrame {
             number: frame.number,
             arguments: frame.arguments,
             ..Default::default()
         };
         send_frame.arguments[2] = ((message_size as u64) << 32) | u64::from(word(&header, 0));
-        send_frame.arguments[3] = u64::from(word(&header, 8));
-        send_frame.arguments[4] = u64::from(word(&header, 16));
-        if PortDisposition::from_raw(word(&header, 0) & 255) == Some(PortDisposition::MoveSendOnce)
-            && a[1] & MACH_RCV_MSG == 0
+        send_frame.arguments[3] = (u64::from(local_port) << 32) | u64::from(remote_port);
+        send_frame.arguments[4] = (u64::from(msg_id) << 32) | u64::from(voucher_port);
+        if let Some(routed) = process
+            .mach_hub
+            .try_route_send(process, a[0], message_size, &[])
         {
-            return Some(super::xpc::send_local(
-                process,
-                &send_frame,
-                a[0],
-                message_size,
-            ));
-        }
-        let sent = super::xpc::send(process, &send_frame, a[0], message_size);
-        if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
-            return sent;
-        }
-        let local = super::xpc::send_local(process, &send_frame, a[0], message_size);
-        if local != MachMsgReturn::Success.code() {
-            return Some(local);
-        }
-        if a[1] & MACH_RCV_MSG == 0 {
-            return Some(MachMsgReturn::Success.code());
+            if routed != MachMsgReturn::Success.code() || a[1] & MACH_RCV_MSG == 0 {
+                return Some(routed);
+            }
+        } else {
+            if PortDisposition::from_raw(word(&header, 0) & 255) == Some(PortDisposition::MoveSendOnce)
+                && a[1] & MACH_RCV_MSG == 0
+            {
+                return Some(super::xpc::send_local(
+                    process,
+                    &send_frame,
+                    a[0],
+                    message_size,
+                ));
+            }
+            let sent = super::xpc::send(process, &send_frame, a[0], message_size);
+            if sent.is_some() || !process.ports.has_receive(send_frame.arguments[3] as u32) {
+                return sent;
+            }
+            let local = super::xpc::send_local(process, &send_frame, a[0], message_size);
+            if local != MachMsgReturn::Success.code() {
+                return Some(local);
+            }
+            if a[1] & MACH_RCV_MSG == 0 {
+                return Some(MachMsgReturn::Success.code());
+            }
         }
     }
     if a[1] & MACH_RCV_MSG != 0 {
@@ -293,7 +384,31 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     // first plausible value so both ABIs reach the local FIFO.
     let hi = (a[2] >> 32) as usize;
     let lo = (a[2] & 0xffff_ffff) as usize;
-    let request_size = if (24..=4096).contains(&hi) { hi } else { lo };
+    let request_size = if (24..=65536).contains(&hi) { hi } else { lo };
+    if a[1] & MACH_SEND_MSG != 0 && (24..=65536).contains(&request_size) {
+        if let Some(routed) = process
+            .mach_hub
+            .try_route_send(process, a[0], request_size, &[])
+        {
+            if routed != MachMsgReturn::Success.code() || a[1] & MACH_RCV_MSG == 0 {
+                return Some(routed);
+            }
+            let mut receive = TrapFrame {
+                number: frame.number,
+                arguments: frame.arguments,
+                ..Default::default()
+            };
+            receive.arguments[1] &= !MACH_SEND_MSG;
+            receive.arguments[2] = 0;
+            return super::xpc::receive(process, &receive).or(Some(
+                if process.ports.has_receive((a[5] >> 32) as u32) {
+                    MachMsgReturn::RcvTimedOut.code()
+                } else {
+                    MachMsgReturn::RcvInvalidName.code()
+                },
+            ));
+        }
+    }
     if a[1] & MACH_SEND_MSG != 0 && a[1] & MACH_RCV_MSG == 0 && (24..=4096).contains(&request_size)
     {
         if let Some(read) = process.copy_in {
@@ -371,7 +486,21 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         if !dest_ok {
             return Some(MachMsgReturn::SendInvalidDest.code());
         }
-        if a[1] & MACH_RCV_MSG == 0 && process.ports.has_receive(remote) {
+        if a[1] & MACH_RCV_MSG == 0 {
+            let mut send_frame = TrapFrame {
+                number: frame.number,
+                arguments: frame.arguments,
+                ..Default::default()
+            };
+            send_frame.arguments[2] = ((body_size as u64) << 32) | u64::from(word(&header, 0));
+            send_frame.arguments[3] =
+                (u64::from(word(&header, 12)) << 32) | u64::from(word(&header, 8));
+            send_frame.arguments[4] =
+                (u64::from(word(&header, 20)) << 32) | u64::from(word(&header, 16));
+            let sent = super::xpc::send(process, &send_frame, a[0], body_size);
+            if sent.is_some() || !process.ports.has_receive(remote) {
+                return sent;
+            }
             return Some(super::xpc::send_local(process, frame, a[0], body_size));
         }
         if a[1] & MACH_RCV_MSG != 0 {
@@ -420,17 +549,6 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     let id = (a[4] >> 32) as u32;
     let task_port = IdentityPort::Task.raw();
     let host_port = IdentityPort::Host.raw();
-    let restartable = a[3] as u32 == task_port
-        && TaskRoutine::from_raw(id) == Some(TaskRoutine::RestartableRangesRegister);
-    let registry_path = IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryFromPath)
-        && (44..=552).contains(&request_size)
-        && request_size.is_multiple_of(4);
-    // The empty/default plane occupies one aligned slot, followed by a
-    // variable-length io_name_t (2..=128 bytes including the NUL).
-    let registry_property = IOKitRoutine::from_raw(id)
-        == Some(IOKitRoutine::RegistryEntryGetPropertyBinBuf)
-        && (76..=200).contains(&request_size)
-        && request_size.is_multiple_of(4);
     // The host bootstrap port is process-owned, but this compatibility kernel
     // does not yet register launchd services. XPC service lookup uses ids with
     // the 0x40000000 flag and an attached voucher. Report the destination as
@@ -442,26 +560,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     if bootstrap != 0 && a[3] as u32 == bootstrap && id & 0x4000_0000 != 0 {
         return None;
     }
-    let port_limits_rpc = a[3] as u32 == task_port
-        && MachPortRoutine::from_raw(id).is_some()
-        && (36..=112).contains(&request_size)
-        && request_size.is_multiple_of(4);
     let bootstrap_lookup = (a[3] as u32 == host_port || (bootstrap != 0 && a[3] as u32 == bootstrap))
         && id == MiscMachRoutine::BootstrapLookUp.raw()
         && (28..=256).contains(&request_size)
         && request_size.is_multiple_of(4);
-    let thread_running = a[3] as u32 == task_port
-        && TaskRoutine::from_raw(id) == Some(TaskRoutine::ThreadCreateRunning)
-        && request_size == 312;
-    if !(matches!(
-        request_size,
-        24 | 36 | 40 | 44 | 48 | 52 | 56 | 68 | 80 | 84 | 88 | 92 | 96 | 100 | 104
-    ) || (restartable && (36..=1060).contains(&request_size))
-        || registry_path
-        || registry_property
-        || port_limits_rpc
-        || bootstrap_lookup
-        || thread_running)
+    if !(24..=1064).contains(&request_size)
+        || !request_size.is_multiple_of(4)
         || a[1] != 0x2_0000_0003
         || (a[2] as u32 & 0x7fff_ffff != 0x1513
             && !(ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
@@ -493,40 +597,22 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
         || (remote == task_port
             && (MachPortRoutine::from_raw(id).is_some()
                 || TaskRoutine::from_raw(id).is_some()
-                || MachVmRoutine::from_raw(id).is_some()))
+                || MachVmRoutine::from_raw(id).is_some()
+                || VmMapRoutine::from_raw(id).is_some()))
+        || (MemoryEntryRoutine::from_raw(id).is_some()
+            && process.mach_hub.lookup_memory_entry(process.pid, remote).is_some())
+        || (MachVoucherRoutine::from_raw(id).is_some() && process.ports.has_send(remote))
         || (ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::Terminate)
             && process.thread_objects.contains(remote))
         || (TaskRoutine::from_raw(id) == Some(TaskRoutine::IdentityTokenGetTaskPort)
             && process.ports.has_receive(remote))
-        || (matches!(
-            ThreadActRoutine::from_raw(id),
-            Some(
-                ThreadActRoutine::GetState
-                    | ThreadActRoutine::Suspend
-                    | ThreadActRoutine::Resume
-                    | ThreadActRoutine::Info
-                    | ThreadActRoutine::Policy
-                    | ThreadActRoutine::PolicySet
-                    | ThreadActRoutine::PolicyGet
-            )
-        ) && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
-        || (ClockRoutine::from_raw(id) == Some(ClockRoutine::GetTime)
-            && known_clock != 0
-            && remote == known_clock)
-        || (matches!(
-            IOKitRoutine::from_raw(id),
-            Some(
-                IOKitRoutine::ServerVersion
-                    | IOKitRoutine::RegistryEntryFromPath
-                    | IOKitRoutine::ServiceGetMatchingServiceBin
-            )
-        ) && known_io_main != 0
-            && remote == known_io_main)
-        || (IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryGetName)
-            && known_io_registry != 0
-            && remote == known_io_registry)
-        || (IOKitRoutine::from_raw(id) == Some(IOKitRoutine::RegistryEntryGetPropertyBinBuf)
-            && ((known_io_registry != 0 && remote == known_io_registry)
+        || (ThreadActRoutine::from_raw(id)
+            .is_some_and(|r| r != ThreadActRoutine::Terminate)
+            && (process.thread_objects.contains(remote) || process.is_known_thread_port(remote)))
+        || (ClockRoutine::from_raw(id).is_some() && known_clock != 0 && remote == known_clock)
+        || (IOKitRoutine::from_raw(id).is_some()
+            && ((known_io_main != 0 && remote == known_io_main)
+                || (known_io_registry != 0 && remote == known_io_registry)
                 || (known_io_display != 0 && remote == known_io_display)))
         || deferred_reclamation
         || bootstrap_lookup;
@@ -588,10 +674,12 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
             .position(|byte| *byte == 0)
             .unwrap_or(name_bytes.len());
         let name = std::str::from_utf8(&name_bytes[..end]).unwrap_or("");
-        let service = process.bootstrap_namespace.get_service_by_name(name);
-        let service_port = service
-            .as_ref()
-            .and_then(|service| service.bootstrap_port(process));
+        let service_port = process.mach_hub.lookup_service(process, name).or_else(|| {
+            let service = process.bootstrap_namespace.get_service_by_name(name);
+            service
+                .as_ref()
+                .and_then(|service| service.bootstrap_port(process))
+        });
         let mut reply = [0u8; 72];
         let success = service_port.is_some();
         write_value(&mut reply, 0, if success { 0x8000_1200 } else { 0x1200 });
@@ -657,15 +745,22 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
     {
         if is_complex {
             if MachPortRoutine::from_raw(id) == Some(MachPortRoutine::ExtractRight) {
-                process.ports.discard_send_once(word(&reply, 28));
+                let port = word(&reply, 28);
+                let disp = (word(&reply, 36) >> 16) & 0xff;
+                if PortDisposition::from_raw(disp) == Some(PortDisposition::MoveSendOnce) {
+                    process.ports.discard_send_once(port);
+                } else {
+                    process.ports.deallocate(port);
+                }
+            }
+            if ThreadActRoutine::from_raw(id) == Some(ThreadActRoutine::GetSpecialPort) {
+                process.ports.deallocate(word(&reply, 28));
             }
             match TaskRoutine::from_raw(id) {
                 Some(TaskRoutine::SemaphoreCreate) => {
                     process.semaphores.abandon(process, word(&reply, 28));
                 }
                 Some(TaskRoutine::ThreadCreate | TaskRoutine::ThreadCreateRunning) => {
-                    // The newly created thread was never delivered to the guest. Roll
-                    // back its registry entry and send right instead of leaking it.
                     process.thread_objects.abandon(process, word(&reply, 28));
                 }
                 Some(TaskRoutine::CreateIdentityToken) => {
@@ -674,8 +769,21 @@ pub(super) fn message2(process: &Process, frame: &TrapFrame) -> Option<u32> {
                 Some(TaskRoutine::IdentityTokenGetTaskPort) => {
                     process.ports.deallocate(task_port);
                 }
+                Some(TaskRoutine::GetSpecialPort) => {
+                    let port = word(&reply, 28);
+                    if port == task_port || port == host_port {
+                        process.ports.deallocate(port);
+                    }
+                }
                 _ => {}
             }
+        } else if matches!(
+            MachPortRoutine::from_raw(id),
+            Some(MachPortRoutine::Allocate | MachPortRoutine::Construct)
+        ) && reply_size >= 40
+            && word(&reply, 32) == KernReturn::Success.code()
+        {
+            process.ports.discard_unpublished(word(&reply, 36));
         }
         Some(MachMsgReturn::RcvInvalidData.code())
     } else {
@@ -3135,8 +3243,13 @@ mod tests {
         frame.arguments[2] |= 0x8000_0000;
         assert_eq!(message2(&process, &frame), None);
         frame = bootstrap_request(&mut memory, local);
-        memory[32..36].copy_from_slice(&1u32.to_le_bytes());
+        memory[32..36].copy_from_slice(&99u32.to_le_bytes());
         assert_eq!(message2(&process, &frame), None);
+        // TASK_KERNEL_PORT (1) returns a send right to the self-task port (0x103).
+        frame = bootstrap_request(&mut memory, local);
+        memory[32..36].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(message2(&process, &frame), Some(0));
+        assert_eq!(word(&memory, 28), 0x103);
     }
 
     #[test]
@@ -3617,5 +3730,154 @@ mod tests {
         assert_eq!(word(&memory, 4), 88);
         assert_eq!(word(&memory, 32), 0);
         assert_eq!(word(&memory, 36), 12);
+    }
+
+    #[test]
+    fn task_exception_ports_get_set_and_swap_return_valid_mig_replies() {
+        unsafe extern "C" fn read_1k(
+            context: *const c_void,
+            address: u64,
+            out: *mut u8,
+            size: usize,
+        ) -> u32 {
+            let memory = &*(context as *const [u8; 1024]);
+            let Some(end) = (address as usize).checked_add(size) else {
+                return 14;
+            };
+            let Some(bytes) = memory.get(address as usize..end) else {
+                return 14;
+            };
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, size);
+            0
+        }
+        unsafe extern "C" fn write_1k(
+            context: *const c_void,
+            address: u64,
+            data: *const u8,
+            size: usize,
+        ) -> u32 {
+            let memory = &mut *(context as *mut [u8; 1024]);
+            let Some(end) = (address as usize).checked_add(size) else {
+                return 14;
+            };
+            let Some(bytes) = memory.get_mut(address as usize..end) else {
+                return 14;
+            };
+            std::ptr::copy_nonoverlapping(data, bytes.as_mut_ptr(), size);
+            0
+        }
+        let mut process = Process::new(1, 0, 2);
+        let mut memory = [0u8; 1024];
+        process.host_context = memory.as_mut_ptr().cast();
+        process.copy_in = Some(read_1k);
+        process.copy_out = Some(write_1k);
+        process.ports.acquire_send(0x103);
+        let local = process.ports.construct(0x1000).unwrap();
+
+        // 1. task_get_exception_ports (id=3414, 36B simple request, 424B complex empty reply)
+        memory.fill(0);
+        for (offset, value) in [
+            (0usize, 0x1513u32),
+            (4, 36),
+            (8, 0x103),
+            (12, local),
+            (20, 3414),
+            (28, 1), // NDR
+            (32, 0x3fe), // EXC_MASK_ALL
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let get_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                0x1513 | (36u64 << 32),
+                0x103 | (u64::from(local) << 32),
+                3414u64 << 32,
+                u64::from(local) << 32,
+                816,
+                0,
+            ],
+            result: [0; 2],
+            nzcv: 0,
+        };
+        assert_eq!(message2(&process, &get_frame), Some(0));
+        assert_ne!(word(&memory, 0) & 0x8000_0000, 0); // MACH_MSGH_BITS_COMPLEX
+        assert_eq!(word(&memory, 4), 424);
+        assert_eq!(word(&memory, 20), 3514);
+        assert_eq!(word(&memory, 24), 32); // msgh_descriptor_count
+        assert_eq!(word(&memory, 416), 1); // NDR
+        assert_eq!(word(&memory, 420), 0); // masksCnt == 0
+
+        // 2. task_set_exception_ports (id=3413, 60B complex request, 36B KERN_SUCCESS reply)
+        memory.fill(0);
+        for (offset, value) in [
+            (0usize, 0x8000_1513u32),
+            (4, 60),
+            (8, 0x103),
+            (12, local),
+            (20, 3413),
+            (24, 1), // msgh_descriptor_count
+            (44, 1), // NDR at offset 40
+            (48, 0x3fe),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let set_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                0x8000_1513 | (60u64 << 32),
+                0x103 | (u64::from(local) << 32),
+                3413u64 << 32,
+                u64::from(local) << 32,
+                64,
+                0,
+            ],
+            result: [0; 2],
+            nzcv: 0,
+        };
+        assert_eq!(message2(&process, &set_frame), Some(0));
+        assert_eq!(word(&memory, 4), 36);
+        assert_eq!(word(&memory, 20), 3513);
+        assert_eq!(word(&memory, 32), 0); // KERN_SUCCESS
+
+        // 3. task_swap_exception_ports (id=3415, 60B complex request, 424B complex empty reply)
+        memory.fill(0);
+        for (offset, value) in [
+            (0usize, 0x8000_1513u32),
+            (4, 60),
+            (8, 0x103),
+            (12, local),
+            (20, 3415),
+            (24, 1),
+            (44, 1),
+            (48, 0x3fe),
+        ] {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let swap_frame = TrapFrame {
+            number: -47,
+            arguments: [
+                0,
+                0x2_0000_0003,
+                0x8000_1513 | (60u64 << 32),
+                0x103 | (u64::from(local) << 32),
+                3415u64 << 32,
+                u64::from(local) << 32,
+                816,
+                0,
+            ],
+            result: [0; 2],
+            nzcv: 0,
+        };
+        assert_eq!(message2(&process, &swap_frame), Some(0));
+        assert_ne!(word(&memory, 0) & 0x8000_0000, 0);
+        assert_eq!(word(&memory, 4), 424);
+        assert_eq!(word(&memory, 20), 3515);
+        assert_eq!(word(&memory, 24), 32);
+        assert_eq!(word(&memory, 420), 0);
     }
 }

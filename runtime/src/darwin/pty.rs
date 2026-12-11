@@ -413,6 +413,36 @@ pub(crate) fn ioctl(process: &Process, frame: &mut TrapFrame) -> bool {
 #[cfg(unix)]
 pub(crate) fn posix_spawn(process: &Process, frame: &mut TrapFrame) -> bool {
     let pid_ptr = frame.arguments[0];
+    let path_ptr = frame.arguments[1];
+    // Virtual Process Model: try spawning a registered Apple daemon or .appex
+    // executable as a new in-process virtual process before falling back to
+    // the interactive PTY shell path.
+    if path_ptr != 0 {
+        let mut path_buf = [0u8; 512];
+        if let Some(copy_in) = process.copy_in {
+            let copied = unsafe { copy_in(process.host_context, path_ptr, path_buf.as_mut_ptr(), path_buf.len() - 1) } as usize;
+            if copied > 0 {
+                let nul = path_buf[..copied].iter().position(|&b| b == 0).unwrap_or(copied);
+                if let Ok(path_str) = std::str::from_utf8(&path_buf[..nul]) {
+                    if let Some(vpid) = process.mach_hub.spawn_executable(path_str) {
+                        if pid_ptr != 0 {
+                            if let Some(copy_out) = process.copy_out {
+                                let raw = (vpid as i32).to_le_bytes();
+                                if unsafe { copy_out(process.host_context, pid_ptr, raw.as_ptr(), raw.len()) } != 0 {
+                                    return process.complete_bsd_errno(frame, Errno::Efault);
+                                }
+                            }
+                        }
+                        crate::darwin::xpc::console_line(
+                            process,
+                            format_args!("VPM posix_spawn: parent={} path={} -> vpid={}", process.pid, path_str, vpid),
+                        );
+                        return process.complete_bsd_ok(frame, 0);
+                    }
+                }
+            }
+        }
+    }
     let mut table = process.pty.inner.lock().unwrap();
     let Some(entry) = table
         .entries
@@ -525,7 +555,7 @@ pub(crate) fn kill(process: &Process, frame: &mut TrapFrame) -> bool {
             return process.complete_bsd_ok(frame, 0);
         }
     }
-    if target == process.pid {
+    if target == process.pid || process.mach_hub.is_process_live(target) {
         return process.complete_bsd_ok(frame, 0);
     }
     process.complete_bsd_errno(frame, Errno::Esrch)

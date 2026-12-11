@@ -1,5 +1,5 @@
 //! Guest thread state follows the host thread without replacing host TLS.
-use super::abi::KernReturn;
+use super::abi::{IdentityPort, KernReturn};
 use super::{Process, TrapFrame};
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -31,9 +31,13 @@ pub const BSD_THREAD_SLOT: u32 = 0x8000_0000;
 struct StartSlot(UnsafeCell<DynamicThreadStart>);
 unsafe impl Sync for StartSlot {}
 
+struct StateSlot(UnsafeCell<DynamicThreadState>);
+unsafe impl Sync for StateSlot {}
+
 pub(crate) struct Objects {
     ports: [AtomicU32; 96],
     records: [StartSlot; 96],
+    main_state: StateSlot,
 }
 
 impl Default for Objects {
@@ -43,6 +47,7 @@ impl Default for Objects {
             records: std::array::from_fn(|_| {
                 StartSlot(UnsafeCell::new(DynamicThreadStart::default()))
             }),
+            main_state: StateSlot(UnsafeCell::new(DynamicThreadState::default())),
         }
     }
 }
@@ -141,6 +146,9 @@ impl Objects {
         if port == 0 {
             return None;
         }
+        if port == IdentityPort::Thread.raw() {
+            return Some(unsafe { *self.main_state.0.get() });
+        }
         for (index, slot) in self.ports.iter().enumerate() {
             let current = slot.load(Ordering::Acquire);
             if Self::name(current) == port && current & Self::INITIALIZING == 0 {
@@ -149,6 +157,55 @@ impl Objects {
             }
         }
         None
+    }
+
+    pub(crate) fn set_state_for_port(&self, port: u32, state: DynamicThreadState) -> bool {
+        if port == 0 {
+            return false;
+        }
+        if port == IdentityPort::Thread.raw() {
+            unsafe { *self.main_state.0.get() = state };
+            return true;
+        }
+        for (index, slot) in self.ports.iter().enumerate() {
+            let current = slot.load(Ordering::Acquire);
+            if Self::name(current) == port && current & Self::TERMINATED == 0 {
+                let record = unsafe { &mut *self.records[index].0.get() };
+                record.state = state;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn thread_id_for_port(&self, port: u32) -> Option<u64> {
+        if port == 0 {
+            return None;
+        }
+        for (index, slot) in self.ports.iter().enumerate() {
+            let current = slot.load(Ordering::Acquire);
+            if Self::name(current) == port && current & Self::INITIALIZING == 0 {
+                let record = unsafe { *self.records[index].0.get() };
+                if record.id != 0 {
+                    return Some(record.id);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn update_state_for_port(&self, port: u32, state: DynamicThreadState) {
+        if port == 0 || port == IdentityPort::Thread.raw() {
+            unsafe { *self.main_state.0.get() = state };
+            return;
+        }
+        for (index, slot) in self.ports.iter().enumerate() {
+            let current = slot.load(Ordering::Acquire);
+            if Self::name(current) == port && current & Self::INITIALIZING == 0 {
+                unsafe { (*self.records[index].0.get()).state = state };
+                return;
+            }
+        }
     }
 
     pub(crate) fn publish(&self, port: u32) -> bool {
@@ -422,6 +479,18 @@ pub unsafe extern "C" fn hm_process_finish_dynamic_thread(process: *const Proces
         return;
     };
     process.thread_objects.finish(process, slot as usize);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn hm_process_save_current_thread_state(
+    process: *const Process,
+    state: *const DynamicThreadState,
+) {
+    let (Some(process), Some(state)) = (process.as_ref(), state.as_ref()) else {
+        return;
+    };
+    let current_port = port(process).unwrap_or(IdentityPort::Thread.raw());
+    process.thread_objects.update_state_for_port(current_port, *state);
 }
 
 #[no_mangle]

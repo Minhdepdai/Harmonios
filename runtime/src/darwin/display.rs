@@ -5,8 +5,9 @@
 //! geometry are read directly by the original BackBoardServices code. The
 //! service is local because backboardd is absent from the guest process.
 use super::{Process, TrapFrame};
+use crate::mig::ids::MiscMachRoutine;
 
-const REQUEST_ID: u32 = 0x005b_9175;
+const REQUEST_ID: u32 = MiscMachRoutine::BksDisplayGetMainScreenInfo.raw();
 const REPLY_ID: u32 = REQUEST_ID + 100;
 const SEND_AND_RECEIVE: u64 = 0x4_0030_4003;
 const REQUEST_BITS: u32 = 0x0013_1513;
